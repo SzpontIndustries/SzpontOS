@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <memory>
+#include <string>
 
 namespace SzpontView {
 
@@ -26,5 +27,7 @@ struct ImagePixels {
 // Returns zero or an errno value. The caller owns the private staging fd.
 int encode_png(int fd, const ImagePixels &image, int rotation, const std::atomic<bool> &cancelled,
                file_version_t &staged);
+int encode_png(std::string &bytes, size_t limit, const ImagePixels &image, int rotation,
+               const std::atomic<bool> &cancelled);
 
 } // namespace SzpontView

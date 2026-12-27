@@ -54,6 +54,8 @@ private:
     enum class OpenMode { Exact, Selection, Next, Previous };
     struct Document {
         std::string path;
+        unsigned long clipboard_owner{};
+        std::string png;
         std::shared_ptr<const Collection> collection;
         size_t position{};
         OpenMode mode{OpenMode::Exact};
@@ -71,6 +73,7 @@ private:
     std::shared_ptr<Export> exporting_;
     std::unique_ptr<Worker> worker_;
     std::shared_ptr<Document> current_, loading_;
+    bool unsaved_{}, pasting_{}, close_after_copy_{};
     size_t collection_cursor_{};
     bool deferred_sync_{false};
     bool index_pending_{false};
@@ -100,10 +103,17 @@ private:
     void choose_export();
     void prepare_export(std::string path, uint64_t generation, int rotation);
     void cancel_export();
+    void submit_export(const std::shared_ptr<Export> &job);
+    void copy_image();
+    void paste_image();
+    void cancel_paste();
+    void confirm_discard(std::function<void()> proceed);
+    bool open_confirmed(const Collection &paths);
     void choose_file();
     bool open_image(const std::string &path);
     bool start_open(const std::string &path, std::shared_ptr<const Collection> collection,
-                    size_t position, OpenMode mode = OpenMode::Exact, size_t remaining = 0);
+                    size_t position, OpenMode mode = OpenMode::Exact, size_t remaining = 0,
+                    unsigned long owner = 0, std::string png = {});
     void navigate(bool forward);
     void request_index();
     void stop_monitor();

@@ -193,7 +193,7 @@ bool X11Backend::initialize() {
         "x-special/gnome-copied-files", "text/uri-list", "application/x-szponter-file-v1",
         "application/x-kde-cutselection",
         "XdndAware", "XdndEnter", "XdndPosition", "XdndStatus", "XdndLeave", "XdndDrop",
-        "XdndFinished", "XdndSelection", "XdndTypeList", "XdndActionCopy"
+        "XdndFinished", "XdndSelection", "XdndTypeList", "XdndActionCopy", png_format
     };
     constexpr int atom_count = sizeof(atom_names) / sizeof(atom_names[0]);
     Atom atoms[atom_count] = {};
@@ -225,6 +225,7 @@ bool X11Backend::initialize() {
     uri_list_ = atoms[19];
     szponter_files_ = atoms[20];
     kde_cut_ = atoms[21];
+    png_ = atoms[32];
     xdnd_ = {atoms[22], atoms[23], atoms[24], atoms[25], atoms[26], atoms[27],
              atoms[28], atoms[29], atoms[30], atoms[31]};
 
@@ -628,7 +629,9 @@ void X11Backend::set_app_id(void *handle, const std::string &id) {
 }
 
 namespace {
-constexpr size_t clipboard_limit = 8 * 1024 * 1024;
+bool png_signature(std::string_view bytes) {
+    return bytes.substr(0, 8) == "\x89PNG\r\n\x1a\n";
+}
 constexpr size_t drag_limit = 64 * 1024;
 constexpr size_t transfer_limit = 8;
 constexpr auto idle_limit = std::chrono::seconds(10);
@@ -1052,6 +1055,7 @@ bool X11Backend::copy_data(void *handle, const std::map<std::string, std::string
         if (name.empty() || name.find('\0') != std::string::npos || bytes.size() > remaining) return false;
         Atom type = XInternAtom(dpy_, name.c_str(), False);
         if (!type || type == targets_ || type == incr_) return false;
+        if (type == png_ && !png_signature(bytes)) return false;
         snapshots[type] = std::make_shared<const std::string>(bytes);
         remaining -= bytes.size();
     }
@@ -1061,6 +1065,8 @@ bool X11Backend::copy_data(void *handle, const std::map<std::string, std::string
     if (file_copy(clipboard_offer_.formats)) {
         save_targets_ = {gnome_files_, uri_list_};
         if (clipboard_offer_.formats.count(szponter_files_)) save_targets_.push_back(szponter_files_);
+    } else if (clipboard_offer_.formats.size() == 1 && clipboard_offer_.formats.count(png_)) {
+        save_targets_ = {png_};
     }
     return true;
 }
@@ -1466,6 +1472,7 @@ void X11Backend::request_snapshot(XID manager, XID source, const std::vector<XID
     if (!callback) return;
     if (!manager || !selection_current(source)) return callback({});
     auto choices = text_preferences();
+    choices.emplace_back(png_, png_format);
     for (auto file : {gnome_files_, uri_list_, szponter_files_}) choices.emplace_back(file, "");
     if (!requested.empty()) {
         choices.erase(std::remove_if(choices.begin(), choices.end(), [&](const auto &choice) {
@@ -1554,7 +1561,8 @@ void X11Backend::finish_paste(Window_X11 id, PasteResult result) {
                 XFlush(dpy_);
                 return;
             }
-            if (in.preferences.empty() && file_copy(in.staged)) formats = std::move(in.staged);
+            if (in.preferences.empty() && ((in.staged.size() == 1 && in.staged.count(png_)) || file_copy(in.staged)))
+                formats = std::move(in.staged);
         }
         auto saved = std::move(in.saving);
         auto deadline = in.deadline;
@@ -1743,7 +1751,11 @@ void X11Backend::receive_property(Window_X11 id) {
                 return files != file || !offered(type);
             }), in.preferences.end());
             if (files && in.preferences.size() != (offered(szponter_files_) ? 3u : 2u)) return finish_paste(id);
-            in.text = !files;
+            // PNG is a standalone binary representation, never a text alias.
+            const bool image = !files && std::any_of(in.preferences.begin(), in.preferences.end(),
+                [&](const auto &choice) { return choice.first == png_; });
+            if (image) in.preferences = {{png_, png_format}};
+            in.text = !files && !image;
         }
         for (const auto &choice : in.preferences) {
             Atom target = choice.first;
@@ -1769,11 +1781,17 @@ void X11Backend::receive_property(Window_X11 id) {
         p.count > in.remaining - in.bytes.size()) return finish_paste(id);
     in.type = p.type;
     if (p.count) {
-        in.bytes.append(reinterpret_cast<const char *>(p.data), p.count);
+        try {
+            if (in.target == png_ && in.bytes.empty() && in.minimum) in.bytes.reserve(in.minimum);
+            in.bytes.append(reinterpret_cast<const char *>(p.data), p.count);
+        } catch (const std::bad_alloc &) {
+            return finish_paste(id);
+        }
         if (in.incremental) return;
     }
     if (in.bytes.size() < in.minimum || XGetSelectionOwner(dpy_, in.selection) != in.owner)
         return finish_paste(id);
+    if (in.target == png_ && !png_signature(in.bytes)) return finish_paste(id);
     if (in.saving && in.target == gnome_files_) {
         std::string_view action(in.bytes);
         if (take_line(action) != "copy") return finish_paste(id);

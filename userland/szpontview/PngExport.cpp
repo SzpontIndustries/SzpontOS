@@ -15,10 +15,18 @@ void big_endian(unsigned char *out, uint32_t value) {
 struct Writer {
     int fd;
     const std::atomic<bool> &cancelled;
+    std::string *buffer{};
+    size_t limit{};
     off_t length{};
     uLong checksum{};
 
     int append(const unsigned char *bytes, size_t count) {
+        if (buffer) {
+            if (cancelled.load()) return ECANCELED;
+            if (count > limit - buffer->size()) return EFBIG;
+            if (count) buffer->append(reinterpret_cast<const char *>(bytes), count);
+            return 0;
+        }
         while (count) {
             if (cancelled.load()) return ECANCELED;
             ssize_t n = write(fd, bytes, count);
@@ -61,10 +69,7 @@ struct Writer {
     }
 };
 
-} // namespace
-
-int encode_png(int fd, const ImagePixels &image, int rotation, const std::atomic<bool> &cancelled,
-               file_version_t &staged) {
+int write_png(Writer &writer, const ImagePixels &image, int rotation) {
     const bool swap = rotation == 90 || rotation == 270;
     const int w = swap ? image.height : image.width, h = swap ? image.width : image.height;
     if (!image.rgba || w <= 0 || h <= 0 || w > 16384 || h > 16384 || int64_t(w) * h > (16 << 20))
@@ -76,7 +81,6 @@ int encode_png(int fd, const ImagePixels &image, int rotation, const std::atomic
     z_stream stream{};
     if (deflateInit(&stream, Z_BEST_SPEED) != Z_OK) return ENOMEM;
     std::unique_ptr<z_stream, decltype(&deflateEnd)> cleanup(&stream, deflateEnd);
-    Writer writer{fd, cancelled};
     constexpr unsigned char signature[] = {137, 80, 78, 71, 13, 10, 26, 10};
     if (int error = writer.append(signature, sizeof(signature))) return error;
     unsigned char header[13]{};
@@ -88,7 +92,7 @@ int encode_png(int fd, const ImagePixels &image, int rotation, const std::atomic
     stream.next_out = output;
     stream.avail_out = sizeof(output);
     for (int y = 0; y < h; ++y) {
-        if (cancelled.load()) return ECANCELED;
+        if (writer.cancelled.load()) return ECANCELED;
         row[0] = 0; // no PNG filter
         for (int x = 0; x < w; ++x) memcpy(row.get() + 1 + 4 * x, image.pixel(x, y, rotation), 4);
         stream.next_in = row.get();
@@ -105,8 +109,29 @@ int encode_png(int fd, const ImagePixels &image, int rotation, const std::atomic
             if (rc == Z_STREAM_END) break;
         } while (stream.avail_in || last);
     }
-    if (int error = writer.chunk("IEND", nullptr, 0)) return error;
+    return writer.chunk("IEND", nullptr, 0);
+}
+
+} // namespace
+
+int encode_png(int fd, const ImagePixels &image, int rotation, const std::atomic<bool> &cancelled,
+               file_version_t &staged) {
+    Writer writer{fd, cancelled};
+    if (int error = write_png(writer, image, rotation)) return error;
     return writer.verify(staged);
+}
+
+int encode_png(std::string &bytes, size_t limit, const ImagePixels &image, int rotation,
+               const std::atomic<bool> &cancelled) try {
+    std::string result;
+    if (limit > result.max_size()) return EFBIG;
+    result.reserve(limit);
+    Writer writer{-1, cancelled, &result, limit};
+    if (int error = write_png(writer, image, rotation)) return error;
+    bytes.swap(result);
+    return 0;
+} catch (const std::bad_alloc &) {
+    return ENOMEM;
 }
 
 } // namespace SzpontView

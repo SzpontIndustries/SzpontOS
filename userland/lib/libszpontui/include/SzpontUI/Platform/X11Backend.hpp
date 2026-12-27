@@ -105,6 +105,8 @@ public:
     static FileFormats encode_files(const FileOffer &offer);
     static bool decode_files(const std::string &format, std::string_view bytes, FileOffer &offer);
     using SelectionCallback = std::function<void(std::optional<SelectionData>)>;
+    static constexpr size_t clipboard_limit = 8 * 1024 * 1024;
+    static constexpr const char *png_format = "image/png";
     bool copy_data(void *handle, const std::map<std::string, std::string> &formats,
                    std::function<void()> on_clear = {});
     void paste_data(void *handle, const std::vector<std::string> &preferences,
@@ -221,7 +223,7 @@ private:
     XID manager_atom_{}, save_atom_{}, save_manager_{}, save_property_{};
     std::vector<XID> save_targets_;
     Clock::time_point save_deadline_{};
-    XID gnome_files_{}, uri_list_{}, szponter_files_{}, kde_cut_{};
+    XID gnome_files_{}, uri_list_{}, szponter_files_{}, kde_cut_{}, png_{};
     bool file_copy(const ClipboardSnapshot &formats) const;
     ClipboardSnapshot text_formats(std::string text) const;
     bool publish(XID selection, XID publisher, ClipboardSnapshot formats,
