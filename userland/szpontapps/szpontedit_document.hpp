@@ -158,6 +158,7 @@ struct SavedVersion {
 };
 
 struct FileJob;
+enum class RecoveryState { Ready, Unpublished, InspectPending, SyncPending, Conflict };
 class RecoveryStore {
 public:
     static bool stage_version(const Destination &target, const Document &successor, Encoding previous);
@@ -168,9 +169,25 @@ public:
     ~RecoveryStore();
     bool publish(const Document &document, const Buffer &buffer, std::string &error);
     bool remove(std::string &error);
+    RecoveryState state() const { return state_; }
     bool claim(Recovery &recovery, std::string &error, const Document *requested = nullptr,
                bool require_identity = false, const SessionBase *session = nullptr);
 private:
+    enum class Mutation { Publish, DropSlot, DropLease };
+    struct Pending {
+        Mutation action;
+        unsigned slot;
+        unsigned long sequence, checksum;
+        file_version_t directory, lease, previous, staged;
+        bool applied{}, synced{}, needs_file_sync{};
+    };
+    std::optional<Pending> pending_;
+    RecoveryState state_{RecoveryState::Ready};
+    enum class LeaseBarrier { File, Folder, Ready };
+    LeaseBarrier barrier_{LeaseBarrier::Ready};
+    bool sync_lease(std::string &error);
+    bool reconcile(std::string &error);
+    bool retiring_{};
     bool prepare(std::string &error);
     std::shared_ptr<Directory> directory_;
     std::string file_;
@@ -274,6 +291,7 @@ struct FileJob {
     StoreResult result{StoreResult::Rejected};
     std::unique_ptr<Recovery> snapshot;
     std::string recovery_error;
+    RecoveryState recovery_state{RecoveryState::Ready};
     RecentEntry entry;
     std::vector<RecentEntry> recent;
     std::vector<SavedVersion> versions;

@@ -906,6 +906,9 @@ public:
                 auto &target = separate ? tabs_.destination() : *this;
                 ++target.generation_;
                 target.install(std::move(snapshot.document), &snapshot.buffer, item->store);
+                // Resume the interrupted publication on the worker. A detached
+                // copy keeps its original on-disk identity until the first edit.
+                if (!detached) target.schedule_recovery();
                 if (item->view && !item->reviewed && !detached) {
                     target.apply_view(item->view->wrap, item->view->numbers);
                     target.text_->set_cursor(item->view->line, item->view->column);
@@ -1605,10 +1608,14 @@ private:
             if (job->store != recovery_ || job->base != document_ || job->revision != revision_ || closing_) break;
             if (!job->error.empty()) {
                 if (!error_ || status_.find("Recovery ") == 0) status(job->error, true);
-                notice("Recovery unavailable. Save a copy to keep your edits.", false);
-                schedule_recovery(5000);
+                const bool conflict = job->recovery_state == RecoveryState::Conflict;
+                if (conflict) recovery_ = std::make_shared<RecoveryStore>();
+                notice(job->recovery_state == RecoveryState::SyncPending
+                    ? "Recovery copy awaiting sync. Retrying…"
+                    : "Recovery unavailable. Save a copy to keep your edits.", false);
+                schedule_recovery(conflict ? 900 : 5000);
             } else {
-                if (notice_.find("Recovery unavailable") == 0) notice({});
+                if (notice_.find("Recovery unavailable") == 0 || notice_.find("Recovery copy awaiting") == 0) notice({});
                 if (status_.find("Recovery ") == 0) status("Recovery copy saved");
             }
             break;
@@ -1620,11 +1627,11 @@ private:
                     tabs_.closed(*this);
                     return;
                 }
-                if (dirty()) publish();
-                else if (!job->error.empty()) {
-                    // A stale lease must not trap a durably saved document.
+                // Never route new edits through an unfinished retirement.
+                // A clean tab can retry just the missing barrier on close.
+                if (dirty() || job->recovery_state == RecoveryState::Conflict)
                     recovery_ = std::make_shared<RecoveryStore>();
-                }
+                if (dirty()) publish();
                 schedule_autosave();
                 if (job->error.empty()) status("New edits kept. Window remains open.");
             } else if (job->base != document_) break;

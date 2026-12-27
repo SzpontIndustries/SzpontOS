@@ -965,13 +965,21 @@ constexpr char recovery_magic[8] = {'S','Z','E','D','I','T','R','1'};
 
 // R2 adds the original parent and a checksum covering lengths, sequence and
 // payload. A damaged but still valid UTF-8 record must not win over its peer.
-unsigned long checksum(const RecoveryHeader &header, const Document &doc, const std::string &text) {
+// R7 binds a complete record to its session and inode, even before rename.
+// Mount generations can change across boots; use live versions for mutations.
+struct RecordOwner {
+    unsigned long folder, lease, record;
+};
+
+unsigned long checksum(const RecoveryHeader &header, const Document &doc, const std::string &text,
+                       const RecordOwner &owner) {
     unsigned long hash = 14695981039346656037UL;
     auto add = [&](const void *data, size_t length) {
         auto bytes = static_cast<const unsigned char *>(data);
         for (size_t i = 0; i < length; ++i) hash = (hash ^ bytes[i]) * 1099511628211UL;
     };
     add(&header, sizeof(header));
+    if (header.magic[7] == '7') add(&owner, sizeof(owner));
     add(&doc.parent, sizeof(doc.parent));
     add(doc.path.data(), doc.path.size());
     add(doc.saved.data(), doc.saved.size());
@@ -1001,17 +1009,17 @@ bool private_file(int fd) {
            !(st.st_mode & 077) && st.st_nlink == 1;
 }
 
-bool read_record(int fd, Recovery &item, unsigned long &sequence) {
+bool read_record(int fd, Recovery &item, unsigned long &sequence, const RecordOwner &owner,
+                 unsigned long &expected, bool staging) {
     RecoveryHeader h{};
     if (!private_file(fd) || !read_exact(fd, reinterpret_cast<char *>(&h), sizeof(h)) ||
-        std::memcmp(h.magic, recovery_magic, 7) || h.magic[7] < '1' || h.magic[7] > '6' || !h.sequence ||
+        std::memcmp(h.magic, recovery_magic, 7) || h.magic[7] < (staging ? '7' : '1') || h.magic[7] > '7' || !h.sequence ||
         h.path_size > 4096 || h.saved_size > SzpontUI::max_text_bytes ||
-        h.text_size > (h.magic[7] >= '3' ? 2 * SzpontUI::max_text_bytes + 3 + (h.magic[7] == '6') : SzpontUI::max_text_bytes) ||
+        h.text_size > (h.magic[7] >= '3' ? 2 * SzpontUI::max_text_bytes + 3 + (h.magic[7] >= '6') : SzpontUI::max_text_bytes) ||
         h.sync_pending > (h.magic[7] >= '5' ? 2UL : 1UL)) return false;
     auto &doc = item.document;
     // Legacy snapshots have no trustworthy parent. Restore their text but
     // require an explicit new destination rather than adopting today's path.
-    unsigned long expected{};
     if (h.magic[7] != '1' && (!read_exact(fd, reinterpret_cast<char *>(&doc.parent), sizeof(doc.parent)) ||
                               !read_exact(fd, reinterpret_cast<char *>(&expected), sizeof(expected)))) return false;
     doc.path.resize(h.path_size);
@@ -1023,9 +1031,9 @@ bool read_record(int fd, Recovery &item, unsigned long &sequence) {
         !read_exact(fd, payload.data(), payload.size()) || read(fd, &extra, 1) != 0 ||
         doc.path.find('\0') != std::string::npos || (!doc.path.empty() && doc.path.front() != '/') ||
         (h.magic[7] < '4' && Utf16::has_bom(doc.saved)) || !SzpontUI::Utf8::valid(payload)) return false;
-    if (h.magic[7] != '1' && checksum(h, doc, payload) != expected) return false;
+    if (h.magic[7] != '1' && checksum(h, doc, payload, owner) != expected) return false;
     Encoding original = Encoding::Utf8;
-    if (h.magic[7] == '6') {
+    if (h.magic[7] >= '6') {
         if (payload.empty() || payload.front() < '0' || payload.front() > '5') return false;
         original = Encoding(payload.front() - '0');
         payload.erase(0, 1);
@@ -1036,7 +1044,7 @@ bool read_record(int fd, Recovery &item, unsigned long &sequence) {
         auto split = payload.find(':', 2);
         if (split == payload.npos || split > SzpontUI::max_text_bytes + 2 ||
             payload.size() - split - 1 > SzpontUI::max_text_bytes ||
-            payload[1] < '0' || payload[1] > (h.magic[7] == '3' ? '3' : h.magic[7] == '6' ? '0' + 11 : '7')) return false;
+            payload[1] < '0' || payload[1] > (h.magic[7] == '3' ? '3' : h.magic[7] >= '6' ? '0' + 11 : '7')) return false;
         buffer.restore_metadata(std::string_view(payload).substr(0, split));
         buffer.text = payload.substr(split + 1);
         if (std::string_view("LWC").find(buffer.preferred) == std::string_view::npos ||
@@ -1075,7 +1083,15 @@ bool RecoveryStore::prepare(std::string &error) {
         if (!dir->valid()) return recovery_error(error, "folder open", EACCES);
         directory_ = std::move(dir);
     }
-    if (!directory_->valid() || (fd_ >= 0 && !attached(file_, lease_))) {
+    file_version_t folder{}, locked{};
+    if (szpont_lversion(directory_->path.c_str(), &folder) ||
+        (fd_ >= 0 && szpont_lversion(file_.c_str(), &locked))) {
+        if (errno == ENOENT) state_ = RecoveryState::Conflict;
+        return recovery_error(error, "session lookup");
+    }
+    if (!same_generation(folder, directory_->id) || (fd_ >= 0 &&
+        (!same_version(locked, lease_) || !private_file(fd_)))) {
+        state_ = RecoveryState::Conflict;
         error = "Recovery folder or session changed. Use Save as to keep your edits.";
         return false;
     }
@@ -1750,8 +1766,11 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
         Recovery latest;
         unsigned long newest = 0;
         timespec modified{};
-        for (unsigned slot = 0; slot < 2; ++slot) {
-            auto path = base + (slot ? ".1" : ".0");
+        file_version_t stage{};
+        unsigned long newest_sum{};
+        for (unsigned slot = 0; slot < 3; ++slot) {
+            const bool staging = slot == 2;
+            auto path = base + (staging ? ".stage" : slot ? ".1" : ".0");
             int in = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
             if (in < 0) {
                 if (errno != ENOENT) recovery_error(error, "snapshot open");
@@ -1762,13 +1781,19 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
             file_version_t before{}, after{};
             bool known = private_file(in) && !fversion(in, &before);
             struct stat st{};
-            bool valid = known && read_record(in, candidate, sequence) && sequence % 2 == slot && !fstat(in, &st);
-            if (known && !szpont_lversion(path.c_str(), &after) && same_version(before, after)) slots[slot] = before;
-            else valid = false;
+            unsigned long sum{};
+            bool valid = known && read_record(in, candidate, sequence,
+                {directory_->id.inode, token.inode, before.inode}, sum, staging) &&
+                (staging ? sequence > newest : sequence % 2 == slot) && !fstat(in, &st) &&
+                !szpont_lversion(path.c_str(), &after) && same_version(before, after);
+            // A malformed sibling is never authorization to replace or delete it.
+            if (valid && !staging) slots[slot] = before;
             if (!valid) {
                 if (!requested) error = "Invalid recovery snapshot; file kept.";
             }
             else if (sequence > newest) {
+                if (staging) stage = before;
+                newest_sum = sum;
                 newest = sequence;
                 latest = std::move(candidate);
                 modified = st.st_mtim;
@@ -1790,7 +1815,8 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
             close(lease);
             continue;
         }
-        auto rank = std::make_tuple(match, modified.tv_sec, modified.tv_nsec, slots[newest % 2].generation);
+        auto rank = std::make_tuple(match, modified.tv_sec, modified.tv_nsec,
+                                    stage.filesystem ? stage.generation : slots[newest % 2].generation);
         if (fd_ >= 0 && rank <= best) {
             close(lease);
             continue;
@@ -1801,7 +1827,15 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
         lease_ = token;
         slots_[0] = slots[0];
         slots_[1] = slots[1];
-        sequence_ = newest;
+        // The previous process may have stopped on either side of rename.
+        // Confirm the winner before reusing the other slot, even when the
+        // first job after restart submits a newer revision or a discard.
+        sequence_ = newest - 1;
+        unsigned slot = newest % 2;
+        bool published = !stage.filesystem;
+        pending_ = Pending{Mutation::Publish, slot, newest, newest_sum, directory_->id, token,
+                           published ? file_version_t{} : slots[slot], published ? slots[slot] : stage,
+                           published, false, !published};
         item = std::move(latest);
         best = rank;
     }
@@ -1810,15 +1844,17 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
     // Keep the winning lock through the prompt, but recheck the namespace
     // after scanning the other sessions (including a recovery folder ABA).
     file_version_t selected{};
-    auto path = file_ + (sequence_ % 2 ? ".1" : ".0");
+    auto path = file_ + (!pending_->applied ? ".stage" : pending_->slot ? ".1" : ".0");
     auto epoch = szpont_tree_epoch();
     if (!prepare(error) || szpont_lversion(path.c_str(), &selected) ||
-        !same_version(selected, slots_[sequence_ % 2]) || epoch != szpont_tree_epoch()) {
+        !same_version(selected, pending_->staged) || epoch != szpont_tree_epoch()) {
         close(fd_);
         fd_ = -1;
         sequence_ = 0;
+        pending_.reset();
         return recovery_error(error, "session check", EAGAIN);
     }
+    state_ = pending_->applied ? RecoveryState::SyncPending : RecoveryState::Unpublished;
     if (item.document.path.empty()) return true;
     if (session) {
         if (!requested || !requested->version.filesystem || !session->matches_snapshot(item.document) ||
@@ -1859,7 +1895,107 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
     return true;
 }
 
+bool RecoveryStore::sync_lease(std::string &error) {
+    if (barrier_ == LeaseBarrier::Ready) return true;
+    state_ = RecoveryState::SyncPending;
+    if (barrier_ == LeaseBarrier::File) {
+        if (fsync(fd_)) return recovery_error(error, "session sync");
+        barrier_ = LeaseBarrier::Folder;
+    }
+    if (fsync(directory_->fd)) return recovery_error(error, "folder sync");
+    barrier_ = LeaseBarrier::Ready;
+    return prepare(error);
+}
+
+// One mutation per transaction. Neither a syscall result nor an isolated
+// ENOENT proves the outcome: observe the whole session at one tree epoch.
+bool RecoveryStore::reconcile(std::string &error) {
+    auto &p = *pending_;
+    const bool publishing = p.action == Mutation::Publish;
+    const bool dropping_lease = p.action == Mutation::DropLease;
+    const auto target = file_ + (p.slot ? ".1" : ".0");
+    const auto stage = file_ + ".stage";
+    int failure = 0;
+    auto lookup = [](const std::string &path, file_version_t &version) {
+        if (!szpont_lversion(path.c_str(), &version)) return true;
+        if (errno != ENOENT) return false;
+        version = {};
+        return true;
+    };
+    auto conflict = [&]() {
+        state_ = RecoveryState::Conflict;
+        error = "Recovery session changed. Existing files kept.";
+        return false;
+    };
+    for (;;) {
+        state_ = RecoveryState::InspectPending;
+        auto epoch = szpont_tree_epoch();
+        file_version_t parent{}, folder{}, lease{}, source{}, slot{}, peer{};
+        if (fversion(directory_->fd, &parent) || !lookup(directory_->path, folder) ||
+            !lookup(file_, lease) || !lookup(stage, source) || !lookup(target, slot) ||
+            !lookup(file_ + (p.slot ? ".0" : ".1"), peer))
+            return recovery_error(error, "inspection");
+        if (epoch != szpont_tree_epoch()) return recovery_error(error, "inspection", EAGAIN);
+        if (!same_generation(parent, p.directory) || !same_generation(folder, p.directory) ||
+            !directory_->private_folder() || !same_version(peer, slots_[1 - p.slot])) return conflict();
+
+        bool before = same_version(lease, p.lease) && same_version(slot, p.previous) &&
+                      same_version(source, p.staged);
+        bool after = !source.filesystem && (dropping_lease ? !lease.filesystem : same_version(lease, p.lease)) &&
+                     same_version(slot, p.staged);
+        if (!after) {
+            if (!before || p.applied) return conflict();
+            if (p.needs_file_sync) {
+                int fd = open(stage.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+                if (fd < 0) return recovery_error(error, "stage open");
+                file_version_t current{};
+                bool valid = private_file(fd) && !fversion(fd, &current) && same_version(current, p.staged);
+                bool synced = valid && !fsync(fd);
+                int cause = errno;
+                if (close(fd) && synced) { synced = false; cause = errno; }
+                if (!valid) return conflict();
+                if (!synced) return recovery_error(error, "stage sync", cause);
+                p.needs_file_sync = false;
+                continue;
+            }
+            if (failure) {
+                state_ = RecoveryState::Unpublished;
+                return recovery_error(error, publishing ? "publication" : "removal", failure);
+            }
+            const auto &from = publishing ? stage : dropping_lease ? file_ : target;
+            const auto &approved = publishing ? p.staged : dropping_lease ? p.lease : p.previous;
+            if (szpont_publish_sibling(from.c_str(), publishing ? target.c_str() : nullptr, &approved,
+                    publishing && p.previous.filesystem ? &p.previous : nullptr, &parent, epoch))
+                failure = errno ? errno : EIO;
+            else p.applied = true;
+            continue;
+        }
+        p.applied = true;
+        if (!p.synced) {
+            state_ = RecoveryState::SyncPending;
+            if (fsync(directory_->fd)) return recovery_error(error, "folder sync");
+            p.synced = true;
+            continue; // Revalidate after the barrier, including an absent lease.
+        }
+        if (dropping_lease) {
+            close(fd_);
+            fd_ = -1;
+            sequence_ = 0;
+            retiring_ = false;
+        } else {
+            slots_[p.slot] = p.staged;
+            if (publishing) sequence_ = p.sequence;
+        }
+        pending_.reset();
+        state_ = RecoveryState::Ready;
+        return true;
+    }
+}
+
 bool RecoveryStore::publish(const Document &doc, const Buffer &buffer, std::string &error) {
+    error.clear();
+    if (retiring_ && !remove(error)) return false;
+    state_ = RecoveryState::InspectPending;
     if (!prepare(error)) return false;
     if (fd_ < 0) {
         if (!SzpontUI::sync_parent_directory(directory_->path)) return recovery_error(error, "home sync");
@@ -1867,29 +2003,21 @@ bool RecoveryStore::publish(const Document &doc, const Buffer &buffer, std::stri
         if (fd_ < 0) return recovery_error(error, "session creation");
         lease_ = {};
         slots_[0] = slots_[1] = {};
-        if (fversion(fd_, &lease_) || !private_file(fd_) || flock(fd_, LOCK_EX | LOCK_NB) ||
-            fsync(fd_) || fsync(directory_->fd)) {
-            recovery_error(error, "session lock or sync");
-            if (lease_.filesystem) directory_->publish(file_, nullptr, lease_);
+        if (fversion(fd_, &lease_) || !private_file(fd_) || flock(fd_, LOCK_EX | LOCK_NB)) {
+            recovery_error(error, "session lock");
             close(fd_);
             fd_ = -1;
             return false;
         }
+        barrier_ = LeaseBarrier::File;
     }
-    // Alternate slots only after a successful directory barrier. A failed
-    // barrier can be retried without replacing the last durable generation.
-    unsigned slot = (sequence_ + 1) % 2;
-    auto target = file_ + (slot ? ".1" : ".0");
-    std::string stage;
-    int out = directory_->temporary(stage, ".stage-");
-    if (out < 0) return recovery_error(error, "creation");
+    if (!sync_lease(error)) return false;
     const auto &id = doc.identity;
     // R3 keeps logical text even when CRLF expansion would prevent saving.
     // Include the default even for a document with no remaining line breaks.
     auto text = buffer.metadata();
     // R6 distinguishes the disk interpretation from the unsaved output choice.
-    bool extended = single_byte(doc.baseline.encoding) || single_byte(buffer.encoding);
-    if (extended) text.insert(text.begin(), char('0' + int(doc.baseline.encoding)));
+    text.insert(text.begin(), char('0' + int(doc.baseline.encoding)));
     text += ':';
     text += buffer.text;
     RecoveryHeader h{{}, sequence_ + 1, doc.path.size(), doc.saved.size(), text.size(), doc.version,
@@ -1897,9 +2025,32 @@ bool RecoveryStore::publish(const Document &doc, const Buffer &buffer, std::stri
     std::memcpy(h.magic, recovery_magic, sizeof(h.magic));
     // R5 retains a mandatory sync-only retry even if the recovered buffer
     // already contains edits newer than the published snapshot.
-    h.magic[7] = extended ? '6' : doc.publication_barrier ? '5' : '4';
+    h.magic[7] = '7';
     if (doc.publication_barrier) h.sync_pending = 2;
-    auto sum = checksum(h, doc, text);
+    auto digest = [&](const file_version_t &record) {
+        return checksum(h, doc, text, {directory_->id.inode, lease_.inode, record.inode});
+    };
+    if (pending_) {
+        // A coalesced job may already contain a later revision or a new
+        // Save As baseline. Finish the old barrier before alternating slots.
+        bool same = digest(pending_->staged) == pending_->checksum;
+        if (!reconcile(error)) return false;
+        if (same) return true;
+        h.sequence = sequence_ + 1;
+    }
+    state_ = RecoveryState::Unpublished;
+    if (!h.sequence) return recovery_error(error, "sequence", EOVERFLOW);
+    unsigned slot = h.sequence % 2;
+    auto stage = file_ + ".stage";
+    auto leaf = stage.substr(directory_->path.size() + 1);
+    int out = openat(directory_->fd, leaf.c_str(), O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (out < 0) {
+        if (errno == EEXIST) state_ = RecoveryState::Conflict;
+        return recovery_error(error, "creation");
+    }
+    file_version_t initial{};
+    bool ok = (!fversion(out, &initial) && private_file(out)) || recovery_error(error, "stage check", EACCES);
+    auto sum = digest(initial);
     auto append = [&](const char *data, size_t size) {
         while (size) {
             auto n = write(out, data, size);
@@ -1910,53 +2061,43 @@ bool RecoveryStore::publish(const Document &doc, const Buffer &buffer, std::stri
         }
         return true;
     };
-    bool ok = private_file(out) || recovery_error(error, "permissions", EACCES);
     if (ok) ok = append(reinterpret_cast<const char *>(&h), sizeof(h)) &&
                  append(reinterpret_cast<const char *>(&doc.parent), sizeof(doc.parent)) &&
                  append(reinterpret_cast<const char *>(&sum), sizeof(sum)) &&
                  append(doc.path.data(), doc.path.size()) && append(doc.saved.data(), doc.saved.size()) &&
                  append(text.data(), text.size());
-    if (ok && fsync(out)) ok = recovery_error(error, "file sync");
     file_version_t staged{};
     if (fversion(out, &staged) && ok) ok = recovery_error(error, "stage version");
+    if (ok) {
+        pending_ = Pending{Mutation::Publish, slot, h.sequence, sum, directory_->id, lease_, slots_[slot], staged};
+        if (fsync(out)) ok = recovery_error(error, "file sync");
+    }
     if (close(out) && ok) ok = recovery_error(error, "close");
-    auto &expected = slots_[slot];
-    if (ok && !directory_->publish(stage, target.c_str(), staged, expected.filesystem ? &expected : nullptr,
-                                   &file_, &lease_)) ok = recovery_error(error, "publication");
     if (!ok) {
-        if (staged.filesystem) directory_->publish(stage, nullptr, staged);
+        if (pending_) {
+            state_ = RecoveryState::SyncPending;
+            pending_->needs_file_sync = true;
+        } else if (staged.filesystem) directory_->publish(stage, nullptr, staged, nullptr, &file_, &lease_);
         return false;
     }
-    expected = staged;
-    if (fsync(directory_->fd)) return recovery_error(error, "folder sync");
-    if (!prepare(error)) return false;
-    ++sequence_;
-    return true;
+    return reconcile(error);
 }
 
 bool RecoveryStore::remove(std::string &error) {
+    error.clear();
+    if (!sync_lease(error)) return false;
+    if (pending_ && !reconcile(error)) return false;
     if (fd_ < 0) return true;
-    if (!prepare(error)) return false;
+    retiring_ = true;
     // Retire the older slot first, so interruption cannot resurrect stale edits.
     for (unsigned i = 0; i < 2; ++i) {
         unsigned slot = (sequence_ + 1 + i) % 2;
-        auto path = file_ + (slot ? ".1" : ".0");
-        if (!slots_[slot].filesystem) {
-            file_version_t unexpected{};
-            if (!szpont_lversion(path.c_str(), &unexpected) || errno != ENOENT)
-                return recovery_error(error, "slot check", EAGAIN);
-            continue;
-        }
-        if (!directory_->publish(path, nullptr, slots_[slot], nullptr, &file_, &lease_))
-            return recovery_error(error, "removal");
-        slots_[slot] = {};
+        if (!slots_[slot].filesystem) continue;
+        pending_ = Pending{Mutation::DropSlot, slot, sequence_, 0, directory_->id, lease_, slots_[slot], {}};
+        if (!reconcile(error)) return false;
     }
-    if (fsync(directory_->fd)) return recovery_error(error, "removal sync");
-    if (!directory_->publish(file_, nullptr, lease_)) return recovery_error(error, "session removal");
-    close(fd_);
-    fd_ = -1;
-    sequence_ = 0;
-    return true;
+    pending_ = Pending{Mutation::DropLease, 0, sequence_, 0, directory_->id, lease_, {}, {}};
+    return reconcile(error);
 }
 
 namespace {
@@ -2582,6 +2723,7 @@ void FileJob::run() {
         break;
     case Operation::Publish:
         store->publish(*base, buffer, error);
+        recovery_state = store->state();
         break;
     case Operation::Claim: {
         snapshot = std::make_unique<Recovery>();
@@ -2590,7 +2732,11 @@ void FileJob::run() {
         break;
     }
     case Operation::Remove:
-        store->remove(error);
+        // A background retirement (e.g. after autosave) may outlive its
+        // tab. Give transient failures one retry while we still own the lock.
+        if (!store->remove(error) && store->state() != RecoveryState::Conflict)
+            store->remove(error);
+        recovery_state = store->state();
         break;
     }
 }
