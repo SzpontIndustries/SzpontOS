@@ -3795,6 +3795,10 @@ int settings_console(int argc, char **argv) {
         return argc == 2 && !strcmp(argv[1], "--help") ? 0 : 2;
     }
 
+    if (session_system_only() && action != Action::Status) {
+        puts(tr(SettingsJournal::SystemOnly).c_str());
+        return 1;
+    }
     SettingsJournal::Report report;
     auto result = SettingsJournal().inspect(action, report);
     puts(tr(SettingsJournal::message(report.state)).c_str());
@@ -3825,7 +3829,7 @@ int main(int argc, char **argv) {
     if (!X11Backend::instance().display()) return 1;
     if (!ready) {
         startup.release();
-        polish_ui = uses_polish(session_settings(1));
+        polish_ui = uses_polish(session_settings(!session_system_only()));
         auto error = std::make_shared<Window>(Size{ui_px(730), ui_px(100)}, tr("System Settings"));
         error->set_app_id("szpontsettings");
         error->set_root_widget(std::make_shared<Label>(tr(startup.error)));

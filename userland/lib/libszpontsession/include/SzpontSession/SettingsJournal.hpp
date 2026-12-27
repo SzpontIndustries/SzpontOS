@@ -133,6 +133,7 @@ class SettingsJournal {
     }
 
 public:
+    static constexpr const char *SystemOnly = "System settings only. Profile protected. Sign in again to retry recovery.";
     enum class Action { Status, Recover, Quarantine };
     struct Report {
         settings_result state = SETTINGS_IO;
@@ -177,7 +178,7 @@ public:
         // A console login may have suppressed the account's XDG selector.
         char selector[221];
         bool selected = !settings_read_config(home, dir, selector);
-        const char *xdg = *selector ? selector : getenv("XDG_CONFIG_HOME");
+        const char *xdg = *selector ? selector : session_system_only() ? nullptr : getenv("XDG_CONFIG_HOME");
         std::string root = xdg && *xdg ? xdg : std::string(home) + "/.config";
         for (int i = 0; i < SETTINGS_COUNT; ++i) {
             auto &path = report.paths[i];
@@ -214,6 +215,7 @@ public:
     }
 
     bool begin(bool startup, const std::string &ui, const std::string &defaults) {
+        if (session_system_only()) return fail(SystemOnly);
         char dir[256];
         if (getuid() != geteuid() || getgid() != getegid()) return fail(message(SETTINGS_OWNER));
         if (session_profile_path(getenv("HOME"), dir, 1)) return fail(message(errno == EACCES ? SETTINGS_OWNER : SETTINGS_IO));

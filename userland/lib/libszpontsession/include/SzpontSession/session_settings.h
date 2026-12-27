@@ -432,9 +432,15 @@ static inline int load_system_session_settings(void) {
     return activate_session_settings(&s);
 }
 
+static inline int session_system_only(void) {
+    const char *mode = getenv("SZPONT_SYSTEM_ONLY");
+    return mode && !strcmp(mode, "1");
+}
+
 /* Read as the target user. A missing or rejected profile replaces the whole
  * region with system defaults, even in a long-lived terminal process. */
 static inline int load_account_session_settings(const char *home) {
+    if (session_system_only()) return load_system_session_settings();
     session_settings_t s;
     if (session_read_profile(home, &s)) return load_system_session_settings();
     return activate_session_settings(&s);

@@ -419,31 +419,53 @@ static inline int settings_export_config(const char *home, const char *dir) {
     return *root ? setenv("XDG_CONFIG_HOME", root, 1) : 0;
 }
 
+/* A fresh directory inside this login's private runtime is discarded on
+ * logout. Keep HOME for documents, but isolate all XDG profile consumers. */
+static inline int settings_system_session(void) {
+    const char *runtime = getenv("XDG_RUNTIME_DIR");
+    char dir[160];
+    if (!runtime || *runtime != '/' || getuid() != geteuid() || getgid() != getegid() ||
+        snprintf(dir, sizeof(dir), "%s/system-config", runtime) >= (int)sizeof(dir) ||
+        mkdir(dir, 0700) || setenv("XDG_CONFIG_HOME", dir, 1) ||
+        setenv("SZPONT_SYSTEM_ONLY", "1", 1)) return -1;
+    return load_system_session_settings();
+}
+
+/* Positive results are recoverable profile failures, never login success.
+ * Retry starts a new inspection under the same nonblocking writer lock. */
 static inline int settings_login(const char *home, int graphical) {
     char dir[256];
     if (getuid() != geteuid() || getgid() != getegid()) { errno = EACCES; return -1; }
-    if (unsetenv("XDG_CONFIG_HOME")) return -1;
+    if (unsetenv("SZPONT_SYSTEM_ONLY") || unsetenv("XDG_CONFIG_HOME")) return -1;
     if (session_profile_path(home, dir, 0)) {
         if (errno == ENOENT || !graphical) return load_system_session_settings();
-        return -1;
+        return errno == EACCES ? SETTINGS_OWNER : SETTINGS_IO;
     }
     settings_journal_t j;
     memset(&j, 0, sizeof(j));
     j.lock = -1;
-    enum settings_result result = settings_open_profile(&j, dir, home, 1);
-    if (result <= SETTINGS_CONFLICT && settings_export_config(home, dir)) result = SETTINGS_INVALID;
-    int rc;
-    if (result <= SETTINGS_CONFLICT) rc = load_account_session_settings(home);
-    else {
-        /* A desktop would read appearance and XDG independently. Keep the
-         * console available for repairs without importing a torn region. */
-        rc = graphical ? -1 : load_system_session_settings();
-        if (graphical) errno = result == SETTINGS_BUSY ? EBUSY : EIO;
+    settings_plan_t plan;
+    enum settings_result result = settings_begin(&j, dir, home, &plan);
+    /* Leave the entire conflicting transaction for explicit console repair. */
+    if (graphical && result == SETTINGS_ACTIVE) {
+        for (int i = 0; i < SETTINGS_COUNT; ++i)
+            if (plan.states[i] == SETTINGS_CHANGED) result = SETTINGS_CONFLICT;
     }
-    int error = errno;
+    result = settings_replay(&j, &plan, result);
+    free(plan.log.bytes);
+    if (result == SETTINGS_ROLLED_BACK || (!graphical && result == SETTINGS_CONFLICT)) result = SETTINGS_OK;
+    session_settings_t region;
+    if (result == SETTINGS_OK && session_read_profile(home, &region)) {
+        if (errno == ENOENT || errno == EINVAL || !graphical) region = session_system_settings();
+        else if (errno == EAGAIN || errno == EBUSY) result = SETTINGS_BUSY;
+        else result = errno == EACCES ? SETTINGS_OWNER : SETTINGS_IO;
+    }
+    if (result == SETTINGS_OK && settings_export_config(home, dir)) result = SETTINGS_IO;
     if (j.lock >= 0) close(j.lock);
-    errno = error;
-    return rc;
+    if (result == SETTINGS_OK) return activate_session_settings(&region);
+    if (!graphical) return load_system_session_settings();
+    errno = result == SETTINGS_BUSY ? EBUSY : result == SETTINGS_OWNER ? EACCES : EIO;
+    return (int)result;
 }
 
 #ifdef __cplusplus

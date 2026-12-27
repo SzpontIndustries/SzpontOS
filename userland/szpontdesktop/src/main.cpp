@@ -45,6 +45,10 @@ struct SessionProfile {
     ~SessionProfile() { if (directory >= 0) close(directory); }
 
     SessionProfile() {
+        if (session_system_only()) {
+            settings = session_system_settings();
+            return;
+        }
         const char *home = getenv("HOME");
         directory = session_lock_profile(home, LOCK_SH);
         int error = errno;
@@ -275,6 +279,7 @@ public:
     bool unchanged() const { return matches(before_); }
 
     bool capture() {
+        if (session_system_only()) return false;
         auto home = getenv("HOME");
         if (!home || *home != '/' || strlen(home) + sizeof("/.display-000000000000") > 256) return false;
         home_ = home;

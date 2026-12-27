@@ -322,7 +322,7 @@ static inline int prepare_login_session(const struct passwd *pw, const session_p
         if (value && strlen(value) >= sizeof(values[i])) { errno = E2BIG; return -1; }
         strcpy(values[i], value ? value : "");
     }
-    if (clearenv() || setenv("HOME", pw->pw_dir, 1) || settings_login(pw->pw_dir, desktop)) return -1;
+    if (clearenv() || setenv("HOME", pw->pw_dir, 1)) return -1;
     for (size_t i = 0; i < count; ++i)
         if (*values[i] && setenv(keys[i], values[i], 1)) return -1;
     if (setenv("USER", pw->pw_name, 1) || setenv("LOGNAME", pw->pw_name, 1) ||
@@ -334,7 +334,9 @@ static inline int prepare_login_session(const struct passwd *pw, const session_p
     if (desktop && (access(authority, R_OK) || setenv("XAUTHORITY", authority, 1) ||
                     setenv("XDG_CURRENT_DESKTOP", "SzpontOS", 1) ||
                     (live && setenv("SZPONT_LIVE_INSTALLER", "1", 1)))) return -1;
-    return 0;
+    /* Only profile errors may be retried, after the complete credential,
+     * runtime and environment handoff. Never repeat setsid or handoff. */
+    return settings_login(pw->pw_dir, desktop);
 }
 
 #ifdef __cplusplus

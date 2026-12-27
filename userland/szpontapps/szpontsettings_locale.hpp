@@ -11,6 +11,7 @@ struct Message {
 };
 
 inline constexpr Message messages[] = {
+    {"System settings only. Profile protected. Sign in again to retry recovery.", "Ustawienia systemowe. Profil chroniony. Zaloguj się ponownie, aby ponowić odzyskiwanie."},
     {"Settings journal I/O failed. Check disk space and permissions.", "Błąd dziennika ustawień. Sprawdź miejsce na dysku i uprawnienia."},
     {"Invalid settings journal. Recovery data retained. Run szpontsettings --status.", "Uszkodzony dziennik. Zachowano dane. Uruchom szpontsettings --status."},
     {"No pending settings journal.", "Brak oczekującej transakcji ustawień."},

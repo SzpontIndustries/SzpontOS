@@ -187,6 +187,71 @@ static bool authenticate_user(const std::string &username, const std::string &pa
     return true;
 }
 
+enum { RetryProfile = 10, SystemProfile = 11 };
+
+// The privileged greeter stays hidden after Xauthority handoff. Start a fresh
+// X client with the account's credentials and no inherited UI/profile state.
+static int profile_choice(int argc, char **argv) {
+    if (argc != 3 || !getenv("XAUTHORITY") || load_system_session_settings()) return 1;
+    LoginLanguage tr{!strcmp(getenv("LANG"), "pl_PL.UTF-8")};
+    const char *reason;
+    switch (atoi(argv[2])) {
+    case SETTINGS_BUSY: reason = tr("Settings save in progress", "Trwa zapis ustawień"); break;
+    case SETTINGS_CONFLICT: reason = tr("Conflicting profile changes", "Konflikt zmian profilu"); break;
+    case SETTINGS_INVALID: reason = tr("Damaged settings journal", "Uszkodzony dziennik ustawień"); break;
+    case SETTINGS_OWNER: reason = tr("Unsafe profile permissions", "Nieprawidłowe uprawnienia profilu"); break;
+    case SETTINGS_IO: reason = tr("Profile I/O error", "Błąd odczytu lub zapisu profilu"); break;
+    default: return 1;
+    }
+    Application app(argc, argv, false);
+    auto &backend = X11Backend::instance();
+    if (!backend.display()) return 1;
+    auto window = std::make_shared<SzpontUI::Window>(backend.screen_size(), reason);
+    window->set_app_id("szpontlogin");
+    window->set_override_redirect(true);
+    window->set_position({0, 0});
+    auto dialog = std::make_shared<DialogPanel>();
+    window->set_root_widget(dialog);
+    for (const auto &child : dialog->children()) {
+        auto *button = dynamic_cast<Button *>(child.get());
+        if (button && button->text() == "Cancel") button->set_text(tr("Cancel", "Anuluj"));
+    }
+    int choice = 0;
+    dialog->on_dismissed.connect([&] { app.quit(); });
+    dialog->present(reason, tr("Retry recovery or use system settings\nfor this session only, without saving changes.",
+                               "Ponów odzyskiwanie lub użyj ustawień\nsystemowych tylko na czas tej sesji."),
+                    tr("Retry", "Ponów"), [&] { choice = RetryProfile; },
+                    tr("System only", "Systemowe"), [&] { choice = SystemProfile; });
+    window->show();
+    auto *handle = static_cast<X11WindowData *>(window->backend_handle());
+    if (!handle) return 1;
+    XSetInputFocus(backend.display(), handle->x_win, RevertToPointerRoot, CurrentTime);
+    XFlush(backend.display());
+    app.set_timeout(120000, [&] { app.quit(); });
+    app.exec();
+    return choice;
+}
+
+static int recover_profile(int result) {
+    while (result > 0) {
+        char reason[16];
+        snprintf(reason, sizeof(reason), "%d", result);
+        pid_t pid = fork();
+        if (!pid) {
+            execl("/usr/bin/szpontlogin", "szpontlogin", "--profile-choice", reason, (char *)nullptr);
+            _exit(1);
+        }
+        if (pid < 0) return -1;
+        int status;
+        while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return -1;
+        if (!WIFEXITED(status)) return -1;
+        if (WEXITSTATUS(status) == SystemProfile) return settings_system_session();
+        if (WEXITSTATUS(status) != RetryProfile) return -1;
+        result = settings_login(getenv("HOME"), 1);
+    }
+    return result;
+}
+
 class LoginView final : public Widget {
     enum class Phase { Idle, Authenticating, Preparing, Executing, Desktop, Installer, Rejected, Failed, Interrupted };
     // Each byte is a complete record. Only Preparing authorizes cookie handoff;
@@ -584,8 +649,9 @@ private:
             (account->pw_uid == 0 ? !config_.allow_root : account->pw_uid < config_.min_uid) ||
             session_parent(&runtime)) fail(Reply::Failed);
         send_reply(reply, Reply::Preparing);
-        if (prepare_login_session(account, &runtime, true, installer_->is_visible())) fail(Reply::Failed);
+        int prepared = prepare_login_session(account, &runtime, true, installer_->is_visible());
         close(lock);
+        if (recover_profile(prepared)) fail(Reply::Failed);
 
         std::vector<std::string> arguments;
         const auto &command = config_.session_command;
@@ -768,6 +834,7 @@ protected:
 };
 
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--profile-choice")) return profile_choice(argc, argv);
     session_parent_t parent;
     auto system_region = session_settings(0);
     if (geteuid() || !getenv("XAUTHORITY") || session_parent(&parent) ||

@@ -4,7 +4,7 @@ include $(ROOT_DIR)/config.mk
 
 APPS := szpontinstall szpontlogin szpontdesktop szponter szpontview szpontmon szponterm szpontapps
 TOOLS := lib init sh bin $(APPS) xserver
-.PHONY: all userland skeleton tools test $(TOOLS)
+.PHONY: all userland skeleton tools apps test $(TOOLS)
 
 all: userland
 
@@ -13,6 +13,7 @@ all: userland
 # double-touch races where top and sub-make both update the same file.
 userland: tools test
 tools: skeleton $(TOOLS)
+apps: $(APPS)
 
 skeleton:
 	@mkdir -p $(ROOTFS_DIR)/bin $(ROOTFS_DIR)/sbin $(ROOTFS_DIR)/lib \
