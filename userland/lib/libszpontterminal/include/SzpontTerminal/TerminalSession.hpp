@@ -118,8 +118,9 @@ public:
     int rows() const { return rows_; }
     int cursor_x() const { return frame_ ? frame_->x : screen_.cursor.x; }
     int cursor_y() const { return frame_ ? frame_->y : screen_.cursor.y; }
-    bool cursor_visible() const { return frame_ ? frame_->cursor_visible : cursor_visible_; }
-    CursorShape cursor_shape() const { return frame_ ? frame_->shape : cursor_shape_; }
+    bool cursor_visible() const { return frame_ ? frame_->cursor_visible : screen_.appearance.visible; }
+    CursorShape cursor_shape() const { return frame_ ? frame_->shape : live_shape(); }
+    bool cursor_blink() const { return frame_ ? frame_->blink : live_blink(); }
     bool alt_screen() const { return alt_screen_; }
     bool app_keypad() const { return app_keypad_; }
     bool app_cursor() const { return app_cursor_; }
@@ -202,7 +203,7 @@ private:
         std::vector<std::vector<Cell>> rows;
         Selection selection;
         int history, offset, x, y;
-        bool cursor_visible, alternate;
+        bool cursor_visible, blink, alternate;
         CursorShape shape;
         std::array<uint32_t, 256> palette;
         std::array<uint32_t, 3> colors;
@@ -265,7 +266,14 @@ private:
         bool shift_out{}, origin{}, wrap_pending{};
         bool auto_wrap{true};
     };
+    // Keep application overrides separate from both the profile and DECSC.
+    struct CursorAppearance {
+        std::optional<CursorShape> shape;
+        std::optional<bool> blink;
+        bool visible{true};
+    };
     struct Screen {
+        CursorAppearance appearance;
         std::vector<Row> grid;
         Cursor cursor, saved;
         Selection selection;
@@ -275,8 +283,10 @@ private:
         Cell last_graphic{};
     } screen_, inactive_;
 
-    bool cursor_visible_{true};
-    CursorShape cursor_shape_{CursorShape::Block};
+    CursorShape profile_shape_{CursorShape::Block};
+    bool profile_blink_{true};
+    CursorShape live_shape() const { return screen_.appearance.shape.value_or(profile_shape_); }
+    bool live_blink() const { return screen_.appearance.blink.value_or(profile_blink_); }
     bool app_cursor_{false};
     bool app_keypad_{};
     bool insert_mode_{};
@@ -297,8 +307,8 @@ private:
     bool csi_private_{false};
     char csi_intermediate_{};
     char intermediate_{};
-    bool osc_{}, oversized_{};
-    std::string osc_buf_;
+    bool osc_{}, dcs_{}, oversized_{};
+    std::string string_buf_;
 
     std::string pending_input_;
     size_t input_offset_{0};

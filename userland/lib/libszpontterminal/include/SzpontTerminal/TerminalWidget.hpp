@@ -74,7 +74,7 @@ protected:
 
 private:
     Palette profile_palette() const;
-    void sync_profile_colors();
+    void sync_profile_defaults();
     void publish_selection(SzpontUI::X11Backend::Channel channel);
     void request_paste(SzpontUI::X11Backend::Channel channel);
     void confirm_paste();
@@ -102,7 +102,8 @@ private:
     };
 
     void stop_events();
-    void start_blink();
+    bool cursor_focused() const;
+    void sync_blink();
     void tick_cursor_blink();
     void apply_profile(const TerminalProfile &profile);
     void update_font_metrics();

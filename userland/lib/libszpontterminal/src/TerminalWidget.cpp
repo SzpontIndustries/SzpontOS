@@ -111,7 +111,7 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
         profile_ = profiles.current();
         term_conn_ = profiles.changed.connect([this] { apply_profile(TerminalProfiles::instance().current()); });
     }
-    sync_profile_colors();
+    sync_profile_defaults();
     update_font_metrics();
     theme_conn_ = tm.changed.connect([this] { apply_profile(profile_); });
 }
@@ -148,17 +148,28 @@ void TerminalWidget::stop_events() {
     bell_flash_ = false;
 }
 
-void TerminalWidget::start_blink() {
+bool TerminalWidget::cursor_focused() const {
+    return mode_ == Mode::Preview || state_.session->input_focused_;
+}
+
+void TerminalWidget::sync_blink() {
+    const auto &session = *state_.session;
     auto *app = Application::instance();
-    if (app && !blink_timer_) blink_timer_ = app->set_interval(520, [this] { tick_cursor_blink(); });
+    if (!cursor_focused() || !session.cursor_visible() || !session.cursor_blink() ||
+        session.scroll_offset() || (mode_ != Mode::Preview && !session.alive())) {
+        if (app && blink_timer_) app->cancel_timer(blink_timer_);
+        blink_timer_ = 0;
+        reset_blink();
+    } else if (app && !blink_timer_) {
+        reset_blink();
+        blink_timer_ = app->set_interval(520, [this] { tick_cursor_blink(); });
+    }
 }
 
 void TerminalWidget::set_preview(const TerminalProfile &draft, std::string_view sample) {
     if (mode_ != Mode::Preview) return;
     preview_sample_ = sample;
     apply_profile(draft);
-    start_blink();
-    update();
 }
 
 void TerminalWidget::add_menu_action(std::string label, std::function<void()> action) {
@@ -166,9 +177,12 @@ void TerminalWidget::add_menu_action(std::string label, std::function<void()> ac
     menu_actions_.push_back(std::move(action));
 }
 
-void TerminalWidget::sync_profile_colors() {
+void TerminalWidget::sync_profile_defaults() {
     auto pal = profile_palette();
     state_.session->profile_colors_ = {pal.fg.to_argb(), pal.bg.to_argb(), pal.cursor.to_argb()};
+    state_.session->profile_shape_ = profile_.cursor_style == "underline" ? CursorShape::Underline :
+                                     profile_.cursor_style == "beam" ? CursorShape::Beam : CursorShape::Block;
+    state_.session->profile_blink_ = profile_.cursor_blink;
 }
 
 TerminalWidget::Palette TerminalWidget::profile_palette() const {
@@ -252,10 +266,11 @@ std::shared_ptr<GlyphBitmap> TerminalWidget::resolve_glyph(uint32_t codepoint) {
 void TerminalWidget::apply_profile(const TerminalProfile &next) {
     if (next.font_size != profile_.font_size) font_size_override_ = 0;
     profile_ = next;
-    sync_profile_colors();
+    sync_profile_defaults();
     update_font_metrics();
     state_.session->set_scrollback_limit(profile_.scrollback);
     update_layout_metrics();
+    sync_blink();
     update();
 }
 
@@ -350,8 +365,8 @@ bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std:
     toast_text_.clear();
     cursor_blink_on_ = true;
     if (search_open_) toggle_search();
+    sync_profile_defaults();
     sync_input_focus();
-    sync_profile_colors();
     int fd = session->master_fd();
     session->on_pty_error = [this](int code) { error(code); };
     session->on_hangup = [this, app, fd] { app->unwatch_fd(fd); cancel_paste(); };
@@ -369,12 +384,14 @@ bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std:
         }
         if (state_.alternate != alternate) {
             state_.alternate = alternate;
+            reset_blink();
             selecting_ = dragging_scrollbar_ = false;
             state_.matches.clear();
             state_.active_match = -1;
         }
         // A single PTY dispatch can end one frame and begin another.
         if (frame && !std::exchange(frame->needs_paint, false)) return;
+        sync_blink();
         if (!frame && std::exchange(state_.search_pending, false) && search_open_) run_search();
         update();
         if (state_.displayed_title != session->title()) {
@@ -425,7 +442,6 @@ bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std:
                 self->state_.review->foreground != session->foreground_group()) self->cancel_paste();
         }
     });
-    start_blink();
     state_.displayed_title = session->title();
     title_changed(state_.displayed_title);
     update();
@@ -678,16 +694,9 @@ void TerminalWidget::clear_active() {
 }
 
 void TerminalWidget::tick_cursor_blink() {
-    if (state_.session->frame_) return;
+    if (!blink_timer_ || state_.session->frame_) return;
     for (auto *p = parent(); p; p = p->parent()) {
         if (auto *widget = dynamic_cast<Widget *>(p); widget && !widget->is_visible()) return;
-    }
-    if (!profile_.cursor_blink || (mode_ != Mode::Preview && !is_focused())) {
-        if (!cursor_blink_on_) {
-            cursor_blink_on_ = true;
-            update();
-        }
-        return;
     }
     cursor_blink_on_ = !cursor_blink_on_;
     update();
@@ -845,16 +854,13 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
 
     // Cursor
     if (sess.scroll_offset() == 0 && sess.cursor_visible() &&
-        (!profile_.cursor_blink || cursor_blink_on_ || (mode_ != Mode::Preview && !is_focused()))) {
+        (!sess.cursor_blink() || cursor_blink_on_ || !cursor_focused())) {
         int cx = grid_rect_.x + sess.cursor_x() * cell_w_;
         int cy = grid_rect_.y + sess.cursor_y() * cell_h_;
         Rect cr{cx, cy, cell_w_, cell_h_};
 
         CursorShape shape = sess.cursor_shape();
-        if (profile_.cursor_style == "underline") shape = CursorShape::Underline;
-        else if (profile_.cursor_style == "beam") shape = CursorShape::Beam;
-
-        if ((mode_ != Mode::Preview && !is_focused())) {
+        if (!cursor_focused()) {
             painter.draw_rect(cr, pal.cursor, 1);
         } else if (shape == CursorShape::Underline) {
             int h = std::max(2, ui_px(2));
@@ -1255,18 +1261,17 @@ void TerminalWidget::sync_input_focus() {
     bool focused = is_visible() && is_focused() && win && win->is_focused();
     if (!focused) cancel_paste();
     state_.session->set_input_focus(focused);
+    sync_blink();
+    update();
 }
 
 void TerminalWidget::on_focus_in(Event &) {
     sync_input_focus();
-    cursor_blink_on_ = true;
-    update();
 }
 
 void TerminalWidget::on_focus_out(Event &) {
     sync_input_focus();
     selecting_ = false;
-    update();
 }
 
 } // namespace SzpontTerminal

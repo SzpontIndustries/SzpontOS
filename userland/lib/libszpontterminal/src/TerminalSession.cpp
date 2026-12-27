@@ -196,8 +196,6 @@ void TerminalSession::reset_terminal() {
     alt_screen_ = false;
     app_keypad_ = insert_mode_ = false;
     for (int x = 0; x < 256; ++x) tabs_[x] = x % 8 == 0;
-    cursor_visible_ = true;
-    cursor_shape_ = CursorShape::Block;
     app_cursor_ = false;
     bracketed_paste_ = false;
     focus_reporting_ = false;
@@ -505,8 +503,9 @@ void TerminalSession::begin_update() {
     frame.selection = screen_.selection;
     frame.x = screen_.cursor.x;
     frame.y = screen_.cursor.y;
-    frame.cursor_visible = cursor_visible_;
-    frame.shape = cursor_shape_;
+    frame.cursor_visible = screen_.appearance.visible;
+    frame.shape = live_shape();
+    frame.blink = live_blink();
     frame.alternate = alt_screen_;
     frame.palette = palette_;
     frame.colors = {dynamic_color(0), dynamic_color(1), dynamic_color(2)};
@@ -622,7 +621,7 @@ bool TerminalSession::check_exited() {
         input_offset_ = 0;
         mouse_tracking_ = 0;
         focus_reporting_ = false;
-        cursor_visible_ = false;
+        screen_.appearance.visible = false;
         exit_status_ = status;
         alive_ = false;
         if (auto callback = on_closed) callback(status);
@@ -1161,6 +1160,7 @@ void TerminalSession::set_alt_screen(int mode, bool enable) {
     } else {
         fit_screen(cols_, rows_);
     }
+    if (enable) screen_.appearance = inactive_.appearance;
 }
 
 void TerminalSession::index_line(bool reverse) {
@@ -1245,10 +1245,25 @@ void TerminalSession::handle_csi(char final_char) {
     auto &c = screen_.cursor;
     if (csi_private_) {
         if (csi_intermediate_ == '$') {
-            if (final_char == 'p' && csi_argc_ == 1 && arg1 == 2026) {
-                expire_update();
-                enqueue_input(frame_ ? "\033[?2026;1$y" : "\033[?2026;2$y", false, true);
+            if (final_char != 'p' || csi_argc_ != 1) return;
+            // DECRQM reports live modes even while DEC 2026 holds a frame.
+            int mode = csi_args_[0];
+            int status = 0;
+            switch (mode) {
+            case 1: status = app_cursor_ ? 1 : 2; break;
+            case 6: status = c.origin ? 1 : 2; break;
+            case 7: status = c.auto_wrap ? 1 : 2; break;
+            case 12: status = live_blink() ? 1 : 2; break;
+            case 25: status = screen_.appearance.visible ? 1 : 2; break;
+            case 47: case 1047: case 1049: status = alt_screen_ ? 1 : 2; break;
+            case 66: status = app_keypad_ ? 1 : 2; break;
+            case 1000: case 1002: case 1003: status = mouse_tracking_ == mode ? 1 : 2; break;
+            case 1004: status = focus_reporting_ ? 1 : 2; break;
+            case 1006: status = sgr_mouse_ ? 1 : 2; break;
+            case 2004: status = bracketed_paste_ ? 1 : 2; break;
+            case 2026: expire_update(); status = frame_ ? 1 : 2; break;
             }
+            enqueue_input("\033[?" + std::to_string(mode) + ";" + std::to_string(status) + "$y", false, true);
             return;
         }
         if (final_char != 'h' && final_char != 'l') return;
@@ -1259,7 +1274,8 @@ void TerminalSession::handle_csi(char final_char) {
             case 1: set_input_mode(app_cursor_, enable); break;
             case 6: c.origin = enable; home(); break;
             case 7: c.auto_wrap = enable; c.wrap_pending = false; break;
-            case 25: cursor_visible_ = enable; break;
+            case 12: screen_.appearance.blink = enable; break;
+            case 25: screen_.appearance.visible = enable; break;
             case 66: set_input_mode(app_keypad_, enable); break;
             case 47: case 1047: case 1049: set_alt_screen(mode, enable); break;
             case 1048:
@@ -1281,11 +1297,17 @@ void TerminalSession::handle_csi(char final_char) {
         return;
     }
     if (csi_intermediate_ == ' ') {
-        if (final_char != 'q') return;
-        int shape = csi_args_[0];
-        if (shape == 3 || shape == 4) cursor_shape_ = CursorShape::Underline;
-        else if (shape == 5 || shape == 6) cursor_shape_ = CursorShape::Beam;
-        else cursor_shape_ = CursorShape::Block;
+        if (final_char != 'q' || csi_argc_ > 1) return;
+        int style = csi_args_[0];
+        auto &appearance = screen_.appearance;
+        if (!style) {
+            appearance.shape.reset();
+            appearance.blink.reset();
+        } else if (style <= 6) {
+            appearance.shape = style <= 2 ? CursorShape::Block :
+                               style <= 4 ? CursorShape::Underline : CursorShape::Beam;
+            appearance.blink = (style % 2) != 0;
+        }
         return;
     }
 
@@ -1369,13 +1391,13 @@ void TerminalSession::handle_csi(char final_char) {
         if (arg1 == 6) {
             char cpr[32];
             int len = snprintf(cpr, sizeof(cpr), "\033[%d;%dR", c.y - origin + 1, c.x + 1);
-            if (len > 0) write_input(std::string_view(cpr, static_cast<size_t>(len)));
+            if (len > 0) enqueue_input(std::string_view(cpr, static_cast<size_t>(len)), false, true);
         } else if (arg1 == 5) {
-            write_input("\033[0n");
+            enqueue_input("\033[0n", false, true);
         }
         break;
     case 'c':
-        write_input("\033[?1;2c");
+        enqueue_input("\033[?1;2c", false, true);
         break;
     default:
         break;
@@ -1444,10 +1466,10 @@ void TerminalSession::put_graphic(Cell graphic) {
 }
 
 void TerminalSession::handle_osc(bool bell) {
-    std::string_view fields = osc_buf_;
+    std::string_view fields = string_buf_;
     int command = osc_number(take_field(fields, ';'));
     if (command == 0 || command == 2) {
-        if (!fields.empty() && osc_buf_.size() <= 255 && SzpontUI::Utf8::valid(fields)) {
+        if (!fields.empty() && string_buf_.size() <= 255 && SzpontUI::Utf8::valid(fields)) {
             title_.assign(fields);
             if (on_title_changed) on_title_changed(title_);
         }
@@ -1526,6 +1548,12 @@ void TerminalSession::put_byte(uint8_t byte) {
         if ((osc_ && state_ == State::String && byte == '\a') || (state_ == State::StringEsc && byte == '\\')) {
             state_ = State::Normal;
             if (osc_ && !oversized_) handle_osc(byte == '\a');
+            if (dcs_ && !oversized_ && string_buf_ == "$q q") { // DECRQSS for DECSCUSR
+                int style = live_shape() == CursorShape::Block ? 1 :
+                            live_shape() == CursorShape::Underline ? 3 : 5;
+                if (!live_blink()) ++style;
+                enqueue_input("\033P1$r" + std::to_string(style) + " q\033\\", false, true);
+            }
             return;
         }
         if (osc_ && (byte == '\r' || byte == '\n')) {
@@ -1535,9 +1563,9 @@ void TerminalSession::put_byte(uint8_t byte) {
             state_ = State::Esc;
         } else {
             if (byte == 0x1b) state_ = State::StringEsc;
-            else if (osc_ && !oversized_) {
-                if (byte < 32 || byte == 127 || osc_buf_.size() >= 4096) oversized_ = true;
-                else osc_buf_ += static_cast<char>(byte);
+            else if ((osc_ || dcs_) && !oversized_) {
+                if (byte < 32 || byte == 127 || string_buf_.size() >= (osc_ ? 4096u : 4u)) oversized_ = true;
+                else string_buf_ += static_cast<char>(byte);
             }
             return;
         }
@@ -1572,8 +1600,9 @@ void TerminalSession::put_byte(uint8_t byte) {
         case ']': case 'P': case 'X': case '^': case '_':
             state_ = State::String;
             osc_ = byte == ']';
+            dcs_ = byte == 'P';
             oversized_ = false;
-            osc_buf_.clear();
+            string_buf_.clear();
             break;
         case '7': screen_.saved = c; break;
         case '8': restore_cursor(); break;
