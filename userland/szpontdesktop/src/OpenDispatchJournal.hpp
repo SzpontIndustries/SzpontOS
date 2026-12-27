@@ -53,6 +53,11 @@ class OpenDispatchJournal {
     }
 
 public:
+    // The first word of a legacy plan is a boolean (use defaults). Tag 2
+    // introduces a positioned list: defaults, rooted prefix, count, then
+    // (operand, line, column) triples. Groups and event frames are unchanged.
+    static constexpr unsigned long positioned_plan = 2;
+
     // Outside the v1 delivery result range. One frame commits the entire edit.
     static constexpr unsigned long correction = 4, correction_version = 1;
     bool aliases(const file_version_t &file) const { return DocumentLaunch::same_object(held, file); }

@@ -8,6 +8,7 @@ struct Dispatch {
     enum Result : unsigned long { Pending, Unknown, Confirmed, Failed };
     struct Item {
         size_t group{}, attempt{};
+        Position position;
         Result result{Pending};
         int error{};
         bool unresolved{};
@@ -92,10 +93,16 @@ struct Dispatch {
 
     bool create(const Options &options, const std::vector<Batch> &batches, const std::string &terminal) {
         Writer plan;
+        if (options.positioned_list) {
+            if (batches.size() != options.operands.size()) return false;
+            plan.word(OpenDispatchJournal::positioned_plan);
+        }
         plan.word(options.mode == Mode::Open);
-        plan.word(options.folder);
-        plan.word(options.position.line);
-        plan.word(options.position.column);
+        if (!options.positioned_list) {
+            plan.word(options.folder);
+            plan.word(options.position.line);
+            plan.word(options.position.column);
+        }
         plan.word(options.base_directory != nullptr);
         if (options.base_directory) {
             base = absolute(options.base_directory);
@@ -107,7 +114,19 @@ struct Dispatch {
             plan.text(base); plan.text(canonical); plan.version(identity);
         }
         plan.word(options.operands.size());
-        for (const auto &record : options.operands) plan.text(record);
+        for (size_t i = 0; i < options.operands.size(); ++i) {
+            plan.text(options.operands[i]);
+            if (options.positioned_list) {
+                // Each editor invocation accepts one position. Persist the
+                // exact pair that will be handed to DocumentLaunch.
+                const auto &docs = batches[i].documents;
+                if (docs.size() != 1 || docs.front().input_index != i) return false;
+                const auto &location = docs.front().position;
+                if (!Position::valid(location.line) || !Position::valid(location.column)) return false;
+                plan.word(location.line);
+                plan.word(location.column);
+            }
+        }
         items.resize(options.operands.size());
         plan.word(batches.size());
         for (const auto &batch : batches) {
@@ -128,11 +147,15 @@ struct Dispatch {
     }
 
     bool decode(Reader &in, Options &options, std::vector<Batch> &batches) {
-        size_t defaults, folder, rooted, count, total;
+        size_t defaults, folder = 0, rooted, count, total;
         auto &pos = options.position;
-        if (!in.word(defaults) || defaults > 1 || !in.word(folder) || folder > 1 ||
-            !in.word(pos.line) || !in.word(pos.column) || pos.line > LONG_MAX || pos.column > LONG_MAX ||
-            !!pos.line != !!pos.column || !in.word(rooted) || rooted > 1) return false;
+        if (!in.word(defaults)) return false;
+        const bool positioned = defaults == OpenDispatchJournal::positioned_plan;
+        if (positioned) {
+            if (!in.word(defaults)) return false;
+        } else if (!in.word(folder) || folder > 1 || !in.word(pos.line) || !in.word(pos.column) ||
+                   pos.line > LONG_MAX || pos.column > LONG_MAX || !!pos.line != !!pos.column) return false;
+        if (defaults > 1 || !in.word(rooted) || rooted > 1) return false;
         options.mode = defaults ? Mode::Open : Mode::App;
         options.folder = folder;
         if (rooted && (!in.text(base) || base.front() != '/' || !in.text(canonical) || canonical.front() != '/' ||
@@ -144,22 +167,29 @@ struct Dispatch {
             auto &record = options.operands.emplace_back();
             if (!in.text(record, Options::max_bytes) || record.size() >= available) return false;
             available -= record.size() + 1;
+            auto &location = items[i].position;
+            if (positioned) {
+                if (record.size() >= PATH_MAX || !in.word(location.line) || !Position::valid(location.line) ||
+                    !in.word(location.column) || !Position::valid(location.column)) return false;
+            } else location = pos;
         }
-        if (!in.word(total) || total > count) return false;
+        if (!in.word(total) || total > count || (positioned && total != count)) return false;
         groups.resize(total);
         for (size_t i = 0; i < total; ++i) {
             auto &group = groups[i];
             auto &id = group.handler.app.id;
             size_t n;
             if (!in.text(id) || !XdgRegistry::valid_id(id) || !in.word(group.fingerprint) ||
-                !in.word(n) || !n || n > count) return false;
+                !in.word(n) || !n || n > count || (positioned && n != 1)) return false;
             Batch batch{&group.handler, {}};
             for (size_t j = 0; j < n; ++j) {
-                auto &doc = batch.documents.emplace_back(pos);
-                auto &index = doc.input_index;
-                if (!in.word(index) || index >= count || items[index].group || !in.text(doc.operand) ||
-                    doc.operand.front() != '/' || !in.text(doc.path) || doc.path.front() != '/' || !in.text(doc.mime) ||
-                    !in.version(doc.version) || !in.version(doc.directory)) return false;
+                size_t index;
+                if (!in.word(index) || index >= count || items[index].group || (positioned && index != i)) return false;
+                auto &doc = batch.documents.emplace_back(items[index].position);
+                doc.input_index = index;
+                if (!in.text(doc.operand) || doc.operand.front() != '/' || !in.text(doc.path) || doc.path.front() != '/' ||
+                    !in.text(doc.mime) || !doc.valid_position_type() || !in.version(doc.version) ||
+                    !in.version(doc.directory)) return false;
                 items[index].group = i + 1;
                 doc.folder = folder;
                 auto slash = doc.path.rfind('/');
@@ -215,8 +245,9 @@ struct Dispatch {
     }
 
     using Candidates = std::map<std::string, std::vector<XdgApp>>;
-    bool eligible(Group &group, size_t count, const std::string &mime, const Options &options,
+    bool eligible(Group &group, size_t count, const OpenDocument &doc, const Options &options,
                   const std::string &terminal, Candidates &candidates) {
+        const auto &mime = doc.mime;
         auto [list, scan] = candidates.try_emplace(mime);
         auto &apps = list->second;
         if (scan) {
@@ -227,6 +258,7 @@ struct Dispatch {
         auto app = select_app("xdg-open", mime, apps, handler.app.id);
         unsigned long key;
         if (!app || !signature(*app, terminal, key) || key != group.fingerprint ||
+            (doc.position.line && (count != 1 || app->position_format() == XdgApp::PositionFormat::Unsupported)) ||
             (!options.folder && count > app->document_batch_size())) {
             fprintf(stderr, "xdg-open: application changed or unavailable: %s (%s)\n", handler.app.id.c_str(), mime.c_str());
             return false;
@@ -277,9 +309,9 @@ struct Dispatch {
             // A multi-file Exec may span several associations. An obsolete
             // default for one type must not suppress other eligible types.
             std::map<std::string, bool> checked;
-            auto available = [&](const std::string &mime) {
-                auto [entry, fresh] = checked.try_emplace(mime, false);
-                if (fresh) entry->second = eligible(groups[i], batch.documents.size(), mime, options, terminal, candidates);
+            auto available = [&](const OpenDocument &doc) {
+                auto [entry, fresh] = checked.try_emplace(doc.mime, false);
+                if (fresh) entry->second = eligible(groups[i], batch.documents.size(), doc, options, terminal, candidates);
                 return entry->second;
             };
             size_t previous = 0;
@@ -306,7 +338,7 @@ struct Dispatch {
                 }
                 bool current = located && doc.current() && doc.recheck_type();
                 label = unknown ? "unknown" : item.result == Failed ? "failed" : "unsent";
-                if (!current || !available(doc.mime)) {
+                if (!current || !available(doc)) {
                     label += !current ? ":stale" : ":stale-application";
                     review.failure = Conflict;
                     continue;
@@ -327,6 +359,7 @@ struct Dispatch {
                 const char *id = item.group ? groups[item.group - 1].handler.app.id.c_str() : "-";
                 printf("%zu\tgroup=%zu\tattempt=%zu\t%s\t%s\t%s\t%s", i + 1, item.group, item.attempt,
                        status[i].c_str(), id, printable(options.operands[i]).c_str(), item.error ? strerror(item.error) : "-");
+                item.position.print_fields();
                 if (!item.destination.empty()) printf("\tmapped-base=%s\trecord=%s", OpenCollectionReport::escaped(item.destination).c_str(),
                                                        OpenCollectionReport::escaped(item.record).c_str());
                 putchar('\n');

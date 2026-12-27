@@ -31,7 +31,7 @@ constexpr const char *usage =
     "       xdg-open --review [--print0 | --choose | --app ID] ([--] PATH... | --files0-from=FILE)\n"
     "       xdg-open (--filter-mime TYPE | --filter-app ID) ([--] PATH... | --files0-from=FILE)\n"
     "       xdg-open [--choose | --app ID] [--remember] +LINE[:COLUMN] [--] PATH|file:///PATH\n"
-    "       xdg-open [--choose | --app ID] [--report=FILE | --remaining0=FILE] --positions0-from=FILE\n"
+    "       xdg-open [--choose | --app ID] [--state=FILE | --report=FILE | --remaining0=FILE] --positions0-from=FILE\n"
     "       xdg-open --show-in-folder [--] PATH|file:///PATH ...\n"
     "       xdg-open --show-in-folder --files0-from=FILE\n"
     "  --show-in-folder       Open each distinct containing directory once in the default file manager\n"
@@ -73,7 +73,7 @@ constexpr const char *usage =
     "  --remember   Save --choose or --app selections for this account\n"
     "  --state=FILE Create a new dispatch journal instead of --remaining0; only selected paths can resume\n"
     "  --resume=FILE Resume pending journal groups (unknown results require --retry-unknown)\n"
-    "  --review-state=FILE Show every journal record and its result\n"
+    "  --review-state=FILE Show every journal record, saved text position and result\n"
     "    --relocate-base=DIR  Preview pending records beneath a new base (rooted journals only)\n"
     "    --index=N --replace-with=PATH  Preview one literal replacement (any journal)\n"
     "    --apply              Save eligible corrections without launching; then use --resume\n"
@@ -87,6 +87,10 @@ struct Position {
     size_t line{}, column{};
 
     static bool valid(size_t value) { return value != 0 && value <= LONG_MAX; }
+
+    void print_fields() const {
+        if (line) printf("\tline=%zu\tcolumn=%zu", line, column);
+    }
 
     static bool number(std::string_view text, size_t &value) {
         if (value || text.empty()) return false;
@@ -254,7 +258,7 @@ struct Options {
                 if (id.empty() || id.front() == '-' || id.find_first_of("/;\r\n") != id.npos) return false;
             } else return false;
         }
-        if (positioned_list && (position.line || position.column || folder || review || state ||
+        if (positioned_list && (position.line || position.column || folder || review ||
                                 (mode != Mode::Open && mode != Mode::App && mode != Mode::Choose))) return false;
         if (retry_unknown && !resume && !failures.retry) return false;
         bool correction = review_state && (failures.relocate || replacement);
@@ -400,6 +404,10 @@ struct OpenDocument : Document {
     size_t input_index{};
     bool selected{};
     explicit OpenDocument(Position location) : Document("xdg-open"), position(location) {}
+
+    bool valid_position_type() const {
+        return !position.line || mime == "text/plain" || XdgRegistry::document_parent(mime) == "text/plain";
+    }
 
     bool base_current() const {
         return !root || root->current() || fail("collection base directory changed");
@@ -936,7 +944,7 @@ int main(int argc, char **argv) {
             documents.pop_back();
             continue;
         }
-        if (doc.position.line && doc.mime != "text/plain" && XdgRegistry::document_parent(doc.mime) != "text/plain") {
+        if (!doc.valid_position_type()) {
             doc.fail("a position requires a text document");
             if (!report.name) return doc.invalid();
             report.mark(i, report.Recognition);

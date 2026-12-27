@@ -1,7 +1,8 @@
 #pragma once
 
 // Correction v1: one strict destination, then (original index, normalized
-// relative name, parent, document) tuples. No result or handler fields.
+// relative name, parent, document) tuples. Positions, results and handlers
+// remain bound to the original index, even after repeated corrections.
 bool Dispatch::replay_correction(Reader &in) {
     size_t version, count;
     std::string destination;
@@ -64,6 +65,7 @@ int Dispatch::relocate(Options &options, std::vector<Batch> &saved, const std::s
         if (!selection.indices.empty() && !selection.indices.count(i + 1)) continue;
         const auto &item = items[i];
         printf("%zu\t%s", i + 1, Report::escaped(options.operands[i]).c_str());
+        item.position.print_fields();
         if (!item.group || item.result == Confirmed) {
             puts(item.group ? "\tconfirmed:unchanged" : "\tskipped:unchanged");
             if (!selection.indices.empty()) ++blocked;
@@ -95,7 +97,7 @@ int Dispatch::relocate(Options &options, std::vector<Batch> &saved, const std::s
         }
         bool compatible = doc.mime == old.mime && doc.folder == old.folder;
         if (!compatible) printf("\tblocked:type-changed=%s", Report::escaped(doc.mime).c_str());
-        if (!eligible(group, saved[item.group - 1].documents.size(), old.mime, options, terminal, candidates)) {
+        if (!eligible(group, saved[item.group - 1].documents.size(), old, options, terminal, candidates)) {
             printf("\tblocked:stale-application");
             compatible = false;
         }
@@ -137,7 +139,7 @@ int Dispatch::relocate(Options &options, std::vector<Batch> &saved, const std::s
     candidates.clear();
     for (const auto &doc : ready) {
         auto g = items[doc.input_index].group - 1;
-        if (!doc.recheck_type() || !eligible(groups[g], saved[g].documents.size(), doc.mime, options, terminal, candidates))
+        if (!doc.recheck_type() || !eligible(groups[g], saved[g].documents.size(), doc, options, terminal, candidates))
             return Conflict;
         event.word(doc.input_index);
         event.text(std::string_view(doc.path).substr(root.path().size() + (root.path() != "/")));
