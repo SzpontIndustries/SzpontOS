@@ -18,6 +18,7 @@ namespace SzpontTerminal {
 // One private manifest per random staging name. The lock belongs to the
 // directory, not the manifest inode (which changes on every checkpoint).
 class ExportJournal {
+    friend class ExportHistory;
     struct File {
         int fd{-1};
         ~File() { if (fd >= 0) close(fd); }
@@ -40,6 +41,15 @@ class ExportJournal {
         return id.size() == 12 && id.find_first_not_of("0123456789abcdef") == std::string::npos;
     }
 
+    template<class T>
+    static unsigned long digest(const T &record) {
+        unsigned long hash = 14695981039346656037UL;
+        auto bytes = reinterpret_cast<const unsigned char *>(&record);
+        for (size_t i = 0; i < offsetof(T, checksum); ++i)
+            hash = (hash ^ bytes[i]) * 1099511628211UL;
+        return hash;
+    }
+
     int publish(const char *from, const char *to, const file_version_t &source, const file_version_t *old) {
         for (int i = 0; i < 4; ++i) {
             auto epoch = szpont_tree_epoch();
@@ -52,20 +62,24 @@ class ExportJournal {
     }
 
 public:
+    enum class Kind : unsigned long { Legacy, Selection, History, Matches, Command };
     enum class Outcome : unsigned long { Unpublished, Published, SyncPending, Ambiguous };
     struct Record {
         // Keep the original eight-byte header and checksum coverage. Version 1
         // had a zero reserved byte and always staged UTF-8 with LF.
         unsigned long header{0x535A544558500002UL};
-        void set_format(ExportFormat f) {
-            header = 0x535A544558500002UL | (unsigned(f.encoding) << 8) | (unsigned(f.ending) << 12);
+        void set_format(ExportFormat f, Kind kind) {
+            header = 0x535A544558500003UL | (unsigned(kind) << 4) |
+                     (unsigned(f.encoding) << 8) | (unsigned(f.ending) << 12);
         }
+        Kind kind() const { return Kind((header >> 4) & 15); }
         ExportFormat format() const {
             return {ExportFormat::Encoding((header >> 8) & 15), ExportFormat::Ending((header >> 12) & 15)};
         }
         bool valid_header() const {
             return header == 0x535A544558500001UL ||
-                   ((header & ~0xff00UL) == 0x535A544558500002UL && format().valid());
+                   ((header & ~0xff00UL) == 0x535A544558500002UL && format().valid()) ||
+                   ((header & ~0xfff0UL) == 0x535A544558500003UL && kind() <= Kind::Command && format().valid());
         }
         Outcome outcome{};
         file_version_t parent{}, staged{}, previous{};
@@ -73,13 +87,6 @@ public:
         char path[256]{};
         unsigned long checksum{};
 
-        unsigned long digest() const {
-            unsigned long hash = 14695981039346656037UL;
-            auto bytes = reinterpret_cast<const unsigned char *>(this);
-            for (size_t i = 0; i < offsetof(Record, checksum); ++i)
-                hash = (hash ^ bytes[i]) * 1099511628211UL;
-            return hash;
-        }
     };
 
     ExportJournal() = default;
@@ -122,8 +129,9 @@ public:
         return 0;
     }
 
-    int load(const std::string &id, Record &record, file_version_t &version) {
-        if (!valid_id(id)) return EINVAL;
+private:
+    template<class T>
+    int read_private(const std::string &id, T &record, file_version_t &version) {
         File file{openat(directory_.fd, id.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
         if (int rc = private_file(file.fd)) return rc;
         file_version_t before{};
@@ -139,7 +147,17 @@ public:
         }
         file_version_t named{};
         if (szpont_lversion((root_ + "/" + id).c_str(), &named) || !version_equal(before, named)) return EAGAIN;
-        if (!record.valid_header() || record.checksum != record.digest() ||
+        if (record.checksum != digest(record)) return EINVAL;
+        version = before;
+        return 0;
+    }
+
+public:
+    int load(const std::string &id, Record &record, file_version_t &version) {
+        if (!valid_id(id)) return EINVAL;
+        file_version_t before = version;
+        if (int rc = read_private(id, record, before)) return rc;
+        if (!record.valid_header() ||
             record.outcome > Outcome::Ambiguous || !record.staged.filesystem || !record.parent.filesystem ||
             record.path[0] != '/' || record.path[255]) return EINVAL;
         std::string path(record.path);
@@ -182,11 +200,27 @@ public:
 
     int store(const std::string &id, Record record, file_version_t &version) {
         if (!valid_id(id)) return EINVAL;
+        return write_private(id, record, version);
+    }
+
+private:
+    template<class T>
+    int write_private(const std::string &id, T &record, file_version_t &version) {
         std::string path = root_ + "/" + id, tmp = path + ".new";
+        if (id == "history") {
+            // A crash during a prior update must not block future updates.
+            File stale{openat(directory_.fd, "history.new", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
+            if (stale.fd >= 0) {
+                if (int rc = private_file(stale.fd)) return rc;
+                file_version_t abandoned{};
+                if (fversion(stale.fd, &abandoned)) return errno;
+                if (int rc = publish(tmp.c_str(), nullptr, abandoned, nullptr)) return rc;
+            } else if (errno != ENOENT) return errno;
+        }
         File file{openat(directory_.fd, (id + ".new").c_str(),
                          O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)};
         if (int rc = private_file(file.fd)) return rc;
-        record.checksum = record.digest();
+        record.checksum = digest(record);
         int rc = 0;
         for (size_t pos = 0; pos < sizeof(record);) {
             auto n = write(file.fd, reinterpret_cast<const char *>(&record) + pos, sizeof(record) - pos);
@@ -206,6 +240,7 @@ public:
         return sync();
     }
 
+public:
     int sync() const { return fsync(directory_.fd) ? errno : 0; }
 
     int erase(const std::string &id, const file_version_t &version) {

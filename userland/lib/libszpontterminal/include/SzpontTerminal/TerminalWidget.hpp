@@ -120,7 +120,12 @@ private:
     std::shared_ptr<SzpontUI::DialogPanel> replace_dialog_;
     std::shared_ptr<ExportJob> exporting_;
     std::shared_ptr<ExportJob> unresolved_export_;
-    std::optional<Hyperlink> last_export_;
+    std::shared_ptr<ExportJob> recent_menu_;
+    void recent_exports();
+    void present_recent(std::shared_ptr<ExportJob> job);
+    void select_recent(size_t row);
+    void locate_export(std::shared_ptr<ExportJob> job);
+    void show_menu(SzpontUI::Point anchor, int preferred_width);
     SzpontUI::TimerId export_timer_{};
     void request_paste(SzpontUI::X11Backend::Channel channel);
     struct DocumentJob;
@@ -210,8 +215,7 @@ private:
     SzpontUI::Point pointer_{-1, -1};
     Link pressed_link_, menu_link_;
     int link_rows() const { return !menu_link_ ? 0 : menu_link_->path.empty() ? 1 : 3; }
-    size_t menu_rows() const { return menu_items_.size() + link_rows() + (last_export_ ? 3 : 0); }
-    int menu_item(int row) const;
+    size_t menu_rows() const;
     int menu_row_height_{1};
     void report_mouse(SzpontUI::MouseEvent &event, int code, bool release = false, size_t repeat = 1);
     bool send_special_key(uint32_t sym, SzpontUI::KeyModifiers mods, std::string_view text = {}, size_t repeat = 1);

@@ -1,5 +1,5 @@
 #include <SzpontTerminal/TerminalWidget.hpp>
-#include "ExportJournal.hpp"
+#include "ExportHistory.hpp"
 #include "SearchBookmarks.hpp"
 #include "TerminalDocumentOpen.hpp"
 #include "../../../szpontdesktop/include/DocumentLaunch.hpp"
@@ -237,7 +237,15 @@ struct TerminalWidget::ExportJob {
     bool encoded{};
     FilePicker::SaveTarget target;
     using Outcome = ExportJournal::Outcome;
-    enum class Action { Save, Discover, Review, Resume, Forget };
+    using Kind = ExportJournal::Kind;
+    Kind kind{};
+    enum class Action { Save, Discover, Review, Resume, Forget, Recent };
+    enum class Operation { List, Check, Remove, Clear, Toggle, Locate };
+    Operation operation{};
+    ExportHistory history;
+    size_t index{};
+    int history_error{};
+    std::vector<std::string> rows;
     Action action{Action::Save};
     Outcome outcome{Outcome::Unpublished};
     std::string folder, temp, id;
@@ -318,9 +326,42 @@ struct TerminalWidget::ExportJob {
         return same_object(a, b) && a.changes == b.changes;
     }
 
+    int update_history() {
+        ExportJournal journal;
+        if (int rc = journal.acquire(true)) return rc;
+        // Reload against the revision displayed in the menu under the lock.
+        if (int rc = history.load(journal)) return rc;
+        if (operation == Operation::List) return 0;
+        if (operation == Operation::Clear || operation == Operation::Toggle) {
+            history.reset(operation == Operation::Clear ? history.enabled() : !history.enabled());
+        } else {
+            if (index >= history.size()) return EAGAIN;
+            const auto &entry = history[index];
+            if (operation == Operation::Check) {
+                target = {};
+                history_error = history.verify(index, entry.path, entry.parent);
+                // Other exports can advance the same folder's revision. Offer
+                // explicit approval only if the original document still matches.
+                if (history_error == EAGAIN) {
+                    target.path = entry.path;
+                    auto parent = target.path.substr(0, std::max<size_t>(1, target.path.rfind('/')));
+                    if (!szpont_lversion(parent.c_str(), &target.parent) && same_object(entry.parent, target.parent) &&
+                        !history.verify(index, entry.path, target.parent)) target.version = entry.document;
+                }
+                return 0;
+            }
+            if (operation == Operation::Locate) {
+                if (!target.version || !matches(*target.version, entry.document)) return EINVAL;
+                return history.relocate(journal, index, target.path, target.parent);
+            }
+            history.remove(index);
+        }
+        return history.save(journal);
+    }
+
     ExportJournal::Record record() const {
         ExportJournal::Record r{};
-        r.set_format(format);
+        r.set_format(format, kind);
         r.parent = target.parent;
         r.staged = staged;
         r.outcome = outcome;
@@ -336,6 +377,7 @@ struct TerminalWidget::ExportJob {
 
     void restore(const ExportJournal::Record &r) {
         format = r.format();
+        kind = r.kind();
         target.path = r.path;
         target.parent = r.parent;
         if (r.previous.filesystem) {
@@ -394,8 +436,10 @@ struct TerminalWidget::ExportJob {
         int result = fsync(directory) ? errno : 0;
         if (int cause = inspect(directory)) return cause;
         if (result) return result;
+        if (outcome != Outcome::SyncPending) return EAGAIN;
         outcome = Outcome::Published;
         synced = true; // Journal cleanup is separate from durable publication.
+        history_error = history.remember(journal, record());
         return journal.erase(id, manifest);
     }
 
@@ -742,6 +786,7 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
         add_menu_action("Export selection…  Ctrl+Shift+S", [this] { export_text(TerminalSession::ExportRange::Selection); });
         add_menu_action("Export history…  Ctrl+Shift+H", [this] { export_text(TerminalSession::ExportRange::History); });
         add_menu_action("Export command output…", [this] { begin_export(std::nullopt); });
+        add_menu_action("Recent exports…", [this] { recent_exports(); });
         add_menu_action("Review unfinished exports…", [this] { find_export(false); });
         replace_dialog_ = std::make_shared<DialogPanel>();
         add_child(replace_dialog_);
@@ -1720,6 +1765,8 @@ void TerminalWidget::pick_export(std::optional<TerminalSession::ExportRange> ran
     job->session = state_.session;
     job->text = std::move(text);
     bool selection = range == TerminalSession::ExportRange::Selection;
+    job->kind = !range ? ExportJob::Kind::Command : matching ? ExportJob::Kind::Matches :
+                selection ? ExportJob::Kind::Selection : ExportJob::Kind::History;
     export_picker_ = std::make_shared<FilePicker>(!range ? "Export command output" : matching ? "Export matching lines" :
         selection ? "Export selection" : "Export history", true,
         !range ? "output.txt" : matching ? "matches.txt" : selection ? "selection.txt" : "history.txt", window(),
@@ -1857,7 +1904,10 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
     job->done = false;
     int rc = pthread_create(&job->thread, nullptr, [](void *data) -> void * {
         auto &job = *static_cast<ExportJob *>(data);
-        try { job.error = job.action == ExportJob::Action::Save ? job.save() : job.recover(); }
+        try {
+            job.error = job.action == ExportJob::Action::Recent ? job.update_history() :
+                        job.action == ExportJob::Action::Save ? job.save() : job.recover();
+        }
         catch (const std::bad_alloc &) { job.error = ENOMEM; }
         job.done.store(true);
         return nullptr;
@@ -1865,7 +1915,8 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
     if (rc) return show_notice("Cannot start export worker");
     job->running = true;
     exporting_ = std::move(job);
-    if (exporting_->action != ExportJob::Action::Save && exporting_->action != ExportJob::Action::Discover)
+    if (exporting_->action != ExportJob::Action::Save && exporting_->action != ExportJob::Action::Discover &&
+        exporting_->action != ExportJob::Action::Recent)
         show_notice("Checking export…");
     export_timer_ = Application::instance()->set_interval(80, [weak = weak_from_this()] {
         auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
@@ -1876,6 +1927,7 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
         pthread_join(job->thread, nullptr);
         job->running = false;
         using Action = ExportJob::Action;
+        if (job->action == Action::Recent) return self->present_recent(std::move(job));
         if (job->action == Action::Discover) {
             if (!job->error) self->show_notice("Unfinished export: right-click → Review unfinished exports…");
             return;
@@ -1890,15 +1942,10 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
             return self->show_notice(job->error == ENOENT ? "No unfinished exports" : "Cannot read export journal; retry");
         }
         if (job->synced) {
-            // Keep only the published revision, never the overwritten picker
-            // version or a fresh snapshot of whatever now occupies this path.
             self->menu_open_ = false;
-            auto &result = self->last_export_.emplace();
-            result.path = std::move(job->target.path);
-            result.version = job->staged;
-            result.parent = job->target.parent;
             return self->show_notice((job->error ? "Export synced; journal cleanup failed: " :
-                "Exported " + job->format.label() + " · Shift+right-click for actions: ") + result.path);
+                job->history_error ? "Export saved; recent exports update failed: " :
+                "Exported " + job->format.label() + ": ") + job->target.path);
         }
         if (job->manifest.filesystem) {
             self->export_cursor_ = job->id;
@@ -1923,6 +1970,120 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
             self->show_notice("Export denied: check permissions, ownership and links");
         else self->show_notice(std::string("Export failed: ") + std::strerror(job->error));
     });
+}
+
+void TerminalWidget::recent_exports() try {
+    if (closing() || starting_ || export_pending()) return show_notice("Finish export first");
+    auto job = std::make_shared<ExportJob>();
+    job->session = state_.session;
+    job->action = ExportJob::Action::Recent;
+    start_export(std::move(job));
+} catch (const std::bad_alloc &) {
+    show_notice("Not enough memory for recent exports");
+}
+
+static Hyperlink export_link(const ExportHistory::Entry &entry) {
+    Hyperlink link;
+    link.path = entry.path;
+    link.version = entry.document;
+    link.parent = entry.parent;
+    return link;
+}
+
+void TerminalWidget::present_recent(std::shared_ptr<ExportJob> job) try {
+    using Op = ExportJob::Operation;
+    if (closing() || !window() || !is_visible() || job->session.lock() != state_.session) return;
+    if (job->error) {
+        if (job->operation == Op::Locate) return show_notice("Original revision not verified; reopen Recent exports");
+        return show_notice(job->error == EAGAIN ? "Recent exports changed or busy; retry" :
+                           std::string("Recent exports: ") + std::strerror(job->error));
+    }
+    auto &history = job->history;
+    auto &rows = job->rows;
+    rows.clear();
+    if (job->operation == Op::Check || job->operation == Op::Locate) {
+        const auto &entry = history[job->index];
+        if (job->operation == Op::Check && job->history_error) {
+            bool refresh = job->target.version.has_value();
+            replace_dialog_->present(refresh ? "Export folder changed" :
+                job->history_error == ENOENT ? "Export missing or moved" : "Export changed or unavailable",
+                entry.label() + "\n" + entry.path, refresh ? "Verify & open" : "Locate original", [this, job, refresh] {
+                    if (!refresh) return locate_export(job);
+                    job->operation = Op::Locate;
+                    start_export(job);
+                }, "Remove entry", [this, job] {
+                    job->operation = Op::Remove;
+                    start_export(job);
+                });
+            return;
+        }
+        if (job->operation == Op::Locate) return open_link(export_link(entry), false, true);
+        rows = {std::string("Open · ") + entry.path, "Show in folder", "Copy export path", "Remove entry"};
+    } else {
+        job->operation = Op::List;
+        for (size_t i = 0; i < history.size(); ++i)
+            rows.push_back(history[i].label() + " · " + history[i].path);
+        rows.push_back(history.size() ? "Clear recent exports…" : "No recent exports");
+        rows.push_back(history.enabled() ? "Stop remembering exports…" : "Remember exports");
+    }
+    recent_menu_ = std::move(job);
+    show_menu({menu_rect_.x, menu_rect_.y}, 640);
+} catch (const std::bad_alloc &) {
+    show_notice("Not enough memory for recent exports");
+}
+
+void TerminalWidget::select_recent(size_t row) {
+    using Op = ExportJob::Operation;
+    auto job = std::move(recent_menu_);
+    if (export_pending() || closing() || job->session.lock() != state_.session) return;
+    auto &history = job->history;
+    if (job->operation == Op::Check) {
+        const auto &entry = history[job->index];
+        if (row == 2) {
+            bool copied = X11Backend::instance().copy_text(window()->backend_handle(), entry.path,
+                                                          X11Backend::Channel::Clipboard);
+            return show_notice(copied ? "Export path copied" : "Copy failed");
+        }
+        if (row == 3) job->operation = Op::Remove;
+        else return open_link(export_link(entry), row == 1, true);
+    } else if (row < history.size()) {
+        job->index = row;
+        job->operation = Op::Check;
+    } else {
+        bool clear = row == history.size();
+        if (clear && !history.size()) return;
+        job->operation = clear ? Op::Clear : Op::Toggle;
+        if (history.enabled()) {
+            replace_dialog_->present(clear ? "Clear recent exports?" : "Stop remembering exports?",
+                "All recent entries will be cleared for this account.\nExported files will be kept.",
+                clear ? "Clear" : "Stop & clear", [this, job] { start_export(job); });
+            return;
+        }
+    }
+    start_export(std::move(job));
+}
+
+void TerminalWidget::locate_export(std::shared_ptr<ExportJob> job) {
+    export_picker_ = std::make_shared<FilePicker>("Locate original export", false, "", window());
+    export_picker_->set_multiple(true);
+    export_picker_->on_paths.connect([weak = weak_from_this(), job](const std::vector<FilePicker::OpenFile> &files) {
+        auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
+        if (!self || self->closing() || self->exporting_ || self->state_.session != job->session.lock()) return;
+        if (files.size() != 1 || !ExportJob::matches(files.front().version, job->history[job->index].document))
+            return self->show_notice("Select the unchanged original export");
+        job->target.path = files.front().path;
+        job->target.version = files.front().version;
+        job->target.parent = files.front().parent;
+        job->operation = ExportJob::Operation::Locate;
+        self->start_export(job);
+    });
+    export_picker_->on_close.connect([weak = weak_from_this()] {
+        Application::instance()->set_timeout(0, [weak] {
+            auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
+            if (self && self->export_picker_ && !self->export_picker_->is_visible()) self->export_picker_.reset();
+        });
+    });
+    export_picker_->show();
 }
 
 void TerminalWidget::paste_clipboard() {
@@ -2601,13 +2762,20 @@ void TerminalWidget::paint_status_bar(Painter &painter, const Palette &pal) {
                       TextAlignment::Right, VerticalAlignment::Center);
 }
 
-int TerminalWidget::menu_item(int row) const {
-    // Export commands precede the optional link commands (-3 through -1).
-    if (last_export_) {
-        if (row < 3) return row - 6;
-        row -= 3;
-    }
-    return row - link_rows();
+size_t TerminalWidget::menu_rows() const {
+    return recent_menu_ ? recent_menu_->rows.size() : menu_items_.size() + link_rows();
+}
+
+void TerminalWidget::show_menu(Point anchor, int preferred_width) {
+    int mw = std::min(width(), ui_px(preferred_width));
+    menu_row_height_ = std::clamp((height() - ui_px(8)) / static_cast<int>(menu_rows()), 1, ui_px(28));
+    int mh = static_cast<int>(menu_rows()) * menu_row_height_ + ui_px(8);
+    int mx = std::min(anchor.x, std::max(0, width() - mw - ui_px(4)));
+    int my = std::min(anchor.y, std::max(0, height() - mh - ui_px(4)));
+    menu_rect_ = {mx, my, mw, mh};
+    menu_hovered_ = -1;
+    menu_open_ = true;
+    update();
 }
 
 void TerminalWidget::paint_context_menu(Painter &painter, const Palette &pal) {
@@ -2622,10 +2790,9 @@ void TerminalWidget::paint_context_menu(Painter &painter, const Palette &pal) {
         if (static_cast<int>(i) == menu_hovered_) {
             painter.fill_rounded_rect(r, ui_px(5), theme.surface_active());
         }
-        int item = menu_item(i);
+        int item = static_cast<int>(i) - link_rows();
         painter.draw_text({r.x + ui_px(10), r.y, r.width - ui_px(16), r.height},
-                          item == -6 ? "Open last export" : item == -5 ? "Show last export in folder" :
-                          item == -4 ? "Copy last export path" :
+                          recent_menu_ ? recent_menu_->rows[i] :
                           item == -3 ? (menu_link_->line ? "Open at position" : "Open document") :
                           item == -2 ? "Show in folder" : item == -1 ? "Copy link address" :
                           item == 1 && finished() ? "Restart" : menu_items_[item],
@@ -2686,7 +2853,8 @@ struct TerminalWidget::LinkJob {
         if (szpont_lversion(parent.c_str(), &file.parent) || szpont_lversion(absolute, &file.version))
             return unavailable;
         if (target.version.filesystem && (!Launch::same_object(target.version, file.version) ||
-            target.version.changes != file.version.changes || !Launch::same_object(target.parent, file.parent)))
+            target.version.changes != file.version.changes || !Launch::same_object(target.parent, file.parent) ||
+            (!approved_parent.empty() && target.parent.changes != file.parent.changes)))
             return "Document or folder changed";
 
         struct stat st{};
@@ -2695,7 +2863,8 @@ struct TerminalWidget::LinkJob {
         if (!realpath(path.c_str(), absolute) || file.path != absolute ||
             szpont_lversion(absolute, &current) || !Launch::same_object(file.version, current) ||
             file.version.changes != current.changes || szpont_lversion(parent.c_str(), &directory) ||
-            !Launch::same_object(file.parent, directory)) return "Document or folder changed";
+            !Launch::same_object(file.parent, directory) ||
+            (!approved_parent.empty() && file.parent.changes != directory.changes)) return "Document or folder changed";
         if (!readable) return "Not a readable regular file";
         file.line = target.line;
         file.column = target.column;
@@ -2718,6 +2887,7 @@ struct TerminalWidget::LinkJob {
         if (!approved_parent.empty()) {
             file_version_t parent{}, current{};
             if (szpont_lversion(approved_parent.c_str(), &parent) || !Launch::same_object(target.parent, parent) ||
+                target.parent.changes != parent.changes ||
                 szpont_lversion(target.path.c_str(), &current) || !Launch::same_object(target.version, current) ||
                 target.version.changes != current.changes) {
                 error = "Document or folder changed";
@@ -3209,13 +3379,10 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
                 update();
                 return;
             }
-            int idx = menu_item(offset / menu_row_height_);
-            if (idx == -6 || idx == -5) open_link(*last_export_, idx == -5, true);
-            else if (idx == -4) {
-                bool copied = X11Backend::instance().copy_text(window()->backend_handle(), last_export_->path,
-                                                               X11Backend::Channel::Clipboard);
-                show_notice(copied ? "Export path copied" : "Copy failed");
-            } else if (idx == -3 && menu_link_) open_link(*menu_link_);
+            int row = offset / menu_row_height_;
+            int idx = row - link_rows();
+            if (recent_menu_) select_recent(row);
+            else if (idx == -3 && menu_link_) open_link(*menu_link_);
             else if (idx == -2 && menu_link_) open_link(*menu_link_, true);
             else if (idx == -1 && menu_link_) {
                 bool copied = X11Backend::instance().copy_text(window()->backend_handle(), menu_link_->address,
@@ -3255,16 +3422,9 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
     }
 
     if (event.button() == MouseButton::Right) {
+        recent_menu_.reset();
         menu_link_ = link_at(event.pos());
-        int mw = std::min(width(), ui_px(252));
-        menu_row_height_ = std::clamp((height() - ui_px(8)) / static_cast<int>(menu_rows()), 1, ui_px(28));
-        int mh = static_cast<int>(menu_rows()) * menu_row_height_ + ui_px(8);
-        int mx = std::min(event.x(), std::max(0, width() - mw - ui_px(4)));
-        int my = std::min(event.y(), std::max(0, height() - mh - ui_px(4)));
-        menu_rect_ = {mx, my, mw, mh};
-        menu_hovered_ = -1;
-        menu_open_ = true;
-        update();
+        show_menu(event.pos(), 252);
         return;
     }
 
