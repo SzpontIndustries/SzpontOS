@@ -1160,7 +1160,7 @@ public:
              " aplikacje domyślne otwórz za pomocą dokumenty edytor tekstu obrazy"},
             {Symbol::Terminal, "Terminal", "Szponterm preferences for this account",
              "szponterm terminal font size palette color cursor blink history scrollback tabs status bar padding spacing shell"
-             " czcionka rozmiar paleta kolory kursor historia karty pasek stanu powłoka odstępy"},
+             " sh zsh /etc/shells custom program czcionka rozmiar paleta kolory kursor historia karty pasek stanu powłoka odstępy własny program"},
             {Symbol::Desktop, "Startup Apps", "Choose what runs when you sign in to this account",
              "xdg autostart startup apps applications login session hidden"
              " aplikacje startowe uruchamianie logowanie sesja"},
@@ -1476,6 +1476,7 @@ private:
     }
 
     void refresh_language() {
+        terminal_.set_translator(tr);
         window_.set_title(tr("System Settings"));
         search_->set_placeholder(tr("Search settings…"));
         pin_search_->set_placeholder(tr("Search by name or desktop ID…"));
@@ -3309,7 +3310,7 @@ private:
     }
 
     void resolve_terminal(bool close_after) {
-        terminal_merge_.resolve(*mode_dialog_, [this, close_after] { continue_apply(close_after); });
+        terminal_merge_.resolve(*mode_dialog_, [this, close_after] { continue_apply(close_after); }, tr);
         for (const auto &child : mode_dialog_->children()) {
             if (auto action = std::dynamic_pointer_cast<Button>(child)) action->set_text(tr(action->text()));
         }

@@ -2,7 +2,10 @@
 #include <SzpontTerminal/TerminalAppearance.h>
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <SzpontUI/Widgets/Controls.hpp>
+#include <fcntl.h>
+#include <set>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace SzpontTerminal {
 using namespace SzpontUI;
@@ -21,7 +24,15 @@ std::string display(int value) { return std::to_string(value); }
 std::string display(bool value) { return value ? "On" : "Off"; }
 const std::string &display(const std::string &value) { return value; }
 
-const char *terminal_error(const TerminalProfile &p) {
+bool executable(const std::string &path, struct stat &st) {
+    if (path.empty() || path.size() >= 128 || path.front() != '/' || path.back() == '/' ||
+        trim(path) != path) return false;
+    for (unsigned char c : path) if (c < 32 || c == 127) return false;
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0111) &&
+           faccessat(AT_FDCWD, path.c_str(), X_OK, AT_EACCESS) == 0;
+}
+
+const char *appearance_error(const TerminalProfile &p) {
     if (p.font_size < 10 || p.font_size > 28) return "Font size must be 10–28 px.";
     if (p.scrollback < 500 || p.scrollback > 20000) return "History must be 500–20000 lines.";
     if ((p.cursor_style != "block" && p.cursor_style != "underline" && p.cursor_style != "beam") ||
@@ -29,12 +40,6 @@ const char *terminal_error(const TerminalProfile &p) {
         (p.tab_mode != "always" && p.tab_mode != "multiple" && p.tab_mode != "never") ||
         (p.padding != "compact" && p.padding != "normal" && p.padding != "relaxed"))
         return "Invalid terminal appearance.";
-    struct stat st {};
-    if (p.shell.empty() || p.shell.size() >= 128 || p.shell.front() != '/' ||
-        p.shell.find_first_of("\r\n\0", 0, 3) != std::string::npos || trim(p.shell) != p.shell ||
-        stat(p.shell.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || !(st.st_mode & 0111) ||
-        access(p.shell.c_str(), X_OK) != 0)
-        return "Choose an executable shell by absolute path.";
     return nullptr;
 }
 
@@ -60,9 +65,50 @@ bool load_terminal(int fd, TerminalProfile &profile) {
     if (values.count("tab_mode")) profile.tab_mode = values["tab_mode"];
     if (values.count("padding")) profile.padding = values["padding"];
     if (values.count("shell")) profile.shell = values["shell"];
-    return !terminal_error(profile);
+    return !appearance_error(profile);
 }
 } // namespace
+
+bool shell_available(const std::string &path) {
+    struct stat st {};
+    return executable(path, st);
+}
+
+std::vector<std::string> installed_shells() {
+    std::vector<std::string> paths;
+    std::set<std::pair<dev_t, ino_t>> seen;
+    auto add = [&](const std::string &path) {
+        struct stat st {};
+        if (executable(path, st) && seen.emplace(st.st_dev, st.st_ino).second)
+            paths.push_back(path);
+    };
+    int fd = open("/etc/shells", O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    struct stat info {};
+    if (fd >= 0 && !fstat(fd, &info) && S_ISREG(info.st_mode) && info.st_size > 0 && info.st_size <= 65536) {
+        std::string data(info.st_size, '\0');
+        size_t used = 0;
+        while (used < data.size()) {
+            auto n = read(fd, data.data() + used, data.size() - used);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            used += n;
+        }
+        // Never interpret a truncated line as a different executable.
+        for (size_t pos = 0; used == data.size() && pos < used;) {
+            auto end = data.find('\n', pos);
+            if (end == std::string::npos) end = used;
+            auto line = data.substr(pos, end - pos);
+            pos = end + 1;
+            auto comment = line.find('#');
+            if (comment != std::string::npos) line.resize(comment);
+            auto path = trim(line);
+            if (path.find_first_of(" \t") == std::string::npos) add(path);
+        }
+    }
+    if (fd >= 0) close(fd);
+    if (paths.empty()) add("/bin/sh");
+    return paths;
+}
 
 TerminalProfiles &TerminalProfiles::instance() {
     static TerminalProfiles profiles;
@@ -72,7 +118,7 @@ TerminalProfiles &TerminalProfiles::instance() {
 TerminalProfiles::TerminalProfiles() {
     auto &themes = ThemeManager::instance();
     themes.enable_profile();
-    profile_ = read();
+    install(read(), false);
     themes.configuration_changed.connect([this](const std::string &name) {
         if (name.empty() || name == "terminal.conf") refresh();
     });
@@ -87,18 +133,25 @@ TerminalProfile TerminalProfiles::read(ProfileRead *status) const {
 }
 
 void TerminalProfiles::refresh() {
-    auto next = read();
-    if (!(next == profile_)) {
-        profile_ = std::move(next);
-        changed();
-    }
+    install(read(), true);
 }
 
-void TerminalMerge::resolve(DialogPanel &dialog, std::function<void()> resume) {
-    dialog.present("Terminal: " + field_, message_, "Keep mine", [this, resume] {
+void TerminalProfiles::install(TerminalProfile profile, bool notify) {
+    bool edited = !(profile == profile_);
+    profile_ = profile;
+    if (!shell_available(profile.shell)) profile.shell = "/bin/sh";
+    if (!edited && profile == runtime_) return;
+    runtime_ = std::move(profile);
+    if (notify) changed();
+}
+
+void TerminalMerge::resolve(DialogPanel &dialog, std::function<void()> resume, const TerminalTranslate &translate) {
+    auto tr = [&](const char *s) { return translate ? translate(s) : std::string(s); };
+    dialog.present(tr("Terminal") + ": " + tr(field_.c_str()),
+                   tr("Local: ") + local_value_ + tr("\nExternal: ") + disk_value_, tr("Keep mine"), [this, resume] {
         mine_ |= pending_;
         resume();
-    }, "Use disk", [this, resume] {
+    }, tr("Use disk"), [this, resume] {
         theirs_ |= pending_;
         resume();
     });
@@ -124,7 +177,7 @@ bool TerminalProfiles::prepare_disk(const TerminalProfile &profile, const Termin
 bool TerminalProfiles::merge_disk(const TerminalProfile &profile, const TerminalProfile &base,
                                   const TerminalProfile &disk, TerminalMerge &m, std::string &error) {
     m.pending_ = 0;
-    if (auto reason = terminal_error(profile)) {
+    if (auto reason = appearance_error(profile)) {
         error = reason;
         return false;
     }
@@ -146,7 +199,8 @@ bool TerminalProfiles::merge_disk(const TerminalProfile &profile, const Terminal
         } else if (!m.pending_) {
             m.pending_ = field;
             m.field_ = name;
-            m.message_ = "Local: " + display(local) + "\nDisk: " + display(external);
+            m.local_value_ = display(local);
+            m.disk_value_ = display(external);
         }
     };
     merge("Font size", &TerminalProfile::font_size);
@@ -160,6 +214,12 @@ bool TerminalProfiles::merge_disk(const TerminalProfile &profile, const Terminal
     merge("Shell (new tabs)", &TerminalProfile::shell);
     if (m.conflicted()) {
         error = "Terminal conflict: " + m.field_;
+        return false;
+    }
+    // Preserve an unavailable disk path on unrelated edits, but recheck any
+    // replacement both at preflight and under the publication lock.
+    if (m.merged_.shell != disk.shell && !shell_available(m.merged_.shell)) {
+        error = "Choose an executable shell by absolute path.";
         return false;
     }
     error.clear();
@@ -177,8 +237,7 @@ ProfileSave TerminalProfiles::save(const TerminalProfile &draft, const TerminalP
     TerminalProfile published;
     auto result = publish(draft, base, error, merge, stage, published);
     if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) {
-        profile_ = std::move(published);
-        changed();
+        install(std::move(published), true);
     }
     return result;
 }

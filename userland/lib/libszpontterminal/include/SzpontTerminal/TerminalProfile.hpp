@@ -2,10 +2,15 @@
 
 #include <SzpontUI/Theme/Theme.hpp>
 #include <functional>
+#include <vector>
 
 namespace SzpontUI { class DialogPanel; }
 
 namespace SzpontTerminal {
+
+std::vector<std::string> installed_shells();
+bool shell_available(const std::string &path);
+using TerminalTranslate = std::function<std::string(const char *)>;
 
 struct TerminalProfile {
     int font_size{14};
@@ -25,19 +30,21 @@ bool operator==(const TerminalProfile &a, const TerminalProfile &b);
 class TerminalMerge {
 public:
     bool conflicted() const { return pending_ != 0; }
-    void resolve(SzpontUI::DialogPanel &dialog, std::function<void()> resume);
+    void resolve(SzpontUI::DialogPanel &dialog, std::function<void()> resume,
+                 const TerminalTranslate &translate = {});
 
 private:
     friend class TerminalProfiles;
     TerminalProfile base_, local_, disk_, merged_;
     unsigned mine_{}, theirs_{}, pending_{};
-    std::string field_, message_;
+    std::string field_, local_value_, disk_value_;
 };
 
 class TerminalProfiles {
 public:
     static TerminalProfiles &instance();
-    const TerminalProfile &current() const { return profile_; }
+    // Sessions use the launchable profile; editors merge the original disk path.
+    const TerminalProfile &current() const { return runtime_; }
     TerminalProfile read() const;
     TerminalProfile read(SzpontUI::ProfileRead *status) const;
     void refresh();
@@ -58,7 +65,8 @@ private:
     TerminalProfiles();
     static bool merge_disk(const TerminalProfile &profile, const TerminalProfile &base,
                            const TerminalProfile &disk, TerminalMerge &merge, std::string &error);
-    TerminalProfile profile_;
+    void install(TerminalProfile profile, bool notify);
+    TerminalProfile profile_, runtime_;
 };
 
 } // namespace SzpontTerminal
