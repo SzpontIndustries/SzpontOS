@@ -24,7 +24,7 @@ namespace {
 constexpr const char *usage =
     "Usage: xdg-open [--list | --query | --reset | --choose | --app ID] [--remember] [--] PATH|file:///PATH ...\n"
     "       xdg-open [--list | --query | --reset | --choose | --app ID] [--remember] --files0-from=FILE\n"
-    "       xdg-open --review [--choose | --app ID] ([--] PATH... | --files0-from=FILE)\n"
+    "       xdg-open --review [--print0 | --choose | --app ID] ([--] PATH... | --files0-from=FILE)\n"
     "       xdg-open (--filter-mime TYPE | --filter-app ID) ([--] PATH... | --files0-from=FILE)\n"
     "       xdg-open [--choose | --app ID] [--remember] +LINE[:COLUMN] [--] PATH|file:///PATH\n"
     "       xdg-open --show-in-folder [--] PATH|file:///PATH ...\n"
@@ -45,11 +45,13 @@ constexpr const char *usage =
     "  --reset      Remove account overrides without opening documents\n"
     "  --choose     Choose once per MIME type on the controlling terminal\n"
     "  --review     Review up to 4096 paths (512 KiB) on /dev/tty; open each selected path once\n"
-    "               y opens a group, n skips it, l lists paths, q cancels all before launch\n"
+    "               y selects a group, n skips it, l lists paths, q cancels all\n"
+    "  --print0     With --review, export selected NUL-terminated paths in input order instead of opening\n"
+    "               i selects individual paths within a group; no default application required\n"
     "  --app ID     Open once with a compatible desktop ID\n"
     "  --remember   Save --choose or --app selections for this account\n";
 
-enum class Mode { Open, List, Query, Reset, Choose, App, FilterMime, FilterApp };
+enum class Mode { Open, List, Query, Reset, Choose, App, FilterMime, FilterApp, Print0 };
 struct Position {
     size_t line{}, column{};
 
@@ -138,6 +140,7 @@ struct Options {
             else if (arg == "--review" && !review) review = true;
             else if (arg == "--remember" && !remember) remember = true;
             else if (mode != Mode::Open) return false;
+            else if (arg == "--print0") mode = Mode::Print0;
             else if (arg == "--list") mode = Mode::List;
             else if (arg == "--query") mode = Mode::Query;
             else if (arg == "--reset") mode = Mode::Reset;
@@ -163,10 +166,11 @@ struct Options {
                 if (id.empty() || id.front() == '-' || id.find_first_of("/;\r\n") != id.npos) return false;
             } else return false;
         }
+        if (mode == Mode::Print0 && !review) return false;
         if (remaining0 && mode != Mode::Open && mode != Mode::Choose && mode != Mode::App) return false;
         if (review || filtering()) {
             if (folder || remember || position.line || position.column ||
-                (review && mode != Mode::Open && mode != Mode::Choose && mode != Mode::App)) return false;
+                (review && (filtering() || mode == Mode::List || mode == Mode::Query || mode == Mode::Reset))) return false;
         }
         if (review || filtering() || remaining0) {
             size_t remaining = max_bytes;
@@ -263,6 +267,7 @@ struct Options {
 struct OpenDocument : Document {
     Position position;
     size_t input_index{};
+    bool selected{};
     explicit OpenDocument(Position location) : Document("xdg-open"), position(location) {}
 
     bool recheck_type() const {
@@ -371,9 +376,27 @@ struct Review {
         return false;
     }
 
+    int select_individually(const std::string &mime, std::vector<OpenDocument> &documents) const {
+        for (auto &doc : documents) {
+            if (doc.mime != mime) continue;
+            for (;;) {
+                if (dprintf(tty, "Export %s? [y]es/[n]o/[q] cancel all: ", printable(doc.path).c_str()) < 0)
+                    return AssociationError;
+                char line[32];
+                if (int error = answer(tty, line)) return error;
+                if (!strcmp(line, "y") || !strcmp(line, "Y")) { doc.selected = true; break; }
+                if (!strcmp(line, "n") || !strcmp(line, "N")) break;
+            }
+        }
+        return 0;
+    }
+
     int confirm(const std::vector<std::string> &types, std::map<std::string, Handler> &handlers,
-                const std::vector<OpenDocument> &documents) const {
-        if (dprintf(tty, "Review: %zu documents ready, %zu recognition errors, %zu duplicate paths, "
+                std::vector<OpenDocument> &documents, bool print0) const {
+        if (print0) {
+            if (dprintf(tty, "Review: %zu documents ready for export, %zu recognition errors, %zu duplicate paths\n",
+                        documents.size(), errors, duplicates) < 0) return AssociationError;
+        } else if (dprintf(tty, "Review: %zu documents ready, %zu recognition errors, %zu duplicate paths, "
                          "%zu documents without a usable association\n",
                     documents.size() - missing, errors, duplicates, missing) < 0) return AssociationError;
         // One resolved handler per concrete MIME type, even when multiple types
@@ -381,6 +404,10 @@ struct Review {
         for (const auto &mime : types) {
             const auto &group = handlers.at(mime);
             if (!group.count) continue;
+            if (print0) {
+                if (dprintf(tty, "  %zu  %s\n", group.count, mime.c_str()) < 0) return AssociationError;
+                continue;
+            }
             if (dprintf(tty, "  %zu  %s -> %s [%s]%s\n", group.count, mime.c_str(),
                         printable(group.app.name).c_str(), printable(group.app.id).c_str(),
                         group.app.terminal ? " (terminal)" : "") < 0) return AssociationError;
@@ -389,12 +416,19 @@ struct Review {
             auto &group = handlers.at(mime);
             if (!group.count) continue;
             for (;;) {
-                if (dprintf(tty, "Open %zu %s with %s? [y]es/[n]o/[l]ist/[q] cancel all: ",
+                if (print0) {
+                    if (dprintf(tty, "Export %zu %s? [y]es/[n]o/[l]ist/[i]ndividual/[q] cancel all: ",
+                                group.count, mime.c_str()) < 0) return AssociationError;
+                } else if (dprintf(tty, "Open %zu %s with %s? [y]es/[n]o/[l]ist/[q] cancel all: ",
                             group.count, mime.c_str(), printable(group.app.id).c_str()) < 0) return AssociationError;
                 char line[32];
                 if (int error = answer(tty, line)) return error;
                 if (!strcmp(line, "y") || !strcmp(line, "Y")) { group.selected = true; break; }
                 if (!strcmp(line, "n") || !strcmp(line, "N")) break;
+                if (print0 && (!strcmp(line, "i") || !strcmp(line, "I"))) {
+                    if (int error = select_individually(mime, documents)) return error;
+                    break;
+                }
                 if (!strcmp(line, "l") || !strcmp(line, "L")) {
                     for (const auto &doc : documents)
                         if (doc.mime == mime && dprintf(tty, "  %s\n", printable(doc.path).c_str()) < 0)
@@ -491,18 +525,25 @@ int finish(const Options &options, const std::vector<Batch> &batches, size_t lau
     return status;
 }
 
-int filter_paths(const Options &options, const std::vector<OpenDocument> &documents,
-                 const std::map<std::string, Handler> &handlers, const XdgRegistry::Versions &versions) {
-    // A change to a non-match can also change the result. Stage the entire
-    // bounded stream before writing even the first record to a downstream opener.
-    std::string output;
-    for (size_t i = 0; i < documents.size(); ++i) {
-        const auto &doc = documents[i];
+int emit_paths(const Options &options, const std::vector<OpenDocument> &documents,
+               const std::map<std::string, Handler> &handlers, const XdgRegistry::Versions &versions) {
+    // Filters depend on non-matches too. Manual approval only binds selected
+    // documents, in first-occurrence order rather than MIME prompt order.
+    std::vector<const std::string *> output;
+    auto selected = [&](const OpenDocument &doc) {
+        return options.mode != Mode::Print0 || doc.selected || handlers.at(doc.mime).selected;
+    };
+    for (const auto &doc : documents) {
+        if (!selected(doc)) continue;
         if (!doc.recheck_type()) return doc.invalid();
-        const auto &key = options.mode == Mode::FilterMime ? doc.mime : handlers.at(doc.mime).app.id;
-        if (key != options.id) continue;
-        const auto &path = options.files0_from ? options.operands[i] : doc.operand;
-        output.append(path).push_back('\0');
+        if (options.mode == Mode::FilterMime && doc.mime != options.id) continue;
+        if (options.mode == Mode::FilterApp && handlers.at(doc.mime).app.id != options.id) continue;
+        const auto &path = options.files0_from ? options.operands[doc.input_index] : doc.operand;
+        if (options.mode == Mode::Print0 && path.size() >= PIPE_BUF) {
+            doc.fail("path too long for atomic pipe output");
+            return DocumentError;
+        }
+        output.push_back(&path);
     }
     for (const auto &[mime, version] : versions) {
         XdgRegistry::Version current;
@@ -513,22 +554,25 @@ int filter_paths(const Options &options, const std::vector<OpenDocument> &docume
             Handler::key(app) != Handler::key(handlers.at(mime).app))
             return registry_error("xdg-open", mime, EAGAIN);
     }
-    for (const auto &doc : documents) if (!doc.current()) return doc.invalid();
+    for (const auto &doc : documents) if (selected(doc) && !doc.current()) return doc.invalid();
     if (output.empty()) return 0;
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
         perror("xdg-open: SIGPIPE");
         return DocumentError;
     }
-    size_t offset = 0;
-    while (offset < output.size()) {
-        ssize_t n = write(STDOUT_FILENO, output.data() + offset, output.size() - offset);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) {
-            if (!n) errno = EIO;
-            perror("xdg-open: cannot write filtered paths");
-            return DocumentError;
+    // Include the terminator in the same pipe write as the path.
+    for (const auto *path : output) {
+        size_t offset = 0, size = path->size() + 1;
+        while (offset < size) {
+            ssize_t n = write(STDOUT_FILENO, path->c_str() + offset, size - offset);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                if (!n) errno = EIO;
+                perror("xdg-open: cannot write paths");
+                return DocumentError;
+            }
+            offset += n;
         }
-        offset += n;
     }
     return 0;
 }
@@ -629,6 +673,17 @@ int main(int argc, char **argv) {
         if (!handlers[doc.mime].count++) types.push_back(doc.mime);
     }
 
+    // Export never consults or updates application associations.
+    if (mode == Mode::Print0) {
+        int error = review.confirm(types, handlers, documents, true);
+        if (error == Cancelled) dprintf(review.tty, "xdg-open: cancelled\n");
+        if (error) return error;
+        close(review.tty);
+        review.tty = -1;
+        if (int result = emit_paths(options, documents, handlers, {})) return result;
+        return review.failure;
+    }
+
     XdgRegistry::Versions versions;
     XdgRegistry::Choices choices;
     // Snapshot all types before the first prompt, including later groups.
@@ -671,7 +726,7 @@ int main(int argc, char **argv) {
         }
         if (options.review && mode != Mode::Choose) apps.clear();
     }
-    if (options.filtering()) return filter_paths(options, documents, handlers, versions);
+    if (options.filtering()) return emit_paths(options, documents, handlers, versions);
     if (mode == Mode::List || mode == Mode::Query || (mode == Mode::Choose && !options.review))
         for (const auto &doc : documents) if (!doc.current()) return doc.invalid();
     if (mode == Mode::List || mode == Mode::Query) {
@@ -694,7 +749,7 @@ int main(int argc, char **argv) {
                 if (handler.count && (error = choose(tty, mime, handler))) break;
             }
         }
-        if (!error && options.review) error = review.confirm(types, handlers, documents);
+        if (!error && options.review) error = review.confirm(types, handlers, documents, false);
         close(tty);
         review.tty = -1;
         if (error == Cancelled) fputs("xdg-open: cancelled\n", stderr);
