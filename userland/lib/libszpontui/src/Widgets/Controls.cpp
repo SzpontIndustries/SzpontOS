@@ -8,6 +8,7 @@
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <SzpontUI/DirectoryBookmarks.hpp>
 #include "PickerLocations.hpp"
+#include "../../../../szpontdesktop/include/LegacyText.hpp"
 #include <X11/keysym.h>
 #include <X11/Xutil.h>
 #include <X11/Xatom.h>
@@ -939,10 +940,16 @@ struct CollectionIssue {
 };
 
 struct DocumentPreview {
+    enum class Encoding { Auto, Windows, Latin2 };
     std::string format;
     std::vector<std::string> lines;
+    Encoding alternative{Encoding::Auto};
 
-    static DocumentPreview decode(std::string_view bytes, bool partial) {
+    static const char *name(Encoding encoding) {
+        return encoding == Encoding::Windows ? "Windows-1250" : "ISO-8859-2";
+    }
+
+    static DocumentPreview decode(std::string_view bytes, bool partial, Encoding choice = Encoding::Auto) {
         auto starts = [&](std::string_view magic) { return bytes.substr(0, magic.size()) == magic; };
         if (bytes.empty()) return {"Empty file", {}};
         if (starts("\x89PNG\r\n\x1a\n")) {
@@ -965,17 +972,49 @@ struct DocumentPreview {
 
         bool le = starts("\xff\xfe"), wide = le || starts("\xfe\xff");
         DocumentPreview result{wide ? (le ? "UTF-16 LE" : "UTF-16 BE") : "UTF-8", {""}};
-        bytes.remove_prefix(wide ? 2 : starts("\xef\xbb\xbf") ? 3 : 0);
+        bool bom = starts("\xef\xbb\xbf");
+        bytes.remove_prefix(wide ? 2 : bom ? 3 : 0);
+        const auto sample = bytes;
         // Only a sample boundary may split a scalar. Validate the entire
         // sample, even past the visible lines, before exposing any text.
         if (!wide && partial && !bytes.empty()) {
             size_t last = Utf8::previous(bytes, bytes.size());
             unsigned char c = bytes[last];
             size_t need = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc2 ? 2 : 1;
-            if (c <= 0xf4 && bytes.size() - last < need) bytes = bytes.substr(0, last);
+            if (c <= 0xf4 && bytes.size() - last < need) {
+                // A continuation already outside the scalar's legal range
+                // isn't a valid UTF-8 prefix, even at the sample boundary.
+                unsigned char next = last + 1 < bytes.size() ? bytes[last + 1] : 0;
+                if (!next || !((c == 0xe0 && next < 0xa0) || (c == 0xed && next >= 0xa0) ||
+                               (c == 0xf0 && next < 0x90) || (c == 0xf4 && next >= 0x90)))
+                    bytes = bytes.substr(0, last);
+            }
         }
         auto binary = [] { return DocumentPreview{"Binary data", {}}; };
-        if (!wide && !Utf8::valid(bytes)) return binary();
+        namespace Legacy = SzpontDesktop::LegacyText;
+        const Legacy::CodePage *page = nullptr;
+        if (!wide && !Utf8::valid(bytes)) {
+            if (bom) return binary();
+            bytes = sample; // A possible UTF-8 lead is a complete legacy byte.
+            bool windows = true, latin2 = true;
+            int preference = 0;
+            constexpr std::u32string_view polish = U"ĄĆĘŁŃÓŚŹŻąćęłńóśźż";
+            for (unsigned char byte : bytes) {
+                auto w = Legacy::windows1250.decode(byte), l = Legacy::iso88592.decode(byte);
+                windows &= w != 0;
+                latin2 &= l != 0;
+                if (!windows && !latin2) return binary();
+                // Polish letters rank the initial view only, never establish certainty.
+                if (w != l) preference += (polish.find(w) != polish.npos) - (polish.find(l) != polish.npos);
+            }
+            if (windows && latin2) {
+                if (choice == Encoding::Auto) choice = preference < 0 ? Encoding::Latin2 : Encoding::Windows;
+                result.alternative = choice == Encoding::Windows ? Encoding::Latin2 : Encoding::Windows;
+            } else choice = windows ? Encoding::Windows : Encoding::Latin2;
+            page = choice == Encoding::Windows ? &Legacy::windows1250 : &Legacy::iso88592;
+            result.format = name(choice);
+            if (result.alternative != Encoding::Auto) result.format += " ?";
+        }
         auto unit = [&](size_t i) -> unsigned {
             unsigned char a = bytes[i], b = bytes[i + 1];
             return le ? a + 256u * b : b + 256u * a;
@@ -984,7 +1023,8 @@ struct DocumentPreview {
         size_t line = 0;
         for (size_t i = 0; i < bytes.size();) {
             unsigned cp;
-            if (!wide) cp = StringUtils::decode_utf8(bytes, i);
+            if (page) cp = page->decode(bytes[i++]);
+            else if (!wide) cp = StringUtils::decode_utf8(bytes, i);
             else {
                 if (i + 2 > bytes.size()) {
                     if (partial) break;
@@ -999,6 +1039,7 @@ struct DocumentPreview {
                     i += 2;
                 } else if (cp >= 0xdc00 && cp <= 0xdfff) return binary();
             }
+            if (cp == '\f') cp = '\n';
             if (cp == '\r' || cp == '\n') {
                 if (!(cr && cp == '\n') && ++line < 12) result.lines.emplace_back();
                 cr = cp == '\r';
@@ -1007,8 +1048,20 @@ struct DocumentPreview {
             cr = false;
             if (cp == '\t') cp = ' ';
             if (cp < 32 || (cp >= 127 && cp < 160)) return binary();
-            if (line >= 12 || result.lines.back().size() >= 256) clipped = true;
+            // Keep one scalar of lookahead to detect a cluster spanning the limit.
+            if (line >= 12 || result.lines.back().size() > 256) clipped = true;
             else result.lines.back() += Utf8::encode(cp);
+        }
+        for (auto &text : result.lines) {
+            if (text.size() > 256) {
+                size_t end = 256;
+                while (end && !Utf8::grapheme_boundary(text, end)) --end;
+                text.resize(end);
+                clipped = true;
+            } else if (partial && !page && line < 12 && &text == &result.lines.back() && !text.empty()) {
+                // The unread suffix could extend the last Unicode cluster.
+                text.resize(Utf8::previous_grapheme(text, text.size()));
+            }
         }
         if (clipped) result.format += " …";
         return result;
@@ -1062,6 +1115,7 @@ struct PickerIO {
         bool open_after_collect{};
         bool replacing{};
         DocumentPreview preview;
+        DocumentPreview::Encoding encoding{DocumentPreview::Encoding::Auto};
 
         bool precedes(const PickerSnapshot::Row &a, const PickerSnapshot::Row &b) const {
             if (S_ISDIR(a.identity.type) != S_ISDIR(b.identity.type)) return S_ISDIR(a.identity.type);
@@ -1799,10 +1853,10 @@ struct PickerIO {
         if (!error) error = check_fd();
         ::close(input);
         if (generation != job.generation) return ECANCELED;
+        if (!error) job.preview = DocumentPreview::decode({sample, used}, id.size > static_cast<off_t>(used), job.encoding);
+        if (generation != job.generation) return ECANCELED;
         if (int changed = validate(job)) return changed;
-        if (error) return error;
-        job.preview = DocumentPreview::decode({sample, used}, id.size > static_cast<off_t>(used));
-        return 0;
+        return error;
     }
 
     static bool preview_recent(const RecentDocument &item, PickerSnapshot::Row &row) {
@@ -2129,6 +2183,7 @@ struct FilePicker::Content : Widget {
     std::string search_info;
     std::optional<Viewport> pending_view;
     std::shared_ptr<Switch> preview_toggle{std::make_shared<Switch>("Preview", true)};
+    std::shared_ptr<Button> preview_encoding{std::make_shared<Button>("")};
     std::optional<CollectedDocument> replacement, preview_target;
     DocumentPreview preview;
     uint64_t preview_generation{};
@@ -2139,6 +2194,7 @@ struct FilePicker::Content : Widget {
         preview_generation = 0;
         preview_target.reset();
         preview = {};
+        preview_encoding->set_visible(false);
         update();
     }
 
@@ -2152,7 +2208,7 @@ struct FilePicker::Content : Widget {
 
     // Previews borrow the scan mailbox only when idle. A real operation
     // always supersedes them and never waits for a preview to complete.
-    void sync_preview(bool recheck = false) {
+    void sync_preview(bool recheck = false, bool switch_encoding = false) {
         if (!io || busy || searching || filter_pending || !preview_toggle->is_checked()) return;
         const auto *row = selection ? &*selection : focus && focus->changed ? focus.get() :
             choices.empty() ? nullptr : files->marks_.count(files->selected_) ? focus.get() : choices.front().get();
@@ -2166,10 +2222,13 @@ struct FilePicker::Content : Widget {
         bool same = preview_target && preview_target->path == doc.path &&
             doc.approved.same_parent(preview_target->approved) &&
             doc.approved.file.same_revision(preview_target->approved.file);
-        if (same && (preview_generation == io->generation || (!preview.format.empty() && !recheck))) return;
-        if (!same) clear_preview();
+        auto encoding = same && switch_encoding ? preview.alternative : DocumentPreview::Encoding::Auto;
+        if (same && !switch_encoding &&
+            (preview_generation == io->generation || (!preview.format.empty() && !recheck))) return;
+        if (!same || switch_encoding) clear_preview();
         auto job = std::make_unique<PickerIO::Job>();
         job->action = Action::Preview;
+        job->encoding = encoding;
         job->target = doc.path;
         job->parent = doc.approved.parent;
         job->checked = doc.approved.file;
@@ -2367,6 +2426,11 @@ struct FilePicker::Content : Widget {
         collected->on_selected.connect([this](int) { update_collection_buttons(); });
         add_child(cancel);
         add_child(preview_toggle);
+        add_child(preview_encoding);
+        preview_encoding->set_visible(false);
+        preview_encoding->on_click.connect([this] {
+            if (preview.alternative != DocumentPreview::Encoding::Auto) sync_preview(false, true);
+        });
         preview_toggle->on_toggled.connect([this](bool enabled) {
             if (enabled) sync_preview();
             else clear_preview();
@@ -3499,12 +3563,17 @@ struct FilePicker::Content : Widget {
         if (job->action == Action::Preview) {
             if (preview_generation != job->generation || !preview_target) return;
             preview_generation = 0;
+            // The path may have been replaced while the decoded sample waited in the mailbox.
+            if (!job->error) job->error = PickerIO::validate(*job);
             if (job->conflict || job->error == EAGAIN || job->error == ENOENT) {
                 selection_conflict();
                 dirty = true;
                 if (showing_recent) project_current();
             } else if (job->error) preview = {PickerIO::document_error(job->error), {}};
             else if (!job->review_only) preview = std::move(job->preview);
+            bool ambiguous = preview.alternative != DocumentPreview::Encoding::Auto;
+            if (ambiguous) preview_encoding->set_text(std::string("Try ") + DocumentPreview::name(preview.alternative));
+            preview_encoding->set_visible(ambiguous);
             update();
             return;
         }
@@ -3772,6 +3841,8 @@ struct FilePicker::Content : Widget {
         direction->set_bounds({width() - gap - dir_width, sort_y, dir_width, row});
         places->set_bounds({gap, top, sidebar, preview_toggle->is_checked() ? list_height * 2 / 5 : list_height});
         preview_toggle->set_bounds({gap, height() - row - gap, ui_px(128), row});
+        preview_encoding->set_bounds({gap + ui_px(6), places->bounds().bottom() + ui_px(6) + ui_px(3) + 2 * ui_px(18),
+                                      sidebar - ui_px(12), ui_px(26)});
         files->set_bounds({sidebar + gap * 2, top, width() - sidebar - gap * 3, list_height});
         collected->set_bounds(files->bounds());
         cancel->set_bounds({width() - button * 2 - gap * 2, height() - row - gap, button, row});
@@ -3804,9 +3875,26 @@ struct FilePicker::Content : Widget {
                 const auto &id = preview_target->approved.file;
                 draw(preview_target->path.substr(preview_target->path.rfind('/') + 1));
                 draw((preview.format.empty() ? "Reading…" : preview.format) + " · " + std::to_string(id.size) + " B", true);
-                draw(id.object.filesystem ? "Revision " + std::to_string(id.object.changes) + " · #" +
-                     std::to_string(id.object.inode) : "Modified: " + std::to_string(id.modified.tv_sec), true);
-                for (const auto &text : preview.lines) draw(text);
+                if (preview_encoding->is_visible()) line.y = preview_encoding->bounds().bottom();
+                else draw(id.object.filesystem ? "Revision " + std::to_string(id.object.changes) + " · #" +
+                          std::to_string(id.object.inode) : "Modified: " + std::to_string(id.modified.tv_sec), true);
+                for (const auto &text : preview.lines) {
+                    if (line.bottom() > panel.bottom()) break;
+                    auto fits = [&](const std::string &s) {
+                        return painter.measure_text(s, theme.caption_font()).width <= line.width;
+                    };
+                    if (fits(text)) draw(text);
+                    else {
+                        size_t lo = 0, hi = text.size();
+                        while (lo < hi) {
+                            size_t mid = (lo + hi + 1) / 2;
+                            size_t end = Utf8::grapheme_ceil(text, mid);
+                            if (fits(text.substr(0, end) + "…")) lo = end;
+                            else hi = mid - 1;
+                        }
+                        draw(text.substr(0, lo) + "…");
+                    }
+                }
             }
             painter.pop_clip();
         }
