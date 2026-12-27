@@ -315,6 +315,7 @@ private:
     bool super_alone_{false};
     Time desktop_key_release_{};
     Time layer_key_release_{};
+    std::array<bool, 4> direction_held_{}; // XK_Left through XK_Down during a Super grab.
     Time direction_key_release_[4]{};
     Time workspace_key_release_[workspace_count]{};
     mutable std::unordered_map<std::string, Atom> atom_cache_;

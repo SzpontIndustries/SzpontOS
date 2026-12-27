@@ -91,7 +91,11 @@ Placement side_tile(int side, int row) {
     return side < 0 ? Placement::Left : Placement::Right;
 }
 
-Placement directional_placement(Placement current, KeySym key) {
+Placement directional_placement(Placement current, KeySym key, const std::array<bool, 4> &held) {
+    // An explicit diagonal wins over the previous tile, in either key order.
+    const int column = int(held[XK_Right - XK_Left]) - int(held[0]);
+    const int row = int(held[XK_Down - XK_Left]) - int(held[XK_Up - XK_Left]);
+    if (column && row) return side_tile(column, row);
     const auto tile = tile_edges(current);
     if (key == XK_Left || key == XK_Right)
         return side_tile(key == XK_Left ? -1 : 1, tile.y);
@@ -135,6 +139,19 @@ bool horizontal(Placement placement) {
 
 bool vertical(Placement placement) {
     return placement == Placement::Vertical || placement == Placement::Maximized;
+}
+
+Placement maximized_axes(bool x, bool y) {
+    if (x) return y ? Placement::Maximized : Placement::Horizontal;
+    return y ? Placement::Vertical : Placement::Floating;
+}
+
+Placement supported_placement(Placement placement, unsigned capabilities) {
+    if (horizontal(placement) || vertical(placement))
+        return maximized_axes(horizontal(placement) && (capabilities & CanMaxX),
+                              vertical(placement) && (capabilities & CanMaxY));
+    if (tile_edges(placement).x && !(capabilities & CanTile)) return Placement::Floating;
+    return placement;
 }
 
 unsigned geometry_mask(const ClientWindow &window, unsigned mask) {
@@ -508,21 +525,23 @@ void WindowManager::refresh_workareas(bool layout) {
         int left = base.x, right = base.right(), top = base.y, bottom = base.bottom();
         auto reserve = [&](const Strut &s) {
             // Inclusive ranges and depths are root-relative, including the built-in panel.
-            auto depth = [&](unsigned edge, int limit, int span, int start, int end) {
+            auto depth = [&](unsigned edge, int limit, int start, int end) {
                 const auto &v = s.values;
                 if (limit <= 0 || !v[edge] || v[edge] > unsigned(limit)) return 0;
                 if (s.partial) {
                     const uint32_t a = v[4 + edge * 2], b = v[5 + edge * 2];
-                    if (a > b || b >= unsigned(span) || a >= unsigned(end) || b < unsigned(start)) return 0;
+                    // After a mode shrink the dock may still report the old
+                    // endpoint. Reserve the part intersecting the new screen.
+                    if (a > b || a >= unsigned(end) || b < unsigned(start)) return 0;
                 }
                 return int(v[edge]);
             };
             // Reject an impossible depth before merging so it cannot cancel a valid dock.
             const int w = size_.width, h = size_.height;
-            left = std::max(left, depth(0, base.right() - ui_px(120), h, base.y, base.bottom()));
-            right = std::min(right, w - depth(1, w - base.x - ui_px(120), h, base.y, base.bottom()));
-            top = std::max(top, depth(2, base.bottom() - ui_px(80), w, base.x, base.right()));
-            bottom = std::min(bottom, h - depth(3, h - base.y - ui_px(80), w, base.x, base.right()));
+            left = std::max(left, depth(0, base.right() - ui_px(120), base.y, base.bottom()));
+            right = std::min(right, w - depth(1, w - base.x - ui_px(120), base.y, base.bottom()));
+            top = std::max(top, depth(2, base.bottom() - ui_px(80), base.x, base.right()));
+            bottom = std::min(bottom, h - depth(3, h - base.y - ui_px(80), base.x, base.right()));
         };
         for (const auto &[id, panel] : panels_)
             if (panel.desktop == UINT32_MAX || panel.desktop == i) reserve(panel.strut);
@@ -556,6 +575,16 @@ void WindowManager::refresh_workareas(bool layout) {
 }
 
 void WindowManager::refit_family(ClientWindow &root, bool layout) {
+    // Visibility and fullscreen temporarily mask actions. Only the underlying
+    // size capabilities determine which maximized axes can survive a refit.
+    if (horizontal(root.placement) || vertical(root.placement)) {
+        const auto placement = supported_placement(root.placement, capabilities(root));
+        if (placement != root.placement) {
+            root.placement = placement;
+            publish_state(root);
+            layout = true;
+        }
+    }
     // Always derive the fit from the saved floating rectangle. A temporary
     // reservation must not become the restore position after the dock exits.
     const auto bounds = restored_geometry(root);
@@ -821,7 +850,7 @@ unsigned WindowManager::capabilities(const ClientWindow &window) const {
     if (window.kind == WindowKind::Normal) {
         // A temporary strut or smaller RandR mode can leave only one legal
         // grid point. Keep the tile anchored until the workarea grows again.
-        if (!h.fixed()) mask |= CanTile;
+        if (!h.fixed() && !window.transient_for_id && !window.orphaned) mask |= CanTile;
         if (small.width != large.width) mask |= CanMaxX;
         if (small.height != large.height) mask |= CanMaxY;
         if (window.fullscreen || ((mask & CanMaximize) == CanMaximize && size_.width <= h.maximum.width &&
@@ -833,6 +862,9 @@ unsigned WindowManager::capabilities(const ClientWindow &window) const {
 
 void WindowManager::refresh_actions(ClientWindow &window) {
     unsigned mask = focus_target(&window) == &window ? capabilities(window) : 0;
+    // A sparse increment/aspect grid can make a client effectively fixed
+    // without equal min/max hints. Refits may retain its existing tile.
+    if (!(mask & CanResize)) mask &= ~CanTile;
     if (window.minimized) mask &= CanClose | CanChangeDesktop | CanLayer;
     if (window.fullscreen) mask &= CanFullscreen | CanMinimize | CanClose | CanChangeDesktop | CanLayer;
     if (window.actions_published && mask == window.actions) return;
@@ -1464,8 +1496,7 @@ void WindowManager::apply_state(ClientWindow &window, long action, const std::ve
     const bool x = update(horizontal(placement), horz);
     const bool y = update(vertical(placement), vert);
     if (x != horizontal(placement) || y != vertical(placement)) {
-        placement = x && y ? Placement::Maximized : x ? Placement::Horizontal :
-                    y ? Placement::Vertical : Placement::Floating;
+        placement = maximized_axes(x, y);
     }
     const bool fullscreen = update(window.fullscreen, full);
     const bool above = (allowed & CanLayer) && requested("_NET_WM_STATE_ABOVE");
@@ -1514,9 +1545,7 @@ void WindowManager::place(ClientWindow &window, Placement placement, bool fullsc
     fullscreen = fullscreen && (mask & CanFullscreen);
     const bool leaving_fullscreen = window.fullscreen && !fullscreen;
     if (drag_.window == &window) finish_drag(true);
-    const auto required = placement_action(placement);
-    if ((mask & required) != required) placement = Placement::Floating;
-    window.placement = placement;
+    window.placement = supported_placement(placement, mask);
     window.fullscreen = fullscreen;
     refresh_actions(window);
     configure(window, restored_geometry(window));
@@ -2589,6 +2618,7 @@ void WindowManager::begin_drag(ClientWindow &window, Point start, Point edges, u
     drag_ = {&window, window.geometry, window.saved, window.geometry, window.saved_extents, window.placement,
              start, edges, {}, button, keyboard};
     super_pressed_ = super_alone_ = false;
+    direction_held_.fill(false);
     // The initiating release may have gone to the client before our grab.
     if (!keyboard && button >= Button1 && button <= Button5) {
         Window root, child;
@@ -3216,9 +3246,11 @@ bool WindowManager::handle_event(const XEvent &event) {
             }
             if (key == XK_Super_L || key == XK_Super_R) {
                 if (event.type == KeyPress && !super_pressed_) {
+                    direction_held_.fill(false);
                     super_pressed_ = true;
                     super_alone_ = true;
                 } else if (event.type == KeyRelease && super_pressed_) {
+                    direction_held_.fill(false);
                     super_pressed_ = false;
                     if (super_alone_ && on_toggle_app_menu) on_toggle_app_menu();
                     super_alone_ = false;
@@ -3228,7 +3260,10 @@ bool WindowManager::handle_event(const XEvent &event) {
             if (event.type == KeyRelease) {
                 if (key == XK_d) desktop_key_release_ = event.xkey.time;
                 if (key == XK_t) layer_key_release_ = event.xkey.time;
-                if (key >= XK_Left && key <= XK_Down) direction_key_release_[key - XK_Left] = event.xkey.time;
+                if (key >= XK_Left && key <= XK_Down) {
+                    direction_held_[key - XK_Left] = false;
+                    direction_key_release_[key - XK_Left] = event.xkey.time;
+                }
                 if (key >= XK_1 && key <= XK_4) workspace_key_release_[key - XK_1] = event.xkey.time;
                 break;
             }
@@ -3254,10 +3289,14 @@ bool WindowManager::handle_event(const XEvent &event) {
                     if (!layer_key_release_ || event.xkey.time != layer_key_release_)
                         apply_state(*focused_, 2, {atom("_NET_WM_STATE_ABOVE")}, false);
                 }
-                else if (key >= XK_Left && key <= XK_Down && direction_key_release_[key - XK_Left] != event.xkey.time) {
+                else if (key >= XK_Left && key <= XK_Down) {
+                    const auto index = key - XK_Left;
+                    const bool repeat = direction_held_[index] || direction_key_release_[index] == event.xkey.time;
+                    direction_held_[index] = super_pressed_;
+                    if (repeat) return true;
                     if (focused_->fullscreen && key == XK_Down)
                         request_placement(*focused_, Placement::Floating);
-                    else request_placement(*focused_, directional_placement(focused_->placement, key));
+                    else request_placement(*focused_, directional_placement(focused_->placement, key, direction_held_));
                 }
                 return true;
             }
