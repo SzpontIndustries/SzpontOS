@@ -601,10 +601,16 @@ Result check_removal(Progress &progress, const Tree &tree, size_t index, const s
 }
 
 Result removal_checkpoint(TransferLog &, size_t remaining);
+void advance_copies(TransferLog &, const Entry &, file_version_t);
+using VersionKey = std::tuple<unsigned long, unsigned long, unsigned long, unsigned long>;
+VersionKey version_key(const file_version_t &v) {
+    return {v.filesystem, v.inode, v.generation, v.changes};
+}
+using UndoLinks = std::map<VersionKey, std::vector<Entry *>>;
 
 Result erase(Progress &progress, Tree &tree, const std::string &root, bool staged, const std::string &published = {},
              const file_version_t *directory = nullptr, bool contents_only = false, size_t *remaining = nullptr,
-             const file_version_t *published_parent = nullptr) {
+             const file_version_t *published_parent = nullptr, UndoLinks *undo_links = nullptr) {
     if (staged) progress.phase = Phase::Cleanup;
     Result result = ok();
     const auto folder = root.substr(0, root.find_last_of('/') + 1);
@@ -661,6 +667,23 @@ Result erase(Progress &progress, Tree &tree, const std::string &root, bool stage
             if (!staged) break;
             continue;
         }
+        if (S_ISREG(e.st.st_mode) && e.st.st_nlink > 1) {
+            if (staged && progress.log) advance_copies(*progress.log, e, v);
+            if (undo_links) {
+                // The guarded unlink accounts for exactly one change on
+                // every surviving name, including earlier undo receipts.
+                auto group = undo_links->extract(version_key(v));
+                if (!group.empty()) {
+                    auto &aliases = group.mapped();
+                    aliases.erase(std::remove(aliases.begin(), aliases.end(), &e), aliases.end());
+                    if (!aliases.empty()) {
+                        for (auto *alias : aliases) ++alias->source.changes;
+                        group.key() = version_key(aliases.front()->source);
+                        undo_links->insert(std::move(group));
+                    }
+                }
+            }
+        }
         if (!staged) {
             if (remaining) *remaining = i;
             ++progress.entries;
@@ -678,7 +701,7 @@ Result erase(Progress &progress, Tree &tree, const std::string &root, bool stage
             ++parent.changes;
             // Both backends bump the inode version when a hard link goes away.
             if (staged && e.staged_owner != i) ++v.changes;
-            if (!staged && S_ISREG(e.st.st_mode) && e.st.st_nlink > 1)
+            if (!staged && !undo_links && S_ISREG(e.st.st_mode) && e.st.st_nlink > 1)
                 for (size_t j = 0; j < i; ++j)
                     if (same(tree[j].source, v)) ++tree[j].source.changes;
         }
@@ -737,34 +760,7 @@ Result stage_entry(Progress &p, Tree &tree, size_t i, const std::string &src,
 }
 
 Result stage_file(Progress &progress, Tree &tree, size_t i, const std::string &src,
-                  const std::string &tmp, const std::string &dst) {
-    auto &e = tree[i];
-    if (e.first == i || (progress.log && !pending_document(*progress.log).empty()))
-        return stage_entry(progress, tree, i, src, tmp, dst);
-    auto &first = tree[e.first];
-    const auto from = tmp + first.suffix;
-    auto r = check(src, e.source);
-    if (r.ok) r = check(from, first.staged);
-    if (!r.ok) return r;
-    if (progress.cancelled()) return cancelled();
-    if (progress.log) {
-        r = stage_mutation(*progress.log, i, 0, e.first);
-        if (!r.ok) return r;
-    }
-    if (retry([&] { return link(from.c_str(), dst.c_str()); })) {
-        const int error = errno;
-        // VFS returns EPERM when the volume has no link operation.
-        if (error == EOPNOTSUPP || error == ENOSYS || error == EPERM || error == EXDEV || error == EMLINK)
-            return stage_entry(progress, tree, i, src, tmp, dst);
-        return fail(error, "create hard link");
-    }
-    // Only bind a successfully created name. Reverse cleanup visits the
-    // shared version owner last, even when staging stops between aliases.
-    e.staged_owner = e.first;
-    ++first.staged.changes;
-    progress.bytes += payload(e);
-    return check(dst, first.staged);
-}
+                  const std::string &tmp, const std::string &dst);
 
 Result stage(Progress &progress, Tree &tree, const std::string &src, const std::string &tmp, size_t ready,
              size_t finalized = 0) {
@@ -793,7 +789,7 @@ Result stage(Progress &progress, Tree &tree, const std::string &src, const std::
         if (!r.ok) return r;
         ++progress.entries;
         progress.bytes += e.link.size();
-        if (progress.log && tree.size() > 1) {
+        if (progress.log && (tree.size() > 1 || (S_ISREG(e.st.st_mode) && e.st.st_nlink > 1))) {
             r = staged_prefix(*progress.log, tree, tmp, i + 1);
             if (!r.ok) return r;
         }
@@ -872,6 +868,9 @@ struct TransferPlan {
 namespace { struct UndoJournal; }
 
 struct TransferLog {
+    using CopyKey = std::pair<unsigned long, VersionKey>;
+    struct Copy { Entry *entry; std::string path; };
+    std::map<CopyKey, std::vector<Copy>> copies;
     struct Item {
         Source source;
         std::string target;
@@ -897,6 +896,70 @@ Result before_publish(TransferLog &log, const Tree &tree, const std::string &dst
                       const std::string &temporary, Naming naming);
 Result published_step(TransferLog &log, bool renamed);
 Result awaiting_sync(TransferLog &log);
+
+// Only confirmed publications enter this index. Staging trees keep local
+// owners so rollback never traverses into a previously published tree.
+void advance_copies(TransferLog &log, const Entry &e, file_version_t before) {
+    auto it = log.copies.find({before.filesystem, version_key(e.source)});
+    if (it == log.copies.end()) return;
+    for (auto &copy : it->second)
+        if (same(copy.entry->staged, before)) ++copy.entry->staged.changes;
+}
+
+Result stage_file(Progress &p, Tree &tree, size_t i, const std::string &src,
+                  const std::string &tmp, const std::string &dst) {
+    auto &e = tree[i];
+    auto &first = tree[e.first];
+    const bool external = e.first == i;
+    std::string from;
+    file_version_t before = first.staged;
+    if (p.log && !pending_document(*p.log).empty()) return stage_entry(p, tree, i, src, tmp, dst);
+    if (external) {
+        if (!p.log || e.st.st_nlink < 2) return stage_entry(p, tree, i, src, tmp, dst);
+        auto &log = *p.log;
+        auto fs = log.current->plan->destination_parent.version.filesystem;
+        auto it = log.copies.find({fs, version_key(e.source)});
+        if (it == log.copies.end()) return stage_entry(p, tree, i, src, tmp, dst);
+        const auto &copy = it->second.front();
+        from = copy.path;
+        before = copy.entry->staged;
+        if (same_object(before, e.source)) return fail(EAGAIN, "unsafe hard link target");
+    } else from = tmp + first.suffix;
+    auto r = check(src, e.source);
+    if (r.ok) r = check(from, before);
+    if (!r.ok) return r;
+    if (p.cancelled()) return cancelled();
+    if (p.log) {
+        auto &s = *p.log->step;
+        if (external) {
+            s.temporary = tmp;
+            p.log->current->plan->tree[s.index + i].staged = before;
+        }
+        r = stage_mutation(*p.log, i, 0, e.first);
+        if (!r.ok) return r;
+    }
+    if (retry([&] { return link(from.c_str(), dst.c_str()); })) {
+        const int error = errno;
+        if (p.log) {
+            auto &s = *p.log->step;
+            s.mutation = s.alias_owner = 0;
+            if (external) p.log->current->plan->tree[s.index + i].staged = {};
+            if (!i) s.temporary.clear();
+            r = checkpoint(*p.log);
+            if (!r.ok) return r;
+        }
+        if (error == EOPNOTSUPP || error == ENOSYS || error == EPERM || error == EXDEV || error == EMLINK)
+            return stage_entry(p, tree, i, src, tmp, dst);
+        return fail(error, "create hard link");
+    }
+    e.staged_owner = e.first;
+    first.staged = before;
+    ++first.staged.changes;
+    if (p.log) advance_copies(*p.log, e, before);
+    p.bytes += payload(e);
+    r = check(dst, first.staged);
+    return r.ok ? check(from, first.staged) : r;
+}
 bool comparison_reserved(TransferLog &log, const std::string &destination);
 Result check_comparison_fence(TransferLog &log, const std::string &destination);
 
@@ -984,17 +1047,16 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
     size_t live_bytes = 0, reclaim = 0;
     std::map<std::pair<unsigned long, unsigned long>, size_t> replaced_links;
     bool shortage = false;
+    std::set<VersionKey> files;
     for (const auto &step : plan.steps) {
         if (step.done || step.skipped || step.folder.filesystem) continue;
-        // Hard links are preserved only within one staging tree. The staged
-        // inode becomes the published inode; an old target still occupies its
-        // blocks until rename. Allow one extra block for the temporary name.
-        std::set<std::pair<unsigned long, unsigned long>> files;
+        if (!p.log || moving) files.clear();
         for (size_t i = step.index; i < step.end; ++i) {
             if (p.stop) return cancelled();
             const auto &e = plan.tree[i];
             if (S_ISREG(e.st.st_mode) && e.st.st_nlink > 1 &&
-                !files.emplace(e.source.filesystem, e.source.inode).second) continue;
+                (!files.insert(version_key(e.source)).second ||
+                 (p.log && p.log->copies.count({parent.version.filesystem, version_key(e.source)})))) continue;
             if (i - step.index < step.ready + !step.scratch.empty()) continue;
             ++live_nodes;
             size_t n = payload(e);
@@ -1034,7 +1096,7 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
         c.blocks = std::max(c.blocks, estimated - std::min(estimated, reclaim / unit));
         if (step.ready < step.end - step.index && step.replace.filesystem &&
             ++replaced_links[{step.replace.filesystem, step.replace.inode}] == step.target_links) {
-            --live_nodes;
+            if (live_nodes) --live_nodes;
             add(reclaim, step.reclaim_sectors > SIZE_MAX / 512 ? SIZE_MAX : step.reclaim_sectors * 512);
         }
     }
@@ -1349,6 +1411,17 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
             }
             r = validate(progress, tree, src, false);
             if (r.ok) r = validate(progress, tree, tmp, true);
+            if (r.ok && progress.log) {
+                for (auto &e : tree) {
+                    if (!S_ISREG(e.st.st_mode) || e.st.st_nlink < 2) continue;
+                    auto &copies = progress.log->copies;
+                    auto it = copies.find({expected.directory.filesystem, version_key(e.source)});
+                    if (it == copies.end()) continue;
+                    const auto &anchor = it->second.front();
+                    r = check(anchor.path, anchor.entry->staged);
+                    if (!r.ok) break;
+                }
+            }
             if (r.ok && expected.replace.filesystem) r = check(dst, expected.replace);
             if (!r.ok) break;
             if (!progress.commit()) { r = cancelled(); break; }
@@ -1404,6 +1477,7 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
         if (cleanup.ok && step && !progress.log->error && !step->temporary.empty()) {
             step->temporary.clear();
             step->published_name.clear();
+            step->mutation = step->alias_owner = step->initial_mode = 0;
             step->ready = 0;
             step->finalized = 0;
             for (size_t i = step->index; i < step->end; ++i) {
@@ -2466,8 +2540,13 @@ Result validate_group(Progress &progress, Request &request, std::set<std::string
             unavailable.emplace(path, errno);
             continue;
         }
-        if (!v.filesystem || !identities.emplace(v.filesystem, v.inode, v.generation).second)
-            return fail(EINVAL, "invalid or repeated source");
+        if (!v.filesystem) return fail(EINVAL, "invalid source");
+        if (!identities.emplace(v.filesystem, v.inode, v.generation).second) {
+            struct stat st{};
+            if ((request.operation != Operation::Copy && request.operation != Operation::Duplicate) ||
+                lstat(path.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_nlink < 2)
+                return fail(EINVAL, "repeated source");
+        }
         if (!request.resume.empty()) {
             result = check(path, v);
             if (!result.ok) { result.detail += ": " + path; return result; }
@@ -2691,6 +2770,49 @@ Result prepare_transfer(Progress &p, const Request &request, const Source &sourc
     return ok();
 }
 
+// A resumed conflict can be skipped before publish_copy gets a chance to
+// clean up. Remove only the journaled prefix, using its local owner indices.
+Result abandon_stage(Progress &p, TransferLog &log, TransferPlan &plan, TransferPlan::Step &s) {
+    if (s.done || !s.ready) return ok();
+    const auto &folder = s.index ? plan.tree[plan.tree[s.index].parent].staged : plan.destination_parent.version;
+    Source parent;
+    auto r = pin_parent(s.temporary, parent, folder);
+    if (!r.ok) return r;
+    Tree tree;
+    for (size_t i = 0; i < s.ready; ++i) {
+        auto &e = tree.emplace_back(plan.tree[s.index + i]);
+        e.suffix.erase(0, plan.tree[s.index].suffix.size());
+        e.merged_suffix.clear();
+        e.parent = i ? e.parent - s.index : 0;
+        e.staged_owner -= s.index;
+    }
+    r = validate(p, tree, s.temporary, true);
+    if (!r.ok) return r;
+    if (!s.scratch.empty()) {
+        auto &scratch = plan.tree[s.index + s.ready].staged;
+        if (szpont_publish_tree(s.scratch.c_str(), nullptr, &scratch, nullptr, 0))
+            return fail(errno, "remove temporary document");
+        scratch = {};
+        s.scratch.clear();
+    }
+    auto *previous = p.log;
+    p.log = &log;
+    r = erase(p, tree, s.temporary, true);
+    p.log = previous;
+    if (r.ok) r = sync_folder(parent.path, folder);
+    if (!r.ok) { r.cleanup_failed = true; return r; }
+    for (size_t i = s.index; i < s.index + s.ready; ++i) {
+        auto &e = plan.tree[i];
+        e.staged = {};
+        e.staged_owner = i;
+        e.merged_suffix.clear();
+    }
+    s.temporary.clear();
+    s.published_name.clear();
+    s.ready = s.finalized = 0;
+    return checkpoint(log);
+}
+
 Result execute_transfer(Progress &p, const Request &request, const Source &source, const std::string &target,
                         TransferPlan &plan) {
     const bool moving = request.operation == Operation::Move;
@@ -2713,6 +2835,10 @@ Result execute_transfer(Progress &p, const Request &request, const Source &sourc
             p.entries = entries;
             p.bytes = bytes;
             r = resolve_target(p, request, child, dst, false, step, plan.source_parent.version, merge, true);
+            if (r.skipped && p.log) {
+                auto cleaned = abandon_stage(p, *p.log, plan, step);
+                if (!cleaned.ok) return cleaned;
+            }
             if (!r.ok || r.skipped) return r;
             if (p.log) {
                 r = checkpoint(*p.log);
@@ -2938,6 +3064,10 @@ Result run_transfer_item(Progress &p, const Request &request, const Source &sour
                         r = resolve_target(p, request, {source.path + entry.suffix, entry.source}, dst,
                                            protect_target, step, plan->source_parent.version, step.index ? &cursor : nullptr, true);
                         step.review_target = false;
+                        if (r.skipped && p.log) {
+                            auto cleaned = abandon_stage(p, *p.log, *plan, step);
+                            if (!cleaned.ok) return cleaned;
+                        }
                         if (r.skipped && !step.index) return r;
                         step.skipped = r.skipped;
                     }
@@ -2969,7 +3099,7 @@ Result run_transfer_item(Progress &p, const Request &request, const Source &sour
     return r;
 }
 
-Result undo_one(Progress &p, Receipt &item) {
+Result undo_one(Progress &p, Receipt &item, UndoLinks &links) {
     if (item.container) {
         if (!item.container->recreated.filesystem) return fail(EAGAIN, "original folder not restored");
         item.original_parent = item.container->recreated;
@@ -3006,7 +3136,8 @@ Result undo_one(Progress &p, Receipt &item) {
     p.total_entries = item.tree.size();
     for (const auto &e : item.tree) p.total_bytes += payload(e);
     size_t remaining = item.tree.size();
-    r = erase(p, item.tree, item.published, false, item.original, &parent.version, false, &remaining, &item.original_parent);
+    r = erase(p, item.tree, item.published, false, item.original, &parent.version, false, &remaining,
+              &item.original_parent, item.original.empty() ? &links : nullptr);
     // erase updates parent and hard-link versions as it consumes the suffix.
     // A retry must never revisit names that have already been removed.
     item.tree.resize(remaining);
@@ -3019,6 +3150,10 @@ Result undo_one(Progress &p, Receipt &item) {
 
 Result undo_group(Progress &p, const Receipts &items) {
     Result summary = ok();
+    UndoLinks links;
+    for (auto &item : items) if (item->original.empty())
+        for (auto &e : item->tree) if (S_ISREG(e.st.st_mode) && e.st.st_nlink > 1)
+            links[version_key(e.source)].push_back(&e);
     size_t done = 0, uncertain = 0;
     for (auto it = items.rbegin(); it != items.rend(); ++it) {
         p.gate = Gate::Open;
@@ -3029,7 +3164,7 @@ Result undo_group(Progress &p, const Receipts &items) {
         ++p.item;
         p.entries = p.bytes = p.total_bytes = p.total_entries = 0;
         p.phase = Phase::Verifying;
-        auto r = undo_one(p, **it);
+        auto r = undo_one(p, **it, links);
         summary.published |= r.published || r.partial;
         summary.cleanup_failed |= r.cleanup_failed;
         summary.sync_failed |= r.sync_failed;
@@ -3167,8 +3302,8 @@ Result transfer_group(Progress &p, Request &request) {
             continue;
         }
         summary.published |= r.published;
-        // A later namesake must not replace a document moved earlier in this batch.
-        if (moving && r.published) paths.insert(item.destination);
+        // A later namesake must not replace an earlier publication or link owner.
+        if (r.published) paths.insert(item.destination);
         summary.source_retained |= r.source_retained;
         summary.sync_failed |= r.sync_failed;
         if (duplicating && r.published) summary.selection.push_back({prefix + r.published_name, r.created});

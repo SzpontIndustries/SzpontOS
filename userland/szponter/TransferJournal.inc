@@ -21,6 +21,18 @@ std::string branch_path(const LogItem &item, const LogStep &step) {
     return path;
 }
 
+void index_copies(TransferLog &log, LogItem &item, const LogStep &s) {
+    if (log.operation == Operation::Move || item.skipped || !s.done || s.temporary.empty()) return;
+    auto &tree = item.plan->tree;
+    const auto root = branch_path(item, s);
+    for (size_t i = s.index; i < s.end; ++i) {
+        auto &e = tree[i];
+        if (!S_ISREG(e.st.st_mode) || e.st.st_nlink < 2 || same_object(e.source, e.staged)) continue;
+        auto &copies = log.copies[{e.staged.filesystem, version_key(e.source)}];
+        copies.push_back({&e, root + e.suffix.substr(tree[s.index].suffix.size())});
+    }
+}
+
 bool archive_transfer(Archive &a, TransferLog &log) {
     size_t count = log.items.size(), batch = log.batch;
     unsigned op = static_cast<unsigned>(log.operation);
@@ -89,11 +101,15 @@ bool archive_transfer(Archive &a, TransferLog &log) {
                 !a.number(s.initial_mode) || !a.number(review) || review > 1)) return false;
             s.review_target = review;
             if (s.mutation) {
-                if (s.mutation <= next || s.mutation > s.end || !s.ready || !s.scratch.empty() ||
+                if (s.mutation <= next || s.mutation > s.end || s.temporary.empty() || !s.scratch.empty() ||
                     state != PublicationState::Before) return false;
                 const auto &entry = p.tree[s.mutation - 1];
                 if (s.alias_owner) {
-                    if (s.mutation != next + s.ready + 1 || s.alias_owner <= next || s.alias_owner >= s.mutation ||
+                    // A self-owner denotes a link from an earlier confirmed
+                    // branch. Its pre-link version is stored in the entry.
+                    if (s.alias_owner == s.mutation && (log.operation == Operation::Move || !entry.staged.filesystem ||
+                        same_object(entry.staged, entry.source) || entry.st.st_nlink < 2)) return false;
+                    if (s.mutation != next + s.ready + 1 || s.alias_owner <= next || s.alias_owner > s.mutation ||
                         !S_ISREG(entry.st.st_mode) || !same(entry.source, p.tree[s.alias_owner - 1].source)) return false;
                 } else if (s.ready != s.end - next || !S_ISDIR(entry.st.st_mode) || !S_ISDIR(s.initial_mode) ||
                            s.mutation > s.end - s.finalized) return false;
@@ -256,7 +272,9 @@ Result published_step(TransferLog &log, bool renamed) {
     log.step->sync_failed = false;
     log.step->done = true;
     if (renamed) log.current->removing = true;
-    return checkpoint(log);
+    auto r = checkpoint(log);
+    if (r.ok) index_copies(log, *log.current, *log.step);
+    return r;
 }
 
 Result removal_checkpoint(TransferLog &log, size_t remaining) {
@@ -348,6 +366,45 @@ Result remaining_source(Progress &p, LogItem &item, Tree &tree) {
     return r;
 }
 
+// link() advances the versions of already published names too. Resolve the
+// one outstanding intent before checking any of those older snapshots.
+Result reconcile_links(TransferLog &log) {
+    log.copies.clear();
+    for (auto &item : log.items)
+        for (auto &s : item.plan->steps) index_copies(log, item, s);
+    for (auto &item : log.items) for (auto &s : item.plan->steps) {
+        if (!s.alias_owner) continue;
+        auto &tree = item.plan->tree;
+        auto &entry = tree[s.mutation - 1];
+        const auto owner = s.alias_owner - 1;
+        const auto before = tree[owner].staged;
+        if (s.alias_owner == s.mutation) {
+            auto it = log.copies.find({item.plan->destination_parent.version.filesystem, version_key(entry.source)});
+            if (it == log.copies.end() || !same(it->second.front().entry->staged, before))
+                return fail(EAGAIN, "missing confirmed hard link owner");
+        }
+        auto path = s.temporary + entry.suffix.substr(tree[s.index].suffix.size());
+        file_version_t actual{};
+        if (!retry([&] { return szpont_lversion(path.c_str(), &actual); })) {
+            auto expected = before;
+            ++expected.changes;
+            if (!same(actual, expected)) return fail(EAGAIN, "staged hard link changed");
+            advance_copies(log, entry, before);
+            for (size_t i = s.index; i < s.index + s.ready; ++i)
+                if (tree[i].staged_owner == owner) tree[i].staged = expected;
+            entry.staged = expected;
+            entry.staged_owner = owner;
+            if (s.ready) ++tree[entry.parent].staged.changes;
+            const auto &folder = s.ready || s.index ? tree[entry.parent].staged : item.plan->destination_parent.version;
+            auto r = sync_folder(parent_of(path), folder);
+            if (!r.ok) return r;
+            ++s.ready;
+        } else if (errno != ENOENT) return fail(errno, "inspect staged hard link");
+        s.mutation = s.alias_owner = 0;
+    }
+    return ok();
+}
+
 Result reconcile_staging(Progress &p, TransferPlan &plan, LogStep &s) {
     const auto &root = plan.tree[s.index];
     auto path_of = [&](const Entry &e) { return s.temporary + e.suffix.substr(root.suffix.size()); };
@@ -355,20 +412,7 @@ Result reconcile_staging(Progress &p, TransferPlan &plan, LogStep &s) {
         auto &entry = plan.tree[s.mutation - 1];
         auto path = path_of(entry);
         file_version_t actual{};
-        if (s.alias_owner) {
-            if (!retry([&] { return szpont_lversion(path.c_str(), &actual); })) {
-                const auto owner = s.alias_owner - 1;
-                auto expected = plan.tree[owner].staged;
-                ++expected.changes;
-                if (!same(actual, expected)) return fail(EAGAIN, "staged hard link changed");
-                for (size_t i = s.index; i < s.index + s.ready; ++i)
-                    if (plan.tree[i].staged_owner == owner) plan.tree[i].staged = expected;
-                entry.staged = expected;
-                entry.staged_owner = owner;
-                ++plan.tree[entry.parent].staged.changes;
-                ++s.ready;
-            } else if (errno != ENOENT) return fail(errno, "inspect staged hard link");
-        } else {
+        {
             struct stat st{};
             const auto epoch = szpont_tree_epoch();
             if (retry([&] { return szpont_lversion(path.c_str(), &actual); }) ||
@@ -656,6 +700,7 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
     auto r = ok();
     if (recovering) {
         r = guard_boot(log, false);
+        if (r.ok) r = reconcile_links(log);
         if (!r.ok) return recovery_report(log, std::move(r));
         for (auto &item : log.items) {
             if (item.skipped) continue;
@@ -668,8 +713,16 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
                 return fail(EAGAIN, "Partial source removal; resume before undo");
         }
         if (inspect && pending()) return recovery_report(log, ok());
+        // Reconciliation may have confirmed an ambiguous rename.
+        log.copies.clear();
+        for (auto &item : log.items)
+            for (auto &s : item.plan->steps) index_copies(log, item, s);
         if (rollback || !pending()) {
             if (!p.commit()) return cancelled();
+            if (rollback) for (auto &item : log.items) for (auto &s : item.plan->steps) {
+                r = abandon_stage(p, log, *item.plan, s);
+                if (!r.ok) return r;
+            }
             auto id = log.id;
             r = promote(log, false);
             if (!r.ok) return r;
