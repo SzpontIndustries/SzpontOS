@@ -15,7 +15,7 @@
 
 /* VFS resolution and tree_op have narrower limits than libc PATH_MAX. */
 enum { PATH_CAP = 256, NAME_CAP = 128, MAX_DEPTH = 64 };
-static bool recursive, force, interactive, verbose, directories, durable;
+static bool recursive, force, interactive, verbose, directories, durable, trash;
 
 typedef struct entry {
     struct entry *parent, *next;
@@ -302,6 +302,8 @@ static int remove_tree(entry_t *root) {
     return status;
 }
 
+#include "rm_trash.h"
+
 static int remove_operand(const char *arg) {
     entry_t parent = {0}, root = {.parent = &parent};
     if (!*arg) return force ? 0 : report("remove", arg, ENOENT);
@@ -330,6 +332,7 @@ static int remove_operand(const char *arg) {
     if (!error) error = verify(&parent);
     if (error) return report("inspect", arg, error);
     if (trailing && !root.directory) return report("remove", arg, ENOTDIR);
+    if (trash) return trash_operand(&root);
     if (root.directory && !recursive && !directories) return report("remove", arg, EISDIR);
     return remove_tree(&root);
 }
@@ -351,6 +354,10 @@ int main(int argc, char **argv) {
             durable = true;
             continue;
         }
+        if (!strcmp(arg, "--trash")) {
+            trash = true;
+            continue;
+        }
         const char *flags = arg + 1;
         if (!strcmp(arg, "--recursive")) flags = "r";
         else if (!strcmp(arg, "--force")) flags = "f";
@@ -365,7 +372,7 @@ int main(int argc, char **argv) {
             case 'f': force = true; interactive = false; break;
             case 'i': interactive = true; force = false; break;
             default:
-                fprintf(stderr, "rm: invalid option '%s'\nUsage: rm [-fiRrdv] [--fsync] [--] file...\n", arg);
+                fprintf(stderr, "rm: invalid option '%s'\nUsage: rm [-fiRrdv] [--fsync] [--trash] [--] file...\n", arg);
                 return 1;
             }
         }
