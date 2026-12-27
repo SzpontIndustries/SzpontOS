@@ -34,6 +34,11 @@ static vfs_ops_t g_tmpfs_file_ops;
 static vfs_ops_t g_tmpfs_dir_ops;
 static vfs_ops_t g_tmpfs_symlink_ops;
 static uint32_t g_tmpfs_next_inode = 10000;
+/* Serialize changes to published parent links before locking any nodes.
+ * Fresh children are initialized under their parent's lock before lookup
+ * can expose them. An attached child keeps its parent nonempty, so a walk
+ * under this lock needs neither ancestor locks nor extra references. */
+static spinlock_t g_tmpfs_topology = SPINLOCK_INIT;
 
 static tmpfs_node_t *tmpfs_inode(tmpfs_node_t *entry) {
     return entry->alias ? entry->alias : entry;
@@ -107,7 +112,7 @@ static tmpfs_node_t *tmpfs_alloc_node(const char *name, uint32_t flags, mode_t m
     tnode->node.flags = flags;
     tnode->node.inode = __atomic_fetch_add(&g_tmpfs_next_inode, 1, __ATOMIC_RELAXED);
     tnode->version = (file_version_t){0, tnode->node.inode, vfs_unique_id(), 0};
-    tnode->node.nlink = 1;
+    tnode->node.nlink = flags == VFS_TYPE_DIRECTORY ? 2 : 1;
     rtc_get_timespec(&tnode->times.ctime);
     tnode->times.atime = tnode->times.mtime = tnode->times.ctime;
     tnode->node.length = 0;
@@ -245,7 +250,7 @@ static struct vfs_dirent *tmpfs_dir_readdir(vfs_node_t *node, uint32_t index) {
 
 static vfs_node_t *tmpfs_dir_finddir(vfs_node_t *node, const char *name) {
     tmpfs_node_t *tnode = (tmpfs_node_t *)node;
-    if (!tnode || !name || !tnode->children)
+    if (!tnode || !name)
         return NULL;
 
     spinlock_acquire(&tnode->lock);
@@ -302,6 +307,7 @@ static int tmpfs_add_child(tmpfs_node_t *parent, tmpfs_node_t *child) {
         return error;
     }
     child->version.filesystem = parent->version.filesystem;
+    if (child->node.flags == VFS_TYPE_DIRECTORY) parent->node.nlink++;
     tmpfs_modified(parent);
     parent->children[parent->child_count++] = child;
     child->parent = parent;
@@ -462,70 +468,70 @@ static ssize_t tmpfs_readlink(vfs_node_t *node, char *buf, size_t bufsiz) {
     return (ssize_t)len;
 }
 
-static int tmpfs_dir_unlink(vfs_node_t *parent, const char *name) {
+static size_t tmpfs_child_index_locked(tmpfs_node_t *parent, const char *name) {
+    for (size_t i = 0; i < parent->child_count; ++i)
+        if (!strcmp(parent->children[i]->node.name, name)) return i;
+    return parent->child_count;
+}
+
+static void tmpfs_erase_slot_locked(tmpfs_node_t *parent, size_t index) {
+    for (size_t i = index; i + 1 < parent->child_count; ++i)
+        parent->children[i] = parent->children[i + 1];
+    parent->children[--parent->child_count] = NULL;
+}
+
+/* Parent and underlying inode are locked. Drop the entry reference only
+ * after unlocking; open descriptions and other aliases keep the inode. */
+static void tmpfs_drop_link_locked(tmpfs_node_t *entry) {
+    tmpfs_node_t *inode = tmpfs_inode(entry);
+    if (inode->node.flags == VFS_TYPE_DIRECTORY) {
+        entry->parent->node.nlink--;
+        inode->node.nlink = 0;
+    } else {
+        inode->node.nlink--;
+    }
+    entry->parent = NULL;
+    tmpfs_changed(inode);
+}
+
+static int tmpfs_remove(vfs_node_t *parent, const char *name, bool directory) {
     tmpfs_node_t *pnode = (tmpfs_node_t *)parent;
-    if (!pnode || !name)
-        return -1;
+    if (!pnode || !name) return -22;
 
+    spinlock_acquire(&g_tmpfs_topology);
     spinlock_acquire(&pnode->lock);
-    for (size_t i = 0; i < pnode->child_count; i++) {
-        if (strcmp(pnode->children[i]->node.name, name) == 0) {
-            tmpfs_node_t *victim = pnode->children[i];
-
-            for (size_t j = i; j < pnode->child_count - 1; j++) {
-                pnode->children[j] = pnode->children[j + 1];
-            }
+    size_t index = tmpfs_child_index_locked(pnode, name);
+    int result = -2;
+    tmpfs_node_t *victim = NULL;
+    if (index < pnode->child_count) {
+        tmpfs_node_t *entry = pnode->children[index];
+        tmpfs_node_t *inode = tmpfs_inode(entry);
+        spinlock_acquire(&inode->lock);
+        if (directory != (inode->node.flags == VFS_TYPE_DIRECTORY)) {
+            result = directory ? -20 : -21;
+        } else if (directory && inode->child_count) {
+            result = -39;
+        } else {
+            tmpfs_drop_link_locked(entry);
+            tmpfs_erase_slot_locked(pnode, index);
             tmpfs_modified(pnode);
-            pnode->child_count--;
-            victim->parent = NULL;
-            tmpfs_node_t *inode = tmpfs_inode(victim);
-            if (inode->node.flags == VFS_TYPE_FILE) {
-                spinlock_acquire(&inode->lock);
-                inode->node.nlink--;
-                tmpfs_changed(inode);
-                spinlock_release(&inode->lock);
-            } else victim->node.nlink = 0;
-            spinlock_release(&pnode->lock);
-            tmpfs_release(&victim->node);
-            return 0;
+            victim = entry;
+            result = 0;
         }
+        spinlock_release(&inode->lock);
     }
     spinlock_release(&pnode->lock);
-    return -2; /* ENOENT */
+    spinlock_release(&g_tmpfs_topology);
+    if (victim) tmpfs_release(&victim->node);
+    return result;
+}
+
+static int tmpfs_dir_unlink(vfs_node_t *parent, const char *name) {
+    return tmpfs_remove(parent, name, false);
 }
 
 static int tmpfs_dir_rmdir(vfs_node_t *parent, const char *name) {
-    tmpfs_node_t *pnode = (tmpfs_node_t *)parent;
-    if (!pnode || !name)
-        return -1;
-
-    spinlock_acquire(&pnode->lock);
-    for (size_t i = 0; i < pnode->child_count; i++) {
-        if (strcmp(pnode->children[i]->node.name, name) == 0) {
-            tmpfs_node_t *victim = pnode->children[i];
-            if (victim->node.flags != VFS_TYPE_DIRECTORY) {
-                spinlock_release(&pnode->lock);
-                return -1; /* ENOTDIR */
-            }
-            if (victim->child_count > 0) {
-                spinlock_release(&pnode->lock);
-                return -1; /* ENOTEMPTY */
-            }
-
-            for (size_t j = i; j < pnode->child_count - 1; j++) {
-                pnode->children[j] = pnode->children[j + 1];
-            }
-            tmpfs_modified(pnode);
-            pnode->child_count--;
-            victim->parent = NULL;
-            victim->node.nlink = 0;
-            spinlock_release(&pnode->lock);
-            tmpfs_release(&victim->node);
-            return 0;
-        }
-    }
-    spinlock_release(&pnode->lock);
-    return -1; /* ENOENT */
+    return tmpfs_remove(parent, name, true);
 }
 
 static int tmpfs_dir_publish(vfs_node_t *old_parent, const char *old_name, vfs_node_t *new_parent,
@@ -533,34 +539,28 @@ static int tmpfs_dir_publish(vfs_node_t *old_parent, const char *old_name, vfs_n
     tmpfs_node_t *old_p = (tmpfs_node_t *)old_parent;
     tmpfs_node_t *new_p = (tmpfs_node_t *)new_parent;
     if (!old_p || !new_p || !old_name || (!new_name && !guard))
-        return -1;
+        return -22;
+    if (new_parent->ops != &g_tmpfs_dir_ops || old_p->version.filesystem != new_p->version.filesystem)
+        return -18;
 
-    /* Reserve before detaching: a failed move must leave the whole subtree
-     * reachable at its original name. Lock both directories in address order. */
+    /* Topology -> ordered parents -> child directories -> non-directory
+     * inodes. Creation can take a parent then a non-directory alias inode. */
+    spinlock_acquire(&g_tmpfs_topology);
     tmpfs_node_t *first = (uintptr_t)old_p < (uintptr_t)new_p ? old_p : new_p;
     tmpfs_node_t *second = first == old_p ? new_p : old_p;
     spinlock_acquire(&first->lock);
     if (second != first) spinlock_acquire(&second->lock);
     int result = 0;
     tmpfs_node_t *victim = NULL;
-    tmpfs_node_t *file1 = NULL, *file2 = NULL;
-    tmpfs_node_t *target = NULL;
-    size_t target_idx = 0;
-    for (size_t i = 0; i < old_p->child_count; i++) {
-        if (strcmp(old_p->children[i]->node.name, old_name) == 0) {
-            target = old_p->children[i];
-            target_idx = i;
-            break;
-        }
-    }
-
-    if (!target) {
+    tmpfs_node_t *inode1 = NULL, *inode2 = NULL;
+    size_t target_idx = tmpfs_child_index_locked(old_p, old_name);
+    if (!old_parent->nlink || !new_parent->nlink || target_idx == old_p->child_count) {
         result = guard ? -11 : -2;
         goto out;
     }
 
-    size_t dst = new_name ? 0 : new_p->child_count;
-    while (dst < new_p->child_count && strcmp(new_p->children[dst]->node.name, new_name)) ++dst;
+    tmpfs_node_t *target = old_p->children[target_idx];
+    size_t dst = new_name ? tmpfs_child_index_locked(new_p, new_name) : new_p->child_count;
     tmpfs_node_t *src = tmpfs_inode(target);
     tmpfs_node_t *dest = dst < new_p->child_count ? tmpfs_inode(new_p->children[dst]) : NULL;
     if (dest && (flags & RENAME_NOREPLACE)) {
@@ -571,24 +571,37 @@ static int tmpfs_dir_publish(vfs_node_t *old_parent, const char *old_name, vfs_n
         if (guard) result = -11;
         goto out;
     }
-    /* Directory locks precede regular inode locks. Order aliases by inode
-     * address even when the two names are in unrelated directories. */
-    if (guard) {
-        if ((!guard->tree && src->node.flags != VFS_TYPE_FILE) || (dest && dest->node.flags != VFS_TYPE_FILE)) {
-            result = -11;
-            goto out;
+    if (guard && ((!guard->tree && src->node.flags != VFS_TYPE_FILE) ||
+                  (dest && dest->node.flags != VFS_TYPE_FILE))) {
+        result = -11;
+        goto out;
+    }
+    bool directory = src->node.flags == VFS_TYPE_DIRECTORY;
+    if (directory && new_name && old_p != new_p) {
+        for (tmpfs_node_t *ancestor = new_p; ancestor; ancestor = ancestor->parent) {
+            if (ancestor == src) {
+                result = -22; /* EINVAL: includes new_p == src */
+                goto out;
+            }
         }
-        file1 = src;
     }
-    if (dest && dest->node.flags == VFS_TYPE_FILE) {
-        if ((uintptr_t)dest < (uintptr_t)file1 || !file1) { file2 = file1; file1 = dest; }
-        else file2 = dest;
+    if (dest && directory != (dest->node.flags == VFS_TYPE_DIRECTORY)) {
+        result = directory ? -20 : -21; /* ENOTDIR / EISDIR */
+        goto out;
     }
-    if (file1 && file1->node.flags == VFS_TYPE_DIRECTORY) {
-        /* A competing rename may already hold this directory as a parent. */
-        if (!spinlock_try_acquire(&file1->lock)) { file1 = NULL; result = -11; goto out; }
-    } else if (file1) spinlock_acquire(&file1->lock);
-    if (file2) spinlock_acquire(&file2->lock);
+    /* Moving a directory over its own parent: already locked and nonempty. */
+    if (dest == old_p) {
+        result = -39;
+        goto out;
+    }
+    inode1 = src;
+    inode2 = dest;
+    if (dest && (uintptr_t)dest < (uintptr_t)src) {
+        inode1 = dest;
+        inode2 = src;
+    }
+    spinlock_acquire(&inode1->lock);
+    if (inode2) spinlock_acquire(&inode2->lock);
     if (guard) {
         if (!vfs_version_matches(&src->version, &guard->source) || (!guard->tree && src->node.nlink != 1) ||
             (guard->parent.filesystem && !vfs_version_matches(&new_p->version, &guard->parent)) ||
@@ -598,52 +611,44 @@ static int tmpfs_dir_publish(vfs_node_t *old_parent, const char *old_name, vfs_n
             result = -11;
             goto out;
         }
-        if (!new_name) {
-            if (src->node.flags == VFS_TYPE_DIRECTORY && src->child_count) { result = -39; goto out; }
-            victim = target;
-            victim->parent = NULL;
-            src->node.nlink--;
-            tmpfs_changed(src);
-            goto detach;
-        }
     }
-    if (dst < new_p->child_count) {
-        tmpfs_node_t *existing = new_p->children[dst];
-        if (flags & RENAME_NOREPLACE) {
-            result = -17;
-            goto out;
-        }
-        if (existing->node.flags == VFS_TYPE_DIRECTORY && existing->child_count) {
-            result = -39;
-            goto out;
-        }
-        victim = existing;
-        victim->parent = NULL;
-        dest->node.nlink--;
-        if (dest->node.flags == VFS_TYPE_FILE) tmpfs_changed(dest);
+    if (directory && ((!new_name && src->child_count) || (dest && dest->child_count))) {
+        result = -39;
+        goto out;
+    }
+    if (!new_name) {
+        victim = target;
+        tmpfs_drop_link_locked(victim);
+    } else if (dest) {
+        victim = new_p->children[dst];
+        tmpfs_drop_link_locked(victim);
         new_p->children[dst] = target;
     } else if (old_p != new_p) {
+        /* Reserve before detaching so allocation failure leaves both names intact. */
         result = tmpfs_reserve_child_locked(new_p);
         if (result) goto out;
         new_p->children[new_p->child_count++] = target;
     }
-detach:
+    if (old_p != new_p || victim) tmpfs_erase_slot_locked(old_p, target_idx);
     tmpfs_modified(old_p);
-    if (old_p != new_p) tmpfs_modified(new_p);
-    if (old_p != new_p || victim) {
-        for (size_t j = target_idx; j + 1 < old_p->child_count; j++)
-            old_p->children[j] = old_p->children[j + 1];
-        old_p->child_count--;
-    }
     if (!new_name) goto out;
+    if (old_p != new_p) {
+        if (directory) {
+            old_parent->nlink--;
+            new_parent->nlink++;
+        }
+        tmpfs_modified(new_p);
+    }
+    /* Moving a name preserves the published source version. */
     target->parent = new_p;
     strncpy(target->node.name, new_name, sizeof(target->node.name) - 1);
     target->node.name[sizeof(target->node.name) - 1] = '\0';
 out:
-    if (file2) spinlock_release(&file2->lock);
-    if (file1) spinlock_release(&file1->lock);
+    if (inode2) spinlock_release(&inode2->lock);
+    if (inode1) spinlock_release(&inode1->lock);
     if (second != first) spinlock_release(&second->lock);
     spinlock_release(&first->lock);
+    spinlock_release(&g_tmpfs_topology);
     if (victim) tmpfs_release(&victim->node);
     return result;
 }
@@ -684,6 +689,8 @@ static int tmpfs_dir_link(vfs_node_t *parent, vfs_node_t *source, const char *ne
     tmpfs_node_t *src_node = (tmpfs_node_t *)source;
     if (!pnode || !src_node || !new_name)
         return -1;
+    if (source->flags == VFS_TYPE_DIRECTORY) return -1;
+    if (src_node->version.filesystem != pnode->version.filesystem) return -18;
 
     if (tmpfs_dir_finddir(parent, new_name) != NULL)
         return -17; /* EEXIST */
