@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <string_view>
 #include <vector>
+#include <map>
 
 // Exported by the bundled libX11; shares XIM's legacy Latin-2 and UCS tables.
 extern "C" unsigned int KeySymToUcs4(KeySym);
@@ -253,7 +254,8 @@ bool X11Backend::initialize() {
     int rr_error, rr_major, rr_minor;
     if (XRRQueryExtension(dpy_, &randr_event_, &rr_error) &&
         XRRQueryVersion(dpy_, &rr_major, &rr_minor) && (rr_major > 1 || (rr_major == 1 && rr_minor >= 2))) {
-        XRRSelectInput(dpy_, root_, RRScreenChangeNotifyMask | RRCrtcChangeNotifyMask | RROutputChangeNotifyMask);
+        XRRSelectInput(dpy_, root_, RRScreenChangeNotifyMask | RRCrtcChangeNotifyMask |
+                       RROutputChangeNotifyMask | RROutputPropertyNotifyMask);
     } else randr_event_ = -1;
 
     static const char *atom_names[] = {
@@ -895,11 +897,53 @@ std::string mode_key(const std::string &output, const XRRModeInfo &m) {
     return key;
 }
 
+// EDID is the only persistent identity RandR exposes for a connector.  Do not
+// use the XID: it is recreated by Xorg after every hotplug and login.  Reject
+// malformed blocks rather than turning a broken EDID into a profile identity.
+std::string monitor_id(Display *d, XID output, const XRROutputInfo &info,
+                       const XRRScreenResources &resources) {
+    Atom edid = XInternAtom(d, "EDID", True);
+    uint64_t hash = 14695981039346656037ULL;
+    auto feed = [&](unsigned char c) { hash = (hash ^ c) * 1099511628211ULL; };
+    if (edid != None) {
+        Atom actual{}; int format{}; unsigned long count{}, after{}; unsigned char *data = nullptr;
+        if (XRRGetOutputProperty(d, output, edid, 0, 1024, False, False, AnyPropertyType,
+                                 &actual, &format, &count, &after, &data) == Success &&
+            data && actual == XA_INTEGER && format == 8 && !after && count >= 128 &&
+            count == 128UL * (1 + data[126])) {
+            bool valid = !memcmp(data, "\x00\xff\xff\xff\xff\xff\xff\x00", 8) && data[18] == 1 && data[19] <= 4;
+            for (unsigned long block = 0; block < count / 128 && valid; ++block) {
+                unsigned sum = 0;
+                for (unsigned i = 0; i < 128; ++i) sum += data[block * 128 + i];
+                valid = (sum & 255u) == 0;
+            }
+            if (valid) {
+                for (unsigned long i = 0; i < count; ++i) feed(data[i]);
+                XFree(data);
+                return "E" + std::to_string(hash);
+            }
+        }
+        if (data) XFree(data);
+    }
+    // Without EDID, scope the capability fingerprint to the connector.
+    std::set<std::string> timings;
+    for (int i = 0; i < info.nmode; ++i) {
+        auto it = std::find_if(resources.modes, resources.modes + resources.nmode,
+                               [&](const XRRModeInfo &m) { return m.id == info.modes[i]; });
+        if (it == resources.modes + resources.nmode) continue;
+        timings.insert(mode_key("", *it));
+    }
+    for (int i = 0; i < info.nameLen; ++i) feed(info.name[i]);
+    for (auto &t : timings) for (auto c : t) feed(c);
+    return "F" + std::to_string(hash);
+}
+
 struct RandRState {
     Resources resources{nullptr, XRRFreeScreenResources};
     std::vector<DisplayMode> modes;
     std::vector<DisplayMode> candidates;
-    std::vector<XID> connected, orphaned;
+    std::vector<std::string> connected;
+    std::vector<XID> orphaned;
     bool active{};
     Size pixels{}, mm{};
     int min_w{}, min_h{}, max_w{}, max_h{};
@@ -916,10 +960,15 @@ struct RandRState {
         // Read connectors independently: a newly plugged monitor need not be
         // routed, and a disconnected clone may still be listed on a CRTC.
         std::vector<Output> outputs;
+        std::map<XID, std::string> identities;
         for (int i = 0; i < r.noutput; ++i) {
             Output o(XRRGetOutputInfo(d, &r, r.outputs[i]), XRRFreeOutputInfo);
             if (!o) return false;
-            if (o->connection == RR_Connected) connected.push_back(r.outputs[i]);
+            if (o->connection != RR_Disconnected) {
+                auto &id = identities[r.outputs[i]];
+                id = monitor_id(d, r.outputs[i], *o, r);
+                connected.push_back(id + ":" + std::string(o->name, o->nameLen));
+            }
             outputs.push_back(std::move(o));
         }
         std::vector<Crtc> crtcs;
@@ -943,7 +992,6 @@ struct RandRState {
                 orphaned.push_back(r.crtcs[i]);
                 continue;
             }
-            active = true;
             const size_t start = modes.size();
             bool found = false;
             for (size_t index = 0; index < peers.size(); ++index) {
@@ -961,6 +1009,7 @@ struct RandRState {
                     item.mode = id;
                     item.config_time = r.configTimestamp;
                     item.name.assign(o->name, o->nameLen);
+                    item.monitor_id = identities[item.output];
                     item.key = mode_key(item.name, *m);
                     item.width = m->width;
                     item.height = m->height;
@@ -980,6 +1029,7 @@ struct RandRState {
             }
             // An unadvertised running mode still occupies framebuffer space.
             if (!found) modes.resize(start);
+            else active = true;
         }
         if (!active) {
             // Keep rescue routes out of the settings/rollback mode list.
@@ -1004,6 +1054,7 @@ struct RandRState {
                         item.rotation = RR_Rotate_0;
                         item.mode = m->id;
                         item.name.assign(o->name, o->nameLen);
+                        item.monitor_id = identities[item.output];
                         item.key = mode_key(item.name, *m);
                         item.framebuffer = {std::max(min_w, int(m->width)), std::max(min_h, int(m->height))};
                         candidates.push_back(std::move(item));
@@ -1032,7 +1083,8 @@ struct RandRState {
 
     bool apply(Display *d, PeerRequests &trap, DisplayMode target, bool restoring, bool rescue = false) {
         auto match = [&](const DisplayMode &m) {
-            return m.key == target.key && m.crtc == target.crtc && m.outputs == target.outputs;
+            return m.monitor_id == target.monitor_id && m.key == target.key &&
+                   m.crtc == target.crtc && m.outputs == target.outputs;
         };
         auto &choices = rescue ? candidates : modes;
         auto it = std::find_if(choices.begin(), choices.end(), match);
@@ -1098,13 +1150,16 @@ std::vector<DisplayMode> X11Backend::display_modes() const {
     return std::move(state.modes);
 }
 
-bool X11Backend::recover_display(DisplayRecovery &recovery) {
+bool X11Backend::recover_display(DisplayRecovery &recovery, std::vector<DisplayMode> *snapshot) {
+    recovery.snapshot_valid = false;
     if (!dpy_ || randr_event_ < 0) return false;
     PeerRequests trap(dpy_);
     RandRState state;
     if (!state.read(dpy_, trap)) return false;
+    if (snapshot) *snapshot = std::move(state.modes);
     if (state.active) {
         recovery = {};
+        recovery.snapshot_valid = true;
         return false;
     }
     // Our own resize and CRTC notifications can change configTimestamp.
@@ -1114,6 +1169,7 @@ bool X11Backend::recover_display(DisplayRecovery &recovery) {
         recovery = {};
         recovery.connected = state.connected;
     }
+    recovery.snapshot_valid = true;
     recovery.pending = !state.candidates.empty() && recovery.attempts < 3;
     auto now = std::chrono::steady_clock::now();
     if (!recovery.pending || now < recovery.retry_at) return false;
@@ -1134,6 +1190,11 @@ bool X11Backend::recover_display(DisplayRecovery &recovery) {
     auto &target = fresh.candidates[attempt % fresh.candidates.size()];
     if (!fresh.apply(dpy_, trap, target, false, true)) return false;
     recovery = {};
+    if (snapshot) {
+        RandRState restored;
+        recovery.snapshot_valid = restored.read(dpy_, trap);
+        if (recovery.snapshot_valid) *snapshot = std::move(restored.modes);
+    }
     return true;
 }
 
@@ -1145,7 +1206,7 @@ bool X11Backend::change_mode(const DisplayMode &target, DisplayMode &previous) {
     if (!state.read(dpy_, trap)) return false;
     auto next = std::find_if(state.modes.begin(), state.modes.end(), [&](auto &m) {
         return target.output == m.output && target.mode == m.mode && target.key == m.key &&
-               target.config_time == m.config_time;
+               target.monitor_id == m.monitor_id && target.config_time == m.config_time;
     });
     if (next == state.modes.end()) return false;
     for (auto &m : state.modes) if (m.output == next->output && m.current) {

@@ -39,7 +39,7 @@ struct X11Startup {
 
 struct DisplayMode {
     XID output{}, crtc{}, mode{}, config_time{};
-    std::string name, key;
+    std::string name, key, monitor_id;
     int width{}, height{}, millihertz{};
     bool current{};
     Size framebuffer{}, millimeters{};
@@ -49,9 +49,9 @@ struct DisplayMode {
 };
 
 struct DisplayRecovery {
-    std::vector<XID> connected;
+    std::vector<std::string> connected;
     unsigned attempts{};
-    bool pending{};
+    bool pending{}, snapshot_valid{};
     std::chrono::steady_clock::time_point retry_at{};
 };
 
@@ -150,7 +150,7 @@ public:
     void set_override_redirect(void *handle, bool val) override;
     Size screen_size() const override;
     std::vector<DisplayMode> display_modes() const;
-    bool recover_display(DisplayRecovery &recovery);
+    bool recover_display(DisplayRecovery &recovery, std::vector<DisplayMode> *snapshot = nullptr);
     bool change_mode(const DisplayMode &target, DisplayMode &previous);
     bool restore_mode(const DisplayMode &previous);
     static constexpr const char *display_atom = "_SZPONT_DISPLAY_TRIAL";

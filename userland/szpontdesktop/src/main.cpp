@@ -103,6 +103,43 @@ public:
 
 class DisplayProfile {
     static constexpr const char *leaf = ".szpontos-display";
+    static constexpr const char *header = "SzpontDisplay 2\n";
+    static constexpr size_t limit = 16;
+    struct Entry { std::string id, key; };
+    std::vector<Entry> entries_;
+
+    static size_t output_length(const std::string &key) {
+        if (key.empty() || key.size() >= 1024 || key.find_first_of("\r\n\t\0", 0, 4) != std::string::npos) return 0;
+        size_t end = key.size();
+        for (int i = 0; i < 11; ++i) {
+            auto space = key.rfind(' ', end - 1);
+            if (!space || space == std::string::npos || space + 1 == end || end - space > 21) return 0;
+            for (size_t j = space + 1; j < end; ++j) if (key[j] < '0' || key[j] > '9') return 0;
+            end = space;
+        }
+        return end;
+    }
+
+    bool parse() {
+        if (original_.empty()) return true;
+        if (original_.compare(0, strlen(header), header)) {
+            if (!output_length(original_)) return false;
+            entries_.push_back({"legacy", original_});
+            return true;
+        }
+        for (size_t pos = strlen(header); pos < original_.size();) {
+            auto end = original_.find('\n', pos), tab = original_.find('\t', pos);
+            if (entries_.size() == limit || end == std::string::npos || tab >= end) return false;
+            Entry entry{original_.substr(pos, tab - pos), original_.substr(tab + 1, end - tab - 1)};
+            auto &id = entry.id;
+            if (id != "legacy" && (id.size() < 2 || id.size() > 21 || (id[0] != 'E' && id[0] != 'F') ||
+                id.find_first_not_of("0123456789", 1) != std::string::npos)) return false;
+            if (!output_length(entry.key)) return false;
+            entries_.push_back(std::move(entry));
+            pos = end + 1;
+        }
+        return !entries_.empty();
+    }
     std::string home_, path_, original_;
     int dir_{-1};
     file_version_t parent_{}, before_{};
@@ -180,7 +217,22 @@ public:
     DisplayProfile() = default;
     DisplayProfile(const DisplayProfile &) = delete;
     ~DisplayProfile() { if (dir_ >= 0) close(dir_); }
-    const std::string &key() const { return original_; }
+    const DisplayMode *preferred(const std::vector<DisplayMode> &modes, const DisplayMode &current) const {
+        // Exact connector wins for identical panels. A unique EDID can follow
+        // a monitor to another port; never approximate unsupported timings.
+        const Entry *choice = nullptr;
+        for (auto &entry : entries_) {
+            if (entry.id != current.monitor_id && entry.id != "legacy") continue;
+            if (!entry.key.compare(0, output_length(entry.key), current.name)) { choice = &entry; break; }
+            if (!choice && entry.id[0] == 'E' && std::count_if(modes.begin(), modes.end(), [&](auto &m) {
+                return m.current && m.monitor_id == current.monitor_id;
+            }) == 1) choice = &entry;
+        }
+        if (!choice) return nullptr;
+        auto key = current.name + choice->key.substr(output_length(choice->key));
+        for (auto &mode : modes) if (mode.output == current.output && mode.key == key) return &mode;
+        return nullptr;
+    }
     bool unchanged() const { return matches(before_); }
 
     bool capture() {
@@ -195,7 +247,7 @@ public:
         if (!S_ISREG(st.st_mode)) return false;
         int fd = openat(dir_, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
         if (fd < 0) return false;
-        char bytes[1024];
+        char bytes[limit * 1050 + 32];
         bool ok = !fversion(fd, &before_) && before_.filesystem && !fstat(fd, &st) && S_ISREG(st.st_mode) &&
                   st.st_uid == geteuid() && st.st_nlink == 1 && !(st.st_mode & 0022) &&
                   st.st_size >= 0 && st.st_size < off_t(sizeof(bytes));
@@ -208,14 +260,22 @@ public:
         }
         if (close(fd) || !ok || used != size_t(st.st_size) || !matches(before_)) return false;
         original_.assign(bytes, used);
-        return true;
+        return parse();
     }
 
-    DisplayReply commit(const std::string &key, const std::function<bool()> &valid) const {
-        if (key.empty() || key.size() >= 1024) return DisplayReply::SaveFailed;
+    DisplayReply commit(const DisplayMode &mode, const std::function<bool()> &valid) const {
+        if (!output_length(mode.key) || mode.monitor_id.empty()) return DisplayReply::SaveFailed;
         if (!matches(before_)) return DisplayReply::ProfileConflict;
+        std::string data = std::string(header) + mode.monitor_id + "\t" + mode.key + "\n";
+        size_t count = 1;
+        for (auto &entry : entries_) {
+            if ((entry.id == mode.monitor_id || entry.id == "legacy") &&
+                !entry.key.compare(0, output_length(entry.key), mode.name)) continue;
+            data += entry.id + "\t" + entry.key + "\n";
+            if (++count == limit) break;
+        }
         file_version_t ours{};
-        int error = replace(key, before_, ours, valid);
+        int error = replace(data, before_, ours, valid);
         if (error == ECANCELED) return DisplayReply::Rejected;
         if (error) return error == EEXIST || error == EAGAIN || !matches(before_)
             ? DisplayReply::ProfileConflict : DisplayReply::SaveFailed;
@@ -330,7 +390,7 @@ public:
         if (!wm_.initialize()) return false;
         clipboard_.initialize();
         display_atom_ = XInternAtom(backend_.display(), X11Backend::display_atom, False);
-        load_display();
+        load_display(backend_.display_modes());
         size_ = root_size();
         if (size_.width <= 0 || size_.height <= 0) size_ = backend_.screen_size();
         backend_.on_display_change = [this] { display_changed(); };
@@ -455,7 +515,7 @@ public:
         if (!scan_timer_) start_scan();
         maintenance_ = app_.set_interval(1000, [this]() {
             // A withdrawn frame or a missed RandR notification must also abort the trial.
-            if (trial_owner_ || recovery_.pending || ++display_ticks_ >= 5) display_changed();
+            if (trial_owner_ || recovery_.pending || settling_ || ++display_ticks_ >= 5) display_changed();
             if (scan_ && scan_->done) complete_scan();
             if (!scan_ && !scan_timer_) {
                 for (const auto &path : missing_roots_) {
@@ -657,7 +717,7 @@ private:
     }
 
     static bool same_route(const DisplayMode &a, const DisplayMode &b) {
-        return a.output == b.output && a.name == b.name && a.crtc == b.crtc &&
+        return a.monitor_id == b.monitor_id && a.output == b.output && a.name == b.name && a.crtc == b.crtc &&
                a.outputs == b.outputs && a.origin == b.origin && a.rotation == b.rotation;
     }
 
@@ -697,7 +757,7 @@ private:
         // After hotplug the old CRTC or root extent may no longer be usable.
         // Resolve the same output timings against the surviving layout.
         for (const auto &m : modes) {
-            if (m.key != previous.key) continue;
+            if (m.key != previous.key || m.monitor_id != previous.monitor_id) continue;
             if (m.current) return !same_route(m, previous) || root_size() == previous.framebuffer;
             DisplayMode ignored;
             return backend_.change_mode(m, ignored);
@@ -709,7 +769,7 @@ private:
             for (const auto &old : before) {
                 if (!old.current || old.crtc != previous.crtc || old.output == previous.output) continue;
                 for (const auto &m : modes) {
-                    if (m.key != old.key || m.output != old.output || m.crtc != old.crtc ||
+                    if (m.monitor_id != old.monitor_id || m.key != old.key || m.output != old.output || m.crtc != old.crtc ||
                         !std::all_of(m.outputs.begin(), m.outputs.end(), [&](auto id) {
                             return std::find(old.outputs.begin(), old.outputs.end(), id) != old.outputs.end();
                         })) continue;
@@ -721,19 +781,48 @@ private:
         return false;
     }
 
-    void load_display() {
+    static std::vector<std::string> topology(const std::vector<DisplayMode> &modes) {
+        std::vector<std::string> result;
+        for (auto &m : modes) if (m.current) result.push_back(m.monitor_id + ":" + m.name);
+        std::sort(result.begin(), result.end());
+        return result;
+    }
+
+    void load_display(std::vector<DisplayMode> modes) {
+        auto observed = topology(modes);
+        auto now = std::chrono::steady_clock::now();
+        // Ignore modeset timestamps, framebuffer sizes and volatile XIDs.
+        // Consume each settled topology once, even if the driver rejects it.
+        if (observed != topology_) {
+            topology_ = std::move(observed);
+            settling_ = !topology_.empty();
+            settle_at_ = now + std::chrono::milliseconds(400);
+            return;
+        }
+        if (!settling_ || now < settle_at_) return;
+        settling_ = false;
         DisplayProfile profile;
-        if (!profile.capture() || profile.key().empty()) return;
-        auto modes = backend_.display_modes();
-        for (auto &mode : modes) if (mode.key == profile.key()) {
-            if (mode.current || !profile.unchanged()) return;
+        if (!profile.capture()) return;
+        std::vector<XID> handled;
+        auto initial = modes;
+        for (auto &output : initial) {
+            if (!output.current || std::find(handled.begin(), handled.end(), output.crtc) != handled.end()) continue;
+            auto *target = profile.preferred(modes, output);
+            if (!target) continue;
+            handled.push_back(output.crtc);
+            if (target->current) continue;
+            if (!profile.unchanged()) return;
             DisplayMode previous;
-            if (!backend_.change_mode(mode, previous)) {
+            if (!backend_.change_mode(*target, previous)) {
                 fputs("[szpontdesktop] Saved display mode rejected\n", stderr);
-            } else if (!applied(modes, mode, backend_.display_modes()) || !profile.unchanged()) {
-                if (!restore_display(previous, modes)) fputs("[szpontdesktop] Failed to restore startup mode\n", stderr);
+                return;
             }
-            break;
+            auto after = backend_.display_modes();
+            if (!applied(modes, *target, after) || !profile.unchanged()) {
+                if (!restore_display(previous, modes)) fputs("[szpontdesktop] Failed to restore display mode\n", stderr);
+                return;
+            }
+            modes = std::move(after);
         }
     }
 
@@ -742,7 +831,13 @@ private:
         if (trial_owner_ && !trial_valid()) end_trial(false);
         // Finish any preview (including its rollback) before selecting a
         // temporary route. Recovery never participates in profile commits.
-        bool recovered = !trial_owner_ && logout_ == Logout::Idle && backend_.recover_display(recovery_);
+        bool recovered = false;
+        if (!trial_owner_ && logout_ == Logout::Idle) {
+            std::vector<DisplayMode> modes;
+            recovered = backend_.recover_display(recovery_, &modes);
+            if (recovered) topology_.clear();
+            if (recovery_.snapshot_valid) load_display(std::move(modes));
+        }
         refresh_geometry(recovered);
     }
 
@@ -809,7 +904,9 @@ private:
                 std::none_of(trial_modes_.begin(), trial_modes_.end(), [this](const auto &mode) {
                     return mode.key == previous_.key && same_route(mode, previous_);
                 })) return end_trial(false);
-            trial_key_ = m.key;
+            trial_mode_ = m;
+            topology_ = topology(trial_modes_);
+            settling_ = false;
             trial_size_ = m.framebuffer;
             refresh_geometry();
             wm_.activate_window(client);
@@ -835,7 +932,7 @@ private:
         if (!trial_owner_) return;
         app_.cancel_timer(trial_timer_);
         DisplayReply result = DisplayReply::Reverted;
-        if (keep) result = trial_valid() ? trial_profile_->commit(trial_key_, [this] { return trial_valid(); })
+        if (keep) result = trial_valid() ? trial_profile_->commit(trial_mode_, [this] { return trial_valid(); })
                                          : DisplayReply::Rejected;
         if (result != DisplayReply::Kept && !restore_display(previous_, previous_modes_)) {
             if (result == DisplayReply::Reverted || result == DisplayReply::Rejected || result == DisplayReply::SaveFailed)
@@ -1104,7 +1201,10 @@ private:
     std::unique_ptr<DisplayProfile> trial_profile_;
     std::vector<DisplayMode> trial_modes_;
     Size trial_size_{};
-    std::string trial_key_;
+    DisplayMode trial_mode_;
+    std::vector<std::string> topology_;
+    bool settling_{};
+    std::chrono::steady_clock::time_point settle_at_{};
     X11Backend &backend_;
     ClipboardManager clipboard_;
     Size size_;
