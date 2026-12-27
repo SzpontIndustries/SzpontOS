@@ -1,6 +1,7 @@
 #pragma once
 
 #include <SzpontSession/SettingsJournal.hpp>
+#include "settings_wallpaper_handoff.hpp"
 #include <SzpontUI/Gfx/BitmapSurface.hpp>
 #include <SzpontUI/Gfx/ImageOrientation.hpp>
 #include <array>
@@ -33,7 +34,7 @@
 
 namespace SettingsTransfer::Wallpaper {
 inline constexpr std::string_view header = "SzpontWallpaper/1\n";
-inline constexpr size_t max_bytes = 32u << 20;
+inline constexpr size_t max_bytes = WallpaperHandoff::limit;
 inline constexpr size_t limit = header.size() + 16 + max_bytes;
 
 // Two unsigned little-endian words followed by exactly length raw bytes.
@@ -69,6 +70,7 @@ inline bool consume(std::string_view &tail, std::string_view &data) {
 struct Image {
     std::string bytes;
     SzpontUI::BitmapSurface preview{352, 168};
+    bool desktop_preview{};
 };
 using Snapshot = std::shared_ptr<const Image>;
 
@@ -100,7 +102,7 @@ inline bool valid_chunks(std::string_view chunks) {
     return false;
 }
 
-inline bool decode(std::string_view data, Snapshot *out) {
+inline bool decode(std::string_view data, Snapshot *out, SzpontUI::Size screen = {}) {
     // stb tolerates missing end markers on some partially decoded images.
     if (data.size() < 12 || data.size() > max_bytes) return false;
     if (data.substr(0, 8) == "\x89PNG\r\n\x1a\n") {
@@ -119,13 +121,20 @@ inline bool decode(std::string_view data, Snapshot *out) {
     auto orientation = SzpontUI::ImageOrientation::from_jpeg(raw, data.size());
     if (orientation.swaps_axes()) std::swap(w, h);
     auto &thumb = image->preview;
+    if (screen.width > 0 && screen.height > 0) {
+        // Match WallpaperManager's centred cover crop and black alpha matte.
+        double ratio = std::min(960.0 / screen.width, 540.0 / screen.height);
+        thumb.resize(std::max(1, int(screen.width * ratio + .5)), std::max(1, int(screen.height * ratio + .5)));
+        image->desktop_preview = true;
+    }
     double scale = std::min(double(w) / thumb.width(), double(h) / thumb.height());
     for (int y = 0; y < thumb.height(); ++y) {
         int sy = int((h - thumb.height() * scale) / 2 + (y + 0.5) * scale);
         for (int x = 0; x < thumb.width(); ++x) {
             int sx = int((w - thumb.width() * scale) / 2 + (x + 0.5) * scale);
             auto p = pixels.get() + 4 * orientation.index(sx, sy, w, h);
-            thumb.set_pixel(x, y, SzpontUI::Color(p[0] * p[3] / 255, p[1] * p[3] / 255, p[2] * p[3] / 255, p[3]));
+            thumb.set_pixel(x, y, SzpontUI::Color(p[0] * p[3] / 255, p[1] * p[3] / 255, p[2] * p[3] / 255,
+                                                  image->desktop_preview ? 255 : p[3]));
         }
     }
     *out = std::move(image);

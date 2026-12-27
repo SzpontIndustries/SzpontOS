@@ -1,6 +1,7 @@
 #include "ImageViewerWindow.hpp"
 #include "CollectionInput.hpp"
 #include "DocumentHandoff.hpp"
+#include "WallpaperHandoff.hpp"
 #include "ViewerPreferencesJournal.hpp"
 #include "ExportUndoJournal.hpp"
 #include "ExportCapacity.hpp"
@@ -192,6 +193,8 @@ struct ImageViewerWindow::Export {
     std::shared_ptr<Transfer> handoff;
     std::shared_ptr<const Document> document;
     bool clipboard{};
+    std::unique_ptr<WallpaperHandoff::Proposal> wallpaper;
+    bool use_original{};
     std::string png;
     FilePicker::SaveTarget target;
     Snapshot displayed;
@@ -777,7 +780,7 @@ struct ImageViewerWindow::Worker {
                         decoder_ticket = output->generation;
                     }
                     output->error = output->batch_step ? output->batch_step(*this, *output) : save(*output);
-                    if (output->error && !output->batch_step && !output->clipboard && !output->pending() && !output->cancelled && !output->conflict)
+                    if (output->error && !output->batch_step && !output->clipboard && !output->wallpaper && !output->pending() && !output->cancelled && !output->conflict)
                         output->conflict = output->target.conflict();
                 }
                 catch (const std::bad_alloc &) { output->error = ENOMEM; }
@@ -1026,6 +1029,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
             "Other exports", [this] { review_png(); });
     });
     recovery_button_ = controls_.back();
+    button("Wallpaper…", [this] { choose_wallpaper(); });
     button("Open with…", [this] { choose_transfer(false); });
     button("Show in folder", [this] { choose_transfer(true); });
     compare_button_ = controls_.size();
@@ -1076,6 +1080,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         if (exporting_) {
             // A file export resumes only after newer edits have been saved
             // or explicitly discarded. Clipboard copies still need the guard.
+            if (exporting_->wallpaper) { cancel_export(); return false; }
             if (!exporting_->cancelled) exporting_->proceed = [this, copy = exporting_->clipboard] {
                 if (!copy) { checkpoint(true); unsaved_ = false; }
                 close();
@@ -3875,6 +3880,27 @@ void ImageViewerWindow::submit_export(const std::shared_ptr<Export> &job) {
     update();
 }
 
+void ImageViewerWindow::choose_wallpaper() {
+    stop_slides();
+    if (!worker_available() || refresh_blocked()) return;
+    if (!current_) return (void)fail("Wallpaper", "Open an image first");
+    auto submit = [this, doc = current_, ticket = worker_ticket(), frame = painted_.frame()](bool original) {
+        if (!session_current(ticket) || doc != current_ || !(painted_.frame() == frame) || exporting_ ||
+            loading_ || transforming() || closing_) return;
+        if (!doc->detached() && !doc->matches_path()) return (void)fail("Wallpaper", "Source changed; reload first");
+        auto job = std::make_shared<Export>();
+        job->wallpaper = std::make_unique<WallpaperHandoff::Proposal>();
+        job->document = doc;
+        job->generation = ticket;
+        job->frame = frame;
+        job->resized = doc->resized;
+        job->use_original = original;
+        submit_export(job);
+    };
+    confirm_->present("Set as wallpaper", "Preview a private copy in Settings. Use current edits or the original image?",
+                      "Current edits", [submit] { submit(false); }, "Original", [submit] { submit(true); });
+}
+
 void ImageViewerWindow::copy_image(std::function<void()> proceed) try {
     stop_slides();
     if (!current_ || cropping_ || loading_ || exporting_ || pasting_ || transforming() || worker_->stopping ||
@@ -4118,7 +4144,7 @@ int ImageViewerWindow::Worker::compose(Export &job, ImagePixels &canvas) {
 int ImageViewerWindow::Worker::save(Export &job) {
     auto cancelled = [&] { return job.cancelled.load() || job.generation != generation.load(); };
     if (cancelled()) return ECANCELED;
-    const bool journaled = !job.batch_step && !job.clipboard;
+    const bool journaled = !job.batch_step && !job.clipboard && !job.wallpaper;
     std::unique_ptr<SingleExportJournal::Profile> lock;
     if (job.retry) {
         if (!journaled) return job.reconcile();
@@ -4142,6 +4168,16 @@ int ImageViewerWindow::Worker::save(Export &job) {
         job.composite = job.comparison->dimensions(region.size, job.reference->original.oriented_size());
         if (!job.composite.valid()) return EFBIG;
         if (int error = job.check_sources()) return error;
+    }
+    if (job.wallpaper) {
+        auto frame = job.use_original ? Frame::original(job.original) : job.frame;
+        auto size = frame.region().size;
+        if (size.width > 8192 || size.height > 8192) return EFBIG;
+        std::string png;
+        const auto &pixels = job.use_original ? job.document->original : job.pixels();
+        if (int error = encode_png(png, WallpaperHandoff::limit, pixels, frame.transform, frame.region(), job.cancelled))
+            return error;
+        return cancelled() ? ECANCELED : job.wallpaper->prepare(png, job.cancelled);
     }
     if (job.clipboard)
         return encode_png(job.png, X11Backend::clipboard_limit, job.pixels(), job.frame.transform, region, job.cancelled);
@@ -5218,7 +5254,14 @@ void ImageViewerWindow::receive_render() try {
         if (output->generation == worker.generation && current_ == output->document &&
             (output->sheet || output->outcome != Export::Preparing || output->frame == painted_.frame())) {
             bool succeeded = false;
-            if (output->clipboard) {
+            if (output->wallpaper) {
+                if (output->cancelled) notice_ = "Wallpaper cancelled";
+                else if (!current_->detached() && !current_->matches_path()) fail("Wallpaper", "Source changed; reload first");
+                else if (output->error == EFBIG) fail("Wallpaper", "Resize first: maximum 8192 px per side and 32 MiB PNG");
+                else if (output->error) fail("Wallpaper", strerror(output->error));
+                else if (!output->wallpaper->launch()) fail("Wallpaper", "Cannot start Settings");
+                else notice_ = "Confirm wallpaper in Settings";
+            } else if (output->clipboard) {
                 if (output->cancelled) notice_ = "Copy cancelled";
                 else if (!output->detached && !current_->matches_path())
                     export_failed(*output, "Source changed while copying");
@@ -6714,6 +6757,7 @@ void ImageViewerWindow::on_paint(Painter &painter) {
     if (caption.empty() && exporting_) caption = exporting_->cancelled ? "Cancelling…" :
         exporting_->retry ? "Checking PNG and synchronizing folder…" :
         exporting_->sheet ? "Saving contact sheet… (Esc to cancel)" :
+        exporting_->wallpaper ? "Preparing wallpaper… (Esc to cancel)" :
         exporting_->clipboard ? "Copying PNG… (Esc to cancel)" : "Saving PNG copy… (Esc to cancel)";
     if (caption.empty()) caption = recovery_error_;
     if (caption.empty() && checking_png_) caption = "Checking PNG recovery…";

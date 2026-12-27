@@ -488,6 +488,7 @@ private:
     void cancel_export();
     void submit_export(const std::shared_ptr<Export> &job);
     void copy_image(std::function<void()> proceed = {});
+    void choose_wallpaper();
     void paste_image();
     void cancel_paste();
     void confirm_discard(std::function<void()> proceed);

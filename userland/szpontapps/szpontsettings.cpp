@@ -1184,6 +1184,11 @@ public:
 
     bool validating() const { return pending_ && !image_; }
 
+    void arrange(Rect bounds) override {
+        Widget::arrange(bounds);
+        if (!closed_ && (source_.embedded || !source_.path.empty()) && !(thumbnail() == requested_)) request(true);
+    }
+
 protected:
     void on_resize(ResizeEvent &event) override {
         Widget::on_resize(event);
@@ -1200,6 +1205,8 @@ protected:
         }
         auto size = thumbnail();
         Rect thumb{ui_px(6), (height() - size.height) / 2, size.width, size.height};
+        bool desktop = source_.embedded && source_.embedded->desktop_preview;
+        if (desktop) thumb.x = (width() - size.width) / 2;
         const auto &resolved = source_.embedded ? source_.destination : source_.path;
         if (image_ && image_->width() == size.width && image_->height() == size.height) {
             painter.draw_bitmap(thumb.pos(), *image_);
@@ -1207,6 +1214,7 @@ protected:
             painter.fill_rounded_rect(thumb, ui_px(6), theme.background());
         }
         painter.draw_rounded_rect(thumb, ui_px(6), theme.accent().with_opacity(0.6f), 1);
+        if (desktop) return;
 
         int tx = thumb.right() + ui_px(12);
         int tw = std::max(10, width() - tx - ui_px(10));
@@ -1223,6 +1231,12 @@ protected:
 
 private:
     Size thumbnail() const {
+        if (source_.embedded && source_.embedded->desktop_preview) {
+            const auto &image = source_.embedded->preview;
+            double scale = std::min(double(std::max(1, width() - ui_px(12))) / image.width(),
+                                    double(std::max(1, height() - ui_px(12))) / image.height());
+            return {std::max(1, int(image.width() * scale)), std::max(1, int(image.height() * scale))};
+        }
         return {std::clamp(width() * 42 / 100, ui_px(90), ui_px(176)),
                 std::max(ui_px(54), height() - ui_px(12))};
     }
@@ -1478,7 +1492,8 @@ private:
 
 class SettingsCenter final : public Widget {
 public:
-    explicit SettingsCenter(Window &win, const SettingsJournal &startup) : Widget("SettingsCenter"), window_(win) {
+    SettingsCenter(Window &win, const SettingsJournal &startup, const WallpaperSource *proposal)
+        : Widget("SettingsCenter"), window_(win), wallpaper_only_(proposal != nullptr) {
         const char *recovery = startup.notice;
         dirs_path_ = startup.path(SETTINGS_DIRS);
         desktop_path_ = startup.path(SETTINGS_DESKTOP);
@@ -1555,12 +1570,17 @@ public:
 
         defaults_btn_->on_click.connect([this]() { reset_defaults(); });
         revert_btn_->on_click.connect([this]() {
+            if (wallpaper_only_) return window_.close();
             if (recovering()) return discard_interrupted();
             revert_changes();
             flush_draft();
         });
         apply_btn_->set_style(ButtonStyle::Primary);
-        apply_btn_->on_click.connect([this]() { recovering() ? restore_interrupted() : apply_all(); });
+        apply_btn_->on_click.connect([this]() {
+            if (wallpaper_only_) {
+                if (wallpaper_edited_ && wall_preview_->source().embedded) apply_sections(Look, true);
+            } else recovering() ? restore_interrupted() : apply_all();
+        });
         add_child(defaults_btn_);
         add_child(revert_btn_);
         add_child(apply_btn_);
@@ -1607,14 +1627,27 @@ public:
             sync_appearance();
         });
         refresh_backup();
-        draft_ready_ = true;
-        if (!draft_store_.open(interrupted_) || draft_store_.damaged_slot())
+        // A viewer proposal is an isolated, volatile Appearance draft. Never
+        // acquire, replace or discard the regular Settings recovery slot.
+        draft_ready_ = !wallpaper_only_;
+        if (draft_ready_ && (!draft_store_.open(interrupted_) || draft_store_.damaged_slot()))
             set_status(tr("Draft unreadable or unavailable."), true);
         if (draft_worker_.fd() >= 0) Application::instance()->watch_fd(draft_worker_.fd(), [this] {
             auto result = draft_worker_.take();
             if (result.id && result.id == draft_revision_ && !result.ok) draft_failed();
         });
-        select_tab(recovering() ? review_tab_ : backup_log_.filesystem ? presets_tab_ : 0);
+        if (proposal) {
+            search_->set_visible(false);
+            defaults_btn_->set_visible(false);
+            for (size_t i = 1; i < tab_buttons_.size(); ++i) tab_buttons_[i]->set_visible(false);
+            tab_titles_[0] = "Wallpaper from SzpontView";
+            tab_subtitles_[0] = "Apply saves a private copy for this account.";
+            pending_app_.wallpaper = proposal->destination;
+            wall_preview_->set_embedded(*proposal);
+            sync_appearance();
+            mark_dirty();
+        }
+        select_tab(proposal ? 0 : recovering() ? review_tab_ : backup_log_.filesystem ? presets_tab_ : 0);
         if (recovery) set_status(tr(recovery), true);
         // The desktop requests logout via the same WM_DELETE_WINDOW as close.
         window_.set_close_guard([this] {
@@ -1625,7 +1658,7 @@ public:
                 transaction_->resume(Phase::Undoing);
             }
             if (saving_ || migration_busy_ || pending_mode_ || mode_dialog_->is_visible()) return false;
-            if (discard_ || !has_changes()) {
+            if (wallpaper_only_ || discard_ || !has_changes()) {
                 drain_draft();
                 if (!recovering() && draft_ready_ && draft_store_.pending() && !draft_store_.save({})) {
                     discard_ = false;
@@ -1909,7 +1942,7 @@ private:
         apply_btn_->set_text(tr(recovering() ? "Restore" : "Apply"));
         defaults_btn_->set_text(idx == review_tab_ ? tr("Select all") : idx == presets_tab_ ? tr("Refresh") :
                                 idx == apps_tab_ || idx == startup_tab_ ? tr("Reset") : tr("Defaults"));
-        revert_btn_->set_text(recovering() || idx == apps_tab_ ? tr("Discard") :
+        revert_btn_->set_text(wallpaper_only_ ? tr("Cancel") : recovering() || idx == apps_tab_ ? tr("Discard") :
             idx == terminal_tab_ || idx == startup_tab_ ? tr("Reload") : tr("Revert"));
     }
 
@@ -1995,11 +2028,18 @@ private:
             mark_dirty();
         });
         theme_card->add_row("UI Scale", "Global scaling for fonts, controls, and icons", scale_seg_);
+        theme_card->set_visible(!wallpaper_only_);
         page->add_card(theme_card);
 
-        auto wall_card = std::make_shared<SectionCard>("Desktop Wallpaper", "Preview and choose background artwork");
+        auto wall_card = std::make_shared<SectionCard>("Desktop Wallpaper", wallpaper_only_ ?
+            "Fill screen · centered crop" : "Preview and choose background artwork");
         wall_preview_ = std::make_shared<WallpaperPreviewWidget>();
-        wall_card->add_full_widget(wall_preview_, 96);
+        wall_card->add_full_widget(wall_preview_, wallpaper_only_ ? 320 : 96);
+        if (wallpaper_only_) {
+            page->add_card(wall_card);
+            pages_.push_back(page);
+            return;
+        }
 
         wall_preset_seg_->on_selected.connect([this](int idx) {
             static constexpr const char *paths[] = {
@@ -5352,6 +5392,7 @@ private:
     }
 
     bool flush_draft() {
+        if (wallpaper_only_) return true;
         if (!draft_ready_ || recovering() || saving_) return false;
         drain_draft();
         if (draft_store_.save(draft_edits())) return true;
@@ -6544,6 +6585,18 @@ private:
             // no-replace rename when the expected version is absent.
             const auto &content = source.embedded ? source.embedded->bytes : bytes;
             if (cancelled || !replace_text(path, content, 0600, {}, imported) || !settings_sync(path.c_str())) return false;
+            if (source.embedded && source.embedded->desktop_preview) {
+                // Check the published bytes, not just whether a decoder can
+                // still open a truncated or otherwise altered PNG.
+                int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+                if (fd < 0) return false;
+                struct stat st{};
+                bool exact = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size == source.selected.st_size &&
+                             st.st_uid == geteuid() && !(st.st_mode & 0077) &&
+                             source.read_bytes(fd, bytes, &cancelled) && bytes == content;
+                close(fd);
+                if (!exact) return false;
+            }
             std::string().swap(bytes);
             if (cancelled || !settings_matches(path.c_str(), &imported) || !load_artwork(path, {1, 1}, true) ||
                 !settings_matches(path.c_str(), &imported)) return false;
@@ -7612,6 +7665,7 @@ private:
     std::shared_ptr<SegmentedControl> scale_seg_{std::make_shared<SegmentedControl>()};
     std::shared_ptr<WallpaperPreviewWidget> wall_preview_;
     std::shared_ptr<Switch> wall_copy_{std::make_shared<Switch>("", false)};
+    const bool wallpaper_only_;
     bool wallpaper_edited_{};
     std::shared_ptr<SegmentedControl> wall_preset_seg_{std::make_shared<SegmentedControl>()};
     std::shared_ptr<Button> browse_wall_btn_{button("Browse…")};
@@ -7763,24 +7817,36 @@ int settings_console(int argc, char **argv) {
 
 int main(int argc, char **argv) {
     std::string document;
-    if (argc == 2 && *argv[1] && *argv[1] != '-') document = argv[1];
+    bool preview = argc == 4 && !strcmp(argv[1], WallpaperHandoff::option);
+    std::string png;
+    if (preview) {
+        if (!WallpaperHandoff::receive(argv[2], argv[3], png)) png.clear();
+    } else if (argc == 2 && *argv[1] && *argv[1] != '-') document = argv[1];
     else if (argc > 1) return settings_console(argc, argv);
     SettingsJournal startup;
-    bool ready = startup.begin(true, ProfileIO::profile_directory(), XdgRegistry::defaults_path());
+    bool ready = (!preview || !png.empty()) && startup.begin(true, ProfileIO::profile_directory(), XdgRegistry::defaults_path());
     Application app(argc, argv);
     if (!X11Backend::instance().display()) return 1;
-    if (!ready) {
+    WallpaperSource proposal;
+    if (ready && preview && SettingsTransfer::Wallpaper::decode(png, &proposal.embedded, X11Backend::instance().screen_size())) {
+        proposal.selected.st_size = png.size();
+        proposal.choose_destination(0x89);
+    }
+    bool invalid = preview && (png.empty() || (ready && proposal.destination.empty()));
+    std::string().swap(png);
+    if (!ready || invalid) {
         startup.release();
         polish_ui = uses_polish(session_settings(!session_system_only()));
         auto error = std::make_shared<Window>(Size{ui_px(730), ui_px(100)}, tr("System Settings"));
         error->set_app_id("szpontsettings");
-        error->set_root_widget(std::make_shared<Label>(tr(startup.error)));
+        error->set_root_widget(std::make_shared<Label>(tr(invalid ? "Invalid or changed image" : startup.error)));
         error->show();
         return app.exec();
     }
     auto window = std::make_shared<Window>(Size{ui_px(860), ui_px(600)}, "System Settings");
     window->set_app_id("szpontsettings");
-    auto root = std::make_shared<SettingsCenter>(*window, startup);
+    auto root = std::make_shared<SettingsCenter>(*window, startup, preview ? &proposal : nullptr);
+    proposal = {};
     startup.release();
     window->set_root_widget(root);
     if (!document.empty()) root->open_backup(document);
