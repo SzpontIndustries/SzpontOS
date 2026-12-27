@@ -63,7 +63,8 @@ struct Result {
     bool merged{};
     Receipts receipts{};
     bool irreversible{};
-    std::vector<Source> duplicates{};
+    std::vector<Source> selection{};
+    std::vector<std::string> rename_targets{};
 };
 
 struct Transfer {
@@ -74,7 +75,7 @@ struct Transfer {
 struct Removal;
 using RemovePlan = std::shared_ptr<Removal>;
 
-enum class Operation { Copy, Duplicate, Move, Rename, Undo, CreateDirectory, CreateDocument, OpenTrash, Trash, Restore, PrepareEmpty, Empty };
+enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, CreateDocument, OpenTrash, Trash, Restore, PrepareEmpty, Empty };
 std::string encode_path(const std::string &path);
 bool decode_path(const std::string &encoded, std::string &path);
 std::string trash_volume(const std::string &root);
@@ -117,6 +118,8 @@ struct Request {
     std::string name{}; // Single component relative to destination for creation.
     bool snapshot_sources{}; // URI-only copies: pin all versions before the first transfer.
     Receipts receipts{};
+    std::vector<std::string> rename_targets{}; // Frozen, ordered paths from PreviewRename.
+    std::string trash_root{};
     bool undoing() const { return operation == Operation::Restore && !items.empty() && items.front().files.filesystem; }
     bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::CreateDocument; }
 };

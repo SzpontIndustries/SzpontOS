@@ -1824,7 +1824,7 @@ Result transfer_group(Progress &p, Request &request) {
             continue;
         }
         summary.published |= r.published;
-        if (duplicating && r.published) summary.duplicates.push_back({prefix + r.published_name, r.created});
+        if (duplicating && r.published) summary.selection.push_back({prefix + r.published_name, r.created});
         if (r.published && summary.published_name.empty()) summary.published_name = r.published_name;
         if (r.published && !r.source_retained) summary.published_paths.push_back(source.path);
         if (r.merged && !r.ok) {
@@ -1863,6 +1863,229 @@ Result transfer_group(Progress &p, Request &request) {
         std::to_string(done) + "/" + std::to_string(request.sources.size()) + ", skipped " + std::to_string(skipped) +
         ", failed " + std::to_string(failed);
     return summary;
+}
+
+// A numeric placeholder specifies both the first number and minimum width.
+// Expand only the template, never braces copied from the original name.
+Result expand_rename(const std::string &pattern, const std::string &leaf, bool folder,
+                     size_t index, std::string &name) {
+    auto dot = leaf.find_last_of('.');
+    if (folder || !dot || dot == leaf.size() - 1) dot = std::string::npos;
+    for (size_t at = 0; at < pattern.size();) {
+        if (pattern[at] != '{') {
+            name += pattern[at++];
+        } else {
+            auto end = pattern.find('}', at + 1);
+            if (end == std::string::npos) return fail(EINVAL, "missing }");
+            auto token = pattern.substr(at + 1, end - at - 1);
+            if (token == "name") name += leaf.substr(0, dot);
+            else if (token == "ext") {
+                if (dot != std::string::npos) name += leaf.substr(dot);
+            } else {
+                if (token.empty() || token.size() > 9 || token.find_first_not_of("0123456789") != std::string::npos)
+                    return fail(EINVAL, "use {name}, {001} or {ext}");
+                size_t start = 0;
+                for (char c : token) start = start * 10 + (c - '0');
+                auto digits = std::to_string(start + index);
+                if (digits.size() < token.size()) name.append(token.size() - digits.size(), '0');
+                name += digits;
+            }
+            at = end + 1;
+        }
+        if (name.size() >= 128) return fail(ENAMETOOLONG, "name");
+    }
+    if (name.empty() || name == "." || name == ".." || name.find_first_of("/\r\n\0", 0, 4) != std::string::npos)
+        return fail(EINVAL, "invalid name");
+    return ok();
+}
+
+Result plan_rename(Progress &p, const Request &req) {
+    const auto &folder = req.destination;
+    const auto prefix = folder == "/" ? folder : folder + "/";
+    GuardedPath parent;
+    auto r = directories(folder, parent);
+    if (!r.ok) return r;
+    if (!same(req.directory, parent.version)) return fail(EAGAIN, "folder changed since selection");
+    if (req.sources.empty() || req.name.size() > 512) return fail(EINVAL, "selection or pattern");
+    std::set<std::string> sources;
+    std::map<std::string, size_t> counts;
+    std::vector<std::string> errors(req.sources.size());
+    auto reject = [&](size_t i, const Result &reason) {
+        r.ok = false;
+        r.conflict = true;
+        if (!r.error) r.error = reason.error;
+        errors[i] += " · " + reason.detail;
+    };
+    for (size_t i = 0; i < req.sources.size(); ++i) {
+        if (p.stop) return cancelled();
+        p.item = i + 1;
+        const auto &[path, version] = req.sources[i];
+        if (!fits(path) || path.rfind(prefix, 0) != 0 || parent_of(path) != folder || path.find('\0') != std::string::npos ||
+            !sources.insert(path).second || reserved_trash_path(path) || path == req.trash_root)
+            return fail(EINVAL, "invalid rename source");
+        struct stat st{};
+        if (version.filesystem != req.directory.filesystem) reject(i, fail(EXDEV, "mount point"));
+        else if (lstat(path.c_str(), &st)) reject(i, fail(errno, "inspect source"));
+        else if (auto checked = check(path, version); !checked.ok) reject(i, checked);
+        std::string name;
+        auto expanded = expand_rename(req.name, path.substr(prefix.size()), S_ISDIR(st.st_mode), i, name);
+        auto target = prefix + name;
+        if (!expanded.ok) reject(i, expanded);
+        else if (!fits(target)) reject(i, fail(ENAMETOOLONG, "target"));
+        else if (reserved_trash_path(target) || target == req.trash_root) reject(i, fail(EACCES, "reserved Trash path"));
+        ++counts[target];
+        r.rename_targets.push_back(std::move(target));
+    }
+    for (size_t i = 0; i < req.sources.size(); ++i) {
+        if (p.stop) return cancelled();
+        const auto &target = r.rename_targets[i];
+        if (counts[target] > 1) reject(i, fail(EEXIST, "duplicate target"));
+        if (fits(target) && parent_of(target) == folder && target.find('\0') == std::string::npos && !sources.count(target)) {
+            file_version_t occupant{};
+            if (!szpont_lversion(target.c_str(), &occupant)) reject(i, fail(EEXIST, "occupied"));
+            else if (errno != ENOENT) reject(i, fail(errno, "inspect target"));
+        }
+        const auto &path = req.sources[i].path;
+        r.report.push_back(path.substr(prefix.size()) + " → " + target.substr(prefix.size()) +
+                           (path == target ? " (bez zmian)" : "") + errors[i]);
+    }
+    if (auto checked = check(folder, req.directory); !checked.ok) return checked;
+    r.detail = (r.ok ? "Podgląd zmian: " : "Konflikty — popraw wzorzec: ") + std::to_string(req.sources.size());
+    return r;
+}
+
+// Both tmpfs and ext2 increment the sibling parent exactly once per rename.
+// Never adopt a newer counter during forward execution. Recovery may re-pin
+// the same directory, but still requires the recorded inode version and NOREPLACE.
+Result rename_step(const Request &req, file_version_t &expected, const Source &from,
+                   const std::string &to, bool recovery) {
+    for (int pass = 0; pass < 8; ++pass) {
+        auto epoch = szpont_tree_epoch();
+        GuardedPath parent;
+        auto r = directories(req.destination, parent);
+        if (!r.ok) return r;
+        if (!(recovery ? same_object(expected, parent.version) : same(expected, parent.version)))
+            return fail(EAGAIN, "folder changed");
+        if (!szpont_publish_tree(from.path.c_str(), to.c_str(), &from.version, &parent.version, epoch)) {
+            ++expected.changes;
+            r.published = true;
+            return r;
+        }
+        int error = errno;
+        if (error == EAGAIN && epoch != szpont_tree_epoch()) continue;
+        r = fail(error, "rename");
+        // A late write error can be returned after publication. Require both
+        // endpoints and the exact parent transition before claiming this step.
+        if (error == EIO || error == ENOSPC) {
+            ++parent.version.changes;
+            file_version_t v{};
+            r.published = szpont_lversion(from.path.c_str(), &v) && errno == ENOENT &&
+                          check(to, from.version).ok && check(req.destination, parent.version).ok;
+        }
+        return r;
+    }
+    return fail(EAGAIN, "filesystem busy");
+}
+
+Result batch_rename(Progress &p, const Request &req) {
+    p.phase = Phase::Verifying;
+    auto r = plan_rename(p, req);
+    if (req.operation == Operation::PreviewRename || !r.ok) return r;
+    if (req.rename_targets != r.rename_targets) return fail(EAGAIN, "preview changed");
+    const auto &targets = req.rename_targets;
+    std::set<std::string> reserved(targets.begin(), targets.end());
+    for (const auto &src : req.sources) reserved.insert(src.path);
+    std::vector<std::string> temporary(targets.size());
+    auto prefix = (req.destination == "/" ? "" : req.destination) + "/.szr-" + std::to_string(getpid()) + "-";
+    size_t serial = 0;
+    for (size_t i = 0; i < targets.size(); ++i) {
+        if (targets[i] == req.sources[i].path) continue;
+        for (;;) {
+            if (p.stop) return cancelled();
+            auto path = prefix + std::to_string(++serial);
+            if (!fits(path)) return fail(ENAMETOOLONG, "temporary path");
+            if (!reserved.insert(path).second) continue;
+            file_version_t v{};
+            if (!szpont_lversion(path.c_str(), &v)) continue;
+            if (errno != ENOENT) return fail(errno, "reserve temporary path");
+            temporary[i] = std::move(path);
+            break;
+        }
+    }
+    struct Step { size_t index; std::string before, after; };
+    std::vector<Step> journal;
+    journal.reserve(2 * targets.size());
+    auto locations = req.sources;
+    auto parent = req.directory;
+    r = ok();
+    p.phase = Phase::Publishing;
+    // Moving into the vacant temporary name is itself the atomic reservation.
+    for (int pass = 0; pass < 2; ++pass) {
+        for (size_t i = 0; i < targets.size() && r.ok; ++i) {
+            p.item = i + 1;
+            if (p.stop) { r = cancelled(); break; }
+            if (temporary[i].empty()) continue;
+            auto &src = locations[i];
+            const auto &to = pass ? targets[i] : temporary[i];
+            auto step = rename_step(req, parent, src, to, false);
+            if (!step.ok) step.detail += ": " + src.path + " → " + to;
+            if (step.published) {
+                journal.push_back({i, src.path, to});
+                src.path = to;
+            }
+            if (!step.ok) r = std::move(step);
+        }
+        if (!r.ok) break;
+    }
+    if (r.ok && !journal.empty()) {
+        p.phase = Phase::Syncing;
+        r = sync_folder(req.destination);
+    }
+    if (r.ok) {
+        p.phase = Phase::Verifying;
+        for (const auto &src : locations) {
+            if (p.stop) { r = cancelled(); break; }
+            r = check(src.path, src.version);
+            if (!r.ok) { r.detail += ": " + src.path; break; }
+        }
+        if (r.ok) r = check(req.destination, parent);
+        if (r.ok && !p.commit()) r = cancelled();
+    }
+    if (!r.ok) {
+        p.phase = Phase::Cleanup;
+        r.report.push_back(r.detail);
+        size_t undone = 0;
+        for (auto it = journal.rbegin(); it != journal.rend(); ++it) {
+            auto &src = locations[it->index];
+            auto label = it->before + " → " + it->after;
+            if (src.path != it->after) {
+                r.report.push_back("Nie cofnięto (zależność): " + label);
+                continue;
+            }
+            auto back = rename_step(req, parent, src, it->before, true);
+            if (back.published) { src.path = it->before; ++undone; }
+            if (back.published && !back.ok) r.sync_failed = true;
+            r.report.push_back((back.published ? "Cofnięto: " : "Nie cofnięto: ") + label +
+                               (back.ok ? "" : " · " + back.detail));
+        }
+        for (size_t i = 0; i < locations.size(); ++i) {
+            const auto &src = locations[i];
+            if (src.path == req.sources[i].path) continue;
+            r.report.push_back(req.sources[i].path + (check(src.path, src.version).ok ? " · pozostał: " :
+                               " · nie potwierdzono obiektu pod: ") + src.path);
+        }
+        if (!journal.empty()) {
+            auto sync = sync_folder(req.destination);
+            if (!sync.ok) { r.sync_failed = true; r.report.push_back(sync.detail); }
+        }
+        r.partial = undone != journal.size();
+        r.cleanup_failed = r.partial || r.sync_failed;
+        r.detail = "Kroki: " + std::to_string(journal.size()) + ", cofnięto: " + std::to_string(undone) +
+                   ", nie cofnięto: " + std::to_string(journal.size() - undone);
+    } else r.detail = "Zmieniono nazw: " + std::to_string(journal.size() / 2);
+    r.published = r.ok ? !journal.empty() : r.partial;
+    r.selection = std::move(locations);
+    return r;
 }
 } // namespace
 
@@ -1915,6 +2138,8 @@ void *Executor::run(void *self) {
     auto &request = job.request_;
     auto &progress = job.progress_;
     if (request.operation == Operation::Undo) job.result_ = undo_group(progress, request.receipts);
+    else if (request.operation == Operation::PreviewRename || request.operation == Operation::BatchRename)
+        job.result_ = batch_rename(progress, request);
     else if (request.creating()) job.result_ = create_entry(progress, request);
     else if (request.operation == Operation::Duplicate && request.sources.empty()) job.result_ = fail(EINVAL, "empty selection");
     else if (!request.items.empty()) job.result_ = trash_group(progress, request);

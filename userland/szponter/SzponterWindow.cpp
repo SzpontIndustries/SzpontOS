@@ -672,18 +672,27 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path, co
     }
 
     report_->done->on_click.connect([this] {
+        auto pending = std::move(report_->pending);
         report_->set_visible(false);
         report_->pending = {};
         report_->lines.clear();
         report_->rows->set_entries({});
         set_focus_scope(nullptr);
         list_->set_focus();
+        if (pending.operation == Operation::PreviewRename && selected_.size() > 1 && current_path_ == pending.destination &&
+            same_object(directory_, pending.directory)) begin_name_edit(NameEdit::Rename, pending.name);
         update();
     });
     report_->retry->on_click.connect([this] {
         auto request = std::move(report_->pending);
+        report_->pending = {};
         report_->done->on_click();
-        if (request.operation == Operation::Undo) undo_last();
+        if (request.operation == Operation::PreviewRename) {
+            if (request_ || recursive_ || unavailable_ || executor_.active() || current_path_ != request.destination ||
+                !same_version(directory_, request.directory)) return refresh_operation("Katalog uległ zmianie. Ponów podgląd.");
+            request.operation = Operation::BatchRename;
+            run_rename_batch(std::move(request));
+        } else if (request.operation == Operation::Undo) undo_last();
         else if (!request.items.empty()) run_trash_action(std::move(request));
     });
     report_->discard->on_click.connect([this] {
@@ -1580,7 +1589,7 @@ void SzponterWindow::stop_search() {
 void SzponterWindow::toggle_search() {
     if (!recursive_) {
         if (request_ || unavailable_ || current_path_.empty() || protected_path(current_path_) ||
-            executor_.active() || pending_created_.filesystem || !pending_duplicates_.empty() || waiting_ || editing_name()) return;
+            executor_.active() || pending_created_.filesystem || !pending_selection_.empty() || waiting_ || editing_name()) return;
         if (scan_ || batch_timer_) dirty_ = true;
         local_files_.swap(files_);
         recursive_ = true;
@@ -1713,7 +1722,7 @@ void SzponterWindow::stop_monitor() {
     stop_watch();
     pending_select_.clear();
     pending_created_ = {};
-    pending_duplicates_.clear();
+    pending_selection_.clear();
     dirty_ = false;
 }
 
@@ -1891,7 +1900,7 @@ void SzponterWindow::scan_slice() {
         else {
             pending_select_.clear();
             pending_created_ = {};
-            pending_duplicates_.clear();
+            pending_selection_.clear();
             checks_ = 8;
         }
         if (dirty_) {
@@ -1985,21 +1994,21 @@ void SzponterWindow::apply_scan(Scan &scan, bool preserve_view) {
     }
     unavailable_ = false;
     bookmark_state();
-    if (!pending_duplicates_.empty()) {
+    if (!pending_selection_.empty()) {
         // Clearing a filter can synchronously rebuild the old selection.
-        std::map<std::string, file_version_t> copies;
+        std::map<std::string, file_version_t> matches;
         std::string first;
         for (const auto &entry : files_) {
-            auto copy = pending_duplicates_.find(entry.full_path);
-            if (copy == pending_duplicates_.end() || !same_object(copy->second, entry.version) || !still_present(entry)) continue;
+            auto expected = pending_selection_.find(entry.full_path);
+            if (expected == pending_selection_.end() || !same_object(expected->second, entry.version) || !still_present(entry)) continue;
             reveal_name(entry.name);
-            copies.emplace(entry.full_path, entry.version);
+            matches.emplace(entry.full_path, entry.version);
             if (first.empty()) first = entry.full_path;
         }
-        selected_.swap(copies);
+        selected_.swap(matches);
         anchor_ = cursor_ = first;
-        pending_duplicates_.clear();
-        // Never fall back to selecting the first row if all copies disappeared.
+        pending_selection_.clear();
+        // Never fall back to selecting the first row if all tracked objects disappeared.
         return update_filter({}, selected_.empty(), top);
     }
     if (!pending_select_.empty()) {
@@ -2487,7 +2496,7 @@ void SzponterWindow::refresh_operation(std::string message, const std::string &s
     if (request_) { dirty_ = true; return; }
     pending_select_ = select;
     pending_created_ = created;
-    pending_duplicates_.clear();
+    pending_selection_.clear();
     if (!select.empty() && !created.filesystem) reveal_name(select);
     schedule_scan();
     error_ = std::move(message);
@@ -2516,9 +2525,24 @@ bool SzponterWindow::capture_selection(const FileItem &item, Selection &target) 
 void SzponterWindow::begin_name_edit(NameEdit mode, const std::string &initial) {
     if (recursive_ || request_ || unavailable_ || pending_created_.filesystem || current_path_.empty() || protected_path(current_path_) ||
         dialog_->is_visible() || chooser_->is_visible() || executor_.active() || waiting_) return;
+    if (mode == NameEdit::Rename && selected_.size() > 1) mode = NameEdit::BatchRename;
     if (mode == name_edit_) { new_folder_name_->set_focus(); return; }
     std::string text = initial;
-    if (mode == NameEdit::Rename) {
+    if (mode == NameEdit::BatchRename) {
+        FileOperations::Request batch{Operation::PreviewRename, {}, current_path_, {}, directory_};
+        batch.trash_root = trash_root_;
+        for (auto index : visible_) {
+            const auto &item = files_[index];
+            auto selected = selected_.find(item.full_path);
+            if (selected == selected_.end()) continue;
+            if (protected_path(item.full_path)) return paste_status("Nie można zmienić nazwy Kosza.");
+            batch.sources.push_back({item.full_path, selected->second});
+        }
+        if (batch.sources.size() != selected_.size()) return refresh_operation("Zaznaczenie uległo zmianie.");
+        rename_batch_ = std::move(batch);
+        edit_target_ = {current_path_, navigation_, {}, directory_};
+        if (text.empty()) text = "Dokument {001}{ext}";
+    } else if (mode == NameEdit::Rename) {
         FileItem item;
         if (!selected_item(item) || protected_path(item.full_path) || !capture_selection(item, edit_target_)) return;
         text = item.name;
@@ -2532,7 +2556,8 @@ void SzponterWindow::begin_name_edit(NameEdit mode, const std::string &initial) 
     new_folder_name_->set_placeholder(mode == NameEdit::Document ? "Text document name (e.g. Notes.txt)" :
                                       mode == NameEdit::Folder ? "New folder name" : "New name");
     new_folder_name_->set_text(text);
-    create_folder_btn_->set_text(mode == NameEdit::Rename ? "Rename" : mode == NameEdit::Paste ? "Paste" : "Create");
+    create_folder_btn_->set_text(mode == NameEdit::BatchRename ? "Podgląd" : mode == NameEdit::Rename ? "Rename" :
+                                 mode == NameEdit::Paste ? "Paste" : "Create");
     new_folder_name_->set_visible(true);
     create_folder_btn_->set_visible(true);
     cancel_folder_btn_->set_visible(true);
@@ -2542,6 +2567,7 @@ void SzponterWindow::begin_name_edit(NameEdit mode, const std::string &initial) 
 }
 
 void SzponterWindow::end_name_edit() {
+    rename_batch_ = {};
     name_edit_ = NameEdit::Inactive;
     new_folder_name_->set_visible(false);
     create_folder_btn_->set_visible(false);
@@ -2559,6 +2585,12 @@ void SzponterWindow::finish_name_edit() {
         return paste_status("Operation cancelled: active folder changed.");
     }
     std::string name = trim(new_folder_name_->text());
+    if (name_edit_ == NameEdit::BatchRename) {
+        auto batch = std::move(rename_batch_);
+        batch.name = std::move(name);
+        end_name_edit();
+        return run_rename_batch(std::move(batch));
+    }
     if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos ||
         name.find('\0') != std::string::npos) return paste_status("Invalid name.");
     auto full = current_path_ == "/" ? "/" + name : current_path_ + "/" + name;
@@ -2668,6 +2700,8 @@ void SzponterWindow::start_operation(FileOperations::Request request, Completion
                        operation == Operation::Duplicate ? "Duplikuj" :
                        operation == Operation::CreateDirectory ? "New folder" :
                        operation == Operation::CreateDocument ? "New document" :
+                       operation == Operation::PreviewRename ? "Podgląd nazw" :
+                       operation == Operation::BatchRename ? "Zmiana nazw" :
                        operation == Operation::Rename ? "Rename" :
                        operation == Operation::Undo ? "Undo" :
                        operation == Operation::Restore ? "Restore" :
@@ -2754,6 +2788,19 @@ void SzponterWindow::poll_operation() {
         active_operation_ != Operation::Restore && active_operation_ != Operation::Trash &&
         active_operation_ != Operation::Undo) return;
     completion(std::move(result), std::move(plan), current);
+}
+
+void SzponterWindow::run_rename_batch(FileOperations::Request batch) {
+    if (batch.operation == Operation::PreviewRename) {
+        auto preview = batch;
+        return start_operation(std::move(preview), [this, batch = std::move(batch)](auto result, auto, bool current) mutable {
+            if (!current || recursive_ || result.error == ECANCELED) return;
+            if (result.report.empty()) return refresh_operation(result.detail);
+            if (result.ok) batch.rename_targets = std::move(result.rename_targets);
+            show_report(std::move(result), std::move(batch));
+        });
+    }
+    start_transfer_group(std::move(batch));
 }
 
 void SzponterWindow::duplicate_selected() {
@@ -2844,8 +2891,8 @@ void SzponterWindow::start_transfer_group(FileOperations::Request request) {
 
 void SzponterWindow::finish_transfer(FileOperations::Result result, bool current) {
     if (current) {
-        refresh_operation(result.detail, result.duplicates.empty() ? result.published_name : std::string{});
-        for (auto &copy : result.duplicates) pending_duplicates_.emplace(std::move(copy.path), copy.version);
+        refresh_operation(result.detail, result.selection.empty() ? result.published_name : std::string{});
+        for (auto &entry : result.selection) pending_selection_.emplace(std::move(entry.path), entry.version);
     } else {
         if (request_ && result.published) request_->rescan = true;
         paste_status(result.detail);
@@ -3015,8 +3062,10 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     report_->pending = std::move(retry);
     report_->pending.items = std::move(result.retry_items);
     bool undo = report_->pending.operation == Operation::Undo;
-    report_->retry->set_text(undo || report_->pending.undoing() ? "Retry remaining" : "Retry failed");
-    report_->retry->set_visible(undo || !report_->pending.items.empty());
+    bool preview = report_->pending.operation == Operation::PreviewRename;
+    report_->done->set_text(preview ? "Edytuj" : "Close");
+    report_->retry->set_text(preview ? "Zmień nazwy" : undo || report_->pending.undoing() ? "Retry remaining" : "Retry failed");
+    report_->retry->set_visible(undo || !report_->pending.items.empty() || (preview && !report_->pending.rename_targets.empty()));
     report_->discard->set_visible(undo);
     report_->arrange({0, 0, width(), height()});
     report_->set_visible(true);
@@ -3218,6 +3267,8 @@ void SzponterWindow::on_paint(Painter &painter) {
                "Looking up applications…  Esc to cancel";
     } else if (!error_.empty()) {
         text = error_;
+    } else if (name_edit_ == NameEdit::BatchRename) {
+        text = "{name} nazwa bez rozszerzenia · {001} numer od 001, {5} od 5 · {ext} zachowaj rozszerzenie z kropką";
     } else if (recursive_) {
         text = search_status_ + "  |  " + std::to_string(files_.size()) + " results";
     } else {

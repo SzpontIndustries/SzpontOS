@@ -124,7 +124,7 @@ private:
     std::unique_ptr<Scan> scan_;
     std::string pending_select_;
     file_version_t pending_created_{};
-    std::map<std::string, file_version_t> pending_duplicates_;
+    std::map<std::string, file_version_t> pending_selection_;
     unsigned long created_open_id_{};
     void apply_scan(Scan &scan, bool preserve_view);
     void stop_monitor();
@@ -157,7 +157,9 @@ private:
     void show_apps(std::shared_ptr<OpenJob> job);
     void open_terminal();
     void toggle_hidden();
-    enum class NameEdit { Inactive, Folder, Document, Rename, Paste };
+    enum class NameEdit { Inactive, Folder, Document, Rename, BatchRename, Paste };
+    FileOperations::Request rename_batch_{};
+    void run_rename_batch(FileOperations::Request batch);
     bool editing_name() const { return name_edit_ != NameEdit::Inactive; }
     void end_name_edit();
     void prompt_delete_selected();
