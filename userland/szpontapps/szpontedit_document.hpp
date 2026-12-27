@@ -286,12 +286,15 @@ struct UnifiedPatch {
     bool apply(FileJob &job, bool preview = false) const;
 };
 
+struct SessionTab;
 struct RecentEntry {
     std::string path;
     file_version_t version{}, parent{};
     unsigned long fingerprint{};
     size_t line{}, column{}; // Logical TextArea coordinates, zero-based.
     bool matches(const Document &document) const;
+    DiskChange compare_location(const Document &document) const;
+    bool matches_view(const SessionTab &view) const;
 };
 
 struct Bookmark {
@@ -302,7 +305,6 @@ struct Bookmark {
     std::optional<size_t> locate(std::string_view text, bool exact) const;
 };
 
-struct SessionTab;
 class Bookmarks {
 public:
     static constexpr size_t limit = 32;
@@ -416,6 +418,8 @@ struct FileJob {
     std::string recovery_error;
     RecoveryState recovery_state{RecoveryState::Ready};
     RecentEntry entry;
+    std::optional<RecentEntry> recent_source; // Panel snapshot, retained through Open and RenameRecent.
+    std::optional<Encoding> recent_encoding;
     unsigned long requested_at{};
     bool history_enabled{true}, requested_history{}, recent_unchanged{};
     file_version_t recent_version{};

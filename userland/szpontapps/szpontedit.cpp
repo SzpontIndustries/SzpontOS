@@ -591,7 +591,7 @@ class RecentPanel final : public Widget {
 public:
     RecentPanel() : Widget("RecentPanel") {
         add_child(list);
-        for (auto &button : {open, forget, clear, back, restore, reset, history}) add_child(button);
+        for (auto &button : {open, locate, forget, clear, back, restore, reset, history}) add_child(button);
         open->on_click.connect([this]() { list->activate_selection(); });
         set_visible(false);
     }
@@ -622,7 +622,7 @@ public:
             list->set_selected(it == items.end() ? -1 : int(it - items.begin()));
             update();
         } else show_rows(std::move(rows), false);
-        for (auto &button : {open, forget, clear}) button->set_enabled(!items.empty());
+        for (auto &button : {open, locate, forget, clear}) button->set_enabled(!items.empty());
     }
 
     void show_rows(std::vector<ListEntry> rows, bool skipped, bool comparing = false,
@@ -631,6 +631,7 @@ public:
         report = skipped;
         choosing = comparing;
         history->set_visible(!versions && !report && !choosing);
+        locate->set_visible(!versions && !report && !choosing);
         for (auto &button : {open, forget, clear}) button->set_enabled(true);
         bool available = !versions || !rows.empty();
         open->set_visible(!report && available);
@@ -656,9 +657,11 @@ public:
         int gap = ui_px(10), row = ThemeManager::instance().control_height();
         int w = (width() - 5 * gap) / 4, x = gap;
         history->set_bounds({width() - gap - std::max(w, ui_px(170)), gap / 2, std::max(w, ui_px(170)), row});
-        for (auto &button : {open, forget, clear, back}) {
-            button->set_bounds({x, height() - gap - row, w, row});
-            x += w + gap;
+        int action = !versions && !report && !choosing ? (width() - 6 * gap) / 5 : w;
+        for (auto &button : {open, locate, forget, clear, back}) {
+            if (button == locate && (versions || report || choosing)) continue;
+            button->set_bounds({x, height() - gap - row, action, row});
+            x += action + gap;
         }
         int session_y = height() - 2 * (gap + row);
         restore->set_bounds({gap, session_y, 2 * w + gap, row});
@@ -677,6 +680,7 @@ public:
     std::vector<RecentEntry> items;
     std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
     std::shared_ptr<Button> open{std::make_shared<Button>("Open")};
+    std::shared_ptr<Button> locate{std::make_shared<Button>("Locate (F4)…")};
     std::shared_ptr<Button> forget{std::make_shared<Button>("Remove (Del)")};
     std::shared_ptr<Button> clear{std::make_shared<Button>("Clear all")};
     std::shared_ptr<Button> back{std::make_shared<Button>("Back (Esc)")};
@@ -838,12 +842,13 @@ public:
         return !saving_preferences_ && batch_ == Batch::Idle && !restoring_ && !blocked();
     }
     bool shortcut(XKeyEvent key);
-    void open(const std::string &path, Position position = {},
-              std::unique_ptr<Document> reviewed = {}, bool skip_position = false);
+    void open(const std::string &path, Position position = {});
+    void open_recent(FileJob &checked);
+    const SessionTab *recent_view(const RecentEntry &item) const;
     void open_selected(const std::vector<FilePicker::OpenFile> &files, Position position = {});
     void scan();
     void restore(bool startup = false, bool explicit_files = false);
-    void restore_marks(Editor &editor);
+    void restore_marks(Editor &editor, const RecentEntry *source = nullptr);
     void clear_session();
     void checkpoint(unsigned long selected = 0);
     int watch_parent(const std::string &path);
@@ -945,7 +950,7 @@ private:
 class Editor final : public Widget {
     friend class EditorTabs;
     enum class Transition { Idle, Close, Window, Batch };
-    enum class PickerMode { Open, Save, Copy, Compare, Patch, Locate };
+    enum class PickerMode { Open, Save, Copy, Compare, Patch, Locate, LocateRecent };
     struct PendingTransition {
         Transition action{Transition::Idle};
         unsigned long revision{0};
@@ -1101,6 +1106,13 @@ public:
             dialog_->present("Clear saved session?", "Stop remembering tabs in this window. Files and recovery copies are kept.",
                              "Clear session", [this]() { tabs_.clear_session(); });
         });
+        recents_->locate->on_click.connect([this]() {
+            int i = recents_->list->selected();
+            if (i < 0 || size_t(i) >= recents_->items.size()) return;
+            auto item = recents_->items[i];
+            hide_recent();
+            locate_recent(item, recents_->observed_at);
+        });
         recents_->list->on_activated.connect([this](int i) {
             if (recents_->report) return;
             if (recents_->versions) return use_version(i, VersionAction::Preview);
@@ -1114,12 +1126,8 @@ public:
             if (i < 0 || size_t(i) >= recents_->items.size()) return;
             auto item = recents_->items[i];
             hide_recent();
-            selected_check_ = ++generation_;
-            auto job = request(Operation::Reload);
-            job->path = item.path;
-            job->entry = std::move(item);
-            status("Checking recent document…");
-            io_.submit(std::move(job));
+            ++generation_;
+            check_recent(item, recents_->observed_at);
         });
         recents_->forget->on_click.connect([this]() {
             int index = recents_->list->selected();
@@ -1397,6 +1405,7 @@ public:
         }
         if (recents_->is_visible()) {
             if (key == XK_Escape) hide_recent();
+            else if (!recents_->versions && !recents_->report && !recents_->choosing && key == XK_F4) recents_->locate->on_click();
             else if (!recents_->versions && !recents_->report && !recents_->choosing && key == XK_Delete) (event.modifiers().shift ? recents_->clear : recents_->forget)->on_click();
             else return;
             event.accept();
@@ -2099,15 +2108,21 @@ private:
         case Operation::Reload:
             if (current(*job) && !modal()) {
                 if (job->op == Operation::Reload && job->generation == selected_check_) {
-                    if (!job->error.empty()) return status(job->error, true);
+                    auto locate = [this, item = job->entry, time = job->requested_at]() { locate_recent(item, time); };
+                    if (!job->error.empty()) {
+                        status(job->error, true);
+                        return dialog_->present("Cannot open recent document", job->error + "\n" + job->entry.path,
+                                                "Locate…", locate);
+                    }
                     auto selected = std::shared_ptr<FileJob>(std::move(job));
-                    auto open = [this, selected]() {
-                        tabs_.open(selected->path, {}, std::make_unique<Document>(std::move(selected->document)), selected->confirm);
-                    };
+                    auto open = [this, selected]() { tabs_.open_recent(*selected); };
                     status("Recent document checked.");
                     if (!selected->confirm) return open();
-                    return dialog_->present("Document changed or replaced", "Open the current disk version from the start?",
-                        "Open", open);
+                    if (selected->inspection.change == DiskChange::Replaced)
+                        return dialog_->present("Different document", "Open separately without transferring the original history?",
+                                                "Open separately", open, "Locate original…", locate);
+                    return dialog_->present("Document contents changed", "Update history and open from the start without bookmarks?",
+                                            "Open current", open, "Locate…", locate);
                 }
                 opened(*job);
                 if (job->op == Operation::Open) {
@@ -2156,6 +2171,10 @@ private:
             if (job->inspection.change == DiskChange::Unchanged) status("Document moved to " + document_->path);
             else if (document_->preview) status("Document moved and changed. Reload (Ctrl+R) to continue.");
             else status("Document moved and changed. Review changes (F7).");
+            if (job->recent_source) {
+                remember_recent(*job, std::move(job->reviewed));
+                break;
+            }
             auto recent = request(Operation::RenameRecent);
             recent->requested_at = job->requested_at;
             if (document_->preview) recent->inspection = job->inspection;
@@ -2587,24 +2606,43 @@ private:
                          "Reload", reload, "Save copy", [this]() { choose_file(PickerMode::Copy); });
     }
 
-    void choose_file(PickerMode mode, Transition after = Transition::Idle, std::shared_ptr<RangeExport> range = {}) {
+    void check_recent(const RecentEntry &item, unsigned long observed, const FilePicker::OpenFile *file = nullptr) {
+        selected_check_ = generation_;
+        auto job = request(Operation::Reload);
+        job->requested_at = observed;
+        job->entry = item;
+        job->path = file ? file->path : item.path;
+        if (file) job->picked = *file;
+        if (auto *view = tabs_.recent_view(item)) job->recent_encoding = view->interpretation;
+        status("Checking recent document…");
+        io_.submit(std::move(job));
+    }
+
+    void locate_recent(const RecentEntry &item, unsigned long observed) {
+        choose_file(PickerMode::LocateRecent, Transition::Idle, {}, item, observed);
+    }
+
+    void choose_file(PickerMode mode, Transition after = Transition::Idle, std::shared_ptr<RangeExport> range = {},
+                     std::optional<RecentEntry> recent = {}, unsigned long observed = 0) {
         if (saving_ || closing_ || modal()) return;
-        if (document_->preview && mode != PickerMode::Open && mode != PickerMode::Copy && mode != PickerMode::Locate) return;
+        if (document_->preview && mode != PickerMode::Open && mode != PickerMode::Copy && mode != PickerMode::Locate && !recent) return;
         cancel_page();
         ++generation_;
         const bool copy = mode == PickerMode::Copy, save = mode == PickerMode::Save || copy;
-        const char *caption = mode == PickerMode::Locate ? "Locate moved document" :
+        const char *caption = mode == PickerMode::LocateRecent ? "Locate recent document" :
+                              mode == PickerMode::Locate ? "Locate moved document" :
                               mode == PickerMode::Patch ? "Review unified diff" :
                               mode == PickerMode::Compare ? "Compare with one document" :
                                copy && document_->preview ? "Export text range" :
                               copy ? "Save Copy As" : save ? "Save Document" : "Open Document";
-        picker_ = std::make_shared<FilePicker>(caption, save, copy ? document_->path + ".copy" : document_->path, &window_);
+        picker_ = std::make_shared<FilePicker>(caption, save, recent ? recent->path : copy ? document_->path + ".copy" : document_->path, &window_);
         if (!save) {
             picker_->set_multiple(true);
-            picker_->on_paths.connect([this, mode, generation = generation_, revision = revision_](const auto &files) {
+            picker_->on_paths.connect([this, mode, recent, observed, generation = generation_, revision = revision_](const auto &files) {
                 if (mode == PickerMode::Open) return tabs_.open_selected(files);
                 if (files.size() != 1) return status("Select exactly one document.", true);
                 if (generation != generation_ || revision != revision_) return status("Document changed. Choose again.", true);
+                if (recent) return check_recent(*recent, observed, &files.front());
                 if (mode == PickerMode::Locate) {
                     reset_move();
                     auto job = request(Operation::FollowRename);
@@ -2661,6 +2699,15 @@ private:
         picker_->show();
     }
 
+    void remember_recent(const FileJob &job, std::shared_ptr<const Document> approved) {
+        auto recent = request(Operation::RenameRecent);
+        recent->base = std::move(approved);
+        recent->recent_source = job.recent_source;
+        recent->inspection.change = job.skip_position ? DiskChange::Contents : DiskChange::Unchanged;
+        recent->requested_at = job.requested_at;
+        tabs_.submit_profile(std::move(recent));
+    }
+
     void opened(FileJob &job) {
         bool reload = job.op == Operation::Reload;
         if (!job.error.empty()) {
@@ -2680,7 +2727,7 @@ private:
         install(std::move(job.document));
         const auto *view = job.reopen ? &job.reopen->view : job.view ? &*job.view : nullptr;
         if (job.view || reload) bookmarks_.restore(view ? *view : prior, *document_, buffer_.text);
-        else tabs_.restore_marks(*this);
+        else if (!job.skip_position) tabs_.restore_marks(*this, job.recent_source ? &*job.recent_source : nullptr);
         if (view && !(job.view && job.reviewed)) apply_view(view->wrap, view->numbers);
         else if (!reload) apply_view(tabs_.preferences().wrap, tabs_.preferences().numbers);
         status(reload ? "Reloaded — " + buffer_.format() : buffer_.format());
@@ -2699,7 +2746,9 @@ private:
             text_->set_cursor(job.entry.line, job.entry.column);
         }
         // Restoring a workspace isn't a new MRU visit; respect cleared history.
-        if (!job.view) remember_position(reload ? Operation::UpdateVersion : Operation::Remember, nullptr, &job);
+        if (job.recent_source) {
+            if (job.inspection.change != DiskChange::Replaced) remember_recent(job, document_);
+        } else if (!job.view) remember_position(reload ? Operation::UpdateVersion : Operation::Remember, nullptr, &job);
         tabs_.checkpoint();
         std::printf("[SzpontEdit] Document opened\n");
     }
@@ -3972,8 +4021,26 @@ void EditorTabs::accept_reopen(std::unique_ptr<FileJob> job) {
         });
 }
 
-void EditorTabs::open(const std::string &path, Position position,
-                      std::unique_ptr<Document> reviewed, bool skip_position) {
+const SessionTab *EditorTabs::recent_view(const RecentEntry &item) const {
+    for (const auto &view : archived_marks_) if (item.matches_view(view)) return &view;
+    for (const auto &[index, view] : skipped_views_) if (item.matches_view(view)) return &view;
+    return nullptr;
+}
+
+void EditorTabs::open_recent(FileJob &checked) {
+    auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
+    const auto &doc = checked.document;
+    job->picked = FilePicker::OpenFile{doc.path, doc.version, doc.parent};
+    job->recent_source = std::move(checked.entry);
+    job->requested_at = checked.requested_at;
+    job->inspection = checked.inspection;
+    job->skip_position = checked.confirm;
+    job->reviewed = std::make_unique<Document>(std::move(checked.document));
+    queued_opens_.push_back(std::move(job));
+    dispatch();
+}
+
+void EditorTabs::open(const std::string &path, Position position) {
     auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
     job->path = path;
     if (path.empty()) job->error = "No file selected.";
@@ -3988,8 +4055,6 @@ void EditorTabs::open(const std::string &path, Position position,
     }
     job->start_line = position.line;
     job->start_column = position.column;
-    job->reviewed = std::move(reviewed);
-    job->skip_position = skip_position;
     job->store = std::make_shared<RecoveryStore>();
     io_.submit(std::move(job));
 }
@@ -4018,8 +4083,18 @@ void EditorTabs::archive_marks(SessionTab view) {
     if (archived_marks_.size() > 64) archived_marks_.pop_front();
 }
 
-void EditorTabs::restore_marks(Editor &editor) {
+void EditorTabs::restore_marks(Editor &editor, const RecentEntry *source) {
     const auto &doc = *editor.document_;
+    if (source && source->path != doc.path) {
+        // Rebind only the session snapshot for the approved disk image.
+        auto move_view = [&](SessionTab &view) {
+            if (!source->matches_view(view)) return;
+            view.path = doc.path;
+            view.base = SessionBase::capture(doc);
+        };
+        for (auto &view : archived_marks_) move_view(view);
+        for (auto &[index, view] : skipped_views_) move_view(view);
+    }
     auto restore = [&](const SessionTab &view) {
         editor.bookmarks_.restore(view, doc, editor.buffer_.text);
         if (!editor.bookmarks_.positions().empty()) marks_active_ = editor.marks_managed_ = true;
@@ -4514,7 +4589,27 @@ void EditorTabs::accept(std::unique_ptr<FileJob> job) {
             if (!job->snapshot || job->reviewed) return window_.editor->status(job->error, true);
         } else {
             for (size_t i = 0; i < tabs_.size(); ++i) {
-                if (tabs_[i]->document_->same_identity(job->document)) return activate(i);
+                auto &live = *tabs_[i];
+                if (!live.document_->same_identity(job->document)) continue;
+                activate(i);
+                if (!job->recent_source || job->inspection.change == DiskChange::Replaced ||
+                    job->recent_source->path == job->path) return;
+                // A live tab owns its edits, undo stack and recovery lease. Use
+                // the normal move handler rather than installing the disk copy.
+                if (live.document_->path == job->path)
+                    return live.remember_recent(*job, std::move(job->reviewed));
+                if (live.document_->path != job->recent_source->path || live.saving_ || live.closing_ || live.modal())
+                    return live.status("Document already open. Finish the current operation and locate it again.", true);
+                live.reset_move();
+                ++live.generation_;
+                auto move = live.request(Operation::FollowRename);
+                move->picked = job->picked;
+                move->watch_serial = live.watch_serial_;
+                move->recent_source = job->recent_source;
+                move->requested_at = job->requested_at;
+                move->skip_position = job->skip_position;
+                move->reviewed = std::move(job->reviewed);
+                return io_.submit(std::move(move));
             }
         }
     }

@@ -1791,7 +1791,7 @@ bool recent_operation(FileJob &job) {
         bool stale = policy.boot && policy.boot == boot_token() && job.requested_at <= policy.changed_at;
         // Successful interactive results become the next panel snapshot.
         auto snapshot = [&]() { job.requested_at = request_time(); return true; };
-        auto &entry = job.entry;
+        auto &entry = job.recent_source ? *job.recent_source : job.entry;
         auto it = std::find_if(items.begin(), items.end(), [&](const auto &item) { return item.path == entry.path; });
         if (job.op == Operation::SetHistory) {
             if (job.requested_history == job.history_enabled) return snapshot();
@@ -1806,11 +1806,32 @@ bool recent_operation(FileJob &job) {
         } else if (!policy.enabled || stale) {
             return snapshot();
         } else if (job.op == Operation::RenameRecent) {
-            // Migrate only the exact old entry, preserving its saved cursor
-            // even if the live buffer now has additional lines.
-            if (it == items.end() || !same_version(it->version, entry.version) ||
-                !same_generation(it->parent, entry.parent) || it->fingerprint != fingerprint(job.base->saved) ||
-                !(job.base->inspect() == job.inspection)) return true;
+            if (job.recent_source) {
+                // Rebase unrelated profile edits, never a new occupant or a
+                // cursor update made since the panel snapshot.
+                if (it == items.end() || !same_version(it->version, entry.version) ||
+                    !same_generation(it->parent, entry.parent) || it->fingerprint != entry.fingerprint ||
+                    it->line != entry.line || it->column != entry.column ||
+                    !valid_name(job.base->path) || entry.compare_location(*job.base) != job.inspection.change ||
+                    job.base->inspect().change != DiskChange::Unchanged ||
+                    std::any_of(items.begin(), items.end(), [&](const auto &other) {
+                        return other.path == job.base->path && other.path != entry.path && !other.matches(*job.base);
+                    })) {
+                    p.state = RecoveryState::Conflict;
+                    job.error = "Document or recent entry changed. Check Recent documents again.";
+                    return false;
+                }
+                if (job.inspection.change == DiskChange::Contents) {
+                    it->line = it->column = 0;
+                    it->fingerprint = fingerprint(job.base->saved);
+                }
+            } else {
+                // An automatic move preserves the saved cursor even when
+                // the live buffer now has additional lines.
+                if (it == items.end() || !same_version(it->version, entry.version) ||
+                    !same_generation(it->parent, entry.parent) || it->fingerprint != fingerprint(job.base->saved) ||
+                    !(job.base->inspect() == job.inspection)) return true;
+            }
             it->path = job.base->path;
             it->version = job.base->version;
             it->parent = job.base->parent;
@@ -2478,6 +2499,24 @@ bool SessionStore::save(const std::vector<SessionTab> &tabs) {
 bool RecentEntry::matches(const Document &doc) const {
     return path == doc.path && same_version(version, doc.version) && same_generation(parent, doc.parent) &&
            fingerprint == SzpontEdit::fingerprint(doc.saved);
+}
+
+DiskChange RecentEntry::compare_location(const Document &doc) const {
+    if (!same_generation(version, doc.version)) return DiskChange::Replaced;
+    if (folder(path) == folder(doc.path) && !same_generation(parent, doc.parent)) return DiskChange::Folder;
+    if (path != doc.path) {
+        // A second hard link is not a move. The old name may have been reused.
+        file_version_t old{};
+        if (szpont_lversion(path.c_str(), &old) ? errno != ENOENT : same_generation(old, version))
+            return DiskChange::Unavailable;
+    }
+    return same_version(version, doc.version) && fingerprint == SzpontEdit::fingerprint(doc.saved)
+        ? DiskChange::Unchanged : DiskChange::Contents;
+}
+
+bool RecentEntry::matches_view(const SessionTab &view) const {
+    return view.path == path && same_version(view.base.version, version) &&
+           same_generation(view.base.parent, parent) && view.base.hash == fingerprint;
 }
 
 ClosedTab::ClosedTab(const Document &doc, SzpontUI::TextArea &text, bool discarded)
@@ -4031,6 +4070,15 @@ void FileJob::run() {
             if (document.inspect().change != DiskChange::Unchanged) error = "Disk changed during merge. Review again (F7).";
         } else {
             Encoding input = Encoding::Utf8;
+            if (op == Operation::Reload && !entry.path.empty()) {
+                inspection.change = entry.compare_location(document);
+                if (inspection.change == DiskChange::Folder || inspection.change == DiskChange::Unavailable) {
+                    error = "Folder changed or original still present. Move not verified.";
+                    break;
+                }
+                confirm = inspection.change != DiskChange::Unchanged;
+                if (!confirm && recent_encoding) input = *recent_encoding;
+            }
             if (interpretation) input = *interpretation;
             else if (view && view->base.compare(document) == DiskChange::Unchanged) input = view->interpretation;
             else if (reopen && reopen->matches(document)) input = reopen->view.interpretation;
@@ -4082,8 +4130,6 @@ void FileJob::run() {
                 }
             }
         }
-        if (op == Operation::Reload && error.empty() && !entry.path.empty() && !entry.matches(document))
-            confirm = true;
         if (op == Operation::Open) {
             // Picker approval is for one exact disk image. Other opens can
             // still offer a detached recovery copy when the path is gone.
@@ -4099,7 +4145,17 @@ void FileJob::run() {
                     break;
                 }
             }
-            if (reopen) {
+            if (recent_source) {
+                if (!error.empty()) break;
+                if (recent_source->compare_location(document) != inspection.change) {
+                    error = "Location changed again. Check Recent documents again.";
+                    break;
+                }
+                if (!skip_position) {
+                    entry = *recent_source;
+                    entry.path = path;
+                }
+            } else if (reopen) {
                 if (!error.empty()) break;
                 // Do not claim recovery data for an unapproved replacement.
                 if (!reviewed && !reopen->matches(document)) {
