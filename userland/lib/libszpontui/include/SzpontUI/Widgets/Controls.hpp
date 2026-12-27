@@ -110,8 +110,9 @@ public:
     FilePicker(std::string title, bool save, const std::string &initial, Window *parent,
                std::vector<Filter> filters);
     ~FilePicker() override;
+    // Open mode: collect up to 128 documents across folders and projections.
     void set_multiple(bool enabled);
-    // In display order. Consumers can check identity again after queued reads.
+    // In collection order. Consumers can check identity again after queued reads.
     struct OpenFile {
         std::string path;
         file_version_t version, parent;

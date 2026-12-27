@@ -427,6 +427,9 @@ struct PickerIdentity {
     file_version_t object{}, link{};
     mode_t type{};
     bool multiple{};
+    // Filesystems without a version counter still expose these via stat.
+    off_t size{};
+    timespec modified{}, changed{};
 
     static bool same(const file_version_t &a, const file_version_t &b) {
         return a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
@@ -435,6 +438,13 @@ struct PickerIdentity {
         // Content edits don't change identity. A different link to the same
         // object, or the same link resolving to a replacement, does.
         return type == other.type && same(object, other.object) && same(link, other.link);
+    }
+
+    bool same_revision(const PickerIdentity &other) const {
+        return *this == other && object.changes == other.object.changes && link.changes == other.link.changes &&
+               (object.filesystem || (size == other.size && modified.tv_sec == other.modified.tv_sec &&
+                modified.tv_nsec == other.modified.tv_nsec && changed.tv_sec == other.changed.tv_sec &&
+                changed.tv_nsec == other.changed.tv_nsec));
     }
 
     static int version(const char *path, int fd, const struct stat &st, file_version_t &out) {
@@ -464,6 +474,9 @@ struct PickerIdentity {
         }
         type = st.st_mode & S_IFMT;
         if (!S_ISDIR(type) && !S_ISREG(type)) return EINVAL;
+        size = st.st_size;
+        modified = st.st_mtim;
+        changed = st.st_ctim;
         if (metadata) *metadata = st;
         if (directory_fd >= 0 || !symlink) return version(path, directory_fd, st, object);
         int fd;
@@ -707,8 +720,30 @@ struct PickerSnapshot {
     std::vector<std::shared_ptr<const Row>> results;
 };
 
+constexpr size_t collection_limit = 128;
+
+struct DocumentVersion {
+    PickerIdentity file, parent;
+
+    bool same_parent(const DocumentVersion &other) const {
+        // Adding an unrelated sibling must not invalidate an approved file.
+        return parent == other.parent && parent.link.changes == other.parent.link.changes;
+    }
+};
+
+struct CollectedDocument {
+    std::string path;
+    DocumentVersion approved;
+};
+
+struct CollectionIssue {
+    const char *reason{};
+    std::optional<DocumentVersion> observed; // Exactly the revision offered for review.
+};
+
 struct PickerIO {
-    enum class Action { Initial, Browse, Open, Save, Refresh, Create, Filter, Search, SortSearch, Recent };
+    enum class Action { Initial, Browse, Open, Save, Refresh, Create, Filter, Search, SortSearch, Recent,
+                        Collect, VerifyCollection };
     enum class Sort { Name, Modified, Size, Type };
     struct Job {
         Action action;
@@ -724,12 +759,12 @@ struct PickerIO {
         ~Job() { if (watch >= 0) ::close(watch); }
         PickerSnapshot snapshot;
         std::optional<PickerSnapshot::Row> expected, restore;
-        std::vector<PickerSnapshot::Choice> choices;
+        std::vector<CollectedDocument> documents;
         bool track_renames{};
         std::map<std::string_view, int> by_name;
         std::map<std::pair<unsigned long, unsigned long>, int> unique_files;
         std::vector<FilePicker::OpenFile> paths;
-        std::vector<size_t> failed;
+        std::vector<CollectionIssue> issues;
         std::string failure;
         uint64_t revision{};
         std::string filter_query;
@@ -741,6 +776,8 @@ struct PickerIO {
         int error{};
         bool accepted{};
         bool remember{};
+        bool review_only{};
+        bool open_after_collect{};
 
         bool precedes(const PickerSnapshot::Row &a, const PickerSnapshot::Row &b) const {
             if (S_ISDIR(a.identity.type) != S_ISDIR(b.identity.type)) return S_ISDIR(a.identity.type);
@@ -1184,6 +1221,51 @@ struct PickerIO {
         return error;
     }
 
+    static int read_document(const std::string &path, DocumentVersion &version) {
+        auto folder = parent_dir(path);
+        if (int error = version.parent.read(folder)) return error;
+        if (!S_ISDIR(version.parent.type)) return ENOTDIR;
+        if (int error = version.file.read(path)) return error;
+        if (!S_ISREG(version.file.type)) return EINVAL;
+        if (access(path.c_str(), R_OK)) return errno;
+        DocumentVersion after;
+        if (int error = after.file.read(path)) return error;
+        if (int error = after.parent.read(folder)) return error;
+        return version.same_parent(after) && version.file.same_revision(after.file) ? 0 : EAGAIN;
+    }
+
+    static const char *document_error(int error) {
+        switch (error) {
+            case ENOENT: case ENOTDIR: return "File or folder missing";
+            case EAGAIN: return "Changed during check; check again";
+            case EACCES: case EPERM: return "Cannot read document";
+            case EINVAL: return "Not a regular file";
+            case ENAMETOOLONG: return "Path too long";
+            default: return "Cannot verify document";
+        }
+    }
+
+    int verify_collection(Job &job) {
+        job.issues.resize(job.documents.size());
+        job.paths.reserve(job.documents.size());
+        for (size_t i = 0; i < job.documents.size(); ++i) {
+            if (generation != job.generation) return ECANCELED;
+            const auto &doc = job.documents[i];
+            DocumentVersion current;
+            if (int error = read_document(doc.path, current))
+                job.issues[i].reason = document_error(error);
+            else if (!doc.approved.same_parent(current))
+                job.issues[i] = {"Folder replaced", current};
+            else if (!(doc.approved.file == current.file))
+                job.issues[i] = {"File replaced", current};
+            else if (!doc.approved.file.same_revision(current.file))
+                job.issues[i] = {"File changed", current};
+            else job.paths.push_back({doc.path, current.file.object, current.parent.object});
+        }
+        job.accepted = !job.review_only && job.paths.size() == job.documents.size();
+        return 0;
+    }
+
     static bool preview_recent(const RecentDocument &item, PickerSnapshot::Row &row) {
         PickerIdentity parent, id;
         struct stat st{};
@@ -1252,23 +1334,7 @@ struct PickerIO {
 
     int execute(Job &job) {
         if (job.action == Action::Recent) return load_recent(job);
-        if (!job.choices.empty()) {
-            for (size_t i = 0; i < job.choices.size(); ++i) {
-                if (generation != job.generation) return ECANCELED;
-                auto &row = *job.choices[i];
-                auto path = row.location ? row.location->path : join_path(job.target, row.entry.title);
-                const auto &parent = row.location ? row.location->parent : job.parent;
-                int error = check_selection(path, parent, row.identity, true);
-                if (!error && access(path.c_str(), R_OK)) error = errno;
-                if (error) {
-                    if (job.failed.empty()) job.failure = std::string(error == EAGAIN ? "File replaced" : std::strerror(error)) +
-                                                          ": " + path;
-                    job.failed.push_back(i);
-                } else job.paths.push_back({std::move(path), row.identity.object, parent.object});
-            }
-            job.accepted = job.failed.empty();
-            return 0;
-        }
+        if (job.action == Action::VerifyCollection) return verify_collection(job);
         if (job.action == Action::SortSearch) {
             job.sort_results();
             return 0;
@@ -1293,6 +1359,15 @@ struct PickerIO {
             char cwd[256];
             if (!getcwd(cwd, sizeof(cwd))) return errno;
             target = join_path(cwd, target);
+        }
+        if (job.action == Action::Collect) {
+            DocumentVersion version;
+            if (int error = read_document(target, version)) {
+                if (S_ISDIR(version.file.type)) return scan(job);
+                return error;
+            }
+            job.documents.push_back({std::move(target), version});
+            return 0;
         }
         if (job.action == Action::Create) return create(job);
         if (!job.save_extension.empty() && (target.size() < job.save_extension.size() ||
@@ -1488,8 +1563,21 @@ struct FilePicker::Content : Widget {
     Action active{Action::Initial};
     bool busy{}, edited{}, dirty{}, refresh_error{}, selected_request{};
     std::optional<PickerSnapshot::Row> selection;
+    // Marks are transient; the ordered collection owns only paths and tokens.
     std::vector<PickerSnapshot::Choice> choices;
     PickerSnapshot::Choice focus, anchor;
+    struct CollectedEntry {
+        CollectedDocument document;
+        CollectionIssue issue;
+    };
+    std::vector<CollectedEntry> collection;
+    std::shared_ptr<ListBox> collected{std::make_shared<NavigationInput<ListBox>>()};
+    std::shared_ptr<Button> collect{std::make_shared<Button>("Add to list")};
+    std::shared_ptr<Button> earlier{std::make_shared<Button>("Move up")};
+    std::shared_ptr<Button> later{std::make_shared<Button>("Move down")};
+    std::shared_ptr<Button> discard{std::make_shared<Button>("Remove")};
+    std::shared_ptr<Button> use_current{std::make_shared<Button>("Use current version")};
+    std::shared_ptr<Button> recheck{std::make_shared<Button>("Check again")};
     bool filter_pending{}, conflict{};
     bool searching{};
     std::string search_info;
@@ -1629,12 +1717,39 @@ struct FilePicker::Content : Widget {
             schedule_filter();
         });
         add_child(files);
+        for (const auto &button : {collect, earlier, later, discard, use_current, recheck}) {
+            add_child(button);
+            button->set_visible(false);
+        }
+        add_child(collected);
+        collected->set_visible(false);
+        collect->on_click.connect([this] { collect_selection(); });
+        earlier->on_click.connect([this] { move_document(-1); });
+        later->on_click.connect([this] { move_document(1); });
+        discard->on_click.connect([this] {
+            if (checking_collection() || collected->selected() < 0) return;
+            int index = collected->selected();
+            collection.erase(collection.begin() + index);
+            refresh_collection(std::min(index, int(collection.size()) - 1));
+        });
+        use_current->on_click.connect([this] {
+            int index = collected->selected();
+            if (checking_collection() || index < 0 || !collection[index].issue.observed) return;
+            collection[index].document.approved = *collection[index].issue.observed;
+            collection[index].issue = {};
+            refresh_collection(index);
+        });
+        recheck->on_click.connect([this] { verify_collection(true); });
+        collected->on_selected.connect([this](int) { update_collection_buttons(); });
         add_child(cancel);
         add_child(apply);
         apply->set_style(ButtonStyle::Primary);
         apply->on_click.connect([this]() { submit(); });
         cancel->on_click.connect([this]() { picker.close(); });
-        path->on_return_pressed.connect([this](const std::string &) { submit(); });
+        path->on_return_pressed.connect([this](const std::string &) {
+            if (files->multiple_) collect_selection();
+            else submit();
+        });
         path->on_text_changed.connect([this](const std::string &text) {
             ++revision;
             edited = true;
@@ -1678,8 +1793,16 @@ struct FilePicker::Content : Widget {
         });
         files->on_activated.connect([this](int index) {
             if (showing_recent && !files->can_mark(index)) return;
-            if (files->multiple_ && files->marks_.empty()) files->set_selected(index, true);
-            submit();
+            if (files->multiple_) {
+                const auto &row = files->row_at(index);
+                if (S_ISDIR(row.identity.type)) {
+                    selection = row;
+                    request(Action::Browse, join_path(directory, row.entry.title), -1, true);
+                } else if (files->can_mark(index)) {
+                    if (files->marks_.empty()) files->set_selected(index, true);
+                    collect_selection();
+                }
+            } else submit();
         });
     }
 
@@ -1735,6 +1858,120 @@ struct FilePicker::Content : Widget {
         choices.clear();
         focus.reset();
         anchor.reset();
+    }
+
+    bool checking_collection() const {
+        return busy && (active == Action::Collect || active == Action::VerifyCollection);
+    }
+
+    bool unresolved() const {
+        return std::any_of(collection.begin(), collection.end(), [](const auto &entry) {
+            return entry.issue.reason != nullptr;
+        });
+    }
+
+    void update_collection_buttons() {
+        int index = collected->selected();
+        bool idle = !checking_collection(), selected = idle && index >= 0;
+        collect->set_enabled(io && idle);
+        earlier->set_enabled(selected && index > 0);
+        later->set_enabled(selected && index + 1 < int(collection.size()));
+        discard->set_enabled(selected);
+        use_current->set_enabled(selected && collection[index].issue.observed.has_value());
+        recheck->set_enabled(io && idle && unresolved());
+        apply->set_enabled(!files->multiple_ || (io && idle && !unresolved()));
+    }
+
+    void refresh_collection(int index) {
+        std::vector<ListEntry> entries;
+        entries.reserve(collection.size());
+        for (const auto &entry : collection) {
+            const auto &name = entry.document.path;
+            std::string detail = parent_dir(name);
+            if (entry.issue.reason) detail = std::string(entry.issue.reason) + " · " + detail;
+            entries.push_back({std::to_string(entries.size() + 1) + ". " + name.substr(name.rfind('/') + 1),
+                               std::move(detail), ":file"});
+        }
+        collected->set_entries(std::move(entries), true);
+        collected->set_selected(index);
+        update_collection_buttons();
+        update();
+    }
+
+    void move_document(int step) {
+        int from = collected->selected(), to = from + step;
+        if (checking_collection() || from < 0 || to < 0 || to >= int(collection.size())) return;
+        std::swap(collection[from], collection[to]);
+        refresh_collection(to);
+    }
+
+    bool contains_document(const std::string &name) const {
+        return std::any_of(collection.begin(), collection.end(), [&](const auto &entry) {
+            return entry.document.path == name;
+        });
+    }
+
+    void collect_selection(bool open_after = false) {
+        if (!io || checking_collection() || (busy && active != Action::Refresh)) return;
+        if (filter_pending || (searching && !files->item_count()) || conflict) return;
+        if (choices.empty() && selection && S_ISDIR(selection->identity.type)) {
+            request(Action::Browse, join_path(directory, selection->entry.title), -1, true);
+            return;
+        }
+        std::vector<CollectedDocument> added;
+        auto stage = [&](const PickerSnapshot::Row &row) {
+            auto name = row.location ? row.location->path : join_path(directory, row.entry.title);
+            if (!contains_document(name))
+                added.push_back({std::move(name), {row.identity,
+                    row.location ? row.location->parent : files->snapshot.folder}});
+            return collection.size() + added.size() <= collection_limit;
+        };
+        if (!choices.empty()) {
+            for (const auto &row : choices) if (!stage(*row)) break;
+        } else if (selection && S_ISREG(selection->identity.type)) {
+            stage(*selection);
+        } else if (!showing_recent && !path->text().empty()) {
+            auto name = path->text();
+            if (name.front() != '/' && !directory.empty()) name = join_path(directory, name);
+            request(Action::Collect, std::move(name), -1, false, open_after);
+            return;
+        }
+        if (!added.empty() && append_documents(added) && open_after) verify_collection(false);
+    }
+
+    bool append_documents(std::vector<CollectedDocument> &added) {
+        if (added.size() + collection.size() > collection_limit) {
+            status = "Selection exceeds the " + std::to_string(collection_limit) + "-document limit.";
+            update();
+            return false;
+        }
+        int first = int(collection.size());
+        for (auto &doc : added) collection.push_back({std::move(doc), {}});
+        clear_choices();
+        selection.reset();
+        files->set_selected(-1);
+        path->set_text({});
+        status.clear();
+        refresh_collection(first);
+        return true;
+    }
+
+    void verify_collection(bool review_only) {
+        if (!io || checking_collection() || collection.empty() || (!review_only && unresolved())) return;
+        if (busy && active != Action::Refresh) return;
+        auto job = std::make_unique<PickerIO::Job>();
+        job->action = Action::VerifyCollection;
+        job->review_only = review_only;
+        job->documents.reserve(collection.size());
+        for (const auto &entry : collection) job->documents.push_back(entry.document);
+        if (searching || (busy && active == Action::Refresh)) dirty = true;
+        searching = false;
+        busy = true;
+        active = Action::VerifyCollection;
+        status = "Checking collected documents…";
+        update_collection_buttons();
+        io->request(std::move(job));
+        update();
     }
 
     void change_view(const std::string &key, const std::string &value) {
@@ -1954,7 +2191,7 @@ struct FilePicker::Content : Widget {
         }
         ++revision;
         // An outstanding confirmation belongs to the old projection too.
-        if (busy && (active == Action::Open || active == Action::Save ||
+        if (busy && (active == Action::Open || active == Action::Save || checking_collection() ||
                      (active == Action::Browse && selected_request))) invalidate_request();
         filter_pending = true;
         searching = false;
@@ -2034,6 +2271,7 @@ struct FilePicker::Content : Widget {
         add->set_enabled(!bookmark_busy && !directory.empty() &&
                          std::find(bookmarks.begin(), bookmarks.end(), directory) == bookmarks.end());
         remove->set_enabled(!bookmark_busy && places->selected() >= 0);
+        update_collection_buttons();
     }
 
     void travel(int delta) {
@@ -2168,7 +2406,8 @@ struct FilePicker::Content : Widget {
         update();
     }
 
-    void request(Action action, std::string target, int destination = -1, bool from_list = false) {
+    void request(Action action, std::string target, int destination = -1, bool from_list = false,
+                 bool open_after_collect = false) {
         if (!io) return;
         if (showing_recent && action == Action::Browse) show_recent(false);
         if (searching) {
@@ -2196,12 +2435,10 @@ struct FilePicker::Content : Widget {
             parent_dir(job->target) == directory) job->parent = files->snapshot.folder;
         if (action == Action::Refresh) projection(*job, true);
         if (from_list) {
-            if (!choices.empty()) job->choices = choices;
-            else {
-                job->expected = selection;
-                if (selection->location) job->parent = selection->location->parent;
-            }
+            job->expected = selection;
+            if (selection->location) job->parent = selection->location->parent;
         }
+        job->open_after_collect = open_after_collect;
         if (action == Action::Create) job->folder_name = folder_name->text();
         if (action == Action::Save) job->save_extension = save_extension;
         io->request(std::move(job));
@@ -2214,10 +2451,14 @@ struct FilePicker::Content : Widget {
     }
 
     void submit() {
+        if (files->multiple_) {
+            if (!collection.empty()) verify_collection(false);
+            else collect_selection(true);
+            return;
+        }
         if (showing_recent && (busy || (!selection && choices.empty()))) return;
         if (conflict || ((filter_pending || (searching && !files->item_count())) &&
                          (selection || !choices.empty()))) return;
-        if (!choices.empty()) return request(Action::Open, directory, -1, true);
         if (selection) {
             auto action = selection->entry.icon == ":folder" ? Action::Browse : save ? Action::Save : Action::Open;
             request(action, selection->location ? selection->location->path :
@@ -2235,6 +2476,59 @@ struct FilePicker::Content : Widget {
         return fd >= 0 && poll(&event, 1, 0) != 0;
     }
 
+    void accept(const PickerIO::Job &job) {
+        bool multiple = job.action == Action::VerifyCollection;
+        if (multiple || job.action == Action::Open) {
+            RecentEdit batch{RecentEdit::Add, {}};
+            auto append = [&](const std::string &name, const DocumentVersion &version) {
+                const auto &[id, parent] = version;
+                if (valid_bookmark(name) && id.object.filesystem && parent.object.filesystem)
+                    batch.items.push_back({name, id.object, parent.object, id.link, parent.link});
+            };
+            if (multiple) {
+                for (const auto &doc : job.documents) {
+                    if (batch.items.size() == recent_limit) break;
+                    append(doc.path, doc.approved);
+                }
+            } else append(job.target, {*job.checked, job.parent});
+            if (!batch.items.empty()) approved = std::move(batch);
+        }
+        auto keep_alive = picker.weak_from_this().lock();
+        picker.close();
+        approved.reset();
+        if (io) return;
+        if (multiple) picker.on_paths(job.paths);
+        else {
+            if (job.action == Action::Save && !on_save.is_empty()) {
+                SaveTarget result{job.target, job.parent.object, std::nullopt};
+                if (job.checked) result.version = job.checked->object;
+                on_save(result);
+            }
+            picker.on_path(job.target);
+        }
+    }
+
+    void receive_collection(PickerIO::Job &job) {
+        busy = false;
+        update_collection_buttons();
+        if (job.error) {
+            status = std::strerror(job.error);
+            return;
+        }
+        if (job.accepted) {
+            accept(job);
+            return;
+        }
+        int first = -1;
+        for (size_t i = 0; i < collection.size(); ++i) {
+            collection[i].issue = std::move(job.issues[i]);
+            if (first < 0 && collection[i].issue.reason) first = int(i);
+        }
+        status = first >= 0 ? "Review or remove the marked documents." : "Documents checked. Ready to open.";
+        refresh_collection(first < 0 ? collected->selected() : first);
+        if (first >= 0) collected->set_focus();
+    }
+
     void receive() {
         if (!io) return;
         std::unique_ptr<BookmarkJob> marks;
@@ -2245,6 +2539,21 @@ struct FilePicker::Content : Widget {
         if (!job) return;
         if (job->generation != io->generation) {
             io->retire(std::move(job));
+            return;
+        }
+        if (job->action == Action::VerifyCollection) {
+            receive_collection(*job);
+            update();
+            return;
+        }
+        if (job->action == Action::Collect && !job->documents.empty() && !job->error) {
+            busy = false;
+            if (contains_document(job->documents.front().path)) {
+                status = "Document already collected.";
+                update_collection_buttons();
+            } else if (append_documents(job->documents) && job->open_after_collect) verify_collection(false);
+            update_collection_buttons();
+            update();
             return;
         }
         if (job->action == Action::Recent) {
@@ -2286,9 +2595,9 @@ struct FilePicker::Content : Widget {
         bool refreshing = job->action == Action::Refresh;
         // Token consumers revalidate on their worker and at publication.
         bool token_only = job->accepted && job->action == Action::Save && picker.on_path.is_empty();
-        if (!token_only && !job->error && job->choices.empty() && (job->accepted || job->expected))
+        if (!token_only && !job->error && (job->accepted || job->expected))
             job->error = PickerIO::validate(*job);
-        if (!job->error && !job->accepted && job->failed.empty()) {
+        if (!job->error && !job->accepted) {
             job->error = PickerIO::check_folder(job->target, job->snapshot.folder, true);
             // The new watch spans enumeration and mailbox latency. Don't
             // install an already stale projection, even on unversioned FSes.
@@ -2355,16 +2664,6 @@ struct FilePicker::Content : Widget {
                 return;
             }
             if (filter_pending) project_current();
-        } else if (!job->failed.empty()) {
-            // Keep valid files selected for confirmation, never silently
-            // substitute a replacement or silently submit a smaller batch.
-            for (auto index : job->failed) choices[index].reset();
-            choices.erase(std::remove(choices.begin(), choices.end(), nullptr), choices.end());
-            restore_choices();
-            conflict = choices.empty();
-            status = "Deselected " + std::to_string(job->failed.size()) + " — " + job->failure;
-            dirty = true;
-            if (showing_recent && choices.empty()) project_current();
         } else if (job->accepted) {
             // Atomic sibling publication operates on the entry itself, not
             // a symlink's referent. Never export a fallback stat as a token.
@@ -2375,36 +2674,7 @@ struct FilePicker::Content : Widget {
                 update();
                 return;
             }
-            bool multiple = files->multiple_;
-            if (multiple && job->paths.empty())
-                job->paths.push_back({job->target, job->checked->object, job->parent.object});
-            if (job->action == Action::Open) {
-                RecentEdit batch{RecentEdit::Add, {}};
-                auto append = [&](const std::string &name, const PickerIdentity &id, const PickerIdentity &parent) {
-                    if (valid_bookmark(name) && id.object.filesystem && parent.object.filesystem)
-                        batch.items.push_back({name, id.object, parent.object, id.link, parent.link});
-                };
-                if (job->choices.empty()) append(job->target, *job->checked, job->parent);
-                else for (size_t i = 0; i < std::min(recent_limit, job->choices.size()); ++i) {
-                    auto &row = *job->choices[i];
-                    append(job->paths[i].path, row.identity, row.location ? row.location->parent : job->parent);
-                }
-                if (!batch.items.empty()) approved = std::move(batch);
-            }
-            auto keep_alive = picker.weak_from_this().lock();
-            picker.close();
-            approved.reset();
-            if (!io) {
-                if (multiple) picker.on_paths(job->paths);
-                else {
-                    if (job->action == Action::Save && !on_save.is_empty()) {
-                        SaveTarget result{job->target, job->parent.object, std::nullopt};
-                        if (job->checked) result.version = job->checked->object;
-                        on_save(result);
-                    }
-                    picker.on_path(job->target);
-                }
-            }
+            accept(*job);
             return;
         } else {
             drop_watch();
