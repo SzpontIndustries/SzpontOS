@@ -256,6 +256,7 @@ struct Receipt {
         file_version_t version{};
         std::string before, after;
     } repair{};
+    file_version_t independent{}, shared{};
 };
 
 namespace {

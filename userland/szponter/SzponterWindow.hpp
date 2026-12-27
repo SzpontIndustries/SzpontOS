@@ -303,6 +303,8 @@ private:
     void run_directory_tree(FileOperations::Request request);
     bool selected_item(FileItem &item) const;
     void show_properties();
+    void find_hard_links();
+    void hard_link_action(bool split);
     void run_properties(bool apply);
     void measure_properties(unsigned long generation);
     void show_actions(SzpontUI::Point at, bool context, bool item = true);

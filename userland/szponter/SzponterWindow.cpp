@@ -407,7 +407,7 @@ public:
             std::vector<ListEntry> entries;
             for (auto &line : lines) entries.push_back({line, {}, {}});
             rows->set_entries(std::move(entries), true);
-        } else if (!groups.empty() || pending.comparison) {
+        } else if (!groups.empty() || pending.comparison || pending.operation == Operation::FindLinks) {
             int selected = rows->selected();
             auto line = selected >= 0 && size_t(selected) < line_numbers.size() ? line_numbers[selected] : size_t(-1);
             rows->set_entries(wrapped_rows(lines, w - 4 * pad, &line_numbers), true);
@@ -667,7 +667,7 @@ public:
             });
             add_child(bits[i]);
         }
-        for (auto &button : {stop, apply, done}) add_child(button);
+        for (auto &button : {stop, apply, done, links}) add_child(button);
         apply->set_style(ButtonStyle::Primary);
         set_visible(false);
     }
@@ -754,6 +754,9 @@ public:
         previous->set_bounds({x + inner - ui_px(100), card.y + ui_px(4), ui_px(46), row});
         next->set_bounds({x + inner - ui_px(48), card.y + ui_px(4), ui_px(46), row});
         stop->set_visible(scanning);
+        links->set_visible(!scanning && entries.size() == 1 && S_ISREG(entries[0].item.metadata.st_mode) &&
+                           entries[0].item.metadata.st_nlink > 1 && entries[0].item.source.version.filesystem);
+        links->set_bounds({x + ui_px(108), y, std::min(ui_px(196), inner - ui_px(250)), row});
         apply->set_visible(edit.eligible && !scanning);
         for (auto &bit : bits) {
             bit->set_visible(edit.eligible);
@@ -797,6 +800,7 @@ public:
     FileOperations::Source directory;
     std::shared_ptr<Button> previous{std::make_shared<Button>("<")}, next{std::make_shared<Button>(">")};
     std::vector<PropertyEntry> entries;
+    std::shared_ptr<Button> links{std::make_shared<Button>("Znajdź dowiązania…")};
     PermissionEdit edit;
     bool scanning{};
     std::string progress, issue, notice;
@@ -1804,6 +1808,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     });
     inspect_.on_click.connect([this] { show_properties(); });
     properties_->done->on_click.connect([this] { dismiss_properties(); });
+    properties_->links->on_click.connect([this] { find_hard_links(); });
     properties_->stop->on_click.connect([this] {
         executor_.cancel();
         properties_->stop->set_enabled(false);
@@ -1864,6 +1869,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     report_->folder->on_return_pressed.connect([this](const std::string &) { redirect_transfer(); });
     report_->retry->on_click.connect([this] {
         if (executor_.active() || waiting_ || closing_ || !report_->is_visible()) return;
+        if (report_->pending.operation == Operation::FindLinks) return hard_link_action(false);
         if (review_) {
             auto job = std::move(review_);
             report_->done->on_click();
@@ -1900,6 +1906,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         } else if (!request.items.empty()) run_trash_action(std::move(request));
     });
     report_->discard->on_click.connect([this] {
+        if (report_->pending.operation == Operation::FindLinks) return hard_link_action(true);
         if (report_->pending.comparison) {
             if (executor_.active() || waiting_ || closing_ || !report_->discard->is_enabled()) return;
             auto job = std::move(report_->pending);
@@ -4842,6 +4849,72 @@ void SzponterWindow::toggle_hidden() {
     update_filter();
 }
 
+void SzponterWindow::find_hard_links() {
+    if (closing_ || waiting_ || executor_.active() || properties_->entries.size() != 1 ||
+        (manifest_picker_ && manifest_picker_->is_visible())) return;
+    auto entry = properties_->entries.front();
+    dismiss_properties();
+    if (protected_path(entry.item.source.path)) return paste_status("Wybierz plik poza Koszem.");
+    manifest_picker_ = std::make_shared<FilePicker>("Szukaj dowiązań w katalogu…", false, current_path_, this);
+    manifest_picker_->choose_directory().connect([this, entry, nav = navigation_](const std::string &root, file_version_t version) {
+        if (closing_ || waiting_ || executor_.active() || nav != navigation_ || report_->is_visible()) return;
+        if (protected_path(root)) return paste_status("Wybierz katalog poza Koszem.");
+        const auto &file = entry.item.source;
+        FileOperations::Request scan{Operation::FindLinks, file.path, root, file.version, version};
+        scan.compared_parent = entry.parent;
+        scan.trash_root = trash_root_;
+        start_operation(std::move(scan), [this](auto result, auto, bool current) {
+            if (!current || result.error == ECANCELED) return;
+            if (!result.ok) return paste_status(result.detail);
+            FileOperations::Request list{Operation::FindLinks, {}, {}};
+            list.sources = std::move(result.selection);
+            list.source_parents = std::move(result.selection_parents);
+            for (const auto &source : list.sources) {
+                const auto &path = source.path;
+                result.report.push_back((result.report.empty() ? "Wybrany: " : "Nazwa: ") +
+                    (Utf8::valid(path) && path.find_first_of("\r\n\t%") == path.npos ? path : FileOperations::encode_path(path)));
+            }
+            show_report(std::move(result), std::move(list));
+        });
+    });
+    manifest_picker_->show();
+}
+
+void SzponterWindow::hard_link_action(bool split) {
+    if (closing_ || waiting_ || executor_.active() || !report_->is_visible()) return;
+    const auto &list = report_->pending;
+    size_t row = report_->rows->selected();
+    if (row >= report_->line_numbers.size()) return;
+    size_t i = report_->line_numbers[row];
+    if (i >= list.sources.size() || (split && list.sources.size() < 2)) return;
+    auto file = list.sources[i];
+    auto parent = list.source_parents[i];
+    if (!split) {
+        report_->done->on_click();
+        load_directory(DocumentManifest::folder(file.path), Route::Open, -1, file.path.substr(file.path.rfind('/') + 1));
+        request_->identity = parent;
+        request_->opened = true;
+        request_->reveal = std::make_unique<FileItem>();
+        request_->reveal->full_path = file.path;
+        request_->reveal->version = file.version;
+        return;
+    }
+    FileOperations::Request job{Operation::SplitLink, file.path, {}, file.version, parent};
+    job.keeper = list.sources[i ? 0 : 1];
+    job.target_parent = list.source_parents[i ? 0 : 1];
+    report_->done->on_click();
+    if (protected_path(file.path) || protected_path(job.keeper.path)) return paste_status("Wybierz pliki poza Koszem.");
+    dialog_->present("Rozdzielić wybraną nazwę?", FileOperations::encode_path(file.path) +
+        "\nPowstanie prywatna kopia. Pozostałe nazwy zachowają oryginał. Po edycji cofnięcie będzie niedostępne.",
+        "Rozdziel", [this, job, nav = navigation_] {
+            if (closing_ || waiting_ || executor_.active() || navigation_ != nav) return;
+            start_operation(job, [this](auto result, auto, bool current) {
+                if (current) refresh_operation(result.detail);
+                if (!result.ok && (result.cleanup_failed || result.error != ECANCELED)) show_report(std::move(result));
+            });
+        });
+}
+
 void SzponterWindow::dismiss_properties() {
     ++properties_->generation;
     if (properties_->scanning) executor_.cancel();
@@ -5314,6 +5387,8 @@ void SzponterWindow::launch_operation(FileOperations::Request request, Completio
                        operation == Operation::Permissions ? "Zmiana praw" :
                        operation == Operation::Duplicate ? "Duplikuj" :
                        operation == Operation::FindDuplicates ? "Duplikaty" :
+                       operation == Operation::FindLinks ? "Wyszukiwanie dowiązań" :
+                       operation == Operation::SplitLink ? "Rozdzielanie dowiązania" :
                        operation == Operation::Compare || operation == Operation::Recompare ? "Porównanie" :
                        operation == Operation::DiscardComparison ? "Porzucanie planu" :
                        operation == Operation::Synchronize ? "Synchronizacja" :
@@ -5433,7 +5508,7 @@ void SzponterWindow::poll_operation() {
     // Batch reports belong to their snapshot, independent of the active view.
     // Suppress stale confirmations for single operations after navigation.
     if (!current && result.ok && result.report.empty() && !result.emptied.filesystem && !result.comparison &&
-        active_operation_ != Operation::DiscardComparison &&
+        active_operation_ != Operation::DiscardComparison && active_operation_ != Operation::SplitLink &&
         active_operation_ != Operation::Restore && active_operation_ != Operation::Trash &&
         active_operation_ != Operation::Undo && active_operation_ != Operation::History &&
         active_operation_ != Operation::Resume && active_operation_ != Operation::Rollback &&
@@ -5965,6 +6040,12 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     for (auto &button : report_->decision) button->set_visible(comparing);
     report_->rescan->set_visible(comparing);
     report_->recalculate->set_visible(comparing);
+    if (report_->pending.operation == Operation::FindLinks) {
+        report_->retry->set_text("Otwórz lokalizację");
+        report_->retry->set_visible(true);
+        report_->discard->set_text("Rozdziel…");
+        report_->discard->set_visible(report_->pending.sources.size() > 1);
+    }
     if (report_->pending.operation == Operation::Synchronize) {
         report_->retry->set_visible(true);
         report_->retry->set_text("Otwórz historię");
@@ -5986,7 +6067,7 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
         report_->discard->set_visible(true);
     }
     report_->arrange({0, 0, width(), height()});
-    if (history) report_->rows->set_selected(0);
+    if (history || report_->pending.operation == Operation::FindLinks) report_->rows->set_selected(0);
     report_->set_visible(true);
     set_focus_scope(report_.get());
     report_->rows->set_focus();
