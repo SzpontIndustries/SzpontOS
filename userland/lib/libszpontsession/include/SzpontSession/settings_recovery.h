@@ -331,7 +331,8 @@ static inline int settings_decode(const settings_snapshot_t *log, const char *ho
 
 enum settings_result { SETTINGS_OK, SETTINGS_ROLLED_BACK, SETTINGS_CONFLICT, SETTINGS_BUSY,
                        SETTINGS_INVALID, SETTINGS_PENDING, SETTINGS_IO, SETTINGS_OWNER,
-                       SETTINGS_ACTIVE, SETTINGS_COMMITTED, SETTINGS_QUARANTINED };
+                       SETTINGS_ACTIVE, SETTINGS_COMMITTED, SETTINGS_QUARANTINED,
+                       SETTINGS_BAD_PROFILE };
 enum settings_file_state { SETTINGS_UNKNOWN, SETTINGS_BASE, SETTINGS_PUBLISHED, SETTINGS_CHANGED,
                            SETTINGS_PRESENT, SETTINGS_ABSENT, SETTINGS_UNREADABLE, SETTINGS_FOREIGN };
 
@@ -551,9 +552,10 @@ static inline enum settings_result settings_begin(settings_journal_t *j, const c
     strcat(strcpy(j->proof, dir), "/.settings.proof");
     strcat(strcpy(lock, dir), "/.settings.lock");
     j->lock = open(lock, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
-    if (j->lock < 0 || fstat(j->lock, &st)) return SETTINGS_IO;
+    if (j->lock < 0 || fstat(j->lock, &st)) return errno == EACCES ? SETTINGS_OWNER : SETTINGS_IO;
     if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0022)) return SETTINGS_OWNER;
-    if (flock(j->lock, LOCK_EX | LOCK_NB)) return errno == EAGAIN ? SETTINGS_BUSY : SETTINGS_IO;
+    if (flock(j->lock, LOCK_EX | LOCK_NB))
+        return errno == EAGAIN || errno == EBUSY ? SETTINGS_BUSY : SETTINGS_IO;
     return settings_inspect(j, dir, home, plan);
 }
 
@@ -603,41 +605,47 @@ static inline int settings_system_session(void) {
     return load_system_session_settings();
 }
 
+/* Preserve the original 0/1 interface for su and the graphical greeter. */
+enum settings_login_mode { SETTINGS_BEST_EFFORT, SETTINGS_GRAPHICAL, SETTINGS_CONSOLE };
+
 /* Positive results are recoverable profile failures, never login success.
  * Retry starts a new inspection under the same nonblocking writer lock. */
-static inline int settings_login(const char *home, int graphical) {
+static inline int settings_login(const char *home, int mode) {
     char dir[256];
+    const int optional = mode == SETTINGS_BEST_EFFORT;
     if (getuid() != geteuid() || getgid() != getegid()) { errno = EACCES; return -1; }
     if (unsetenv("SZPONT_SYSTEM_ONLY") || unsetenv("XDG_CONFIG_HOME")) return -1;
     if (session_profile_path(home, dir, 0)) {
-        if (errno == ENOENT || !graphical) return load_system_session_settings();
+        if (errno == ENOENT || optional) return load_system_session_settings();
         return errno == EACCES ? SETTINGS_OWNER : SETTINGS_IO;
     }
     settings_journal_t j;
     memset(&j, 0, sizeof(j));
     j.lock = -1;
     settings_plan_t *plan = (settings_plan_t *)malloc(sizeof(*plan));
-    if (!plan) return graphical ? SETTINGS_IO : load_system_session_settings();
+    if (!plan) return optional ? load_system_session_settings() : SETTINGS_IO;
     enum settings_result result = settings_begin(&j, dir, home, plan);
     /* Leave the entire conflicting transaction for explicit console repair. */
-    if (graphical && result == SETTINGS_ACTIVE) {
+    if (result == SETTINGS_ACTIVE) {
         for (int i = 0; i < SETTINGS_RECORDS; ++i)
             if (plan->states[i] == SETTINGS_CHANGED) result = SETTINGS_CONFLICT;
     }
     result = settings_replay(&j, plan, result);
     free(plan->log.bytes);
     free(plan);
-    if (result == SETTINGS_ROLLED_BACK || (!graphical && result == SETTINGS_CONFLICT)) result = SETTINGS_OK;
+    if (result == SETTINGS_ROLLED_BACK) result = SETTINGS_OK;
     session_settings_t region;
     if (result == SETTINGS_OK && session_read_profile(home, &region)) {
-        if (errno == ENOENT || errno == EINVAL || !graphical) region = session_system_settings();
+        if (errno == ENOENT || optional || (errno == EINVAL && mode == SETTINGS_GRAPHICAL))
+            region = session_system_settings();
+        else if (errno == EINVAL) result = SETTINGS_BAD_PROFILE;
         else if (errno == EAGAIN || errno == EBUSY) result = SETTINGS_BUSY;
         else result = errno == EACCES ? SETTINGS_OWNER : SETTINGS_IO;
     }
     if (result == SETTINGS_OK && settings_export_config(home, dir)) result = SETTINGS_IO;
     if (j.lock >= 0) close(j.lock);
     if (result == SETTINGS_OK) return activate_session_settings(&region);
-    if (!graphical) return load_system_session_settings();
+    if (optional) return load_system_session_settings();
     errno = result == SETTINGS_BUSY ? EBUSY : result == SETTINGS_OWNER ? EACCES : EIO;
     return (int)result;
 }

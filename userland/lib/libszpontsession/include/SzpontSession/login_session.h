@@ -275,8 +275,8 @@ static inline int handoff_authority(const session_parent_t *parent, const char *
 
 /* Called only in the process about to exec. The CLI already owns its tty;
  * the desktop must detach from the display manager's controlling terminal. */
-static inline int prepare_login_session_with_profile(const struct passwd *pw, const session_parent_t *parent,
-                                                     bool desktop, bool live, bool system_only) {
+static inline int prepare_login_environment(const struct passwd *pw, const session_parent_t *parent,
+                                            bool desktop, bool live) {
     if (!pw || !pw->pw_name || !*pw->pw_name || !pw->pw_dir || *pw->pw_dir != '/' ||
         !pw->pw_shell || *pw->pw_shell != '/' || (!live && !login_home_valid(pw))) {
         errno = EACCES;
@@ -334,17 +334,68 @@ static inline int prepare_login_session_with_profile(const struct passwd *pw, co
     if (desktop && (access(authority, R_OK) || setenv("XAUTHORITY", authority, 1) ||
                     setenv("XDG_CURRENT_DESKTOP", "SzpontOS", 1) ||
                     (live && setenv("SZPONT_LIVE_INSTALLER", "1", 1)))) return -1;
+    return 0;
+}
+
+static inline int prepare_login_session_with_profile(const struct passwd *pw, const session_parent_t *parent,
+                                                     bool desktop, bool live, bool system_only) {
+    if (prepare_login_environment(pw, parent, desktop, live)) return -1;
     /* Skip even journal recovery for a one-off login. Its private config
      * lives under the verified runtime and is removed with the session. */
     if (system_only) return settings_system_session();
     /* Only profile errors may be retried, after the complete credential,
      * runtime and environment handoff. Never repeat setsid or handoff. */
-    return settings_login(pw->pw_dir, desktop);
+    return settings_login(pw->pw_dir, desktop ? SETTINGS_GRAPHICAL : SETTINGS_CONSOLE);
 }
 
 static inline int prepare_login_session(const struct passwd *pw, const session_parent_t *parent,
                                         bool desktop, bool live) {
     return prepare_login_session_with_profile(pw, parent, desktop, live, false);
+}
+
+/* Both callers have already established the account identity. Return the
+ * temporary choice separately: startx must create its own runtime first. */
+static inline int choose_console_profile(const char *home, bool *system_profile) {
+    while (!*system_profile) {
+        int result = settings_login(home, SETTINGS_CONSOLE);
+        const char *reason;
+        switch (result) {
+        case SETTINGS_OK: return 0;
+        case SETTINGS_BUSY: reason = "Settings save in progress; retry when it finishes"; break;
+        case SETTINGS_CONFLICT: reason = "Conflicting account profile changes"; break;
+        case SETTINGS_INVALID: reason = "Damaged settings journal"; break;
+        case SETTINGS_BAD_PROFILE: reason = "Invalid or unsafe session.conf"; break;
+        case SETTINGS_OWNER: reason = "Unsafe profile ownership or permissions"; break;
+        case SETTINGS_IO: reason = "Account profile I/O error"; break;
+        default:
+            perror("Cannot activate account settings");
+            return -1;
+        }
+        fprintf(stderr, "%s.\n", reason);
+        if (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO)) {
+            fputs("Retry later or use startx --system-profile -- CLIENT [ARGS...]\n", stderr);
+            return -1;
+        }
+        for (;;) {
+            fputs("[r]etry, [s]ystem settings for this session only, or [c]ancel (default): ", stderr);
+            fflush(stderr);
+            int choice = getchar();
+            if (choice == EOF || choice == '\n') return -1;
+            int end = getchar();
+            if (end != '\n') {
+                while (end != EOF && end != '\n') end = getchar();
+                if (end == EOF) return -1;
+                continue;
+            }
+            if (choice == 'c' || choice == 'C') return -1;
+            if (choice == 'r' || choice == 'R') break;
+            if (choice == 's' || choice == 'S') {
+                *system_profile = true;
+                break;
+            }
+        }
+    }
+    return 0;
 }
 
 #ifdef __cplusplus

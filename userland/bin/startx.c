@@ -1064,48 +1064,6 @@ static void print_banner(void) {
     printf(COLOR_CYAN "========================================================\n" COLOR_RESET);
 }
 
-static int choose_client_profile(const char *home, bool *system_profile) {
-    while (!*system_profile) {
-        int result = settings_login(home, 1);
-        const char *reason;
-        switch (result) {
-        case SETTINGS_OK: return 0;
-        case SETTINGS_BUSY: reason = "Settings save in progress; retry when it finishes"; break;
-        case SETTINGS_CONFLICT: reason = "Conflicting account profile changes"; break;
-        case SETTINGS_INVALID: reason = "Damaged settings journal"; break;
-        case SETTINGS_OWNER: reason = "Unsafe profile ownership or permissions"; break;
-        case SETTINGS_IO: reason = "Account profile I/O error"; break;
-        default:
-            perror("[startx] Cannot activate account settings");
-            return -1;
-        }
-        fprintf(stderr, "[startx] %s.\n", reason);
-        if (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO)) {
-            fputs("[startx] Retry later or use startx --system-profile -- CLIENT [ARGS...]\n", stderr);
-            return -1;
-        }
-        for (;;) {
-            fputs("[startx] [r]etry, [s]ystem settings for this session only, or [c]ancel (default): ", stderr);
-            fflush(stderr);
-            int choice = getchar();
-            if (choice == EOF || choice == '\n') return -1;
-            int end = getchar();
-            if (end != '\n') {
-                while (end != EOF && end != '\n') end = getchar();
-                if (end == EOF) return -1;
-                continue;
-            }
-            if (choice == 'c' || choice == 'C') return -1;
-            if (choice == 'r' || choice == 'R') break;
-            if (choice == 's' || choice == 'S') {
-                *system_profile = true;
-                break;
-            }
-        }
-    }
-    return 0;
-}
-
 int main(int argc, char *argv[]) {
     bool system_profile = argc > 1 && !strcmp(argv[1], "--system-profile");
     int first = system_profile ? 2 : 1;
@@ -1132,6 +1090,8 @@ int main(int argc, char *argv[]) {
         fputs("[startx] Invalid account identity or home directory.\n", stderr);
         return 1;
     }
+    /* Inherit only the choice, never the console's configuration path. */
+    if (argc > 1 && session_system_only()) system_profile = true;
     if (setenv("HOME", account->pw_dir, 1) || setenv("USER", account->pw_name, 1) ||
         setenv("LOGNAME", account->pw_name, 1) || unsetenv("XDG_CONFIG_HOME") ||
         unsetenv("SZPONT_SYSTEM_ONLY") || setenv("XDG_CURRENT_DESKTOP", "SzpontOS", 1) ||
@@ -1144,7 +1104,7 @@ int main(int argc, char *argv[]) {
             perror("[startx] Cannot load login manager settings");
             return 1;
         }
-    } else if (choose_client_profile(account->pw_dir, &system_profile)) return 1;
+    } else if (choose_console_profile(account->pw_dir, &system_profile)) return 1;
     print_banner();
 
     const char *display = ":0";

@@ -25,11 +25,17 @@ int main(void) {
         if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &sane)) return 1;
         struct passwd *pw = lock >= 0 ? getpwnam(name) : NULL;
         if (pw && pw->pw_uid >= 1000) {
-            if (prepare_login_session(pw, &parent, false, false)) {
+            if (prepare_login_environment(pw, &parent, false, false)) {
                 perror("login: cannot start session");
                 return 1;
             }
             close(lock);
+            bool system_profile = false;
+            if (choose_console_profile(pw->pw_dir, &system_profile)) return 1;
+            if (system_profile && settings_system_session()) {
+                perror("login: cannot isolate system settings");
+                return 1;
+            }
             char arg0[128];
             if (snprintf(arg0, sizeof(arg0), "-%s", strrchr(pw->pw_shell, '/') + 1) >= (int)sizeof(arg0)) return 1;
             execl(pw->pw_shell, arg0, (char *)NULL);
