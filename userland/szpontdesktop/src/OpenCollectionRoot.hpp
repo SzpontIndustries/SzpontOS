@@ -90,7 +90,7 @@ public:
     // A relocated record must name the object directly. Walk from the held
     // directory, never following even an intermediate link in the new tree.
     bool snapshot(const std::string &record, std::string &path, file_version_t &parent,
-                  file_version_t &file) const {
+                  file_version_t &file, std::string *operand = nullptr) const {
         if (fd < 0 || !valid_record(record)) { errno = EINVAL; return false; }
         if (!current()) { errno = EAGAIN; return false; }
         path = absolute;
@@ -132,6 +132,9 @@ public:
                 errno = EAGAIN;
                 return false;
             }
+            // Keep the literal spelling (including ./) separate from the
+            // canonical path used for identity checks and application launch.
+            if (operand) *operand = join(record);
             return true;
         }
     }

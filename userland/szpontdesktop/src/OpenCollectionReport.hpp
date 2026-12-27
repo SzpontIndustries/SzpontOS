@@ -16,6 +16,7 @@ struct OpenCollectionReport {
     };
     struct Item {
         Reason reason{Unsent};
+        Position position;
         std::string path, mapped;
         file_version_t file{}, parent{}, base{};
         bool uncertain{}, dirty{}, remapped{};
@@ -25,10 +26,17 @@ struct OpenCollectionReport {
     const char *relocate{};
     std::map<std::string, OpenCollectionRoot> roots;
     bool retry{}, inspect{}, accept{}, literal{}, rooted{}, folder{}, created{}, base_ok{};
+    bool positioned{};
     std::set<size_t> indices;
     std::string base;
     file_version_t identity{}, report_file{};
     std::vector<Item> items;
+
+    const char *format() const { return positioned ? "collection-report/2" : "collection-report/1"; }
+
+    static void show_position(const Item &item) {
+        if (item.position.line) printf("\tline=%zu\tcolumn=%zu", item.position.line, item.position.column);
+    }
 
     static std::string escaped(std::string_view value) {
         constexpr char hex[] = "0123456789abcdef";
@@ -54,18 +62,30 @@ struct OpenCollectionReport {
         if (plan) {
             std::string tag;
             size_t flags;
-            if (!in.text(tag, 32) || tag != "collection-report/1" || !in.word(flags) || flags > 7 ||
+            if (!in.text(tag, 32)) return false;
+            positioned = tag == "collection-report/2";
+            if (tag != format() || !in.word(flags) || flags > 7 ||
                 !in.text(base) || base.front() != '/' || !in.word(count) || count > Options::max_paths) return false;
             literal = flags & 1;
             rooted = flags & 2;
             folder = flags & 4;
-            if (rooted && !literal) return false;
+            if ((rooted && !literal) || (positioned && (!literal || folder))) return false;
             items.resize(count);
             size_t left = Options::max_bytes;
             for (size_t i = 0; i < count; ++i) {
                 auto &arg = options.operands.emplace_back();
                 if (!in.text(arg, left) || arg.size() >= left || (literal && arg.size() >= PATH_MAX)) return false;
                 left -= arg.size() + 1;
+                // V2 binds a positive pair to each literal operand in the immutable
+                // plan. Status and relocation frames only refer to original indices.
+                if (positioned) {
+                    auto &pos = items[i].position;
+                    if (!in.word(pos.line) || !in.word(pos.column) || !Position::valid(pos.line) ||
+                        !Position::valid(pos.column)) return false;
+                    size_t bytes = std::to_string(pos.line).size() + std::to_string(pos.column).size() + 2;
+                    if (bytes > left) return false;
+                    left -= bytes;
+                }
             }
         }
         if (!in.word(count) || count > items.size() || (plan && count != items.size())) return false;
@@ -119,11 +139,17 @@ struct OpenCollectionReport {
         if (!name) return true;
         Writer out;
         if (!created) {
-            out.text("collection-report/1");
+            out.text(format());
             out.word(literal | (rooted << 1) | (folder << 2));
             out.text(base);
             out.word(args.size());
-            for (const auto &arg : args) out.text(arg);
+            for (size_t i = 0; i < args.size(); ++i) {
+                out.text(args[i]);
+                if (positioned) {
+                    out.word(items[i].position.line);
+                    out.word(items[i].position.column);
+                }
+            }
         }
         size_t count = 0, mappings = 0;
         for (const auto &item : items) {
@@ -180,7 +206,7 @@ struct OpenCollectionReport {
             options.folder = folder;
             if (relocate) {
                 if (!rooted) {
-                    fputs("xdg-open: relocation requires a --files0-from report with --base-directory\n", stderr);
+                    fputs("xdg-open: relocation requires a collection report with --base-directory\n", stderr);
                     return Usage;
                 }
                 if (!roots[relocate].prepare(relocate, true)) {
@@ -192,13 +218,14 @@ struct OpenCollectionReport {
                 return 0;
             }
             if (inspect) {
-                printf("collection-report/1\tbase=%s\t%s\t%s\n", escaped(base).c_str(), rooted ? "rooted" :
+                printf("%s\tbase=%s\t%s\t%s\n", format(), escaped(base).c_str(), rooted ? "rooted" :
                        literal ? "literal" : "arguments", folder ? "folders" : "documents");
                 for (size_t i = 0; i < items.size(); ++i) {
                     const auto &item = items[i];
                     printf("%zu\t%s%s\t%s", i + 1, labels[item.reason],
                            item.uncertain && item.reason != Unknown ? ":unknown-delivery" : "",
                            escaped(options.operands[i]).c_str());
+                    show_position(item);
                     if (!item.path.empty()) printf("\tpath=%s", escaped(item.path).c_str());
                     if (!item.mapped.empty()) printf("\tmapped-base=%s", escaped(item.mapped).c_str());
                     show_version("document", item.file);
@@ -214,6 +241,7 @@ struct OpenCollectionReport {
             }
         } else {
             literal = options.files0_from;
+            positioned = options.positioned_list;
             rooted = options.base_directory;
             folder = options.folder;
             char cwd[PATH_MAX];

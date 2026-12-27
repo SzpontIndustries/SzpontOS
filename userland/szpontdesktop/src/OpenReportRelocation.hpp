@@ -37,6 +37,7 @@ int OpenCollectionReport::preview(const std::vector<std::string> &args) const {
     for (size_t i = 0; i < items.size(); ++i) {
         const auto &item = items[i];
         printf("%zu\t%s\t%s", i + 1, labels[item.reason], escaped(args[i]).c_str());
+        show_position(item);
         if (!item.path.empty()) printf("\tfrom=%s", escaped(item.path).c_str());
         if (historical(item)) { puts("\tunchanged-history"); continue; }
         if (item.uncertain) printf("\trequires=--retry-unknown");

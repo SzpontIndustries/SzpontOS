@@ -31,7 +31,7 @@ constexpr const char *usage =
     "       xdg-open --review [--print0 | --choose | --app ID] ([--] PATH... | --files0-from=FILE)\n"
     "       xdg-open (--filter-mime TYPE | --filter-app ID) ([--] PATH... | --files0-from=FILE)\n"
     "       xdg-open [--choose | --app ID] [--remember] +LINE[:COLUMN] [--] PATH|file:///PATH\n"
-    "       xdg-open [--choose | --app ID] [--remember] [--remaining0=FILE] --positions0-from=FILE\n"
+    "       xdg-open [--choose | --app ID] [--report=FILE | --remaining0=FILE] --positions0-from=FILE\n"
     "       xdg-open --show-in-folder [--] PATH|file:///PATH ...\n"
     "       xdg-open --show-in-folder --files0-from=FILE\n"
     "  --show-in-folder       Open each distinct containing directory once in the default file manager\n"
@@ -47,8 +47,9 @@ constexpr const char *usage =
     "                         Retry from the same directory or specify the collection base again.\n"
     "                         Repeat --show-in-folder if needed.\n"
     "  --report=FILE          Create a new versioned collection report (instead of --remaining0 or --state)\n"
-    "                         Open eligible records even when others fail; no --remember or positions.\n"
-    "  --review-report=FILE   Show original indices, outcomes and escaped literal operands\n"
+    "                         Preserve --positions0-from records; open eligible entries even if others fail.\n"
+    "                         Cannot be combined with --remember or a single +LINE position.\n"
+    "  --review-report=FILE   Show original indices, outcomes, escaped operands and saved positions\n"
     "  --retry-report=FILE    Retry failures with current defaults or --app ID, updating FILE\n"
     "  --relocate-base=DIR    With --review-report, preview a new root without writing or launching.\n"
     "                         With --retry-report, save and retry matching records under DIR.\n"
@@ -85,11 +86,13 @@ enum class Mode { Open, List, Query, Reset, Choose, App, FilterMime, FilterApp, 
 struct Position {
     size_t line{}, column{};
 
+    static bool valid(size_t value) { return value != 0 && value <= LONG_MAX; }
+
     static bool number(std::string_view text, size_t &value) {
         if (value || text.empty()) return false;
         const auto end = text.data() + text.size();
         const auto result = std::from_chars(text.data(), end, value);
-        return result.ec == std::errc{} && result.ptr == end && value != 0 && value <= LONG_MAX;
+        return result.ec == std::errc{} && result.ptr == end && valid(value);
     }
 
     bool parse(std::string_view arg) {
@@ -251,7 +254,7 @@ struct Options {
                 if (id.empty() || id.front() == '-' || id.find_first_of("/;\r\n") != id.npos) return false;
             } else return false;
         }
-        if (positioned_list && (position.line || position.column || folder || review || state || failures.name ||
+        if (positioned_list && (position.line || position.column || folder || review || state ||
                                 (mode != Mode::Open && mode != Mode::App && mode != Mode::Choose))) return false;
         if (retry_unknown && !resume && !failures.retry) return false;
         bool correction = review_state && (failures.relocate || replacement);
@@ -356,7 +359,8 @@ struct Options {
                 } else {
                     if (!Position::number(field, location.column)) return fail("invalid or out-of-range column");
                     field.clear();
-                    positions.push_back(location);
+                    if (failures.name) failures.items.emplace_back().position = location;
+                    else positions.push_back(location);
                     location = {};
                 }
                 operands.push_back(std::move(path));
@@ -436,8 +440,7 @@ struct OpenDocument : Document {
         if (options.failures.relocate || (options.failures.retry && !options.failures.items[input_index].mapped.empty())) {
             root = collection;
             mapped_record = &arg;
-            operand = root->join(arg);
-            if (!root->snapshot(arg, path, directory, version)) {
+            if (!root->snapshot(arg, path, directory, version, &operand)) {
                 int error = errno;
                 fail(strerror(error));
                 errno = error;
@@ -893,7 +896,9 @@ int main(int argc, char **argv) {
                 continue;
             }
         }
-        auto &doc = documents.emplace_back(options.positioned_list ? options.positions[i] : options.position);
+        const Position location = report.name ? report.items[i].position :
+                                  options.positioned_list ? options.positions[i] : options.position;
+        auto &doc = documents.emplace_back(location);
         doc.input_index = i;
         errno = 0;
         bool ready = options.approved.empty() ? doc.prepare_path(options.operands[i], options, collection) :
@@ -933,7 +938,12 @@ int main(int argc, char **argv) {
         }
         if (doc.position.line && doc.mime != "text/plain" && XdgRegistry::document_parent(doc.mime) != "text/plain") {
             doc.fail("a position requires a text document");
-            return doc.invalid();
+            if (!report.name) return doc.invalid();
+            report.mark(i, report.Recognition);
+            review.failure = DocumentError;
+            ++review.errors;
+            documents.pop_back();
+            continue;
         }
         if (!handlers[doc.mime].count++) types.push_back(doc.mime);
     }
@@ -1048,12 +1058,20 @@ int main(int argc, char **argv) {
         }
         if (options.remember) choices[doc.mime] = handler.app.id;
         if (doc.position.line) {
-            if (!doc.current()) return doc.invalid();
+            if (!doc.current()) {
+                if (!report.name) return doc.invalid();
+                report.mark(doc.input_index, report.Changed);
+                review.failure = DocumentError;
+                continue;
+            }
             const auto format = handler.app.position_format();
             if (format == XdgApp::PositionFormat::Unsupported) {
                 fprintf(stderr, "xdg-open: %s cannot open a text position; use --app szpontedit or the system nano.desktop\n",
                         printable(handler.app.id).c_str());
-                return AssociationError;
+                if (!report.name) return AssociationError;
+                report.mark(doc.input_index, report.NoApp);
+                review.failure = AssociationError;
+                continue;
             }
             // Both receivers accept only one +LINE argument per invocation,
             // even though SzpontEdit accepts %F for unpositioned documents.
