@@ -48,7 +48,10 @@ struct NormalHints {
     bool fixed() const { return minimum == maximum; }
 };
 
-using Strut = std::array<uint32_t, 12>;
+struct Strut {
+    std::array<uint32_t, 12> values{};
+    bool partial{};
+};
 
 struct ClientWindow {
     Strut strut{};
@@ -133,12 +136,13 @@ public:
 
 private:
     uint32_t server_time();
-    bool read_value(Window id, Atom property, Atom type, uint32_t &value) const;
+    bool read_value(Window id, Atom property, Atom type, uint32_t &value, bool *missing = nullptr) const;
     Strut read_strut(Window id) const;
     void watch_panel(Window id, const XWindowAttributes &attributes);
     void update_panel(Window id);
     void sync_panels();
     void refresh_workareas(bool layout = false);
+    void refit_family(ClientWindow &root, bool layout);
     SzpontUI::Rect area_for(const ClientWindow &window) const;
     void publish_workspace(const ClientWindow &window);
     void assign_workspace(ClientWindow &window, std::optional<unsigned> destination);

@@ -340,7 +340,6 @@ bool WindowManager::initialize() {
                 attributes.map_state == IsViewable) {
                 if (attributes.override_redirect) watch_panel(children[i], attributes);
                 else if (auto *window = manage(children[i])) map_client(*window);
-                else watch_panel(children[i], attributes);
             }
         }
     }
@@ -350,16 +349,19 @@ bool WindowManager::initialize() {
 }
 
 void WindowManager::update_layout(Size size, Rect workarea, const DesktopConfig &config) {
+    if (size.is_empty() || size.width > UINT16_MAX || size.height > UINT16_MAX) return;
+    const Rect screen{0, 0, size.width, size.height};
+    const auto base = workarea.intersected(screen);
     finish_drag(true);
     finish_switcher();
     size_ = size;
-    base_workarea_ = workarea.intersected({0, 0, size.width, size.height});
+    base_workarea_ = base.size().is_empty() ? screen : base;
     config_ = config;
     refresh_workareas(true);
 }
 
 Strut WindowManager::read_strut(Window id) const {
-    Strut values{};
+    Strut strut{};
     auto read = [&](const char *name, unsigned length) {
         Atom type = None;
         int format = 0;
@@ -369,31 +371,33 @@ Strut WindowManager::read_strut(Window id) const {
                                         &type, &format, &count, &remaining, &data) == Success &&
                      type == XA_CARDINAL && format == 32 && count == length && !remaining && data;
         // Xlib expands format-32 elements to native longs on LP64.
-        if (valid) std::copy_n(reinterpret_cast<unsigned long *>(data), length, values.begin());
+        if (valid) std::copy_n(reinterpret_cast<unsigned long *>(data), length, strut.values.begin());
         if (data) XFree(data);
         return valid;
     };
-    if (!read("_NET_WM_STRUT_PARTIAL", 12) && read("_NET_WM_STRUT", 4)) {
-        for (unsigned i = 5; i < 12; i += 2) values[i] = UINT32_MAX;
-    }
-    return values;
+    strut.partial = read("_NET_WM_STRUT_PARTIAL", 12);
+    if (!strut.partial) read("_NET_WM_STRUT", 4);
+    return strut;
 }
 
 void WindowManager::watch_panel(Window id, const XWindowAttributes &attributes) {
-    if (attributes.c_class != InputOutput || attributes.map_state != IsViewable) return;
+    if (attributes.c_class != InputOutput || (attributes.override_redirect && attributes.map_state != IsViewable)) return;
     // Override-redirect popups may share the shell's X connection. Keep its masks.
     XSelectInput(display_, id, attributes.your_event_mask | PropertyChangeMask);
     auto &panel = panels_[id];
     panel.unmanaged = attributes.override_redirect;
-    panel.hidden = false;
+    // A redirected MapRequest has not mapped the dock yet. Let sync_panels
+    // map it only if it belongs to the active desktop.
+    panel.hidden = attributes.map_state == IsUnmapped;
     update_panel(id);
 }
 
 void WindowManager::update_panel(Window id) {
     auto &panel = panels_.at(id);
     panel.strut = read_strut(id);
-    panel.desktop = UINT32_MAX;
-    read_value(id, atom("_NET_WM_DESKTOP"), XA_CARDINAL, panel.desktop);
+    bool missing = false;
+    if (!read_value(id, atom("_NET_WM_DESKTOP"), XA_CARDINAL, panel.desktop, &missing))
+        panel.desktop = missing ? UINT32_MAX : workspace_count;
     sync_panels();
     refresh_workareas();
 }
@@ -424,15 +428,21 @@ void WindowManager::refresh_workareas(bool layout) {
         int left = base.x, right = base.right(), top = base.y, bottom = base.bottom();
         auto reserve = [&](const Strut &s) {
             // Inclusive ranges and depths are root-relative, including the built-in panel.
-            auto depth = [&](unsigned edge, int extent, int start, int end) {
-                uint32_t a = s[4 + edge * 2], b = s[5 + edge * 2];
-                if (s[edge] >= unsigned(extent) || a > b || a >= unsigned(end) || b < unsigned(start)) return 0;
-                return int(s[edge]);
+            auto depth = [&](unsigned edge, int limit, int span, int start, int end) {
+                const auto &v = s.values;
+                if (limit <= 0 || !v[edge] || v[edge] > unsigned(limit)) return 0;
+                if (s.partial) {
+                    const uint32_t a = v[4 + edge * 2], b = v[5 + edge * 2];
+                    if (a > b || b >= unsigned(span) || a >= unsigned(end) || b < unsigned(start)) return 0;
+                }
+                return int(v[edge]);
             };
-            left = std::max(left, depth(0, size_.width, base.y, base.bottom()));
-            right = std::min(right, size_.width - depth(1, size_.width, base.y, base.bottom()));
-            top = std::max(top, depth(2, size_.height, base.x, base.right()));
-            bottom = std::min(bottom, size_.height - depth(3, size_.height, base.x, base.right()));
+            // Reject an impossible depth before merging so it cannot cancel a valid dock.
+            const int w = size_.width, h = size_.height;
+            left = std::max(left, depth(0, base.right() - ui_px(120), h, base.y, base.bottom()));
+            right = std::min(right, w - depth(1, w - base.x - ui_px(120), h, base.y, base.bottom()));
+            top = std::max(top, depth(2, base.bottom() - ui_px(80), w, base.x, base.right()));
+            bottom = std::min(bottom, h - depth(3, h - base.y - ui_px(80), w, base.x, base.right()));
         };
         for (const auto &[id, panel] : panels_)
             if (panel.desktop == UINT32_MAX || panel.desktop == i) reserve(panel.strut);
@@ -451,6 +461,7 @@ void WindowManager::refresh_workareas(bool layout) {
     }
     const bool current_changed = workarea_ != areas_[workspace_];
     if (!layout && previous == areas_ && !current_changed) return;
+    if (current_changed) finish_drag(true);
     workarea_ = areas_[workspace_];
     XChangeProperty(display_, root_, atom("_NET_WORKAREA"), XA_CARDINAL, 32, PropModeReplace,
                     reinterpret_cast<const unsigned char *>(area), 4 * workspace_count);
@@ -458,12 +469,21 @@ void WindowManager::refresh_workareas(bool layout) {
         refresh_actions(*entry);
         if (entry->owner) continue; // configure follows transients.
         const bool changed = entry->workspace ? previous[*entry->workspace] != area_for(*entry) : current_changed;
-        // Refit existing states without treating RandR as a new maximize/fullscreen request.
-        if (layout || (changed && !entry->fullscreen && entry->placement != Placement::Floating))
-            configure(*entry, restored_geometry(*entry));
+        if (layout || changed) refit_family(*entry, layout);
     }
     if (current_changed && switcher_.overlay) paint_switcher();
     XFlush(display_);
+}
+
+void WindowManager::refit_family(ClientWindow &root, bool layout) {
+    // Always derive the fit from the saved floating rectangle. A temporary
+    // reservation must not become the restore position after the dock exits.
+    const auto bounds = restored_geometry(root);
+    if (layout || (!root.fullscreen && !root.passive() && bounds != root.geometry))
+        configure(root, bounds);
+    else
+        // A dialog can cross the new edge even when its owner did not move.
+        reposition_transients(root, {});
 }
 
 ClientWindow *WindowManager::find(Window id) const {
@@ -710,8 +730,7 @@ void WindowManager::move_family(ClientWindow &window, std::optional<unsigned> de
     for (auto &entry : clients_)
         if (family_root(entry.get()) == root) assign_workspace(*entry, destination);
     refresh_workareas();
-    if (!root->fullscreen && root->placement != Placement::Floating)
-        configure(*root, restored_geometry(*root));
+    refit_family(*root, false);
     sync_family(*root);
 }
 
@@ -809,8 +828,8 @@ ClientWindow *WindowManager::manage(Window id) {
     XSelectInput(display_, id, PropertyChangeMask | FocusChangeMask);
     read_window_relationship(*entry);
     if (entry->kind == WindowKind::Desktop || entry->kind == WindowKind::Dock) {
-        XSelectInput(display_, id, NoEventMask);
         if (entry->kind == WindowKind::Desktop) XLowerWindow(display_, id);
+        watch_panel(id, attributes);
         return nullptr;
     }
     read_identity(*entry);
@@ -824,6 +843,11 @@ ClientWindow *WindowManager::manage(Window id) {
     const auto &theme = SzpontUI::current_theme();
     entry->requested_border = attributes.border_width;
     const auto margins = frame_extents(*entry);
+    // Transients inherit their owner's desktop. Use its area even before
+    // refresh_relationships links the newly created frame into the family.
+    auto *owner = find(entry->transient_for_id);
+    if (owner && owner->client == entry->transient_for_id) entry->workspace = owner->workspace;
+    else owner = nullptr;
     const auto area = area_for(*entry);
     const int gravity = entry->hints.gravity;
     Rect requested{attributes.x, attributes.y, attributes.width, attributes.height};
@@ -832,7 +856,6 @@ ClientWindow *WindowManager::manage(Window id) {
     const int frame_w = geometry.width + margins.horizontal();
     const int frame_h = geometry.height + margins.vertical();
     if (!entry->hints.positioned && (entry->kind == WindowKind::Dialog || entry->transient_for_id)) {
-        auto *owner = find(entry->transient_for_id);
         auto center = owner ? reference(owner->geometry, owner->extents, CenterGravity)
                             : reference(area, {}, CenterGravity);
         origin = center - anchor(geometry.size(), margins, CenterGravity);
@@ -1377,14 +1400,15 @@ uint32_t WindowManager::server_time() {
     return event.xproperty.time;
 }
 
-bool WindowManager::read_value(Window id, Atom property, Atom type, uint32_t &value) const {
+bool WindowManager::read_value(Window id, Atom property, Atom type, uint32_t &value, bool *missing) const {
     Atom actual = None;
     int format = 0;
     unsigned long count = 0, remaining = 0;
     unsigned char *data = nullptr;
-    bool ok = XGetWindowProperty(display_, id, property, 0, 1, False, type, &actual, &format,
-                                 &count, &remaining, &data) == Success && actual == type &&
-              format == 32 && count == 1 && !remaining && data;
+    const int status = XGetWindowProperty(display_, id, property, 0, 1, False, type, &actual, &format,
+                                          &count, &remaining, &data);
+    if (missing) *missing = status == Success && actual == None;
+    bool ok = status == Success && actual == type && format == 32 && count == 1 && !remaining && data;
     if (ok) value = *reinterpret_cast<unsigned long *>(data);
     if (data) XFree(data);
     return ok;
@@ -2428,7 +2452,7 @@ bool WindowManager::handle_event(const XEvent &event) {
         case MapNotify: {
             const auto &map = event.xmap;
             if (map.send_event || map.event != root_ || map.window == check_window_ ||
-                map.window == switcher_.overlay || find(map.window)) break;
+                map.window == switcher_.overlay || find(map.window) || panels_.count(map.window)) break;
             XWindowAttributes attributes{};
             if (XGetWindowAttributes(display_, map.window, &attributes)) watch_panel(map.window, attributes);
             break;
@@ -2449,7 +2473,7 @@ bool WindowManager::handle_event(const XEvent &event) {
             }
             auto *window = manage(event.xmaprequest.window);
             if (window) map_client(*window);
-            else XMapWindow(display_, event.xmaprequest.window);
+            else if (!panels_.count(event.xmaprequest.window)) XMapWindow(display_, event.xmaprequest.window);
             return true;
         }
         case ConfigureRequest: {
@@ -2472,6 +2496,12 @@ bool WindowManager::handle_event(const XEvent &event) {
             if (!blocked && (request.value_mask & CWStackMode))
                 restack(*window, (request.value_mask & CWSibling) ? request.above : None, request.detail);
             return true;
+        }
+        case ReparentNotify: {
+            const auto &change = event.xreparent;
+            if (!change.send_event && change.event == root_ && change.parent != root_ && panels_.erase(change.window))
+                refresh_workareas();
+            break;
         }
         case DestroyNotify: {
             if (event.xdestroywindow.send_event) break;
