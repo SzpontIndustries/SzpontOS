@@ -1010,7 +1010,7 @@ bool recent_operation(FileJob &job) {
             // Migrate only the exact old entry, preserving its saved cursor
             // even if the live buffer now has additional lines.
             if (it == items.end() || !same_version(it->version, entry.version) ||
-                !same_generation(it->parent, job.base->parent) || it->fingerprint != fingerprint(job.base->saved) ||
+                !same_generation(it->parent, entry.parent) || it->fingerprint != fingerprint(job.base->saved) ||
                 job.base->inspect().change != DiskChange::Unchanged) return true;
             it->path = job.base->path;
             it->version = job.base->version;
@@ -1796,6 +1796,45 @@ bool assemble(FileJob &job) {
 
 } // namespace
 
+Inspection Document::follow_move(const Document &source, const file_version_t &destination_parent,
+                                 const SzpontUI::FilePicker::OpenFile *picked, std::string &error) {
+    if (!valid_name(path) || !destination_parent.filesystem ||
+        load_file(path, saved, identity, version, parent, picked, &parent_info) != FileResult::Ok ||
+        !same_generation(parent, destination_parent) || !S_ISDIR(parent_info.identity.st_mode)) {
+        error = "File or destination folder changed. Locate the file again.";
+        return {DiskChange::Unavailable};
+    }
+    if (!same_identity(source)) {
+        error = "Different file or volume. Original buffer kept.";
+        return {DiskChange::Replaced, version};
+    }
+    // A second hard link is not a move. A new occupant of the old name
+    // is harmless: neither the lookup nor the rebind writes to that path.
+    file_version_t old{};
+    if (szpont_lversion(source.path.c_str(), &old) ? errno != ENOENT : same_generation(old, version)) {
+        error = "Original file still present or unavailable. Move not verified.";
+        return {DiskChange::Unavailable};
+    }
+    if (inspect().change != DiskChange::Unchanged) {
+        error = "File changed during verification. Locate it again.";
+        return {DiskChange::Unavailable};
+    }
+    // Rename itself can advance the counter. Only adopt the new version
+    // when the bytes and metadata still match the editing baseline.
+    Inspection change;
+    const bool contents_changed = saved != source.saved;
+    if (contents_changed || !same_metadata(identity, source.identity)) {
+        change = {contents_changed ? DiskChange::Contents : DiskChange::Metadata, version};
+        saved = source.saved;
+        identity = source.identity;
+        version = source.version;
+    }
+    baseline = source.baseline;
+    recovered = source.recovered;
+    sync_pending = source.sync_pending;
+    return change;
+}
+
 void FileJob::run() {
     switch (op) {
     case Operation::ApplyDocument:
@@ -1966,23 +2005,9 @@ void FileJob::run() {
         inspection = base->inspect();
         break;
     case Operation::FollowRename: {
-        // A cookie identifies a directory operation, not the open inode.
-        // Rename may advance the change counter; only adopt that counter
-        // after comparing a stable sibling snapshot to the original bytes.
-        Destination sibling(path);
-        if (sibling.state != FileResult::Ok || !valid_name(path) || folder(path) != folder(base->path) ||
-            !same_generation(base->parent, sibling.parent) || !same_generation(base->version, sibling.version) ||
-            !same_file(base->identity, sibling.expected) || !same_metadata(base->identity, sibling.expected) ||
-            sibling.before != base->saved || base->inspect().change != DiskChange::Deleted) {
-            error = "Rename could not be verified.";
-            break;
-        }
-        document = *base;
-        document.path = path;
-        document.identity = sibling.expected;
-        document.parent = sibling.parent;
-        document.version = sibling.version;
-        if (document.inspect().change != DiskChange::Unchanged) error = "File changed during rename.";
+        document.path = picked ? picked->path : path;
+        inspection = document.follow_move(*base, picked ? picked->parent : destination_parent,
+                                          picked ? &*picked : nullptr, error);
         break;
     }
     case Operation::Save:

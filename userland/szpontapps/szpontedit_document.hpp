@@ -85,6 +85,8 @@ struct Document {
     bool dirty(const Buffer &buffer) const;
     bool same_identity(const Document &other) const;
     Inspection inspect() const;
+    Inspection follow_move(const Document &source, const file_version_t &destination_parent,
+                           const SzpontUI::FilePicker::OpenFile *picked, std::string &error);
     StoreResult save(const Destination &target, const Buffer &buffer, std::string &error);
 };
 
@@ -199,6 +201,7 @@ struct FileJob {
     Operation op;
     unsigned long generation, revision;
     unsigned long watch_serial{};
+    file_version_t destination_parent{};
     std::shared_ptr<const Document> base;
     std::shared_ptr<RecoveryStore> store;
     std::string path, error;

@@ -534,6 +534,9 @@ public:
     void restore(bool startup = false);
     void clear_session();
     void checkpoint(unsigned long selected = 0);
+    int watch_parent(const std::string &path);
+    void release_watch(int wd);
+    bool drain_events();
     Editor &destination();
     void approve(Editor &editor);
     void closed(Editor &editor);
@@ -585,6 +588,7 @@ private:
     void close_all();
     EditorWindow &window_;
     std::vector<std::shared_ptr<Editor>> tabs_;
+    int watch_fd_{-1};
     std::deque<std::unique_ptr<FileJob>> arrivals_;
     std::deque<ClosedTab> closed_tabs_;
     std::deque<std::unique_ptr<FileJob>> queued_opens_;
@@ -603,7 +607,7 @@ private:
 class Editor final : public Widget {
     friend class EditorTabs;
     enum class Transition { Idle, Close, Window, Batch };
-    enum class PickerMode { Open, Save, Copy, Compare };
+    enum class PickerMode { Open, Save, Copy, Compare, Locate };
     struct PendingTransition {
         Transition action{Transition::Idle};
         unsigned long revision{0};
@@ -614,7 +618,7 @@ public:
         : Widget("Editor"), window_(window), tabs_(tabs), id_(id), io_(tabs.io_) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
                  new_, open_, pair_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, defaults_, default_wrap_, default_numbers_,
-                 default_encoding_, default_ending_, reset_defaults_, keep_, copy_, query_, previous_, next_,
+                 default_encoding_, default_ending_, reset_defaults_, keep_, copy_, locate_, query_, previous_, next_,
                  case_, regex_, selection_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
                  compare_, format_, utf8_, bom_, le_, be_, lf_, crlf_, cr_, recent_, text_, alternate_, review_, recents_, dialog_}) add_child(item);
         alternate_->set_visible(false);
@@ -670,6 +674,8 @@ public:
         cr_->on_click.connect([this]() { convert(Buffer::cr); });
         save_->set_style(ButtonStyle::Primary);
         keep_->set_visible(false);
+        locate_->set_visible(false);
+        locate_->on_click.connect([this]() { choose_file(PickerMode::Locate); });
         copy_->set_visible(false);
         compare_->set_visible(false);
         compare_->on_click.connect([this]() { compare(); });
@@ -887,7 +893,7 @@ public:
         case DiskChange::Unchanged: notice({}); break;
         case DiskChange::Contents: notice("File contents changed on disk."); break;
         case DiskChange::Replaced: notice("File replaced on disk."); break;
-        case DiskChange::Deleted: notice("File deleted on disk."); break;
+        case DiskChange::Deleted: notice("File moved or deleted."); break;
         case DiskChange::Unavailable: notice("File unavailable or access denied."); break;
         case DiskChange::Metadata: notice("File metadata changed on disk."); break;
         case DiskChange::Folder: notice("Original folder unavailable. Save a copy elsewhere."); break;
@@ -947,6 +953,10 @@ public:
         }
         if (!event.modifiers().ctrl) return;
         if (key == XK_n || key == XK_N) { tabs_.add(); event.accept(); }
+        else if ((key == XK_l || key == XK_L) && event.modifiers().shift && !document_->path.empty()) {
+            choose_file(PickerMode::Locate);
+            event.accept();
+        }
         else if (key == XK_o || key == XK_O) {
             if (event.modifiers().shift) show_recent();
             else choose_file(PickerMode::Open);
@@ -991,12 +1001,14 @@ public:
             y += row + gap;
         }
         if (!notice_.empty()) {
-            const int w = std::min(ui_px(108), (width() - 2 * pad - 2 * gap) / 3);
-            int available = width() - 2 * pad - 3 * (w + gap);
+            const int count = locate_->is_visible() ? 4 : 3;
+            const int w = std::min(ui_px(108), (width() - 2 * pad - (count - 1) * gap) / count);
+            int available = width() - 2 * pad - count * (w + gap);
             if (available < ui_px(280)) {
                 notice_rect_ = {pad, y, width() - 2 * pad, row};
                 y += row;
             } else notice_rect_ = {pad, y, available, row};
+            locate_->set_bounds({width() - pad - 4 * w - 3 * gap, y, w, row});
             compare_->set_bounds({width() - pad - 3 * w - 2 * gap, y, w, row});
             keep_->set_bounds({width() - pad - 2 * w - gap, y, w, row});
             copy_->set_bounds({width() - pad - w, y, w, row});
@@ -1271,7 +1283,7 @@ private:
                 return status(job->error, true);
             }
             // A notification may have arrived after the worker's final read.
-            if ((watch_fd_ >= 0 && !drain_events()) || job->watch_serial != watch_serial_) {
+            if ((watch_id_ >= 0 && !tabs_.drain_events()) || job->watch_serial != watch_serial_) {
                 check_disk();
                 return status("Disk changed during merge. Review again (F7).", true);
             }
@@ -1341,24 +1353,37 @@ private:
         case Operation::FollowRename: {
             if (job->base != document_ || job->watch_serial != watch_serial_) break;
             // Consume any invalidation queued while the worker read the file.
-            bool drained = drain_events();
+            bool drained = watch_id_ < 0 || tabs_.drain_events();
             if (job->watch_serial != watch_serial_) break;
             reset_move();
-            if (!drained || job->generation != generation_ || saving_ || closing_ || modal() || !job->error.empty()) {
+            if (!drained || job->generation != generation_ || saving_ || closing_ || modal()) {
                 check_disk();
+                break;
+            }
+            if (!job->error.empty()) {
+                check_disk();
+                status(job->error, true);
+                if (job->picked && job->inspection.change == DiskChange::Replaced && is_visible())
+                    dialog_->present("Different file or volume", "Keep this buffer and open the selection separately?",
+                                     "Open separately", [this, file = *job->picked]() { tabs_.open_selected({file}); });
                 break;
             }
             // Local edits do not invalidate a disk-only change. Leave both
             // text areas, their undo stacks and the live buffer untouched.
+            tabs_.invalidate_source(id_);
             document_ = std::make_shared<Document>(std::move(job->document));
-            monitor_document(true);
-            tabs_.checkpoint();
-            title();
+            monitor_document();
             cancel_recovery();
             if (dirty()) publish();
+            tabs_.checkpoint();
+            title();
+            inspected(job->inspection);
+            if (job->inspection.change == DiskChange::Unchanged) status("Document moved to " + document_->path);
+            else status("Document moved and changed. Review changes (F7).");
             auto recent = request(Operation::RenameRecent);
             recent->entry.path = job->base->path;
             recent->entry.version = job->base->version;
+            recent->entry.parent = job->base->parent;
             io_.submit(std::move(recent));
             break;
         }
@@ -1443,6 +1468,9 @@ private:
 
     void notice(std::string message, bool reviewable = true) {
         notice_ = std::move(message);
+        locate_->set_visible(!notice_.empty() && !document_->path.empty() &&
+            (observed_.change == DiskChange::Deleted || observed_.change == DiskChange::Replaced ||
+             observed_.change == DiskChange::Folder || observed_.change == DiskChange::Unavailable));
         compare_->set_visible(reviewable && !notice_.empty() && !document_->path.empty());
         keep_->set_visible(!notice_.empty());
         copy_->set_visible(!notice_.empty());
@@ -1453,15 +1481,13 @@ private:
     void reset_move() {
         ++watch_serial_;
         move_cookie_ = 0;
+        move_watch_ = -1;
         move_name_.clear();
     }
 
     void detach_watch() {
         reset_move();
-        if (watch_fd_ < 0) return;
-        Application::instance()->unwatch_fd(watch_fd_);
-        close(watch_fd_);
-        watch_fd_ = -1;
+        if (watch_id_ >= 0) tabs_.release_watch(std::exchange(watch_id_, -1));
     }
 
     void stop_monitor() {
@@ -1472,119 +1498,61 @@ private:
         poll_timer_ = batch_timer_ = 0;
     }
 
-    bool observe_entry(const inotify_event &event, std::string_view name) {
-        if (name == filename_) {
-            // An incoming move alone is a replacement, including our own
-            // atomic saves. Only an outgoing move can start a correlation.
-            bool start = !move_cookie_ && event.mask == IN_MOVED_FROM && event.cookie &&
-                         !saving_ && !closing_ && !modal();
+    void observe_entry(const inotify_event &event, std::string_view name, const Editor &directory) {
+        if (event.wd == watch_id_ && name == filename_) {
+            // A replacement at the old name must not cancel a matched move.
+            if (move_watch_ >= 0) return;
             reset_move();
-            if (start) {
+            if (event.mask == IN_MOVED_FROM && event.cookie && !saving_ && !closing_ && !modal()) {
                 move_cookie_ = event.cookie;
                 if (batch_timer_) Application::instance()->cancel_timer(batch_timer_);
                 batch_timer_ = 0;
             }
-            return true;
-        }
-        if (!move_cookie_) return false;
-        if (event.cookie != move_cookie_) {
-            if (name != move_name_) return false;
-            reset_move(); // Destination changed while verification was pending.
-        } else if (event.mask == IN_MOVED_TO && move_name_.empty() && !saving_ && !closing_ && !modal()) {
+        } else if (move_cookie_ && event.cookie == move_cookie_ && event.mask == IN_MOVED_TO &&
+                   move_watch_ < 0 && !saving_ && !closing_ && !modal()) {
+            move_watch_ = event.wd;
             move_name_ = name;
-            auto job = request(Operation::FollowRename);
-            job->watch_serial = watch_serial_;
-            job->path = document_->path.substr(0, document_->path.size() - filename_.size()) + move_name_;
-            io_.submit(std::move(job));
-        } else reset_move();
-        return true;
-    }
-
-    bool drain_events() {
-        alignas(inotify_event) char bytes[4096];
-        bool relevant = false, drained = false;
-        // Bound work per dispatch even under continuous directory activity.
-        for (int batch = 0; batch < 8; ++batch) {
-            ssize_t n = read(watch_fd_, bytes, sizeof(bytes));
-            if (n < 0 && errno == EINTR) continue;
-            if (n < 0 && errno == EAGAIN) { drained = true; break; }
-            if (n <= 0) { detach_watch(); relevant = true; break; }
-            size_t remaining = static_cast<size_t>(n);
-            while (remaining) {
-                if (remaining < sizeof(inotify_event)) { detach_watch(); relevant = true; break; }
-                inotify_event event;
-                const char *start = bytes + n - remaining;
-                std::memcpy(&event, start, sizeof(event));
-                if (event.len > remaining - sizeof(event) || event.wd != watch_id_ ||
-                    (event.mask & (IN_Q_OVERFLOW | IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT))) {
-                    detach_watch();
-                    relevant = true;
-                    break;
-                }
-                const char *name = start + sizeof(event);
-                const auto length = strnlen(name, event.len);
-                std::string_view leaf(name, length);
-                if (!event.len) {
-                    reset_move();
-                    relevant = true;
-                } else if (!length || length == event.len || leaf == "." || leaf == ".." || leaf.find('/') != leaf.npos) {
-                    detach_watch();
-                    relevant = true;
-                    break;
-                } else if (observe_entry(event, leaf)) relevant = true;
-                remaining -= sizeof(event) + event.len;
-            }
-            if (watch_fd_ < 0) break;
-        }
-        if (relevant && !batch_timer_) {
+            move_parent_ = directory.document_->parent;
+            move_path_ = directory.parent_ + (directory.parent_ == "/" ? "" : "/") + move_name_;
+        } else if (event.wd == move_watch_ && name == move_name_) {
+            // Re-read after a concurrent write, but never follow a replacement.
+            if (event.mask & (IN_MODIFY | IN_CLOSE_WRITE | IN_ATTRIB)) ++watch_serial_;
+            else reset_move();
+        } else return;
+        if (!batch_timer_) {
             batch_timer_ = Application::instance()->set_timeout(120, [this]() {
                 batch_timer_ = 0;
-                if (!move_name_.empty()) return; // Worker will finish the check.
-                reset_move(); // Expire unmatched cookies, including moves out of the directory.
+                if (move_watch_ >= 0 && !saving_ && !closing_ && !modal()) {
+                    auto job = request(Operation::FollowRename);
+                    job->watch_serial = watch_serial_;
+                    job->destination_parent = move_parent_;
+                    job->path = move_path_;
+                    return io_.submit(std::move(job));
+                }
+                if (move_cookie_) reset_move();
                 check_disk();
             });
         }
-        return drained;
     }
 
-    void watch_parent() {
-        watch_fd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-        if (watch_fd_ < 0) return;
-        const uint32_t mask = IN_ONLYDIR | IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_CREATE |
-                              IN_DELETE | IN_MOVE | IN_DELETE_SELF | IN_MOVE_SELF;
-        watch_id_ = inotify_add_watch(watch_fd_, parent_.c_str(), mask);
-        if (watch_id_ < 0) {
-            detach_watch();
-            return;
-        }
-        Application::instance()->watch_fd(watch_fd_, [this]() { drain_events(); });
-    }
-
-    void monitor_document(bool renamed = false) {
+    void monitor_document() {
+        stop_monitor();
         observed_ = {};
         if (!notice_.empty()) notice({});
         const auto &path = document_->path;
         if (path.empty()) {
-            stop_monitor();
             parent_.clear();
             filename_.clear();
             return;
         }
         auto slash = path.find_last_of('/');
-        auto parent = slash == std::string::npos ? "." : path.substr(0, slash == 0 ? 1 : slash);
-        auto filename = path.substr(slash + 1);
-        if (renamed && parent == parent_) {
-            filename_ = std::move(filename);
-        } else {
-            stop_monitor();
-            parent_ = std::move(parent);
-            filename_ = std::move(filename);
-            watch_parent();
-            poll_timer_ = Application::instance()->set_interval(1500, [this]() {
-                if (watch_fd_ < 0) watch_parent();
-                check_disk();
-            });
-        }
+        parent_ = slash == std::string::npos ? "." : path.substr(0, slash == 0 ? 1 : slash);
+        filename_ = path.substr(slash + 1);
+        watch_id_ = tabs_.watch_parent(parent_);
+        poll_timer_ = Application::instance()->set_interval(1500, [this]() {
+            if (watch_id_ < 0) watch_id_ = tabs_.watch_parent(parent_);
+            check_disk();
+        });
         // Cover changes between reading/publishing the snapshot and attaching.
         check_disk();
     }
@@ -1766,15 +1734,24 @@ private:
         if (saving_ || closing_ || modal()) return;
         ++generation_;
         const bool copy = mode == PickerMode::Copy, save = mode == PickerMode::Save || copy;
-        const char *caption = mode == PickerMode::Compare ? "Compare with one document" :
+        const char *caption = mode == PickerMode::Locate ? "Locate moved document" :
+                              mode == PickerMode::Compare ? "Compare with one document" :
                               copy ? "Save Copy As" : save ? "Save Document" : "Open Document";
         picker_ = std::make_shared<FilePicker>(caption, save, copy ? document_->path + ".copy" : document_->path, &window_);
         if (!save) {
             picker_->set_multiple(true);
             picker_->on_paths.connect([this, mode, generation = generation_, revision = revision_](const auto &files) {
                 if (mode == PickerMode::Open) return tabs_.open_selected(files);
-                if (files.size() != 1) return status("Select exactly one comparison document.", true);
+                if (files.size() != 1) return status("Select exactly one document.", true);
                 if (generation != generation_ || revision != revision_) return status("Document changed. Choose again.", true);
+                if (mode == PickerMode::Locate) {
+                    reset_move();
+                    auto job = request(Operation::FollowRename);
+                    job->picked = files.front();
+                    job->watch_serial = watch_serial_;
+                    status("Checking moved document…");
+                    return io_.submit(std::move(job));
+                }
                 compare_document(0, &files.front());
             });
         } else {
@@ -2050,6 +2027,7 @@ private:
     std::shared_ptr<RecentPanel> recents_{std::make_shared<RecentPanel>()};
     std::shared_ptr<Button> reload_{std::make_shared<Button>("Reload")};
     std::shared_ptr<Button> keep_{std::make_shared<Button>("Keep buffer")};
+    std::shared_ptr<Button> locate_{std::make_shared<Button>("Locate…")};
     std::shared_ptr<Button> compare_{std::make_shared<Button>("Review (F7)")};
     std::shared_ptr<Button> pair_{std::make_shared<Button>("Compare (Shift+F7)")};
     std::shared_ptr<ReviewPanel> review_{std::make_shared<ReviewPanel>()};
@@ -2104,10 +2082,11 @@ private:
     std::shared_ptr<RecoveryStore> recovery_{std::make_shared<RecoveryStore>()};
     Inspection observed_;
     std::string notice_, parent_, filename_;
-    int watch_fd_{-1}, watch_id_{-1};
+    int watch_id_{-1}, move_watch_{-1};
     unsigned long watch_serial_{};
     uint32_t move_cookie_{};
-    std::string move_name_;
+    std::string move_name_, move_path_;
+    file_version_t move_parent_{};
     TimerId poll_timer_{0}, batch_timer_{0};
     std::string status_, go_error_;
     bool error_{false}, allow_close_{false};
@@ -2207,6 +2186,80 @@ bool EditorTabs::shortcut(XKeyEvent key) {
     return true;
 }
 
+// One ordered queue keeps both halves of a cross-directory move together,
+// even when the destination tab is inactive or several tabs share a folder.
+int EditorTabs::watch_parent(const std::string &path) {
+    if (watch_fd_ < 0) {
+        watch_fd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (watch_fd_ < 0) return -1;
+        Application::instance()->watch_fd(watch_fd_, [this]() { drain_events(); });
+    }
+    const uint32_t mask = IN_ONLYDIR | IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_CREATE |
+                          IN_DELETE | IN_MOVE | IN_DELETE_SELF | IN_MOVE_SELF;
+    return inotify_add_watch(watch_fd_, path.c_str(), mask);
+}
+
+void EditorTabs::release_watch(int wd) {
+    for (auto &tab : tabs_) if (tab->watch_id_ == wd) return;
+    inotify_rm_watch(watch_fd_, wd);
+    for (auto &tab : tabs_) if (tab->move_watch_ == wd) {
+        tab->reset_move();
+        tab->check_disk();
+    }
+}
+
+bool EditorTabs::drain_events() {
+    auto invalidate = [this]() {
+        Application::instance()->unwatch_fd(watch_fd_);
+        close(watch_fd_);
+        watch_fd_ = -1;
+        for (auto &tab : tabs_) {
+            tab->watch_id_ = -1;
+            tab->reset_move();
+            tab->check_disk();
+        }
+        return false;
+    };
+    alignas(inotify_event) char bytes[4096];
+    for (int batch = 0; batch < 8; ++batch) {
+        ssize_t n = read(watch_fd_, bytes, sizeof(bytes));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == EAGAIN) return true;
+        if (n <= 0) return invalidate();
+        size_t remaining = static_cast<size_t>(n);
+        while (remaining) {
+            if (remaining < sizeof(inotify_event)) return invalidate();
+            inotify_event event;
+            const char *start = bytes + n - remaining;
+            std::memcpy(&event, start, sizeof(event));
+            if (event.len > remaining - sizeof(event) || (event.mask & IN_Q_OVERFLOW)) return invalidate();
+            remaining -= sizeof(event) + event.len;
+            auto owner = std::find_if(tabs_.begin(), tabs_.end(), [&](const auto &tab) {
+                return tab->watch_id_ >= 0 && tab->watch_id_ == event.wd;
+            });
+            if (owner == tabs_.end()) continue; // Retired watch, including its IN_IGNORED.
+            if (event.mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT)) {
+                for (auto &tab : tabs_) if (tab->watch_id_ == event.wd) {
+                    tab->detach_watch();
+                    tab->check_disk();
+                }
+                continue;
+            }
+            const char *name = start + sizeof(event);
+            std::string_view leaf(name, strnlen(name, event.len));
+            if (!event.len) {
+                for (auto &tab : tabs_) if (tab->watch_id_ == event.wd || tab->move_watch_ == event.wd) {
+                    tab->reset_move();
+                    tab->check_disk();
+                }
+            } else if (leaf.empty() || leaf.size() == event.len || leaf == "." || leaf == ".." ||
+                       leaf.find('/') != leaf.npos) return invalidate();
+            else for (auto &tab : tabs_) tab->observe_entry(event, leaf, **owner);
+        }
+    }
+    return false;
+}
+
 void EditorTabs::shutdown() {
     if (!tabs_.empty()) checkpoint();
     window_.set_file_drop_handler({});
@@ -2215,6 +2268,11 @@ void EditorTabs::shutdown() {
     if (retry_) Application::instance()->cancel_timer(retry_);
     Application::instance()->unwatch_fd(io_.fd());
     for (auto &tab : tabs_) tab->shutdown();
+    if (watch_fd_ >= 0) {
+        Application::instance()->unwatch_fd(watch_fd_);
+        close(watch_fd_);
+        watch_fd_ = -1;
+    }
     io_.stop();
 }
 
