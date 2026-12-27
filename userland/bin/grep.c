@@ -20,14 +20,14 @@
 #include <unistd.h>
 
 static struct {
-    bool ignore_case, invert, number, count, list, quiet;
+    bool ignore_case, invert, number, count, list, quiet, whole;
     bool recursive, follow, color, multiple;
     char syntax, prefix;
 } opt;
 static bool found, failed, output_failed;
 
 typedef struct {
-    const char *text;
+    char *text;
     size_t len;
     regex_t regex;
 } Pattern;
@@ -36,12 +36,14 @@ static Pattern *patterns;
 static size_t npatterns, capacity;
 
 static void usage(void) {
-    fprintf(stderr, "Usage: grep [-ivnclqHh] [-rR] [-EF] [-e pattern ...] [pattern] [file ...]\n"
-                    "  -r  Search directories recursively (default: .)\n"
+    fprintf(stderr, "Usage: grep [-ivnclqxHh] [-rR] [-EF] [-e pattern] [-f file] [pattern] [file ...]\n"
+                    "  -r  Search recursively (default: .); follow only command-line links\n"
                     "  -R  Also follow symbolic links inside directories\n"
                     "  -E  Use extended regular expressions\n"
                     "  -F  Match fixed strings\n"
                     "  -e  Add a pattern (repeatable)\n"
+                    "  -f  Add patterns from a file, one per line (- for stdin; repeatable)\n"
+                    "  -x  Match the entire line\n"
                     "  -i  Ignore case distinctions\n"
                     "  -v  Select non-matching lines\n"
                     "  -n  Print line numbers\n"
@@ -62,24 +64,85 @@ static bool stopped(void) {
     return output_failed || (opt.quiet && found);
 }
 
-/* Keep slices of argv until all flags (including those after -e) are known. */
-static void add_patterns(char *text) {
+/* A signal can interrupt a refill halfway through a line. Keep the prefix
+ * across retries, and reserve a byte for the output newline or pattern NUL. */
+static int read_line(FILE *file, char **line, size_t *size, size_t *len) {
+    *len = 0;
     for (;;) {
-        char *next = strchr(text, '\n');
-        if (next) *next++ = '\0';
-        if (npatterns == capacity) {
-            capacity = capacity ? capacity * 2 : 8;
-            Pattern *p = realloc(patterns, capacity * sizeof(*p));
-            if (!p) {
-                report("patterns");
-                exit(2);
+        int c = fgetc(file);
+        if (c == EOF) {
+            if (ferror(file)) {
+                if (errno != EINTR) return -1;
+                clearerr(file);
+                continue;
             }
-            patterns = p;
+            if (!*len) return 0;
         }
-        patterns[npatterns++] = (Pattern){.text = text, .len = strlen(text)};
-        if (!next) break;
-        text = next;
+        if (*len == *size) {
+            if (*size > SSIZE_MAX / 2) {
+                errno = EOVERFLOW;
+                return -1;
+            }
+            size_t next = *size ? *size * 2 : 256;
+            char *buf = realloc(*line, next);
+            if (!buf) return -1;
+            *line = buf;
+            *size = next;
+        }
+        if (c == EOF || c == '\n') return 1;
+        (*line)[(*len)++] = (char)c;
     }
+}
+
+static void add_pattern(const char *text, size_t len) {
+    if (npatterns == capacity) {
+        if (capacity > SSIZE_MAX / sizeof(Pattern) / 2) {
+            errno = EOVERFLOW;
+            goto error;
+        }
+        capacity = capacity ? capacity * 2 : 8;
+        Pattern *p = realloc(patterns, capacity * sizeof(*p));
+        if (!p) goto error;
+        patterns = p;
+    }
+    char *copy = malloc(len + 1);
+    if (!copy) goto error;
+    memcpy(copy, text, len);
+    copy[len] = '\0';
+    patterns[npatterns++] = (Pattern){.text = copy, .len = len};
+    return;
+error:
+    report("patterns");
+    exit(2);
+}
+
+static void add_patterns(const char *text) {
+    for (;;) {
+        const char *end = strchr(text, '\n');
+        add_pattern(text, end ? (size_t)(end - text) : strlen(text));
+        if (!end) break;
+        text = end + 1;
+    }
+}
+
+static bool load_patterns(const char *name) {
+    FILE *file = stdin;
+    if (strcmp(name, "-")) {
+        do file = fopen(name, "r"); while (!file && errno == EINTR);
+        if (!file) {
+            report(name);
+            return false;
+        }
+    }
+    char *line = NULL;
+    size_t size = 0, len;
+    int status;
+    while ((status = read_line(file, &line, &size, &len)) > 0)
+        add_pattern(line, len);
+    if (status < 0) report(name);
+    free(line);
+    if (file != stdin && fclose(file) == EOF) report(name);
+    return !failed;
 }
 
 static bool literal_search(void) {
@@ -88,10 +151,15 @@ static bool literal_search(void) {
 
 static bool compile_patterns(void) {
     if (literal_search()) return true;
-    int flags = REG_NOSUB | (opt.ignore_case ? REG_ICASE : 0);
+    int flags = opt.whole ? 0 : REG_NOSUB;
+    if (opt.ignore_case) flags |= REG_ICASE;
     if (opt.syntax) flags |= REG_EXTENDED;
     for (size_t i = 0; i < npatterns; ++i) {
         Pattern *p = &patterns[i];
+        if (memchr(p->text, '\0', p->len)) {
+            fprintf(stderr, "grep: NUL in pattern unsupported by regex engine\n");
+            return false;
+        }
         char *quoted = NULL;
         /* Reuse the engine's Unicode case folding for -Fi. */
         if (opt.syntax == 'F') {
@@ -119,16 +187,21 @@ static bool compile_patterns(void) {
     return true;
 }
 
-static int matches(const char *line, ssize_t len, const char *name, size_t number) {
+static int matches(const char *line, size_t len, const char *name, size_t number) {
     for (size_t i = 0; i < npatterns; ++i) {
         Pattern *p = &patterns[i];
         if (literal_search()) {
-            if (memmem(line, len, p->text, p->len)) return 1;
+            if (opt.whole) {
+                if (len == p->len && !memcmp(line, p->text, len)) return 1;
+            } else if (memmem(line, len, p->text, p->len)) return 1;
             continue;
         }
         regmatch_t bounds = {0, len};
         int err = regexec(&p->regex, line, 1, &bounds, REG_STARTEND);
-        if (!err) return 1;
+        if (!err) {
+            if (!opt.whole || (bounds.rm_so == 0 && bounds.rm_eo == (regoff_t)len)) return 1;
+            continue;
+        }
         if (err != REG_NOMATCH) {
             char msg[128];
             regerror(err, &p->regex, msg, sizeof(msg));
@@ -143,12 +216,11 @@ static int matches(const char *line, ssize_t len, const char *name, size_t numbe
 static void grep_file(FILE *file, const char *name, bool nested) {
     bool prefix = opt.prefix ? opt.prefix == 'H' : nested || opt.multiple;
     char *line = NULL;
-    size_t size = 0, number = 0, count = 0;
+    size_t size = 0, number = 0, count = 0, len;
     for (;;) {
-        errno = 0;
-        ssize_t len = getline(&line, &size, file);
-        if (len < 0 || ferror(file)) {
-            if (ferror(file) || !feof(file)) report(name);
+        int status = read_line(file, &line, &size, &len);
+        if (status <= 0) {
+            if (status < 0) report(name);
             else if (opt.count && !opt.list && !opt.quiet) {
                 if (prefix && printf("%s:", name) < 0) goto write_error;
                 if (printf("%zu\n", count) < 0) goto write_error;
@@ -156,7 +228,7 @@ static void grep_file(FILE *file, const char *name, bool nested) {
             break;
         }
         ++number;
-        if (len && line[len - 1] == '\n') --len;
+        line[len] = '\0';
         int match = matches(line, len, name, number);
         if (match < 0) break;
         if (match == opt.invert) continue;
@@ -190,7 +262,11 @@ static char path[PATH_MAX];
 static void search(int parent, const char *name, size_t depth) {
     bool follow = !depth || opt.follow;
     struct stat st;
-    if (fstatat(parent, name, &st, follow ? 0 : AT_SYMLINK_NOFOLLOW) < 0) {
+    int rc;
+    do {
+        rc = fstatat(parent, name, &st, follow ? 0 : AT_SYMLINK_NOFOLLOW);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
         report(path);
         return;
     }
@@ -205,13 +281,15 @@ static void search(int parent, const char *name, size_t depth) {
     int flags = O_RDONLY | (follow ? 0 : O_NOFOLLOW);
     if (directory) flags |= O_DIRECTORY;
     else if (depth) flags |= O_NONBLOCK;
-    int fd = openat(parent, name, flags);
+    int fd;
+    do fd = openat(parent, name, flags); while (fd < 0 && errno == EINTR);
     if (fd < 0) {
         report(path);
         return;
     }
     struct stat actual;
-    if (fstat(fd, &actual) < 0) {
+    do rc = fstat(fd, &actual); while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
         report(path);
         close(fd);
         return;
@@ -277,6 +355,7 @@ static void search(int parent, const char *name, size_t depth) {
 
 int main(int argc, char **argv) {
     setlocale(LC_CTYPE, "");
+    bool explicit_patterns = false; /* An empty -f file supplies zero patterns. */
     int i = 1;
     while (i < argc && argv[i][0] == '-' && argv[i][1]) {
         char *arg = argv[i++];
@@ -293,6 +372,7 @@ int main(int argc, char **argv) {
             case 'c': opt.count = true; break;
             case 'l': opt.list = true; break;
             case 'q': opt.quiet = true; break;
+            case 'x': opt.whole = true; break;
             case 'H': case 'h': opt.prefix = *arg; break;
             case 'r': case 'R':
                 opt.recursive = true;
@@ -305,17 +385,19 @@ int main(int argc, char **argv) {
                 }
                 opt.syntax = *arg;
                 break;
-            case 'e':
-                if (arg[1]) {
-                    char *text = arg + 1;
-                    arg += strlen(arg) - 1;
-                    add_patterns(text);
-                } else if (i < argc) add_patterns(argv[i++]);
-                else {
+            case 'e': case 'f': {
+                char option = *arg;
+                if (!arg[1] && i == argc) {
                     usage();
                     return 2;
                 }
+                const char *value = arg[1] ? arg + 1 : argv[i++];
+                arg += strlen(arg) - 1;
+                explicit_patterns = true;
+                if (option == 'e') add_patterns(value);
+                else if (!load_patterns(value)) return 2;
                 break;
+            }
             default:
                 fprintf(stderr, "grep: invalid option -- '%c'\n", *arg);
                 usage();
@@ -323,7 +405,7 @@ int main(int argc, char **argv) {
             }
         }
     }
-    if (!npatterns) {
+    if (!explicit_patterns) {
         if (i == argc) {
             usage();
             return 2;
@@ -346,8 +428,9 @@ int main(int argc, char **argv) {
         }
     } while (++i < argc && !stopped());
 
-    if (!literal_search()) {
-        for (size_t j = 0; j < npatterns; ++j) regfree(&patterns[j].regex);
+    for (size_t j = 0; j < npatterns; ++j) {
+        if (!literal_search()) regfree(&patterns[j].regex);
+        free(patterns[j].text);
     }
     free(patterns);
     if (!output_failed && (fflush(stdout) == EOF || ferror(stdout))) report("stdout");
