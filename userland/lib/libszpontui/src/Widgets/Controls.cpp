@@ -1100,15 +1100,13 @@ struct DocumentPreview {
 };
 
 #include "PickerCloseState.hpp"
+#include "PickerDirectoryTree.hpp"
 
 struct PickerIO {
     enum class Action { Initial, Browse, Open, Save, Refresh, Create, Rename, Filter, Search, SortSearch, Recent,
                         Collect, VerifyCollection, Preview };
     enum class Publication { Unpublished, Uncertain, Published, SyncFailed };
-    struct FolderSync {
-        std::string name;
-        PickerIdentity parent, child;
-    };
+    using Tree = PickerDirectoryTree;
     enum class Sort { Name, Modified, Size, Type };
     struct Job {
         Action action;
@@ -1124,8 +1122,8 @@ struct PickerIO {
         std::optional<PickerIdentity> checked, rescan;
         std::optional<file_version_t> bookmark;
         bool hidden{};
-        std::optional<FolderSync> folder_sync;
-        std::string created_in;
+        Tree tree;
+        Tree::Operation tree_operation{Tree::Operation::Review};
         Publication publication{Publication::Unpublished};
         int watch{-1};
         ~Job() { if (watch >= 0) ::close(watch); }
@@ -1714,71 +1712,20 @@ struct PickerIO {
         return error;
     }
 
-    static int verify_creation(const Job &job) {
-        const auto &sync = *job.folder_sync;
-        PickerIdentity child, parent;
-        if (int error = child.read(job.target, -1, false)) return error;
-        if (int error = parent.read(job.created_in, -1, false)) return error;
-        return child.same_revision(sync.child) && parent.same_revision(sync.parent) ? 0 : EAGAIN;
-    }
-
     int create(Job &job) {
-        if (int error = validate_name(job)) return error;
-        const auto &name = job.folder_name;
-        auto child = join_path(job.target, name);
-        const bool retry = job.folder_sync.has_value();
-        if (retry) job.publication = Publication::SyncFailed;
-        const auto &expected = retry ? job.folder_sync->parent : job.parent;
-        if (!expected.object.filesystem || expected.link.inode) return ENOTSUP;
-        struct Directory {
-            int fd{-1};
-            ~Directory() { if (fd >= 0) ::close(fd); }
-            int sync() const {
-                int rc;
-                do { rc = fsync(fd); } while (rc && errno == EINTR);
-                return rc ? errno : 0;
-            }
-        } parent, opened;
-        constexpr int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
-        do { parent.fd = open(job.target.c_str(), flags); } while (parent.fd < 0 && errno == EINTR);
-        if (parent.fd < 0) return errno;
-        PickerIdentity before;
-        if (int error = before.read(job.target, parent.fd, false)) return error;
-        if (!before.same_revision(expected)) return EAGAIN;
-        PickerIdentity named;
-        if (int error = named.read(job.target, -1, false)) return error;
-        if (!named.same_revision(expected)) return EAGAIN;
-        if (generation != job.generation) return ECANCELED;
-        if (!retry) {
-            if (mkdirat(parent.fd, name.c_str(), 0777)) return errno;
-            // From here on cancellation may suppress navigation, never undo
-            // the entry or interrupt the two durability barriers.
-            job.publication = Publication::Uncertain;
-            ++before.object.changes;
+        auto &tree = job.tree;
+        if (job.tree_operation == Tree::Operation::Review) {
+            if (int error = tree.prepare(job.target, job.parent)) return error;
         }
-        job.created_in = std::move(job.target);
-        job.target = std::move(child);
-        do { opened.fd = openat(parent.fd, name.c_str(), flags); } while (opened.fd < 0 && errno == EINTR);
-        if (opened.fd < 0) return errno;
-        PickerIdentity entry, after;
-        if (int error = entry.read(job.target, opened.fd, false)) return error;
-        if (!S_ISDIR(entry.type) || entry.object.filesystem != before.object.filesystem ||
-            (retry && !entry.same_revision(job.folder_sync->child))) return EAGAIN;
-        // Exactly one parent mutation must account for mkdirat. An intervening
-        // unlink/rename before openat cannot be adopted as our own child.
-        if (int error = after.read(job.created_in, parent.fd, false)) return error;
-        if (!after.same_revision(before)) return EAGAIN;
-        if (!retry) job.folder_sync = FolderSync{std::move(job.folder_name), after, entry};
-        if (int error = verify_creation(job)) return error;
-        job.publication = Publication::SyncFailed;
-        int child_error = opened.sync();
-        int parent_error = parent.sync();
-        if (int error = verify_creation(job)) return error;
-        if (child_error || parent_error) return child_error ? child_error : parent_error;
-        job.publication = Publication::Published;
-        if (generation != job.generation) return ECANCELED;
-        job.rescan = entry;
-        return scan(job, opened.fd);
+        Tree::Directory opened;
+        auto cancelled = [&] { return generation != job.generation; };
+        if (int error = tree.walk(job.tree_operation, opened, cancelled)) return error;
+        if (job.tree_operation != Tree::Operation::Apply) return 0;
+        if (cancelled()) return ECANCELED;
+        job.target = tree.nodes.back().path;
+        job.rescan = tree.nodes.back().identity;
+        if (int error = scan(job, opened.fd)) return error;
+        return tree.verify(tree.known);
     }
 
     int scan(Job &job, int pinned = -1) {
@@ -1790,8 +1737,8 @@ struct PickerIO {
         std::unique_ptr<DIR, decltype(&closedir)> dir(fdopendir(fd), closedir);
         if (!dir) { ::close(fd); return ENOMEM; }
         auto &before = job.snapshot.folder;
-        if (int error = before.read(target, fd, !job.folder_sync)) return error;
-        if (job.folder_sync && !before.same_revision(job.folder_sync->child)) return EAGAIN;
+        if (int error = before.read(target, fd, job.action != Action::Create)) return error;
+        if (job.action == Action::Create && !before.same_revision(*job.rescan)) return EAGAIN;
         if (job.bookmark && !DirectoryBookmarks::same(before.object, *job.bookmark)) {
             job.conflict = true;
             return EAGAIN;
@@ -2568,7 +2515,7 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<Button> add{std::make_shared<Button>("Add bookmark")};
     std::shared_ptr<Button> remove{std::make_shared<Button>("Remove bookmark")};
     std::shared_ptr<TextBox> folder_name{std::make_shared<NavigationInput<TextBox>>()};
-    std::shared_ptr<Button> create{std::make_shared<Button>("Create folder")};
+    std::shared_ptr<Button> create{std::make_shared<Button>("Preview path")};
     std::shared_ptr<Button> rename_button{std::make_shared<Button>("Rename (F2)")};
     std::shared_ptr<TextBox> new_name{std::make_shared<NavigationInput<TextBox>>()};
     PickerSnapshot::Choice renaming;
@@ -2583,7 +2530,9 @@ struct FilePicker::Content : Widget {
     using Operation = BookmarkJob::Operation;
     std::shared_ptr<PickerIO> io;
     std::unique_ptr<PickerIO::Job> retry;
-    std::optional<PickerIO::FolderSync> pending_sync;
+    using Tree = PickerDirectoryTree;
+    std::optional<Tree> folder_plan;
+    enum class FolderStep { Review, Confirm, Retry } folder_step{FolderStep::Review};
     struct Viewport {
         // Stay at the start if the user hasn't scrolled. Copy just one row
         // so history doesn't retain the entire directory allocation.
@@ -2888,18 +2837,25 @@ struct FilePicker::Content : Widget {
         add_child(rename_button);
         rename_button->on_click.connect([this] {
             if (renaming) commit_rename();
+            else if (can_undo_folder()) make_folder(true);
             else picker.begin_rename();
         });
         new_name->on_return_pressed.connect([this](const std::string &) { commit_rename(); });
         add_child(hidden);
-        folder_name->set_placeholder("New folder name");
+        folder_name->set_placeholder("Relative folder path, e.g. Documents/Projects");
         create->set_enabled(false);
         create->on_click.connect([this] {
             if (renaming) cancel_rename();
             else make_folder();
         });
         folder_name->on_return_pressed.connect([this](const std::string &) { make_folder(); });
-        folder_name->on_text_changed.connect([this](const std::string &) { update_create_label(); });
+        folder_name->on_text_changed.connect([this](const std::string &) {
+            if (folder_plan && !folder_plan->owns_entries()) folder_plan.reset();
+            if (!folder_plan) folder_step = FolderStep::Review;
+            status.clear();
+            update_create_label();
+            update();
+        });
         hidden->on_toggled.connect([this](bool checked) {
             change_view("hidden", checked ? "1" : "0");
             schedule_filter();
@@ -3100,7 +3056,7 @@ struct FilePicker::Content : Widget {
     }
 
     void show_recent(bool visible) {
-        if (!io || !files->snapshot.rows) return;
+        if (!io || !files->snapshot.rows || (busy && active == Action::Create)) return;
         cancel_rename();
         if (collected->is_visible()) show_collection(false);
         if (visible) remember_position();
@@ -4159,6 +4115,7 @@ struct FilePicker::Content : Widget {
         picker.set_root_widget(picker.content_);
         retry.reset();
         busy = searching = filter_pending = false;
+        folder_name->set_enabled(true);
         pending_cursor = -1;
         pending_parent.clear();
         clear_preview();
@@ -4214,7 +4171,7 @@ struct FilePicker::Content : Widget {
     }
 
     void invalidate_request() {
-        if (!io) return;
+        if (!io || (busy && active == Action::Create)) return;
         if (busy && active != Action::Refresh) {
             retry.reset();
             ++io->generation;
@@ -4229,8 +4186,9 @@ struct FilePicker::Content : Widget {
     }
 
     void request(Action action, std::string target, int destination = -1, bool from_list = false,
-                 bool open_after_collect = false, std::optional<file_version_t> bookmark = {}) {
-        if (!io || closing->phase != Phase::Browsing) return;
+                 bool open_after_collect = false, std::optional<file_version_t> bookmark = {},
+                 Tree::Operation operation = Tree::Operation::Review) {
+        if (!io || closing->phase != Phase::Browsing || (busy && active == Action::Create)) return;
         cancel_rename();
         if (action == Action::Browse || action == Action::Create) {
             if (collected->is_visible()) show_collection(false);
@@ -4253,7 +4211,8 @@ struct FilePicker::Content : Widget {
         if (target != pending_parent) pending_parent.clear();
         if (action != Action::Refresh) {
             refresh_error = false;
-            status = action == Action::Create ? (retrying_sync() ? "Syncing folder…" : "Creating folder…") :
+            status = action == Action::Create ? (operation == Tree::Operation::Review ? "Checking folders…" :
+                     operation == Tree::Operation::Undo ? "Undoing folders…" : "Preparing folders…") :
                      action == Action::Initial || action == Action::Browse ? "Reading folder…" : "Checking path…";
         }
         auto job = std::make_unique<PickerIO::Job>();
@@ -4273,8 +4232,10 @@ struct FilePicker::Content : Widget {
         }
         job->open_after_collect = open_after_collect;
         if (action == Action::Create) {
-            job->folder_name = folder_name->text();
-            if (retrying_sync()) job->folder_sync = pending_sync;
+            folder_name->set_enabled(false);
+            job->tree_operation = operation;
+            if (operation == Tree::Operation::Review) job->tree.input = folder_name->text();
+            else job->tree = *folder_plan;
         }
         if (action == Action::Save) {
             if (replacement) {
@@ -4288,17 +4249,26 @@ struct FilePicker::Content : Widget {
         update();
     }
 
-    bool retrying_sync() const {
-        return pending_sync && pending_sync->name == folder_name->text();
+    bool can_undo_folder() const {
+        return folder_plan && folder_plan->owns_entries() && folder_plan->input == folder_name->text();
+    }
+
+    bool reviewed_folder() const {
+        return folder_step != FolderStep::Review && folder_plan && folder_plan->input == folder_name->text();
     }
 
     void update_create_label() {
-        if (!renaming) create->set_text(retrying_sync() ? "Retry sync" : "Create folder");
+        if (renaming) return;
+        rename_button->set_text(can_undo_folder() ? "Undo folders" : "Rename (F2)");
+        create->set_text(!reviewed_folder() ? "Preview path" : folder_step == FolderStep::Retry ? "Retry" :
+                         folder_plan->complete() ? "Open folder" : "Create path");
     }
 
-    void make_folder() {
-        if (showing_recent || directory.empty() || (busy && active != Action::Refresh)) return;
-        request(Action::Create, directory);
+    void make_folder(bool undo = false) {
+        if (renaming || showing_recent || directory.empty() || (busy && active != Action::Refresh)) return;
+        auto operation = undo ? Tree::Operation::Undo :
+            reviewed_folder() ? Tree::Operation::Apply : Tree::Operation::Review;
+        request(Action::Create, directory, -1, false, false, {}, operation);
     }
 
     void cancel_rename() {
@@ -4307,7 +4277,6 @@ struct FilePicker::Content : Widget {
         new_name->set_visible(false);
         folder_name->set_visible(true);
         update_create_label();
-        rename_button->set_text("Rename (F2)");
         status.clear();
         update();
     }
@@ -4680,6 +4649,26 @@ struct FilePicker::Content : Widget {
             update();
             return;
         }
+        if (job->action == Action::Create) {
+            folder_name->set_enabled(true);
+            if (!job->error && job->tree_operation != Tree::Operation::Apply) {
+                busy = false;
+                if (job->tree_operation == Tree::Operation::Undo) {
+                    dirty = true;
+                    folder_plan.reset();
+                    status = "Created folders removed.";
+                } else {
+                    folder_plan = std::move(job->tree);
+                    folder_step = FolderStep::Confirm;
+                    status = folder_plan->summary();
+                }
+                update_create_label();
+                update_buttons();
+                if (filter_pending) project_current();
+                update();
+                return;
+            }
+        }
         bool refreshing = job->action == Action::Refresh;
         // Token consumers revalidate on their worker and at publication.
         bool token_only = job->accepted && job->action == Action::Save && picker.on_path.is_empty();
@@ -4687,7 +4676,10 @@ struct FilePicker::Content : Widget {
             job->error = PickerIO::validate(*job);
         if (!job->error && !job->accepted) {
             job->error = PickerIO::check_folder(job->target, job->snapshot.folder, true);
-            if (!job->error && job->folder_sync) job->error = PickerIO::verify_creation(*job);
+            if (!job->error && job->action == Action::Create) {
+                const auto &parent = job->tree.nodes[job->tree.known - 2];
+                job->error = PickerIO::check_folder(parent.path, parent.identity, true);
+            }
             // The new watch spans enumeration and mailbox latency. Don't
             // install an already stale projection, even on unversioned FSes.
             if (!job->error && notified(job->watch)) job->error = EAGAIN;
@@ -4742,7 +4734,7 @@ struct FilePicker::Content : Widget {
             refresh_error = refreshing;
             switch (job->error) {
                 case EAGAIN: status = "Folder changed. Reopen it."; break;
-                case EINVAL: status = job->action == Action::Create ? "Enter a single folder name." : "Choose a regular file."; break;
+                case EINVAL: status = job->action == Action::Create ? "Invalid relative folder path." : "Choose a regular file."; break;
                 case EEXIST: status = "Name already in use."; break;
                 case ENAMETOOLONG: status = "Name or path too long."; break;
                 case ENOSPC: status = "No space left on device."; break;
@@ -4753,22 +4745,28 @@ struct FilePicker::Content : Widget {
                 default: status = std::strerror(job->error); break;
             }
             if (job->action == Action::Create) {
-                using Publication = PickerIO::Publication;
-                if (job->publication == Publication::SyncFailed) {
-                    pending_sync = std::move(job->folder_sync);
-                    status = "Folder created; sync unconfirmed. " + status;
-                    update_create_label();
-                } else if (job->publication == Publication::Uncertain) {
-                    status = "Created; cannot verify folder or durability. " + status;
-                } else if (job->publication == Publication::Published) {
-                    if (pending_sync && pending_sync->name == job->folder_sync->name) pending_sync.reset();
-                    if (folder_name->text() == job->folder_sync->name) folder_name->set_text({});
-                    update_create_label();
-                    status = "Created and synced; cannot open. " + status;
-                } else if (job->error == ENOTSUP) {
-                    status = "Choose a versioned folder without symbolic links.";
+                auto &tree = job->tree;
+                if (job->error == ELOOP) status = "Symbolic link blocked.";
+                if (job->error == ENOTDIR) status = "File blocks folder path.";
+                if (job->error == EAGAIN) status = "Parent or folder changed. Check path again.";
+                if (job->error == ENOTSUP) status = "Use one versioned filesystem.";
+                if (tree.uncertain) status = "Creation unverified. " + status;
+                else if (tree.sync_pending) status = "Sync failed. " + status;
+                if (tree.segment) {
+                    auto label = std::to_string(tree.segment);
+                    if (tree.segment < tree.nodes.size()) label += " · " + tree.nodes[tree.segment].name;
+                    status = label + ": " + status;
                 }
-                if (job->publication != Publication::Unpublished || job->error == EAGAIN) dirty = true;
+                if (job->tree_operation != Tree::Operation::Review || job->error == EAGAIN) dirty = true;
+                bool stale = tree.uncertain || job->error == EAGAIN || job->error == EEXIST ||
+                             job->error == ELOOP || job->error == ENOTDIR;
+                if (tree.owns_entries() || (job->tree_operation == Tree::Operation::Apply && !stale)) {
+                    folder_plan = std::move(tree);
+                    folder_step = stale ? FolderStep::Review : FolderStep::Retry;
+                } else if (!can_undo_folder() || job->tree_operation != Tree::Operation::Review) {
+                    folder_plan.reset();
+                }
+                update_create_label();
             }
             if (job->bookmark) {
                 status = "Bookmark unavailable or changed. Open manually to rebind.";
@@ -4831,7 +4829,7 @@ struct FilePicker::Content : Widget {
                 if (!job->bookmark || !selected_bookmark() || places->item_at(places->selected()).detail != directory)
                     places->set_selected(place_index(directory));
                 create->set_enabled(true);
-                pending_sync.reset();
+                folder_plan.reset();
                 update_create_label();
                 folder_name->set_text({});
                 if (job->action == Action::Create) path->set_focus();
