@@ -27,9 +27,18 @@ struct Directory {
                identity.generation == other.generation;
     }
 };
+struct Entry : Directory {
+    bool deferred{};
+    std::vector<Directory> selection{}; // Child names and object identities, cursor first.
+    Entry() = default;
+    Entry(std::string name, file_version_t id) : Directory{std::move(name), id} {}
+};
 struct Location {
-    std::vector<Directory> history;
+    std::vector<Entry> history;
     size_t index{};
+    bool pending() const {
+        return std::any_of(history.begin(), history.end(), [](const auto &e) { return e.deferred; });
+    }
 };
 struct Workspace {
     std::vector<Location> windows;
@@ -83,38 +92,17 @@ inline bool confirm(const Directory &entry) {
     return inspect(entry.path, now) && entry.matches(now);
 }
 
-inline void filter(Workspace &space, bool legacy) {
-    Workspace kept;
-    for (size_t i = 0; i < space.windows.size(); ++i) {
-        auto &window = space.windows[i];
-        Location result;
-        for (size_t j = 0; j < window.history.size(); ++j) {
-            auto &entry = window.history[j];
-            // SZP1 can supply a starting point, never a back/forward chain.
-            if (legacy) {
-                if (j != window.index || !inspect(entry.path, entry.identity, true)) continue;
-            } else if (!confirm(entry)) continue;
-            if (j <= window.index) result.index = result.history.size();
-            result.history.push_back(std::move(entry));
-        }
-        if (result.history.empty()) continue;
-        if (i <= space.active) kept.active = kept.windows.size();
-        kept.windows.push_back(std::move(result));
-    }
-    space = std::move(kept);
-}
-
 inline void remember(Views &views, const Directory &key, View view) {
-    auto it = std::find_if(views.begin(), views.end(), [&](const auto &v) { return v.first.path == key.path; });
+    auto it = std::find_if(views.begin(), views.end(), [&](const auto &v) {
+        return v.first.path == key.path && v.first.matches(key.identity);
+    });
     if (it != views.end()) {
-        if (it->first.matches(key.identity)) {
-            const auto &old = it->second;
-            if (!(view.fields & Sort)) view.by = old.by;
-            if (!(view.fields & Direction)) view.descending = old.descending;
-            if (!(view.fields & Grid)) view.grid = old.grid;
-            if (!(view.fields & Hidden)) view.hidden = old.hidden;
-            view.fields |= old.fields;
-        }
+        const auto &old = it->second;
+        if (!(view.fields & Sort)) view.by = old.by;
+        if (!(view.fields & Direction)) view.descending = old.descending;
+        if (!(view.fields & Grid)) view.grid = old.grid;
+        if (!(view.fields & Hidden)) view.hidden = old.hidden;
+        view.fields |= old.fields;
         views.erase(it);
     }
     if (views.size() == max_views) views.erase(views.begin());
@@ -126,15 +114,19 @@ inline void remember(Views &views, const Directory &key, View view) {
 inline bool decode(const std::string &bytes, Profile &out) {
     if (bytes.size() < 8 || bytes.size() > profile_limit) return false;
     bool legacy = !bytes.compare(0, 4, "SZP1");
-    if (!legacy && bytes.compare(0, 4, "SZP2")) return false;
+    bool extended = !bytes.compare(0, 4, "SZP3");
+    if (!legacy && !extended && bytes.compare(0, 4, "SZP2")) return false;
     size_t pos = 4;
     auto byte = [&]() -> unsigned { return pos < bytes.size() ? (unsigned char)bytes[pos++] : 256; };
-    auto path = [&](Directory &entry) {
+    auto path = [&](Directory &entry, bool child = false, bool unbound = false) {
         unsigned length = byte();
         if (length > bytes.size() - pos) return false;
         entry.path.assign(bytes, pos, length);
         pos += length;
-        if (!valid(entry.path)) return false;
+        if (child) {
+            if (!length || entry.path == "." || entry.path == ".." || entry.path.find('/') != std::string::npos ||
+                entry.path.find('\0') != std::string::npos) return false;
+        } else if (!valid(entry.path)) return false;
         if (legacy) return true;
         if (bytes.size() - pos < 24) return false;
         auto &id = entry.identity;
@@ -143,11 +135,12 @@ inline bool decode(const std::string &bytes, Profile &out) {
             for (unsigned shift = 0; shift < 64; shift += 8)
                 *field |= static_cast<unsigned long>(byte()) << shift;
         }
-        return usable(id);
+        return usable(id) || (unbound && !id.filesystem && !id.inode && !id.generation);
     };
     auto restore = byte(), count = byte(), active = byte(), views = byte();
     if (restore > 1 || count > max_windows || active >= (count ? count : 1) || views > max_views ||
         (!restore && count)) return false;
+    out = {};
     out.restore = restore;
     out.workspace.active = active;
     out.workspace.windows.resize(count);
@@ -156,7 +149,15 @@ inline bool decode(const std::string &bytes, Profile &out) {
         window.index = byte();
         if (size > max_history || window.index >= size) return false;
         window.history.resize(size);
-        for (auto &entry : window.history) if (!path(entry)) return false;
+        for (auto &entry : window.history) {
+            auto deferred = extended ? byte() : 0;
+            if (deferred > 1 || !path(entry, false, deferred)) return false;
+            entry.deferred = deferred;
+            auto count = extended ? byte() : 0;
+            if (count > max_selection || (count && !usable(entry.identity))) return false;
+            entry.selection.resize(count);
+            for (auto &child : entry.selection) if (!path(child, true)) return false;
+        }
     }
     for (unsigned i = 0; i < views; ++i) {
         auto flags = byte();
@@ -168,7 +169,13 @@ inline bool decode(const std::string &bytes, Profile &out) {
     if (pos != bytes.size()) return false;
     if (legacy) {
         out.views.clear();
-        filter(out.workspace, true);
+        // Only the canonical starting point of SZP1 can be bound automatically.
+        for (auto &window : out.workspace.windows) {
+            for (auto &entry : window.history) entry.deferred = true;
+            auto &start = window.history[window.index];
+            file_version_t id{};
+            if (inspect(start.path, id, true)) { start.identity = id; start.deferred = false; }
+        }
     }
     return true;
 }
@@ -189,7 +196,7 @@ inline bool load(int fd, Profile &out) {
 
 inline std::string encode(const Profile &profile) {
     auto &space = profile.workspace;
-    std::string bytes = "SZP2";
+    std::string bytes = "SZP3";
     auto byte = [&](size_t n) { bytes.push_back(static_cast<char>(n)); };
     auto path = [&](const Directory &entry) {
         byte(entry.path.size());
@@ -206,7 +213,12 @@ inline std::string encode(const Profile &profile) {
     for (auto &window : space.windows) {
         byte(window.history.size());
         byte(window.index);
-        for (auto &entry : window.history) path(entry);
+        for (auto &entry : window.history) {
+            byte(entry.deferred);
+            path(entry);
+            byte(entry.selection.size());
+            for (auto &child : entry.selection) path(child);
+        }
     }
     for (auto &[key, v] : profile.views) {
         byte(unsigned(v.by) | (v.descending << 2) | (v.grid << 3) | (v.hidden << 4));
@@ -252,7 +264,7 @@ inline ProfileSave Changes::save(Publication &cursor, Profile &published) {
     // before merging any newer edits into the winning snapshot.
     auto validate = [](const std::string &bytes) {
         Profile check;
-        return !bytes.compare(0, 4, "SZP2") && decode(bytes, check);
+        return (!bytes.compare(0, 4, "SZP2") || !bytes.compare(0, 4, "SZP3")) && decode(bytes, check);
     };
     file_version_t current{};
     auto recover_and_read = [&](Profile &out) {
@@ -325,7 +337,11 @@ struct Job {
             job.result = job.changes.save(job.publication, job.loaded);
             if (!job.reading || job.result == ProfileSave::Saved || job.result == ProfileSave::Failed) break;
         }
-        if (job.restoring) filter(job.loaded.workspace, false);
+        if (job.restoring) {
+            for (auto &window : job.loaded.workspace.windows)
+                for (auto &entry : window.history)
+                    entry.deferred = !confirm(entry);
+        }
         job.done = true;
         return nullptr;
     }

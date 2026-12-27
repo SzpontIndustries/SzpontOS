@@ -26,6 +26,7 @@ class DocumentConflict;
 class TrashReport;
 class PropertyPanel;
 class SessionPanel;
+class UnavailableLocations;
 
 class FileList : public SzpontUI::ListBox {
 public:
@@ -76,7 +77,7 @@ public:
     void show_close_state(std::optional<SzpontUI::ProfileSave> failure = {}, bool revision = false);
     void resume_work();
     void finish_close();
-    std::function<void()> navigated, activated, toggle_restore;
+    std::function<void()> navigated, activated, toggle_restore, selection_changed;
     std::function<void(const Session::Directory &, Session::View)> view_changed;
     ~SzponterWindow() override;
     std::function<int(const std::string &, const file_version_t *)> open_window;
@@ -121,7 +122,14 @@ private:
     void load_directory(const std::string &path, Route route = Route::Open, int index = -1,
                         const std::string &select = {});
     void begin_navigation(int delay);
-    void restore_window(Session::Location saved);
+    void restore_window(Session::Location saved, bool startup = false);
+    void remember_selection(Session::Entry &entry) const;
+    void show_locations();
+    void repair_location(bool replace);
+    void forget_location();
+    std::shared_ptr<UnavailableLocations> locations_panel_;
+    SzpontUI::Button locations_action_{"Unavailable locations…"};
+    std::optional<Session::Location> detached_;
     void cancel_scan();
     void restore_location();
     void update_filter(const std::string &select_name = {}, bool preserve_view = false,
@@ -268,7 +276,7 @@ private:
     std::vector<std::string> volume_trashes_;
     std::string current_path_;
     std::string error_;
-    std::vector<Session::Directory> history_;
+    std::vector<Session::Entry> history_;
     int history_index_{-1};
     std::vector<PlaceItem> shortcuts_;
     std::vector<FileItem> files_;

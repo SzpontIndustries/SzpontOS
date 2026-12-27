@@ -127,6 +127,7 @@ public:
             locations_[id] = windows_.at(id)->location();
             changed_ = true;
         };
+        window->selection_changed = [this] { changed_ = true; };
         window->view_changed = [this](const Session::Directory &key, Session::View view) {
             Session::remember(profile_.views, key, view);
             Session::remember(pending_.views, key, view);
@@ -212,9 +213,11 @@ private:
         app_.cancel_timer(close_timer_);
         close_timer_ = 0;
         for (auto id : closing_) {
+            auto location = windows_.at(id)->location();
+            if (location.pending()) locations_[id] = std::move(location);
+            else locations_.erase(id);
             windows_.at(id)->finish_close();
             windows_.erase(id);
-            locations_.erase(id);
         }
         closing_.clear();
         if (!windows_.empty()) {
@@ -241,12 +244,21 @@ private:
         if (!owns_session_ || !profile_.restore) return;
         Session::Workspace space;
         auto active = exiting ? before_close_ : active_;
+        // Closed windows with unresolved history remain recoverable. Reserve
+        // their slots before applying the ordinary active-window preference.
+        for (auto &[id, window] : windows_) {
+            auto live = window->location();
+            if (!live.history.empty()) locations_[id] = std::move(live);
+        }
+        size_t reserved = 0;
+        for (auto &[id, location] : locations_)
+            if (location.pending() || (id == active && !location.history.empty())) ++reserved;
         for (auto &[id, location] : locations_) {
             if (location.history.empty()) continue;
-            if (space.windows.size() == Session::max_windows) {
-                if (id != active) continue;
-                space.windows.pop_back();
-            }
+            if (location.pending() || id == active) --reserved;
+            else if (space.windows.size() + reserved >= Session::max_windows) continue;
+            if (space.windows.size() == Session::max_windows) break;
+            if (id == active && !location.pending() && reserved + space.windows.size() >= Session::max_windows) continue;
             if (id == active) space.active = space.windows.size();
             space.windows.push_back(location);
         }

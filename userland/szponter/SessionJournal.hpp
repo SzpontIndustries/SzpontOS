@@ -8,7 +8,8 @@ namespace Szponter::Session {
 using SzpontUI::ProfileRead;
 using SzpontUI::ProfileSave;
 constexpr size_t max_windows = 12, max_history = 32, max_views = 128;
-constexpr size_t profile_limit = 8 + max_windows * (2 + max_history * 280) + max_views * 281;
+constexpr size_t max_selection = 64;
+constexpr size_t profile_limit = 8 + max_windows * (2 + max_history * (282 + max_selection * 280)) + max_views * 281;
 
 inline bool same(const file_version_t &a, const file_version_t &b) {
     return a.filesystem == b.filesystem && a.inode == b.inode &&
