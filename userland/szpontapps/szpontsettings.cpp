@@ -759,7 +759,9 @@ public:
             {Symbol::File, "Default Apps", "Choose how this account opens documents",
              "default applications open with mime text editor nano images png jpeg bmp"},
             {Symbol::Terminal, "Terminal", "Szponterm preferences for this account",
-             "szponterm terminal font size palette color cursor blink history scrollback tabs status bar padding spacing shell"}
+             "szponterm terminal font size palette color cursor blink history scrollback tabs status bar padding spacing shell"},
+            {Symbol::Desktop, "Startup Apps", "Choose what runs when you sign in to this account",
+             "xdg autostart startup apps applications login session hidden"}
         };
 
         for (size_t i = 0; i < std::size(tab_defs); ++i) {
@@ -789,6 +791,7 @@ public:
         build_region_tab();
         build_apps_tab();
         build_terminal_tab();
+        build_startup_tab();
         mode_wait_->set_visible(false);
         add_child(mode_wait_);
         add_child(mode_dialog_);
@@ -967,7 +970,7 @@ private:
 
     bool has_changes() const {
         return dirty_ || sys_dirty_ || login_dirty_ || terminal_dirty() || region_dirty_ || display_input_changed() ||
-               !app_drafts_.empty() || !mode_key_.empty();
+               !app_drafts_.empty() || !startup_drafts_.empty() || !mode_key_.empty();
     }
 
     void preview_terminal() {
@@ -1025,8 +1028,9 @@ private:
         if (idx < 0 || static_cast<size_t>(idx) >= pages_.size()) return;
         if (active_tab_ == apps_tab_ || idx == apps_tab_) set_status({});
         active_tab_ = idx;
-        defaults_btn_->set_text(idx == apps_tab_ ? "Reset" : "Defaults");
-        revert_btn_->set_text(idx == apps_tab_ || idx == terminal_tab_ ? "Reload" : "Revert");
+        defaults_btn_->set_text(idx == apps_tab_ || idx == startup_tab_ ? "Reset" : "Defaults");
+        revert_btn_->set_text(idx == apps_tab_ || idx == terminal_tab_ || idx == startup_tab_ ? "Reload" : "Revert");
+        if (idx == startup_tab_ && startup_drafts_.empty()) refresh_startup(true);
         if (idx == apps_tab_) refresh_apps();
         for (size_t i = 0; i < tab_buttons_.size(); ++i) {
             tab_buttons_[i]->set_active(static_cast<int>(i) == idx);
@@ -1497,6 +1501,92 @@ private:
         pages_.push_back(page);
     }
 
+    void build_startup_tab() {
+        startup_tab_ = static_cast<int>(pages_.size());
+        auto page = std::make_shared<TabPage>("StartupPage");
+        auto card = std::make_shared<SectionCard>("At next sign-in",
+            "Reset restores the selected default. Reload discards all startup edits.");
+        startup_list_->on_selected.connect([this](int) { show_startup(); });
+        startup_switch_->on_toggled.connect([this](bool enabled) { draft_startup(enabled); });
+        card->add_full_widget(startup_list_, 214);
+        card->add_full_widget(startup_source_, 26);
+        card->add_full_widget(startup_state_, 26);
+        card->add_row("Start at login", "Apply saves changes for this account", startup_switch_);
+        page->add_card(card);
+        pages_.push_back(page);
+    }
+
+    const XdgRegistry::AutostartEntry *selected_startup() const {
+        int i = startup_list_->selected();
+        return i >= 0 && size_t(i) < startup_entries_.size() ? &startup_entries_[i] : nullptr;
+    }
+
+    void show_startup() {
+        auto entry = selected_startup();
+        startup_switch_->set_enabled(entry && entry->editable);
+        startup_source_->set_font(current_theme().caption_font());
+        startup_source_->set_color(current_theme().text_secondary());
+        startup_state_->set_color(current_theme().text_primary());
+        if (!entry) {
+            startup_source_->set_text(startup_entries_.empty() ? "No startup applications found" : "Select an application");
+            startup_state_->set_text({});
+            startup_switch_->set_checked(false, false);
+            return;
+        }
+        bool pending = startup_drafts_.count(entry->app.id);
+        startup_switch_->set_checked(entry->active() != pending, false);
+        startup_source_->set_text(entry->app.desktop_file);
+        std::string state = entry->active() ? "Active" : entry->skip_reason;
+        if (!entry->editable) state += " (read only)";
+        if (!entry->system.desktop_file.empty()) state += "  •  Overrides " + entry->system.desktop_file;
+        startup_state_->set_text(state);
+    }
+
+    void refresh_startup(bool reload) {
+        auto current = selected_startup();
+        std::string id = current ? current->app.id : "";
+        if (reload) startup_entries_ = XdgRegistry::autostart_entries();
+        std::vector<ListEntry> rows;
+        int selected = startup_entries_.empty() ? -1 : 0;
+        for (const auto &entry : startup_entries_) {
+            if (entry.app.id == id) selected = static_cast<int>(rows.size());
+            const auto &app = entry.app.name.empty() ? entry.system : entry.app;
+            std::string detail = entry.user ? "User" : "System";
+            if (!entry.system.desktop_file.empty()) detail += " override";
+            detail += "  •  " + (entry.active() ? std::string("Active") : entry.skip_reason);
+            if (startup_drafts_.count(entry.app.id)) detail += entry.active() ? " → Disable" : " → Enable";
+            rows.push_back({app.name.empty() ? entry.app.id : app.name, detail + "  •  " + entry.app.id, app.icon});
+        }
+        startup_list_->set_entries(std::move(rows), !reload);
+        startup_list_->set_selected(selected);
+        show_startup();
+    }
+
+    void draft_startup(bool enabled) {
+        auto entry = selected_startup();
+        if (!entry || !entry->editable || saving_ || pending_mode_) { show_startup(); return; }
+        if (enabled == entry->active()) startup_drafts_.erase(entry->app.id);
+        else startup_drafts_[entry->app.id] = enabled;
+        refresh_startup(false);
+        mark_dirty(false);
+    }
+
+    bool save_startup() {
+        for (const auto &entry : startup_entries_) {
+            auto draft = startup_drafts_.find(entry.app.id);
+            if (draft == startup_drafts_.end()) continue;
+            std::function<bool()> undo;
+            int error = XdgRegistry::update_autostart(entry, draft->second, undo);
+            if (undo) undo_.push_back(std::move(undo));
+            if (error) {
+                save_error_ = error == EAGAIN ? "Startup changed. Reload Startup Apps: " + entry.app.id
+                                             : "Startup " + entry.app.id + ": " + strerror(error);
+                return false;
+            }
+        }
+        return true;
+    }
+
     void build_apps_tab() {
         apps_tab_ = static_cast<int>(pages_.size());
         auto page = std::make_shared<TabPage>("DefaultAppsPage");
@@ -1711,6 +1801,10 @@ private:
 
     void reset_defaults() {
         if (pending_mode_ || saving_) return;
+        if (active_tab_ == startup_tab_) {
+            if (auto entry = selected_startup()) draft_startup(entry->default_enabled);
+            return;
+        }
         if (active_tab_ == terminal_tab_) {
             terminal_.load(TerminalProfile{});
             preview_terminal();
@@ -1758,6 +1852,13 @@ private:
 
     void revert_changes() {
         if (pending_mode_ || saving_) return;
+        if (active_tab_ == startup_tab_) {
+            startup_drafts_.clear();
+            refresh_startup(true);
+            mark_dirty(false);
+            set_status("Startup apps reloaded.");
+            return;
+        }
         if (active_tab_ == apps_tab_) {
             app_drafts_.erase(selected_mime());
             set_status({});
@@ -2086,7 +2187,7 @@ private:
     bool save_domains() {
         saving_ = true;
         save_error_.clear();
-        if (!prepare_session() || !save_system_configs(save_error_) || !save_apps()) return false;
+        if (!prepare_session() || !save_system_configs(save_error_) || !save_apps() || !save_startup()) return false;
         if (terminal_dirty() && !save_ui_profile(true)) return false;
         if (dirty_ && !save_ui_profile(false)) return false;
         return session_lock_.fd < 0 || save_session();
@@ -2145,6 +2246,8 @@ private:
         if (terminal_dirty()) reload_terminal();
         sys_dirty_ = login_dirty_ = false;
         app_drafts_.clear();
+        startup_drafts_.clear();
+        if (active_tab_ == startup_tab_) refresh_startup(true);
         if (active_tab_ == apps_tab_) refresh_apps();
         saving_ = false;
         set_status(regional ? "Saved. Sign in again for open apps." : "Settings applied.");
@@ -2332,6 +2435,12 @@ private:
     bool region_dirty_{false};
     int region_tab_{-1};
     int apps_tab_{-1};
+    int startup_tab_{-1};
+    std::vector<XdgRegistry::AutostartEntry> startup_entries_;
+    std::map<std::string, bool> startup_drafts_;
+    std::shared_ptr<ListBox> startup_list_{std::make_shared<ListBox>()};
+    std::shared_ptr<Switch> startup_switch_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<Label> startup_source_{std::make_shared<Label>()}, startup_state_{std::make_shared<Label>()};
     int network_tab_{-1};
     std::shared_ptr<SegmentedControl> mime_types_{std::make_shared<SegmentedControl>()};
     std::shared_ptr<ListBox> app_list_{std::make_shared<ListBox>()};

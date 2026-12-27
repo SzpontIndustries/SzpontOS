@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 #include <sys/types.h>
@@ -70,6 +71,19 @@ public:
     using DirectoryObserver = std::function<bool(const std::string &)>; // false cancels the scan
     static std::vector<XdgApp> scan_menu(const DirectoryObserver &observe);
     static std::vector<XdgApp> scan_applications(const std::string &mime_type = {});
+    struct AutostartVersion;
+    struct AutostartEntry {
+        XdgApp app, system; // effective entry and first masked system entry, if any
+        std::string skip_reason;
+        bool user{}, editable{}, default_enabled{};
+        bool active() const { return skip_reason.empty(); }
+    private:
+        friend class XdgRegistry;
+        std::shared_ptr<AutostartVersion> version;
+    };
+    static std::vector<AutostartEntry> autostart_entries();
+    // Registers a guarded undo even on a post-publication sync error.
+    static int update_autostart(const AutostartEntry &entry, bool enable, std::function<bool()> &undo);
     static std::vector<XdgApp> scan_autostart();
     static XdgApp default_application(const std::string &mime_type);
     static XdgApp default_application(const std::string &mime_type, const std::vector<XdgApp> &candidates,

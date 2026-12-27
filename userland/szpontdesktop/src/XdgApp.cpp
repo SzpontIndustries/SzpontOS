@@ -362,10 +362,17 @@ static bool valid_command(const std::vector<std::string> &args, EntryMode mode) 
     return true;
 }
 
-static XdgApp parse_entry(const std::string &filepath, EntryMode mode) {
+struct StartupFile {
+    std::string path, data, reason;
+    file_version_t version{};
+    bool writable{};
+    size_t section{}, hidden{std::string::npos}, hidden_length{};
+};
+
+static XdgApp parse_entry(const std::string &filepath, EntryMode mode, StartupFile *startup = nullptr) {
     XdgApp app;
-    FILE *file = fopen(filepath.c_str(), "r");
-    if (!file) return app;
+    FILE *file = startup ? nullptr : fopen(filepath.c_str(), "r");
+    if (!startup && !file) return app;
     app.desktop_file = filepath;
 
     char line[2048];
@@ -387,14 +394,19 @@ static XdgApp parse_entry(const std::string &filepath, EntryMode mode) {
         std::string &text;
         size_t rank = std::string::npos;
     } translations[] = {{"Name", app.name}, {"GenericName", app.generic_name}, {"Comment", app.comment}};
+    size_t offset = 0;
     for (;;) {
+        auto start = offset;
         if (mode == EntryMode::Menu) memset(line, 0xff, sizeof(line));
-        if (!fgets(line, sizeof(line), file)) break;
-        // Never run a truncated command or interpret its tail as another key.
-        if (mode == EntryMode::Autostart && !strchr(line, '\n') && !feof(file)) {
-            fclose(file);
-            return {};
-        }
+        if (startup) {
+            if (offset == startup->data.size()) break;
+            auto end = startup->data.find('\n', offset);
+            if (end == std::string::npos) end = startup->data.size();
+            if (end - offset >= sizeof(line) - 1) { startup->reason = "Line too long"; return app; }
+            memcpy(line, startup->data.data() + offset, end - offset);
+            line[end - offset] = 0;
+            offset = end + (end < startup->data.size());
+        } else if (!fgets(line, sizeof(line), file)) break;
         if (mode == EntryMode::Menu && !strchr(line, '\n')) {
             // A second NUL is the terminator written by fgets after binary data.
             size_t end = strlen(line) + 1;
@@ -412,6 +424,7 @@ static XdgApp parse_entry(const std::string &filepath, EntryMode mode) {
         if (text.empty() || text.front() == '#' || text.front() == ';') continue;
         if (text.front() == '[') {
             in_entry = text == "[Desktop Entry]";
+            if (startup && in_entry) startup->section = offset;
             section = nullptr;
             constexpr char prefix[] = "[Desktop Action ";
             if (mode == EntryMode::Menu && text.compare(0, sizeof(prefix) - 1, prefix) == 0 && text.back() == ']') {
@@ -453,7 +466,14 @@ static XdgApp parse_entry(const std::string &filepath, EntryMode mode) {
         else if (key == "Type") application = value == "Application";
         else if (key == "Terminal") app.terminal = enabled(value);
         else if (key == "NoDisplay") app.no_display = enabled(value);
-        else if (key == "Hidden") app.hidden = enabled(value);
+        else if (key == "Hidden") {
+            app.hidden = enabled(value);
+            if (startup) {
+                startup->hidden = startup->data.find('=', start) + 1;
+                auto end = startup->data.find_first_of("\r\n", startup->hidden);
+                startup->hidden_length = std::min(end, offset) - startup->hidden;
+            }
+        }
         else if (key == "OnlyShowIn" && !desktop_matches(value)) desktop_visible = false;
         else if (key == "NotShowIn" && desktop_matches(value)) desktop_visible = false;
         else if (!value.empty()) {
@@ -481,9 +501,17 @@ static XdgApp parse_entry(const std::string &filepath, EntryMode mode) {
             }
         }
     }
+    if (startup) {
+        if (!application) startup->reason = "Not an Application";
+        else if (!desktop_visible) startup->reason = "Excluded by OnlyShowIn / NotShowIn";
+        else if (app.name.empty()) startup->reason = "Missing Name";
+        else if (!app.try_exec.empty() && !executable(app.try_exec)) startup->reason = "TryExec unavailable";
+        else if (!valid_command(arguments(app), mode)) startup->reason = "Invalid or unavailable Exec";
+        return app;
+    }
     bool failed = ferror(file);
     fclose(file);
-    if (failed || (mode == EntryMode::Autostart && !desktop_visible)) return {};
+    if (failed) return {};
     // Menu restrictions do not invalidate an otherwise usable MIME handler.
     app.no_display = app.no_display || !desktop_visible;
     if (!application || app.hidden) { app.no_display = true; app.exec.clear(); }
@@ -563,12 +591,11 @@ static std::vector<XdgApp> installed_apps(const std::vector<std::string> &direct
                 std::string name(entry->d_name);
                 if (name == "." || name == "..") continue;
                 bool desktop = name.size() > 8 && name.compare(name.size() - 8, 8, ".desktop") == 0;
-                if (!desktop && mode == EntryMode::Autostart) continue;
                 auto path = directory + "/" + name;
                 struct stat st{};
                 if (lstat(path.c_str(), &st)) continue;
                 if (S_ISDIR(st.st_mode)) {
-                    if (mode != EntryMode::Autostart) pending.insert(std::move(path));
+                    pending.insert(std::move(path));
                     continue;
                 }
                 if (!desktop) continue;
@@ -583,7 +610,7 @@ static std::vector<XdgApp> installed_apps(const std::vector<std::string> &direct
                 if (menu && app.no_display) continue;
                 if (!valid_command(arguments(app, {}, mode == EntryMode::Mime), mode)) continue;
                 app.id = std::move(id);
-                if (mode != EntryMode::Autostart) app.application_dir = root;
+                app.application_dir = root;
                 apps.push_back(std::move(app));
             }
         }
@@ -601,21 +628,15 @@ static std::string config_directory() {
     return {};
 }
 
-std::vector<XdgApp> XdgRegistry::scan_autostart() {
-    std::vector<std::string> directories;
-    auto config = config_directory();
-    if (!config.empty()) directories.push_back(config + "/autostart");
-    for (const auto &dir : system_dirs("XDG_CONFIG_DIRS", "/etc/xdg"))
-        directories.push_back(dir + "/autostart");
-    return installed_apps(directories, EntryMode::Autostart);
-}
-
-static int read_list(const std::string &path, std::string &data) {
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
-    if (fd < 0) return errno == ENOENT ? 0 : errno;
+static int read_list(const std::string &path, std::string &data, StartupFile *startup = nullptr) {
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | (startup ? 0 : O_NOFOLLOW));
+    if (fd < 0) return !startup && errno == ENOENT ? 0 : errno;
     struct stat st{};
     int error = fstat(fd, &st) ? errno : 0;
     if (!error && !S_ISREG(st.st_mode)) error = EINVAL;
+    if (startup && !error) {
+        startup->writable = !fversion(fd, &startup->version) && st.st_uid == geteuid() && st.st_nlink == 1;
+    }
     char buf[4096];
     while (!error) {
         ssize_t n = read(fd, buf, sizeof(buf));
@@ -627,8 +648,147 @@ static int read_list(const std::string &path, std::string &data) {
         else data.append(buf, n);
     }
     if (!error && data.size() != static_cast<size_t>(st.st_size)) error = EIO;
+    if (!error && startup && startup->version.filesystem) {
+        file_version_t after{};
+        if (fversion(fd, &after) || memcmp(&after, &startup->version, sizeof(after))) error = EAGAIN;
+    }
     if (close(fd) && !error) error = errno;
     return error;
+}
+
+struct XdgRegistry::AutostartVersion {
+    std::string directory, filename, inherited_keys;
+    StartupFile local, system;
+};
+
+static constexpr char startup_mask[] = "[Desktop Entry]\nHidden=true\nX-SzpontSettings-Mask=true\n";
+
+static std::string startup_directory() {
+    auto config = config_directory();
+    return config.empty() ? config : config + "/autostart";
+}
+
+static std::vector<std::string> system_startup_dirs() {
+    auto dirs = system_dirs("XDG_CONFIG_DIRS", "/etc/xdg");
+    for (auto &dir : dirs) dir += "/autostart";
+    return dirs;
+}
+
+static bool startup_file(const std::string &path, StartupFile &file) {
+    struct stat st{};
+    bool found = !lstat(path.c_str(), &st);
+    if (!found && errno == ENOENT) return false;
+    file.path = path;
+    bool link = found && S_ISLNK(st.st_mode);
+    if (!found || (link && stat(path.c_str(), &st)) || !S_ISREG(st.st_mode) || read_list(path, file.data, &file)) {
+        file.reason = "Unreadable or invalid file";
+        file.writable = false;
+    } else if (link) file.writable = false;
+    return true;
+}
+
+static XdgApp startup_app(StartupFile &file, const std::string &id) {
+    XdgApp app;
+    if (file.reason.empty()) app = parse_entry(file.path, EntryMode::Autostart, &file);
+    app.desktop_file = file.path;
+    app.id = id;
+    return app;
+}
+
+// Some tools write just Hidden=true. Complete such a mask in place, taking
+// only missing main-section keys and retaining all local text and actions.
+static std::string missing_startup_keys(const StartupFile &local, const StartupFile &system) {
+    std::set<std::string> keys;
+    std::string missing;
+    for (auto file : {&local, &system}) {
+        for (size_t pos = file->section; pos < file->data.size();) {
+            auto end = file->data.find('\n', pos);
+            auto line = trim(file->data.substr(pos, end - pos));
+            if (!line.empty() && line.front() == '[') break;
+            auto eq = line.find('=');
+            if (eq != std::string::npos && line.front() != '#' && line.front() != ';') {
+                auto key = trim(line.substr(0, eq));
+                if (file == &local) keys.insert(key);
+                else if (!keys.count(key)) missing += line + '\n';
+            }
+            if (end == std::string::npos) break;
+            pos = end + 1;
+        }
+    }
+    return missing;
+}
+
+static std::string startup_hidden(const StartupFile &file, bool hidden, const std::string &inherited = {}) {
+    auto data = file.data;
+    if (file.hidden != std::string::npos) data.replace(file.hidden, file.hidden_length, hidden ? "true" : "false");
+    else if (file.section >= 2 && hidden)
+        data.insert(file.section, data[file.section - 2] == '\r' ? "Hidden=true\r\n" : "Hidden=true\n");
+    if (!inherited.empty()) data.insert(file.section, inherited);
+    return data;
+}
+
+std::vector<XdgRegistry::AutostartEntry> XdgRegistry::autostart_entries() {
+    auto local = startup_directory();
+    auto dirs = system_startup_dirs();
+    std::map<std::string, AutostartVersion> files;
+    auto scan = [&](const std::string &directory, bool user) {
+        std::unique_ptr<DIR, int (*)(DIR *)> dir(opendir(directory.c_str()), closedir);
+        if (!dir) return;
+        while (auto *de = readdir(dir.get())) {
+            std::string name(de->d_name);
+            if (name.size() <= 8 || name.compare(name.size() - 8, 8, ".desktop")) continue;
+            auto &item = files[name];
+            auto &file = user ? item.local : item.system;
+            if (file.path.empty()) startup_file(directory + "/" + name, file);
+        }
+    };
+    if (!local.empty()) scan(local, true);
+    for (const auto &dir : dirs) scan(dir, false);
+
+    std::vector<AutostartEntry> entries;
+    for (auto &[name, version] : files) {
+        auto &own = version.local, &system = version.system;
+        if (own.path.empty() && system.path.empty()) continue;
+        version.directory = local;
+        version.filename = name;
+        auto id = desktop_id(name, 0);
+        AutostartEntry entry;
+        entry.user = !own.path.empty();
+        if (!system.path.empty()) {
+            auto app = startup_app(system, id);
+            entry.default_enabled = !app.hidden && system.reason.empty();
+            (entry.user ? entry.system : entry.app) = std::move(app);
+        }
+        if (entry.user) entry.app = startup_app(own, id);
+        const auto &effective = entry.user ? own : system;
+        entry.skip_reason = entry.app.hidden ? "Disabled (Hidden)" : effective.reason;
+        bool managed = entry.user && own.data == startup_mask;
+        entry.editable = !local.empty() && (!entry.user || own.writable) &&
+                         (managed ? entry.default_enabled : effective.reason.empty());
+        if (!managed && entry.user && entry.app.hidden && entry.app.exec.empty() && own.writable &&
+            entry.default_enabled && own.section && own.hidden >= own.section) {
+            version.inherited_keys = missing_startup_keys(own, system);
+            StartupFile preview;
+            preview.path = own.path;
+            preview.data = startup_hidden(own, false, version.inherited_keys);
+            auto enabled = startup_app(preview, id);
+            entry.editable = preview.reason.empty() && !enabled.hidden;
+        }
+        if (system.path.empty()) entry.default_enabled = true;
+        entry.version = std::make_shared<AutostartVersion>(std::move(version));
+        entries.push_back(std::move(entry));
+    }
+    std::sort(entries.begin(), entries.end(), [](const auto &a, const auto &b) {
+        return a.app.name == b.app.name ? a.app.id < b.app.id : a.app.name < b.app.name;
+    });
+    return entries;
+}
+
+std::vector<XdgApp> XdgRegistry::scan_autostart() {
+    std::vector<XdgApp> apps;
+    for (auto &entry : autostart_entries())
+        if (entry.active()) apps.push_back(std::move(entry.app));
+    return apps;
 }
 
 // Keep byte offsets so comments, unknown sections and line endings survive edits.
@@ -804,15 +964,114 @@ static int publish_list(const std::string &path, const std::string &original,
     return error;
 }
 
-static int open_config(const std::string &config) {
+static int open_config(const std::string &config, bool private_path = false) {
     for (size_t end = 1; end <= config.size(); ++end) {
         if (end != config.size() && config[end] != '/') continue;
         auto part = config.substr(0, end);
         struct stat st{};
-        if (stat(part.c_str(), &st) && (errno != ENOENT || (mkdir(part.c_str(), 0700) && errno != EEXIST)))
+        if ((private_path ? lstat : stat)(part.c_str(), &st)) {
+            if (errno != ENOENT || (mkdir(part.c_str(), 0700) && errno != EEXIST)) return -1;
+            if (private_path && lstat(part.c_str(), &st)) return -1;
+        }
+        if (private_path && (!S_ISDIR(st.st_mode) || part.substr(part.rfind('/') + 1) == "..")) {
+            errno = EINVAL;
             return -1;
+        }
     }
     return open(config.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+}
+
+static bool same_startup_file(const StartupFile &a, const StartupFile &b) {
+    return a.path == b.path && a.data == b.data && a.writable == b.writable &&
+           !memcmp(&a.version, &b.version, sizeof(a.version));
+}
+
+static bool startup_matches(const XdgRegistry::AutostartVersion &base, int dir, bool restore) {
+    struct stat st{};
+    if (startup_directory() != base.directory || fstat(dir, &st) || st.st_uid != geteuid()) return false;
+    struct stat standard{};
+    if (!stat("/etc/xdg/autostart", &standard) && standard.st_dev == st.st_dev && standard.st_ino == st.st_ino)
+        return false;
+    StartupFile local, system;
+    startup_file(base.directory + "/" + base.filename, local);
+    if (!same_startup_file(local, base.local)) return false;
+    for (const auto &root : system_startup_dirs()) {
+        struct stat other{};
+        if (!stat(root.c_str(), &other) && other.st_dev == st.st_dev && other.st_ino == st.st_ino) return false;
+        if (!restore && system.path.empty()) startup_file(root + "/" + base.filename, system);
+    }
+    return restore || same_startup_file(system, base.system);
+}
+
+// A null replacement removes only a verified mask (or undoes a new file).
+static int publish_startup(const XdgRegistry::AutostartVersion &base, const std::string *replacement,
+                           bool restore, StartupFile &published, bool &changed) {
+    struct Directory {
+        int fd;
+        ~Directory() { if (fd >= 0) close(fd); }
+    } dir{open_config(base.directory, true)};
+    if (dir.fd < 0 || flock(dir.fd, LOCK_EX)) return errno;
+    if (!startup_matches(base, dir.fd, restore)) return EAGAIN;
+    auto path = base.directory + "/" + base.filename;
+    auto temp = base.directory + "/.startup-XXXXXX";
+    int error = 0;
+    file_version_t staged{}, parent{};
+    if (replacement) {
+        int fd = mkstemp(temp.data());
+        if (fd < 0) return errno;
+        for (size_t pos = 0; pos < replacement->size();) {
+            ssize_t n = write(fd, replacement->data() + pos, replacement->size() - pos);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { error = n ? errno : ENOSPC; break; }
+            pos += n;
+        }
+        if (!error && fsync(fd)) error = errno;
+        if (fversion(fd, &staged) && !error) error = errno;
+        if (close(fd) && !error) error = errno;
+    }
+    // Bind the inherited layer check and the destination to the same tree epoch.
+    const auto *old = base.local.path.empty() ? nullptr : &base.local.version;
+    for (int attempt = 0; !error && attempt < 3; ++attempt) {
+        auto epoch = szpont_tree_epoch();
+        if (fversion(dir.fd, &parent)) { error = errno; break; }
+        if (!startup_matches(base, dir.fd, restore)) { error = EAGAIN; break; }
+        int rc = replacement ? szpont_publish_sibling(temp.c_str(), path.c_str(), &staged, old, &parent, epoch)
+                             : szpont_publish_sibling(path.c_str(), nullptr, old, nullptr, &parent, epoch);
+        if (!rc) {
+            changed = true;
+            published = replacement ? StartupFile{path, *replacement, {}, staged, true} : StartupFile{};
+            return fsync(dir.fd) ? errno : 0;
+        }
+        if (errno != EAGAIN || attempt == 2) error = errno == EEXIST ? EAGAIN : errno;
+    }
+    if (staged.filesystem) szpont_publish_file(temp.c_str(), nullptr, 0, &staged, nullptr);
+    return error;
+}
+
+int XdgRegistry::update_autostart(const AutostartEntry &entry, bool enable, std::function<bool()> &undo) {
+    undo = {};
+    if (!entry.version || !entry.editable) return EINVAL;
+    if (entry.active() == enable) return 0;
+    auto base = entry.version;
+    const auto &local = base->local;
+    bool remove = enable && local.data == startup_mask;
+    auto data = !entry.user && !enable ? startup_mask :
+                startup_hidden(entry.user ? local : base->system, !enable, base->inherited_keys);
+    if (data.size() > 4 * 1024 * 1024) return EFBIG;
+    AutostartVersion after;
+    after.directory = base->directory;
+    after.filename = base->filename;
+    bool changed = false;
+    int error = publish_startup(*base, remove ? nullptr : &data, false, after.local, changed);
+    if (changed) undo = [base, after = std::move(after)] {
+        StartupFile restored;
+        bool changed = false;
+        const auto &before = base->local;
+        int error = publish_startup(after, before.path.empty() ? nullptr : &before.data, true, restored, changed);
+        if (changed) base->local.version = restored.version;
+        return !error;
+    };
+    return error;
 }
 
 XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions &base, const Versions *restore) {
