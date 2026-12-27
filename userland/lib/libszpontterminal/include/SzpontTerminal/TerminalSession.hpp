@@ -159,6 +159,21 @@ public:
 
 private:
     friend class TerminalWidget;
+    bool begin_spawn(int cols, int rows, const std::string &shell_path,
+                     const std::vector<std::string> &args, const std::string &title,
+                     int cell_width, int cell_height, const std::string &directory);
+    std::optional<int> finish_spawn(bool block);
+    void abort_spawn();
+    int ready_fd_{-1};
+    static constexpr int spawn_timeout_ms = 5000;
+    std::chrono::steady_clock::time_point spawn_deadline_;
+    std::string pending_title_;
+    enum class Stage { Pty, Directory, Environment, Signals, Attempt, Exec, Handshake };
+    struct Report { Stage stage; int code; } report_{};
+    size_t received_{};
+    bool attempted_{};
+    std::optional<int> early_exit_;
+    const char *spawn_stage() const;
     std::optional<std::string> extract_range(TermCoord a, TermCoord b, size_t limit) const;
     bool validate_paste(std::string_view text);
     pid_t foreground_group() const;

@@ -15,6 +15,10 @@ static std::string tab_title(const TerminalWidget &tab) {
 
 TerminalTabs::TerminalTabs(Window &window) : Widget("TerminalTabs"), window_(window) {
     dialog_->on_dismissed.connect([this] {
+        if (tabs_.empty()) {
+            Application::instance()->quit(1);
+            return;
+        }
         reviewed_tab_.reset();
         // DialogPanel dismisses before invoking its confirmation callback.
         // Let the close commit first so a dying PTY never gets a focus-in.
@@ -70,16 +74,37 @@ void TerminalTabs::sync_window_title() {
     update(tab_bar_rect_);
 }
 
-bool TerminalTabs::add_tab(const std::vector<std::string> &command, const std::string &title) {
-    if (closing_window_ || dialog_->is_visible()) return false;
+void TerminalTabs::launch_error(const std::string &message) {
+    std::fprintf(stderr, "szponterm: %s\n", message.c_str());
+    if (closing_window_ || dialog_->is_visible()) return;
+    if (auto *focus = window_.focused_widget()) previous_focus_ = focus->weak_from_this();
+    else previous_focus_.reset();
+    add_child(dialog_);
+    dialog_->arrange({0, 0, width(), height()});
+    dialog_->present("Could not start terminal", message, tabs_.empty() ? "Close" : "OK", {});
+}
+
+void TerminalTabs::add_tab(const std::vector<std::string> &command, const std::string &title) {
+    if (closing_window_ || dialog_->is_visible() || pending_) return;
     auto tab = std::make_shared<TerminalWidget>();
     TerminalProfiles::instance().refresh();
     int top = tab_bar_visible(true) ? ui_px(36) : 0;
     tab->arrange({0, top, width(), std::max(0, height() - top)});
-    tab->error.connect([](int code) { std::fprintf(stderr, "szponterm: PTY error %d\n", code); });
     std::string directory;
     if (command.empty() && !tabs_.empty()) directory = tabs_[active_tab_]->working_directory();
-    if (!tab->start(command, title, directory)) return false;
+    pending_ = tab;
+    tab->start_async(command, title, directory, [weak = weak_from_this()](bool ok) {
+        auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
+        if (!self || !self->pending_) return;
+        auto tab = std::move(self->pending_);
+        if (!ok) self->launch_error(tab->start_error());
+        else self->attach_tab(std::move(tab));
+    });
+}
+
+void TerminalTabs::attach_tab(Tab tab) {
+    tab->error.connect([](int code) { std::fprintf(stderr, "szponterm: terminal error %d\n", code); });
+    tab->start_failed.connect([this](const std::string &message) { launch_error(message); });
     tab->title_changed.connect([this](const std::string &) { sync_window_title(); });
     tab->metrics_changed.connect([this] { update_hints(); });
     tab->process_exited.connect([this, view = tab.get()](int) {
@@ -97,10 +122,14 @@ bool TerminalTabs::add_tab(const std::vector<std::string> &command, const std::s
     add_child(dialog_); // Keep the modal panel above every terminal.
     tabs_.push_back(tab);
     switch_tab(static_cast<int>(tabs_.size()) - 1);
-    return true;
 }
 
 void TerminalTabs::close_window() {
+    if (tabs_.empty()) {
+        pending_.reset();
+        Application::instance()->quit(1);
+        return;
+    }
     request_close(nullptr);
 }
 
@@ -138,7 +167,10 @@ void TerminalTabs::request_close(Tab target, const Review &approved) {
         return;
     }
     // Commit only after every live session has passed the same review.
-    if (!target) closing_window_ = true;
+    if (!target) {
+        closing_window_ = true;
+        pending_.reset();
+    }
     for (size_t i = 0; i < sessions.size(); ++i) {
         // A reaped child will never send another process_exited signal.
         if (sessions[i]->finished()) remove_tab(sessions[i].get());
@@ -155,6 +187,7 @@ void TerminalTabs::remove_tab(TerminalWidget *view) {
     tabs_.erase(tabs_.begin() + index);
     tab_hits_.clear();
     if (tabs_.empty()) {
+        pending_.reset();
         dialog_->dismiss();
         Application::instance()->quit(0);
         return;

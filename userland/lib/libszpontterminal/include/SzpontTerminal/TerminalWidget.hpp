@@ -20,6 +20,9 @@ public:
 
     bool start(const std::vector<std::string> &command = {}, const std::string &title = {},
                const std::string &directory = {});
+    void start_async(const std::vector<std::string> &command, const std::string &title,
+                     const std::string &directory, std::function<void(bool)> complete);
+    const std::string &start_error() const { return start_error_; }
     std::string working_directory() const {
         return closing() ? std::string{} : state_.session->working_directory();
     }
@@ -35,6 +38,7 @@ public:
     SzpontUI::Signal<const std::string &> title_changed;
     SzpontUI::Signal<int> process_exited; // waitpid status, -1 if reaped by host
     SzpontUI::Signal<int> error;          // errno
+    SzpontUI::Signal<const std::string &> start_failed;
     SzpontUI::Signal<> metrics_changed;
     SzpontUI::Signal<SzpontUI::KeyEvent &, bool> shortcut; // application cursor/keypad mode
     void add_menu_action(std::string label, std::function<void()> action);
@@ -105,7 +109,9 @@ private:
         SzpontUI::Rect cancel, confirm;
     };
     struct ViewState {
-        std::shared_ptr<TerminalSession> session{std::make_shared<TerminalSession>()};
+        explicit ViewState(std::shared_ptr<TerminalSession> initial = std::make_shared<TerminalSession>())
+            : session(std::move(initial)) {}
+        std::shared_ptr<TerminalSession> session;
         std::optional<PasteReview> review;
         bool requesting_paste{};
         bool search_pending{};
@@ -119,6 +125,12 @@ private:
         bool alternate{};
     };
 
+    bool launch(const std::vector<std::string> &command, const std::string &title,
+                const std::string &directory, std::function<void(bool)> complete);
+    bool commit_start(int code, const std::vector<std::string> &command, const std::string &title);
+    std::shared_ptr<TerminalSession> starting_;
+    SzpontUI::TimerId start_timer_{};
+    std::string start_error_;
     void stop_events();
     bool cursor_focused() const;
     void sync_blink();

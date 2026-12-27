@@ -8,13 +8,16 @@ class TerminalTabs final : public SzpontUI::Widget {
 public:
     explicit TerminalTabs(SzpontUI::Window &window);
     ~TerminalTabs() override;
-    bool add_tab(const std::vector<std::string> &command = {}, const std::string &title = {});
+    void add_tab(const std::vector<std::string> &command = {}, const std::string &title = {});
+    void launch_error(const std::string &message);
     void close_window();
     bool paste_paths(const std::vector<std::string> &paths);
     void arrange(SzpontUI::Rect bounds) override;
 
 private:
     using Tab = std::shared_ptr<SzpontTerminal::TerminalWidget>;
+    void attach_tab(Tab tab);
+    Tab pending_;
     using Review = std::vector<SzpontTerminal::TerminalSession::Activity>;
     void request_close(Tab target, const Review &approved = {});
     void remove_tab(SzpontTerminal::TerminalWidget *view);

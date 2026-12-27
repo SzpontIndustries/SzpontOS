@@ -14,6 +14,7 @@
 #include <cstring>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pty.h>
 #include <pthread.h>
 #include <signal.h>
@@ -275,8 +276,42 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
                             const std::vector<std::string> &exec_args,
                             const std::string &custom_title, int cell_width, int cell_height,
                             const std::string &directory) {
+    if (!begin_spawn(cols, rows, shell_path, exec_args, custom_title, cell_width, cell_height, directory))
+        return false;
+    int code = *finish_spawn(true);
+    if (code) errno = code;
+    return !code;
+}
+
+const char *TerminalSession::spawn_stage() const {
+    switch (report_.stage) {
+    case Stage::Pty: return "PTY";
+    case Stage::Directory: return "Working directory";
+    case Stage::Environment: return "Environment";
+    case Stage::Signals: return "Signals";
+    case Stage::Exec: return "Exec";
+    default: return "Startup";
+    }
+}
+
+bool TerminalSession::begin_spawn(int cols, int rows, const std::string &shell_path,
+                                  const std::vector<std::string> &exec_args,
+                                  const std::string &custom_title, int cell_width, int cell_height,
+                                  const std::string &directory) {
     detach();
+    report_ = {};
+    received_ = 0;
+    attempted_ = false;
+    early_exit_.reset();
     auto initial = geometry(cols, rows, cell_width, cell_height);
+
+    // Build argv before fork; the child must never unwind into the UI.
+    const char *shell = shell_path.empty() ? getenv("SHELL") : shell_path.c_str();
+    if (!shell || !*shell) shell = "/bin/sh";
+    std::vector<char *> argv;
+    if (exec_args.empty()) argv.push_back(const_cast<char *>(shell));
+    for (const auto &a : exec_args) argv.push_back(const_cast<char *>(a.c_str()));
+    argv.push_back(nullptr);
 
     int master = -1, slave = -1;
     // Inherit the line discipline and control characters of the fresh PTY.
@@ -301,7 +336,7 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
     int ready[2];
     if (retry_interrupted([&] { return tcgetattr(slave, &initial_modes_); }) < 0 ||
         fcntl(master, F_SETFL, O_NONBLOCK) < 0 || fcntl(master, F_SETFD, FD_CLOEXEC) < 0 ||
-        pipe2(ready, O_CLOEXEC) < 0) {
+        pipe2(ready, O_CLOEXEC | O_NONBLOCK) < 0) {
         int code = errno;
         close(master);
         close(slave);
@@ -335,8 +370,14 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
     if (pid == 0) {
         close(ready[0]);
         close(master);
-        auto report = [&](int code) {
-            return retry_interrupted([&] { return write(ready[1], &code, sizeof(code)); });
+        auto send = [&](Report message) {
+            // A single writer and at most two records, both below PIPE_BUF.
+            if (retry_interrupted([&] { return write(ready[1], &message, sizeof(message)); }) != sizeof(message))
+                _exit(126);
+        };
+        auto fail = [&](Stage stage, int code) {
+            send({stage, code > 0 ? code : EIO});
+            _exit(126);
         };
         auto enter = [&](int fd) {
             return fd >= 0 && retry_interrupted([&] { return fchdir(fd); }) == 0 && current_directory(cwd);
@@ -345,110 +386,115 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
         int directory_error = errno;
         if (preferred >= 0) close(preferred);
         if (fallback >= 0) close(fallback);
-        if (!positioned || setenv("PWD", cwd, 1) != 0) {
-            report(positioned ? errno : directory_error);
-            _exit(126);
-        }
+        if (!positioned) fail(Stage::Directory, directory_error);
+        if (setenv("PWD", cwd, 1)) fail(Stage::Environment, errno);
         if (setsid() < 0 || retry_interrupted([&] { return ioctl(slave, TIOCSCTTY, nullptr); }) < 0 ||
             retry_interrupted([&] { return tcsetpgrp(slave, getpid()); }) < 0 ||
             dup2(slave, 0) < 0 || dup2(slave, 1) < 0 || dup2(slave, 2) < 0) {
-            report(errno);
-            _exit(126);
+            fail(Stage::Pty, errno);
         }
         if (slave > 2) close(slave);
 
-        signal(SIGINT, SIG_DFL);
-        signal(SIGQUIT, SIG_DFL);
-        signal(SIGTSTP, SIG_DFL);
-        signal(SIGTTIN, SIG_DFL);
-        signal(SIGTTOU, SIG_DFL);
-        signal(SIGCONT, SIG_DFL);
-        signal(SIGWINCH, SIG_DFL);
-        signal(SIGHUP, SIG_DFL);
-        signal(SIGCHLD, SIG_DFL);
+        for (int sig : {SIGINT, SIGQUIT, SIGTSTP, SIGTTIN, SIGTTOU, SIGCONT, SIGWINCH, SIGHUP, SIGCHLD})
+            if (signal(sig, SIG_DFL) == SIG_ERR) fail(Stage::Signals, errno);
         sigset_t empty;
-        sigemptyset(&empty);
-        if (sigprocmask(SIG_SETMASK, &empty, nullptr) < 0) {
-            report(errno);
-            _exit(126);
-        }
-        if (report(0) != sizeof(int)) _exit(126);
-        close(ready[1]);
+        if (sigemptyset(&empty) || sigprocmask(SIG_SETMASK, &empty, nullptr) < 0)
+            fail(Stage::Signals, errno);
 
-        setenv("TERM", "xterm-256color", 1);
-        setenv("COLORTERM", "truecolor", 1);
         // A tab can be opened long after the terminal itself was started.
         auto region = session_settings(1);
         session_read_profile(getenv("HOME"), &region);
         // setlocale(LC_ALL, "") validates every category. A stale override
         // can either select ASCII or invalidate the whole tab's UTF-8 profile.
-        if (export_session_settings(&region) || unsetenv("LC_ALL") || unsetenv("LC_CTYPE") ||
+        if (setenv("TERM", "xterm-256color", 1) || setenv("COLORTERM", "truecolor", 1) ||
+            (exec_args.empty() && !shell_path.empty() && setenv("SHELL", shell, 1)) ||
+            export_session_settings(&region) || unsetenv("LC_ALL") || unsetenv("LC_CTYPE") ||
             unsetenv("LC_NUMERIC") || unsetenv("LC_TIME") || unsetenv("LC_COLLATE") ||
-            unsetenv("LC_MONETARY") || unsetenv("LC_MESSAGES")) {
-            perror("szponterm: session environment");
-            _exit(127);
-        }
-        // Let curses query the live PTY rather than pinning its initial size.
-        unsetenv("LINES");
-        unsetenv("COLUMNS");
+            unsetenv("LC_MONETARY") || unsetenv("LC_MESSAGES") ||
+            unsetenv("LINES") || unsetenv("COLUMNS")) fail(Stage::Environment, errno);
 
-        if (!exec_args.empty()) {
-            std::vector<char *> argv;
-            for (const auto &a : exec_args) argv.push_back(const_cast<char *>(a.c_str()));
-            argv.push_back(nullptr);
-            execvp(argv[0], argv.data());
-            perror("szponterm execvp");
-        } else {
-            const char *sh = !shell_path.empty() ? shell_path.c_str() : getenv("SHELL");
-            if (!sh || !*sh || access(sh, X_OK) != 0) sh = "/bin/sh";
-            if (!shell_path.empty()) setenv("SHELL", sh, 1);
-            char *argv[] = {const_cast<char *>(sh), nullptr};
-            execvp(sh, argv);
-            perror("szponterm shell");
-        }
-        _exit(127);
+        // Distinguish death during preparation from CLOEXEC. This marker
+        // alone never commits a session; execvp can still report an error.
+        send({Stage::Attempt, 0});
+        execvp(argv[0], argv.data());
+        int code = errno;
+        // SzpontOS execve currently returns EPERM for both a missing path
+        // and an execute permission failure. Refine only that diagnostic.
+        if (code == EPERM && strchr(argv[0], '/') && access(argv[0], X_OK) < 0) code = errno;
+        send({Stage::Exec, code > 0 ? code : EIO});
+        _exit(code == ENOENT ? 127 : 126);
     }
 
     close(ready[1]);
     close(slave);
-    int code = 0;
-    auto count = retry_interrupted([&] { return read(ready[0], &code, sizeof(code)); });
-    if (count != sizeof(code)) code = count < 0 ? errno : EIO;
-    close(ready[0]);
-    if (code) {
-        close(master);
-        if (retry_interrupted([&] { return waitpid(pid, nullptr, WNOHANG); }) == 0) {
-            if (count != sizeof(code)) kill(pid, SIGKILL);
-            retry_interrupted([&] { return waitpid(pid, nullptr, 0); });
-        }
-        errno = code;
-        return false;
-    }
-    // Only replace a completed screen once the new child owns its PTY.
-    requested_ = confirmed_ = initial;
-    cols_ = initial.ws_col;
-    rows_ = initial.ws_row;
-    reset_terminal();
-    exit_status_.reset();
-    input_focused_ = false;
-    write_failed_ = false;
+    ready_fd_ = ready[0];
+    spawn_deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(spawn_timeout_ms);
+    requested_ = initial;
     master_fd_ = master;
     child_pid_ = pid;
     direct_command_ = !exec_args.empty();
-    hung_up_ = false;
-    alive_ = true;
 
-    if (!custom_title.empty()) {
-        title_ = custom_title;
-    } else if (!exec_args.empty()) {
-        auto slash = exec_args[0].find_last_of('/');
-        title_ = slash == std::string::npos ? exec_args[0] : exec_args[0].substr(slash + 1);
-    } else {
-        const char *sh = !shell_path.empty() ? shell_path.c_str() : "/bin/sh";
-        const char *slash = strrchr(sh, '/');
-        title_ = slash ? (slash + 1) : sh;
-    }
+    const char *slash = strrchr(argv[0], '/');
+    pending_title_ = custom_title.empty() ? (slash ? slash + 1 : argv[0]) : custom_title;
     return true;
+}
+
+// nullopt means the UI should return to its dispatcher and try again.
+std::optional<int> TerminalSession::finish_spawn(bool block) {
+    using namespace std::chrono;
+    auto fail = [&](int code, Stage stage = Stage::Handshake) {
+        report_.stage = stage;
+        abort_spawn();
+        return code;
+    };
+    for (;;) {
+        // A delayed UI dispatch may already have a complete result queued.
+        auto n = read(ready_fd_, reinterpret_cast<char *>(&report_) + received_, sizeof(report_) - received_);
+        if (n < 0) {
+            int code = errno;
+            if (code != EINTR && code != EAGAIN) return fail(code);
+            auto remaining = spawn_deadline_ - steady_clock::now();
+            if (remaining <= steady_clock::duration::zero()) return fail(ETIMEDOUT);
+            if (code == EINTR) continue;
+            if (!block) return std::nullopt;
+            pollfd pfd{ready_fd_, POLLIN, 0};
+            if (poll(&pfd, 1, duration_cast<milliseconds>(remaining).count() + 1) < 0 && errno != EINTR)
+                return fail(errno);
+            continue;
+        }
+        if (!n) {
+            if (received_) return fail(EPROTO);
+            if (!attempted_) return fail(EIO);
+            break;
+        }
+        received_ += n;
+        if (received_ != sizeof(report_)) continue;
+        if (report_.code > 0) return fail(report_.code, report_.stage);
+        if (attempted_ || report_.stage != Stage::Attempt || report_.code) return fail(EPROTO);
+        attempted_ = true;
+        received_ = 0;
+    }
+
+    // EOF can also be caused by a fatal signal. Preserve normal exits (even
+    // 126/127) for check_exited, which drains the PTY after callbacks attach.
+    int status;
+    pid_t result = retry_interrupted([&] { return waitpid(child_pid_, &status, WNOHANG); });
+    if (result < 0) return fail(errno);
+    if (result == child_pid_) {
+        early_exit_ = status;
+        if (!WIFEXITED(status)) return fail(EIO);
+    }
+    close(ready_fd_);
+    ready_fd_ = -1;
+    title_ = std::move(pending_title_);
+    confirmed_ = requested_;
+    cols_ = confirmed_.ws_col;
+    rows_ = confirmed_.ws_row;
+    reset_terminal();
+    exit_status_.reset();
+    input_focused_ = write_failed_ = hung_up_ = false;
+    alive_ = true;
+    return 0;
 }
 
 pid_t TerminalSession::foreground_group() const {
@@ -541,12 +587,27 @@ struct TerminalSession::Shutdown {
     }
 };
 
+void TerminalSession::abort_spawn() {
+    close(ready_fd_);
+    ready_fd_ = -1;
+    close(master_fd_);
+    master_fd_ = -1;
+    if (!early_exit_) {
+        auto task = std::make_shared<Shutdown>();
+        task->targets.leader = child_pid_;
+        task->stage = 2; // No interactive session yet: kill and reap without waiting in the UI.
+        Shutdown::resume(std::move(task));
+    }
+    child_pid_ = -1;
+}
+
 void TerminalSession::close_session() {
     if (!alive_ || child_pid_ <= 1 || closing()) return;
     begin_close(activity());
 }
 
 void TerminalSession::begin_close(Activity targets) {
+    if (early_exit_) return;
     end_update();
     cancel_resize();
     pending_input_.clear();
@@ -573,6 +634,7 @@ int TerminalSession::release_pty() {
 }
 
 void TerminalSession::detach() {
+    if (ready_fd_ >= 0) abort_spawn();
     end_update();
     cancel_resize();
     close_session();
@@ -686,7 +748,11 @@ bool TerminalSession::check_exited() {
     flush_input(); // Also retry a blocked paste when the child produces no output.
     int status = 0;
     pid_t res;
-    if (shutdown_) {
+    if (early_exit_) {
+        status = *early_exit_;
+        early_exit_.reset();
+        res = child_pid_;
+    } else if (shutdown_) {
         if (!shutdown_->advance()) return false;
         status = shutdown_->status;
         res = child_pid_;

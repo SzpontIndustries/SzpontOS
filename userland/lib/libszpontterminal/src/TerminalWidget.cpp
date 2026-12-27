@@ -215,6 +215,10 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
 }
 
 TerminalWidget::~TerminalWidget() {
+    if (starting_ && start_timer_ && Application::instance()) {
+        Application::instance()->unwatch_fd(starting_->ready_fd_);
+        Application::instance()->cancel_timer(start_timer_);
+    }
     if (export_timer_ && Application::instance()) Application::instance()->cancel_timer(export_timer_);
     ThemeManager::instance().changed.disconnect(theme_conn_);
     if (term_conn_) TerminalProfiles::instance().changed.disconnect(term_conn_);
@@ -436,15 +440,30 @@ std::string TerminalWidget::exit_label() const {
 }
 
 void TerminalWidget::restart() {
-    if (!finished() || closing()) return;
-    if (!start(command_, custom_title_)) show_toast("Restart failed");
+    if (!finished() || closing() || starting_) return;
+    start_async(command_, custom_title_, {}, [this](bool ok) {
+        if (!ok) show_toast("Restart failed: " + start_error_);
+    });
 }
 
 bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std::string &custom_title,
                            const std::string &directory) {
+    return launch(exec_args, custom_title, directory, {});
+}
+
+void TerminalWidget::start_async(const std::vector<std::string> &args, const std::string &title,
+                                 const std::string &directory, std::function<void(bool)> complete) {
+    if (!launch(args, title, directory, complete) && complete) complete(false);
+}
+
+bool TerminalWidget::launch(const std::vector<std::string> &exec_args, const std::string &custom_title,
+                            const std::string &directory, std::function<void(bool)> complete) {
     auto *app = Application::instance();
-    if (!app || mode_ != Mode::Interactive || weak_from_this().expired() || state_.session->alive()) {
-        error(state_.session->alive() ? EBUSY : EINVAL);
+    if (!app || mode_ != Mode::Interactive || weak_from_this().expired() || state_.session->alive() || starting_) {
+        int code = state_.session->alive() || starting_ ? EBUSY : EINVAL;
+        start_error_ = std::strerror(code);
+        error(code);
+        errno = code;
         return false;
     }
     TerminalProfiles::instance().refresh();
@@ -452,15 +471,46 @@ bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std:
     int cols = state_.session->cols();
     int rows = state_.session->rows();
 
-    ViewState next;
-    auto session = next.session;
-    session->set_scrollback_limit(profile_.scrollback);
-    if (!session->spawn(cols, rows, profile_.shell, exec_args, custom_title, cell_w_, cell_h_, directory)) {
-        error(errno);
+    starting_ = std::make_shared<TerminalSession>();
+    starting_->set_scrollback_limit(profile_.scrollback);
+    if (!starting_->begin_spawn(cols, rows, profile_.shell, exec_args, custom_title, cell_w_, cell_h_, directory))
+        return commit_start(errno, exec_args, custom_title);
+    if (!complete) return commit_start(*starting_->finish_spawn(true), exec_args, custom_title);
+
+    int fd = starting_->ready_fd_;
+    std::weak_ptr<TerminalWidget> weak = std::static_pointer_cast<TerminalWidget>(shared_from_this());
+    auto check = [weak, app, fd, exec_args, custom_title, complete] {
+        auto self = weak.lock();
+        if (!self || !self->starting_) return;
+        auto code = self->starting_->finish_spawn(false);
+        if (!code) return;
+        app->unwatch_fd(fd);
+        app->cancel_timer(self->start_timer_);
+        self->start_timer_ = 0;
+        complete(self->commit_start(*code, exec_args, custom_title));
+    };
+    app->watch_fd(fd, check);
+    start_timer_ = app->set_timeout(TerminalSession::spawn_timeout_ms, check);
+    return true;
+}
+
+bool TerminalWidget::commit_start(int code, const std::vector<std::string> &exec_args,
+                                  const std::string &custom_title) {
+    auto session = std::move(starting_);
+    if (code) {
+        const auto &program = exec_args.empty() ? profile_.shell : exec_args.front();
+        const char *reason = code == ETIMEDOUT ? "Timed out" : code == EPROTO ? "Incomplete startup report" :
+                             code == ENOEXEC ? "Invalid executable" : std::strerror(code);
+        start_error_ = std::string(session->spawn_stage()) + ": " + reason + " (" + program + ")";
+        error(code);
+        start_failed(start_error_);
+        errno = code;
         return false;
     }
+    auto *app = Application::instance();
+    start_error_.clear();
     cancel_paste();
-    state_ = std::move(next);
+    state_ = ViewState(session);
     command_ = exec_args;
     custom_title_ = custom_title;
     close_requested_ = false;
@@ -469,6 +519,7 @@ bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std:
     toast_text_.clear();
     cursor_blink_on_ = true;
     if (search_open_) toggle_search();
+    else update_layout_metrics();
     sync_profile_defaults();
     sync_input_focus();
     int fd = session->master_fd();

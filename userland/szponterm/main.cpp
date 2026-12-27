@@ -5,6 +5,7 @@
 #include "TerminalTabs.hpp"
 #include <SzpontUI/SzpontUI.hpp>
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <signal.h>
@@ -36,27 +37,32 @@ int main(int argc, char *argv[]) {
     std::string disp_name;
     std::string custom_title;
     std::vector<std::string> exec_cmd;
+    bool missing_command = false;
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "-display") == 0 && i + 1 < argc) {
             disp_name = argv[++i];
         } else if (strcmp(argv[i], "-title") == 0 && i + 1 < argc) {
             custom_title = argv[++i];
-        } else if (strcmp(argv[i], "-e") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "-e") == 0) {
+            missing_command = i + 1 == argc || !*argv[i + 1];
             for (int j = i + 1; j < argc; ++j) exec_cmd.emplace_back(argv[j]);
             break;
         }
     }
 
-    if (!disp_name.empty()) {
-        setenv("DISPLAY", disp_name.c_str(), 1);
-    } else if (!getenv("DISPLAY") || !*getenv("DISPLAY")) {
-        setenv("DISPLAY", ":0", 1);
+    if (disp_name.empty() && (!getenv("DISPLAY") || !*getenv("DISPLAY"))) disp_name = ":0";
+    if (!disp_name.empty() && setenv("DISPLAY", disp_name.c_str(), 1)) {
+        std::perror("szponterm: DISPLAY");
+        return 1;
     }
 
     Application app(argc, argv);
     auto &backend = X11Backend::instance();
-    if (!backend.display()) return 1;
+    if (!backend.display()) {
+        std::fprintf(stderr, "szponterm: cannot open display %s\n", getenv("DISPLAY"));
+        return 1;
+    }
 
     Size screen = backend.screen_size();
     int init_w = std::min(ui_px(860), std::max(ui_px(420), screen.width - ui_px(80)));
@@ -76,8 +82,9 @@ int main(int argc, char *argv[]) {
         return false;
     });
     window->set_root_widget(terminal);
-    if (!terminal->add_tab(exec_cmd, custom_title)) return 1;
     window->show();
+    if (missing_command) terminal->launch_error("-e requires a program name");
+    else terminal->add_tab(exec_cmd, custom_title);
 
     return app.exec();
 }
