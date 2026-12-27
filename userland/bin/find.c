@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <wchar.h>
 #include <wctype.h>
@@ -21,6 +22,8 @@ static int status;
 static char follow = 'P';
 static size_t min_depth, max_depth = SIZE_MAX;
 static bool implicit_print = true;
+static bool need_clock;
+static struct timespec started;
 
 static void report(const char *path) {
     fprintf(stderr, "find: %s: %s\n", path, strerror(errno));
@@ -97,10 +100,18 @@ static bool matches(const char *p, const char *s, bool fold) {
     return !*p;
 }
 
-enum op { ALWAYS, NAME, INAME, PATH, TYPE, PRINT, PRINT0, PRUNE, NOT, AND, OR };
+enum op { ALWAYS, NAME, INAME, PATH, TYPE, SIZE, MTIME, MMIN, NEWER, EMPTY,
+          PRINT, PRINT0, PRUNE, NOT, AND, OR };
 typedef struct expr {
     enum op op;
-    const char *arg;
+    union {
+        const char *arg;
+        struct timespec reference;
+        struct {
+            uint64_t count, unit;
+            char sign;
+        } number;
+    };
     struct expr *left, *right;
 } Expr;
 
@@ -123,13 +134,34 @@ static bool take(const char *word) {
     return true;
 }
 
-static size_t depth_value(const char *s) {
-    size_t value = 0;
-    if (!*s) fatal("invalid depth", s);
-    for (const char *p = s; *p; ++p) {
-        if (*p < '0' || *p > '9' || value > (SIZE_MAX - (*p - '0')) / 10)
-            fatal("invalid depth", s);
+static uint64_t parse_number(Expr *e, const char *arg) {
+    const char *p = arg;
+    if (e->op != ALWAYS && (*p == '+' || *p == '-')) e->number.sign = *p++;
+    const char *digits = p;
+    uint64_t value = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (value > (UINT64_MAX - (*p - '0')) / 10) fatal("number too large", arg);
         value = value * 10 + (*p - '0');
+        ++p;
+    }
+    if (p == digits) fatal("invalid number", arg);
+    if (e->op == SIZE) {
+        if (*p && p[1]) fatal("invalid size", arg);
+        switch (*p) {
+        case 0: case 'b': e->number.unit = 512; break;
+        case 'c': e->number.unit = 1; break;
+        case 'w': e->number.unit = 2; break;
+        case 'k': e->number.unit = 1024; break;
+        case 'M': e->number.unit = 1024 * 1024; break;
+        case 'G': e->number.unit = 1024 * 1024 * 1024; break;
+        default: fatal("invalid size", arg);
+        }
+    } else {
+        if (*p) fatal("invalid number", arg);
+        if (e->op != ALWAYS) {
+            need_clock = true;
+            e->number.unit = e->op == MTIME ? 86400 : 60;
+        }
     }
     return value;
 }
@@ -146,6 +178,7 @@ static Expr *primary(unsigned nesting) {
         return e;
     }
     if (take("-prune")) return node(PRUNE, NULL, NULL);
+    if (take("-empty")) return node(EMPTY, NULL, NULL);
     const char *word = *tokens;
     if (take("-print") || take("-print0")) {
         implicit_print = false;
@@ -156,16 +189,26 @@ static Expr *primary(unsigned nesting) {
     else if (take("-iname")) op = INAME;
     else if (take("-path")) op = PATH;
     else if (take("-type")) op = TYPE;
+    else if (take("-size")) op = SIZE;
+    else if (take("-mtime")) op = MTIME;
+    else if (take("-mmin")) op = MMIN;
+    else if (take("-newer")) op = NEWER;
     else if (!take("-mindepth") && !take("-maxdepth")) fatal("unexpected predicate", word);
     if (!*tokens) fatal("missing argument for", word);
     const char *arg = *tokens++;
     if (op == TYPE && (!arg[0] || arg[1] || !strchr("bcdflps", arg[0]))) fatal("invalid type", arg);
-    if (op == ALWAYS) {
-        if (!strcmp(word, "-mindepth")) min_depth = depth_value(arg);
-        else max_depth = depth_value(arg);
-    }
     Expr *e = node(op, NULL, NULL);
-    e->arg = arg;
+    if (op == NEWER) {
+        struct stat ref;
+        if ((follow == 'P' ? lstat(arg, &ref) : stat(arg, &ref)) < 0) fatal(arg, strerror(errno));
+        e->reference = ref.st_mtim;
+    } else if (op == ALWAYS || op == SIZE || op == MTIME || op == MMIN) {
+        e->number.count = parse_number(e, arg);
+        if (!strcmp(word, "-mindepth")) min_depth = e->number.count;
+        if (!strcmp(word, "-maxdepth")) max_depth = e->number.count;
+    } else {
+        e->arg = arg;
+    }
     return e;
 }
 
@@ -200,8 +243,23 @@ typedef struct {
     size_t len;
     const char *name;
     char type;
-    bool prune;
+    struct stat st;
+    bool prune, logical, checked, empty;
+    DIR *dir;
+    const char *next;
 } Entry;
+
+static void start_directory(Entry *entry);
+
+static bool newer(struct timespec a, struct timespec b) {
+    return a.tv_sec > b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec > b.tv_nsec);
+}
+
+static bool compare(const Expr *e, uint64_t value) {
+    if (e->number.sign == '+') return value > e->number.count;
+    if (e->number.sign == '-') return value < e->number.count;
+    return value == e->number.count;
+}
 
 /* Write one record including its separator, even for names with newlines. */
 static void emit(Entry *entry, char separator) {
@@ -224,6 +282,23 @@ static bool evaluate(const Expr *e, Entry *entry) {
     case NAME: case INAME: return matches(e->arg, entry->name, e->op == INAME);
     case PATH: return matches(e->arg, entry->path, false);
     case TYPE: return entry->type == *e->arg;
+    case SIZE: {
+        uint64_t bytes = entry->st.st_size, unit = e->number.unit;
+        return compare(e, bytes / unit + (bytes % unit != 0));
+    }
+    case MTIME: case MMIN: {
+        struct timespec modified = entry->st.st_mtim;
+        /* Future timestamps have negative age. Count only complete units. */
+        if (newer(modified, started)) return e->number.sign == '-';
+        uint64_t seconds = (uint64_t)started.tv_sec - (uint64_t)modified.tv_sec;
+        if (started.tv_nsec < modified.tv_nsec) --seconds;
+        return compare(e, seconds / e->number.unit);
+    }
+    case NEWER: return newer(entry->st.st_mtim, e->reference);
+    case EMPTY:
+        if (entry->type != 'd') return entry->type == 'f' && entry->st.st_size == 0;
+        start_directory(entry);
+        return entry->empty;
     case PRUNE: entry->prune = true; return true;
     case PRINT: case PRINT0: emit(entry, e->op == PRINT ? '\n' : 0); return true;
     case ALWAYS: return true;
@@ -251,73 +326,103 @@ typedef struct frame {
     char *names;
 } Frame;
 
-static Frame *read_directory(Frame *parent, Entry *entry, const struct stat *st, bool logical) {
+static bool close_directory(Entry *entry) {
+    int result = closedir(entry->dir);
+    entry->dir = NULL;
+    if (result < 0) report(entry->path);
+    return result == 0;
+}
+
+/* Keep the first real name in the stream's buffer until descent. Only a
+ * clean EOF and successful close on the first read establish emptiness. */
+static void next_name(Entry *entry) {
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(entry->dir);
+        if (!de) {
+            if (errno == EINTR) continue;
+            bool eof = errno == 0;
+            if (!eof) report(entry->path);
+            bool first = !entry->next;
+            entry->next = NULL;
+            entry->empty = close_directory(entry) && eof && first;
+            return;
+        }
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        entry->next = de->d_name;
+        return;
+    }
+}
+
+static void start_directory(Entry *entry) {
+    if (entry->checked) return;
+    entry->checked = true;
     const char *path = entry->path;
-    int fd = open(path, O_RDONLY | O_DIRECTORY | (logical ? 0 : O_NOFOLLOW));
+    int fd = open(path, O_RDONLY | O_DIRECTORY | (entry->logical ? 0 : O_NOFOLLOW));
     if (fd < 0) {
         report(path);
-        return NULL;
+        return;
     }
     struct stat actual;
     if (fstat(fd, &actual) < 0) {
         report(path);
         close(fd);
-        return NULL;
+        return;
     }
-    if (actual.st_dev != st->st_dev || actual.st_ino != st->st_ino) {
+    if (actual.st_dev != entry->st.st_dev || actual.st_ino != entry->st.st_ino) {
         fprintf(stderr, "find: %s: directory changed during search\n", path);
         status = 1;
         close(fd);
-        return NULL;
+        return;
     }
-    DIR *dir = fdopendir(fd);
-    if (!dir) {
+    entry->dir = fdopendir(fd);
+    if (!entry->dir) {
         report(path);
         close(fd);
-        return NULL;
+        return;
     }
+    next_name(entry);
+}
+
+static Frame *read_directory(Frame *parent, Entry *entry) {
+    start_directory(entry);
+    if (!entry->dir) return NULL;
     Frame *frame = calloc(1, sizeof(*frame));
-    if (!frame) fatal(path, "out of memory");
+    if (!frame) fatal(entry->path, "out of memory");
     frame->parent = parent;
-    frame->dev = st->st_dev;
-    frame->ino = st->st_ino;
+    frame->dev = entry->st.st_dev;
+    frame->ino = entry->st.st_ino;
     frame->path_len = entry->len;
     size_t capacity = 0;
-    for (;;) {
-        errno = 0;
-        struct dirent *de = readdir(dir);
-        if (!de) {
-            if (errno == EINTR) continue;
-            if (errno) report(path);
-            break;
-        }
-        const char *name = de->d_name;
-        if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
+    while (entry->next) {
+        const char *name = entry->next;
         size_t n = strlen(name) + 1;
         frame->names = grow(frame->names, &capacity, frame->end, n);
         memcpy(frame->names + frame->end, name, n);
         frame->end += n;
+        next_name(entry);
     }
-    if (closedir(dir) < 0) report(path);
     return frame;
 }
 
 static Frame *visit(Frame *parent, Entry *entry, size_t depth, const Expr *expr) {
-    bool logical = follow == 'L' || (follow == 'H' && !depth);
-    struct stat st;
-    if (lstat(entry->path, &st) < 0) {
+    entry->logical = follow == 'L' || (follow == 'H' && !depth);
+    if (lstat(entry->path, &entry->st) < 0) {
         report(entry->path);
         return NULL;
     }
-    if (logical && S_ISLNK(st.st_mode)) {
+    if (entry->logical && S_ISLNK(entry->st.st_mode)) {
         struct stat target;
-        if (stat(entry->path, &target) == 0) st = target;
-        else if (errno != ENOENT && errno != ENOTDIR) report(entry->path);
+        if (stat(entry->path, &target) == 0) entry->st = target;
+        else if (errno != ENOENT && errno != ENOTDIR) {
+            report(entry->path);
+            return NULL;
+        }
     }
-    entry->type = file_type(st.st_mode);
+    entry->type = file_type(entry->st.st_mode);
     if (entry->type == 'd') {
         for (Frame *f = parent; f; f = f->parent) {
-            if (f->dev == st.st_dev && f->ino == st.st_ino) {
+            if (f->dev == entry->st.st_dev && f->ino == entry->st.st_ino) {
                 fprintf(stderr, "find: %s: filesystem loop detected\n", entry->path);
                 status = 1;
                 return NULL;
@@ -325,9 +430,12 @@ static Frame *visit(Frame *parent, Entry *entry, size_t depth, const Expr *expr)
         }
     }
     entry->prune = false;
+    entry->checked = entry->empty = false;
+    entry->next = NULL;
     if (depth >= min_depth && evaluate(expr, entry) && implicit_print) emit(entry, '\n');
-    if (entry->type != 'd' || entry->prune || depth >= max_depth) return NULL;
-    return read_directory(parent, entry, &st, logical);
+    if (entry->type == 'd' && !entry->prune && depth < max_depth) return read_directory(parent, entry);
+    if (entry->dir) close_directory(entry);
+    return NULL;
 }
 
 static void walk(const char *root, const Expr *expr) {
@@ -381,6 +489,7 @@ int main(int argc, char **argv) {
     tokens = argv + end;
     Expr *expr = *tokens ? parse_or(0) : node(ALWAYS, NULL, NULL);
     if (*tokens) fatal("unexpected token", *tokens);
+    if (need_clock && clock_gettime(CLOCK_REALTIME, &started) < 0) fatal("clock", strerror(errno));
     if (first == end) walk(".", expr);
     for (int i = first; i < end; ++i) walk(argv[i], expr);
     return status;
