@@ -158,6 +158,7 @@ $(BUILD_DIR)/libc/dso_handle.o:
 # NOTE: SYSROOT_TP_SRCS (third-party header sources) are normal prereqs so a
 # sysroot stamped over not-yet-populated submodules refreshes exactly once.
 SYSROOT_RUNTIME := $(CRT0_O) $(CRTI_O) $(CRTN_O) $(BUILD_DIR)/libc/dso_handle.o \
+                   $(BUILD_DIR)/libc/src/arch/x86_64/crtendS.o \
                    $(LIBC_A) $(LIBM_A) $(LIBDL_A) $(LIBC_SO) $(LIBM_SO)
 $(SYSROOT_STAMP): $(SYSROOT_RUNTIME) $(LIBC_HEADERS) $(UAPI_HEADERS) $(SYSROOT_TP_SRCS) $(ROOT_DIR)/libc/Makefile
 	@mkdir -p $(SYSROOT_DIR)/usr/include $(SYSROOT_DIR)/usr/lib $(SYSROOT_DIR)/usr/lib/pkgconfig $(SYSROOT_DIR)/usr/share/pkgconfig $(SYSROOT_DIR)/usr/share/xcb $(SYSROOT_DIR)/usr/include/libdrm $(SYSROOT_DIR)/usr/include/drm $(SYSROOT_DIR)/usr/include/libxcvt $(SYSROOT_DIR)/usr/include/pixman-1 $(SYSROOT_DIR)/usr/include/X11/Xtrans $(SYSROOT_DIR)/usr/include/X11/extensions

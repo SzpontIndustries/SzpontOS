@@ -150,7 +150,7 @@ $(NCURSES_HOST_STAMP): third_party/ncurses/configure third_party/ncurses/config.
 $(NCURSES_BUILD_DIR)/Makefile: third_party/ncurses/configure third_party/ncurses/config.guess $(PORT_ABI) $(PORT_TOOLCHAIN) $(SYSROOT_STAMP) | $(NCURSES_BUILD_DIR)
 	@echo "  [CONF-NCURSES] Konfiguracja GNU Ncurses (Autotools cross-compile)..."
 	@set -e; \
-	for file in crt0.o crti.o crtn.o dso_handle.o libc.so libm.so; do \
+	for file in crt0.o crti.o crtn.o dso_handle.o crtendS.o libc.so libm.so; do \
 	    path="$(SYSROOT_DIR)/usr/lib/$$file"; \
 	    test -r "$$path" && test -s "$$path" || { echo "  [ERR] Brak pliku sysroot: $$path" >&2; exit 1; }; \
 	done; \

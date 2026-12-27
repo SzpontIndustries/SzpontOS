@@ -38,13 +38,10 @@ require_runtime() {
 require_runtime libc.so libm.so
 end=(-lc -lm -lgcc)
 if $shared; then
-    require_runtime dso_handle.o
-    # -nostdlib omits the .eh_frame terminator required by __register_frame.
-    # Keep it after all archive inputs, including libgcc. Bare-metal GCC
-    # may provide only the common crtend.o variant.
-    crtend=$("$compiler" -print-file-name=crtendS.o)
-    if [[ ! -r $crtend ]]; then crtend=$("$compiler" -print-file-name=crtend.o); fi
-    exec "$compiler" "${common[@]}" -Wl,-shared,-z,undefs "${args[@]}" "$lib/dso_handle.o" "${end[@]}" "$crtend"
+    require_runtime dso_handle.o crtendS.o
+    # Bare-metal GCC's crtend.o can contain non-PIC .ctors relocations.
+    # Place our .eh_frame terminator after all archives, including libgcc.
+    exec "$compiler" "${common[@]}" -Wl,-shared,-z,undefs "${args[@]}" "$lib/dso_handle.o" "${end[@]}" "$lib/crtendS.o"
 fi
 require_runtime crt0.o
 start=("$lib/crt0.o")
