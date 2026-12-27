@@ -3,6 +3,7 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -25,8 +26,9 @@ static int status;
 static char follow = 'P';
 static size_t min_depth, max_depth = SIZE_MAX;
 static bool implicit_print = true;
-static bool need_clock;
-static struct timespec started;
+static bool need_clock, daystart;
+static struct timespec started, day_end;
+static time_t today;
 
 static void report(const char *path) {
     fprintf(stderr, "find: %s: %s\n", path, strerror(errno));
@@ -37,6 +39,8 @@ static void fatal(const char *message, const char *arg) {
     fprintf(stderr, "find: %s: %s\n", message, arg);
     exit(1);
 }
+
+#include "find_dates.h"
 
 /* Decode only for comparisons. Invalid filename bytes stay distinct from
  * every Unicode scalar, and still consume one position for '?'. */
@@ -117,7 +121,7 @@ static int metadata(const char *path, bool logical, struct stat *st) {
 }
 
 enum op { ALWAYS, NAME, INAME, LNAME, ILNAME, PATH, TYPE, SAMEFILE, INUM, LINKS,
-          UID, GID, NOUSER, NOGROUP, PERM, SIZE, MTIME, MMIN, NEWER, EMPTY,
+          UID, GID, NOUSER, NOGROUP, PERM, SIZE, MTIME, MMIN, NEWER, NEWERMT, NEWERAT, NEWERCT, EMPTY,
           PRINT, PRINT0, PRUNE, NOT, AND, OR };
 typedef struct expr {
     enum op op;
@@ -135,6 +139,7 @@ typedef struct expr {
         struct {
             uint64_t count, unit;
             char sign;
+            bool daystart;
         } number;
     };
     struct expr *left, *right;
@@ -185,6 +190,7 @@ static uint64_t parse_number(Expr *e, const char *arg) {
         if (*p) fatal("invalid number", arg);
         if (e->op == MTIME || e->op == MMIN) {
             need_clock = true;
+            e->number.daystart = daystart;
             e->number.unit = e->op == MTIME ? 86400 : 60;
         }
     }
@@ -236,6 +242,10 @@ static Expr *primary(unsigned nesting) {
         return e;
     }
     if (take("-prune")) return node(PRUNE, NULL, NULL);
+    if (take("-daystart")) {
+        daystart = true;
+        return node(ALWAYS, NULL, NULL);
+    }
     if (take("-empty")) return node(EMPTY, NULL, NULL);
     if (take("-nouser")) return node(NOUSER, NULL, NULL);
     if (take("-nogroup")) return node(NOGROUP, NULL, NULL);
@@ -261,6 +271,9 @@ static Expr *primary(unsigned nesting) {
     else if (take("-mtime")) op = MTIME;
     else if (take("-mmin")) op = MMIN;
     else if (take("-newer")) op = NEWER;
+    else if (take("-newermt")) op = NEWERMT;
+    else if (take("-newerat")) op = NEWERAT;
+    else if (take("-newerct")) op = NEWERCT;
     else if (!take("-mindepth") && !take("-maxdepth")) fatal("unexpected predicate", word);
     if (!*tokens) fatal("missing argument for", word);
     const char *arg = *tokens++;
@@ -274,6 +287,8 @@ static Expr *primary(unsigned nesting) {
             e->identity.dev = ref.st_dev;
             e->identity.ino = ref.st_ino;
         }
+    } else if (op == NEWERMT || op == NEWERAT || op == NEWERCT) {
+        if (!parse_date(arg, &e->reference)) fatal("invalid date", arg);
     } else if (op == UID || op == GID) {
         e->number.count = parse_owner(e, arg, !strcmp(word, "-user") || !strcmp(word, "-group"));
     } else if (op == PERM) {
@@ -437,13 +452,21 @@ static bool evaluate(const Expr *e, Entry *entry) {
     }
     case MTIME: case MMIN: {
         struct timespec modified = entry->st.st_mtim;
+        if (e->number.daystart && e->op == MTIME) {
+            time_t day = local_day(modified.tv_sec);
+            if (day > today) return e->number.sign == '-';
+            return compare(e, (today - day) / 86400);
+        }
+        struct timespec base = e->number.daystart ? day_end : started;
         /* Future timestamps have negative age. Count only complete units. */
-        if (newer(modified, started)) return e->number.sign == '-';
-        uint64_t seconds = (uint64_t)started.tv_sec - (uint64_t)modified.tv_sec;
-        if (started.tv_nsec < modified.tv_nsec) --seconds;
+        if (newer(modified, base)) return e->number.sign == '-';
+        uint64_t seconds = (uint64_t)base.tv_sec - (uint64_t)modified.tv_sec;
+        if (base.tv_nsec < modified.tv_nsec) --seconds;
         return compare(e, seconds / e->number.unit);
     }
-    case NEWER: return newer(entry->st.st_mtim, e->reference);
+    case NEWER: case NEWERMT: return newer(entry->st.st_mtim, e->reference);
+    case NEWERAT: return newer(entry->st.st_atim, e->reference);
+    case NEWERCT: return newer(entry->st.st_ctim, e->reference);
     case EMPTY:
         if (entry->type != 'd') return entry->type == 'f' && entry->st.st_size == 0;
         start_directory(entry);
@@ -700,6 +723,17 @@ int main(int argc, char **argv) {
     Expr *expr = *tokens ? parse_or(0) : node(ALWAYS, NULL, NULL);
     if (*tokens) fatal("unexpected token", *tokens);
     if (need_clock && clock_gettime(CLOCK_REALTIME, &started) < 0) fatal("clock", strerror(errno));
+    if (need_clock && daystart) {
+        today = local_day(started.tv_sec);
+        struct tm tomorrow;
+        if (!gmtime_r(&today, &tomorrow)) fatal("-daystart", strerror(errno));
+        ++tomorrow.tm_mday;
+        tomorrow.tm_isdst = -1;
+        errno = 0;
+        time_t midnight = mktime(&tomorrow);
+        if (midnight == (time_t)-1 && errno) fatal("-daystart", strerror(errno));
+        day_end = (struct timespec){midnight - 1, 999999999};
+    }
     if (roots.source) {
         walk_list(roots.source, expr);
     } else if (!roots.count) {
