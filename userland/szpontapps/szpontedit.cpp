@@ -7,6 +7,7 @@
 #include <SzpontUI/Widgets/TextArea.hpp>
 #include <SzpontUI/Core/String.hpp>
 #include "szpontedit_document.hpp"
+#include "szpontedit_buffer_history.hpp"
 #include "szpontedit_save_batch.hpp"
 #include "szpontedit_file_list.hpp"
 #include "szpontedit_collection_export.hpp"
@@ -993,7 +994,7 @@ public:
 
 class EditorTabs final : public Widget {
 public:
-    explicit EditorTabs(EditorWindow &window);
+    EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budget);
     bool ready() const { return io_.fd() >= 0; }
     void shutdown();
     void add(std::optional<Buffer> fragment = {}, bool recovered = false);
@@ -1152,6 +1153,7 @@ private:
     void close_all();
     EditorWindow &window_;
     std::vector<std::shared_ptr<Editor>> tabs_;
+    BufferHistory::Budget &buffer_budget_;
     int watch_fd_{-1};
     void observe_folder(const inotify_event &event, std::string_view leaf);
     std::vector<Relocation> folder_tabs(const std::string &from);
@@ -1191,14 +1193,14 @@ class Editor final : public Widget {
     };
 
 public:
-    Editor(EditorWindow &window, EditorTabs &tabs, unsigned long id)
-        : Widget("Editor"), window_(window), tabs_(tabs), id_(id), io_(tabs.io_) {
+    Editor(EditorWindow &window, EditorTabs &tabs, unsigned long id, BufferHistory::Budget &budget)
+        : Widget("Editor"), window_(window), tabs_(tabs), id_(id), history_(budget), io_(tabs.io_) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
                  new_, open_, insert_, pair_, versions_, reload_, save_, save_as_, move_, nano_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_, default_wrap_, default_numbers_,
                  default_encoding_, default_ending_, autosave_, reset_defaults_, keep_, copy_, locate_, query_, previous_, next_,
                   case_, regex_, selection_, all_tabs_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
-                 compare_, format_, utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, recent_, text_, alternate_, review_, recents_, cleanup_panel_, dialog_}) add_child(item);
-        alternate_->set_visible(false);
+                 compare_, format_, utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, recent_, text_host_, review_, recents_, cleanup_panel_, dialog_}) add_child(item);
+        text_host_->add_child(text_);
         const auto &prefs = tabs_.preferences();
         auto blank = std::make_shared<Document>();
         blank->baseline.encoding = prefs.encoding;
@@ -1522,40 +1524,36 @@ public:
             }
             text_->set_focus();
         });
-        for (auto &area : {text_, alternate_}) {
-            area->on_edit.connect([this](const TextArea::Change &change) {
-                if (document_->preview) {
-                    // Also reject asynchronous primary-selection pastes.
-                    rejected_edit_ = text_->view_state();
-                    return;
-                }
-                buffer_.edit(change);
-                bookmarks_.edit(change, buffer_.text);
-                if (!checkpoint_) return;
-                if (merge_undone_ && change.direction == TextArea::Direction::Commit) {
-                    checkpoint_.reset();
-                    alternate_marks_ = {};
-                    merge_undone_ = false;
-                } else {
-                    merge_offset_ += change.direction == TextArea::Direction::Undo ? -1 : 1;
-                }
-            });
-            area->on_changed.connect([this]() { changed(); });
-            area->on_cursor.connect([this]() {
-                update(status_rect_);
-                if (!position_timer_ && !document_->path.empty() && !closing_) {
-                    position_timer_ = Application::instance()->set_timeout(2000, [this]() {
-                        position_timer_ = 0;
-                        remember_position();
-                        tabs_.checkpoint();
-                    });
-                }
-                if (query_->is_visible()) update(count_rect_);
-            });
-        }
+        connect_area(text_);
+    }
+
+    void connect_area(const std::shared_ptr<TextArea> &area) {
+        area->on_edit.connect([this](const TextArea::Change &change) {
+            if (document_->preview) {
+                // Also reject asynchronous primary-selection pastes.
+                rejected_edit_ = text_->view_state();
+                return;
+            }
+            buffer_.edit(change);
+            bookmarks_.edit(change, buffer_.text);
+            history_.edit(change);
+        });
+        area->on_changed.connect([this]() { changed(); });
+        area->on_cursor.connect([this]() {
+            update(status_rect_);
+            if (!position_timer_ && !document_->path.empty() && !closing_) {
+                position_timer_ = Application::instance()->set_timeout(2000, [this]() {
+                    position_timer_ = 0;
+                    remember_position();
+                    tabs_.checkpoint();
+                });
+            }
+            if (query_->is_visible()) update(count_rect_);
+        });
     }
 
     void shutdown() {
+        history_.clear();
         cancel_page();
         cancel_export();
         if (export_timer_) Application::instance()->cancel_timer(std::exchange(export_timer_, 0));
@@ -1860,7 +1858,8 @@ public:
         format_->set_bounds({pad, height() - row - pad, format_width, row});
         status_rect_ = {pad + format_width + gap, height() - row - pad,
                         width() - 2 * pad - format_width - gap, row};
-        text_->set_bounds({pad, y, width() - 2 * pad, std::max(0, status_rect_.y - y - gap)});
+        text_host_->set_bounds({pad, y, width() - 2 * pad, std::max(0, status_rect_.y - y - gap)});
+        text_->set_bounds({0, 0, text_host_->width(), text_host_->height()});
         review_->arrange({0, 0, width(), height()});
         recents_->arrange({0, 0, width(), height()});
         cleanup_panel_->arrange({0, 0, width(), height()});
@@ -1896,33 +1895,46 @@ protected:
     }
 
 private:
-    // Retain one merge boundary, including the native undo stacks on each
-    // side. A text-only replacement cannot undo BOM or mixed EOL changes.
-    void swap_area() {
+    void replace_buffer(Buffer next) {
+        auto area = std::make_shared<TextArea>();
+        area->set_text(next.text); // Initialize before connecting change signals.
+        connect_area(area);
+        history_.push(std::move(next), std::move(area));
+        cross_boundary(true);
+    }
+
+    void cross_boundary(bool redo) {
         auto bounds = text_->bounds();
-        bool wrap = text_->word_wrap();
-        text_->set_visible(false);
-        text_.swap(alternate_);
+        bool wrap = text_->word_wrap(), numbers = text_->line_numbers();
+        X11Backend::instance().cancel_pastes(text_.get());
+        text_->set_search({}, match_case_);
+        text_host_->remove_child(text_);
+        auto view = history_.cross(redo, buffer_, bookmarks_, text_);
+        text_host_->add_child(text_);
         text_->set_bounds(bounds);
-        text_->set_line_numbers(alternate_->line_numbers());
+        text_->set_line_numbers(numbers);
         text_->set_word_wrap(wrap);
-        text_->set_visible(true);
+        text_->restore_view(view);
         if (query_->is_visible()) refresh_search();
         else text_->set_search({}, match_case_);
         focus_editor();
+        changed();
+        tabs_.checkpoint();
     }
 
     void history(bool redo) {
-        if (modal() || closing_) return;
+        if (modal() || closing_ || document_->preview || window_.editor != this) return;
         // Only cross at the exact history boundary, even for format-only
         // changes, repeated text or edits evicted from the bounded stack.
-        if (!checkpoint_ || merge_offset_ != 0 || redo != merge_undone_)
-            return redo ? text_->redo() : text_->undo();
-        bookmarks_.replace(buffer_.text, checkpoint_->text, alternate_marks_);
-        std::swap(buffer_, *checkpoint_);
-        merge_undone_ = !redo;
-        swap_area();
-        changed();
+        if (history_.native_pending(redo)) {
+            const auto revision = revision_;
+            if (redo) text_->redo();
+            else text_->undo();
+            if (!redo && revision == revision_) history_.exhausted();
+            return;
+        }
+        if (!history_.can_cross(redo)) return;
+        cross_boundary(redo);
         status(redo ? "Buffer change reapplied." : "Previous buffer restored.");
     }
 
@@ -1977,6 +1989,7 @@ private:
             text_->restore_view(view);
             return status("Read-only preview. Select text to copy or export.");
         }
+        history_.observe(buffer_);
         ++revision_;
         tabs_.invalidate_source(id_);
         reconcile_format();
@@ -2353,14 +2366,7 @@ private:
                 return tabs_.add(std::move(job->document.baseline), true);
             }
             autosave_paused_ = true; // Restoring history promises a separate explicit save.
-            checkpoint_ = std::make_unique<Buffer>(std::move(buffer_));
-            merge_offset_ = 0;
-            merge_undone_ = false;
-            buffer_ = std::move(job->document.baseline);
-            alternate_marks_ = {};
-            bookmarks_.replace(checkpoint_->text, buffer_.text, alternate_marks_);
-            swap_area();
-            text_->set_text(buffer_.text);
+            replace_buffer(std::move(job->document.baseline));
             check_disk();
             status("Version restored to buffer. Ctrl+Z to undo, Ctrl+S to save.");
             break;
@@ -2463,19 +2469,11 @@ private:
             monitor_document();
             autosave_paused_ = true; // The user still has to approve the merged buffer.
             cancel_recovery();
-            checkpoint_ = std::make_unique<Buffer>(std::move(buffer_));
-            merge_undone_ = false;
-            buffer_ = std::move(job->buffer);
-            alternate_marks_ = {};
-            bookmarks_.replace(checkpoint_->text, buffer_.text, alternate_marks_);
-            merge_offset_ = 0;
-            swap_area();
-            text_->set_text(buffer_.text);
+            replace_buffer(std::move(job->buffer));
             if (dirty()) {
                 cancel_recovery();
                 publish();
             }
-            tabs_.checkpoint();
             status(dirty() ? "Merged. Save to publish changes." : "Merged. Buffer matches disk.");
             break;
         case Operation::CompareDocument:
@@ -2878,12 +2876,9 @@ private:
         conflict_.reset();
         remember_position();
         mark_.reset();
-        checkpoint_.reset();
+        history_.clear();
         bookmarks_ = {};
         marks_managed_ = false;
-        alternate_marks_ = {};
-        merge_offset_ = 0;
-        merge_undone_ = false;
         retire_session();
         if (restored) {
             recovery_ = std::move(store);
@@ -3916,12 +3911,10 @@ private:
     std::shared_ptr<Button> replace_{std::make_shared<Button>("Replace")};
     std::shared_ptr<Button> replace_all_{std::make_shared<Button>("Replace all")};
     std::shared_ptr<TextArea> text_{std::make_shared<TextArea>()};
-    std::shared_ptr<TextArea> alternate_{std::make_shared<TextArea>()};
-    std::unique_ptr<Buffer> checkpoint_;
-    Bookmarks bookmarks_, alternate_marks_;
+    std::shared_ptr<Widget> text_host_{std::make_shared<Widget>("EditorBuffer")};
+    BufferHistory history_;
+    Bookmarks bookmarks_;
     bool marks_managed_{};
-    int64_t merge_offset_{0};
-    bool merge_undone_{false};
     std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
     std::shared_ptr<FilePicker> picker_;
     Rect status_rect_, notice_rect_, count_rect_;
@@ -4194,7 +4187,8 @@ void EditorTabs::finish_search(std::shared_ptr<TabSearch> plan) {
     editor->status("Replaced: " + std::to_string(plan->count) + ". Ctrl+Z per tab. Save manually.");
 }
 
-EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(window) {
+EditorTabs::EditorTabs(EditorWindow &window, BufferHistory::Budget &buffer_budget)
+    : Widget("EditorTabs"), window_(window), buffer_budget_(buffer_budget) {
     if (!ready()) return;
     repair_->back->on_click.connect([this]() { finish_repair(false); });
     repair_->apply->on_click.connect([this]() { finish_repair(true); });
@@ -4674,7 +4668,7 @@ bool EditorTabs::shortcut(XKeyEvent key) {
     else if (sym == XK_t && (key.state & ShiftMask)) reopen_last();
     else if (sym == XK_t) add();
     else if (sym == XK_w) close_->on_click();
-    else if ((sym == XK_z || sym == XK_y) && editor->checkpoint_ && window_.focused_widget() == editor->text_.get())
+    else if ((sym == XK_z || sym == XK_y) && window_.focused_widget() == editor->text_.get())
         editor->history(sym == XK_y || (key.state & ShiftMask));
     else return false;
     return true;
@@ -4912,7 +4906,7 @@ void EditorTabs::add(std::optional<Buffer> fragment, bool recovered) {
     if (fragment && tabs_.size() >= session_limit)
         return window_.editor->status("Tab limit reached. Close a tab and retry.", true);
     if (!tabs_.empty()) placeholder_ = false;
-    auto tab = std::make_shared<Editor>(window_, *this, ++serial_);
+    auto tab = std::make_shared<Editor>(window_, *this, ++serial_, buffer_budget_);
     tab->refresh_defaults(saving_preferences_);
     tab->tab_->on_click.connect([this, id = serial_]() {
         if (blocked()) return;
@@ -6478,7 +6472,7 @@ private:
     bool create(const std::string *path, Position position,
                 FileList *selection = nullptr, bool compare = false) {
         auto window = std::make_shared<EditorWindow>();
-        auto tabs = std::make_shared<EditorTabs>(*window);
+        auto tabs = std::make_shared<EditorTabs>(*window, buffer_budget_);
         if (!window->backend_handle() || !tabs->ready()) {
             if (tabs->ready()) tabs->shutdown();
             std::fprintf(stderr, "SzpontEdit: cannot start editor for %s\n", path ? path->c_str() : "Untitled");
@@ -6519,6 +6513,7 @@ private:
         std::shared_ptr<EditorTabs> tabs;
     };
     Application &app_;
+    BufferHistory::Budget buffer_budget_;
     std::vector<Entry> windows_;
     TimerId cleanup_{};
 };
