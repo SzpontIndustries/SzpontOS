@@ -576,6 +576,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     delay_button_ = controls_.back();
     button("Loop off", [this] { toggle_loop(); });
     loop_button_ = controls_.back();
+    button("Collections", [this] { browse_collections(); });
     button("Save list", [this] { stop_slides(); save_collection(false); });
     button("Resume", [this] {
         stop_slides();
@@ -598,6 +599,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     set_close_guard([this] {
         stop_slides();
         if (batch_window_ && batch_window_->is_visible()) return false;
+        if (library_window_ && library_window_->is_visible()) return false;
         if (confirm_->is_visible() || (picker_ && picker_->is_visible()) ||
             (resize_options_ && resize_options_->is_visible())) return false;
         if (transforming()) {
@@ -2344,6 +2346,7 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
         doc->inspection = std::move(session);
     } else if (mode == OpenMode::Resume) {
         static_cast<Presentation &>(view_) = session->view;
+        doc->resumed_list = session->named;
         doc->report = session->report();
     }
     loading_ = std::move(doc);
@@ -2637,6 +2640,7 @@ void ImageViewerWindow::receive_render() try {
                 full_audit_ = deferred_sync_ = true;
             }
             directory_ = doc.detached() ? std::string{} : std::move(directory);
+            if (changed_dir || doc.mode == OpenMode::Resume) opened_list_ = doc.resumed_list;
             current_ = std::move(loading_);
             if (doc.restored) {
                 current_->recovered_unsaved = true;
@@ -3040,6 +3044,7 @@ void ImageViewerWindow::check_collection(bool notified) {
 
 bool ImageViewerWindow::refresh_blocked() const {
     return closing_ || cropping_ || loading_ || exporting_ || pasting_ || confirm_->is_visible() || transforming() ||
+           (library_window_ && library_window_->is_visible()) ||
            (resize_options_ && resize_options_->is_visible()) || (picker_ && picker_->is_visible());
 }
 
@@ -3695,6 +3700,7 @@ void ImageViewerWindow::on_mouse_move(MouseEvent &event) {
 void ImageViewerWindow::on_key_down(KeyEvent &event) {
     uint32_t sym = event.keysym();
     if (confirm_->is_visible()) return;
+    if (event.modifiers().ctrl && (sym == XK_l || sym == XK_L)) { browse_collections(); return; }
     if (sym == XK_Escape && playback_ != Playback::Stopped) { stop_slides(); return; }
     if (sym == XK_F6) { toggle_slides(); return; }
     if (sym == XK_Escape && resize_options_ && resize_options_->is_visible()) { resize_options_->close(); return; }

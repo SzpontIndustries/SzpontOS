@@ -7,6 +7,7 @@
 #include <sys/file.h>
 #include <unistd.h>
 #include <zlib.h>
+#include <X11/keysym.h>
 
 namespace SzpontView {
 using namespace SzpontUI;
@@ -18,10 +19,26 @@ std::string profile_name() {
     return "szpontview-" + std::to_string(getuid());
 }
 
-bool load_bytes(int fd, std::string &bytes) {
+constexpr int library_slots = 32;
+constexpr size_t name_limit = 80;
+
+std::string slot_name(int slot) {
+    return profile_name() + "-collection-" + std::to_string(slot);
+}
+
+bool valid_name(const std::string &name) {
+    return !name.empty() && name.size() <= name_limit && name.front() != ' ' && name.back() != ' ' &&
+           std::none_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; });
+}
+
+bool load_bytes(int fd, std::string &bytes, bool named = false) {
     struct stat st{};
-    if (fstat(fd, &st) || st.st_uid != getuid() || st.st_size <= 0 || st.st_size > off_t(max_bytes))
+    if (fstat(fd, &st) || st.st_uid != getuid() || st.st_size < 0 ||
+        (named && (st.st_nlink != 1 || (st.st_mode & 0077))))
         return false;
+    // Retain the version of malformed slots for confirmed removal, without
+    // allocating an unbounded payload or treating them as free space.
+    if (!st.st_size || st.st_size > off_t(max_bytes + (named ? name_limit + 9 : 0))) return named;
     bytes.resize(st.st_size);
     for (size_t pos = 0; pos < bytes.size();) {
         ssize_t n = read(fd, bytes.data() + pos, bytes.size() - pos);
@@ -34,6 +51,25 @@ bool load_bytes(int fd, std::string &bytes) {
 
 uint32_t checksum(const std::string &bytes, size_t length) {
     return crc32(0, reinterpret_cast<const Bytef *>(bytes.data()), length);
+}
+
+// Names are data, never filesystem components. A zero-length name with an
+// empty SVW1 session is a versioned tombstone, published just like a save.
+void wrap(std::string &bytes, const std::string &name) {
+    bytes.insert(0, "SVC1" + std::string(1, char(name.size())) + name);
+    auto crc = checksum(bytes, bytes.size());
+    bytes.append(reinterpret_cast<const char *>(&crc), sizeof crc);
+}
+
+bool unwrap(const std::string &bytes, std::string &name, std::string &payload) {
+    if (bytes.size() < 9 || bytes.compare(0, 4, "SVC1")) return false;
+    size_t length = uint8_t(bytes[4]);
+    uint32_t crc;
+    memcpy(&crc, bytes.data() + bytes.size() - 4, 4);
+    if (length > name_limit || length + 9 > bytes.size() || crc != checksum(bytes, bytes.size() - 4)) return false;
+    name.assign(bytes, 5, length);
+    payload.assign(bytes, 5 + length, bytes.size() - length - 9);
+    return name.empty() || valid_name(name);
 }
 
 bool valid_view(float zoom, double x, double y) {
@@ -130,22 +166,78 @@ bool ImageViewerWindow::ProfileVersion::operator==(const ProfileVersion &other) 
     return exact(token, other.token) && bytes == other.bytes;
 }
 
+int ImageViewerWindow::ProfileTask::scan() {
+    auto &target = session->named;
+    for (int slot = 0; slot < library_slots; ++slot) {
+        ProfileIO::ProfileFile file(slot_name(slot));
+        auto state = file.open_locked(false);
+        ProfileVersion observed;
+        if (state == ProfileRead::Loaded) {
+            state = file.snapshot([&](int fd, const std::string &) {
+                return !fversion(fd, &observed.token) && observed.token.filesystem && load_bytes(fd, observed.bytes, true);
+            });
+        }
+        if (state != ProfileRead::Loaded && state != ProfileRead::Missing) {
+            if (operation != Library::Browse) return EIO;
+            ++unreadable;
+            continue;
+        }
+        NamedList row{slot, {}, observed.token};
+        if (state == ProfileRead::Loaded) {
+            Session decoded;
+            std::string payload;
+            if (!unwrap(observed.bytes, row.name, payload) || !decoded.decode(payload) ||
+                row.name.empty() != decoded.files.empty()) {
+                // Never recycle damaged slots without explicit deletion.
+                if (operation == Library::Browse) catalog.push_back({slot, {}, observed.token});
+                continue;
+            }
+            if (!row.name.empty()) {
+                if (operation == Library::Browse) {
+                    row.count = decoded.files.size();
+                    row.position = decoded.active;
+                    catalog.push_back(std::move(row));
+                } else if (row.name == target.name && slot != target.slot) {
+                    message = "A collection with this name already exists";
+                    return EEXIST;
+                }
+                continue;
+            }
+        }
+        if (operation == Library::Create && target.slot < 0) {
+            target.slot = slot;
+            target.version = observed.token;
+        }
+    }
+    if (operation == Library::Create && target.slot < 0) return ENOSPC;
+    return 0;
+}
+
 // Only the executor touches the profile. Keep the staged inode as well as the
 // serialized nonce: even a byte-for-byte replacement is a different version.
 int ImageViewerWindow::ProfileTask::run() {
     const bool writing = action == Action::Save || action == Action::Clear;
-    if (writing && candidate->bytes.empty()) {
-        std::string bytes;
-        if (!session->encode(bytes, selection.get())) return EINVAL;
-        candidate->bytes.swap(bytes);
+    const bool named = operation != Library::Legacy;
+    auto &target = session->named;
+    // Serialize allocation and uniqueness checks through publication. No
+    // shared index needs rewriting when a single collection changes.
+    ProfileIO::ProfileFile guard(profile_name() + "-collections");
+    if (operation == Library::Browse || (named && writing)) {
+        auto lock = guard.open_locked(writing);
+        if (lock == ProfileRead::Missing && !writing) return 0;
+        if (lock != ProfileRead::Loaded) return EIO;
+        if (operation == Library::Browse || operation == Library::Create || operation == Library::Rename) {
+            int error = scan();
+            if (error || operation == Library::Browse) return error;
+        }
     }
-    ProfileIO::ProfileFile file(profile_name());
+    ProfileIO::ProfileFile file(named ? slot_name(target.slot) : profile_name());
     auto state = file.open_locked(writing);
     ProfileVersion observed;
     bool synced = false;
     if (state == ProfileRead::Loaded) {
         state = file.snapshot([&](int fd, const std::string &path) {
-            if (fversion(fd, &observed.token) || !observed.token.filesystem || !load_bytes(fd, observed.bytes))
+            if (fversion(fd, &observed.token) || !observed.token.filesystem || !load_bytes(fd, observed.bytes, named))
                 return false;
             // snapshot checks the name and descriptor version again after the
             // barrier, while the shared profile lock is still held.
@@ -156,7 +248,14 @@ int ImageViewerWindow::ProfileTask::run() {
     }
     if (state == ProfileRead::Conflict) return EEXIST;
     if (state != ProfileRead::Loaded && state != ProfileRead::Missing) return EIO;
+    auto unchanged = [&] { return named ? exact(observed.token, target.version) : observed == *base; };
     if (action == Action::Read) {
+        if (named) {
+            if (!unchanged()) return EEXIST;
+            std::string name, payload;
+            return unwrap(observed.bytes, name, payload) && name == target.name && session->decode(payload) &&
+                   !session->files.empty() ? 0 : EINVAL;
+        }
         *candidate = std::move(observed);
         return resume && state == ProfileRead::Loaded && !session->decode(candidate->bytes) ? EINVAL : 0;
     }
@@ -167,13 +266,34 @@ int ImageViewerWindow::ProfileTask::run() {
             action = Action::Sync;
             return synced ? 0 : EIO;
         }
-        if (action == Action::Sync || !(observed == *base)) return EEXIST;
+        if (action == Action::Sync || !unchanged()) return EEXIST;
         // Definitely not installed. Only an explicit retry may publish again.
         action = clear ? Action::Clear : Action::Save;
         message = "Saved list unchanged; original snapshot retained";
         return EIO;
     }
-    if (!(observed == *base)) return EEXIST;
+    if (!unchanged()) return EEXIST;
+    if (candidate->bytes.empty()) {
+        std::string bytes;
+        if (operation == Library::Rename) {
+            std::string old;
+            if (!unwrap(observed.bytes, old, bytes) || old.empty()) return EINVAL;
+        } else {
+            if (folder_selection) {
+                for (auto &entry : session->files) {
+                    if (entry.version.inode) continue;
+                    if (!entry.pinned.lookup(entry.path) || !S_ISREG(entry.pinned.info.st_mode)) {
+                        message = "Cannot identify image: " + entry.path;
+                        return ENOENT;
+                    }
+                    entry.version = entry.pinned.token();
+                }
+            }
+            if (!session->encode(bytes, selection.get())) return EINVAL;
+        }
+        if (named) wrap(bytes, clear ? std::string{} : target.name);
+        candidate->bytes.swap(bytes);
+    }
     if (repair) {
         // Repeat on a write retry, never after a possible publication. Skipped
         // slots keep their original records and are not part of the approval.
@@ -195,7 +315,7 @@ int ImageViewerWindow::ProfileTask::run() {
     }, {}, message, [&](int fd, const std::string &) {
         std::string staged;
         return !fversion(fd, &candidate->token) && candidate->token.filesystem &&
-               load_bytes(fd, staged) && staged == bytes;
+               load_bytes(fd, staged, named) && staged == bytes;
     });
     if (result == ProfileSave::Saved) return 0;
     if (result == ProfileSave::Conflict) return EEXIST;
@@ -227,15 +347,25 @@ void ImageViewerWindow::finish_profile(const std::shared_ptr<ProfileTask> &task,
     profile_busy_ = false;
     update();
     const bool current = session_current(task->ticket) && task->revision == worker_revision();
+    const bool named = task->operation != Library::Legacy;
     if (task->action == Action::Read) {
         // A manual open during the first read still needs a compare-and-swap
         // baseline, but a stale Resume must not advance an existing baseline.
         const bool apply = !closing_ && current && !refresh_blocked();
-        if ((apply || !profile_base_) && (!error || error == EINVAL)) profile_base_ = task->candidate;
+        if (!named && (apply || !profile_base_) && (!error || error == EINVAL)) profile_base_ = task->candidate;
         if (!apply) return;
         if (error) {
+            if (named) {
+                fail("Collections", error == EEXIST ? "Collection changed; reopen Collections" :
+                     "Cannot read collection; reopen Collections");
+                return;
+            }
             fail("collection", error == EINVAL ? "Invalid saved list; use Clear list" :
                  error == EEXIST ? "Saved list changed while reading; retry Resume" : "Cannot read saved list; retry Resume");
+            return;
+        }
+        if (task->operation == Library::Browse) {
+            show_collections(std::move(task->catalog), task->unreadable);
             return;
         }
         auto &session = task->session;
@@ -257,29 +387,41 @@ void ImageViewerWindow::finish_profile(const std::shared_ptr<ProfileTask> &task,
         }
         pending_profile_ = task;
         if (error == EEXIST) {
-            profile_base_.reset();
-            profile_error_ = "Saved list changed in another window. Resume to reload.";
+            task->conflict = true;
+            if (!named) profile_base_.reset();
+            profile_error_ = named ? (task->message.empty() ? "Collection changed; reopen Collections" : task->message)
+                                   : "Saved list changed in another window. Resume to reload.";
         } else if (task->action == Action::Sync) profile_error_ = "List published; Resume to retry folder sync";
         else if (task->action == Action::Verify) profile_error_ = "Publication uncertain; Resume to verify";
         else profile_error_ = (task->message.empty() ? std::string(strerror(error)) : task->message) + " · Resume to retry";
         return;
     }
-    profile_base_ = task->candidate;
+    if (!named) profile_base_ = task->candidate;
+    else {
+        auto &row = task->session->named;
+        const bool same_list = row.slot == opened_list_.slot && exact(row.version, opened_list_.version);
+        row.version = task->candidate->token;
+        if (same_list) opened_list_ = task->clear ? NamedList{} : row;
+    }
     if (task->repair) {
         if (current && !refresh_blocked() && task->session->edit_generation == edit_generation_)
             open_reviewed(task->session);
-        else if (!closing_) notice_ = "Repaired list saved · Resume to open";
+        else if (!closing_) notice_ = named ? "Repaired list saved · use Collections to open" : "Repaired list saved · Resume to open";
         return;
     }
     if (current && !closing_) {
         status_.clear();
-        notice_ = task->clear ? "Saved collection cleared" : "Collection and view saved · image edits are not included";
+        if (named) {
+            notice_ = task->session->named.name + (task->clear ? " · Collection deleted; images kept" :
+                task->operation == Library::Rename ? " · Collection renamed" : " · Saved list and view only, not edits");
+        } else notice_ = task->clear ? "Saved collection cleared" : "Collection and view saved · image edits are not included";
     }
 }
 
 void ImageViewerWindow::resolve_profile(bool closing) {
     using Action = ProfileTask::Action;
-    const bool conflict = !profile_base_;
+    const bool conflict = pending_profile_->conflict;
+    const bool named = pending_profile_->operation != Library::Legacy;
     const auto action = pending_profile_->action;
     const bool sync = action == Action::Sync, verify = action == Action::Verify;
     const char *title = conflict ? "Saved list conflict" : sync ? "List published; folder sync pending" :
@@ -291,11 +433,12 @@ void ImageViewerWindow::resolve_profile(bool closing) {
         (!session_current(pending_profile_->ticket) || pending_profile_->revision != worker_revision()))
         detail += "\nRetry saves the previous list and view, not the current image.";
     confirm_->present(title, detail, retry,
-        [this, closing, conflict] {
+        [this, closing, conflict, named] {
             if (conflict) {
                 pending_profile_.reset();
                 profile_error_.clear();
-                resume_collection();
+                if (named) browse_collections();
+                else resume_collection();
                 return;
             }
             try { submit_profile(pending_profile_); }
@@ -321,18 +464,132 @@ void ImageViewerWindow::read_profile(bool resume, bool startup) try {
     submit_profile(task);
 } catch (const std::bad_alloc &) { fail("collection", "Not enough memory to read profile"); }
 
-void ImageViewerWindow::save_collection(bool clear) try {
+struct ImageViewerWindow::LibraryWindow : Window {
+    ImageViewerWindow &viewer;
+    std::vector<NamedList> rows;
+    std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
+    std::shared_ptr<TextBox> name = std::make_shared<TextBox>();
+    std::shared_ptr<Label> hint = std::make_shared<Label>("");
+
+    LibraryWindow(ImageViewerWindow &owner, std::vector<NamedList> catalog, unsigned unreadable)
+        : Window({ui_px(540), ui_px(400)}, "Image collections"), viewer(owner), rows(std::move(catalog)) {
+        set_app_id("szpontview");
+        auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int width, int height = 32) {
+            add_child(widget);
+            widget->set_bounds({ui_px(x), ui_px(y), ui_px(width), ui_px(height)});
+        };
+        std::vector<ListEntry> entries;
+        for (const auto &row : rows) {
+            entries.push_back({label(row), row.count ? "Image " + std::to_string(row.position + 1) + " of " +
+                std::to_string(row.count) : "Invalid data · delete only", {}});
+        }
+        list->set_entries(std::move(entries));
+        list->on_selected.connect([this](int i) {
+            if (i >= 0 && size_t(i) < rows.size()) name->set_text(rows[i].name);
+        });
+        list->on_activated.connect([this](int) { choose(Library::Open); });
+        place(list, 12, 12, 516, 220);
+        place(std::make_shared<Label>("Name"), 12, 240, 72);
+        place(name, 84, 240, 444);
+        place(hint, 12, 275, 516);
+        hint->set_text(unreadable ? std::to_string(unreadable) + " inaccessible slots · reopen to refresh" :
+            rows.empty() ? "No collections yet. Enter a name to save the current list." :
+            "Save new and Update store order and view, not image edits.");
+        auto button = [&](const char *title, int x, int y, int w, Library op) {
+            auto control = std::make_shared<Button>(title);
+            control->on_click.connect([this, op] { choose(op); });
+            place(control, x, y, w);
+        };
+        button("Open", 12, 310, 94, Library::Open);
+        button("Update", 114, 310, 94, Library::Update);
+        button("Rename", 216, 310, 94, Library::Rename);
+        button("Delete", 318, 310, 94, Library::Remove);
+        button("Save new", 420, 310, 108, Library::Create);
+        auto cancel = std::make_shared<Button>("Close");
+        cancel->on_click.connect([this] { close(); });
+        place(cancel, 420, 354, 108);
+        set_focused_widget(name.get());
+    }
+
+    static std::string label(const NamedList &row) {
+        return row.name.empty() ? "Damaged collection #" + std::to_string(row.slot + 1) : row.name;
+    }
+
+    void on_key_down(KeyEvent &event) override {
+        if (event.keysym() == XK_Escape) close();
+    }
+
+    void choose(Library op) {
+        NamedList row;
+        if (op != Library::Create) {
+            int i = list->selected();
+            if (i < 0 || size_t(i) >= rows.size() || (!rows[i].count && op != Library::Remove)) {
+                hint->set_text("Select a collection first.");
+                return;
+            }
+            row = rows[i];
+            // Refreshing the catalog is not approval to overwrite a newer
+            // revision with the stale contents still on this canvas.
+            const auto &opened = viewer.opened_list_;
+            if (op == Library::Update && opened.slot == row.slot && !exact(opened.version, row.version)) {
+                hint->set_text("Collection changed. Open it again or save a new list.");
+                return;
+            }
+        }
+        if (op == Library::Create || op == Library::Rename) {
+            row.name = ProfileIO::trim(name->text());
+            if (!valid_name(row.name)) { hint->set_text("Enter a name of 1–80 bytes without control characters."); return; }
+            for (const auto &other : rows) {
+                if (row.name == other.name) { hint->set_text("Choose a different name."); return; }
+            }
+        }
+        close();
+        viewer.stop_slides();
+        if (viewer.refresh_blocked() || viewer.profile_busy_) return;
+        auto apply = [owner = &viewer, row, op] { owner->save_collection(op == Library::Remove, op, row); };
+        if (op == Library::Remove)
+            viewer.confirm_->present("Delete collection?", label(row) + "\nImages stay on disk.", "Delete", apply);
+        else if (op == Library::Update)
+            viewer.confirm_->present("Replace saved list and view?", label(row) + "\nOnly the current list is kept, without edits.",
+                                     "Update", apply);
+        else apply();
+    }
+};
+
+void ImageViewerWindow::show_collections(std::vector<NamedList> catalog, unsigned unreadable) {
+    library_window_ = std::make_shared<LibraryWindow>(*this, std::move(catalog), unreadable);
+    library_window_->show();
+}
+
+void ImageViewerWindow::browse_collections() try {
+    stop_slides();
+    if (refresh_blocked() || profile_busy_ || !worker_available()) return;
+    if (pending_profile_) { resolve_profile(false); return; }
+    auto task = std::make_shared<ProfileTask>();
+    task->operation = Library::Browse;
+    task->resume = true;
+    task->ticket = worker_ticket();
+    task->revision = worker_revision();
+    submit_profile(task);
+} catch (const std::bad_alloc &) { fail("Collections", "Not enough memory to load collections"); }
+
+void ImageViewerWindow::save_collection(bool clear, Library operation, NamedList named) try {
     if (closing_ || refresh_blocked() || profile_busy_ || !worker_available()) return;
     if (pending_profile_) { resolve_profile(false); return; }
-    if (!profile_base_) { fail("collection", "Cannot verify profile; retry Resume"); return; }
+    if (operation == Library::Legacy && !profile_base_) { fail("collection", "Cannot verify profile; retry Resume"); return; }
     auto task = std::make_shared<ProfileTask>();
+    task->operation = operation;
     task->action = clear ? ProfileTask::Action::Clear : ProfileTask::Action::Save;
     task->clear = clear;
     task->base = profile_base_;
     task->ticket = worker_ticket();
     task->revision = worker_revision();
     auto &session = *task->session;
-    if (!clear) {
+    session.named = std::move(named);
+    if (operation == Library::Open) {
+        task->action = ProfileTask::Action::Read;
+        task->resume = true;
+    } else if (!clear && operation != Library::Rename) {
         if (!current_ || current_->detached()) { fail("collection", "Open an image from disk first"); return; }
         session.view = view_;
         if (current_->collection) {
@@ -342,7 +599,18 @@ void ImageViewerWindow::save_collection(bool clear) try {
         } else {
             auto parent = current_->single_choice ? current_->single_choice->front().parent : current_->source_parent;
             if (!parent.inode) { fail(directory_, "Cannot identify folder"); return; }
-            session.files.push_back({{current_file_, displayed_.token(), parent}, displayed_});
+            if (operation != Library::Legacy && folder_order_.size() > 1) {
+                if (folder_order_.size() > max_files) { fail("collection", "Too many images"); return; }
+                task->folder_selection = true;
+                session.active = folder_order_.size();
+                for (auto *path : folder_order_) {
+                    if (*path == current_file_) {
+                        session.active = session.files.size();
+                        session.files.push_back({{current_file_, displayed_.token(), parent}, displayed_});
+                    } else session.files.push_back({{*path, {}, parent}, {}});
+                }
+                if (session.active == session.files.size()) { fail(directory_, "Current image missing from folder"); return; }
+            } else session.files.push_back({{current_file_, displayed_.token(), parent}, displayed_});
         }
     }
     // A fresh nonce even for an empty list makes a clear visible to stale windows.
@@ -356,7 +624,11 @@ void ImageViewerWindow::resume_collection(bool startup) {
 }
 
 std::string ImageViewerWindow::Session::report() const {
-    std::string result = repaired ? "Repaired and saved: " + std::to_string(repaired) : "";
+    std::string result = named.name;
+    if (repaired) {
+        if (!result.empty()) result += " · ";
+        result += "Repaired and saved: " + std::to_string(repaired);
+    }
     if (!skipped.empty()) {
         if (!result.empty()) result += " · ";
         result += "Skipped " + std::to_string(skipped.size()) + ": " + files[*skipped.begin()].path;
@@ -507,12 +779,13 @@ void ImageViewerWindow::review_collection(const std::shared_ptr<Session> &sessio
     confirm_->present("Save repaired collection?", std::to_string(session->repaired) + " repaired · " +
         std::to_string(session->skipped.size()) + " skipped\nSkipped paths stay in the saved list.", "Save & open",
         [this, session] {
-            if (refresh_blocked() || profile_busy_ || !profile_base_ || !session_current(session->ticket) ||
+            if (refresh_blocked() || profile_busy_ || (session->named.slot < 0 && !profile_base_) || !session_current(session->ticket) ||
                 session->profile_generation != profile_generation_ || session->edit_generation != edit_generation_) return;
             try {
                 auto task = std::make_shared<ProfileTask>();
                 task->action = ProfileTask::Action::Save;
                 task->repair = true;
+                if (session->named.slot >= 0) task->operation = Library::Update;
                 task->base = profile_base_;
                 task->ticket = session->ticket;
                 task->revision = worker_revision();

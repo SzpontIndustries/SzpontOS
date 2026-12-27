@@ -91,7 +91,14 @@ private:
         float zoom{1};
         double pan_x{}, pan_y{};
     };
+    struct NamedList {
+        int slot{-1};
+        std::string name;
+        file_version_t version{};
+        size_t count{}, position{};
+    };
     struct Session {
+        NamedList named;
         Presentation view;
         Files files;
         size_t active{}, cursor{}, repaired{};
@@ -117,7 +124,13 @@ private:
         file_version_t token{};
         bool operator==(const ProfileVersion &other) const;
     };
+    enum class Library { Legacy, Browse, Create, Open, Rename, Update, Remove };
     struct ProfileTask {
+        Library operation{Library::Legacy};
+        std::vector<NamedList> catalog;
+        unsigned unreadable{};
+        bool conflict{}, folder_selection{};
+        int scan();
         enum class Action { Read, Save, Clear, Verify, Sync } action{Action::Read};
         uint64_t generation{}, ticket{}, revision{};
         bool resume{}, startup{}, clear{}, repair{};
@@ -141,7 +154,13 @@ private:
     bool worker_available() const;
     uint64_t worker_ticket() const;
     uint64_t worker_revision() const;
-    void save_collection(bool clear);
+    struct LibraryWindow;
+    NamedList opened_list_;
+    std::shared_ptr<SzpontUI::Window> library_window_;
+    void browse_collections();
+    void show_collections(std::vector<NamedList> catalog, unsigned unreadable);
+    void save_collection(bool clear) { save_collection(clear, Library::Legacy, NamedList{}); }
+    void save_collection(bool clear, Library operation, NamedList named);
     void review_collection(const std::shared_ptr<Session> &session);
     void choose_repair(const std::shared_ptr<Session> &session, bool group);
     void open_reviewed(const std::shared_ptr<Session> &session);
@@ -176,6 +195,7 @@ private:
     struct View;
     struct Document {
         std::string path;
+        NamedList resumed_list;
         unsigned long clipboard_owner{};
         std::string png;
         std::shared_ptr<const Files> collection;
