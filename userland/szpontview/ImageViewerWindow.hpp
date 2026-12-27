@@ -17,6 +17,8 @@ public:
     ~ImageViewerWindow() override;
 
     bool open_files(const std::vector<std::string> &paths);
+    using Collection = std::vector<SzpontUI::FilePicker::OpenFile>;
+    bool open_approved(const Collection &files);
     void next_image();
     void prev_image();
     void zoom_in();
@@ -54,7 +56,6 @@ private:
     SzpontUI::TimerId poll_timer_{}, refresh_timer_{};
     bool missing_{false};
 
-    using Collection = std::vector<SzpontUI::FilePicker::OpenFile>;
     enum class OpenMode { Exact, Paths, Selection, Next, Previous };
     struct Document {
         std::string path;

@@ -144,17 +144,18 @@ struct Batch {
     const Handler *handler;
     std::vector<Document> documents;
 
-    bool validate(std::vector<std::string> &paths) const {
-        paths.reserve(documents.size());
-        for (const auto &doc : documents) {
+    bool validate(size_t start, size_t count, std::vector<DocumentLaunch::File> &files) const {
+        files.reserve(count);
+        for (size_t i = start; i < start + count; ++i) {
+            const auto &doc = documents[i];
             std::string type;
             if (!doc.probe(type)) return false;
             if (type != doc.mime) return doc.fail("document type changed");
-            paths.push_back(doc.path);
+            files.push_back({doc.path, doc.version, doc.directory});
         }
         // Probing later operands can take time. Check earlier versions again.
-        for (const auto &doc : documents)
-            if (!doc.current()) return false;
+        for (size_t i = start; i < start + count; ++i)
+            if (!documents[i].current()) return false;
         return true;
     }
 };
@@ -219,15 +220,24 @@ int main(int argc, char **argv) {
     size_t launched = 0;
     for (const auto &batch : batches) {
         const auto &app = batch.handler->app;
-        std::vector<std::string> paths;
-        bool valid = batch.validate(paths);
-        if (!valid || app.launch_documents(paths, terminal, {}, XdgApp::LaunchMode::Detached) < 0) {
-            if (valid) fprintf(stderr, "xdg-open: cannot launch %s for %s: %s\n",
-                               app.id.c_str(), paths.front().c_str(), strerror(errno));
-            if (launched) fprintf(stderr, "xdg-open: already launched %zu of %zu groups\n", launched, batches.size());
+        size_t limit = batch.documents.size();
+        for (size_t start = 0; start < batch.documents.size();) {
+            size_t count = std::min(limit, batch.documents.size() - start);
+            std::vector<DocumentLaunch::File> files;
+            bool valid = batch.validate(start, count, files);
+            if (valid) {
+                if (app.launch_documents(files, terminal, {}, XdgApp::LaunchMode::Detached) >= 0) {
+                    start += count;
+                    ++launched;
+                    continue;
+                }
+                if (errno == E2BIG && count > 1) { limit = count / 2; continue; }
+                fprintf(stderr, "xdg-open: cannot launch %s for %s: %s\n",
+                        app.id.c_str(), files.front().path.c_str(), strerror(errno));
+            }
+            if (launched) fprintf(stderr, "xdg-open: already launched %zu groups\n", launched);
             return valid ? LaunchError : DocumentError;
         }
-        ++launched;
     }
     return 0;
 }

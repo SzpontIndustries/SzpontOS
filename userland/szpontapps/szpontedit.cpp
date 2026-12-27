@@ -6,6 +6,7 @@
 #include <X11/keysym.h>
 #include <SzpontUI/Widgets/TextArea.hpp>
 #include "szpontedit_document.hpp"
+#include "../szpontdesktop/include/DocumentLaunch.hpp"
 #ifdef __szpontos__
 // The C++ toolchain also exposes bits/regex.h on its include path.
 #include "../../libc/include/regex.h"
@@ -479,7 +480,7 @@ public:
     bool shortcut(XKeyEvent key);
     void open(const std::string &path, Position position = {},
               std::unique_ptr<Document> reviewed = {}, bool skip_position = false);
-    void open_selected(const std::vector<FilePicker::OpenFile> &files);
+    void open_selected(const std::vector<FilePicker::OpenFile> &files, Position position = {});
     void scan();
     void restore(bool startup = false);
     void clear_session();
@@ -531,7 +532,7 @@ private:
     EditorWindow &window_;
     std::vector<std::shared_ptr<Editor>> tabs_;
     std::deque<std::unique_ptr<FileJob>> arrivals_;
-    std::deque<FilePicker::OpenFile> selected_files_;
+    std::deque<std::pair<FilePicker::OpenFile, Position>> selected_files_;
     bool reading_selection_{};
     std::vector<ListEntry> failed_opens_;
     std::vector<std::shared_ptr<RecoveryStore>> offered_;
@@ -2024,8 +2025,8 @@ void EditorTabs::arrange(Rect bounds) {
     tabs_[active_]->arrange({0, row + gap, width(), std::max(0, height() - row - gap)});
 }
 
-void EditorTabs::open_selected(const std::vector<FilePicker::OpenFile> &files) {
-    selected_files_.insert(selected_files_.end(), files.begin(), files.end());
+void EditorTabs::open_selected(const std::vector<FilePicker::OpenFile> &files, Position position) {
+    for (const auto &file : files) selected_files_.emplace_back(file, position);
     dispatch();
 }
 
@@ -2333,7 +2334,10 @@ void EditorTabs::dispatch() {
                 return;
             }
             auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
-            job->picked = std::move(selected_files_.front());
+            auto &[file, position] = selected_files_.front();
+            job->picked = std::move(file);
+            job->start_line = position.line;
+            job->start_column = position.column;
             selected_files_.pop_front();
             job->store = std::make_shared<RecoveryStore>();
             reading_selection_ = true;
@@ -2344,6 +2348,8 @@ void EditorTabs::dispatch() {
         arrivals_.pop_front();
         if (job->picked) {
             reading_selection_ = false;
+            if (job->error.empty() && job->document.inspect().change != DiskChange::Unchanged)
+                job->error = "File or folder changed. Select it again.";
             if (!job->error.empty()) {
                 auto path = job->picked->path;
                 for (char &c : path) if (static_cast<unsigned char>(c) < 32) c = ' ';
@@ -2492,7 +2498,9 @@ public:
         for (auto &entry : windows_) entry.tabs->shutdown();
     }
 
-    bool start(const std::vector<std::string> &paths, Position position) {
+    bool start(const std::vector<std::string> &paths, Position position,
+               const std::vector<FilePicker::OpenFile> &selection = {}) {
+        if (!selection.empty()) return create(nullptr, position, &selection);
         if (paths.empty()) return create(nullptr, {});
         bool opened = false;
         for (const auto &path : paths) {
@@ -2502,7 +2510,8 @@ public:
     }
 
 private:
-    bool create(const std::string *path, Position position) {
+    bool create(const std::string *path, Position position,
+                const std::vector<FilePicker::OpenFile> *selection = nullptr) {
         auto window = std::make_shared<EditorWindow>();
         auto tabs = std::make_shared<EditorTabs>(*window);
         if (!window->backend_handle() || !tabs->ready()) {
@@ -2529,7 +2538,8 @@ private:
                 }
             });
         });
-        if (path) tabs->open(*path, position);
+        if (selection) tabs->open_selected(*selection, position);
+        else if (path) tabs->open(*path, position);
         else tabs->restore(true);
         window->show();
         window->editor->focus_editor();
@@ -2548,18 +2558,27 @@ private:
 } // namespace
 
 int main(int argc, char **argv) {
+    namespace Launch = SzpontDesktop::DocumentLaunch;
+    const bool approved = Launch::present(argc, argv);
+    std::vector<SzpontUI::FilePicker::OpenFile> selection;
     Position position;
-    int file = 1;
+    int file = approved ? 2 : 1;
     const bool positioned = file < argc && argv[file][0] == '+';
+    const int location = file;
     if (positioned) ++file;
-    if (file < argc && std::strcmp(argv[file], "--") == 0) ++file;
-    if (positioned && (argc - file != 1 || !*argv[file] || !parse_position(argv[1] + 1, position))) {
+    const bool separator = file < argc && std::strcmp(argv[file], "--") == 0;
+    if (separator) ++file;
+    if (approved && (!separator || !Launch::decode(argc, argv, file, "/usr/bin/szpontedit", selection))) {
+        std::fprintf(stderr, "SzpontEdit: invalid document launch metadata\n");
+        return 2;
+    }
+    if (positioned && (argc - file != 1 || !*argv[file] || !parse_position(argv[location] + 1, position))) {
         std::fprintf(stderr, "Usage: szpontedit [--] [file ...] or szpontedit +line[:column] [--] file (numbers start at 1)\n");
         return 2;
     }
     Application app(argc, argv);
     if (!X11Backend::instance().display()) return 1;
     EditorSession session(app);
-    if (!session.start(std::vector<std::string>(argv + file, argv + argc), position)) return 1;
+    if (!session.start(std::vector<std::string>(argv + file, argv + argc), position, selection)) return 1;
     return app.exec();
 }

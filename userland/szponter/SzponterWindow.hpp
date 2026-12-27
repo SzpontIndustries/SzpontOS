@@ -50,6 +50,7 @@ struct FileItem {
     size_t match_line{}, match_column{};
     std::string excerpt{};
     timespec modified{};
+    file_version_t parent{};
 };
 
 class SzponterWindow : public SzpontUI::Window {

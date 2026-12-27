@@ -13,6 +13,7 @@
 #include <set>
 #include <cctype>
 #include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -617,6 +618,8 @@ struct SzponterWindow::OpenJob {
     file_version_t directory{};
     std::string cwd;
     std::vector<FileItem> items;
+    using Document = SzpontDesktop::DocumentLaunch::File;
+    std::map<size_t, Document> targets;
     struct Handler {
         std::vector<App> apps;
         App app;
@@ -663,6 +666,20 @@ struct SzponterWindow::OpenJob {
                 handlers[types[i]].app = Registry::load_entry(item.full_path);
                 continue;
             }
+            // A link's lversion describes the link, not the bytes probed.
+            // Freeze its resolved target before MIME detection and the chooser.
+            if (item.is_symlink) {
+                char path[PATH_MAX];
+                if (realpath(item.full_path.c_str(), path)) {
+                    Document target{path};
+                    auto slash = target.path.rfind('/');
+                    struct stat st{};
+                    if (directory_version(target.path.substr(0, slash ? slash : 1), target.parent) &&
+                        !szpont_lversion(path, &target.version) && !lstat(path, &st) &&
+                        st.st_dev == item.target_device && st.st_ino == item.target_inode)
+                        targets.emplace(i, std::move(target));
+                }
+            }
             auto mime = document_mime(item);
             if (mime.empty()) { fail(i, "Unsupported document"); continue; }
             auto &handler = handlers[mime];
@@ -703,7 +720,8 @@ struct SzponterWindow::OpenJob {
         for (const auto &[key, indices] : groups) {
             const auto &app = handlers.at(types[indices.front()]).app;
             const bool desktop = types[indices.front()] == "desktop";
-            const bool editor = !desktop && app.id == "szpontedit" && app.exec == "/usr/bin/szpontedit -- %F";
+            const auto receiver = desktop ? App::Receiver::External : app.document_receiver();
+            const bool editor = receiver == App::Receiver::Editor;
             size_t limit = desktop ? 1 : app.document_batch_size();
             if (!limit) {
                 for (auto i : indices) fail(i, "Invalid Exec for " + app.name);
@@ -716,7 +734,7 @@ struct SzponterWindow::OpenJob {
                 // large %f selections cannot flood the session in one burst.
                 if (started) usleep(100000);
                 size_t start = pos;
-                std::vector<std::string> paths;
+                std::vector<Document> documents;
                 std::vector<size_t> batch;
                 while (pos < indices.size() && batch.size() < limit) {
                     if (cancelled) return;
@@ -727,7 +745,26 @@ struct SzponterWindow::OpenJob {
                     ++pos;
                     if (types[i].empty()) continue; // Already rejected before an E2BIG retry.
                     if (!present(items[i])) { fail(i, "File changed or unavailable"); continue; }
-                    paths.push_back(items[i].full_path);
+                    const auto &item = items[i];
+                    Document doc{item.full_path, item.version, item.parent};
+                    if (receiver != App::Receiver::External) {
+                        if (item.is_symlink) {
+                            char path[PATH_MAX];
+                            auto target = targets.find(i);
+                            if (target == targets.end() || !realpath(item.full_path.c_str(), path) ||
+                                target->second.path != path) { fail(i, "Link target changed or unavailable"); continue; }
+                            doc = target->second;
+                        }
+                        auto slash = doc.path.rfind('/');
+                        file_version_t now{};
+                        if (!doc.parent.filesystem || !directory_matches(doc.path.substr(0, slash ? slash : 1), doc.parent) ||
+                            szpont_lversion(doc.path.c_str(), &now) || !same_version(doc.version, now)) {
+                            fail(i, "File or folder changed or unavailable");
+                            continue;
+                        }
+                        if (positioned) { doc.line = item.match_line; doc.column = item.match_column; }
+                    }
+                    documents.push_back(std::move(doc));
                     batch.push_back(i);
                     if (positioned) break;
                 }
@@ -738,18 +775,7 @@ struct SzponterWindow::OpenJob {
                 }
                 if (cancelled) return;
                 started = true;
-                const auto &first = items[batch.front()];
-                pid_t pid;
-                if (editor && first.match_line) {
-                    // Only numbers enter the template. XDG expands the path as a
-                    // separate argv element after -- and preserves startup metadata.
-                    App positioned = app;
-                    positioned.exec = "/usr/bin/szpontedit +" + std::to_string(first.match_line) + ":" +
-                                      std::to_string(first.match_column) + " -- %F";
-                    pid = positioned.launch_documents(paths, terminal, cwd);
-                } else {
-                    pid = desktop ? app.launch(terminal, {}, cwd) : app.launch_documents(paths, terminal, cwd);
-                }
+                pid_t pid = desktop ? app.launch(terminal, {}, cwd) : app.launch_documents(documents, terminal, cwd);
                 int error = errno;
                 // A long encoded URI or the combined argv/environment can exceed
                 // execve's byte budget. Only retry a definitively rejected exec.
@@ -1598,6 +1624,7 @@ struct SzponterWindow::Scan {
         entries.push_back({name, full, ftype, eff.st_mode, static_cast<size_t>(eff.st_size),
                           !name.empty() && name.front() == '.', is_sym, broken, id});
         entries.back().modified = eff.st_mtim;
+        entries.back().parent = version;
         if (is_sym && !broken) {
             entries.back().target_device = eff.st_dev;
             entries.back().target_inode = eff.st_ino;

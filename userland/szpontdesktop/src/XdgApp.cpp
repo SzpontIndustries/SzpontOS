@@ -1349,9 +1349,18 @@ const XdgAction *XdgApp::find_action(const std::string &action_id) const {
 static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, const std::vector<std::string> &documents,
                           const std::string &directory, const XdgAction *action,
                           XdgApp::LaunchMode mode = XdgApp::LaunchMode::Inherit,
-                          SzpontUI::X11Startup *startup = nullptr) {
+                          SzpontUI::X11Startup *startup = nullptr,
+                          const std::vector<DocumentLaunch::File> *approved = nullptr) {
     auto args = arguments(app, documents, false, action);
     if (args.empty()) { errno = EINVAL; return -1; }
+    if (approved) {
+        const auto &first = approved->front();
+        if (app.document_receiver() == XdgApp::Receiver::Editor && first.line) {
+            if (approved->size() != 1 || !first.column) { errno = EINVAL; return -1; }
+            args.insert(args.begin() + 1, "+" + std::to_string(first.line) + ":" + std::to_string(first.column));
+        }
+        if (!DocumentLaunch::attach(args, *approved)) return -1;
+    }
     if (!app.try_exec.empty() && !executable(app.try_exec)) { errno = ENOENT; return -1; }
     // A desktop entry's Path is authoritative; callers only provide a fallback.
     const auto &cwd = app.path.empty() ? directory : app.path;
@@ -1382,10 +1391,17 @@ pid_t XdgApp::launch_action(const std::string &action_id, const std::string &ter
 pid_t XdgApp::launch(const std::string &terminal_bin, const std::string &document,
                      const std::string &directory) const {
     if (document.empty()) return launch_entry(*this, terminal_bin, {}, directory, nullptr);
-    return launch_documents({document}, terminal_bin, directory);
+    return launch_entry(*this, terminal_bin, {document}, directory, nullptr);
+}
+
+XdgApp::Receiver XdgApp::document_receiver() const {
+    if (!terminal && id == "szpontedit" && exec == "/usr/bin/szpontedit -- %F") return Receiver::Editor;
+    if (!terminal && id == "szpontview" && exec == "/usr/bin/szpontview %F") return Receiver::Viewer;
+    return Receiver::External;
 }
 
 size_t XdgApp::document_batch_size() const {
+    if (document_receiver() != Receiver::External) return DocumentLaunch::limit;
     bool multiple = false;
     auto args = arguments(*this, {}, true, nullptr, &multiple);
     // SzpontOS ELF_MAX_ARGS includes argv[0] and the terminal wrapper.
@@ -1394,10 +1410,13 @@ size_t XdgApp::document_batch_size() const {
     return multiple ? 128 - fixed : 1;
 }
 
-pid_t XdgApp::launch_documents(const std::vector<std::string> &documents, const std::string &terminal_bin,
+pid_t XdgApp::launch_documents(const std::vector<DocumentLaunch::File> &documents, const std::string &terminal_bin,
                                const std::string &directory, LaunchMode mode) const {
     if (documents.empty()) { errno = EINVAL; return -1; }
-    return launch_entry(*this, terminal_bin, documents, directory, nullptr, mode);
+    std::vector<std::string> paths;
+    for (const auto &document : documents) paths.push_back(document.path);
+    return launch_entry(*this, terminal_bin, paths, directory, nullptr, mode, nullptr,
+                        document_receiver() == Receiver::External ? nullptr : &documents);
 }
 
 static int detach_terminal() {

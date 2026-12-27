@@ -1,4 +1,5 @@
 #pragma once
+#include "DocumentLaunch.hpp"
 
 #include <functional>
 #include <cstdio>
@@ -86,7 +87,9 @@ struct XdgApp {
     // callers can revalidate files and cancel between launches.
     size_t document_batch_size() const;
     enum class LaunchMode { Inherit, Detached };
-    pid_t launch_documents(const std::vector<std::string> &documents,
+    enum class Receiver { External, Editor, Viewer };
+    Receiver document_receiver() const;
+    pid_t launch_documents(const std::vector<DocumentLaunch::File> &documents,
                            const std::string &terminal_bin = default_terminal,
                            const std::string &directory = {}, LaunchMode mode = LaunchMode::Inherit) const;
     static pid_t launch_command(std::vector<std::string> args, const std::string &directory = {},

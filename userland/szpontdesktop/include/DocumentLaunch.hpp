@@ -1,0 +1,98 @@
+#pragma once
+
+#include <cerrno>
+#include <cstdio>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace SzpontDesktop::DocumentLaunch {
+
+struct File {
+    std::string path;
+    file_version_t version{}, parent{};
+    size_t line{}, column{};
+};
+
+// One private argv element, never inherited by child processes. Each LP64
+// token occupies four fixed-width hex words. Stay below ELF_STRING_BYTES.
+inline constexpr std::string_view option = "--szpont-documents";
+inline constexpr std::string_view prefix = "--szpont-documents=1:";
+inline constexpr size_t record_size = 8 * 16;
+inline constexpr size_t limit = (4095 - prefix.size() - 16) / record_size;
+
+inline void append_word(std::string &out, unsigned long value) {
+    for (int shift = 60; shift >= 0; shift -= 4)
+        out += "0123456789abcdef"[(value >> shift) & 15];
+}
+
+// Detect mismatched batches, reordered paths and damaged records. Include
+// argv[0], position and separators, with NUL boundaries as in execve.
+inline unsigned long checksum(unsigned long hash, std::string_view field) {
+    for (unsigned char byte : field) hash = (hash ^ byte) * 1099511628211UL;
+    return hash * 1099511628211UL;
+}
+
+inline bool attach(std::vector<std::string> &args, const std::vector<File> &files) {
+    if (files.size() > limit) { errno = E2BIG; return false; }
+    if (files.empty() || args.size() <= files.size()) { errno = EINVAL; return false; }
+    std::string data(prefix);
+    size_t index = args.size() - files.size();
+    for (const auto &file : files) {
+        if (file.path.empty() || file.path.front() != '/' || file.path != args[index++] ||
+            !file.version.filesystem || !file.parent.filesystem) { errno = EINVAL; return false; }
+        for (auto token : {file.version, file.parent}) {
+            append_word(data, token.filesystem);
+            append_word(data, token.inode);
+            append_word(data, token.generation);
+            append_word(data, token.changes);
+        }
+    }
+    auto hash = checksum(14695981039346656037UL, data);
+    for (const auto &arg : args) hash = checksum(hash, arg);
+    append_word(data, hash);
+    args.insert(args.begin() + 1, std::move(data));
+    return true;
+}
+
+inline bool present(int argc, char **argv) {
+    return argc > 1 && std::string_view(argv[1]).substr(0, option.size()) == option;
+}
+
+// Decode directly into the receiver's ordered FilePicker::OpenFile list.
+template<class Selection>
+bool decode(int argc, char **argv, int first, std::string_view executable, Selection &selection) {
+    if (first < 2 || first >= argc || executable != argv[0]) return false;
+    size_t count = argc - first;
+    std::string_view data(argv[1]);
+    if (count > limit || data.size() != prefix.size() + count * record_size + 16 ||
+        data.substr(0, prefix.size()) != prefix) return false;
+    auto hash = checksum(14695981039346656037UL, data.substr(0, data.size() - 16));
+    for (int i = 0; i < argc; ++i) if (i != 1) hash = checksum(hash, argv[i]);
+    data.remove_prefix(prefix.size());
+    auto word = [&](unsigned long &value) {
+        value = 0;
+        for (char c : data.substr(0, 16)) {
+            auto digit = std::string_view("0123456789abcdef").find(c);
+            if (digit == std::string_view::npos) return false;
+            value = value * 16 + digit;
+        }
+        data.remove_prefix(16);
+        return true;
+    };
+    Selection files;
+    for (int i = first; i < argc; ++i) {
+        if (argv[i][0] != '/') return false;
+        files.push_back({argv[i], {}, {}});
+        for (auto token : {&files.back().version, &files.back().parent}) {
+            if (!word(token->filesystem) || !token->filesystem || !word(token->inode) ||
+                !word(token->generation) || !word(token->changes)) return false;
+        }
+    }
+    unsigned long expected;
+    if (!word(expected) || expected != hash) return false;
+    selection = std::move(files);
+    return true;
+}
+
+} // namespace SzpontDesktop::DocumentLaunch

@@ -383,8 +383,7 @@ void ImageViewerWindow::choose_file() {
     picker_->set_multiple(true);
     picker_->on_paths.connect([this, ticket = worker_->generation.load()](const Collection &files) {
         if (worker_->stopping || ticket != worker_->generation || files.empty()) return;
-        try { open_selection(std::make_shared<const Collection>(files), OpenMode::Selection); }
-        catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory for image collection"); }
+        open_approved(files);
     });
     picker_->show();
 }
@@ -925,24 +924,23 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
         if (doc.png.empty() || doc.png.size() > X11Backend::clipboard_limit) return fail("Invalid PNG size");
         return decode_pixels(job, doc.png);
     }
-    struct stat st{};
-    if (stat(path.c_str(), &st)) return fail("Cannot read image");
-    if (!S_ISREG(st.st_mode)) return fail("Not a regular file");
-    File file(path);
-    Snapshot before, after, named;
-    if (!before.capture(file.fd)) return fail("Cannot read image");
     auto changed = [&] {
         job.conflict = true;
         return fail("Selected image changed");
     };
-    if (doc.collection && !before.matches_choice((*doc.collection)[doc.position])) {
-        if (!before.matches_identity((*doc.collection)[doc.position]))
-            return fail("Selected image or folder was replaced");
-        return changed();
-    }
+    // A replaced selection must stop the collection pass, not silently skip
+    // to the next readable image. resolve_conflict checks identity before reload.
+    const bool approved = doc.collection && has_choice((*doc.collection)[doc.position]);
+    struct stat st{};
+    if (stat(path.c_str(), &st)) return approved ? changed() : fail("Cannot read image");
+    if (!S_ISREG(st.st_mode)) return approved ? changed() : fail("Not a regular file");
+    File file(path);
+    Snapshot before, after, named;
+    if (!before.capture(file.fd)) return approved ? changed() : fail("Cannot read image");
+    if (approved && !before.matches_choice((*doc.collection)[doc.position])) return changed();
     if (doc.require_version && !before.matches(doc.expected)) return changed();
     if (st.st_dev != before.info.st_dev || st.st_ino != before.info.st_ino)
-        return fail("File changed before reading");
+        return approved ? changed() : fail("File changed before reading");
     if (!S_ISREG(before.info.st_mode)) return fail("Not a regular file");
     if (job.thumbnail) {
         if (job.validate && before.matches(doc.expected)) {
@@ -1110,6 +1108,12 @@ void ImageViewerWindow::Worker::render(Job &job) {
             job.surface.scanline(dy)[dx] = Color(p[0] * a / 255, p[1] * a / 255, p[2] * a / 255, a).to_argb();
         }
     }
+}
+
+bool ImageViewerWindow::open_approved(const Collection &files) try {
+    return open_selection(std::make_shared<const Collection>(files), OpenMode::Selection);
+} catch (const std::bad_alloc &) {
+    return fail(current_file_, "Not enough memory for image collection");
 }
 
 bool ImageViewerWindow::open_files(const std::vector<std::string> &paths) try {
