@@ -215,7 +215,9 @@ private:
 
     // Standalone terminal preferences dialog
     std::shared_ptr<SzpontUI::Window> prefs_win_;
-    std::function<bool()> defer_exit_;
+    using ResumeClose = std::function<void()>;
+    std::function<bool(ResumeClose)> defer_exit_;
+    bool waiting_preferences_{};
     int exit_status_{};
 };
 

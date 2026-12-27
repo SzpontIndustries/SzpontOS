@@ -2130,6 +2130,15 @@ void TerminalTabs::attach_tab(Tab tab, bool shell) {
         if (view->closing()) return self->remove_tab(view);
         if (self->reviewed_tab_.lock().get() == view) self->dialog_->dismiss();
         self->sync_window_title();
+        // A naturally exited shell has no further PTY events. Keep its
+        // scrollback available while deciding an outstanding profile save.
+        if (self->tabs_.size() == 1 && self->shell_dirs_.count(view) && self->defer_exit_ &&
+            !self->waiting_preferences_ && !self->closing_window_ && !self->pending_ &&
+            !self->write_ && !self->dialog_->is_visible() && self->restore_dirs_.empty()) {
+            self->waiting_preferences_ = self->defer_exit_([self, view] {
+                if (self->tabs_.size() == 1 && self->tabs_.front().get() == view) self->close_window();
+            });
+        }
     });
     tab->shortcut.connect([owner](KeyEvent &event, bool application) {
         if (auto *self = owner()) self->shortcut(event, application);
@@ -2162,7 +2171,7 @@ void TerminalTabs::attach_tab(Tab tab, bool shell) {
 }
 
 void TerminalTabs::new_window(bool detach) {
-    if (closing_window_ || dialog_->is_visible() || write_ || pending_ ||
+    if (closing_window_ || waiting_preferences_ || dialog_->is_visible() || write_ || pending_ ||
         !restore_dirs_.empty() || tabs_.empty()) return;
     auto tab = tabs_[active_tab_];
     if (tab->closing() || (detach && tab->export_pending())) return;
@@ -2226,8 +2235,12 @@ void TerminalTabs::retire(int status) {
 
 void TerminalTabs::finish_retire() {
     waiting_history_ = false;
-    // Keep the event loop and owner alive until the save has been consumed.
-    if (defer_exit_ && defer_exit_()) return;
+    // Detach and failed launches can leave no tab to review. Supersede
+    // any earlier continuation that still refers to a removed tab.
+    if (defer_exit_ && defer_exit_([this] { finish_retire(); })) {
+        waiting_preferences_ = true;
+        return;
+    }
     workspace_.retire(this, exit_status_);
 }
 
@@ -2251,7 +2264,7 @@ bool TerminalTabs::paste_paths(const std::vector<std::string> &paths) {
 
 void TerminalTabs::request_close(Tab target, const Review &approved, bool committed,
                                  std::optional<uint64_t> close_generation) {
-    if (closing_window_ || dialog_->is_visible() || write_) return;
+    if (closing_window_ || waiting_preferences_ || dialog_->is_visible() || write_) return;
     if (target && (target == pending_ || target->closing() || checking_history_.count(target.get()))) return;
     bool whole_window = !target || std::all_of(tabs_.begin(), tabs_.end(), [&](const Tab &t) {
         return t == target || t->closing();
@@ -2317,10 +2330,22 @@ void TerminalTabs::request_close(Tab target, const Review &approved, bool commit
     }
     // Commit only after every live session has passed the same review.
     if (whole_window && !sessions.empty()) {
+        // Gate PTY shutdown, not just destruction of the empty window. On
+        // resume, recheck activity and ownership before using the review.
+        if (defer_exit_ && defer_exit_([this, target, sessions, current, committed, close_generation] {
+                // A tab opened during the decision wasn't part of this close.
+                for (const auto &tab : tabs_)
+                    if (!tab->closing() && std::find(sessions.begin(), sessions.end(), tab) == sessions.end()) return;
+                if (!target || target->parent() == this) request_close(target, current, committed, close_generation);
+            })) {
+            waiting_preferences_ = true;
+            return;
+        }
         // Re-enter this review after publication: foreground jobs may have
         // changed while the worker or a conflict dialog held the snapshot.
         if (!committed && begin_session_commit(current, close_generation.value_or(0))) return;
         closing_window_ = true;
+        if (prefs_win_) prefs_win_->hide();
         set_window_attention(false);
         pending_.reset();
     }
@@ -2758,21 +2783,28 @@ void TerminalTabs::open_preferences() {
     if (closing_window_) return;
     class PrefsRoot final : public Widget {
     public:
-        PrefsRoot(std::function<void()> close, std::function<bool()> retiring)
-            : Widget("TermPrefs"), close_(close), retiring_(retiring) {
+        explicit PrefsRoot(std::function<void(ResumeClose)> hide)
+            : Widget("TermPrefs"), hide_(std::move(hide)) {
             reload();
             connection_ = TerminalProfiles::instance().changed.connect([this] {
                 if (!job_ && !dialog_->is_visible() && error_.empty() && controls_.draft() == saved_) reload();
             });
-            reload_btn_->on_click.connect([this] { if (!timer_) reload(); });
-            cancel_btn_->on_click.connect(close);
+            reload_btn_->on_click.connect([this] { if (!timer_ && !resume_) reload(); });
+            cancel_btn_->on_click.connect([this] { hide_panel(); });
+            dialog_->on_dismissed.connect([this] {
+                if (!resume_) return;
+                // DialogPanel dismisses before dispatching either action.
+                // Only Cancel/Escape leaves no worker or next decision.
+                Application::instance()->set_timeout(0, [weak = weak_from_this()] {
+                    auto self = std::dynamic_pointer_cast<PrefsRoot>(weak.lock());
+                    if (self && self->resume_ && !self->timer_ && !self->dialog_->is_visible())
+                        self->hide_panel();
+                });
+            });
             save_btn_->set_style(ButtonStyle::Primary);
             save_btn_->on_click.connect([this] {
                 if (timer_ || dialog_->is_visible()) return;
-                if (!job_ || (!job_->merge.awaiting_confirmation() && !(job_->draft == controls_.draft())))
-                    job_ = std::make_unique<PreferenceSave>(controls_.draft(), saved_);
-                if (job_->merge.conflicted()) return resolve();
-                save();
+                retry();
             });
             for (const auto &row : controls_.rows()) add_child(row.control);
             add_child(reload_btn_);
@@ -2791,31 +2823,70 @@ void TerminalTabs::open_preferences() {
             }
         }
 
-        bool defer_exit() {
+        bool defer_exit(ResumeClose resume) {
             if (!job_) return false;
-            if (!timer_ && job_->merge.awaiting_confirmation()) return false;
-            if (!timer_) {
-                set_busy(false);
-                window()->show();
-                opened();
-            }
+            if (!resume_) dialog_->dismiss();
+            resume_ = std::move(resume);
+            set_busy(timer_ != 0);
+            window()->show();
+            if (!timer_) decide();
             return true;
         }
 
-        bool busy() const { return timer_ != 0; }
+        void hide_panel() {
+            resume_ = {};
+            dialog_->dismiss();
+            set_busy(timer_ != 0);
+            hide_({});
+        }
+
+        void window_close() {
+            // Logout can send WM_DELETE_WINDOW to both windows, in either
+            // order. It is not consent to abandon a pending publication.
+            if (!resume_) hide_panel();
+        }
+
         void opened() {
             if (!job_) reload();
             if (!timer_ && job_ && job_->merge.conflicted() && !dialog_->is_visible()) resolve();
         }
 
     private:
+        void retry() {
+            // A failed pre-publication save can still be edited. Never
+            // replace a recorded publication with the controls' snapshot.
+            if (!job_ || (!job_->merge.awaiting_confirmation() && !(job_->draft == controls_.draft())))
+                job_ = std::make_unique<PreferenceSave>(controls_.draft(), saved_);
+            if (job_->merge.conflicted()) return resolve();
+            save();
+        }
+
+        void complete() {
+            job_.reset();
+            auto resume = std::move(resume_);
+            resume_ = {};
+            set_busy(false);
+            hide_(std::move(resume));
+        }
+
+        void decide() {
+            if (dialog_->is_visible()) return;
+            bool conflict = job_->merge.conflicted();
+            const char *title = conflict ? "Conflicting terminal preferences" :
+                job_->result == ProfileSave::PublishedUnsynced ? "Profile sync not confirmed" :
+                job_->merge.awaiting_confirmation() || job_->result == ProfileSave::Indeterminate ?
+                    "Profile publication not confirmed" : "Preferences not saved";
+            dialog_->present(title, error_ + "\nExiting now may lose changes. Cancel to stay.",
+                conflict ? "Review" : "Retry", [this] { retry(); }, "Exit anyway", [this] { complete(); });
+        }
+
         void set_busy(bool busy) {
             bool pending = !busy && job_ && job_->merge.awaiting_confirmation();
             for (const auto &row : controls_.rows()) row.control->set_enabled(loaded_ && !busy && !pending);
-            reload_btn_->set_enabled(!busy);
+            reload_btn_->set_enabled(!busy && !resume_);
             save_btn_->set_enabled(loaded_ && !busy);
             save_btn_->set_text(pending ? (job_->merge.conflicted() ? "Review" : "Retry") : "Save");
-            cancel_btn_->set_text(busy ? "Hide" : retiring_() ? "Close" : job_ ? "Hide" : "Cancel");
+            cancel_btn_->set_text(resume_ ? "Stay open" : job_ ? "Hide" : "Cancel");
             if (busy) cancel_btn_->set_focus();
             update();
         }
@@ -2829,6 +2900,7 @@ void TerminalTabs::open_preferences() {
                 }, job_.get())) {
                 error_ = "Could not start save worker. Retry saving.";
                 set_busy(false);
+                if (resume_) decide();
                 return;
             }
             error_.clear();
@@ -2860,10 +2932,9 @@ void TerminalTabs::open_preferences() {
             error_ = std::move(job_->error);
             if (result == ProfileSave::Indeterminate && error_.empty())
                 error_ = "Save unconfirmed. Retry to check the profile or reload from disk.";
-            if (result == ProfileSave::Saved) job_.reset();
+            if (result == ProfileSave::Saved) return complete();
             set_busy(false);
-            if (result == ProfileSave::Saved) return close_();
-            if (retiring_()) window()->show();
+            if (resume_) return decide();
             if (window()->is_visible() && job_->merge.conflicted()) resolve();
         }
 
@@ -2939,8 +3010,8 @@ void TerminalTabs::open_preferences() {
         TimerId timer_{};
         bool loaded_{};
         ConnectionId connection_{};
-        std::function<void()> close_;
-        std::function<bool()> retiring_;
+        std::function<void(ResumeClose)> hide_;
+        ResumeClose resume_;
         std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
         std::string error_;
         std::shared_ptr<Button> reload_btn_{std::make_shared<Button>("Reload")};
@@ -2957,21 +3028,25 @@ void TerminalTabs::open_preferences() {
     }
     prefs_win_ = std::make_shared<Window>(Size{ui_px(540), ui_px(520)}, "SzponTerm Preferences");
     prefs_win_->set_app_id("szponterm");
-    auto hide = [weak = weak_from_this()] {
+    auto root = std::make_shared<PrefsRoot>([weak = weak_from_this()](ResumeClose resume) {
         auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
         if (!self) return;
         self->prefs_win_->hide();
-        auto *root = static_cast<PrefsRoot *>(self->prefs_win_->root_widget());
-        if (self->retired_ && !self->waiting_history_ && !root->busy())
-            self->workspace_.retire(self.get(), self->exit_status_);
-        else self->update();
-    };
-    prefs_win_->set_close_guard([hide] { hide(); return false; });
-    auto root = std::make_shared<PrefsRoot>(hide, [weak = weak_from_this()] {
-        auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
-        return self && self->retired_;
+        self->update();
+        if (!self->waiting_preferences_) return;
+        self->waiting_preferences_ = false;
+        if (resume) return resume();
+        if (self->retired_) {
+            self->retired_ = self->closing_window_ = false;
+            self->add_tab();
+        } else if (self->tabs_.size() == 1 && self->tabs_.front()->finished() &&
+                   self->shell_dirs_.count(self->tabs_.front().get())) {
+            // Keep the exited shell's output and give the user a live PTY.
+            self->add_tab();
+        }
     });
-    defer_exit_ = [root] { return root->defer_exit(); };
+    prefs_win_->set_close_guard([root] { root->window_close(); return false; });
+    defer_exit_ = [root](ResumeClose resume) { return root->defer_exit(std::move(resume)); };
     prefs_win_->set_root_widget(root);
     prefs_win_->show();
 }
