@@ -816,6 +816,46 @@ Result publish_copy(Progress &progress, const std::string &src, const std::strin
     return r;
 }
 
+// The guarded rename checks the source, destination parent and epoch under
+// the filesystem lock. Ext2 can still fail writing parent inodes after the
+// old name is gone, and a successful rename is not a device flush.
+Result publish_move(Progress &progress, const std::string &src, const std::string &dst,
+                    const Transfer &expected, const Source &from, const Tree &tree) {
+    for (int pass = 0; pass < 8; ++pass) {
+        progress.phase = Phase::Verifying;
+        auto epoch = szpont_tree_epoch();
+        Source current;
+        auto r = pin_parent(src, current, from.version);
+        if (r.ok) r = check(parent_of(dst), expected.directory);
+        if (r.ok) r = validate(progress, tree, src, false);
+        if (!r.ok) return r;
+        if (!progress.commit()) return cancelled();
+        progress.phase = Phase::Publishing;
+        if (!szpont_publish_tree(src.c_str(), dst.c_str(), &expected.source, &expected.directory, epoch)) {
+            r.published = true;
+            return r;
+        }
+        const int error = errno;
+        r = fail(error, "move source");
+        if (!r.conflict) {
+            // Never replay an interrupted rename without accounting for a
+            // possible commit. Check both names under the pinned parents.
+            file_version_t actual{};
+            int rc = retry([&] { return szpont_lversion(src.c_str(), &actual); });
+            if (rc && errno == ENOENT) {
+                r.published = check(dst, expected.source).ok &&
+                              pin_parent(src, current, from.version).ok &&
+                              pin_parent(dst, current, expected.directory).ok;
+                return r;
+            }
+            if (error != EINTR || rc || !same(actual, expected.source)) return r;
+        } else if (error != EAGAIN || epoch == szpont_tree_epoch()) return r;
+        progress.gate = Gate::Open;
+        if (progress.stop) return cancelled();
+    }
+    return fail(EAGAIN, "move interrupted by filesystem changes");
+}
+
 Result transfer(Progress &progress, const std::string &src, const std::string &dst, const Transfer &expected,
                 const Receipt *undo = nullptr) {
     if (!fits(src) || !fits(dst)) return fail(ENAMETOOLONG, "invalid path");
@@ -832,36 +872,37 @@ Result transfer(Progress &progress, const std::string &src, const std::string &d
             if (!r.ok) return r;
             if (!same(snapshot_tree.front().source, expected.source)) return fail(EAGAIN, "source replaced");
         }
-        const auto &tree = undo ? undo->tree : snapshot_tree;
-        for (int pass = 0; pass < 8; ++pass) {
-            progress.phase = Phase::Verifying;
-            auto epoch = szpont_tree_epoch();
-            Source current;
-            r = pin_parent(src, current, from.version);
-            if (r.ok) r = check(parent_of(dst), expected.directory);
-            if (r.ok) r = validate(progress, tree, src, false);
-            if (!r.ok) return r;
-            if (!progress.commit()) return cancelled();
-            progress.phase = Phase::Publishing;
-            if (!szpont_publish_tree(src.c_str(), dst.c_str(), &expected.source, &expected.directory, epoch)) {
-                r.published = true;
-            } else {
-                int error = errno;
-                if (error == EINTR || (error == EAGAIN && epoch != szpont_tree_epoch())) {
-                    progress.gate = Gate::Open;
-                    if (progress.stop) return cancelled();
-                    continue;
-                }
-                r = fail(error, "move source");
-                file_version_t actual{};
-                r.published = !r.conflict && !szpont_lversion(dst.c_str(), &actual) && same(actual, expected.source)
-                              && szpont_lversion(src.c_str(), &actual) && errno == ENOENT;
-            }
-            if (r.published && !undo) progress.journal.push_back(std::make_shared<Receipt>(Receipt{
-                dst, src, expected.directory, from.version, std::move(snapshot_tree)}));
-            return r;
+        const auto to = parent_of(dst);
+        constexpr int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+        int destination = retry([&] { return open(to.c_str(), flags); });
+        if (destination < 0) return fail(errno, "open destination directory");
+        r = check(to, expected.directory, destination);
+        int source = -1;
+        if (r.ok && !same_object(from.version, expected.directory)) {
+            source = retry([&] { return open(from.path.c_str(), flags); });
+            r = source < 0 ? fail(errno, "open source directory") : check(from.path, from.version, source);
         }
-        return fail(EAGAIN, "move interrupted by filesystem changes");
+        if (r.ok) r = publish_move(progress, src, dst, expected, from, undo ? undo->tree : snapshot_tree);
+
+        // Flush both descriptors even after a late publication error or a
+        // failed first fsync. Never resolve either directory again for sync.
+        auto sync = ok();
+        if (r.published) {
+            progress.phase = Phase::Syncing;
+            flush(destination, sync);
+            if (source >= 0 && retry([&] { return fsync(source); }) && sync.ok)
+                sync = fail(errno, "sync source directory");
+        }
+        finish(destination, sync);
+        if (source >= 0) finish(source, sync);
+        if (!r.published) return r;
+        if (r.ok && !sync.ok) r = std::move(sync);
+        r.published = true;
+        r.sync_failed = !r.ok;
+        r.conflict = false;
+        if (!undo) progress.journal.push_back(std::make_shared<Receipt>(Receipt{
+            dst, src, expected.directory, from.version, std::move(snapshot_tree)}));
+        return r;
     }
     return publish_copy(progress, src, dst, expected, nullptr, undo);
 }
@@ -1985,7 +2026,7 @@ Result undo_one(Progress &p, Receipt &item) {
 
 Result undo_group(Progress &p, const Receipts &items) {
     Result summary = ok();
-    size_t done = 0;
+    size_t done = 0, uncertain = 0;
     for (auto it = items.rbegin(); it != items.rend(); ++it) {
         p.gate = Gate::Open;
         if (p.stop) {
@@ -1998,13 +2039,16 @@ Result undo_group(Progress &p, const Receipts &items) {
         auto r = undo_one(p, **it);
         summary.published |= r.published || r.partial;
         summary.cleanup_failed |= r.cleanup_failed;
+        summary.sync_failed |= r.sync_failed;
         if (r.ok) { ++done; continue; }
         if (!r.published) summary.receipts.push_back(*it);
+        else if (r.sync_failed && !r.source_retained && !r.partial) ++uncertain;
         summary.error = r.error;
         summary.conflict |= r.conflict;
         std::string state = r.conflict ? "Conflict: " : r.partial ? "Partially removed: " : "";
         if (r.published) state = r.source_retained ? "Restored; destination retained: " :
-                                 r.partial ? "Restored; destination partly removed: " : "Applied with errors: ";
+                                 r.partial ? "Restored; destination partly removed: " :
+                                 r.sync_failed ? "Undone; durability uncertain: " : "Applied with errors: ";
         summary.report.push_back(state + ((*it)->published.empty() ? (*it)->original : (*it)->published) + ": " + r.detail);
         if (r.cleanup_failed || r.error == ENOSPC) {
             summary.receipts.insert(summary.receipts.end(), it + 1, items.rend());
@@ -2016,7 +2060,8 @@ Result undo_group(Progress &p, const Receipts &items) {
     summary.partial = summary.published && !summary.ok;
     if (!summary.ok && p.stop && !summary.error) summary.error = ECANCELED;
     summary.detail = std::string(p.stop && !summary.ok ? "Cancelled. " : "") + "Undone " +
-        std::to_string(done) + "/" + std::to_string(items.size());
+        std::to_string(done + uncertain) + "/" + std::to_string(items.size());
+    if (uncertain) summary.detail += "; durability uncertain: " + std::to_string(uncertain);
     if (!summary.receipts.empty()) summary.detail += "; remaining: " + std::to_string(summary.receipts.size());
     return summary;
 }
@@ -2029,7 +2074,7 @@ Result transfer_group(Progress &p, Request &request) {
     const bool moving = request.operation == Operation::Move;
     const bool duplicating = request.operation == Operation::Duplicate;
     const auto prefix = request.destination == "/" ? "/" : request.destination + "/";
-    size_t done = 0, skipped = 0, failed = 0;
+    size_t done = 0, skipped = 0, failed = 0, uncertain = 0;
     for (const auto &source : request.sources) {
         // Commit protects only this item. A stop during publication must still
         // prevent the next item from starting, including after cleanup.
@@ -2071,8 +2116,9 @@ Result transfer_group(Progress &p, Request &request) {
             continue;
         }
         if (p.stop && !r.published && !r.cleanup_failed) break;
-        ++failed;
-        summary.report.push_back(source.path + (duplicating && r.published ? " → " + prefix + r.published_name : "") +
+        if (r.published && r.sync_failed && !r.source_retained && !r.partial) ++uncertain;
+        else ++failed;
+        summary.report.push_back(source.path + (r.published ? " → " + prefix + r.published_name : "") +
             ": " + (r.partial ? "published, source partly removed; " :
             r.sync_failed && r.source_retained ? "published, sync failed, source retained; " :
             r.source_retained ? "published, source retained; " : r.published ? "published, durability uncertain; " :
@@ -2083,14 +2129,15 @@ Result transfer_group(Progress &p, Request &request) {
     }
     summary.ok = done == request.sources.size();
     if (summary.ok) summary.report.clear();
-    else if (auto remaining = request.sources.size() - done - skipped - failed)
+    else if (auto remaining = request.sources.size() - done - skipped - failed - uncertain)
         summary.report.push_back("Not processed: " + std::to_string(remaining));
     summary.partial = summary.published && !summary.ok;
     if (!summary.ok && p.stop && !summary.error) summary.error = ECANCELED;
     summary.detail = std::string(p.stop && !summary.ok ? "Cancelled. " : "") +
         (duplicating ? "Duplicated " : moving ? "Moved " : "Copied ") +
-        std::to_string(done) + "/" + std::to_string(request.sources.size()) + ", skipped " + std::to_string(skipped) +
+        std::to_string(done + uncertain) + "/" + std::to_string(request.sources.size()) + ", skipped " + std::to_string(skipped) +
         ", failed " + std::to_string(failed);
+    if (uncertain) summary.detail += ", durability uncertain " + std::to_string(uncertain);
     return summary;
 }
 
