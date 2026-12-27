@@ -11,6 +11,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "tail_encoding.h"
+
 #define BLOCK_SIZE 16384
 
 struct input {
@@ -18,10 +20,12 @@ struct input {
     int fd;
     uint64_t skip;
     bool following;
+    struct decoder decoder;
 };
 
 static uint64_t count = 10;
 static bool bytes, from_start, headers;
+static Encoding encoding = RAW;
 static enum { ONCE, DESCRIPTOR, NAME } follow;
 static const struct input *last_output;
 
@@ -81,21 +85,44 @@ static off_t seek(int fd, off_t offset, int whence) {
     return pos;
 }
 
+/* Allow up to three UTF-8 bytes per source byte, including the retained prefix.
+ * A signature or short prefix alone is not EOF, so keep reading until output. */
+#define MIN_DECODE_SPACE 12
+static ssize_t read_input(struct input *in, char *out, size_t space) {
+    struct decoder *d = &in->decoder;
+    if (d->encoding == RAW) return read_block(in->fd, out, space);
+    unsigned char raw[BLOCK_SIZE / 3];
+    for (;;) {
+        memcpy(raw, d->pending, d->retained);
+        ssize_t n = read_block(in->fd, (char *)raw + d->retained, space / 3 - d->retained);
+        if (n < 0) return -1;
+        if (!n) {
+            if (!d->retained || in->following) return 0;
+            errno = EILSEQ;
+            return -1;
+        }
+        int used = decode_block(d, raw, d->retained + (size_t)n, out);
+        if (used < 0) errno = EILSEQ;
+        if (used) return used;
+    }
+}
+
 static bool copy_input(struct input *in) {
-    char buf[BLOCK_SIZE];
+    char data[BLOCK_SIZE];
     ssize_t n;
-    while ((n = read_block(in->fd, buf, sizeof(buf))) > 0) {
+    while ((n = read_input(in, data, sizeof(data))) > 0) {
+        size_t data_len = (size_t)n;
         size_t start = 0;
         if (bytes) {
-            start = in->skip < (size_t)n ? in->skip : (size_t)n;
+            start = in->skip < data_len ? in->skip : data_len;
             in->skip -= start;
         } else {
-            while (in->skip && start < (size_t)n)
-                if (buf[start++] == '\n') in->skip--;
+            while (in->skip && start < data_len)
+                if (data[start++] == '\n') in->skip--;
         }
-        if (start < (size_t)n) {
+        if (start < data_len) {
             header(in);
-            write_all(buf + start, n - start);
+            write_all(data + start, data_len - start);
         }
     }
     return n == 0;
@@ -140,12 +167,13 @@ struct block {
 };
 
 /* Keep only the live suffix. Pack short pipe reads into the same block. */
-static bool stream_suffix(int fd) {
+static bool stream_suffix(struct input *in) {
     struct block *first = NULL, *last = NULL;
     uint64_t units = 0;
     int error = 0;
-    while (count) {
-        if (!last || last->end == BLOCK_SIZE) {
+    /* With -n0, consume the BOM and preserve any partial scalar for follow. */
+    while (count || (encoding != RAW && in->following)) {
+        if (!last || BLOCK_SIZE - last->end < (encoding == RAW ? 1 : MIN_DECODE_SPACE)) {
             struct block *b = malloc(sizeof(*b));
             if (!b) {
                 error = ENOMEM;
@@ -158,11 +186,12 @@ static bool stream_suffix(int fd) {
             last = b;
         }
         char *p = last->data + last->end;
-        ssize_t n = read_block(fd, p, BLOCK_SIZE - last->end);
+        ssize_t n = read_input(in, p, BLOCK_SIZE - last->end);
         if (n <= 0) {
             if (n < 0) error = errno;
             break;
         }
+        if (!count) continue;
         last->end += n;
         if (bytes) units += n;
         else {
@@ -223,6 +252,7 @@ static bool initial(struct input *in) {
     /* SzpontOS also accepts SEEK_CUR on pipes. Check the type first. */
     off_t pos = S_ISREG(st.st_mode) ? seek(in->fd, 0, SEEK_CUR) : -1;
     in->following = follow && pos >= 0;
+    in->decoder.encoding = encoding;
     if (from_start) {
         in->skip = count ? count - 1 : 0;
         if (bytes && pos >= 0 && st.st_size > pos) {
@@ -233,7 +263,7 @@ static bool initial(struct input *in) {
         }
     } else {
         /* Some virtual files report size zero but still supply data. */
-        if (pos < 0 || !st.st_size) return stream_suffix(in->fd);
+        if (encoding != RAW || pos < 0 || !st.st_size) return stream_suffix(in);
         if (!seek_suffix(in->fd, pos, st.st_size)) return false;
     }
     return copy_input(in);
@@ -248,6 +278,7 @@ static bool refresh(struct input *in) {
         if (current.st_size < pos) {
             if (seek(in->fd, 0, SEEK_SET) < 0) return false;
             in->skip = 0;
+            in->decoder = (struct decoder){.encoding = encoding};
         }
         if (current.st_size != pos && !copy_input(in)) return false;
     }
@@ -268,6 +299,7 @@ static bool refresh(struct input *in) {
     if (in->fd >= 0) close(in->fd);
     in->fd = fd;
     in->skip = 0;
+    in->decoder = (struct decoder){.encoding = encoding};
     return copy_input(in);
 }
 
@@ -304,6 +336,14 @@ static int wait_for_change(int events) {
     return -1;
 }
 
+static const char usage[] =
+    "Usage: tail [-f | -F] [-n COUNT | -c COUNT] [--encoding=NAME] [--] [FILE ...]\n"
+    "  -f follows the descriptor; -F follows the file name.\n"
+    "  --encoding=NAME  Decode to UTF-8 and strip the initial BOM per document.\n"
+    "    auto (UTF BOM, otherwise UTF-8), UTF-8, UTF-16LE, UTF-16BE,\n"
+    "    Windows-1250 (cp1250), ISO-8859-2 (latin2).\n"
+    "  Input is raw by default. -c is incompatible with --encoding.\n";
+
 int main(int argc, char **argv) {
     int i = 1;
     for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
@@ -311,13 +351,25 @@ int main(int argc, char **argv) {
             i++;
             break;
         }
+        if (!strcmp(argv[i], "--help")) {
+            write_all(usage, sizeof(usage) - 1);
+            return 0;
+        }
+        if (!strncmp(argv[i], "--encoding=", 11) || !strcmp(argv[i], "--encoding")) {
+            const char *name = argv[i][10] ? argv[i] + 11 : (i + 1 < argc ? argv[++i] : NULL);
+            if (!name || !parse_encoding(name, &encoding)) {
+                fprintf(stderr, "tail: invalid --encoding: %s\n", name ? name : "missing argument");
+                return 1;
+            }
+            continue;
+        }
         for (const char *p = argv[i] + 1; *p; p++) {
             if (*p == 'f' || *p == 'F') {
                 follow = *p == 'F' ? NAME : DESCRIPTOR;
                 continue;
             }
             if (*p != 'n' && *p != 'c') {
-                fprintf(stderr, "Usage: tail [-f | -F] [-n COUNT | -c COUNT] [--] [FILE ...]\n");
+                fputs(usage, stderr);
                 return 1;
             }
             bytes = *p == 'c';
@@ -328,6 +380,11 @@ int main(int argc, char **argv) {
             }
             break;
         }
+    }
+
+    if (encoding != RAW && bytes) {
+        fprintf(stderr, "tail: -c cannot be combined with --encoding\n");
+        return 1;
     }
 
     signal(SIGPIPE, SIG_IGN);
