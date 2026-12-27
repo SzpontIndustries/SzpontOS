@@ -6,6 +6,7 @@
 #include <clocale>
 #include <set>
 #include <tuple>
+#include <new>
 #include <X11/keysym.h>
 #include <X11/Xlib.h>
 #include <X11/XKBlib.h>
@@ -25,6 +26,125 @@
 extern "C" unsigned int KeySymToUcs4(KeySym);
 
 namespace SzpontUI {
+
+// Xlib's error handler is process-wide. Chain unrelated errors (including
+// other displays) and only record failures here: never call Xlib recursively.
+struct ShmRequest {
+    ShmRequest() = default;
+    ShmRequest(const ShmRequest &) = delete;
+    ShmRequest &operator=(const ShmRequest &) = delete;
+    ~ShmRequest() { finish(); }
+
+    Display *display{};
+    int opcode{};
+    unsigned long serial{};
+    bool failed{};
+    ShmRequest *next{};
+    static inline ShmRequest *pending{};
+    static inline XErrorHandler previous{};
+
+    static int error(Display *dpy, XErrorEvent *event) {
+        for (auto *r = pending; r; r = r->next) {
+            if (r->display == dpy && r->opcode == event->request_code && r->serial == event->serial) {
+                r->failed = true;
+                return 0;
+            }
+        }
+        return previous(dpy, event);
+    }
+
+    void begin(Display *dpy, int major) {
+        if (!pending) previous = XSetErrorHandler(error);
+        display = dpy;
+        opcode = major;
+        serial = NextRequest(dpy);
+        failed = false;
+        next = pending;
+        pending = this;
+    }
+
+    void finish() {
+        if (!display) return;
+        auto **link = &pending;
+        while (*link != this) link = &(*link)->next;
+        *link = next;
+        display = nullptr;
+        if (!pending) {
+            auto current = XSetErrorHandler(previous);
+            if (current != error) XSetErrorHandler(current);
+        }
+    }
+};
+
+struct X11WindowData::Presentation {
+    using Clock = std::chrono::steady_clock;
+    static constexpr auto timeout = std::chrono::milliseconds(500);
+    Display *display;
+    int opcode;
+    Size size;
+    Rect deferred{};
+    struct Buffer {
+        XImage *image{};
+        XShmSegmentInfo info{};
+        bool attached{};
+        bool remove_id{};
+        ShmRequest request;
+        Clock::time_point deadline{};
+    } buffers[2]{};
+
+    bool attach(int screen) {
+        for (auto &b : buffers) {
+            b.image = XShmCreateImage(display, DefaultVisual(display, screen), DefaultDepth(display, screen),
+                                      ZPixmap, nullptr, &b.info, size.width, size.height);
+            if (!b.image || b.image->bits_per_pixel != 32 || b.image->byte_order != LSBFirst ||
+                b.image->bytes_per_line < size.width * 4)
+                return false;
+            size_t bytes = size_t(b.image->bytes_per_line) * size.height;
+            b.info.shmid = shmget(IPC_PRIVATE, bytes, IPC_CREAT | 0600);
+            if (b.info.shmid < 0) return false;
+            b.remove_id = true;
+            auto *addr = static_cast<char *>(shmat(b.info.shmid, nullptr, 0));
+            if (addr == reinterpret_cast<char *>(-1)) return false;
+            b.image->data = b.info.shmaddr = addr;
+            b.info.readOnly = True;
+            b.request.begin(display, opcode);
+            bool sent = XShmAttach(display, &b.info);
+            XSync(display, False);
+            b.request.finish();
+            b.attached = sent && !b.request.failed;
+            if (!b.attached || shmctl(b.info.shmid, IPC_RMID, nullptr) < 0) return false;
+            b.remove_id = false;
+        }
+        return true;
+    }
+
+    ~Presentation() {
+        // Detaches are ordered after all puts. Keep their error traps and
+        // mappings alive through the fence, even if a completion was lost.
+        ShmRequest detach[2];
+        int count = 0;
+        for (auto &b : buffers) {
+            if (!b.attached) continue;
+            detach[count++].begin(display, opcode);
+            XShmDetach(display, &b.info);
+        }
+        if (count) XSync(display, False);
+        for (auto &b : buffers) {
+            if (b.image) {
+                b.image->data = nullptr;
+                XDestroyImage(b.image);
+            }
+            if (b.info.shmaddr) shmdt(b.info.shmaddr);
+            if (b.remove_id) shmctl(b.info.shmid, IPC_RMID, nullptr);
+        }
+    }
+
+    bool expired(Clock::time_point now) const {
+        for (auto &b : buffers)
+            if (b.request.display && (b.request.failed || now >= b.deadline)) return true;
+        return false;
+    }
+};
 
 X11Backend &X11Backend::instance() {
     static X11Backend instance;
@@ -135,9 +255,11 @@ bool X11Backend::initialize() {
     XSetLocaleModifiers("");
     input_method_ = XOpenIM(dpy_, nullptr, nullptr, nullptr);
 
-    has_shm_ = (XShmQueryExtension(dpy_) == True);
+    int shm_base;
+    has_shm_ = XShmQueryExtension(dpy_) && XQueryExtension(dpy_, "MIT-SHM", &shm_opcode_, &shm_base, &error);
+    shm_event_ = has_shm_ ? shm_base + ShmCompletion : -1;
     if (has_shm_) {
-        printf("[SzpontUI] MIT-SHM extension is active: using zero-copy shared memory backend.\n");
+        printf("[SzpontUI] MIT-SHM extension available.\n");
     } else {
         printf("[SzpontUI] MIT-SHM extension not available: falling back to standard XPutImage.\n");
     }
@@ -253,28 +375,7 @@ void X11Backend::destroy_window(void *handle) {
     for (const auto &key : sends) stop_send(key);
 
 
-    if (data->use_shm) {
-        auto *shminfo = reinterpret_cast<XShmSegmentInfo*>(data->shm_info);
-        if (shminfo) {
-            XShmDetach(dpy_, shminfo);
-            delete shminfo;
-            data->shm_info = nullptr;
-        }
-        if (data->ximage) {
-            XDestroyImage(data->ximage);
-            data->ximage = nullptr;
-        }
-        if (data->shmaddr) {
-            shmdt(data->shmaddr);
-            data->shmaddr = nullptr;
-        }
-        data->use_shm = false;
-    } else if (data->ximage) {
-        data->ximage->data = nullptr;
-        XDestroyImage(data->ximage);
-        data->ximage = nullptr;
-    }
-
+    data->presentation.reset();
     windows_.erase(data->x_win);
     if (data->gc) XFreeGC(dpy_, data->gc);
     XDestroyWindow(dpy_, data->x_win);
@@ -293,27 +394,8 @@ void X11Backend::resize_window(void *handle, Size size) {
     auto data = static_cast<X11WindowData*>(handle);
     if (!data || !dpy_) return;
 
-    if (data->use_shm) {
-        auto *shminfo = reinterpret_cast<XShmSegmentInfo*>(data->shm_info);
-        if (shminfo) {
-            XShmDetach(dpy_, shminfo);
-            delete shminfo;
-            data->shm_info = nullptr;
-        }
-        if (data->ximage) {
-            XDestroyImage(data->ximage);
-            data->ximage = nullptr;
-        }
-        if (data->shmaddr) {
-            shmdt(data->shmaddr);
-            data->shmaddr = nullptr;
-        }
-        data->use_shm = false;
-    } else if (data->ximage) {
-        data->ximage->data = nullptr;
-        XDestroyImage(data->ximage);
-        data->ximage = nullptr;
-    }
+    data->presentation.reset();
+    data->resize_pending = true;
     data->size = size;
     XResizeWindow(dpy_, data->x_win, size.width, size.height);
 }
@@ -449,6 +531,7 @@ void X11Backend::hide_window(void *handle) {
     if (!data || !dpy_) return;
     if (primary_offer_.publisher == data->x_win) release_selection(XA_PRIMARY);
     XUnmapWindow(dpy_, data->x_win);
+    data->presentation.reset();
     XFlush(dpy_);
     cancel_window_pastes(data->x_win);
 }
@@ -464,123 +547,71 @@ void X11Backend::present(void *handle, const BitmapSurface &surface, const Rect 
     auto data = static_cast<X11WindowData*>(handle);
     if (!data || !dpy_ || dirty_rect.is_empty()) return;
 
-    if (!data->ximage || data->ximage->width != surface.width() || data->ximage->height != surface.height()) {
-        if (data->use_shm) {
-            auto *shminfo = reinterpret_cast<XShmSegmentInfo*>(data->shm_info);
-            if (shminfo) {
-                XShmDetach(dpy_, shminfo);
-                delete shminfo;
-                data->shm_info = nullptr;
-            }
-            if (data->ximage) {
-                XDestroyImage(data->ximage);
-                data->ximage = nullptr;
-            }
-            if (data->shmaddr) {
-                shmdt(data->shmaddr);
-                data->shmaddr = nullptr;
-            }
-            data->use_shm = false;
-        } else if (data->ximage) {
-            data->ximage->data = nullptr;
-            XDestroyImage(data->ximage);
-            data->ximage = nullptr;
-        }
-
-        Visual *visual = DefaultVisual(dpy_, screen_);
-        int depth = DefaultDepth(dpy_, screen_);
-
-        if (has_shm_) {
-            auto *shminfo = new XShmSegmentInfo();
-            memset(shminfo, 0, sizeof(*shminfo));
-            data->ximage = XShmCreateImage(
-                dpy_, visual, depth, ZPixmap,
-                nullptr, shminfo,
-                surface.width(), surface.height()
-            );
-            if (data->ximage) {
-                size_t shm_size = (size_t)data->ximage->bytes_per_line * data->ximage->height;
-                int shmid = shmget(IPC_PRIVATE, shm_size, IPC_CREAT | 0777);
-                if (shmid >= 0) {
-                    char *addr = static_cast<char*>(shmat(shmid, nullptr, 0));
-                    if (addr != (char*)-1) {
-                        shminfo->shmid = shmid;
-                        shminfo->shmaddr = addr;
-                        shminfo->readOnly = False;
-                        data->ximage->data = addr;
-                        if (XShmAttach(dpy_, shminfo)) {
-                            shmctl(shmid, IPC_RMID, nullptr);
-                            data->use_shm = true;
-                            data->shm_info = shminfo;
-                            data->shmaddr = addr;
-                            printf("[SzpontUI] Aktywacja akceleracji MIT-SHM dla okna %dx%d (zero-copy X11 presentation)\n",
-                                   surface.width(), surface.height());
-                            fflush(stdout);
-                        } else {
-                            shmdt(addr);
-                            shmctl(shmid, IPC_RMID, nullptr);
-                        }
-                    } else {
-                        shmctl(shmid, IPC_RMID, nullptr);
-                    }
-                }
-                if (!data->use_shm) {
-                    XDestroyImage(data->ximage);
-                    data->ximage = nullptr;
-                    delete shminfo;
-                    data->shm_info = nullptr;
-                }
-            } else {
-                delete shminfo;
-                data->shm_info = nullptr;
-            }
-        }
-
-        if (!data->ximage) {
-            printf("[SzpontUI] Standardowy bufor XPutImage dla okna %dx%d\n",
-                   surface.width(), surface.height());
-            fflush(stdout);
-            data->ximage = XCreateImage(
-                dpy_, visual, depth, ZPixmap, 0,
-                reinterpret_cast<char*>(const_cast<uint32_t*>(surface.pixels())),
-                surface.width(), surface.height(), 32, surface.stride()
-            );
+    Rect dirty = dirty_rect.intersected(surface.rect());
+    if (dirty.is_empty() || !surface.pixels()) return;
+    auto &pool = data->presentation;
+    if (pool && pool->size != surface.size()) {
+        pool.reset();
+        data->resize_pending = true;
+    }
+    if (data->resize_pending) {
+        // Avoid allocating two new segments for every step of a resize drag.
+        data->resize_pending = false;
+        dirty = surface.rect();
+    } else if (has_shm_ && !data->shm_disabled && data->ui_window && !pool) {
+        pool.reset(new (std::nothrow) X11WindowData::Presentation{dpy_, shm_opcode_, surface.size()});
+        if (!pool || !pool->attach(screen_)) {
+            pool.reset();
+            data->shm_disabled = true;
         }
     }
 
-    if (!data->ximage) return;
-
-    if (data->use_shm) {
-        // Fast copy dirty rectangle into shared memory buffer
-        const uint32_t *src_pixels = surface.pixels();
-        uint32_t *dst_pixels = reinterpret_cast<uint32_t*>(data->ximage->data);
-        int stride_pixels = data->ximage->bytes_per_line / 4;
-        int surf_stride_pixels = surface.stride() / 4;
-
-        for (int y = dirty_rect.y; y < dirty_rect.bottom(); ++y) {
-            const uint32_t *src_row = src_pixels + y * surf_stride_pixels + dirty_rect.x;
-            uint32_t *dst_row = dst_pixels + y * stride_pixels + dirty_rect.x;
-            memcpy(dst_row, src_row, dirty_rect.width * sizeof(uint32_t));
+    if (pool) {
+        dirty = dirty.united(pool->deferred);
+        if (!pool->expired(Clock::now())) {
+            auto *slot = std::find_if(std::begin(pool->buffers), std::end(pool->buffers),
+                                     [](const auto &b) { return !b.request.display; });
+            if (slot == std::end(pool->buffers)) {
+                pool->deferred = dirty;
+                return;
+            }
+            pool->deferred = {};
+            auto *image = slot->image;
+            for (int y = dirty.y; y < dirty.bottom(); ++y) {
+                auto *row = image->data + size_t(y) * image->bytes_per_line;
+                memcpy(row + dirty.x * 4, surface.scanline(y) + dirty.x, size_t(dirty.width) * 4);
+            }
+            XFlushGC(dpy_, data->gc);
+            slot->deadline = Clock::now() + X11WindowData::Presentation::timeout;
+            slot->request.begin(dpy_, shm_opcode_);
+            if (XShmPutImage(dpy_, data->x_win, data->gc, image, dirty.x, dirty.y, dirty.x, dirty.y,
+                             dirty.width, dirty.height, True)) {
+                XFlush(dpy_);
+                if (!slot->request.failed) return;
+            }
         }
-
-        XShmPutImage(
-            dpy_, data->x_win, data->gc, data->ximage,
-            dirty_rect.x, dirty_rect.y,
-            dirty_rect.x, dirty_rect.y,
-            dirty_rect.width, dirty_rect.height,
-            False
-        );
-        XFlush(dpy_);
-    } else {
-        data->ximage->data = reinterpret_cast<char*>(const_cast<uint32_t*>(surface.pixels()));
-        XPutImage(
-            dpy_, data->x_win, data->gc, data->ximage,
-            dirty_rect.x, dirty_rect.y,
-            dirty_rect.x, dirty_rect.y,
-            dirty_rect.width, dirty_rect.height
-        );
-        XFlush(dpy_);
+        pool.reset();
+        data->shm_disabled = true;
+        dirty = surface.rect();
     }
+
+    // Borrow the backbuffer only for XPutImage. No heap image or pixel copy
+    // is required here, even if the SHM pool allocation just failed.
+    XImage image{};
+    image.format = ZPixmap;
+    image.width = surface.width();
+    image.height = surface.height();
+    image.data = reinterpret_cast<char *>(const_cast<uint32_t *>(surface.pixels()));
+    image.depth = DefaultDepth(dpy_, screen_);
+    image.byte_order = LSBFirst;
+    image.bitmap_bit_order = BitmapBitOrder(dpy_);
+    image.bitmap_unit = BitmapUnit(dpy_);
+    image.bits_per_pixel = image.bitmap_pad = 32;
+    image.bytes_per_line = surface.stride();
+    if (!XInitImage(&image)) return;
+    XPutImage(dpy_, data->x_win, data->gc, &image, dirty.x, dirty.y, dirty.x, dirty.y,
+              dirty.width, dirty.height);
+    XFlush(dpy_);
 }
 
 void X11Backend::set_app_id(void *handle, const std::string &id) {
@@ -1301,6 +1332,56 @@ void X11Backend::release_selection(XID selection) {
     }
 }
 
+bool X11Backend::presentation_event(const XEvent &event) {
+    if (event.type != shm_event_) return false;
+    const auto &done = reinterpret_cast<const XShmCompletionEvent &>(event);
+    if (done.send_event || done.display != dpy_ || done.major_code != shm_opcode_ || done.offset) return true;
+    auto it = windows_.find(done.drawable);
+    if (it == windows_.end() || !it->second->presentation) return true;
+    auto &pool = *it->second->presentation;
+    for (auto &b : pool.buffers) {
+        // The expanded X request serial identifies the exact submission,
+        // even across image generations that reuse the same segment XID.
+        if (!b.request.display || b.request.failed || b.info.shmseg != done.shmseg ||
+            b.request.serial != done.serial) continue;
+        b.request.finish();
+        if (!pool.deferred.is_empty()) {
+            // Repaint from current window state; never retain a borrowed surface.
+            it->second->ui_window->invalidate_window(pool.deferred);
+            pool.deferred = {};
+        }
+        break;
+    }
+    return true;
+}
+
+int X11Backend::presentation_timeout() {
+    if (!has_shm_) return -1;
+    auto now = Clock::now();
+    int wait = -1;
+    for (auto &[id, data] : windows_) {
+        auto &pool = data->presentation;
+        if (pool && pool->expired(now)) {
+            pool.reset();
+            data->shm_disabled = true;
+            data->ui_window->invalidate_window(Rect{{0, 0}, data->size});
+            wait = 0;
+        }
+        if (data->shm_disabled || !data->ui_window) continue;
+        // Application computes the poll timeout *before* rendering. Include
+        // the first submission even when no request is outstanding yet.
+        if (data->ui_window->needs_redraw() && data->ui_window->is_visible() && wait < 0)
+            wait = X11WindowData::Presentation::timeout.count();
+        if (!pool) continue;
+        for (const auto &b : pool->buffers) {
+            if (!b.request.display) continue;
+            int ms = std::chrono::duration_cast<std::chrono::milliseconds>(b.deadline - now).count() + 1;
+            if (wait < 0 || ms < wait) wait = ms;
+        }
+    }
+    return wait;
+}
+
 int X11Backend::clipboard_timeout() {
     auto now = Clock::now();
     for (auto it = outgoing_.begin(); it != outgoing_.end();) {
@@ -1328,9 +1409,11 @@ int X11Backend::clipboard_timeout() {
             expired.push_back(id);
     }
     for (auto id : expired) finish_paste(id);
+    int wait = presentation_timeout();
     // Synchronous Xlib calls may already have consumed the fd's readable bytes.
     if (XPending(dpy_)) return 0;
-    return incoming_.empty() && outgoing_.empty() && !saving_clipboard() ? -1 : 25;
+    if (incoming_.empty() && outgoing_.empty() && !saving_clipboard()) return wait;
+    return wait < 0 ? 25 : std::min(wait, 25);
 }
 
 void X11Backend::receive_property(Window_X11 id) {
@@ -1412,7 +1495,7 @@ void X11Backend::pump_clipboard() {
     for (int budget = 256; budget && saving_clipboard() && XPending(dpy_); --budget) {
         XEvent event;
         XNextEvent(dpy_, &event);
-        clipboard_event(event);
+        if (!presentation_event(event)) clipboard_event(event);
     }
 }
 
@@ -1814,6 +1897,7 @@ void X11Backend::pump_events() {
     for (int budget = 256; budget && XPending(dpy_) > 0; --budget) {
         XEvent xev;
         XNextEvent(dpy_, &xev);
+        if (presentation_event(xev)) continue;
 
         if (randr_event_ >= 0 && (xev.type == randr_event_ + RRScreenChangeNotify ||
                                   xev.type == randr_event_ + RRNotify)) {
@@ -1866,6 +1950,8 @@ void X11Backend::pump_events() {
             }
             case ConfigureNotify: {
                 if (xev.xconfigure.width != data->size.width || xev.xconfigure.height != data->size.height) {
+                    data->presentation.reset();
+                    data->resize_pending = true;
                     data->size = Size{xev.xconfigure.width, xev.xconfigure.height};
                     ResizeEvent re(data->size);
                     ui_win->handle_backend_event(re);

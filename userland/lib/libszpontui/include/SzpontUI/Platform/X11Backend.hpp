@@ -46,10 +46,10 @@ struct X11WindowData {
     Window_X11 x_win{0};
     GC gc{nullptr};
     Size size;
-    XImage *ximage{nullptr};
-    bool use_shm{false};
-    void *shm_info{nullptr};
-    char *shmaddr{nullptr};
+    struct Presentation;
+    std::unique_ptr<Presentation> presentation;
+    bool shm_disabled{};
+    bool resize_pending{};
     void *input_context{nullptr};
     struct Composition {
         unsigned long starter{};
@@ -170,6 +170,9 @@ private:
     unsigned long net_wm_window_type_{0}, net_wm_window_type_dialog_{0};
     unsigned long default_cursor_{0};
     bool has_shm_{false};
+    int shm_event_{-1}, shm_opcode_{};
+    bool presentation_event(const union _XEvent &event);
+    int presentation_timeout();
     void *input_method_{nullptr};
     int xkb_event_{-1};
     int randr_event_{-1};
