@@ -498,7 +498,9 @@ void Buffer::edit(const SzpontUI::TextArea::Change &change) {
         restore_metadata(undo ? tags.before : tags.after);
         return;
     }
-    if (change.direction == Direction::Commit && !change.line_indent) {
+    // Regex splices supply both separator slices: captures may reorder or
+    // duplicate original breaks, unlike a repeated literal replacement.
+    if (change.direction == Direction::Commit && !change.line_indent && tags.before.empty() && tags.after.empty()) {
         auto breaks = [](std::string_view s) -> size_t { return std::count(s.begin(), s.end(), '\n'); };
         tags.before = endings.substr(change.line, breaks(change.removed));
         // Enter and plain logical breaks use the document default. Explicit

@@ -468,9 +468,16 @@ static uint32_t search_unit(std::string_view text, size_t &pos, bool match_case)
 }
 
 void TextArea::set_search(std::string_view query, bool match_case) {
-    if (query == query_ && match_case == match_case_) return;
+    if (!match_index_ && query == query_ && match_case == match_case_) return;
+    match_index_ = {};
     query_ = query.size() <= max_bytes && Utf8::valid(query) ? std::string(query) : std::string();
     match_case_ = match_case;
+    index_matches();
+}
+
+void TextArea::set_match_index(MatchIndex index) {
+    query_.clear();
+    match_index_ = std::move(index);
     index_matches();
 }
 
@@ -488,6 +495,20 @@ void TextArea::index_matches() {
     matches_.clear();
     const size_t start = limited_ ? scope_start_ : 0;
     const size_t end = limited_ ? scope_end_ : text_.size();
+    update();
+    if (match_index_) {
+        match_index_(text_, start, end, matches_);
+        size_t previous = start;
+        for (const auto &hit : matches_) {
+            if (hit.start < previous || hit.end < hit.start || hit.end > end ||
+                !Utf8::grapheme_boundary(text_, hit.start) || !Utf8::grapheme_boundary(text_, hit.end)) {
+                matches_.clear();
+                break;
+            }
+            previous = hit.end + (hit.start == hit.end);
+        }
+        return;
+    }
     if (query_.empty() || start == end) return;
     std::vector<uint32_t> pattern;
     for (size_t i = 0; i < query_.size();)
@@ -536,9 +557,47 @@ bool TextArea::navigate_match(bool backwards) {
     if (backwards) {
         if (it == matches_.begin()) it = matches_.end();
         --it;
-    } else if (it == matches_.end()) it = matches_.begin();
+    } else {
+        if (anchor_ == cursor_ && it != matches_.end() && it->start == position && it->end == position) ++it;
+        if (it == matches_.end()) it = matches_.begin();
+    }
     anchor_ = it->start;
     move(it->end, true, true);
+    return true;
+}
+
+bool TextArea::apply_replacement(Replacement replacement, bool all) {
+    const auto current = current_match();
+    if (matches_.empty() || (!all && !current)) return false;
+    const size_t first = all ? 0 : current - 1, count = all ? matches_.size() : 1;
+    const size_t start = matches_[first].start, end = matches_[first + count - 1].end;
+    auto &result = replacement.text;
+    if (replacement.lengths.size() != count || result.size() > max_bytes - (text_.size() - (end - start)) ||
+        !Utf8::valid(result)) return false;
+
+    // Translate both ends independently so a backwards selection stays backwards.
+    auto translate = [&](size_t pos, bool trailing) {
+        size_t src = start, dst = start;
+        if (pos < src) return pos;
+        for (size_t i = 0; i < count; ++i) {
+            auto hit = matches_[first + i];
+            if (pos < hit.start) break;
+            dst += hit.start - src;
+            if (pos < hit.end || (pos == hit.start && !trailing))
+                return dst + (trailing ? replacement.lengths[i] : 0);
+            dst += replacement.lengths[i];
+            src = hit.end;
+        }
+        return dst + (pos - src);
+    };
+    if (translate(end, true) != start + result.size()) return false;
+    Selection original{anchor_, cursor_, upstream_}, after{start + result.size(), start + result.size(), false};
+    if (all) after = {translate(anchor_, anchor_ > cursor_), translate(cursor_, cursor_ > anchor_), upstream_};
+    auto before = text_.substr(start, end - start);
+    if (before != result || replacement.metadata.before != replacement.metadata.after)
+        record({start, std::move(before), std::move(result), original, after, false, std::move(replacement.metadata)});
+    if (!all && !matches_.empty() && (matches_.back().start >= cursor_ || matches_.front().end <= start))
+        navigate_match(false);
     return true;
 }
 
@@ -637,6 +696,22 @@ void TextArea::on_paint(Painter &painter) {
         }
         int text_x = inner.x + (static_cast<int>(visual_start) - static_cast<int>(first_column_)) * char_width;
         Rect row_rect{text_x, inner.y + static_cast<int>(y), inner.width + ui_px(24), row_height};
+        auto hit = std::lower_bound(matches_.begin(), matches_.end(), start);
+        if (hit != matches_.begin() && (hit - 1)->end > start) --hit;
+        size_t offset = start, col = visual_start;
+        auto advance = [&](size_t target) {
+            while (offset < target) {
+                col = advance_column(text_[offset], col);
+                offset = Utf8::next_grapheme(text_, offset);
+            }
+            return static_cast<int>(col - visual_start) * char_width;
+        };
+        for (; hit != matches_.end() && hit->start <= end; ++hit) {
+            int x = advance(hit->start), last = advance(std::min<size_t>(end, hit->end));
+            if (hit->end > end && text_[end] == '\n') last += char_width;
+            painter.fill_rect({text_x + x, row_rect.y + row_height - ui_px(2),
+                               std::max(ui_px(3), last - x), ui_px(2)}, theme.accent());
+        }
         if (sel_start < sel_end && sel_end > start && sel_start <= end) {
             size_t a = sel_start <= start ? visual_start : col_from(base, sel_start);
             size_t b = sel_end > end ? column + (text_[end] == '\n') : col_from(base, sel_end);

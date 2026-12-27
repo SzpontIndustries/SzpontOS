@@ -5,6 +5,7 @@
 #include <SzpontUI/Core/Utf8.hpp>
 #include <SzpontUI/Widgets/Widget.hpp>
 #include <string_view>
+#include <functional>
 
 namespace SzpontUI {
 
@@ -48,6 +49,15 @@ public:
     };
     enum class Direction { Commit, Undo, Redo };
     struct Metadata { std::string before, after; };
+    using MatchIndex = std::function<void(const std::string &, size_t, size_t, std::vector<Match> &)>;
+    void set_match_index(MatchIndex index);
+    const std::vector<Match> &matches() const { return matches_; }
+    struct Replacement {
+        std::string text; // One splice including the gaps between hits.
+        Metadata metadata;
+        std::vector<uint32_t> lengths; // Inserted bytes per hit, excluding gaps.
+    };
+    bool apply_replacement(Replacement replacement, bool all);
     struct Change {
         Direction direction;
         size_t position, line;
@@ -138,6 +148,7 @@ private:
     uint64_t edit_revision_{0};
     std::string query_;
     std::vector<Match> matches_;
+    MatchIndex match_index_;
     size_t scope_start_{0}, scope_end_{0};
     uint64_t scope_revision_{1};
     bool match_case_{true}, limited_{false};

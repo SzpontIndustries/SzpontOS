@@ -6,6 +6,12 @@
 #include <X11/keysym.h>
 #include <SzpontUI/Widgets/TextArea.hpp>
 #include "szpontedit_document.hpp"
+#ifdef __szpontos__
+// The C++ toolchain also exposes bits/regex.h on its include path.
+#include "../../libc/include/regex.h"
+#else
+#include <regex.h>
+#endif
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
@@ -15,6 +21,7 @@
 #include <string_view>
 #include <sys/inotify.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <utility>
 #include <X11/Xlib.h>
@@ -23,6 +30,197 @@ namespace {
 
 using namespace SzpontUI;
 using namespace SzpontEdit;
+
+// regexec limits individual searches. Bound repeated suffix scans too, e.g.
+// a.*b|a on a long line of 'a', and never publish a partial match list.
+static uint64_t search_millis() {
+    timespec now{};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return uint64_t(now.tv_sec) * 1000 + now.tv_nsec / 1000000;
+}
+
+class RegexSearch {
+public:
+    using Area = SzpontUI::TextArea;
+    RegexSearch(const std::string &query, bool match_case);
+    ~RegexSearch();
+    RegexSearch(const RegexSearch &) = delete;
+    RegexSearch &operator=(const RegexSearch &) = delete;
+    const std::string &error() const { return error_; }
+    void index(const std::string &text, size_t start, size_t end, std::vector<Area::Match> &hits);
+    bool prepare(const Buffer &buffer, const Area::Match *hits, size_t count, std::string_view replacement,
+                 Area::Replacement &edit, std::string &error) const;
+private:
+    regex_t expression_{};
+    bool compiled_{};
+    size_t start_{}, end_{};
+    std::string error_;
+};
+
+static std::string regex_error(int code, const regex_t &expression) {
+    char message[160];
+    regerror(code, &expression, message, sizeof(message));
+    return std::string("Regex: ") + message;
+}
+
+RegexSearch::RegexSearch(const std::string &query, bool match_case) {
+    if (query.empty()) return;
+    if (query.size() > 4096) {
+        error_ = "Regex exceeds 4096 bytes.";
+        return;
+    }
+    if (!SzpontUI::Utf8::valid(query) || query.find('\0') != query.npos) {
+        error_ = "Invalid UTF-8 pattern.";
+        return;
+    }
+    // The search field is single-line; expose logical breaks and tabs.
+    std::string pattern;
+    for (size_t i = 0; i < query.size(); ++i) {
+        if (query[i] != '\\' || i + 1 == query.size()) pattern += query[i];
+        else {
+            char escaped = query[++i];
+            if (escaped == 'n' || escaped == 't') pattern += escaped == 'n' ? '\n' : '\t';
+            else { pattern += '\\'; pattern += escaped; }
+        }
+    }
+    int code = regcomp(&expression_, pattern.c_str(), REG_EXTENDED | REG_NEWLINE | (match_case ? 0 : REG_ICASE));
+    compiled_ = code == 0;
+    if (code) error_ = regex_error(code, expression_);
+}
+
+RegexSearch::~RegexSearch() {
+    if (compiled_) regfree(&expression_);
+}
+
+void RegexSearch::index(const std::string &text, size_t start, size_t end, std::vector<Area::Match> &hits) {
+    hits.clear();
+    if (!compiled_) return;
+    error_.clear();
+    start_ = start;
+    end_ = end;
+    const auto deadline = search_millis() + 500;
+    // Keep the same base throughout so ^ and word boundaries see the
+    // preceding character even when continuing after an earlier hit.
+    for (size_t pos = start; pos <= end;) {
+        regmatch_t m{regoff_t(pos - start), regoff_t(end - start)};
+        int code = regexec(&expression_, text.c_str() + start, 1, &m, REG_STARTEND);
+        if (search_millis() > deadline) {
+            error_ = "Regex time limit. Narrow the search.";
+            hits.clear();
+            return;
+        }
+        if (code == REG_NOMATCH) break;
+        if (code) {
+            error_ = regex_error(code, expression_);
+            hits.clear();
+            return;
+        }
+        size_t a = start + m.rm_so, b = start + m.rm_eo;
+        if (Utf8::grapheme_boundary(text, a) && Utf8::grapheme_boundary(text, b)) {
+            hits.push_back({uint32_t(a), uint32_t(b)});
+            if (b > a) { pos = b; continue; }
+        }
+        if (a == end) break;
+        pos = Utf8::next_grapheme(text, a);
+    }
+}
+
+bool RegexSearch::prepare(const Buffer &buffer, const Area::Match *hits, size_t count, std::string_view replacement,
+                          Area::Replacement &edit, std::string &error) const {
+    if (!compiled_ || !error_.empty() || !count || end_ > buffer.text.size()) {
+        error = error_.empty() ? "No match found." : error_;
+        return false;
+    }
+    if (replacement.size() > 65536) {
+        error = "Replacement template exceeds 65536 bytes.";
+        return false;
+    }
+    struct Part { unsigned group; std::string literal; };
+    std::vector<Part> parts;
+    unsigned groups = 0;
+    for (size_t i = 0; i < replacement.size(); ++i) {
+        char c = replacement[i];
+        if ((c == '$' || c == '\\') && i + 1 < replacement.size()) {
+            char next = replacement[i + 1];
+            if (next >= '0' && next <= '9') {
+                unsigned group = next - '0';
+                if (group > expression_.re_nsub) { error = "Unknown capture group."; return false; }
+                parts.push_back({group, {}});
+                groups = std::max(groups, group);
+                ++i;
+                continue;
+            }
+            if (next == c || (c == '\\' && next == '$')) { ++i; c = next; }
+            else if (c == '\\' && (next == 'n' || next == 't')) { ++i; c = next == 'n' ? '\n' : '\t'; }
+        }
+        if (parts.empty() || parts.back().literal.empty()) parts.push_back({0, {}});
+        parts.back().literal += c;
+    }
+    const auto &source = buffer.text;
+    const size_t first = hits[0].start, last = hits[count - 1].end;
+    const size_t limit = Area::max_bytes - (source.size() - (last - first));
+    auto breaks = [&](size_t a, size_t b) { return std::count(source.begin() + a, source.begin() + b, '\n'); };
+    size_t line = breaks(0, first), initial = line, copied = first;
+    edit = {};
+    edit.lengths.reserve(count);
+    error = "Replacement exceeds the document limit.";
+    const auto deadline = search_millis() + 1000;
+    for (size_t i = 0; i < count; ++i) {
+        if (search_millis() > deadline) {
+            error = "Replacement time limit. Narrow the search.";
+            return false;
+        }
+        auto [a, b] = hits[i];
+        if (a - copied > limit - edit.text.size()) return false;
+        edit.text.append(source, copied, a - copied);
+        size_t gap = breaks(copied, a);
+        edit.metadata.after.append(buffer.endings, line, gap);
+        line += gap;
+        size_t offset = edit.text.size();
+        regmatch_t captures[10]{{regoff_t(a - start_), regoff_t(b - start_)}};
+        if (groups) {
+            // Replay only when subgroups are requested, against the original
+            // scope (not an isolated substring with artificial boundaries).
+            captures[0].rm_eo = end_ - start_;
+            int code = regexec(&expression_, source.c_str() + start_, groups + 1, captures, REG_STARTEND);
+            if (code || start_ + captures[0].rm_so != a || start_ + captures[0].rm_eo != b) {
+                error = code ? regex_error(code, expression_) : "Search results changed.";
+                return false;
+            }
+        }
+        size_t lines[10]{}, separators[10]{};
+        bool mapped[10]{};
+        for (const auto &part : parts) {
+            if (!part.literal.empty()) {
+                if (part.literal.size() > limit - edit.text.size()) return false;
+                edit.text += part.literal;
+                edit.metadata.after.append(std::count(part.literal.begin(), part.literal.end(), '\n'), buffer.preferred);
+            } else {
+                auto capture = captures[part.group];
+                if (capture.rm_so < 0) continue;
+                size_t begin = start_ + capture.rm_so, end = start_ + capture.rm_eo;
+                if (end - begin > limit - edit.text.size()) return false;
+                edit.text.append(source, begin, end - begin);
+                if (!mapped[part.group]) {
+                    lines[part.group] = line + breaks(a, begin);
+                    separators[part.group] = breaks(begin, end);
+                    mapped[part.group] = true;
+                }
+                edit.metadata.after.append(buffer.endings, lines[part.group], separators[part.group]);
+            }
+        }
+        edit.lengths.push_back(edit.text.size() - offset);
+        line += breaks(a, b);
+        copied = b;
+    }
+    edit.metadata.before = buffer.endings.substr(initial, line - initial);
+    Buffer candidate = buffer;
+    candidate.text.replace(first, last - first, edit.text);
+    candidate.endings.replace(initial, line - initial, edit.metadata.after);
+    std::string serialized;
+    error.clear();
+    return candidate.serialize(serialized, error);
+}
 
 struct Position {
     size_t line{0}, column{1}; // One-based; zero line means no startup request.
@@ -353,7 +551,7 @@ public:
         : Widget("Editor"), window_(window), tabs_(tabs), id_(id), io_(tabs.io_) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
                  new_, open_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, keep_, copy_, query_, previous_, next_,
-                 case_, selection_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
+                 case_, regex_, selection_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
                  compare_, format_, utf8_, bom_, le_, be_, lf_, crlf_, cr_, recent_, text_, alternate_, review_, recents_, dialog_}) add_child(item);
         alternate_->set_visible(false);
         for (auto &button : {utf8_, bom_, le_, be_, lf_, crlf_, cr_}) button->set_visible(false);
@@ -456,6 +654,13 @@ public:
         next_->on_click.connect([this]() { navigate(false); });
         query_->on_return_pressed.connect([this](const std::string &) { navigate(false); });
         query_->on_text_changed.connect([this](const std::string &) { refresh_search(); });
+        regex_->on_click.connect([this]() {
+            regex_mode_ = !regex_mode_;
+            regex_->set_accent(regex_mode_);
+            query_->set_placeholder(regex_mode_ ? "Find (POSIX ERE)" : "Find");
+            replacement_->set_placeholder(regex_mode_ ? "Replace with ($0, $1…$9, \\n)" : "Replace with");
+            refresh_search();
+        });
         case_->on_click.connect([this]() {
             match_case_ = !match_case_;
             case_->set_accent(match_case_);
@@ -465,6 +670,7 @@ public:
             if (!text_->limit_to_selection(!text_->selection_limited()))
                 return status("Select text to restrict the search.", true);
             selection_->set_accent(text_->selection_limited());
+            update(status_rect_);
             update(count_rect_);
         });
         replace_->on_click.connect([this]() { replace(false); });
@@ -665,9 +871,10 @@ public:
             const int right = width() - pad, available = right - pad;
             const int nav = ui_px(78), count = ui_px(134), options = ui_px(110);
             const bool narrow = available < ui_px(460) + 3 * gap;
-            const bool wide = available >= ui_px(580) + 4 * gap;
+            const bool wide = available >= ui_px(680) + 5 * gap;
             const int field = wide ? pad + options + gap : pad;
-            const int end = narrow ? right : right - 2 * (nav + gap);
+            const int end = narrow ? right : right - (wide ? 3 : 2) * (nav + gap);
+            if (wide) regex_->set_bounds({end + gap, y, nav, row});
             if (wide) case_->set_bounds({pad, y, options, row});
             query_->set_bounds({field, y, std::max(1, end - field - count - gap), row});
             count_rect_ = {end - count, y, count, row};
@@ -682,8 +889,10 @@ public:
             replace_all_->set_bounds({right - options, y, options, row});
             y += row + gap;
             if (!wide) {
-                case_->set_bounds({pad, y, options, row});
-                selection_->set_bounds({pad + options + gap, y, options, row});
+                int w = std::min(options, (available - 2 * gap) / 3);
+                case_->set_bounds({pad, y, w, row});
+                selection_->set_bounds({pad + w + gap, y, w, row});
+                regex_->set_bounds({pad + 2 * (w + gap), y, w, row});
                 y += row + gap;
             }
         }
@@ -720,14 +929,16 @@ public:
 protected:
     void on_paint(Painter &painter) override {
         auto &theme = current_theme();
+        const bool invalid = query_->is_visible() && expression_ && !expression_->error().empty();
         if (query_->is_visible() && !query_->text().empty()) {
             auto count = std::to_string(text_->current_match()) + " / " + std::to_string(text_->match_count());
-            painter.draw_text(count_rect_, count, theme.caption_font(), theme.text_secondary(), TextAlignment::Right);
+            painter.draw_text(count_rect_, invalid ? "Regex error" : count, theme.caption_font(),
+                              invalid ? theme.danger() : theme.text_secondary(), TextAlignment::Right);
         }
         if (!notice_.empty()) painter.draw_text(notice_rect_, notice_, theme.caption_font(), theme.danger());
         painter.draw_text({status_rect_.x, status_rect_.y, status_rect_.width - ui_px(110), status_rect_.height},
-                          go_error_.empty() ? status_ : go_error_, theme.caption_font(),
-                          error_ || !go_error_.empty() ? theme.danger() : theme.text_secondary());
+                          !go_error_.empty() ? go_error_ : invalid ? expression_->error() : status_, theme.caption_font(),
+                          error_ || invalid || !go_error_.empty() ? theme.danger() : theme.text_secondary());
         std::string position = "Ln " + std::to_string(text_->line() + 1) + ", Col " + std::to_string(text_->column() + 1);
         painter.draw_text(status_rect_, position, theme.caption_font(), theme.text_secondary(), TextAlignment::Right);
     }
@@ -1505,13 +1716,14 @@ private:
     void search_visible(bool showing) {
         query_->set_visible(showing);
         replacement_->set_visible(showing);
-        for (auto &button : {previous_, next_, case_, selection_, replace_, replace_all_})
+        for (auto &button : {previous_, next_, case_, regex_, selection_, replace_, replace_all_})
             button->set_visible(showing);
     }
 
     void show_search(bool showing) {
         search_visible(showing);
         if (!showing) {
+            expression_.reset();
             text_->set_search({}, match_case_);
             text_->limit_to_selection(false);
             selection_->set_accent(false);
@@ -1523,12 +1735,24 @@ private:
     }
 
     void refresh_search() {
-        text_->set_search(query_->text(), match_case_);
+        if (regex_mode_) {
+            expression_ = std::make_shared<RegexSearch>(query_->text(), match_case_);
+            text_->set_match_index([search = expression_](const std::string &text, size_t start, size_t end,
+                                                         std::vector<TextArea::Match> &hits) {
+                search->index(text, start, end, hits);
+            });
+        } else {
+            expression_.reset();
+            text_->set_search(query_->text(), match_case_);
+        }
+        selection_->set_accent(text_->selection_limited());
+        update(status_rect_);
         update(count_rect_);
     }
 
     void navigate(bool backwards) {
         if (query_->text().empty()) return query_->set_focus();
+        if (expression_ && !expression_->error().empty()) return;
         if (text_->navigate_match(backwards)) status("Match found");
         else status("No match found.", true);
     }
@@ -1536,11 +1760,29 @@ private:
     void replace(bool all) {
         if (modal() || closing_) return;
         if (query_->text().empty()) return query_->set_focus();
+        if (expression_ && !expression_->error().empty()) return;
         if (!all && !text_->current_match()) {
             navigate(false);
             return;
         }
-        const auto count = text_->replace_matches(replacement_->text(), all);
+        if (saving_) return status("Wait for the save to finish.", true);
+        TextArea::Replacement edit;
+        size_t count = all ? text_->match_count() : 1;
+        if (!count) return status("No match found.", true);
+        if (expression_) {
+            std::string error;
+            size_t first = all ? 0 : text_->current_match() - 1;
+            if (!expression_->prepare(buffer_, text_->matches().data() + first, count, replacement_->text(), edit, error))
+                return status(error, true);
+        }
+        auto disk = document_->inspect();
+        if (disk.change != DiskChange::Unchanged) {
+            inspected(disk);
+            return status("Review the disk version before replacing.", true);
+        }
+        if (expression_) {
+            if (!text_->apply_replacement(std::move(edit), all)) return status("Invalid replacement.", true);
+        } else count = text_->replace_matches(replacement_->text(), all);
         if (count == std::string::npos) status("Replacement exceeds the UTF-8 document limit.", true);
         else if (!count) status("No match found.", true);
         else status("Replaced: " + std::to_string(count));
@@ -1584,6 +1826,9 @@ private:
     std::shared_ptr<Button> previous_{std::make_shared<Button>("Previous")};
     std::shared_ptr<Button> next_{std::make_shared<Button>("Next")};
     std::shared_ptr<Button> case_{std::make_shared<Button>("Match case")};
+    std::shared_ptr<Button> regex_{std::make_shared<Button>("Regex")};
+    std::shared_ptr<RegexSearch> expression_;
+    bool regex_mode_{false};
     std::shared_ptr<Button> selection_{std::make_shared<Button>("In selection")};
     std::shared_ptr<Button> replace_{std::make_shared<Button>("Replace")};
     std::shared_ptr<Button> replace_all_{std::make_shared<Button>("Replace all")};
