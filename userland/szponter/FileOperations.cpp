@@ -1034,11 +1034,25 @@ Result measure_blocks(Progress &p, const Entry &e, const std::string &path, size
     return r;
 }
 
+// Keep the live allocation separate from the high-water mark: space freed by
+// replacing a last link can help later stages, never the stage replacing it.
+struct VolumeBudget {
+    Capacity peak{SpaceState::Estimate};
+    size_t peak_blocks{};
+    size_t minimum{}, estimated{}, live_nodes{}, live_bytes{}, reclaim{};
+    std::map<std::pair<unsigned long, unsigned long>, size_t> replaced_links;
+    std::set<VersionKey> files;
+};
+
+bool rename_only(const TransferPlan &plan, bool moving) {
+    return moving && plan.tree.front().source.filesystem == plan.destination_parent.version.filesystem &&
+           !plan.steps.front().replace.filesystem && !plan.steps.front().ready;
+}
+
 Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &source, bool moving,
-                     bool measure = false, bool synchronization = false) {
+                     bool measure = false, bool synchronization = false, VolumeBudget *group = nullptr) {
     const auto &parent = plan.destination_parent;
-    if (moving && plan.tree.front().source.filesystem == parent.version.filesystem &&
-        !plan.steps.front().replace.filesystem) return ok(); // Guarded rename, no staging.
+    if (rename_only(plan, moving)) return ok(); // Guarded rename, no staging.
     struct statvfs stats{};
     // statvfs has no type field. Ext2 allocates a block for '.' and '..';
     // memory-backed mounts instead report a shared pool of free pages.
@@ -1059,11 +1073,15 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
     auto r = sample(true);
     if (!r.ok) return r;
     size_t unit = stats.f_frsize ? stats.f_frsize : stats.f_bsize;
-    Capacity c{SpaceState::Estimate};
+    VolumeBudget local;
+    auto &[c, peak_blocks, minimum, estimated, live_nodes, live_bytes, reclaim, replaced_links, files] = group ? *group : local;
+    if (group && c.state == SpaceState::Unavailable) return ok();
+    if (c.unit && c.unit != unit) known = false;
     c.blocks_known = known && unit && stats.f_blocks && stats.f_bavail <= stats.f_blocks;
     c.nodes_known = known && stats.f_files && stats.f_favail <= stats.f_files;
     if (!c.blocks_known && !c.nodes_known) {
-        show_capacity(p, {SpaceState::Unavailable});
+        c.state = SpaceState::Unavailable;
+        show_capacity(p, c);
         return ok();
     }
     if (!unit) unit = 1; // Inode-only reports never display the byte estimate.
@@ -1073,21 +1091,32 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
     c.free_blocks = stats.f_bavail;
     c.available = bytes(stats.f_bavail);
     c.free_nodes = stats.f_favail;
-    size_t minimum = 0, estimated = 0, live_nodes = 0;
-    size_t live_bytes = 0, reclaim = 0;
-    std::map<std::pair<unsigned long, unsigned long>, size_t> replaced_links;
     bool shortage = false;
-    std::set<VersionKey> files;
     for (const auto &step : plan.steps) {
         if (step.done || step.skipped || step.folder.filesystem) continue;
-        if (!p.log || moving) files.clear();
+        if ((!p.log && !group) || moving) files.clear();
+        // New Ext2 directories start with '.' and '..'. Account for name
+        // records even when the file itself reuses a hard-link owner.
+        std::map<size_t, size_t> directory_used;
         for (size_t i = step.index; i < step.end; ++i) {
             if (p.stop) return cancelled();
             const auto &e = plan.tree[i];
+            const bool staged = i - step.index < step.ready + !step.scratch.empty();
+            if (ext2 && group && i != step.index) {
+                auto &used = directory_used[e.parent];
+                if (!used) used = 24;
+                auto length = e.suffix.size() - e.suffix.find_last_of('/') - 1;
+                auto record = (8 + length + 3) & ~size_t(3);
+                if (used + record > unit) {
+                    if (!staged) add(estimated, 1);
+                    used = 0;
+                }
+                used += record;
+            }
             if (S_ISREG(e.st.st_mode) && e.st.st_nlink > 1 &&
                 (!files.insert(version_key(e.source)).second ||
                  (p.log && p.log->copies.count({parent.version.filesystem, version_key(e.source)})))) continue;
-            if (i - step.index < step.ready + !step.scratch.empty()) continue;
+            if (staged) continue;
             ++live_nodes;
             size_t n = payload(e);
             size_t blocks = n / unit + (n % unit != 0);
@@ -1123,16 +1152,18 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
         add(budget, reclaim);
         shortage |= c.blocks_known && (ext2 ? minimum > budget / unit : live_bytes > budget);
         c.nodes = std::max(c.nodes, live_nodes);
-        c.blocks = std::max(c.blocks, estimated - std::min(estimated, reclaim / unit));
-        if (step.ready < step.end - step.index && step.replace.filesystem &&
+        peak_blocks = std::max(peak_blocks, estimated - std::min(estimated, reclaim / unit));
+        if (!step.review_target && step.replace.filesystem &&
             ++replaced_links[{step.replace.filesystem, step.replace.inode}] == step.target_links) {
             if (live_nodes) --live_nodes;
             add(reclaim, step.reclaim_sectors > SIZE_MAX / 512 ? SIZE_MAX : step.reclaim_sectors * 512);
         }
     }
+    // One transient staging name for the entire serial publication stream.
+    c.blocks = peak_blocks;
     if (c.nodes) add(c.blocks, 1);
     c.required = bytes(c.blocks);
-    if (synchronization) {
+    if (synchronization || group) {
         // Sparse scans can take a long time. Sample the pool again after the
         // last read, and include rounded allocations and the staging name.
         r = sample(false);
@@ -1150,6 +1181,7 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
     if (shortage && !c.node_shortage && !measure && ext2 && sparse_unit(type) == unit)
         return plan_capacity(p, plan, source, moving, true);
     if (shortage || c.node_shortage) c.state = SpaceState::Shortage;
+    else if (c.state != SpaceState::Unavailable) c.state = SpaceState::Estimate;
     show_capacity(p, c);
     return c.state == SpaceState::Shortage ? fail(ENOSPC, "before staging") : ok();
 }
@@ -1276,13 +1308,15 @@ struct Publication {
         return fail(EEXIST, "no free copy name");
     }
 
-    Result prepare(Progress &p, const Tree &tree) {
-        folder = S_ISDIR(tree.front().st.st_mode);
+    Result prepare(Progress &p, const Tree &tree, size_t start = 0, size_t end = SIZE_MAX) {
+        folder = S_ISDIR(tree[start].st.st_mode);
+        const auto offset = tree[start].suffix.size();
         const auto depth = std::count(prefix.begin(), prefix.end(), '/');
-        for (const auto &e : tree) {
+        for (size_t i = start; i < std::min(end, tree.size()); ++i) {
             if (p.cancelled()) return cancelled();
-            const size_t used = prefix.size() + e.suffix.size();
-            if (used >= path_limit || depth + std::count(e.suffix.begin(), e.suffix.end(), '/') > depth_limit)
+            const auto &suffix = tree[i].suffix;
+            const size_t used = prefix.size() + suffix.size() - offset;
+            if (used >= path_limit || depth + std::count(suffix.begin() + offset, suffix.end(), '/') > depth_limit)
                 return fail(ENAMETOOLONG, "destination subtree path");
             limit = std::min(limit, path_limit - used);
         }
@@ -2594,7 +2628,7 @@ Result validate_group(Progress &progress, Request &request, std::set<std::string
             return fail(EINVAL, "invalid duplicate source");
         if (parents.insert(parent).second) {
             result = directories(parent, guard);
-            if (!result.ok) return result;
+            if (!result.ok) { result.detail += ": " + encode_path(path); return result; }
         }
     }
     for (const auto &path : paths) {
@@ -3245,7 +3279,9 @@ Result transfer_item(Progress &p, const Request &request, TransferOutcome &item,
         p.log->current = &*it;
         if (!it->plan->steps.empty()) plan = it->plan;
     }
-    auto r = run_transfer_item(p, request, item.source, item.destination, protect, plan);
+    auto r = ok();
+    if (p.log && p.log->current->skipped) r.skipped = true;
+    else r = run_transfer_item(p, request, item.source, item.destination, protect, plan);
     if (p.log && r.skipped) {
         p.log->current->skipped = true;
         auto saved = checkpoint(*p.log);
@@ -3971,7 +4007,11 @@ int open_directory_tree(const Request &request) {
 
 void *Executor::run(void *self) {
     auto &job = *static_cast<Executor *>(self);
-    job.result_ = job.request_.operation == Operation::Compare ? compare_directories(job.progress_, job.request_)
+    const auto op = job.request_.operation;
+    const bool preview = (op == Operation::Copy || op == Operation::Move || op == Operation::Duplicate) &&
+                         !job.request_.sources.empty() && job.request_.resume.empty() && job.request_.planned.empty();
+    job.result_ = preview ? preview_collection(job.progress_, job.request_)
+                : job.request_.operation == Operation::Compare ? compare_directories(job.progress_, job.request_)
                 : (job.request_.operation == Operation::Synchronize || job.request_.operation == Operation::EstimateSync ||
                    job.request_.operation == Operation::Recompare ||
                    job.request_.operation == Operation::DiscardComparison) ? synchronize(job.progress_, job.request_)
@@ -3987,6 +4027,7 @@ Result Executor::join(RemovePlan &plan) {
     active_ = false;
     plan = std::move(request_.plan);
     request_.resume.clear();
+    request_.planned.clear();
     std::string{}.swap(request_.clipboard_bytes);
     progress_.check_owner = 0;
     if (!progress_.count && result_.ok && !result_.published && progress_.cancelled()) return cancelled();

@@ -359,7 +359,11 @@ public:
         add_child(rescan);
         add_child(recalculate);
         recalculate->set_visible(false);
-        recalculate->on_click.connect([this] { request_balance(); });
+        recalculate->on_click.connect([this] {
+            if (!reviewing) return request_balance();
+            pending.planned.clear();
+            retry->on_click();
+        });
         add_child(earlier);
         add_child(later);
         earlier->set_visible(false);
@@ -407,7 +411,7 @@ public:
             std::vector<ListEntry> entries;
             for (auto &line : lines) entries.push_back({line, {}, {}});
             rows->set_entries(std::move(entries), true);
-        } else if (!groups.empty() || pending.comparison || pending.operation == Operation::FindLinks) {
+        } else if (reviewing || !groups.empty() || pending.comparison || pending.operation == Operation::FindLinks) {
             int selected = rows->selected();
             auto line = selected >= 0 && size_t(selected) < line_numbers.size() ? line_numbers[selected] : size_t(-1);
             rows->set_entries(wrapped_rows(lines, w - 4 * pad, &line_numbers), true);
@@ -612,7 +616,7 @@ public:
         auto &theme = current_theme();
         painter.fill_rect({0, 0, width(), height()}, Color(0, 0, 0, 112));
         painter.fill_rounded_rect(card, theme.corner_radius_card(), theme.surface());
-        painter.draw_text({card.x + ui_px(16), card.y + ui_px(8), card.width - ui_px(pending.comparison ? 164 : 32), ui_px(36)},
+        painter.draw_text({card.x + ui_px(16), card.y + ui_px(8), card.width - ui_px(pending.comparison || reviewing ? 164 : 32), ui_px(36)},
                           summary, theme.title_font(), theme.text_primary());
         if (pending.comparison) {
             painter.draw_text({card.x + ui_px(16), card.y + ui_px(44), card.width - ui_px(32), ui_px(26)},
@@ -627,6 +631,7 @@ public:
     std::vector<std::string> lines;
     std::vector<FileOperations::DuplicateGroup> groups;
     std::vector<size_t> keepers, line_numbers;
+    bool reviewing{};
     std::vector<FileOperations::Comparison::Row *> changes;
     size_t page{};
     std::shared_ptr<Button> earlier{std::make_shared<Button>("‹")};
@@ -1825,6 +1830,8 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         if (!closing_ && !executor_.active()) run_properties(true);
     });
     report_->done->on_click.connect([this] {
+        if (report_->reviewing) release_cut({});
+        report_->reviewing = false;
         report_->stop_balance();
         review_.reset();
         terminal_plan_.reset();
@@ -1874,6 +1881,12 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     report_->folder->on_return_pressed.connect([this](const std::string &) { report_->redirect->on_click(); });
     report_->retry->on_click.connect([this] {
         if (executor_.active() || waiting_ || closing_ || !report_->is_visible()) return;
+        if (report_->reviewing) {
+            auto request = std::move(report_->pending);
+            report_->reviewing = false; // Keep the X11 cut reservation across review.
+            report_->done->on_click();
+            return start_transfer_group(std::move(request));
+        }
         if (terminal_plan_) {
             auto plan = std::move(terminal_plan_);
             report_->done->on_click();
@@ -1920,6 +1933,20 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         } else if (!request.items.empty()) run_trash_action(std::move(request));
     });
     report_->discard->on_click.connect([this] {
+        if (report_->reviewing) {
+            auto &job = report_->pending;
+            auto row = report_->rows->selected();
+            if (row < 0 || size_t(row) >= report_->line_numbers.size() || job.sources.size() <= 1) return;
+            auto index = report_->line_numbers[row] - (report_->lines.size() - job.sources.size());
+            if (index >= job.sources.size()) {
+                report_->summary = "Select a source row to exclude";
+                return update();
+            }
+            job.protected_sources.push_back(job.sources[index].path);
+            job.sources.erase(job.sources.begin() + index);
+            if (!job.source_parents.empty()) job.source_parents.erase(job.source_parents.begin() + index);
+            return report_->recalculate->on_click();
+        }
         if (report_->pending.operation == Operation::FindLinks) return hard_link_action(true);
         if (report_->pending.comparison) {
             if (executor_.active() || waiting_ || closing_ || !report_->discard->is_enabled()) return;
@@ -5449,6 +5476,7 @@ SzponterWindow::~SzponterWindow() {
         FileOperations::RemovePlan plan;
         release_cut(executor_.join(plan));
     }
+    if (report_->reviewing) release_cut({});
     stop_monitor();
     waiting_ = false;
     X11Backend::instance().cancel_pastes(this);
@@ -5638,7 +5666,7 @@ void SzponterWindow::poll_operation() {
     if (conflict_dialog_) { dialog_->dismiss(); conflict_dialog_ = false; }
     if (documents_->is_visible()) documents_->buttons[0]->on_click();
     auto result = executor_.join(plan);
-    release_cut(result);
+    if (!result.review || closing_) release_cut(result);
     if (result.history_loaded) undo_history_ = std::move(result.history);
     auto completion = std::move(completion_);
     progress_text_.clear();
@@ -5802,6 +5830,7 @@ bool SzponterWindow::receive_drop(const std::vector<std::string> &paths) {
 void SzponterWindow::start_transfer_group(FileOperations::Request request) {
     const auto directory = request.directory;
     start_operation(std::move(request), [this, directory](auto result, auto, bool current) {
+        if (result.review) return show_report(std::move(result));
         if (result.ok && result.detail.empty()) result.detail = result.skipped ? "Skipped" : "Transfer complete: " + result.published_name;
         finish_transfer(std::move(result), current && same_object(directory_, directory));
     });
@@ -5821,7 +5850,7 @@ void SzponterWindow::redirect_transfer() {
     file_version_t version{};
     if (protected_path(folder) || !directory_version(folder, version))
         return reject("Choose an accessible folder outside Trash.");
-    if (same_object(version, request.directory)) return reject("Same folder. Use Retry remaining.");
+    if (same_object(version, request.directory)) return reject(report_->reviewing ? "Same folder. Use Recalculate." : "Same folder. Use Retry remaining.");
     auto original = request.sources.empty() ? request.destination.substr(0, std::max<size_t>(1, request.destination.find_last_of('/')))
                                             : request.destination;
     if (folder == original) return reject("Conflict: the destination folder was replaced.");
@@ -5840,6 +5869,7 @@ void SzponterWindow::redirect_transfer() {
     if (request.operation == Operation::Duplicate) request.operation = Operation::Copy;
     request.directory = version;
     request.redirected = true;
+    request.planned.clear();
     report_->retry->on_click();
 }
 
@@ -6173,8 +6203,10 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
         retry.history_entry = result.recovery;
     }
     bool transfer = bool(result.remaining);
+    report_->reviewing = bool(result.review);
+    if (result.review) retry = std::move(*result.review);
     if (transfer) retry = std::move(*result.remaining);
-    if (transfer || result.error == ENOSPC || result.capacity.state != FileOperations::SpaceState::None) {
+    if (!report_->reviewing && (transfer || result.error == ENOSPC || result.capacity.state != FileOperations::SpaceState::None)) {
         const auto &c = result.capacity;
         std::vector<std::string> lines;
         auto space = space_text(c.state, c.blocks_known, c.required, c.available);
@@ -6260,6 +6292,17 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     for (auto &button : report_->decision) button->set_visible(comparing);
     report_->rescan->set_visible(comparing);
     report_->recalculate->set_visible(comparing);
+    if (report_->reviewing) {
+        report_->done->set_text("Cancel");
+        report_->retry->set_text(result.ok ? "Confirm transfer" : "Recalculate");
+        report_->recalculate->set_enabled(true);
+        report_->retry->set_visible(true);
+        report_->recalculate->set_visible(result.ok);
+        report_->discard->set_text("Exclude selected");
+        report_->discard->set_visible(report_->pending.sources.size() > 1);
+        report_->folder->set_visible(true);
+        report_->redirect->set_visible(true);
+    }
     if (report_->pending.operation == Operation::FindLinks) {
         report_->retry->set_text("Otwórz lokalizację");
         report_->retry->set_visible(true);
@@ -6287,6 +6330,11 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
         report_->discard->set_visible(true);
     }
     report_->arrange({0, 0, width(), height()});
+    if (report_->reviewing) {
+        auto &numbers = report_->line_numbers;
+        auto first = report_->lines.size() - report_->pending.sources.size();
+        report_->rows->set_selected(int(std::lower_bound(numbers.begin(), numbers.end(), first) - numbers.begin()));
+    }
     if (history || report_->pending.operation == Operation::FindLinks) report_->rows->set_selected(0);
     report_->set_visible(true);
     set_focus_scope(report_.get());

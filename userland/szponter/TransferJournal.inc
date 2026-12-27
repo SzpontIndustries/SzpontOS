@@ -299,6 +299,8 @@ Result removal_checkpoint(TransferLog &log, size_t remaining) {
     return checkpoint(log);
 }
 
+#include "TransferPreflight.inc"
+
 Result begin_transfer(Progress &p, Request &request, TransferLog &log) {
     if (getentropy(&log.id, sizeof(log.id)) || !log.id ||
         std::any_of(log.owner->groups.begin(), log.owner->groups.end(), [&](auto &g) { return g.id == log.id; }))
@@ -310,39 +312,27 @@ Result begin_transfer(Progress &p, Request &request, TransferLog &log) {
     if (!request.source_parents.empty() && (log.operation != Operation::Move ||
         request.source_parents.size() != request.sources.size())) return fail(EINVAL, "invalid move selection");
     if (log.batch) {
-        std::set<std::string> paths;
-        std::map<std::string, int> unavailable;
-        auto r = validate_group(p, request, paths, unavailable);
-        if (!r.ok) return r;
-        if (!unavailable.empty()) return fail(unavailable.begin()->second, "identify transfer sources");
+        auto r = plan_collection(p, request, log, false);
+        if (!r.ok) return collection_review(request, log, std::move(r));
         request.snapshot_sources = false;
-    }
-    // Freeze descendants even for later items: a directory's own version
-    // cannot detect a write to a file several levels down.
-    for (size_t n = 0; n < std::max<size_t>(1, request.sources.size()); ++n) {
+    } else {
         auto &item = log.items.emplace_back();
-        item.source = log.batch ? request.sources[n] : Source{request.source, request.version};
+        item.source = {request.source, request.version};
         item.target = request.destination;
-        if (log.batch) item.target += (item.target == "/" ? "" : "/") +
-            item.source.path.substr(item.source.path.find_last_of('/') + 1);
         auto &plan = *item.plan;
         if (log.project) {
             auto r = plan_project(p, request, plan);
             if (!r.ok) { r.capacity = p.capacity; return r; }
-            continue;
+        } else {
+            auto r = pin_parent(item.target, plan.destination_parent, request.directory);
+            if (r.ok) r = pin_parent(item.source.path, plan.source_parent);
+            if (r.ok) r = check(item.source.path, item.source.version);
+            if (r.ok) r = snapshot(p, plan.tree, item.source.path);
+            if (!r.ok) return r;
+            if (!same(item.source.version, plan.tree.front().source)) return fail(EAGAIN, "source changed");
         }
-        const auto parent = request.source_parents.empty() ? file_version_t{} : request.source_parents[n];
-        if (!request.source_parents.empty() && (!parent.filesystem || reserved_trash_path(item.source.path) ||
-            reserved_trash_path(item.target) || (!request.trash_root.empty() &&
-            (inside(item.source.path, request.trash_root) || inside(item.target, request.trash_root)))))
-            return fail(EACCES, "protected move location");
-        auto r = pin_parent(item.target, plan.destination_parent, request.directory);
-        if (r.ok) r = pin_parent(item.source.path, plan.source_parent, parent);
-        if (r.ok) r = check(item.source.path, item.source.version);
-        if (r.ok) r = snapshot(p, plan.tree, item.source.path);
-        if (!r.ok) return r;
-        if (!same(item.source.version, plan.tree.front().source)) return fail(EAGAIN, "source changed");
     }
+    if (p.stop) return cancelled();
     auto boot = guard_boot(log, true);
     if (!boot.ok) return boot;
     return checkpoint(log);
@@ -766,15 +756,14 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
         }
         p.log = &log;
         Request next{log.operation, {}, {}};
+        std::vector<LogItem *> removals;
         for (auto &item : log.items) {
             next.protected_sources.push_back(item.source.path);
             if (item.plan->has_publications())
                 next.protected_sources.push_back(branch_path(item, item.plan->steps.front()));
             if (!pending_item(log, item)) continue;
             if (needs_removal(log, item)) {
-                r = resume_removal(p, log, item);
-                if (!r.ok) return log.error ? r : recovery_report(log, std::move(r));
-                r.published = true;
+                removals.push_back(&item);
                 continue;
             }
             auto &plan = *item.plan;
@@ -796,9 +785,18 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
             else { next.source = item.source.path; next.version = item.source.version; }
             next.resume.push_back(plan.steps.empty() ? nullptr : item.plan);
         }
+        if (!next.sources.empty()) {
+            auto checked = plan_collection(p, next, log, true);
+            if (!checked.ok) return recovery_report(log, std::move(checked));
+        }
         if (request.redirected) {
             r = guard_boot(log, true);
             if (!r.ok) return r;
+        }
+        for (auto item : removals) {
+            r = resume_removal(p, log, *item);
+            if (!r.ok) return log.error ? r : recovery_report(log, std::move(r));
+            r.published = true;
         }
         if (!next.resume.empty()) {
             p.count = next.sources.size();

@@ -170,6 +170,7 @@ struct Result {
     Capacity capacity{};
     Capacity second_capacity{}; // Separate destination volume (B) in a mixed sync.
     std::shared_ptr<Request> remaining{};
+    std::shared_ptr<Request> review{}; // Read-only collection preview; no durable intent yet.
     std::vector<TransferOutcome> transfers{};
     unsigned long pending_move{};
     bool history_loaded{};
@@ -282,6 +283,7 @@ struct Request {
     bool clipboard_png{};
     std::string old_prefix{};
     std::vector<LinkProposal> repairs{};
+    std::vector<std::shared_ptr<TransferPlan>> planned{}; // Ordered, approved source snapshots.
     bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::DirectoryTree ||
                                   operation == Operation::CreateDocument || operation == Operation::CreateLink ||
                                   operation == Operation::ClipboardDocument; }
