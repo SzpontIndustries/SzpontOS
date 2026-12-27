@@ -62,7 +62,6 @@ static int walk_directory(entry_t *dir, const char *private_root, entry_t *sourc
         const char *end = strchr(p, '/');
         if (!end) end = p + strlen(p);
         size_t len = end - dir->path;
-        bool adjacent = source_parent && !strcmp(prefix, source_parent->path);
         memcpy(prefix, dir->path, len);
         prefix[len] = 0;
         struct stat st;
@@ -74,10 +73,12 @@ static int walk_directory(entry_t *dir, const char *private_root, entry_t *sourc
             }
             if (!source_parent) return ENOENT;
             if (!mkdir(prefix, 0700)) {
-                if (adjacent) ++source_parent->version.changes;
                 char parent[PATH_CAP];
                 strcpy(parent, prefix);
                 parent_path(parent);
+                /* A batch can have several snapshots of this same parent. */
+                for (entry_t *p = source_parent; p; p = p->next)
+                    if (!strcmp(parent, p->path)) ++p->version.changes;
                 int fd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
                 if (fd < 0) return errno;
                 int error = fsync(fd) ? errno : 0;
@@ -202,13 +203,14 @@ static int trash_record(const char *path, char *data, size_t cap) {
     return n < 0 || (size_t)n >= cap ? EIO : 0;
 }
 
-static int reserve_info(trash_t *t, const char *name, char *dst, entry_t *record) {
+static int reserve_candidate(trash_t *t, const char *name, char *dst, entry_t *record, unsigned *next) {
     const char ext[] = ".trashinfo";
     size_t room = PATH_CAP - strlen(t->info.path) - 1;
     if (room > NAME_CAP) room = NAME_CAP;
     if (room <= sizeof(ext)) return ENAMETOOLONG;
     room -= sizeof(ext);
-    for (unsigned i = 0; i < 10000; ++i) {
+    while (*next < 10000) {
+        unsigned i = (*next)++;
         char leaf[NAME_CAP], suffix[16] = "";
         if (i) snprintf(suffix, sizeof(suffix), ".%u", i);
         if (strlen(suffix) >= room) break;
@@ -229,6 +231,11 @@ static int reserve_info(trash_t *t, const char *name, char *dst, entry_t *record
         return errno == ENOENT ? 0 : errno;
     }
     return EEXIST;
+}
+
+static int reserve_info(trash_t *t, const char *name, char *dst, entry_t *record) {
+    unsigned next = 0;
+    return reserve_candidate(t, name, dst, record, &next);
 }
 
 static int write_info(int fd, entry_t *record, trash_t *t, const char *data) {

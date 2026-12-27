@@ -304,7 +304,7 @@ static int remove_tree(entry_t *root) {
 
 #include "rm_trash.h"
 
-static int remove_operand(const char *arg) {
+static int inspect_operand(const char *arg, entry_t *out, entry_t *dir) {
     entry_t parent = {0}, root = {.parent = &parent};
     if (!*arg) return force ? 0 : report("remove", arg, ENOENT);
     char cwd[PATH_CAP] = "";
@@ -332,6 +332,18 @@ static int remove_operand(const char *arg) {
     if (!error) error = verify(&parent);
     if (error) return report("inspect", arg, error);
     if (trailing && !root.directory) return report("remove", arg, ENOTDIR);
+    *dir = parent;
+    root.parent = dir;
+    *out = root;
+    return 0;
+}
+
+#include "rm_trash_batch.h"
+
+static int remove_operand(const char *arg) {
+    entry_t parent, root = {0};
+    if (inspect_operand(arg, &root, &parent)) return -1;
+    if (!root.parent) return 0;
     if (trash) return trash_operand(&root);
     if (root.directory && !recursive && !directories) return report("remove", arg, EISDIR);
     return remove_tree(&root);
@@ -339,6 +351,8 @@ static int remove_operand(const char *arg) {
 
 static int usage(void) {
     fprintf(stderr, "Usage: rm [-fiRrdv] [--fsync] [--trash] [--] file...\n"
+                    "       rm --trash [--dry-run] [-v] --files0-from=FILE\n"
+                    "       FILE: NUL-terminated paths (- for stdin), up to 4096 paths / 512 KiB\n"
                     "       rm --trash-list\n"
                     "       rm --trash-contents\n"
                     "       rm --trash-restore ID [DIRECTORY]\n"
@@ -349,7 +363,7 @@ static int usage(void) {
 
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--trash-list"))
-        return argc == 2 ? recover_trash(LIST, 0, NULL) : usage();
+        return argc == 2 ? recover_operations(LIST, 0, NULL) : usage();
     if (argc > 1 && !strcmp(argv[1], "--trash-contents"))
         return argc == 2 ? trash_contents() : usage();
     if (argc > 1 && !strcmp(argv[1], "--trash-restore")) {
@@ -359,10 +373,11 @@ int main(int argc, char **argv) {
     if (argc > 1 && (!strcmp(argv[1], "--trash-resume") || !strcmp(argv[1], "--trash-rollback"))) {
         if (argc < 3) return usage();
         for (int i = 2; i < argc; ++i) if (!valid_id(argv[i])) return usage();
-        return recover_trash(!strcmp(argv[1], "--trash-resume") ? RESUME : ROLLBACK, argc - 2, argv + 2);
+        return recover_operations(!strcmp(argv[1], "--trash-resume") ? RESUME : ROLLBACK, argc - 2, argv + 2);
     }
     int count = 0, status = 0;
-    bool options = true;
+    bool options = true, preview = false;
+    const char *list = NULL;
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i];
         if (!options || arg[0] != '-' || !arg[1]) {
@@ -379,6 +394,15 @@ int main(int argc, char **argv) {
         }
         if (!strcmp(arg, "--trash")) {
             trash = true;
+            continue;
+        }
+        if (!strcmp(arg, "--dry-run") || !strcmp(arg, "--trash-preview") || !strcmp(arg, "--preview")) {
+            preview = true;
+            continue;
+        }
+        if (!strncmp(arg, "--files0-from=", 14)) {
+            if (list || !arg[14]) return usage();
+            list = arg + 14;
             continue;
         }
         const char *flags = arg + 1;
@@ -399,6 +423,10 @@ int main(int argc, char **argv) {
                 return usage();
             }
         }
+    }
+    if (list || preview) {
+        if (!list || !trash || count || interactive || force || recursive || directories) return usage();
+        return trash_batch(list, preview);
     }
     if (!count && !force) {
         fprintf(stderr, "rm: missing operand\n");
