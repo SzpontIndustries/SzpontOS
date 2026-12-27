@@ -7,7 +7,7 @@
 #include <optional>
 #include "XdgApp.hpp"
 #include "SearchTransfer.hpp"
-#include "PinnedDocuments.hpp"
+#include "PinnedDocumentRelocation.hpp"
 #include "SearchFailureJournal.hpp"
 
 namespace SzpontDesktop {
@@ -246,6 +246,13 @@ private:
     std::shared_ptr<PinJob> pin_job_;
     SzpontUI::TimerId pin_timer_{};
     std::optional<PinnedDocuments::Entry> pin_preview_;
+    std::optional<PinnedDocumentRelocation> relocation_;
+    std::shared_ptr<SzpontUI::Button> repair_pins_;
+    void toggle_relocation();
+    void invalidate_relocation();
+    void preview_relocation(bool apply = false);
+    void show_relocation(int index);
+    void mark_relocation(bool confirm);
     bool browsing_pins_{};
     std::string pin_status_;
     std::shared_ptr<SzpontUI::Button> pins_button_, pin_open_, pin_up_, pin_down_, unpin_, pin_rename_, pin_bind_;
@@ -256,7 +263,7 @@ private:
     enum class PinEdit { Rename, Remove, Up, Down, Bind };
     void edit_pin(PinEdit edit);
     void run_pins(int index, std::optional<PinnedDocuments::List> next = {},
-                  std::optional<PinnedDocuments::Entry> add = {});
+                  std::optional<PinnedDocuments::Entry> add = {}, bool apply = false);
     void poll_pins();
     void run_saved(std::function<Save(SavedDocumentSearches &)> work, std::function<void(Save)> finish = {},
                    bool defer_on_failure = true);

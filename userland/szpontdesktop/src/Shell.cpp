@@ -1084,7 +1084,7 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     set_override_redirect(true);
     set_visible(false);
     add_child(search_);
-    for (auto *button : {&pins_button_, &pin_open_, &pin_up_, &pin_down_, &unpin_, &pin_rename_, &pin_bind_}) {
+    for (auto *button : {&pins_button_, &pin_open_, &pin_up_, &pin_down_, &unpin_, &pin_rename_, &pin_bind_, &repair_pins_}) {
         *button = std::make_shared<Button>();
         add_child(*button);
     }
@@ -1093,17 +1093,27 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     add_child(pin_label_);
     add_child(pin_path_);
     pins_button_->on_click.connect([this] { toggle_pins(); });
-    pin_open_->on_click.connect([this] { check_pin(true); });
-    pin_up_->on_click.connect([this] { edit_pin(PinEdit::Up); });
-    pin_down_->on_click.connect([this] { edit_pin(PinEdit::Down); });
-    unpin_->on_click.connect([this] { edit_pin(PinEdit::Remove); });
+    repair_pins_->on_click.connect([this] { toggle_relocation(); });
+    pin_open_->on_click.connect([this] { relocation_ ? preview_relocation(true) : check_pin(true); });
+    pin_up_->on_click.connect([this] { relocation_ ? mark_relocation(false) : edit_pin(PinEdit::Up); });
+    pin_down_->on_click.connect([this] {
+        if (!relocation_) return edit_pin(PinEdit::Down);
+        for (auto &row : relocation_->rows)
+            if (row.state == PinnedDocumentRelocation::State::Match) row.selected = true;
+        show_relocation(list_->selected());
+    });
+    unpin_->on_click.connect([this] { relocation_ ? mark_relocation(true) : edit_pin(PinEdit::Remove); });
     pin_rename_->on_click.connect([this] { edit_pin(PinEdit::Rename); });
-    pin_bind_->on_click.connect([this] { edit_pin(PinEdit::Bind); });
-    pin_label_->on_return_pressed.connect([this](const std::string &) { edit_pin(PinEdit::Rename); });
-    pin_path_->on_return_pressed.connect([this](const std::string &) { check_pin(false); });
+    pin_bind_->on_click.connect([this] { relocation_ ? preview_relocation() : edit_pin(PinEdit::Bind); });
+    pin_label_->on_return_pressed.connect([this](const std::string &) {
+        relocation_ ? pin_path_->set_focus() : edit_pin(PinEdit::Rename);
+    });
+    pin_label_->on_text_changed.connect([this](const std::string &) { if (relocation_) invalidate_relocation(); });
+    pin_path_->on_return_pressed.connect([this](const std::string &) { relocation_ ? preview_relocation() : check_pin(false); });
     pin_path_->on_text_changed.connect([this](const std::string &) {
         pin_preview_.reset();
         if (!browsing_pins_) return;
+        if (relocation_) return invalidate_relocation();
         pin_status_ = shell_text("Enter an absolute path and preview it", "Podaj ścieżkę bezwzględną i sprawdź ją");
         update_button();
         update();
@@ -1243,6 +1253,8 @@ std::u32string search_key(std::string_view text) {
 
 struct LauncherWindow::PinJob {
     PinnedDocuments profile;
+    std::optional<PinnedDocumentRelocation> relocation;
+    bool apply{};
     std::optional<PinnedDocuments::List> next;
     std::optional<PinnedDocuments::Entry> add;
     int index{};
@@ -1253,17 +1265,22 @@ struct LauncherWindow::PinJob {
 
     static void *run(void *arg) {
         auto &job = *static_cast<PinJob *>(arg);
-        job.result = job.profile.transact(std::move(job.next), job.add);
+        if (job.relocation) {
+            job.result = job.apply ? job.relocation->apply(job.profile) : Save::Saved;
+            job.relocation->preview(job.profile.entries, !job.apply || job.result == Save::Failed);
+        } else job.result = job.profile.transact(std::move(job.next), job.add);
         job.done = true;
         return nullptr;
     }
 };
 
 void LauncherWindow::run_pins(int index, std::optional<PinnedDocuments::List> next,
-                              std::optional<PinnedDocuments::Entry> add) {
+                              std::optional<PinnedDocuments::Entry> add, bool apply) {
     if (pin_job_) return;
     auto job = std::make_shared<PinJob>();
     job->profile = pins_;
+    job->relocation = relocation_;
+    job->apply = apply;
     job->index = index;
     job->generation = search_generation_;
     job->next = std::move(next);
@@ -1295,7 +1312,15 @@ void LauncherWindow::poll_pins() {
     else if (job->result == Save::Failed && job->add && pins_.entries.size() >= PinnedDocuments::limit)
         message = shell_text("Pin limit reached", "Osiągnięto limit przypięć");
     else if (job->result != Save::Saved) message = shell_text("Cannot read or save pins", "Błąd odczytu lub zapisu przypięć");
-    if (browsing_pins_) {
+    if (browsing_pins_ && relocation_ && job->relocation) {
+        relocation_ = std::move(job->relocation);
+        pin_label_->set_text(relocation_->from);
+        pin_path_->set_text(relocation_->to);
+        show_relocation(job->index);
+        if (message) pin_status_ = message;
+        else if (job->apply) pin_status_ = shell_text("Selected pins saved", "Zapisano wybrane przypięcia");
+        else if (relocation_->to.empty()) pin_path_->set_focus();
+    } else if (browsing_pins_) {
         std::vector<ListEntry> rows;
         for (auto &e : pins_.entries) rows.push_back({e.label, e.file.path, e.folder ? ":folder" : ":file"});
         list_->set_entries(std::move(rows));
@@ -1316,6 +1341,7 @@ void LauncherWindow::poll_pins() {
 }
 
 void LauncherWindow::toggle_pins() {
+    if (relocation_) return toggle_relocation();
     if (recent_ || reviewing_ || !action_app_.empty() || browsing_saved_ || choosing_location_) return;
     if (files_) {
         int i = list_->selected();
@@ -1346,7 +1372,103 @@ void LauncherWindow::toggle_pins() {
     update();
 }
 
+void LauncherWindow::toggle_relocation() {
+    if (!browsing_pins_ || pin_job_) return;
+    pin_preview_.reset();
+    if (relocation_) relocation_.reset();
+    else {
+        relocation_.emplace();
+        pin_label_->set_text({});
+        pin_path_->set_text({});
+    }
+    layout_controls();
+    run_pins(list_->selected());
+}
+
+void LauncherWindow::invalidate_relocation() {
+    relocation_.emplace();
+    show_relocation(list_->selected());
+    pin_status_ = shell_text("Preview both absolute paths before selecting pins", "Sprawdź obie pełne ścieżki przed wyborem przypięć");
+}
+
+void LauncherWindow::preview_relocation(bool apply) {
+    if (!relocation_ || pin_job_) return;
+    auto from = pin_label_->text(), to = pin_path_->text();
+    for (auto path : {&from, &to})
+        if (path->size() > 1 && path->back() == '/') path->pop_back();
+    if (!PinnedDocuments::valid_base(from) || !PinnedDocuments::valid_base(to)) {
+        pin_status_ = shell_text("Enter absolute folder paths without . or ..", "Podaj pełne ścieżki katalogów bez . i ..");
+        return update();
+    }
+    if (apply && (!relocation_->count() || from != relocation_->from || to != relocation_->to)) return;
+    relocation_->from = from;
+    relocation_->to = to;
+    run_pins(list_->selected(), {}, {}, apply);
+}
+
+void LauncherWindow::show_relocation(int index) {
+    using State = PinnedDocumentRelocation::State;
+    std::vector<ListEntry> entries;
+    for (size_t i = 0; i < pins_.entries.size(); ++i) {
+        const auto &pin = pins_.entries[i];
+        ListEntry entry{pin.label, pin.file.path, pin.folder ? ":folder" : ":file"};
+        if (i < relocation_->rows.size()) {
+            const auto &row = relocation_->rows[i];
+            const char *status = "";
+            switch (row.state) {
+            case State::Available: status = shell_text("Available", "Dostępny"); break;
+            case State::Missing: status = shell_text("Unavailable", "Niedostępny"); break;
+            case State::Replaced: status = shell_text("Replaced", "Podmieniony"); break;
+            case State::Outside: status = shell_text("Outside base", "Poza bazą"); break;
+            case State::Unreadable: status = shell_text("Missing or unsafe", "Brak lub niedostępny"); break;
+            case State::WrongType: status = shell_text("Wrong type", "Inny typ"); break;
+            case State::Duplicate: status = shell_text("Already pinned", "Już przypięty"); break;
+            case State::Match: status = shell_text("Match", "Zgodny"); break;
+            case State::Different: status = shell_text("Different object", "Inny obiekt"); break;
+            }
+            std::string prefix = row.selected ? "[x] " : row.target ? "[ ] " : "";
+            entry = {prefix + status + " · " + pin.label, row.path.empty() ? pin.file.path : row.path,
+                     pin.folder ? ":folder" : ":file"};
+        }
+        entries.push_back(std::move(entry));
+    }
+    list_->set_entries(std::move(entries), true);
+    list_->set_selected(std::max(0, index));
+    select_pin(list_->selected());
+    if (relocation_->to.empty()) pin_status_ = relocation_->from.empty()
+        ? shell_text("No unavailable pins", "Brak niedostępnych przypięć")
+        : shell_text("Check the old base and enter the new folder", "Sprawdź starą bazę i podaj nowy katalog");
+}
+
+void LauncherWindow::mark_relocation(bool confirm) {
+    int index = list_->selected();
+    if (!relocation_ || pin_job_ || index < 0 || size_t(index) >= relocation_->rows.size()) return;
+    auto &row = relocation_->rows[index];
+    if (!row.target) return;
+    bool needs_confirmation = !row.selected && row.state == PinnedDocumentRelocation::State::Different;
+    if (needs_confirmation != confirm) {
+        pin_status_ = shell_text("Different object — confirm separately", "Inny obiekt — potwierdź oddzielnie");
+        return update();
+    }
+    row.selected = !row.selected;
+    show_relocation(index);
+}
+
 void LauncherWindow::select_pin(int index) {
+    if (relocation_) {
+        if (index >= 0 && size_t(index) < pins_.entries.size()) {
+            const auto &old = pins_.entries[index];
+            pin_status_ = old.file.path;
+            if (size_t(index) < relocation_->rows.size()) {
+                const auto &row = relocation_->rows[index];
+                if (row.state == PinnedDocumentRelocation::State::Different)
+                    pin_status_ = std::to_string(old.file.version.inode) + " → " +
+                                  std::to_string(row.target->file.version.inode) + " · " + pin_status_;
+            }
+        }
+        update_button();
+        return update();
+    }
     pin_preview_.reset();
     bool valid = index >= 0 && size_t(index) < pins_.entries.size();
     pin_label_->set_text(valid ? pins_.entries[index].label : "");
@@ -1360,6 +1482,7 @@ void LauncherWindow::select_pin(int index) {
 }
 
 void LauncherWindow::check_pin(bool open) {
+    if (relocation_) return mark_relocation(false);
     int index = list_->selected();
     if (!browsing_pins_ || pin_job_ || index < 0 || size_t(index) >= pins_.entries.size()) return;
     const auto &old = pins_.entries[index];
@@ -1390,6 +1513,11 @@ void LauncherWindow::check_pin(bool open) {
 void LauncherWindow::edit_pin(PinEdit edit) {
     int index = list_->selected();
     if (!browsing_pins_ || pin_job_ || index < 0 || size_t(index) >= pins_.entries.size()) return;
+    if (relocation_) {
+        const auto &path = pins_.entries[index].file.path;
+        pin_label_->set_text(path.substr(0, std::max<size_t>(1, path.rfind('/'))));
+        return invalidate_relocation();
+    }
     auto next = pins_.entries;
     auto &entry = next[index];
     if (edit == PinEdit::Bind) {
@@ -2779,12 +2907,37 @@ void LauncherWindow::update_button() {
     mode_->set_visible(!browsing_pins_);
     actions_->set_visible(!browsing_pins_);
     list_->set_enabled(!browsing_pins_ || !pin_job_);
+    repair_pins_->set_visible(browsing_pins_ && !relocation_);
+    repair_pins_->set_text(shell_text("Repair tree…", "Napraw drzewo…"));
+    repair_pins_->set_enabled(!pin_job_ && !pins_.entries.empty());
     if (browsing_pins_) {
         history_->set_visible(false);
         pick_->set_visible(false);
         review_button_->set_visible(false);
         search_->set_visible(false);
         bool selected = !pin_job_ && index >= 0 && size_t(index) < pins_.entries.size();
+        if (relocation_) {
+            using State = PinnedDocumentRelocation::State;
+            auto &rows = relocation_->rows;
+            auto *row = selected && size_t(index) < rows.size() ? &rows[index] : nullptr;
+            bool confirm = row && !row->selected && row->state == State::Different;
+            pin_label_->set_enabled(!pin_job_);
+            pin_path_->set_enabled(!pin_job_);
+            pin_rename_->set_enabled(selected);
+            pin_rename_->set_text(shell_text("Use parent", "Użyj nadrzędnego"));
+            pin_bind_->set_enabled(!pin_job_);
+            pin_bind_->set_text(relocation_->to.empty() ? shell_text("Preview", "Podgląd") : shell_text("Retry", "Ponów"));
+            pin_up_->set_enabled(row && row->target && !confirm);
+            pin_up_->set_text(row && row->selected ? shell_text("Deselect", "Odznacz") : shell_text("Select", "Zaznacz"));
+            pin_down_->set_enabled(!pin_job_ && std::any_of(rows.begin(), rows.end(), [](auto &r) { return r.state == State::Match; }));
+            pin_down_->set_text(shell_text("All matches", "Wszystkie zgodne"));
+            unpin_->set_enabled(confirm);
+            unpin_->set_text(shell_text("Confirm other", "Potwierdź inny"));
+            auto count = relocation_->count();
+            pin_open_->set_enabled(!pin_job_ && count);
+            pin_open_->set_text(shell_text("Save (", "Zapisz (") + std::to_string(count) + ")");
+            return;
+        }
         pin_label_->set_enabled(selected);
         pin_path_->set_enabled(selected);
         pin_up_->set_enabled(selected && index > 0);
@@ -3114,6 +3267,7 @@ void LauncherWindow::open(Rect area, int anchor_center_x) {
 
 void LauncherWindow::dismiss() {
     browsing_pins_ = false;
+    relocation_.reset();
     pin_preview_.reset();
     transfer_.reset();
     reviewing_ = false;
@@ -3160,16 +3314,18 @@ void LauncherWindow::layout_controls() {
     pins_button_->set_bounds({pad, pad, history_->bounds().x - pad - ui_px(6), row});
     if (browsing_pins_) {
         int gap = ui_px(6), full = width() - 2 * pad, cell = (full - 3 * gap) / 4;
+        repair_pins_->set_bounds(mode_->bounds());
+        int indent = relocation_ ? ui_px(60) : 0;
         int y = height() - pad - row, x = pad;
         for (auto &b : {pin_up_, pin_down_, unpin_, pin_open_}) {
             b->set_bounds({x, y, cell, row});
             x += cell + gap;
         }
         y -= row + gap;
-        pin_path_->set_bounds({pad, y, full - tab - gap, row});
+        pin_path_->set_bounds({pad + indent, y, full - tab - gap - indent, row});
         pin_bind_->set_bounds({width() - pad - tab, y, tab, row});
         y -= row + gap;
-        pin_label_->set_bounds({pad, y, full - tab - gap, row});
+        pin_label_->set_bounds({pad + indent, y, full - tab - gap - indent, row});
         pin_rename_->set_bounds({width() - pad - tab, y, tab, row});
         int top = pad + row + gap;
         list_->set_bounds({pad, top, full, std::max(0, y - top - row)});
@@ -3271,8 +3427,13 @@ void LauncherWindow::on_paint(Painter &painter) {
     painter.fill_rounded_rect(area, r, theme.surface());
     painter.draw_rounded_rect(area, r, theme.control_border(), 1);
     if (browsing_pins_) {
-        painter.draw_text({history_->bounds().x, ui_px(14), width() - history_->bounds().x - ui_px(14), mode_->height()},
-                          shell_text("Pinned files and folders", "Przypięte pliki i katalogi"), theme.title_font(), theme.text_primary());
+        painter.draw_text({history_->bounds().x, ui_px(14), relocation_ ? width() - history_->bounds().x - ui_px(14) : history_->width(), mode_->height()},
+                          relocation_ ? shell_text("Repair pinned paths", "Napraw ścieżki przypięć") : shell_text("Pinned", "Przypięte"),
+                          theme.title_font(), theme.text_primary());
+        if (relocation_) {
+            painter.draw_text({ui_px(14), pin_label_->bounds().y, ui_px(60), mode_->height()}, shell_text("Old", "Stara"), theme.default_font(), theme.text_primary());
+            painter.draw_text({ui_px(14), pin_path_->bounds().y, ui_px(60), mode_->height()}, shell_text("New", "Nowa"), theme.default_font(), theme.text_primary());
+        }
         painter.draw_text({ui_px(14), list_->bounds().bottom(), width() - ui_px(28), mode_->height()},
                           pin_status_, theme.caption_font(), theme.text_secondary());
         list_->set_visible(true);

@@ -56,7 +56,8 @@ public:
 
     // A null replacement refreshes the snapshot. Appending a search hit
     // starts from the locked list even if the view was never opened before.
-    Save transact(std::optional<List> replacement, std::optional<Entry> add) {
+    Save transact(std::optional<List> replacement, std::optional<Entry> add,
+                  const SzpontUI::BeforePublish &before = {}) {
         using namespace SzpontUI;
         if (!replacement) entries.clear();
         if (!attached()) return Save::Failed;
@@ -95,8 +96,10 @@ public:
                 data += e.label + '\t' + e.file.path + '\n';
             }
             return Save::Saved;
-        }, [&](FILE *out) { return fwrite(data.data(), 1, data.size(), out) == data.size(); }, error);
+        }, [&](FILE *out) { return fwrite(data.data(), 1, data.size(), out) == data.size(); }, error, before);
     }
+
+    static bool valid_base(const std::string &path) { return path == "/" || valid_path(path); }
 
 private:
     uid_t uid_ = geteuid();
