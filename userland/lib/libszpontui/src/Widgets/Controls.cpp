@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <dirent.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
@@ -364,23 +365,51 @@ std::string picker_key(std::string_view name) {
 }
 
 struct PickerIdentity {
-    uint32_t device, inode, type;
-    file_version_t version{};
-    PickerIdentity(int parent, const std::string &name, const struct stat &st)
-        : device(st.st_dev), inode(st.st_ino), type(st.st_mode & S_IFMT) {
-        // Ext2 can recycle an inode between two directory snapshots. Use the
-        // object generation when available, but allow in-place edits.
-        int fd;
-        do { fd = openat(parent, name.c_str(), O_PATH | O_NONBLOCK | O_CLOEXEC); }
-        while (fd < 0 && errno == EINTR);
-        if (fd < 0) return;
-        if (fversion(fd, &version)) version = {};
-        ::close(fd);
+    file_version_t object{}, link{};
+    mode_t type{};
+    bool multiple{};
+
+    static bool same(const file_version_t &a, const file_version_t &b) {
+        return a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
     }
     bool operator==(const PickerIdentity &other) const {
-        return device == other.device && inode == other.inode && type == other.type &&
-               version.filesystem == other.version.filesystem && version.inode == other.version.inode &&
-               version.generation == other.version.generation;
+        // Content edits don't change identity. A different link to the same
+        // object, or the same link resolving to a replacement, does.
+        return type == other.type && same(object, other.object) && same(link, other.link);
+    }
+
+    static int version(const char *path, int fd, const struct stat &st, file_version_t &out) {
+        int rc;
+        do { rc = fd < 0 ? szpont_lversion(path, &out) : fversion(fd, &out); } while (rc && errno == EINTR);
+        if (!rc) return out.inode == st.st_ino ? 0 : EAGAIN;
+        if (errno != ENOTSUP && errno != ENOSYS) return errno;
+        out = {0, st.st_ino, st.st_dev, 0};
+        return 0;
+    }
+
+    int read(const std::string &name, int directory_fd = -1) {
+        if (name.size() >= 256) return ENAMETOOLONG;
+        const char *path = name.c_str();
+        struct stat st{};
+        int rc;
+        do { rc = lstat(path, &st); } while (rc && errno == EINTR);
+        if (rc) return errno;
+        multiple = !S_ISDIR(st.st_mode) && st.st_nlink > 1;
+        bool symlink = S_ISLNK(st.st_mode);
+        if (symlink) {
+            if (int error = version(path, -1, st, link)) return error;
+            do { rc = stat(path, &st); } while (rc && errno == EINTR);
+            if (rc) return errno;
+        }
+        type = st.st_mode & S_IFMT;
+        if (!S_ISDIR(type) && !S_ISREG(type)) return EINVAL;
+        if (directory_fd >= 0 || !symlink) return version(path, directory_fd, st, object);
+        int fd;
+        do { fd = open(path, O_PATH | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+        if (fd < 0) return errno;
+        int error = version(path, fd, st, object);
+        ::close(fd);
+        return error;
     }
 };
 
@@ -391,6 +420,7 @@ struct PickerSnapshot {
         PickerIdentity identity;
     };
     using Rows = std::vector<Row>;
+    PickerIdentity folder;
     std::shared_ptr<const Rows> rows;
     std::vector<size_t> visible;
 };
@@ -401,16 +431,18 @@ struct PickerIO {
         Action action;
         uint64_t generation;
         std::string target, initial_name, folder_name;
-        file_version_t folder{};
+        PickerIdentity parent;
+        std::optional<PickerIdentity> checked, rescan;
         bool hidden{}, created{};
         int watch{-1};
         ~Job() { if (watch >= 0) ::close(watch); }
         PickerSnapshot snapshot;
-        std::optional<PickerSnapshot::Row> expected;
+        std::optional<PickerSnapshot::Row> expected, restore;
+        uint64_t revision{};
         std::string filter_query;
         std::optional<FilePicker::Filter> filter;
-        int selected{-1}, folders{};
-        bool conflict{}, preserve_view{};
+        int selected{-1}, matched{-1}, folders{};
+        bool conflict{}, lost_selection{}, preserve_view{};
         std::unique_ptr<Job> next_retired;
         int error{};
         bool accepted{};
@@ -529,16 +561,6 @@ struct PickerIO {
         }
     }
 
-    static int identify(int fd, file_version_t &id) {
-        if (!fversion(fd, &id)) return 0;
-        if (errno != ENOTSUP && errno != ENOSYS) return errno;
-        struct stat st{};
-        if (fstat(fd, &st)) return errno;
-        if (!S_ISDIR(st.st_mode)) return ENOTDIR;
-        id = {0, st.st_ino, st.st_dev, 0};
-        return 0;
-    }
-
     static int open_folder(const std::string &target) {
         int fd;
         do { fd = open(target.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC); }
@@ -546,8 +568,12 @@ struct PickerIO {
         return fd;
     }
 
-    static bool same_folder(const file_version_t &a, const file_version_t &b) {
-        return a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
+    static int check_folder(const std::string &path, const PickerIdentity &expected, bool unchanged = false) {
+        PickerIdentity current;
+        if (int error = current.read(path)) return error;
+        if (!(current == expected) || (unchanged && current.object.changes != expected.object.changes))
+            return EAGAIN;
+        return 0;
     }
 
     int create(Job &job) {
@@ -559,9 +585,9 @@ struct PickerIO {
         if (name.size() >= 128 || child.size() >= 256) return ENAMETOOLONG;
         int parent = open_folder(job.target);
         if (parent < 0) return errno;
-        file_version_t id{};
-        int error = identify(parent, id);
-        if (!error && !same_folder(id, job.folder)) error = EAGAIN;
+        PickerIdentity id;
+        int error = id.read(job.target, parent);
+        if (!error && !(id == job.parent)) error = EAGAIN;
         if (!error && generation != job.generation) error = ECANCELED;
         if (!error && mkdirat(parent, name.c_str(), 0777)) error = errno;
         ::close(parent);
@@ -572,13 +598,7 @@ struct PickerIO {
         job.target = std::move(child);
         if (int scan_error = scan(job)) return scan_error;
         // Don't enter a similarly named child if the parent moved after mkdirat.
-        int current = open_folder(parent_path);
-        if (current < 0) return errno;
-        file_version_t after{};
-        error = identify(current, after);
-        ::close(current);
-        if (error) return error;
-        return same_folder(id, after) ? 0 : EAGAIN;
+        return check_folder(parent_path, id);
     }
 
     int scan(Job &job) {
@@ -589,9 +609,17 @@ struct PickerIO {
         if (fd < 0) return errno;
         std::unique_ptr<DIR, decltype(&closedir)> dir(fdopendir(fd), closedir);
         if (!dir) { ::close(fd); return ENOMEM; }
-        file_version_t before{}, after{};
-        if (int error = identify(fd, before)) return error;
-        if (job.action == Action::Refresh && !same_folder(before, job.folder)) return EAGAIN;
+        auto &before = job.snapshot.folder;
+        if (int error = before.read(target, fd)) return error;
+        if ((job.action == Action::Refresh && !(before == job.parent)) ||
+            (job.rescan && !(before == *job.rescan))) {
+            job.conflict = true;
+            return EAGAIN;
+        }
+        if (job.expected && !(before == job.expected->identity)) {
+            job.conflict = true;
+            return EAGAIN;
+        }
         // Arm before enumeration. Any event (including overflow or watch loss)
         // makes this whole snapshot stale, so the UI only needs readiness.
         job.watch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
@@ -613,20 +641,15 @@ struct PickerIO {
             }
             std::string name(entry->d_name);
             if (name.empty() || name == "." || name == "..") continue;
-            struct stat info{};
-            int rc;
-            do { rc = fstatat(fd, name.c_str(), &info, 0); } while (rc && errno == EINTR);
-            if (rc) {
-                if (errno == ENOENT || errno == ELOOP || errno == EACCES || errno == EPERM ||
-                    errno == ENOTDIR || errno == ENAMETOOLONG) continue;
-                return errno;
+            PickerIdentity identity;
+            if (int error = identity.read(join_path(target, name))) {
+                if (error == ENOENT || error == ELOOP || error == EACCES || error == EPERM ||
+                    error == ENOTDIR || error == ENAMETOOLONG || error == EINVAL) continue;
+                return error;
             }
-            bool folder = S_ISDIR(info.st_mode);
-            if (folder || S_ISREG(info.st_mode)) {
-                auto key = folder ? std::string{} : picker_key(name);
-                PickerIdentity identity(fd, name, info);
-                rows.push_back({{std::move(name), {}, folder ? ":folder" : ":file"}, std::move(key), identity});
-            }
+            bool folder = S_ISDIR(identity.type);
+            auto key = folder ? std::string{} : picker_key(name);
+            rows.push_back({{std::move(name), {}, folder ? ":folder" : ":file"}, std::move(key), identity});
         }
         struct Cancelled {};
         try {
@@ -638,13 +661,7 @@ struct PickerIO {
         } catch (const Cancelled &) { return ECANCELED; }
 
         // Resolve the name again while the original directory is still pinned.
-        int current = open_folder(target);
-        if (current < 0) return errno;
-        int error = identify(current, after);
-        if (::close(current) && !error) error = errno;
-        if (error) return error;
-        if (!same_folder(before, after) || before.changes != after.changes) return EAGAIN;
-        job.folder = after;
+        if (int error = check_folder(target, before, true)) return error;
         job.snapshot.rows = std::move(data);
         if (closedir(dir.release())) return errno;
         return 0;
@@ -663,43 +680,56 @@ struct PickerIO {
             bool show = (job.hidden || row.entry.title.front() != '.') &&
                 (folder || ((job.filter_query.empty() || row.key.find(job.filter_query) != std::string::npos) &&
                             (!job.filter || job.filter->matches_extension(row.key))));
-            if (job.expected) {
-                bool same_name = row.entry.title == job.expected->entry.title;
-                if (row.identity == job.expected->identity) {
+            if (job.restore) {
+                bool same_name = row.entry.title == job.restore->entry.title;
+                if (row.identity == job.restore->identity) {
                     ++aliases;
-                    if (!exact) candidate = show ? static_cast<int>(visible.size()) : -1;
+                    if (!exact) {
+                        job.matched = static_cast<int>(i);
+                        candidate = show ? static_cast<int>(visible.size()) : -1;
+                    }
                     if (same_name) exact = true;
-                } else if (same_name) job.conflict = true;
+                } else if (same_name) job.lost_selection = true;
             }
             if (!show) continue;
             if (folder) ++job.folders;
             visible.push_back(i);
         }
-        if (job.expected && !exact && aliases != 1) job.conflict = true;
-        if (!job.conflict) job.selected = candidate;
+        // A sole remaining hard link may just be the survivor of an unlink.
+        if (job.restore && !exact && (aliases != 1 || job.restore->identity.multiple ||
+                                      rows[job.matched].identity.multiple)) job.lost_selection = true;
+        if (!job.lost_selection) job.selected = candidate;
         return 0;
     }
 
-    int check_selection(Job &job, const file_version_t &folder) {
-        auto parent = parent_dir(job.target);
-        int fd = open_folder(parent);
-        if (fd < 0) return errno;
-        file_version_t id{};
-        int error = identify(fd, id);
-        if (!error && !same_folder(id, folder)) error = EAGAIN;
-        struct stat info{};
-        if (!error) {
-            int rc;
-            do { rc = fstatat(fd, job.expected->entry.title.c_str(), &info, 0); } while (rc && errno == EINTR);
-            if (rc) error = errno;
-            else if (!(PickerIdentity(fd, job.expected->entry.title, info) == job.expected->identity)) error = EAGAIN;
+    // Also called at delivery: a result can sit in the mailbox while the UI
+    // handles input. Only check the two paths, never walk the list here.
+    static int check_selection(const Job &job) {
+        if (int error = check_folder(parent_dir(job.target), job.parent)) return error;
+        if (!job.checked) {
+            struct stat st{};
+            if (!lstat(job.target.c_str(), &st)) return EEXIST;
+            return errno == ENOENT ? 0 : errno;
         }
-        ::close(fd);
+        PickerIdentity current;
+        if (int error = current.read(job.target)) return error;
+        return current == *job.checked ? 0 : EAGAIN;
+    }
+
+    static int validate(Job &job) {
+        int error = check_selection(job);
+        if (error) job.conflict = true;
         return error;
     }
 
     int execute(Job &job) {
         if (job.action == Action::Filter) return filter_files(job);
+        if (job.rescan) {
+            if (job.expected) {
+                if (int error = validate(job)) return error;
+            }
+            return scan(job);
+        }
         auto &target = job.target;
         if (target.front() != '/') {
             char cwd[256];
@@ -708,52 +738,40 @@ struct PickerIO {
         }
         if (job.action == Action::Create) return create(job);
         if (job.expected) {
-            auto parent = job.folder;
-            if (int error = check_selection(job, parent)) {
-                job.conflict = true;
-                return error;
-            }
+            job.checked = job.expected->identity;
+            if (int error = validate(job)) return error;
             if (job.action == Action::Browse) {
-                int error = scan(job);
-                if (error) return error;
-            } else {
-                if (job.action == Action::Save && access(parent_dir(target).c_str(), W_OK | X_OK)) return errno;
-                if (access(target.c_str(), job.action == Action::Save ? W_OK : R_OK)) return errno;
+                if (int error = scan(job)) return error;
+                return validate(job);
             }
-            if (int error = check_selection(job, parent)) {
-                job.conflict = true;
-                return error;
+        } else {
+            if (job.action == Action::Browse) return scan(job);
+            if (job.action == Action::Refresh) {
+                if (int error = scan(job)) return error;
+                return filter_files(job);
             }
-            job.accepted = job.action != Action::Browse;
-            return 0;
+            PickerIdentity actual;
+            int error = actual.read(target);
+            if (!error && S_ISDIR(actual.type)) return scan(job);
+            if (error && (error != ENOENT || job.action == Action::Open)) return error;
+            if (target.back() == '/') return ENOTDIR;
+            if (!error) job.checked = actual;
+            if (job.action == Action::Initial) {
+                job.initial_name = target.substr(target.find_last_of('/') + 1);
+                target = parent_dir(target);
+                return scan(job);
+            }
+            // A typed name may point outside the listed directory. Bind the
+            // actual parent and either the existing file or its absence.
+            if (!job.parent.type) {
+                if (int rc = job.parent.read(parent_dir(target))) return rc;
+                if (!S_ISDIR(job.parent.type)) return ENOTDIR;
+            }
         }
-        if (job.action == Action::Browse || job.action == Action::Refresh) return scan(job);
-        struct stat info{};
-        int rc;
-        do { rc = stat(target.c_str(), &info); } while (rc && errno == EINTR);
-        if (!rc && S_ISDIR(info.st_mode)) return scan(job);
-        if (rc && (errno != ENOENT || job.action == Action::Open)) return errno;
-        if (target.back() == '/') return ENOTDIR;
-        if (job.action == Action::Initial) {
-            job.initial_name = target.substr(target.find_last_of('/') + 1);
-            target = parent_dir(target);
-            return scan(job);
-        }
-        if (!rc && !S_ISREG(info.st_mode)) return EINVAL;
         bool save = job.action == Action::Save;
-        if (save) {
-            auto parent = parent_dir(target);
-            struct stat folder{};
-            if (stat(parent.c_str(), &folder)) return errno;
-            if (!S_ISDIR(folder.st_mode)) return ENOTDIR;
-            if (access(parent.c_str(), W_OK | X_OK)) return errno;
-            if (rc) {
-                // A dangling link is not an available filename.
-                if (!lstat(target.c_str(), &info)) return EEXIST;
-                if (errno != ENOENT) return errno;
-            }
-        }
-        if (!rc && access(target.c_str(), save ? W_OK : R_OK)) return errno;
+        if (save && access(parent_dir(target).c_str(), W_OK | X_OK)) return errno;
+        if (job.checked && access(target.c_str(), save ? W_OK : R_OK)) return errno;
+        if (int error = validate(job)) return error;
         job.accepted = true;
         return 0;
     }
@@ -811,6 +829,7 @@ struct FilePicker::Content : Widget {
     using Action = PickerIO::Action;
     using Operation = BookmarkJob::Operation;
     std::shared_ptr<PickerIO> io;
+    std::unique_ptr<PickerIO::Job> retry;
     std::vector<std::string> history;
     int cursor{-1}, pending_cursor{-1};
     std::string home_path, bookmark_error;
@@ -818,11 +837,11 @@ struct FilePicker::Content : Widget {
     bool bookmark_busy{};
     int bookmark_ticks{};
     std::string draft, pending_parent;
-    file_version_t folder{};
+    uint64_t revision{};
     TimerId timer{};
     int watch{-1}, ticks{};
     Action active{Action::Initial};
-    bool busy{}, edited{}, dirty{}, refresh_error{};
+    bool busy{}, edited{}, dirty{}, refresh_error{}, selected_request{};
     std::optional<PickerSnapshot::Row> selection;
     bool filter_pending{}, conflict{};
     int previous_first{};
@@ -887,6 +906,7 @@ struct FilePicker::Content : Widget {
         cancel->on_click.connect([this]() { picker.close(); });
         path->on_return_pressed.connect([this](const std::string &) { submit(); });
         path->on_text_changed.connect([this](const std::string &text) {
+            ++revision;
             edited = true;
             selection.reset();
             conflict = false;
@@ -897,6 +917,7 @@ struct FilePicker::Content : Widget {
         });
         up->on_click.connect([this] { go_up(); });
         files->on_selected.connect([this](int index) {
+            ++revision;
             invalidate_request();
             const auto &row = files->item_at(index);
             selection = (*files->snapshot.rows)[files->snapshot.visible[index]];
@@ -909,6 +930,7 @@ struct FilePicker::Content : Widget {
     }
 
     void selection_conflict() {
+        ++revision;
         conflict = true;
         selection.reset();
         files->set_selected(-1);
@@ -920,16 +942,19 @@ struct FilePicker::Content : Widget {
         filter_pending = false;
         if (job.error) { status = std::strerror(job.error); return; }
         files->snapshot.visible.swap(job.snapshot.visible);
-        if (job.conflict) selection_conflict();
-        else if (job.selected >= 0) {
-            selection = (*job.snapshot.rows)[files->snapshot.visible[job.selected]];
+        if (job.lost_selection) selection_conflict();
+        else if (job.matched >= 0 && (job.selected >= 0 || (save && S_ISREG(job.restore->identity.type)))) {
+            // Keep a filtered-out Save target bound to its identity, including
+            // a rename. Never turn a hidden selection into an unguarded draft.
+            selection = (*files->snapshot.rows)[job.matched];
             if (!save || selection->entry.icon != ":folder") {
                 if (save) draft = selection->entry.title;
-                path->set_text(join_path(directory, selection->entry.title));
+                auto value = join_path(directory, selection->entry.title);
+                if (value != path->text()) path->set_text(std::move(value));
             }
-        } else if (selection && !save) {
+        } else if (selection) {
             selection.reset();
-            path->set_text(join_path(directory, {}));
+            if (!save) path->set_text(join_path(directory, {}));
         }
         int max_first = std::max(0, files->item_count() - files->visible_rows());
         if (job.preserve_view) {
@@ -941,10 +966,22 @@ struct FilePicker::Content : Widget {
         }
     }
 
+    void projection(PickerIO::Job &job, bool preserve_view) {
+        job.revision = revision;
+        job.filter_query = query;
+        job.hidden = hidden->is_checked();
+        job.restore = selection;
+        job.preserve_view = preserve_view;
+        auto type = static_cast<size_t>(types->selected());
+        if (type < filters.size()) job.filter = filters[type];
+    }
+
     void schedule_filter(bool preserve_view = false) {
         if (!io || !files->snapshot.rows) return;
+        ++revision;
         // An outstanding confirmation belongs to the old projection too.
-        if (busy && (active == Action::Open || active == Action::Save)) invalidate_request();
+        if (busy && (active == Action::Open || active == Action::Save ||
+                     (active == Action::Browse && selected_request))) invalidate_request();
         filter_pending = true;
         files->snapshot.visible.clear();
         files->set_selected(-1);
@@ -954,12 +991,7 @@ struct FilePicker::Content : Widget {
         auto job = std::make_unique<PickerIO::Job>();
         job->action = Action::Filter;
         job->snapshot.rows = files->snapshot.rows;
-        job->filter_query = query;
-        job->hidden = hidden->is_checked();
-        job->expected = selection;
-        job->preserve_view = preserve_view;
-        auto type = static_cast<size_t>(types->selected());
-        if (type < filters.size()) job->filter = filters[type];
+        projection(*job, preserve_view);
         io->request(std::move(job));
     }
 
@@ -1051,6 +1083,10 @@ struct FilePicker::Content : Widget {
 
     void refresh() {
         if (!bookmark_busy && ++bookmark_ticks >= 12) change_bookmarks(Operation::Load);
+        if (io && retry) {
+            io->request(std::move(retry));
+            return;
+        }
         if (!io || busy || filter_pending || directory.empty()) return;
         // Coalesce event bursts and periodically reconcile missed notifications.
         if (!dirty && ++ticks < (watch < 0 ? 8 : 60)) return;
@@ -1075,6 +1111,7 @@ struct FilePicker::Content : Widget {
     void invalidate_request() {
         if (!io) return;
         if (busy && active != Action::Refresh) {
+            retry.reset();
             ++io->generation;
             busy = false;
             pending_cursor = -1;
@@ -1087,8 +1124,10 @@ struct FilePicker::Content : Widget {
 
     void request(Action action, std::string target, int destination = -1, bool from_list = false) {
         if (!io) return;
+        retry.reset();
         if (busy && active == Action::Refresh && action != Action::Refresh) dirty = true;
         active = action;
+        selected_request = from_list;
         busy = true;
         pending_cursor = destination;
         update_buttons();
@@ -1101,7 +1140,9 @@ struct FilePicker::Content : Widget {
         auto job = std::make_unique<PickerIO::Job>();
         job->action = action;
         job->target = std::move(target);
-        job->folder = folder;
+        if (from_list || action == Action::Refresh || action == Action::Create ||
+            parent_dir(job->target) == directory) job->parent = files->snapshot.folder;
+        if (action == Action::Refresh) projection(*job, true);
         if (from_list) job->expected = selection;
         if (action == Action::Create) job->folder_name = folder_name->text();
         io->request(std::move(job));
@@ -1126,6 +1167,11 @@ struct FilePicker::Content : Widget {
         request(save ? Action::Save : Action::Open, std::move(value));
     }
 
+    static bool notified(int fd) {
+        pollfd event{fd, POLLIN, 0};
+        return fd >= 0 && poll(&event, 1, 0) != 0;
+    }
+
     void receive() {
         if (!io) return;
         std::unique_ptr<BookmarkJob> marks;
@@ -1137,9 +1183,37 @@ struct FilePicker::Content : Widget {
             return;
         }
         if (job->action == Action::Filter) {
-            if (job->snapshot.rows == files->snapshot.rows) publish_filter(*job);
+            if (job->snapshot.rows == files->snapshot.rows && job->revision == revision) {
+                if (dirty || notified(watch)) {
+                    dirty = true;
+                    filter_pending = false;
+                } else publish_filter(*job);
+            }
             io->retire(std::move(job));
             update();
+            return;
+        }
+        bool refreshing = job->action == Action::Refresh;
+        if (!job->error && (job->accepted || job->expected)) job->error = PickerIO::validate(*job);
+        if (!job->error && !job->accepted) {
+            job->error = PickerIO::check_folder(job->target, job->snapshot.folder, true);
+            // The new watch spans enumeration and mailbox latency. Don't
+            // install an already stale projection, even on unversioned FSes.
+            if (!job->error && notified(job->watch)) job->error = EAGAIN;
+        }
+        // Retry a moving directory on the next timer tick. Keep the original
+        // navigation intent, but never repeat mkdir or follow a replacement.
+        if (!refreshing && job->error == EAGAIN && !job->conflict && !job->created &&
+            S_ISDIR(job->snapshot.folder.type)) {
+            retry = std::make_unique<PickerIO::Job>();
+            retry->action = job->action;
+            retry->target = std::move(job->target);
+            retry->initial_name = std::move(job->initial_name);
+            retry->rescan = job->snapshot.folder;
+            retry->parent = job->parent;
+            retry->expected = std::move(job->expected);
+            retry->checked = job->checked;
+            io->retire(std::move(job));
             return;
         }
         busy = false;
@@ -1147,9 +1221,17 @@ struct FilePicker::Content : Widget {
         pending_cursor = -1;
         update_buttons();
         pending_parent.clear();
-        bool refreshing = job->action == Action::Refresh;
         if (job->error) {
-            if (refreshing) drop_watch();
+            if (refreshing) {
+                drop_watch();
+                if (job->error == EAGAIN && !job->conflict) {
+                    dirty = true;
+                    if (filter_pending) schedule_filter();
+                    io->retire(std::move(job));
+                    return;
+                }
+                if (job->conflict && selection) selection_conflict();
+            }
             if (refreshing && !status.empty() && !refresh_error) {
                 if (filter_pending) schedule_filter();
                 io->retire(std::move(job));
@@ -1169,7 +1251,7 @@ struct FilePicker::Content : Widget {
                 default: status = std::strerror(job->error); break;
             }
             if (job->created) status = "Created, but cannot open folder.";
-            if (job->conflict) {
+            if (job->conflict && !refreshing) {
                 selection_conflict();
                 dirty = true;
             }
@@ -1191,15 +1273,19 @@ struct FilePicker::Content : Widget {
                 }
             });
             ticks = 0;
-            dirty = false;
-            folder = job->folder;
+            // A notification on the previous watch may have arrived while
+            // this refresh was running. Leave one trailing refresh queued.
+            if (!refreshing) dirty = false;
             previous_first = files->first_;
-            std::swap(files->snapshot, job->snapshot);
+            files->snapshot.folder = job->snapshot.folder;
+            files->snapshot.rows.swap(job->snapshot.rows);
             if (!refreshing) {
                 selection.reset();
                 conflict = false;
                 bool initial = job->action == Action::Initial;
                 if (initial && !edited && save) draft = job->initial_name;
+                if (initial && !edited && job->checked)
+                    selection = PickerSnapshot::Row{{job->initial_name, {}, ":file"}, {}, *job->checked};
                 // A directory typed directly into the Save field isn't a filename.
                 if (job->action == Action::Save) draft.clear();
                 // Only the winning, successful scan may move the cursor or
@@ -1222,7 +1308,8 @@ struct FilePicker::Content : Widget {
             }
             if (!refreshing || refresh_error) status.clear();
             refresh_error = false;
-            schedule_filter(refreshing && !filter_pending);
+            if (refreshing && job->revision == revision) publish_filter(*job);
+            else schedule_filter(refreshing && !filter_pending);
         }
         io->retire(std::move(job));
         update();
