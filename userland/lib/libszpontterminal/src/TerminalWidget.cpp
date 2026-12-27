@@ -207,7 +207,7 @@ struct FileGuard {
 } // namespace
 
 struct TerminalWidget::BookmarkPanel {
-    enum class Action { Browse, Add, Replace, Remove } action{Action::Browse};
+    enum class Action { Browse, Add, Rename, Replace, Remove } action{Action::Browse};
     SearchBookmarks::Catalog entries;
     std::unique_ptr<SearchBookmarks::Merge> pending;
     size_t selected{}, offset{};
@@ -1394,7 +1394,10 @@ void TerminalWidget::bookmark_key(KeyEvent &event) {
         if (key == XK_Up || key == XK_Down) {
             if (!entries.empty()) index = (index + (key == XK_Down ? 1 : entries.size() - 1)) % entries.size();
         } else if (key == XK_Delete && !entries.empty()) panel.action = Action::Remove;
-        else if (key == XK_n || key == XK_N || ((key == XK_u || key == XK_U) && !entries.empty())) {
+        else if ((key == XK_r || key == XK_R) && !entries.empty()) {
+            panel.name = entries[index].name;
+            panel.action = Action::Rename;
+        } else if (key == XK_n || key == XK_N || ((key == XK_u || key == XK_U) && !entries.empty())) {
             if (!valid(search_box_->text(), query_limit)) return message("Enter a query of 1–4096 UTF-8 bytes first.");
             if (state_.search && !state_.search->error.empty()) return message(state_.search->error);
             if (key == XK_n || key == XK_N) {
@@ -1417,20 +1420,26 @@ void TerminalWidget::bookmark_key(KeyEvent &event) {
     };
     if (!panel.pending) {
         if (!enter) {
-            if (panel.action == Action::Add) edit_name(panel.name);
+            if (panel.action == Action::Add || panel.action == Action::Rename) edit_name(panel.name);
             return;
         }
         auto draft = std::make_unique<Merge>();
         draft->base = draft->proposal = entries;
         auto &next = draft->proposal;
-        draft->target = panel.action == Action::Add ? ProfileIO::trim(panel.name) : entries[index].name;
-        if (panel.action == Action::Remove) next.erase(next.begin() + index);
-        else {
+        if (panel.action == Action::Add || panel.action == Action::Rename) {
+            auto name = ProfileIO::trim(panel.name);
+            if (!valid(name, name_limit)) return message("Enter a name.");
+            if (named(entries, name)) return message("Name already used. Choose another.");
             if (panel.action == Action::Add) {
-                if (draft->target.empty()) return message("Enter a name.");
-                if (named(entries, draft->target)) return message("Name already used. Choose another.");
-                next.emplace_back().name = draft->target;
-            }
+                auto &added = next.emplace_back();
+                added.id = new_id();
+                if (added.id.empty()) return message("Cannot create bookmark ID. Enter: retry");
+                added.name = name;
+            } else next[index].name = name;
+        }
+        draft->target = panel.action == Action::Add ? next.back().id : entries[index].id;
+        if (panel.action == Action::Remove) next.erase(next.begin() + index);
+        else if (panel.action != Action::Rename) {
             auto &entry = panel.action == Action::Add ? next.back() : next[index];
             entry.query = search_box_->text();
             entry.exact = search_case_->is_checked();
@@ -1444,15 +1453,18 @@ void TerminalWidget::bookmark_key(KeyEvent &event) {
             if (!enter) return edit_name(m.copy_name);
             if (!m.resolve(Merge::Choice::Both)) return message("Enter a new, unused name.");
         } else if (m.step == Merge::Step::Conflict) {
-            auto local = named(m.proposal, m.key()), disk = named(m.base, m.key());
+            auto local = m.local_version(), disk = m.disk_version();
             if (key == XK_Left || key == XK_Right) {
-                if (local) m.local_offset = Utf8::character_step(local->query, m.local_offset, key == XK_Left);
-                if (disk) m.disk_offset = Utf8::character_step(disk->query, m.disk_offset, key == XK_Left);
+                if (local) m.local_offset = Utf8::character_step(Merge::preview(*local), m.local_offset, key == XK_Left);
+                if (disk) m.disk_offset = Utf8::character_step(Merge::preview(*disk), m.disk_offset, key == XK_Left);
                 return;
             }
             if (key == XK_l || key == XK_L) m.resolve(Merge::Choice::Local);
             else if (key == XK_d || key == XK_D) m.resolve(Merge::Choice::Disk);
-            else if ((key == XK_b || key == XK_B) && local && disk) m.step = Merge::Step::CopyName;
+            else if ((key == XK_b || key == XK_B) && local && disk) {
+                if (local->name != disk->name && !named(m.merged, local->name)) m.copy_name = local->name;
+                m.step = Merge::Step::CopyName;
+            }
             else return;
         } else if (m.step == Merge::Step::Limit) {
             if (key == XK_Up || key == XK_Down) {
@@ -1478,7 +1490,7 @@ void TerminalWidget::bookmark_key(KeyEvent &event) {
             if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) {
                 entries = std::move(m.base);
                 index = entries.empty() ? 0 : std::min(index, entries.size() - 1);
-                if (auto selected = named(entries, m.target)) index = selected - entries.data();
+                if (auto selected = identified(entries, m.target)) index = selected - entries.data();
                 panel.pending.reset();
                 panel.action = Action::Browse;
                 return message(result == ProfileSave::Saved ? "Bookmarks saved" : "Applied, but disk sync failed.");
@@ -1507,6 +1519,13 @@ void TerminalWidget::paint_bookmarks(Painter &p) {
                     TextAlignment::Left, VerticalAlignment::Center);
     };
     if (w < ui_px(300) || height() < 8 * h) return line(0, "Enlarge or Esc to cancel", theme.text_primary());
+    auto name_line = [&](int row, const std::string &label, const std::string &name) {
+        std::string text = label + name + "|";
+        size_t start = 0;
+        while (start < text.size() && p.measure_text(text.substr(start), theme.caption_font()).width > w)
+            start = Utf8::character_step(text, start, false);
+        line(row, text.substr(start), theme.accent());
+    };
     auto options = [](bool exact, bool words, bool regex) {
         return std::string(regex ? "Regex" : "Literal") + (words ? " · Whole words" : " · Substrings") +
                (exact ? " · Match case" : " · Ignore case");
@@ -1516,7 +1535,10 @@ void TerminalWidget::paint_bookmarks(Painter &p) {
         const auto &m = *panel.pending;
         auto variant = [&](int row, const std::string &label, const Entry *e, size_t offset) {
             line(row, label + (e ? options(e->exact, e->words, e->regex) : "Deleted"), theme.text_secondary());
-            if (e) line(row + 1, (offset ? "…" : "") + e->query.substr(offset), theme.text_primary());
+            if (e) {
+                auto text = m.step == Merge::Step::Limit ? e->query : Merge::preview(*e);
+                line(row + 1, (offset ? "…" : "") + text.substr(offset), theme.text_primary());
+            }
         };
         if (m.step == Merge::Step::Publish) {
             line(0, "Bookmark draft retained", theme.accent());
@@ -1531,15 +1553,16 @@ void TerminalWidget::paint_bookmarks(Painter &p) {
             line(4, "↑ ↓ select   ← → preview   Space toggle", theme.text_secondary());
             line(5, "Enter save kept entries   Esc back", theme.text_secondary());
         } else {
-            auto local = named(m.proposal, m.key()), disk = named(m.base, m.key());
-            line(0, "Conflict: " + m.key(), theme.warning());
+            auto local = m.local_version(), disk = m.disk_version();
+            line(0, m.collision.empty() ? "Bookmark conflict" : "Name already taken", theme.warning());
             variant(1, "Local: ", local, m.local_offset);
             variant(3, "Disk: ", disk, m.disk_offset);
             if (m.step == Merge::Step::CopyName) {
-                line(5, "Local copy: " + m.copy_name + "|", theme.accent());
+                name_line(5, "Local copy: ", m.copy_name);
                 line(6, "Enter keep both   Esc back", theme.text_secondary());
             } else {
-                line(5, local && disk ? "L local   D disk   B keep both" : "L local   D disk", theme.accent());
+                line(5, !m.collision.empty() ? "L replace disk entry   D cancel name   B keep both" :
+                      local && disk ? "L local   D disk   B keep both" : "L local   D disk", theme.accent());
                 line(6, "← → preview   Esc back to edit", theme.text_secondary());
             }
         }
@@ -1555,12 +1578,14 @@ void TerminalWidget::paint_bookmarks(Painter &p) {
     } else if (panel.writable) line(1, "No bookmarks yet. N saves the current search.", theme.text_primary());
     if (panel.action == Action::Browse) {
         line(4, "↑ ↓ select   ← → preview   Enter run in this tab", theme.text_secondary());
-        line(5, "N save new   U update from search   Del delete", theme.text_secondary());
+        line(5, "N save new   R rename   U update   Del delete", theme.text_secondary());
     } else if (panel.action == Action::Remove) line(4, "Enter: delete this bookmark", theme.warning());
+    else if (panel.action == Action::Rename) name_line(4, "Enter renames · Name: ", panel.name);
     else {
         line(4, options(search_case_->is_checked(), search_words_->is_checked(), search_regex_->is_checked()), theme.text_secondary());
         line(5, "Current: " + search_box_->text(), theme.text_primary());
-        line(6, panel.action == Action::Add ? "Enter saves · Name: " + panel.name + "|" : "Enter: replace selected search", theme.accent());
+        if (panel.action == Action::Add) name_line(6, "Enter saves · Name: ", panel.name);
+        else line(6, "Enter: replace selected search", theme.accent());
     }
     line(7, panel.message, theme.warning());
 }
