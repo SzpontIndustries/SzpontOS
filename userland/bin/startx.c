@@ -168,10 +168,12 @@ enum profile { VIRGL, CROCUS, SHADOW };
 
 /* Only the child loads Mesa. Publish progress before entering driver code so
  * even a crash or a stuck ioctl leaves a useful diagnostic in the parent. */
-enum stage { AUTH, LOAD, INIT, CONFIG, WINDOW, CONTEXT, RENDERER, DRAW, READBACK, SWAP, GC, UPLOAD, PRESENT, CLEANUP, COMPLETE };
+enum stage { AUTH, LOAD, INIT, CONFIG, WINDOW, CONTEXT, RENDERER, VERTEX, FRAGMENT, LINK,
+             TEXTURE, DRAW, READBACK, SWAP, GC, UPLOAD, PRESENT, CLEANUP, COMPLETE };
 static const char *const stages[] = {
     "Xauthority", "dlopen/dlsym", "eglInitialize", "EGL config", "X11 window",
-    "EGL surface/context", "GL_RENDERER", "clear", "glReadPixels", "eglSwapBuffers",
+    "EGL surface/context", "GL_RENDERER", "vertex shader", "fragment shader", "program link/setup",
+    "texture upload", "glDrawArrays", "glReadPixels", "eglSwapBuffers",
     "X11 CreateGC", "X11 PutImage", "Xorg drawable readback", "cleanup", "exit"
 };
 
@@ -190,11 +192,16 @@ static bool x_success(xcb_connection_t *conn, xcb_void_cookie_t request) {
 }
 
 enum { PROBE_SIZE = 16 };
-typedef GLubyte pattern_t[2][3];
+/* RGBA texels in X11 row order: top left, top right, bottom left, bottom right. */
+typedef GLubyte pattern_t[4][4];
 static const pattern_t patterns[] = {
-    {{255, 0, 0}, {0, 255, 0}},
-    {{0, 0, 255}, {255, 255, 0}}
+    {{255, 0, 0, 255}, {0, 255, 0, 255}, {0, 0, 255, 255}, {255, 255, 0, 255}},
+    {{0, 255, 255, 255}, {255, 0, 255, 255}, {255, 255, 0, 255}, {0, 0, 255, 255}}
 };
+
+static int quadrant(int x, int y) {
+    return 2 * (y >= PROBE_SIZE / 2) + (x >= PROBE_SIZE / 2);
+}
 
 struct probe_window {
     xcb_window_t id;
@@ -259,7 +266,8 @@ static uint32_t pattern_pixel(const xcb_visualtype_t *visual, const GLubyte *rgb
 static bool matches_pattern(const uint8_t *data, unsigned bytes, bool lsb,
                             const xcb_visualtype_t *visual, const pattern_t colors) {
     uint32_t rgb = visual->red_mask | visual->green_mask | visual->blue_mask;
-    uint32_t expected[] = {pattern_pixel(visual, colors[0]), pattern_pixel(visual, colors[1])};
+    uint32_t expected[4];
+    for (int i = 0; i < 4; ++i) expected[i] = pattern_pixel(visual, colors[i]);
 
     /* 16 pixels per row is already aligned to every X11 scanline pad. */
     for (int y = 0; y < PROBE_SIZE; ++y) {
@@ -267,7 +275,7 @@ static bool matches_pattern(const uint8_t *data, unsigned bytes, bool lsb,
             uint32_t pixel = 0;
             for (unsigned b = 0; b < bytes; ++b)
                 pixel = (pixel << 8) | data[lsb ? bytes - 1 - b : b];
-            if ((pixel & rgb) != expected[x >= PROBE_SIZE / 2]) return false;
+            if ((pixel & rgb) != expected[quadrant(x, y)]) return false;
         }
     }
     return true;
@@ -331,7 +339,7 @@ static int probe_shadow(xcb_connection_t *conn, int report) {
         memset(pixels, 0, sizeof(pixels));
         for (int y = 0; y < PROBE_SIZE; ++y) {
             for (int x = 0; x < PROBE_SIZE; ++x) {
-                uint32_t pixel = pattern_pixel(w.visual, patterns[frame][x >= PROBE_SIZE / 2]);
+                uint32_t pixel = pattern_pixel(w.visual, patterns[frame][quadrant(x, y)]);
                 uint8_t *dst = pixels + (y * PROBE_SIZE + x) * w.bytes;
                 for (unsigned b = 0; b < w.bytes; ++b)
                     dst[w.lsb ? b : w.bytes - 1 - b] = (uint8_t)(pixel >> (b * 8));
@@ -360,8 +368,7 @@ static int probe_mesa(xcb_connection_t *conn, enum profile profile, int report) 
     EGLDisplay display = EGL_NO_DISPLAY;
     EGLContext context = EGL_NO_CONTEXT;
     EGLSurface surface = EGL_NO_SURFACE;
-    xcb_window_t window = XCB_NONE;
-    xcb_colormap_t map = XCB_NONE;
+    GLuint shaders[2] = {0}, program = 0, texture = 0;
     struct probe_window probe = {0};
     bool initialized = false, current = false, passed = false;
     if (!egl || !gles) goto load_error;
@@ -382,10 +389,31 @@ static int probe_mesa(xcb_connection_t *conn, enum profile profile, int report) 
     LOAD_FN(egl, eglTerminate);
     LOAD_FN(egl, eglReleaseThread);
     LOAD_FN(gles, glGetString);
-    LOAD_FN(gles, glClearColor);
-    LOAD_FN(gles, glClear);
-    LOAD_FN(gles, glEnable);
-    LOAD_FN(gles, glScissor);
+    LOAD_FN(gles, glCreateShader);
+    LOAD_FN(gles, glShaderSource);
+    LOAD_FN(gles, glCompileShader);
+    LOAD_FN(gles, glGetShaderiv);
+    LOAD_FN(gles, glGetShaderInfoLog);
+    LOAD_FN(gles, glDeleteShader);
+    LOAD_FN(gles, glCreateProgram);
+    LOAD_FN(gles, glAttachShader);
+    LOAD_FN(gles, glBindAttribLocation);
+    LOAD_FN(gles, glLinkProgram);
+    LOAD_FN(gles, glGetProgramiv);
+    LOAD_FN(gles, glGetProgramInfoLog);
+    LOAD_FN(gles, glUseProgram);
+    LOAD_FN(gles, glDeleteProgram);
+    LOAD_FN(gles, glGetUniformLocation);
+    LOAD_FN(gles, glUniform1i);
+    LOAD_FN(gles, glGenTextures);
+    LOAD_FN(gles, glBindTexture);
+    LOAD_FN(gles, glTexParameteri);
+    LOAD_FN(gles, glTexImage2D);
+    LOAD_FN(gles, glDeleteTextures);
+    LOAD_FN(gles, glViewport);
+    LOAD_FN(gles, glVertexAttribPointer);
+    LOAD_FN(gles, glEnableVertexAttribArray);
+    LOAD_FN(gles, glDrawArrays);
     LOAD_FN(gles, glReadPixels);
     LOAD_FN(gles, glGetError);
 #undef LOAD_FN
@@ -404,43 +432,11 @@ static int probe_mesa(xcb_connection_t *conn, enum profile profile, int report) 
         count != 1 || !p_eglGetConfigAttrib(display, config, EGL_NATIVE_VISUAL_ID, &visual) || !visual) goto out;
 
     progress(report, WINDOW);
-    xcb_screen_t *screen = xcb_setup_roots_iterator(xcb_get_setup(conn)).data;
-    if (screen->width_in_pixels < PROBE_SIZE || screen->height_in_pixels < PROBE_SIZE) goto out;
-    const xcb_visualtype_t *type = NULL;
-    uint8_t depth = 0;
-    for (xcb_depth_iterator_t d = xcb_screen_allowed_depths_iterator(screen); d.rem && !depth; xcb_depth_next(&d)) {
-        for (xcb_visualtype_iterator_t v = xcb_depth_visuals_iterator(d.data); v.rem; xcb_visualtype_next(&v)) {
-            if (v.data->visual_id == (xcb_visualid_t)visual) {
-                type = v.data;
-                depth = d.data->depth;
-                break;
-            }
-        }
-    }
-    if (!depth || !type || type->_class != XCB_VISUAL_CLASS_TRUE_COLOR ||
-        !type->red_mask || !type->green_mask || !type->blue_mask) goto out;
-    probe.visual = type;
-    probe.depth = depth;
-    xcb_format_iterator_t format = xcb_setup_pixmap_formats_iterator(xcb_get_setup(conn));
-    while (format.rem && format.data->depth != depth) xcb_format_next(&format);
-    if (!format.rem || format.data->bits_per_pixel < depth || format.data->bits_per_pixel > 32 ||
-        format.data->bits_per_pixel % 8) goto out;
-    probe.bytes = format.data->bits_per_pixel / 8;
-    probe.lsb = xcb_get_setup(conn)->image_byte_order == XCB_IMAGE_ORDER_LSB_FIRST;
-    map = xcb_generate_id(conn);
-    if (!x_success(conn, xcb_create_colormap_checked(conn, XCB_COLORMAP_ALLOC_NONE, map, screen->root, visual))) goto out;
-    window = xcb_generate_id(conn);
-    const uint32_t values[] = {0, 0, 1, map};
-    if (!x_success(conn, xcb_create_window_checked(conn, depth, window, screen->root, 0, 0, PROBE_SIZE, PROBE_SIZE, 0,
-            XCB_WINDOW_CLASS_INPUT_OUTPUT, visual, XCB_CW_BACK_PIXEL | XCB_CW_BORDER_PIXEL |
-            XCB_CW_OVERRIDE_REDIRECT | XCB_CW_COLORMAP, values)) ||
-        !x_success(conn, xcb_map_window_checked(conn, window))) goto out;
-    probe.id = window;
-    probe.map = map;
+    if (!open_probe_window(conn, visual, &probe)) goto out;
 
     progress(report, CONTEXT);
     const EGLint version[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
-    surface = p_eglCreatePlatformWindowSurface(display, config, &window, NULL);
+    surface = p_eglCreatePlatformWindowSurface(display, config, &probe.id, NULL);
     if (surface == EGL_NO_SURFACE) goto out;
     context = p_eglCreateContext(display, config, EGL_NO_CONTEXT, version);
     if (context == EGL_NO_CONTEXT || !p_eglMakeCurrent(display, surface, surface, context)) goto out;
@@ -455,21 +451,80 @@ static int probe_mesa(xcb_connection_t *conn, enum profile profile, int report) 
     /* crocus_get_name reports the Intel device name, not the driver name. */
     if (profile == CROCUS && !strcasestr(renderer, "Intel(R)")) goto out;
 
-    for (size_t frame = 0; frame < sizeof(patterns) / sizeof(patterns[0]); ++frame) {
-        progress(report, DRAW);
-        p_glEnable(GL_SCISSOR_TEST);
-        for (int side = 0; side < 2; ++side) {
-            const GLubyte *rgb = patterns[frame][side];
-            p_glScissor(side * (PROBE_SIZE / 2), 0, PROBE_SIZE / 2, PROBE_SIZE);
-            p_glClearColor(rgb[0] / 255.f, rgb[1] / 255.f, rgb[2] / 255.f, 1);
-            p_glClear(GL_COLOR_BUFFER_BIT);
+    /* Flip V so texture row zero appears at the top of the X drawable. */
+    static const GLchar *const sources[] = {
+        "attribute vec2 pos; varying mediump vec2 uv;"
+        "void main() { gl_Position = vec4(pos, 0.0, 1.0);"
+        " uv = pos * vec2(0.5, -0.5) + vec2(0.5); }",
+        "precision mediump float; varying mediump vec2 uv; uniform sampler2D tex;"
+        "void main() { gl_FragColor = texture2D(tex, uv); }"
+    };
+    for (int i = 0; i < 2; ++i) {
+        progress(report, i ? FRAGMENT : VERTEX);
+        shaders[i] = p_glCreateShader(i ? GL_FRAGMENT_SHADER : GL_VERTEX_SHADER);
+        if (!shaders[i]) goto out;
+        p_glShaderSource(shaders[i], 1, &sources[i], NULL);
+        p_glCompileShader(shaders[i]);
+        GLint compiled = GL_FALSE;
+        p_glGetShaderiv(shaders[i], GL_COMPILE_STATUS, &compiled);
+        if (!compiled || p_glGetError() != GL_NO_ERROR) {
+            GLchar log[512] = {0};
+            p_glGetShaderInfoLog(shaders[i], sizeof(log), NULL, log);
+            fprintf(stderr, "[startx] Shader compilation failed: %s\n", log);
+            goto out;
         }
+    }
+    progress(report, LINK);
+    program = p_glCreateProgram();
+    if (!program) goto out;
+    p_glAttachShader(program, shaders[0]);
+    p_glAttachShader(program, shaders[1]);
+    p_glBindAttribLocation(program, 0, "pos");
+    p_glLinkProgram(program);
+    GLint linked = GL_FALSE;
+    p_glGetProgramiv(program, GL_LINK_STATUS, &linked);
+    if (!linked || p_glGetError() != GL_NO_ERROR) {
+        GLchar log[512] = {0};
+        p_glGetProgramInfoLog(program, sizeof(log), NULL, log);
+        fprintf(stderr, "[startx] Program link failed: %s\n", log);
+        goto out;
+    }
+    p_glUseProgram(program);
+    GLint sampler = p_glGetUniformLocation(program, "tex");
+    if (sampler < 0) goto out;
+    p_glUniform1i(sampler, 0);
+    static const GLfloat quad[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+    p_glViewport(0, 0, PROBE_SIZE, PROBE_SIZE);
+    p_glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
+    p_glEnableVertexAttribArray(0);
+    if (p_glGetError() != GL_NO_ERROR) goto out;
+
+    progress(report, TEXTURE);
+    p_glGenTextures(1, &texture);
+    if (!texture) goto out;
+    p_glBindTexture(GL_TEXTURE_2D, texture);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    p_glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    for (size_t frame = 0; frame < sizeof(patterns) / sizeof(patterns[0]); ++frame) {
+        if (frame) progress(report, TEXTURE);
+        p_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, patterns[frame]);
+        if (p_glGetError() != GL_NO_ERROR) goto out;
+        progress(report, DRAW);
+        p_glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         if (p_glGetError() != GL_NO_ERROR) goto out;
         progress(report, READBACK);
-        GLubyte pixels[8] = {0};
-        p_glReadPixels(PROBE_SIZE / 2 - 1, PROBE_SIZE / 2, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-        if (p_glGetError() != GL_NO_ERROR || memcmp(pixels, patterns[frame][0], 3) ||
-            memcmp(pixels + 4, patterns[frame][1], 3)) goto out;
+        GLubyte pixels[PROBE_SIZE][PROBE_SIZE][4] = {0};
+        p_glReadPixels(0, 0, PROBE_SIZE, PROBE_SIZE, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+        if (p_glGetError() != GL_NO_ERROR) goto out;
+        for (int y = 0; y < PROBE_SIZE; ++y) {
+            for (int x = 0; x < PROBE_SIZE; ++x) {
+                /* ReadPixels starts at the bottom; X11 starts at the top. */
+                if (memcmp(pixels[PROBE_SIZE - 1 - y][x], patterns[frame][quadrant(x, y)], 3)) {
+                    fprintf(stderr, "[startx] Wrong RGB on frame %zu at (%d,%d).\n", frame + 1, x, y);
+                    goto out;
+                }
+            }
+        }
         progress(report, SWAP);
         if (!p_eglSwapBuffers(display, surface)) goto out;
         progress(report, PRESENT);
@@ -478,17 +533,25 @@ static int probe_mesa(xcb_connection_t *conn, enum profile profile, int report) 
     passed = true;
     progress(report, CLEANUP);
 out:
-    if (current) p_eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
-    if (context != EGL_NO_CONTEXT) p_eglDestroyContext(display, context);
-    if (surface != EGL_NO_SURFACE) p_eglDestroySurface(display, surface);
-    if (initialized) p_eglTerminate(display);
-    p_eglReleaseThread();
-    if (window) xcb_destroy_window(conn, window);
-    if (map) xcb_free_colormap(conn, map);
-    if (xcb_flush(conn) <= 0 || xcb_connection_has_error(conn)) passed = false;
+    if (current) {
+        if (texture) p_glDeleteTextures(1, &texture);
+        if (program) {
+            p_glUseProgram(0);
+            p_glDeleteProgram(program);
+        }
+        for (int i = 0; i < 2; ++i)
+            if (shaders[i]) p_glDeleteShader(shaders[i]);
+        if (p_glGetError() != GL_NO_ERROR) passed = false;
+        if (!p_eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)) passed = false;
+    }
+    if (context != EGL_NO_CONTEXT && !p_eglDestroyContext(display, context)) passed = false;
+    if (surface != EGL_NO_SURFACE && !p_eglDestroySurface(display, surface)) passed = false;
+    if (initialized && !p_eglTerminate(display)) passed = false;
+    if (!p_eglReleaseThread()) passed = false;
+    if (!close_probe_window(conn, &probe)) passed = false;
     dlclose(gles);
     dlclose(egl);
-    return passed ? READY : RETRY;
+    return passed ? READY : RENDER_FAILED;
 load_error:
     fprintf(stderr, "[startx] Mesa loader: %s\n", dlerror());
     if (gles) dlclose(gles);
@@ -572,7 +635,7 @@ static enum startup await_display(enum profile profile, bool render) {
         if (done == probe) probe = -1;
         if (clock_gettime(CLOCK_MONOTONIC, &now)) { result = FAILED; break; }
         unsigned char next;
-        /* DRAW through PRESENT repeat without resetting the Mesa deadline. */
+        /* One deadline covers shader compilation, both frames and teardown. */
         while (read(report[0], &next, 1) == 1 && next > AUTH && next <= COMPLETE) {
             if (stage == AUTH) start = now;
             stage = next;
@@ -582,7 +645,7 @@ static enum startup await_display(enum profile profile, bool render) {
                 (!WIFEXITED(status) && stage == AUTH)) { result = UNSAFE; break; }
             result = server_state();
             if (result == READY && (!WIFEXITED(status) || WEXITSTATUS(status) != READY ||
-                                    (render && stage != COMPLETE)))
+                                    stage != COMPLETE))
                 result = stage == AUTH ? UNSAFE : RENDER_FAILED;
             break;
         }
@@ -602,7 +665,7 @@ static enum startup await_display(enum profile profile, bool render) {
     }
     close(report[0]);
     if (stage != AUTH && result != READY && !stopping)
-        fprintf(stderr, "[startx] Mesa probe failed at %s.\n", stages[stage]);
+        fprintf(stderr, "[startx] %s probe failed at %s.\n", render ? "Mesa" : "X11 2D", stages[stage]);
     return stopping ? FAILED : result;
 }
 
