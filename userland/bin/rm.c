@@ -337,7 +337,22 @@ static int remove_operand(const char *arg) {
     return remove_tree(&root);
 }
 
+static int usage(void) {
+    fprintf(stderr, "Usage: rm [-fiRrdv] [--fsync] [--trash] [--] file...\n"
+                    "       rm --trash-list\n"
+                    "       rm --trash-resume ID... | rm --trash-rollback ID...\n"
+                    "Rollback cancels reservations; published moves are only synced.\n");
+    return 1;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--trash-list"))
+        return argc == 2 ? recover_trash(LIST, 0, NULL) : usage();
+    if (argc > 1 && (!strcmp(argv[1], "--trash-resume") || !strcmp(argv[1], "--trash-rollback"))) {
+        if (argc < 3) return usage();
+        for (int i = 2; i < argc; ++i) if (!valid_id(argv[i])) return usage();
+        return recover_trash(!strcmp(argv[1], "--trash-resume") ? RESUME : ROLLBACK, argc - 2, argv + 2);
+    }
     int count = 0, status = 0;
     bool options = true;
     for (int i = 1; i < argc; ++i) {
@@ -372,8 +387,8 @@ int main(int argc, char **argv) {
             case 'f': force = true; interactive = false; break;
             case 'i': interactive = true; force = false; break;
             default:
-                fprintf(stderr, "rm: invalid option '%s'\nUsage: rm [-fiRrdv] [--fsync] [--trash] [--] file...\n", arg);
-                return 1;
+                fprintf(stderr, "rm: invalid option '%s'\n", arg);
+                return usage();
             }
         }
     }

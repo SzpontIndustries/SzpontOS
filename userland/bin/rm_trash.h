@@ -75,6 +75,14 @@ static int walk_directory(entry_t *dir, const char *private_root, entry_t *sourc
             if (!source_parent) return ENOENT;
             if (!mkdir(prefix, 0700)) {
                 if (adjacent) ++source_parent->version.changes;
+                char parent[PATH_CAP];
+                strcpy(parent, prefix);
+                parent_path(parent);
+                int fd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+                if (fd < 0) return errno;
+                int error = fsync(fd) ? errno : 0;
+                if (close(fd) && !error) error = errno;
+                if (error) return error;
             } else if (errno != EEXIST) return errno;
             if (lstat(prefix, &st)) return errno;
         }
@@ -116,9 +124,8 @@ static int open_trash(trash_t *t, entry_t *src) {
     return error;
 }
 
-static int select_trash(trash_t *t, entry_t *src) {
-    entry_t data = {0};
-    const char *base = getenv("XDG_DATA_HOME");
+static int xdg_path(char *path, const char *variable, const char *fallback) {
+    const char *base = getenv(variable);
     bool xdg = base && *base == '/';
     if (!xdg) {
         base = getenv("HOME");
@@ -131,8 +138,14 @@ static int select_trash(trash_t *t, entry_t *src) {
     char home[PATH_CAP];
     strcpy(home, base);
     normalize(home);
-    if (xdg) strcpy(data.path, home);
-    else if (join_path(data.path, home, ".local/share")) return ENAMETOOLONG;
+    if (!xdg) return join_path(path, home, fallback);
+    strcpy(path, home);
+    return fits(path) ? 0 : ENAMETOOLONG;
+}
+
+static int select_trash(trash_t *t, entry_t *src) {
+    entry_t data = {0};
+    if (xdg_path(data.path, "XDG_DATA_HOME", ".local/share")) return ENAMETOOLONG;
     if (join_path(t->root.path, data.path, "Trash")) return ENAMETOOLONG;
     if (reserved(src->path) || inside(src->path, t->root.path) || inside(t->root.path, src->path))
         return EINVAL;
@@ -189,7 +202,7 @@ static int trash_record(const char *path, char *data, size_t cap) {
     return n < 0 || (size_t)n >= cap ? EIO : 0;
 }
 
-static int reserve_info(trash_t *t, const char *name, char *dst, entry_t *record, int *fd) {
+static int reserve_info(trash_t *t, const char *name, char *dst, entry_t *record) {
     const char ext[] = ".trashinfo";
     size_t room = PATH_CAP - strlen(t->info.path) - 1;
     if (room > NAME_CAP) room = NAME_CAP;
@@ -212,12 +225,8 @@ static int reserve_info(trash_t *t, const char *name, char *dst, entry_t *record
         struct stat st;
         if (!lstat(dst, &st)) continue;
         if (errno != ENOENT) return errno;
-        *fd = open(record->path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-        if (*fd >= 0) {
-            ++t->info.version.changes;
-            return 0;
-        }
-        if (errno != EEXIST && errno != ELOOP) return errno;
+        if (!lstat(record->path, &st)) continue;
+        return errno == ENOENT ? 0 : errno;
     }
     return EEXIST;
 }
@@ -254,7 +263,7 @@ static int pin_directory(const entry_t *dir, int *fd) {
     return same(&v, &dir->version) ? 0 : EAGAIN;
 }
 
-static int publish_trash(entry_t *src, trash_t *t, entry_t *record, const char *dst, bool *retain) {
+static int publish_trash(entry_t *src, trash_t *t, entry_t *record, const char *dst) {
     for (int i = 0; i < 8; ++i) {
         unsigned long epoch = szpont_tree_epoch();
         if (!epoch) return EOPNOTSUPP;
@@ -265,30 +274,34 @@ static int publish_trash(entry_t *src, trash_t *t, entry_t *record, const char *
         if (!error) error = verify(&t->root);
         if (!error) error = verify(record);
         if (error) return error;
-        if (!szpont_publish_tree(src->path, dst, &src->version, &t->files.version, epoch)) {
-            *retain = true;
-            return 0;
-        }
+        if (!szpont_publish_tree(src->path, dst, &src->version, &t->files.version, epoch)) return 0;
         error = errno;
         if (error == EAGAIN && epoch != szpont_tree_epoch()) continue;
-        /* An I/O failure can be reported after the rename. */
-        *retain = error == EIO || error == EINTR || error == ENOTRECOVERABLE || verify(src);
         return error;
     }
     return EAGAIN;
 }
 
 /* Only release our own reservation while its payload is still absent. */
-static bool discard_info(entry_t *record, const char *dst) {
-    for (int i = 0; record->version.filesystem && i < 8; ++i) {
+static int discard_info(entry_t *record, const char *dst, entry_t *src, trash_t *t) {
+    for (int i = 0; i < 8; ++i) {
         unsigned long epoch = szpont_tree_epoch();
         struct stat st;
-        if (!epoch || !lstat(dst, &st) || errno != ENOENT) break;
-        if (!szpont_publish_tree(record->path, NULL, &record->version, NULL, epoch)) return true;
-        if (errno != EAGAIN || epoch == szpont_tree_epoch()) break;
+        int error = verify_chain(src);
+        if (!error) error = walk_directory(&t->info, t->root.path, NULL);
+        if (!error) error = walk_directory(&t->files, t->root.path, NULL);
+        if (error) return error;
+        if (!epoch || !lstat(dst, &st)) return EAGAIN;
+        if (errno != ENOENT) return errno;
+        if (!szpont_publish_sibling(record->path, NULL, &record->version, NULL, &t->info.version, epoch))
+            return 0;
+        error = errno;
+        if (error != EAGAIN || epoch == szpont_tree_epoch()) return error;
     }
-    return false;
+    return EAGAIN;
 }
+
+#include "rm_trash_recovery.h"
 
 static int trash_operand(entry_t *src) {
     normalize(src->path);
@@ -298,41 +311,17 @@ static int trash_operand(entry_t *src) {
     int answer = confirm("move to Trash", src->path);
     if (answer <= 0) return answer;
 
-    trash_t t = {0};
-    error = select_trash(&t, src);
-    if (error) return report("select Trash for", src->path, error);
-    const char *original = src->path;
-    if (*t.volume) original += t.volume[1] ? strlen(t.volume) + 1 : 1;
-    char data[PATH_CAP * 3 + 80], dst[PATH_CAP];
-    entry_t record = {0};
-    int fd = -1, info = -1, from = -1, to = -1;
-    error = trash_record(original, data, sizeof(data));
-    if (!error) error = reserve_info(&t, strrchr(src->path, '/') + 1, dst, &record, &fd);
-    if (error) return report("reserve Trash entry for", src->path, error);
-
-    error = write_info(fd, &record, &t, data);
-    if (close(fd) && !error) error = errno;
-    if (!error) error = pin_directory(&t.info, &info);
-    if (!error && fsync(info)) error = errno;
-    if (info >= 0 && close(info) && !error) error = errno;
-    if (!error) error = pin_directory(src->parent, &from);
-    if (!error) error = pin_directory(&t.files, &to);
-    bool retain = false;
-    if (!error) error = publish_trash(src, &t, &record, dst, &retain);
-    bool published = !error;
-    if (retain) {
-        if (fsync(to) && !error) error = errno;
-        if (fsync(from) && !error) error = errno;
-    } else if (!discard_info(&record, dst)) {
-        fprintf(stderr, "rm: check retained Trash metadata '%s'\n", record.path);
-    }
-    if (to >= 0 && close(to) && !error) error = errno;
-    if (from >= 0 && close(from) && !error) error = errno;
+    journal_t journal = {.fd = -1};
+    trash_move_t move = {0};
+    error = open_journal(&journal, src);
+    if (!error) error = start_move(&journal, &move, src);
+    if (journal.fd >= 0 && close(journal.fd) && !error) error = errno;
     if (error) {
-        if (retain) fprintf(stderr, "rm: check '%s' and recovery record '%s'\n", dst, record.path);
-        return report(published ? "confirm durability of Trash move for" : "move to Trash", src->path, error);
+        if (move.log.version.filesystem)
+            fprintf(stderr, "rm: check operation %s with rm --trash-list\n", move.id);
+        return report("move to Trash", src->path, error);
     }
-    if (verbose && printf("moved '%s' to Trash: '%s'\n", src->path, dst) < 0)
+    if (verbose && printf("moved '%s' to Trash: '%s'\n", src->path, move.dst) < 0)
         return report("write result for", src->path, EIO);
     return 0;
 }
