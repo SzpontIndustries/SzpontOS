@@ -15,10 +15,10 @@ extern "C" {
 #define FNM_IGNORECASE FNM_CASEFOLD
 
 int fnmatch(const char *pattern, const char *string, int flags);
+int rpl_fnmatch(const char *pattern, const char *string, int flags);
 
 #ifdef __cplusplus
 }
 #endif
 
 #endif /* _FNMATCH_H */
-int rpl_fnmatch(const char *pattern, const char *string, int flags);
