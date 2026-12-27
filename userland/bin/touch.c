@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <stdbool.h>
@@ -8,7 +9,11 @@
 #include <unistd.h>
 
 static int usage(void) {
-    fprintf(stderr, "usage: touch [-acmh] [-d date | -r file | -t [[CC]YY]MMDDhhmm[.SS]] [--] file...\n"
+    fprintf(stderr, "usage: touch [-acmh] [--dry-run] [-d date | -r file | -t [[CC]YY]MMDDhhmm[.SS]] [--] file...\n"
+                    "       touch [-amh] [--dry-run] --reference-root=DIR --target-root=DIR relative-file...\n"
+                    "  --files0-from=FILE    replace operands with NUL-terminated names (- for stdin)\n"
+                    "  --dry-run             show planned timestamps without applying changes\n"
+                    "  Root pairs require existing documents; no absolute paths, . or .. components.\n"
                     "  -d, --date DATE       YYYY-MM-DD[Thh:mm[:ss[.fraction]][Z|+hh:mm|-hh:mm]]\n"
                     "  -h, --no-dereference  update the link itself; never create a file\n");
     return 1;
@@ -129,14 +134,37 @@ static int touch(const char *path, const struct timespec times[2], bool no_creat
     return close(fd);
 }
 
+#include "touch_collection.h"
+
 int main(int argc, char *argv[]) {
     bool atime = false, mtime = false, no_create = false, no_follow = false;
     const char *reference = NULL, *compact = NULL, *iso = NULL;
+    const char *list = NULL, *source = NULL, *target = NULL;
+    bool dry = false;
     int i = 1;
     for (; i < argc && argv[i][0] == '-' && argv[i][1]; ++i) {
         if (!strcmp(argv[i], "--")) {
             ++i;
             break;
+        }
+        if (!strcmp(argv[i], "--dry-run")) {
+            dry = true;
+            continue;
+        }
+        if (!strncmp(argv[i], "--files0-from=", 14)) {
+            if (list || !argv[i][14]) return usage();
+            list = argv[i] + 14;
+            continue;
+        }
+        if (!strncmp(argv[i], "--reference-root=", 17)) {
+            if (source || !argv[i][17]) return usage();
+            source = argv[i] + 17;
+            continue;
+        }
+        if (!strncmp(argv[i], "--target-root=", 14)) {
+            if (target || !argv[i][14]) return usage();
+            target = argv[i] + 14;
+            continue;
         }
         if (!strcmp(argv[i], "--no-dereference")) {
             no_follow = true;
@@ -166,7 +194,8 @@ int main(int argc, char *argv[]) {
             } else return usage();
         }
     }
-    if (i == argc || (reference && (compact || iso)) || (compact && iso)) return usage();
+    if ((list ? i != argc : i == argc) || !!source != !!target ||
+        (source && (reference || compact || iso)) || (reference && (compact || iso)) || (compact && iso)) return usage();
     struct timespec times[2] = {{0, UTIME_NOW}, {0, UTIME_NOW}};
     if (reference) {
         struct stat st;
@@ -186,6 +215,8 @@ int main(int argc, char *argv[]) {
     }
     if (atime && !mtime) times[1].tv_nsec = UTIME_OMIT;
     if (mtime && !atime) times[0].tv_nsec = UTIME_OMIT;
+    if (list || source || dry)
+        return collection(list, argc - i, argv + i, source, target, reference, times, no_create, no_follow, dry);
     int status = 0;
     for (; i < argc; ++i) {
         if (touch(argv[i], times, no_create, no_follow) < 0) {
