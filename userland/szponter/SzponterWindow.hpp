@@ -46,7 +46,7 @@ struct FileItem {
     FileOperations::RestoreTarget restore{};
     dev_t target_device{};
     ino_t target_inode{};
-    size_t match_line{};
+    size_t match_line{}, match_column{};
     std::string excerpt{};
     timespec modified{};
 };

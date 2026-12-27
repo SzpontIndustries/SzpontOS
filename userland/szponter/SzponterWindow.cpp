@@ -1,4 +1,5 @@
 #include "SzponterWindow.hpp"
+#include "DocumentSearch.hpp"
 #include "Config.hpp"
 #include "XdgApp.hpp"
 #include <SzpontUI/Core/String.hpp>
@@ -546,6 +547,7 @@ struct SzponterWindow::OpenJob {
         for (const auto &[key, indices] : groups) {
             const auto &app = handlers.at(types[indices.front()]).app;
             const bool desktop = types[indices.front()] == "desktop";
+            const bool editor = !desktop && app.id == "szpontedit" && app.exec == "/usr/bin/szpontedit -- %F";
             size_t limit = desktop ? 1 : app.document_batch_size();
             if (!limit) {
                 for (auto i : indices) fail(i, "Invalid Exec for " + app.name);
@@ -562,11 +564,16 @@ struct SzponterWindow::OpenJob {
                 std::vector<size_t> batch;
                 while (pos < indices.size() && batch.size() < limit) {
                     if (cancelled) return;
-                    size_t i = indices[pos++];
+                    size_t i = indices[pos];
+                    // A positioned SzpontEdit invocation accepts exactly one file.
+                    bool positioned = editor && items[i].match_line;
+                    if (positioned && !batch.empty()) break;
+                    ++pos;
                     if (types[i].empty()) continue; // Already rejected before an E2BIG retry.
                     if (!present(items[i])) { fail(i, "File changed or unavailable"); continue; }
                     paths.push_back(items[i].full_path);
                     batch.push_back(i);
+                    if (positioned) break;
                 }
                 if (batch.empty()) continue;
                 if (!directory_matches(cwd, directory)) {
@@ -575,7 +582,18 @@ struct SzponterWindow::OpenJob {
                 }
                 if (cancelled) return;
                 started = true;
-                pid_t pid = desktop ? app.launch(terminal, {}, cwd) : app.launch_documents(paths, terminal, cwd);
+                const auto &first = items[batch.front()];
+                pid_t pid;
+                if (editor && first.match_line) {
+                    // Only numbers enter the template. XDG expands the path as a
+                    // separate argv element after -- and preserves startup metadata.
+                    App positioned = app;
+                    positioned.exec = "/usr/bin/szpontedit +" + std::to_string(first.match_line) + ":" +
+                                      std::to_string(first.match_column) + " -- %F";
+                    pid = positioned.launch_documents(paths, terminal, cwd);
+                } else {
+                    pid = desktop ? app.launch(terminal, {}, cwd) : app.launch_documents(paths, terminal, cwd);
+                }
                 int error = errno;
                 // A long encoded URI or the combined argv/environment can exceed
                 // execve's byte budget. Only retry a definitively rejected exec.
@@ -1413,53 +1431,49 @@ struct SzponterWindow::Search {
     }
 
     bool read_text(int fd, FileItem &item) {
-        char buffer[16384 + 4];
+        DocumentDecoder decoder;
+        EditorColumn editor;
         uint32_t recent[max_query + context];
+        size_t columns[max_query + context];
         const size_t capacity = query.size() + context;
-        size_t carry = 0, remaining = item.size, line = 1, column = 0, matched = 0, shown = 0;
+        size_t remaining = item.size, line = 1, column = 0, matched = 0, shown = 0;
         bool cr = false;
         auto append = [&](uint32_t cp) {
             item.excerpt += Utf8::encode(cp == '\t' || cp == '\f' ? ' ' : cp);
             ++shown;
         };
         while (remaining && !cancelled) {
-            ssize_t n = read(fd, buffer + carry, std::min(remaining, sizeof(buffer) - carry));
+            ssize_t n = read(fd, decoder.data(), std::min(remaining, decoder.block_size));
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) { incomplete = true; return false; }
             remaining -= n;
-            size_t bytes = carry + n;
-            // Keep the final scalar until the next read, even for short reads.
-            size_t end = remaining ? Utf8::previous({buffer, bytes}, bytes) : bytes;
-            std::string_view chunk(buffer, end);
-            if (bytes - end > 4 || !Utf8::valid(chunk)) return false;
-            for (size_t i = 0; i < end;) {
-                auto cp = StringUtils::decode_utf8(chunk, i);
-                if ((cp >= 0x7f && cp < 0xa0) ||
-                    (cp < 32 && cp != '\t' && cp != '\f' && cp != '\n' && cp != '\r')) return false;
+            if (!decoder.consume(n, !remaining, [&](uint32_t cp) {
                 if (cp == '\r' || cp == '\n') {
                     if (!cr || cp != '\n') ++line;
                     cr = cp == '\r';
                     column = matched = 0;
-                    continue;
+                    editor = {};
+                    return true;
                 }
                 cr = false;
                 if (item.match_line) {
                     // Continue validating to EOF: a binary tail invalidates a text hit.
                     if (line == item.match_line && shown < preview) append(cp);
-                    continue;
+                    return true;
                 }
+                columns[column % capacity] = editor.push(cp);
                 recent[column++ % capacity] = cp;
                 matched = advance(matched, cp);
-                if (matched != query.size()) continue;
+                if (matched != query.size()) return true;
                 item.match_line = line;
                 size_t start = column - query.size();
+                item.match_column = columns[start % capacity];
                 size_t before = query.size() < preview ? std::min(context, preview - query.size()) : 0;
                 start -= std::min(start, before);
                 if (start) item.excerpt = "…";
                 for (; start < column && shown < preview; ++start) append(recent[start % capacity]);
-            }
-            carry = bytes - end;
-            memmove(buffer, buffer + end, carry);
+                return true;
+            })) return false;
         }
         return !cancelled && item.match_line;
     }
@@ -2212,7 +2226,8 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
         }
         if (trash) detail = entry.restore.original.empty() ? "Original location unavailable" : entry.restore.original;
         if (recursive_) detail = entry.full_path.substr(current_path_ == "/" ? 1 : current_path_.size() + 1);
-        if (entry.match_line) detail = "Line " + std::to_string(entry.match_line) + ": " + entry.excerpt + "  —  " + detail;
+        if (entry.match_line) detail = "Line " + std::to_string(entry.match_line) + ":" +
+            std::to_string(entry.match_column) + ": " + entry.excerpt + "  —  " + detail;
         rows.push_back({entry.name, detail, icon});
         visible_.push_back(i);
     }
@@ -2303,6 +2318,8 @@ void SzponterWindow::open_selection(bool choose) {
         const auto &item = files_[row];
         auto selected = selected_.find(item.full_path);
         if (selected == selected_.end()) continue;
+        if (item.match_line && !same_version(item.version, selected->second))
+            return paste_status("The selected document changed. Repeat the search.");
         items.push_back(item);
         items.back().version = selected->second;
     }
