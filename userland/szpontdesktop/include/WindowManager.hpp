@@ -15,6 +15,12 @@ namespace SzpontDesktop {
 
 enum class Placement { Floating, Left, Right, Horizontal, Vertical, Maximized };
 enum class WindowLayer { Lower, Normal, Upper, ActiveFullscreen };
+enum class WindowKind { Normal, Dialog, Utility, Passive, Desktop, Dock };
+enum WindowAction : unsigned {
+    CanMove = 1, CanResize = 2, CanMinimize = 4, CanMaxX = 8, CanMaxY = 16,
+    CanFullscreen = 32, CanChangeDesktop = 64, CanClose = 128, CanLayer = 256,
+    CanMaximize = CanMaxX | CanMaxY
+};
 enum class CloseRequest { Pending, Requested, Unsupported, Forced };
 enum class RecoveryAction { Wait, Cancel, Force };
 
@@ -58,7 +64,19 @@ struct ClientWindow {
     std::string app_id;
     Window transient_for_id{None};
     ClientWindow *owner{nullptr};
-    bool dialog{false};
+    WindowKind kind{WindowKind::Normal};
+    bool skip_taskbar{}, skip_pager{}, supports_delete{};
+    unsigned actions{};
+    bool actions_published{};
+    bool passive() const {
+        return kind == WindowKind::Passive || kind == WindowKind::Desktop || kind == WindowKind::Dock;
+    }
+    bool application() const {
+        return !owner && (kind == WindowKind::Normal || kind == WindowKind::Dialog);
+    }
+    bool on_taskbar() const { return application() && !skip_taskbar; }
+    bool in_switcher() const { return application() && !skip_pager; }
+    bool allows(unsigned mask) const { return (actions & mask) == mask; }
     bool modal{false};
     bool attention{false};
     CloseRequest logout_request{CloseRequest::Pending};
@@ -151,6 +169,10 @@ private:
     std::vector<Atom> read_atoms(Window client, Atom property) const;
     void apply_state(ClientWindow &window, long action, const std::vector<Atom> &states, bool initial);
     bool read_window_relationship(ClientWindow &window, Atom property = None);
+    void read_protocols(ClientWindow &window);
+    unsigned capabilities(const ClientWindow &window) const;
+    void refresh_actions(ClientWindow &window);
+    void request_placement(ClientWindow &window, Placement placement);
     void publish_state(const ClientWindow &window);
     void place(ClientWindow &window, Placement placement, bool fullscreen = false);
     SzpontUI::Rect placement_geometry(const ClientWindow &window, SzpontUI::Rect geometry) const;

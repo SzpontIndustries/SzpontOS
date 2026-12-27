@@ -26,6 +26,30 @@ using SzpontUI::Symbol;
 using SzpontUI::ui_px;
 
 namespace {
+constexpr struct { const char *name; WindowKind kind; } window_types[] = {
+    {"_NET_WM_WINDOW_TYPE_NORMAL", WindowKind::Normal},
+    {"_NET_WM_WINDOW_TYPE_DIALOG", WindowKind::Dialog},
+    {"_NET_WM_WINDOW_TYPE_UTILITY", WindowKind::Utility},
+    {"_NET_WM_WINDOW_TYPE_TOOLBAR", WindowKind::Utility},
+    {"_NET_WM_WINDOW_TYPE_MENU", WindowKind::Utility},
+    {"_NET_WM_WINDOW_TYPE_SPLASH", WindowKind::Passive},
+    {"_NET_WM_WINDOW_TYPE_TOOLTIP", WindowKind::Passive},
+    {"_NET_WM_WINDOW_TYPE_NOTIFICATION", WindowKind::Passive},
+    {"_NET_WM_WINDOW_TYPE_POPUP_MENU", WindowKind::Passive},
+    {"_NET_WM_WINDOW_TYPE_DROPDOWN_MENU", WindowKind::Passive},
+    {"_NET_WM_WINDOW_TYPE_COMBO", WindowKind::Passive},
+    {"_NET_WM_WINDOW_TYPE_DND", WindowKind::Passive},
+    {"_NET_WM_WINDOW_TYPE_DESKTOP", WindowKind::Desktop},
+    {"_NET_WM_WINDOW_TYPE_DOCK", WindowKind::Dock}
+};
+constexpr struct { const char *name; unsigned mask; } window_actions[] = {
+    {"_NET_WM_ACTION_MOVE", CanMove}, {"_NET_WM_ACTION_RESIZE", CanResize},
+    {"_NET_WM_ACTION_MINIMIZE", CanMinimize}, {"_NET_WM_ACTION_CLOSE", CanClose},
+    {"_NET_WM_ACTION_MAXIMIZE_HORZ", CanMaxX}, {"_NET_WM_ACTION_MAXIMIZE_VERT", CanMaxY},
+    {"_NET_WM_ACTION_FULLSCREEN", CanFullscreen}, {"_NET_WM_ACTION_CHANGE_DESKTOP", CanChangeDesktop},
+    {"_NET_WM_ACTION_ABOVE", CanLayer}, {"_NET_WM_ACTION_BELOW", CanLayer}
+};
+
 // Use absolute reference points, not half of a signed size delta: odd
 // dimensions must round the same way on resize and on restore.
 Point anchor(Size size, Insets margins, int gravity) {
@@ -248,10 +272,13 @@ bool WindowManager::initialize() {
                               "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_HIDDEN",
                               "_NET_WM_STATE_FULLSCREEN", "_NET_WM_STATE_MODAL",
                               "_NET_WM_STATE_ABOVE", "_NET_WM_STATE_BELOW",
-                              "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DIALOG",
+                              "_NET_WM_WINDOW_TYPE", "_NET_WM_ALLOWED_ACTIONS",
+                              "_NET_WM_STATE_SKIP_TASKBAR", "_NET_WM_STATE_SKIP_PAGER",
                               "_NET_CLOSE_WINDOW", "_NET_WM_NAME", "_NET_WM_PING"}) {
         supported.push_back(atom(item));
     }
+    for (auto type : window_types) supported.push_back(atom(type.name));
+    for (auto action : window_actions) supported.push_back(atom(action.name));
     XChangeProperty(display_, root_, atom("_NET_SUPPORTED"), XA_ATOM, 32, PropModeReplace,
                     reinterpret_cast<const unsigned char *>(supported.data()), supported.size());
     const unsigned long desktops = workspace_count, current = workspace_;
@@ -328,6 +355,7 @@ void WindowManager::update_layout(Size size, Rect workarea, const DesktopConfig 
                     reinterpret_cast<const unsigned char *>(area), 4 * workspace_count);
     for (auto &entry : clients_)
         if (!entry->owner) place(*entry, entry->placement, entry->fullscreen);
+    for (auto &entry : clients_) if (entry->owner) refresh_actions(*entry);
     XFlush(display_);
 }
 
@@ -414,7 +442,7 @@ std::vector<Atom> WindowManager::read_atoms(Window client, Atom property) const 
 
 bool WindowManager::read_window_relationship(ClientWindow &window, Atom property) {
     const auto old_owner = window.transient_for_id;
-    const bool old_dialog = window.dialog;
+    const auto old_kind = window.kind;
     if (!property || property == XA_WM_TRANSIENT_FOR) {
         Window owner = None;
         if (!XGetTransientForHint(display_, window.client, &owner) || owner == root_ || owner == window.client)
@@ -422,10 +450,60 @@ bool WindowManager::read_window_relationship(ClientWindow &window, Atom property
         window.transient_for_id = owner;
     }
     if (!property || property == atom("_NET_WM_WINDOW_TYPE")) {
-        auto types = read_atoms(window.client, atom("_NET_WM_WINDOW_TYPE"));
-        window.dialog = std::find(types.begin(), types.end(), atom("_NET_WM_WINDOW_TYPE_DIALOG")) != types.end();
+        window.kind = WindowKind::Normal;
+        // EWMH orders types by preference, often with NORMAL as fallback.
+        for (Atom type : read_atoms(window.client, atom("_NET_WM_WINDOW_TYPE"))) {
+            auto match = std::find_if(std::begin(window_types), std::end(window_types),
+                                      [&](auto item) { return atom(item.name) == type; });
+            if (match == std::end(window_types)) continue;
+            window.kind = match->kind;
+            break;
+        }
     }
-    return old_owner != window.transient_for_id || old_dialog != window.dialog;
+    return old_owner != window.transient_for_id || old_kind != window.kind;
+}
+
+void WindowManager::read_protocols(ClientWindow &window) {
+    auto protocols = read_atoms(window.client, atom("WM_PROTOCOLS"));
+    window.supports_delete = std::find(protocols.begin(), protocols.end(), atom("WM_DELETE_WINDOW")) != protocols.end();
+    if (!window.supports_delete) window.close_watch = {};
+}
+
+unsigned WindowManager::capabilities(const ClientWindow &window) const {
+    if (window.passive()) return 0;
+    unsigned mask = CanMove;
+    if (window.supports_delete) mask |= CanClose;
+    const auto &h = window.hints;
+    const Size available{std::max(1, workarea_.width - 2 * std::max(0, config_.border_width)),
+                         std::max(1, workarea_.height - 2 * std::max(0, config_.border_width) - ui_px(36))};
+    const auto small = fit_size(h, h.minimum, available);
+    const auto large = fit_size(h, available, available);
+    if (small != large) mask |= CanResize;
+    if (!window.application() || window.modal) return mask;
+    mask |= CanChangeDesktop | CanLayer;
+    if (window.on_taskbar() || window.in_switcher()) mask |= CanMinimize;
+    if (window.kind == WindowKind::Normal) {
+        if (small.width != large.width) mask |= CanMaxX;
+        if (small.height != large.height) mask |= CanMaxY;
+        if ((mask & CanMaximize) == CanMaximize && size_.width <= h.maximum.width &&
+            size_.height <= h.maximum.height && size_.width >= h.minimum.width && size_.height >= h.minimum.height)
+            mask |= CanFullscreen;
+    }
+    return mask;
+}
+
+void WindowManager::refresh_actions(ClientWindow &window) {
+    unsigned mask = focus_target(&window) == &window ? capabilities(window) : 0;
+    if (window.minimized) mask &= CanClose | CanChangeDesktop | CanLayer;
+    if (window.fullscreen) mask &= CanFullscreen | CanMinimize | CanClose | CanChangeDesktop | CanLayer;
+    if (window.actions_published && mask == window.actions) return;
+    window.actions_published = true;
+    window.actions = mask;
+    std::vector<Atom> actions;
+    for (auto action : window_actions) if (window.allows(action.mask)) actions.push_back(atom(action.name));
+    XChangeProperty(display_, window.client, atom("_NET_WM_ALLOWED_ACTIONS"), XA_ATOM, 32, PropModeReplace,
+                    reinterpret_cast<const unsigned char *>(actions.data()), actions.size());
+    paint_frame(window);
 }
 
 void WindowManager::publish_workspace(const ClientWindow &window) {
@@ -502,7 +580,7 @@ void WindowManager::assign_workspace(ClientWindow &window, unsigned index) {
 }
 
 void WindowManager::move_family(ClientWindow &window, unsigned index) {
-    if (index >= workspace_count || window.workspace == index) return;
+    if (!window.allows(CanChangeDesktop) || index >= workspace_count || window.workspace == index) return;
     finish_switcher();
     auto *root = family_root(&window);
     for (auto &entry : clients_)
@@ -526,6 +604,13 @@ void WindowManager::refresh_relationships() {
         if (!entry->owner) continue;
         auto *root = family_root(entry.get());
         assign_workspace(*entry, root->workspace);
+        if (entry->extents_published && (entry->fullscreen || entry->placement != Placement::Floating))
+            place(*entry, Placement::Floating);
+        if (entry->extents_published && entry->minimized != root->minimized) {
+            entry->minimized = root->minimized;
+            publish_state(*entry);
+            map_frame(*entry, entry->minimized);
+        }
         if (entry->layer != root->layer) {
             entry->layer = root->layer;
             publish_state(*entry);
@@ -536,10 +621,11 @@ void WindowManager::refresh_relationships() {
 }
 
 void WindowManager::cancel_blocked_operations() {
-    if (drag_.window && active_target(drag_.window) != drag_.window) finish_drag(true);
+    if (drag_.window && (focus_target(drag_.window) != drag_.window ||
+        !(capabilities(*drag_.window) & (drag_.edges == Point{} ? CanMove : CanResize)))) finish_drag(true);
     // A newly opened modal owns the decision, even if it closes before the timeout.
     for (auto &entry : clients_)
-        if (entry->close_watch.serial && active_target(entry.get()) != entry.get())
+        if (entry->close_watch.serial && (focus_target(entry.get()) != entry.get() || !(capabilities(*entry) & CanClose)))
             entry->close_watch = {};
 }
 
@@ -554,7 +640,7 @@ ClientWindow *WindowManager::active_target(ClientWindow *window, const std::vect
     // Prefer the topmost modal branch, even when siblings have been restacked.
     for (;;) {
         auto child = std::find_if(stack.rbegin(), stack.rend(), [&](auto *entry) {
-            if (!entry->modal || (entry->minimized && !window->minimized)) return false;
+            if (!entry->modal || entry->passive() || (entry->minimized && !window->minimized)) return false;
             for (auto *p = entry->owner; p; p = p->owner)
                 if (p == window) return true;
             return false;
@@ -589,16 +675,15 @@ ClientWindow *WindowManager::manage(Window id) {
                        requested_workspace < workspace_count ? requested_workspace : workspace_;
     // Like the shell's override-redirect surfaces, desktop and dock windows
     // must never enter the application stack, focus history or switcher.
-    for (Atom type : read_atoms(id, atom("_NET_WM_WINDOW_TYPE"))) {
-        if (type == atom("_NET_WM_WINDOW_TYPE_DESKTOP")) {
-            XLowerWindow(display_, id);
-            return nullptr;
-        }
-        if (type == atom("_NET_WM_WINDOW_TYPE_DOCK")) return nullptr;
-    }
     XSelectInput(display_, id, PropertyChangeMask | FocusChangeMask);
-    read_identity(*entry);
     read_window_relationship(*entry);
+    if (entry->kind == WindowKind::Desktop || entry->kind == WindowKind::Dock) {
+        XSelectInput(display_, id, NoEventMask);
+        if (entry->kind == WindowKind::Desktop) XLowerWindow(display_, id);
+        return nullptr;
+    }
+    read_identity(*entry);
+    read_protocols(*entry);
     read_normal_hints(*entry);
     if (auto *hints = XGetWMHints(display_, id)) {
         entry->minimized = (hints->flags & StateHint) && hints->initial_state == IconicState;
@@ -613,7 +698,7 @@ ClientWindow *WindowManager::manage(Window id) {
     auto origin = reference(requested, attributes.border_width, gravity) - anchor(geometry.size(), margins, gravity);
     const int frame_w = geometry.width + margins.horizontal();
     const int frame_h = geometry.height + margins.vertical();
-    if (!entry->hints.positioned && (entry->dialog || entry->transient_for_id)) {
+    if (!entry->hints.positioned && (entry->kind == WindowKind::Dialog || entry->transient_for_id)) {
         auto *owner = find(entry->transient_for_id);
         auto center = owner ? reference(owner->geometry, owner->extents, CenterGravity)
                             : reference(workarea_, {}, CenterGravity);
@@ -655,7 +740,8 @@ ClientWindow *WindowManager::manage(Window id) {
     const auto initial_states = read_atoms(id, atom("_NET_WM_STATE"));
     refresh_relationships();
     publish_workspace(*client);
-    client->minimized = client->minimized || family_root(client)->minimized;
+    if (client->owner) client->minimized = family_root(client)->minimized;
+    else if (!client->application()) client->minimized = false;
     apply_state(*client, 1, initial_states, true);
     map_frame(*client, attributes.map_state != IsUnmapped);
     cancel_blocked_operations();
@@ -663,11 +749,11 @@ ClientWindow *WindowManager::manage(Window id) {
 }
 
 int WindowManager::title_height(const ClientWindow &window) const {
-    return window.fullscreen ? 0 : ui_px(36);
+    return window.fullscreen || window.passive() ? 0 : ui_px(36);
 }
 
 int WindowManager::border_thickness(const ClientWindow &window) const {
-    return window.fullscreen ? 0 : std::max(0, config_.border_width);
+    return window.fullscreen || window.passive() ? 0 : std::max(0, config_.border_width);
 }
 
 Insets WindowManager::frame_extents(const ClientWindow &window) const {
@@ -724,7 +810,7 @@ void WindowManager::configure(ClientWindow &window, Rect geometry, bool follow) 
         window.extents_published = true;
     }
     if (shape_) {
-        if (!window.fullscreen && window.placement == Placement::Floating && config_.window_radius > 0) {
+        if (!window.fullscreen && !window.passive() && window.placement == Placement::Floating && config_.window_radius > 0) {
             int r = std::min({ui_px(config_.window_radius), frame_w / 2, frame_h / 2});
             apply_rounded_shape(display_, window.frame, frame_w, frame_h, r, true, true);
             int client_r = std::max(0, r - border);
@@ -820,7 +906,7 @@ void WindowManager::paint_frame(ClientWindow &window) {
             Symbol::Minimize
         };
         for (int i = 0; i < 3; ++i) {
-            if (i == 1 && window.hints.fixed()) continue;
+            if (!window.allows(i == 0 ? CanClose : i == 1 ? CanMaximize : CanMinimize)) continue;
             int left = border + width - (i + 1) * cell;
             SzpontUI::draw_symbol(painter, controls[i], {left + offset, border + (bar - icon) / 2, icon, icon},
                                  i == 0 && active ? theme.danger() : theme.text_secondary());
@@ -857,6 +943,8 @@ void WindowManager::publish_state(const ClientWindow &window) {
     if (window.layer == WindowLayer::Upper) states.push_back(atom("_NET_WM_STATE_ABOVE"));
     if (window.layer == WindowLayer::Lower) states.push_back(atom("_NET_WM_STATE_BELOW"));
     if (window.modal) states.push_back(atom("_NET_WM_STATE_MODAL"));
+    if (window.skip_taskbar) states.push_back(atom("_NET_WM_STATE_SKIP_TASKBAR"));
+    if (window.skip_pager) states.push_back(atom("_NET_WM_STATE_SKIP_PAGER"));
     if (window.attention) states.push_back(atom("_NET_WM_STATE_DEMANDS_ATTENTION"));
     XChangeProperty(display_, window.client, atom("_NET_WM_STATE"), XA_ATOM, 32, PropModeReplace,
                     reinterpret_cast<const unsigned char *>(states.data()), states.size());
@@ -919,7 +1007,10 @@ bool WindowManager::read_stack(bool enforce_layers) {
 void WindowManager::refresh_properties() {
     const bool have_stack = read_stack(true);
     std::vector<Window> ids;
-    for (const auto &client : clients_) ids.push_back(client->client);
+    for (const auto &client : clients_) {
+        refresh_actions(*client);
+        ids.push_back(client->client);
+    }
     XChangeProperty(display_, root_, atom("_NET_CLIENT_LIST"), XA_WINDOW, 32, PropModeReplace,
                     reinterpret_cast<const unsigned char *>(ids.data()), ids.size());
     if (have_stack) {
@@ -944,9 +1035,18 @@ void WindowManager::apply_state(ClientWindow &window, long action, const std::ve
         return !selected ? current : action == 2 ? !current : action == 1;
     };
     // Evaluate both atoms against the same pre-drag state, including duplicate toggles.
-    const bool horz = requested("_NET_WM_STATE_MAXIMIZED_HORZ");
-    const bool vert = requested("_NET_WM_STATE_MAXIMIZED_VERT");
-    const bool full = requested("_NET_WM_STATE_FULLSCREEN");
+    const bool taskbar = update(window.skip_taskbar, requested("_NET_WM_STATE_SKIP_TASKBAR"));
+    const bool pager = update(window.skip_pager, requested("_NET_WM_STATE_SKIP_PAGER"));
+    const bool visibility_changed = taskbar != window.skip_taskbar || pager != window.skip_pager;
+    window.skip_taskbar = taskbar;
+    window.skip_pager = pager;
+    const bool modal = update(window.modal, requested("_NET_WM_STATE_MODAL"));
+    const bool modal_changed = modal != window.modal;
+    window.modal = modal;
+    const unsigned allowed = initial ? capabilities(window) : window.actions & capabilities(window);
+    const bool horz = (allowed & CanMaxX) && requested("_NET_WM_STATE_MAXIMIZED_HORZ");
+    const bool vert = (allowed & CanMaxY) && requested("_NET_WM_STATE_MAXIMIZED_VERT");
+    const bool full = (allowed & CanFullscreen) && requested("_NET_WM_STATE_FULLSCREEN");
     if ((horz || vert || full) && drag_.window == &window) finish_drag(true);
     auto placement = window.placement;
     const bool x = update(horizontal(placement), horz);
@@ -956,8 +1056,8 @@ void WindowManager::apply_state(ClientWindow &window, long action, const std::ve
                     y ? Placement::Vertical : Placement::Floating;
     }
     const bool fullscreen = update(window.fullscreen, full);
-    const bool above = requested("_NET_WM_STATE_ABOVE");
-    const bool below = requested("_NET_WM_STATE_BELOW");
+    const bool above = (allowed & CanLayer) && requested("_NET_WM_STATE_ABOVE");
+    const bool below = (allowed & CanLayer) && requested("_NET_WM_STATE_BELOW");
     auto layer = window.layer;
     // Evaluate duplicate atoms once. If both would be enabled, ABOVE wins.
     if (above && update(layer == WindowLayer::Upper, true)) layer = WindowLayer::Upper;
@@ -965,16 +1065,14 @@ void WindowManager::apply_state(ClientWindow &window, long action, const std::ve
     else if ((above && layer == WindowLayer::Upper) || (below && layer == WindowLayer::Lower))
         layer = WindowLayer::Normal;
     const bool layer_changed = layer != window.layer;
-    const bool modal = update(window.modal, requested("_NET_WM_STATE_MODAL"));
     const bool attention = update(window.attention, requested("_NET_WM_STATE_DEMANDS_ATTENTION")) &&
                            focused_ != &window;
-    const bool modal_changed = modal != window.modal;
     const bool layout_changed = placement != window.placement || fullscreen != window.fullscreen;
-    if (!initial && !layout_changed && !modal_changed && !layer_changed && attention == window.attention) return;
-    window.modal = modal;
+    if (!initial && !layout_changed && !modal_changed && !visibility_changed && !layer_changed && attention == window.attention) return;
+    if (visibility_changed) prune_switcher();
     window.attention = attention;
     if (layer_changed) set_family_layer(family_root(&window), layer);
-    if (initial || layout_changed) place(window, placement, fullscreen);
+    if (initial || layout_changed || modal_changed) place(window, placement, fullscreen);
     else if (!layer_changed) publish_state(window);
     if (initial) return;
     if (modal_changed) {
@@ -988,12 +1086,24 @@ void WindowManager::apply_state(ClientWindow &window, long action, const std::ve
     }
 }
 
+void WindowManager::request_placement(ClientWindow &window, Placement placement) {
+    if (placement == Placement::Floating) {
+        if (!window.allows(window.fullscreen ? CanFullscreen : CanMove)) return;
+    } else if (!window.allows(CanMaximize)) return;
+    place(window, placement);
+}
+
 void WindowManager::place(ClientWindow &window, Placement placement, bool fullscreen) {
+    const auto mask = capabilities(window);
+    fullscreen = fullscreen && (mask & CanFullscreen);
     const bool leaving_fullscreen = window.fullscreen && !fullscreen;
     if (drag_.window == &window) finish_drag(true);
-    if (window.hints.fixed()) placement = Placement::Floating;
+    if (placement != Placement::Floating && (mask & CanMaximize) != CanMaximize &&
+        !(placement == Placement::Horizontal && (mask & CanMaxX)) &&
+        !(placement == Placement::Vertical && (mask & CanMaxY))) placement = Placement::Floating;
     window.placement = placement;
     window.fullscreen = fullscreen;
+    refresh_actions(window);
     configure(window, restored_geometry(window));
     publish_state(window);
     if (leaving_fullscreen) refresh_properties();
@@ -1201,6 +1311,10 @@ bool WindowManager::request_activation(ClientWindow &window, long source, uint32
 }
 
 void WindowManager::map_client(ClientWindow &window) {
+    if (window.passive()) {
+        sync_family(window);
+        return;
+    }
     // Native applications may not implement startup notification. Match only
     // the next window of the explicitly launched app, never arbitrary maps.
     uint32_t launch = 0;
@@ -1232,9 +1346,9 @@ ClientWindow *WindowManager::attention_target(ClientWindow *root) const {
 ClientWindow *WindowManager::family_target(ClientWindow *root) const {
     auto *target = active_target(root);
     if (target != root) return target;
-    if (auto *attention = attention_target(root)) return attention;
+    if (auto *attention = attention_target(root); attention && !attention->passive()) return attention;
     for (auto *candidate : recent_[root->workspace])
-        if (family_root(candidate) == root) return candidate;
+        if (!candidate->passive() && family_root(candidate) == root) return candidate;
     return root;
 }
 
@@ -1255,6 +1369,7 @@ void WindowManager::cycle_switcher(bool reverse, Time time) {
         auto append = [&](ClientWindow *window) {
             if (window->workspace != workspace_) return;
             auto *family = family_root(window);
+            if (!family->in_switcher()) return;
             if (std::find(s.roots.begin(), s.roots.end(), family->client) != s.roots.end()) return;
             const auto policy = focus_policy(family_target(family)->client);
             if (policy.direct || policy.take_focus) s.roots.push_back(family->client);
@@ -1291,7 +1406,7 @@ void WindowManager::prune_switcher() {
     // traversal direction. Never admit new maps to an in-flight snapshot.
     for (size_t i = s.roots.size(); i-- > 0;) {
         auto *root = find(s.roots[i]);
-        if (root && root->client == s.roots[i] && !root->owner && root->workspace == workspace_) continue;
+        if (root && root->client == s.roots[i] && root->in_switcher() && root->workspace == workspace_) continue;
         s.roots.erase(s.roots.begin() + i);
         if (s.roots.empty()) return finish_switcher();
         if (i < s.selected || (i == s.selected && s.reverse))
@@ -1310,7 +1425,7 @@ void WindowManager::finish_switcher(Time commit) {
     if (!id) return;
     // Dialogs, hints and modality may have changed since the first Tab.
     auto *root = find(id);
-    if (root && root->client == id && !root->owner) focus_client(family_target(root), commit);
+    if (root && root->client == id && root->in_switcher()) focus_client(family_target(root), commit);
 }
 
 void WindowManager::paint_switcher() {
@@ -1399,7 +1514,7 @@ bool WindowManager::within_client(Window child, Window client) const {
 }
 
 bool WindowManager::focus_client(ClientWindow *window, uint32_t time, bool raise, Window child) {
-    if (!window || !time || window->workspace != workspace_) return false;
+    if (!window || window->passive() || !time || window->workspace != workspace_) return false;
     if (desktop_.showing && !can_reveal(*window)) return false;
     const auto [direct, protocol] = focus_policy(window->client);
     if (!direct && !protocol) return false;
@@ -1587,17 +1702,21 @@ void WindowManager::sync_family(ClientWindow &window) {
     auto *root = family_root(&window);
     if (root->minimized) set_minimized(root, true);
     align_family(*root);
-    if (focused_ && focused_->workspace != workspace_) {
+    if (focused_ && (focused_->workspace != workspace_ || focused_->minimized || focused_->passive())) {
         release_focus();
         focus_previous();
         return;
     }
-    if (focused_ && focused_->minimized) {
-        minimize_window(focused_);
+    auto *target = focus_target(focused_);
+    if (target != focused_) {
+        // A late transient/modal hint can block the focused branch even while
+        // Alt+Tab owns the keyboard. Retarget within that family immediately.
+        finish_switcher();
+        if (focus_client(target, server_time())) return;
+        release_focus();
+        focus_previous();
         return;
     }
-    auto *target = focus_target(focused_);
-    if (target != focused_ && request_activation(*target, 1, 0, None)) return;
     refresh_properties();
 }
 
@@ -1612,7 +1731,7 @@ void WindowManager::set_minimized(ClientWindow *root, bool minimized) {
 }
 
 void WindowManager::minimize_window(ClientWindow *window) {
-    if (!window) return;
+    if (!window || !window->allows(CanMinimize)) return;
     set_minimized(family_root(window), true);
     if (focused_ && focused_->minimized) {
         XGrabButton(display_, AnyButton, AnyModifier, focused_->client, False, ButtonPressMask,
@@ -1623,11 +1742,12 @@ void WindowManager::minimize_window(ClientWindow *window) {
 }
 
 void WindowManager::close_window(ClientWindow *window, Time timestamp) {
-    window = active_target(window);
-    if (!window || window->close_watch.serial) return;
+    if (!window || !window->allows(CanClose) || window->close_watch.serial) return;
     bool ping = false;
     bool sent = send_delete(*window, timestamp, &ping);
-    if (!negotiating_) watch_close(*window, sent, ping);
+    if (!negotiating_) {
+        if (sent) watch_close(*window, true, ping);
+    }
     else if (window->logout_request == CloseRequest::Pending ||
              window->logout_request == CloseRequest::Unsupported) {
         window->logout_request = sent ? CloseRequest::Requested : CloseRequest::Unsupported;
@@ -1800,6 +1920,7 @@ void WindowManager::remove(ClientWindow &window, bool destroyed) {
         XRemoveFromSaveSet(display_, window.client);
         XDeleteProperty(display_, window.client, atom("WM_STATE"));
         XDeleteProperty(display_, window.client, atom("_NET_WM_STATE"));
+        XDeleteProperty(display_, window.client, atom("_NET_WM_ALLOWED_ACTIONS"));
     }
     XDestroyWindow(display_, window.frame);
     clients_.erase(std::find_if(clients_.begin(), clients_.end(), [&](const auto &item) {
@@ -1812,6 +1933,7 @@ void WindowManager::remove(ClientWindow &window, bool destroyed) {
         if (!focus_client(target == root ? owner : target, server_time())) focus_previous();
     }
     else if (active) focus_previous();
+    else if (focused_ && focus_target(focused_) != focused_) sync_family(*focused_);
     else refresh_properties();
 }
 
@@ -1831,8 +1953,8 @@ void WindowManager::start_drag(ClientWindow &window, const XButtonEvent &event, 
 }
 
 void WindowManager::begin_drag(ClientWindow &window, Point start, Point edges, unsigned button, bool keyboard) {
-    if (drag_.window || switcher_.overlay || negotiating_ || window.minimized || active_target(&window) != &window ||
-        window.fullscreen || (edges != Point{} && window.hints.fixed())) return;
+    if (drag_.window || switcher_.overlay || negotiating_ ||
+        !window.allows(edges != Point{} ? CanResize : CanMove)) return;
 
     if (XGrabPointer(display_, root_, False, ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
                      GrabModeAsync, GrabModeAsync, None, None, CurrentTime) != GrabSuccess) return;
@@ -1964,7 +2086,9 @@ void WindowManager::configure_requested(ClientWindow &window, unsigned mask, Rec
 
 void WindowManager::moveresize_window(ClientWindow &window, const long *data) {
     const uint32_t flags = data[0];
-    const unsigned mask = geometry_mask(window, flags >> 8);
+    unsigned mask = geometry_mask(window, flags >> 8);
+    if (!window.allows(CanMove)) mask &= ~(CWX | CWY);
+    if (!window.allows(CanResize)) mask &= ~(CWWidth | CWHeight);
     int gravity = flags & 0xff;
     if (!gravity) gravity = window.hints.gravity;
     if (!mask || gravity > StaticGravity ||
@@ -2010,14 +2134,15 @@ bool WindowManager::handle_event(const XEvent &event) {
                 XConfigureWindow(display_, request.window, request.value_mask, &changes);
                 return true;
             }
-            const unsigned mask = geometry_mask(*window, request.value_mask);
+            const bool blocked = focus_target(window) != window;
+            const unsigned mask = blocked ? 0 : geometry_mask(*window, request.value_mask);
             if (request.window == window->client && (request.value_mask & CWBorderWidth))
                 window->requested_border = std::clamp(request.border_width, 0, 65535);
             if (drag_.window != window && mask) {
                 configure_requested(*window, mask, {request.x, request.y, request.width, request.height},
                                     window->hints.gravity);
             } else notify_geometry(*window);
-            if (request.value_mask & CWStackMode)
+            if (!blocked && (request.value_mask & CWStackMode))
                 restack(*window, (request.value_mask & CWSibling) ? request.above : None, request.detail);
             return true;
         }
@@ -2095,11 +2220,12 @@ bool WindowManager::handle_event(const XEvent &event) {
                 return true;
             }
             if (auto *window = find(event.xproperty.window)) {
-                if (negotiating_ && event.xproperty.window == window->client &&
-                    event.xproperty.atom == atom("WM_PROTOCOLS") &&
-                    window->logout_request == CloseRequest::Unsupported) {
-                    // Some clients publish WM_DELETE_WINDOW only after mapping.
-                    window->logout_request = CloseRequest::Pending;
+                if (event.xproperty.window != window->client) break;
+                if (event.xproperty.atom == atom("WM_PROTOCOLS")) {
+                    read_protocols(*window);
+                    refresh_actions(*window);
+                    if (negotiating_ && window->supports_delete && window->logout_request == CloseRequest::Unsupported)
+                        window->logout_request = CloseRequest::Pending;
                     if (on_windows_changed) on_windows_changed();
                     return true;
                 }
@@ -2116,6 +2242,7 @@ bool WindowManager::handle_event(const XEvent &event) {
                     if (old.gravity != h.gravity && !window->fullscreen && window->placement == Placement::Floating)
                         save_floating(*window);
                     place(*window, window->placement, window->fullscreen);
+                    if (on_windows_changed) on_windows_changed();
                     return true;
                 }
                 if (event.xproperty.atom == XA_WM_NAME || event.xproperty.atom == XA_WM_CLASS ||
@@ -2126,18 +2253,27 @@ bool WindowManager::handle_event(const XEvent &event) {
                     if (on_windows_changed) on_windows_changed();
                 }
                 if (event.xproperty.atom == atom("_NET_WM_STATE")) {
-                    // Some dialogs publish modality late. Our own notifications
-                    // already match the model and must not trigger another write.
+                    // Accept late client hints atomically. Our own writes already
+                    // match the model and must not trigger another publication.
                     const auto states = read_atoms(window->client, event.xproperty.atom);
-                    const Atom modal = atom("_NET_WM_STATE_MODAL");
-                    const bool present = std::find(states.begin(), states.end(), modal) != states.end();
-                    if (present != window->modal) apply_state(*window, present ? 1 : 0, {modal}, false);
+                    std::vector<Atom> changed;
+                    auto compare = [&](Atom state, bool current) {
+                        if ((std::find(states.begin(), states.end(), state) != states.end()) != current)
+                            changed.push_back(state);
+                    };
+                    compare(atom("_NET_WM_STATE_MODAL"), window->modal);
+                    compare(atom("_NET_WM_STATE_SKIP_TASKBAR"), window->skip_taskbar);
+                    compare(atom("_NET_WM_STATE_SKIP_PAGER"), window->skip_pager);
+                    if (!changed.empty()) apply_state(*window, 2, changed, false);
                     return true;
                 }
                 if (event.xproperty.atom == XA_WM_TRANSIENT_FOR ||
                     event.xproperty.atom == atom("_NET_WM_WINDOW_TYPE")) {
+                    const bool passive = window->passive();
                     if (!read_window_relationship(*window, event.xproperty.atom)) return true;
                     refresh_relationships();
+                    if (passive != window->passive() || window->fullscreen || window->placement != Placement::Floating)
+                        place(*window, window->placement, window->fullscreen);
                     sync_family(*window);
                     return true;
                 }
@@ -2181,13 +2317,17 @@ bool WindowManager::handle_event(const XEvent &event) {
                     ClientWindow pending;
                     pending.client = message.window;
                     read_window_relationship(pending);
+                    read_normal_hints(pending);
+                    pending.owner = find(pending.transient_for_id);
                     const auto states = read_atoms(pending.client, atom("_NET_WM_STATE"));
-                    pending.fullscreen = std::find(states.begin(), states.end(), atom("_NET_WM_STATE_FULLSCREEN")) != states.end();
+                    pending.modal = std::find(states.begin(), states.end(), atom("_NET_WM_STATE_MODAL")) != states.end();
+                    pending.fullscreen = (capabilities(pending) & CanFullscreen) &&
+                        std::find(states.begin(), states.end(), atom("_NET_WM_STATE_FULLSCREEN")) != states.end();
                     publish_extents(pending.client, frame_extents(pending));
                 }
                 return true;
             }
-            if (!window || message.format != 32) break;
+            if (!window || message.window != window->client || message.format != 32) break;
             if (message.message_type == atom("_NET_WM_DESKTOP")) {
                 if (message.window == window->client)
                     move_family(*window, static_cast<uint32_t>(message.data.l[0]));
@@ -2222,8 +2362,9 @@ bool WindowManager::handle_event(const XEvent &event) {
                 if (!request_activation(*window, message.data.l[0], static_cast<uint32_t>(message.data.l[1]),
                                         static_cast<uint32_t>(message.data.l[2]))) set_attention(*window, true);
             }
-            else if (message.message_type == atom("_NET_RESTACK_WINDOW"))
-                restack(*window, static_cast<uint32_t>(message.data.l[1]), message.data.l[2]);
+            else if (message.message_type == atom("_NET_RESTACK_WINDOW")) {
+                if (window->allows(CanLayer)) restack(*window, static_cast<uint32_t>(message.data.l[1]), message.data.l[2]);
+            }
             else if (message.message_type == atom("_NET_CLOSE_WINDOW")) close_window(window, message.data.l[0]);
             else if (message.message_type == atom("WM_CHANGE_STATE") && message.data.l[0] == IconicState)
                 minimize_window(window);
@@ -2284,7 +2425,7 @@ bool WindowManager::handle_event(const XEvent &event) {
             if (rel_y >= 0 && rel_y < bar && from_right > 0 && from_right <= ui_px(102)) {
                 if (from_right <= ui_px(34)) close_window(window, event.xbutton.time);
                 else if (from_right <= ui_px(68))
-                    place(*window, window->placement == Placement::Maximized ? Placement::Floating : Placement::Maximized);
+                    request_placement(*window, window->placement == Placement::Maximized ? Placement::Floating : Placement::Maximized);
                 else minimize_window(window);
             } else if (rel_y < 0 || rel_y >= bar || event.xbutton.x < border ||
                        event.xbutton.x >= border + window->geometry.width ||
@@ -2308,9 +2449,9 @@ bool WindowManager::handle_event(const XEvent &event) {
             if (!drag_.keyboard) update_drag(Point{event.xbutton.x_root, event.xbutton.y_root} - drag_.start);
             finish_drag(false);
             if (snap) {
-                if (event.xbutton.y_root <= workarea_.top() + ui_px(5)) place(window, Placement::Maximized);
-                else if (event.xbutton.x_root <= workarea_.left() + ui_px(8)) place(window, Placement::Left);
-                else if (event.xbutton.x_root >= workarea_.right() - ui_px(9)) place(window, Placement::Right);
+                if (event.xbutton.y_root <= workarea_.top() + ui_px(5)) request_placement(window, Placement::Maximized);
+                else if (event.xbutton.x_root <= workarea_.left() + ui_px(8)) request_placement(window, Placement::Left);
+                else if (event.xbutton.x_root >= workarea_.right() - ui_px(9)) request_placement(window, Placement::Right);
             }
             return true;
         }
@@ -2374,10 +2515,10 @@ bool WindowManager::handle_event(const XEvent &event) {
                     if (!layer_key_release_ || event.xkey.time != layer_key_release_)
                         apply_state(*focused_, 2, {atom("_NET_WM_STATE_ABOVE")}, false);
                 }
-                else if (key == XK_Left) place(*focused_, Placement::Left);
-                else if (key == XK_Right) place(*focused_, Placement::Right);
-                else if (key == XK_Up) place(*focused_, Placement::Maximized);
-                else if (key == XK_Down) place(*focused_, Placement::Floating);
+                else if (key == XK_Left) request_placement(*focused_, Placement::Left);
+                else if (key == XK_Right) request_placement(*focused_, Placement::Right);
+                else if (key == XK_Up) request_placement(*focused_, Placement::Maximized);
+                else if (key == XK_Down) request_placement(*focused_, Placement::Floating);
                 return true;
             }
             if (!(event.xkey.state & Mod1Mask)) break;

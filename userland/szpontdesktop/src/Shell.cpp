@@ -244,7 +244,7 @@ void PanelWindow::refresh(Size screen, const DesktopConfig &config, AppCatalog a
         if (app) items_.push_back({app->id, app->name, app->icon, true, {}});
     }
     for (const auto &entry : wm_.clients()) {
-        if (entry->owner || entry->workspace != workspace_) continue;
+        if (!entry->on_taskbar() || entry->workspace != workspace_) continue;
         auto *root = entry.get();
         const auto *app = XdgRegistry::find_by_id(*apps_, root->app_id);
         auto id = app ? app->id : root->app_id;
@@ -539,7 +539,7 @@ void PanelWindow::on_mouse_down(MouseEvent &event) {
         const auto &cell = item_rects_[index - first_];
         group_.open(item, pos().x + cell.x + cell.width / 2);
     } else if (auto *root = action_target(item.windows.front())) {
-        if (!item.attention && root == wm_.family_root(wm_.focused_client())) wm_.minimize_window(root);
+        if (!item.attention && root->allows(CanMinimize) && root == wm_.family_root(wm_.focused_client())) wm_.minimize_window(root);
         else wm_.activate_family(root);
     }
 }
@@ -547,7 +547,7 @@ void PanelWindow::on_mouse_down(MouseEvent &event) {
 ClientWindow *PanelWindow::resolve(WindowId id) const {
     // A client XID can be reused after withdrawal; its WM frame identifies this mapping.
     for (const auto &entry : wm_.clients()) {
-        if (!entry->owner && entry->workspace == wm_.workspace() &&
+        if (entry->on_taskbar() && entry->workspace == wm_.workspace() &&
             entry->client == id.client && entry->frame == id.frame) return entry.get();
     }
     return nullptr;
@@ -696,8 +696,8 @@ void PanelWindow::GroupMenu::update_actions() {
     activate_->set_text(pin ? (pinned_ ? shell_text("Unpin", "Odepnij") : shell_text("Pin", "Przypnij")) :
                         run ? shell_text("Run", "Uruchom") : shell_text("Show", "Pokaż"));
     activate_->set_enabled(root || pin || run);
-    minimize_->set_enabled(root && !root->minimized);
-    close_->set_enabled(root != nullptr);
+    minimize_->set_enabled(root && root->allows(CanMinimize));
+    close_->set_enabled(root && root->allows(CanClose));
     launch_->set_enabled(panel_.on_launch && catalog_entry(panel_.apps_, id_));
 }
 
@@ -720,7 +720,8 @@ void PanelWindow::GroupMenu::perform(Action action) {
     auto id = selection();
     if (!is_visible() || !id.client || wm.client_changes_pending()) return;
     auto *root = panel_.action_target(id);
-    if (!root) return;
+    if (!root || (action == Action::Minimize && !root->allows(CanMinimize)) ||
+        (action == Action::Close && !root->allows(CanClose))) return;
     hide();
     if (action == Action::Minimize) {
         bool background = wm.family_root(wm.focused_client()) != root;
