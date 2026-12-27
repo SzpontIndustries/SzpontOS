@@ -879,7 +879,7 @@ static bool load_scope(int fd, DocumentScope &scope) {
 
 LauncherWindow::LauncherWindow(AppCatalog apps)
     : Window({480, 520}, shell_text("Applications", "Aplikacje")), history_(std::make_shared<Button>()),
-      remove_(std::make_shared<Button>()), pick_(std::make_shared<Button>()),
+      remove_(std::make_shared<Button>()), remember_(std::make_shared<Button>()), pick_(std::make_shared<Button>()),
       mode_(std::make_shared<Button>()), scope_button_(std::make_shared<Button>()),
       kind_button_(std::make_shared<Button>()), location_button_(std::make_shared<Button>()),
       clear_filters_(std::make_shared<Button>()),
@@ -907,6 +907,10 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     clear_filters_->on_click.connect([this] { cycle_scope(true); });
     add_child(history_);
     add_child(remove_);
+    add_child(remember_);
+    remember_->on_click.connect([this] {
+        if (recent_ && on_history_enabled) on_history_enabled(!history_enabled_);
+    });
     add_child(pick_);
     pick_->on_click.connect([this] { if (on_pick_documents) on_pick_documents(); });
     history_->on_click.connect([this] { toggle_recent(); });
@@ -999,18 +1003,20 @@ void LauncherWindow::toggle_recent() {
     if (!action_app_.empty()) return;
     choosing_location_ = false;
     files_ = false;
-    layout_controls();
     recent_ = !recent_;
     set_title(recent_ ? shell_text("Recent applications", "Ostatnie aplikacje") : shell_text("Applications", "Aplikacje"));
     filter();
+    layout_controls();
     if (recent_) {
         list_->set_focus();
         if (on_recent) on_recent();
     } else search_->set_focus();
 }
 
-void LauncherWindow::set_recent(const std::vector<std::string> &ids) {
-    if (ids == recent_ids_) return;
+void LauncherWindow::set_recent(const std::vector<std::string> &ids, bool enabled, HistoryStatus status) {
+    if (ids == recent_ids_ && enabled == history_enabled_ && status == history_status_) return;
+    history_enabled_ = enabled;
+    history_status_ = status;
     recent_ids_ = ids;
     if (!recent_) return;
     int index = list_->selected();
@@ -1020,7 +1026,7 @@ void LauncherWindow::set_recent(const std::vector<std::string> &ids) {
 }
 
 void LauncherWindow::remove_recent(bool all) {
-    if (!recent_ || !on_remove_recent) return;
+    if (!recent_ || recent_ids_.empty() || !on_remove_recent) return;
     int index = list_->selected();
     if (!all && (index < 0 || size_t(index) >= visible_apps_.size())) return;
     on_remove_recent(all ? std::string{} : (*apps_)[visible_apps_[index]].id);
@@ -1243,6 +1249,7 @@ void LauncherWindow::update_button() {
     history_->set_text(recent_ ? shell_text("Apps (F7)", "Aplikacje (F7)") : shell_text("Recent (F7)", "Ostatnie (F7)"));
     search_->set_visible(!recent_);
     remove_->set_visible(recent_);
+    remember_->set_visible(recent_);
     scope_button_->set_visible(files_);
     kind_button_->set_visible(files_);
     location_button_->set_visible(files_);
@@ -1256,6 +1263,15 @@ void LauncherWindow::update_button() {
     mode_->set_text(files_ ? shell_text("Applications (F6)", "Aplikacje (F6)") : shell_text("Files (F6)", "Pliki (F6)"));
     search_->set_placeholder(files_ ? shell_text("Search files and folders", "Szukaj plików i katalogów") : shell_text("Search applications", "Szukaj aplikacji"));
     if (recent_) {
+        bool ready = history_status_ != HistoryStatus::Loading && history_status_ != HistoryStatus::Unavailable;
+        remember_->set_enabled(ready);
+        std::string label = history_enabled_ ? shell_text("Disable history and clear", "Wyłącz historię i wyczyść")
+                                             : shell_text("Enable history", "Włącz historię");
+        if (!ready) label = history_status_ == HistoryStatus::Loading ? shell_text("Loading…", "Wczytywanie…")
+            : shell_text("History unavailable, retrying…", "Historia niedostępna, ponawiam…");
+        else if (history_status_ == HistoryStatus::Saving) label += shell_text(" · Saving…", " · Zapis…");
+        else if (history_status_ == HistoryStatus::Retrying) label += shell_text(" · Sync error, retrying…", " · Błąd zapisu, ponawiam…");
+        remember_->set_text(label);
         remove_->set_text(shell_text("Remove (Del)", "Usuń (Del)"));
         remove_->set_enabled(index >= 0);
         actions_->set_text(shell_text("Clear all", "Wyczyść"));
@@ -1412,6 +1428,10 @@ void LauncherWindow::layout_controls() {
     remove_->set_bounds(search_->bounds());
     actions_->set_bounds({width() - pad - button, y, button, row});
     y += row + pad;
+    if (recent_) {
+        remember_->set_bounds({pad, y, width() - 2 * pad, row});
+        y += row + pad;
+    }
     if (files_) {
         int left = width() - 3 * pad - tab;
         scope_button_->set_bounds({pad, y, left, row});
@@ -1458,6 +1478,8 @@ void LauncherWindow::on_paint(Painter &painter) {
     if (empty) {
         const char *message = shell_text("No applications match your search", "Nie znaleziono pasujących aplikacji");
         if (recent_) message = shell_text("No recent applications", "Brak ostatnio używanych aplikacji");
+        if (recent_ && !history_enabled_ && remember_->is_enabled())
+            message = shell_text("History is off", "Historia jest wyłączona");
         if (files_) {
             if (search_failed_) message = shell_text("Search failed", "Wyszukiwanie nie powiodło się");
             else if (choosing_location_) message = shell_text("Loading locations…", "Wczytywanie lokalizacji…");

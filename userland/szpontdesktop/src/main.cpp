@@ -370,8 +370,14 @@ public:
             }
         };
         launcher_.on_launch = [this](const XdgApp &app) { launch(app); };
-        history_.changed = [this, previous = ProfileSave::Saved](const auto &ids, ProfileSave status) mutable {
-            launcher_.set_recent(ids);
+        history_.changed = [this, previous = ProfileSave::Saved, generation = uint64_t{}]
+            (const auto &ids, bool ready, bool enabled, bool pending, ProfileSave status) mutable {
+            using HistoryStatus = LauncherWindow::HistoryStatus;
+            if (!enabled || generation != history_.generation()) recent_launches_.clear();
+            generation = history_.generation();
+            launcher_.set_recent(ids, enabled, !ready ? HistoryStatus::Unavailable :
+                status != ProfileSave::Saved ? HistoryStatus::Retrying : pending ? HistoryStatus::Saving : HistoryStatus::Ready);
+            if (pending && status == ProfileSave::Saved) return;
             if (previous == status) return;
             previous = status;
             if (status == ProfileSave::Saved) {
@@ -382,6 +388,8 @@ public:
             } else if (status == ProfileSave::Indeterminate) {
                 fputs("[szpontdesktop] Launch history publication uncertain; checking profile again.\n", stderr);
                 panel_.report("Checking history update…", "Sprawdzam zapis historii…");
+            } else if (status == ProfileSave::Conflict) {
+                panel_.report("History changed elsewhere, refreshing…", "Historia zmieniona w innej sesji, odświeżam…");
             } else {
                 fputs("[szpontdesktop] Launch history update failed; retrying.\n", stderr);
                 panel_.report("History unavailable, retrying…", "Historia niedostępna, ponawiam…");
@@ -389,6 +397,7 @@ public:
         };
         if (history_.fd >= 0) app_.watch_fd(history_.fd, [this] { history_.poll(); });
         history_.refresh();
+        launcher_.on_history_enabled = [this](bool enabled) { history_.set_enabled(enabled); };
         launcher_.on_recent = [this] {
             history_.refresh();
             invalidate_catalog(); // TryExec and previously missing roots may have changed.
@@ -1338,7 +1347,7 @@ private:
             children_.push_back(pid);
             wm_.expect_launch(startup, pid, app.id);
             if (!autostarted_ && action.empty()) started_ids_.insert(app.id);
-            if (interactive && !app.desktop_file.empty()) history_.edit(app.id, false);
+            if (interactive && history_.enabled() && !app.desktop_file.empty()) history_.edit(app.id, false);
             return;
         }
         const int error = errno;

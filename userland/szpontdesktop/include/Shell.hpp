@@ -163,8 +163,10 @@ public:
     std::function<void(const DocumentLaunch::File &, bool)> on_directory;
     std::function<void()> on_stale_document;
     std::function<void()> on_recent;
+    std::function<void(bool)> on_history_enabled;
     std::function<void(std::string)> on_remove_recent, on_launch_recent;
-    void set_recent(const std::vector<std::string> &ids);
+    enum class HistoryStatus { Loading, Ready, Saving, Retrying, Unavailable };
+    void set_recent(const std::vector<std::string> &ids, bool enabled, HistoryStatus status);
     void set_apps(AppCatalog apps);
     void open(SzpontUI::Rect area, int anchor_center_x = -1);
     void dismiss();
@@ -192,8 +194,10 @@ private:
     void toggle_recent();
     void remove_recent(bool all);
     bool recent_{};
+    bool history_enabled_{};
+    HistoryStatus history_status_{HistoryStatus::Loading};
     std::vector<std::string> recent_ids_;
-    std::shared_ptr<SzpontUI::Button> history_, remove_, pick_;
+    std::shared_ptr<SzpontUI::Button> history_, remove_, remember_, pick_;
     void cancel_search();
     void find_documents(std::u32string query);
     void change_page(bool backward);

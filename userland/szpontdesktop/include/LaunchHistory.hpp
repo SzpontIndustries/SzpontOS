@@ -3,6 +3,7 @@
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <memory>
 #include <pthread.h>
@@ -18,7 +19,13 @@ class LaunchHistory {
     using Save = SzpontUI::ProfileSave;
     static constexpr size_t limit = 16;
     static constexpr const char *profile = "launch-history";
-    struct Edit { std::string id; bool remove; };
+    struct State {
+        List ids;
+        uint64_t revision{}, generation{};
+        bool enabled{true};
+    };
+    enum class Action { Launch, Remove, Clear, Enable, Disable };
+    struct Edit { std::string id; Action action; };
     using Edits = std::vector<Edit>;
 
     static bool valid(const std::string &id) {
@@ -26,19 +33,25 @@ class LaunchHistory {
                std::none_of(id.begin(), id.end(), [](unsigned char c) { return c < 32 || c == 127; });
     }
 
-    static void apply(List &ids, const Edits &edits) {
+    static void apply(State &state, const Edits &edits) {
+        auto &ids = state.ids;
         for (const auto &edit : edits) {
-            if (edit.id.empty()) { ids.clear(); continue; }
+            if (edit.id.empty()) {
+                ids.clear();
+                if (edit.action != Action::Clear) state.enabled = edit.action == Action::Enable;
+                continue;
+            }
+            if (!state.enabled) continue;
             ids.erase(std::remove(ids.begin(), ids.end(), edit.id), ids.end());
-            if (!edit.remove) ids.insert(ids.begin(), edit.id);
+            if (edit.action == Action::Launch) ids.insert(ids.begin(), edit.id);
             if (ids.size() > limit) ids.pop_back();
         }
     }
 
-    static bool load(int fd, List &ids) {
+    static bool load(int fd, State &state) {
         struct stat st{};
         if (fstat(fd, &st) || st.st_uid != geteuid() || st.st_nlink != 1 || (st.st_mode & 0077) ||
-            st.st_size < 0 || st.st_size > off_t(1025 * limit)) return false;
+            st.st_size < 0 || st.st_size > off_t(1025 * limit + 64)) return false;
         std::string data(st.st_size, '\0');
         for (size_t pos = 0; pos < data.size();) {
             auto n = read(fd, data.data() + pos, data.size() - pos);
@@ -46,7 +59,25 @@ class LaunchHistory {
             if (n <= 0) return false;
             pos += n;
         }
-        for (size_t pos = 0; pos < data.size();) {
+        // A slash cannot start a legacy desktop ID. Legacy lists belong to generation zero.
+        size_t pos = 0;
+        if (!data.empty() && data.front() == '/') {
+            if (data.compare(0, 4, "/v1 ")) return false;
+            const char *cursor = data.data() + 4, *end = data.data() + data.size();
+            auto number = [&](uint64_t &value) {
+                auto result = std::from_chars(cursor, end, value);
+                cursor = result.ptr;
+                return result.ec == std::errc{} && cursor != end && *cursor++ == ' ';
+            };
+            if (!number(state.revision) || !number(state.generation) || !state.revision ||
+                end - cursor < 2 || cursor[1] != '\n' ||
+                (*cursor != '0' && *cursor != '1')) return false;
+            state.enabled = *cursor == '1';
+            pos = cursor + 2 - data.data();
+            if (!state.enabled && (!state.generation || pos != data.size())) return false;
+        }
+        auto &ids = state.ids;
+        while (pos < data.size()) {
             auto end = data.find('\n', pos);
             if (end == std::string::npos || ids.size() == limit) return false;
             auto id = data.substr(pos, end - pos);
@@ -79,40 +110,62 @@ class LaunchHistory {
         }
 
         Edits batch;
-        List published;
+        State published;
+        uint64_t base{};
         Save result{};
-        bool sync{}, uncertain{};
+        bool sync{}, uncertain{}, stale{};
         std::atomic<bool> done{false}, cancelled{false};
 
         Save process() {
             using namespace SzpontUI;
+            stale = false;
             if (cancelled || !attached()) return Save::Failed;
             if (batch.empty()) {
                 ProfileRead state;
-                published = ProfileIO::read_profile<List>(profile, {}, load, &state);
+                published = ProfileIO::read_profile<State>(profile, {}, load, &state);
                 if (state == ProfileRead::Conflict) return Save::Conflict;
                 if (state == ProfileRead::Unreadable) return Save::Failed;
+                stale = published.generation != base;
                 if (sync && (!attached() || !sync_parent_directory(directory_ + "/launch-history.conf")))
                     return Save::PublishedUnsynced;
                 return Save::Saved;
             }
             // Rebase operations, never a cached list, on the latest locked snapshot.
             std::string error;
-            auto status = ProfileIO::update_profile(profile, published, load, [&](List &current) {
+            bool skipped = false;
+            auto status = ProfileIO::update_profile(profile, published, load, [&](State &current) {
                 if (cancelled || !attached()) return Save::Failed;
-                // A late publication error may already have installed this batch.
-                // Confirm the snapshot and retry only the directory barrier.
-                if (uncertain && current == published) return Save::PublishedUnsynced;
+                // Never replay an ambiguous transaction over a newer revision. A reset
+                // also invalidates edits queued while this worker waited for the lock.
+                bool advanced = uncertain && current.revision >= published.revision &&
+                                current.generation == published.generation;
+                stale = current.generation != (advanced ? published.generation : base);
+                if (advanced || stale) {
+                    published = std::move(current);
+                    skipped = true;
+                    return Save::Conflict; // stop before publish
+                }
                 uncertain = false;
+                if (current.revision == UINT64_MAX) return Save::Failed;
+                ++current.revision;
+                // Two writers may attempt the same revision after an ambiguous
+                // rename. Only our own reset may carry our queued launches forward.
+                if (std::any_of(batch.begin(), batch.end(), [](const Edit &e) { return e.id.empty(); })) {
+                    if (getentropy(&current.generation, sizeof(current.generation)) ||
+                        !current.generation || current.generation == base) return Save::Failed;
+                }
                 apply(current, batch);
                 published = std::move(current);
                 return Save::Saved;
             }, [&](FILE *out) {
-                for (const auto &id : published) if (fprintf(out, "%s\n", id.c_str()) < 0) return false;
+                if (fprintf(out, "/v1 %lu %lu %d\n", (unsigned long)published.revision,
+                            (unsigned long)published.generation, int(published.enabled)) < 0) return false;
+                for (const auto &id : published.ids) if (fprintf(out, "%s\n", id.c_str()) < 0) return false;
                 return true;
             }, error, [&](const std::string &path, int) {
                 return !cancelled && attached() && path == directory_ + "/launch-history.conf";
             });
+            if (skipped) return sync || uncertain ? Save::PublishedUnsynced : Save::Saved;
             if (status == Save::Indeterminate) uncertain = true;
             return status;
         }
@@ -121,7 +174,9 @@ class LaunchHistory {
     using Clock = std::chrono::steady_clock;
     std::shared_ptr<Job> job_ = std::make_shared<Job>();
     Edits pending_;
-    List saved_;
+    State saved_;
+    bool ready_{}, enabled_{};
+    Clock::time_point check_{};
     pthread_t thread_{};
     bool running_{}, refresh_{}, finished_{};
     Clock::time_point next_{};
@@ -139,7 +194,10 @@ class LaunchHistory {
     void start() {
         if (running_ || finished_ || (!refresh_ && !dirty()) || Clock::now() < next_) return;
         // Keep the unacknowledged prefix intact, even across thread creation failures.
-        if (job_->batch.empty()) job_->batch.swap(pending_);
+        if (job_->batch.empty()) {
+            job_->base = saved_.generation;
+            job_->batch.swap(pending_);
+        }
         job_->done = false;
         auto *owner = new (std::nothrow) std::shared_ptr<Job>(job_);
         running_ = owner && !pthread_create(&thread_, nullptr, [](void *arg) -> void * {
@@ -157,30 +215,42 @@ class LaunchHistory {
 
     void notify(Save status) {
         last_ = status;
-        if (!changed) return;
-        auto ids = saved_;
-        apply(ids, job_->batch);
-        apply(ids, pending_);
-        changed(ids, status);
+        auto view = saved_;
+        apply(view, job_->batch);
+        apply(view, pending_);
+        enabled_ = ready_ && view.enabled;
+        if (changed) changed(view.ids, ready_, enabled_, dirty(), status);
     }
 
 public:
     const int fd{job_->fd};
-    std::function<void(const List &, Save)> changed;
+    std::function<void(const List &, bool, bool, bool, Save)> changed;
     LaunchHistory() = default;
     LaunchHistory(const LaunchHistory &) = delete;
     LaunchHistory &operator=(const LaunchHistory &) = delete;
     ~LaunchHistory() { finish(); }
     void refresh() { refresh_ = true; start(); }
+    bool enabled() const { return enabled_; }
+    uint64_t generation() const { return saved_.generation; }
+    void set_enabled(bool value) {
+        if (!ready_ || value == enabled_) return;
+        pending_.clear();
+        pending_.push_back({{}, value ? Action::Enable : Action::Disable});
+        notify(last_);
+        start();
+    }
     void edit(const std::string &id, bool remove) {
-        if (!valid(id) && !(remove && id.empty())) return;
-        pending_.push_back({id, remove});
+        if (!enabled_ || (!valid(id) && !(remove && id.empty()))) return;
+        pending_.push_back({id, id.empty() ? Action::Clear : remove ? Action::Remove : Action::Launch});
         notify(last_);
         start();
     }
     void poll() {
         if (finished_) return;
-        if (!running_) return start();
+        if (!running_) {
+            if (Clock::now() >= check_) refresh_ = true;
+            return start();
+        }
         if (!job_->done) return;
         pthread_join(thread_, nullptr);
         eventfd_t count;
@@ -191,11 +261,22 @@ public:
             refresh_ = true;
             return retry(status);
         }
+        auto preference = [](const Edit &e) { return e.action == Action::Enable || e.action == Action::Disable; };
+        bool overridden = job_->stale && enabled_ != job_->published.enabled &&
+                          (std::any_of(pending_.begin(), pending_.end(), preference) ||
+                           std::any_of(job_->batch.begin(), job_->batch.end(), preference));
+        if (job_->stale) pending_.clear();
         saved_ = std::move(job_->published);
+        ready_ = true;
+        check_ = Clock::now() + std::chrono::seconds(3);
         job_->batch.clear();
         job_->uncertain = false;
         job_->sync = status == Save::PublishedUnsynced;
         if (job_->sync && pending_.empty()) return retry(status);
+        if (overridden) {
+            refresh_ = true;
+            return retry(Save::Conflict);
+        }
         delay_ = 1;
         next_ = {};
         notify(status);
