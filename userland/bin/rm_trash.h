@@ -302,6 +302,7 @@ static int discard_info(entry_t *record, const char *dst, entry_t *src, trash_t 
 }
 
 #include "rm_trash_recovery.h"
+#include "rm_trash_restore.h"
 
 static int trash_operand(entry_t *src) {
     normalize(src->path);
@@ -313,7 +314,7 @@ static int trash_operand(entry_t *src) {
 
     journal_t journal = {.fd = -1};
     trash_move_t move = {0};
-    error = open_journal(&journal, src);
+    error = open_journal(&journal, src, true);
     if (!error) error = start_move(&journal, &move, src);
     if (journal.fd >= 0 && close(journal.fd) && !error) error = errno;
     if (error) {

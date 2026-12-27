@@ -340,6 +340,8 @@ static int remove_operand(const char *arg) {
 static int usage(void) {
     fprintf(stderr, "Usage: rm [-fiRrdv] [--fsync] [--trash] [--] file...\n"
                     "       rm --trash-list\n"
+                    "       rm --trash-contents\n"
+                    "       rm --trash-restore ID [DIRECTORY]\n"
                     "       rm --trash-resume ID... | rm --trash-rollback ID...\n"
                     "Rollback cancels reservations; published moves are only synced.\n");
     return 1;
@@ -348,6 +350,12 @@ static int usage(void) {
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "--trash-list"))
         return argc == 2 ? recover_trash(LIST, 0, NULL) : usage();
+    if (argc > 1 && !strcmp(argv[1], "--trash-contents"))
+        return argc == 2 ? trash_contents() : usage();
+    if (argc > 1 && !strcmp(argv[1], "--trash-restore")) {
+        if (argc < 3 || argc > 4 || !valid_id(argv[2])) return usage();
+        return trash_restore(argv[2], argc == 4 ? argv[3] : NULL);
+    }
     if (argc > 1 && (!strcmp(argv[1], "--trash-resume") || !strcmp(argv[1], "--trash-rollback"))) {
         if (argc < 3) return usage();
         for (int i = 2; i < argc; ++i) if (!valid_id(argv[i])) return usage();

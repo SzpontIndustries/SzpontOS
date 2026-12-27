@@ -35,18 +35,19 @@ static bool identity(file_version_t a, file_version_t b) {
     return same(&a, &b);
 }
 
-static int open_journal(journal_t *j, entry_t *src) {
+static int open_journal(journal_t *j, entry_t *src, bool create) {
     char state[PATH_CAP];
     int error = xdg_path(state, "XDG_STATE_HOME", ".local/state");
     if (!error) error = join_path(j->dir.path, state, "szponter");
     if (error) return error;
     if (src && (inside(j->dir.path, src->path) || inside(src->path, j->dir.path))) return EINVAL;
-    if (!src) {
+    if (!create) {
         error = check_prefixes(j->dir.path);
         if (error) return error;
         if (szpont_lversion(j->dir.path, &j->dir.version)) return errno;
     }
-    error = walk_directory(&j->dir, j->dir.path, src ? src->parent : NULL);
+    entry_t unrelated = {0};
+    error = walk_directory(&j->dir, j->dir.path, src ? src->parent : create ? &unrelated : NULL);
     if (!error) error = pin_directory(&j->dir, &j->fd);
     if (!error && flock(j->fd, LOCK_EX | LOCK_NB)) error = errno == EAGAIN ? EBUSY : errno;
     return error ? error : verify(&j->dir);
@@ -107,7 +108,7 @@ static unsigned long intent_checksum(const intent_t *in) {
 
 static int log_path(journal_t *j, trash_move_t *m) {
     char name[32];
-    snprintf(name, sizeof(name), "rm-%s.intent", m->id);
+    snprintf(name, sizeof(name), m->intent.format == 2 ? "restore-%s.intent" : "rm-%s.intent", m->id);
     return join_path(m->log.path, j->dir.path, name);
 }
 
@@ -282,8 +283,9 @@ static bool valid_id(const char *id) {
     return strlen(id) == 16 && strspn(id, "0123456789abcdef") == 16;
 }
 
-static int load_intent(journal_t *j, trash_move_t *m, const char *id) {
+static int load_intent(journal_t *j, trash_move_t *m, const char *id, unsigned format) {
     if (!valid_id(id)) return EINVAL;
+    m->intent.format = format;
     strcpy(m->id, id);
     int error = log_path(j, m);
     if (error) return error;
@@ -296,7 +298,7 @@ static int load_intent(journal_t *j, trash_move_t *m, const char *id) {
     if (close(fd) && !error) error = errno;
     if (!error) error = verify(&m->log);
     if (error) return error;
-    if (in->format != 1 || in->checksum != intent_checksum(in) || memcmp(id, in->id, 17) ||
+    if (in->format != format || in->checksum != intent_checksum(in) || memcmp(id, in->id, 17) ||
         !canonical(in->path) || !in->path[1] || reserved(in->path) ||
         inside(in->path, j->dir.path) || inside(j->dir.path, in->path) ||
         (*in->volume && !canonical(in->volume)) || in->shared > 1 || in->directory > 1 ||
@@ -352,7 +354,7 @@ static int reopen_move(trash_move_t *m) {
     snprintf(name, sizeof(name), "%s.trashinfo", in->leaf);
     if (!error) error = join_path(m->record.path, t->info.path, name);
     m->stage.version = m->record.version = in->metadata;
-    return error ? error : stage_path(m);
+    return error || in->format == 2 ? error : stage_path(m);
 }
 
 static int slot(const char *path, const file_version_t *expected, bool *present) {
@@ -405,7 +407,7 @@ static int inspect_move(trash_move_t *m, enum move_state *state) {
 static int recover_one(journal_t *j, const char *id, enum recovery_action action) {
     trash_move_t m = {0};
     enum move_state state;
-    int error = load_intent(j, &m, id);
+    int error = load_intent(j, &m, id, 1);
     if (error) return report("read Trash intent", id, error);
     error = inspect_move(&m, &state);
     static const char *const labels[] = {"planned", "staged", "orphan .trashinfo", "moved; pending fsync",
@@ -446,7 +448,7 @@ static int recover_one(journal_t *j, const char *id, enum recovery_action action
 
 static int recover_trash(enum recovery_action action, int count, char **ids) {
     journal_t j = {.fd = -1};
-    int error = open_journal(&j, NULL);
+    int error = open_journal(&j, NULL, false);
     int status = 0;
     if (error) {
         if (action != LIST || error != ENOENT) status = report("open Trash journal", j.dir.path, error);
