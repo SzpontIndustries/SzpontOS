@@ -40,13 +40,14 @@ struct Comparison {
         Side sides[2];
         std::string status;
         bool selectable{}, selected{};
+        unsigned from{}; // Source side, also for a missing directory's creation.
+        bool skip{}, marked{}; // Explicit omission and transient group membership.
         State state{};
         Source publication{};
         bool reconsidered{};
     };
     Source roots[2];
     std::map<std::string, Row> rows;
-    unsigned from{};
     file_version_t checkpoint{};
     unsigned long boot_cookie{};
 };
@@ -153,6 +154,7 @@ struct Result {
     std::vector<Source> selection{};
     std::vector<std::string> rename_targets{};
     Capacity capacity{};
+    Capacity second_capacity{}; // Separate destination volume (B) in a mixed sync.
     std::shared_ptr<Request> remaining{};
     std::vector<TransferOutcome> transfers{};
     unsigned long pending_move{};

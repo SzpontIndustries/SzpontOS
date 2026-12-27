@@ -1,18 +1,20 @@
-// SZU5 keeps the queue and the single active copy in the same checksummed
+// SZU6 stores a direction per row; Skipped is a terminal decision. SZU5
+// stored one direction for the queue. Both keep the active copy in the same
 // envelope. A promotion can never retire the transfer without its receipt.
 using SyncState = Comparison::State;
 constexpr size_t comparison_limit = 8192;
 
-bool archive_comparison(Archive &a, Comparison &data, TransferLog &log, const std::string &dir) {
+bool archive_comparison(Archive &a, Comparison &data, TransferLog &log, const std::string &dir,
+                        bool legacy = false) {
     for (auto &root : data.roots)
         if (!a.path(root.path) || !a.version(root.version) || inside(root.path, dir) ||
             reserved_trash_path(root.path)) return false;
     auto &left = data.roots[0], &right = data.roots[1];
     size_t count = data.rows.size();
+    unsigned global{};
     if (inside(left.path, right.path) || inside(right.path, left.path) || same_object(left.version, right.version) ||
-        !a.number(data.from) || data.from > 1 || !a.number(data.boot_cookie) ||
+        (legacy && (!a.number(global) || global > 1)) || !a.number(data.boot_cookie) ||
         !a.number(count) || !count || count > comparison_limit) return false;
-    const unsigned from = data.from, to = 1 - from;
     bool linked = false, files = false;
     auto it = data.rows.begin();
     for (size_t i = 0; i < count; ++i) {
@@ -33,6 +35,9 @@ bool archive_comparison(Archive &a, Comparison &data, TransferLog &log, const st
             parent = &found->second;
         }
         if (!a.number(row.state) || row.state > SyncState::Created) return false;
+        if (legacy) row.from = global;
+        else if (!a.number(row.from) || row.from > 1) return false;
+        const unsigned from = row.from, to = 1 - from;
         bool folder = row.state >= SyncState::Existing;
         files |= !folder;
         for (unsigned side = 0; side < 2; ++side) {
@@ -73,8 +78,8 @@ Result guard_boot(TransferLog &, bool);
 Result comparison_boot(Comparison &data, bool fresh) {
     TransferLog guard;
     auto &item = guard.items.emplace_back();
-    item.source.version = item.plan->source_parent.version = data.roots[data.from].version;
-    item.plan->destination_parent.version = data.roots[1 - data.from].version;
+    item.source.version = item.plan->source_parent.version = data.roots[0].version;
+    item.plan->destination_parent.version = data.roots[1].version;
     guard.boot_cookie = data.boot_cookie;
     auto r = guard_boot(guard, fresh);
     if (r.ok) data.boot_cookie = guard.boot_cookie;

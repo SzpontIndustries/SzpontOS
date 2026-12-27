@@ -896,7 +896,8 @@ Result before_publish(TransferLog &log, const Tree &tree, const std::string &dst
                       const std::string &temporary, Naming naming);
 Result published_step(TransferLog &log, bool renamed);
 Result awaiting_sync(TransferLog &log);
-Result check_comparison_fence(TransferLog &log);
+bool comparison_reserved(TransferLog &log, const std::string &destination);
+Result check_comparison_fence(TransferLog &log, const std::string &destination);
 
 void show_capacity(Progress &p, Capacity value) {
     p.capacity = value;
@@ -1098,6 +1099,7 @@ struct Publication {
             auto leaf = duplicate_name(original, folder, ++number, limit);
             if (leaf.empty()) return fail(ENAMETOOLONG, "no room for alternate name and descendants");
             path = prefix + leaf;
+            if (p.log && comparison_reserved(*p.log, path)) continue;
             if (reserved_trash_path(path)) return fail(EACCES, "reserved Trash location");
             struct stat st{};
             if (retry([&] { return lstat(path.c_str(), &st); }))
@@ -1263,7 +1265,7 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
             Source current;
             r = pin_parent(dst, current, expected.directory);
             if (r.ok && from.version.filesystem) r = pin_parent(src, current, from.version);
-            if (r.ok && progress.log) r = check_comparison_fence(*progress.log);
+            if (r.ok && progress.log) r = check_comparison_fence(*progress.log, dst);
             if (!r.ok) break;
             if (merge) {
                 r = merge->verify();

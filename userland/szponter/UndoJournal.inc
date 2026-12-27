@@ -166,7 +166,8 @@ struct UndoJournal {
     bool decode(std::string &data) {
         unsigned long sum;
         const bool has_trash = !data.compare(0, 4, "SZU4");
-        const bool syncing = !data.compare(0, 4, "SZU5");
+        const bool legacy_sync = !data.compare(0, 4, "SZU5");
+        const bool syncing = legacy_sync || !data.compare(0, 4, "SZU6");
         const bool latest = syncing || !data.compare(0, 4, "SZU3");
         const bool pending = latest || !data.compare(0, 4, "SZU2");
         if (data.size() < 20 || (!pending && !has_trash && data.compare(0, 4, "SZU1"))) return false;
@@ -186,7 +187,7 @@ struct UndoJournal {
         if (copying && (!archive_transfer(in, active) || ids.count(active.id))) return false;
         if (syncing) {
             comparison = std::make_shared<Comparison>();
-            if (!archive_comparison(in, *comparison, active, dir)) return false;
+            if (!archive_comparison(in, *comparison, active, dir, legacy_sync)) return false;
             comparison->checkpoint = base;
         }
         if (has_trash && !trash.archive(in)) return false;
@@ -254,7 +255,7 @@ struct UndoJournal {
             records.push_back(std::move(record));
         }
         groups.erase(groups.begin(), groups.end() - records.size());
-        std::string bytes = comparison ? "SZU5" : trash.id ? "SZU4" : active.id ? "SZU3" : "SZU1";
+        std::string bytes = comparison ? "SZU6" : trash.id ? "SZU4" : active.id ? "SZU3" : "SZU1";
         bytes.reserve(size);
         Archive out{bytes, false};
         size_t count = groups.size();

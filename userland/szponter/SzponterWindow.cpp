@@ -340,15 +340,11 @@ public:
         later->on_click.connect([this] { comparison_page(page + 1); });
         direction->set_visible(false);
         rescan->set_visible(false);
-        direction->on_click.connect([this] {
-            if (!pending.comparison || pending.comparison->checkpoint.filesystem) return;
-            pending.comparison->from ^= 1;
-            for (auto &entry : pending.comparison->rows) entry.second.selected = false;
-            preview_comparison();
-            request_balance();
-            arrange(bounds());
-            update();
-        });
+        for (unsigned i = 0; i < 3; ++i) {
+            add_child(decision[i]);
+            decision[i]->set_visible(false);
+            decision[i]->on_click.connect([this, i] { apply_direction(i); });
+        }
         rows->on_activated.connect([this](int) { if (pending.comparison) toggle_change(); });
         folder->set_placeholder("New destination folder (absolute path)");
         retry->set_style(ButtonStyle::Primary);
@@ -363,10 +359,13 @@ public:
         int pad = ui_px(16), row = ThemeManager::instance().control_height();
         int y = card.bottom() - pad - row;
         int extra = redirect->is_visible() || pending.comparison ? row + ui_px(8) : 0;
-        direction->set_bounds({card.x + pad, y - extra, ui_px(184), row});
-        rescan->set_bounds({card.right() - pad - ui_px(180), y - extra, ui_px(180), row});
-        earlier->set_bounds({card.x + w / 2 - ui_px(50), y - extra, ui_px(46), row});
-        later->set_bounds({card.x + w / 2 + ui_px(4), y - extra, ui_px(46), row});
+        int slot = (w - 2 * pad) / 9;
+        for (int i = 0; i < 3; ++i)
+            decision[i]->set_bounds({card.x + pad + i * slot, y - extra, slot - ui_px(4), row});
+        earlier->set_bounds({card.x + pad + 3 * slot, y - extra, slot - ui_px(4), row});
+        later->set_bounds({card.x + pad + 4 * slot, y - extra, slot - ui_px(4), row});
+        direction->set_bounds({card.x + pad + 5 * slot, y - extra, 2 * slot - ui_px(4), row});
+        rescan->set_bounds({card.x + pad + 7 * slot, y - extra, 2 * slot, row});
         int balance_height = pending.comparison ? ui_px(52) : 0;
         recalculate->set_bounds({card.right() - pad - ui_px(124), card.y + ui_px(8), ui_px(124), row});
         rows->set_bounds({card.x + pad, card.y + ui_px(52) + balance_height, w - 2 * pad,
@@ -408,21 +407,26 @@ public:
             return Utf8::valid(name) && name.find_first_of("\r\n\t%") == name.npos ? name : FileOperations::encode_path(name);
         };
         lines = {"A: " + display(data.roots[0].path), "B: " + display(data.roots[1].path),
-                 "[ ] Zaznacz pliki. Zmiana kierunku czyści wybór. Brakujące katalogi nadrzędne zostaną utworzone."};
+                 "Wybierz kierunek dla wiersza lub zaznaczonej grupy. Brakujące katalogi zostaną utworzone."};
         bool recovery = data.checkpoint.filesystem;
-        if (recovery) lines[2] = std::string(data.from ? "B → A" : "A → B") +
-            " · Zaznacz pozycje do wznowienia. Ponowne porównanie wymaga nowego wyboru zmienionych plików.";
+        if (recovery) lines[2] = "Wznów zapisane kierunki. Po porównaniu wybierz ponownie zmienione pliki.";
         changes.assign(lines.size(), nullptr);
-        size_t count = 0, index = 0;
+        size_t count = 0, index = 0, marked = 0, omitted = 0;
         pending.skip_active = false;
         constexpr size_t page_size = 128;
         for (auto &[name, row] : data.rows) {
             if (row.status.empty()) continue;
             if (row.state == FileOperations::Comparison::State::Active && !row.selected) pending.skip_active = true;
             if (row.selected) ++count;
+            if (row.marked) ++marked;
+            if (row.skip) ++omitted;
             if (index++ / page_size != page) continue;
-            bool enabled = row.selectable && row.sides[data.from].mode;
-            lines.push_back((enabled ? row.selected ? "[x] " : "[ ] " : "· ") + row.status + " · " + display(name));
+            bool enabled = row.selectable || (recovery && row.state == FileOperations::Comparison::State::Pending);
+            std::string prefix = enabled ? row.marked ? "[x] " : "[ ] " : "· ";
+            if (row.skip) prefix += "Pomiń · ";
+            else if (row.selected || row.state == FileOperations::Comparison::State::Done)
+                prefix += row.from ? "B → A · " : "A → B · ";
+            lines.push_back(prefix + row.status + " · " + display(name));
             changes.push_back(enabled ? &row : nullptr);
         }
         earlier->set_visible(index > page_size);
@@ -431,10 +435,13 @@ public:
         later->set_enabled((page + 1) * page_size < index);
         if (index > page_size) lines[2] = "Strona " + std::to_string(page + 1) + "/" +
             std::to_string((index + page_size - 1) / page_size) + " · " + lines[2];
-        direction->set_text(recovery ? "Porzuć plan…" : data.from ? "Kierunek: B → A" : "Kierunek: A → B");
+        direction->set_visible(recovery);
+        direction->set_text("Porzuć plan…");
+        retry->set_text("Grupa [x]: " + std::to_string(marked));
+        rescan->set_text("Porównaj znów");
         discard->set_text(pending.skip_active ? "Pomiń i kontynuuj…" :
                           (recovery ? "Wznów: " : "Kopiuj: ") + std::to_string(count));
-        has_selection = count != 0 || pending.skip_active;
+        has_selection = count != 0 || (recovery && omitted);
         discard->set_enabled(has_selection && balance_ready);
     }
 
@@ -474,7 +481,18 @@ public:
                 auto result = probe.join(unused);
                 stop_balance();
                 auto &c = result.capacity;
-                if (c.state == SpaceState::None) {
+                if (result.second_capacity.state != SpaceState::None) {
+                    auto describe = [](const char *label, const Capacity &pool) {
+                        std::string text = label;
+                        if (pool.state == SpaceState::Shortage) text += "Brak miejsca · ";
+                        text += pool.blocks_known ? file_size(pool.required) + " / " + file_size(pool.available) : "Miejsce nieznane";
+                        return text + " · I-węzły: " + (pool.nodes_known ? std::to_string(pool.nodes) + "/" + std::to_string(pool.free_nodes) : "?");
+                    };
+                    balance = describe("A: ", c);
+                    resources = describe("B: ", result.second_capacity);
+                    balance_ready = result.ok;
+                    discard->set_enabled(balance_ready);
+                } else if (c.state == SpaceState::None) {
                     balance = "Sprawdź wybór lub porównaj ponownie.";
                     resources = result.detail;
                 } else {
@@ -492,12 +510,36 @@ public:
         });
     }
 
-    void toggle_change() {
+    FileOperations::Comparison::Row *focused_change() {
         auto index = size_t(rows->selected());
-        if (index >= line_numbers.size()) return;
-        auto row = changes.at(line_numbers[index]);
+        return index < line_numbers.size() ? changes.at(line_numbers[index]) : nullptr;
+    }
+
+    void toggle_change() {
+        auto row = focused_change();
         if (!row) return;
-        row->selected = !row->selected;
+        row->marked = !row->marked;
+        preview_comparison();
+        arrange(bounds());
+        rows->set_focus();
+        update();
+    }
+
+    void apply_direction(unsigned choice) {
+        using State = FileOperations::Comparison::State;
+        if (!pending.comparison) return;
+        auto &items = pending.comparison->rows;
+        auto focused = focused_change();
+        bool group = std::any_of(items.begin(), items.end(), [](auto &entry) { return entry.second.marked; });
+        for (auto &[name, row] : items) {
+            if (group ? !row.marked : &row != focused) continue;
+            if (choice < 2 && (!row.selectable || !S_ISREG(row.sides[choice].mode) ||
+                (row.state == State::Active && choice != row.from))) continue;
+            row.marked = false;
+            row.skip = choice == 2;
+            row.selected = !row.skip;
+            if (row.selected) row.from = choice;
+        }
         preview_comparison();
         request_balance();
         arrange(bounds());
@@ -562,6 +604,8 @@ public:
     std::shared_ptr<Button> earlier{std::make_shared<Button>("‹")};
     std::shared_ptr<Button> later{std::make_shared<Button>("›")};
     std::shared_ptr<Button> direction{std::make_shared<Button>()};
+    std::shared_ptr<Button> decision[3]{std::make_shared<Button>("A → B"), std::make_shared<Button>("B → A"),
+                                        std::make_shared<Button>("Pomiń")};
     std::shared_ptr<Button> rescan{std::make_shared<Button>("Porównaj ponownie")};
     std::shared_ptr<Button> recalculate{std::make_shared<Button>("Przelicz")};
     FileOperations::Executor probe;
@@ -1356,7 +1400,6 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         if (executor_.active() || waiting_ || closing_) return;
         auto scan = std::move(report_->pending);
         if (scan.comparison && scan.comparison->checkpoint.filesystem) scan.operation = Operation::Recompare;
-        else scan.comparison.reset();
         report_->done->on_click();
         run_comparison(std::move(scan));
     });
@@ -4890,6 +4933,7 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     report_->earlier->set_visible(false);
     report_->later->set_visible(false);
     report_->direction->set_visible(comparing);
+    for (auto &button : report_->decision) button->set_visible(comparing);
     report_->rescan->set_visible(comparing);
     report_->recalculate->set_visible(comparing);
     if (report_->pending.operation == Operation::Synchronize) {
