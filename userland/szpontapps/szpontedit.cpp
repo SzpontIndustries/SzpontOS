@@ -864,7 +864,7 @@ class BatchReview final : public Widget {
         auto &e = plan->entries[i];
         if (!e.draft || picking()) return;
         if (live) {
-            if (!e.base) return;
+            if (!e.base || e.choice == Choice::Keep || e.choice == Choice::Review) return;
             if (choice == Choice::Copy || (choice == Choice::Resume && e.base->path.empty() && !e.base->unresolved)) {
                 picker = std::make_shared<FilePicker>(choice == Choice::Copy ? "Choose a new copy name" : "Name document",
                                                       true, "", window);
@@ -883,7 +883,7 @@ class BatchReview final : public Widget {
             return refresh();
         }
         if (choice == Choice::Resume && e.state != State::Pending) choice = Choice::Review;
-        e.choice = e.choice == choice ? Choice::Skip : choice;
+        e.choice = choice;
         refresh();
     }
 public:
@@ -900,18 +900,19 @@ public:
         for (auto b : {toggle, copy, skip, apply, compare, cancel}) add_child(b);
         toggle->on_click.connect([this]() { choose(Choice::Resume); });
         copy->on_click.connect([this]() { choose(Choice::Copy); });
-        skip->on_click.connect([this]() { choose(Choice::Skip); });
+        skip->on_click.connect([this]() { choose(live ? Choice::Skip : Choice::Keep); });
         list->on_activated.connect([this](int) { choose(Choice::Resume); });
         set_visible(false);
     }
     void refresh(bool first_problem = false) {
-        compare->set_visible(live);
-        cancel->set_visible(live);
+        compare->set_text(live ? "Compare" : "Decide later");
+        skip->set_text(live ? "Skip" : "Keep in tab");
+        cancel->set_visible(true);
         toggle->set_text(live ? "Original / Name…" : "Resume / review");
         apply->set_text(live ? "Recheck & save" : "Apply choices");
         std::vector<ListEntry> rows;
         for (auto &e : plan->entries) {
-            if (live && e.base) {
+            if (live && e.base && e.choice != Choice::Keep && e.choice != Choice::Review) {
                 std::string name = e.base->path.empty() ? "Untitled #" + std::to_string(rows.size() + 1) : display_path(e.base->path);
                 if (e.base->path.empty() && !e.selection) {
                     std::string_view text = e.draft->buffer.text;
@@ -928,10 +929,12 @@ public:
             std::string title = e.state == State::Saved ? "Saved" : e.state == State::Pending ? "Pending" :
                 e.state == State::Changed ? "Changed" : e.state == State::Skipped ? "Skipped" : "Unavailable";
             if (e.draft) title += e.choice == Choice::Resume ? " → Resume" : e.choice == Choice::Copy ? " → Save copy" :
-                e.choice == Choice::Review ? " → Open for review" : " → Skip (keep draft)";
+                e.choice == Choice::Review ? " → Open for review" : e.choice == Choice::Keep ? " → Keep in tab" : " → Decide later";
             title += " · r" + std::to_string(e.record.revision) + " · " + encoding_name(Encoding(e.record.encoding));
             title += e.record.ending == Buffer::crlf ? " · CRLF" : e.record.ending == Buffer::cr ? " · CR" : " · LF";
-            rows.push_back({title, e.path.empty() ? "Untitled" : display_path(e.path), ":file"});
+            std::string label = e.path.empty() ? "Untitled" : display_path(e.path);
+            if (!e.destination.empty() && e.destination != e.path) label += " → " + display_path(e.destination);
+            rows.push_back({title, label, ":file"});
         }
         int i = list->selected();
         list->set_entries(std::move(rows), true);
@@ -943,13 +946,14 @@ public:
     }
     void arrange(Rect bounds) override {
         Widget::arrange(bounds);
-        int row = ThemeManager::instance().control_height(), gap = ui_px(6), cols = live ? 3 : 4;
+        int row = ThemeManager::instance().control_height(), gap = ui_px(6), cols = 3;
         int w = (width() - (cols + 1) * gap) / cols;
-        int y = height() - (live ? 2 : 1) * (gap + row);
+        int y = height() - 2 * (gap + row);
         list->set_bounds({gap, row, width() - 2 * gap, std::max(1, y - row - gap)});
         int x = gap;
         for (auto b : {toggle, copy, skip, apply, compare, cancel}) {
-            if (live && b == apply) { x = gap; y += gap + row; }
+            if (b == apply) { x = gap; y += gap + row; }
+            if (!b->is_visible()) continue;
             b->set_bounds({x, y, w, row});
             x += w + gap;
         }
@@ -1091,6 +1095,7 @@ private:
     std::shared_ptr<BatchReview> batch_review_{std::make_shared<BatchReview>()};
     std::shared_ptr<SaveBatch> plan_;
     std::vector<std::string> batch_paths_;
+    std::deque<unsigned long> batch_conflicts_;
     std::string progress_error_;
     void apply_batch();
     void cancel_batch(bool compare);
@@ -4101,7 +4106,15 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
     save_all_->on_click.connect([this]() { save_all(); });
     batch_review_->window = &window_;
     batch_review_->cancel->on_click.connect([this]() { cancel_batch(false); });
-    batch_review_->compare->on_click.connect([this]() { cancel_batch(true); });
+    batch_review_->compare->on_click.connect([this]() {
+        if (batch_review_->live) return cancel_batch(true);
+        auto index = batch_review_->selected();
+        auto &entries = batch_review_->plan->entries;
+        if (size_t(index) < entries.size() && entries[index].draft) {
+            entries[index].choice = SaveBatch::Choice::Skip;
+            batch_review_->refresh();
+        }
+    });
     batch_review_->apply->on_click.connect([this]() { apply_batch(); });
     skip_->on_click.connect([this]() { resume_saves(true); });
     stop_->on_click.connect([this]() { stop_saves(); });
@@ -4405,7 +4418,7 @@ bool EditorTabs::shortcut(XKeyEvent key) {
         return true;
     }
     if (reviewing_batch()) {
-        if (!batch_review_->live || XLookupKeysym(&key, 0) != XK_Escape) return false;
+        if (XLookupKeysym(&key, 0) != XK_Escape) return false;
         cancel_batch(false);
         return true;
     }
@@ -5471,14 +5484,8 @@ void EditorTabs::save_all() {
     if (batch_ == Batch::Paused) return resume_saves(false);
     if (batch_ != Batch::Idle || blocked()) return;
     saved_ = skipped_ = resolved_ = 0;
-    // Save named documents first, without moving focus. Do not retain a
-    // potentially large disk snapshot after its tab has been replaced.
-    for (bool untitled : {false, true}) {
-        for (auto &tab : tabs_) {
-            if (tab->document_->path.empty() == untitled && tab->dirty())
-                saves_.push_back({tab->id_, tab->generation_, tab->revision_, tab->document_});
-        }
-    }
+    for (auto &tab : tabs_) if (tab->dirty())
+        saves_.push_back({tab->id_, tab->generation_, tab->revision_, tab->document_});
     if (saves_.empty()) return window_.editor->status("All documents are up to date.");
     start_saves();
 }
@@ -5542,7 +5549,7 @@ void EditorTabs::show_batch(std::shared_ptr<SaveBatch> plan, bool live) {
 }
 
 void EditorTabs::cancel_batch(bool compare) {
-    if (!reviewing_batch() || !batch_review_->live || batch_review_->picking()) return;
+    if (!reviewing_batch() || batch_review_->picking()) return;
     int selected = batch_review_->selected();
     unsigned long owner = 0;
     if (compare) {
@@ -5552,6 +5559,13 @@ void EditorTabs::cancel_batch(bool compare) {
     window_.set_focus_scope(nullptr);
     batch_review_->set_visible(false);
     remove_child(batch_review_);
+    if (!batch_review_->live) {
+        for (auto &entry : batch_review_->plan->entries) if (entry.store) offered_.push_back(entry.store);
+        batch_review_->plan.reset();
+        window_.editor->focus_editor();
+        window_.editor->status("Interrupted save kept for the next launch.");
+        return retry_dispatch();
+    }
     batch_review_->plan.reset();
     stopping_ = true;
     finish_saves();
@@ -5592,23 +5606,25 @@ void EditorTabs::apply_batch() {
         auto &tab = destination();
         ++tab.generation_;
         tab.install(std::move(entry.draft->document), &entry.draft->buffer, entry.store);
+        tab.revision_ = std::max(tab.revision_, entry.record.revision);
         if (startup_ && !tab.document_->path.empty()) batch_paths_.push_back(tab.document_->path);
         tab.autosave_paused_ = true;
-        if (entry.choice == SaveBatch::Choice::Review) {
-            entry.draft.reset();
-            tab.status(tab.document_->path.empty() ? "Recovered copy. Save as a new file." : "Disk or draft changed. F7: compare, or save a copy.", true);
-            continue;
-        }
         entry.base = tab.document_;
         entry.draft->buffer = tab.buffer_;
+        if (entry.choice == SaveBatch::Choice::Review || entry.choice == SaveBatch::Choice::Keep) {
+            if (entry.choice == SaveBatch::Choice::Review && entry.state == SaveBatch::State::Changed &&
+                !tab.document_->path.empty() && !tab.document_->unresolved)
+                batch_conflicts_.push_back(tab.id_);
+            tab.status(tab.document_->path.empty() ? "Recovered copy. Save as a new file." : "Recovered draft. F7: compare, or save a copy.", true);
+            continue;
+        }
         participants_.push_back(tab.id_);
         saves_.push_back({tab.id_, tab.generation_, tab.revision_, tab.document_, 0, false, i,
                           entry.choice == SaveBatch::Choice::Copy});
     }
     window_.editor->focus_editor();
     save_controls();
-    if (saves_.empty()) finish_saves();
-    else batch_job(Operation::SelectBatch);
+    batch_job(Operation::SelectBatch);
     retry_dispatch();
 }
 
@@ -5825,6 +5841,16 @@ bool EditorTabs::route_positions(const FileJob &job) {
 void EditorTabs::dispatch() {
     advance_saves();
     if (reviewing_batch() || (restoring_ && batch_ != Batch::Idle)) return;
+    while (batch_ == Batch::Idle && !batch_conflicts_.empty()) {
+        if (blocked() || window_.editor->saving_) return retry_dispatch();
+        auto owner = batch_conflicts_.front();
+        batch_conflicts_.pop_front();
+        for (size_t i = 0; i < tabs_.size(); ++i) if (tabs_[i]->id_ == owner) {
+            activate(i, false);
+            tabs_[i]->compare();
+            return retry_dispatch();
+        }
+    }
     // A recovery prompt owns the window focus scope. Keep subsequent results
     // in submission order until the prompt (or a picker) releases it.
     while ((advance_ || !arrivals_.empty() || (!relocating_ && !reading_selection_ &&

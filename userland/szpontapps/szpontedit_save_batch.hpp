@@ -8,8 +8,9 @@ namespace SzpontEdit {
 // snapshots during startup review, then transfers them to individual tabs.
 struct SaveBatch {
     static constexpr size_t budget = 32 * 1024 * 1024;
+    static constexpr size_t manifest_limit = budget + session_limit * 10240;
     enum class State { Pending, Saved, Changed, Unavailable, Skipped };
-    enum class Choice { Skip, Resume, Copy, Review };
+    enum class Choice { Skip, Resume, Copy, Review, Keep };
     struct Record {
         SessionBase target{};
         unsigned long inode{}, revision{}, text{}, metadata{}, encoding{}, ending{}, length{};
@@ -19,6 +20,11 @@ struct SaveBatch {
     struct Entry {
         Record record{};
         std::string path;
+        // The two rolling recovery slots can both advance while another
+        // tab is being saved. Keep the accepted revision independently.
+        std::string image, destination;
+        file_version_t parent{}, staged{};
+        bool uncertain{}, fork_draft{};
         // Picker tokens are valid only for this run. Recovery must ask again.
         std::optional<SzpontUI::FilePicker::SaveTarget> selection;
         std::string problem;
@@ -30,6 +36,7 @@ struct SaveBatch {
     };
     std::vector<Entry> entries;
     bool needs_review{};
+    bool committed{}, failed{};
     int lock{-1};
     std::shared_ptr<Directory> directory;
     file_version_t lease{}, expected{};
@@ -44,7 +51,9 @@ struct SaveBatch {
     void prepare(std::string &error);
     void preflight();
     void select(std::string &error);
+    bool bind_revision(FileJob &job);
     void complete(FileJob &job);
+    bool stage_copy(FileJob &job, const Publication &attempt, std::string &error);
 };
 
 } // namespace SzpontEdit

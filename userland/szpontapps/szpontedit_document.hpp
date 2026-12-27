@@ -165,6 +165,7 @@ struct Preview {
 };
 
 class RecoveryStore;
+struct FileJob;
 struct DraftOrigin;
 struct Document {
     std::optional<Preview> preview;
@@ -190,7 +191,7 @@ struct Document {
     Inspection follow_move(const Document &source, const file_version_t &destination_parent,
                            const SzpontUI::FilePicker::OpenFile *picked, std::string &error);
     StoreResult save(const Destination &target, const Buffer &buffer, std::string &error,
-                     RecoveryStore &store, bool rescue, bool split_link);
+                     RecoveryStore &store, bool rescue, bool split_link, FileJob *batch_job = nullptr);
 };
 
 struct SessionBase {
