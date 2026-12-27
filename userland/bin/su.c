@@ -9,13 +9,40 @@
 #include <unistd.h>
 #include <pwd.h>
 #include <grp.h>
-#include <shadow.h>
-#include <crypt.h>
-#include <termios.h>
-#include <fcntl.h>
+#include <errno.h>
 #include <stdbool.h>
 
 #include <SzpontAccounts/terminal_auth.h>
+#include <SzpontSession/session_settings.h>
+
+static int login_environment(const char *home) {
+    if (!home || home[0] != '/') {
+        fprintf(stderr, "su: missing or invalid home directory\n");
+        return -1;
+    }
+    if (chdir(home) || access(home, X_OK)) {
+        fprintf(stderr, "su: cannot enter home directory '%s': %s\n", home, strerror(errno));
+        return -1;
+    }
+
+    /* Only the terminal type belongs to the existing PTY. Copy it before clearenv. */
+    char term[128] = "xterm-256color";
+    const char *type = getenv("TERM");
+    if (type && *type && strnlen(type, sizeof(term)) < sizeof(term) &&
+        type[strspn(type, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_+.-")] == '\0' &&
+        type[0] != '.')
+        strcpy(term, type);
+
+    session_settings_t region = session_settings(0);
+    session_read_profile(home, &region);
+    if (clearenv() || export_session_settings(&region) || setenv("TERM", term, 1) ||
+        setenv("COLORTERM", "truecolor", 1) || setenv("ENV", "/etc/shrc", 1) ||
+        setenv("XDG_SESSION_TYPE", "tty", 1)) {
+        perror("su: login environment");
+        return -1;
+    }
+    return 0;
+}
 
 int main(int argc, char *argv[]) {
     uid_t real_uid = getuid();
@@ -23,17 +50,27 @@ int main(int argc, char *argv[]) {
 
     const char *target_user = "root";
     bool login_shell = false;
+    char *command = NULL;
 
     int idx = 1;
     while (idx < argc) {
         if (strcmp(argv[idx], "-") == 0 || strcmp(argv[idx], "-l") == 0 || strcmp(argv[idx], "--login") == 0) {
             login_shell = true;
             idx++;
-        } else if (argv[idx][0] != '-') {
-            target_user = argv[idx++];
-            break;
+        } else if (!strcmp(argv[idx], "-c") || !strcmp(argv[idx], "--command")) {
+            if (command || ++idx == argc) {
+                fprintf(stderr, "su: -c requires a single command\n");
+                return 1;
+            }
+            command = argv[idx++];
         } else {
-            idx++;
+            if (!strcmp(argv[idx], "--")) idx++;
+            else if (argv[idx][0] == '-') {
+                fprintf(stderr, "su: unknown option '%s'\n", argv[idx]);
+                return 1;
+            }
+            if (idx < argc) target_user = argv[idx++];
+            break;
         }
     }
 
@@ -54,7 +91,16 @@ int main(int argc, char *argv[]) {
 
     /* Change supplementary groups */
     struct passwd *pw = lock >= 0 ? getpwnam(target_user) : NULL;
-    if (!pw || initgroups(pw->pw_name, pw->pw_gid)) return 1;
+    if (lock < 0) {
+        perror("su: account lock");
+        return 1;
+    }
+    if (!pw || initgroups(pw->pw_name, pw->pw_gid)) {
+        if (!pw) fprintf(stderr, "su: unknown user '%s'\n", target_user);
+        else perror("su: initgroups");
+        close(lock);
+        return 1;
+    }
     close(lock);
 
     /* Change credentials */
@@ -68,30 +114,44 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    /* Switch working directory to user home directory */
-    if (login_shell && pw->pw_dir && *pw->pw_dir) {
-        chdir(pw->pw_dir);
+    if (getuid() != pw->pw_uid || geteuid() != pw->pw_uid ||
+        getgid() != pw->pw_gid || getegid() != pw->pw_gid) {
+        fprintf(stderr, "su: failed to switch credentials\n");
+        return 1;
     }
 
+    if (login_shell && login_environment(pw->pw_dir)) return 1;
+    const char *home = (pw->pw_dir && *pw->pw_dir) ? pw->pw_dir : "/";
     const char *shell = (pw->pw_shell && *pw->pw_shell) ? pw->pw_shell : "/bin/sh";
-    char *sh_argv[3];
-    if (login_shell) {
-        sh_argv[0] = (char *)shell;
-        sh_argv[1] = (char *)"-l";
-        sh_argv[2] = NULL;
-    } else {
-        sh_argv[0] = (char *)shell;
-        sh_argv[1] = NULL;
+    if (setenv("HOME", home, 1) || setenv("USER", pw->pw_name, 1) ||
+        setenv("LOGNAME", pw->pw_name, 1) || setenv("SHELL", shell, 1) ||
+        setenv("PATH", "/bin:/usr/bin:/usr/tbin:/usr/local/bin:/sbin:/usr/sbin", 1)) {
+        perror("su: shell environment");
+        return 1;
     }
 
-    setenv("HOME", pw->pw_dir ? pw->pw_dir : "/", 1);
-    setenv("USER", pw->pw_name, 1);
-    setenv("LOGNAME", pw->pw_name, 1);
-    setenv("SHELL", shell, 1);
-    setenv("PATH", "/bin:/usr/bin:/usr/tbin:/sbin:/usr/sbin", 1);
+    /* Reuse consumed argument slots, preserving the shell's remaining arguments and NULL. */
+    char **sh_argv = argv + idx;
+    if (command) {
+        *--sh_argv = command;
+        *--sh_argv = "-c";
+    }
+    *--sh_argv = (char *)shell;
+    if (login_shell) {
+        const char *base = strrchr(shell, '/');
+        base = base ? base + 1 : shell;
+        char *name = malloc(strlen(base) + 2);
+        if (!name) {
+            perror("su: login shell name");
+            return 1;
+        }
+        name[0] = '-';
+        strcpy(name + 1, base);
+        sh_argv[0] = name;
+    }
 
     execve(shell, sh_argv, environ);
-
-    fprintf(stderr, "su: failed to execute shell '%s'\n", shell);
-    return 1;
+    int error = errno;
+    fprintf(stderr, "su: cannot execute shell '%s': %s\n", shell, strerror(error));
+    return error == ENOENT ? 127 : 126;
 }
