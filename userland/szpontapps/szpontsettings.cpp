@@ -126,22 +126,27 @@ std::string unquote(std::string s) {
 
 enum ConfigFile { HostFile, ResolverFile, ServicesFile, LoginFile, DirsFile, FileCount };
 enum ConfigField { Host, Primary, Secondary, Network, Httpd, Sshd, Title, Username, AllowRoot,
-                   DocumentsDir, DownloadDir, PicturesDir, FieldCount };
+                   DocumentsDir, DownloadDir, DesktopDir, PicturesDir, MusicDir, VideosDir, FieldCount };
 constexpr const char *config_paths[] = {"/etc/hostname", "/etc/resolv.conf", "/etc/rc.conf", "/etc/szpontlogin.conf"};
 constexpr const char *field_names[] = {"hostname", "Primary DNS", "Secondary DNS", "network_enable",
                                        "httpd_enable", "sshd_enable", "title", "default_user", "allow_root",
-                                       "Documents", "Downloads", "Pictures"};
-constexpr const char *dir_names[] = {"DOCUMENTS", "DOWNLOAD", "PICTURES"};
+                                       "Documents", "Downloads", "Desktop", "Pictures", "Music", "Videos"};
+constexpr int DirCount = FieldCount - DocumentsDir;
+constexpr const char *dir_names[] = {"DOCUMENTS", "DOWNLOAD", "DESKTOP", "PICTURES", "MUSIC", "VIDEOS"};
+static_assert(std::size(dir_names) == DirCount && std::size(field_names) == FieldCount);
 std::string dir_key(int key) { return std::string("XDG_") + dir_names[key - DocumentsDir] + "_DIR"; }
 
 std::string dir_value(std::string value) {
     if (value.rfind("${HOME}/", 0) == 0 || value == "${HOME}") value.replace(0, 7, "$HOME");
+    if (value == "$HOME") return "$HOME/";
     if (!value.empty() && value.front() != '/' && value.front() != '$') value.insert(0, "$HOME/");
     return value;
 }
 
-std::array<std::string, 3> dir_defaults() {
-    std::array<std::string, 3> result{"$HOME/Documents", "$HOME/Downloads", "$HOME/Pictures"};
+using DirDefaults = std::array<std::string, DirCount>;
+DirDefaults dir_defaults() {
+    DirDefaults result;
+    for (int i = 0; i < DirCount; ++i) result[i] = dir_value(field_names[DocumentsDir + i]);
     std::vector<std::string> lines;
     if (read_file_lines("/etc/xdg/user-dirs.defaults", lines)) {
         for (const auto &line : lines) {
@@ -153,6 +158,15 @@ std::array<std::string, 3> dir_defaults() {
         }
     }
     return result;
+}
+
+std::string expand_dir(std::string path) {
+    const char *home = getenv("HOME");
+    if (!home || *home != '/') return {};
+    if (path.rfind("${HOME}/", 0) == 0) path.replace(0, 7, "$HOME");
+    if (path.rfind("$HOME/", 0) == 0) path.replace(0, 5, !strcmp(home, "/") ? "" : home);
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
+    return path;
 }
 constexpr const char *fallbacks[] = {"szpontos", "", "", "true", "true", "true", "Welcome to SzpontOS", "szpont", "true"};
 using FieldValue = std::optional<std::string>;
@@ -179,12 +193,11 @@ struct ConfigDocument : ConfigBase {
     size_t login_insert{};
     bool general_header{};
 
-    ConfigDocument(int file, const std::string &text, file_version_t id) {
+    ConfigDocument(int file, const std::string &text, file_version_t id, const DirDefaults &defaults = {}) {
         version = id;
         readable = text.find('\0') == std::string::npos;
         if (!readable) return;
         if (file == DirsFile) {
-            auto defaults = dir_defaults();
             for (int key = DocumentsDir; key < FieldCount; ++key) values[key] = defaults[key - DocumentsDir];
         }
         bool general = true;
@@ -203,13 +216,20 @@ struct ConfigDocument : ConfigBase {
                     auto begin = line.find_first_not_of(" \t\r", eq + 1);
                     if (begin == line.npos) begin = eq + 1;
                     auto end = line.find_last_not_of(" \t\r") + 1;
-                    if (line[begin] == '"') {
-                        auto quote = line.find('"', begin + 1);
-                        if (quote != line.npos) {
-                            auto rest = line.find_first_not_of(" \t\r", quote + 1);
-                            if (rest == line.npos || line[rest] == '#') end = quote + 1;
+                    if (line[begin] == '"' || line[begin] == '\'') {
+                        auto quote = begin + 1;
+                        for (; quote < end; ++quote) {
+                            if (line[quote] == '\\') ++quote;
+                            else if (line[quote] == line[begin]) break;
                         }
-                    } else end = std::min(end, line.find('#', begin));
+                        if (quote >= end) continue;
+                        auto rest = line.find_first_not_of(" \t\r", quote + 1);
+                        if (rest != line.npos && line[rest] != '#') continue;
+                        end = quote + 1;
+                    } else {
+                        end = std::min(end, line.find('#', begin));
+                        while (end > begin && (line[end - 1] == ' ' || line[end - 1] == '\t')) --end;
+                    }
                     values[key] = dir_value(unquote(line.substr(begin, end - begin)));
                     spans[key] = {pos + begin, pos + end, pos + end};
                 }
@@ -300,13 +320,9 @@ bool valid_config_field(int key, const std::string &value) {
     }
     if (value.empty()) return false;
     if (key >= DocumentsDir) {
-        std::string path = value;
-        if (path.rfind("${HOME}/", 0) == 0) path.replace(0, 7, "$HOME");
-        if (path.rfind("$HOME/", 0) == 0) {
-            std::string home = getenv("HOME");
-            path.replace(0, 5, home == "/" ? "" : home);
-        }
-        if (path.front() != '/' || path.size() >= 256 || path.size() == 1 ||
+        if (value == "$HOME/" || value == "${HOME}/") return true;
+        auto path = expand_dir(value);
+        if (path.size() <= 1 || path.front() != '/' || path.size() >= 256 ||
             path.find_first_of("$`\"\\") != path.npos || path.find("//") != path.npos ||
             path.find("/.") != path.npos || (path + '/').find("/Trash/") != path.npos) return false;
         struct stat st{};
@@ -555,9 +571,10 @@ public:
         }
     }
 
-    void add_dynamic_row(std::function<std::pair<std::string, std::string>()> render) {
+    void add_dynamic_row(std::function<std::pair<std::string, std::string>()> render,
+                         std::shared_ptr<Widget> control = nullptr) {
         auto [label, detail] = render();
-        add_row(std::move(label), std::move(detail), nullptr);
+        add_row(std::move(label), std::move(detail), std::move(control));
         rows_.back().render = std::move(render);
     }
 
@@ -754,23 +771,33 @@ struct WallpaperSource {
     }
 };
 
-// One decoder, one replaceable request and one result. Only the UI thread
-// touches Application, theme state and widgets.
-class WallpaperDecoder {
-public:
-    struct Request {
-        uint64_t id{};
-        WallpaperSource source;
-        Size size;
-    };
+struct WallpaperRequest {
+    uint64_t id{};
+    WallpaperSource source;
+    Size size;
     struct Result {
         uint64_t id{};
         std::unique_ptr<BitmapSurface> image;
     };
 
-    WallpaperDecoder() {
+    Result run() const {
+        Result result{id, nullptr};
+        if (source.matches()) {
+            result.image = load_artwork(source.path, size, true);
+            if (!source.matches()) result.image.reset();
+        }
+        return result;
+    }
+};
+
+// One replaceable request and one result per worker. Only the UI thread
+// touches Application, theme state and widgets.
+template<class Request> class LatestWorker {
+public:
+    using Result = typename Request::Result;
+    LatestWorker() {
         if (fd_ >= 0 && pthread_create(&thread_, nullptr, [](void *arg) -> void * {
-                static_cast<WallpaperDecoder *>(arg)->run();
+                static_cast<LatestWorker *>(arg)->run();
                 return nullptr;
             }, this)) {
             close(fd_);
@@ -778,7 +805,7 @@ public:
         }
     }
 
-    ~WallpaperDecoder() {
+    ~LatestWorker() {
         if (fd_ >= 0) {
             stop();
             pthread_join(thread_, nullptr);
@@ -824,11 +851,7 @@ private:
             pending_ = {};
             pthread_mutex_unlock(&mutex_);
 
-            Result result{job.id, nullptr};
-            if (job.source.matches()) {
-                result.image = load_artwork(job.source.path, job.size, true);
-                if (!job.source.matches()) result.image.reset();
-            }
+            Result result = job.run();
 
             pthread_mutex_lock(&mutex_);
             if (stopping_ || pending_.id) continue;
@@ -961,7 +984,7 @@ private:
         update();
     }
 
-    WallpaperDecoder decoder_;
+    LatestWorker<WallpaperRequest> decoder_;
     WallpaperSource source_;
     uint64_t generation_{};
     TimerId resize_timer_{};
@@ -1040,6 +1063,53 @@ private:
     bool active_{false};
 };
 
+struct DirectoryRequest {
+    uint64_t id{};
+    std::string path, selector;
+    struct Result {
+        uint64_t id{};
+        std::string path, selector_data;
+        ConfigBase profile;
+        DirDefaults defaults;
+        std::vector<std::string> children;
+        bool ok{};
+    };
+
+    Result run() const {
+        Result result;
+        result.id = id;
+        result.path = path;
+        if (!selector.empty()) {
+            FileSnapshot account, dirs;
+            auto root = path.substr(0, path.rfind('/'));
+            if (!settings_config_root(getenv("HOME"), root.c_str(), SETTINGS_OPTIONAL) ||
+                !account.capture(selector, 220) || !dirs.capture(path, 65536) || !account.matches(account.base))
+                return result;
+            result.defaults = dir_defaults();
+            result.profile = ConfigDocument(DirsFile, dirs.data, dirs.base, result.defaults);
+            result.selector_data = std::move(account.data);
+            result.ok = result.profile.readable;
+            return result;
+        }
+
+        DIR *dir = opendir(path.c_str());
+        if (!dir) return result;
+        for (;;) {
+            errno = 0;
+            auto entry = readdir(dir);
+            if (!entry) { result.ok = !errno; break; }
+            if (entry->d_name[0] == '.') continue;
+            auto child = (path == "/" ? path : path + "/") + entry->d_name;
+            struct stat st{};
+            if (child.size() < 256 && !stat(child.c_str(), &st) && S_ISDIR(st.st_mode))
+                result.children.push_back(std::move(child));
+        }
+        if (closedir(dir)) result.ok = false;
+        std::sort(result.children.begin(), result.children.end());
+        return result;
+    }
+};
+
 class SettingsCenter final : public Widget {
 public:
     explicit SettingsCenter(Window &win, const SettingsJournal &startup) : Widget("SettingsCenter"), window_(win) {
@@ -1095,7 +1165,8 @@ public:
              "xdg autostart startup apps applications login session hidden"
              " aplikacje startowe uruchamianie logowanie sesja"},
             {Symbol::File, "User Folders", "Choose folder locations for this account",
-             "xdg user-dirs documents downloads pictures folders directories dokumenty pobrane obrazy katalogi foldery"}
+             "xdg user-dirs documents downloads desktop pictures music videos folders directories "
+             "dokumenty pobrane pulpit obrazy zdjęcia muzyka filmy katalogi foldery"}
         };
 
         for (size_t i = 0; i < std::size(tab_defs); ++i) {
@@ -1176,6 +1247,7 @@ public:
     }
 
     ~SettingsCenter() override {
+        if (dir_worker_.fd() >= 0 && Application::instance()) Application::instance()->unwatch_fd(dir_worker_.fd());
         if (transaction_ && Application::instance()) Application::instance()->cancel_timer(save_timer_);
         ThemeManager::instance().appearance_changed.disconnect(appearance_connection_);
         TerminalProfiles::instance().changed.disconnect(terminal_connection_);
@@ -1378,6 +1450,11 @@ private:
 
     void select_tab(int idx) {
         if (idx < 0 || static_cast<size_t>(idx) >= pages_.size()) return;
+        if (browse_index_ >= 0) {
+            ++dir_request_;
+            browse_index_ = -1;
+            pages_[dirs_tab_] = dirs_page_;
+        }
         if (active_tab_ == apps_tab_ || idx == apps_tab_) set_status({});
         active_tab_ = idx;
         update_actions(idx);
@@ -1999,7 +2076,18 @@ private:
     }
 
     int dirs_tab_{-1};
-    std::array<std::shared_ptr<TextBox>, 3> dir_boxes_;
+    LatestWorker<DirectoryRequest> dir_worker_;
+    uint64_t dir_request_{};
+    bool dirs_loading_{};
+    DirDefaults dir_defaults_;
+    std::array<std::shared_ptr<TextBox>, DirCount> dir_boxes_;
+    std::shared_ptr<TabPage> dirs_page_, browser_page_;
+    std::shared_ptr<ListBox> browser_list_{std::make_shared<ListBox>()};
+    std::shared_ptr<Label> browser_path_{std::make_shared<Label>()};
+    std::shared_ptr<Button> use_dir_;
+    int browse_index_{-1};
+    std::string browse_path_;
+    std::vector<std::string> browse_children_;
     std::string dirs_path_, selector_path_, selector_base_;
 
     bool dirs_dirty() const {
@@ -2010,19 +2098,143 @@ private:
         return false;
     }
 
+    void reload_dirs() {
+        if (dirs_loading_ || saving_) return;
+        if (browse_index_ >= 0) select_tab(dirs_tab_);
+        if (dir_worker_.fd() < 0) {
+            set_status(tr("Cannot start settings worker. Retry Apply."), true);
+            return;
+        }
+        dirs_loading_ = true;
+        for (auto &box : dir_boxes_) box->set_enabled(false);
+        dir_worker_.submit({++dir_request_, dirs_path_, selector_path_});
+    }
+
+    void directory_ready() {
+        auto result = dir_worker_.take();
+        if (!result.id || result.id != dir_request_) return;
+        if (dirs_loading_) {
+            dirs_loading_ = false;
+            bool reverting = config_base_[DirsFile].readable;
+            if (result.ok) {
+                dir_defaults_ = std::move(result.defaults);
+                config_base_[DirsFile] = std::move(result.profile);
+                selector_base_ = std::move(result.selector_data);
+                sync_configs(DirsFile, DirsFile);
+                if (reverting) set_status(tr("Changes reverted."));
+                update(header_rect_);
+            } else set_status(tr("Cannot load ") + dirs_path_ + tr(". Retry Revert."), true);
+            for (auto &box : dir_boxes_) box->set_enabled(config_base_[DirsFile].readable);
+            return;
+        }
+        if (browse_index_ < 0) return;
+        if (!result.ok) {
+            browser_path_->set_text(tr("Cannot load ") + result.path);
+            browse_path_ = std::move(result.path);
+            return;
+        }
+        browse_path_ = std::move(result.path);
+        browse_children_ = std::move(result.children);
+        std::vector<ListEntry> entries;
+        for (const auto &path : browse_children_)
+            entries.push_back({path.substr(path.rfind('/') + 1), {}, "folder"});
+        browser_list_->set_entries(std::move(entries));
+        browser_list_->set_selected(-1);
+        browser_path_->set_text(tr(field_names[DocumentsDir + browse_index_]) + ": " + browse_path_);
+        use_dir_->set_enabled(browse_path_ != "/");
+    }
+
+    void open_dir(const std::string &path) {
+        if (browse_index_ < 0 || saving_) return;
+        use_dir_->set_enabled(false);
+        browser_list_->set_entries({});
+        browser_path_->set_text(tr("Loading folders…"));
+        dir_worker_.submit({++dir_request_, path, {}});
+    }
+
+    static std::shared_ptr<Widget> dir_actions(std::initializer_list<std::shared_ptr<Button>> buttons) {
+        auto actions = std::make_shared<Widget>();
+        auto layout = std::make_shared<HBoxLayout>();
+        layout->set_spacing(ui_px(8));
+        for (auto &control : buttons) layout->add_widget(control, 1);
+        actions->set_layout(layout);
+        return actions;
+    }
+
+    void build_dir_browser() {
+        browser_page_ = std::make_shared<TabPage>("DirectoryBrowser");
+        auto card = std::make_shared<SectionCard>("Choose folder", "Open a folder, then choose Use this folder.");
+        auto up = button("Parent folder"), open = button("Open folder"), cancel = button("Cancel");
+        use_dir_ = button("Use this folder");
+        up->on_click.connect([this] {
+            open_dir(browse_path_.substr(0, std::max<size_t>(1, browse_path_.rfind('/'))));
+        });
+        auto enter = [this](int i) {
+            if (i >= 0 && size_t(i) < browse_children_.size()) open_dir(browse_children_[i]);
+        };
+        browser_list_->on_activated.connect(enter);
+        open->on_click.connect([this, enter] { enter(browser_list_->selected()); });
+        cancel->on_click.connect([this] { select_tab(dirs_tab_); });
+        use_dir_->on_click.connect([this] {
+            if (saving_ || browse_index_ < 0) return;
+            auto home = expand_dir("$HOME/");
+            auto path = browse_path_;
+            if (path == home) path = "$HOME/";
+            else if (path.rfind(home + "/", 0) == 0) path.replace(0, home.size(), "$HOME");
+            dir_boxes_[browse_index_]->set_text(path);
+            mark_dirty(false);
+            select_tab(dirs_tab_);
+        });
+        card->add_full_widget(browser_path_, 26);
+        card->add_full_widget(browser_list_, 180);
+        card->add_full_widget(dir_actions({up, open}), 36);
+        card->add_full_widget(dir_actions({cancel, use_dir_}), 36);
+        browser_page_->add_card(card);
+    }
+
     void build_dirs_tab() {
         dirs_tab_ = static_cast<int>(pages_.size());
-        auto page = std::make_shared<TabPage>("UserFoldersPage");
+        dirs_page_ = std::make_shared<TabPage>("UserFoldersPage");
+        build_dir_browser();
         auto card = std::make_shared<SectionCard>("User Folders", "Changing a location does not move existing files.");
         for (int key = DocumentsDir; key < FieldCount; ++key) {
-            auto &box = dir_boxes_[key - DocumentsDir];
+            int i = key - DocumentsDir;
+            auto &box = dir_boxes_[i];
             box = std::make_shared<TextBox>();
-            box->on_text_changed.connect([this](const std::string &) { mark_dirty(false); });
-            card->add_row(field_names[key], "Absolute path or $HOME/…", box);
+            box->set_enabled(false);
+            box->on_text_changed.connect([this](const std::string &) {
+                dirs_page_->update();
+                mark_dirty(false);
+            });
+            card->add_dynamic_row([key, box] {
+                const auto &path = box->text();
+                bool disabled = path == "$HOME/" || path == "${HOME}/";
+                return std::make_pair(tr(field_names[key]), tr(disabled ? "Location disabled" : "Absolute path or $HOME/…"));
+            }, box);
+            auto browse = button("Browse…"), reset = button("Default"), disable = button("Disable");
+            browse->on_click.connect([this, i] {
+                if (saving_ || dirs_loading_ || !config_base_[DirsFile].readable) return;
+                browse_index_ = i;
+                pages_[dirs_tab_] = browser_page_;
+                scroll_->set_content(browser_page_);
+                scroll_->set_content_height(browser_page_->layout_cards(scroll_->viewport_width()));
+                browse_path_ = expand_dir("$HOME/");
+                open_dir(browse_path_);
+            });
+            auto set = [this, i](const std::string &path) {
+                if (saving_ || dirs_loading_ || !config_base_[DirsFile].readable) return;
+                dir_boxes_[i]->set_text(path);
+                dirs_page_->update();
+                mark_dirty(false);
+            };
+            reset->on_click.connect([this, set, i] { set(dir_defaults_[i]); });
+            disable->on_click.connect([set] { set("$HOME/"); });
+            card->add_full_widget(dir_actions({browse, reset, disable}), 36);
         }
-        page->add_card(card);
-        pages_.push_back(page);
-        reload_configs(DirsFile, DirsFile);
+        dirs_page_->add_card(card);
+        pages_.push_back(dirs_page_);
+        if (dir_worker_.fd() >= 0) Application::instance()->watch_fd(dir_worker_.fd(), [this] { directory_ready(); });
+        reload_dirs();
     }
 
     void build_startup_tab() {
@@ -2314,8 +2526,10 @@ private:
     void reset_defaults() {
         if (pending_mode_ || saving_) return;
         if (active_tab_ == dirs_tab_) {
-            auto defaults = dir_defaults();
-            for (size_t i = 0; i < defaults.size(); ++i) dir_boxes_[i]->set_text(defaults[i]);
+            if (dirs_loading_ || !config_base_[DirsFile].readable) return;
+            if (browse_index_ >= 0) select_tab(dirs_tab_);
+            for (int i = 0; i < DirCount; ++i) dir_boxes_[i]->set_text(dir_defaults_[i]);
+            dirs_page_->update();
             mark_dirty(false);
             set_status(tr("System defaults loaded. Click Apply to save."));
             return;
@@ -2410,7 +2624,8 @@ private:
             if (!reload_configs(LoginFile, LoginFile)) return;
             login_dirty_ = false;
         } else if (active_tab_ == dirs_tab_) {
-            if (!reload_configs(DirsFile, DirsFile)) return;
+            reload_dirs();
+            return;
         } else if (active_tab_ == network_tab_) {
             if (!reload_configs(HostFile, ServicesFile)) return;
             sys_dirty_ = false;
@@ -2475,6 +2690,7 @@ private:
         if (first == DirsFile) {
             for (int key = DocumentsDir; key < FieldCount; ++key)
                 dir_boxes_[key - DocumentsDir]->set_text(config_base_[DirsFile].displayed(key));
+            dirs_page_->update();
         }
         if (first == HostFile) {
             hostname_box_->set_text(config_base_[HostFile].displayed(Host));
@@ -2496,26 +2712,19 @@ private:
     bool reload_configs(int first, int last) {
         auto loaded = config_base_;
         std::string failed;
-        FileSnapshot selector;
-        if (first == DirsFile && !selector.capture(selector_path_, 220)) {
-            set_status(tr("Cannot load ") + selector_path_ + tr(". Retry Revert."), true);
-            return false;
-        }
         for (int file = first; file <= last; ++file) {
             FileSnapshot snap;
             loaded[file] = {};
-            std::string path = file == DirsFile ? dirs_path_ : config_paths[file];
-            if ((file != DirsFile || settings_config_root(getenv("HOME"), path.substr(0, path.rfind('/')).c_str(), SETTINGS_OPTIONAL)) &&
-                snap.capture(path, file == DirsFile ? 65536 : SETTINGS_MAX))
+            std::string path = config_paths[file];
+            if (snap.capture(path))
                 loaded[file] = ConfigDocument(file, snap.data, snap.base);
             if (!loaded[file].readable) failed = path;
         }
         if (!failed.empty()) {
             set_status(tr("Cannot load ") + failed + tr(". Retry Revert."), true);
-            if (first == DirsFile || sys_dirty_ || login_dirty_) return false;
+            if (sys_dirty_ || login_dirty_) return false;
         }
         config_base_ = std::move(loaded);
-        if (first == DirsFile) selector_base_ = std::move(selector.data);
         sync_configs(first, last);
         return failed.empty();
     }
@@ -2558,6 +2767,7 @@ private:
         ProfileLock session_lock_, system_lock_;
         SettingsJournal journal;
         ConfigState config_pending_;
+        DirDefaults pending_defaults_;
         std::optional<ConfigConflict> config_conflict_;
         session_choices_t session_choices_{};
         unsigned session_conflicts_{};
@@ -2664,11 +2874,11 @@ private:
             for (auto it = fields.begin(); it != fields.end();) {
                 auto &[key, value] = *it;
                 if (value == base.displayed(key)) { it = fields.erase(it); continue; }
-                if (value.find_first_of("\r\n") != std::string::npos || !valid_config_field(key, trim(value))) {
+                if (file != DirsFile && value.find_first_of("\r\n") == std::string::npos) value = trim(value);
+                if (!valid_config_field(key, value)) {
                     error = tr("Invalid ") + tr(field_names[key]) + ".";
                     return false;
                 }
-                value = trim(value);
                 if (file == DirsFile) value = dir_value(value);
                 if (value == base.displayed(key)) it = fields.erase(it);
                 else ++it;
@@ -2680,7 +2890,8 @@ private:
                 error = tr("Cannot verify ") + path + tr(". Reload with Revert.");
                 return false;
             }
-            ConfigDocument disk(file, current.data, current.base);
+            if (file == DirsFile) pending_defaults_ = dir_defaults();
+            ConfigDocument disk(file, current.data, current.base, pending_defaults_);
             if (!disk.readable) {
                 if (fields.empty()) return true;
                 error = tr("Invalid content in ") + current.path;
@@ -2711,7 +2922,7 @@ private:
             if (content.size() > (file == DirsFile ? 65536u : unsigned(SETTINGS_MAX))) {
                 error = current.path + tr(" is too large."); return false;
             }
-            config_pending_[file] = ConfigDocument(file, content, {});
+            config_pending_[file] = ConfigDocument(file, content, {}, pending_defaults_);
             config_changes_.push_back({file, std::move(current), std::move(content)});
             return true;
         }
@@ -3282,6 +3493,7 @@ private:
             config_base_ = std::move(tx.config_pending_);
             if (sys_dirty_ || login_dirty_) sync_configs(HostFile, LoginFile);
             if (!tx.draft.dirs_path.empty()) {
+                dir_defaults_ = std::move(tx.pending_defaults_);
                 auto root = dirs_path_.substr(0, dirs_path_.rfind('/'));
                 if (!selector_base_.empty() || root != std::string(getenv("HOME")) + "/.config") selector_base_ = root;
                 sync_configs(DirsFile, DirsFile);
@@ -3316,6 +3528,11 @@ private:
 
     void continue_apply(bool close_after) {
         if (saving_ || pending_mode_) return;
+        if (dirs_loading_) {
+            set_status(tr("Loading folders…"));
+            return;
+        }
+        if (browse_index_ >= 0) select_tab(dirs_tab_);
         if (!mode_key_.empty()) {
             int i = mode_list_->selected();
             if (i < 0 || size_t(i) >= modes_.size() || modes_[i].key != mode_key_) {
