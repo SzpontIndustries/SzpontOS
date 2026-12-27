@@ -40,6 +40,7 @@ struct Underline {
 
 struct Hyperlink {
     std::string address, id;
+    bool local_document{};
 };
 using Link = std::shared_ptr<const Hyperlink>;
 

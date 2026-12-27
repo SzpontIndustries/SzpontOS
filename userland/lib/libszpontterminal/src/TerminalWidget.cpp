@@ -552,6 +552,8 @@ bool TerminalWidget::commit_start(int code, const std::vector<std::string> &exec
     custom_title_ = custom_title;
     close_requested_ = false;
     dragging_scrollbar_ = menu_open_ = false;
+    pressed_link_.reset();
+    menu_link_.reset();
     click_streak_ = 0;
     toast_text_.clear();
     cursor_blink_on_ = true;
@@ -581,6 +583,7 @@ bool TerminalWidget::commit_start(int code, const std::vector<std::string> &exec
         }
         if (state_.alternate != alternate) {
             state_.alternate = alternate;
+            pressed_link_.reset();
             reset_blink();
             stop_drag();
             dragging_scrollbar_ = false;
@@ -1206,6 +1209,19 @@ void TerminalWidget::on_paint(Painter &painter) {
         painter.fill_rect(bar, pal.chrome_bg);
         painter.draw_text(bar, hint, theme.caption_font(), sel.active ? pal.accent : theme.warning(),
                           TextAlignment::Left, VerticalAlignment::Center);
+    } else if (auto link = menu_open_ ? menu_link_ : link_at(pointer_)) {
+        Rect bar = status_rect_;
+        if (!profile_.status_bar) {
+            int h = ui_px(24);
+            bar = {0, pointer_.y >= height() / 2 ? 0 : height() - h, width(), h};
+        }
+        const bool tracking = state_.session->mouse_tracking();
+        std::string hint = link->local_document ? (tracking ? "Ctrl+Shift+click" : "Ctrl+click")
+                                                : (tracking ? "Shift+right-click to copy" : "Right-click to copy");
+        if (!toast_text_.empty() && std::chrono::steady_clock::now() < toast_until_) hint = toast_text_;
+        painter.fill_rect(bar, pal.chrome_bg);
+        painter.draw_text(bar, link->address + "  ·  " + hint, current_theme().caption_font(), pal.accent,
+                          TextAlignment::Left, VerticalAlignment::Center);
     } else if (profile_.status_bar) paint_status_bar(painter, pal);
     if (!state_.export_message.empty()) {
         const auto &theme = current_theme();
@@ -1272,8 +1288,7 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
                     painter.draw_glyph({cr.x + 1, cr.y + baseline_}, *bmp, fg.with_opacity(0.75f));
             }
         }
-        if (cell.link && hovered && (cell.link == hovered ||
-            (!hovered->id.empty() && cell.link->id == hovered->id && cell.link->address == hovered->address))) {
+        if (cell.link && cell.link == hovered) {
             draw_underline(painter, cr, grid_rect_.x, baseline_, UnderlineStyle::Double, pal.accent);
         } else if (cell.underline.style != UnderlineStyle::Off) {
             Color ink = cell.underline.color == DEFAULT_FG_COLOR ? fg
@@ -1443,7 +1458,6 @@ void TerminalWidget::paint_status_bar(Painter &painter, const Palette &pal) {
     std::string right_msg = std::to_string(sess.cols()) + "x" + std::to_string(sess.rows()) +
                             "  ·  " + std::to_string(pt) + "pt  ·  UTF-8";
     if (finished()) right_msg = "Ctrl+Shift+R: Restart";
-    if (auto link = link_at(pointer_)) right_msg = "Ctrl+click: " + link->address;
     painter.draw_text({width() / 2, status_rect_.y, width() / 2 - ui_px(10), status_rect_.height},
                       right_msg, theme.caption_font(), theme.text_muted(),
                       TextAlignment::Right, VerticalAlignment::Center);
@@ -1488,6 +1502,7 @@ Link TerminalWidget::link_at(Point pos) const {
 }
 
 void TerminalWidget::open_link(const Hyperlink &link) {
+    if (!link.local_document) return show_toast("Only local file URIs can be opened");
     auto *app = Application::instance();
     if (!app || closing()) return;
     pid_t pid = fork();
@@ -1599,17 +1614,19 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
 
     auto &sess = *state_.session;
 
-    if (event.button() == MouseButton::Left && event.modifiers().ctrl && !event.modifiers().shift &&
-        (pressed_link_ = link_at(event.pos()))) {
-        event.accept();
-        update();
-        return;
-    }
-
     if (sess.mouse_tracking() && !event.modifiers().shift && grid_rect_.contains(event.pos())) {
         int button = mouse_button(event.button());
         state_.mouse_buttons |= 1 << button;
         report_mouse(event, button);
+        return;
+    }
+
+    // Shift bypasses application tracking; otherwise keep Ctrl+Shift available
+    // for selection, just like Shift on its own.
+    if (event.button() == MouseButton::Left && event.modifiers().ctrl &&
+        (!event.modifiers().shift || sess.mouse_tracking()) && (pressed_link_ = link_at(event.pos()))) {
+        event.accept();
+        update();
         return;
     }
 
@@ -1687,7 +1704,9 @@ void TerminalWidget::on_mouse_move(MouseEvent &event) {
     }
     auto &sess = *state_.session;
 
-    if (link_at(pointer_) != link_at(event.pos())) update();
+    auto next_link = link_at(event.pos());
+    if (link_at(pointer_) != next_link || (next_link && !profile_.status_bar &&
+        (pointer_.y >= height() / 2) != (event.y() >= height() / 2))) update();
     pointer_ = event.pos();
     if (pressed_link_) { event.accept(); return; }
     if (sess.frame_ && (dragging_scrollbar_ || sess.selection().origin)) return;
@@ -1726,7 +1745,8 @@ void TerminalWidget::on_mouse_up(MouseEvent &event) {
     if (event.button() != MouseButton::Left) return;
     if (auto link = std::move(pressed_link_)) {
         event.accept();
-        if (event.modifiers().ctrl && link == link_at(event.pos())) open_link(*link);
+        if (event.modifiers().ctrl && (!state_.session->mouse_tracking() || event.modifiers().shift) &&
+            link == link_at(event.pos())) open_link(*link);
         return;
     }
     dragging_scrollbar_ = false;

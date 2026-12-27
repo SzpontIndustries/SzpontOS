@@ -133,38 +133,41 @@ int osc_number(std::string_view field) {
     return value;
 }
 
-// Match xdg-open's local operands. Validate the decoded bytes but retain the
-// original address for the clipboard and let the opener decode exactly once.
-bool local_document(std::string_view address) {
-    if (address.empty() || address.size() > 2048 || !SzpontUI::Utf8::valid(address)) return false;
-    bool uri = address.front() != '/';
-    if (uri) {
-        if (address.size() < 6 || strncasecmp(address.data(), "file:/", 6)) return false;
-        address.remove_prefix(5);
-        if (address.substr(0, 2) == "//") {
-            address.remove_prefix(2);
-            auto slash = address.find('/');
-            if (slash && (slash != 9 || strncasecmp(address.data(), "localhost", 9))) return false;
-            address.remove_prefix(slash);
-        }
-        if (address.find_first_of(" ?#\\\"<>`{}|^[]") != address.npos) return false;
+// The preview and clipboard must contain a single printable address. Reject
+// directional overrides that could disguise the destination in the preview.
+bool link_text(std::string_view text) {
+    if (!SzpontUI::Utf8::valid(text)) return false;
+    for (size_t i = 0; i < text.size();) {
+        auto cp = SzpontUI::StringUtils::decode_utf8(text, i);
+        if (cp < 32 || (cp >= 127 && cp <= 159) || (cp >= 0x2028 && cp <= 0x202e) ||
+            (cp >= 0x2066 && cp <= 0x2069) || cp == 0x200e || cp == 0x200f || cp == 0x061c) return false;
     }
-    if (address.substr(0, 2) == "//") return false;
+    return true;
+}
+
+// Validate decoded bytes, but pass the original URI to xdg-open so that e.g.
+// %2520 in a filename is decoded exactly once. Only explicit local authorities
+// are eligible for activation; other addresses remain available for copying.
+bool local_document(std::string_view address) {
+    if (address.size() < 8 || strncasecmp(address.data(), "file://", 7)) return false;
+    address.remove_prefix(7);
+    auto slash = address.find('/');
+    if (slash != 0 && (slash != 9 || strncasecmp(address.data(), "localhost", 9))) return false;
+    address.remove_prefix(slash);
+    if (address.find_first_of(" ?#\\\"<>`{}|^[]") != address.npos) return false;
     std::string path;
     for (size_t i = 0; i < address.size(); ++i) {
         unsigned char ch = address[i];
-        if (uri && ch == '%') {
+        if (ch == '%') {
             if (i + 2 >= address.size() || !std::isxdigit((unsigned char)address[i + 1]) ||
                 !std::isxdigit((unsigned char)address[i + 2])) return false;
             char hex[] = {address[i + 1], address[i + 2], 0};
             ch = static_cast<unsigned char>(std::strtoul(hex, nullptr, 16));
             i += 2;
         }
-        if (ch < 32 || ch == 127 || (ch >= 0x80 && ch <= 0x9f && !path.empty() &&
-                                     static_cast<unsigned char>(path.back()) == 0xc2)) return false;
         path += static_cast<char>(ch);
     }
-    return SzpontUI::Utf8::valid(path) && path.compare(0, 2, "//") != 0;
+    return path.compare(0, 2, "//") != 0 && link_text(path);
 }
 
 // #RGB through #RRRRGGGGBBBB, or rgb:r/g/b with independent component widths.
@@ -1969,7 +1972,15 @@ std::optional<std::string> TerminalSession::command_output() const {
 void TerminalSession::set_link(std::string_view fields) {
     screen_.link.reset(); // Close even on a malformed or oversized replacement.
     auto params = take_field(fields, ';');
-    if (oversized_ || params.size() > 256 || !SzpontUI::Utf8::valid(params) || !local_document(fields)) return;
+    if (oversized_ || params.size() > 256 || fields.empty() || fields.size() > 2048 ||
+        !link_text(params) || !link_text(fields)) return;
+    if (fields.front() != '/') {
+        auto colon = fields.find(':');
+        if (!colon || colon == fields.npos || colon + 1 == fields.size() ||
+            !std::isalpha(static_cast<unsigned char>(fields.front())) ||
+            fields.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-.") != colon ||
+            fields.find(' ') != fields.npos) return;
+    }
     std::string_view id;
     while (!params.empty()) {
         auto param = take_field(params, ':');
@@ -1979,13 +1990,22 @@ void TerminalSession::set_link(std::string_view fields) {
     }
     // Rows (including frozen frames) own links. Reclaim expired slots without
     // ever retargeting a historic cell when an application reuses an id.
+    if (!id.empty()) {
+        for (auto it = links_.rbegin(); it != links_.rend(); ++it) {
+            auto existing = it->lock();
+            if (existing && existing->id == id && existing->address == fields) {
+                screen_.link = std::move(existing);
+                return;
+            }
+        }
+    }
     constexpr size_t limit = 1024;
     if (links_.size() == limit) {
         links_.erase(std::remove_if(links_.begin(), links_.end(),
             [](const auto &link) { return link.expired(); }), links_.end());
         if (links_.size() == limit) return;
     }
-    screen_.link = std::make_shared<Hyperlink>(Hyperlink{std::string(fields), std::string(id)});
+    screen_.link = std::make_shared<Hyperlink>(Hyperlink{std::string(fields), std::string(id), local_document(fields)});
     links_.push_back(screen_.link);
 }
 
