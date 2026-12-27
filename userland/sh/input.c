@@ -1853,7 +1853,7 @@ search_key(int key, struct display *d, struct editbuf *line,
 {
 	struct history_search *s = &d->search;
 	int active = s->step != 0;
-	if (!active && key != 18)
+	if (!active && key != 18 && key != 19)
 		return 0;
 	switch (key) {
 	case 18: case 19: /* Ctrl-R / Ctrl-S */
@@ -1918,10 +1918,10 @@ paste_terminal(void)
 /* Keep framing across interrupted reads, including a shell SIGINT longjmp.
  * An interrupted frame must be drained, never reinterpreted as keystrokes. */
 static struct {
-	char seq[24];
-	int used, pasting, matched;
+	int pasting, matched;
 } decoder;
 
+static const char paste_start[] = "\033[200~";
 static const char paste_end[] = "\033[201~";
 
 static void
@@ -1971,57 +1971,250 @@ receive_paste(struct editbuf *b, struct editbuf *paste, struct display *d,
 	return 1;
 }
 
-static int
-meta_key(unsigned char c)
+/* Action numbers are the editor's internal events, not bytes to feed back
+ * through the keymap. Search and completion interpret the same events. */
+static const char *const actions[] = {
+	[1] = "beginning-of-line", [2] = "backward-char", [4] = "delete-char-or-eof",
+	[5] = "end-of-line", [6] = "forward-char", [7] = "abort",
+	[8] = "backward-delete-char", [9] = "complete", [11] = "kill-line",
+	[12] = "clear-screen", [13] = "accept-line", [14] = "next-history",
+	[16] = "previous-history", [18] = "reverse-search-history",
+	[19] = "forward-search-history", [21] = "unix-line-discard",
+	[23] = "backward-kill-word", [25] = "yank", [30] = "redo", [31] = "undo",
+	[KEY_DELETE] = "delete-char", [KEY_WORD_BACK] = "backward-word",
+	[KEY_WORD_FORWARD] = "forward-word", [KEY_KILL_WORD] = "kill-word",
+	[KEY_BACKTAB] = "complete-backward", [KEY_YANK_POP] = "yank-pop",
+	[KEY_PAGE_UP] = "completion-page-up", [KEY_PAGE_DOWN] = "completion-page-down"
+};
+
+#define KEY_LIMIT 24
+struct binding {
+	char seq[KEY_LIMIT + 1];
+	int action;
+};
+static const struct binding defaults[] = {
+	{"\001", 1}, {"\002", 2}, {"\004", 4}, {"\005", 5}, {"\006", 6},
+	{"\007", 7}, {"\b", 8}, {"\177", 8}, {"\t", 9}, {"\n", 13}, {"\r", 13},
+	{"\013", 11}, {"\014", 12}, {"\016", 14}, {"\020", 16}, {"\022", 18},
+	{"\023", 19}, {"\025", 21}, {"\027", 23}, {"\031", 25}, {"\036", 30},
+	{"\037", 31}, {"\033", 7}, {"\033_", 30}, {"\033\037", 30},
+	{"\033b", KEY_WORD_BACK}, {"\033B", KEY_WORD_BACK},
+	{"\033f", KEY_WORD_FORWARD}, {"\033F", KEY_WORD_FORWARD},
+	{"\033d", KEY_KILL_WORD}, {"\033D", KEY_KILL_WORD},
+	{"\033y", KEY_YANK_POP}, {"\033Y", KEY_YANK_POP},
+	{"\033[Z", KEY_BACKTAB}, {"\033[1;2Z", KEY_BACKTAB},
+	{"\033[A", 16}, {"\033OA", 16}, {"\033[B", 14}, {"\033OB", 14},
+	{"\033[C", 6}, {"\033OC", 6}, {"\033[D", 2}, {"\033OD", 2},
+	{"\033[H", 1}, {"\033OH", 1}, {"\033[1~", 1}, {"\033[7~", 1},
+	{"\033[F", 5}, {"\033OF", 5}, {"\033[4~", 5}, {"\033[8~", 5},
+	{"\033[3~", KEY_DELETE}, {"\033[5~", KEY_PAGE_UP}, {"\033[6~", KEY_PAGE_DOWN},
+	{"\033[1;3D", KEY_WORD_BACK}, {"\033[1;5D", KEY_WORD_BACK},
+	{"\033[1;3C", KEY_WORD_FORWARD}, {"\033[1;5C", KEY_WORD_FORWARD}
+};
+static struct binding keymap[128];
+static int nbindings = -1;
+
+static void
+reset_bindings(void)
 {
-	switch (c) {
-	case 'b': case 'B': return KEY_WORD_BACK;
-	case 'd': case 'D': return KEY_KILL_WORD;
-	case 'f': case 'F': return KEY_WORD_FORWARD;
-	case 'y': case 'Y': return KEY_YANK_POP;
-	case '_': case 31: return 30; /* Meta-_ / Meta-Ctrl-_ */
-	default: return 0;
-	}
+	INTOFF;
+	memcpy(keymap, defaults, sizeof(defaults));
+	nbindings = sizeof(defaults) / sizeof(defaults[0]);
+	INTON;
 }
 
-/* Return an editor key only after a complete CSI or SS3 sequence. */
 static int
-edit_key(unsigned char c)
+binding_index(const char *seq)
 {
-	if (c == '\033') {
-		decoder.used = 1;
+	for (int i = 0; i < nbindings; i++)
+		if (!strcmp(keymap[i].seq, seq))
+			return i;
+	return -1;
+}
+
+static int
+terminal_key(const char *seq)
+{
+	return seq[0] == '\033' && (seq[1] == '[' || seq[1] == 'O');
+}
+
+/* Bind only control-led ASCII sequences. Ctrl-C belongs to the tty and
+ * Ctrl-G must always be available to cancel an unfinished chord. */
+static int
+parse_binding(const char *s, char *seq)
+{
+	int n = 0;
+	while (*s) {
+		int c = (unsigned char)*s++;
+		if (c == '^' || (c == '\\' && !strncmp(s, "C-", 2))) {
+			if (c == '\\') s += 2;
+			c = *s++;
+			if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+			if (c == '?') c = 127;
+			else if (c >= 'A' && c <= '_') c &= 31;
+			else return 0;
+		} else if (c == '\\') {
+			switch (*s++) {
+			case 'e': case 'E': c = 27; break;
+			case 'n': c = 10; break;
+			case 'r': c = 13; break;
+			case 't': c = 9; break;
+			case 'b': c = 8; break;
+			case '\\': case '^': c = s[-1]; break;
+			case 'x':
+				c = 0;
+				for (int i = 0; i < 2; i++) {
+					int digit = (unsigned char)*s++;
+					if (!isxdigit(digit)) return 0;
+					c = c * 16 + (isdigit(digit) ? digit - '0' : tolower(digit) - 'a' + 10);
+				}
+				break;
+			default: return 0;
+			}
+		}
+		if (n == KEY_LIMIT || c <= 0 || c > 127 || c == 3 ||
+		    (n && (c == 7 || c == 27)) || (!n && c >= 32 && c < 127))
+			return 0;
+		seq[n++] = c;
+	}
+	seq[n] = 0;
+	if (!n || (seq[0] == 7 && n > 1)) return 0;
+	if (!terminal_key(seq)) return 1;
+	/* CSI/SS3 must be a single complete terminal event. */
+	for (int i = 2; i < n - 1; i++)
+		if (seq[i] < 0x20 || seq[i] >= 0x40) return 0;
+	return n >= 3 && seq[n-1] >= 0x40 && seq[n-1] <= 0x7e &&
+	    strcmp(seq, paste_start) && strcmp(seq, paste_end);
+}
+
+static void
+print_binding(const char *seq, int action)
+{
+	out1str(action ? "bind '" : "bind -r '");
+	for (; *seq; seq++) {
+		if (*seq == 27) out1str("\\e");
+		else if (*seq == 127) out1str("^?");
+		else if (*seq < 32) out1fmt("^%c", *seq + '@');
+		else if (*seq == '\'' || *seq == '^' || *seq == '\\') out1fmt("\\x%02x", *seq);
+		else out1c(*seq);
+	}
+	if (action) out1fmt("' %s\n", actions[action]);
+	else out1str("'\n");
+}
+
+int
+sh_bind(int argc, char **argv)
+{
+	struct binding entry = {0};
+	if (nbindings < 0) reset_bindings();
+	if (argc == 1) {
+		/* A sourced listing also reproduces removed defaults. */
+		out1str("bind -e\n");
+		for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++)
+			if (binding_index(defaults[i].seq) < 0)
+				print_binding(defaults[i].seq, 0);
+		for (int i = 0; i < nbindings; i++)
+			print_binding(keymap[i].seq, keymap[i].action);
 		return 0;
 	}
-	if (!decoder.used)
-		return c;
-	if (decoder.used == 1 && c != '[' && c != 'O') {
-		decoder.used = 0;
-		int key = meta_key(c);
-		return key ? key : c;
-	}
-	if (decoder.used < (int)sizeof(decoder.seq) - 1)
-		decoder.seq[decoder.used++] = c;
-	if (decoder.used == 2 || c < 0x40 || c > 0x7e)
+	if (argc == 2 && (!strcmp(argv[1], "-e") || !strcmp(argv[1], "--reset"))) {
+		reset_bindings();
 		return 0;
-	decoder.seq[decoder.used] = '\0';
-	decoder.used = 0;
-	const char *seq = decoder.seq + 1;
-	if (!strcmp(seq, "[200~")) decoder.pasting = 1;
-	if (!strcmp(seq, "[Z") || !strcmp(seq, "[1;2Z")) return KEY_BACKTAB;
-	if (!strcmp(seq, "[A") || !strcmp(seq, "OA")) return 16;
-	if (!strcmp(seq, "[B") || !strcmp(seq, "OB")) return 14;
-	if (!strcmp(seq, "[C") || !strcmp(seq, "OC")) return 6;
-	if (!strcmp(seq, "[D") || !strcmp(seq, "OD")) return 2;
-	if (!strcmp(seq, "[H") || !strcmp(seq, "OH") || !strcmp(seq, "[1~") ||
-	    !strcmp(seq, "[7~")) return 1;
-	if (!strcmp(seq, "[F") || !strcmp(seq, "OF") || !strcmp(seq, "[4~") ||
-	    !strcmp(seq, "[8~")) return 5;
-	if (!strcmp(seq, "[3~")) return KEY_DELETE;
-	if (!strcmp(seq, "[5~")) return KEY_PAGE_UP;
-	if (!strcmp(seq, "[6~")) return KEY_PAGE_DOWN;
-	if (!strcmp(seq, "[1;3D") || !strcmp(seq, "[1;5D")) return KEY_WORD_BACK;
-	if (!strcmp(seq, "[1;3C") || !strcmp(seq, "[1;5C")) return KEY_WORD_FORWARD;
+	}
+	if (argc == 2 && !strcmp(argv[1], "-l")) {
+		for (size_t i = 1; i < sizeof(actions) / sizeof(actions[0]); i++)
+			if (actions[i]) out1fmt("%s\n", actions[i]);
+		return 0;
+	}
+	int remove = !strcmp(argv[1], "-r");
+	if (argc > 3 || (remove && argc != 3)) {
+		warning("usage: bind [-e | -l | -r key | key [action]]");
+		return 2;
+	}
+	if (!parse_binding(argv[1 + remove], entry.seq)) {
+		warning("invalid or reserved key sequence (try ^A or \\eb)");
+		return 2;
+	}
+	int index = binding_index(entry.seq);
+	if (remove || argc == 2) {
+		if (index < 0) {
+			warning("key is not bound");
+			return 1;
+		}
+		if (remove) {
+			INTOFF;
+			keymap[index] = keymap[--nbindings];
+			INTON;
+		} else print_binding(entry.seq, keymap[index].action);
+		return 0;
+	}
+	for (size_t i = 1; i < sizeof(actions) / sizeof(actions[0]); i++)
+		if (actions[i] && !strcmp(actions[i], argv[2])) entry.action = i;
+	if (!entry.action) {
+		warning("unknown editor action (bind -l lists actions)");
+		return 2;
+	}
+	if (index < 0 && nbindings == (int)(sizeof(keymap) / sizeof(keymap[0]))) {
+		warning("keymap full");
+		return 1;
+	}
+	INTOFF;
+	if (index < 0) index = nbindings++;
+	keymap[index] = entry;
+	INTON;
 	return 0;
+}
+
+struct key_input {
+	char bytes[KEY_LIMIT];
+	int len;
+};
+
+/* Return -1 for a live prefix. On mismatch or timeout consume only the
+ * longest complete binding, leaving any lookahead for the next event. */
+static int
+next_key(struct key_input *in, int expired)
+{
+	const char *s = in->bytes;
+	int n = in->len, take = 1, key = 0, longer = 0;
+	if (!n) return -1;
+	unsigned char first = s[0];
+	if (first >= 32 && first != 127) {
+		key = first;
+	} else if (n >= 2 && terminal_key(s)) {
+		/* Never fall back to a shorter binding inside terminal framing. */
+		take = 2;
+		while (take < n && s[take] >= 0x20 && s[take] < 0x40) take++;
+		if (take == n && !expired && n < KEY_LIMIT) return -1;
+		if (take < n && (unsigned char)s[take] >= 0x40 && (unsigned char)s[take] <= 0x7e) {
+			char seq[KEY_LIMIT + 1];
+			take++;
+			memcpy(seq, s, take);
+			seq[take] = 0;
+			if (!strcmp(seq, paste_start)) decoder.pasting = 1;
+			else {
+				int index = binding_index(seq);
+				if (index >= 0) key = keymap[index].action;
+			}
+		}
+	} else {
+		longer = first == 27 && n == 1; /* even when all arrows are unbound */
+		for (int i = 0; i < nbindings; i++) {
+			const struct binding *b = &keymap[i];
+			if (b->seq[0] != first) continue;
+			int len = strlen(b->seq);
+			if (len > n) {
+				if (!memcmp(s, b->seq, n)) longer = 1;
+			} else if (len >= take && !memcmp(s, b->seq, len)) {
+				take = len;
+				key = b->action;
+			}
+		}
+		if (longer && !expired) return -1;
+	}
+	in->len -= take;
+	memmove(in->bytes, s + take, in->len);
+	return key;
 }
 
 static int
@@ -2037,8 +2230,10 @@ interactive_readline(int fd)
 	int hist, failed = decoder.pasting ? 2 : 0;
 	int result = -1, used = 0, saved_errno;
 	int last_kill = 0;
+	struct key_input input = {0};
 	char pending[4];
 
+	if (nbindings < 0) reset_bindings();
 	if (tcgetattr(fd, &orig) < 0)
 		return -1;
 	raw = orig;
@@ -2066,81 +2261,64 @@ interactive_readline(int fd)
 	while (!int_pending()) {
 		/* No SIGWINCH handler override: respect traps and detect resizes
 		 * even on consoles that do not deliver window-change signals. */
-		if (!decoder.pasting) {
+		int key = next_key(&input, 0);
+		if (!decoder.pasting && key < 0) {
 			struct pollfd pfd = { .fd = fd, .events = POLLIN };
-			/* Give CSI/SS3 and paste framing priority over a lone Esc. */
-			int escape = (search->step || d.menu.count) && decoder.used == 1;
-			int ready = poll(&pfd, 1, escape ? 100 : 200);
+			int timeout = !input.len ? 200 : input.bytes[0] == 27 ? 100 : 600;
+			int ready = poll(&pfd, 1, timeout);
 			if (ready < 0 && errno != EINTR)
 				break;
-			if (!ready && escape) {
-				decoder.used = 0;
-				if (d.menu.count)
-					finish_completion(&line, &d, 0);
-				else {
-					search->step = 0;
-					last_kill = 0;
-					span.len = 0;
-				}
-			}
-			if (update_size(fd, &d) || (!ready && escape))
+			if (update_size(fd, &d))
 				redraw(&d, &line);
-			if (ready <= 0 || int_pending())
+			if (ready < 0 || int_pending())
 				continue;
-		}
-		/* Never read past a possible terminator: subsequent input may
-		 * belong to the program about to take over the tty. */
-		unsigned char bytes[sizeof(paste_end) - 1];
-		ssize_t n = read(fd, bytes, decoder.pasting ? sizeof(bytes) - decoder.matched : 1);
-		if (n < 0 && errno == EINTR)
-			continue;
-		if (n <= 0) {
-			result = n;
-			break;
+			if (!ready) {
+				if (!input.len) continue;
+				key = next_key(&input, 1);
+			}
 		}
 		struct editbuf *b = search->step ? &search->query : &line;
 		int oldlen = b->len;
-		if (decoder.pasting) {
-			last_kill = 0;
-			for (int i = 0; i < n; i++) {
-				if (receive_paste(b, &paste, &d, &failed, bytes[i])) {
-					if (search->step && oldlen != b->len)
-						search_history(search, 0);
-					update_size(fd, &d);
-					redraw(&d, &line);
-				}
+		if (key < 0) {
+			/* Never read past a possible terminator: subsequent input may
+			 * belong to the program about to take over the tty. */
+			unsigned char bytes[sizeof(paste_end) - 1];
+			size_t room = decoder.pasting ? sizeof(bytes) - decoder.matched : 1;
+			ssize_t n = read(fd, bytes, room);
+			if (n < 0 && errno == EINTR)
+				continue;
+			if (n <= 0) {
+				result = n;
+				break;
 			}
+			if (decoder.pasting) {
+				last_kill = 0;
+				for (int i = 0; i < n; i++) {
+					if (receive_paste(b, &paste, &d, &failed, bytes[i])) {
+						if (search->step && oldlen != b->len)
+							search_history(search, 0);
+						update_size(fd, &d);
+						redraw(&d, &line);
+					}
+				}
+				continue;
+			}
+			if (bytes[0] == 3) {
+				SET_PENDING_INT;
+				break;
+			}
+			if ((bytes[0] & 0xc0) != 0x80)
+				used = 0;
+			if (input.len && bytes[0] == 7) {
+				input.len = 0;
+				continue;
+			}
+			input.bytes[input.len++] = bytes[0];
 			continue;
 		}
-		unsigned char c = bytes[0];
-		if (c == 3) {
-			decoder.used = 0;
-			SET_PENDING_INT;
-			break;
-		}
-		if ((c & 0xc0) != 0x80)
-			used = 0;
-		if ((search->step || d.menu.count) && decoder.used == 1 && c != '[' && c != 'O' &&
-		    !meta_key(c)) {
-			decoder.used = 0;
-			if (d.menu.count)
-				finish_completion(&line, &d, 0);
-			else {
-				search->step = 0;
-				last_kill = 0;
-				span.len = 0;
-			}
-			redraw(&d, &line);
-			b = &line;
-			oldlen = b->len;
-			if (c == '\033')
-				continue;
-		}
-		int key = edit_key(c);
+		unsigned char c = key;
 		/* Browsing is provisional: keep typing groups, kills and yank spans
 		 * intact until a selection is actually committed. */
-		if (decoder.used)
-			continue;
 		int page_key = key == KEY_PAGE_UP || key == KEY_PAGE_DOWN;
 		int browsing = d.menu.count && !d.menu.common;
 		if (page_key && !browsing)
@@ -2171,7 +2349,7 @@ interactive_readline(int fd)
 			key = '\t';
 		/* Clear the menu before any direct echo or draft swap. */
 		if (d.menu.count && (decoder.pasting || key)) {
-			finish_completion(&line, &d, key != 18);
+			finish_completion(&line, &d, key != 18 && key != 19);
 			last_kill = 0;
 			redraw(&d, &line);
 			oldlen = line.len;
@@ -2297,7 +2475,6 @@ restore:
 	if (search->step || d.menu.count) {
 		if (d.menu.count)
 			finish_completion(&line, &d, 0);
-		decoder.used = 0;
 		search->step = 0;
 		line.pos = line.len;
 		update_size(fd, &d);

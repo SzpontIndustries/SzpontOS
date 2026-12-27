@@ -712,10 +712,8 @@ sh_complete(EditLine *sel, int ch __unused)
 
 #else
 int
-bindcmd(int argc __unused, char **argv __unused)
+bindcmd(int argc, char **argv)
 {
-
-	error("not compiled with line editing support");
-	return (0);
+	return sh_bind(argc, argv);
 }
 #endif
