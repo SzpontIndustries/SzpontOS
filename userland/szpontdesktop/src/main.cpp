@@ -669,14 +669,17 @@ public:
             }
         }
         stop_documents();
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-        pin_retry_ = {};
-        while (pins_pending_ && std::chrono::steady_clock::now() < deadline) {
-            poll_pins(true);
-            if (!pins_pending_) break;
-            usleep(10000);
+        // Only an unexpected backend exit needs a fallback. Never restart a
+        // publication the user explicitly chose to leave unconfirmed.
+        if (!leave_pins_ && pins_pending_) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            pin_retry_ = {};
+            while (pins_pending_ && std::chrono::steady_clock::now() < deadline) {
+                poll_pins(true);
+                if (pins_pending_) usleep(10000);
+            }
+            if (pins_pending_) fputs("[szpontdesktop] Taskbar changes unconfirmed at exit.\n", stderr);
         }
-        if (pins_pending_) fputs("[szpontdesktop] Taskbar changes unconfirmed at logout.\n", stderr);
         history_.finish();
         clipboard_.shutdown();
         end_trial(false);
@@ -1390,6 +1393,7 @@ private:
         if (launcher_.is_visible()) launcher_.open(workarea_, panel_.launcher_anchor_x());
         if (session_.is_visible()) session_.open(workarea_, panel_.panel_right_x());
         if (remaining_.is_visible()) remaining_.present(workarea_, false);
+        if (logout_ == Logout::PinDecision) show_pin_dialog(false);
         if (logout_ == Logout::PlacementDecision) show_placement_dialog(false);
     }
 
@@ -1640,6 +1644,7 @@ private:
             return;
         }
         pin_edits_.push_back({id, pin});
+        if (!pins_pending_) pin_conflict_ = false;
         last_pin_ = pin_edits_.back();
         pins_pending_ = true;
         pin_retry_ = {};
@@ -1649,11 +1654,16 @@ private:
     void poll_pins(bool finishing = false) {
         using Clock = std::chrono::steady_clock;
         if (!pins_pending_) return;
+        const bool draining = finishing || logout_ == Logout::SavingPins;
         if (pin_job_) {
             if (!pin_job_->done) return;
             auto job = std::move(pin_job_);
             app_.unwatch_fd(job->fd);
+            pin_result_ = job->result;
             const bool rejected = job->result == ProfileSave::Conflict;
+            // Only unconsumed edits precede clicks queued during this job.
+            // A conflict is terminal: replay could undo a newer session's edit.
+            if (rejected) pin_conflict_ = true;
             if (!rejected) pin_edits_.insert(pin_edits_.begin(), job->edits.begin(), job->edits.end());
             if (job->result == ProfileSave::Saved || rejected) {
                 pin_delay_ = 1;
@@ -1665,7 +1675,7 @@ private:
                     if (last_pin_) {
                         const auto &ids = config_.pinned_apps;
                         bool present = std::find(ids.begin(), ids.end(), last_pin_->id) != ids.end();
-                        if (rejected || present != last_pin_->pin)
+                        if (pin_conflict_ || present != last_pin_->pin)
                             panel_.report("Taskbar change not confirmed", "Nie potwierdzono zmiany paska zadań");
                         else panel_.report(present ? "Pinned to taskbar" : "Unpinned from taskbar",
                                            present ? "Przypięto do paska zadań" : "Odpięto od paska zadań");
@@ -1678,16 +1688,26 @@ private:
                     panel_.report("Taskbar save unconfirmed; retrying…", "Ponawiam niepotwierdzony zapis paska…");
                 }
                 if (pin_edits_.empty() || !job->edits.empty())
-                    pin_retry_ = Clock::now() + std::chrono::milliseconds(finishing ? 250 : 1000 * pin_delay_);
+                    pin_retry_ = Clock::now() + std::chrono::milliseconds(draining ? 250 : 1000 * pin_delay_);
                 pin_delay_ = std::min(16, pin_delay_ * 2);
             }
+            if (!finishing && logout_ == Logout::PinDecision) {
+                if (pins_pending_ || pin_conflict_) show_pin_dialog(false);
+                else {
+                    pin_prompt_->hide();
+                    logout_ = Logout::Saving;
+                    schedule_review();
+                }
+            }
         }
+        if (!finishing && (logout_ == Logout::PinDecision || leave_pins_)) return;
         if (!pins_pending_ || Clock::now() < pin_retry_) return;
         auto job = std::make_shared<PinJob>();
         job->defaults = base_.pinned_apps;
         job->edits.swap(pin_edits_);
         if (!start_worker(job)) {
             pin_edits_.swap(job->edits);
+            pin_result_ = ProfileSave::Failed;
             if (!finishing) panel_.report("Taskbar save delayed", "Zapis paska zadań opóźniony");
             pin_retry_ = Clock::now() + std::chrono::seconds(1);
             return;
@@ -1696,7 +1716,8 @@ private:
         app_.watch_fd(pin_job_->fd, [this] { poll_pins(); });
     }
 
-    enum class Logout { Idle, Waiting, Decision, Saving, PlacementDecision, LeaveUnconfirmed };
+    enum class Logout { Idle, Waiting, Decision, SavingPins, PinDecision, PinCancel,
+                        Saving, PlacementDecision, LeaveUnconfirmed };
 
     void logout(SessionMenu::Action action = SessionMenu::Action::Logout) {
         end_trial(false);
@@ -1716,6 +1737,69 @@ private:
         panel_.report("Signing out… Alt+Q for options", "Wylogowywanie… Alt+Q: opcje");
         wait_for_clients();
         schedule_review();
+    }
+
+    const char *pin_status() const {
+        if (pin_job_) return shell_text("The taskbar save is still running.", "Zapis przypięć nadal trwa.");
+        if (pin_conflict_ && !pins_pending_)
+            return shell_text("Newer settings or the pin limit blocked edits.", "Nowsze ustawienia lub limit odrzuciły zmiany.");
+        if (pin_result_ == ProfileSave::PublishedUnsynced)
+            return shell_text("Disk synchronization is unconfirmed.", "Nie potwierdzono synchronizacji z dyskiem.");
+        if (pin_result_ == ProfileSave::Indeterminate)
+            return shell_text("Could not verify the saved pins.", "Nie udało się zweryfikować zapisu przypięć.");
+        return pin_edits_.empty() ? shell_text("Could not finish the taskbar journal.", "Nie ukończono zapisu z dziennika przypięć.") :
+            shell_text("Some edits are still only in memory.", "Część zmian jest tylko w pamięci.");
+    }
+
+    void show_pin_dialog(bool focus) {
+        Size size{std::min(workarea_.width, ui_px(484)), std::min(workarea_.height, ui_px(204))};
+        if (!pin_prompt_) {
+            pin_prompt_ = std::make_unique<SzpontUI::Window>(size, "Taskbar pins");
+            pin_prompt_->set_visible(false);
+            pin_prompt_->set_override_redirect(true);
+            pin_dialog_ = std::make_shared<DialogPanel>();
+            pin_prompt_->set_root_widget(pin_dialog_);
+            pin_prompt_->set_close_guard([this] {
+                if (logout_ == Logout::PinDecision) cancel_logout();
+                return false;
+            });
+            // DialogPanel dismisses before invoking either action. If neither
+            // runs (Cancel or Escape), the deferred review returns to desktop.
+            pin_dialog_->on_dismissed.connect([this] {
+                if (logout_ != Logout::PinDecision) return;
+                pin_prompt_->hide();
+                logout_ = Logout::PinCancel;
+                schedule_review();
+            });
+        }
+        auto title = shell_text("Taskbar pins not confirmed", "Nie potwierdzono przypięć");
+        pin_prompt_->set_title(title);
+        if (pin_prompt_->size() != size) pin_prompt_->resize(size);
+        pin_prompt_->set_position({workarea_.x + (workarea_.width - size.width) / 2,
+                                   workarea_.y + (workarea_.height - size.height) / 2});
+        auto leave = install_after_logout_ ? shell_text("Install", "Instaluj") :
+            logout_action_ == SessionMenu::Action::Restart ? shell_text("Restart", "Restart") :
+            logout_action_ == SessionMenu::Action::PowerOff ? shell_text("Power off", "Wyłącz") :
+            shell_text("Sign out", "Wyloguj");
+        auto retry = [this] {
+            if (logout_ != Logout::PinCancel) return;
+            pin_deadline_.reset();
+            logout_ = Logout::SavingPins;
+        };
+        auto proceed = [this] {
+            if (logout_ != Logout::PinCancel) return;
+            leave_pins_ = true;
+            logout_ = Logout::Saving;
+        };
+        auto message = std::string(pin_status()) + "\n" +
+            shell_text("Leaving may lose changes to pinned apps.", "Zakończenie grozi utratą zmian przypięć.");
+        // Keep Leave in the same slot if a late conflict removes Retry.
+        if (pins_pending_)
+            pin_dialog_->present(title, message, leave, proceed, shell_text("Retry", "Ponów"), retry);
+        else
+            pin_dialog_->present(title, message, leave, proceed);
+        if (!pin_prompt_->is_visible()) pin_prompt_->show();
+        if (focus) focus_popup(*pin_prompt_);
     }
 
     static void report_placement_timeout() {
@@ -1764,22 +1848,44 @@ private:
         review_timer_ = app_.set_timeout(delay, [this] {
             review_timer_ = 0;
             if (logout_ == Logout::Idle) return;
+            if (logout_ == Logout::PinCancel) return cancel_logout();
             reap();
             if (wm_.clients().empty()) XSync(backend_.display(), False);
             if (wm_.client_changes_pending()) return schedule_review();
-            if ((logout_ == Logout::PlacementDecision || logout_ == Logout::LeaveUnconfirmed) &&
+            if ((logout_ == Logout::PinDecision || logout_ == Logout::SavingPins || leave_pins_ ||
+                 logout_ == Logout::PlacementDecision || logout_ == Logout::LeaveUnconfirmed) &&
                 (decision_revision_ != wm_.client_revision() || !wm_.clients().empty())) {
-                placement_prompt_->hide();
+                if (pin_prompt_) pin_prompt_->hide();
+                leave_pins_ = false;
+                pin_deadline_.reset();
+                if (placement_prompt_) placement_prompt_->hide();
                 wm_.resume_placements();
                 placement_deadline_.reset();
                 logout_ = Logout::Saving;
                 if (install_after_logout_) return cancel_logout();
             }
             if (wm_.clients().empty()) {
-                if (logout_ == Logout::PlacementDecision) return;
+                if (logout_ == Logout::PinDecision || logout_ == Logout::PlacementDecision) return;
                 app_.cancel_timer(deadline_);
                 if (remaining_.is_visible()) remaining_.hide();
                 const auto now = std::chrono::steady_clock::now();
+                // Resolve pins before pausing or abandoning placements. Each
+                // decision is valid only for this empty X11 client revision.
+                if (!leave_pins_ && (pins_pending_ || pin_conflict_)) {
+                    decision_revision_ = wm_.client_revision();
+                    if (!pin_deadline_) {
+                        pin_retry_ = {};
+                        pin_deadline_ = now + std::chrono::seconds(2);
+                    }
+                    if (pins_pending_ && now < *pin_deadline_) {
+                        logout_ = Logout::SavingPins;
+                        poll_pins();
+                        // A completed worker can refresh the shell and X layout.
+                        return schedule_review(pins_pending_ ? 25 : 0);
+                    }
+                    logout_ = Logout::PinDecision;
+                    return show_pin_dialog(true);
+                }
                 if (!placement_deadline_) placement_deadline_ = now + std::chrono::seconds(2);
                 if (logout_ == Logout::LeaveUnconfirmed) {
                     wm_.abandon_placements();
@@ -1798,7 +1904,7 @@ private:
             }
             placement_deadline_.reset();
             if (install_after_logout_) return cancel_logout();
-            if (logout_ == Logout::Saving) wait_for_clients();
+            if (logout_ == Logout::Saving || logout_ == Logout::SavingPins) wait_for_clients();
             wm_.request_logout();
             if (logout_ == Logout::Decision) remaining_.present(workarea_, false);
         });
@@ -1814,6 +1920,8 @@ private:
     }
 
     void show_remaining(bool focus) {
+        if (logout_ == Logout::PinDecision) return show_pin_dialog(focus);
+        if (logout_ == Logout::SavingPins || logout_ == Logout::PinCancel) return;
         if (logout_ == Logout::PlacementDecision) return show_placement_dialog(focus);
         if (logout_ == Logout::Saving || logout_ == Logout::LeaveUnconfirmed) return;
         app_.cancel_timer(deadline_);
@@ -1826,6 +1934,9 @@ private:
         app_.cancel_timer(deadline_);
         app_.cancel_timer(review_timer_);
         review_timer_ = 0;
+        pin_deadline_.reset();
+        leave_pins_ = false;
+        if (pin_prompt_ && pin_prompt_->is_visible()) pin_prompt_->hide();
         placement_deadline_.reset();
         if (placement_prompt_ && placement_prompt_->is_visible()) placement_prompt_->hide();
         wm_.resume_placements();
@@ -1954,11 +2065,16 @@ private:
     std::vector<PinIntent> pin_edits_;
     std::optional<PinIntent> last_pin_;
     bool pins_pending_{};
+    bool pin_conflict_{}, leave_pins_{};
+    ProfileSave pin_result_{ProfileSave::Saved};
+    std::optional<std::chrono::steady_clock::time_point> pin_deadline_;
     int pin_delay_{1};
     std::chrono::steady_clock::time_point pin_retry_{};
     std::vector<std::string> recent_launches_, early_shortcuts_;
     SessionMenu session_;
     LogoutWindow remaining_;
+    std::unique_ptr<SzpontUI::Window> pin_prompt_;
+    std::shared_ptr<DialogPanel> pin_dialog_;
     std::unique_ptr<SzpontUI::Window> placement_prompt_;
     std::shared_ptr<PlacementExitDialog> placement_dialog_;
     std::unique_ptr<SzpontUI::Window> install_prompt_;
