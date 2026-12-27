@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 /* Match the VFS path and component limits before any syscall can truncate. */
@@ -25,20 +26,24 @@ struct Entry {
     struct stat st;
     Version original, copy, folder, dest;
     mode_t dest_mode;
+    uint64_t reclaim_blocks;
+    bool reclaim_inode;
     bool skip, started, published, removed, completed, uncertain, is_backup;
     Entry *backup;
     Binding input, output;
     Entry *parent, *child, *next, *previous, *owner;
+    Entry *space_next, *link_next, *stage_root;
 };
 
 typedef struct {
     Entry root;
     Path source, target; /* Resolved parents, without following leaf links. */
+    bool invalid;
 } Operation;
 
 static struct {
     const char *name;
-    bool move, recursive, preserve, backup, numbered;
+    bool move, recursive, preserve, backup, numbered, dry_run;
     enum { SPARSE_AUTO, SPARSE_ALWAYS, SPARSE_NEVER } sparse;
     const Entry *failed;
     char policy;
@@ -256,15 +261,23 @@ static int fill_gap(Entry *e, int out, off_t start, off_t end, bool *sparse) {
     return 0;
 }
 
-static int copy_stream(Entry *e, int in, int out, bool *skipped) {
+static size_t sparse_probe(const Entry *e) {
+    if (opt.sparse == SPARSE_NEVER) return 0;
+    if (opt.sparse == SPARSE_ALWAYS || e->st.st_blocks < (uint64_t)e->st.st_size / 512) return 1024;
+    return e->st.st_size >= (off_t)sizeof(zeros) ? sizeof(zeros) : 0;
+}
+
+/* With no output descriptor, measure the union of destination blocks touched
+ * by data runs. A zero probe may occupy only part of a filesystem block. */
+static int copy_stream(Entry *e, int in, int out, bool *skipped, uint64_t unit, uint64_t *blocks) {
     char buffer[32768];
     off_t size = e->st.st_size, written = 0;
     if (size < 0) return EIO;
     /* Probe at the smallest Ext2 block size for known sparse files and
      * --sparse=always. Even dense sources may contain whole zero pages. */
-    bool fine = opt.sparse == SPARSE_ALWAYS || e->st.st_blocks < (uint64_t)size / 512;
-    size_t block = fine ? 1024 : sizeof(zeros);
-    bool sparse = opt.sparse != SPARSE_NEVER && (fine || size >= (off_t)block);
+    size_t block = sparse_probe(e);
+    bool sparse = block != 0;
+    uint64_t counted = 0;
     for (off_t pos = 0; pos < size;) {
         size_t count = size - pos < (off_t)sizeof(buffer) ? (size_t)(size - pos) : sizeof(buffer);
         /* Keep probes aligned even when the source returns short reads. */
@@ -288,6 +301,13 @@ static int copy_stream(Entry *e, int in, int out, bool *skipped) {
                 continue;
             }
             off_t start = pos + (off_t)data;
+            if (out < 0) {
+                uint64_t first = (uint64_t)start / unit;
+                uint64_t end = ((uint64_t)pos + i - 1) / unit + 1;
+                *blocks += end - (first > counted ? first : counted);
+                counted = end;
+                continue;
+            }
             if (written < start) {
                 int error = fill_gap(e, out, written, start, &sparse);
                 if (error) return error;
@@ -301,7 +321,7 @@ static int copy_stream(Entry *e, int in, int out, bool *skipped) {
     }
     ssize_t extra = RETRY(read(in, buffer, 1));
     if (extra) return extra < 0 ? errno : EAGAIN;
-    if (written == size) return 0;
+    if (out < 0 || written == size) return 0;
     *skipped = true;
     return fill_gap(e, out, written, size, &sparse);
 }
@@ -320,7 +340,7 @@ static int copy_bytes(Entry *e) {
         error = EAGAIN;
     }
     bool skipped = false;
-    if (!error) error = copy_stream(e, in, out, &skipped);
+    if (!error) error = copy_stream(e, in, out, &skipped, 0, NULL);
     if (!error && (skipped || opt.move || e->is_backup)) error = compare_bytes(in, out, e->st.st_size);
     if (!error) error = verify(NULL, in, e->original);
     error = finish(in, error);
@@ -439,7 +459,7 @@ static int erase(Entry *last, Entry *source) {
 
 static int confirm(const char *path, bool *accept) {
     *accept = opt.policy != 'n';
-    if (opt.policy != 'i') return 0;
+    if (opt.policy != 'i' || opt.dry_run) return 0;
     fprintf(stderr, "%s: overwrite '%s'? [y/N] ", opt.name, path);
     fflush(stderr);
     *accept = false;
@@ -597,6 +617,8 @@ static int recheck(Entry *e) {
     return errno == ENOENT ? 0 : errno;
 }
 
+static int capacity(Operation *plan, int count, Entry *fallback);
+
 static int execute_entry(Entry *e) {
     int error = recheck(e);
     if (error) return error;
@@ -618,6 +640,7 @@ static int execute_entry(Entry *e) {
         }
         /* A driver may still decline a same-volume rename. */
         error = snapshot(e, e->dest, parent);
+        if (!error) error = capacity(NULL, 0, e);
     }
     if (!error && S_ISDIR(e->st.st_mode) && e->dest.filesystem) return finish(fd, merge(e, e->dest));
     Entry *last = NULL;
@@ -701,6 +724,7 @@ static int check_paths(Operation *plan, int i) {
     Operation *a = &plan[i];
     for (int j = 0; j <= i; ++j) {
         Operation *b = &plan[j];
+        if (b->invalid) continue;
         if (i != j) {
             if (overlaps(a->target, b->target) || overlaps(a->root.dst, b->root.dst))
                 return conflict(a->root.dst, b->root.dst);
@@ -744,6 +768,10 @@ static int prepare(Entry *e, Entry *tree, Binding **index) {
             struct stat st;
             if (RETRY(lstat(e->dst, &st))) return errno;
             e->dest_mode = st.st_mode;
+            if (S_ISREG(st.st_mode) && st.st_nlink == 1 && e->dest.filesystem == e->folder.filesystem) {
+                e->reclaim_inode = true;
+                e->reclaim_blocks = st.st_blocks;
+            }
             if (directory != S_ISDIR(st.st_mode)) return directory ? ENOTDIR : EISDIR;
             error = bind_name(index, &e->output, &e->dest, e->dst, NULL);
             if (error) return error;
@@ -864,6 +892,209 @@ static int validate_plan(Entry *e) {
     return error;
 }
 
+typedef struct Volume Volume;
+struct Volume {
+    Version folder;
+    Path path;
+    struct statvfs stats;
+    bool dense;
+    uint64_t unit, logical;
+    Entry *first, *last;
+    Volume *next;
+};
+
+static uint64_t add_size(uint64_t a, uint64_t b) {
+    return b > UINT64_MAX - a ? UINT64_MAX : a + b;
+}
+
+static uint64_t bytes(uint64_t blocks, uint64_t unit) {
+    return blocks > UINT64_MAX / unit ? UINT64_MAX : blocks * unit;
+}
+
+static uint64_t rounded(uint64_t n, uint64_t unit) {
+    return bytes(n / unit + (n % unit != 0), unit);
+}
+
+/* The version filesystem identifies the live mount, even for aliases and
+ * filesystems with a zero or cloned on-disk UUID. Probe one bound fd per pool. */
+static int volume_for(Volume **list, Version folder, const char *path, Volume **result) {
+    for (Volume *v = *list; v; v = v->next) {
+        if (v->folder.filesystem == folder.filesystem) { *result = v; return 0; }
+    }
+    int fd = RETRY(open(path, O_RDONLY | O_DIRECTORY));
+    if (fd < 0) return errno;
+    Version now;
+    if (RETRY(fversion(fd, &now))) return finish(fd, errno);
+    if (!identical(now, folder)) return finish(fd, EAGAIN);
+    Volume *v = calloc(1, sizeof(*v));
+    if (!v) return finish(fd, ENOMEM);
+    v->folder = folder;
+    strcpy(v->path, path);
+    v->next = *list;
+    *result = *list = v;
+    if (RETRY(fstatvfs(fd, &v->stats))) {
+        if (errno != ENOSYS && errno != ENOTSUP) return finish(fd, errno);
+        v->stats = (struct statvfs){0};
+    }
+    v->unit = v->stats.f_frsize ? v->stats.f_frsize : v->stats.f_bsize;
+    if (!v->unit) { v->stats.f_blocks = 0; v->unit = 1; }
+    /* Native tmpfs charges all pages through EOF, even after ftruncate. */
+    struct statfs fs;
+    v->dense = !RETRY(fstatfs(fd, &fs)) && fs.f_type == 0x01021994;
+    return finish(fd, 0);
+}
+
+/* link() reuse is local to one stage() chain, never across merge children
+ * or independent backups. A driver declining link may still need more. */
+static int queue_space(Volume *v, Entry *e, Entry *root, Entry **links) {
+    if (S_ISREG(e->st.st_mode) && root) {
+        if (e->st.st_size < 0) { opt.failed = e; return EIO; }
+        if (e->st.st_nlink > 1) {
+            Entry **head = &links[e->original.inode % BUCKETS];
+            for (Entry *p = *head; p; p = p->link_next)
+                if (p->stage_root == root && identical(p->original, e->original)) return 0;
+            e->link_next = *head;
+            *head = e;
+        }
+        v->logical = add_size(v->logical, rounded(e->st.st_size, v->unit));
+    }
+    e->stage_root = root; /* NULL denotes a direct rename. */
+    e->space_next = NULL;
+    if (v->last) v->last->space_next = e;
+    else v->first = e;
+    v->last = e;
+    for (Entry *c = e->child; root && c; c = c->next) {
+        int error = queue_space(v, c, root, links);
+        if (error) return error;
+    }
+    return 0;
+}
+
+static int plan_space(Volume **list, Entry *e, Entry **links, bool fallback) {
+    opt.failed = e;
+    bool merge_dir = !opt.move && e->dest.filesystem && S_ISDIR(e->st.st_mode);
+    bool rename = opt.move && !fallback && e->folder.filesystem == e->original.filesystem;
+    Path path;
+    strcpy(path, e->dst);
+    if (!merge_dir) parent_path(path);
+    Volume *v = NULL;
+    int error = volume_for(list, merge_dir ? e->dest : e->folder, path, &v);
+    if (error) return error;
+    if (opt.dry_run) {
+        const char *action = e->skip ? "skip" : merge_dir ? "merge" : rename ? "rename" :
+                             opt.move ? "copy then remove" : "copy";
+        printf("%s: %s '%s' -> '%s' (volume %lu)%s\n", opt.name, action, e->src, e->dst,
+               (unsigned long)v->folder.filesystem, !e->dest.filesystem || merge_dir ? "" :
+               e->skip ? " [exists]" : opt.policy == 'i' ? " [overwrite if confirmed]" : " [replace]");
+        if (e->backup) printf("  backup '%s' -> '%s'\n", e->dst, e->backup->dst);
+    }
+    if (e->skip) return 0;
+    if (merge_dir) {
+        for (Entry *c = e->child; c; c = c->next) {
+            error = plan_space(list, c, links, false);
+            if (error) return error;
+        }
+        return 0;
+    }
+    if (e->backup && !e->backup->completed) {
+        error = queue_space(v, e->backup, e->backup, links);
+        if (error) return error;
+    }
+    return queue_space(v, e, rename ? NULL : e, links);
+}
+
+static int measure_file(Volume *v, Entry *e, bool probe, uint64_t *minimum, uint64_t *estimate) {
+    uint64_t size = rounded(e->st.st_size, v->unit);
+    if (v->dense || !sparse_probe(e)) {
+        *minimum = *estimate = size;
+        return 0;
+    }
+    uint64_t allocated = rounded(bytes(e->st.st_blocks, 512), v->unit);
+    *estimate = allocated < size ? allocated : size;
+    if (!probe || !allocated) return 0;
+    int fd = RETRY(open(e->src, O_RDONLY | O_NOFOLLOW));
+    if (fd < 0) return errno;
+    uint64_t blocks = 0;
+    int error = verify(NULL, fd, e->original);
+    if (!error) error = copy_stream(e, fd, -1, NULL, v->unit, &blocks);
+    if (!error) error = verify(NULL, fd, e->original);
+    *minimum = *estimate = bytes(blocks, v->unit);
+    return finish(fd, error);
+}
+
+static void update_peak(uint64_t *peak, uint64_t total, uint64_t released) {
+    if (total > released && total - released > *peak) *peak = total - released;
+}
+
+static int check_volume(Volume *v) {
+    struct statvfs *s = &v->stats;
+    uint64_t available = bytes(s->f_bavail, v->unit), free_bytes = bytes(s->f_bfree, v->unit);
+    bool probe = (s->f_blocks && v->logical > available) || (opt.dry_run && opt.sparse == SPARSE_ALWAYS);
+    TransferPeak total = {0}, peak = {0};
+    uint64_t released = 0, removed = 0;
+    for (Entry *e = v->first; e; e = e->space_next) {
+        if (e->stage_root) {
+            uint64_t minimum = 0, estimate = v->dense && S_ISDIR(e->st.st_mode) ? 0 : v->unit;
+            if (S_ISREG(e->st.st_mode)) {
+                int error = measure_file(v, e, probe, &minimum, &estimate);
+                if (error) { opt.failed = e; return error; }
+            }
+            total.minimum_bytes = add_size(total.minimum_bytes, minimum);
+            total.estimated_bytes = add_size(total.estimated_bytes, estimate);
+            ++total.inodes;
+            update_peak(&peak.minimum_bytes, total.minimum_bytes, released);
+            update_peak(&peak.estimated_bytes, total.estimated_bytes, released);
+            update_peak(&peak.inodes, total.inodes, removed);
+        }
+        /* Old bytes are already absent from bavail. Credit a last link only
+         * AFTER the temporary file and its backup coexist with the old name.
+         * Open descriptors can delay reclamation, so this is optimistic. */
+        if (e->reclaim_inode) {
+            released = add_size(released, bytes(e->reclaim_blocks, 512));
+            ++removed;
+        }
+    }
+    /* Reserve eligibility depends on mount-specific uid/gid settings. */
+    bool shortage = (s->f_blocks && peak.minimum_bytes > free_bytes) ||
+                    (s->f_files && peak.inodes > s->f_ffree);
+    bool risk = s->f_blocks && peak.estimated_bytes > available;
+    if (opt.dry_run || shortage || risk) {
+        FILE *out = opt.dry_run ? stdout : stderr;
+        fprintf(out, "%s: volume %lu '%s': minimum %lu bytes, estimated peak %lu bytes, available ",
+                opt.name, (unsigned long)v->folder.filesystem, v->path, peak.minimum_bytes, peak.estimated_bytes);
+        if (s->f_blocks) fprintf(out, "%lu bytes", available);
+        else fprintf(out, "unknown");
+        fprintf(out, "; inodes %lu, available ", peak.inodes);
+        if (s->f_files) fprintf(out, "%lu", s->f_favail);
+        else fprintf(out, "unknown");
+        fprintf(out, "%s\n", shortage ? "; no space left on device" : risk ? "; warning: estimated shortage" : "");
+    }
+    return shortage ? ENOSPC : 0;
+}
+
+static int capacity(Operation *plan, int count, Entry *fallback) {
+    Volume *list = NULL;
+    Entry *links[BUCKETS] = {0};
+    int error = 0;
+    if (fallback) error = plan_space(&list, fallback, links, true);
+    for (int i = 0; !error && i < count; ++i)
+        if (!plan[i].invalid) error = plan_space(&list, &plan[i].root, links, false);
+    if (!error) {
+        for (Volume *v = list; v; v = v->next) {
+            int rc = check_volume(v);
+            if (rc == ENOSPC && !error) { opt.failed = v->first; error = rc; }
+            if (rc && rc != ENOSPC) { error = rc; break; }
+        }
+    }
+    while (list) {
+        Volume *next = list->next;
+        free(list);
+        list = next;
+    }
+    if (!error) opt.failed = NULL;
+    return error;
+}
+
 static const char *reason(int error) {
     switch (error) {
     case EAGAIN: return "file or directory changed during transfer";
@@ -908,13 +1139,14 @@ static void report(const Entry *e) {
 int file_transfer(int argc, char **argv, bool move) {
     opt.policy = 0;
     opt.sparse = SPARSE_AUTO;
-    opt.backup = opt.numbered = false;
+    opt.backup = opt.numbered = opt.dry_run = false;
     opt.failed = NULL;
     opt.name = move ? "mv" : "cp";
     opt.move = opt.recursive = opt.preserve = move;
     int first = 1;
     for (; first < argc && argv[first][0] == '-' && argv[first][1]; ++first) {
         if (!strcmp(argv[first], "--")) { ++first; break; }
+        if (!strcmp(argv[first], "--dry-run")) { opt.dry_run = true; continue; }
         if (!move && !strncmp(argv[first], "--sparse=", 9)) {
             const char *mode = argv[first] + 9;
             if (!strcmp(mode, "auto")) opt.sparse = SPARSE_AUTO;
@@ -959,29 +1191,40 @@ int file_transfer(int argc, char **argv, bool move) {
         return 1;
     }
     Binding *index[BUCKETS] = {0};
-    int i;
-    for (i = 0; i < count; ++i) {
-        error = operand(&plan[i], argv[first + i], dst, into, base);
-        if (!error) error = check_paths(plan, i);
-        if (error) goto rejected;
+    bool conflicts = false;
+    /* Keep phase barriers across operands, including a full recheck after
+     * interactive prompts. Previews can continue with independent operands. */
+    for (enum { PATHS, PREPARE, APPROVE, VALIDATE } phase = PATHS; phase <= VALIDATE; ++phase) {
+        for (int i = 0; i < count; ++i) {
+            if (plan[i].invalid) continue;
+            Entry *e = &plan[i].root;
+            opt.failed = NULL;
+            switch (phase) {
+            case PATHS:
+                error = operand(&plan[i], argv[first + i], dst, into, base);
+                if (!error) error = check_paths(plan, i);
+                break;
+            case PREPARE: error = prepare(e, e, index); break;
+            case APPROVE: error = approve(e, plan, count); break;
+            case VALIDATE: error = validate_plan(e); break;
+            }
+            if (!error) continue;
+            fprintf(stderr, "%s: planning '%s' -> '%s': %s; nothing changed\n", opt.name,
+                    opt.failed ? opt.failed->src : argv[first + i],
+                    opt.failed ? opt.failed->dst : e->dst[0] ? e->dst : target, reason(error));
+            if (!opt.dry_run) goto done;
+            conflicts = plan[i].invalid = true;
+        }
     }
-    for (i = 0; i < count; ++i) {
-        Entry *e = &plan[i].root;
-        error = prepare(e, e, index);
-        if (error) goto rejected;
+    error = capacity(plan, count, NULL);
+    if (error) {
+        fprintf(stderr, "%s: planning '%s' -> '%s': %s; nothing changed\n", opt.name,
+                opt.failed->src, opt.failed->dst, reason(error));
+        goto done;
     }
-    for (i = 0; i < count; ++i) {
-        error = approve(&plan[i].root, plan, count);
-        if (error) goto rejected;
-    }
-    /* Prompts may have blocked indefinitely. Check the entire batch again
-     * before starting, then bind each publication to its planned versions. */
-    for (i = 0; i < count; ++i) {
-        error = validate_plan(&plan[i].root);
-        if (error) goto rejected;
-    }
+    if (opt.dry_run) { error = conflicts ? EINVAL : 0; goto done; }
     opt.failed = NULL;
-    for (i = 0; i < count; ++i) {
+    for (int i = 0; i < count; ++i) {
         error = transfer(&plan[i].root);
         if (!error) continue;
         const Entry *e = opt.failed;
@@ -989,11 +1232,6 @@ int file_transfer(int argc, char **argv, bool move) {
         for (int j = 0; j < count; ++j) report(&plan[j].root);
         break;
     }
-    goto done;
-rejected:
-    fprintf(stderr, "%s: planning '%s' -> '%s': %s; nothing changed\n", opt.name,
-            opt.failed ? opt.failed->src : argv[first + i],
-            opt.failed ? opt.failed->dst : plan[i].root.dst[0] ? plan[i].root.dst : target, reason(error));
 done:
     for (int j = 0; j < count; ++j) {
         release(plan[j].root.child);
@@ -1002,7 +1240,8 @@ done:
     free(plan);
     return error ? 1 : 0;
 usage:
-    fprintf(stderr, "usage: %s [-Rrp] [-i|-f|-n] [-b|--backup=numbered]%s [--] source ... destination\n"
+    fprintf(stderr, "usage: %s [--dry-run] [-Rrp] [-i|-f|-n] [-b|--backup=numbered]%s [--] source ... destination\n"
+                    "  --dry-run previews operations, conflicts and space without writing or prompting.\n"
                     "  -b saves replaced files as name~ or the first free name.~N~;\n"
                     "  --backup=numbered always uses name.~N~. Skipped files have no backup.\n",
             opt.name, move ? "" : " [--sparse=auto|always|never]");
