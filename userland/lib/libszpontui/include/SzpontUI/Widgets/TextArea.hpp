@@ -48,6 +48,10 @@ protected:
     void on_focus_out(Event &) override;
 
 private:
+    struct Match {
+        uint32_t start, end; // Half-open byte range in text_, bounded by max_bytes.
+        bool operator<(size_t position) const { return start < position; }
+    };
     struct Edit {
         size_t position;
         std::string before;
@@ -86,7 +90,7 @@ private:
     Utf8::WordSelection words_;
     uint64_t edit_revision_{0};
     std::string query_;
-    std::vector<uint32_t> matches_;
+    std::vector<Match> matches_;
     size_t scope_start_{0}, scope_end_{0};
     bool match_case_{true}, limited_{false};
 };
