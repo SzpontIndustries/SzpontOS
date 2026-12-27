@@ -96,9 +96,10 @@ public:
     bool begin(bool startup, const std::string &ui, const std::string &defaults) {
         char dir[256];
         if (session_profile_path(getenv("HOME"), dir, 1)) return fail();
-        paths_ = {ui + "/appearance.conf", ui + "/terminal.conf", std::string(dir) + "/session.conf", defaults};
-        const char *paths[] = {paths_[0].c_str(), paths_[1].c_str(), paths_[2].c_str(), paths_[3].c_str()};
-        switch (settings_begin(&journal_, dir, paths, startup)) {
+        auto root = ui.substr(0, ui.rfind('/'));
+        paths_ = {ui + "/appearance.conf", ui + "/terminal.conf", std::string(dir) + "/session.conf", defaults,
+                  root + "/user-dirs.dirs", std::string(dir) + "/.settings.xdg"};
+        switch (settings_begin(&journal_, dir, getenv("HOME"), startup)) {
         case SETTINGS_OK: return true;
         case SETTINGS_ROLLED_BACK: notice = "Interrupted settings save rolled back."; return true;
         case SETTINGS_CONFLICT: notice = "Recovery conflict. Newer settings were kept."; return true;
@@ -109,19 +110,37 @@ public:
         }
     }
 
+    const std::string &path(size_t index) const { return paths_[index]; }
+
+    bool publish(FileSnapshot &file, const std::string &content) {
+        struct Context { SettingsJournal *journal; FileSnapshot *file; } context{this, &file};
+        auto before = [](void *arg, const file_version_t *staged) -> int {
+            auto &ctx = *static_cast<Context *>(arg);
+            ctx.file->published = *staged;
+            return ctx.journal->record(*ctx.file);
+        };
+        return settings_replace_checked(file.path.c_str(), content.data(), content.size(), 0600,
+                                        &file.base, &file.published, before, &context);
+    }
+
     // Called under each publisher's lock after staging and before rename. An
     // interrupted rewrite leaves the preceding complete prefix recoverable.
     bool record(const FileSnapshot &file) {
         auto it = std::find(paths_.begin(), paths_.end(), file.path);
         if (it == paths_.end() || !file.published.filesystem || file.path.size() >= 256) return fail();
         size_t index = it - paths_.begin();
+        if (index != 2 && index != SETTINGS_XDG) {
+            auto parent = file.path.substr(0, file.path.rfind('/'));
+            if (!settings_config_root(getenv("HOME"), parent.c_str(), SETTINGS_EXISTING) ||
+                (index == 3 && file.path != parent + "/szpontos-mimeapps.list")) return fail();
+        }
         if (recorded_ & (1u << index)) return fail();
         recorded_ |= 1u << index;
         if (bytes_.empty()) {
             // On first use .config and szpontos may themselves be new entries.
             std::string config = std::string(getenv("HOME")) + "/.config";
             if (!settings_sync(config.c_str()) || !settings_sync((config + "/szpontos").c_str())) return fail();
-            bytes_ = "SZPSET01";
+            bytes_ = "SZPSET02";
             put(bytes_, geteuid());
         }
         size_t offset = bytes_.size();

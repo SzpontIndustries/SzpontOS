@@ -124,11 +124,36 @@ std::string unquote(std::string s) {
     return s;
 }
 
-enum ConfigFile { HostFile, ResolverFile, ServicesFile, LoginFile, FileCount };
-enum ConfigField { Host, Primary, Secondary, Network, Httpd, Sshd, Title, Username, AllowRoot, FieldCount };
+enum ConfigFile { HostFile, ResolverFile, ServicesFile, LoginFile, DirsFile, FileCount };
+enum ConfigField { Host, Primary, Secondary, Network, Httpd, Sshd, Title, Username, AllowRoot,
+                   DocumentsDir, DownloadDir, PicturesDir, FieldCount };
 constexpr const char *config_paths[] = {"/etc/hostname", "/etc/resolv.conf", "/etc/rc.conf", "/etc/szpontlogin.conf"};
 constexpr const char *field_names[] = {"hostname", "Primary DNS", "Secondary DNS", "network_enable",
-                                       "httpd_enable", "sshd_enable", "title", "default_user", "allow_root"};
+                                       "httpd_enable", "sshd_enable", "title", "default_user", "allow_root",
+                                       "Documents", "Downloads", "Pictures"};
+constexpr const char *dir_names[] = {"DOCUMENTS", "DOWNLOAD", "PICTURES"};
+std::string dir_key(int key) { return std::string("XDG_") + dir_names[key - DocumentsDir] + "_DIR"; }
+
+std::string dir_value(std::string value) {
+    if (value.rfind("${HOME}/", 0) == 0 || value == "${HOME}") value.replace(0, 7, "$HOME");
+    if (!value.empty() && value.front() != '/' && value.front() != '$') value.insert(0, "$HOME/");
+    return value;
+}
+
+std::array<std::string, 3> dir_defaults() {
+    std::array<std::string, 3> result{"$HOME/Documents", "$HOME/Downloads", "$HOME/Pictures"};
+    std::vector<std::string> lines;
+    if (read_file_lines("/etc/xdg/user-dirs.defaults", lines)) {
+        for (const auto &line : lines) {
+            auto eq = line.find('=');
+            if (eq == line.npos) continue;
+            auto value = unquote(line.substr(eq + 1));
+            for (size_t i = 0; i < result.size(); ++i)
+                if (!value.empty() && trim(line.substr(0, eq)) == dir_names[i]) result[i] = dir_value(value);
+        }
+    }
+    return result;
+}
 constexpr const char *fallbacks[] = {"szpontos", "", "", "true", "true", "true", "Welcome to SzpontOS", "szpont", "true"};
 using FieldValue = std::optional<std::string>;
 struct ConfigBase {
@@ -137,6 +162,7 @@ struct ConfigBase {
     std::array<FieldValue, FieldCount> values{};
 
     std::string displayed(int key) const {
+        if (key >= DocumentsDir) return values[key].value_or("");
         // Unknown boolean spellings display as off, but keep their raw value
         // for conflict detection and never rewrite them on unrelated edits.
         if ((key >= Network && key <= Sshd) || key == AllowRoot)
@@ -157,6 +183,10 @@ struct ConfigDocument : ConfigBase {
         version = id;
         readable = text.find('\0') == std::string::npos;
         if (!readable) return;
+        if (file == DirsFile) {
+            auto defaults = dir_defaults();
+            for (int key = DocumentsDir; key < FieldCount; ++key) values[key] = defaults[key - DocumentsDir];
+        }
         bool general = true;
         int resolver = Primary;
         login_insert = text.size();
@@ -164,6 +194,27 @@ struct ConfigDocument : ConfigBase {
             size_t nl = text.find('\n', pos);
             next = nl == std::string::npos ? text.size() : nl + 1;
             auto line = text.substr(pos, nl - pos);
+            if (file == DirsFile) {
+                auto eq = line.find('=');
+                if (eq == line.npos) continue;
+                auto name = trim(line.substr(0, eq));
+                for (int key = DocumentsDir; key < FieldCount; ++key) {
+                    if (name != dir_key(key)) continue;
+                    auto begin = line.find_first_not_of(" \t\r", eq + 1);
+                    if (begin == line.npos) begin = eq + 1;
+                    auto end = line.find_last_not_of(" \t\r") + 1;
+                    if (line[begin] == '"') {
+                        auto quote = line.find('"', begin + 1);
+                        if (quote != line.npos) {
+                            auto rest = line.find_first_not_of(" \t\r", quote + 1);
+                            if (rest == line.npos || line[rest] == '#') end = quote + 1;
+                        }
+                    } else end = std::min(end, line.find('#', begin));
+                    values[key] = dir_value(unquote(line.substr(begin, end - begin)));
+                    spans[key] = {pos + begin, pos + end, pos + end};
+                }
+                continue;
+            }
             auto comment = line.find_first_of(file == ServicesFile || file == HostFile ? "#" : "#;");
             // A literal punctuation mark in a greeter title is not a comment.
             while (file == LoginFile && comment != std::string::npos && comment &&
@@ -213,6 +264,14 @@ struct ConfigDocument : ConfigBase {
         std::map<size_t, std::pair<size_t, std::string>> replacements;
         for (const auto &[key, draft] : edits) {
             auto value = file == ServicesFile ? std::string(draft == "true" ? "\"YES\"" : "\"NO\"") : draft;
+            if (file == DirsFile) {
+                value = "\"" + draft + "\"";
+                auto span = spans[key];
+                if (!span.end) { added += dir_key(key) + "=" + value + "\n"; continue; }
+                // Both readers expect the closing quote at end of line.
+                auto tail = trim(text.substr(span.end, text.find('\n', span.end) - span.end));
+                if (!tail.empty()) value += "\n";
+            }
             if (values[key]) {
                 auto span = spans[key];
                 auto begin = file == ResolverFile && value.empty() ? span.directive : span.begin;
@@ -240,6 +299,19 @@ bool valid_config_field(int key, const std::string &value) {
         return value.empty() || (value.size() <= 15 && inet_pton(AF_INET, value.c_str(), &address) == 1);
     }
     if (value.empty()) return false;
+    if (key >= DocumentsDir) {
+        std::string path = value;
+        if (path.rfind("${HOME}/", 0) == 0) path.replace(0, 7, "$HOME");
+        if (path.rfind("$HOME/", 0) == 0) {
+            std::string home = getenv("HOME");
+            path.replace(0, 5, home == "/" ? "" : home);
+        }
+        if (path.front() != '/' || path.size() >= 256 || path.size() == 1 ||
+            path.find_first_of("$`\"\\") != path.npos || path.find("//") != path.npos ||
+            path.find("/.") != path.npos || (path + '/').find("/Trash/") != path.npos) return false;
+        struct stat st{};
+        return !stat(path.c_str(), &st) ? S_ISDIR(st.st_mode) : errno == ENOENT;
+    }
     if (key == Title) return value.size() <= 192 && value.front() != '#' && value.front() != ';' &&
         value.find(" #") == std::string::npos && value.find(" ;") == std::string::npos;
     if (key == Username) return value.size() <= 32 && value.front() != '-' &&
@@ -970,7 +1042,10 @@ private:
 
 class SettingsCenter final : public Widget {
 public:
-    explicit SettingsCenter(Window &win, const char *recovery) : Widget("SettingsCenter"), window_(win) {
+    explicit SettingsCenter(Window &win, const SettingsJournal &startup) : Widget("SettingsCenter"), window_(win) {
+        const char *recovery = startup.notice;
+        dirs_path_ = startup.path(SETTINGS_DIRS);
+        selector_path_ = startup.path(SETTINGS_XDG);
         // Load profiles & desktop defaults
         load_appearance(ThemeManager::instance().read_appearance());
         saved_region_ = session_settings(1);
@@ -1018,7 +1093,9 @@ public:
              " czcionka rozmiar paleta kolory kursor historia karty pasek stanu powłoka odstępy"},
             {Symbol::Desktop, "Startup Apps", "Choose what runs when you sign in to this account",
              "xdg autostart startup apps applications login session hidden"
-             " aplikacje startowe uruchamianie logowanie sesja"}
+             " aplikacje startowe uruchamianie logowanie sesja"},
+            {Symbol::File, "User Folders", "Choose folder locations for this account",
+             "xdg user-dirs documents downloads pictures folders directories dokumenty pobrane obrazy katalogi foldery"}
         };
 
         for (size_t i = 0; i < std::size(tab_defs); ++i) {
@@ -1049,6 +1126,7 @@ public:
         build_apps_tab();
         build_terminal_tab();
         build_startup_tab();
+        build_dirs_tab();
         mode_wait_->set_visible(false);
         add_child(mode_wait_);
         add_child(mode_dialog_);
@@ -1234,7 +1312,7 @@ private:
 
     bool has_changes() const {
         return dirty_ || sys_dirty_ || login_dirty_ || terminal_dirty() || region_dirty_ || display_input_changed() ||
-               !app_drafts_.empty() || !startup_drafts_.empty() || !mode_key_.empty();
+               dirs_dirty() || !app_drafts_.empty() || !startup_drafts_.empty() || !mode_key_.empty();
     }
 
     void preview_terminal() {
@@ -1920,6 +1998,33 @@ private:
         pages_.push_back(page);
     }
 
+    int dirs_tab_{-1};
+    std::array<std::shared_ptr<TextBox>, 3> dir_boxes_;
+    std::string dirs_path_, selector_path_, selector_base_;
+
+    bool dirs_dirty() const {
+        for (int key = DocumentsDir; key < FieldCount; ++key) {
+            const auto &box = dir_boxes_[key - DocumentsDir];
+            if (box && box->text() != config_base_[DirsFile].displayed(key)) return true;
+        }
+        return false;
+    }
+
+    void build_dirs_tab() {
+        dirs_tab_ = static_cast<int>(pages_.size());
+        auto page = std::make_shared<TabPage>("UserFoldersPage");
+        auto card = std::make_shared<SectionCard>("User Folders", "Changing a location does not move existing files.");
+        for (int key = DocumentsDir; key < FieldCount; ++key) {
+            auto &box = dir_boxes_[key - DocumentsDir];
+            box = std::make_shared<TextBox>();
+            box->on_text_changed.connect([this](const std::string &) { mark_dirty(false); });
+            card->add_row(field_names[key], "Absolute path or $HOME/…", box);
+        }
+        page->add_card(card);
+        pages_.push_back(page);
+        reload_configs(DirsFile, DirsFile);
+    }
+
     void build_startup_tab() {
         startup_tab_ = static_cast<int>(pages_.size());
         auto page = std::make_shared<TabPage>("StartupPage");
@@ -2208,6 +2313,13 @@ private:
 
     void reset_defaults() {
         if (pending_mode_ || saving_) return;
+        if (active_tab_ == dirs_tab_) {
+            auto defaults = dir_defaults();
+            for (size_t i = 0; i < defaults.size(); ++i) dir_boxes_[i]->set_text(defaults[i]);
+            mark_dirty(false);
+            set_status(tr("System defaults loaded. Click Apply to save."));
+            return;
+        }
         if (active_tab_ == startup_tab_) {
             if (auto entry = selected_startup()) draft_startup(entry->default_enabled);
             return;
@@ -2297,6 +2409,8 @@ private:
             sync_display_input();
             if (!reload_configs(LoginFile, LoginFile)) return;
             login_dirty_ = false;
+        } else if (active_tab_ == dirs_tab_) {
+            if (!reload_configs(DirsFile, DirsFile)) return;
         } else if (active_tab_ == network_tab_) {
             if (!reload_configs(HostFile, ServicesFile)) return;
             sys_dirty_ = false;
@@ -2358,6 +2472,10 @@ private:
     }
 
     void sync_configs(int first, int last) {
+        if (first == DirsFile) {
+            for (int key = DocumentsDir; key < FieldCount; ++key)
+                dir_boxes_[key - DocumentsDir]->set_text(config_base_[DirsFile].displayed(key));
+        }
         if (first == HostFile) {
             hostname_box_->set_text(config_base_[HostFile].displayed(Host));
             dns1_box_->set_text(config_base_[ResolverFile].displayed(Primary));
@@ -2378,17 +2496,26 @@ private:
     bool reload_configs(int first, int last) {
         auto loaded = config_base_;
         std::string failed;
+        FileSnapshot selector;
+        if (first == DirsFile && !selector.capture(selector_path_, 220)) {
+            set_status(tr("Cannot load ") + selector_path_ + tr(". Retry Revert."), true);
+            return false;
+        }
         for (int file = first; file <= last; ++file) {
             FileSnapshot snap;
             loaded[file] = {};
-            if (snap.capture(config_paths[file])) loaded[file] = ConfigDocument(file, snap.data, snap.base);
-            if (!loaded[file].readable) failed = config_paths[file];
+            std::string path = file == DirsFile ? dirs_path_ : config_paths[file];
+            if ((file != DirsFile || settings_config_root(getenv("HOME"), path.substr(0, path.rfind('/')).c_str(), SETTINGS_OPTIONAL)) &&
+                snap.capture(path, file == DirsFile ? 65536 : SETTINGS_MAX))
+                loaded[file] = ConfigDocument(file, snap.data, snap.base);
+            if (!loaded[file].readable) failed = path;
         }
         if (!failed.empty()) {
             set_status(tr("Cannot load ") + failed + tr(". Retry Revert."), true);
-            if (sys_dirty_ || login_dirty_) return false;
+            if (first == DirsFile || sys_dirty_ || login_dirty_) return false;
         }
         config_base_ = std::move(loaded);
+        if (first == DirsFile) selector_base_ = std::move(selector.data);
         sync_configs(first, last);
         return failed.empty();
     }
@@ -2424,6 +2551,7 @@ private:
             StartupChoices startup_choices;
             std::string visible_mime;
             bool startup_visible;
+            std::string dirs_path, selector_base;
         };
         const Draft draft;
         explicit Transaction(Draft d) : draft(std::move(d)) {}
@@ -2541,13 +2669,15 @@ private:
                     return false;
                 }
                 value = trim(value);
+                if (file == DirsFile) value = dir_value(value);
                 if (value == base.displayed(key)) it = fields.erase(it);
                 else ++it;
             }
             FileSnapshot current;
-            if (!base.readable || !current.capture(config_paths[file])) {
+            std::string path = file == DirsFile ? draft.dirs_path : config_paths[file];
+            if (!base.readable || !current.capture(path, file == DirsFile ? 65536 : SETTINGS_MAX)) {
                 if (fields.empty()) return true;
-                error = tr("Cannot verify ") + config_paths[file] + tr(". Reload with Revert.");
+                error = tr("Cannot verify ") + path + tr(". Reload with Revert.");
                 return false;
             }
             ConfigDocument disk(file, current.data, current.base);
@@ -2561,7 +2691,7 @@ private:
             for (const auto &[key, local] : fields) {
                 const auto &external = disk.values[key];
                 if (external == local || (!external && local.empty())) continue;
-                if (!unchanged && external != base.values[key]) {
+                if ((!unchanged || file == DirsFile) && external != base.values[key]) {
                     auto choice = choices.find(key);
                     if (choice == choices.end() || choice->second.external != external || choice->second.local != local) {
                         config_conflict_ = ConfigConflict{key, local, external};
@@ -2573,21 +2703,38 @@ private:
                 edits[key] = local;
             }
             config_pending_[file] = disk;
-            if (edits.empty()) return true;
+            if (edits.empty()) {
+                if (file == DirsFile) profiles.emplace_back(path, current.base);
+                return true;
+            }
             auto content = disk.render(file, current.data, edits);
-            if (content.size() > 4 * 1024 * 1024) { error = current.path + tr(" is too large."); return false; }
+            if (content.size() > (file == DirsFile ? 65536u : unsigned(SETTINGS_MAX))) {
+                error = current.path + tr(" is too large."); return false;
+            }
             config_pending_[file] = ConfigDocument(file, content, {});
             config_changes_.push_back({file, std::move(current), std::move(content)});
             return true;
         }
 
-        bool save_system_configs(std::string &error, bool preview = false) {
+        bool publish_account_file(FileSnapshot &file, const std::string &content, std::string &error) {
+            if (cancelled || !journal.publish(file, content)) {
+                error = tr("Cannot publish ") + file.path + tr(". Retry Apply.");
+                return false;
+            }
+            profiles.emplace_back(file.path, file.published);
+            undo_.push_back([saved = file] { return saved.restore(); });
+            if (settings_sync(file.path.c_str())) return true;
+            error = tr("Cannot sync ") + file.path;
+            return false;
+        }
+
+        bool save_configs(std::string &error, bool preview = false) {
             config_conflict_.reset();
             config_changes_.clear();
             config_pending_ = draft.config_base_;
-            if (!draft.sys_dirty_ && !draft.login_dirty_) return true;
-            if (geteuid() != 0) { error = tr("Root privileges required to update /etc system files."); return false; }
-            if (!preview) {
+            bool system = draft.sys_dirty_ || draft.login_dirty_;
+            if (system && geteuid() != 0) { error = tr("Root privileges required to update /etc system files."); return false; }
+            if (system && !preview) {
                 system_lock_.fd = open("/etc", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
                 if (system_lock_.fd < 0 || flock(system_lock_.fd, LOCK_EX | LOCK_NB)) {
                     error = tr("Cannot lock /etc. Retry Apply.");
@@ -2597,13 +2744,39 @@ private:
             bool ready = (!draft.sys_dirty_ || (merge_config(HostFile, error) && merge_config(ResolverFile, error) &&
                                                 merge_config(ServicesFile, error))) &&
                          (!draft.login_dirty_ || merge_config(LoginFile, error));
+            if (ready && !draft.dirs_path.empty()) {
+                auto root = draft.dirs_path.substr(0, draft.dirs_path.rfind('/'));
+                if (draft.dirs_path != journal.path(SETTINGS_DIRS) ||
+                    !settings_config_root(getenv("HOME"), root.c_str(), SETTINGS_CREATE)) {
+                    error = tr("Cannot verify ") + draft.dirs_path;
+                    return false;
+                }
+                if (!merge_config(DirsFile, error)) return false;
+                if (!preview) {
+                    FileSnapshot selector;
+                    if (!selector.capture(journal.path(SETTINGS_XDG), 220) ||
+                        (selector.data != draft.selector_base && selector.data != root)) {
+                        error = tr("Cannot verify ") + journal.path(SETTINGS_XDG);
+                        return false;
+                    }
+                    if (selector.data != root && (selector.base.filesystem || root != std::string(getenv("HOME")) + "/.config")) {
+                        if (!publish_account_file(selector, root, error)) return false;
+                    } else profiles.emplace_back(selector.path, selector.base);
+                }
+            }
             if (!ready || preview) {
                 config_changes_.clear();
+                profiles.clear();
                 return ready;
             }
             for (auto &change : config_changes_) {
                 if (cancelled) return false;
                 auto &file = change.before;
+                if (change.file == DirsFile) {
+                    if (!publish_account_file(file, change.content, error)) return false;
+                    config_pending_[DirsFile].version = file.published;
+                    continue;
+                }
                 if (!replace_text(file.path, change.content, file.base.filesystem ? file.original.st_mode & 0777 : 0644,
                                   file.base, file.published)) {
                     error = tr("Cannot publish ") + file.path + tr(". Retry Apply.");
@@ -2756,11 +2929,11 @@ private:
             if (draft.mode.empty()) return true;
             if (!prepare_session()) return false;
             session_lock_.release();
-            return save_system_configs(save_error_, true);
+            return save_configs(save_error_, true);
         }
 
         bool publish() {
-            if (cancelled || !prepare_session() || cancelled || !save_system_configs(save_error_) ||
+            if (cancelled || !prepare_session() || cancelled || !save_configs(save_error_) ||
                 cancelled || !save_apps() || !save_startup(StartupPass::Write)) return false;
             if (cancelled || (draft.terminal && !save_ui_profile(true))) return false;
             if (cancelled || (draft.appearance && !save_ui_profile(false))) return false;
@@ -3089,7 +3262,7 @@ private:
     }
 
     void finish_save(Transaction &tx) {
-        bool regional = region_dirty_;
+        bool regional = region_dirty_ || !tx.draft.dirs_path.empty();
         if (tx.draft.session) {
             saved_region_ = pending_region_ = tx.merged_region_;
             sync_display_input();
@@ -3105,9 +3278,14 @@ private:
             terminal_.load(saved_terminal_);
             preview_terminal();
         }
-        if (sys_dirty_ || login_dirty_) {
+        if (sys_dirty_ || login_dirty_ || !tx.draft.dirs_path.empty()) {
             config_base_ = std::move(tx.config_pending_);
-            sync_configs(HostFile, LoginFile);
+            if (sys_dirty_ || login_dirty_) sync_configs(HostFile, LoginFile);
+            if (!tx.draft.dirs_path.empty()) {
+                auto root = dirs_path_.substr(0, dirs_path_.rfind('/'));
+                if (!selector_base_.empty() || root != std::string(getenv("HOME")) + "/.config") selector_base_ = root;
+                sync_configs(DirsFile, DirsFile);
+            }
             sys_dirty_ = login_dirty_ = false;
         }
         app_drafts_.clear();
@@ -3155,7 +3333,10 @@ private:
             sys_dirty_, login_dirty_, region_dirty_ || display_input_changed(), terminal_dirty(), dirty_,
             saved_region_, pending_region_, terminal_.draft(), saved_terminal_, appearance_draft(), saved_app_,
             {}, app_drafts_, app_base_, startup_entries_, startup_drafts_, startup_choices_,
-            active_tab_ == apps_tab_ ? selected_mime() : std::string{}, active_tab_ == startup_tab_};
+            active_tab_ == apps_tab_ ? selected_mime() : std::string{}, active_tab_ == startup_tab_,
+            dirs_dirty() ? dirs_path_ : std::string{}, selector_base_};
+        for (int key = DocumentsDir; key < FieldCount; ++key)
+            draft.fields[DirsFile][key] = dir_boxes_[key - DocumentsDir]->text();
         if (wallpaper_edited_) draft.wallpaper = wall_preview_->source();
         draft.fields[HostFile] = {{Host, hostname_box_->text()}};
         draft.fields[ResolverFile] = {{Primary, dns1_box_->text()}, {Secondary, dns2_box_->text()}};
@@ -3383,7 +3564,7 @@ int main(int argc, char **argv) {
     }
     auto window = std::make_shared<Window>(Size{ui_px(860), ui_px(600)}, "System Settings");
     window->set_app_id("szpontsettings");
-    auto root = std::make_shared<SettingsCenter>(*window, startup.notice);
+    auto root = std::make_shared<SettingsCenter>(*window, startup);
     startup.release();
     window->set_root_widget(root);
     auto stats_timer = app.set_interval(2000, [root]() { root->refresh_live_stats(); });
