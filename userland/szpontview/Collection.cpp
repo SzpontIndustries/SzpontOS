@@ -1,4 +1,5 @@
 #include "ImageViewerWindow.hpp"
+#include "PortableCollection.hpp"
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <algorithm>
 #include <cerrno>
@@ -1206,6 +1207,7 @@ template<class Byte> int transfer(int fd, Byte *data, size_t length) {
 int ImageViewerWindow::ListExport::save(const std::atomic<uint64_t> &generation) {
     auto cancelled = [&] { return phase == Cancelled || generation != ticket; };
     if (cancelled()) return ECANCELED;
+    if (base && !base->current()) return EAGAIN;
     if (target.conflict()) return EAGAIN;
     const auto &path = target.path;
     if (path.empty() || path.front() != '/' || !target.parent.filesystem) return EINVAL;
@@ -1223,7 +1225,8 @@ int ImageViewerWindow::ListExport::save(const std::atomic<uint64_t> &generation)
     size_t count = 0;
     for (size_t i = 0; i < files.size(); ++i) {
         if (!include[i]) continue;
-        const auto &name = files[i].path;
+        auto name = base ? base->relative(files[i].path) : files[i].path;
+        if (name.empty()) return EINVAL;
         if (++count > max_files || name.size() + 1 > max_bytes - bytes.size()) return E2BIG;
         bytes.append(name).push_back('\0');
     }
@@ -1278,7 +1281,9 @@ int ImageViewerWindow::ListExport::save(const std::atomic<uint64_t> &generation)
             auto state = entry.audit(named);
             if (target.version && same(named.version, *target.version)) return abandon(EACCES);
             if (include[i] && state != Entry::Valid) return abandon(EAGAIN);
+            if (include[i] && base && !base->matches(entry.path, entry.version)) return abandon(EAGAIN);
         }
+        if (base && !base->current()) return abandon(EAGAIN);
     } catch (const std::bad_alloc &) { return abandon(ENOMEM); }
     Phase expected = Reviewing;
     if (cancelled() || !phase.compare_exchange_strong(expected, Publishing)) return abandon(ECANCELED);

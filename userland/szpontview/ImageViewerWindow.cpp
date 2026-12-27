@@ -77,7 +77,8 @@ using namespace SzpontUI;
 
 struct File {
     int fd;
-    explicit File(const std::string &path, int flags = 0) {
+    explicit File(const std::string &path, int flags = 0, const PortableCollection *base = nullptr) {
+        if (base) { fd = base->open_image(path); return; }
         do { fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | flags); }
         while (fd < 0 && errno == EINTR);
     }
@@ -135,7 +136,8 @@ file_version_t ImageViewerWindow::Snapshot::token() const {
 }
 
 bool ImageViewerWindow::Entry::accepts(const Snapshot &named) const {
-    return (!pinned.info.st_mode || pinned.matches(named)) && named.matches_choice(*this);
+    return (!pinned.info.st_mode || pinned.matches(named)) && named.matches_choice(*this) &&
+           (!base || base->matches(path, named.version));
 }
 
 ImageViewerWindow::Entry::State ImageViewerWindow::Entry::audit(Snapshot &named) const {
@@ -553,8 +555,10 @@ struct ImageViewerWindow::Relocation {
 
 struct ImageViewerWindow::Import {
     CollectionInput input;
-    Collection approved;
-    std::vector<Snapshot> pins;
+    std::optional<FilePicker::OpenFile> source;
+    Files approved;
+    std::map<size_t, Entry> verified;
+    std::set<size_t> retryable;
     std::vector<size_t> issues;
     size_t cursor{};
     // Reserve the SVW1 session header and checksum, then account for
@@ -584,6 +588,7 @@ struct ImageViewerWindow::Worker {
             const std::atomic<uint64_t> &generation, uint64_t ticket);
     };
     struct Job {
+        Base probe_base;
         PngSize *measure{};
         std::shared_ptr<Document> document;
         uint64_t generation{}, revision{};
@@ -906,7 +911,13 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     button("Collections", [this] { browse_collections(); });
     button("Repair tree…", [this] { choose_tree(); });
     button("Save list", [this] { stop_slides(); save_collection(false); });
-    button("Export NUL", [this] { choose_list_export(); });
+    button("Import NUL", [this] { choose_list_import(); });
+    button("Export NUL", [this] {
+        stop_slides();
+        if (refresh_blocked() || !worker_available()) return;
+        if (!current_ || current_->detached()) return (void)fail("Export NUL", "Open a disk image first");
+        choose_list_mode(parent_path(current_file_), [this](Base base) { choose_list_export(std::move(base)); });
+    });
     button("Resume", [this] {
         stop_slides();
         if (failed_ && !outstanding_) { retry_recovery(); return; }
@@ -2191,12 +2202,54 @@ struct ImageViewerWindow::TransferWindow : Window {
     }
 };
 
+void ImageViewerWindow::choose_list_mode(const std::string &initial, std::function<void(Base)> proceed) {
+    auto ticket = worker_ticket();
+    confirm_->present("NUL path list", "Portable lists use paths relative to a folder you choose.\nAbsolute lists use the original paths.",
+        "Choose base…", [this, initial, proceed, ticket] {
+            if (!session_current(ticket)) return;
+            picker_ = std::make_shared<FilePicker>("Choose collection base folder", false, initial, this);
+            picker_->choose_directory().connect([this, proceed, ticket](const std::string &path, file_version_t token) {
+                if (!session_current(ticket)) return (void)fail(path, "View changed; choose the list again");
+                auto base = std::make_shared<PortableCollection>();
+                if (!base->pin(path, &token)) return (void)fail(path, PortableCollection::changed);
+                proceed(std::move(base));
+            });
+            picker_->show();
+        }, "Absolute paths", [this, proceed, ticket] { if (session_current(ticket)) proceed({}); });
+}
+
+void ImageViewerWindow::choose_list_import() {
+    stop_slides();
+    if (refresh_blocked() || !worker_available()) return;
+    picker_ = std::make_shared<FilePicker>("Import NUL path list", false, current_file_, this,
+        std::vector<FilePicker::Filter>{{"NUL paths", {".files0"}}});
+    picker_->on_paths.connect([this](const Collection &files) {
+        if (files.size() != 1) return;
+        choose_list_mode(parent_path(files.front().path), [this, source = files.front()](Base base) {
+            auto list = std::make_shared<Import>();
+            list->input.base = std::move(base);
+            list->source = source;
+            if (!current_ && !loading_) return (void)check_import(list);
+            // Keep the current canvas, selection and unsaved edit history intact.
+            auto &windows = result_windows_;
+            windows.erase(std::remove_if(windows.begin(), windows.end(), [](const auto &w) { return !w->is_visible(); }), windows.end());
+            auto viewer = std::make_shared<ImageViewerWindow>();
+            windows.push_back(viewer);
+            viewer->show();
+            viewer->check_import(list);
+        });
+    });
+    picker_->show();
+}
+
 int ImageViewerWindow::ListExport::inspect(const std::atomic<uint64_t> &generation) {
     for (auto &entry : files) {
         if (phase == Cancelled || generation != ticket) return ECANCELED;
         Snapshot named, parent;
         if (!absolute(entry.path) || entry.path.find('\0') != std::string::npos) return ENAMETOOLONG;
         auto state = entry.audit(named);
+        if (base && !base->current()) return EAGAIN;
+        if (base && state == Entry::Valid && !base->matches(entry.path, named.version)) state = Entry::Changed;
         if (state == Entry::Valid) {
             if (!parent.lookup(parent_path(entry.path), true)) state = Entry::Missing;
             else if (has_choice(entry) && !parent.matches_token(entry.parent)) state = Entry::Changed;
@@ -2211,11 +2264,12 @@ int ImageViewerWindow::ListExport::inspect(const std::atomic<uint64_t> &generati
     return 0;
 }
 
-void ImageViewerWindow::choose_list_export() try {
+void ImageViewerWindow::choose_list_export(Base base) try {
     stop_slides();
     if (refresh_blocked() || !worker_available()) return;
     if (!current_ || current_->detached()) return (void)fail("Export NUL", "Open a disk image first");
     auto job = std::make_shared<ListExport>();
+    job->base = std::move(base);
     job->ticket = worker_ticket();
     auto active = image_cursor();
     if (current_->collection) {
@@ -2250,7 +2304,7 @@ void ImageViewerWindow::choose_list_export() try {
             else {
                 job->include[i] = true;
                 ++valid;
-                bytes += job->files[i].path.size() + 1;
+                bytes += (job->base ? job->base->relative(job->files[i].path).size() : job->files[i].path.size()) + 1;
             }
         }
         auto counts = std::to_string(valid) + " valid · " + std::to_string(missing) + " missing · " +
@@ -2264,7 +2318,8 @@ void ImageViewerWindow::choose_list_export() try {
             if (!session_current(job->ticket)) return (void)fail(target.path, "View changed; export cancelled");
             job->target = target;
             confirm_->present(target.version ? "Replace existing list?" : "Export disk paths?",
-                counts + "\n" + target.path, skip ? "Skip & save" : target.version ? "Replace" : "Save",
+                counts + (job->base ? " · Base: " + job->base->root() : "") + "\n" + target.path,
+                skip ? "Skip & save" : target.version ? "Replace" : "Save",
                 [this, job] { write_list(job); });
         });
         ui->close();
@@ -2278,12 +2333,18 @@ void ImageViewerWindow::choose_list_export() try {
         [job, options, active](int error) {
             options->reviewing = false;
             if (!options->is_visible()) return;
-            if (error) return options->hint->set_text(strerror(error));
+            if (error) return options->hint->set_text(error == EAGAIN ? PortableCollection::changed : strerror(error));
             std::vector<ListEntry> items;
             for (size_t i = 0; i < job->files.size(); ++i) {
                 const char *tag = job->states[i] == Entry::Missing ? "[Missing] " :
                                   job->states[i] == Entry::Changed ? "[Changed] " : "[Valid] ";
-                items.push_back({tag + job->files[i].path, {}, {}});
+                auto name = job->files[i].path;
+                if (job->base) {
+                    auto relative = job->base->relative(name);
+                    if (relative.empty()) tag = "[Outside base] ";
+                    else name = std::move(relative);
+                }
+                items.push_back({tag + name, {}, {}});
             }
             options->list->set_entries(std::move(items));
             options->list->set_selected(active);
@@ -2301,7 +2362,8 @@ void ImageViewerWindow::write_list(const std::shared_ptr<ListExport> &job) try {
         writing_list_.reset();
         notice_.clear();
         if (error) return (void)fail(job->target.path, job->phase == ListExport::Published ?
-            "List published; directory sync failed" : error == EAGAIN ? "Source or target changed; review again" :
+            "List published; directory sync failed" : job->base && !job->base->current() ? PortableCollection::changed :
+            error == EAGAIN ? "Source or target changed; review again" :
             error == EACCES ? "Choose a separate writable list file" :
             error == ECANCELED ? "List export cancelled" : strerror(error));
         notice_ = "Exported NUL list: " + job->target.path;
@@ -3481,10 +3543,13 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
     // A replaced selection must stop the collection pass, not silently skip
     // to the next readable image. resolve_conflict checks identity before reload.
     const bool approved = doc.collection && has_choice((*doc.collection)[doc.position]);
+    auto base = doc.collection ? (*doc.collection)[doc.position].base : job.probe_base;
     struct stat st{};
-    if (stat(path.c_str(), &st)) return approved && doc.require_version ? changed() : fail("Cannot read image");
-    if (!S_ISREG(st.st_mode)) return approved ? changed() : fail(S_ISDIR(st.st_mode) ? "Directory, not an image" : "Not a regular file");
-    File file(path);
+    if (!base && stat(path.c_str(), &st)) return approved && doc.require_version ? changed() : fail("Cannot read image");
+    if (base && !base->current()) return fail(PortableCollection::changed);
+    if (!base && !S_ISREG(st.st_mode)) return approved ? changed() : fail(S_ISDIR(st.st_mode) ? "Directory, not an image" : "Not a regular file");
+    File file(path, 0, base.get());
+    if (base && file.fd < 0) return fail(base->current() ? "Missing, inaccessible or linked image" : PortableCollection::changed);
     Snapshot before, after, named;
     Snapshot parent;
     if (!job.thumbnail) {
@@ -3494,7 +3559,7 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
     if (!before.capture(file.fd)) return fail("Cannot read image");
     if (doc.collection && !(*doc.collection)[doc.position].accepts(before)) return changed();
     if (doc.require_version && !before.matches(doc.expected)) return changed();
-    if (st.st_dev != before.info.st_dev || st.st_ino != before.info.st_ino)
+    if (!base && (st.st_dev != before.info.st_dev || st.st_ino != before.info.st_ino))
         return approved ? changed() : fail("File changed before reading");
     if (!S_ISREG(before.info.st_mode)) return fail("Not a regular file");
     if (job.thumbnail) {
@@ -3523,6 +3588,7 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
     }
     auto stable = [&] {
         return after.capture(file.fd) && before.matches(after) && named.lookup(path) && before.matches(named) &&
+               (!job.probe_base || job.probe_base->matches(path, before.version)) &&
                (!doc.collection || (*doc.collection)[doc.position].accepts(named));
     };
     if (!stable()) return changed();
@@ -3615,36 +3681,68 @@ void ImageViewerWindow::Worker::inspect_import(Job &job, Import &list) {
     // Resize requests may replace a render revision. Keep completed probes
     // on the document; only the worker touches these until publication.
     auto &records = list.input.records;
+    const auto &base = list.input.base;
+    if (base && !base->current()) { job.error = PortableCollection::changed; return; }
+    if (list.source) {
+        const auto &source = *list.source;
+        File file(source.path, O_NOFOLLOW);
+        Snapshot before, after, named;
+        if (!before.capture(file.fd) || !S_ISREG(before.info.st_mode) || !before.matches_choice(source)) {
+            job.error = "List changed or unavailable; select it again";
+            return;
+        }
+        list.input.read_from(file.fd);
+        if (!after.capture(file.fd) || !before.matches(after) || !named.lookup(source.path) ||
+            !before.matches(named) || !named.matches_choice(source)) {
+            job.error = "List changed while reading; select it again";
+            return;
+        }
+        list.source.reset();
+    }
     list.approved.reserve(records.size());
-    list.pins.reserve(records.size());
     for (; list.cursor < records.size(); ++list.cursor) {
         if (stale(job)) return;
+        if (base && !base->current()) { job.error = PortableCollection::changed; return; }
         auto &record = records[list.cursor];
+        auto cached = list.verified.find(list.cursor);
+        if (cached != list.verified.end()) {
+            Snapshot named;
+            if (cached->second.audit(named) == Entry::Valid) {
+                list.approved.push_back(cached->second);
+                continue;
+            }
+            record.error = "Previously verified image changed or unavailable";
+        }
         if (record.error.empty()) {
             Job probe;
             probe.generation = job.generation;
             probe.probe = true;
+            probe.probe_base = base;
             probe.document = std::make_shared<Document>();
             auto &doc = *probe.document;
             doc.path = record.path;
-            if (!absolute(doc.path)) record.error = "Cannot resolve path within 4095 bytes";
+            if (base && !base->resolve(record.path, doc.path)) record.error = "Expected a relative path without parent steps";
+            else if (!absolute(doc.path)) record.error = "Cannot resolve path within 4095 bytes";
             else if (!decode(probe)) {
                 if (obsolete(job)) return;
                 record.error = probe.error ? probe.error : "Cannot verify image";
+                list.retryable.insert(list.cursor);
             } else {
                 FilePicker::OpenFile file{doc.path, doc.expected.token(), doc.source_parent};
                 const size_t cost = Import::per_file + doc.path.size();
-                if (!file.parent.inode || !file.version.inode || !doc.expected.matches_choice(file))
+                if (!file.parent.inode || !file.version.inode || !doc.expected.matches_choice(file)) {
                     record.error = "Cannot verify image or parent folder";
-                else if (cost > list.remaining) record.error = "Saved collection exceeds 512 KiB";
+                    list.retryable.insert(list.cursor);
+                } else if (cost > list.remaining) record.error = "Saved collection exceeds 512 KiB";
                 else {
-                    list.approved.push_back(std::move(file));
-                    list.pins.push_back(doc.expected);
+                    list.approved.push_back({std::move(file), doc.expected, base});
+                    list.verified.emplace(list.cursor, list.approved.back());
                     list.remaining -= cost;
                     continue;
                 }
             }
         }
+        if (cached != list.verified.end()) list.retryable.insert(list.cursor);
         list.issues.push_back(list.cursor);
         std::fprintf(stderr, "SzpontView: --files0-from: record %zu: %s\n",
                      list.cursor + 1, record.error.c_str());
@@ -3780,12 +3878,19 @@ void ImageViewerWindow::Worker::render(Job &job) {
 }
 
 bool ImageViewerWindow::open_files0(CollectionInput input) try {
+    auto list = std::make_shared<Import>();
+    list->input = std::move(input);
+    return check_import(std::move(list));
+} catch (const std::bad_alloc &) {
+    return fail("collection", "Not enough memory to check image list");
+}
+
+bool ImageViewerWindow::check_import(std::shared_ptr<Import> list) try {
     if (!worker_available()) return fail("collection", "Image worker unavailable");
     if (closing_ || current_ || loading_) return false;
     auto doc = std::make_shared<Document>();
-    doc->path = "--files0-from";
-    doc->importing = std::make_shared<Import>();
-    doc->importing->input = std::move(input);
+    doc->path = list->source ? list->source->path : "--files0-from";
+    doc->importing = std::move(list);
     ++worker_->generation;
     loading_ = std::move(doc);
     update();
@@ -3796,8 +3901,12 @@ bool ImageViewerWindow::open_files0(CollectionInput input) try {
 
 void ImageViewerWindow::review_import(const std::shared_ptr<Import> &list, size_t issue) {
     if (closing_ || confirm_->is_visible()) return;
+    if (list->input.base && !list->input.base->current()) return (void)fail("collection", PortableCollection::changed);
     auto accept = [this, list, ticket = worker_ticket()] {
-        if (session_current(ticket) && !list->approved.empty()) open_approved(list->approved, &list->pins);
+        if (!session_current(ticket) || list->approved.empty()) return;
+        if (list->input.base && !list->input.base->current()) return (void)fail("collection", PortableCollection::changed);
+        auto files = std::make_shared<Files>(std::move(list->approved));
+        start_open(files->front().path, files, 0, OpenMode::Next, files->size());
     };
     if (list->issues.empty()) return accept();
     const size_t index = list->issues[issue];
@@ -3810,27 +3919,29 @@ void ImageViewerWindow::review_import(const std::shared_ptr<Import> &list, size_
         else label += c;
     }
     std::function<void()> next;
-    if (list->issues.size() > 1) next = [this, list, issue] {
+    bool retry = issue + 1 == list->issues.size() && !list->retryable.empty();
+    if (retry) next = [this, list, ticket = worker_ticket()] {
+        if (!session_current(ticket)) return;
+        for (auto i : list->retryable) list->input.records[i].error.clear();
+        list->retryable.clear();
+        list->approved.clear();
+        list->issues.clear();
+        list->cursor = 0;
+        check_import(list);
+    };
+    else if (list->issues.size() > 1) next = [this, list, issue] {
         review_import(list, (issue + 1) % list->issues.size());
     };
     confirm_->present(std::to_string(list->approved.size()) + " valid · Issue " + std::to_string(issue + 1) +
                       "/" + std::to_string(list->issues.size()),
                       "#" + std::to_string(index + 1) + ": " + record.error + "\n" + label,
-                      list->approved.empty() ? "Close" : "Open valid", accept, "Next issue", next);
+                      list->approved.empty() ? "Close" : "Open valid", accept, retry ? "Retry" : "Next issue", next);
 }
 
-bool ImageViewerWindow::open_approved(const Collection &files) {
-    return open_approved(files, nullptr);
-}
-
-bool ImageViewerWindow::open_approved(const Collection &files, const std::vector<Snapshot> *pins) try {
+bool ImageViewerWindow::open_approved(const Collection &files) try {
     auto selection = std::make_shared<Files>();
     selection->reserve(files.size());
-    for (size_t i = 0; i < files.size(); ++i)
-        selection->push_back({files[i], pins ? (*pins)[i] : Snapshot{}});
-    // Imported records already have full snapshots. Keep even one slot as
-    // a collection and never repin it to the name after the review dialog.
-    if (pins && !files.empty()) return start_open(files.front().path, selection, 0, OpenMode::Next, files.size());
+    for (const auto &file : files) selection->push_back({file, {}});
     return open_selection(selection, OpenMode::Selection);
 } catch (const std::bad_alloc &) {
     return fail(current_file_, "Not enough memory for image collection");

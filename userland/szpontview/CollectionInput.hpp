@@ -1,5 +1,8 @@
 #pragma once
 
+#include "PortableCollection.hpp"
+#include <memory>
+
 #include <cerrno>
 #include <cstring>
 #include <string>
@@ -15,6 +18,7 @@ struct CollectionInput {
         std::string path, error;
     };
     std::vector<Record> records;
+    std::shared_ptr<PortableCollection> base;
 
     // Bound even rejected records. Drain a long name up to its delimiter,
     // never interpreting its suffix as an independent path.

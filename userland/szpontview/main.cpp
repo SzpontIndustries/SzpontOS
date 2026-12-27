@@ -19,32 +19,51 @@ int main(int argc, char *argv[]) {
     std::vector<std::string> documents;
     if (selection.empty()) {
         constexpr std::string_view prefix = "--files0-from=";
+        constexpr std::string_view base_prefix = "--base-directory=";
+        const char *source = nullptr, *base = nullptr;
+        auto usage = [] {
+            std::fprintf(stderr, "Usage: szpontview [--base-directory=DIR] --files0-from=FILE (use - for stdin)\n");
+            return 2;
+        };
         bool literal = false;
         for (int i = 1; i < argc; ++i) {
             std::string_view arg(argv[i]);
             if (!literal && arg == "--") { literal = true; continue; }
             if (!literal && (arg == "--files0-from" || arg.substr(0, prefix.size()) == prefix)) {
-                if (argc != 2 || arg.size() <= prefix.size()) {
-                    std::fprintf(stderr, "Usage: szpontview --files0-from=FILE (use - for stdin)\n");
+                if (source || arg.size() <= prefix.size()) return usage();
+                source = argv[i] + prefix.size();
+            } else if (!literal && (arg == "--base-directory" || arg.substr(0, base_prefix.size()) == base_prefix)) {
+                if (base || arg.size() <= base_prefix.size()) return usage();
+                base = argv[i] + base_prefix.size();
+            } else if (!arg.empty()) documents.emplace_back(arg);
+        }
+        if (source || base) {
+            if (!source || argc != (base ? 3 : 2)) return usage();
+            input.emplace();
+            if (base) {
+                input->base = std::make_shared<PortableCollection>();
+                if (!input->base->pin(base)) {
+                    std::fprintf(stderr, "SzpontView: cannot verify base directory: %s\n", base);
                     return 2;
                 }
-                const char *source = argv[i] + prefix.size();
-                int fd = STDIN_FILENO;
-                if (strcmp(source, "-")) {
-                    do { fd = open(source, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
-                    struct stat st{};
-                    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode)) {
-                        std::fprintf(stderr, "SzpontView: cannot open regular list file: %s\n", source);
-                        if (fd >= 0) close(fd);
-                        return 2;
-                    }
+            }
+            int fd = STDIN_FILENO;
+            if (strcmp(source, "-")) {
+                do { fd = open(source, O_RDONLY | O_CLOEXEC | O_NONBLOCK); } while (fd < 0 && errno == EINTR);
+                struct stat st{};
+                if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode)) {
+                    std::fprintf(stderr, "SzpontView: cannot open regular list file: %s\n", source);
+                    if (fd >= 0) close(fd);
+                    return 2;
                 }
-                // Consume the pipeline before starting X11. Close the reader
-                // also on early termination so a large producer can exit.
-                input.emplace();
-                input->read_from(fd);
-                close(fd);
-            } else if (!arg.empty()) documents.emplace_back(arg);
+            }
+            // Pin before potentially blocking on stdin, and release the pipe before starting X11.
+            input->read_from(fd);
+            close(fd);
+            if (input->base && !input->base->current()) {
+                std::fprintf(stderr, "SzpontView: %s\n", PortableCollection::changed);
+                return 2;
+            }
         }
     }
     Application app(argc, argv);

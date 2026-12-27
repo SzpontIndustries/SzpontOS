@@ -17,6 +17,7 @@
 namespace SzpontView {
 
 struct CollectionInput;
+class PortableCollection;
 
 class ImageViewerWindow : public SzpontUI::Window {
 public:
@@ -68,12 +69,14 @@ private:
     } displayed_, observed_, folder_;
     struct Entry : SzpontUI::FilePicker::OpenFile {
         Snapshot pinned{};
+        std::shared_ptr<PortableCollection> base{};
         bool accepts(const Snapshot &named) const;
         enum State { Valid, Missing, Changed };
         State audit(Snapshot &named) const;
     };
     using Files = std::vector<Entry>;
     struct ListExport {
+        std::shared_ptr<PortableCollection> base;
         Files files;
         std::vector<Entry::State> states;
         std::vector<bool> include;
@@ -89,11 +92,14 @@ private:
         int save(const std::atomic<uint64_t> &generation);
     };
     std::shared_ptr<ListExport> writing_list_;
-    void choose_list_export();
+    using Base = std::shared_ptr<PortableCollection>;
+    void choose_list_mode(const std::string &initial, std::function<void(Base)> proceed);
+    void choose_list_import();
+    void choose_list_export(Base base);
     void write_list(const std::shared_ptr<ListExport> &job);
     struct Import;
     void review_import(const std::shared_ptr<Import> &input, size_t issue = 0);
-    bool open_approved(const Collection &files, const std::vector<Snapshot> *pins);
+    bool check_import(std::shared_ptr<Import> list);
     struct Audit;
     std::unique_ptr<Audit> completed_;
     std::map<int, std::string> watches_;
