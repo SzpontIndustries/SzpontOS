@@ -71,6 +71,7 @@ typedef struct {
     size_t column;
     pty_utf8_t utf8;
     pty_cluster_t cluster;
+    bool after_erase; /* Backspace closed the terminal's retained graphic. */
 } pty_cursor_t;
 
 typedef struct pty_pair {
@@ -119,6 +120,7 @@ typedef struct pty_pair {
 } pty_pair_t;
 
 enum { PTY_DATA, PTY_SUFFIX, PTY_EOL, PTY_EOF };
+enum { PTY_HIDDEN = 255 }; /* Distinguish unechoed data from visible zero-width suffixes. */
 
 static void pty_rebuild_edit(pty_pair_t *pty, size_t count);
 
@@ -220,6 +222,7 @@ static void pty_flush_locked(pty_pair_t *pty, unsigned selector) {
     if (selector != TCIFLUSH) {
         pty->cursor.utf8.remaining = 0;
         pty->cursor.cluster = (pty_cluster_t){0};
+        pty->cursor.after_erase = false;
         pty->s2m_head = pty->s2m_tail = pty->s2m_count = 0;
         pty->flow_count = 0;
         pty_output_changed(pty);
@@ -301,6 +304,7 @@ static void pty_apply_locked(pty_pair_t *pty, termios_t settings, bool flush) {
     if (memcmp(&pty->term, &settings, sizeof(settings))) pty->literal_next = false;
     bool utf8_changed = (pty->term.c_iflag ^ settings.c_iflag) & TTY_IFLAG_IUTF8;
     if (was_canon != canon || utf8_changed) {
+        pty->cursor.after_erase = false;
         pty->cursor.utf8.remaining = 0;
         pty->cursor.cluster = (pty_cluster_t){0};
         pty->pending_width = NULL;
@@ -401,7 +405,9 @@ static unsigned pty_cluster_push(pty_cluster_t *g, uint32_t cp) {
     bool pair = pty_regional(cp) && pty_regional(g->base) && !g->suffix;
     bool joined = g->after_joiner && pty_pictograph(cp);
     bool toned = cp >= 0x1f3fb && cp <= 0x1f3ff && pty_pictograph(g->base);
-    if (!g->width || (width && !pair && !joined && !toned)) {
+    /* Consecutive orphan marks form one invisible edit, never a base for
+     * the next printable character. Marks and Cf have zero libc width. */
+    if (!g->base || (width && !pair && !joined && !toned)) {
         *g = (pty_cluster_t){.base = cp, .width = width};
         return width;
     }
@@ -467,6 +473,7 @@ static void pty_track_byte(pty_pair_t *pty, pty_cursor_t *cursor, uint8_t c) {
     if (u->remaining && (c & 0xc0) == 0x80) {
         bool valid = pty_utf8_append(u, c);
         if (!u->remaining) {
+            cursor->after_erase = false;
             unsigned width = pty_cluster_push(&cursor->cluster, valid ? u->value : 0xfffd);
             cursor->column = cursor->column - 1 + width;
             if (cursor == &pty->cursor && pty->pending_width) {
@@ -481,10 +488,11 @@ static void pty_track_byte(pty_pair_t *pty, pty_cursor_t *cursor, uint8_t c) {
     u->remaining = 0;
     if (c >= 128 && (pty->term.c_iflag & TTY_IFLAG_IUTF8)) {
         *u = pty_utf8_start(c);
-        if (!u->remaining) cursor->cluster = (pty_cluster_t){0};
+        if (!u->remaining) cursor->cluster = (pty_cluster_t){.base = 0xfffd, .width = 1};
         ++cursor->column;
         return;
     }
+    cursor->after_erase = false;
     cursor->cluster = (pty_cluster_t){0};
     if (c == '\r' || (c == '\n' && (pty_post_flags(pty) & TTY_OFLAG_ONLRET))) cursor->column = 0;
     else if (c == '\t') cursor->column += pty_tab_width(cursor->column);
@@ -544,13 +552,14 @@ static void pty_edit_byte(pty_pair_t *pty, size_t slot) {
         if (pty_utf8_append(u, c)) {
             pty_cluster_push(g, u->value);
             if (g->suffix) pty->m2s_kind[pty->edit_lead] = PTY_SUFFIX;
-        } else if (!u->remaining) *g = (pty_cluster_t){0};
+        } else if (!u->remaining) *g = (pty_cluster_t){.base = 0xfffd, .width = 1};
         return;
     }
     if (u->remaining) *g = (pty_cluster_t){0};
     *u = pty_utf8_start(c);
     if (u->remaining) pty->edit_lead = slot;
     else if (c >= ' ' && c < 127) pty_cluster_push(g, c);
+    else if (c >= 128) *g = (pty_cluster_t){.base = 0xfffd, .width = 1};
     else *g = (pty_cluster_t){0};
 }
 
@@ -567,6 +576,52 @@ static size_t pty_cluster_size(const pty_pair_t *pty, size_t head, size_t left) 
         if (pty->m2s_kind[pty_back(head, n)] != PTY_SUFFIX) break;
     }
     return n;
+}
+
+/* Size and emit the same visual operation, using the cells charged when
+ * the bytes were echoed, even across ECHO, TAB3 and IUTF8 changes. */
+static size_t pty_clear_echo(pty_pair_t *pty, size_t count, bool emit) {
+    size_t length = 0;
+    for (size_t i = 1; i <= count; ++i) {
+        size_t slot = pty_back(pty->m2s_head, i);
+        unsigned width = pty->echo_width[slot];
+        if (width == PTY_HIDDEN) continue;
+        bool tab = pty->m2s_buf[slot] == '\t';
+        length += width * (tab ? 1 : 3);
+        if (!emit) continue;
+        for (unsigned j = 0; j < width; ++j) {
+            pty_output_byte(pty, '\b');
+            if (!tab) {
+                pty_output_byte(pty, ' ');
+                pty_output_byte(pty, '\b');
+            }
+        }
+    }
+    return length;
+}
+
+/* After erasing an intervening graphic, Szponterm cannot attach a suffix
+ * to the exposed base. On the final continuation, redraw just that cluster
+ * (including the provisional replacement), never a hidden input byte.
+ * The replay consists solely of graphic bytes, so its byte cost is exact. */
+static size_t pty_resume_echo(const pty_pair_t *pty, uint8_t c) {
+    if (!pty->cursor.after_erase || pty->edit_utf8.remaining != 1 || (c & 0xc0) != 0x80)
+        return 0;
+    pty_utf8_t u = pty->edit_utf8;
+    if (!pty_utf8_append(&u, c)) return 0;
+    size_t prefix = (pty->m2s_head + PTY_BUFFER_SIZE - pty->edit_lead) % PTY_BUFFER_SIZE;
+    size_t count = prefix;
+    pty_cluster_t g = pty->edit_cluster;
+    pty_cluster_push(&g, u.value);
+    if (g.suffix) {
+        size_t left = pty->m2s_count - pty->m2s_ready - prefix;
+        count += pty_cluster_size(pty, pty->edit_lead, left);
+    } else if (pty->cursor.utf8.remaining) {
+        return 0; /* An ordinary new base is already being echoed. */
+    }
+    for (size_t i = 1; i <= count; ++i)
+        if (pty->echo_width[pty_back(pty->m2s_head, i)] == PTY_HIDDEN) return 0;
+    return count;
 }
 
 static bool pty_erase(pty_pair_t *pty, uint8_t c, bool word, bool kill) {
@@ -594,21 +649,11 @@ static bool pty_erase(pty_pair_t *pty, uint8_t c, bool word, bool kill) {
 
     size_t removed = pty->m2s_count - pty->m2s_ready - left;
     if (visual) {
-        /* Sum the original echoes even if IUTF8 or ECHO changed mid-line. */
-        for (size_t i = 1; i <= removed; ++i) {
-            size_t slot = pty_back(pty->m2s_head, i);
-            length += pty->echo_width[slot] * (pty->m2s_buf[slot] == '\t' ? 1 : 3);
-        }
+        length = pty_clear_echo(pty, removed, false);
         if (!pty_echo_fits(pty, length)) return false;
-        for (size_t i = 1; i <= removed; ++i) {
-            size_t slot = pty_back(pty->m2s_head, i);
-            for (unsigned i = 0; i < pty->echo_width[slot]; ++i) {
-                pty_output_byte(pty, '\b');
-                if (pty->m2s_buf[slot] != '\t') {
-                    pty_output_byte(pty, ' ');
-                    pty_output_byte(pty, '\b');
-                }
-            }
+        if (length) {
+            pty_clear_echo(pty, removed, true);
+            pty->cursor.after_erase = left != 0;
         }
     } else if (echo) {
         bool newline = kill && (flags & TTY_LFLAG_ECHOK);
@@ -625,7 +670,11 @@ static bool pty_erase(pty_pair_t *pty, uint8_t c, bool word, bool kill) {
     }
     pty->m2s_head = head;
     pty->m2s_count = pty->m2s_ready + left;
-    pty_rebuild_edit(pty, pty_cluster_size(pty, head, left));
+    size_t tail = pty_cluster_size(pty, head, left);
+    pty_rebuild_edit(pty, tail);
+    /* An interrupted scalar can now be completed against its original base. */
+    if (pty->edit_utf8.remaining && tail < left)
+        pty_rebuild_edit(pty, tail + pty_cluster_size(pty, pty_back(head, tail), left - tail));
     return true;
 }
 
@@ -680,12 +729,21 @@ static bool pty_input(pty_pair_t *pty, uint8_t c) {
         bool show = !eof && (echo || (newline && (flags & TTY_LFLAG_ECHONL)));
         bool echo_nl = newline || (!canon && c == '\n');
         pty_cursor_t preview = pty->cursor;
-        if (show && !pty_echo_fits(pty, pty_echo(pty, c, echo_nl, &preview))) return false;
+        if (show) {
+            size_t replay = canon && !eol ? pty_resume_echo(pty, c) : 0;
+            size_t length = pty_echo(pty, c, echo_nl, &preview);
+            if (replay) length += pty_clear_echo(pty, replay, false) + replay;
+            if (!pty_echo_fits(pty, length)) return false;
+            if (replay) {
+                pty_clear_echo(pty, replay, true);
+                for (size_t i = replay; i; --i) pty_echo_data(pty, pty_back(slot, i));
+            }
+        }
         pty->m2s_buf[slot] = c;
         if (show) {
             if (echo_nl) pty_echo(pty, c, true, NULL);
             else pty_echo_data(pty, slot);
-        } else pty->echo_width[slot] = 0;
+        } else pty->echo_width[slot] = PTY_HIDDEN;
         pty->m2s_kind[slot] = eof ? PTY_EOF : eol ? PTY_EOL : PTY_DATA;
         if (canon && !eof && !eol) pty_edit_byte(pty, slot);
         pty->m2s_head = (slot + 1) % PTY_BUFFER_SIZE;
@@ -698,6 +756,7 @@ static bool pty_input(pty_pair_t *pty, uint8_t c) {
         eol = true;
     }
     if (!canon || eof || eol) {
+        pty->cursor.after_erase = false;
         pty->pending_width = NULL;
         if (canon) pty_rebuild_edit(pty, 0);
         pty->m2s_ready = pty->m2s_count;
