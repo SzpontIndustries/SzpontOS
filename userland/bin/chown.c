@@ -20,11 +20,31 @@ static Ownership target = { (uid_t)-1, (gid_t)-1 };
 static Ownership from = { (uid_t)-1, (gid_t)-1 };
 static bool recursive, no_dereference, verbose, changes, dry_run;
 static char traversal = 'P';
-static int status;
+static unsigned status, changed, unchanged, filtered;
+static bool planning;
+static const char *files0, *retry0;
+enum { PATH_CAP = 256 };
+
+static const char *display(const char *path) {
+    static char text[4 * PATH_CAP + 1];
+    if (!planning) return path;
+    char *p = text;
+    while (*path && p <= text + sizeof(text) - 5) {
+        unsigned char c = *path++;
+        if (c < 32 || c == 127 || c == '\\') {
+            *p++ = '\\';
+            *p++ = '0' + (c >> 6);
+            *p++ = '0' + ((c >> 3) & 7);
+            *p++ = '0' + (c & 7);
+        } else *p++ = c;
+    }
+    *p = 0;
+    return text;
+}
 
 static void report(const char *path, int error) {
-    fprintf(stderr, "chown: %s: %s\n", path, strerror(error));
-    status = 1;
+    fprintf(stderr, "chown: %s: %s\n", display(path), strerror(error));
+    ++status;
 }
 
 /* Both IDs are unsigned 32-bit values. The all-ones value is reserved
@@ -84,6 +104,7 @@ typedef struct ancestor {
     dev_t dev;
     ino_t ino;
     const struct ancestor *parent;
+    struct plan_item *item;
 } Ancestor;
 
 /* Only diagnostics use a concatenated path. All descendant lookups are
@@ -108,8 +129,8 @@ typedef struct {
 static bool same_object(const char *path, const struct stat *expected, const struct stat *st) {
     if (expected->st_dev == st->st_dev && expected->st_ino == st->st_ino &&
         !((expected->st_mode ^ st->st_mode) & S_IFMT)) return true;
-    fprintf(stderr, "chown: %s: object changed during traversal\n", path);
-    status = 1;
+    fprintf(stderr, "chown: %s: object changed during traversal\n", display(path));
+    ++status;
     return false;
 }
 
@@ -120,23 +141,27 @@ static bool matches(const struct stat *st) {
 
 static void skipped(const char *path, const struct stat *st, const char *reason) {
     if (verbose || dry_run)
-        printf("%s: skipped (%s), %u:%u\n", path, reason, st->st_uid, st->st_gid);
+        printf("%s: skipped (%s), %u:%u\n", display(path), reason, st->st_uid, st->st_gid);
 }
 
 /* Recheck both the directory entry and any followed target after descent.
  * Read ownership last from the pinned object, not the traversal snapshot. */
+static bool verify(const Object *obj, struct stat *st) {
+    if (fstatat(obj->parent, obj->name, st, AT_SYMLINK_NOFOLLOW) < 0) {
+        report(obj->path, errno);
+        return false;
+    }
+    if (!same_object(obj->path, &obj->entry, st)) return false;
+    if (!obj->flags && fstatat(obj->parent, obj->name, st, 0) < 0) {
+        report(obj->path, errno);
+        return false;
+    }
+    return same_object(obj->path, &obj->expected, st);
+}
+
 static void apply(const Object *obj, int fd) {
     struct stat st;
-    if (fstatat(obj->parent, obj->name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
-        report(obj->path, errno);
-        return;
-    }
-    if (!same_object(obj->path, &obj->entry, &st)) return;
-    if (!obj->flags && fstatat(obj->parent, obj->name, &st, 0) < 0) {
-        report(obj->path, errno);
-        return;
-    }
-    if (!same_object(obj->path, &obj->expected, &st)) return;
+    if (!verify(obj, &st)) return;
     if (fd >= 0) {
         if (fstat(fd, &st) < 0) {
             report(obj->path, errno);
@@ -145,13 +170,19 @@ static void apply(const Object *obj, int fd) {
         if (!same_object(obj->path, &obj->expected, &st)) return;
     }
     if (!matches(&obj->expected) || !matches(&st)) {
+        ++filtered;
         skipped(obj->path, &st, "--from mismatch");
+        return;
+    }
+    if (planning && (st.st_uid != obj->expected.st_uid || st.st_gid != obj->expected.st_gid)) {
+        fprintf(stderr, "chown: %s: ownership changed since planning\n", display(obj->path));
+        ++status;
         return;
     }
     uid_t uid = target.uid == (uid_t)-1 ? st.st_uid : target.uid;
     gid_t gid = target.gid == (gid_t)-1 ? st.st_gid : target.gid;
     bool different = uid != st.st_uid || gid != st.st_gid;
-    if (!dry_run) {
+    if (!dry_run && (!planning || different)) {
         int rc = fd >= 0 ? fchown(fd, target.uid, target.gid) :
             fchownat(obj->parent, obj->name, target.uid, target.gid, obj->flags);
         if (rc < 0) {
@@ -160,14 +191,33 @@ static void apply(const Object *obj, int fd) {
         }
     }
     if (!different) {
-        if (dry_run || verbose) printf("%s: unchanged %u:%u\n", obj->path, uid, gid);
-    } else if (dry_run || verbose || changes) {
-        printf("%s: %s %u:%u -> %u:%u\n", obj->path, dry_run ? "would change" : "changed",
+        ++unchanged;
+        if (dry_run || verbose) printf("%s: unchanged %u:%u\n", display(obj->path), uid, gid);
+    } else {
+        ++changed;
+        if (dry_run || verbose || changes)
+            printf("%s: %s %u:%u -> %u:%u\n", display(obj->path), dry_run ? "would change" : "changed",
                st.st_uid, st.st_gid, uid, gid);
     }
 }
 
-static void visit(int parent, const char *name, const char *path, ino_t ino, const Ancestor *chain) {
+static int open_object(const Object *obj) {
+    bool directory = S_ISDIR(obj->expected.st_mode);
+    int flags = O_NONBLOCK | O_NOCTTY | O_CLOEXEC;
+    if (obj->flags) flags |= O_NOFOLLOW;
+    if (directory) flags |= O_DIRECTORY;
+    int fd = openat(obj->parent, obj->name, O_RDONLY | flags);
+    if (fd < 0 && errno == EACCES && !directory && !dry_run)
+        fd = openat(obj->parent, obj->name, O_WRONLY | flags);
+    if (fd < 0) report(obj->path, errno);
+    return fd;
+}
+
+#include "chown_collection.h"
+
+static void visit(int parent, const char *name, const char *path, ino_t ino, const Ancestor *chain,
+                  bool require_dir) {
+    if (planning && !reserve_visit(path, chain)) return;
     bool follow = !no_dereference && (!recursive || traversal == 'L' ||
                                       (traversal == 'H' && !chain));
     Object obj = { .parent = parent, .name = name, .path = path, .flags = AT_SYMLINK_NOFOLLOW };
@@ -177,8 +227,8 @@ static void visit(int parent, const char *name, const char *path, ino_t ino, con
     }
     /* A mount point can legitimately differ from its parent filesystem's dirent. */
     if (chain && chain->dev == obj.entry.st_dev && ino && ino != obj.entry.st_ino) {
-        fprintf(stderr, "chown: %s: object changed during lookup\n", path);
-        status = 1;
+        fprintf(stderr, "chown: %s: object changed during lookup\n", display(path));
+        ++status;
         return;
     }
     obj.expected = obj.entry;
@@ -190,6 +240,16 @@ static void visit(int parent, const char *name, const char *path, ino_t ino, con
         }
     }
     bool directory = S_ISDIR(obj.expected.st_mode);
+    PlanItem *item = NULL;
+    if (planning) {
+        if (require_dir && !directory) { report(path, ENOTDIR); return; }
+        item = remember(&obj, chain);
+        if (!item) return;
+        if (!recursive || !directory) {
+            enqueue(item);
+            return;
+        }
+    }
     if (!(recursive && directory) && !matches(&obj.expected)) {
         skipped(path, &obj.expected, "--from mismatch");
         return;
@@ -199,16 +259,8 @@ static void visit(int parent, const char *name, const char *path, ino_t ino, con
         apply(&obj, -1);
         return;
     }
-    int flags = O_NONBLOCK | O_NOCTTY | O_CLOEXEC;
-    if (obj.flags) flags |= O_NOFOLLOW;
-    if (directory) flags |= O_DIRECTORY;
-    int fd = openat(parent, name, O_RDONLY | flags);
-    if (fd < 0 && errno == EACCES && !directory && !dry_run)
-        fd = openat(parent, name, O_WRONLY | flags);
-    if (fd < 0) {
-        report(path, errno);
-        return;
-    }
+    int fd = open_object(&obj);
+    if (fd < 0) return;
     if (!recursive || !directory) {
         apply(&obj, fd);
         if (close(fd) < 0) report(path, errno);
@@ -226,17 +278,17 @@ static void visit(int parent, const char *name, const char *path, ino_t ino, con
     }
     for (const Ancestor *a = chain; a; a = a->parent) {
         if (a->dev == actual.st_dev && a->ino == actual.st_ino) {
-            fprintf(stderr, "chown: %s: directory cycle\n", path);
-            status = 1;
+            fprintf(stderr, "chown: %s: directory cycle\n", display(path));
+            ++status;
             close(fd);
             return;
         }
     }
 
-    Ancestor here = { actual.st_dev, actual.st_ino, chain };
+    Ancestor here = { actual.st_dev, actual.st_ino, chain, item };
     DIR *dir = fdopendir(fd);
     if (!dir) report(path, errno);
-    while (dir) {
+    while (dir && !(planning && status)) {
         errno = 0;
         struct dirent *entry = readdir(dir);
         if (!entry) {
@@ -255,22 +307,51 @@ static void visit(int parent, const char *name, const char *path, ino_t ino, con
             report(path, ENOMEM);
             continue;
         }
-        visit(fd, child, display, entry->d_ino, &here);
+        visit(fd, child, display, entry->d_ino, &here, false);
         free(display);
     }
-    apply(&obj, fd);
+    if (planning) enqueue(item);
+    else apply(&obj, fd);
     if ((dir ? closedir(dir) : close(fd)) < 0) report(path, errno);
+}
+
+static int usage(FILE *out) {
+    fprintf(out, "Usage: chown [-Rhv] [-H|-L|-P] [-c|--changes] [--dry-run] [--plan]\n"
+                 "             [--from=OWNER[:GROUP]|--from=:GROUP] [--retry0=FILE]\n"
+                 "             [--files0-from=FILE] {--reference=FILE | [--] OWNER[:[GROUP]]|:GROUP} [FILE...]\n"
+                 "  --plan              check all operands and deduplicate before changing ownership\n"
+                 "  --files0-from=FILE  plan NUL-terminated paths instead of operands (- for stdin)\n"
+                 "  --retry0=FILE       create a new NUL list of failed plan items (implies --plan)\n"
+                 "  --dry-run           preview without changing ownership or writing a retry list\n"
+                 "  -R                  recurse; -H follows operand links, -L all, -P none (default)\n"
+                 "  -h                  change links themselves, overriding traversal options\n"
+                 "Plans accept up to %d visits, %d bytes per path and %d levels.\n",
+            MAX_ITEMS, PATH_CAP - 1, MAX_DEPTH);
+    return out == stderr;
 }
 
 int main(int argc, char **argv) {
     int i = 1;
     const char *reference = NULL;
+    bool end_options = false, have_from = false;
     while (i < argc && argv[i][0] == '-' && argv[i][1]) {
         char *opt = argv[i++] + 1;
-        if (!strcmp(opt, "-")) break;
+        if (!strcmp(opt, "-")) { end_options = true; break; }
         if (*opt == '-') {
-            if (!strncmp(opt, "-reference=", 11)) reference = opt + 11;
-            else if (!strncmp(opt, "-from=", 6)) {
+            if (!strcmp(opt, "-help")) return usage(stdout);
+            if (!strcmp(opt, "-plan")) planning = true;
+            else if (!strncmp(opt, "-files0-from=", 13)) {
+                if (files0 || !opt[13]) return usage(stderr);
+                files0 = opt + 13;
+            } else if (!strncmp(opt, "-retry0=", 8)) {
+                if (retry0 || !opt[8]) return usage(stderr);
+                retry0 = opt + 8;
+            } else if (!strncmp(opt, "-reference=", 11)) {
+                if (reference || !opt[11]) return usage(stderr);
+                reference = opt + 11;
+            } else if (!strncmp(opt, "-from=", 6)) {
+                if (have_from) return usage(stderr);
+                have_from = true;
                 if (!parse_owner(opt + 6, &from)) return 1;
             } else if (!strcmp(opt, "-dry-run")) dry_run = true;
             else if (!strcmp(opt, "-changes")) { changes = true; verbose = false; }
@@ -293,24 +374,31 @@ int main(int argc, char **argv) {
             }
         }
     }
-    if (argc - i < (reference ? 1 : 2)) {
-        fprintf(stderr, "Usage: chown [-Rhv] [-H|-L|-P] [-c|--changes] [--dry-run] "
-                        "[--from=OWNER[:GROUP]|--from=:GROUP] "
-                        "{--reference=FILE | [--] OWNER[:[GROUP]]|:GROUP} FILE...\n");
-        return 1;
+    if (!end_options && !reference && i + 1 < argc && !strncmp(argv[i + 1], "--files0-from=", 14)) {
+        if (files0 || !argv[i + 1][14] || argc - i != 2) return usage(stderr);
+        files0 = argv[i + 1] + 14;
+        --argc;
     }
+    if (files0 || retry0) planning = true;
+    if (retry0 && dry_run) return usage(stderr);
+    if (files0 ? argc - i != (reference ? 0 : 1) : argc - i < (reference ? 1 : 2))
+        return usage(stderr);
+    Object ref = { .parent = AT_FDCWD, .path = reference, .name = reference };
     if (reference) {
-        struct stat st;
-        if (!*reference || stat(reference, &st) < 0) {
-            fprintf(stderr, "chown: reference '%s': %s\n", reference, strerror(*reference ? errno : ENOENT));
+        if (lstat(reference, &ref.entry) < 0 || stat(reference, &ref.expected) < 0) {
+            report(reference, errno);
             return 1;
         }
+        struct stat st = ref.expected;
         if (st.st_uid == (uid_t)-1 || st.st_gid == (gid_t)-1) {
             fprintf(stderr, "chown: invalid ownership on reference '%s'\n", reference);
             return 1;
         }
         target = (Ownership){ st.st_uid, st.st_gid };
     } else if (!parse_owner(argv[i++], &target)) return 1;
-    for (; i < argc; ++i) visit(AT_FDCWD, argv[i], argv[i], 0, NULL);
-    return status;
+    if (planning) run_plan(argc - i, argv + i, reference ? &ref : NULL);
+    else for (; i < argc; ++i) visit(AT_FDCWD, argv[i], argv[i], 0, NULL, false);
+    if ((planning || dry_run || verbose || changes) && (fflush(stdout) == EOF || ferror(stdout)))
+        report("stdout", errno ? errno : EIO);
+    return status != 0;
 }
