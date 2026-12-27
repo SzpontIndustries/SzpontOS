@@ -7,6 +7,7 @@ struct PickerCollections {
     static constexpr size_t max_sets = 16;
     static constexpr size_t max_bytes = 1024 * 1024;
     uint64_t revision{};
+    file_version_t version{}; // Snapshot token, never serialized into the profile.
     std::map<std::string, Documents> sets;
 
     static bool valid_text(const std::string &s, size_t limit) {
@@ -86,7 +87,7 @@ struct PickerCollections {
         }
     };
 
-    static bool load(int fd, PickerCollections &data) {
+    static bool load(int fd, PickerCollections &data, const std::string *expected = nullptr) {
         struct stat st{};
         if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0077) ||
             st.st_nlink != 1 || st.st_size <= 0 || size_t(st.st_size) > max_bytes) return false;
@@ -99,13 +100,16 @@ struct PickerCollections {
             if (n <= 0) return false;
             pos += n;
         }
-        return codec.process(data);
+        return (!expected || codec.bytes == *expected) && codec.process(data);
     }
 };
+
+#include "PickerCollectionJournal.hpp"
 
 struct CollectionEdit {
     enum Operation { Read, Create, Update, Delete } operation{Read};
     uint64_t expected{};
+    file_version_t base{};
     std::string name;
     PickerCollections::Documents documents;
     PickerCollections result;
@@ -114,34 +118,35 @@ struct CollectionEdit {
 
     void execute(const PickerViewProfile &profile) {
         if (!profile.attached()) return;
-        auto key = "file-picker-sets-" + std::to_string(profile.account);
-        if (operation == Read) {
-            ProfileRead status;
-            result = ProfileIO::read_profile<PickerCollections>(key, {}, PickerCollections::load, &status);
-            if ((status == ProfileRead::Loaded || status == ProfileRead::Missing) && profile.attached())
-                state = ProfileSave::Saved;
+        PickerCollectionJournal journal(profile);
+        state = journal.resolve(result);
+        if (state != ProfileSave::Saved) {
+            error = "Cannot recover document sets. Working list kept.";
             return;
         }
+        if (operation == Read) return;
+        state = ProfileSave::Conflict;
+        if (result.revision != expected || !picker_revision(base, result.version) ||
+            expected == UINT64_MAX || !profile.attached()) return;
+        auto &sets = result.sets;
+        if (operation == Create && sets.count(name)) {
+            error = "Name already used. Select the set to update it.";
+            state = ProfileSave::Failed;
+            return;
+        }
+        if (operation != Create && !sets.count(name)) return;
+        if (operation == Delete) sets.erase(name);
+        else sets[name] = std::move(documents);
+        ++result.revision; // Keep the revision even after deleting the last set.
         PickerCollections::Codec codec;
-        state = ProfileIO::update_profile(key, result, PickerCollections::load, [&](PickerCollections &current) {
-            if (current.revision != expected || expected == UINT64_MAX || !profile.attached())
-                return ProfileSave::Conflict;
-            auto &sets = current.sets;
-            if (operation == Create && sets.count(name)) {
-                error = "Name already used. Select the set to update it.";
-                return ProfileSave::Failed;
-            }
-            if (operation != Create && !sets.count(name)) return ProfileSave::Conflict;
-            if (operation == Delete) sets.erase(name);
-            else sets[name] = std::move(documents);
-            ++current.revision; // Keep the revision even after deleting the last set.
-            if (!codec.process(current)) {
-                error = sets.size() > PickerCollections::max_sets ? "Limit: 16 document sets." : "Invalid set name or document path.";
-                return ProfileSave::Failed;
-            }
-            return ProfileSave::Saved;
-        }, [&](FILE *out) {
-            return fwrite(codec.bytes.data(), 1, codec.bytes.size(), out) == codec.bytes.size();
-        }, error, [&](const std::string &, int) { return profile.attached(); });
+        if (!codec.process(result)) {
+            error = sets.size() > PickerCollections::max_sets ? "Limit: 16 document sets." : "Invalid set name or document path.";
+            state = ProfileSave::Failed;
+            return;
+        }
+        auto kind = operation == Create ? PickerCollectionJournal::Create :
+                    operation == Update ? PickerCollectionJournal::Update : PickerCollectionJournal::Delete;
+        state = journal.save(kind, result, codec.bytes);
+        if (state == ProfileSave::Failed) error = "Cannot save document sets. Working list kept.";
     }
 };

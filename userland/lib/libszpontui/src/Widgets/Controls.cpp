@@ -1400,6 +1400,7 @@ struct PickerIO {
             // accepting documents, not the policy at delayed close time.
             RecentProfile data;
             read_recent(data);
+            PickerCollectionJournal::recover(profile);
         } catch (const std::bad_alloc &) { profile.base.clear(); }
         // Failed heads stay here until F5, a new edit or final drain. They
         // must neither spin the worker nor be overtaken by later requests.
@@ -1486,7 +1487,11 @@ struct PickerIO {
                 pthread_mutex_unlock(&mutex);
                 while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
             }
-            if (done) return;
+            if (done) {
+                try { PickerCollectionJournal::recover(profile); }
+                catch (const std::bad_alloc &) { /* Leave the intent for the next picker. */ }
+                return;
+            }
             old.reset();
             if (!job || job->generation != generation) continue;
             try {
@@ -3075,6 +3080,7 @@ struct FilePicker::Content : Widget {
         auto edit = std::make_unique<CollectionEdit>();
         edit->operation = op;
         edit->expected = saved_sets.revision;
+        edit->base = saved_sets.version;
         if (op != CollectionEdit::Read) {
             if (!sets_loaded || checking_collection()) return;
             if (op == CollectionEdit::Create) {
@@ -3121,13 +3127,13 @@ struct FilePicker::Content : Widget {
             set_list->set_entries(std::move(rows));
             set_list->set_selected(selected);
             if (edit.operation == CollectionEdit::Create) set_name->set_text({});
-            if (edit.state == ProfileSave::PublishedUnsynced) status = "Sets saved; disk sync failed.";
+            if (edit.state == ProfileSave::PublishedUnsynced) status = "Sets saved. Disk sync will retry on close.";
             else if (edit.operation != CollectionEdit::Read) status = "Document sets saved.";
             else if (!unresolved()) status = saved_sets.sets.empty() ? "No saved sets yet." : "Select a set and choose Load.";
             else status = "Review or remove the marked documents.";
         } else {
             if (edit.state == ProfileSave::Conflict) status = "Sets changed elsewhere. Reload sets.";
-            else if (edit.state == ProfileSave::Indeterminate) status = "Save uncertain. Reload sets.";
+            else if (edit.state == ProfileSave::Indeterminate) status = "Set recovery pending. Reload sets to retry.";
             else status = edit.error.empty() ? "Cannot read document sets. Reload sets." : edit.error;
             if (edit.operation == CollectionEdit::Read || edit.state != ProfileSave::Failed) sets_loaded = false;
         }
@@ -3149,7 +3155,7 @@ struct FilePicker::Content : Widget {
         set_name->set_visible(visible);
         for (const auto &button : {reload_sets, load_set, save_set, update_set, delete_set})
             button->set_visible(visible);
-        if (visible && !sets_loaded) edit_sets(CollectionEdit::Read);
+        if (visible && (!collected->is_visible() || !sets_loaded)) edit_sets(CollectionEdit::Read);
         files->set_visible(!visible);
         collected->set_visible(visible);
         basket->set_visible(multiple);
