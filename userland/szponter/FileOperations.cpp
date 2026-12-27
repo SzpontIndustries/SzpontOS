@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 #include <vector>
@@ -643,6 +644,99 @@ Decision ask_conflict(Progress &p, Conflict conflict);
 
 enum class Naming { Fixed, Ask, Alternate };
 
+} // namespace
+
+// One step per independent publication, or per existing merge container.
+// The source tree stays immutable until the final, verified removal pass.
+struct TransferPlan {
+    struct Step {
+        size_t index{}, end{};
+        file_version_t folder{}, replace{};
+        Naming naming{Naming::Ask};
+        bool skipped{}, done{}, uncertain{};
+        std::string published_name{};
+        std::shared_ptr<Receipt> receipt{};
+    };
+    Tree tree;
+    std::vector<Step> steps;
+    Source source_parent{}, destination_parent{};
+    bool resumable{true};
+};
+
+namespace {
+
+void show_capacity(Progress &p, Capacity value) {
+    p.capacity = value;
+    p.required = value.required;
+    p.available = value.available;
+    p.space = value.state;
+}
+
+Result plan_capacity(Progress &p, const TransferPlan &plan, bool moving) {
+    const auto &parent = plan.destination_parent;
+    if (moving && plan.tree.front().source.filesystem == parent.version.filesystem &&
+        !plan.steps.front().replace.filesystem) return ok(); // Guarded rename, no staging.
+    int fd = retry([&] { return open(parent.path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); });
+    if (fd < 0) return fail(errno, "open destination directory");
+    file_version_t version{};
+    auto r = ok();
+    if (retry([&] { return fversion(fd, &version); })) r = fail(errno, "identify destination");
+    else if (!same_object(version, parent.version)) r = fail(EAGAIN, "destination replaced");
+    struct statvfs stats{};
+    bool known = r.ok && !retry([&] { return fstatvfs(fd, &stats); });
+    // statvfs has no type field. Ext2 allocates a block for '.' and '..';
+    // memory-backed mounts instead report a shared pool of free pages.
+    struct statfs type{};
+    bool ext2 = known && !retry([&] { return fstatfs(fd, &type); }) && type.f_type == 0xef53;
+    finish(fd, r);
+    if (!r.ok) return r;
+    size_t unit = stats.f_frsize ? stats.f_frsize : stats.f_bsize;
+    if (!known || !unit || !stats.f_blocks || stats.f_bavail > stats.f_blocks) {
+        show_capacity(p, {SpaceState::Unavailable});
+        return ok();
+    }
+    auto bytes = [unit](size_t blocks) { return blocks > SIZE_MAX / unit ? SIZE_MAX : blocks * unit; };
+    auto add = [](size_t &total, size_t n) { total += std::min(n, SIZE_MAX - total); };
+    Capacity c{SpaceState::Estimate};
+    c.available = bytes(stats.f_bavail);
+    c.free_nodes = stats.f_favail;
+    size_t minimum = 0, estimated = 0, nodes = 0;
+    bool may_release = false, shortage = false;
+    for (const auto &step : plan.steps) {
+        if (step.done || step.skipped || step.folder.filesystem) continue;
+        // Hard links are preserved only within one staging tree. The staged
+        // inode becomes the published inode; an old target still occupies its
+        // blocks until rename. Allow one extra block for the temporary name.
+        std::set<std::pair<unsigned long, unsigned long>> files;
+        for (size_t i = step.index; i < step.end; ++i) {
+            if (p.stop) return cancelled();
+            const auto &e = plan.tree[i];
+            if (S_ISREG(e.st.st_mode) && e.st.st_nlink > 1 &&
+                !files.emplace(e.source.filesystem, e.source.inode).second) continue;
+            ++nodes;
+            size_t n = payload(e);
+            size_t blocks = n / unit + (n % unit != 0);
+            if (S_ISREG(e.st.st_mode)) add(minimum, blocks);
+            if (ext2 && S_ISDIR(e.st.st_mode)) add(minimum, 1);
+            add(estimated, S_ISDIR(e.st.st_mode) ? 1 : blocks);
+        }
+        // A previous replacement can release an unknown amount of space.
+        // Only reject a proven deficit; directory growth and link fallback
+        // are estimates, not grounds for refusing the operation.
+        if (!may_release) {
+            shortage |= ext2 && minimum > stats.f_bavail;
+            c.node_shortage |= stats.f_files && nodes > stats.f_favail;
+        }
+        may_release |= step.replace.filesystem != 0;
+    }
+    if (nodes) add(estimated, 1);
+    c.required = bytes(estimated);
+    c.nodes = nodes;
+    if (shortage || c.node_shortage) c.state = SpaceState::Shortage;
+    show_capacity(p, c);
+    return c.state == SpaceState::Shortage ? fail(ENOSPC, "before staging") : ok();
+}
+
 struct Publication {
     std::string path, prefix, original;
     Naming naming;
@@ -712,7 +806,8 @@ struct Publication {
 };
 
 Result publish_copy(Progress &progress, const std::string &src, Publication &target, const Transfer &expected,
-                    MergeCursor *merge = nullptr, const Receipt *undo = nullptr, const std::string &link_text = {}) {
+                    MergeCursor *merge = nullptr, const Receipt *undo = nullptr, const std::string &link_text = {},
+                    const Tree *planned = nullptr) {
     const auto &dst = target.path;
     Tree tree;
     auto r = ok();
@@ -753,7 +848,8 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
             e.first = e.staged_owner = i - start;
         }
         r = merge->verify();
-    } else r = snapshot(progress, tree, src);
+    } else if (planned) tree = *planned;
+    else r = snapshot(progress, tree, src);
     if (!r.ok) return r;
     if (!same(tree.front().source, expected.source)) return fail(EAGAIN, "source replaced");
     if (expected.replace.filesystem && !S_ISREG(tree.front().st.st_mode))
@@ -973,7 +1069,8 @@ Result publish_move(Progress &progress, const std::string &src, Publication &tar
 }
 
 Result transfer(Progress &progress, const std::string &src, const std::string &path, const Transfer &expected,
-                const Receipt *undo = nullptr, Naming naming = Naming::Fixed, MergeCursor *merge = nullptr) {
+                const Receipt *undo = nullptr, Naming naming = Naming::Fixed, MergeCursor *merge = nullptr,
+                Tree *planned = nullptr) {
     Publication target(path, naming);
     const auto &dst = target.path;
     if (!fits(src) || !fits(dst)) return fail(ENAMETOOLONG, "invalid path");
@@ -986,12 +1083,12 @@ Result transfer(Progress &progress, const std::string &src, const std::string &p
         auto r = pin_parent(src, from, undo ? undo->parent : file_version_t{});
         if (!r.ok) return r;
         Tree snapshot_tree;
-        if (!undo) {
+        if (!planned && !undo) {
             r = snapshot(progress, snapshot_tree, src);
             if (!r.ok) return r;
             if (!same(snapshot_tree.front().source, expected.source)) return fail(EAGAIN, "source replaced");
         }
-        const auto &tree = undo ? undo->tree : snapshot_tree;
+        const auto &tree = undo ? undo->tree : planned ? *planned : snapshot_tree;
         r = target.prepare(progress, tree);
         if (!r.ok) return r;
         const auto to = parent_of(dst);
@@ -1024,10 +1121,10 @@ Result transfer(Progress &progress, const std::string &src, const std::string &p
         r.conflict = false;
         r.published_name = dst.substr(target.prefix.size());
         if (!undo) progress.journal.push_back(std::make_shared<Receipt>(Receipt{
-            dst, src, expected.directory, from.version, std::move(snapshot_tree)}));
+            dst, src, expected.directory, from.version, std::move(planned ? *planned : snapshot_tree)}));
         return r;
     }
-    return publish_copy(progress, src, target, expected, merge, undo);
+    return publish_copy(progress, src, target, expected, merge, undo, {}, planned);
 }
 
 std::string parent_of(const std::string &path) {
@@ -1911,18 +2008,17 @@ std::string duplicate_name(const std::string &name, bool folder, unsigned number
     return {};
 }
 
-Result transfer_one(Progress &p, const Request &request, const Source &source, const std::string &target,
-                     bool protect_target, file_version_t &merge_folder, MergeCursor *merge = nullptr) {
+Result resolve_target(Progress &p, const Request &request, const Source &source, const std::string &target,
+                      bool protect_target, TransferPlan::Step &step, MergeCursor *merge = nullptr,
+                      bool changed = false) {
     const auto folder = parent_of(target);
     const auto &destination = target;
     if (!fits(destination)) return fail(ENAMETOOLONG, "destination path");
     const bool duplicate = request.operation == Operation::Duplicate;
-    bool changed = false;
     while (!p.stop) {
         p.gate = Gate::Open;
         if (p.stop) break;
         p.phase = Phase::Scanning;
-        if (!merge) p.entries = p.bytes = p.total_bytes = p.total_entries = 0;
         if (merge) {
             if (reserved_trash_path(destination)) return fail(EACCES, "reserved Trash location");
             auto valid = merge->verify();
@@ -1985,7 +2081,7 @@ Result transfer_one(Progress &p, const Request &request, const Source &source, c
                 if (!r.ok) return r;
                 r = check(destination, conflict.existing.file.version);
                 if (!r.ok) return r;
-                merge_folder = conflict.existing.file.version;
+                step.folder = conflict.existing.file.version;
                 return ok();
             }
             if (choice == Decision::Replace) {
@@ -2012,41 +2108,88 @@ Result transfer_one(Progress &p, const Request &request, const Source &source, c
         if (!r.ok) return r;
         const auto &expected = merge ? merge->folders.back().destination.version : request.directory;
         if (!same_object(expected, parent.version)) return fail(EAGAIN, "destination replaced");
-        Transfer spec{source.version, parent.version, request.operation == Operation::Move, accepted};
-        const auto naming = accepted.filesystem ? Naming::Fixed : exists ? Naming::Alternate : Naming::Ask;
-        r = transfer(p, source.path, destination, spec, nullptr, naming, merge);
-        if (!accepted.filesystem || r.published || r.cleanup_failed || !r.conflict) return r;
-        if (check(destination, accepted).error != EAGAIN) return r;
-        changed = true;
+        step.replace = accepted;
+        step.naming = accepted.filesystem ? Naming::Fixed : exists ? Naming::Alternate : Naming::Ask;
+        return ok();
     }
     return cancelled();
 }
 
-Result transfer_item(Progress &p, const Request &request, const Source &source, const std::string &target,
-                     bool protect_target = false) {
-    file_version_t root{};
-    auto result = transfer_one(p, request, source, target, protect_target, root);
-    if (!root.filesystem) return result;
-
+Result prepare_transfer(Progress &p, const Request &request, const Source &source, const std::string &target,
+                        bool protect_target, TransferPlan &plan) {
+    TransferPlan::Step first{};
+    auto result = resolve_target(p, request, source, target, protect_target, first);
+    if (!result.ok || result.skipped) return result;
     MergeCursor cursor;
-    result = directories(parent_of(target), cursor.destination_parent);
-    if (result.ok && !same_object(request.directory, cursor.destination_parent.version)) result = fail(EAGAIN, "destination replaced");
-    if (result.ok) result = directories(parent_of(source.path), cursor.source_parent);
+    result = pin_parent(target, cursor.destination_parent, request.directory);
+    if (result.ok) result = pin_parent(source.path, cursor.source_parent);
     if (result.ok) result = check(source.path, source.version);
-    if (result.ok) result = snapshot(p, cursor.entries, source.path);
-    if (result.ok && !same(cursor.entries.front().source, source.version)) result = fail(EAGAIN, "source replaced");
-    if (result.ok) result = check(target, root);
+    if (result.ok) result = snapshot(p, plan.tree, source.path);
+    if (result.ok && !same(plan.tree.front().source, source.version)) result = fail(EAGAIN, "source replaced");
+    if (result.ok && first.folder.filesystem) result = check(target, first.folder);
     if (!result.ok) return result;
-
-    const auto count = cursor.entries.size();
+    plan.source_parent = cursor.source_parent;
+    plan.destination_parent = cursor.destination_parent;
+    const auto count = plan.tree.size();
+    first.end = count;
+    plan.steps.push_back(first);
+    if (!first.folder.filesystem) return ok();
     // Exclusive subtree ends let Skip and Keep both consume a whole branch.
     std::vector<size_t> ends(count);
     for (size_t i = count; i-- > 0;) {
         ends[i] = std::max(ends[i], i + 1);
-        ends[cursor.entries[i].parent] = std::max(ends[cursor.entries[i].parent], ends[i]);
+        auto parent = plan.tree[i].parent;
+        ends[parent] = std::max(ends[parent], ends[i]);
     }
-    cursor.folders.push_back({source, {target, root}, count});
+    cursor.folders.push_back({source, {target, first.folder}, count});
+    for (size_t i = 1; i < count;) {
+        while (i >= cursor.folders.back().end) cursor.folders.pop_back();
+        const auto &e = plan.tree[i];
+        Source child{source.path + e.suffix, e.source};
+        auto dst = target + e.suffix;
+        TransferPlan::Step step{i, ends[i]};
+        result = resolve_target(p, request, child, dst, false, step, &cursor);
+        if (!result.ok) return result;
+        step.skipped = result.skipped;
+        plan.steps.push_back(step);
+        if (step.folder.filesystem) cursor.folders.push_back({child, {dst, step.folder}, step.end});
+        i = step.folder.filesystem ? i + 1 : step.end;
+    }
+    return ok();
+}
+
+Result execute_transfer(Progress &p, const Request &request, const Source &source, const std::string &target,
+                        TransferPlan &plan) {
     const bool moving = request.operation == Operation::Move;
+    auto run = [&](TransferPlan::Step &step, const Source &child, const std::string &dst, MergeCursor *merge) {
+        p.gate = Gate::Open;
+        if (p.stop) return cancelled();
+        Source parent;
+        auto entries = p.entries.load(), bytes = p.bytes.load();
+        for (;;) {
+            auto r = pin_parent(dst, parent, merge ? merge->folders.back().destination.version : request.directory);
+            if (!r.ok) return r;
+            if (step.replace.filesystem) r = check(dst, step.replace);
+            if (r.ok) r = transfer(p, child.path, dst, {child.version, parent.version, moving, step.replace},
+                                   nullptr, step.naming, merge, merge ? nullptr : &plan.tree);
+            if (!step.replace.filesystem || r.published || r.cleanup_failed || !r.conflict ||
+                check(dst, step.replace).error != EAGAIN) return r;
+            // A race after planning invalidates consent, even on a retry.
+            p.entries = entries;
+            p.bytes = bytes;
+            r = resolve_target(p, request, child, dst, false, step, merge, true);
+            if (!r.ok || r.skipped) return r;
+        }
+    };
+    auto &first = plan.steps.front();
+    if (!first.folder.filesystem) return run(first, source, target, nullptr);
+    MergeCursor cursor;
+    cursor.source_parent = plan.source_parent;
+    cursor.destination_parent = plan.destination_parent;
+    cursor.entries.swap(plan.tree);
+    const auto count = cursor.entries.size();
+    cursor.folders.push_back({source, {target, first.folder}, count});
+    auto result = ok();
     // Each branch is initially an undoable copy. Only turn it into a move
     // after all branches have been verified and the source tree is gone.
     std::map<size_t, std::shared_ptr<Receipt>> containers;
@@ -2062,21 +2205,20 @@ Result transfer_item(Progress &p, const Request &request, const Source &source, 
         containers.emplace(index, folder);
         e.staged = version;
     };
-    remember_folder(0, root);
+    remember_folder(0, first.folder);
     result.merged = true;
     result.published_name = target.substr(target.find_last_of('/') + 1);
     ++p.entries;
-    size_t copied = 0, skipped = 0;
+    size_t copied = 0, skipped = 0, uncertain = 0;
     cursor.index = 1;
-    while (cursor.index < count && !p.stop) {
+    for (size_t s = 1; s < plan.steps.size() && !p.stop; ++s) {
+        auto &step = plan.steps[s];
         while (cursor.index >= cursor.folders.back().end) cursor.folders.pop_back();
-        cursor.end = ends[cursor.index];
+        cursor.end = step.end;
         const auto &entry = cursor.entries[cursor.index];
         Source child{source.path + entry.suffix, entry.source};
         auto dst = target + entry.suffix;
-        file_version_t folder{};
-        auto before = p.journal.size();
-        auto r = transfer_one(p, request, child, dst, false, folder, &cursor);
+        auto folder = step.folder;
         if (folder.filesystem) {
             remember_folder(cursor.index, folder);
             cursor.folders.push_back({child, {dst, folder}, cursor.end});
@@ -2084,12 +2226,28 @@ Result transfer_item(Progress &p, const Request &request, const Source &source, 
             ++cursor.index;
             continue;
         }
+        auto before = p.journal.size();
+        auto r = ok();
+        if (step.done) {
+            r.published = true;
+            p.entries += cursor.end - cursor.index;
+            for (size_t i = cursor.index; i < cursor.end; ++i) p.bytes += payload(cursor.entries[i]);
+        } else if (step.skipped) r.skipped = true;
+        else r = run(step, child, dst, &cursor);
         if (r.published) {
-            if (moving && p.journal.size() > before) branches.emplace_back(entry.parent, p.journal.back());
+            if (moving && p.journal.size() > before) step.receipt = p.journal.back();
+            if (step.receipt) branches.emplace_back(entry.parent, step.receipt);
             result.published = true;
             ++copied;
-            dst = parent_of(dst) + "/" + r.published_name;
-            result.report.push_back(child.path + " → " + dst);
+            if (!step.done) {
+                step.done = true;
+                step.uncertain = !r.ok;
+                step.published_name = r.published_name;
+            }
+            dst = parent_of(dst) + "/" + step.published_name;
+            if (step.uncertain) ++uncertain;
+            result.report.push_back(child.path + " → " + dst +
+                                    (step.uncertain ? " (publication not verified)" : ""));
         }
         if (!r.ok) {
             result.error = r.error;
@@ -2097,10 +2255,16 @@ Result transfer_item(Progress &p, const Request &request, const Source &source, 
             result.sync_failed = r.sync_failed;
             result.report.push_back(dst + (r.sync_failed ? ": published, sync failed; " :
                 r.published ? ": published; " : ": ") + r.detail);
-            if (r.published) cursor.index = cursor.end;
+            if (r.published) {
+                // Later branches may resume, but this publication must never
+                // be replayed or authorize removal of the source tree.
+                cursor.index = cursor.end;
+                plan.resumable = cursor.index < count;
+            }
             break;
         }
         if (r.skipped) {
+            step.skipped = true;
             ++skipped;
             result.report.push_back("Skipped: " + child.path);
             p.entries += cursor.end - cursor.index;
@@ -2109,7 +2273,7 @@ Result transfer_item(Progress &p, const Request &request, const Source &source, 
         cursor.index = cursor.end;
     }
     if (cursor.index < count && !result.error) result.error = ECANCELED;
-    result.ok = !result.error && !skipped;
+    result.ok = !result.error && !skipped && !uncertain;
     result.source_retained = moving;
     bool partly_removed = false;
     if (moving && result.ok) {
@@ -2146,6 +2310,7 @@ Result transfer_item(Progress &p, const Request &request, const Source &source, 
         result.ok = r.ok;
         result.error = r.error;
         partly_removed = r.partial;
+        if (partly_removed || r.published) plan.resumable = false;
         if (!r.ok) result.report.push_back(source.path + ": " + r.detail);
         if (r.ok || r.published) {
             result.published = true;
@@ -2164,12 +2329,54 @@ Result transfer_item(Progress &p, const Request &request, const Source &source, 
         }
     }
     result.partial = result.published && !result.ok;
-    result.detail = std::string(result.error == ECANCELED ? "Cancelled. " : result.error ? "Merge stopped. " : "Merge complete. ") +
+    result.detail = std::string(result.error == ECANCELED ? "Cancelled. " : uncertain ? "Unverified publication. " :
+        result.error ? "Merge stopped. " : "Merge complete. ") +
         (moving && !result.source_retained ? "Moved " : "Copied ") + std::to_string(copied) + ", skipped " + std::to_string(skipped) +
         (partly_removed ? ", source partly removed." : moving && !result.source_retained ? "." : ", sources retained.");
     if (cursor.index < count) result.report.push_back("Unfinished entries: " + std::to_string(count - cursor.index));
     if (result.ok) result.report.clear();
+    cursor.entries.swap(plan.tree);
     return result;
+}
+
+Result transfer_item(Progress &p, Request &request, const Source &source, const std::string &target,
+                     bool protect_target = false) {
+    p.phase = Phase::Scanning;
+    p.entries = p.bytes = p.total_bytes = p.total_entries = 0;
+    show_capacity(p, {});
+    auto plan = std::move(request.resume);
+    Result r;
+    if (plan) {
+        Source current;
+        r = pin_parent(source.path, current, plan->source_parent.version);
+        if (r.ok) r = pin_parent(target, current, plan->destination_parent.version);
+        if (r.ok) r = validate(p, plan->tree, source.path, false);
+        if (!r.ok) return r;
+        p.total_entries = plan->tree.size();
+        for (const auto &e : plan->tree) p.total_bytes += payload(e);
+    } else {
+        plan = std::make_shared<TransferPlan>();
+        r = prepare_transfer(p, request, source, target, protect_target, *plan);
+        if (!r.ok || r.skipped) return r;
+    }
+    r = plan_capacity(p, *plan, request.operation == Operation::Move);
+    if (r.ok) r = execute_transfer(p, request, source, target, *plan);
+    if (r.error == ENOSPC && !p.stop) {
+        // Keep the original versions, including descendants and consent for
+        // a specific replacement. Never read the clipboard again on retry.
+        bool retry_current = plan->resumable && (!r.published || r.merged);
+        if (request.operation == Operation::Move && !r.published) r.source_retained = true;
+        auto next = std::make_shared<Request>(Request{request.operation, request.source, request.destination,
+                                                      request.version, request.directory});
+        if (retry_current) next->resume = std::move(plan);
+        if (!request.sources.empty()) {
+            size_t start = p.item.load() - (retry_current ? 1 : 0);
+            for (size_t i = start; i < request.sources.size(); ++i)
+                if (request.sources[i].version.filesystem) next->sources.push_back(request.sources[i]);
+        }
+        if (retry_current || !next->sources.empty()) r.remaining = std::move(next);
+    }
+    return r;
 }
 
 Result undo_one(Progress &p, Receipt &item) {
@@ -2284,6 +2491,10 @@ Result transfer_group(Progress &p, Request &request) {
         bool protect = paths.count(target) || (nested != paths.end() && inside(*nested, target));
         auto r = missing == unavailable.end() ? transfer_item(p, request, source, target, protect)
                                               : fail(missing->second, "identify source");
+        if (r.error == ENOSPC) {
+            summary.error = ENOSPC;
+            summary.remaining = std::move(r.remaining);
+        }
         if (r.skipped) {
             ++skipped;
             summary.report.push_back("Skipped: " + source.path);
@@ -2315,9 +2526,10 @@ Result transfer_group(Progress &p, Request &request) {
         else ++failed;
         summary.report.push_back(source.path + (r.published ? " → " + prefix + r.published_name : "") +
             ": " + (r.partial ? "published, source partly removed; " :
+            !r.published && moving ? "not published, source retained; " :
             r.sync_failed && r.source_retained ? "published, sync failed, source retained; " :
             r.source_retained ? "published, source retained; " : r.published ? "published, durability uncertain; " :
-            moving ? "not published, source retained; " : "") + r.detail);
+            "") + r.detail);
         if (!summary.error || r.published || r.cleanup_failed) summary.error = r.error;
         summary.cleanup_failed |= r.cleanup_failed;
         if (r.cleanup_failed || r.error == ENOSPC) break;
@@ -2755,6 +2967,7 @@ int Executor::start(Request request) {
     progress_.count = request_.items.empty() ? request_.sources.size() : request_.items.size();
     if (request_.operation == Operation::Undo) progress_.count = request_.receipts.size();
     progress_.irreversible = false;
+    show_capacity(progress_, {});
     progress_.item = progress_.conflict_item = 0;
     progress_.gate = Gate::Open;
     progress_.entries = 0;
@@ -2782,6 +2995,7 @@ void *Executor::run(void *self) {
     auto &job = *static_cast<Executor *>(self);
     auto &request = job.request_;
     auto &progress = job.progress_;
+    if (request.operation != Operation::Undo) progress.journal = std::move(request.receipts);
     if (request.operation == Operation::Measure) job.result_ = measure(progress, request);
     else if (request.operation == Operation::Undo) job.result_ = undo_group(progress, request.receipts);
     else if (request.operation == Operation::PreviewRename || request.operation == Operation::BatchRename)
@@ -2799,6 +3013,8 @@ void *Executor::run(void *self) {
                                {request.version, request.directory, request.operation != Operation::Copy});
     else job.result_ = trash_operation(progress, request);
     if (request.operation != Operation::Undo) job.result_.receipts.swap(progress.journal);
+    job.result_.capacity = progress.capacity;
+    if (job.result_.remaining) job.result_.remaining->receipts = job.result_.receipts;
     job.result_.irreversible = progress.irreversible;
     progress.phase = Phase::Finished;
     return nullptr;

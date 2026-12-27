@@ -204,6 +204,7 @@ private:
     bool prepare_drag_selection(std::vector<FileOperations::Source> &sources, std::string &error) const;
     bool receive_drop(const std::vector<std::string> &paths);
     void start_transfer_group(FileOperations::Request request);
+    void resume_transfer(FileOperations::Request request);
     void finish_transfer(FileOperations::Result result, bool current);
     void show_report(FileOperations::Result result, FileOperations::Request retry = {});
     void paste_clipboard(const std::string &name = {});

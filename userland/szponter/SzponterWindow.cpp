@@ -172,6 +172,14 @@ std::string file_size(size_t bytes) {
     return text;
 }
 
+std::string space_text(FileOperations::SpaceState state, size_t required, size_t available) {
+    using FileOperations::SpaceState;
+    if (state == SpaceState::None) return {};
+    if (state == SpaceState::Unavailable) return "Space statistics unavailable";
+    return std::string(state == SpaceState::Shortage ? "Insufficient space · " : "") +
+           "~" + file_size(required) + " needed · " + file_size(available) + " available";
+}
+
 } // namespace
 
 class DocumentConflict final : public Widget {
@@ -905,7 +913,8 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
                 !same_version(directory_, request.directory)) return refresh_operation("Katalog uległ zmianie. Ponów podgląd.");
             request.operation = Operation::BatchRename;
             run_rename_batch(std::move(request));
-        } else if (request.operation == Operation::Undo) undo_last();
+        } else if (request.resume || !request.sources.empty()) resume_transfer(std::move(request));
+        else if (request.operation == Operation::Undo) undo_last();
         else if (!request.items.empty()) run_trash_action(std::move(request));
     });
     report_->discard->on_click.connect([this] {
@@ -3178,6 +3187,8 @@ void SzponterWindow::poll_operation() {
         }
         auto group = p.count ? " " + std::to_string(p.item.load()) + "/" + std::to_string(p.count) : "";
         progress_text_ = operation_label_ + group + ": " + (p.stop ? "cancelling" : action);
+        auto space = space_text(p.space.load(), p.required.load(), p.available.load());
+        if (!space.empty()) progress_text_ += " · " + space;
         if (!executor_.creating() && (!p.count || p.total_entries)) progress_text_ += " · " + entries + " items · " + bytes;
         update(status_);
         return;
@@ -3336,6 +3347,19 @@ void SzponterWindow::start_transfer_group(FileOperations::Request request) {
     });
 }
 
+void SzponterWindow::resume_transfer(FileOperations::Request request) {
+    // Retry the frozen destination even if the user navigated during the job.
+    // The worker returns the extended journal as one undo group on completion.
+    const bool extend = !request.receipts.empty() && !undo_history_.empty() &&
+                        undo_history_.back().transfers == request.receipts;
+    auto directory = request.directory;
+    start_operation(std::move(request), [this, directory](auto result, auto, bool current) {
+        if (result.ok && result.detail.empty()) result.detail = "Transfer complete: " + result.published_name;
+        finish_transfer(std::move(result), current && same_object(directory_, directory));
+    });
+    if (extend && executor_.active()) undo_history_.pop_back();
+}
+
 void SzponterWindow::finish_transfer(FileOperations::Result result, bool current) {
     if (current) {
         refresh_operation(result.detail, result.selection.empty() ? result.published_name : std::string{});
@@ -3344,7 +3368,7 @@ void SzponterWindow::finish_transfer(FileOperations::Result result, bool current
         if (request_ && result.published) request_->rescan = true;
         paste_status(result.detail);
     }
-    if (!result.ok && !result.report.empty()) show_report(std::move(result));
+    if (!result.ok && (result.error == ENOSPC || !result.report.empty())) show_report(std::move(result));
 }
 
 void SzponterWindow::paste_clipboard(const std::string &requested_name) {
@@ -3421,7 +3445,7 @@ void SzponterWindow::receive_paste(Paste request, const std::string &requested_n
     if (offer.cut) cut_owner_ = offer.owner;
     start_operation({offer.cut ? Operation::Move : Operation::Copy, offer.path, destination, offer.source, offer.directory},
         [this, offer, name, destination](auto result, auto, bool current) {
-            if (result.merged) return finish_transfer(std::move(result), current);
+            if (result.merged || result.error == ENOSPC) return finish_transfer(std::move(result), current);
             struct stat existing{};
             if (current && !result.published && !result.cleanup_failed && result.error == EEXIST && !chooser_->is_visible() &&
                 !lstat(destination.c_str(), &existing)) return show_conflict(offer, name);
@@ -3504,6 +3528,25 @@ void SzponterWindow::prompt_trash_action(bool empty) {
 }
 
 void SzponterWindow::show_report(FileOperations::Result result, FileOperations::Request retry) {
+    bool transfer = bool(result.remaining);
+    if (transfer) retry = std::move(*result.remaining);
+    if (result.error == ENOSPC || result.capacity.state != FileOperations::SpaceState::None) {
+        const auto &c = result.capacity;
+        std::vector<std::string> lines;
+        auto space = space_text(c.state, c.required, c.available);
+        if (!space.empty()) lines.push_back("At planning time: " + space);
+        if (c.node_shortage) lines.push_back("File slots needed: " + std::to_string(c.nodes) +
+                                           ", available: " + std::to_string(c.free_nodes));
+        if (transfer) lines.push_back("Free space and retry unfinished items only: " + retry.destination);
+        if (result.published && result.sync_failed)
+            lines.push_back("Published, but durability could not be confirmed. Check the destination before retrying.");
+        if (result.source_retained) lines.push_back("Source retained.");
+        if (result.error == ENOSPC) {
+            lines.push_back(result.detail);
+            result.detail = c.state == FileOperations::SpaceState::Shortage ? "Insufficient space before copying" : "Out of space";
+        }
+        result.report.insert(result.report.begin(), lines.begin(), lines.end());
+    }
     if (chooser_->is_visible()) chooser_->cancel->on_click();
     report_->summary = std::move(result.detail);
     report_->lines = std::move(result.report);
@@ -3512,8 +3555,8 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     bool undo = report_->pending.operation == Operation::Undo;
     bool preview = report_->pending.operation == Operation::PreviewRename;
     report_->done->set_text(preview ? "Edytuj" : "Close");
-    report_->retry->set_text(preview ? "Zmień nazwy" : undo || report_->pending.undoing() ? "Retry remaining" : "Retry failed");
-    report_->retry->set_visible(undo || !report_->pending.items.empty() || (preview && !report_->pending.rename_targets.empty()));
+    report_->retry->set_text(preview ? "Zmień nazwy" : transfer || undo || report_->pending.undoing() ? "Retry remaining" : "Retry failed");
+    report_->retry->set_visible(transfer || undo || !report_->pending.items.empty() || (preview && !report_->pending.rename_targets.empty()));
     report_->discard->set_visible(undo);
     report_->arrange({0, 0, width(), height()});
     report_->set_visible(true);

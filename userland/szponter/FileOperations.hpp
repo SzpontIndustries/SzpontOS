@@ -42,6 +42,15 @@ struct TrashItem {
 
 struct Receipt;
 using Receipts = std::vector<std::shared_ptr<Receipt>>;
+struct Request;
+struct TransferPlan;
+
+enum class SpaceState { None, Unavailable, Estimate, Shortage };
+struct Capacity {
+    SpaceState state{};
+    size_t required{}, available{}, nodes{}, free_nodes{};
+    bool node_shortage{};
+};
 
 struct Result {
     bool ok{false};
@@ -66,6 +75,8 @@ struct Result {
     bool irreversible{};
     std::vector<Source> selection{};
     std::vector<std::string> rename_targets{};
+    Capacity capacity{};
+    std::shared_ptr<Request> remaining{};
 };
 
 struct Transfer {
@@ -102,6 +113,9 @@ struct Progress {
     std::atomic<size_t> entries{}, bytes{}, total_entries{}, total_bytes{};
     std::atomic<size_t> verified_entries{}, verified_bytes{}, verify_entries{}, verify_bytes{};
     std::atomic<size_t> item{}, conflict_item{};
+    std::atomic<SpaceState> space{};
+    std::atomic<size_t> required{}, available{};
+    Capacity capacity{}; // Worker snapshot for the final report.
     size_t count{};
     std::atomic<bool> stop{};
     std::atomic<Decision> decision{Decision::Waiting};
@@ -131,6 +145,7 @@ struct Request {
     std::vector<std::string> rename_targets{}; // Frozen, ordered paths from PreviewRename.
     std::string trash_root{};
     std::string link_text{}; // Exact sibling name or absolute path shown in the preview.
+    std::shared_ptr<TransferPlan> resume{};
     bool undoing() const { return operation == Operation::Restore && !items.empty() && items.front().files.filesystem; }
     bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::CreateDocument || operation == Operation::CreateLink; }
 };
