@@ -6,6 +6,7 @@
 #include <SzpontUI/Core/Utf8.hpp>
 #include <X11/keysym.h>
 #include "szpontcalc_io.hpp"
+#include "szpontcalc_watch.hpp"
 #include "DocumentLaunch.hpp"
 #include <cerrno>
 #include <cmath>
@@ -251,7 +252,7 @@ public:
                              "Restore", [this] {
                 auto local = std::move(*previous_);
                 display_sheet(std::move(local), previous_dirty_);
-                changed_ = notified_ = true;
+                changed_ = true;
                 checkpoint();
             });
         });
@@ -290,6 +291,7 @@ public:
         refresh_title();
         startup_drafts_ = busy();
         if (!startup_drafts_) drafts(true);
+        auto monitor = Application::instance()->set_interval(200, [this] { check_disk(); });
         auto timer = Application::instance()->set_interval(2000, [this] {
             if (busy() || review_->is_visible() || closed_) return;
             if (startup_drafts_) {
@@ -297,21 +299,11 @@ public:
                 return drafts(true);
             }
             if (draft_failed_ && !checkpoint_pending_) checkpoint();
-            if (!sheet_.target.version || checking_) return;
-            checking_ = true;
-            io_.submit([this, target = sheet_.target, generation = generation_](CalcDocument::Draft &) {
-                bool changed = !CalcDocument::current(target);
-                return [this, generation, changed] {
-                    checking_ = false;
-                    if (generation != generation_ || busy() || review_->is_visible() || closed_) return;
-                    changed_ = changed;
-                    if (!changed) notified_ = false;
-                    refresh_title();
-                    if (changed && !notified_) compare();
-                };
-            });
         });
-        window()->on_close.connect([this, timer] {
+        window()->on_close.connect([this, timer, monitor] {
+            closed_ = true;
+            watch_.reset({});
+            Application::instance()->cancel_timer(monitor);
             Application::instance()->cancel_timer(timer);
             Application::instance()->unwatch_fd(io_.fd());
         });
@@ -408,9 +400,54 @@ private:
     bool modal() const { return dialog_->is_visible() || (picker_ && picker_->is_visible()); }
     bool busy() const { return working_ || modal(); }
 
+    void bind_watch() {
+        watch_.reset(sheet_.target);
+        observed_.reset();
+        stale_ = false;
+    }
+
+    void check_disk() {
+        if (closed_ || !sheet_.target.version) return;
+        watch_.tick();
+        if (checking_ || busy() || !candidates_.empty() || !watch_.take()) return;
+        checking_ = true;
+        io_.submit([this, path = sheet_.target.path, operation = operation_](CalcDocument::Draft &) {
+            auto state = CalcDocument::observe(path);
+            return [this, state, operation] {
+                checking_ = false;
+                if (closed_) return;
+                // A publication or switch may have run behind the probe. Only
+                // compare against the binding installed by its completion.
+                if (operation != operation_ || busy() || !candidates_.empty())
+                    return watch_.request();
+                if (observed_ && state.equivalent(*observed_)) return;
+                if (observed_ && state.parent.filesystem && !CalcDocument::same(state.parent, observed_->parent))
+                    watch_.reset(sheet_.target);
+                observed_ = state;
+                changed_ = !state.matches(sheet_.target);
+                refresh_title();
+                if (sheet_.review) {
+                    const auto &r = *sheet_.review;
+                    if (!state.matches({sheet_.target.path, r.parent, r.version})) invalidate_review();
+                } else if (review_->is_visible() && external_.target.version) invalidate_review();
+                else if (changed_ || review_->is_visible()) compare();
+            };
+        });
+    }
+
+    void invalidate_review() {
+        stale_ = true;
+        preview_.reset();
+        show_review({{"Disk version changed or unavailable", "Local rows and merge choices kept.", {}}},
+                    "Review out of date", "Refresh", "Save copy…", "");
+        actions_[2]->set_enabled(false);
+        actions_[3]->set_text("Cancel");
+    }
+
     void command(CalcDocument::Executor::Work work, bool switching = false) {
         if (working_) return;
         if (io_.fd() < 0) return report("Worksheet I/O unavailable.");
+        ++operation_;
         working_ = true;
         switching_ = switching;
         for (auto &tool : tools_) tool->set_enabled(false);
@@ -509,8 +546,9 @@ private:
         ++generation_;
         previous_.reset();
         arrange(bounds());
-        checkpoint_pending_ = draft_failed_ = changed_ = notified_ = false;
+        checkpoint_pending_ = draft_failed_ = changed_ = false;
         sheet_ = std::move(next);
+        bind_watch();
         dirty_ = corrected;
         result_ = sheet_.records.empty() ? "" : sheet_.records.back().result;
         input_->set_text(sheet_.input);
@@ -527,7 +565,7 @@ private:
 
     void install(Worksheet next, bool corrected) {
         command([this, next = std::move(next), corrected](CalcDocument::Draft &draft) mutable -> Action {
-            if (next.target.version && !CalcDocument::current(next.target))
+            if (next.target.version && !CalcDocument::observe(next.target.path).matches(next.target))
                 return open_conflict(std::move(next.target.path));
             if (!draft.discard()) return [this] { removal_failed(); };
             return [this, next = std::move(next), corrected]() mutable {
@@ -586,6 +624,7 @@ private:
     }
 
     void end_review() {
+        stale_ = false;
         review_->set_visible(false);
         review_->set_entries({});
         candidates_.clear();
@@ -657,7 +696,7 @@ private:
             return [this, snapshot = std::move(snapshot), copy, plan = std::move(plan)]() mutable {
                 display_sheet(std::move(snapshot), true);
                 if (sheet_.review) {
-                    changed_ = notified_ = true;
+                    changed_ = true;
                     plan_ = std::move(plan);
                     part_ = 0;
                     for (size_t skip = sheet_.review->decisions.size(); skip; ++part_)
@@ -670,20 +709,34 @@ private:
     }
 
     void compare() {
-        changed_ = notified_ = true;
+        changed_ = true;
         refresh_title();
         command([this, path = sheet_.target.path, base = sheet_.base, local = sheet_.expressions(),
                  generation = generation_](CalcDocument::Draft &) {
             Worksheet external;
             external.target.path = path;
+            auto state = CalcDocument::observe(path);
+            if (!state.error) external.target = {path, state.parent, state.file};
             size_t line = 0;
             std::vector<std::string> disk;
-            auto error = external.load(line, &disk);
+            auto error = state.error ? CalcDocument::failure(state.error) : external.load(line, &disk);
             CalcDocument::Merge plan;
             if (error.empty() && base) plan = CalcDocument::merge(*base, local, *external.base);
             return [this, external = std::move(external), line, disk = std::move(disk), error,
-                    generation, plan = std::move(plan)]() mutable {
-                if (generation != generation_) { notified_ = false; return; }
+                    state, generation, plan = std::move(plan)]() mutable {
+                if (generation != generation_) {
+                    observed_.reset();
+                    return watch_.request();
+                }
+                observed_ = state;
+                watch_.request();
+                stale_ = false;
+                changed_ = !state.matches(sheet_.target);
+                refresh_title();
+                if (sheet_.review) {
+                    if (!error.empty() || !state.matches(external.target)) return invalidate_review();
+                    return resume_merge(std::move(external), std::move(plan));
+                }
                 compared_generation_ = generation;
                 plan_ = std::move(plan);
                 external_ = std::move(external);
@@ -736,11 +789,38 @@ private:
         }
         if (sheet_.edited) entries.push_back({"Unfinished input", sheet_.input, {}});
         auto conflicts = std::count_if(plan_.begin(), plan_.end(), [](const auto &part) { return part.conflict; });
-        auto title = !sheet_.base ? "External change · no base, save a copy" :
+        auto title = !external_.target.version ? "Worksheet unavailable · local rows kept" :
+                     !unsaved() ? "External change · reload from disk?" :
+                     !sheet_.base ? "External change · no base, save a copy" :
                      "External change · " + std::to_string(conflicts) + " conflicts";
         show_review(std::move(entries), title, "Save copy…", "Reload…", conflicts ? "Resolve…" : "Preview…");
         actions_[1]->set_enabled(external_.target.version.has_value());
-        actions_[2]->set_enabled(external_.target.version && sheet_.base);
+        actions_[2]->set_enabled(unsaved() && external_.target.version && sheet_.base);
+    }
+
+    void resume_merge(Worksheet external, CalcDocument::Merge plan) {
+        // Decisions are positional. Reuse only the unchanged prefix of
+        // conflicts, never an approval of the old rendered preview.
+        auto &review = *sheet_.review;
+        size_t old = 0, kept = 0;
+        part_ = 0;
+        while (kept < review.decisions.size()) {
+            while (old < plan_.size() && !plan_[old].conflict) ++old;
+            while (part_ < plan.size() && !plan[part_].conflict) ++part_;
+            if (old == plan_.size() || part_ == plan.size()) break;
+            const auto &a = plan_[old], &b = plan[part_];
+            if (a.first != b.first || a.end != b.end || a.local != b.local || a.disk != b.disk) break;
+            ++old;
+            ++part_;
+            ++kept;
+        }
+        review.decisions.resize(kept);
+        review.parent = external.target.parent;
+        review.version = *external.target.version;
+        review.disk = std::move(*external.base);
+        plan_ = std::move(plan);
+        stale_ = false;
+        next_conflict();
     }
 
     void next_conflict() {
@@ -806,11 +886,10 @@ private:
     }
 
     void apply_merge() {
-        command([this, next = std::move(*preview_)](CalcDocument::Draft &draft) mutable -> Action {
-            // Keep the accepted result even if another writer raced the preview.
-            bool stored = draft.store(next);
-            bool stale = !CalcDocument::current(next.target);
-            return [this, next = std::move(next), stored, stale]() mutable {
+        command([this, next = std::move(*preview_)](CalcDocument::Draft &) mutable -> Action {
+            if (!CalcDocument::observe(next.target.path).matches(next.target))
+                return [this] { invalidate_review(); };
+            return [this, next = std::move(next)]() mutable {
                 sheet_.review.reset();
                 end_review();
                 auto local = std::move(sheet_);
@@ -818,8 +897,7 @@ private:
                 display_sheet(std::move(next), true);
                 previous_ = std::move(local);
                 arrange(bounds());
-                if (!stored) checkpoint();
-                if (stale) compare();
+                checkpoint();
             };
         }, true);
     }
@@ -827,16 +905,18 @@ private:
     void review_action(int index) {
         if (busy()) return;
         if (index == 3) return end_review();
+        if (stale_) {
+            if (!index) return compare();
+            if (index == 1) save(true, {}, true);
+            return;
+        }
         if (candidates_.empty() && compared_generation_ != generation_) {
             end_review();
             return compare();
         }
         if (preview_) {
             if (index == 0) return apply_merge();
-            if (index == 2) {
-                end_review();
-                return save(true, {}, true);
-            }
+            if (index == 2) return save(true, {}, true);
             preview_.reset();
             sheet_.review->decisions.clear();
             part_ = 0;
@@ -875,13 +955,14 @@ private:
         }
         if (index == 1) {
             dialog_->present("Reload from disk?", external_change_ ?
-                "Discard local work and recalculate\ninconsistent saved results?" : "Discard local work and load the disk version?",
+                "Replace local rows and recalculate\ninconsistent saved results?" :
+                unsaved() ? "Discard local work and load the disk version?" : "Load the changed worksheet?",
                 "Reload", [this] {
                     auto next = std::move(external_);
                     end_review();
                     install(std::move(next), external_change_ != 0);
                 });
-        } else if (sheet_.base && external_.target.version) {
+        } else if (unsaved() && sheet_.base && external_.target.version) {
             sheet_.review = CalcDocument::MergeReview{external_.target.parent, *external_.target.version,
                                                        std::move(*external_.base), {}};
             part_ = 0;
@@ -943,7 +1024,8 @@ private:
                     sheet_.base = std::move(base);
                     previous_.reset();
                     arrange(bounds());
-                    changed_ = notified_ = false;
+                    changed_ = false;
+                    bind_watch();
                     // Only appends are allowed during publication. A new
                     // calculation must be published, not just directory-synced.
                     sheet_.pending_sync = !error.empty() && sheet_.base->size() == sheet_.records.size();
@@ -986,6 +1068,21 @@ private:
             std::vector<FilePicker::Filter>{{"Text worksheet", {"txt"}}});
         picker_->set_save_extension("txt");
         picker_->on_save().connect([this, after, copy](const auto &target) {
+            // Export from a pending review without changing its base, draft
+            // lease or decisions, even when the picker is cancelled or fails.
+            if (copy && review_->is_visible()) {
+                if (target.version || target.path == sheet_.target.path)
+                    return dialog_->present("Cannot save copy", "Choose a new file name.", "OK", {});
+                return command([this, dest = target, snapshot = sheet_](CalcDocument::Draft &) mutable {
+                    bool published = false;
+                    auto error = CalcDocument::save_sheet(dest, snapshot.serialize(), published);
+                    return [this, error] {
+                        dialog_->present(error.empty() ? "Copy saved" : "Copy not confirmed",
+                            error.empty() ? "Local calculation rows exported.\nUnfinished input stays in the worksheet." : error,
+                            "OK", {});
+                    };
+                });
+            }
             if (!copy && target.path == sheet_.target.path) return prepare_write(sheet_.target, after);
             if (copy && target.path == sheet_.target.path) return report("Choose a different name for the copy.");
             if (target.version) return report("Name already in use. Choose a new name.");
@@ -1091,9 +1188,11 @@ private:
     std::optional<Worksheet> preview_;
     std::optional<Worksheet> previous_;
     size_t external_change_{};
-    uint64_t generation_{}, compared_generation_{};
+    CalcDocument::WorksheetWatch watch_;
+    std::optional<CalcDocument::Observation> observed_;
+    uint64_t generation_{}, compared_generation_{}, operation_{};
     bool working_{}, switching_{}, checking_{}, closed_{}, close_requested_{};
-    bool draft_failed_{}, checkpoint_pending_{}, changed_{}, notified_{}, startup_drafts_{};
+    bool draft_failed_{}, checkpoint_pending_{}, changed_{}, stale_{}, startup_drafts_{};
     Worksheet sheet_;
     bool dirty_{};
     std::string result_, error_;
