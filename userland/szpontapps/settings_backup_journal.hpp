@@ -143,6 +143,12 @@ class Journal {
     }
 
 public:
+    static bool capture_bookmarks(const SettingsTransfer::Bookmarks::Mapping &map,
+                                  SettingsTransfer::Bookmarks::Section &section) {
+        SettingsTransfer::Bookmarks::Snapshot saved;
+        return saved.capture() && saved.export_to(map, section);
+    }
+
     static bool capture_workspaces(SettingsTransfer::Workspaces::Section &section) {
         SettingsTransfer::Workspaces::Snapshot saved;
         if (!saved.capture()) return false;

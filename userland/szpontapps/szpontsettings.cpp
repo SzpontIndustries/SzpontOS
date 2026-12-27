@@ -147,6 +147,7 @@ namespace FoldersTransfer = SettingsTransfer::Directories;
 namespace ShellTransfer = SettingsTransfer::Shell;
 namespace EditorTransfer = SettingsTransfer::Editor;
 namespace ViewerTransfer = SettingsTransfer::Viewer;
+namespace Places = SettingsTransfer::Bookmarks;
 namespace Desks = SettingsTransfer::Workspaces;
 constexpr auto &dir_names = FoldersTransfer::names;
 static_assert(std::size(dir_names) == DirCount && std::size(field_names) == FieldCount);
@@ -1434,6 +1435,14 @@ struct DirectoryRequest {
     }
 };
 
+Places::Mapping bookmark_mapping(const std::string &path, const std::string &selector) {
+    auto saved = DirectoryRequest{0, path, selector}.run();
+    if (!saved.ok || !settings_matches(path.c_str(), &saved.profile.version)) return {};
+    Places::Mapping map{expand_dir("$HOME/"), {}};
+    for (int i = 0; i < DirCount; ++i) map.roots[i] = expand_dir(saved.profile.displayed(DocumentsDir + i));
+    return map;
+}
+
 // The registry's type order is fixed. Update row text in place so a live
 // catalog refresh doesn't clear Ctrl/Shift marks or move the scroll position.
 using AssociationIssues = std::map<std::string, XdgRegistry::DefaultAudit>;
@@ -1844,7 +1853,7 @@ private:
 
     bool has_changes() const {
         return dirty_ || sys_dirty_ || login_dirty_ || terminal_dirty() || region_dirty_ || display_input_changed() ||
-               dirs_dirty() || emulator_draft_ || viewer_draft_ || editor_draft_ || workspace_draft_ || !app_drafts_.empty() ||
+               dirs_dirty() || emulator_draft_ || viewer_draft_ || editor_draft_ || bookmark_draft_ || workspace_draft_ || !app_drafts_.empty() ||
                !startup_drafts_.empty() || !mode_key_.empty();
     }
 
@@ -3483,6 +3492,71 @@ private:
         }
     };
     std::optional<ImportField> imported_emulator_;
+    struct BookmarkImport {
+        Places::Plan plan;
+        ImportField guard;
+    };
+    std::optional<BookmarkImport> bookmark_draft_;
+    Places::Section backup_bookmarks_;
+    Places::Plan bookmark_plan_;
+    bool bookmarks_readable_{};
+    static constexpr auto bookmark_error = "Bookmarks or folders changed or unavailable. Revert staged bookmarks and import again.";
+    std::shared_ptr<Switch> export_bookmarks_{std::make_shared<Switch>("", true)};
+    std::shared_ptr<Switch> include_bookmarks_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<Switch> replace_bookmarks_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<Switch> include_place_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<ListBox> bookmark_list_{std::make_shared<ListBox>()};
+
+    void read_bookmarks() {
+        bookmark_plan_ = {};
+        auto map = backup_bookmarks_ ? bookmark_mapping(dirs_path_, selector_path_) : Places::Mapping{};
+        bookmarks_readable_ = backup_bookmarks_ && !map.home.empty() && bookmark_plan_.preview(*backup_bookmarks_, map);
+        include_bookmarks_->set_checked(false, false);
+        replace_bookmarks_->set_checked(false, false);
+        bookmark_list_->set_selected(-1, false);
+    }
+
+    Places::Row *selected_place() {
+        auto index = bookmark_list_->selected();
+        return index >= 0 && size_t(index) < bookmark_plan_.rows.size() ? &bookmark_plan_.rows[index] : nullptr;
+    }
+
+    void sync_place() {
+        auto row = selected_place();
+        include_place_->set_enabled(!bookmark_draft_ && row && row->target.identity.filesystem);
+        include_place_->set_checked(row && row->selected, false);
+    }
+
+    void preview_bookmarks(std::vector<ListEntry> &changes) {
+        std::vector<ListEntry> rows;
+        auto index = bookmark_list_->selected();
+        bool enabled = bookmarks_readable_ && !bookmark_draft_;
+        replace_bookmarks_->set_enabled(enabled);
+        bookmark_plan_.replace = replace_bookmarks_->is_checked();
+        if (!enabled) rows.push_back({tr(bookmark_draft_ ? "Staged" : backup_bookmarks_ ? bookmark_error :
+                                                "No directory bookmarks in backup."), {}, {}});
+        else for (const auto &row : bookmark_plan_.rows) {
+            auto status = !row.target.identity.filesystem ? "Unavailable" : row.conflict ? "Bookmark conflict" :
+                          row.duplicate ? "Already bookmarked" : "Available";
+            rows.push_back({tr(row.selected ? "Included" : "Excluded") + " · " + tr(status) + " · " + row.source.name,
+                            row.source.location + " → " + (row.target.path.empty() ? "—" : row.target.path), {}});
+        }
+        auto result = bookmark_plan_.result();
+        if (rows.empty()) rows.push_back({tr("Empty bookmark list"), {}, {}});
+        if (result.size() > Places::DB::limit) {
+            rows.push_back({tr("Too many bookmarks. Exclude some entries."), {}, {}});
+            enabled = false;
+        }
+        bookmark_list_->set_entries(std::move(rows));
+        bookmark_list_->set_selected(index < 0 ? 0 : index, false);
+        sync_place();
+        enabled = enabled && result != bookmark_plan_.base.entries && (!result.empty() || bookmark_plan_.rows.empty());
+        include_bookmarks_->set_enabled(enabled);
+        if (!enabled) include_bookmarks_->set_checked(false, false);
+        if (include_bookmarks_->is_checked()) changes.push_back({tr("Directory bookmarks"),
+            tr(bookmark_plan_.replace ? "Replace bookmarks" : "Merge bookmarks") + ": " +
+            std::to_string(bookmark_plan_.base.entries.size()) + " → " + std::to_string(result.size()), {}});
+    }
     struct WorkspaceImport {
         Desks::Snapshot base;
         Desks::Values desired;
@@ -3643,8 +3717,8 @@ private:
                               SettingsTransfer::Startup::Choices *startup = nullptr,
                               SettingsPins::Preview *preview = nullptr, std::string *shell = nullptr,
                               ViewerTransfer::Section *viewer = nullptr, Desks::Section *workspaces = nullptr,
-                              EditorTransfer::Section *editor = nullptr) const {
-        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor) : draft.decode(bytes))
+                              EditorTransfer::Section *editor = nullptr, Places::Section *bookmarks = nullptr) const {
+        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor, bookmarks) : draft.decode(bytes))
             return error;
         if (portable) {
             auto pins = draft.look;
@@ -3765,7 +3839,8 @@ private:
         ViewerTransfer::Section viewer;
         EditorTransfer::Section editor;
         Desks::Section workspaces;
-        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor))
+        Places::Section bookmarks;
+        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor, &bookmarks))
             return set_status(tr(error), true);
         if (!preview.read(choices)) return set_status(tr(profile_changed), true);
         auto profiles = backup_profiles_;
@@ -3793,6 +3868,8 @@ private:
         history_desktop_ = std::move(desktop);
         history_emulator_ = std::move(emulator);
         history_local_ = std::move(local);
+        backup_bookmarks_ = std::move(bookmarks);
+        read_bookmarks();
         backup_editor_ = editor;
         editor_readable_ = editor && EditorTransfer::capture(editor_base_);
         include_editor_->set_checked(false, false);
@@ -3989,8 +4066,14 @@ private:
                 validation_error = workspace_error;
                 return BackupState::Failed;
             }
+            Places::Section bookmarks;
+            if (export_bookmarks_->is_checked() && !SettingsBackup::Journal::capture_bookmarks(
+                    bookmark_mapping(dirs_path_, selector_path_), bookmarks)) {
+                validation_error = "Cannot read bookmarks. Retry or exclude them from export.";
+                return BackupState::Failed;
+            }
             auto bytes = SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_},
-                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces, editor);
+                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces, editor, bookmarks);
             std::string().swap(image);
             return publish(bytes);
         }();
@@ -4400,6 +4483,7 @@ private:
             rows.push_back({tr("Default terminal"), label(emulator) + " → " + label(history_local_->emulator), {}});
         }
         preview_associations(rows);
+        preview_bookmarks(rows);
         preview_startup(rows);
         preview_screen(rows);
         preview_folders(rows);
@@ -4456,6 +4540,8 @@ private:
 
     void select_preset(const SettingsPresets::Store *store) {
         portable_ = false;
+        backup_bookmarks_.reset();
+        read_bookmarks();
         backup_editor_.reset();
         include_editor_->set_checked(false, false);
         backup_viewer_.reset();
@@ -4553,6 +4639,18 @@ private:
             for (const auto &profile : backup_profiles_)
                 if (!profile.matches(profile.base)) return set_status(tr(profile_changed), true);
             if (!validate_startup_preview()) return;
+            if (include_bookmarks_->is_checked()) {
+                auto map = bookmark_mapping(dirs_path_, selector_path_);
+                if (!backup_bookmarks_ || bookmark_draft_ || !bookmarks_readable_ || !bookmark_plan_.matches(map))
+                    return set_status(tr(bookmark_error), true);
+                for (int i = 0; i < DirCount; ++i) {
+                    const auto &folder = folder_rows_[i];
+                    map.roots[i] = expand_dir(folder.selected ? folder.target.value : dir_boxes_[i]->text());
+                }
+                for (const auto &row : bookmark_plan_.rows)
+                    if (row.selected && map.resolve(row.source.location) != row.target.path)
+                        return set_status(tr("Apply folder changes first, then reopen the bookmark preview."), true);
+            }
             for (unsigned i = 0; i <= Desks::count; ++i) {
                 if (!workspace_fields_[i]->is_checked()) continue;
                 if (!backup_workspaces_ || workspace_draft_ || !workspace_readable_ || !workspace_base_.matches())
@@ -4641,6 +4739,8 @@ private:
             row.selected = false;
             dirs_page_->update();
         }
+        if (include_bookmarks_->is_checked())
+            bookmark_draft_ = BookmarkImport{bookmark_plan_, {{}, preset_file_.path, preset_file_.base, bookmark_plan_.base.file}};
         if (include_editor_->is_checked())
             editor_draft_ = EditorImport{editor_base_, *backup_editor_, {{}, preset_file_.path, preset_file_.base, editor_base_.file}};
         if (workspaces) workspace_draft_ = std::move(workspaces);
@@ -4766,6 +4866,7 @@ private:
         backup->add_row("Export workspaces", "Names and startup workspace", export_workspaces_);
         backup->add_row("Export display mode", "First active screen with a confirmed mode", export_screen_);
         backup->add_row("Export user folders", "Only locations relative to HOME", export_dirs_);
+        backup->add_row("Export directory bookmarks", "HOME and XDG are portable; other paths stay absolute", export_bookmarks_);
         backup->add_row("Export custom wallpaper", "Include the original PNG or JPEG (up to 32 MiB)", export_wallpaper_);
         export_backup_ = button("Export backup");
         auto open = button("Import backup");
@@ -4818,7 +4919,7 @@ private:
             for (size_t i = 0; i < sections_.size(); ++i)
                 sections_[i]->set_checked(i == SettingsPresets::Language || i == SettingsPresets::Layout ||
                                           i == SettingsPresets::Zone, false);
-            for (auto toggle : {desktop_section_, include_screen_, include_shell_, include_emulator_, include_wallpaper_, include_viewer_, include_editor_})
+            for (auto toggle : {desktop_section_, include_screen_, include_shell_, include_emulator_, include_wallpaper_, include_viewer_, include_editor_, include_bookmarks_})
                 toggle->set_checked(false, false);
             for (auto &field : workspace_fields_) field->set_checked(false, false);
             for (auto &row : folder_rows_) row.selected = false;
@@ -4845,6 +4946,21 @@ private:
         include_viewer_->on_toggled.connect([this](bool) { preview_preset(); });
         compare->add_row("Include SzpontView defaults", "Takes effect when SzpontView restarts", include_viewer_);
         compare->add_full_widget(viewer_summary_, 32);
+        compare->add_row("Directory bookmarks", "Merge into Szponter and file pickers", include_bookmarks_);
+        compare->add_row("Replace bookmarks", "Remove local entries outside the selection", replace_bookmarks_);
+        compare->add_full_widget(bookmark_list_, 180);
+        compare->add_row("Include selected bookmark", "A conflict requires approval to bind the current folder", include_place_);
+        bookmark_list_->on_selected.connect([this](int) { sync_place(); });
+        include_bookmarks_->on_toggled.connect([this](bool) { preview_preset(); });
+        replace_bookmarks_->on_toggled.connect([this](bool) { preview_preset(); });
+        include_place_->on_toggled.connect([this](bool value) {
+            auto row = selected_place();
+            if (!row || !row->target.identity.filesystem) return;
+            if (value) for (auto &other : bookmark_plan_.rows)
+                if (other.target.path == row->target.path) other.selected = false;
+            row->selected = value;
+            preview_preset();
+        });
         for (unsigned i = 0; i <= Desks::count; ++i) {
             auto field = workspace_fields_[i] = std::make_shared<Switch>("", false);
             field->on_toggled.connect([this](bool) { preview_preset(); });
@@ -5321,7 +5437,8 @@ private:
 
     enum Section : unsigned {
         Look = 1, Term = 2, Region = 4, Input = 8, Screen = 16, Startup = 32,
-        Apps = 64, Folders = 128, Services = 256, Login = 512, Repairs = 1024, Viewer = 2048, Workspaces = 4096, Editor = 8192
+        Apps = 64, Folders = 128, Services = 256, Login = 512, Repairs = 1024, Viewer = 2048, Workspaces = 4096, Editor = 8192,
+        DirectoryPlaces = 16384
     };
     int review_tab_{-1};
     unsigned applying_{};
@@ -5511,6 +5628,7 @@ private:
     }
 
     static const char *section_title(Section section) {
+        if (section == DirectoryPlaces) return "Directory bookmarks";
         if (section == Editor) return "SzpontEdit";
         if (section == Workspaces) return "Workspaces";
         return section == Look ? "Appearance" : section == Term ? "Terminal" :
@@ -5840,6 +5958,16 @@ private:
             if (!app_base_.at(mime).stored_default(old)) old = tr("Multiple or invalid defaults");
             add(Apps, mime, old.empty() ? tr("Inherited") : old, id.empty() ? tr("Inherited") : id);
         }
+        if (bookmark_draft_) {
+            const auto &plan = bookmark_draft_->plan;
+            auto after_places = plan.result();
+            const auto &before_places = plan.base.entries;
+            for (size_t i = 0; i < std::max(before_places.size(), after_places.size()); ++i) {
+                if (i < before_places.size() && i < after_places.size() && before_places[i] == after_places[i]) continue;
+                add(DirectoryPlaces, tr(plan.replace ? "Replace bookmarks" : "Merge bookmarks") + " #" + std::to_string(i + 1),
+                    i < before_places.size() ? before_places[i].path : "—", i < after_places.size() ? after_places[i].path : "—");
+            }
+        }
         if (editor_draft_) add(Editor, "SzpontEdit", editor_label(editor_draft_->base.values), editor_label(editor_draft_->desired));
         if (viewer_draft_) add(Viewer, "SzpontView", viewer_label(viewer_draft_->base.values), viewer_label(viewer_draft_->desired));
         if (workspace_draft_) {
@@ -5917,6 +6045,7 @@ private:
         }
         if (mask & Folders) sync_configs(DirsFile, DirsFile);
         if (mask & Editor) editor_draft_.reset();
+        if (mask & DirectoryPlaces) { bookmark_draft_.reset(); read_bookmarks(); }
         if (mask & Viewer) viewer_draft_.reset();
         if (mask & Workspaces) workspace_draft_.reset();
         if (mask & Services) {
@@ -5936,6 +6065,8 @@ private:
         if (active_tab_ == review_tab_) return revert_selected();
         if (active_tab_ == presets_tab_) {
             imported_fields_.clear();
+            bookmark_draft_.reset();
+            read_bookmarks();
             viewer_draft_.reset();
             editor_draft_.reset();
             workspace_draft_.reset();
@@ -6133,6 +6264,7 @@ private:
             std::optional<file_version_t> display_base{};
             std::optional<EditorImport> editor{};
             std::optional<WorkspaceImport> workspaces{};
+            std::optional<BookmarkImport> bookmarks{};
         };
         const Draft draft;
         explicit Transaction(Draft d) : draft(std::move(d)) {}
@@ -6143,12 +6275,13 @@ private:
         file_version_t viewer_directory{};
         bool history_warning{};
         bool editor_failed{}, editor_unsynced{};
+        bool bookmarks_failed{}, bookmarks_unsynced{};
         bool workspace_failed{}, workspace_unsynced{};
         std::map<std::string, file_version_t> history_versions;
         SettingsPresets::Draft prior;
 
         bool needs_history() const {
-            return draft.session || draft.appearance || draft.terminal || draft.emulator || draft.viewer || draft.editor || draft.workspaces || !draft.mode.empty() ||
+            return draft.session || draft.appearance || draft.terminal || draft.emulator || draft.viewer || draft.editor || draft.workspaces || draft.bookmarks || !draft.mode.empty() ||
                    !draft.apps.empty() || !draft.startup_drafts.empty();
         }
 
@@ -6243,10 +6376,23 @@ private:
             if (draft.editor) editor = draft.editor->base.values;
             else if (EditorTransfer::capture(saved_editor) && saved_editor.file.base.filesystem)
                 editor = saved_editor.values;
-            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces, editor);
+            Places::Snapshot saved_places;
+            Places::Section bookmarks;
+            auto map = bookmark_mapping(journal.path(SETTINGS_DIRS), journal.path(SETTINGS_XDG));
+            auto places = draft.bookmarks ? &draft.bookmarks->plan.base : saved_places.capture() ? &saved_places : nullptr;
+            if (draft.bookmarks && !draft.bookmarks->plan.matches(map)) {
+                save_error_ = tr(bookmark_error);
+                return false;
+            }
+            if (places && !places->export_to(map, bookmarks)) {
+                if (draft.bookmarks) return false;
+                places = nullptr;
+                bookmarks.reset();
+            }
+            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces, editor, bookmarks);
             std::string().swap(image);
             SettingsPresets::Draft checked;
-            if (cancelled || SettingsTransfer::decode(data, prior, checked) || !history.stage(local, data, snapshot) ||
+            if (cancelled || SettingsTransfer::decode(data, prior, checked) || !history.stage(local, data, snapshot, places) ||
                 !stable_history()) return false;
             save_error_.clear();
             return true;
@@ -7071,12 +7217,43 @@ private:
         }
 
         bool commit_account() {
+            // Hold the same per-account lock as file pickers through commit.
+            // Recheck the reviewed paths against the final XDG configuration.
+            ProfileIO::ProfileFile places(Places::name());
+            auto current_places = [&] {
+                const auto &edit = *draft.bookmarks;
+                return settings_matches(edit.guard.source.c_str(), &edit.guard.version) &&
+                    edit.plan.matches(bookmark_mapping(journal.path(SETTINGS_DIRS), journal.path(SETTINGS_XDG)));
+            };
+            if (draft.bookmarks) {
+                Places::DB::Bookmarks current;
+                const auto &base = draft.bookmarks->plan.base;
+                if (places.open_locked(true) != ProfileRead::Loaded ||
+                    ProfileIO::snapshot(places, current, Places::DB::load) !=
+                        (base.file.base.filesystem ? ProfileRead::Loaded : ProfileRead::Missing) ||
+                    current != base.entries || !current_places()) {
+                    save_error_ = tr(bookmark_error);
+                    return false;
+                }
+            }
             EditorTransfer::Lock editor_lock;
             if (draft.editor && !editor_lock.prepare(draft.editor->base)) {
                 save_error_ = tr(editor_error);
                 return false;
             }
             if (cancelled || !journal.commit()) return false;
+            if (draft.bookmarks) {
+                auto desired = draft.bookmarks->plan.result();
+                std::string error;
+                auto result = places.publish([&](FILE *stream) { return Places::DB::write_profile(stream, desired); },
+                    [&](const std::string &, int) { return current_places(); }, error,
+                    [&](int fd, const std::string &) {
+                        Places::DB::Bookmarks checked;
+                        return Places::DB::load(fd, checked) && checked == desired;
+                    });
+                bookmarks_unsynced = result == ProfileSave::PublishedUnsynced;
+                bookmarks_failed = !bookmarks_unsynced && result != ProfileSave::Saved;
+            }
             // The flushed Settings draft survives interruption. Publish only
             // after commit so rollback never replaces a newer editor profile.
             if (draft.editor) {
@@ -7348,6 +7525,8 @@ private:
             if (tx.workspace_failed) set_status(tr("Workspaces not saved. Draft retained. Review the current profile."), true);
             if (tx.workspace_unsynced) set_status(tr("Workspaces published. Synchronization not confirmed."), true);
             if (tx.editor_failed) set_status(tr("SzpontEdit defaults not saved. Draft retained."), true);
+            if (tx.bookmarks_failed) set_status(tr("Bookmarks not saved. Draft retained."), true);
+            if (tx.bookmarks_unsynced) set_status(tr("Bookmarks saved. Synchronization not confirmed."), true);
             if (tx.editor_unsynced) set_status(tr("SzpontEdit defaults published. Synchronization not confirmed."), true);
             if (active_tab_ == system_tab_) refresh_live_stats();
             if (!mode_dialog_->is_visible()) refresh_catalog();
@@ -7514,6 +7693,10 @@ private:
             if (!selector_base_.empty() || root != std::string(getenv("HOME")) + "/.config") selector_base_ = root;
             sync_configs(DirsFile, DirsFile);
         }
+        if (tx.draft.bookmarks && !tx.bookmarks_failed) {
+            bookmark_draft_.reset();
+            read_bookmarks();
+        }
         if (tx.draft.workspaces && !tx.workspace_failed) {
             workspace_draft_.reset();
             if (backup_workspaces_) workspace_readable_ = workspace_base_.capture();
@@ -7567,7 +7750,7 @@ private:
         if (!flush_draft()) close_after_save_ = false;
         update();
         if (tx.journal.error || tx.history_warning || tx.workspace_failed || tx.workspace_unsynced ||
-            tx.editor_failed || tx.editor_unsynced) close_after_save_ = false;
+            tx.editor_failed || tx.editor_unsynced || tx.bookmarks_failed || tx.bookmarks_unsynced) close_after_save_ = false;
         if (close_after_save_) {
             close_after_save_ = false;
             window_.close();
@@ -7665,6 +7848,10 @@ private:
             for (const auto &[i, field] : imported_fields_)
                 if ((applying_ & field_section(fields[i])) && fields[i].value == field.value &&
                     fields[i].value != saved[i].value) draft.imports.push_back(field);
+        }
+        if ((applying_ & DirectoryPlaces) && bookmark_draft_) {
+            draft.bookmarks = bookmark_draft_;
+            draft.imports.push_back(bookmark_draft_->guard);
         }
         if ((applying_ & Workspaces) && workspace_draft_) {
             draft.workspaces = workspace_draft_;

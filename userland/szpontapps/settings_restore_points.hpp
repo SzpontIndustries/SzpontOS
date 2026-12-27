@@ -157,7 +157,9 @@ public:
     }
 
     bool stage(const Local &local, const std::string &transfer,
-               const SettingsTransfer::Workspaces::Snapshot *workspaces = nullptr) {
+               const SettingsTransfer::Workspaces::Snapshot *workspaces = nullptr,
+               const SettingsTransfer::Bookmarks::Snapshot *bookmarks = nullptr) {
+        if (bookmarks && !bookmarks->file.matches(bookmarks->file.base)) return false;
         if (workspaces && !workspaces->matches()) return false;
         if (!local.valid() || transfer.empty() || !open_history()) return false;
         std::string bytes = "SZPOINT1";
