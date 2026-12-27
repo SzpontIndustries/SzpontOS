@@ -200,14 +200,15 @@ private:
     SzpontUI::Button export_results_{"Export all results (NUL)…"};
     SzpontUI::Button export_positions_{"Export selected matches (.positions0)…"};
     SzpontUI::Button export_all_positions_{"Export all matches (.positions0)…"};
-    void pick_manifest(bool save, bool all, bool positions = false, const FileItem *single = nullptr);
+    void pick_manifest(bool save, bool all, bool positions = false, const OccurrencePanel *panel = nullptr);
+    void show_manifest_picker(std::shared_ptr<Search> job, bool save, bool all, bool positions);
     void start_manifest(std::shared_ptr<Search> job);
     void finish_manifest();
     void accept_collection(std::shared_ptr<Search> job);
     std::vector<FileItem> local_files_;
     SzpontUI::TimerId search_timer_{};
     unsigned long query_generation_{};
-    bool recursive_{}, search_pending_{};
+    bool recursive_{}, search_pending_{}, search_incomplete_{};
     bool resort_results_{}, refresh_results_{};
     bool search_contents_{}, match_case_{};
     std::string search_status_;

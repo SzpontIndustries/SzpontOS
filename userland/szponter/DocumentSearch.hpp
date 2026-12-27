@@ -5,9 +5,15 @@
 #include <SzpontUI/Core/String.hpp>
 #include <SzpontUI/Core/Utf8.hpp>
 #include <cstring>
+#include <map>
 #include <wchar.h>
 
 namespace Szponter {
+
+// Key by decoded match offset, not display coordinates: two matches can
+// start in the same grapheme. Revisiting a page keeps the same keys.
+struct EditorPosition { size_t line, column; };
+using MarkedOccurrences = std::map<size_t, EditorPosition>;
 
 // Read directly after the retained prefix. For UTF-16 keep the BOM in
 // place so each complete span can use the same decoder as SzpontEdit.

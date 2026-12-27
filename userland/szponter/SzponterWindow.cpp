@@ -5,7 +5,6 @@
 #include "DocumentSearch.hpp"
 #include "SavedSearches.hpp"
 #include "DocumentManifest.hpp"
-#include "../szpontdesktop/src/OpenCollectionRoot.hpp"
 #include "DuplicateSearch.hpp"
 #include "Config.hpp"
 #include "XdgApp.hpp"
@@ -1426,31 +1425,35 @@ public:
 class OccurrencePanel final : public Widget {
 public:
     FileItem item;
+    MarkedOccurrences marked;
     size_t number{};
     Rect card;
     std::string caption;
     std::shared_ptr<ListBox> rows = std::make_shared<ListBox>();
     std::shared_ptr<Button> prev = std::make_shared<Button>("Prev page"), next = std::make_shared<Button>("Next page"),
         open = std::make_shared<Button>("Open"), choose = std::make_shared<Button>("Open with…"),
-        save = std::make_shared<Button>("Export hit…"),
+        mark = std::make_shared<Button>("Mark"), save = std::make_shared<Button>("Export hit…"),
         close = std::make_shared<Button>("Close");
 
     OccurrencePanel() : Widget("Occurrences") {
         add_child(rows);
-        for (auto &b : {prev, next, open, choose, save, close}) add_child(b);
+        for (auto &b : {prev, next, open, choose, mark, save, close}) add_child(b);
+        mark->on_click.connect([this] { toggle_mark(); });
         set_visible(false);
     }
 
     void display(FileItem document, size_t page, bool back);
+    void toggle_mark();
+    void refresh_rows(int selected);
 
     void arrange(Rect bounds) override {
         Widget::arrange(bounds);
         int w = std::min(width() - ui_px(12), ui_px(800)), h = std::min(height(), ui_px(600));
         card = {(width() - w) / 2, (height() - h) / 2, w, h};
         int pad = ui_px(8), x = card.x + pad, row = ThemeManager::instance().control_height();
-        int step = (w - pad) / 6, y = card.bottom() - row - pad;
+        int step = (w - pad) / 7, y = card.bottom() - row - pad;
         rows->set_bounds({x, card.y + 2 * row, w - 2 * pad, std::max(1, h - 3 * row - 2 * pad)});
-        for (auto &b : {prev, next, open, choose, save, close}) {
+        for (auto &b : {prev, next, open, choose, mark, save, close}) {
             b->set_bounds({x, y, step - pad, row});
             x += step;
         }
@@ -2815,7 +2818,7 @@ struct SzponterWindow::Search {
     std::vector<FileItem> documents;
     std::vector<std::string> failures;
     std::string message;
-    bool recheck{}, sync_failed{};
+    bool recheck{}, sync_failed{}, relative_export{};
     std::atomic_flag commit_gate = ATOMIC_FLAG_INIT;
 
     void process_manifest() {
@@ -2829,7 +2832,9 @@ struct SzponterWindow::Search {
         }
         SzpontDesktop::OpenCollectionRoot base;
         const bool relative = source && paths.front().file.path.front() != '/';
-        if (relative && (!base.prepare(root.c_str(), true) || !same_object(identity, base.version()))) {
+        const bool exporting_positions = destination && M::positioned(destination->path);
+        if ((relative || exporting_positions) && (!base.prepare(root.c_str(), relative || relative_export) ||
+            !same_object(identity, base.version()))) {
             message = "Base folder changed or linked. Choose again.";
             return;
         }
@@ -2855,6 +2860,18 @@ struct SzponterWindow::Search {
             }
             if (!M::valid(path) || path.rfind(trash + "/", 0) == 0 || FileOperations::reserved_trash_path(path)) {
                 reject("Invalid or protected path");
+                continue;
+            }
+            if (relative_export && !base.contains(path)) {
+                reject("Outside collection folder — use absolute paths");
+                continue;
+            }
+            // Consecutive marked hits share one immutable document snapshot.
+            // Avoid probing its MIME type again, but keep every record.
+            if (exporting_positions && !output.empty() && output.back().file.path == path &&
+                same_version(output.back().file.version, file.version) &&
+                same_object(output.back().file.parent, file.parent) && !matches.count(path)) {
+                output.push_back(record);
                 continue;
             }
             struct stat st{};
@@ -2896,7 +2913,7 @@ struct SzponterWindow::Search {
                 auto page = found->second;
                 if (page->more) {
                     // Replay a dense result once, without building preview strings.
-                    if (!content_matches(AT_FDCWD, item)) {
+                    if (query.empty() || !content_matches(AT_FDCWD, item)) {
                         reject("Cannot verify search matches");
                         continue;
                     }
@@ -2912,13 +2929,15 @@ struct SzponterWindow::Search {
         }
         if (position_source && !destination) validate_positions();
         if ((source && !M::current(*source)) || (position_source && !M::current(*position_source)) || !base.current())
-            message = "Document list or base folder changed. Import again.";
+            message = "Document list or base folder changed. Choose again.";
         if (!destination || !failures.empty() || !message.empty() || cancelled) return;
         bool published = false;
-        int rc = M::save(*destination, output, published, position_source ? &*position_source : nullptr, commit_gate);
+        int rc = M::save(*destination, output, published, position_source ? &*position_source : nullptr,
+                         commit_gate, base, relative_export);
         sync_failed = published && rc;
         if (sync_failed) message = "List published, but directory sync failed: ";
         else if (rc == EAGAIN || rc == EEXIST) message = "Document or destination changed. Choose again: ";
+        else if (rc == EFBIG) message = "List exceeds 512 KiB. Select fewer matches: ";
         else if (rc) message = "Cannot save document list: ";
         else message = "Saved " + std::to_string(output.size()) +
             (M::positioned(destination->path) ? " positions to " : " documents to ") + destination->path;
@@ -3311,7 +3330,7 @@ bool SzponterWindow::sort_ready(Scan &scan) {
     return false;
 }
 
-void SzponterWindow::pick_manifest(bool save, bool all, bool positions, const FileItem *single) {
+void SzponterWindow::pick_manifest(bool save, bool all, bool positions, const OccurrencePanel *panel) {
     if (closing_ || manifest_ || request_ || waiting_ || executor_.active() || opening_ || unavailable_ ||
         protected_path(current_path_) || editing_name() || (manifest_picker_ && manifest_picker_->is_visible())) return;
     auto job = std::make_shared<Search>();
@@ -3319,9 +3338,17 @@ void SzponterWindow::pick_manifest(bool save, bool all, bool positions, const Fi
     job->identity = directory_;
     job->generation = navigation_;
     job->trash = trash_root_;
-    if (single) {
-        job->paths.push_back({{single->full_path, single->version, single->parent},
-                              single->match_line, single->match_column});
+    if (panel) {
+        const auto &item = panel->item;
+        DocumentManifest::File file{item.full_path, item.version, item.parent};
+        if (panel->marked.empty()) {
+            const auto &hit = item.occurrences->hits[panel->rows->selected()];
+            job->paths.push_back({file, hit.line, hit.column});
+        } else {
+            for (const auto &[offset, point] : panel->marked)
+                job->paths.push_back({file, point.line, point.column});
+        }
+        close_occurrences();
     } else if (save) {
         if ((all || positions) && (!recursive_ || search_pending_ || (job_ && !collection_) || scan_))
             return paste_status("Wait for search to finish.");
@@ -3346,7 +3373,23 @@ void SzponterWindow::pick_manifest(bool save, bool all, bool positions, const Fi
             return paste_status("Select documents to export.");
         if (job->paths.size() > DocumentManifest::max_paths) return paste_status("Select at most 4096 documents.");
     }
-    auto title = positions ? "Save text matches" : save ? "Save document list" : all ? "Collect documents" : "Import .files0 or .positions0";
+    if (positions) {
+        bool partial = !collection_ && (search_incomplete_ || search_pending_ || job_ || scan_);
+        auto choose = [this, job, all](bool relative) {
+            job->relative_export = relative;
+            show_manifest_picker(job, true, all, true);
+        };
+        return dialog_->present(partial ? "Incomplete search — export found hits?" : "Export text positions",
+            "Relative paths use this folder (--base-directory):\n" + FileOperations::encode_path(job->root),
+            "Absolute", [choose] { choose(false); }, "Relative", [choose] { choose(true); });
+    }
+    show_manifest_picker(job, save, all, false);
+}
+
+void SzponterWindow::show_manifest_picker(std::shared_ptr<Search> job, bool save, bool all, bool positions) {
+    if (closing_ || manifest_ || job->generation != navigation_) return paste_status("Folder changed. Choose again.");
+    auto title = positions ? (job->relative_export ? "Save relative matches" : "Save absolute matches") :
+        save ? "Save document list" : all ? "Collect documents" : "Import .files0 or .positions0";
     manifest_picker_ = std::make_shared<FilePicker>(title, save, positions ? "matches.positions0" : save ? "documents.files0" : "", this);
     if (save) {
         manifest_picker_->set_save_extension(positions ? ".positions0" : ".files0");
@@ -3449,6 +3492,28 @@ void SzponterWindow::accept_collection(std::shared_ptr<Search> job) {
 void OccurrencePanel::display(FileItem document, size_t page, bool back) {
     item = std::move(document);
     number = page;
+    prev->set_enabled(number != 0);
+    next->set_enabled(back || item.occurrences->more);
+    for (auto &b : {mark, save, open, choose}) b->set_enabled(true);
+    rows->set_enabled(true);
+    refresh_rows(back ? int(item.occurrences->hits.size()) - 1 : 0);
+}
+
+void OccurrencePanel::toggle_mark() {
+    size_t i = rows->selected();
+    if (!mark->is_enabled() || !item.occurrences || i >= item.occurrences->hits.size()) return;
+    const auto &hit = item.occurrences->hits[i];
+    if (!marked.erase(hit.offset)) {
+        if (marked.size() == DocumentManifest::max_paths) {
+            caption = "4096 matches marked. Unmark a match before adding another.";
+            return update();
+        }
+        marked.emplace(hit.offset, EditorPosition{hit.line, hit.column});
+    }
+    refresh_rows(i);
+}
+
+void OccurrencePanel::refresh_rows(int selected) {
     const auto &matches = *item.occurrences;
     std::vector<ListEntry> entries;
     for (const auto &hit : matches.hits) {
@@ -3457,18 +3522,14 @@ void OccurrencePanel::display(FileItem document, size_t page, bool back) {
         if (!hit.encoding.empty()) title += " · Import as " + hit.encoding;
         else if (hit.nano_column && hit.nano_column != hit.column)
             title += " · nano column " + std::to_string(hit.nano_column);
+        if (marked.count(hit.offset)) title = "[x] " + title;
         entries.push_back({title, hit.excerpt, "szpontedit"});
     }
-    caption = "Page " + std::to_string(number + 1) + " · Limit: " + std::to_string(OccurrencePage::limit) +
-              " matches per page · ←/→ pages · ↑/↓ select · Enter opens · Esc closes";
-    prev->set_enabled(number != 0);
-    next->set_enabled(back || matches.more);
-    save->set_enabled(true);
-    open->set_enabled(true);
-    choose->set_enabled(true);
-    rows->set_enabled(true);
+    caption = "Page " + std::to_string(number + 1) + " · " + std::to_string(marked.size()) +
+              " marked across pages · M toggles mark · ←/→ pages · Enter opens · Esc closes";
+    save->set_text(marked.empty() ? "Export hit…" : "Export marked…");
     rows->set_entries(std::move(entries));
-    rows->set_selected(back ? int(matches.hits.size()) - 1 : 0, false);
+    rows->set_selected(selected, false);
     rows->set_focus();
     update();
 }
@@ -3488,6 +3549,7 @@ void SzponterWindow::close_occurrences() {
     if (!occurrences_->is_visible()) return;
     occurrences_->set_visible(false);
     occurrences_->item = {};
+    occurrences_->marked.clear();
     if (!session_panel_->reviewing) {
         set_focus_scope(nullptr);
         if (!closing_) focus_files();
@@ -3511,7 +3573,7 @@ void SzponterWindow::change_page(bool back) {
         return panel.update();
     }
     panel.caption = "Checking document and loading matches… · Esc to cancel";
-    for (auto &b : {panel.prev, panel.next, panel.open, panel.choose, panel.save}) b->set_enabled(false);
+    for (auto &b : {panel.prev, panel.next, panel.open, panel.choose, panel.mark, panel.save}) b->set_enabled(false);
     panel.rows->set_enabled(false);
     panel.update();
     page_timer_ = Application::instance()->set_interval(40, [this] {
@@ -3535,6 +3597,7 @@ void SzponterWindow::open_occurrence(bool choose, bool save) {
     size_t index = panel.rows->selected();
     auto item = panel.item;
     if (index >= item.occurrences->hits.size()) return;
+    if (save) return pick_manifest(true, false, true, &panel);
     item.occurrences->hits[index].select(item);
     close_occurrences();
     file_version_t parent{};
@@ -3543,7 +3606,6 @@ void SzponterWindow::open_occurrence(bool choose, bool save) {
         restart_search();
         return paste_status("Document changed. Repeating search.");
     }
-    if (save) return pick_manifest(true, false, true, &item);
     begin_open({item}, choose);
 }
 
@@ -3624,6 +3686,7 @@ void SzponterWindow::restart_search(bool preserve) {
     if (queued_open_ || (opening_ && opening_->step != OpenJob::Step::Save)) cancel_open();
     stop_search();
     error_.clear();
+    search_incomplete_ = true;
     if (recursive_) search_->set_placeholder(search_contents_ ? "Search document text" : "Search file names");
     auto query = trim(search_->text());
     search_pending_ = recursive_ && !query.empty();
@@ -3707,6 +3770,7 @@ void SzponterWindow::poll_search() {
     }
     if (job_) {
         if (!done || refresh_results_ || files_.size() != count) return;
+        search_incomplete_ = count == Search::limit || job_->incomplete;
         search_status_ = count == Search::limit ? "Result limit reached — refine search" :
             job_->incomplete ? "Incomplete search — some files or folders skipped" : "Search finished";
         job_.reset();
@@ -6350,6 +6414,7 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
 
     if (occurrences_->is_visible()) {
         if (key == XK_Escape || key == XK_F6) close_occurrences();
+        else if (key == XK_m || key == XK_M) occurrences_->toggle_mark();
         else if (key == XK_Left || key == XK_Right) change_page(key == XK_Left);
         event.accept();
         return;

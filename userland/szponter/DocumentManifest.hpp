@@ -1,5 +1,6 @@
 #pragma once
 
+#include "../szpontdesktop/src/OpenCollectionRoot.hpp"
 #include <SzpontUI/Widgets/Controls.hpp>
 #include <atomic>
 #include <cerrno>
@@ -120,16 +121,21 @@ inline int load(const File &source, std::vector<Record> &files, std::string &iss
 // Publication and durability are separate outcomes: never retry a successful
 // rename just because the directory barrier failed.
 inline int save(const Target &target, const std::vector<Record> &files, bool &published,
-                const File *source, std::atomic_flag &commit_gate) {
+                const File *source, std::atomic_flag &commit_gate,
+                const SzpontDesktop::OpenCollectionRoot &base, bool relative) {
     published = false;
     if (files.empty() || files.size() > max_paths || !valid(target.path)) return EINVAL;
     std::string bytes;
     const bool positions = positioned(target.path);
+    if (relative && (!positions || base.path().empty())) return EINVAL;
+    const size_t prefix = relative ? base.path().size() + (base.path() != "/") : 0;
     for (const auto &record : files) {
         const auto &file = record.file;
         if (!valid(file.path) || file.path == target.path ||
             (target.version && matches(file.version, *target.version, false))) return EINVAL;
-        bytes.append(file.path).push_back('\0');
+        if (relative && (!base.contains(file.path) ||
+            !base.valid_record(std::string_view(file.path).substr(prefix)))) return EINVAL;
+        bytes.append(file.path, prefix).push_back('\0');
         if (positions) {
             if (!record.line || !record.column || record.line > LONG_MAX || record.column > LONG_MAX) return EINVAL;
             bytes.append(std::to_string(record.line)).push_back('\0');
@@ -165,13 +171,25 @@ inline int save(const Target &target, const std::vector<Record> &files, bool &pu
             auto epoch = szpont_tree_epoch();
             if (!epoch || fversion(parent, &id) || !matches(id, target.parent, false)) return EAGAIN;
             if (publish) {
+                // Staging may itself have changed the base directory version.
+                // Reopen it under the epoch, retaining the approved identity.
+                SzpontDesktop::OpenCollectionRoot checked;
+                if (positions && (!checked.prepare(base.path().c_str(), relative) ||
+                    !matches(checked.version(), base.version(), false))) return EAGAIN;
                 // Repeat source checks inside each guarded namespace snapshot.
                 const File *last = nullptr;
                 for (const auto &record : files) {
                     const auto &file = record.file;
                     if (last && last->path == file.path && matches(last->version, file.version) &&
                         matches(last->parent, file.parent, false)) continue;
-                    if (!current(file) || access(file.path.c_str(), R_OK)) return EAGAIN;
+                    if (relative) {
+                        std::string absolute;
+                        file_version_t dir{}, version{};
+                        if (!checked.snapshot(file.path.substr(prefix), absolute, dir, version) ||
+                            absolute != file.path || !matches(dir, file.parent, false) ||
+                            !matches(version, file.version)) return EAGAIN;
+                    } else if (!current(file)) return EAGAIN;
+                    if (access(file.path.c_str(), R_OK)) return errno;
                     last = &file;
                 }
                 if ((source && !current(*source)) || target.conflict()) return EAGAIN;
