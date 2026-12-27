@@ -921,11 +921,12 @@ struct WallpaperSource {
     struct stat selected{};
     file_version_t version{};
     std::string destination;
+    SettingsTransfer::Wallpaper::Snapshot embedded;
     // Filesystems without version tokens need an exact byte comparison.
     std::shared_ptr<const std::string> unversioned;
 
     bool read_bytes(int fd, std::string &bytes, const std::atomic<bool> *cancel = nullptr) const {
-        if (selected.st_size <= 0 || selected.st_size > (32 << 20)) return false;
+        if (selected.st_size <= 0 || uint64_t(selected.st_size) > SettingsTransfer::Wallpaper::max_bytes) return false;
         bytes.resize(selected.st_size);
         for (size_t pos = 0; pos < bytes.size();) {
             if (cancel && *cancel) return false;
@@ -941,7 +942,7 @@ struct WallpaperSource {
         int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) return false;
         bool ok = !fstat(fd, &selected) && S_ISREG(selected.st_mode) && selected.st_size > 0 &&
-                  selected.st_size <= (32 << 20);
+                  uint64_t(selected.st_size) <= SettingsTransfer::Wallpaper::max_bytes;
         unsigned char signature{};
         if (ok) ok = pread(fd, &signature, 1, 0) == 1;
         if (ok && fversion(fd, &version)) {
@@ -951,15 +952,19 @@ struct WallpaperSource {
             unversioned = std::move(bytes);
         }
         close(fd);
-        // Keep this name stable across resizes and exact-pair merge retries.
+        if (ok) choose_destination(signature);
+        return ok;
+    }
+
+    // Keep this name stable across resizes and exact-pair merge retries.
+    void choose_destination(unsigned char signature) {
         unsigned long nonce[2];
-        if (ok && getrandom(nonce, sizeof(nonce), 0) == sizeof(nonce)) {
+        if (getrandom(nonce, sizeof(nonce), 0) == sizeof(nonce)) {
             char name[64];
             snprintf(name, sizeof(name), "/import-%016lx%016lx", nonce[0], nonce[1]);
             auto dir = wallpaper_directory();
             if (!dir.empty()) destination = dir + name + (signature == 0x89 ? ".png" : ".jpg");
         }
-        return ok;
     }
 
     bool matches(int fd) const {
@@ -973,6 +978,11 @@ struct WallpaperSource {
     }
 
     bool matches(std::string *copy = nullptr, const std::atomic<bool> *cancel = nullptr) const {
+        if (embedded) {
+            if (cancel && *cancel) return false;
+            if (copy) *copy = embedded->bytes;
+            return true;
+        }
         int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) return false;
         std::string check;
@@ -1108,7 +1118,7 @@ class WallpaperPreviewWidget final : public Widget {
 public:
     WallpaperPreviewWidget() : Widget("WallpaperPreview") {
         theme_connection_ = ThemeManager::instance().changed.connect([this] {
-            if (closed_ || source_.path.empty()) return;
+            if (closed_ || (source_.path.empty() && !source_.embedded)) return;
             if (path_ == "auto" && theme_ == ThemeManager::instance().active_id() &&
                 source_.path != default_wallpaper()) {
                 set_path(path_, theme_);
@@ -1155,6 +1165,12 @@ public:
     }
 
     bool valid() const { return bool(image_); }
+    void set_embedded(const WallpaperSource &source) {
+        source_ = source;
+        path_ = source.destination;
+        image_.reset();
+        request(false);
+    }
     const WallpaperSource &source() const { return source_; }
 
     bool validating() const { return pending_ && !image_; }
@@ -1162,16 +1178,20 @@ public:
 protected:
     void on_resize(ResizeEvent &event) override {
         Widget::on_resize(event);
-        if (!closed_ && !source_.path.empty() && !(thumbnail() == requested_)) request(true);
+        if (!closed_ && (source_.embedded || !source_.path.empty()) && !(thumbnail() == requested_)) request(true);
     }
 
     void on_paint(Painter &painter) override {
         auto &theme = current_theme();
         Rect frame{0, 0, width(), height()};
         painter.fill_rounded_rect(frame, theme.corner_radius_input(), theme.control_bg());
+        if (!source_.embedded && source_.path.empty()) {
+            painter.draw_text(frame, tr("No custom wallpaper in backup."), theme.default_font(), theme.text_secondary());
+            return;
+        }
         auto size = thumbnail();
         Rect thumb{ui_px(6), (height() - size.height) / 2, size.width, size.height};
-        const auto &resolved = source_.path;
+        const auto &resolved = source_.embedded ? source_.destination : source_.path;
         if (image_ && image_->width() == size.width && image_->height() == size.height) {
             painter.draw_bitmap(thumb.pos(), *image_);
         } else {
@@ -1183,6 +1203,7 @@ protected:
         int tw = std::max(10, width() - tx - ui_px(10));
         std::string base = resolved.substr(resolved.find_last_of('/') + 1);
         painter.draw_text({tx, ui_px(14), tw, ui_px(22)},
+                          source_.embedded ? tr("Private wallpaper copy") :
                           (path_.empty() || path_ == "auto") ? tr("Theme Default (") + base + ")" : base,
                           theme.default_font(), theme.text_primary());
         painter.draw_text({tx, ui_px(38), tw, ui_px(18)},
@@ -1204,6 +1225,14 @@ private:
         app->cancel_timer(resize_timer_);
         resize_timer_ = 0;
         pending_ = decoder_.fd() >= 0 && !source_.path.empty();
+        if (source_.embedded) {
+            const auto &thumb = source_.embedded->preview;
+            image_ = std::make_unique<BitmapSurface>(requested_.width, requested_.height);
+            for (int y = 0; y < requested_.height; ++y)
+                for (int x = 0; x < requested_.width; ++x)
+                    image_->set_pixel(x, y, thumb.get_pixel(x * thumb.width() / requested_.width,
+                                                            y * thumb.height() / requested_.height));
+        }
         if (pending_) {
             auto submit = [this] {
                 resize_timer_ = 0;
@@ -1580,6 +1609,7 @@ public:
                 if (picker_ && picker_->is_visible()) picker_->close();
                 shutdown_catalog();
                 wall_preview_->shutdown();
+                backup_preview_->shutdown();
                 return true;
             }
             mode_dialog_->present(tr("Save changes before closing?"),
@@ -3068,6 +3098,9 @@ private:
     std::array<std::shared_ptr<Switch>, SettingsPresets::Count> sections_;
     std::shared_ptr<Switch> desktop_section_{std::make_shared<Switch>("", true)};
     std::shared_ptr<Button> cancel_import_;
+    std::shared_ptr<Switch> export_wallpaper_{std::make_shared<Switch>("", true)};
+    std::shared_ptr<Switch> include_wallpaper_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<WallpaperPreviewWidget> backup_preview_{std::make_shared<WallpaperPreviewWidget>()};
     bool portable_{};
     static constexpr auto profile_changed = "Account profile changed. Reopen Settings and import again.";
     static constexpr auto backup_changed = "Backup changed. Import it again.";
@@ -3130,8 +3163,9 @@ private:
     const char *decode_preset(const std::string &bytes, SettingsPresets::Draft &draft, bool portable = false,
                               XdgRegistry::Choices *mime = nullptr,
                               std::optional<SettingsTransfer::Screen::Mode> *screen = nullptr,
-                              std::optional<FoldersTransfer::Locations> *dirs = nullptr) const {
-        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs) : draft.decode(bytes))
+                              std::optional<FoldersTransfer::Locations> *dirs = nullptr,
+                              SettingsTransfer::Wallpaper::Snapshot *image = nullptr) const {
+        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image) : draft.decode(bytes))
             return error;
         if (portable) {
             auto pins = draft.look;
@@ -3154,7 +3188,9 @@ public:
         SettingsTransfer::Mime::Preview preview;
         std::optional<SettingsTransfer::Screen::Mode> screen;
         std::optional<FoldersTransfer::Locations> dirs;
-        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs)) return set_status(tr(error), true);
+        WallpaperSource source;
+        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded))
+            return set_status(tr(error), true);
         if (!preview.read(choices)) return set_status(tr(profile_changed), true);
         auto profiles = backup_profiles_;
         for (auto &profile : profiles)
@@ -3163,6 +3199,17 @@ public:
         if ((session_read_profile(getenv("HOME"), &region) && errno != ENOENT) ||
             session_difference(&region, &saved_region_) || !(ThemeManager::instance().read_appearance() == saved_app_) ||
             !(TerminalProfiles::instance().read() == saved_terminal_)) return set_status(tr(profile_changed), true);
+        if (source.embedded) {
+            source.selected.st_size = source.embedded->bytes.size();
+            source.choose_destination(source.embedded->bytes.front());
+            // Keep only the portable fields for repeated comparisons. Optional
+            // sections have their own immutable snapshots and file.base still
+            // guards the complete original backup through Apply.
+            check.look.wallpaper = "/-";
+            file.data = SettingsTransfer::encode(check);
+        }
+        include_wallpaper_->set_checked(!source.destination.empty(), false);
+        backup_preview_->set_embedded(source);
         backup_profiles_ = std::move(profiles);
         backup_dirs_ = std::move(dirs);
         folder_rows_ = {};
@@ -3288,10 +3335,21 @@ private:
                     (*dirs)[i] = FoldersTransfer::portable(path) ? path : "?";
                 }
             }
-            auto bytes = target ? SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_}, choices, screen, dirs)
-                                : journal.bytes;
+            std::string image;
+            if (target && export_wallpaper_->is_checked() && !SettingsTransfer::artwork(displayed_app_.wallpaper)) {
+                WallpaperSource source;
+                source.path = displayed_app_.wallpaper;
+                if (!source.inspect() || !source.matches(&image)) {
+                    validation_error = "Wallpaper invalid or changed. Select a readable PNG or JPEG.";
+                    return BackupState::Failed;
+                }
+            }
+            std::string bytes;
+            if (target) bytes = SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_},
+                                                         choices, screen, dirs, image);
+            std::string().swap(image);
             SettingsPresets::Draft check;
-            validation_error = decode_preset(bytes, check, true);
+            validation_error = decode_preset(target ? bytes : journal.bytes, check, true);
             if (validation_error) return BackupState::Invalid;
             if (!target) return journal.finish();
             return journal.begin(target->path, bytes, target->version.value_or(file_version_t{}), target->parent);
@@ -3321,6 +3379,9 @@ private:
     const char *selected_draft(SettingsPresets::Draft &next) const {
         if (auto error = decode_preset(preset_file_.data, next, portable_)) return error;
         auto look = sections_[SettingsPresets::Look]->is_checked() ? next.look : pending_app_;
+        const auto &source = backup_preview_->source();
+        if (source.embedded && include_wallpaper_->is_checked() && sections_[SettingsPresets::Look]->is_checked())
+            look.wallpaper = source.destination;
         SettingsTransfer::copy_desktop(look, desktop_section_->is_checked() ? next.look : pending_app_);
         // Show an explicit override when the target inherits different pins.
         if (desktop_section_->is_checked() && !look.has_pinned_apps &&
@@ -3442,6 +3503,8 @@ private:
 
     void preview_preset() {
         stage_preset_->set_enabled(false);
+        include_wallpaper_->set_enabled(!backup_preview_->source().destination.empty() &&
+                                        sections_[SettingsPresets::Look]->is_checked());
         std::vector<ListEntry> rows;
         preview_associations(rows);
         preview_screen(rows);
@@ -3478,6 +3541,8 @@ private:
 
     void select_preset(const SettingsPresets::Store *store) {
         portable_ = false;
+        backup_preview_->set_embedded({});
+        include_wallpaper_->set_checked(false, false);
         backup_screen_.reset();
         backup_dirs_.reset();
         mime_preview_ = {};
@@ -3647,6 +3712,9 @@ private:
             bool same_image = pending_app_.wallpaper == next.look.wallpaper;
             bool copy = wall_copy_->is_checked(), edited = wallpaper_edited_;
             pending_app_ = next.look;
+            if (!same_image && backup_preview_->source().embedded &&
+                pending_app_.wallpaper == backup_preview_->source().destination)
+                wall_preview_->set_embedded(backup_preview_->source());
             sync_appearance();
             if (same_image) wall_copy_->set_checked(copy, false);
             wallpaper_edited_ = same_image ? edited : pending_app_.wallpaper != displayed_app_.wallpaper;
@@ -3678,6 +3746,7 @@ private:
         backup->add_row("Export document associations", "Desktop IDs and inheritance only", export_mime_);
         backup->add_row("Export display mode", "First active screen with a confirmed mode", export_screen_);
         backup->add_row("Export user folders", "Only locations relative to HOME", export_dirs_);
+        backup->add_row("Export custom wallpaper", "Include the original PNG or JPEG (up to 32 MiB)", export_wallpaper_);
         export_backup_ = button("Export backup");
         auto open = button("Import backup");
         cancel_import_ = button("Close preview");
@@ -3731,6 +3800,9 @@ private:
         }
         desktop_section_->on_toggled.connect([this](bool) { preview_preset(); });
         compare->add_row("Desktop", "Taskbar and pinned applications", desktop_section_);
+        compare->add_full_widget(backup_preview_, 96);
+        include_wallpaper_->on_toggled.connect([this](bool) { preview_preset(); });
+        compare->add_row("Include custom wallpaper", "Save a private copy with Appearance", include_wallpaper_);
         compare->add_full_widget(screen_comparison_, 148);
         include_screen_->on_toggled.connect([this](bool) { preview_preset(); });
         compare->add_row("Include display mode", "Apply starts a 15-second preview", include_screen_);
@@ -3925,8 +3997,11 @@ private:
         else if (pending_app_.wallpaper == "/usr/share/artwork/wallpaper.jpg") wp_idx = 3;
         if (wp_idx >= 0) wall_preset_seg_->set_selected(wp_idx, false);
         wallpaper_copy_option(wp_idx < 0);
-        wallpaper_edited_ = false;
-        wall_preview_->set_path(pending_app_.wallpaper, pending_app_.theme);
+        wallpaper_edited_ = wall_preview_->source().embedded &&
+                            pending_app_.wallpaper == wall_preview_->source().destination &&
+                            pending_app_.wallpaper != displayed_app_.wallpaper;
+        if (wallpaper_edited_) wall_copy_->set_checked(true, false);
+        else wall_preview_->set_path(pending_app_.wallpaper, pending_app_.theme);
 
         taskbar_align_seg_->set_selected(pending_app_.taskbar_align == "left" ? 1 : 0, false);
         panel_height_slider_->set_value(static_cast<float>(std::clamp(pending_app_.panel_height, 34, 64)));
@@ -4836,13 +4911,14 @@ private:
                 return false;
             }
             std::string bytes;
-            if (!source.matches(&bytes, &cancelled)) {
+            if (!source.embedded && !source.matches(&bytes, &cancelled)) {
                 save_error_ = tr("Wallpaper changed. Select it again.");
                 return false;
             }
             // settings_replace uses a private sibling, fsync and a guarded
             // no-replace rename when the expected version is absent.
-            if (cancelled || !replace_text(path, bytes, 0600, {}, imported) || !settings_sync(path.c_str())) return false;
+            const auto &content = source.embedded ? source.embedded->bytes : bytes;
+            if (cancelled || !replace_text(path, content, 0600, {}, imported) || !settings_sync(path.c_str())) return false;
             std::string().swap(bytes);
             if (cancelled || !settings_matches(path.c_str(), &imported) || !load_artwork(path, {1, 1}, true) ||
                 !settings_matches(path.c_str(), &imported)) return false;
@@ -5642,7 +5718,7 @@ private:
         }
         if (draft.appearance && wallpaper_edited_) {
             draft.wallpaper = wall_preview_->source();
-            if (wall_copy_->is_checked()) {
+            if (draft.wallpaper->embedded || wall_copy_->is_checked()) {
                 if (draft.wallpaper->destination.empty()) {
                     set_status(tr("Cannot prepare private wallpaper copy."), true);
                     return;
