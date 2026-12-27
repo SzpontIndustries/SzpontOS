@@ -5,6 +5,8 @@
 #include <string.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
+#include <sys/stat.h>
 
 #define ALIGNMENT 16
 #define ALIGN_UP(x, a) (((x) + ((a) - 1)) & ~((a) - 1))
@@ -675,25 +677,103 @@ char *mkdtemp(char *template) {
 }
 
 char *realpath(const char *path, char *resolved_path) {
-    if (!path)
+    if (!path || !*path) {
+        errno = path ? ENOENT : EINVAL;
         return NULL;
-    char *res = resolved_path ? resolved_path : (char *)malloc(4096);
-    if (!res)
-        return NULL;
+    }
 
-    if (path[0] == '/') {
-        strncpy(res, path, 4095);
-    } else {
-        char cwd[512] = {0};
-        getcwd(cwd, sizeof(cwd));
-        if (strcmp(cwd, "/") == 0) {
-            snprintf(res, 4095, "/%s", path);
-        } else {
-            snprintf(res, 4095, "%s/%s", cwd, path);
+    char pending[PATH_MAX], result[PATH_MAX] = "/";
+    size_t len = strnlen(path, PATH_MAX);
+    if (len == PATH_MAX)
+        goto too_long;
+    size_t prefix = 0;
+    if (*path != '/') {
+        /* SzpontOS may retain symlinks in the working directory spelling. */
+        if (!getcwd(pending, sizeof(pending))) {
+            if (errno == ERANGE)
+                goto too_long;
+            return NULL;
+        }
+        prefix = strlen(pending);
+        if (prefix > 1)
+            pending[prefix++] = '/';
+        if (prefix + len >= PATH_MAX)
+            goto too_long;
+    }
+    memcpy(pending + prefix, path, len + 1);
+
+    size_t used = 1;
+    unsigned links = 0;
+    char *next = pending;
+    while (*next) {
+        while (*next == '/')
+            ++next;
+        if (!*next)
+            break;
+        char *part = next;
+        size_t n = strcspn(part, "/");
+        next += n;
+        if (n == 1 && part[0] == '.')
+            continue;
+        if (n == 2 && part[0] == '.' && part[1] == '.') {
+            while (used > 1 && result[--used] != '/')
+                continue;
+            result[used] = '\0';
+            continue;
+        }
+
+        size_t parent = used;
+        if (n > NAME_MAX || used + (used > 1) + n >= PATH_MAX)
+            goto too_long;
+        if (used > 1)
+            result[used++] = '/';
+        memcpy(result + used, part, n);
+        used += n;
+        result[used] = '\0';
+
+        struct stat st;
+        if (lstat(result, &st) < 0)
+            return NULL;
+        if (S_ISLNK(st.st_mode)) {
+            if (++links > 40) {
+                errno = ELOOP;
+                return NULL;
+            }
+            char target[PATH_MAX];
+            ssize_t count = readlinkat(AT_FDCWD, result, target, sizeof(target));
+            if (count < 0)
+                return NULL;
+            if (!count) {
+                errno = ENOENT;
+                return NULL;
+            }
+            /* Keep the separating slash, including a trailing directory check. */
+            size_t tail = strlen(next);
+            if ((size_t)count + tail >= PATH_MAX)
+                goto too_long;
+            memmove(pending + count, next, tail + 1);
+            memcpy(pending, target, count);
+            next = pending;
+            used = target[0] == '/' ? 1 : parent;
+            result[used] = '\0';
+        } else if (*next && !S_ISDIR(st.st_mode)) {
+            errno = ENOTDIR;
+            return NULL;
         }
     }
-    res[4095] = '\0';
-    return res;
+
+    if (!resolved_path) {
+        resolved_path = malloc(used + 1);
+        if (!resolved_path) {
+            errno = ENOMEM;
+            return NULL;
+        }
+    }
+    return memcpy(resolved_path, result, used + 1);
+
+too_long:
+    errno = ENAMETOOLONG;
+    return NULL;
 }
 
 void qsort(void *base, size_t nmemb, size_t size, int (*compar)(const void *, const void *)) {
