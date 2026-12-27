@@ -28,8 +28,8 @@ namespace {
 constexpr const char *usage =
     "Usage: xdg-open [--list | --query | --reset | --choose | --app ID] [--remember] [--] PATH|file:///PATH ...\n"
     "       xdg-open [--list | --query | --reset | --choose | --app ID] [--remember] --files0-from=FILE\n"
-    "       xdg-open --review [--print0 | --choose | --app ID] ([--] PATH... | --files0-from=FILE)\n"
-    "       xdg-open (--filter-mime TYPE | --filter-app ID) ([--] PATH... | --files0-from=FILE)\n"
+    "       xdg-open --review [--print0 | --choose | --app ID] ([--] PATH... | --files0-from=FILE | --positions0-from=FILE)\n"
+    "       xdg-open (--filter-mime TYPE | --filter-app ID) ([--] PATH... | --files0-from=FILE | --positions0-from=FILE)\n"
     "       xdg-open [--choose | --app ID] [--remember] +LINE[:COLUMN] [--] PATH|file:///PATH\n"
     "       xdg-open [--choose | --app ID] [--state=FILE | --report=FILE | --remaining0=FILE] --positions0-from=FILE\n"
     "       xdg-open --show-in-folder [--] PATH|file:///PATH ...\n"
@@ -62,13 +62,14 @@ constexpr const char *usage =
     "  --query      Print MIME type and default application ID\n"
     "  --filter-mime TYPE  Match the exact detected MIME type\n"
     "  --filter-app ID     Match the effective default application (optional .desktop suffix)\n"
-    "               Both filters write NUL-terminated paths in input order without opening them.\n"
+    "               Both filters write NUL-terminated records in input order without opening them.\n"
     "  --reset      Remove account overrides without opening documents\n"
     "  --choose     Choose once per MIME type on the controlling terminal\n"
-    "  --review     Review up to 4096 paths (512 KiB) on /dev/tty; open each selected path once\n"
-    "               y selects a group, n skips it, l lists paths, q cancels all\n"
-    "  --print0     With --review, export selected NUL-terminated paths in input order instead of opening\n"
-    "               i selects individual paths within a group; no default application required\n"
+    "  --review     Review up to 4096 records (512 KiB) on /dev/tty; each position is independent\n"
+    "               y selects a group, n skips it, l lists records, i selects individually, q cancels all\n"
+    "               Append a space and text to l or i to match part of a path or +LINE:COLUMN.\n"
+    "  --print0     With --review, export selected paths or original NUL triples in input order\n"
+    "               instead of opening; no default application required\n"
     "  --app ID     Open once with a compatible desktop ID\n"
     "  --remember   Save --choose or --app selections for this account\n"
     "  --state=FILE Create a new dispatch journal instead of --remaining0; only selected paths can resume\n"
@@ -122,6 +123,8 @@ struct Options {
     const char *files0_from{};
     bool positioned_list{};
     std::vector<Position> positions;
+    // Preserve decimal spelling (including leading zeroes) for NUL output.
+    std::vector<std::string> position_records;
     const char *base_directory{};
     OpenCollectionRoot root;
     const char *remaining0{};
@@ -258,8 +261,8 @@ struct Options {
                 if (id.empty() || id.front() == '-' || id.find_first_of("/;\r\n") != id.npos) return false;
             } else return false;
         }
-        if (positioned_list && (position.line || position.column || folder || review ||
-                                (mode != Mode::Open && mode != Mode::App && mode != Mode::Choose))) return false;
+        if (positioned_list && (position.line || position.column || folder ||
+                                mode == Mode::List || mode == Mode::Query || mode == Mode::Reset)) return false;
         if (retry_unknown && !resume && !failures.retry) return false;
         bool correction = review_state && (failures.relocate || replacement);
         if (replacement && (!correction || failures.relocate || failures.indices.size() != 1)) return false;
@@ -328,6 +331,7 @@ struct Options {
             }
         }
         size_t total = 0;
+        const bool preserve = positioned_list && (mode == Mode::Print0 || filtering() || remaining0);
         char buffer[8192];
         std::string path, field;
         Position location;
@@ -358,10 +362,12 @@ struct Options {
                     if (positioned_list) continue;
                 } else if (!location.line) {
                     if (!Position::number(field, location.line)) return fail("invalid or out-of-range line");
+                    if (preserve) position_records.push_back(path + '\0' + field);
                     field.clear();
                     continue;
                 } else {
                     if (!Position::number(field, location.column)) return fail("invalid or out-of-range column");
+                    if (preserve) position_records.back().append(1, '\0').append(field);
                     field.clear();
                     if (failures.name) failures.items.emplace_back().position = location;
                     else positions.push_back(location);
@@ -404,6 +410,11 @@ struct OpenDocument : Document {
     size_t input_index{};
     bool selected{};
     explicit OpenDocument(Position location) : Document("xdg-open"), position(location) {}
+
+    const std::string &output_record(const Options &options) const {
+        if (options.positioned_list) return options.position_records[input_index];
+        return options.files0_from ? options.operands[input_index] : operand;
+    }
 
     bool valid_position_type() const {
         return !position.line || mime == "text/plain" || XdgRegistry::document_parent(mime) == "text/plain";
@@ -570,11 +581,22 @@ struct Review {
         return false;
     }
 
-    int select_individually(const std::string &mime, std::vector<OpenDocument> &documents) const {
+    int inspect(const std::string &mime, std::vector<OpenDocument> &documents, bool print0,
+                bool individual, std::string_view filter, bool &matched) const {
         for (auto &doc : documents) {
             if (doc.mime != mime) continue;
+            auto label = printable(doc.path);
+            if (doc.position.line)
+                label = "#" + std::to_string(doc.input_index + 1) + " +" + std::to_string(doc.position.line) +
+                        ":" + std::to_string(doc.position.column) + "  " + label;
+            if (label.find(filter) == std::string::npos) continue;
+            matched = true;
+            if (!individual) {
+                if (dprintf(tty, "  %s\n", label.c_str()) < 0) return AssociationError;
+                continue;
+            }
             for (;;) {
-                if (dprintf(tty, "Export %s? [y]es/[n]o/[q] cancel all: ", printable(doc.path).c_str()) < 0)
+                if (dprintf(tty, "%s %s? [y]es/[n]o/[q] cancel all: ", print0 ? "Export" : "Open", label.c_str()) < 0)
                     return AssociationError;
                 char line[32];
                 if (int error = answer(tty, line)) return error;
@@ -582,6 +604,7 @@ struct Review {
                 if (!strcmp(line, "n") || !strcmp(line, "N")) break;
             }
         }
+        if (!matched && dprintf(tty, "No matching records.\n") < 0) return AssociationError;
         return 0;
     }
 
@@ -613,20 +636,19 @@ struct Review {
                 if (print0) {
                     if (dprintf(tty, "Export %zu %s? [y]es/[n]o/[l]ist/[i]ndividual/[q] cancel all: ",
                                 group.count, mime.c_str()) < 0) return AssociationError;
-                } else if (dprintf(tty, "Open %zu %s with %s? [y]es/[n]o/[l]ist/[q] cancel all: ",
+                } else if (dprintf(tty, "Open %zu %s with %s? [y]es/[n]o/[l]ist/[i]ndividual/[q] cancel all: ",
                             group.count, mime.c_str(), printable(group.app.id).c_str()) < 0) return AssociationError;
                 char line[32];
                 if (int error = answer(tty, line)) return error;
                 if (!strcmp(line, "y") || !strcmp(line, "Y")) { group.selected = true; break; }
                 if (!strcmp(line, "n") || !strcmp(line, "N")) break;
-                if (print0 && (!strcmp(line, "i") || !strcmp(line, "I"))) {
-                    if (int error = select_individually(mime, documents)) return error;
-                    break;
-                }
-                if (!strcmp(line, "l") || !strcmp(line, "L")) {
-                    for (const auto &doc : documents)
-                        if (doc.mime == mime && dprintf(tty, "  %s\n", printable(doc.path).c_str()) < 0)
-                            return AssociationError;
+                const bool individual = line[0] == 'i' || line[0] == 'I';
+                if (individual || line[0] == 'l' || line[0] == 'L') {
+                    if (line[1] && (line[1] != ' ' || !line[2])) continue;
+                    bool matched = false;
+                    if (int error = inspect(mime, documents, print0, individual, line[1] ? line + 2 : "", matched))
+                        return error;
+                    if (individual && matched) break;
                 }
             }
         }
@@ -726,11 +748,7 @@ int finish(Options &options, const std::vector<Batch> &batches, size_t launched,
             fprintf(stderr, "xdg-open: --remaining0: omitting stale document: %s\n", printable(doc->path).c_str());
             continue;
         }
-        bytes.append(options.files0_from ? options.operands[doc->input_index] : doc->operand).push_back('\0');
-        if (options.positioned_list) {
-            bytes.append(std::to_string(doc->position.line)).push_back('\0');
-            bytes.append(std::to_string(doc->position.column)).push_back('\0');
-        }
+        bytes.append(doc->output_record(options)).push_back('\0');
         ++count;
     }
     const char *stage;
@@ -759,12 +777,12 @@ int emit_paths(const Options &options, const std::vector<OpenDocument> &document
         if (!doc.recheck_type()) return doc.invalid();
         if (options.mode == Mode::FilterMime && doc.mime != options.id) continue;
         if (options.mode == Mode::FilterApp && handlers.at(doc.mime).app.id != options.id) continue;
-        const auto &path = options.files0_from ? options.operands[doc.input_index] : doc.operand;
-        if (options.mode == Mode::Print0 && path.size() >= PIPE_BUF) {
+        const auto &record = doc.output_record(options);
+        if (options.mode == Mode::Print0 && !options.positioned_list && record.size() >= PIPE_BUF) {
             doc.fail("path too long for atomic pipe output");
             return DocumentError;
         }
-        output.push_back(&path);
+        output.push_back(&record);
     }
     for (const auto &[mime, version] : versions) {
         XdgRegistry::Version current;
@@ -781,11 +799,11 @@ int emit_paths(const Options &options, const std::vector<OpenDocument> &document
         perror("xdg-open: SIGPIPE");
         return DocumentError;
     }
-    // Include the terminator in the same pipe write as the path.
-    for (const auto *path : output) {
-        size_t offset = 0, size = path->size() + 1;
+    // Include the final NUL even for records containing embedded separators.
+    for (const auto *record : output) {
+        size_t offset = 0, size = record->size() + 1;
         while (offset < size) {
-            ssize_t n = write(STDOUT_FILENO, path->c_str() + offset, size - offset);
+            ssize_t n = write(STDOUT_FILENO, record->c_str() + offset, size - offset);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) {
                 if (!n) errno = EIO;
@@ -936,7 +954,7 @@ int main(int argc, char **argv) {
             continue;
         }
         if (!ready) return doc.invalid();
-        if (options.review && !review.paths.insert(doc.path).second) {
+        if (options.review && !options.positioned_list && !review.paths.insert(doc.path).second) {
             report.mark(i, report.Duplicate);
             ++review.duplicates;
             if (dprintf(review.tty, "Duplicate, skipping: %s\n", printable(doc.path).c_str()) < 0)
@@ -946,7 +964,7 @@ int main(int argc, char **argv) {
         }
         if (!doc.valid_position_type()) {
             doc.fail("a position requires a text document");
-            if (!report.name) return doc.invalid();
+            if (!report.name && !options.review) return doc.invalid();
             report.mark(i, report.Recognition);
             review.failure = DocumentError;
             ++review.errors;
@@ -994,6 +1012,15 @@ int main(int argc, char **argv) {
             continue;
         }
         int error = resolve("xdg-open", mime, apps, mode == Mode::Open || mode == Mode::Query, versions[mime]);
+        if (!error && options.review && options.positioned_list) {
+            apps.erase(std::remove_if(apps.begin(), apps.end(), [](const XdgApp &app) {
+                return app.position_format() == XdgApp::PositionFormat::Unsupported;
+            }), apps.end());
+            if (apps.empty()) {
+                fprintf(stderr, "xdg-open: no position-aware editor for %s; try --choose or --app szpontedit\n", mime.c_str());
+                error = AssociationError;
+            }
+        }
         if (!error && mode == Mode::App) {
             auto found = select_app("xdg-open", mime, apps, options.id);
             if (found) handler.app = *found;
@@ -1051,7 +1078,7 @@ int main(int argc, char **argv) {
     for (auto &doc : documents) {
         auto &handler = handlers.at(doc.mime);
         if (!handler.count) continue;
-        if (options.review && !handler.selected) {
+        if (options.review && !handler.selected && !doc.selected) {
             report.mark(doc.input_index, report.Skipped);
             continue;
         }
@@ -1096,6 +1123,17 @@ int main(int argc, char **argv) {
     }
     if (mode == Mode::Reset) return publish(batches, mode, choices, versions);
     const auto terminal = DesktopConfig::load().terminal;
+    if (options.state && options.review && options.positioned_list) {
+        // Positioned journals require one contiguous index per editor launch.
+        // Compact only after review, so skipped records cannot be resumed.
+        std::vector<std::string> selected;
+        for (auto &batch : batches) {
+            auto &doc = batch.documents.front();
+            selected.push_back(std::move(options.operands[doc.input_index]));
+            doc.input_index = selected.size() - 1;
+        }
+        options.operands = std::move(selected);
+    }
     if (options.state && !dispatch.create(options, batches, terminal)) {
         fputs("xdg-open: cannot pin selection or create a new journal; no groups launched\n", stderr);
         return DocumentError;
