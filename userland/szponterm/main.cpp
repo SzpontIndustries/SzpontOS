@@ -30,6 +30,37 @@ private:
     void on_focus_out(Event &) override { sync_focus(); }
 };
 
+SzponTerm::TerminalTabs *SzponTerm::Workspace::create(const std::string &title) {
+    auto window = std::make_shared<TerminalWindow>(size, title.empty() ? "SzponTerm" : title);
+    if (!window->backend_handle()) return nullptr;
+    window->set_app_id("szponterm");
+    auto terminal = std::make_shared<TerminalTabs>(*window, *this);
+    window->set_file_drop_handler([terminal](const std::vector<std::string> &paths) {
+        return terminal->paste_paths(paths);
+    });
+    window->set_close_guard([terminal] {
+        terminal->close_window();
+        return false;
+    });
+    windows.emplace(terminal.get(), window);
+    window->set_root_widget(terminal);
+    window->show();
+    return terminal.get();
+}
+
+void SzponTerm::Workspace::retire(TerminalTabs *tabs, int status) {
+    // Leave the current input/PTY callback before destroying its window.
+    Application::instance()->set_timeout(0, [this, tabs, status] {
+        auto it = windows.find(tabs);
+        if (it == windows.end()) return;
+        // Application::exec still services clipboard requests on shutdown.
+        if (windows.size() == 1) return Application::instance()->quit(status);
+        it->second->set_close_guard({});
+        it->second->close();
+        windows.erase(it);
+    });
+}
+
 int main(int argc, char *argv[]) {
     signal(SIGINT, SIG_IGN);
     signal(SIGQUIT, SIG_IGN);
@@ -76,28 +107,18 @@ int main(int argc, char *argv[]) {
     int init_w = std::min(ui_px(860), std::max(ui_px(420), screen.width - ui_px(80)));
     int init_h = std::min(ui_px(560), std::max(ui_px(280), screen.height - ui_px(120)));
 
-    auto window = std::make_shared<TerminalWindow>(Size{init_w, init_h},
-                                           custom_title.empty() ? "SzponTerm" : custom_title);
-    window->set_app_id("szponterm");
     const bool command_mode = missing_command || !exec_cmd.empty();
-    auto terminal = std::make_shared<SzponTerm::TerminalTabs>(*window, command_mode);
-    window->set_file_drop_handler([terminal](const std::vector<std::string> &paths) {
-        return terminal->paste_paths(paths);
-    });
-    // Desktop logout also negotiates through WM_DELETE_WINDOW. Keep the
-    // window registered until the last PTY has drained and been reaped.
-    window->set_close_guard([terminal] {
-        terminal->close_window();
-        return false;
-    });
-    window->set_root_widget(terminal);
-    window->show();
+    SzponTerm::Workspace workspace{};
+    workspace.size = {init_w, init_h};
+    workspace.command_mode = command_mode;
+    auto *terminal = workspace.create(custom_title);
+    if (!terminal) return 1;
     if (missing_command) terminal->launch_error("A program name is required");
     else if (command_mode || !restore || (!custom_title.empty() && !explicit_restore))
         terminal->add_tab(exec_cmd, custom_title);
     else terminal->restore_session(custom_title);
 
     int status = app.exec();
-    terminal->finish_session_write();
+    for (auto &entry : workspace.windows) entry.first->finish_session_write();
     return status;
 }

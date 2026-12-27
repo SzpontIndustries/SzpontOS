@@ -70,7 +70,7 @@ std::string session_path() {
 
 // SZT2 adds three little-endian u64s after each NUL-terminated SZT1 path.
 constexpr size_t identity_bytes = 3 * 8;
-bool read_session(file_version_t &version, std::vector<SessionDirectory> &dirs, size_t &active) {
+bool read_session(file_version_t &version, std::vector<WindowLayout> &layouts) {
     auto path = session_path();
     if (path.empty()) return false;
     int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
@@ -84,55 +84,70 @@ bool read_session(file_version_t &version, std::vector<SessionDirectory> &dirs, 
         auto n = read(fd, buf, sizeof(buf));
         if (n < 0 && errno == EINTR) continue;
         if (!n) break;
-        if (n < 0 || data.size() + n > 6 + max_tabs * (max_directory + 1 + identity_bytes)) ok = false;
+        if (n < 0 || data.size() + n > 5 + max_tabs * (max_directory + 3 + identity_bytes)) ok = false;
         else data.append(buf, n);
     }
     file_version_t after{};
     ok = ok && !fversion(fd, &after) && !std::memcmp(&after, &version, sizeof(version));
     close(fd);
     bool legacy = !data.compare(0, 4, "SZT1");
-    if (!ok || data.size() < 6 || (!legacy && data.compare(0, 4, "SZT2"))) return false;
-    size_t count = static_cast<unsigned char>(data[4]);
-    active = static_cast<unsigned char>(data[5]);
-    if (count > max_tabs || (count ? active >= count : active != 0)) return false;
-    size_t pos = 6;
-    for (size_t i = 0; i < count; ++i) {
-        auto end = data.find('\0', pos);
-        if (end == std::string::npos || end - pos > max_directory || data[pos] != '/') return false;
-        SessionDirectory dir{data.substr(pos, end - pos)};
-        pos = end + 1;
-        if (!legacy) {
-            if (data.size() - pos < identity_bytes) return false;
-            auto &id = dir.identity;
-            for (auto field : {&id.filesystem, &id.inode, &id.generation})
-                for (unsigned shift = 0; shift < 64; shift += 8)
-                    *field |= static_cast<unsigned long>(static_cast<unsigned char>(data[pos++])) << shift;
-            if (!id.filesystem || !id.generation) return false;
+    bool grouped = !data.compare(0, 4, "SZT3");
+    if (!ok || data.size() < 5 || (!legacy && !grouped && data.compare(0, 4, "SZT2"))) return false;
+    size_t pos = 4, total = 0;
+    size_t windows = grouped ? static_cast<unsigned char>(data[pos++]) : 1;
+    for (size_t w = 0; w < windows; ++w) {
+        if (data.size() - pos < 2) return false;
+        size_t count = static_cast<unsigned char>(data[pos++]);
+        size_t active = static_cast<unsigned char>(data[pos++]);
+        if (!count) return !grouped && !active && pos == data.size();
+        total += count;
+        if (total > max_tabs || active >= count) return false;
+        layouts.push_back({{}, active});
+        auto &dirs = layouts.back().dirs;
+        for (size_t i = 0; i < count; ++i) {
+            auto end = data.find('\0', pos);
+            if (end == std::string::npos || end - pos > max_directory || data[pos] != '/') return false;
+            SessionDirectory dir{data.substr(pos, end - pos)};
+            pos = end + 1;
+            if (!legacy) {
+                if (data.size() - pos < identity_bytes) return false;
+                auto &id = dir.identity;
+                for (auto field : {&id.filesystem, &id.inode, &id.generation})
+                    for (unsigned shift = 0; shift < 64; shift += 8)
+                        *field |= static_cast<unsigned long>(static_cast<unsigned char>(data[pos++])) << shift;
+                if (!id.filesystem || !id.generation) return false;
+            }
+            dirs.push_back(std::move(dir));
         }
-        dirs.push_back(std::move(dir));
     }
     return pos == data.size();
 }
 
 enum class Publication { Failed, Conflict, Unsynced, Saved };
 
-Publication publish_session(file_version_t &base, std::vector<SessionDirectory> &dirs, size_t active) {
+Publication publish_session(file_version_t &base, std::vector<WindowLayout> &layouts) {
     auto path = session_path();
-    if (path.empty() || dirs.size() > max_tabs || (dirs.empty() ? active != 0 : active >= dirs.size()))
-        return Publication::Failed;
-    std::string data = "SZT2";
-    data.push_back(static_cast<char>(dirs.size()));
-    data.push_back(static_cast<char>(active));
-    for (auto &dir : dirs) {
-        if (dir.path.empty() || dir.path.front() != '/' || dir.path.size() > max_directory ||
-            dir.path.find('\0') != std::string::npos ||
-            (!dir.identity.filesystem && check_directory(dir) != Location::Ready))
-            return Publication::Failed;
-        data.append(dir.path).push_back('\0');
-        const auto &id = dir.identity;
-        for (auto field : {id.filesystem, id.inode, id.generation})
-            for (unsigned shift = 0; shift < 64; shift += 8)
-                data.push_back(static_cast<char>(field >> shift));
+    if (path.empty() || layouts.size() > max_tabs) return Publication::Failed;
+    // SZT3: window count, then one SZT2 count/selection/paths block per window.
+    std::string data = "SZT3";
+    data.push_back(static_cast<char>(layouts.size()));
+    size_t total = 0;
+    for (auto &[dirs, active] : layouts) {
+        total += dirs.size();
+        if (total > max_tabs || active >= dirs.size()) return Publication::Failed;
+        data.push_back(static_cast<char>(dirs.size()));
+        data.push_back(static_cast<char>(active));
+        for (auto &dir : dirs) {
+            if (dir.path.empty() || dir.path.front() != '/' || dir.path.size() > max_directory ||
+                dir.path.find('\0') != std::string::npos ||
+                (!dir.identity.filesystem && check_directory(dir) != Location::Ready))
+                return Publication::Failed;
+            data.append(dir.path).push_back('\0');
+            const auto &id = dir.identity;
+            for (auto field : {id.filesystem, id.inode, id.generation})
+                for (unsigned shift = 0; shift < 64; shift += 8)
+                    data.push_back(static_cast<char>(field >> shift));
+        }
     }
     std::string temp = path + ".XXXXXX";
     int fd = mkstemp(temp.data());
@@ -165,8 +180,7 @@ Publication publish_session(file_version_t &base, std::vector<SessionDirectory> 
 struct TerminalTabs::SessionWrite {
     enum class Task { Restore, InspectClear, Publish, Sync } task{Task::Publish};
     file_version_t version{}, observed{};
-    std::vector<SessionDirectory> dirs;
-    size_t active{};
+    std::vector<WindowLayout> layouts;
     Review approved;
     std::string title;
     pthread_t thread{};
@@ -176,7 +190,7 @@ struct TerminalTabs::SessionWrite {
 
     void execute() {
         if (task == Task::Restore || task == Task::InspectClear) {
-            if (read_session(version, dirs, active) || (task == Task::InspectClear && version.filesystem))
+            if (read_session(version, layouts) || (task == Task::InspectClear && version.filesystem))
                 result = Publication::Saved;
             return;
         }
@@ -193,14 +207,13 @@ struct TerminalTabs::SessionWrite {
                 return;
             }
             result = Publication::Conflict;
-        } else result = publish_session(version, dirs, active);
+        } else result = publish_session(version, layouts);
         if (result != Publication::Conflict) return;
 
         // Inspect the competing generation without advancing the original base.
-        std::vector<SessionDirectory> disk;
-        size_t selected{};
+        std::vector<WindowLayout> disk;
         observed = {};
-        if (!read_session(observed, disk, selected)) result = Publication::Failed;
+        if (!read_session(observed, disk)) result = Publication::Failed;
         else cleared = disk.empty();
     }
 
@@ -255,26 +268,28 @@ void TerminalTabs::session_result(Job job) {
     if (job->task == Task::InspectClear) {
         if (stay_open_) return;
         if (job->result != Publication::Saved) return session_notice("Cannot access the saved session.");
-        dialog_->present("Clear saved session?", "Tabs stay open. This window will not save on exit.",
+        dialog_->present("Clear saved session?", "Tabs stay open. No windows will save on exit.",
             "Clear", [this, job] {
                 // Publish a tombstone even when the file was absent at startup.
-                job->dirs.clear();
-                job->active = 0;
+                job->layouts.clear();
                 job->task = Task::Publish;
                 run_session_job(job);
             });
         return;
     }
 
-    bool clearing = job->dirs.empty();
+    bool clearing = job->layouts.empty();
     if (job->result == Publication::Saved || job->result == Publication::Unsynced) {
-        session_version_ = job->version;
-        partial_restore_ = false;
-        if (clearing) save_on_close_ = false;
+        workspace_.version = job->version;
+        workspace_.partial_restore = false;
+        if (clearing) {
+            workspace_.save_on_close = false;
+            workspace_.closed.clear();
+        }
     }
     if (stay_open_) return;
     auto proceed = [this, job] {
-        if (!job->dirs.empty()) request_close(nullptr, job->approved, true);
+        if (!job->layouts.empty()) request_close(nullptr, job->approved, true);
     };
     auto retry = [this, job] { run_session_job(job); };
     switch (job->result) {
@@ -335,8 +350,8 @@ private:
     void on_focus_out(Event &) override { set_visible(false); }
 };
 
-TerminalTabs::TerminalTabs(Window &window, bool command_mode)
-    : Widget("TerminalTabs"), command_mode_(command_mode), window_(window) {
+TerminalTabs::TerminalTabs(Window &window, Workspace &workspace)
+    : Widget("TerminalTabs"), workspace_(workspace), window_(window) {
     sessions_ = std::make_shared<SessionMenu>();
     sessions_->on_activated.connect([this](int index) {
         // Every mutation of tabs_ dismisses the menu via switch_tab.
@@ -356,7 +371,7 @@ TerminalTabs::TerminalTabs(Window &window, bool command_mode)
         name_input_->set_visible(false);
         editing_.reset();
         if (tabs_.empty()) {
-            Application::instance()->quit(1);
+            retire(1);
             return;
         }
         reviewed_tab_.reset();
@@ -512,8 +527,17 @@ void TerminalTabs::session_notice(const std::string &message) {
     dialog_->present("Terminal session", message, "OK", {});
 }
 
+bool TerminalTabs::session_busy() const {
+    for (const auto &entry : workspace_.windows) {
+        auto *owner = entry.first;
+        if (owner->write_ || owner->pending_ || !owner->restore_dirs_.empty() ||
+            (owner != this && owner->dialog_->is_visible())) return true;
+    }
+    return false;
+}
+
 void TerminalTabs::restore_session(const std::string &title) {
-    if (closing_window_ || write_ || dialog_->is_visible() || pending_ || !restore_dirs_.empty()) return;
+    if (closing_window_ || dialog_->is_visible() || session_busy()) return;
     hide_sessions();
     auto job = std::make_shared<SessionWrite>();
     job->task = SessionWrite::Task::Restore;
@@ -523,22 +547,36 @@ void TerminalTabs::restore_session(const std::string &title) {
 
 void TerminalTabs::apply_restore(Job job) {
     bool loaded = job->result == Publication::Saved;
-    if (tabs_.empty() || (loaded && !job->dirs.empty())) {
+    if (loaded && job->version.filesystem && workspace_.save_on_close &&
+        !std::memcmp(&workspace_.version, &job->version, sizeof(job->version)))
+        return session_notice("This layout is already open.");
+    if (tabs_.empty() || (loaded && !job->layouts.empty())) {
         // An unreadable profile is never an approved replacement target.
-        session_version_ = loaded ? job->version : file_version_t{};
-        save_on_close_ = true;
+        workspace_.version = loaded ? job->version : file_version_t{};
+        workspace_.save_on_close = true;
     }
-    if (!loaded || job->dirs.empty()) {
+    if (!loaded || job->layouts.empty()) {
         if (tabs_.empty()) add_tab({}, job->title);
         else session_notice(loaded ? "No saved tabs." : "Cannot read the saved session.");
         return;
     }
-    restore_dirs_ = std::move(job->dirs);
+    workspace_.closed.clear();
+    workspace_.partial_restore = false;
+    for (size_t i = 1; i < job->layouts.size(); ++i) {
+        auto *other = workspace_.create();
+        if (other) other->restore_layout(std::move(job->layouts[i]), {});
+        else workspace_.partial_restore = true;
+    }
+    restore_layout(std::move(job->layouts.front()), job->title);
+}
+
+void TerminalTabs::restore_layout(WindowLayout layout, const std::string &title) {
+    restore_dirs_ = std::move(layout.dirs);
     missing_ = replaced_ = inaccessible_ = failed_spawns_ = 0;
     restore_index_ = 0;
-    restore_active_ = job->active;
+    restore_active_ = layout.active;
     restored_active_.reset();
-    restore_title_ = job->title;
+    restore_title_ = title;
     restore_next();
 }
 
@@ -566,7 +604,7 @@ void TerminalTabs::restore_next() {
     if (it != tabs_.end()) switch_tab(static_cast<int>(it - tabs_.begin()));
     else if (tabs_.empty()) add_tab({}, restore_title_);
     if (missing_ || replaced_ || inaccessible_ || failed_spawns_) {
-        partial_restore_ = true;
+        workspace_.partial_restore = true;
         if (!tabs_.empty()) session_notice("Missing: " + std::to_string(missing_) + ", replaced: " +
             std::to_string(replaced_) + ", inaccessible: " + std::to_string(inaccessible_) +
             "\nFallback: /   Failed launches: " + std::to_string(failed_spawns_));
@@ -579,7 +617,7 @@ void TerminalTabs::restore_next() {
 }
 
 void TerminalTabs::clear_session() {
-    if (closing_window_ || write_ || dialog_->is_visible() || pending_ || !restore_dirs_.empty()) return;
+    if (closing_window_ || dialog_->is_visible() || session_busy()) return;
     hide_sessions();
     auto job = std::make_shared<SessionWrite>();
     job->task = SessionWrite::Task::InspectClear;
@@ -598,7 +636,7 @@ void TerminalTabs::remember_directory(const Tab &tab) {
 }
 
 bool TerminalTabs::begin_session_commit(Review approved) {
-    if (command_mode_ || !save_on_close_) return false;
+    if (workspace_.command_mode || !workspace_.save_on_close) return false;
     std::vector<SessionDirectory> dirs;
     size_t active = 0;
     for (size_t i = 0; i < tabs_.size(); ++i) {
@@ -616,12 +654,30 @@ bool TerminalTabs::begin_session_commit(Review approved) {
         dirs.resize(max_tabs);
         active -= first;
     }
+    // Consecutive WM_DELETE_WINDOW requests (including logout) form a single
+    // layout. Only the last live window publishes, even while others drain.
+    size_t total = dirs.size();
+    for (auto &layout : workspace_.closed) total += layout.dirs.size();
+    while (total > max_tabs) {
+        total -= workspace_.closed.front().dirs.size();
+        workspace_.closed.erase(workspace_.closed.begin());
+        workspace_.partial_restore = true;
+    }
+    for (const auto &entry : workspace_.windows) {
+        auto *other = entry.first;
+        if (other != this && !other->closing_window_ &&
+            (other->pending_ || !other->restore_dirs_.empty() ||
+             std::any_of(other->tabs_.begin(), other->tabs_.end(), [](const Tab &tab) { return !tab->closing(); }))) {
+            workspace_.closed.push_back({std::move(dirs), active});
+            return false;
+        }
+    }
     auto job = std::make_shared<SessionWrite>();
-    job->version = session_version_;
-    job->dirs = std::move(dirs);
-    job->active = active;
+    job->version = workspace_.version;
+    job->layouts = workspace_.closed;
+    job->layouts.push_back({std::move(dirs), active});
     job->approved = std::move(approved);
-    if (partial_restore_) {
+    if (workspace_.partial_restore) {
         dialog_->present("Incomplete session restore", "Keep the original layout or save these tabs?\nCancel returns to the terminal.",
             "Keep Disk", [this, job] { request_close(nullptr, job->approved, true); },
             "Save Tabs", [this, job] { run_session_job(job); });
@@ -672,54 +728,102 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
 }
 
 void TerminalTabs::attach_tab(Tab tab, bool shell) {
+    // Install once. The widget owns both its PTY watchers and these actions;
+    // look up the current parent at dispatch rather than retaining a window.
+    auto owner = [view = tab.get()] { return dynamic_cast<TerminalTabs *>(view->parent()); };
+    tab->bell.connect([owner, view = tab.get()] {
+        auto *self = owner();
+        if (!self || self->closing_window_ || view->closing() || self->viewing(view)) return;
+        if (!self->unread_bells_.insert(view).second) return;
+        self->update(self->tab_bar_rect_);
+        if (self->sessions_->is_visible()) self->refresh_sessions();
+        self->sync_attention();
+    });
+    tab->error.connect([](int code) { std::fprintf(stderr, "szponterm: terminal error %d\n", code); });
+    tab->start_failed.connect([owner](const std::string &message) {
+        if (auto *self = owner()) self->launch_error(message);
+    });
+    tab->title_changed.connect([owner](const std::string &) {
+        if (auto *self = owner()) self->sync_window_title();
+    });
+    tab->metrics_changed.connect([owner] { if (auto *self = owner()) self->update_hints(); });
+    tab->process_exited.connect([owner, view = tab.get()](int) {
+        auto *self = owner();
+        if (!self) return;
+        if (self->dragged_.lock().get() == view) self->cancel_drag();
+        if (view->closing()) return self->remove_tab(view);
+        if (self->reviewed_tab_.lock().get() == view) self->dialog_->dismiss();
+        self->sync_window_title();
+    });
+    tab->shortcut.connect([owner](KeyEvent &event, bool application) {
+        if (auto *self = owner()) self->shortcut(event, application);
+    });
+    auto action = [&](const char *label, auto invoke) {
+        tab->add_menu_action(label, [owner, invoke] {
+            if (auto *self = owner()) invoke(*self);
+        });
+    };
+    action("New Tab", [](TerminalTabs &t) { t.add_tab(); });
+    action("New Window  Ctrl+Shift+O", [](TerminalTabs &t) { t.new_window(false); });
+    action("Detach Tab  Ctrl+Shift+D", [](TerminalTabs &t) { t.new_window(true); });
+    action("All Tabs  Ctrl+Shift+L", [](TerminalTabs &t) { t.toggle_sessions(); });
+    action("Rename Tab  Ctrl+Shift+N", [weak = std::weak_ptr<TerminalWidget>(tab)](TerminalTabs &t) {
+        if (auto target = weak.lock()) t.rename_tab(target);
+    });
+    if (!workspace_.command_mode) {
+        action("Restore Saved Tabs", [](TerminalTabs &t) { t.restore_session(); });
+        action("Clear Saved Session…", [](TerminalTabs &t) { t.clear_session(); });
+    }
+    action("Preferences", [](TerminalTabs &t) { t.open_preferences(); });
+    adopt_tab(std::move(tab), shell);
+}
+
+void TerminalTabs::new_window(bool detach) {
+    if (closing_window_ || dialog_->is_visible() || write_ || pending_ ||
+        !restore_dirs_.empty() || tabs_.empty()) return;
+    auto tab = tabs_[active_tab_];
+    if (tab->closing() || (detach && tab->export_pending())) return;
+    cancel_drag();
+    hide_sessions();
+    auto *dest = workspace_.create();
+    if (!dest) return launch_error("Cannot create a terminal window.");
+    if (!detach) return dest->start_tab({}, {}, tab->working_directory());
+
+    tab->cancel_paste();
+    bool shell = shell_dirs_.count(tab.get());
+    if (shell) dest->shell_dirs_.insert(shell_dirs_.extract(tab.get()));
+    dest->names_.insert(names_.extract(tab.get()));
+    dest->unread_bells_.insert(unread_bells_.extract(tab.get()));
+    remove_tab(tab.get());
+    if (std::all_of(tabs_.begin(), tabs_.end(), [](const Tab &t) { return t->closing(); }))
+        closing_window_ = true;
+    dest->adopt_tab(std::move(tab), shell);
+}
+
+void TerminalTabs::adopt_tab(Tab tab, bool shell) {
     if (shell) {
         auto &dir = shell_dirs_[tab.get()];
         if (!restore_dirs_.empty()) dir = restore_dirs_[restore_index_ - 1];
         remember_directory(tab);
         // After child exit /proc no longer supplies a cwd. Sample only the
         // visible shell and refresh all surviving shells at close review.
-        if (save_on_close_ && !directory_timer_) directory_timer_ = Application::instance()->set_interval(1000, [weak = weak_from_this()] {
+        if (workspace_.save_on_close && !directory_timer_) directory_timer_ = Application::instance()->set_interval(1000, [weak = weak_from_this()] {
             auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
-            if (self && self->save_on_close_ && !self->closing_window_ && !self->tabs_.empty())
+            if (self && self->workspace_.save_on_close && !self->closing_window_ && !self->tabs_.empty())
                 self->remember_directory(self->tabs_[self->active_tab_]);
         });
     }
-    tab->bell.connect([this, view = tab.get()] {
-        if (closing_window_ || view->closing() || view->parent() != this || viewing(view)) return;
-        if (!unread_bells_.insert(view).second) return;
-        update(tab_bar_rect_);
-        if (sessions_->is_visible()) refresh_sessions();
-        sync_attention();
-    });
-    tab->error.connect([](int code) { std::fprintf(stderr, "szponterm: terminal error %d\n", code); });
-    tab->start_failed.connect([this](const std::string &message) { launch_error(message); });
-    tab->title_changed.connect([this](const std::string &) { sync_window_title(); });
-    tab->metrics_changed.connect([this] { update_hints(); });
-    tab->process_exited.connect([this, view = tab.get()](int) {
-        if (dragged_.lock().get() == view) cancel_drag();
-        if (view->closing()) {
-            remove_tab(view);
-            return;
-        }
-        if (reviewed_tab_.lock().get() == view) dialog_->dismiss();
-        sync_window_title();
-    });
-    tab->shortcut.connect([this](KeyEvent &event, bool application) { shortcut(event, application); });
-    tab->add_menu_action("New Tab", [this] { add_tab(); });
-    tab->add_menu_action("All Tabs  Ctrl+Shift+L", [this] { toggle_sessions(); });
-    tab->add_menu_action("Rename Tab  Ctrl+Shift+N", [this, weak = std::weak_ptr<TerminalWidget>(tab)] {
-        if (auto target = weak.lock()) rename_tab(target);
-    });
-    if (!command_mode_) {
-        tab->add_menu_action("Restore Saved Tabs", [this] { restore_session(); });
-        tab->add_menu_action("Clear Saved Session…", [this] { clear_session(); });
-    }
-    tab->add_menu_action("Preferences", [this] { open_preferences(); });
     add_child(tab);
     add_child(sessions_);
     add_child(dialog_); // Keep the modal panel above every terminal.
     tabs_.push_back(tab);
     switch_tab(static_cast<int>(tabs_.size()) - 1);
+}
+
+void TerminalTabs::retire(int status) {
+    if (retired_) return;
+    retired_ = closing_window_ = true;
+    workspace_.retire(this, status);
 }
 
 void TerminalTabs::close_window() {
@@ -728,7 +832,7 @@ void TerminalTabs::close_window() {
         return;
     }
     if (tabs_.empty()) {
-        Application::instance()->quit(1);
+        retire(1);
         return;
     }
     request_close(nullptr);
@@ -818,8 +922,8 @@ void TerminalTabs::remove_tab(TerminalWidget *view) {
     if (tabs_.empty()) {
         set_window_attention(false);
         pending_.reset();
+        retire(0);
         dialog_->dismiss();
-        Application::instance()->quit(0);
         return;
     }
     switch_tab(active_tab_ - (index < active_tab_));
@@ -833,7 +937,7 @@ void TerminalTabs::switch_tab(int index) {
     for (size_t i = 0; i < tabs_.size(); ++i) {
         bool active = static_cast<int>(i) == active_tab_;
         if (!active && tabs_[i]->is_visible()) {
-            if (save_on_close_) remember_directory(tabs_[i]);
+            if (workspace_.save_on_close) remember_directory(tabs_[i]);
             tabs_[i]->cancel_paste();
         }
         tabs_[i]->set_visible(active);
@@ -855,6 +959,8 @@ void TerminalTabs::shortcut(KeyEvent &event, bool application) {
     if (sym == XK_Escape && !dragged_.expired()) cancel_drag();
     else if (mods.ctrl && mods.shift) {
         if (sym == XK_T || sym == XK_t) add_tab();
+        else if (sym == XK_O || sym == XK_o) new_window(false);
+        else if (sym == XK_D || sym == XK_d) new_window(true);
         else if (sym == XK_N || sym == XK_n) rename_tab(tabs_[active_tab_]);
         else if (sym == XK_Page_Up) move_active(active_tab_ - 1);
         else if (sym == XK_Page_Down) move_active(active_tab_ + 1);

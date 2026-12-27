@@ -12,9 +12,26 @@ struct SessionDirectory {
     file_version_t identity{};
 };
 
+struct WindowLayout {
+    std::vector<SessionDirectory> dirs;
+    size_t active{};
+};
+
+class TerminalTabs;
+struct Workspace {
+    SzpontUI::Size size;
+    bool command_mode{};
+    bool save_on_close{}, partial_restore{};
+    file_version_t version{};
+    std::vector<WindowLayout> closed;
+    std::map<TerminalTabs *, std::shared_ptr<SzpontUI::Window>> windows;
+    TerminalTabs *create(const std::string &title = {});
+    void retire(TerminalTabs *tabs, int status);
+};
+
 class TerminalTabs final : public SzpontUI::Widget {
 public:
-    explicit TerminalTabs(SzpontUI::Window &window, bool command_mode);
+    TerminalTabs(SzpontUI::Window &window, Workspace &workspace);
     ~TerminalTabs() override;
     void add_tab(const std::vector<std::string> &command = {}, const std::string &title = {});
     void restore_session(const std::string &title = {});
@@ -44,9 +61,13 @@ private:
     std::map<const SzpontTerminal::TerminalWidget *, SessionDirectory> shell_dirs_;
     void remember_directory(const Tab &tab);
     void session_notice(const std::string &message);
-    file_version_t session_version_{};
-    const bool command_mode_;
-    bool save_on_close_{}, partial_restore_{};
+    Workspace &workspace_;
+    bool session_busy() const;
+    void restore_layout(WindowLayout layout, const std::string &title);
+    void new_window(bool detach);
+    void adopt_tab(Tab tab, bool shell);
+    void retire(int status);
+    bool retired_{};
     std::vector<SessionDirectory> restore_dirs_;
     size_t missing_{}, replaced_{}, inaccessible_{}, failed_spawns_{};
     size_t restore_index_{}, restore_active_{};
