@@ -37,16 +37,21 @@ public:
         // A registered, unmapped window keeps the UI loop alive during profile I/O.
         first_ = std::make_shared<SzponterWindow>(profile_);
         job_ = std::make_unique<Session::Job>();
+        job_->reading = true;
         job_->restoring = argc < 2 && !request;
         job_->start();
         timer_ = app_.set_interval(20, [this, argc, argv, request] {
             if (!job_->done) return;
             app_.cancel_timer(timer_);
+            job_->join();
+            publication_ = std::move(job_->publication);
+            bool readable = job_->result == ProfileSave::Saved || publication_.active();
+            if (!readable) fprintf(stderr, "szponter: could not read session; preserving saved workspace\n");
             profile_ = std::move(job_->loaded);
             job_.reset();
             auto &space = profile_.workspace;
             // A one-off CLI/XDG launch must not replace an existing workspace.
-            owns_session_ = argc < 2 || space.windows.empty();
+            owns_session_ = readable && ((!request && argc < 2) || space.windows.empty());
             if (request) {
                 const auto &hit = request->hit;
                 const auto &path = request->open_parent ? request->parent_path : hit.path;
@@ -67,13 +72,16 @@ public:
                     if (i != space.active) show({}, nullptr, &space.windows[i]);
                 show({}, nullptr, &space.windows[space.active]);
             } else show();
-            space = {};
+            if (publication_.active()) space = {};
             timer_ = app_.set_interval(300, [this] { flush(false); });
         });
         int result = app_.exec();
         app_.cancel_timer(timer_);
         if (close_timer_) app_.cancel_timer(close_timer_);
-        flush(true);
+        if (flush(true) != ProfileSave::Saved) {
+            fprintf(stderr, "szponter: could not confirm session save before exit\n");
+            if (!result) result = 1;
+        }
         return result;
     }
 
@@ -107,6 +115,7 @@ public:
         auto id = ++next_id_;
         active_ = id;
         windows_.emplace(id, window);
+        ++open_windows_;
         if (saved) locations_[id] = *saved;
         window->activated = [this, id] {
             if (active_ == id) return;
@@ -122,8 +131,10 @@ public:
             Session::remember(pending_.views, key, view);
         };
         window->toggle_restore = [this] {
+            retry_ = 0;
             pending_.toggle = true;
             pending_.restore = profile_.restore = !profile_.restore;
+            if (!pending_.restore) pending_.workspace = {};
             changed_ = owns_session_ = true;
         };
         window->open_window = [this](const std::string &target, const file_version_t *identity) {
@@ -135,12 +146,20 @@ public:
             if (!close_timer_) before_close_ = active_;
             else app_.cancel_timer(close_timer_);
             closing_.push_back(id);
-            close_timer_ = app_.set_timeout(500, [this] {
+            if (--open_windows_ == 0) {
+                // X11 teardown can outlast the grace period. Freeze this
+                // burst now, before any of its locations can be erased.
                 close_timer_ = 0;
-                for (auto closed : closing_) locations_.erase(closed);
-                closing_.clear();
-                changed_ = true;
-            });
+                active_ = before_close_;
+                capture(true);
+            } else {
+                close_timer_ = app_.set_timeout(500, [this] {
+                    close_timer_ = 0;
+                    for (auto closed : closing_) locations_.erase(closed);
+                    closing_.clear();
+                    changed_ = true;
+                });
+            }
             // Window::close still has to save the selection and unregister.
             // For the last window exec() drains X11 before controller teardown.
             app_.set_timeout(0, [this, id] { windows_.erase(id); });
@@ -151,54 +170,77 @@ public:
     }
 
 private:
-    void flush(bool exiting) {
+    void capture(bool exiting) {
+        if (exiting && close_timer_) active_ = before_close_;
+        if (!changed_ || (close_timer_ && !exiting)) return;
+        changed_ = false;
+        if (!owns_session_ || !profile_.restore) return;
+        Session::Workspace space;
+        for (auto &[id, location] : locations_) {
+            if (location.history.empty()) continue;
+            if (space.windows.size() == Session::max_windows) {
+                if (id != active_) continue;
+                space.windows.pop_back();
+            }
+            if (id == active_) space.active = space.windows.size();
+            space.windows.push_back(location);
+        }
+        if (!space.windows.empty()) pending_.workspace = std::move(space);
+    }
+
+    ProfileSave flush(bool exiting) {
+        capture(exiting);
         if (job_) {
-            if (!job_->done && !exiting) return;
+            if (!job_->done && !exiting) return ProfileSave::Indeterminate;
             job_->join();
-            if (!job_->saved && !job_->changes.empty()) {
-                auto &old = job_->changes;
-                for (auto &[key, view] : pending_.views) Session::remember(old.views, key, view);
-                pending_.views = std::move(old.views);
-                pending_.toggle |= old.toggle;
-                pending_.restore = profile_.restore;
-                changed_ = true;
-                if (!exiting) retry_ = 16;
+            last_ = job_->result;
+            publication_ = std::move(job_->publication);
+            if (last_ == ProfileSave::Saved) {
+                // Only advance the committed layout. Live views and restore
+                // may already contain edits made while the worker was busy.
+                profile_.workspace = std::move(job_->loaded.workspace);
+            } else {
+                if (pending_.empty()) retry_ = 16;
+                job_->changes.merge(std::move(pending_));
+                pending_ = std::move(job_->changes);
             }
             job_.reset();
         }
-        if (!exiting && retry_) { --retry_; return; }
-        if (exiting && close_timer_) {
-            active_ = before_close_;
-            changed_ = true;
-        }
-        if (changed_ && owns_session_ && profile_.restore && (!close_timer_ || exiting)) {
-            auto &space = pending_.workspace;
-            for (auto &[id, location] : locations_) {
-                if (location.history.empty()) continue;
-                if (space.windows.size() == Session::max_windows) {
-                    if (id != active_) continue;
-                    space.windows.pop_back();
+        if (pending_.empty() && !publication_.active()) return last_;
+        if (exiting) {
+            // Bypass timer backoff. A rename with an unconfirmed barrier is
+            // still outstanding, even when there are no more UI edits.
+            for (int attempt = 0; attempt < 3; ++attempt) {
+                Session::Profile published;
+                last_ = pending_.save(publication_, published);
+                if (last_ == ProfileSave::Saved) {
+                    profile_.workspace = std::move(published.workspace);
+                    break;
                 }
-                if (id == active_) space.active = space.windows.size();
-                space.windows.push_back(location);
+                if (pending_.empty() && !publication_.active()) break;
             }
+            return last_;
         }
-        changed_ = false;
-        if (pending_.empty()) return;
-        if (exiting) { pending_.save(); return; }
+        if (retry_) { --retry_; return last_; }
         job_ = std::make_unique<Session::Job>();
         job_->changes = std::move(pending_);
+        job_->publication = std::move(publication_);
         pending_ = {};
+        publication_ = {};
         job_->start();
+        return ProfileSave::Indeterminate;
     }
 
     Application &app_;
     TimerId timer_{}, close_timer_{};
     Session::Profile profile_;
     Session::Changes pending_;
+    Session::Publication publication_;
+    ProfileSave last_{ProfileSave::Saved};
     std::unique_ptr<Session::Job> job_;
     bool changed_{}, owns_session_{};
     unsigned retry_{};
+    size_t open_windows_{};
     unsigned long next_id_{}, active_{}, before_close_{};
     std::vector<unsigned long> closing_;
     std::shared_ptr<SzponterWindow> first_;
