@@ -49,6 +49,19 @@ struct Destination {
 
 enum class Encoding { Utf8, Utf8Bom, Utf16LE, Utf16BE };
 
+struct Indentation {
+    // TextArea's display stops are independent of the inferred nesting step.
+    static constexpr size_t stop = 4;
+    size_t spaces{}, tabs{}, mixed{}, step{stop};
+    size_t to_spaces{}, to_tabs{};
+    std::string description() const;
+};
+
+struct IndentEdit {
+    std::vector<SzpontUI::TextArea::Match> ranges;
+    SzpontUI::TextArea::Replacement replacement;
+};
+
 struct Buffer {
     // One tag per logical newline, independent of UTF-8 byte offsets.
     static constexpr char lf = 'L', crlf = 'W', cr = 'C';
@@ -63,6 +76,8 @@ struct Buffer {
     std::string metadata() const;
     void restore_metadata(std::string_view data);
     void edit(const SzpontUI::TextArea::Change &change);
+    Indentation indentation(const SzpontUI::TextArea::ViewState &view) const;
+    bool reindent(const SzpontUI::TextArea::ViewState &view, bool tabs, IndentEdit &edit, std::string &error) const;
 };
 
 struct EditorPreferences {

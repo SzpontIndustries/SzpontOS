@@ -574,6 +574,117 @@ void Buffer::restore_metadata(std::string_view data) {
     endings.assign(data.substr(2));
 }
 
+namespace {
+using View = SzpontUI::TextArea::ViewState;
+
+size_t indent_columns(std::string_view prefix) {
+    size_t column = 0;
+    for (char c : prefix)
+        column += c == '\t' ? Indentation::stop - column % Indentation::stop : 1;
+    return column;
+}
+
+template<class Visit>
+void visit_indents(std::string_view text, const View &view, Visit visit) {
+    const auto low = std::min(view.anchor, view.cursor), high = std::max(view.anchor, view.cursor);
+    for (size_t start = 0; start < text.size();) {
+        const size_t end = std::min(text.find('\n', start), text.size());
+        auto line = text.substr(start, end - start);
+        auto prefix = line.substr(0, line.find_first_not_of(" \t"));
+        // A selection ending at column zero excludes that last line.
+        bool included = low == high || (start < high && end >= low);
+        visit(start, prefix, indent_columns(prefix), prefix.size() == line.size(), included);
+        start = end + 1;
+    }
+}
+} // namespace
+
+Indentation Buffer::indentation(const View &view) const {
+    Indentation info;
+    size_t steps[17]{}, previous = 0;
+    visit_indents(text, view, [&](size_t, std::string_view prefix, size_t columns, bool blank, bool included) {
+        const auto tabs = size_t(std::count(prefix.begin(), prefix.end(), '\t'));
+        if (included) {
+            if (tabs) ++info.to_spaces;
+            if (tabs != columns / info.stop || prefix.substr(0, tabs).find(' ') != prefix.npos)
+                ++info.to_tabs;
+        }
+        // Whitespace-only lines can be converted, but are weak style evidence.
+        if (blank) return;
+        if (columns) {
+            if (!tabs) ++info.spaces;
+            else if (tabs == prefix.size()) ++info.tabs;
+            else ++info.mixed;
+        }
+        const size_t delta = std::max(columns, previous) - std::min(columns, previous);
+        if (delta && delta <= 16) ++steps[delta];
+        previous = columns;
+    });
+    for (size_t i = 1; i <= 16; ++i)
+        if (steps[i] > steps[info.step]) info.step = i;
+    return info;
+}
+
+std::string Indentation::description() const {
+    const char *style = !spaces && !tabs && !mixed ? "No indent" :
+        !mixed && !tabs ? "Spaces" : !mixed && !spaces ? "Tabs" :
+        spaces > tabs + mixed ? "Mixed (mostly spaces)" :
+        tabs > spaces + mixed ? "Mixed (mostly tabs)" : "Mixed";
+    return std::string(style) + " · Suggested step: " + std::to_string(step) + " · Tab: " + std::to_string(stop);
+}
+
+bool Buffer::reindent(const View &view, bool tabs, IndentEdit &edit, std::string &error) const {
+    constexpr size_t stop = Indentation::stop;
+    Buffer target = *this;
+    target.text.clear();
+    auto &out = target.text;
+    const size_t low = std::min(view.anchor, view.cursor), high = std::max(view.anchor, view.cursor);
+    size_t mapped_low = low, mapped_high = high, copied = 0;
+    visit_indents(text, view, [&](size_t start, std::string_view prefix, size_t columns, bool, bool included) {
+        if (!included || !columns || out.size() > SzpontUI::max_text_bytes) return;
+        out.append(text, copied, start - copied);
+        size_t count = tabs ? columns / stop : 0;
+        size_t spaces = columns - count * stop;
+        auto map = [&](size_t pos, size_t &mapped, bool trailing) {
+            if (pos < start) return;
+            if (pos >= start + prefix.size()) {
+                mapped = out.size() + count + spaces + (pos - start - prefix.size());
+                return;
+            }
+            size_t col = indent_columns(prefix.substr(0, pos - start));
+            // Round outwards if a selection boundary falls inside a new tab.
+            mapped = out.size() + (col < count * stop ? (col + (trailing ? stop - 1 : 0)) / stop
+                                                      : count + (col - count * stop));
+        };
+        map(low, mapped_low, false);
+        map(high, mapped_high, high != low);
+        out.append(count, '\t').append(spaces, ' ');
+        copied = start + prefix.size();
+    });
+    out.append(text, copied, text.npos);
+    std::string encoded;
+    if (!target.serialize(encoded, error)) return false;
+
+    // TextArea records a single splice, mapping a leading endpoint to the
+    // start of its hit and a trailing endpoint to the end. Split at both
+    // endpoints and emit the suffix as an EOF insertion so the trailing
+    // endpoint stays before it, including on redo and reversed selections.
+    edit = {};
+    auto range = [&](size_t from, size_t to, size_t length) {
+        edit.ranges.push_back({uint32_t(from), uint32_t(to)});
+        edit.replacement.lengths.push_back(uint32_t(length));
+    };
+    if (low) range(0, low, mapped_low);
+    if (low != high) range(low, high, mapped_high - mapped_low);
+    if (high < text.size()) {
+        range(high, text.size(), 0);
+        range(text.size(), text.size(), out.size() - mapped_high);
+    }
+    edit.replacement.text = std::move(out);
+    edit.replacement.metadata = {endings, endings};
+    return true;
+}
+
 void Buffer::edit(const SzpontUI::TextArea::Change &change) {
     using Direction = SzpontUI::TextArea::Direction;
     auto &tags = change.metadata;

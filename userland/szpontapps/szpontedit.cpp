@@ -617,7 +617,7 @@ public:
     Editor(EditorWindow &window, EditorTabs &tabs, unsigned long id)
         : Widget("Editor"), window_(window), tabs_(tabs), id_(id), io_(tabs.io_) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 new_, open_, pair_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, defaults_, default_wrap_, default_numbers_,
+                 new_, open_, pair_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, indent_, defaults_, default_wrap_, default_numbers_,
                  default_encoding_, default_ending_, reset_defaults_, keep_, copy_, locate_, query_, previous_, next_,
                  case_, regex_, selection_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
                  compare_, format_, utf8_, bom_, le_, be_, lf_, crlf_, cr_, recent_, text_, alternate_, review_, recents_, dialog_}) add_child(item);
@@ -767,6 +767,7 @@ public:
         find_->on_click.connect([this]() { show_search(!query_->is_visible()); });
         wrap_->on_click.connect([this]() { toggle_wrap(); focus_editor(); });
         numbers_->on_click.connect([this]() { toggle_numbers(); focus_editor(); });
+        indent_->on_click.connect([this]() { preview_indent(); });
         previous_->on_click.connect([this]() { navigate(true); });
         next_->on_click.connect([this]() { navigate(false); });
         query_->on_return_pressed.connect([this](const std::string &) { navigate(false); });
@@ -981,10 +982,10 @@ public:
         int pad = ui_px(12), gap = ThemeManager::instance().spacing();
         int row = ThemeManager::instance().control_height();
         int left = pad, top = pad;
-        for (auto &button : {new_, open_, recent_, pair_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, defaults_}) {
+        for (auto &button : {new_, open_, recent_, pair_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, indent_, defaults_}) {
             int w = button == recent_ || button == pair_ ? ui_px(142) :
                     button == defaults_ ? ui_px(114) :
-                    button == save_as_ || button == wrap_ || button == numbers_ ? ui_px(90) : ui_px(62);
+                    button == save_as_ || button == wrap_ || button == numbers_ || button == indent_ ? ui_px(90) : ui_px(62);
             if (left + w > width() - pad && left > pad) { left = pad; top += row + gap; }
             button->set_bounds({left, top, w, row});
             left += w + gap;
@@ -1168,6 +1169,36 @@ private:
         update();
         if (dirty()) schedule_recovery();
         else if (recovery_published_ && !saving_ && !closing_) retire_session();
+    }
+
+    void preview_indent() {
+        if (modal() || closing_) return;
+        auto view = text_->view_state();
+        auto info = buffer_.indentation(view);
+        auto apply = [this, view, revision = revision_, generation = generation_](bool tabs, size_t count) {
+            auto current = text_->view_state();
+            if (closing_ || revision != revision_ || generation != generation_ ||
+                current.anchor != view.anchor || current.cursor != view.cursor)
+                return status("Document or selection changed. Preview indentation again.", true);
+            if (!count) return status("No indentation changes needed.");
+            IndentEdit edit;
+            std::string error;
+            if (!buffer_.reindent(view, tabs, edit, error)) return status(error, true);
+            if (query_->is_visible()) show_search(false);
+            text_->set_match_index([ranges = std::move(edit.ranges)](const std::string &, size_t, size_t,
+                                                                    std::vector<TextArea::Match> &hits) {
+                hits = ranges;
+            });
+            bool applied = text_->apply_replacement(std::move(edit.replacement), true);
+            text_->set_search({}, match_case_);
+            if (!applied) return status("Cannot apply indentation. Buffer kept.", true);
+            status("Changed indentation on " + std::to_string(count) + " line(s). Ctrl+Z to undo.");
+        };
+        dialog_->present(view.anchor == view.cursor ? "Indent: whole document" : "Indent: selected lines",
+            info.description() + "\nLines to change: " + std::to_string(info.to_spaces) + " to spaces, " +
+            std::to_string(info.to_tabs) + " to tabs",
+            "To spaces", [apply, info]() { apply(false, info.to_spaces); },
+            "To tabs", [apply, info]() { apply(true, info.to_tabs); });
     }
 
     void set_encoding(Encoding encoding) {
@@ -2061,6 +2092,7 @@ private:
     std::shared_ptr<Button> find_{std::make_shared<Button>("Find")};
     std::shared_ptr<Button> wrap_{std::make_shared<Button>("Wrap (F6)")};
     std::shared_ptr<Button> numbers_{std::make_shared<Button>("Lines (F8)")};
+    std::shared_ptr<Button> indent_{std::make_shared<Button>("Indent…")};
     std::shared_ptr<Button> defaults_{std::make_shared<Button>("Defaults")};
     std::shared_ptr<Button> default_wrap_{std::make_shared<Button>()};
     std::shared_ptr<Button> default_numbers_{std::make_shared<Button>()};
