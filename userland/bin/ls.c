@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <limits.h>
 #include <locale.h>
 #include <pwd.h>
 #include <stdbool.h>
@@ -21,12 +22,14 @@
 #include <wchar.h>
 
 static bool all, almost_all, directory, detailed, human, recursive, columns, zero;
+static bool full_path, absolute_path;
 static bool tty, error_tty;
 static bool printed;
 static int status;
 
 typedef struct {
-    char *name;
+    const char *name; /* Leaf within label for directory entries. */
+    char *label;      /* Owned output string. */
     struct stat st;
     size_t cells;
 } Entry;
@@ -37,9 +40,11 @@ typedef struct {
 } List;
 
 static void usage(FILE *stream) {
-    fprintf(stream, "Usage: ls [-aAdlhRC10] [--] [file ...]\n"
+    fprintf(stream, "Usage: ls [-aAdlhRC10] [--full-path | --absolute-path] [--] [file ...]\n"
                     "       -C columns, -1 one per line, -l long format\n"
                     "       -0, --zero  NUL-separated names only (paths with -R or multiple operands)\n"
+                    "       --full-path      prefix entries with their directory operand\n"
+                    "       --absolute-path  anchor relative paths at the current directory\n"
                     "       ls --numeric-stat path  (uid gid octal-mode bytes path)\n"
                     "       ls --inode-stat path    (inode links path)\n");
 }
@@ -146,7 +151,33 @@ static void no_memory(void) {
     exit(1);
 }
 
-static void append(List *list, const char *parent, const char *name, const struct stat *st) {
+/* Keep link names and intermediate '..' components intact. */
+static char *join_path(const char *parent, const char *name) {
+    size_t len = strlen(parent), n = strlen(name);
+    bool slash = len && parent[len - 1] != '/';
+    if (len >= PATH_MAX || n + slash >= PATH_MAX - len) {
+        diagnostic(parent, name, strerror(ENAMETOOLONG));
+        return NULL;
+    }
+    char *path = malloc(len + slash + n + 1);
+    if (!path) no_memory();
+    memcpy(path, parent, len);
+    if (slash) path[len++] = '/';
+    memcpy(path + len, name, n + 1);
+    return path;
+}
+
+static bool unchanged(const char *path, const struct stat *expected) {
+    struct stat st;
+    if (lstat(path, &st) < 0) report(NULL, path);
+    else if (st.st_dev != expected->st_dev || st.st_ino != expected->st_ino ||
+             (st.st_mode & S_IFMT) != (expected->st_mode & S_IFMT))
+        diagnostic(NULL, path, "entry changed during traversal");
+    else return true;
+    return false;
+}
+
+static void push(List *list, Entry entry) {
     if (list->count == list->capacity) {
         if (list->capacity > SIZE_MAX / sizeof(Entry) / 2) no_memory();
         list->capacity = list->capacity ? list->capacity * 2 : 16;
@@ -154,15 +185,16 @@ static void append(List *list, const char *parent, const char *name, const struc
         if (!items) no_memory();
         list->items = items;
     }
-    char *path;
-    if (parent) {
-        const char *sep = parent[strlen(parent) - 1] == '/' ? "" : "/";
-        if (asprintf(&path, "%s%s%s", parent, sep, name) < 0) no_memory();
-    } else {
-        path = strdup(name);
-        if (!path) no_memory();
-    }
-    list->items[list->count++] = (Entry){.name = path, .st = *st};
+    list->items[list->count++] = entry;
+}
+
+static void append(List *list, const char *parent, const char *name, const struct stat *st) {
+    char *label = parent ? join_path(parent, name) : strdup(name);
+    if (!label && !parent) no_memory();
+    if (!label) return;
+    /* Sort and perform descriptor-relative lookups by the original leaf. */
+    char *leaf = parent ? label + strlen(label) - strlen(name) : label;
+    push(list, (Entry){.name = leaf, .label = label, .st = *st});
 }
 
 static int compare(const void *a, const void *b) {
@@ -272,7 +304,7 @@ static size_t layout(List *list, size_t *stride) {
     size_t widest = 0;
     for (size_t i = 0; i < list->count; ++i) {
         Entry *e = &list->items[i];
-        e->cells = render(NULL, e->name, tty);
+        e->cells = render(NULL, e->label, tty);
         if (e->cells > widest) widest = e->cells;
     }
     *stride = widest + 2;
@@ -280,38 +312,56 @@ static size_t layout(List *list, size_t *stride) {
     return per_row ? per_row : 1;
 }
 
-static void display(List *list, int fd, const char *parent, List *pending, bool prefix) {
+static void display(List *list, int fd, const char *parent, List *pending) {
     if (list->count > 1) qsort(list->items, list->count, sizeof(Entry), compare);
     size_t stride = 0, per_row = layout(list, &stride);
     for (size_t i = 0; i < list->count; ++i) {
         Entry *e = &list->items[i];
+        if (full_path && !unchanged(e->label, &e->st)) {
+            free(e->label);
+            e->label = NULL;
+            continue;
+        }
         if (zero) {
-            print_path(stdout, prefix ? parent : NULL, e->name, tty);
-            putchar('\0');
+            size_t bytes = strlen(e->label) + 1;
+            if (fwrite(e->label, 1, bytes, stdout) != bytes) {
+                report(NULL, "stdout");
+                exit(1);
+            }
             continue;
         }
         if (detailed) print_metadata(&e->st);
         const char *color = tty ? color_for_entry(e) : NULL;
         if (color) fputs(color, stdout);
-        render(stdout, e->name, tty);
+        render(stdout, e->label, tty);
         if (color) fputs("\033[0m", stdout);
         if (detailed && S_ISLNK(e->st.st_mode)) print_target(fd, parent, e->name);
         if (i + 1 == list->count || (i + 1) % per_row == 0) putchar('\n');
         else for (size_t j = e->cells; j < stride; ++j) putchar(' ');
         printed = true;
+        if (ferror(stdout)) {
+            report(NULL, "stdout");
+            exit(1);
+        }
     }
     /* Reverse push gives sorted depth-first traversal without retaining open directories. */
     while (list->count) {
         Entry *e = &list->items[--list->count];
-        if (parent && recursive && S_ISDIR(e->st.st_mode) && !dot_entry(e->name))
+        if (!e->label) continue;
+        if (parent && recursive && S_ISDIR(e->st.st_mode) && !dot_entry(e->name)) {
+            if (e->label != e->name) {
+                push(pending, *e);
+                continue;
+            }
             append(pending, parent, e->name, &e->st);
-        free(e->name);
+        }
+        free(e->label);
     }
     free(list->items);
 }
 
 static void list_directory(const Entry *entry, bool header, List *pending) {
-    const char *path = entry->name;
+    const char *path = entry->label;
     int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     if (fd < 0) {
         report(NULL, path);
@@ -334,19 +384,20 @@ static void list_directory(const Entry *entry, bool header, List *pending) {
         close(fd);
         return;
     }
-    if (header && !zero) {
+    if (header && !zero && !full_path) {
         if (printed) putchar('\n');
         render(stdout, path, tty);
         fputs(":\n", stdout);
         printed = true;
     }
     List entries = {0};
+    const char *prefix = full_path || (zero && header) ? path : NULL;
     /* Some native filesystems omit the two implicit directory entries. */
     if (all) {
-        append(&entries, NULL, ".", &actual);
+        append(&entries, prefix, ".", &actual);
         struct stat up;
         if (fstatat(fd, "..", &up, AT_SYMLINK_NOFOLLOW) < 0) report(path, "..");
-        else append(&entries, NULL, "..", &up);
+        else append(&entries, prefix, "..", &up);
     }
     for (;;) {
         errno = 0;
@@ -360,9 +411,12 @@ static void list_directory(const Entry *entry, bool header, List *pending) {
         if (name[0] == '.' && ((!all && !almost_all) || dot_entry(name))) continue;
         struct stat st;
         if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) < 0) report(path, name);
-        else append(&entries, NULL, name, &st);
+        else append(&entries, prefix, name, &st);
     }
-    display(&entries, fd, path, pending, header);
+    if (full_path && !unchanged(path, &actual)) {
+        while (entries.count) free(entries.items[--entries.count].label);
+        free(entries.items);
+    } else display(&entries, fd, path, pending);
     if (closedir(dir) < 0) report(NULL, path);
 }
 
@@ -418,6 +472,11 @@ int main(int argc, char *argv[]) {
             zero = true;
             continue;
         }
+        if (!strcmp(arg, "--full-path") || !strcmp(arg, "--absolute-path")) {
+            full_path = true;
+            absolute_path = !strcmp(arg, "--absolute-path");
+            continue;
+        }
         for (const char *opt = arg + 1; *opt; ++opt) {
             switch (*opt) {
             case 'a': all = true; break;
@@ -440,21 +499,44 @@ int main(int argc, char *argv[]) {
     }
     if (!count) argv[count++] = ".";
     List files = {0}, dirs = {0};
+    char cwd[PATH_MAX] = {0};
     for (int i = 0; i < count; ++i) {
         struct stat st;
-        if (lstat(argv[i], &st) < 0) report(NULL, argv[i]);
-        else append(!directory && S_ISDIR(st.st_mode) ? &dirs : &files, NULL, argv[i], &st);
+        const char *path = argv[i];
+        if (!*path) {
+            diagnostic(NULL, path, strerror(ENOENT));
+            continue;
+        }
+        if (lstat(path, &st) < 0) {
+            report(NULL, path);
+            continue;
+        }
+        char *anchored = NULL;
+        if (absolute_path && *path != '/') {
+            if (!*cwd && !getcwd(cwd, sizeof(cwd))) {
+                report(NULL, "getcwd");
+                return 1;
+            }
+            if (!strcmp(path, ".")) path = cwd;
+            else {
+                anchored = join_path(cwd, path);
+                if (!anchored) continue;
+                path = anchored;
+            }
+        }
+        append(!directory && S_ISDIR(st.st_mode) ? &dirs : &files, NULL, path, &st);
+        free(anchored);
     }
-    display(&files, AT_FDCWD, NULL, NULL, false);
+    display(&files, AT_FDCWD, NULL, NULL);
     if (dirs.count > 1) qsort(dirs.items, dirs.count, sizeof(Entry), compare);
     List pending = {0};
     for (size_t i = 0; i < dirs.count; ++i) {
         list_directory(&dirs.items[i], recursive || count > 1, &pending);
-        free(dirs.items[i].name);
+        free(dirs.items[i].label);
         while (pending.count) {
             Entry next = pending.items[--pending.count];
             list_directory(&next, true, &pending);
-            free(next.name);
+            free(next.label);
         }
     }
     free(pending.items);
