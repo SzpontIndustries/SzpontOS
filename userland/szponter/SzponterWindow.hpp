@@ -262,6 +262,10 @@ private:
     enum class NameEdit { Inactive, Folder, DirectoryTree, Document, Link, Rename, BatchRename, Paste };
     void locate_link(const FileItem &item, bool enter);
     void repair_link(const FileItem &item);
+    void repair_links(bool selected);
+    void map_links(FileOperations::Request scan);
+    void choose_link_destination();
+    void publish_links();
     void preview_link(FileOperations::Request request, unsigned long navigation);
     void apply_link(FileOperations::Request request, bool open);
     void update_link_preview();
@@ -352,6 +356,7 @@ private:
     SzpontUI::Rect places_title_;
     SzpontUI::Button open_action_{"Open  Enter"}, inspect_{"Properties  Alt+Enter"};
     SzpontUI::Button create_link_{"Create symbolic link…"}, locate_target_{"Show link target in folder"};
+    SzpontUI::Button repair_selected_{"Repair selected links…"}, repair_tree_{"Repair links in folder…"};
     std::shared_ptr<SzpontUI::Button> link_mode_{std::make_shared<SzpontUI::Button>("Relative")};
     std::shared_ptr<SzpontUI::Button> folder_mode_{std::make_shared<SzpontUI::Button>("Hierarchia")};
     std::shared_ptr<SzpontUI::ListBox> link_preview_{std::make_shared<SzpontUI::ListBox>()};

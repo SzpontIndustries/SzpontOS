@@ -1865,11 +1865,12 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         run_comparison(std::move(scan));
     });
     report_->redirect->on_click.connect([this] {
+        if (report_->pending.operation == Operation::PreviewLinks) return choose_link_destination();
         if (report_->pending.operation == Operation::ResumeRename) return recover_operation(Operation::RollbackRename);
         if (report_->pending.operation == Operation::Resume) return recover_operation(Operation::Rollback);
         redirect_transfer();
     });
-    report_->folder->on_return_pressed.connect([this](const std::string &) { redirect_transfer(); });
+    report_->folder->on_return_pressed.connect([this](const std::string &) { report_->redirect->on_click(); });
     report_->retry->on_click.connect([this] {
         if (executor_.active() || waiting_ || closing_ || !report_->is_visible()) return;
         if (terminal_plan_) {
@@ -1877,6 +1878,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
             report_->done->on_click();
             return launch_terminal(std::move(plan));
         }
+        if (report_->pending.operation == Operation::RepairLinks) return publish_links();
         if (report_->pending.operation == Operation::FindLinks) return hard_link_action(false);
         if (review_) {
             auto job = std::move(review_);
@@ -2080,6 +2082,8 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         FileItem item;
         if (selected_item(item) && item.is_symlink) locate_link(item, false);
     });
+    repair_selected_.on_click.connect([this] { repair_links(true); });
+    repair_tree_.on_click.connect([this] { repair_links(false); });
     cut_btn_->on_click.connect([this]() { copy_selected(true); });
     paste_btn_->on_click.connect([this]() { paste_clipboard(); });
     clipboard_document_.on_click.connect([this] { paste_clipboard({}, true); });
@@ -4495,6 +4499,7 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
 
 void SzponterWindow::locate_link(const FileItem &item, bool enter) {
     if (request_ || executor_.active() || editing_name() || in_trash()) return;
+    if (item.broken_symlink) return repair_link(item);
     start_operation({Operation::LocateLink, item.full_path, {}, item.version, item.parent},
         [this, item, enter](auto result, auto, bool current) {
             if (!current || result.error == ECANCELED) return;
@@ -4517,6 +4522,94 @@ void SzponterWindow::locate_link(const FileItem &item, bool enter) {
             }
             list_->set_focus();
         });
+}
+
+void SzponterWindow::repair_links(bool selected) {
+    if (closing_ || waiting_ || request_ || executor_.active() || editing_name() || dialog_->is_visible() ||
+        manifest_ || report_->is_visible() || (manifest_picker_ && manifest_picker_->is_visible())) return;
+    cancel_open();
+    FileOperations::Request scan{Operation::PreviewLinks, {}, {}};
+    scan.trash_root = trash_root_;
+    if (selected) {
+        std::set<std::string> paths;
+        for (auto row : visible_) {
+            const auto &item = files_[row];
+            auto it = selected_.find(item.row_key());
+            if (!item.is_symlink || it == selected_.end() || !paths.insert(item.full_path).second) continue;
+            if (paths.size() > 256) return paste_status("Select at most 256 links per review.");
+            scan.sources.push_back({item.full_path, it->second});
+            scan.source_parents.push_back(item.parent);
+        }
+        if (scan.sources.empty()) return paste_status("Select symbolic links first.");
+        return map_links(std::move(scan));
+    }
+    manifest_picker_ = std::make_shared<FilePicker>("Search for broken links under…", false, current_path_, this);
+    manifest_picker_->choose_directory().connect([this, scan, nav = navigation_](const std::string &root, file_version_t v) mutable {
+        if (closing_ || nav != navigation_ || waiting_ || request_ || executor_.active() || report_->is_visible()) return;
+        if (protected_path(root)) return paste_status("Choose a folder outside Trash.");
+        scan.source = root;
+        scan.version = v;
+        map_links(std::move(scan));
+    });
+    manifest_picker_->show();
+}
+
+void SzponterWindow::map_links(FileOperations::Request scan) {
+    FileOperations::Result setup;
+    setup.detail = "Repair links after moving a folder";
+    setup.report.push_back(scan.sources.empty() ? "Search under: " + scan.source + " (including hidden folders, without following links)" :
+        "Selected links: " + std::to_string(scan.sources.size()));
+    setup.report.push_back("Enter the old absolute folder path below, then choose its new location. Only missing targets with the same path inside the folder will be proposed.");
+    setup.report.push_back("Review up to 256 links and 32768 entries. Relative links stay relative.");
+    for (const auto &link : scan.sources) setup.report.push_back(link.path);
+    show_report(std::move(setup), std::move(scan));
+    report_->folder->set_focus();
+}
+
+void SzponterWindow::choose_link_destination() {
+    if (closing_ || waiting_ || request_ || executor_.active() || !report_->is_visible() ||
+        (manifest_picker_ && manifest_picker_->is_visible())) return;
+    auto prefix = report_->folder->text();
+    while (prefix.size() > 1 && prefix.back() == '/') prefix.pop_back();
+    std::string checked;
+    if (!FileOperations::decode_path(FileOperations::encode_path(prefix), checked) || protected_path(prefix)) {
+        report_->summary = "Enter an absolute folder path outside Trash, without . or ..";
+        report_->folder->set_focus();
+        return report_->update();
+    }
+    auto scan = std::move(report_->pending);
+    scan.old_prefix = prefix;
+    report_->done->on_click();
+    manifest_picker_ = std::make_shared<FilePicker>("Choose the moved folder", false, current_path_, this);
+    manifest_picker_->choose_directory().connect([this, scan = std::move(scan), nav = navigation_](const std::string &path, file_version_t v) mutable {
+        if (closing_ || nav != navigation_ || request_ || waiting_ || executor_.active() || report_->is_visible()) return;
+        if (protected_path(path) || path == scan.old_prefix) return paste_status("Choose a different folder outside Trash.");
+        scan.destination = path;
+        scan.target_version = v;
+        start_operation(std::move(scan), [this](auto result, auto, bool current) {
+            if (!current || result.error == ECANCELED) return;
+            if (!result.ok) return paste_status(result.detail);
+            FileOperations::Request apply{Operation::RepairLinks, {}, {}};
+            apply.trash_root = trash_root_;
+            apply.repairs = std::move(result.repairs);
+            show_report(std::move(result), std::move(apply));
+        });
+    });
+    manifest_picker_->show();
+}
+
+void SzponterWindow::publish_links() {
+    if (request_ || report_->pending.repairs.empty()) return;
+    auto apply = std::move(report_->pending);
+    report_->done->on_click();
+    start_operation(std::move(apply), [this](auto result, auto, bool current) {
+        if (result.published) {
+            if (request_) request_->rescan = true;
+            if (recursive_) restart_search();
+            else if (current) refresh_operation(result.detail);
+        }
+        show_report(std::move(result));
+    });
 }
 
 void SzponterWindow::repair_link(const FileItem &item) {
@@ -4683,6 +4776,9 @@ void SzponterWindow::open_selection(bool choose, bool compare) {
             ? file_version_t{} : selected->second;
     }
     if (compare && items.size() != 2) return paste_status("Select exactly two visible text documents.");
+    if (!choose && !compare && items.size() > 1 &&
+        std::all_of(items.begin(), items.end(), [](const auto &item) { return item.broken_symlink; }))
+        return repair_links(true);
     if (items.empty()) return paste_status("Select text documents or supported images.");
     if (!compare && items.size() == 1 && items.front().broken_symlink) return open_item(items.front());
     begin_open(std::move(items), choose, compare);
@@ -5442,6 +5538,8 @@ void SzponterWindow::launch_operation(FileOperations::Request request, Completio
                        operation == Operation::CreateDocument ? "New document" :
                        operation == Operation::CreateLink ? "Create link" :
                        operation == Operation::RepairLink ? "Repair link" :
+                       operation == Operation::PreviewLinks ? "Scan broken links" :
+                       operation == Operation::RepairLinks ? "Repair links" :
                        operation == Operation::LocateLink ? "Locate target" :
                        operation == Operation::PreviewRename ? "Podgląd nazw" :
                        operation == Operation::BatchRename ? "Zmiana nazw" :
@@ -6131,6 +6229,18 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     report_->folder->set_visible(transfer && report_->pending.can_redirect);
     report_->redirect->set_text(result.rename_recovery ? "Przywróć nazwy" : recovery ? "Undo confirmed" : "Change destination");
     report_->redirect->set_visible((recovery && !result.trash_recovery && result.ok && result.recovery.count) || (transfer && report_->pending.can_redirect));
+    bool mapping = report_->pending.operation == Operation::PreviewLinks;
+    report_->folder->set_placeholder(mapping ? "Old folder path, e.g. /home/me/Documents" : "New destination folder (absolute path)");
+    if (mapping) {
+        report_->folder->set_visible(true);
+        report_->redirect->set_text("New folder…");
+        report_->redirect->set_visible(true);
+    }
+    if (report_->pending.operation == Operation::RepairLinks) {
+        report_->retry->set_text("Repair proposed");
+        report_->retry->set_visible(!report_->pending.repairs.empty());
+        report_->done->set_text("Cancel");
+    }
     if (result.project_recovery) {
         report_->redirect->set_text("Wycofaj projekt");
         report_->redirect->set_visible(true);
@@ -6336,6 +6446,7 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
                 if (entry.occurrences) add(&occurrences_action_);
                 create_link_.set_enabled(!executor_.active());
                 locate_target_.set_enabled(!executor_.active());
+                locate_target_.set_text(entry.broken_symlink ? "Repair link…" : "Show link target in folder");
                 if (entry.is_symlink) add(&locate_target_);
                 else if (writable_view && (S_ISDIR(entry.mode) || S_ISREG(entry.mode))) add(&create_link_);
             }
@@ -6371,6 +6482,12 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
     }
     if (!context) add(&searches_action_);
     if (!protected_path(current_path_) && !manifest_) {
+        repair_tree_.set_enabled(!executor_.active() && !waiting_);
+        repair_selected_.set_enabled(repair_tree_.is_enabled());
+        if (item && std::any_of(visible_.begin(), visible_.end(), [this](auto row) {
+            return files_[row].is_symlink && selected_.count(files_[row].row_key());
+        })) add(&repair_selected_);
+        add(&repair_tree_);
         add(&import_list_);
         add(&collect_files_);
         if (!selected_.empty()) add(&export_selection_);

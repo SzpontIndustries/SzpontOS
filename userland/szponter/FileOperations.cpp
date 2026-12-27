@@ -3872,6 +3872,7 @@ int Executor::start(Request request) {
     progress_.stop = false;
     progress_.count = request_.items.empty() ? request_.sources.size() : request_.items.size();
     if (request_.operation == Operation::Undo) progress_.count = request_.history_entry.count;
+    if (request_.operation == Operation::RepairLinks) progress_.count = request_.repairs.size();
     if (!request_.properties.empty()) progress_.count = request_.properties.size();
     progress_.irreversible = false;
     progress_.skip_identical = false;
@@ -3941,6 +3942,7 @@ Result execute(Progress &progress, Request &request) {
     return result;
 }
 
+#include "LinkRepairJournal.inc"
 #include "UndoJournal.inc"
 #include "RenameJournal.inc"
 #include "DirectoryComparison.inc"

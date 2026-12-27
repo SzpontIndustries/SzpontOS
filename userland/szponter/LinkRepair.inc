@@ -20,6 +20,11 @@ Result verify_link(const Receipt &receipt, bool forward) {
 }
 
 Result verify_repair_target(const Request &req, const std::string &stage) {
+    if (req.operation == Operation::RepairLinks) {
+        std::string old;
+        auto status = missing_link_path(req.source, req.previous_link, old);
+        if (!status.ok) return status;
+    }
     const auto &path = req.destination;
     if (path == req.source || reserved_trash_path(path) || (!req.trash_root.empty() && inside(path, req.trash_root)))
         return fail(EINVAL, "invalid link target");
@@ -84,8 +89,13 @@ Result replace_link(Progress &p, UndoJournal &journal, const Receipt &receipt, c
         previous = journal.groups;
         auto saved = std::make_shared<Receipt>(receipt);
         saved->repair.version = stage.version;
-        if (journal.groups.size() == group_limit) journal.groups.erase(journal.groups.begin());
-        journal.groups.push_back({id, 1, {}, {saved}});
+        if (!journal.groups.empty() && journal.groups.back().id == id) {
+            journal.groups.back().transfers.push_back(saved);
+            ++journal.groups.back().revision;
+        } else {
+            if (journal.groups.size() == group_limit) journal.groups.erase(journal.groups.begin());
+            journal.groups.push_back({id, 1, {}, {saved}});
+        }
         r = journal.save();
     }
     for (int pass = 0; r.ok && pass < 8; ++pass) {

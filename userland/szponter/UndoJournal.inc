@@ -12,7 +12,7 @@ struct UndoGroup {
         else {
             auto &r = *transfers.front();
             label = r.independent.filesystem ? "Rozdzielenie: " + r.published + " ← " + r.original :
-                    r.repair.version.filesystem ? "Repair link: " + r.published :
+                    r.repair.version.filesystem ? (transfers.size() > 1 ? "Repair links: " : "Repair link: ") + r.published :
                     r.original.empty() ? "Copy: " + r.published : "Move: " + r.original + " → " + r.published;
         }
         return {id, revision, trash.size() + transfers.size(), std::move(label)};
@@ -132,6 +132,7 @@ struct Archive {
                 !version(r.parent, r.published.empty()) || !version(parent, r.original.empty()) ||
                 !number(r.folder_mode) || (r.folder_mode & ~0777) || !number(retained) || retained > 3 ||
                 !number(container) || container <= i || container > count) return false;
+            if (i + 1 < count && (retained == 2) != bool(g.transfers.back()->repair.version.filesystem)) return false;
             if (retained == 3) {
                 r.original_parent = parent;
                 return count == 1 && !r.original.empty() && !r.published.empty() && r.original != r.published &&
@@ -140,8 +141,9 @@ struct Archive {
             }
             if (retained == 2) {
                 auto &link = r.repair;
-                return count == 1 && !r.published.empty() && r.original.empty() && version(link.version) &&
-                       text(link.before) && !link.before.empty() && text(link.after) && !link.after.empty();
+                if (container != count || r.published.empty() || !r.original.empty() || !version(link.version) ||
+                    !text(link.before) || link.before.empty() || !text(link.after) || link.after.empty()) return false;
+                continue;
             }
             if (reading) {
                 r.retained = retained;
@@ -339,12 +341,13 @@ Result review_comparison(UndoJournal &);
 Result journaled(Progress &p, Request &request) {
     const auto op = request.operation;
     if (op == Operation::FindLinks) return HardLinkScan{p, request}.run();
+    if (op == Operation::PreviewLinks) return LinkScan{p, request}.run();
     const bool transfer = op == Operation::Copy || op == Operation::Move || op == Operation::Duplicate;
     const bool recovery = op == Operation::Resume || op == Operation::Discard || op == Operation::Rollback;
     if (op != Operation::History && op != Operation::Forget && op != Operation::Undo &&
         op != Operation::ResumeTrash && op != Operation::StopTrash && op != Operation::OpenTrash &&
         !transfer && !recovery && op != Operation::Rename && op != Operation::SplitLink && op != Operation::ClipboardDocument &&
-        op != Operation::RepairLink && op != Operation::CreateLink && op != Operation::Trash && op != Operation::Restore && op != Operation::Empty)
+        op != Operation::RepairLink && op != Operation::RepairLinks && op != Operation::CreateLink && op != Operation::Trash && op != Operation::Restore && op != Operation::Empty)
         return execute(p, request);
 
     UndoJournal journal;
@@ -427,9 +430,10 @@ Result journaled(Progress &p, Request &request) {
         else if (same(before, receipt.shared)) { describe(); return result; }
         else ++selected->revision;
     } else if (undo && selected->transfers.front()->repair.version.filesystem) {
-        result = replace_link(p, journal, *selected->transfers.front(), nullptr, 0);
+        result = repair_group(p, journal, request, 0, &selected->transfers);
         if (!result.published) { describe(); return result; }
-        groups.erase(selected);
+        if (selected->transfers.empty()) groups.erase(selected);
+        else ++selected->revision;
     } else if (undo) {
         result = undo_group(p, selected->transfers);
         selected->transfers = std::move(result.receipts);
@@ -448,6 +452,11 @@ Result journaled(Progress &p, Request &request) {
             receipt.shared = request.version;
             if (!same(request.version, request.keeper.version)) return fail(EAGAIN, "Niezgodne wersje pliku");
             result = change_hard_link(p, journal, receipt, key.id);
+            describe();
+            return result;
+        }
+        if (op == Operation::RepairLinks) {
+            result = repair_group(p, journal, request, key.id, nullptr);
             describe();
             return result;
         }
