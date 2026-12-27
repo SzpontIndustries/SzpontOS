@@ -108,15 +108,27 @@ struct PickerCollections {
 
 struct CollectionEdit {
     enum Operation { Read, Create, Update, Delete } operation{Read};
-    uint64_t expected{};
-    file_version_t base{};
     std::string name;
-    PickerCollections::Documents documents;
+    using Documents = PickerCollections::Documents;
+    // Empty is unambiguous: the codec forbids empty named sets.
+    Documents base, documents, disk;
+    std::set<std::string> unresolved;
+    std::vector<bool> local_valid, disk_valid;
+    bool review{}, copy{}, accept_disk{};
     PickerCollections result;
     ProfileSave state{ProfileSave::Failed};
     std::string error;
 
-    void execute(const PickerViewProfile &profile) {
+    static bool same(const CollectedDocument &a, const CollectedDocument &b) {
+        return a.path == b.path && a.approved.same_parent(b.approved) &&
+               a.approved.file.same_revision(b.approved.file);
+    }
+
+    static bool equal(const Documents &a, const Documents &b) {
+        return std::equal(a.begin(), a.end(), b.begin(), b.end(), same);
+    }
+
+    void execute(const PickerViewProfile &profile, int (*read_version)(const std::string &, DocumentVersion &, bool)) {
         if (!profile.attached()) return;
         PickerCollectionJournal journal(profile);
         state = journal.resolve(result);
@@ -124,17 +136,37 @@ struct CollectionEdit {
             error = "Cannot recover document sets. Working list kept.";
             return;
         }
-        if (operation == Read) return;
-        state = ProfileSave::Conflict;
-        if (result.revision != expected || !picker_revision(base, result.version) ||
-            expected == UINT64_MAX || !profile.attached()) return;
+        if (operation == Read && !accept_disk) return;
+        state = ProfileSave::Failed;
+        if (!profile.attached()) return;
         auto &sets = result.sets;
-        if (operation == Create && sets.count(name)) {
-            error = "Name already used. Select the set to update it.";
-            state = ProfileSave::Failed;
+        if (auto it = sets.find(name); it != sets.end()) disk = it->second;
+        auto current = [&](const CollectedDocument &doc) {
+            DocumentVersion now;
+            return !read_version(doc.path, now, true) && doc.approved.same_parent(now) &&
+                   doc.approved.file.same_revision(now.file);
+        };
+        // Rebase just this name onto the locked catalogue. Never hold the
+        // journal locks across user interaction, even on a second conflict.
+        if (!equal(base, disk)) {
+            if (copy) {
+                error = "Name already used. Choose another name.";
+                return;
+            }
+            for (const auto &doc : documents) local_valid.push_back(current(doc));
+            for (const auto &doc : disk) disk_valid.push_back(current(doc));
+            review = true;
+            state = ProfileSave::Conflict;
             return;
         }
-        if (operation != Create && !sets.count(name)) return;
+        if (accept_disk) {
+            state = ProfileSave::Saved;
+            return;
+        }
+        if (result.revision == UINT64_MAX || (operation == Create) != disk.empty()) {
+            error = "Cannot apply this edit. Reload sets.";
+            return;
+        }
         if (operation == Delete) sets.erase(name);
         else sets[name] = std::move(documents);
         ++result.revision; // Keep the revision even after deleting the last set.
@@ -146,7 +178,20 @@ struct CollectionEdit {
         }
         auto kind = operation == Create ? PickerCollectionJournal::Create :
                     operation == Update ? PickerCollectionJournal::Update : PickerCollectionJournal::Delete;
-        state = journal.save(kind, result, codec.bytes);
-        if (state == ProfileSave::Failed) error = "Cannot save document sets. Working list kept.";
+        state = journal.save(kind, result, codec.bytes, [&] {
+            if (operation == Delete) return true;
+            const auto &next = sets.at(name);
+            for (size_t i = 0; i < next.size(); ++i) {
+                // An ordinary partial repair can carry an unresolved entry
+                // forward unchanged. Merge and Save As require fresh tokens.
+                if (unresolved.count(next[i].path) && i < disk.size() && same(next[i], disk[i])) continue;
+                if (!current(next[i])) {
+                    error = "Document changed or missing. Check the list again: " + next[i].path;
+                    return false;
+                }
+            }
+            return true;
+        });
+        if (state == ProfileSave::Failed && error.empty()) error = "Cannot save document sets. Working list kept.";
     }
 };

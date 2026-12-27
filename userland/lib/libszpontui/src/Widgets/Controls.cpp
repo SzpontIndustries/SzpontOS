@@ -933,6 +933,7 @@ struct CollectionIssue {
 };
 
 #include "PickerCollections.hpp"
+#include "PickerCollectionMerge.hpp"
 #include "CollectionRelocation.hpp"
 
 struct DocumentPreview {
@@ -1607,7 +1608,7 @@ struct PickerIO {
             }
             // Explicit edits survive navigation, scan cancellation and dialog close.
             if (sets && (!done || sets->operation != CollectionEdit::Read)) {
-                try { sets->execute(profile); }
+                try { sets->execute(profile, read_document); }
                 catch (const std::bad_alloc &) { sets->state = ProfileSave::Failed; }
                 pthread_mutex_lock(&mutex);
                 sets_ready = std::move(sets);
@@ -2687,8 +2688,8 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<TextBox> old_base{std::make_shared<NavigationInput<TextBox>>()};
     std::shared_ptr<Button> relocate{std::make_shared<Button>("Relocate…")};
     std::string restored_name;
-    uint64_t restored_revision{};
-    file_version_t restored_version{};
+    PickerCollections::Documents restored_base;
+    std::shared_ptr<PickerCollectionMerge> set_review{std::make_shared<PickerCollectionMerge>()};
     int reselect_index{-1};
     std::shared_ptr<ListBox> collected{std::make_shared<NavigationInput<ListBox>>()};
     std::shared_ptr<Button> collect{std::make_shared<Button>("Add to list")};
@@ -3156,6 +3157,12 @@ struct FilePicker::Content : Widget {
                 }
             } else submit();
         });
+        add_child(set_review);
+        set_review->cancel->on_click.connect([this] { dismiss_set_review(); });
+        set_review->accept->on_click.connect([this] { resolve_set(CollectionEdit::Read); });
+        set_review->copy->on_click.connect([this] { resolve_set(CollectionEdit::Create); });
+        set_review->merge->on_click.connect([this] { resolve_set(CollectionEdit::Update); });
+        set_review->remove->on_click.connect([this] { resolve_set(CollectionEdit::Delete); });
         add_child(bookmark_review);
         bookmark_review->on_dismissed.connect([this] {
             status.clear();
@@ -3387,8 +3394,7 @@ struct FilePicker::Content : Widget {
         if (!collection.empty() && !confirmed(load_set.get(), "Replace current list with " + name + "?")) return;
         reset_confirmation();
         restored_name = name;
-        restored_revision = saved_sets.revision;
-        restored_version = saved_sets.version;
+        restored_base = saved_sets.sets.at(name);
         collection.clear();
         for (const auto &doc : saved_sets.sets.at(name))
             collection.push_back({doc, {"Not checked", {}}});
@@ -3404,10 +3410,8 @@ struct FilePicker::Content : Widget {
     // never introduce unchecked entries or silently rebase after a reload.
     bool can_update(const std::string &name) const {
         if (name != restored_name) return !unresolved();
-        if (restored_revision != saved_sets.revision || !picker_revision(restored_version, saved_sets.version))
-            return false;
         if (!unresolved()) return true;
-        const auto &original = saved_sets.sets.at(name);
+        const auto &original = restored_base;
         if (original.size() != collection.size()) return false;
         bool repaired = false;
         for (size_t i = 0; i < original.size(); ++i) {
@@ -3421,11 +3425,9 @@ struct FilePicker::Content : Widget {
     }
 
     void edit_sets(CollectionEdit::Operation op) {
-        if (!io || relocation || sets_busy || !files->multiple_) return;
+        if (!io || relocation || sets_busy || set_review->is_visible() || !files->multiple_) return;
         auto edit = std::make_unique<CollectionEdit>();
         edit->operation = op;
-        edit->expected = saved_sets.revision;
-        edit->base = saved_sets.version;
         if (op != CollectionEdit::Read) {
             if (!sets_loaded || checking_collection()) return;
             if (op == CollectionEdit::Create) {
@@ -3436,49 +3438,128 @@ struct FilePicker::Content : Widget {
                     update();
                     return;
                 }
+                if (saved_sets.sets.count(edit->name)) {
+                    status = "Name already used. Select the set to update it.";
+                    update();
+                    return;
+                }
             } else {
                 if (set_list->selected() < 0) return;
                 edit->name = set_list->item_at(set_list->selected()).title;
                 bool deleting = op == CollectionEdit::Delete;
+                edit->base = edit->name == restored_name ? restored_base : saved_sets.sets.at(edit->name);
                 if (!deleting && !can_update(edit->name)) return;
                 if (!confirmed(deleting ? delete_set.get() : update_set.get(),
                                (deleting ? "Delete set " : "Overwrite set ") + edit->name + "?")) return;
             }
             if (op != CollectionEdit::Delete) {
                 if (collection.empty() || (op == CollectionEdit::Create && unresolved())) return;
-                for (const auto &entry : collection) edit->documents.push_back(entry.document);
+                for (const auto &entry : collection) {
+                    edit->documents.push_back(entry.document);
+                    if (entry.issue.reason) edit->unresolved.insert(entry.document.path);
+                }
             }
         }
+        submit_set(std::move(edit));
+    }
+
+    void submit_set(std::unique_ptr<CollectionEdit> edit) {
         reset_confirmation();
         sets_busy = true;
-        status = op == CollectionEdit::Read ? "Reading document sets…" : "Saving document sets…";
+        status = edit->operation == CollectionEdit::Read || edit->accept_disk ? "Reading document sets…" : "Saving document sets…";
+        if (set_review->is_visible()) {
+            set_review->set_waiting(true);
+            set_review->message = status;
+            set_review->update();
+        }
         io->edit_sets(std::move(edit));
         update_collection_buttons();
         update();
     }
 
+    void dismiss_set_review() {
+        if (sets_busy || !set_review->is_visible()) return;
+        picker.set_focus_scope(nullptr);
+        picker.set_focused_widget(nullptr);
+        set_review->set_visible(false);
+        set_review->edit = {};
+        set_review->rows.clear();
+        status = "Working list kept.";
+        if (collected->is_visible()) collected->set_focus();
+        else files->set_focus();
+        update();
+    }
+
+    void resolve_set(CollectionEdit::Operation op) {
+        auto &panel = *set_review;
+        if (!io || sets_busy || !panel.is_visible()) return;
+        auto edit = std::make_unique<CollectionEdit>();
+        edit->name = panel.edit.name;
+        edit->operation = op;
+        if (op == CollectionEdit::Read) {
+            // Accept only the version actually shown. Keep the local proposal
+            // available if another writer changed the set during review.
+            edit->operation = panel.edit.operation;
+            edit->documents = panel.edit.documents;
+            edit->base = panel.edit.disk;
+            edit->accept_disk = true;
+        } else if (op == CollectionEdit::Create) {
+            edit->name = ProfileIO::trim(panel.name->text());
+            if (!PickerCollections::valid_text(edit->name, 64) || edit->name == panel.edit.name) {
+                panel.message = "Enter a different name (1–64 UTF-8 bytes).";
+                panel.name->set_focus();
+                panel.update();
+                return;
+            }
+            edit->copy = true;
+            edit->documents = panel.edit.documents;
+        } else {
+            edit->base = panel.edit.disk;
+            if (op == CollectionEdit::Update) {
+                for (const auto &row : panel.rows)
+                    if (row.included) edit->documents.push_back(*panel.candidate(row));
+                if (edit->documents.empty() || edit->documents.size() > collection_limit) return;
+                if (edit->base.empty()) edit->operation = CollectionEdit::Create;
+            }
+        }
+        submit_set(std::move(edit));
+    }
+
     void receive_sets(CollectionEdit &edit) {
         sets_busy = false;
+        if (set_review->is_visible()) set_review->set_waiting(false);
         if (!files->multiple_ || !io || io->account != geteuid() || io->account != getuid()) return;
+        if (edit.review && closing->phase == Phase::Browsing) {
+            set_review->present(std::move(edit));
+            update_collection_buttons();
+            return;
+        }
         bool installed = edit.state == ProfileSave::Saved || edit.state == ProfileSave::PublishedUnsynced;
         if (installed) {
+            dismiss_set_review();
+            std::string focus = edit.name;
+            if ((edit.operation == CollectionEdit::Read || edit.accept_disk) && set_list->selected() >= 0)
+                focus = set_list->item_at(set_list->selected()).title;
             saved_sets = std::move(edit.result);
-            if (edit.operation == CollectionEdit::Update || edit.operation == CollectionEdit::Create) {
+            if (!edit.accept_disk && (edit.operation == CollectionEdit::Update || edit.operation == CollectionEdit::Create)) {
                 restored_name = edit.name;
-                restored_revision = saved_sets.revision;
-                restored_version = saved_sets.version;
+                restored_base = saved_sets.sets.at(edit.name);
+            } else if ((edit.accept_disk || edit.operation == CollectionEdit::Delete) && restored_name == edit.name) {
+                restored_name.clear();
+                restored_base.clear();
             }
             sets_loaded = true;
             std::vector<ListEntry> rows;
             int selected = -1;
             for (const auto &[name, docs] : saved_sets.sets) {
-                if (name == edit.name) selected = int(rows.size());
+                if (name == focus) selected = int(rows.size());
                 rows.push_back({name, std::to_string(docs.size()) + " documents", ":folder"});
             }
             set_list->set_entries(std::move(rows));
             set_list->set_selected(selected);
-            if (edit.operation == CollectionEdit::Create) set_name->set_text({});
+            if (edit.operation == CollectionEdit::Create && !edit.copy && !edit.accept_disk) set_name->set_text({});
             if (edit.state == ProfileSave::PublishedUnsynced) status = "Sets saved. Disk sync will retry on close.";
+            else if (edit.accept_disk) status = "Disk version accepted. Working list kept.";
             else if (edit.operation != CollectionEdit::Read) status = "Document sets saved.";
             else if (!unresolved()) status = saved_sets.sets.empty() ? "No saved sets yet." : "Select a set and choose Load.";
             else status = "Review or remove the marked documents.";
@@ -3487,6 +3568,10 @@ struct FilePicker::Content : Widget {
             else if (edit.state == ProfileSave::Indeterminate) status = "Set recovery pending. Reload sets to retry.";
             else status = edit.error.empty() ? "Cannot read document sets. Reload sets." : edit.error;
             if (edit.operation == CollectionEdit::Read || edit.state != ProfileSave::Failed) sets_loaded = false;
+            if (set_review->is_visible()) {
+                set_review->message = status;
+                set_review->update();
+            }
         }
         update_collection_buttons();
         update();
@@ -4340,6 +4425,10 @@ struct FilePicker::Content : Widget {
     }
 
     bool request_close() {
+        if (set_review->is_visible()) {
+            dismiss_set_review();
+            return false;
+        }
         if (closing->phase == Phase::Closing) {
             closing->phase = Phase::Closed;
             return true;
@@ -5210,6 +5299,7 @@ struct FilePicker::Content : Widget {
     void arrange(Rect bounds) override {
         Widget::arrange(bounds);
         bookmark_review->arrange({0, 0, width(), height()});
+        set_review->arrange({0, 0, width(), height()});
         int gap = ui_px(12);
         int button = ui_px(92);
         int row = ThemeManager::instance().control_height();
@@ -5466,8 +5556,10 @@ void FilePicker::set_multiple(bool enabled) {
     }
     content_->files->set_multiple(enabled);
     if (!enabled) {
+        content_->dismiss_set_review();
         content_->relocation.reset();
         content_->restored_name.clear();
+        content_->restored_base.clear();
         content_->collection.clear();
         content_->saved_sets = {};
         content_->sets_loaded = false;
@@ -5509,6 +5601,11 @@ bool FilePicker::begin_rename() {
 }
 
 void FilePicker::on_key_down(KeyEvent &event) {
+    if (content_->set_review->is_visible()) {
+        if (event.keysym() == XK_Escape) content_->dismiss_set_review();
+        event.accept();
+        return;
+    }
     if (content_->bookmark_review->is_visible()) {
         if (event.keysym() == XK_Escape) content_->bookmark_review->dismiss();
         event.accept();

@@ -96,7 +96,8 @@ struct PickerCollectionJournal : private PickerJournal {
             ? ProfileSave::Saved : ProfileSave::Conflict;
     }
 
-    ProfileSave save(Change kind, PickerCollections &next, const std::string &bytes) {
+    template<class Validate>
+    ProfileSave save(Change kind, PickerCollections &next, const std::string &bytes, Validate validate) {
         record = {magic, profile.account, kind, next.revision, profile.pinned, version, {}, 0, 0};
         if (!profile.attached() || getentropy(&record.nonce, sizeof(record.nonce))) return ProfileSave::Failed;
         const auto temp = stage();
@@ -124,7 +125,7 @@ struct PickerCollectionJournal : private PickerJournal {
         file_version_t prepared{};
         auto status = journal.publish([&](FILE *out) { return fwrite(&record, sizeof(record), 1, out) == 1; },
             [&](const std::string &dest, int output) {
-                return dest == marker && profile.attached() && matches(temp, record.staged) &&
+                return dest == marker && validate() && profile.attached() && matches(temp, record.staged) &&
                        matches(path, version) && owned(output) && !fversion(output, &prepared);
             }, message);
         if (status != ProfileSave::Saved && matches(marker, {})) {
