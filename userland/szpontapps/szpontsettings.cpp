@@ -13,6 +13,7 @@
 #include "settings_catalog.hpp"
 #include "settings_backup_journal.hpp"
 #include "settings_restore_points.hpp"
+#include "settings_regional_recovery.hpp"
 #include "settings_pins_transfer.hpp"
 #include "Config.hpp"
 #include "DisplayProfile.hpp"
@@ -1515,7 +1516,7 @@ public:
              "system about cpu ram memory uptime storage disk kernel version"
              " procesor pamięć dysk jądro wersja czas pracy monitor systemu"},
             {Symbol::Desktop, "Region & Language", "Regional settings for this account",
-             "region language locale lang time zone timezone tz keyboard layout xkb polish warsaw"
+             "region language locale lang time zone timezone tz keyboard layout xkb polish warsaw login backup recovery kopia odzyskiwanie"
              " język strefa czasowa czas zegar warszawa klawiatura układ klawiatury polski"},
             {Symbol::File, "Default Apps", "Choose how this account opens files and folders",
              "default applications open with mime text editor nano images png jpeg bmp terminal emulator szponterm xterm"
@@ -1860,6 +1861,7 @@ private:
         }
         if (idx == review_tab_) build_review();
         scroll_->set_content(pages_[idx]);
+        if (idx == region_tab_) refresh_recovery();
         if (idx == presets_tab_) {
             refresh_backup();
             refresh_history();
@@ -1896,6 +1898,7 @@ private:
         taskbar_align_seg_->set_options({tr("Center"), tr("Left")});
         language_->set_options({"C", tr("English"), "Polski"});
         zone_search_->set_placeholder(tr("Search time zones…"));
+        if (active_tab_ == region_tab_) refresh_recovery();
         filter_zones();
         show_emulators();
         show_apps();
@@ -3130,6 +3133,7 @@ private:
         FileSnapshot profile;
         std::optional<ShellTransfer::Program> shell{};
         bool local_shell{};
+        std::shared_ptr<const RegionalRecovery::Entry> recovery{};
 
         bool shell_matches() const {
             if (!shell) return true;
@@ -4381,6 +4385,108 @@ private:
         timezone_->set_selected(selected, false);
     }
 
+    std::shared_ptr<SectionCard> recovery_card_;
+    std::shared_ptr<ListBox> recovery_list_{std::make_shared<ListBox>()};
+    std::shared_ptr<Button> recover_, delete_copy_;
+    std::array<std::shared_ptr<Switch>, PROFILE_COUNT> recovery_fields_;
+    std::vector<RegionalRecovery::Entry> recovery_entries_;
+    RegionalRecovery::Preview recovery_;
+
+    void preview_recovery(int index) {
+        recovery_ = {};
+        bool selected = index >= 0 && size_t(index) < recovery_entries_.size();
+        bool ready = selected && recovery_.load(recovery_entries_[index]);
+        if (selected && !ready) set_status(tr(backup_changed), true);
+        for (auto &toggle : recovery_fields_) toggle->set_checked(false, false);
+        update_recovery_details();
+    }
+
+    void update_recovery_details() {
+        if (active_tab_ != region_tab_ || !recovery_card_) return;
+        bool ready = !recovery_.entry.name.empty();
+        auto saved = SettingsPresets::Draft{saved_region_, displayed_app_, saved_terminal_}.fields();
+        auto draft = current_preset().fields();
+        bool selected = false;
+        for (int i = 0; i < PROFILE_COUNT; ++i) {
+            auto &toggle = recovery_fields_[i];
+            const auto &value = recovery_.values[i];
+            toggle->set_enabled(ready && !value.empty());
+            selected |= !value.empty() && toggle->is_checked();
+            auto detail = saved[i].value;
+            if (draft[i].value != detail) detail += " (" + draft[i].value + ")";
+            if (ready) {
+                detail += " → ";
+                if (!value.empty()) detail += value;
+                else if (!recovery_.occurrences[i]) detail += tr("Missing field");
+                else if (recovery_.occurrences[i] > 1) detail += tr("Duplicate field");
+                else detail += tr("Invalid or unavailable");
+            }
+            recovery_card_->set_detail(toggle.get(), detail);
+        }
+        recover_->set_enabled(selected);
+        delete_copy_->set_enabled(ready);
+    }
+
+    void refresh_recovery() {
+        bool ok = RegionalRecovery::list(recovery_entries_);
+        std::vector<ListEntry> rows;
+        for (const auto &entry : recovery_entries_) rows.push_back({entry.label(), {}, {}});
+        if (rows.empty()) rows.push_back({tr(ok ? "No login backups." : "Cannot read login backups."), {}, {}});
+        recovery_list_->set_entries(std::move(rows));
+        int index = recovery_entries_.empty() ? -1 : 0;
+        recovery_list_->set_selected(index, false);
+        preview_recovery(index);
+    }
+
+    void stage_recovery() {
+        if (saving_ || pending_mode_) return;
+        RegionalRecovery::Preview fresh;
+        if (!fresh.load(recovery_.entry) || fresh.values != recovery_.values) {
+            refresh_recovery();
+            return set_status(tr(backup_changed), true);
+        }
+        // Validate the entire draft with the login parser before changing controls.
+        profile_repair_t proposed{};
+        profile_values(proposed.values, pending_region_);
+        bool chosen = false;
+        for (int i = 0; i < PROFILE_COUNT; ++i) {
+            if (!recovery_fields_[i]->is_checked() || fresh.values[i].empty()) continue;
+            chosen = true;
+            strcpy(proposed.values[i], fresh.values[i].c_str());
+        }
+        if (!chosen) return set_status(tr("Select fields to recover."), true);
+        session_settings_t next{};
+        if (!profile_parse(&proposed, &next)) return set_status(tr("Invalid or unavailable"), true);
+        auto source = std::make_shared<RegionalRecovery::Entry>(fresh.entry);
+        for (int i = 0; i < PROFILE_COUNT; ++i) {
+            if (!recovery_fields_[i]->is_checked() || fresh.values[i].empty()) continue;
+            imported_fields_[i] = {fresh.values[i], source->path, source->version, {}, {}, false, source};
+        }
+        pending_region_ = next;
+        for (auto &toggle : recovery_fields_) toggle->set_checked(false, false);
+        sync_region();
+        sync_display_input();
+        region_changed();
+        mark_dirty(false);
+        set_status(tr("Fields copied to draft. Review changes before applying."));
+    }
+
+    void delete_recovery() {
+        if (saving_ || pending_mode_ || recovery_.entry.name.empty()) return;
+        auto entry = recovery_.entry;
+        auto draft = current_preset().fields();
+        auto saved = SettingsPresets::Draft{saved_region_, displayed_app_, saved_terminal_}.fields();
+        for (const auto &[i, field] : imported_fields_)
+            if (field.recovery && field.source == entry.path && field.value == draft[i].value &&
+                field.value != saved[i].value) return set_status(tr("Apply or revert recovered fields first."), true);
+        mode_dialog_->present(tr("Delete login backup?"), entry.label(), tr("Delete"), [this, entry] {
+            if (saving_) return;
+            bool ok = entry.erase();
+            refresh_recovery();
+            set_status(tr(ok ? "Login backup deleted." : "Cannot confirm deletion. Check the backup list."), !ok);
+        });
+    }
+
     void build_region_tab() {
         region_tab_ = static_cast<int>(pages_.size());
         auto page = std::make_shared<TabPage>("RegionPage");
@@ -4415,11 +4521,31 @@ private:
         });
         card->add_row("XKB layout", "Polish: use AltGr for letters such as ą", keyboard_);
         page->add_card(card);
+        recovery_card_ = std::make_shared<SectionCard>("Login repair backups", "Saved (draft) → Backup. Select fields to recover.");
+        recovery_list_->on_selected.connect([this](int i) { preview_recovery(i); });
+        recovery_card_->add_full_widget(recovery_list_, 112);
+        auto refresh = button("Refresh");
+        refresh->on_click.connect([this] { refresh_recovery(); });
+        recovery_card_->add_full_widget(refresh, 36);
+        auto fields = SettingsPresets::Draft{pending_region_, pending_app_, saved_terminal_}.fields();
+        for (int i = 0; i < PROFILE_COUNT; ++i) {
+            recovery_fields_[i] = std::make_shared<Switch>("", false);
+            recovery_fields_[i]->on_toggled.connect([this](bool) { update_recovery_details(); });
+            recovery_card_->add_row(fields[i].label, fields[i].value, recovery_fields_[i]);
+        }
+        recover_ = button("Copy selected fields to draft");
+        recover_->on_click.connect([this] { stage_recovery(); });
+        recovery_card_->add_full_widget(recover_, 38);
+        delete_copy_ = button("Delete login backup");
+        delete_copy_->on_click.connect([this] { delete_recovery(); });
+        recovery_card_->add_full_widget(delete_copy_, 38);
+        page->add_card(recovery_card_);
         pages_.push_back(page);
     }
 
     void region_changed() {
         region_dirty_ = session_difference(&saved_region_, &pending_region_) & (SESSION_LANG | SESSION_LAYOUT | SESSION_ZONE);
+        update_recovery_details();
         update();
     }
 
@@ -4448,6 +4574,7 @@ private:
         rate_slider_->set_value(input.rate_hz);
         ptr_accel_slider_->set_value(input.acceleration);
         ptr_thresh_slider_->set_value(input.threshold);
+        update_recovery_details();
     }
 
     void reset_region(const session_settings_t &source) {
@@ -4463,6 +4590,7 @@ private:
         filter_zones();
         keyboard_->set_selected(!strcmp(session_layout(&pending_region_), "pl"), false);
         region_dirty_ = false;
+        update_recovery_details();
     }
 
     void sync_controls_from_state() {
@@ -4773,6 +4901,14 @@ private:
         for (auto &[section, toggle] : review_switches_) toggle->set_checked(previous & section, false);
     }
 
+    void discard_recovery(unsigned mask) {
+        auto fields = current_preset().fields();
+        for (auto it = imported_fields_.begin(); it != imported_fields_.end();) {
+            if (it->second.recovery && (mask & field_section(fields[it->first]))) it = imported_fields_.erase(it);
+            else ++it;
+        }
+    }
+
     void revert_selected() {
         unsigned mask = selected_sections();
         if (!mask) return set_status(tr("Select a changed section."), true);
@@ -4786,6 +4922,7 @@ private:
             terminal_.load(saved_terminal_);
             preview_terminal();
         }
+        discard_recovery(mask);
         copy_sections(pending_region_, saved_region_, mask);
         if (mask & Region) sync_region();
         if (mask & (Input | Screen)) sync_display_input();
@@ -4857,9 +4994,11 @@ private:
             return;
         }
         if (active_tab_ == region_tab_) {
+            discard_recovery(Region);
             reset_region(saved_region_);
             sync_region();
         } else if (active_tab_ == display_tab_) {
+            discard_recovery(Input | Screen);
             imported_screen_.reset();
             mode_key_.clear();
             refresh_modes();
@@ -5524,6 +5663,8 @@ private:
                 if (tx.cancelled || !file.capture(u.path, sizeof(u.original) - 1)) return EIO;
                 if (!session_same_version(&file.base, &u.base) || file.data != u.original ||
                     !session_matches(&u, &u.base)) return EAGAIN;
+                for (const auto &field : tx.draft.imports)
+                    if (field.recovery && !field.recovery->current()) return EAGAIN;
                 return tx.journal.record(file) ? 0 : EIO;
             };
             auto &u = session_update_;
@@ -5731,6 +5872,13 @@ private:
                 if (!guard.entries_match(published)) return conflict_startup(id);
             }
             for (const auto &field : draft.imports) {
+                // Recovery tracks the private source through publication. The
+                // destination is merged per field by session_merge_profile.
+                if (field.recovery) {
+                    if (field.recovery->current()) continue;
+                    save_error_ = tr(backup_changed);
+                    return false;
+                }
                 if (field.shell && (!field.shell_matches() || (published && published_terminal.shell != field.shell->path))) {
                     save_error_ = tr(shell_changed);
                     return false;

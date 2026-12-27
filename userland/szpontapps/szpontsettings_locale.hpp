@@ -11,6 +11,20 @@ struct Message {
 };
 
 inline constexpr Message messages[] = {
+    {"Login repair backups", "Kopie z naprawy przy logowaniu"},
+    {"Saved (draft) → Backup. Select fields to recover.", "Zapisane (szkic) → Kopia. Wybierz pola do odzyskania."},
+    {"No login backups.", "Brak kopii z logowania."},
+    {"Cannot read login backups.", "Nie można odczytać kopii z logowania."},
+    {"Missing field", "Brak pola"}, {"Duplicate field", "Powtórzone pole"},
+    {"Invalid or unavailable", "Błędna lub niedostępna wartość"},
+    {"Select fields to recover.", "Wybierz pola do odzyskania."},
+    {"Copy selected fields to draft", "Przenieś wybrane pola do szkicu"},
+    {"Fields copied to draft. Review changes before applying.", "Pola w szkicu. Sprawdź zmiany przed zastosowaniem."},
+    {"Apply or revert recovered fields first.", "Najpierw zastosuj lub cofnij odzyskane pola."},
+    {"Delete login backup", "Usuń kopię z logowania"},
+    {"Delete login backup?", "Usunąć kopię z logowania?"},
+    {"Login backup deleted.", "Usunięto kopię z logowania."},
+    {"Cannot confirm deletion. Check the backup list.", "Nie potwierdzono usunięcia. Sprawdź listę kopii."},
     {"Review changes", "Przegląd zmian"},
     {"Apply and Revert affect only checked sections here.", "Zastosuj i Cofnij dotyczą tu tylko zaznaczonych sekcji."},
     {"Select all", "Wszystkie"}, {"Include section", "Uwzględnij sekcję"},
