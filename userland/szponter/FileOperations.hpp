@@ -92,7 +92,7 @@ std::vector<std::string> volume_trashes();
 bool reserved_trash_path(const std::string &path);
 Result validate_trash(const std::string &root, const file_version_t &files);
 RestoreTarget restore_target(const std::string &root, const std::string &name, unsigned long filesystem);
-enum class Phase { Scanning, Copying, Verifying, Publishing, Syncing, Removing, Cleanup, Finished };
+enum class Phase { Scanning, Copying, Verifying, ComparingStage, Publishing, Syncing, ComparingPublished, Removing, Cleanup, Finished };
 enum class Gate { Open, Cancelled, Committed };
 enum class Decision { Waiting, Skip, KeepBoth, Replace, Merge };
 
@@ -100,6 +100,7 @@ struct Progress {
     std::atomic<Phase> phase{Phase::Scanning};
     std::atomic<Gate> gate{Gate::Open};
     std::atomic<size_t> entries{}, bytes{}, total_entries{}, total_bytes{};
+    std::atomic<size_t> verified_entries{}, verified_bytes{}, verify_entries{}, verify_bytes{};
     std::atomic<size_t> item{}, conflict_item{};
     size_t count{};
     std::atomic<bool> stop{};

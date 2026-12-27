@@ -3094,11 +3094,16 @@ void SzponterWindow::poll_operation() {
         cancel_operation_->set_enabled(!p.stop && (p.count || (p.gate == FileOperations::Gate::Open && phase != Phase::Cleanup)));
         const char *action = phase == Phase::Cleanup ? "cleaning up" : p.cancelled() ? "cancelling" :
             phase == Phase::Scanning ? "scanning" : phase == Phase::Copying ? "copying" :
+            phase == Phase::ComparingStage ? "checking temporary copy" :
+            phase == Phase::ComparingPublished ? "checking published copy" :
             phase == Phase::Verifying ? "verifying" : phase == Phase::Publishing ? "publishing" :
             phase == Phase::Syncing ? "syncing" : "removing";
         auto entries = std::to_string(p.total_entries.load());
         auto bytes = file_size(p.total_bytes.load());
-        if (phase == Phase::Copying || phase == Phase::Removing) {
+        if (phase == Phase::ComparingStage || phase == Phase::ComparingPublished) {
+            entries = std::to_string(p.verified_entries.load()) + "/" + std::to_string(p.verify_entries.load());
+            bytes = file_size(p.verified_bytes.load()) + " / " + file_size(p.verify_bytes.load());
+        } else if (phase == Phase::Copying || phase == Phase::Removing) {
             entries = std::to_string(p.entries.load()) + "/" + entries;
             bytes = file_size(p.bytes.load()) + " / " + bytes;
         }
@@ -3356,8 +3361,9 @@ void SzponterWindow::receive_paste(Paste request, const std::string &requested_n
             else if (result.ok) message = (offer.cut ? "Moved: " : "Copied: ") + result.published_name;
             else if (result.sync_failed && result.source_retained) message = "Published; sync failed, source retained: " + result.detail;
             else if (result.partial) message = "Destination published; source partially deleted: " + result.detail;
-            else if (result.source_retained) message = "Destination published; source not removed: " + result.detail;
+            else if (result.source_retained) message = "Destination published and synced; source retained: " + result.detail;
             else if (result.published) message = "Destination published; durability uncertain: " + result.detail;
+            else if (offer.cut) message = "Source retained; destination not published: " + result.detail;
             else if (result.error == ECANCELED) message = result.detail;
             else if (result.conflict) message = "Conflict; destination not published: " + result.detail;
             else message = (offer.cut ? "Move failed: " : "Copy failed: ") + result.detail;
