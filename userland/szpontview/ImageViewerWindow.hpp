@@ -24,6 +24,7 @@ public:
     using Collection = std::vector<SzpontUI::FilePicker::OpenFile>;
     bool open_approved(const Collection &files);
     void resume_collection(bool startup = false);
+    bool review_recovery(std::function<void()> fallback, unsigned first = 0);
     void next_image();
     void prev_image();
     void zoom_in();
@@ -82,7 +83,7 @@ private:
     SzpontUI::TimerId poll_timer_{}, refresh_timer_{};
     bool missing_{false};
 
-    enum class OpenMode { Exact, Reapprove, Paths, Selection, Next, Previous, Inspect, Resume };
+    enum class OpenMode { Exact, Reapprove, Paths, Selection, Next, Previous, Inspect, Resume, Recover };
     struct Presentation {
         bool fit{true};
         float zoom{1};
@@ -121,6 +122,8 @@ private:
         }
         bool operator==(const Frame &other) const { return transform == other.transform && crop == other.crop; }
     };
+    struct Recovery;
+    struct View;
     struct Document {
         std::string path;
         unsigned long clipboard_owner{};
@@ -130,11 +133,18 @@ private:
         std::shared_ptr<const Files> single_choice;
         size_t position{};
         OpenMode mode{OpenMode::Exact};
+        bool detached() const { return clipboard_owner || mode == OpenMode::Recover; }
         size_t remaining{};
         size_t skipped{};
         std::shared_ptr<Session> inspection;
         std::string report;
         Snapshot expected;
+        file_version_t source_parent{};
+        std::shared_ptr<Recovery> recovery;
+        std::shared_ptr<View> restored;
+        bool recovered_unsaved{};
+        uint64_t restored_generation{};
+        std::optional<Entry> recovered_source;
         bool require_version{};
         bool matches_path() const;
         ImagePixels original;
@@ -159,6 +169,32 @@ private:
         Frame frame() const { return history.states[history.cursor]; }
         Orientation transform() const { return frame().transform; }
     } view_, painted_;
+    struct Recovery {
+        Recovery() = default;
+        Recovery(const Recovery &) = delete;
+        Recovery &operator=(const Recovery &) = delete;
+        int directory{-1}, lock{-1};
+        std::string root, leaf;
+        file_version_t base{}, parent{};
+        ~Recovery();
+        bool acquire(unsigned slot, bool create);
+        int commit(const std::string &from, const file_version_t &version, bool publish);
+        int remove();
+        bool read(Document &doc, bool pixels);
+    };
+    struct Checkpoint {
+        std::unique_ptr<Checkpoint> next;
+        std::shared_ptr<Recovery> record;
+        std::shared_ptr<const Document> document;
+        Session source;
+        View view;
+        Resize applied, saved;
+        Frame saved_frame;
+        uint64_t generation{};
+        int run();
+    };
+    void checkpoint(bool remove = false);
+    std::string recovery_error_;
     struct Worker;
     struct Export;
     std::shared_ptr<Export> exporting_;
@@ -248,7 +284,8 @@ private:
     bool start_open(const std::string &path, std::shared_ptr<const Files> collection,
                     size_t position, OpenMode mode = OpenMode::Exact, size_t remaining = 0,
                     unsigned long owner = 0, std::string png = {}, const Snapshot *required = nullptr,
-                    bool approved = false, std::shared_ptr<Session> session = {});
+                    bool approved = false, std::shared_ptr<Session> session = {},
+                    std::shared_ptr<Recovery> recovery = {});
     void navigate(bool forward);
     void resolve_conflict(const Document &doc);
     void request_index();

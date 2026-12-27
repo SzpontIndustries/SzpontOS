@@ -16,14 +16,25 @@ int main(int argc, char *argv[]) {
 
     auto window = std::make_shared<ImageViewerWindow>();
     window->show();
-    if (!selection.empty()) window->open_approved(selection);
-    else {
-        std::vector<std::string> documents;
+    std::vector<std::string> documents;
+    if (selection.empty()) {
         for (int i = 1; i < argc; ++i)
             if (argv[i] && *argv[i]) documents.emplace_back(argv[i]);
-        if (!documents.empty()) window->open_files(documents);
-        else window->resume_collection(true);
     }
+    // Explicit launches keep their verified selection even if the user
+    // decides to recover a different document in the first window.
+    std::shared_ptr<ImageViewerWindow> requested;
+    if (!selection.empty() || !documents.empty()) {
+        auto viewer = window.get();
+        if (window->review_recovery([viewer] { viewer->close(); })) {
+            requested = std::make_shared<ImageViewerWindow>();
+            requested->show();
+            viewer = requested.get();
+        }
+        if (!selection.empty()) viewer->open_approved(selection);
+        else viewer->open_files(documents);
+    } else if (!window->review_recovery([viewer = window.get()] { viewer->resume_collection(true); }))
+        window->resume_collection(true);
 
     return app.exec();
 }

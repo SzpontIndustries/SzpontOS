@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -133,7 +135,7 @@ void ImageViewerWindow::save_collection(bool clear) try {
     if (!profile_known_) { fail("collection", "Cannot verify profile; retry Resume"); return; }
     Session session;
     if (!clear) {
-        if (!current_ || current_->clipboard_owner) { fail("collection", "Open an image from disk first"); return; }
+        if (!current_ || current_->detached()) { fail("collection", "Open an image from disk first"); return; }
         session.view = painted_;
         if (current_->collection) {
             if (current_->collection->size() > max_files) { fail("collection", "Too many images"); return; }
@@ -237,4 +239,249 @@ void ImageViewerWindow::review_collection(const std::shared_ptr<Session> &sessio
     start_open((*files)[position].path, files, position, OpenMode::Resume, files->size(), 0, {}, nullptr, true, session);
 } catch (const std::bad_alloc &) { fail("collection", "Not enough memory to review"); }
 
+namespace {
+constexpr unsigned slots = 32;
+constexpr uint32_t recovery_magic = 0x31525653; // SVR1
+// Only fixed-width integers on disk. The variable session contains at most
+// one source identity. The payload is straight, EXIF-normalized RGBA.
+struct DiskFrame { uint32_t flags, x, y, width, height; };
+struct DiskSize { uint32_t width, height, nearest; };
+struct Header {
+    uint32_t magic, uid, length, width, height, low, high, cursor, last;
+    DiskSize applied, saved;
+    DiskFrame baseline, frames[129];
+    uint32_t pixels_crc;
+};
+static_assert(sizeof(Header) == (16 + 130 * 5) * sizeof(uint32_t));
+
+struct Handle {
+    int fd;
+    ~Handle() { if (fd >= 0) ::close(fd); }
+};
+
+bool private_file(int fd) {
+    struct stat st{};
+    return fd >= 0 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid() &&
+           st.st_nlink == 1 && !(st.st_mode & 0077);
+}
+
+bool same(const file_version_t &a, const file_version_t &b) {
+    return a.filesystem && a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
+}
+
+template<class Byte> int transfer(int fd, Byte *data, size_t length) {
+    while (length) {
+        ssize_t n;
+        auto chunk = std::min<size_t>(length, 65536);
+        if constexpr (std::is_const_v<Byte>) n = write(fd, data, chunk);
+        else n = read(fd, data, chunk);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return n ? errno : EIO;
+        length -= n;
+        data += n;
+    }
+    return 0;
+}
+} // namespace
+
+ImageViewerWindow::Recovery::~Recovery() {
+    if (lock >= 0) ::close(lock);
+    if (directory >= 0) ::close(directory);
+}
+
+// The lease lives on a stable sibling, never on the inode replaced by rename.
+bool ImageViewerWindow::Recovery::acquire(unsigned slot, bool create) {
+    root = ProfileIO::profile_directory();
+    if (root.empty()) return false;
+    root += "/" + profile_name() + "-recovery";
+    leaf = "image-" + std::to_string(slot);
+    if (root.size() + leaf.size() + 8 >= 256 || (create && !ProfileIO::make_directory(root))) return false;
+    directory = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st{};
+    if (directory < 0 || fstat(directory, &st) || st.st_uid != getuid() || (st.st_mode & 0077) ||
+        fversion(directory, &parent)) return false;
+    lock = openat(directory, (leaf + ".lock").c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC |
+                  (create ? O_CREAT : 0), 0600);
+    if (!private_file(lock) || flock(lock, LOCK_EX | LOCK_NB)) return false;
+    Handle file{openat(directory, leaf.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
+    if (create) return file.fd < 0 && errno == ENOENT;
+    return private_file(file.fd) && !fversion(file.fd, &base);
+}
+
+int ImageViewerWindow::Recovery::commit(const std::string &from, const file_version_t &version, bool publish) {
+    const auto path = root + "/" + leaf;
+    for (int i = 0; i < 4; ++i) {
+        auto epoch = szpont_tree_epoch();
+        file_version_t now{};
+        if (szpont_lversion(root.c_str(), &now) || !same(now, parent)) return EAGAIN;
+        if (!szpont_publish_sibling(from.c_str(), publish ? path.c_str() : nullptr, &version,
+                                    publish && base.filesystem ? &base : nullptr, &now, epoch)) return 0;
+        int reason = errno;
+        if (reason != EAGAIN || epoch == szpont_tree_epoch()) return reason;
+    }
+    return EAGAIN;
+}
+
+int ImageViewerWindow::Recovery::remove() {
+    if (!base.filesystem) return 0;
+    int error = commit(root + "/" + leaf, base, false);
+    if (error) return error;
+    base = {};
+    return fsync(directory) ? errno : 0;
+}
+
+int ImageViewerWindow::Checkpoint::run() {
+    if (!document) return record->remove();
+    if (record->lock < 0) {
+        for (unsigned slot = 0; slot < slots; ++slot) {
+            Recovery candidate;
+            if (!candidate.acquire(slot, true)) continue;
+            std::swap(candidate.directory, record->directory);
+            std::swap(candidate.lock, record->lock);
+            record->root.swap(candidate.root);
+            record->leaf.swap(candidate.leaf);
+            record->parent = candidate.parent;
+            break;
+        }
+        if (record->lock < 0) return ENOSPC;
+    }
+    auto &r = *record;
+    const auto &image = document->original;
+    if (!image.oriented_size().valid() || !applied.size.valid()) return EFBIG;
+    std::string metadata;
+    if (!source.encode(metadata) || metadata.size() > 8192) return EINVAL;
+    Header h{};
+    h.magic = recovery_magic; h.uid = getuid(); h.length = metadata.size();
+    h.width = image.width; h.height = image.height;
+    h.low = generation; h.high = generation >> 32;
+    auto size = [](Resize s) { return DiskSize{uint32_t(s.size.width), uint32_t(s.size.height), s.nearest}; };
+    auto frame = [](const Frame &f) {
+        auto t = f.transform;
+        auto c = f.crop.value_or(PngRegion{});
+        return DiskFrame{uint32_t(t.transpose | t.flip_x << 1 | t.flip_y << 2 | bool(f.crop) << 3),
+                         uint32_t(c.x), uint32_t(c.y), uint32_t(c.size.width), uint32_t(c.size.height)};
+    };
+    h.applied = size(applied); h.saved = size(saved); h.baseline = frame(saved_frame);
+    h.cursor = view.history.cursor; h.last = view.history.last;
+    for (unsigned i = 0; i <= h.last; ++i) h.frames[i] = frame(view.history.states[i]);
+    const size_t bytes = h.width * h.height * 4;
+    h.pixels_crc = crc32(0, image.rgba.get(), bytes);
+    metadata.insert(0, reinterpret_cast<const char *>(&h), sizeof h);
+    const auto crc = checksum(metadata, metadata.size());
+    metadata.append(reinterpret_cast<const char *>(&crc), sizeof crc);
+
+    // A crash can leave one staging inode per slot. Reclaim it only under
+    // the same lease and with its exact version, never by an unchecked unlink.
+    const auto temp = r.leaf + ".tmp", path = r.root + "/" + temp;
+    Handle old{openat(r.directory, temp.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
+    file_version_t staged{};
+    if (old.fd >= 0) {
+        if (!private_file(old.fd) || fversion(old.fd, &staged)) return EACCES;
+        if (int error = r.commit(path, staged, false)) return error;
+        ::close(old.fd); old.fd = -1;
+    }
+    int fd = openat(r.directory, temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return errno;
+    int error = transfer(fd, metadata.c_str(), metadata.size());
+    if (!error) error = transfer(fd, static_cast<const unsigned char *>(image.rgba.get()), bytes);
+    if (!error && fsync(fd)) error = errno;
+    bool known = !fversion(fd, &staged);
+    if (::close(fd) && !error) error = errno;
+    if (!known) return error ? error : EIO;
+    if (!error) error = r.commit(path, staged, true);
+    if (error) { r.commit(path, staged, false); return error; }
+    r.base = staged;
+    return fsync(r.directory) ? errno : 0;
+}
+bool ImageViewerWindow::Recovery::read(Document &doc, bool pixels) {
+    Handle file{openat(directory, leaf.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
+    struct stat st{};
+    file_version_t now{};
+    auto unchanged = [&] {
+        return !fversion(file.fd, &now) && same(now, base) && now.changes == base.changes;
+    };
+    Header h{};
+    if (!private_file(file.fd) || !unchanged() || fstat(file.fd, &st) ||
+        transfer(file.fd, reinterpret_cast<char *>(&h), sizeof h) || h.magic != recovery_magic ||
+        h.uid != getuid() || h.length > 8192 || h.cursor > h.last || h.last >= 129 ||
+        !PngSize{int(h.width), int(h.height)}.valid()) return false;
+    const size_t bytes = h.width * h.height * 4;
+    if (st.st_size != off_t(sizeof h + h.length + sizeof(uint32_t) + bytes)) return false;
+    std::string data(reinterpret_cast<const char *>(&h), sizeof h);
+    data.resize(sizeof h + h.length);
+    uint32_t crc;
+    Session source;
+    if (transfer(file.fd, data.data() + sizeof h, h.length) ||
+        transfer(file.fd, reinterpret_cast<char *>(&crc), sizeof crc) || checksum(data, data.size()) != crc ||
+        !source.decode(data.substr(sizeof h)) || source.files.size() > 1) return false;
+    auto size = [](DiskSize d, Resize &s) {
+        s = {{int(d.width), int(d.height)}, bool(d.nearest)};
+        return d.nearest <= 1 && s.size.valid();
+    };
+    auto frame = [](DiskFrame d, PngSize grid, Frame &f) {
+        if (d.flags > 15) return false;
+        f.transform = {bool(d.flags & 1), bool(d.flags & 2), bool(d.flags & 4)};
+        if (!(d.flags & 8)) return !(d.x || d.y || d.width || d.height);
+        f.crop = PngRegion{int(d.x), int(d.y), {int(d.width), int(d.height)}};
+        return f.crop->fits(grid.oriented(f.transform));
+    };
+    auto view = std::make_shared<View>();
+    static_cast<Presentation &>(*view) = source.view;
+    view->history.cursor = h.cursor; view->history.last = h.last;
+    if (!size(h.applied, doc.applied) ||
+        ((h.saved.width || h.saved.height || h.saved.nearest) && !size(h.saved, doc.saved)) ||
+        !frame(h.baseline, doc.saved.size, doc.saved_frame)) return false;
+    for (unsigned i = 0; i <= h.last; ++i)
+        if (!frame(h.frames[i], doc.applied.size, view->history.states[i])) return false;
+    doc.restored_generation = (uint64_t(h.high) << 32) | h.low;
+    if (!doc.restored_generation || doc.restored_generation == UINT64_MAX) return false;
+    if (!source.files.empty()) {
+        doc.recovered_source = source.files.front();
+        doc.path = doc.recovered_source->path;
+    }
+    if (!pixels) return true;
+    auto rgba = std::make_unique<unsigned char[]>(bytes);
+    if (transfer(file.fd, rgba.get(), bytes) || crc32(0, rgba.get(), bytes) != h.pixels_crc || !unchanged()) return false;
+    doc.original = {int(h.width), int(h.height), std::move(rgba)};
+    doc.restored = std::move(view);
+    doc.report = "Recovered clipboard image";
+    if (doc.recovered_source) {
+        Snapshot named;
+        const auto &entry = *doc.recovered_source;
+        doc.report = named.lookup(entry.path) && entry.accepts(named) ? "Recovered copy: " :
+                     "Source or folder changed; recovered independent copy: ";
+        doc.report += entry.path;
+    }
+    return true;
+}
+
+bool ImageViewerWindow::review_recovery(std::function<void()> fallback, unsigned first) try {
+    if (refresh_blocked()) return false;
+    for (unsigned slot = first; slot < slots; ++slot) {
+        auto record = std::make_shared<Recovery>();
+        if (!record->acquire(slot, false)) {
+            if (record->directory < 0 && errno == ENOENT) break;
+            continue;
+        }
+        Document summary;
+        bool valid = record->read(summary, false);
+        auto label = valid ? (summary.path.empty() ? "Clipboard" : summary.path) : "Invalid recovery record";
+        auto next = [this, slot, fallback] {
+            if (!review_recovery(fallback, slot + 1)) fallback();
+        };
+        confirm_->present("Unsaved image · " + std::to_string(slot + 1), label + "\nSkip keeps the snapshot for later.",
+            valid ? "Recover" : "Delete", [this, record, valid, next] {
+                if (!valid) {
+                    confirm_->present("Delete damaged snapshot?", "This cannot be undone.", "Delete", [this, record, next] {
+                        if (int error = record->remove()) fail("recovery", strerror(error));
+                        else next();
+                    });
+                    return;
+                }
+                start_open("Recovered image", {}, 0, OpenMode::Recover, 0, 0, {}, nullptr, false, {}, record);
+            }, "Skip", next);
+        return true;
+    }
+    return false;
+} catch (const std::bad_alloc &) { return fail("recovery", "Not enough memory to review"); }
 } // namespace SzpontView

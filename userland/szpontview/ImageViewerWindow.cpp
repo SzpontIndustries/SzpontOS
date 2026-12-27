@@ -290,7 +290,7 @@ struct ImageViewerWindow::Worker {
         Point offset{};
         const char *error{};
         size_t tile_position{};
-        bool thumbnail{}, validate{}, unchanged{}, conflict{};
+        bool thumbnail{}, validate{}, unchanged{}, conflict{}, restoring{};
     };
     pthread_t thread{};
     pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -300,6 +300,8 @@ struct ImageViewerWindow::Worker {
     // UI thread only: retain the provisional frame until Apply or Cancel.
     std::unique_ptr<Job> preview;
     std::shared_ptr<Export> pending_export, ready_export;
+    std::unique_ptr<Checkpoint> checkpoints;
+    std::optional<int> recovery_result;
     std::unique_ptr<Index> pending_index, ready_index;
     std::unique_ptr<Audit> pending_audit, ready_audit;
     std::atomic<uint64_t> audit_generation{0};
@@ -333,9 +335,22 @@ struct ImageViewerWindow::Worker {
         for (;;) {
             std::set<std::string> discarded;
             pthread_mutex_lock(&mutex);
-            while (!pending && !pending_export && !pending_index && !index && !audit && !pending_audit &&
+            while (!checkpoints && !pending && !pending_export && !pending_index && !index && !audit && !pending_audit &&
                    retired.empty() && !stopping)
                 pthread_cond_wait(&wake, &mutex);
+            if (checkpoints) {
+                auto task = std::move(checkpoints);
+                checkpoints = std::move(task->next);
+                pthread_mutex_unlock(&mutex);
+                int error;
+                try { error = task->run(); }
+                catch (const std::bad_alloc &) { error = ENOMEM; }
+                pthread_mutex_lock(&mutex);
+                if (error || !recovery_result) recovery_result = error;
+                pthread_mutex_unlock(&mutex);
+                while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
+                continue;
+            }
             if (stopping) {
                 pthread_mutex_unlock(&mutex);
                 return;
@@ -445,6 +460,34 @@ struct ImageViewerWindow::Worker {
     }
 };
 
+void ImageViewerWindow::checkpoint(bool remove) try {
+    if (!current_ || (remove && !current_->recovery)) return;
+    auto task = std::make_unique<Checkpoint>();
+    if (!current_->recovery) current_->recovery = std::make_shared<Recovery>();
+    task->record = current_->recovery;
+    task->generation = edit_generation_;
+    if (!remove) {
+        task->document = current_; // Only original RGBA is read by the writer.
+        task->view = painted_;
+        task->source.view = painted_;
+        task->applied = current_->applied;
+        task->saved = current_->saved;
+        task->saved_frame = current_->saved_frame;
+        if (current_->recovered_source) task->source.files.push_back(*current_->recovered_source);
+        else if (!current_->detached() && current_->source_parent.inode)
+            task->source.files.push_back({{current_file_, displayed_.token(), current_->source_parent}, displayed_});
+    } else current_->recovery.reset();
+    // Serialize retirement behind any in-flight write. A queued older snapshot
+    // for this lease can be replaced before the worker starts it.
+    pthread_mutex_lock(&worker_->mutex);
+    auto *link = &worker_->checkpoints;
+    while (*link && (*link)->record != task->record) link = &(*link)->next;
+    if (*link) task->next = std::move((*link)->next);
+    link->swap(task);
+    pthread_cond_signal(&worker_->wake);
+    pthread_mutex_unlock(&worker_->mutex);
+} catch (const std::bad_alloc &) { fail("recovery", "Not enough memory for snapshot"); }
+
 bool ImageViewerWindow::session_current(uint64_t ticket) const {
     return worker_ && !worker_->stopping && worker_->generation == ticket;
 }
@@ -475,7 +518,9 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     button("Resize", [this]() { choose_resize(); });
     button("Crop", [this] { toggle_crop(); });
     button("Save list", [this] { save_collection(false); });
-    button("Resume", [this] { resume_collection(); });
+    button("Resume", [this] {
+        if (!review_recovery([this] { resume_collection(); })) resume_collection();
+    });
     button("Clear list", [this] {
         if (!refresh_blocked())
             confirm_->present("Clear saved collection?", "Forget the saved list and view. Images stay on disk.",
@@ -497,7 +542,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
             // A file export resumes only after newer edits have been saved
             // or explicitly discarded. Clipboard copies still need the guard.
             if (!exporting_->cancelled) exporting_->proceed = [this, copy = exporting_->clipboard] {
-                if (!copy) unsaved_ = false;
+                if (!copy) { checkpoint(true); unsaved_ = false; }
                 close();
             };
             return false;
@@ -505,7 +550,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         if (!needs_resolution()) return true;
         cancel_paste();
         cancel_open();
-        confirm_discard([this] { unsaved_ = false; close(); });
+        confirm_discard([this] { checkpoint(true); unsaved_ = false; close(); });
         return false;
     });
     on_close.connect([this] {
@@ -738,7 +783,7 @@ void ImageViewerWindow::choose_export(std::function<void()> proceed) try {
         confirm_->is_visible() || (picker_ && picker_->is_visible()) ||
         (resize_options_ && resize_options_->is_visible())) return;
     if (pending_sync_) return retry_sync(std::move(proceed));
-    std::string name = current_->clipboard_owner ? "Clipboard" : current_file_;
+    std::string name = current_->restored ? "Recovered" : current_->clipboard_owner ? "Clipboard" : current_file_;
     auto dot = name.rfind('.');
     if (dot != std::string::npos && dot > name.rfind('/') + 1) name.resize(dot);
     picker_ = std::make_shared<FilePicker>("Save Copy as PNG", true, name + "-copy.png", this,
@@ -771,7 +816,12 @@ void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uin
     job->resize = current_->applied;
     job->resized = current_->resized;
     job->document = current_;
-    if (!current_->clipboard_owner && !current_->matches_path()) {
+    if (current_->restored && (target.version || (current_->recovered_source &&
+        target.path == current_->recovered_source->path))) {
+        export_failed(*job, "Recovered copy; choose a new file name");
+        return;
+    }
+    if (!current_->detached() && !current_->matches_path()) {
         if (frame.crop) {
             export_failed(*job, "Source changed; reload before cropping again");
             return;
@@ -812,7 +862,7 @@ void ImageViewerWindow::copy_image(std::function<void()> proceed) try {
         (resize_options_ && resize_options_->is_visible())) return;
     auto job = std::make_shared<Export>();
     job->clipboard = true;
-    job->detached = current_->clipboard_owner || !current_->matches_path();
+    job->detached = current_->detached() || !current_->matches_path();
     job->proceed = std::move(proceed);
     job->document = current_;
     job->generation = worker_->generation.load();
@@ -925,7 +975,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
     const auto region = job.frame.region(job.pixels());
     if (job.clipboard)
         return encode_png(job.png, X11Backend::clipboard_limit, job.pixels(), job.frame.transform, region, job.cancelled);
-    if (job.frame.crop && !job.document->clipboard_owner && !job.document->matches_path()) return EAGAIN;
+    if (job.frame.crop && !job.document->detached() && !job.document->matches_path()) return EAGAIN;
     const auto &path = job.target.path;
     auto folder = parent_path(path);
     job.conflict = job.target.conflict();
@@ -975,7 +1025,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
             if (!parent.capture(directory.fd) || !parent.same_object(selected_parent)) return EAGAIN;
             if (!remove) {
                 if (cancelled()) return ECANCELED;
-                if (!job.document->clipboard_owner && !job.detached && !job.document->matches_path()) return EAGAIN;
+                if (!job.document->detached() && !job.detached && !job.document->matches_path()) return EAGAIN;
                 pthread_mutex_lock(&mutex);
                 if (cancelled() || stopping) {
                     pthread_mutex_unlock(&mutex);
@@ -1260,6 +1310,11 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
     if (!S_ISREG(st.st_mode)) return approved ? changed() : fail("Not a regular file");
     File file(path);
     Snapshot before, after, named;
+    Snapshot parent;
+    if (!job.thumbnail) {
+        doc.source_parent = {};
+        if (parent.lookup(parent_path(path), true)) doc.source_parent = parent.token();
+    }
     if (!before.capture(file.fd)) return fail("Cannot read image");
     if (doc.collection && !(*doc.collection)[doc.position].accepts(before)) return changed();
     if (doc.require_version && !before.matches(doc.expected)) return changed();
@@ -1364,6 +1419,15 @@ bool ImageViewerWindow::Worker::decode_pixels(Job &job, std::string &encoded) {
 
 void ImageViewerWindow::Worker::render(Job &job) {
     if (job.thumbnail) { decode(job); return; }
+    if (job.restoring) {
+        auto &doc = *job.document;
+        if (!doc.restored && !doc.recovery->read(doc, true)) {
+            job.error = "Incomplete or corrupt recovery snapshot";
+            return;
+        }
+        job.resize = doc.applied;
+        job.view = *doc.restored;
+    }
     if (job.document->inspection) {
         job.document->inspection->inspect(generation);
         return;
@@ -1504,7 +1568,7 @@ bool ImageViewerWindow::open_image(const std::string &input) {
 bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<const Files> collection,
                                    size_t position, OpenMode mode, size_t remaining,
                                    unsigned long owner, std::string png, const Snapshot *required, bool approved,
-                                   std::shared_ptr<Session> session) try {
+                                   std::shared_ptr<Session> session, std::shared_ptr<Recovery> recovery) try {
     if (!worker_ || !worker_->started || worker_->stopping) return fail(input, "Image worker unavailable");
     if (!owner && mode != OpenMode::Paths && (input.empty() || input.find('\0') != std::string::npos))
         return fail(input, "Invalid path");
@@ -1513,10 +1577,10 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
     // All file opens (arrows, thumbnails, reloads, drops and picker) pass here.
     // Keep the dirty state until a replacement actually reaches the canvas.
     if (needs_resolution() && !owner && !approved && !loading_) {
-        confirm_discard([this, input, collection, position, mode, remaining, session, pinned = required != nullptr,
+        confirm_discard([this, input, collection, position, mode, remaining, session, recovery, pinned = required != nullptr,
                          snapshot = required ? *required : Snapshot{}, ticket = worker_->generation.load()] {
             if (ticket == worker_->generation)
-                start_open(input, collection, position, mode, remaining, 0, {}, pinned ? &snapshot : nullptr, true, session);
+                start_open(input, collection, position, mode, remaining, 0, {}, pinned ? &snapshot : nullptr, true, session, recovery);
         });
         return true;
     }
@@ -1537,6 +1601,7 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
         doc->require_version = true;
     }
     doc->clipboard_owner = owner;
+    doc->recovery = std::move(recovery);
     doc->png = std::move(png);
     if (!owner) doc->path = input.find('/') == std::string::npos ? "./" + input : input;
     doc->collection = std::move(collection);
@@ -1571,6 +1636,7 @@ bool ImageViewerWindow::request_render() try {
     job->generation = worker.generation.load();
     job->revision = revision;
     job->document = loading_ ? loading_ : current_;
+    job->restoring = loading_ && loading_->mode == OpenMode::Recover;
     if (!loading_) {
         job->resize = requested_;
         if (requested_ == current_->applied) job->resized = current_->resized;
@@ -1602,7 +1668,14 @@ void ImageViewerWindow::receive_render() try {
     auto index = std::move(worker.ready_index);
     auto audit = std::move(worker.ready_audit);
     auto output = std::move(worker.ready_export);
+    auto recovery = std::exchange(worker.recovery_result, std::nullopt);
     pthread_mutex_unlock(&worker.mutex);
+    if (recovery) {
+        recovery_error_.clear();
+        if (*recovery) recovery_error_ = std::string("Recovery write or sync failed: ") +
+            (*recovery == ENOSPC ? "No space or free snapshot slot" : strerror(*recovery));
+        update();
+    }
     if (audit && audit->generation == worker.audit_generation) {
         auditing_ = false;
         completed_ = std::move(audit);
@@ -1642,10 +1715,12 @@ void ImageViewerWindow::receive_render() try {
                     export_failed(*output, output->conflict ? output->conflict : "PNG published but folder sync failed");
                 } else {
                     pending_sync_.reset();
+                    current_->recovered_unsaved = false;
                     current_->saved = output->resize;
                     current_->saved_frame = output->frame;
                     unsaved_ = output->edit_generation != edit_generation_ || !(output->frame == painted_.frame()) ||
                                !(output->resize == current_->applied);
+                    checkpoint(!unsaved_);
                     update_title();
                     notice_ = (unsaved_ ? "Earlier PNG synced; newer edits unsaved: " : "Saved PNG copy: ") +
                               filename_only(output->target.path);
@@ -1739,7 +1814,7 @@ void ImageViewerWindow::receive_render() try {
     // A view-only request, however, can always use the last good original.
     if (loading_ && doc.clipboard_owner && !job->error &&
         !X11Backend::instance().selection_current(doc.clipboard_owner)) job->error = "Clipboard changed";
-    if (loading_ && !doc.clipboard_owner && !job->error && !doc.matches_path()) {
+    if (loading_ && !doc.detached() && !job->error && !doc.matches_path()) {
         job->conflict = true;
         job->error = "File changed before display";
     }
@@ -1752,6 +1827,13 @@ void ImageViewerWindow::receive_render() try {
         if (current_) requested_ = current_->applied;
         is_dragging_ = false;
         fail(doc.clipboard_owner ? "Clipboard" : doc.path, job->error);
+        if (job->restoring && !doc.restored && !confirm_->is_visible()) {
+            confirm_->present("Recovery failed", "Keep this snapshot to retry later, or delete it permanently?",
+                "Delete", [this, record = doc.recovery] {
+                    if (int error = record->remove()) fail("recovery", strerror(error));
+                    else { status_.clear(); notice_ = "Snapshot deleted"; update(); }
+                });
+        }
         if (job->conflict) resolve_conflict(doc);
     } else {
         bool changed_dir = false;
@@ -1766,7 +1848,6 @@ void ImageViewerWindow::receive_render() try {
             }
             auto slash = doc.path.rfind('/');
             std::string directory = slash ? doc.path.substr(0, slash) : "/";
-            auto title = doc.clipboard_owner ? "SzpontView - Clipboard (unsaved)" : "SzpontView - " + filename_only(doc.path);
             // A conflict reload copies the selection to approve just one slot.
             // Keep the other thumbnails and their watch bindings intact.
             const bool reapproved = doc.mode == OpenMode::Reapprove;
@@ -1777,6 +1858,7 @@ void ImageViewerWindow::receive_render() try {
                 if (!notice_.empty()) notice_ += " · ";
                 notice_ += "Unreadable images: " + std::to_string(doc.skipped);
             }
+            checkpoint(true);
             current_file_ = doc.path;
             if (changed_dir) {
                 stop_monitor();
@@ -1787,19 +1869,27 @@ void ImageViewerWindow::receive_render() try {
                 invalidate_tile(doc.position);
                 full_audit_ = deferred_sync_ = true;
             }
-            directory_ = std::move(directory);
+            directory_ = doc.detached() ? std::string{} : std::move(directory);
             current_ = std::move(loading_);
-            requested_ = current_->applied = {doc.original.oriented_size(), false};
-            if (!doc.clipboard_owner) current_->saved = requested_;
+            if (doc.restored) {
+                current_->recovered_unsaved = true;
+                edit_generation_ = doc.restored_generation;
+                requested_ = doc.applied;
+                current_->resized = std::move(job->resized);
+            } else {
+                ++edit_generation_;
+                requested_ = current_->applied = {doc.original.oriented_size(), false};
+                if (!doc.clipboard_owner) current_->saved = requested_;
+            }
             collection_cursor_ = doc.position;
-            unsaved_ = doc.clipboard_owner != 0;
+            unsaved_ = doc.detached();
             // Keep the last file identity protected against export over it.
             if (!unsaved_) displayed_ = observed_ = doc.expected;
             else deferred_sync_ = false;
             missing_ = false;
             navigation_cursor_.clear();
             status_.clear();
-            set_title(title);
+            update_title();
         } else if (edited) {
             ++edit_generation_;
             // A previous crop's pixel coordinates belong to the old resize grid.
@@ -1813,9 +1903,13 @@ void ImageViewerWindow::receive_render() try {
             }
             current_->applied = job->resize;
             current_->resized = std::move(job->resized);
-            unsaved_ = !(current_->applied == current_->saved) || !(job->view.frame() == current_->saved_frame);
+            // A recovered copy has no durable baseline of its own yet, even
+            // when Undo takes it back to the original file's orientation.
+            unsaved_ = current_->recovered_unsaved || !(current_->applied == current_->saved) ||
+                       !(job->view.frame() == current_->saved_frame);
         }
         painted_ = view_ = job->view;
+        if (edited || (opened && doc.clipboard_owner)) checkpoint(!unsaved_ && !pending_sync_);
         rendered_offset_ = job->offset;
         if (selecting_ && (rendered_bounds_.x != job->bounds.x || rendered_bounds_.y != job->bounds.y ||
                            rendered_bounds_.width != job->bounds.width || rendered_bounds_.height != job->bounds.height))
@@ -1834,7 +1928,7 @@ void ImageViewerWindow::receive_render() try {
             layout_strip(true);
         }
         update();
-        if (changed_dir && !doc.clipboard_owner) {
+        if (changed_dir && !doc.detached()) {
             poll_timer_ = Application::instance()->set_interval(2000, [this] { synchronize(false); });
             deferred_sync_ = false;
             synchronize(false);
@@ -1908,7 +2002,7 @@ void ImageViewerWindow::resolve_conflict(const Document &doc) {
 
 void ImageViewerWindow::navigate(bool forward) try {
     if (exporting_ || confirm_->is_visible() || transforming() || (resize_options_ && resize_options_->is_visible())) return;
-    if ((loading_ && loading_->clipboard_owner) || (!loading_ && current_ && current_->clipboard_owner)) return;
+    if ((loading_ && loading_->detached()) || (!loading_ && current_ && current_->detached())) return;
     // During selection the worker owns the provisional path and collection.
     // Queue input until both can be committed with the first good frame.
     if (loading_ && (loading_->mode == OpenMode::Paths || loading_->mode == OpenMode::Selection ||
@@ -2169,7 +2263,7 @@ void ImageViewerWindow::apply_audit() {
 }
 
 void ImageViewerWindow::synchronize(bool notified) try {
-    if (directory_.empty() || worker_->stopping || !current_ || current_->clipboard_owner) return;
+    if (directory_.empty() || worker_->stopping || !current_ || current_->detached()) return;
     if (refresh_blocked()) { deferred_sync_ |= notified; return; }
     notified |= deferred_sync_;
     deferred_sync_ = false;
@@ -2286,7 +2380,8 @@ void ImageViewerWindow::cancel_transform() {
 }
 
 void ImageViewerWindow::update_title() {
-    set_title("SzpontView - " + (current_->clipboard_owner ? "Clipboard" : filename_only(current_file_)) +
+    set_title("SzpontView - " + (current_->restored ? std::string("Recovered copy") :
+              current_->clipboard_owner ? "Clipboard" : filename_only(current_file_)) +
               (unsaved_ ? " (unsaved)" : "") + (pending_sync_ ? " (PNG sync pending)" : ""));
 }
 
@@ -2400,7 +2495,7 @@ void ImageViewerWindow::edit_orientation(Edit edit) {
 }
 
 size_t ImageViewerWindow::image_count() const {
-    if (!current_ || current_->clipboard_owner) return 0;
+    if (!current_ || current_->detached()) return 0;
     return current_->collection ? current_->collection->size() : folder_order_.size();
 }
 
@@ -2621,6 +2716,7 @@ void ImageViewerWindow::on_paint(Painter &painter) {
     if (caption.empty() && exporting_) caption = exporting_->cancelled ? "Cancelling…" :
         exporting_->sync_only ? "Synchronizing published PNG…" :
         exporting_->clipboard ? "Copying PNG… (Esc to cancel)" : "Saving PNG copy… (Esc to cancel)";
+    if (caption.empty()) caption = recovery_error_;
     if (caption.empty()) caption = notice_;
     if (caption.empty() && !problems_.empty()) {
         caption = problems_.count(current_->position) ? "Source changed or unavailable; F5 to review" :
@@ -2637,7 +2733,8 @@ void ImageViewerWindow::on_paint(Painter &painter) {
         caption = std::to_string(current_->position + 1) + "/" + std::to_string(current_->collection->size()) +
                   "   ·   " + caption;
     painter.draw_text({ui_px(10), toolbar_rect_.bottom() - ui_px(25), width() - ui_px(20), ui_px(22)},
-                      caption, theme.caption_font(), status_.empty() ? theme.text_secondary() : theme.danger());
+                      caption, theme.caption_font(), status_.empty() && recovery_error_.empty() ?
+                      theme.text_secondary() : theme.danger());
     if (!current_) {
         painter.draw_text(canvas_rect_, loading_ ? "Loading…" : "Open, drop or paste an image (Ctrl+V)", theme.default_font(),
                           theme.text_secondary(), TextAlignment::Center);
@@ -2750,7 +2847,7 @@ void ImageViewerWindow::on_key_down(KeyEvent &event) {
     }
     if (event.modifiers().ctrl && (sym == XK_s || sym == XK_S)) { if (!exporting_) choose_export(); return; }
     if (event.modifiers().ctrl && sym == XK_o) { choose_file(); return; }
-    if (sym == XK_F5 && current_ && !current_->clipboard_owner && !loading_ && !pasting_ && !exporting_) {
+    if (sym == XK_F5 && current_ && !current_->detached() && !loading_ && !pasting_ && !exporting_) {
         start_open(current_file_, current_->collection ? current_->collection : current_->single_choice,
                    current_->position);
         return;
