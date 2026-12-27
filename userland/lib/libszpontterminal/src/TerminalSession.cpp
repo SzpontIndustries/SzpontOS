@@ -16,6 +16,7 @@
 #include <strings.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <poll.h>
 #include <pty.h>
 #include <pthread.h>
@@ -145,30 +146,51 @@ bool link_text(std::string_view text) {
     return true;
 }
 
-// Validate decoded bytes, but pass the original URI to xdg-open so that e.g.
-// %2520 in a filename is decoded exactly once. Only explicit local authorities
-// are eligible for activation; other addresses remain available for copying.
-bool local_document(std::string_view address) {
-    if (address.size() < 8 || strncasecmp(address.data(), "file://", 7)) return false;
-    address.remove_prefix(7);
-    auto slash = address.find('/');
-    if (slash != 0 && (slash != 9 || strncasecmp(address.data(), "localhost", 9))) return false;
-    address.remove_prefix(slash);
-    if (address.find_first_of(" ?#\\\"<>`{}|^[]") != address.npos) return false;
+std::string absolute_path(std::string_view name, const Directory &base) {
+    if (name.empty() || name.substr(0, 2) == "//" || name.find_first_of(":\\") != name.npos ||
+        name.front() == '~' || !link_text(name)) return {};
+    std::string path;
+    if (name.front() != '/') {
+        if (!base) return {};
+        path = *base;
+        if (path.back() != '/') path += '/';
+    }
+    path += name;
+    return path.size() < PATH_MAX ? path : std::string{};
+}
+
+// Decode URI references once. The opener receives a literal absolute path.
+std::string local_document(std::string_view address, const Directory &base) {
+    if (address.size() >= 5 && !strncasecmp(address.data(), "file:", 5)) {
+        address.remove_prefix(5);
+        if (address.find(' ') != address.npos) return {};
+        if (address.substr(0, 2) == "//") {
+            address.remove_prefix(2);
+            auto slash = address.find('/');
+            if (slash != 0 && (slash != 9 || strncasecmp(address.data(), "localhost", 9))) return {};
+            address.remove_prefix(slash);
+        }
+        if (address.empty() || address.front() != '/') return {};
+    }
+    if (address.find_first_of("?#\\\"<>`{}|^[]") != address.npos) return {};
     std::string path;
     for (size_t i = 0; i < address.size(); ++i) {
         unsigned char ch = address[i];
         if (ch == '%') {
             if (i + 2 >= address.size() || !std::isxdigit((unsigned char)address[i + 1]) ||
-                !std::isxdigit((unsigned char)address[i + 2])) return false;
+                !std::isxdigit((unsigned char)address[i + 2])) return {};
             char hex[] = {address[i + 1], address[i + 2], 0};
             ch = static_cast<unsigned char>(std::strtoul(hex, nullptr, 16));
+            if (ch == '/') return {};
             i += 2;
         }
         path += static_cast<char>(ch);
     }
-    return path.compare(0, 2, "//") != 0 && link_text(path);
+    return absolute_path(path, base);
 }
+
+// Keep malformed OSC labels out of plain-text detection, even at the link cap.
+const Link blocked_link = std::make_shared<Hyperlink>();
 
 // #RGB through #RRRRGGGGBBBB, or rgb:r/g/b with independent component widths.
 bool parse_color(std::string_view spec, uint32_t &color) {
@@ -264,6 +286,10 @@ void TerminalSession::reset_terminal(bool preserve_history) {
         break_before(0);
     } else {
         scrollback_.clear();
+        observed_directory_.clear();
+        output_directory_.reset();
+        cached_path_.reset();
+        path_point_ = {-1, 0};
     }
     ++paste_epoch_;
     for (int i = 0; i < 256; ++i) palette_[i] = color_256(i);
@@ -743,6 +769,26 @@ void TerminalSession::expire_update() {
     }
 }
 
+void TerminalSession::set_output_directory(std::string path) {
+    if (output_directory_ && *output_directory_ == path) return;
+    output_directory_.reset();
+    if (path.empty() || path.front() != '/' || path.size() >= PATH_MAX || !link_text(path)) return;
+    for (auto &slot : directories_) {
+        auto dir = slot.lock();
+        if (dir && *dir == path) {
+            output_directory_ = std::move(dir);
+            return;
+        }
+    }
+    if (directories_.size() >= 512) {
+        directories_.erase(std::remove_if(directories_.begin(), directories_.end(),
+            [](const auto &dir) { return dir.expired(); }), directories_.end());
+        if (directories_.size() >= 512) return;
+    }
+    output_directory_ = std::make_shared<const std::string>(std::move(path));
+    directories_.push_back(output_directory_);
+}
+
 void TerminalSession::feed(std::string_view bytes) {
     expire_update();
     for (unsigned char byte : bytes) put_byte(byte);
@@ -760,6 +806,13 @@ bool TerminalSession::read_pty() {
     for (int budget = 16; budget; --budget) {
         ssize_t n = read(master_fd_, buf, sizeof(buf));
         if (n > 0) {
+            // Preserve in-band OSC 7 across fragmented PTY reads until the
+            // shell itself changes directory. Never consult it at click time.
+            auto cwd = working_directory();
+            if (cwd != observed_directory_) {
+                observed_directory_ = cwd;
+                set_output_directory(std::move(cwd));
+            }
             read_any = true;
             for (ssize_t i = 0; i < n; ++i) put_byte(static_cast<uint8_t>(buf[i]));
         } else if (n == 0) {
@@ -1865,10 +1918,11 @@ void TerminalSession::put_graphic(Cell graphic, bool widening) {
         graphic.attrs = c.attrs;
         graphic.underline = c.underline;
         graphic.link = screen_.link;
+        graphic.directory = graphic.link ? Directory{} : output_directory_;
     }
     cells[c.x] = screen_.last_graphic = graphic;
     if (graphic.width == 2)
-        cells[c.x + 1] = {0, graphic.fg, graphic.bg, graphic.attrs, true, 0, graphic.underline, {}, graphic.link};
+        cells[c.x + 1] = {0, graphic.fg, graphic.bg, graphic.attrs, true, 0, graphic.underline, {}, graphic.link, graphic.directory};
     c.x += graphic.width;
     screen_.cluster = ClusterState::Open;
     screen_.at_margin = !c.auto_wrap && c.x == cols_;
@@ -1981,17 +2035,13 @@ std::optional<std::string> TerminalSession::command_output() const {
 }
 
 void TerminalSession::set_link(std::string_view fields) {
-    screen_.link.reset(); // Close even on a malformed or oversized replacement.
+    screen_.link = blocked_link;
+    if (oversized_ || fields.find(';') == fields.npos) return;
     auto params = take_field(fields, ';');
-    if (oversized_ || params.size() > 256 || fields.empty() || fields.size() > 2048 ||
+    if (fields.empty()) return screen_.link.reset();
+    if (params.size() > 256 || fields.size() > 2048 ||
         !link_text(params) || !link_text(fields)) return;
-    if (fields.front() != '/') {
-        auto colon = fields.find(':');
-        if (!colon || colon == fields.npos || colon + 1 == fields.size() ||
-            !std::isalpha(static_cast<unsigned char>(fields.front())) ||
-            fields.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-.") != colon ||
-            fields.find(' ') != fields.npos) return;
-    }
+    auto path = local_document(fields, output_directory_);
     std::string_view id;
     while (!params.empty()) {
         auto param = take_field(params, ':');
@@ -2004,7 +2054,7 @@ void TerminalSession::set_link(std::string_view fields) {
     if (!id.empty()) {
         for (auto it = links_.rbegin(); it != links_.rend(); ++it) {
             auto existing = it->lock();
-            if (existing && existing->id == id && existing->address == fields) {
+            if (existing && existing->id == id && existing->address == fields && existing->path == path) {
                 screen_.link = std::move(existing);
                 return;
             }
@@ -2016,7 +2066,7 @@ void TerminalSession::set_link(std::string_view fields) {
             [](const auto &link) { return link.expired(); }), links_.end());
         if (links_.size() == limit) return;
     }
-    screen_.link = std::make_shared<Hyperlink>(Hyperlink{std::string(fields), std::string(id), local_document(fields)});
+    screen_.link = std::make_shared<Hyperlink>(Hyperlink{std::string(fields), std::string(id), std::move(path)});
     links_.push_back(screen_.link);
 }
 
@@ -2024,6 +2074,10 @@ void TerminalSession::handle_osc(bool bell) {
     std::string_view fields = string_buf_;
     int command = osc_number(take_field(fields, ';'));
     if (command == 8) return set_link(fields);
+    if (command == 7) {
+        bool valid = !oversized_ && fields.size() >= 5 && !strncasecmp(fields.data(), "file:", 5);
+        return set_output_directory(valid ? local_document(fields, {}) : std::string{});
+    }
     if (oversized_) return;
     if (command == 133) {
         if (!alt_screen_) command_marker(fields);
@@ -2129,7 +2183,7 @@ void TerminalSession::put_byte(uint8_t byte) {
                 else {
                     // Drop the old destination even if this OSC 8 is later
                     // cancelled by CAN, a newline or an unrelated escape.
-                    if (osc_ && byte == ';' && osc_number(string_buf_) == 8) screen_.link.reset();
+                    if (osc_ && byte == ';' && osc_number(string_buf_) == 8) screen_.link = blocked_link;
                     string_buf_ += static_cast<char>(byte);
                 }
             }
@@ -2306,6 +2360,79 @@ TermCoord TerminalSession::step_graphic(TermCoord p, int direction, bool cross_b
         if (p.line + 1 < total_lines() && (cross_break || row.wrapped)) return {p.line + 1, 0};
     }
     return p;
+}
+
+Link TerminalSession::path_at(TermCoord point) {
+    if (frame_ || alt_screen_) return {};
+    point = graphic_at(point);
+    auto now = std::chrono::steady_clock::now();
+    if (point != path_point_ || path_revision_ != text_revision_ || now >= path_expiry_) {
+        path_point_ = point;
+        path_revision_ = text_revision_;
+        path_expiry_ = now + std::chrono::milliseconds(500);
+        cached_path_ = infer_path(point);
+    }
+    return cached_path_;
+}
+
+Link TerminalSession::infer_path(TermCoord point) const {
+    auto cell = [&](TermCoord p) -> const Cell & { return line_at(p.line).cells[p.col]; };
+    const auto &base = cell(point).directory;
+    auto eligible = [&](TermCoord p) {
+        const auto &c = cell(p);
+        return c.printed && !c.link && c.directory == base && c.codepoint != 0xfffd &&
+               c.codepoint != '"' && c.codepoint != '\'' && c.codepoint != '<' && c.codepoint != '>';
+    };
+    if (!eligible(point)) return {};
+
+    // Walk graphics rather than bytes: skip wide-cell padding and never cross a
+    // hard newline, an explicit link or a change of working directory.
+    constexpr size_t limit = 2048;
+    TermCoord start = point;
+    for (size_t n = 0;; ++n) {
+        auto prev = step_graphic(start, -1, false);
+        if (prev == start || !eligible(prev)) break;
+        if (n >= limit) return {};
+        start = prev;
+    }
+    std::string text;
+    std::vector<TermCoord> positions;
+    size_t hit = 0;
+    for (auto p = start;;) {
+        if (p == point) hit = text.size();
+        text += cell(p).utf8();
+        if (text.size() > limit) return {};
+        positions.resize(text.size(), p);
+        auto next = step_graphic(p, 1, false);
+        if (next == p || !eligible(next)) break;
+        p = next;
+    }
+    auto left = step_graphic(start, -1, false);
+    auto right = step_graphic(positions.back(), 1, false);
+    auto quote = cell(left).codepoint;
+    bool quoted = (quote == '"' || quote == '\'') && cell(right).codepoint == quote;
+
+    // Spaces may separate fields or belong to the filename. Only accept a
+    // unique regular file under the pointer. Bound filesystem probes even on
+    // hostile output, failing closed rather than picking the first match.
+    Link match;
+    int budget = 32;
+    for (size_t a = 0; a <= hit; ++a) {
+        if (a && (quoted || text[a - 1] != ' ')) continue;
+        if (!quoted && text[a] == ' ') continue;
+        for (size_t b = text.size(); b > hit; --b) {
+            if (b < text.size() && (quoted || text[b] != ' ')) continue;
+            if (!quoted && text[b - 1] == ' ') continue;
+            if (!budget--) return {};
+            auto name = std::string_view(text).substr(a, b - a);
+            auto path = absolute_path(name, base);
+            struct stat st{};
+            if (path.empty() || stat(path.c_str(), &st) || !S_ISREG(st.st_mode)) continue;
+            if (match) return {};
+            match = std::make_shared<Hyperlink>(Hyperlink{path, {}, path, positions[a], positions[b - 1]});
+        }
+    }
+    return match;
 }
 
 std::pair<TermCoord, TermCoord> TerminalSession::unit_at(TermCoord p, int clicks) const {

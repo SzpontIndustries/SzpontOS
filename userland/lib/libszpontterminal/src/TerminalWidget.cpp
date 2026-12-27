@@ -23,6 +23,11 @@ using namespace SzpontUI;
 
 namespace {
 
+bool same_link(const Link &a, const Link &b) {
+    return a == b || (a && b && a->first.line >= 0 && a->first == b->first &&
+                      a->last == b->last && a->path == b->path);
+}
+
 Color brighten_bold(Color c) {
     return Color(
         static_cast<uint8_t>(std::min(255, c.r + 36)),
@@ -1216,11 +1221,11 @@ void TerminalWidget::on_paint(Painter &painter) {
             bar = {0, pointer_.y >= height() / 2 ? 0 : height() - h, width(), h};
         }
         const bool tracking = state_.session->mouse_tracking();
-        std::string hint = link->local_document ? (tracking ? "Ctrl+Shift+click" : "Ctrl+click")
+        std::string hint = !link->path.empty() ? (tracking ? "Ctrl+Shift+click" : "Ctrl+click")
                                                 : (tracking ? "Shift+right-click to copy" : "Right-click to copy");
         if (!toast_text_.empty() && std::chrono::steady_clock::now() < toast_until_) hint = toast_text_;
         painter.fill_rect(bar, pal.chrome_bg);
-        painter.draw_text(bar, link->address + "  ·  " + hint, current_theme().caption_font(), pal.accent,
+        painter.draw_text(bar, (link->path.empty() ? link->address : link->path) + "  ·  " + hint, current_theme().caption_font(), pal.accent,
                           TextAlignment::Left, VerticalAlignment::Center);
     } else if (profile_.status_bar) paint_status_bar(painter, pal);
     if (!state_.export_message.empty()) {
@@ -1267,7 +1272,7 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
     }
 
     auto hovered = menu_open_ ? menu_link_ : link_at(pointer_);
-    auto draw_cell = [&](const Cell &cell, Rect cr, Color fg) {
+    auto draw_cell = [&](const Cell &cell, Rect cr, Color fg, bool inferred = false) {
         if (cell.suffix || cell.width == 2) {
             // Shape only this graphic: shaping across cells would let font
             // advances and ligatures move text away from the PTY columns.
@@ -1288,13 +1293,13 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
                     painter.draw_glyph({cr.x + 1, cr.y + baseline_}, *bmp, fg.with_opacity(0.75f));
             }
         }
-        if (cell.link && cell.link == hovered) {
+        if (inferred || (cell.link && cell.link == hovered)) {
             draw_underline(painter, cr, grid_rect_.x, baseline_, UnderlineStyle::Double, pal.accent);
         } else if (cell.underline.style != UnderlineStyle::Off) {
             Color ink = cell.underline.color == DEFAULT_FG_COLOR ? fg
                       : Color::from_argb(sess.resolve_color(cell.underline.color));
             draw_underline(painter, cr, grid_rect_.x, baseline_, cell.underline.style, ink);
-        } else if (cell.link) {
+        } else if (cell.link && !cell.link->address.empty()) {
             draw_underline(painter, cr, grid_rect_.x, baseline_, UnderlineStyle::Dotted, fg);
         }
         if (cell.attrs & AttrStrike)
@@ -1355,7 +1360,9 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
             if (cell.attrs & AttrBold) fg = brighten_bold(fg);
             if (cell.attrs & AttrDim) fg = fg.with_opacity(0.55f);
 
-            draw_cell(cell, cr, fg);
+            TermCoord here{abs_line, c};
+            draw_cell(cell, cr, fg, hovered && hovered->first.line >= 0 &&
+                      !(here < hovered->first) && !(hovered->last < here));
             if (state_.browse && sel.active) {
                 auto covers = [&](TermCoord p) {
                     return p.line == abs_line && c <= p.col && p.col < c + cell.width;
@@ -1475,9 +1482,10 @@ void TerminalWidget::paint_context_menu(Painter &painter, const Palette &pal) {
         if (static_cast<int>(i) == menu_hovered_) {
             painter.fill_rounded_rect(r, ui_px(5), theme.surface_active());
         }
-        int item = int(i) - bool(menu_link_);
+        int item = int(i) - link_rows();
         painter.draw_text({r.x + ui_px(10), r.y, r.width - ui_px(16), r.height},
-                          item < 0 ? "Copy link address" : item == 1 && finished() ? "Restart" : menu_items_[item],
+                          item == -2 ? "Open document" : item == -1 ? "Copy link address" :
+                          item == 1 && finished() ? "Restart" : menu_items_[item],
                           theme.caption_font(), theme.text_primary(),
                           TextAlignment::Left, VerticalAlignment::Center);
         y += row_h;
@@ -1498,18 +1506,26 @@ Link TerminalWidget::link_at(Point pos) const {
     int y = (pos.y - grid_rect_.y) / std::max(1, cell_h_);
     if (x >= sess.cols() || y >= sess.rows()) return {};
     const auto &row = sess.visible_row(y);
-    return x < int(row.size()) ? row[x].link : Link{};
+    if (x >= int(row.size())) return {};
+    if (row[x].link) return row[x].link->address.empty() ? Link{} : row[x].link;
+    if (!row[x].printed || sess.mouse_tracking() || sess.selection().origin || dragging_scrollbar_) return {};
+    return sess.path_at({sess.visible_first_line() + y, x});
 }
 
 void TerminalWidget::open_link(const Hyperlink &link) {
-    if (!link.local_document) return show_toast("Only local file URIs can be opened");
+    if (link.path.empty() || link.path.front() != '/') return show_toast("Only local documents can be opened");
+    struct stat st{};
+    if (stat(link.path.c_str(), &st) || !S_ISREG(st.st_mode) || access(link.path.c_str(), R_OK))
+        return show_toast("Document unavailable");
     auto *app = Application::instance();
     if (!app || closing()) return;
     pid_t pid = fork();
     if (pid < 0) return show_toast("Cannot start xdg-open");
     if (!pid) {
         setsid();
-        execl("/usr/bin/xdg-open", "xdg-open", "--", link.address.c_str(), (char *)nullptr);
+        char program[] = "xdg-open", separator[] = "--";
+        char *argv[] = {program, separator, const_cast<char *>(link.path.c_str()), nullptr};
+        execv("/usr/bin/xdg-open", argv);
         _exit(127);
     }
     // Reap only the opener, even if its tab closes before MIME resolution.
@@ -1592,8 +1608,9 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
         if (menu_rect_.contains(event.pos()) && event.button() == MouseButton::Left) {
             int idx = (event.y() - menu_rect_.y - ui_px(4)) / ui_px(28);
             menu_open_ = false;
-            idx -= bool(menu_link_);
-            if (idx == -1 && menu_link_) {
+            idx -= link_rows();
+            if (idx == -2 && menu_link_) open_link(*menu_link_);
+            else if (idx == -1 && menu_link_) {
                 bool copied = X11Backend::instance().copy_text(window()->backend_handle(), menu_link_->address,
                                                                 X11Backend::Channel::Clipboard);
                 show_toast(copied ? "Link address copied" : "Copy failed");
@@ -1704,8 +1721,9 @@ void TerminalWidget::on_mouse_move(MouseEvent &event) {
     }
     auto &sess = *state_.session;
 
+    auto previous_link = link_at(pointer_);
     auto next_link = link_at(event.pos());
-    if (link_at(pointer_) != next_link || (next_link && !profile_.status_bar &&
+    if (!same_link(previous_link, next_link) || (next_link && !profile_.status_bar &&
         (pointer_.y >= height() / 2) != (event.y() >= height() / 2))) update();
     pointer_ = event.pos();
     if (pressed_link_) { event.accept(); return; }
@@ -1746,7 +1764,7 @@ void TerminalWidget::on_mouse_up(MouseEvent &event) {
     if (auto link = std::move(pressed_link_)) {
         event.accept();
         if (event.modifiers().ctrl && (!state_.session->mouse_tracking() || event.modifiers().shift) &&
-            link == link_at(event.pos())) open_link(*link);
+            same_link(link, link_at(event.pos()))) open_link(*link);
         return;
     }
     dragging_scrollbar_ = false;

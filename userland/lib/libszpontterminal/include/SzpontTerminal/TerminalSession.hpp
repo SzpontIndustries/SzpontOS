@@ -38,11 +38,22 @@ struct Underline {
     UnderlineStyle style{};
 };
 
+struct TermCoord {
+    int line{0}; // Unified index: history followed by the active grid.
+    int col{0};
+
+    bool operator==(const TermCoord &o) const { return line == o.line && col == o.col; }
+    bool operator!=(const TermCoord &o) const { return !(*this == o); }
+    bool operator<(const TermCoord &o) const { return line != o.line ? line < o.line : col < o.col; }
+};
+
 struct Hyperlink {
     std::string address, id;
-    bool local_document{};
+    std::string path; // Absolute, decoded once; empty for copy-only addresses.
+    TermCoord first{-1, 0}, last{}; // Only inferred links span coordinates.
 };
 using Link = std::shared_ptr<const Hyperlink>;
+using Directory = std::shared_ptr<const std::string>;
 
 struct Cell {
     uint32_t codepoint{' '};
@@ -56,16 +67,8 @@ struct Cell {
     static constexpr size_t max_suffix = 16;
     std::shared_ptr<const std::u32string> suffix{};
     Link link{};
+    Directory directory{};
     std::string utf8() const;
-};
-
-struct TermCoord {
-    int line{0}; // Unified index: [0 .. scrollback_count) = scrollback, [scrollback_count .. total) = active grid
-    int col{0};
-
-    bool operator==(const TermCoord &o) const { return line == o.line && col == o.col; }
-    bool operator!=(const TermCoord &o) const { return !(*this == o); }
-    bool operator<(const TermCoord &o) const { return line != o.line ? line < o.line : col < o.col; }
 };
 
 struct SearchMatch {
@@ -259,6 +262,16 @@ private:
     void handle_sgr();
     void handle_osc(bool bell);
     void set_link(std::string_view fields);
+    void set_output_directory(std::string path);
+    Directory output_directory_;
+    std::string observed_directory_;
+    std::vector<std::weak_ptr<const std::string>> directories_;
+    Link infer_path(TermCoord point) const;
+    Link path_at(TermCoord point);
+    TermCoord path_point_{-1, 0};
+    uint64_t path_revision_{};
+    Link cached_path_;
+    std::chrono::steady_clock::time_point path_expiry_{};
     std::vector<std::weak_ptr<const Hyperlink>> links_;
     void command_marker(std::string_view marker);
     struct Command {
