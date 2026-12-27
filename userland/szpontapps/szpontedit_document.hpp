@@ -45,8 +45,9 @@ struct Destination {
     struct stat expected {};
     file_version_t parent {};
     file_version_t version {};
-    FileResult state;
+    FileResult state{FileResult::Unavailable};
 
+    Destination() = default;
     explicit Destination(const std::string &name);
 };
 
@@ -111,10 +112,13 @@ struct ProfileWrite {
 struct Publication {
     Destination target;
     std::string temporary, contents;
-    struct stat written;
-    file_version_t staged;
+    struct stat written{};
+    file_version_t staged{};
     Buffer submitted;
     std::optional<ProfileWrite> archive{};
+    unsigned long boot{};
+    Encoding previous{Encoding::Utf8};
+    bool archived{};
 };
 
 struct PageMark {
@@ -139,6 +143,7 @@ struct Preview {
     size_t stride{1};
 };
 
+class RecoveryStore;
 struct Document {
     std::optional<Preview> preview;
     // saved is always the exact disk snapshot used for conflict checks.
@@ -161,7 +166,8 @@ struct Document {
     Inspection inspect() const;
     Inspection follow_move(const Document &source, const file_version_t &destination_parent,
                            const SzpontUI::FilePicker::OpenFile *picked, std::string &error);
-    StoreResult save(const Destination &target, const Buffer &buffer, std::string &error);
+    StoreResult save(const Destination &target, const Buffer &buffer, std::string &error,
+                     RecoveryStore &store, bool rescue);
 };
 
 struct SessionBase {
@@ -184,6 +190,7 @@ struct Recovery {
     // original directory. Never advance the snapshot baseline on claim.
     std::unique_ptr<Document> disk;
     std::string detached_path;
+    StoreResult publication{StoreResult::InspectPending};
 
     void detach();
 };
@@ -204,6 +211,8 @@ public:
     RecoveryStore &operator=(const RecoveryStore &) = delete;
     ~RecoveryStore();
     bool publish(const Document &document, const Buffer &buffer, std::string &error);
+    bool checkpoint(const Document &document, const Buffer &buffer, std::string &error);
+    bool current_intent() const;
     bool remove(std::string &error);
     RecoveryState state() const { return state_; }
     bool claim(Recovery &recovery, std::string &error, const Document *requested = nullptr,
@@ -218,6 +227,9 @@ private:
         bool applied{}, synced{}, needs_file_sync{};
     };
     std::optional<Pending> pending_;
+    // Worker-side submission survives snapshots queued before the GUI has
+    // received the Save completion (including a display disconnect).
+    std::shared_ptr<const Publication> submission_;
     RecoveryState state_{RecoveryState::Ready};
     enum class LeaseBarrier { File, Folder, Ready };
     LeaseBarrier barrier_{LeaseBarrier::Ready};
@@ -356,7 +368,7 @@ struct FileJob {
     SzpontUI::TextArea::MatchIndex find;
     std::shared_ptr<std::atomic_bool> cancelled;
     std::shared_ptr<RangeExport> range;
-    bool copy{false}, confirm{false}, automatic{false};
+    bool copy{false}, confirm{false}, automatic{false}, rescue{false};
     std::unique_ptr<Destination> target;
     std::optional<SzpontUI::FilePicker::SaveTarget> selection;
     std::optional<SzpontUI::FilePicker::OpenFile> picked;

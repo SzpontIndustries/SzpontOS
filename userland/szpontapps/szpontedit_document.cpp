@@ -104,11 +104,11 @@ struct Directory {
     // The filesystem checks both the counter and epoch inside its rename lock.
     bool publish(const std::string &from, const char *to, const file_version_t &source,
                  const file_version_t *destination = nullptr, const std::string *session = nullptr,
-                 const file_version_t *lease = nullptr) const {
+                 const file_version_t *lease = nullptr, const RecoveryStore *intent = nullptr) const {
         for (int attempt = 0; attempt < 4; ++attempt) {
             auto epoch = szpont_tree_epoch();
             file_version_t current{}, locked{};
-            if (!valid() || fversion(fd, &current) || !same_generation(current, id) ||
+            if (!valid() || fversion(fd, &current) || !same_generation(current, id) || (intent && !intent->current_intent()) ||
                 (session && (!lease || !private_folder() || szpont_lversion(session->c_str(), &locked) ||
                              !same_version(locked, *lease)))) {
                 errno = EAGAIN;
@@ -354,13 +354,22 @@ bool report_save_error(int cause, const char *operation, std::string &error) {
     return false;
 }
 
+unsigned long boot_token();
+
+static bool live_submission(const Publication &attempt) {
+    // Ext2 reserves bit 63 for persistent UUID-derived version keys. Small
+    // mount serials can repeat after reboot and only permit rescue as a copy.
+    return attempt.boot && (attempt.boot == boot_token() || (attempt.target.parent.filesystem & (1UL << 63)));
+}
+
 // Never infer publication from errno or matching text alone. Bracket both
 // names with the pinned directory's change counter, then recheck the leaf.
 StoreResult reconcile(const Directory &dir, const Publication &attempt, std::string &error) {
     const auto &target = attempt.target;
     error = "Save outcome unknown. Save again to inspect, or save a copy.";
     file_version_t start{}, end{}, leaf{};
-    if (!dir.valid() || !same_generation(dir.id, target.parent) || fversion(dir.fd, &start))
+    if (!live_submission(attempt) || !dir.valid() ||
+        !same_generation(dir.id, target.parent) || fversion(dir.fd, &start))
         return StoreResult::InspectPending;
     Destination stage(attempt.temporary), disk(target.path);
     auto current = [&](const Destination &entry) {
@@ -390,8 +399,7 @@ StoreResult reconcile(const Directory &dir, const Publication &attempt, std::str
         error = "Destination changed during publication. Review it or save a copy.";
         return StoreResult::InspectPending;
     }
-    if (!dir.publish(attempt.temporary, nullptr, attempt.staged)) return StoreResult::InspectPending;
-    error = "File not published. Destination unchanged. Save again or use Save as.";
+    error = "Prepared version intact. Retry Save or use Save as for a copy.";
     return StoreResult::NotPublished;
 }
 
@@ -406,8 +414,8 @@ std::string profile_error(const char *name, RecoveryState state, int cause) {
     return message;
 }
 
-StoreResult store_file(const Directory &dir, const Destination &target, const std::string &contents,
-                       const Buffer &buffer, Document &doc, std::string &error) {
+StoreResult prepare_file(const Directory &dir, const Destination &target, const std::string &contents,
+                       const Buffer &buffer, Publication &attempt, std::string &error) {
     const auto &path = target.path;
     const auto &expected = target.expected;
     const bool exists = target.state == FileResult::Ok;
@@ -483,48 +491,6 @@ StoreResult store_file(const Directory &dir, const Destination &target, const st
     }
     if (!ok && !conflict) fversion(fd, &staged);
     if (close(fd) != 0 && ok) ok = report_save_error(errno, "File close failed", error);
-    // Only a real replacement has a predecessor. Inspection and directory
-    // sync retries never return here. Pin the edge to the verified stage,
-    // not to a guess about whether the subsequent rename will succeed.
-    if (ok && exists && !path.empty() && path.front() == '/') {
-        Document next;
-        next.path = path;
-        next.saved = contents;
-        next.identity = written;
-        next.version = staged;
-        next.parent = target.parent;
-        next.parent_info.capture(dir.fd);
-        ProfileWrite archive;
-        if (!RecoveryStore::stage_version(target, next, doc.path == path ? doc.baseline.encoding : Encoding::Utf8, archive)) {
-            error = profile_error("Versions", archive.state, errno) + ". Retry Save or use Save as.";
-            if (archive.folder.filesystem) {
-                doc.unresolved = std::make_shared<Publication>(Publication{target, temporary, contents, written,
-                                                                           staged, buffer, std::move(archive)});
-                return StoreResult::InspectPending;
-            }
-            ok = false;
-        }
-    }
-    if (ok && !dir.publish(temporary, path.c_str(), staged, exists ? &target.version : nullptr)) {
-        const int cause = errno;
-        // A guarded conflict is a definite rejection only while the exact
-        // stage is still attached. A missing source can also mean rename won.
-        file_version_t remaining{};
-        conflict = (cause == EAGAIN || cause == EEXIST || cause == ENOENT) && dir.valid() &&
-                   !szpont_lversion(temporary.c_str(), &remaining) && same_version(staged, remaining);
-        if (!conflict) {
-            auto attempt = std::make_shared<Publication>(Publication{target, temporary, contents, written, staged, buffer});
-            auto result = reconcile(dir, *attempt, error);
-            if (result == StoreResult::InspectPending) doc.unresolved = std::move(attempt);
-            else if (result == StoreResult::SyncPending) {
-                doc.identity = written;
-                doc.version = staged;
-                doc.publication_barrier = true;
-            } else report_save_error(cause, "File replacement failed", error);
-            return result;
-        }
-        ok = false;
-    }
     if (!ok) {
         if (staged.filesystem) dir.publish(temporary, nullptr, staged);
         if (conflict) {
@@ -540,10 +506,10 @@ StoreResult store_file(const Directory &dir, const Destination &target, const st
         }
         return StoreResult::Rejected;
     }
-    doc.identity = written;
-    doc.version = staged;
-    doc.publication_barrier = false;
-    return sync_document(dir, error);
+    attempt = Publication{target, temporary, contents, written, staged, buffer};
+    attempt.boot = boot_token();
+    attempt.archived = !exists;
+    return StoreResult::NotPublished;
 }
 
 } // namespace
@@ -918,71 +884,85 @@ bool Document::dirty(const Buffer &buffer) const {
            buffer.endings != baseline.endings;
 }
 
-StoreResult Document::save(const Destination &target, const Buffer &buffer, std::string &error) {
+// The durable snapshot contains both the submitted revision and the live
+// editor buffer. A retry never serializes newer edits as the old submission.
+static StoreResult finish_publication(Document &doc, const Directory &dir, std::shared_ptr<Publication> attempt,
+                                      const Buffer &live, RecoveryStore &store, std::string &error) {
+    doc.unresolved = attempt;
+    auto state = reconcile(dir, *attempt, error);
+    const auto &target = attempt->target;
+    if (state == StoreResult::NotPublished) {
+        if (!store.publish(doc, live, error)) return StoreResult::InspectPending;
+        if (fsync(dir.fd)) {
+            error = profile_error("Prepared file", RecoveryState::SyncPending, errno) + ". Retry Save or save a copy.";
+            return StoreResult::InspectPending;
+        }
+        if (!attempt->archived) {
+            Document next;
+            next.path = target.path;
+            next.identity = attempt->written;
+            next.version = attempt->staged;
+            next.parent = target.parent;
+            next.parent_info.capture(dir.fd);
+            next.saved = attempt->contents;
+            if (!attempt->archive) attempt->archive.emplace();
+            if (!RecoveryStore::stage_version(target, next, attempt->previous, *attempt->archive)) {
+                error = profile_error("Versions", attempt->archive->state, errno) + ". Retry Save or save a copy.";
+                return StoreResult::InspectPending;
+            }
+            attempt->archive.reset();
+            attempt->archived = true;
+            if (!store.publish(doc, live, error)) return StoreResult::InspectPending;
+        }
+        if (reconcile(dir, *attempt, error) != StoreResult::NotPublished) return StoreResult::InspectPending;
+        bool renamed = dir.publish(attempt->temporary, target.path.c_str(), attempt->staged,
+                                   target.state == FileResult::Ok ? &target.version : nullptr, nullptr, nullptr, &store);
+        int cause = errno;
+        state = reconcile(dir, *attempt, error);
+        if (!renamed && state == StoreResult::NotPublished)
+            error = profile_error("Prepared file", RecoveryState::Unpublished, cause) + ". Retry Save or save a copy.";
+    }
+    if (state != StoreResult::SyncPending || !attempt->archived) return StoreResult::InspectPending;
+    // A missing stage and the exact successor at the destination require only
+    // a barrier, even if the original rename reported an error.
+    if (sync_document(dir, error) != StoreResult::Saved ||
+        reconcile(dir, *attempt, error) != StoreResult::SyncPending) return StoreResult::InspectPending;
+    doc.path = target.path;
+    doc.parent = target.parent;
+    doc.parent_info.capture(dir.fd);
+    doc.identity = attempt->written;
+    doc.version = attempt->staged;
+    doc.saved = attempt->contents;
+    doc.baseline = attempt->submitted;
+    doc.recovered = doc.sync_pending = doc.publication_barrier = false;
+    doc.unresolved.reset();
+    if (doc.dirty(live)) {
+        error = "Earlier revision synced. Save again to write newer edits.";
+        return StoreResult::SyncedEarlier;
+    }
+    error.clear();
+    return StoreResult::Saved;
+}
+
+StoreResult Document::save(const Destination &target, const Buffer &buffer, std::string &error,
+                           RecoveryStore &store, bool rescue) {
     error.clear();
     if (preview) {
         error = "Read-only preview. Export a selection to a new file.";
         return StoreResult::Rejected;
     }
+    Directory dir(folder(target.path));
+    if (unresolved && !rescue) {
+        if (target.path != unresolved->target.path) {
+            error = "Finish the pending save or choose a new filename for a copy.";
+            return StoreResult::Rejected;
+        }
+        return finish_publication(*this, dir, std::make_shared<Publication>(*unresolved), buffer, store, error);
+    }
     std::string text;
     bool unsupported;
     if (!buffer.serialize(text, error, &unsupported))
         return unsupported ? StoreResult::Unrepresentable : StoreResult::Rejected;
-    Directory dir(folder(target.path));
-    if (unresolved && target.path == unresolved->target.path) {
-        if (unresolved->archive) {
-            // The archive edge points at this exact successor inode. Do not
-            // restage the document or publish it before the archive barrier.
-            auto pending = std::make_shared<Publication>(*unresolved);
-            unresolved = pending;
-            const auto &original = pending->target;
-            if (!dir.valid() || !same_generation(dir.id, original.parent) || target.state != FileResult::Ok ||
-                !same_version(target.version, original.version) || target.before != original.before ||
-                !same_metadata(target.expected, original.expected)) {
-                error = "Destination changed while archiving. Save a copy.";
-                return StoreResult::InspectPending;
-            }
-            Document next;
-            next.identity = pending->written;
-            next.version = pending->staged;
-            next.parent = original.parent;
-            next.parent_info.capture(dir.fd);
-            next.saved = pending->contents;
-            if (!RecoveryStore::stage_version(original, next, path == target.path ? baseline.encoding : Encoding::Utf8,
-                                               *pending->archive)) {
-                error = profile_error("Versions", pending->archive->state, errno) + ". Retry Save or use Save as.";
-                return StoreResult::InspectPending;
-            }
-            pending->archive.reset();
-            dir.publish(pending->temporary, target.path.c_str(), pending->staged, &original.version);
-        }
-        auto result = reconcile(dir, *unresolved, error);
-        if (result == StoreResult::InspectPending) return result;
-        auto attempt = std::move(unresolved);
-        if (result == StoreResult::NotPublished) return result;
-        path = attempt->target.path;
-        parent = attempt->target.parent;
-        parent_info.capture(dir.fd);
-        identity = attempt->written;
-        version = attempt->staged;
-        saved = attempt->contents;
-        baseline = attempt->submitted;
-        recovered = false;
-        sync_pending = publication_barrier = true;
-        // Never publish a second revision as a side effect of inspection.
-        if (target.state != FileResult::Ok || !same_version(target.version, version)) {
-            if (attempt->target.state == FileResult::Ok && same_version(target.version, attempt->target.version)) {
-                result = sync_document(dir, error);
-                sync_pending = publication_barrier = result == StoreResult::SyncPending;
-                if (!sync_pending && text != saved) {
-                    error = "Earlier revision synced. Save again to write newer edits.";
-                    return StoreResult::SyncedEarlier;
-                }
-            }
-            return result;
-        }
-        error.clear();
-    }
     if (!dir.valid() || !same_generation(dir.id, target.parent) ||
         (target.path == path && !same_generation(parent, dir.id))) {
         error = "Folder changed or unavailable. Use Save as to choose a new location.";
@@ -1016,18 +996,20 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
     } else if (report_conflict(replacement_conflict(target), Phase::Destination, error)) {
         return StoreResult::Conflict;
     }
-    auto result = store_file(dir, target, text, buffer, *this, error);
-    if (result == StoreResult::Saved || result == StoreResult::SyncPending) {
-        unresolved.reset();
-        path = target.path;
-        parent = target.parent;
-        parent_info.capture(dir.fd);
-        saved = std::move(text);
-        baseline = buffer;
-        recovered = false;
-        sync_pending = result == StoreResult::SyncPending;
+    auto attempt = std::make_shared<Publication>();
+    auto result = prepare_file(dir, target, text, buffer, *attempt, error);
+    if (result != StoreResult::NotPublished) return result;
+    if (rescue) {
+        // Emergency export remains possible even when HOME is full/read-only.
+        // It can only create a new name and never consumes the pending save.
+        if (target.state != FileResult::Missing || !dir.publish(attempt->temporary, target.path.c_str(), attempt->staged)) {
+            error = "Copy not confirmed. Check the destination or choose another name.";
+            return StoreResult::Rejected;
+        }
+        return sync_document(dir, error);
     }
-    return result;
+    if (target.path == path) attempt->previous = baseline.encoding;
+    return finish_publication(*this, dir, std::move(attempt), buffer, store, error);
 }
 
 namespace {
@@ -1058,7 +1040,7 @@ unsigned long checksum(const RecoveryHeader &header, const Document &doc, const 
         for (size_t i = 0; i < length; ++i) hash = (hash ^ bytes[i]) * 1099511628211UL;
     };
     add(&header, sizeof(header));
-    if (header.magic[7] == '7') add(&owner, sizeof(owner));
+    if (header.magic[7] >= '7') add(&owner, sizeof(owner));
     add(&doc.parent, sizeof(doc.parent));
     add(doc.path.data(), doc.path.size());
     add(doc.saved.data(), doc.saved.size());
@@ -1088,13 +1070,108 @@ bool private_file(int fd) {
            !(st.st_mode & 077) && st.st_nlink == 1;
 }
 
+// R8 prefixes the ordinary R7 editor payload with an independent submission.
+// Store the exact predecessor too: Save As need not target the open file.
+struct SaveIntent {
+    unsigned long boot, name, before, contents, endings, archived, previous, encoding, preferred, converted;
+    file_version_t parent, expected, staged, folder, lease;
+    struct stat original, written;
+    char suffix[6];
+};
+
+constexpr size_t intent_limit = sizeof(SaveIntent) + 4096 + 3 * SzpontUI::max_text_bytes;
+bool valid_name(const std::string &name);
+
+bool encode_intent(std::string &payload, const Publication &p, const file_version_t &directory,
+                   const file_version_t &lease) {
+    auto prefix = folder(p.target.path) + "/.szpontedit-";
+    SaveIntent h{};
+    if (!valid_name(p.target.path) || p.temporary.size() != prefix.size() + sizeof(h.suffix) ||
+        p.temporary.compare(0, prefix.size(), prefix) || !p.boot) return false;
+    h.boot = p.boot;
+    h.name = p.target.path.size();
+    h.before = p.target.before.size();
+    h.contents = p.contents.size();
+    h.endings = p.submitted.endings.size();
+    h.archived = p.archived;
+    h.previous = unsigned(p.previous);
+    h.encoding = unsigned(p.submitted.encoding);
+    h.preferred = p.submitted.preferred;
+    h.converted = p.submitted.converted;
+    h.parent = p.target.parent;
+    h.expected = p.target.version;
+    h.staged = p.staged;
+    h.folder = directory;
+    h.lease = lease;
+    h.original = p.target.expected;
+    h.written = p.written;
+    std::memcpy(h.suffix, p.temporary.data() + prefix.size(), sizeof(h.suffix));
+    std::string bytes(reinterpret_cast<const char *>(&h), sizeof(h));
+    bytes += p.target.path;
+    bytes += p.target.before;
+    bytes += p.contents;
+    bytes += p.submitted.endings;
+    bytes += payload;
+    payload.swap(bytes);
+    return true;
+}
+
+bool decode_intent(std::string &payload, Document &doc, const file_version_t &directory,
+                   const file_version_t &lease) {
+    SaveIntent h{};
+    if (payload.size() < sizeof(h)) return false;
+    std::memcpy(&h, payload.data(), sizeof(h));
+    if (!h.boot || h.name > 4096 || h.before > SzpontUI::max_text_bytes || h.contents > SzpontUI::max_text_bytes ||
+        h.endings > h.contents || sizeof(h) + h.name + h.before + h.contents + h.endings > payload.size() ||
+        h.archived > 1 || h.converted > 1 ||
+        h.previous > 5 || h.encoding > 5 || (h.preferred != 'L' && h.preferred != 'C' && h.preferred != 'W') ||
+        !h.parent.filesystem || h.staged.filesystem != h.parent.filesystem || !S_ISREG(h.written.st_mode) ||
+        h.written.st_size != off_t(h.contents) || replacement_conflict(h.written) != Conflict::None ||
+        !same_generation(directory, h.folder) || !same_version(lease, h.lease)) return false;
+    for (char c : h.suffix)
+        if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9')) return false;
+    auto p = std::make_shared<Publication>();
+    auto &target = p->target;
+    target.path = payload.substr(sizeof(h), h.name);
+    if (!valid_name(target.path)) return false;
+    target.parent = h.parent;
+    target.version = h.expected;
+    target.expected = h.original;
+    target.state = h.expected.filesystem ? FileResult::Ok : FileResult::Missing;
+    if (target.state == FileResult::Ok) {
+        if (h.expected.filesystem != h.parent.filesystem || same_generation(h.expected, h.staged) ||
+            !S_ISREG(h.original.st_mode) || h.original.st_size != off_t(h.before) ||
+            replacement_conflict(target) != Conflict::None || !same_metadata(h.original, h.written)) return false;
+    } else if (h.before || !h.archived) return false;
+    target.before = payload.substr(sizeof(h) + h.name, h.before);
+    p->contents = payload.substr(sizeof(h) + h.name + h.before, h.contents);
+    p->temporary = folder(target.path) + "/.szpontedit-" + std::string(h.suffix, sizeof(h.suffix));
+    p->written = h.written;
+    p->staged = h.staged;
+    p->boot = h.boot;
+    p->archived = h.archived;
+    p->previous = Encoding(h.previous);
+    if (!p->submitted.decode(p->contents, Encoding(h.encoding)) || p->submitted.encoding != Encoding(h.encoding)) return false;
+    // A bare CR followed by LF is escaped on disk. Preserve the user's
+    // logical tags even where decoding alone would infer CR + CRLF.
+    p->submitted.endings = payload.substr(sizeof(h) + h.name + h.before + h.contents, h.endings);
+    p->submitted.preferred = char(h.preferred);
+    p->submitted.converted = h.converted;
+    std::string bytes, error;
+    if (!p->submitted.serialize(bytes, error) || bytes != p->contents) return false;
+    doc.unresolved = std::move(p);
+    payload.erase(0, sizeof(h) + h.name + h.before + h.contents + h.endings);
+    return true;
+}
+
 bool read_record(int fd, Recovery &item, unsigned long &sequence, const RecordOwner &owner,
-                 unsigned long &expected, bool staging) {
+                 unsigned long &expected, bool staging, const file_version_t &directory, const file_version_t &lease) {
     RecoveryHeader h{};
     if (!private_file(fd) || !read_exact(fd, reinterpret_cast<char *>(&h), sizeof(h)) ||
-        std::memcmp(h.magic, recovery_magic, 7) || h.magic[7] < (staging ? '7' : '1') || h.magic[7] > '7' || !h.sequence ||
+        std::memcmp(h.magic, recovery_magic, 7) || h.magic[7] < (staging ? '7' : '1') || h.magic[7] > '8' || !h.sequence ||
         h.path_size > 4096 || h.saved_size > SzpontUI::max_text_bytes ||
-        h.text_size > (h.magic[7] >= '3' ? 2 * SzpontUI::max_text_bytes + 3 + (h.magic[7] >= '6') : SzpontUI::max_text_bytes) ||
+        h.text_size > (h.magic[7] >= '3' ? 2 * SzpontUI::max_text_bytes + 3 + (h.magic[7] >= '6') : SzpontUI::max_text_bytes)
+                      + (h.magic[7] == '8' ? intent_limit : 0) ||
         h.sync_pending > (h.magic[7] >= '5' ? 2UL : 1UL)) return false;
     auto &doc = item.document;
     // Legacy snapshots have no trustworthy parent. Restore their text but
@@ -1109,8 +1186,10 @@ bool read_record(int fd, Recovery &item, unsigned long &sequence, const RecordOw
         !read_exact(fd, doc.saved.data(), doc.saved.size()) ||
         !read_exact(fd, payload.data(), payload.size()) || read(fd, &extra, 1) != 0 ||
         doc.path.find('\0') != std::string::npos || (!doc.path.empty() && doc.path.front() != '/') ||
-        (h.magic[7] < '4' && Utf16::has_bom(doc.saved)) || !SzpontUI::Utf8::valid(payload)) return false;
+        (h.magic[7] < '4' && Utf16::has_bom(doc.saved))) return false;
     if (h.magic[7] != '1' && checksum(h, doc, payload, owner) != expected) return false;
+    if (h.magic[7] == '8' && !decode_intent(payload, doc, directory, lease)) return false;
+    if (!SzpontUI::Utf8::valid(payload)) return false;
     Encoding original = Encoding::Utf8;
     if (h.magic[7] >= '6') {
         if (payload.empty() || payload.front() < '0' || payload.front() > '5') return false;
@@ -1272,7 +1351,6 @@ bool read_recent(int fd, std::vector<RecentEntry> &items, file_version_t &expect
     return true;
 }
 
-unsigned long boot_token();
 constexpr std::string_view intent_magic = "SZEDTXN1";
 struct ProfileIntent {
     file_version_t folder, owner, previous, staged;
@@ -2105,7 +2183,8 @@ bool RecoveryStore::stage_version(const Destination &target, const Document &suc
         prior.saved = target.before;
         VersionHeader h{SessionBase::capture(prior), SessionBase::capture(successor), time(nullptr),
                         target.path.size(), target.before.size()};
-        if (p.attempted) {
+        {
+            // Recovery can run after the archive commit but before R8 records it.
             // A different editor may already have appended another edge to
             // our published archive. Never roll that archive back.
             for (const auto &e : archive.entries) {
@@ -2116,7 +2195,7 @@ bool RecoveryStore::stage_version(const Destination &target, const Document &suc
                 p.state = RecoveryState::Ready;
                 return true;
             }
-            return false;
+            if (p.attempted) return false;
         }
         size_t count = 1;
         auto &items = archive.entries;
@@ -2362,7 +2441,9 @@ static int match_base(const Document &doc, const Document &disk) {
 void Recovery::detach() {
     disk.reset();
     detached_path = std::move(document.path);
+    auto intent = std::move(document.unresolved);
     document = Document{};
+    document.unresolved = std::move(intent);
     document.recovered = true;
 }
 
@@ -2412,7 +2493,7 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
             struct stat st{};
             unsigned long sum{};
             bool valid = known && read_record(in, candidate, sequence,
-                {directory_->id.inode, token.inode, before.inode}, sum, staging) &&
+                {directory_->id.inode, token.inode, before.inode}, sum, staging, directory_->id, token) &&
                 (staging ? sequence > newest : sequence % 2 == slot) && !fstat(in, &st) &&
                 !szpont_lversion(path.c_str(), &after) && same_version(before, after);
             // A malformed sibling is never authorization to replace or delete it.
@@ -2432,11 +2513,16 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
         // Save As can leave the previous path in the older slot. Never
         // claim that slot independently of the current session document.
         normalize_path(latest.document.path);
-        if (!newest || (requested && latest.document.path != requested->path)) {
+        const auto &intent = latest.document.unresolved;
+        const bool destination = requested && intent && intent->target.path == requested->path;
+        if (!newest || (requested && latest.document.path != requested->path && !destination)) {
             close(lease);
             continue;
         }
         int match = requested ? match_base(latest.document, *requested) : 0;
+        if (destination && live_submission(*intent) && same_generation(requested->parent, intent->target.parent) &&
+            ((same_version(requested->version, intent->staged) && requested->saved == intent->contents) ||
+             (same_version(requested->version, intent->target.version) && requested->saved == intent->target.before))) match = 2;
         // Prefer the workspace's original base over a newer snapshot of a
         // replacement that now happens to occupy the same path.
         if (session && session->matches_snapshot(latest.document)) match += 3;
@@ -2484,6 +2570,24 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
         return recovery_error(error, "session check", EAGAIN);
     }
     state_ = pending_->applied ? RecoveryState::SyncPending : RecoveryState::Unpublished;
+    if (auto intent = item.document.unresolved) {
+        Directory parent(folder(intent->target.path));
+        std::string diagnostic;
+        item.publication = SzpontEdit::reconcile(parent, *intent, diagnostic);
+        // The source of Save As and the current disk image remain independent
+        // of the submitted bytes. Only Save may adopt the successor.
+        if (requested && requested->path == intent->target.path && item.publication == StoreResult::SyncPending &&
+            same_generation(requested->parent, intent->target.parent) && same_version(requested->version, intent->staged) &&
+            requested->saved == intent->contents) {
+            item.document = *requested;
+            item.document.baseline = intent->submitted;
+            item.document.unresolved = std::move(intent);
+            item.document.recovered = item.document.sync_pending = item.document.publication_barrier = true;
+        } else if (intent->target.path != item.document.path || item.publication != StoreResult::NotPublished ||
+                   (requested && match_base(item.document, *requested) != 2)) item.detach();
+        else item.document.parent_info.capture(parent.fd);
+        return true;
+    }
     if (item.document.path.empty()) return true;
     if (session) {
         if (!requested || !requested->version.filesystem || !session->matches_snapshot(item.document) ||
@@ -2621,9 +2725,28 @@ bool RecoveryStore::reconcile(std::string &error) {
     }
 }
 
+bool RecoveryStore::current_intent() const {
+    if (!submission_ || !submission_->archived || pending_ || !sequence_ || fd_ < 0 ||
+        !directory_->valid() || !directory_->private_folder() || !private_file(fd_)) return false;
+    file_version_t lease{}, record{};
+    auto slot = sequence_ % 2;
+    return !szpont_lversion(file_.c_str(), &lease) && same_version(lease, lease_) &&
+           !szpont_lversion((file_ + (slot ? ".1" : ".0")).c_str(), &record) && same_version(record, slots_[slot]);
+}
+
+bool RecoveryStore::checkpoint(const Document &doc, const Buffer &buffer, std::string &error) {
+    if (submission_ && !same_version(doc.version, submission_->staged)) {
+        Document snapshot = doc;
+        snapshot.unresolved = submission_;
+        return publish(snapshot, buffer, error);
+    }
+    return publish(doc, buffer, error);
+}
+
 bool RecoveryStore::publish(const Document &doc, const Buffer &buffer, std::string &error) {
     error.clear();
     if (retiring_ && !remove(error)) return false;
+    submission_ = doc.unresolved;
     state_ = RecoveryState::InspectPending;
     if (!prepare(error)) return false;
     if (fd_ < 0) {
@@ -2649,12 +2772,14 @@ bool RecoveryStore::publish(const Document &doc, const Buffer &buffer, std::stri
     text.insert(text.begin(), char('0' + int(doc.baseline.encoding)));
     text += ':';
     text += buffer.text;
+    if (doc.unresolved && !encode_intent(text, *doc.unresolved, directory_->id, lease_))
+        return recovery_error(error, "save intent", EINVAL);
     RecoveryHeader h{{}, sequence_ + 1, doc.path.size(), doc.saved.size(), text.size(), doc.version,
                      id.st_dev, id.st_ino, id.st_mode, id.st_uid, id.st_gid, id.st_nlink, doc.sync_pending};
     std::memcpy(h.magic, recovery_magic, sizeof(h.magic));
     // R5 retains a mandatory sync-only retry even if the recovered buffer
     // already contains edits newer than the published snapshot.
-    h.magic[7] = '7';
+    h.magic[7] = doc.unresolved ? '8' : '7';
     if (doc.publication_barrier) h.sync_pending = 2;
     auto digest = [&](const file_version_t &record) {
         return checksum(h, doc, text, {directory_->id.inode, lease_.inode, record.inode});
@@ -3099,11 +3224,12 @@ static void discard_stage(const char *name, const ProfileWrite &profile) {
     }, false);
 }
 
-static void discard_archiving(const Publication &pending) {
+static void discard_publication(const Publication &pending) {
     Directory dir(folder(pending.target.path));
-    if (same_generation(dir.id, pending.target.parent))
-        dir.publish(pending.temporary, nullptr, pending.staged);
-    discard_stage("versions", *pending.archive);
+    std::string diagnostic;
+    if (reconcile(dir, pending, diagnostic) != StoreResult::NotPublished) return;
+    if (dir.publish(pending.temporary, nullptr, pending.staged)) fsync(dir.fd);
+    if (pending.archive) discard_stage("versions", *pending.archive);
 }
 
 namespace {
@@ -3537,7 +3663,6 @@ void FileJob::run() {
     if (discard_profile) {
         if (session) return session->stop_tracking();
         if (op == Operation::RecoverProfile || op == Operation::LoadPreferences) return;
-        if (op == Operation::Remove) return discard_archiving(*base->unresolved);
         const bool defaults = op == Operation::SavePreferences || op == Operation::ResetPreferences;
         const char *name = defaults ? "preferences" : op == Operation::ClearVersions ? "versions" : "recent";
         discard_stage(name, profile);
@@ -3847,6 +3972,12 @@ void FileJob::run() {
                 error = reason ? reason : "Cannot verify the selected file. Choose the destination again.";
                 break;
             }
+            rescue = copy || (base->unresolved && selection);
+            if (rescue && (target->state != FileResult::Missing || path == base->path ||
+                           (base->unresolved && path == base->unresolved->target.path))) {
+                error = "Choose a new filename for the independent copy.";
+                break;
+            }
             const bool inspecting = base->unresolved && path == base->unresolved->target.path;
             if (!inspecting && (copy || (base->recovered && path != base->path)) &&
                 (path == base->path || target->state != FileResult::Missing)) {
@@ -3857,6 +3988,10 @@ void FileJob::run() {
                 confirm = true;
                 break;
             }
+        }
+        if (reviewed && base->unresolved) {
+            error = "Finish the pending save or save a copy first.";
+            break;
         }
         if (reviewed) {
             // Only the worker's private baseline advances to the reviewed
@@ -3876,13 +4011,11 @@ void FileJob::run() {
                 document.publication_barrier = base->publication_barrier;
             }
         } else document = *base;
-        result = document.save(*target, buffer, error);
-        if (result == StoreResult::Saved && base->unresolved && base->unresolved->archive &&
-            path != base->unresolved->target.path) discard_archiving(*base->unresolved);
+        result = document.save(*target, buffer, error, *store, rescue);
         break;
     case Operation::Publish:
         if (base->preview) { error = "A preview cannot be a recovery snapshot."; break; }
-        store->publish(*base, buffer, error);
+        store->checkpoint(*base, buffer, error);
         recovery_state = store->state();
         break;
     case Operation::Claim: {
@@ -3896,6 +4029,7 @@ void FileJob::run() {
         // tab. Give transient failures one retry while we still own the lock.
         if (!store->remove(error) && store->state() != RecoveryState::Conflict)
             store->remove(error);
+        if (error.empty() && base && base->unresolved) discard_publication(*base->unresolved);
         recovery_state = store->state();
         break;
     }

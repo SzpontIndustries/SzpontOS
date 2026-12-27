@@ -1172,20 +1172,30 @@ public:
         }
         const bool detached = !item->snapshot->detached_path.empty();
         const bool divergent = bool(item->snapshot->disk);
+        const auto &intent = item->snapshot->document.unresolved;
         auto label = item->path.empty() ? "Untitled" : item->path;
-        label += divergent ? "\nCompare restores your edits as Local for merging."
-            : item->op == Operation::Open && item->error.empty()
-            ? "\nCancel keeps the disk version and snapshot." : "\nCancel keeps the snapshot for later.";
-        dialog_->present(divergent ? "Recover edits — disk changed" :
+        if (intent) {
+            label = intent->target.path;
+            label += item->snapshot->publication == StoreResult::SyncPending ? "\nSave retries folder sync only." :
+                     item->snapshot->publication == StoreResult::NotPublished ? "\nSave finishes the prepared revision." :
+                     "\nOutcome unknown. Save checks both files again.";
+            label += " Save as writes a separate copy.";
+        } else {
+            label += divergent ? "\nCompare restores your edits as Local for merging."
+                : item->op == Operation::Open && item->error.empty()
+                ? "\nCancel keeps the disk version and snapshot." : "\nCancel keeps the snapshot for later.";
+        }
+        dialog_->present(intent ? "Recover interrupted save?" : divergent ? "Recover edits — disk changed" :
                          detached ? "File changed — recover a copy?" : "Recover unsaved document?", label,
-            divergent ? "Compare" : detached ? "Restore copy" : "Restore", [this, item]() {
+            intent ? "Recover" : divergent ? "Compare" : detached ? "Restore copy" : "Restore", [this, item]() {
                 if (!current(*item)) return;
                 auto &snapshot = *item->snapshot;
                 const auto &disk = snapshot.disk ? *snapshot.disk : snapshot.document;
                 if (!disk.path.empty() && disk.inspect().change != DiskChange::Unchanged)
                     snapshot.detach();
                 const bool detached = !snapshot.detached_path.empty();
-                const bool separate = item->op == Operation::Claim || (detached && !document_->path.empty());
+                const bool separate = item->op == Operation::Claim ||
+                    ((detached || snapshot.document.unresolved) && snapshot.document.path.empty() && !document_->path.empty());
                 auto &target = separate ? tabs_.destination() : *this;
                 ++target.generation_;
                 target.install(std::move(snapshot.document), &snapshot.buffer, item->store);
@@ -1198,7 +1208,8 @@ public:
                     target.text_->set_cursor(item->view->line, item->view->column);
                 } else if (!detached) tabs_.restore_marks(target);
                 tabs_.checkpoint();
-                target.status(detached ? "Recovered copy. Use Save as to choose a destination." : "Recovered unsaved document — " + target.buffer_.format());
+                if (target.document_->unresolved) target.pending_notice();
+                else target.status(detached ? "Recovered copy. Use Save as to choose a destination." : "Recovered unsaved document — " + target.buffer_.format());
                 if (!detached && item->op == Operation::Open && item->start_line && !jump({item->start_line, item->start_column}))
                     status(position_error, true);
                 // Install first: Escape, failed verification and undo must all
@@ -1209,8 +1220,14 @@ public:
                 if (!current(*item)) return;
                 auto job = request(Operation::Remove);
                 job->store = item->store;
+                job->base = std::make_shared<Document>(std::move(item->snapshot->document));
                 io_.submit(std::move(job));
             });
+    }
+
+    void pending_notice() {
+        notice("Interrupted save. Save to finish or Save as for a separate copy.", false);
+        status("Pending: " + document_->unresolved->target.path + " — " + buffer_.format());
     }
 
     void check_disk() {
@@ -1695,6 +1712,7 @@ private:
         job->owner = id_;
         job->base = document_;
         if (op == Operation::Save) {
+            job->store = recovery_;
             job->entry.line = text_->line();
             job->entry.column = text_->column();
         }
@@ -2013,7 +2031,7 @@ private:
             if (!job->error.empty()) {
                 if (!error_ || status_.find("Recovery ") == 0) status(job->error, true);
                 const bool conflict = job->recovery_state == RecoveryState::Conflict;
-                if (conflict) recovery_ = std::make_shared<RecoveryStore>();
+                if (conflict && !saving_) recovery_ = std::make_shared<RecoveryStore>();
                 notice(job->recovery_state == RecoveryState::SyncPending
                     ? "Recovery copy awaiting sync. Retrying…"
                     : "Recovery unavailable. Save a copy to keep your edits.", false);
@@ -2287,7 +2305,7 @@ private:
         }
         ++generation_;
         if (!dirty()) return perform(action);
-        dialog_->present("Save changes before closing?", document_->unresolved ? "Save outcome unknown. Save again to check the destination."
+        dialog_->present("Save changes before closing?", document_->unresolved ? "Save checks the prepared revision. Discard abandons it and all newer edits."
                                                         : document_->sync_pending ? "Folder sync unconfirmed. Save again to confirm your changes."
                                                         : "Discarding will lose your unsaved changes.",
             "Save", [this, action]() { save_document(false, action); },
@@ -2359,6 +2377,7 @@ private:
 
     void compare(std::unique_ptr<Document> expected = {}) {
         if (saving_ || closing_ || modal() || document_->path.empty()) return;
+        if (document_->unresolved) return pending_notice();
         go_error_.clear();
         ++generation_;
         auto job = request(Operation::Compare);
@@ -2478,6 +2497,17 @@ private:
                     else start();
                     return;
                 }
+                if (const auto &attempt = document_->unresolved; attempt &&
+                    (attempt->submitted.text != buffer_.text || attempt->submitted.metadata() != buffer_.metadata())) {
+                    auto export_revision = [this, selected, revision, generation](bool prepared) {
+                        if (revision != revision_ || generation != generation_ || !document_->unresolved)
+                            return status("Document changed. Choose the file again.", true);
+                        save_to(selected.path, Transition::Idle, true, &selected, false, prepared);
+                    };
+                    return dialog_->present("Which revision should be copied?", "The current buffer differs from the interrupted save.",
+                        "Current", [export_revision]() { export_revision(false); },
+                        "Prepared", [export_revision]() { export_revision(true); });
+                }
                 save_to(selected.path, after, copy, &selected);
             });
         }
@@ -2550,19 +2580,19 @@ private:
             return;
         }
         if (!choose && document_->unresolved) save_to(document_->unresolved->target.path, after);
-        else if (choose || document_->path.empty()) choose_file(PickerMode::Save, after);
+        else if (choose || document_->path.empty()) choose_file(document_->unresolved ? PickerMode::Copy : PickerMode::Save, after);
         else save_to(document_->path, after);
     }
 
     void save_to(const std::string &destination, Transition after, bool copy = false,
-                 const FilePicker::SaveTarget *selection = nullptr, bool automatic = false) {
+                 const FilePicker::SaveTarget *selection = nullptr, bool automatic = false, bool prepared = false) {
         ++generation_;
         auto job = request(Operation::Save);
         if (after == Transition::Batch && !tabs_.bind_save(*job))
             return status("Save request expired. Buffer kept.", true);
         job->path = destination;
         if (selection) job->selection = *selection;
-        job->buffer = buffer_;
+        job->buffer = prepared ? document_->unresolved->submitted : buffer_;
         job->copy = copy;
         job->automatic = automatic;
         cancel_autosave();
@@ -2582,6 +2612,11 @@ private:
         auto pending = std::exchange(pending_, PendingTransition{});
         auto again = std::move(repeat_save_);
         if (job->generation != generation_ || job->base != document_) return;
+        if (job->rescue) {
+            if (dirty()) schedule_recovery();
+            if (job->result == StoreResult::Saved) return status("Independent copy saved. Original tab kept.");
+            return status(job->error, true);
+        }
         if (job->automatic && job->result != StoreResult::Saved) tabs_.autosave_result(*job, {});
         if (!job->confirm) {
             // Only a durable manual save or a fresh install can lift a failure.
@@ -2646,6 +2681,7 @@ private:
                 if (!dirty()) retire_session();
                 if (again && again->revision != job->revision && document_->dirty(again->buffer)) {
                     again->base = document_;
+                    again->store = recovery_;
                     again->path = document_->path;
                     pending_ = pending;
                     saving_ = true;
@@ -4248,18 +4284,21 @@ void EditorTabs::dispatch() {
                 auto pending = std::shared_ptr<FileJob>(std::move(job));
                 std::function<void()> copy;
                 if (pending->snapshot) {
-                    if (!pending->snapshot->document.path.empty()) pending->snapshot->detach();
                     copy = [this, pending]() {
                         auto &target = destination();
                         ++target.generation_;
                         auto &snapshot = *pending->snapshot;
+                        if (!snapshot.document.path.empty()) snapshot.detach();
                         target.install(std::move(snapshot.document), &snapshot.buffer, pending->store);
                         if (pending->view->active) restored_active_ = target.id_;
-                        target.status("Recovered copy. Use Save as to choose a destination.");
+                        if (target.document_->unresolved) target.pending_notice();
+                        else target.status("Recovered copy. Use Save as to choose a destination.");
                     };
                 }
                 auto message = pending->path + "\n" + (unavailable ? pending->error :
                     existing != tabs_.end() ? "Keep the open tab?" : "Open the current disk version?");
+                const bool interrupted = pending->snapshot && pending->snapshot->document.unresolved;
+                if (interrupted) message += "\nInterrupted save: " + pending->snapshot->document.unresolved->target.path;
                 message += "\nCancel skips this tab and keeps recovery data.";
                 window_.editor->dialog_->present(reason, message,
                     unavailable ? "Retry" : existing != tabs_.end() ? "Keep tab" : "Open current",
@@ -4272,13 +4311,13 @@ void EditorTabs::dispatch() {
                         else pending->reviewed = std::make_unique<Document>(std::move(pending->document));
                         pending->document = {};
                         io_.submit(std::make_unique<FileJob>(std::move(*pending)));
-                    }, "Restore copy", std::move(copy));
+                    }, interrupted ? "Recover save" : "Restore copy", std::move(copy));
                 continue;
             }
             skipped_views_.pop_back();
             // Only now has the approved image survived both checks. Leave
             // the snapshot on disk and its lease in offered_ until scan ends.
-            if (job->reviewed) job->snapshot.reset();
+            if (job->reviewed && job->snapshot && !job->snapshot->document.unresolved) job->snapshot.reset();
             if (existing != tabs_.end()) {
                 if (job->view->active) restored_active_ = (*existing)->id_;
                 continue;
@@ -4363,11 +4402,6 @@ void EditorTabs::approve(Editor &editor) {
 }
 
 void EditorTabs::closed(Editor &editor) {
-    if (editor.document_->unresolved && editor.document_->unresolved->archive) {
-        auto cleanup = editor.request(Operation::Remove);
-        cleanup->discard_profile = true;
-        io_.submit(std::move(cleanup));
-    }
     const bool remember = !committing_ && !editor.document_->path.empty();
     if (remember) {
         constexpr size_t limit = 16;
