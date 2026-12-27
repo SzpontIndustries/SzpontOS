@@ -102,6 +102,9 @@ main(int argc, char *argv[])
 	initcharset();
 	state = 0;
 	if (setjmp(main_handler.loc)) {
+		if (exception == EXINT)
+			exitstatus = 128 + SIGINT;
+		sh_command_end(exitstatus);
 		if (state == 0 || iflag == 0 || ! rootshell ||
 		    exception == EXEXIT)
 			exitshell(exitstatus);
@@ -229,6 +232,7 @@ cmdloop(int top)
 			showjobs(1, SHOWJOBS_DEFAULT);
 			chkmail(0);
 			flushout(&output);
+			sh_prompt_begin();
 		}
 		n = parsecmd(inter);
 		if (inter)
@@ -246,8 +250,12 @@ cmdloop(int top)
 		} else if (n != NULL && nflag == 0) {
 			job_warning = (job_warning == 2) ? 1 : 0;
 			numeof = 0;
+			if (inter)
+				sh_command_begin();
 			evaltree(n, 0);
 		}
+		if (inter)
+			sh_submission_finish(exitstatus);
 		popstackmark(&smark);
 		setstackmark(&smark);
 		if (evalskip != 0) {
@@ -369,8 +377,12 @@ exitcmd(int argc, char **argv)
 {
 	if (stoppedjobs())
 		return 0;
-	if (argc > 1)
-		exitshell(number(argv[1]));
-	else
+	if (argc > 1) {
+		int status = number(argv[1]);
+		sh_command_end(status);
+		exitshell(status);
+	} else {
+		sh_command_end(oexitstatus);
 		exitshell_savedstatus();
+	}
 }

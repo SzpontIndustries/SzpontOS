@@ -1198,6 +1198,7 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
     TermCoord sel_a = sel.anchor, sel_b = sel.end;
     if (sel_b < sel_a) std::swap(sel_a, sel_b);
     const int first_abs = sess.visible_first_line();
+    const auto *command = sess.selected_command();
     const auto *index = search_open_ && state_.search && !state_.search_pending && !sess.frame_
         ? &*state_.search : nullptr;
     size_t mi = 0;
@@ -1264,6 +1265,12 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
             Color bg = Color::from_argb(sess.resolve_color(cell.bg));
             if (cell.attrs & AttrReverse) std::swap(fg, bg);
             if (cell.bg != DEFAULT_BG_COLOR || (cell.attrs & AttrReverse)) painter.fill_rect(cr, bg);
+
+            if (command) {
+                TermCoord here{abs_line + sess.screen_.command_origin, c};
+                if (!(here < command->points[0]) && here < command->points[2])
+                    painter.fill_rect(cr, pal.accent.with_opacity(0.18f));
+            }
 
             if (sel.active) {
                 TermCoord here{abs_line, c};
@@ -1629,6 +1636,22 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     }
     // Terminal UI shortcuts
     if (ctrl && shift) {
+        if (!alt && !sess.alt_screen() && (sym == XK_Up || sym == XK_Down)) {
+            event.accept();
+            auto status = sess.navigate_command(sym == XK_Up);
+            if (status) show_toast("Exit " + std::to_string(*status) + " · Ctrl+Shift+O: copy output");
+            else show_toast(sym == XK_Up ? "No previous command" : "End of command history");
+            return;
+        }
+        if (!alt && !sess.alt_screen() && (sym == XK_O || sym == XK_o)) {
+            event.accept();
+            auto text = sess.command_output();
+            if (!text) return show_toast("Command output unavailable or too large");
+            if (text->empty()) return show_toast("Command produced no output");
+            bool copied = X11Backend::instance().copy_text(window()->backend_handle(), *text,
+                                                           X11Backend::Channel::Clipboard);
+            return show_toast(copied ? "Command output copied" : "Copy failed");
+        }
         if (!alt && (sym == XK_S || sym == XK_s || sym == XK_H || sym == XK_h)) {
             event.accept();
             export_text(sym == XK_S || sym == XK_s ? TerminalSession::ExportRange::Selection

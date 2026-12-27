@@ -601,6 +601,60 @@ term_write(const void *buf, size_t n)
 
 #define term_literal(s) term_write(s, sizeof(s) - 1)
 
+/* Only the outer command loop arms the editor. PS2, redraws and reads
+ * performed by builtins must not open new command ranges. */
+static enum { MARK_OFF, MARK_PROMPT, MARK_INPUT, MARK_RUNNING } mark;
+
+static int
+marker_tty(void)
+{
+	return rootshell && getpid() == rootpid && isatty(STDIN_FILENO) &&
+	    isatty(STDOUT_FILENO) && isatty(STDERR_FILENO);
+}
+
+void
+sh_prompt_begin(void)
+{
+	/* A bracketed paste can supply several top-level parser lists in
+	 * one editor submission, with no intervening prompt. */
+	if (parselleft > 0)
+		return;
+	const char *program = lookupvar("TERM_PROGRAM");
+	const char *term = lookupvar("TERM");
+	mark = program && !strcmp(program, "Szponterm") && sflag && !minusc &&
+	    term && !strcmp(term, "xterm-256color") && parsefile->fd == 0 &&
+	    marker_tty() ? MARK_PROMPT : MARK_OFF;
+}
+
+void
+sh_command_begin(void)
+{
+	if (mark == MARK_INPUT && marker_tty()) {
+		mark = MARK_RUNNING;
+		term_literal("\033]133;C\a");
+	}
+}
+
+void
+sh_submission_finish(int status)
+{
+	if (mark == MARK_RUNNING && parselleft <= 0)
+		sh_command_end(status);
+}
+
+void
+sh_command_end(int status)
+{
+	int previous = mark;
+	mark = MARK_OFF;
+	if (previous < MARK_INPUT || !marker_tty())
+		return;
+	flushall();
+	char seq[24];
+	int len = snprintf(seq, sizeof(seq), "\033]133;D;%d\a", status & 255);
+	term_write(seq, len);
+}
+
 static int
 regional(wchar_t c)
 {
@@ -1054,7 +1108,13 @@ redraw(struct display *d, const struct editbuf *b)
 	d->resized = 0;
 	term_literal("\r");
 	term_literal("\033[J");
+	if (mark == MARK_PROMPT)
+		term_literal("\033]133;A\a");
 	layout_text(&l, prompt, plen, 1);
+	if (mark == MARK_PROMPT) {
+		emit(&l, "\033]133;B\a", sizeof("\033]133;B\a") - 1);
+		mark = MARK_INPUT;
+	}
 	layout_text(&l, b->data, b->len, 0);
 	if (s->step) {
 		const char *preview = s->match < 0 ? "[no match]" : s_history[s->match];
@@ -1694,6 +1754,8 @@ interactive_readline(int fd)
 		term_literal("\033[?2004h");
 	update_size(fd, &d);
 	d.resized = 0; /* No saved origin before the first draw. */
+	if (mark == MARK_PROMPT)
+		term_literal("\033]133;L\a"); /* Preserve output without a final LF. */
 	redraw(&d, &line);
 	while (!int_pending()) {
 		/* No SIGWINCH handler override: respect traps and detect resizes
@@ -1816,6 +1878,8 @@ interactive_readline(int fd)
 			break;
 		case 12:
 			term_literal("\033[2J\033[H");
+			if (mark == MARK_INPUT)
+				mark = MARK_PROMPT;
 			d.cursor_row = 0;
 			break;
 		case 31: case 30: /* Ctrl-_ undo, Ctrl-^ redo */

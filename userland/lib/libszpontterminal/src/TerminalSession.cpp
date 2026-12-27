@@ -410,6 +410,7 @@ bool TerminalSession::begin_spawn(int cols, int rows, const std::string &shell_p
         // setlocale(LC_ALL, "") validates every category. A stale override
         // can either select ASCII or invalidate the whole tab's UTF-8 profile.
         if (setenv("TERM", "xterm-256color", 1) || setenv("COLORTERM", "truecolor", 1) ||
+            setenv("TERM_PROGRAM", "Szponterm", 1) ||
             (exec_args.empty() && !shell_path.empty() && setenv("SHELL", shell, 1)) ||
             export_session_settings(&region) || unsetenv("LC_ALL") || unsetenv("LC_CTYPE") ||
             unsetenv("LC_NUMERIC") || unsetenv("LC_TIME") || unsetenv("LC_COLLATE") ||
@@ -873,6 +874,7 @@ void TerminalSession::enqueue_input(std::string_view data, bool bracketed, bool 
     if (bracketed) pending_input_.append(end);
     flush_input();
     if (reply) return; // Device reports must not scroll the user's viewport.
+    screen_.selected_command = 0;
     screen_.view_anchor = {-1, 0};
     if (screen_.offset != 0) {
         screen_.offset = 0;
@@ -1035,6 +1037,14 @@ void TerminalSession::reflow(int cols, int rows) {
     int required = std::max(history + 1, history + std::max(cursor.y + cursor.reflow_delta,
                                                           saved.y + saved.reflow_delta) + 1);
     required = std::max(required, view.line + 1);
+    // Markers are ordered, so map them in the same pass as the cells.
+    for (auto &cmd : s.commands) {
+        for (int i = 0; i < cmd.count; ++i) cmd.points[i].line -= s.command_origin;
+        required = std::max(required, cmd.points[cmd.count - 1].line + 1);
+    }
+    s.command_origin = 0;
+    auto command = s.commands.begin();
+    int point = 0;
     if (selection.active) required = std::max(required, std::max(selection.anchor.line, selection.end.line) + 1);
     // Consume spare blank rows before pushing useful content into history.
     while (stop > required && stop > history && !line_at(stop - 1).extent() &&
@@ -1094,6 +1104,14 @@ void TerminalSession::reflow(int cols, int rows) {
         };
         place(cursor, s.cursor);
         place(saved, s.saved);
+        while (command != s.commands.end() && command->points[point].line == line) {
+            auto &p = command->points[point];
+            p = positions[std::min(p.col, length)];
+            if (++point == command->count) {
+                ++command;
+                point = 0;
+            }
+        }
         auto map = [&](TermCoord from, bool start = false) {
             if (from.col >= length && start) return positions[length];
             return positions[std::clamp(from.col, 0, std::max(0, length - 1))];
@@ -1124,6 +1142,7 @@ void TerminalSession::reflow(int cols, int rows) {
         s.offset = std::max(0, scrollback_count() - s.view_anchor.line);
     }
     s.selection.drop_front(dropped);
+    drop_command_rows(dropped);
     if (s.search_anchor.line >= 0) s.search_anchor.line -= dropped;
 }
 
@@ -1132,6 +1151,8 @@ void TerminalSession::clear_scrollback_and_screen() {
     ++text_revision_;
     ++history_epoch_;
     screen_.search_anchor = {-1, 0};
+    screen_.commands.clear();
+    screen_.selected_command = 0;
     if (!alt_screen_) scrollback_.clear();
     screen_.offset = 0;
     screen_.view_anchor = {-1, 0};
@@ -1164,6 +1185,7 @@ void TerminalSession::trim_history(int limit) {
     int excess = static_cast<int>(scrollback_.size()) - limit;
     if (excess <= 0) return;
     dropped_rows_ += excess;
+    drop_command_rows(excess);
     scrollback_.erase(scrollback_.begin(), scrollback_.begin() + excess);
     auto &main = alt_screen_ ? inactive_ : screen_;
     if (main.search_anchor.line >= 0) main.search_anchor.line -= excess;
@@ -1182,13 +1204,15 @@ void TerminalSession::scroll_by(int delta) {
 }
 
 void TerminalSession::scroll_to(int offset) {
+    bool deselected = screen_.selected_command != 0;
+    screen_.selected_command = 0;
     if (alt_screen_) {
         screen_.offset = 0;
         return;
     }
     int clamped = std::clamp(offset, 0, scrollback_count());
     screen_.view_anchor = {clamped ? scrollback_count() - clamped : -1, 0};
-    if (clamped == screen_.offset) return;
+    if (clamped == screen_.offset && !deselected) return;
     screen_.offset = clamped;
     if (on_dirty) on_dirty();
 }
@@ -1251,16 +1275,31 @@ void TerminalSession::push_scrollback(const Row &row) {
 
 // Full-screen scrolling into history preserves unified coordinates. Region
 // edits instead move the anchored graphic within a bounded row or column range.
-void TerminalSession::shift_search_anchor(int top, int delta, bool columns) {
-    auto &anchor = screen_.search_anchor;
+void TerminalSession::shift_anchors(int top, int delta, bool columns) {
     const int history = scrollback_count();
-    if (columns && anchor.line != history + screen_.cursor.y) return;
-    int &position = columns ? anchor.col : anchor.line;
     if (!columns) top += history;
     const int bottom = columns ? cols_ - 1 : history + screen_.bottom;
-    if (position < top || position > bottom) return;
-    position += delta;
-    if (position < top || position > bottom) anchor = {-1, 0};
+    auto shift = [&](TermCoord &anchor, int origin) {
+        if (columns && anchor.line != origin + history + screen_.cursor.y) return true;
+        int &position = columns ? anchor.col : anchor.line;
+        int offset = columns ? 0 : origin;
+        if (position < top + offset || position > bottom + offset) return true;
+        position += delta;
+        return position >= top + offset && position <= bottom + offset;
+    };
+    if (!shift(screen_.search_anchor, 0)) screen_.search_anchor = {-1, 0};
+    auto &commands = screen_.commands;
+    // Skip immutable scrollback and discard a range if a boundary was lost.
+    int first = screen_.command_origin + (columns ? history + screen_.cursor.y : top);
+    auto start = std::lower_bound(commands.begin(), commands.end(), first,
+        [](const Command &cmd, int line) { return cmd.points[cmd.count - 1].line < line; });
+    auto keep = start;
+    for (auto it = start; it != commands.end(); ++it) {
+        int i = 0;
+        while (i < it->count && shift(it->points[i], screen_.command_origin)) ++i;
+        if (i == it->count) *keep++ = *it;
+    }
+    commands.erase(keep, commands.end());
 }
 
 void TerminalSession::scroll_up(int count) {
@@ -1268,7 +1307,7 @@ void TerminalSession::scroll_up(int count) {
     if (!alt_screen_ && screen_.top == 0 && screen_.bottom == rows_ - 1)
         for (int i = 0; i < n; ++i) push_scrollback(screen_.grid[i]);
     else {
-        shift_search_anchor(screen_.top, -n);
+        shift_anchors(screen_.top, -n);
         break_before(screen_.top);
     }
     std::rotate(screen_.grid.begin() + screen_.top, screen_.grid.begin() + screen_.top + n,
@@ -1278,7 +1317,7 @@ void TerminalSession::scroll_up(int count) {
 
 void TerminalSession::scroll_down(int count) {
     int n = std::min(count, screen_.bottom - screen_.top + 1);
-    shift_search_anchor(screen_.top, n);
+    shift_anchors(screen_.top, n);
     auto end = screen_.grid.begin() + screen_.bottom + 1;
     std::rotate(screen_.grid.begin() + screen_.top, end - n, end);
     screen_.grid[screen_.bottom].wrapped = false;
@@ -1288,7 +1327,7 @@ void TerminalSession::scroll_down(int count) {
 void TerminalSession::insert_lines(int count) {
     if (screen_.cursor.y < screen_.top || screen_.cursor.y > screen_.bottom) return;
     int n = std::min(count, screen_.bottom - screen_.cursor.y + 1);
-    shift_search_anchor(screen_.cursor.y, n);
+    shift_anchors(screen_.cursor.y, n);
     auto end = screen_.grid.begin() + screen_.bottom + 1;
     std::rotate(screen_.grid.begin() + screen_.cursor.y, end - n, end);
     screen_.grid[screen_.bottom].wrapped = false;
@@ -1299,7 +1338,7 @@ void TerminalSession::insert_lines(int count) {
 void TerminalSession::delete_lines(int count) {
     if (screen_.cursor.y < screen_.top || screen_.cursor.y > screen_.bottom) return;
     int n = std::min(count, screen_.bottom - screen_.cursor.y + 1);
-    shift_search_anchor(screen_.cursor.y, -n);
+    shift_anchors(screen_.cursor.y, -n);
     break_before(screen_.cursor.y);
     std::rotate(screen_.grid.begin() + screen_.cursor.y, screen_.grid.begin() + screen_.cursor.y + n,
                 screen_.grid.begin() + screen_.bottom + 1);
@@ -1311,7 +1350,7 @@ void TerminalSession::insert_chars(int count) {
     if (count <= 0) count = 1;
     if (screen_.cursor.y < 0 || screen_.cursor.y >= rows_ || screen_.cursor.x < 0 || screen_.cursor.x >= cols_) return;
     count = std::min(count, cols_ - screen_.cursor.x);
-    shift_search_anchor(screen_.cursor.x, count, true);
+    shift_anchors(screen_.cursor.x, count, true);
     auto &row = screen_.grid[screen_.cursor.y].cells;
     screen_.grid[screen_.cursor.y].wrapped = false;
     Cell blank{' ', screen_.cursor.fg, screen_.cursor.bg};
@@ -1325,7 +1364,7 @@ void TerminalSession::delete_chars(int count) {
     if (count <= 0) count = 1;
     if (screen_.cursor.y < 0 || screen_.cursor.y >= rows_ || screen_.cursor.x < 0 || screen_.cursor.x >= cols_) return;
     count = std::min(count, cols_ - screen_.cursor.x);
-    shift_search_anchor(screen_.cursor.x, -count, true);
+    shift_anchors(screen_.cursor.x, -count, true);
     auto &row = screen_.grid[screen_.cursor.y].cells;
     Cell blank{' ', screen_.cursor.fg, screen_.cursor.bg};
     split_at(row, screen_.cursor.x, blank);
@@ -1602,6 +1641,13 @@ void TerminalSession::handle_csi(char final_char) {
             for (int r = 0; r < screen_.cursor.y; ++r) clear_line(r, 0, cols_, false);
             clear_line(screen_.cursor.y, 0, screen_.cursor.x + 1, false);
         } else if (mode == 2) {
+            auto &commands = screen_.commands;
+            const int first = screen_.command_origin + scrollback_count();
+            while (!commands.empty()) {
+                const auto &cmd = commands.back();
+                if (cmd.count == 4 && !(TermCoord{first, 0} < cmd.points[3])) break;
+                commands.pop_back();
+            }
             clear_all(false);
         } else if (mode == 3 && !alt_screen_) {
             trim_history(0);
@@ -1760,9 +1806,114 @@ void TerminalSession::put_graphic(Cell graphic, bool widening) {
     }
 }
 
+void TerminalSession::drop_command_rows(int count) {
+    auto &s = alt_screen_ ? inactive_ : screen_;
+    s.command_origin += count;
+    while (!s.commands.empty() && s.commands.front().points[0].line < s.command_origin)
+        s.commands.pop_front();
+    if (s.command_origin < (1 << 28)) return;
+    for (auto &cmd : s.commands)
+        for (int i = 0; i < cmd.count; ++i) cmd.points[i].line -= s.command_origin;
+    s.command_origin = 0;
+}
+
+void TerminalSession::command_marker(std::string_view marker) {
+    auto &s = screen_;
+    auto &c = s.cursor;
+    if (marker == "L") { // Fresh line, without adding a blank line after normal output.
+        if (c.x || c.wrap_pending) {
+            c.x = 0;
+            index_line();
+        }
+        return;
+    }
+    TermCoord here{s.command_origin + scrollback_count() + c.y + c.reflow_delta,
+                   c.x + int(c.wrap_pending)};
+    auto &commands = s.commands;
+    if (marker == "A") {
+        // A new prompt cancels incomplete input or a command missing its D.
+        while (!commands.empty() && (commands.back().count != 4 || here < commands.back().points[3]))
+            commands.pop_back();
+        if (commands.size() == 4096) commands.pop_front(); // Bound even zero-length ranges.
+        auto &cmd = commands.emplace_back();
+        cmd.id = ++s.next_command;
+        cmd.points[cmd.count++] = here;
+        return;
+    }
+    if (commands.empty()) return;
+    auto &cmd = commands.back();
+    if (here < cmd.points[cmd.count - 1]) return;
+    if (marker == "B" && cmd.count == 1) cmd.points[cmd.count++] = here;
+    else if (marker == "C" && cmd.count == 2) cmd.points[cmd.count++] = here;
+    else if (marker.substr(0, 2) == "D;" && (cmd.count == 2 || cmd.count == 3)) {
+        int status = osc_number(marker.substr(2));
+        if (status < 0 || status > 255) return;
+        // Ctrl+C or a parse error can finish input without executing it.
+        if (cmd.count == 2) cmd.points[cmd.count++] = here;
+        cmd.points[cmd.count++] = here;
+        cmd.status = status;
+    }
+}
+
+const TerminalSession::Command *TerminalSession::selected_command() const {
+    if (!screen_.selected_command || alt_screen_ || frame_) return nullptr;
+    for (const auto &cmd : screen_.commands)
+        if (cmd.id == screen_.selected_command) return &cmd;
+    return nullptr;
+}
+
+std::optional<int> TerminalSession::navigate_command(bool previous) {
+    if (alt_screen_ || frame_) return std::nullopt;
+    auto &s = screen_;
+    const auto *current = selected_command();
+    const Command *target = nullptr;
+    int first = visible_first_line() + s.command_origin;
+    for (const auto &cmd : s.commands) {
+        if (cmd.count != 4) continue;
+        if (previous) {
+            if (current ? cmd.id >= current->id : s.offset && cmd.points[0].line >= first) break;
+            target = &cmd;
+        } else if (current ? cmd.id > current->id : s.offset && cmd.points[0].line > first) {
+            target = &cmd;
+            break;
+        }
+    }
+    if (!target) {
+        if (!previous) scroll_to(0);
+        return std::nullopt;
+    }
+    const auto id = target->id;
+    const int status = target->status;
+    scroll_to(scrollback_count() + s.command_origin - target->points[0].line);
+    s.selected_command = id;
+    if (on_dirty) on_dirty();
+    return status;
+}
+
+std::optional<std::string> TerminalSession::command_output() const {
+    if (alt_screen_ || frame_) return std::nullopt;
+    const Command *cmd = selected_command();
+    if (!cmd && screen_.selected_command) return std::nullopt;
+    if (!cmd) {
+        for (auto it = screen_.commands.rbegin(); it != screen_.commands.rend(); ++it)
+            if (it->count == 4) { cmd = &*it; break; }
+    }
+    if (!cmd) return std::nullopt;
+    auto a = cmd->points[2], b = cmd->points[3];
+    if (a == b) return std::string{};
+    a.line -= screen_.command_origin;
+    b.line -= screen_.command_origin;
+    --b.col; // -1 includes the previous hard newline, not the next prompt.
+    return extract_range(a, b, SzpontUI::max_text_bytes);
+}
+
 void TerminalSession::handle_osc(bool bell) {
     std::string_view fields = string_buf_;
     int command = osc_number(take_field(fields, ';'));
+    if (command == 133) {
+        if (!alt_screen_) command_marker(fields);
+        return;
+    }
     if (command == 0 || command == 2) {
         if (!fields.empty() && string_buf_.size() <= 255 && SzpontUI::Utf8::valid(fields)) {
             title_.assign(fields);
@@ -1996,7 +2147,7 @@ std::optional<std::string> TerminalSession::extract_range(TermCoord a, TermCoord
         const auto *row = row_at(line);
         if (!row) continue;
         int c0 = (line == a.line) ? std::clamp(a.col, 0, static_cast<int>(row->size())) : 0;
-        int c1 = (line == b.line) ? std::clamp(b.col, 0, static_cast<int>(row->size()) - 1)
+        int c1 = (line == b.line) ? std::clamp(b.col, -1, static_cast<int>(row->size()) - 1)
                                   : static_cast<int>(row->size()) - 1;
         const auto &source = line_at(line);
         if (c0 <= c1 && !(*row)[c0].width) --c0;

@@ -117,6 +117,8 @@ public:
     void set_scrollback_limit(int limit);
     void scroll_by(int delta);
     void scroll_to(int offset);
+    std::optional<int> navigate_command(bool previous); // Exit status at destination.
+    std::optional<std::string> command_output() const;
 
     int master_fd() const { return master_fd_; }
     pid_t child_pid() const { return child_pid_; }
@@ -225,7 +227,7 @@ private:
     void trim_history(int limit);
     void push_scrollback(const Row &row);
     void scroll_up(int count);
-    void shift_search_anchor(int top, int delta, bool columns = false);
+    void shift_anchors(int top, int delta, bool columns = false);
     void scroll_down(int count);
     void insert_lines(int count);
     void delete_lines(int count);
@@ -241,6 +243,15 @@ private:
     void tabulate(int count, bool reverse = false);
     void handle_sgr();
     void handle_osc(bool bell);
+    void command_marker(std::string_view marker);
+    struct Command {
+        // Half-open boundaries A (prompt), B (input), C (output), D (end).
+        std::array<TermCoord, 4> points{};
+        int count{}, status{};
+        uint64_t id{};
+    };
+    const Command *selected_command() const;
+    void drop_command_rows(int count);
     // DEC 2026 retains only the viewport. Parsing, history eviction and
     // device reports continue against the live screens and palette.
     struct Frame {
@@ -327,6 +338,9 @@ private:
         int offset{};
         TermCoord view_anchor{-1, 0};
         TermCoord search_anchor{-1, 0};
+        std::deque<Command> commands;
+        int command_origin{}; // Lazy front eviction, rebased during reflow.
+        uint64_t next_command{}, selected_command{};
         Cell last_graphic{};
         ClusterState cluster{};
         bool at_margin{}; // Last print reached the edge with DECAWM disabled.
