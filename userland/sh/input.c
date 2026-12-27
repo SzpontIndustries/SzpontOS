@@ -812,7 +812,7 @@ forget_edits(struct editbuf *b)
 
 /* Secure the inverse before changing the line or dropping the redo tail. */
 static int
-record_edit(struct editbuf *b, int start, int removed, const char *text, int n,
+record_edit(struct editbuf *b, int start, const char *old, int removed, const char *text, int n,
     enum edit_kind kind, int after)
 {
 	if (!b->log && !(b->log = calloc(1, sizeof(*b->log))))
@@ -826,7 +826,7 @@ record_edit(struct editbuf *b, int start, int removed, const char *text, int n,
 			s = last;
 	}
 	int capacity = s->text.capacity;
-	if (removed && !insert_text(&s->removed, b->data + start, removed))
+	if (removed && !insert_text(&s->removed, old, removed))
 		return 0;
 	if (n && !insert_text(&s->text, text, n)) {
 		free(next.removed.data);
@@ -860,7 +860,7 @@ edit_replace(struct editbuf *b, int start, int removed, const char *text, int n,
     enum edit_kind kind)
 {
 	if (!reserve(b, b->len - removed + n) ||
-	    !record_edit(b, start, removed, text, n, kind, start + n))
+	    !record_edit(b, start, b->data + start, removed, text, n, kind, start + n))
 		return 0;
 	if (removed)
 		erase_range(b, start, start + removed);
@@ -940,7 +940,7 @@ delete_range(struct editbuf *b, int start, int end, struct kill_ring *ring,
 	}
 	int keep = cut && consecutive ? cut->len : 0;
 	if ((cut && !reserve(cut, keep + n)) ||
-	    !record_edit(b, start, n, NULL, 0, EDIT_SPLICE, start))
+	    !record_edit(b, start, b->data + start, n, NULL, 0, EDIT_SPLICE, start))
 		return 0;
 	if (cut) {
 		cut->len = keep;
@@ -1039,11 +1039,11 @@ enum { KEY_DELETE = 256, KEY_WORD_BACK, KEY_WORD_FORWARD, KEY_KILL_WORD,
 
 struct completion {
 	char *word;
-	char quote, braced;
+	char quote, braced, close_brace, common;
 	enum completion_kind kind;
 	char **names;
 	size_t count, capacity, selected, prefix;
-	int start, inserted, widest;
+	int start, inserted, widest, suffix, replaced;
 };
 
 /* Explicit breaks cancel delayed wrap after the entire graphic. */
@@ -1161,7 +1161,7 @@ completion_grid(const struct display *d)
 {
 	const struct completion *c = &d->menu;
 	struct menu_grid g = { .columns = 1, .page = 1 };
-	if (!c->count || d->rows < 2)
+	if (!c->count || c->common || d->rows < 2)
 		return g;
 	g.stride = c->widest + 3; /* marker, space, name, gutter */
 	if (g.stride > d->cols)
@@ -1304,7 +1304,7 @@ completion_context(struct completion *c, const struct editbuf *b)
 {
 	const char *s = b->data;
 	int start = 0, n = 0, redirect = 0, assignment = 0;
-	int varlen = 0;
+	int varlen = 0, declaration = 0;
 	enum completion_kind kind = PROGRAM;
 	char q = 0;
 	for (int i = 0; i < b->pos; i++) {
@@ -1329,6 +1329,7 @@ completion_context(struct completion *c, const struct editbuf *b)
 			if (i == b->pos)
 				return 0;
 			kind = PROGRAM;
+			declaration = 0;
 			redirect = 0;
 			start = i + 1;
 			continue;
@@ -1340,6 +1341,8 @@ completion_context(struct completion *c, const struct editbuf *b)
 				    !(redir && i == start + 1 && is_digit(s[start]))) {
 					kind = !varlen && (!strcmp(c->word, "cd") || !strcmp(c->word, "chdir")) ?
 					    DIRECTORY : ARGUMENT;
+					declaration = !varlen && (!strcmp(c->word, "export") ||
+					    !strcmp(c->word, "readonly") || !strcmp(c->word, "local"));
 				}
 				redirect = 0;
 			}
@@ -1353,6 +1356,7 @@ completion_context(struct completion *c, const struct editbuf *b)
 				}
 			} else if (ch != ' ' && ch != '\t') {
 				kind = PROGRAM;
+				declaration = 0;
 				redirect = 0;
 			}
 			start = i + 1;
@@ -1363,14 +1367,32 @@ completion_context(struct completion *c, const struct editbuf *b)
 			 * a leading simple reference can supply the directory. */
 			int braced = i + 1 < b->pos && s[i + 1] == '{';
 			int first = i + 1 + braced, end = first;
+			if (!braced && end < b->pos && s[end] == '$') {
+				/* $$ is one special parameter, never a new name prefix. */
+				varlen = -1;
+				i++;
+				continue;
+			}
 			if (end < b->pos && is_name(s[end])) {
 				while (end < b->pos && is_in_name(s[end])) end++;
 			}
 			if (end == b->pos) {
-				memcpy(c->word, s + first, end - first);
-				c->word[end - first] = '\0';
+				if (first == end && end < b->len && (is_special(s[end]) ||
+				    (!braced && (s[end] == '{' || s[end] == '('))))
+					return 0;
+				/* Keep the right half of a name as a matching constraint.
+				 * Save bytes, not a pointer into the resizable edit buffer. */
+				int right = end;
+				while (right < b->len && is_in_name(s[right])) right++;
+				if (right > end && next_cluster(s, right - 1, b->len) != right)
+					return 0;
+				c->suffix = right - end;
+				memcpy(c->word, s + first, right - first);
+				c->word[right - first] = '\0';
 				c->kind = VARIABLE;
 				c->braced = braced;
+				c->close_brace = braced && (right == b->len ||
+				    !strchr("}:-+=?%#", s[right]));
 				c->quote = q;
 				return redirect != 2;
 			}
@@ -1383,7 +1405,7 @@ completion_context(struct completion *c, const struct editbuf *b)
 			}
 			varlen = -1;
 		} else if (!q && ch == '=' && !assignment && !redirect &&
-		    kind == PROGRAM && i > start && is_name(s[start])) {
+		    (kind == PROGRAM || declaration) && i > start && is_name(s[start])) {
 			int j = start + 1;
 			while (j < i && is_in_name(s[j])) j++;
 			if (j == i) {
@@ -1455,7 +1477,8 @@ variable_candidate(const char *name, int len, void *arg)
 	struct completion *c = arg;
 	if (int_pending())
 		return 0;
-	if ((size_t)len < c->prefix || memcmp(name, c->word, c->prefix))
+	if ((size_t)len < c->prefix + c->suffix || memcmp(name, c->word, c->prefix) ||
+	    memcmp(name + len - c->suffix, c->word + c->prefix, c->suffix))
 		return 1;
 	return add_candidate(c, name, len, 0);
 }
@@ -1551,8 +1574,47 @@ sort_candidates(struct completion *c)
 }
 
 static int
+insert_variable(struct editbuf *b, struct completion *c)
+{
+	/* Shell identifiers are ASCII. Compare only the missing middle, so
+	 * $P|TH can become $PATH without swallowing the original TH. */
+	char *middle = c->names[c->selected] + c->prefix;
+	size_t n = strlen(middle) - c->suffix;
+	if (c->common) {
+		for (size_t i = 1; i < c->count && n; i++) {
+			const char *other = c->names[i] + c->prefix;
+			size_t limit = strlen(other) - c->suffix, j = 0;
+			while (j < n && j < limit && middle[j] == other[j]) j++;
+			n = j;
+		}
+	}
+	int close = !c->common && c->close_brace;
+	if (n + close > (size_t)(SH_INPUT_LIMIT - b->len) || !reserve(b, b->len + n + close))
+		return 0;
+	if (close) {
+		/* The brace goes after the suffix. Preview this as one splice
+		 * so cancellation and undo restore the original cursor and name. */
+		c->replaced = c->suffix;
+		erase_range(b, c->start, c->start + c->replaced);
+		n += c->suffix;
+	}
+	insert_text(b, middle, n);
+	if (close)
+		insert_text(b, "}", 1);
+	c->inserted = n + close;
+	if (!c->common && !close) {
+		b->pos += c->suffix;
+		if (c->braced && b->data[b->pos] == '}') b->pos++;
+	}
+	align_cursor(b);
+	return 1;
+}
+
+static int
 insert_completion(struct editbuf *b, struct completion *c)
 {
+	if (c->kind == VARIABLE)
+		return insert_variable(b, c);
 	const char *candidate = c->names[c->selected];
 	const char *name = candidate + c->prefix;
 	size_t len = strlen(name);
@@ -1584,11 +1646,6 @@ insert_completion(struct editbuf *b, struct completion *c)
 			text[n++] = ch;
 		}
 	}
-	/* Include the closing brace in overlap matching (e.g. ${HO|ME}). */
-	if (c->braced) {
-		boundary[n] = 1;
-		text[n++] = '}';
-	}
 	/* A suffix of the completion may already be present to the right of
 	 * the cursor (e.g. "rap|.txt" or "dir|/file"). Leave it in place. */
 	const char *tail = b->data + b->pos;
@@ -1602,7 +1659,7 @@ insert_completion(struct editbuf *b, struct completion *c)
 				overlap = pos;
 		}
 	}
-	if (c->kind != VARIABLE && (!len || name[len - 1] != '/') && b->pos == b->len) {
+	if ((!len || name[len - 1] != '/') && b->pos == b->len) {
 		if (q)
 			text[n++] = q;
 		text[n++] = ' ';
@@ -1617,12 +1674,16 @@ insert_completion(struct editbuf *b, struct completion *c)
 	return ok;
 }
 
-/* Previews only splice bytes at the original cursor. The overlap remains
- * part of the old suffix, and even a pending redo survives cancellation. */
+/* Restore the original splice without disturbing the redo history. */
 static void
 remove_preview(struct editbuf *b, struct completion *c)
 {
 	erase_range(b, c->start, c->start + c->inserted);
+	if (c->replaced) {
+		insert_text(b, c->word + c->prefix, c->replaced);
+		b->pos = c->start;
+		c->replaced = 0;
+	}
 	c->inserted = 0;
 }
 
@@ -1633,7 +1694,7 @@ finish_completion(struct editbuf *b, struct display *d, int accept)
 	int after = b->pos, failed = 0;
 	b->pos = c->start;
 	if (accept && (c->inserted || after != c->start))
-		failed = !record_edit(b, c->start, 0, b->data + c->start,
+		failed = !record_edit(b, c->start, c->word + c->prefix, c->replaced, b->data + c->start,
 		    c->inserted, EDIT_SPLICE, after);
 	if (!accept || failed)
 		remove_preview(b, c);
@@ -1653,7 +1714,7 @@ static int
 collect_candidates(struct completion *c, const struct editbuf *b)
 {
 	c->start = b->pos;
-	c->word = malloc(b->pos + 1);
+	c->word = malloc(b->len + 1);
 	if (!c->word || !completion_context(c, b))
 		return 0;
 	char *slash = strrchr(c->word, '/');
@@ -1661,7 +1722,7 @@ collect_candidates(struct completion *c, const struct editbuf *b)
 	if (slash)
 		*slash = '\0';
 	const char *dir = !slash ? "." : *c->word ? c->word : "/";
-	c->prefix = strlen(prefix);
+	c->prefix = strlen(prefix) - c->suffix;
 	int ok;
 	if (c->kind == VARIABLE)
 		ok = walkvarnames(variable_candidate, c);
@@ -1684,6 +1745,11 @@ sh_tab_complete(struct editbuf *b, struct display *d, int key)
 			finish_completion(b, d, 0);
 			return;
 		}
+		c->selected = key == KEY_BACKTAB ? c->count - 1 : 0;
+		c->common = c->kind == VARIABLE && c->count > 1 && key == '\t';
+	} else if (c->common) {
+		remove_preview(b, c);
+		c->common = 0;
 		c->selected = key == KEY_BACKTAB ? c->count - 1 : 0;
 	} else {
 		struct menu_grid g = completion_grid(d);
@@ -2076,10 +2142,11 @@ interactive_readline(int fd)
 		if (decoder.used)
 			continue;
 		int page_key = key == KEY_PAGE_UP || key == KEY_PAGE_DOWN;
-		if (page_key && !d.menu.count)
+		int browsing = d.menu.count && !d.menu.common;
+		if (page_key && !browsing)
 			continue;
 		if (!search->step && (key == '\t' || key == KEY_BACKTAB ||
-		    (d.menu.count && (page_key || key == 16 || key == 14 || key == 2 || key == 6)))) {
+		    (browsing && (page_key || key == 16 || key == 14 || key == 2 || key == 6)))) {
 			sh_tab_complete(&line, &d, key);
 			if (!d.menu.count) {
 				last_kill = 0;
@@ -2108,7 +2175,7 @@ interactive_readline(int fd)
 			last_kill = 0;
 			redraw(&d, &line);
 			oldlen = line.len;
-			if (key == '\r' || key == '\n')
+			if (browsing && (key == '\r' || key == '\n'))
 				continue; /* Accept without submitting. */
 		}
 		if (b->log && (key < 32 || key >= 256 || key == 127))
