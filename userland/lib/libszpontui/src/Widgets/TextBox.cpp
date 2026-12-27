@@ -13,6 +13,25 @@ namespace SzpontUI {
 static constexpr size_t max_text_bytes = 4096;
 static constexpr size_t max_edits = 64;
 
+bool Utf8::unicode_grapheme_boundary(std::string_view text, size_t pos) {
+    size_t left = previous(text, pos);
+    const auto before = StringUtils::decode_utf8(text, left);
+    const auto after = StringUtils::decode_utf8(text, pos);
+    // Keep hard line breaks and tab stops independent even next to a joiner.
+    auto control = [](uint32_t cp) {
+        return cp < 0x20 || (cp >= 0x7f && cp <= 0x9f) || cp == 0x2028 || cp == 0x2029;
+    };
+    if (control(before) || control(after)) return true;
+    if (after == 0x200d || after == 0x200c || (after >= 0x1f3fb && after <= 0x1f3ff) ||
+        (after >= 0xe0020 && after <= 0xe007f)) return false;
+    if (after < 128) return before != 0x200d || after == ' ';
+    // All three mark categories, including BMP and supplementary variation selectors.
+    auto category = hb_unicode_general_category(hb_unicode_funcs_get_default(), after);
+    if (category >= HB_UNICODE_GENERAL_CATEGORY_SPACING_MARK &&
+        category <= HB_UNICODE_GENERAL_CATEGORY_NON_SPACING_MARK) return false;
+    return before != 0x200d || category == HB_UNICODE_GENERAL_CATEGORY_SPACE_SEPARATOR;
+}
+
 Utf8::WordClass Utf8::unicode_class(std::string_view text, size_t pos) {
     auto cp = StringUtils::decode_utf8(text, pos);
     auto category = hb_unicode_general_category(hb_unicode_funcs_get_default(), cp);
@@ -72,7 +91,7 @@ void TextBox::on_paint(Painter &painter) {
     std::string masked;
     size_t cursor = cursor_pos_, anchor = anchor_;
     if (is_password_) {
-        for (size_t i = 0; i < text_.size(); i = Utf8::next(text_, i)) {
+        for (size_t i = 0; i < text_.size(); i = Utf8::next_grapheme(text_, i)) {
             if (i == cursor_pos_) cursor = masked.size();
             if (i == anchor_) anchor = masked.size();
             masked += '*';
@@ -106,15 +125,23 @@ size_t TextBox::hit(int x) const {
         int pitch = std::max(1, TextShaper::shape_text("*", font).total_width);
         size_t pos = 0;
         for (int n = (x + pitch / 2) / pitch; n && pos < text_.size(); --n)
-            pos = Utf8::next(text_, pos);
+            pos = Utf8::next_grapheme(text_, pos);
         return pos;
     }
     const auto run = TextShaper::shape_text(text_, font);
     int advance = 0;
-    for (const auto &glyph : run.glyphs) {
-        int extent = words_.active ? glyph.x_advance : (glyph.x_advance + 1) / 2;
-        if (x < advance + extent) return glyph.cluster;
-        advance += glyph.x_advance;
+    // A single editing cell may span several glyphs and even several
+    // HarfBuzz clusters when the font lacks a joined emoji glyph.
+    for (size_t i = 0; i < run.glyphs.size();) {
+        size_t start = run.glyphs[i].cluster;
+        if (!Utf8::grapheme_boundary(text_, start)) start = Utf8::previous_grapheme(text_, start);
+        const size_t end = Utf8::next_grapheme(text_, start);
+        int width = 0;
+        do {
+            width += run.glyphs[i++].x_advance;
+        } while (i < run.glyphs.size() && run.glyphs[i].cluster >= start && run.glyphs[i].cluster < end);
+        if (x < advance + (words_.active ? width : (width + 1) / 2)) return start;
+        advance += width;
     }
     return text_.size();
 }
@@ -192,7 +219,7 @@ void TextBox::replay(bool redo) {
     const Edit &edit = history_[redo ? applied_++ : --applied_];
     if (redo) {
         text_.replace(edit.start, edit.removed.size(), edit.inserted);
-        anchor_ = cursor_pos_ = edit.start + edit.inserted.size();
+        anchor_ = cursor_pos_ = Utf8::grapheme_ceil(text_, edit.start + edit.inserted.size());
     } else {
         text_.replace(edit.start, edit.inserted.size(), edit.removed);
         anchor_ = edit.anchor;
@@ -229,7 +256,7 @@ void TextBox::replace(size_t start, size_t end, std::string_view text, bool typi
         typing_ = typing;
     }
     text_.replace(start, removed, text);
-    anchor_ = cursor_pos_ = start + text.size();
+    anchor_ = cursor_pos_ = Utf8::grapheme_ceil(text_, start + text.size());
     text_changed();
 }
 

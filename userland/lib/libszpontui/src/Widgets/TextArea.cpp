@@ -73,7 +73,7 @@ size_t TextArea::next_row(size_t start) const {
         // Even a tab wider than the viewport must consume one character.
         if (column > wrap_columns_ && i != start)
             return boundary > start ? boundary : i;
-        i = Utf8::character_step(text_, i, false);
+        i = Utf8::next_grapheme(text_, i);
         if (c == ' ' || c == '\t' || c == '-') boundary = i;
     }
     return text_.size() + 1;
@@ -122,9 +122,9 @@ void TextArea::reflow_edit(size_t from, size_t to, size_t inserted) {
 
     // A word break can depend on the first overflowing character, even
     // when that character ended up two short rows beyond the break.
-    size_t lookback = from;
+    size_t lookback = Utf8::grapheme_boundary(text_, from) ? from : Utf8::previous_grapheme(text_, from);
     for (size_t n = 0; n < wrap_columns_ && lookback && text_[lookback - 1] != '\n'; ++n)
-        lookback = Utf8::character_step(text_, lookback, true);
+        lookback = Utf8::previous_grapheme(text_, lookback);
     size_t first = row_at(wrapped_, lookback);
     size_t last = row_at(wrapped_, to) + 1;
     added.clear();
@@ -157,7 +157,7 @@ size_t TextArea::line_end(size_t row) const {
 
 size_t TextArea::col_from(size_t start, size_t pos) const {
     size_t column = 0;
-    for (size_t i = start; i < pos; i = Utf8::character_step(text_, i, false))
+    for (size_t i = start; i < pos; i = Utf8::next_grapheme(text_, i))
         column = advance_column(text_[i], column);
     return column;
 }
@@ -178,7 +178,7 @@ size_t TextArea::at_column(size_t index, size_t end, size_t target) const {
         size_t next = advance_column(text_[index], column);
         if (next > target) break;
         column = next;
-        index = Utf8::character_step(text_, index, false);
+        index = Utf8::next_grapheme(text_, index);
     }
     return index;
 }
@@ -278,8 +278,10 @@ void TextArea::apply(Edit &edit, bool reverse) {
     reflow_edit(from, to, contents.size());
     first_row_ = std::min(first_row_, rows().size() - 1);
     index_matches();
-    anchor_ = selection.anchor;
-    move(selection.cursor, true, selection.upstream);
+    // Inserting a joiner or deleting a separator can merge the surrounding
+    // clusters. Snap only the displayed selection, never the history splice.
+    anchor_ = Utf8::grapheme_ceil(text_, selection.anchor);
+    move(Utf8::grapheme_ceil(text_, selection.cursor), true, selection.upstream);
     on_changed();
 }
 
@@ -447,8 +449,12 @@ void TextArea::index_matches() {
         while (n && unit != pattern[n]) n = prefix[n - 1];
         if (unit == pattern[n]) ++n;
         if (n == pattern.size()) {
-            matches_.push_back({offsets[slot], static_cast<uint32_t>(i)});
-            n = 0; // Non-overlapping, identical for navigation and replacement.
+            if (Utf8::grapheme_boundary(text_, offsets[slot]) && Utf8::grapheme_boundary(text_, i)) {
+                matches_.push_back({offsets[slot], static_cast<uint32_t>(i)});
+                n = 0; // Non-overlapping, identical for navigation and replacement.
+            } else {
+                n = prefix[n - 1];
+            }
         }
     }
 }
@@ -525,8 +531,9 @@ void TextArea::on_paint(Painter &painter) {
         auto start = at_column(base, limit, first_column_), end = wrap_ ? limit : at_column(base, limit, last_col);
         size_t visual_start = col_from(base, start), column = visual_start;
         std::string visible;
+        bool composite = false;
         for (auto i = start; i < end;) {
-            auto next = Utf8::character_step(text_, i, false);
+            auto next = Utf8::next_grapheme(text_, i);
             if (text_[i] == '\t') {
                 size_t spaces = advance_column('\t', column) - column;
                 visible.append(spaces, ' ');
@@ -535,6 +542,7 @@ void TextArea::on_paint(Painter &painter) {
                 visible += ' ';
                 ++column;
             } else {
+                composite |= next != Utf8::next(text_, i);
                 visible.append(text_, i, next - i);
                 ++column;
             }
@@ -548,7 +556,26 @@ void TextArea::on_paint(Painter &painter) {
             painter.fill_rect({text_x + static_cast<int>(a - visual_start) * char_width, row_rect.y,
                                static_cast<int>(b - a) * char_width, row_height}, theme.surface_active());
         }
-        painter.draw_text(row_rect, visible, terminal_font, theme.text_primary());
+        // A fallback font can give a ZWJ sequence several advances. Keep
+        // subsequent cells aligned with hit testing even in that case.
+        if (!composite || painter.measure_text(visible, terminal_font).width ==
+                          static_cast<int>(column - visual_start) * char_width) {
+            painter.draw_text(row_rect, visible, terminal_font, theme.text_primary());
+        } else {
+            Rect cell{text_x, row_rect.y, char_width, row_height};
+            for (size_t i = start, col = visual_start; i < end;) {
+                const size_t next = Utf8::next_grapheme(text_, i);
+                if (text_[i] != '\t' && text_[i] != '\r') {
+                    painter.push_clip(cell);
+                    painter.draw_text(cell, std::string_view(text_).substr(i, next - i),
+                                      terminal_font, theme.text_primary());
+                    painter.pop_clip();
+                }
+                col = advance_column(text_[i], col);
+                cell.x = text_x + static_cast<int>(col - visual_start) * char_width;
+                i = next;
+            }
+        }
         if (is_focused() && row == caret_row && cursor_ >= start && cursor_ <= end) {
             auto caret = col_from(base, cursor_);
             if (wrap_) caret = std::min(caret, wrap_columns_);
@@ -579,7 +606,7 @@ void TextArea::move_to_point(Point point, bool extend) {
     size_t end = row_end(row);
     size_t hit = at_column(rows()[row], end, col);
     // The right margin belongs to this row, not the first glyph of the next.
-    if (hit == end && hit > rows()[row]) hit = Utf8::character_step(text_, hit, true);
+    if (hit == end && hit > rows()[row]) hit = Utf8::previous_grapheme(text_, hit);
     size_t target;
     words_.select(text_, hit, anchor_, target);
     move(target, true, target > anchor_);
@@ -659,7 +686,8 @@ void TextArea::indent(bool remove) {
             ++copied;
         } else {
             const size_t width = spaces ? indent_spaces_ : 4;
-            while (copied < text_.size() && copied - start < width && text_[copied] == ' ')
+            while (copied < text_.size() && copied - start < width && text_[copied] == ' ' &&
+                   Utf8::grapheme_boundary(text_, copied + 1))
                 ++copied;
         }
     }
@@ -671,7 +699,8 @@ void TextArea::insert_newline() {
     const size_t start = lines_[row_at(lines_, pos)];
     size_t end = start;
     if (auto_indent_) {
-        while (end < pos && (text_[end] == ' ' || text_[end] == '\t')) ++end;
+        while (end < pos && (text_[end] == ' ' || text_[end] == '\t') &&
+               Utf8::grapheme_boundary(text_, end + 1)) ++end;
     }
     std::string newline("\n");
     newline.append(text_, start, end - start);

@@ -58,22 +58,35 @@ inline WordClass word_class(std::string_view text, size_t pos) {
     return WordClass::Punctuation;
 }
 
-// Keep combining marks with the base letter, including at visual row breaks.
-inline size_t character_step(std::string_view text, size_t pos, bool backward) {
-    if (backward) {
-        pos = previous(text, pos);
-        while (pos && word_class(text, pos) == WordClass::Mark) {
-            size_t base = previous(text, pos);
-            if (text[base] == '\n' || text[base] == '\t' || text[base] == '\r') break;
-            pos = base;
-        }
-    } else if (pos < text.size()) {
-        char c = text[pos];
-        pos = next(text, pos);
-        if (c != '\n' && c != '\t' && c != '\r')
-            while (pos < text.size() && word_class(text, pos) == WordClass::Mark) pos = next(text, pos);
-    }
+// Editing boundaries are byte offsets. Keep next/previous code-point based
+// for parsers and for replaying edits that joined two existing clusters.
+bool unicode_grapheme_boundary(std::string_view text, size_t pos);
+
+inline bool grapheme_boundary(std::string_view text, size_t pos) {
+    if (!pos || pos >= text.size()) return pos <= text.size();
+    if (continuation(text[pos])) return false;
+    if (static_cast<unsigned char>(text[pos]) < 128 &&
+        static_cast<unsigned char>(text[pos - 1]) < 128) return true;
+    return unicode_grapheme_boundary(text, pos);
+}
+
+inline size_t grapheme_ceil(std::string_view text, size_t pos) {
+    while (pos < text.size() && !grapheme_boundary(text, pos)) pos = next(text, pos);
     return pos;
+}
+
+inline size_t next_grapheme(std::string_view text, size_t pos) {
+    return grapheme_ceil(text, next(text, pos));
+}
+
+inline size_t previous_grapheme(std::string_view text, size_t pos) {
+    pos = previous(text, pos);
+    while (pos && !grapheme_boundary(text, pos)) pos = previous(text, pos);
+    return pos;
+}
+
+inline size_t character_step(std::string_view text, size_t pos, bool backward) {
+    return backward ? previous_grapheme(text, pos) : next_grapheme(text, pos);
 }
 
 // Skip separators, then consume one word. Offsets always refer to the document,
