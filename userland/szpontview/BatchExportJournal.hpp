@@ -13,7 +13,12 @@ namespace SzpontView {
 // lock protects each atomic checkpoint, including its directory barrier.
 class BatchExportJournal {
     using Profile = SzpontUI::ProfileIO::ProfileFile;
-    const std::string name;
+    const std::string prefix;
+    std::string name;
+    unsigned slot{};
+    std::string group(unsigned i) const {
+        return i ? prefix + "-" + std::to_string(i) : prefix;
+    }
     int lease = -1;
     size_t record_bytes{};
     file_version_t base{}, guard{};
@@ -36,7 +41,32 @@ public:
     static constexpr uint32_t legacy_pages = 0x31505053; // SPP1: one edited index
     static constexpr uint32_t pages_format = 0x32505053; // SPP2: optional frame per input
     explicit BatchExportJournal(bool originals = false, bool pages = false)
-        : name((pages ? "szpontview-pages-" : originals ? "szpontview-originals-" : "szpontview-batch-") + std::to_string(getuid())) {}
+        : prefix((pages ? "szpontview-pages-" : originals ? "szpontview-originals-" : "szpontview-batch-") + std::to_string(getuid())), name(prefix) {}
+    // Slot zero retains the original profile name. Never evict a group to
+    // make room: it may hold the only copy of a replaced image.
+    static constexpr unsigned groups = 16;
+    unsigned index() const { return slot; }
+    std::string backup(size_t row) const { return name + "-old-" + std::to_string(row); }
+    bool current() const {
+        file_version_t v{};
+        auto path = SzpontUI::ProfileIO::profile_directory() + "/" + name + ".conf";
+        return attached() && base.filesystem && !szpont_lversion(path.c_str(), &v) && exact(v, base);
+    }
+    int select(bool vacant) {
+        auto root = SzpontUI::ProfileIO::profile_directory();
+        for (unsigned n = 1; n < groups; ++n) {
+            unsigned i = (slot + n) % groups;
+            file_version_t v{};
+            bool missing = szpont_lversion((root + "/" + group(i) + ".conf").c_str(), &v);
+            if (missing && errno != ENOENT) return errno;
+            if (missing != vacant) continue;
+            release();
+            name = group(i);
+            slot = i;
+            return 0;
+        }
+        return vacant ? ENOSPC : ENOENT;
+    }
     static bool read_bytes(int fd, std::string &data, size_t limit = maximum) {
         struct stat st{};
         if (!owned(fd, st) || st.st_size < 8 || st.st_size > off_t(limit)) return false;
