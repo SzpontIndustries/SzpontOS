@@ -32,6 +32,7 @@ struct Archive {
     bool reading;
     size_t pos{4};
     size_t limit{journal_limit};
+    bool mutation_intents{true};
 
     template<class T> bool number(T &value) {
         if (reading) {
@@ -152,12 +153,14 @@ struct UndoJournal {
 
     bool decode(std::string &data) {
         unsigned long sum;
-        const bool pending = !data.compare(0, 4, "SZU2");
+        const bool latest = !data.compare(0, 4, "SZU3");
+        const bool pending = latest || !data.compare(0, 4, "SZU2");
         if (data.size() < 20 || (!pending && data.compare(0, 4, "SZU1"))) return false;
         memcpy(&sum, data.data() + data.size() - sizeof(sum), sizeof(sum));
         data.resize(data.size() - sizeof(sum));
         if (sum != checksum(data)) return false;
         Archive in{data, true};
+        in.mutation_intents = latest;
         size_t n{};
         if (!in.number(n) || n > group_limit) return false;
         std::set<unsigned long> ids;
@@ -227,7 +230,7 @@ struct UndoJournal {
             records.push_back(std::move(record));
         }
         groups.erase(groups.begin(), groups.end() - records.size());
-        std::string bytes = active.id ? "SZU2" : "SZU1";
+        std::string bytes = active.id ? "SZU3" : "SZU1";
         bytes.reserve(size);
         Archive out{bytes, false};
         size_t count = groups.size();

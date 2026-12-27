@@ -115,6 +115,7 @@ struct Result {
     bool history_loaded{};
     std::vector<HistoryEntry> history{};
     HistoryEntry recovery{};
+    bool recovery_review{}; // Resume requires a fresh destination decision.
     std::vector<PropertyEntry> properties{};
 };
 
@@ -154,7 +155,7 @@ struct Progress {
     // Worker-only, reset for each staging tree. Byte progress stays logical.
     size_t sparse_block{};
     bool staged_holes{};
-    size_t count{};
+    std::atomic<size_t> count{}; // Recovery discovers the batch on the worker.
     std::atomic<bool> stop{};
     std::atomic<Decision> decision{Decision::Waiting};
     // Published by conflict_item; immutable until the UI answers via decision.

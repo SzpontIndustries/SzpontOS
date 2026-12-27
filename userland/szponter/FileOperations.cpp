@@ -668,6 +668,7 @@ Result erase(Progress &progress, Tree &tree, const std::string &root, bool stage
 
 Result staged_prefix(TransferLog &, const Tree &, const std::string &, size_t, size_t finalized = 0);
 Result stage_intent(TransferLog &, const std::string &, const file_version_t &);
+Result stage_mutation(TransferLog &, size_t index, mode_t initial, size_t owner);
 std::string pending_document(TransferLog &);
 
 // Keep an interruptible file write outside a checkpointed directory.
@@ -726,6 +727,10 @@ Result stage_file(Progress &progress, Tree &tree, size_t i, const std::string &s
     if (r.ok) r = check(from, first.staged);
     if (!r.ok) return r;
     if (progress.cancelled()) return cancelled();
+    if (progress.log) {
+        r = stage_mutation(*progress.log, i, 0, e.first);
+        if (!r.ok) return r;
+    }
     if (retry([&] { return link(from.c_str(), dst.c_str()); })) {
         const int error = errno;
         // VFS returns EPERM when the volume has no link operation.
@@ -780,10 +785,12 @@ Result stage(Progress &progress, Tree &tree, const std::string &src, const std::
         int fd = retry([&] { return open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW); });
         if (fd < 0) return fail(errno, "open staged directory");
         struct stat initial{};
-        auto r = retry([&] { return fstat(fd, &initial); }) ? fail(errno, "inspect staged directory") :
-                 finalize(*it, path, fd, initial.st_mode);
+        auto r = retry([&] { return fstat(fd, &initial); }) ? fail(errno, "inspect staged directory") : ok();
+        if (r.ok && progress.log && (tree.size() > 1 || ready))
+            r = stage_mutation(*progress.log, &*it - tree.data(), initial.st_mode, 0);
+        if (r.ok) r = finalize(*it, path, fd, initial.st_mode);
         finish(fd, r);
-        if (progress.log && tree.size() > 1) {
+        if (progress.log && (tree.size() > 1 || ready)) {
             // A failed fsync can follow successful mode and timestamp changes.
             // Persist the predicted counters, but retry this directory's sync.
             auto saved = staged_prefix(*progress.log, tree, tmp, tree.size(), it - tree.rbegin() + r.ok);
@@ -824,6 +831,10 @@ struct TransferPlan {
         std::shared_ptr<Receipt> receipt{};
         std::string temporary{}, scratch{};
         size_t ready{}, finalized{};
+        // One in-place change can straddle the next durable staged prefix.
+        size_t mutation{}, alias_owner{}; // one-based absolute tree indices
+        mode_t initial_mode{};
+        bool review_target{};
     };
     Tree tree;
     std::vector<Step> steps;
@@ -850,6 +861,7 @@ struct TransferLog {
     };
     UndoJournal *owner{};
     unsigned long id{}, revision{};
+    unsigned long boot_cookie{};
     Operation operation{};
     bool batch{};
     std::vector<Item> items;
@@ -1400,7 +1412,9 @@ Result transfer(Progress &progress, const std::string &src, const std::string &p
     if (retry([&] { return lstat(src.c_str(), &st); })) return fail(errno, "inspect source");
     if (S_ISDIR(st.st_mode) && !(naming == Naming::Alternate && src == dst) && descendant(src, dst))
         return fail(EINVAL, "destination is inside source");
-    if (expected.moving && !expected.replace.filesystem && expected.source.filesystem == expected.directory.filesystem) {
+    const bool staged_copy = progress.log && progress.log->step->ready;
+    if (expected.moving && !staged_copy && !expected.replace.filesystem &&
+        expected.source.filesystem == expected.directory.filesystem) {
         Source from;
         auto r = pin_parent(src, from, undo ? undo->parent : file_version_t{});
         if (!r.ok) return r;
@@ -1715,10 +1729,15 @@ void cleanup(const GuardedPath &entry, Result &r, const std::string &payload_pat
     r.detail += "; retained: " + entry.path;
 }
 
-Result sync_folder(const std::string &path) {
+Result sync_folder(const std::string &path, const file_version_t &expected = {}) {
     int fd = retry([&] { return open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW); });
     if (fd < 0) return fail(errno, "open folder for sync");
     auto r = ok();
+    if (expected.filesystem) {
+        file_version_t actual{};
+        if (retry([&] { return fversion(fd, &actual); })) r = fail(errno, "identify sync folder");
+        else if (!same_object(expected, actual)) r = fail(EAGAIN, "sync folder replaced");
+    }
     flush(fd, r);
     finish(fd, r);
     return r;
@@ -2364,8 +2383,10 @@ Result resolve_target(Progress &p, const Request &request, const Source &source,
         } else if (exists) {
             Conflict conflict{};
             if (retry([&] { return lstat(source.path.c_str(), &incoming); })) return fail(errno, "inspect source");
-            const bool can_merge = request.operation == Operation::Copy || (request.operation == Operation::Move &&
-                source.version.filesystem != request.directory.filesystem);
+            // A changed destination cannot turn an already staged branch
+            // into a new subtree of merge steps under its old plan.
+            const bool can_merge = !changed && (request.operation == Operation::Copy || (request.operation == Operation::Move &&
+                source.version.filesystem != request.directory.filesystem));
             const bool folders = can_merge && S_ISDIR(existing.st_mode) &&
                 S_ISDIR(incoming.st_mode) && !inside(source.path, target) && !inside(target, source.path);
             conflict.existing.file.path = destination;
@@ -2729,11 +2750,12 @@ Result run_transfer_item(Progress &p, const Request &request, const Source &sour
                         return fail(errno, "verify merge directory");
                     if (!same_object(actual, step.folder)) return fail(EAGAIN, "merge directory replaced");
                     cursor.folders.push_back({{source.path + entry.suffix, entry.source}, {dst, actual}, step.end});
-                } else if (step.replace.filesystem) {
-                    r = check(dst, step.replace);
+                } else if (step.replace.filesystem || step.review_target) {
+                    r = step.review_target ? fail(EAGAIN, "destination changed") : check(dst, step.replace);
                     if (!r.ok && r.error == EAGAIN) {
                         r = resolve_target(p, request, {source.path + entry.suffix, entry.source}, dst,
                                            protect_target, step, step.index ? &cursor : nullptr, true);
+                        step.review_target = false;
                         if (r.skipped && !step.index) return r;
                         step.skipped = r.skipped;
                     }
@@ -2744,7 +2766,12 @@ Result run_transfer_item(Progress &p, const Request &request, const Source &sour
     } else {
         plan = p.log ? p.log->current->plan : std::make_shared<TransferPlan>();
         r = prepare_transfer(p, request, source, target, protect_target, *plan);
-        if (!r.ok || r.skipped) { plan.reset(); return r; }
+        if (!r.ok || r.skipped) {
+            // Later batch checkpoints must not encode a half-planned merge.
+            plan->steps.clear();
+            plan.reset();
+            return r;
+        }
     }
     if (p.log) {
         for (const auto &s : plan->steps) if (s.folder.filesystem) plan->tree[s.index].staged = s.folder;

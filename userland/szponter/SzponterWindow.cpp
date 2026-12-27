@@ -3712,7 +3712,8 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     bool history = report_->pending.operation == Operation::History;
     bool preview = report_->pending.operation == Operation::PreviewRename;
     report_->done->set_text(preview ? "Edytuj" : "Close");
-    report_->retry->set_text(recovery ? (result.ok ? "Resume" : "Recheck") : history ? "Undo selected" : preview ? "Zmień nazwy" : transfer || undo ? "Retry remaining" : "Retry failed");
+    const char *resume = !result.ok ? "Recheck" : result.recovery_review ? "Review conflicts" : "Resume";
+    report_->retry->set_text(recovery ? resume : history ? "Undo selected" : preview ? "Zmień nazwy" : transfer || undo ? "Retry remaining" : "Retry failed");
     report_->retry->set_visible(recovery || history || transfer || undo || !report_->pending.items.empty() || (preview && !report_->pending.rename_targets.empty()));
     report_->discard->set_text(recovery ? "Discard record" : "Forget undo");
     report_->discard->set_visible(recovery || undo || history);

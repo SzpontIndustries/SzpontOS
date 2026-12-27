@@ -1,4 +1,5 @@
-// SZU2 extends the SZU1 group list with one in-flight transaction. The same
+// SZU2 extends the SZU1 group list with one in-flight transaction. SZU3
+// also records hard-link and directory metadata intents. The same
 // directory lock and compare-and-publish cover checkpoints and promotion.
 using LogItem = TransferLog::Item;
 using LogStep = TransferPlan::Step;
@@ -56,6 +57,15 @@ bool archive_transfer(Archive &a, TransferLog &log) {
             auto parent = p.tree[i].parent;
             ends[parent] = std::max(ends[parent], ends[i]);
         }
+        std::set<std::string> names;
+        std::vector<size_t> ancestors{0};
+        for (size_t i = 1; i < p.tree.size(); ++i) {
+            const auto &e = p.tree[i];
+            while (!ancestors.empty() && ancestors.back() != e.parent) ancestors.pop_back();
+            if (ancestors.empty() || !names.insert(e.suffix).second ||
+                e.source.filesystem != item.source.version.filesystem) return false;
+            if (S_ISDIR(e.st.st_mode)) ancestors.push_back(i);
+        }
         for (size_t i = 0; i < steps; ++i) {
             if (a.reading) p.steps.emplace_back();
             auto &s = p.steps[i];
@@ -74,19 +84,94 @@ bool archive_transfer(Archive &a, TransferLog &log) {
             s.skipped = state == PublicationState::Skipped;
             s.done = state == PublicationState::Confirmed;
             s.sync_failed = state == PublicationState::NeedsSync;
+            unsigned review = s.review_target;
+            if (a.mutation_intents && (!a.number(s.mutation) || !a.number(s.alias_owner) ||
+                !a.number(s.initial_mode) || !a.number(review) || review > 1)) return false;
+            s.review_target = review;
+            if (s.mutation) {
+                if (s.mutation <= next || s.mutation > s.end || !s.ready || !s.scratch.empty() ||
+                    state != PublicationState::Before) return false;
+                const auto &entry = p.tree[s.mutation - 1];
+                if (s.alias_owner) {
+                    if (s.mutation != next + s.ready + 1 || s.alias_owner <= next || s.alias_owner >= s.mutation ||
+                        !S_ISREG(entry.st.st_mode) || !same(entry.source, p.tree[s.alias_owner - 1].source)) return false;
+                } else if (s.ready != s.end - next || !S_ISDIR(entry.st.st_mode) || !S_ISDIR(s.initial_mode) ||
+                           s.mutation > s.end - s.finalized) return false;
+            } else if (s.alias_owner || s.initial_mode) return false;
             if (!s.scratch.empty() && (!s.ready || s.ready == s.end - s.index ||
                 parent_of(s.scratch) != parent_of(s.temporary) || !p.tree[next + s.ready].staged.filesystem)) return false;
             if (publication_state(s) != state || s.published_name == "." || s.published_name == ".." ||
                 ((s.done || s.sync_failed) && s.published_name.empty()) || (s.folder.filesystem && !S_ISDIR(p.tree[next].st.st_mode)) ||
                 (!s.temporary.empty() && parent_of(s.temporary) != parent_of(branch_path(item, s))) ||
                 (!s.published_name.empty() && (!fits(branch_path(item, s)) || !p.tree[next].staged.filesystem))) return false;
-            for (size_t j = 0; j < s.ready; ++j)
-                if (p.tree[next + j].staged_owner < next) return false;
+            for (size_t j = 0; j < s.ready; ++j) {
+                const auto &e = p.tree[next + j];
+                if (e.staged_owner < next || !e.staged.filesystem ||
+                    !same(e.staged, p.tree[e.staged_owner].staged) || !same(e.source, p.tree[e.staged_owner].source)) return false;
+            }
+            if (!s.published_name.empty()) {
+                if (s.folder.filesystem || (s.temporary.empty() ? log.operation != Operation::Move || next ||
+                    s.replace.filesystem : s.ready != s.end - next)) return false;
+                const auto path = branch_path(item, s);
+                for (size_t j = next; j < s.end; ++j) {
+                    const auto &e = p.tree[j];
+                    if (path + e.suffix.substr(p.tree[next].suffix.size()) !=
+                        (next ? item.target : path) + e.destination_suffix()) return false;
+                }
+            }
             next = s.folder.filesystem ? next + 1 : s.end;
         }
         if (steps && next != p.tree.size()) return false;
+        if (item.removing && (log.operation != Operation::Move || !steps || item.skipped ||
+            std::any_of(p.steps.begin(), p.steps.end(), [](const auto &s) {
+                return s.skipped || (!s.folder.filesystem && !s.done);
+            }))) return false;
     }
-    return true;
+    return !a.mutation_intents || a.number(log.boot_cookie);
+}
+
+// Ext2 version keys incorporate the volume UUID. Ramfs/tmpfs mount numbers
+// and generations can repeat after boot. Bind such plans to a private token
+// on the kernel's volatile /tmp, shared by all windows of this account.
+bool persistent_volume(const file_version_t &v) { return v.filesystem >> 63; }
+
+Result guard_boot(TransferLog &log, bool creating) {
+    for (const auto &item : log.items) {
+        if (log.operation == Operation::Move && persistent_volume(item.source.version) &&
+            !persistent_volume(item.plan->destination_parent.version))
+            return fail(EXDEV, "volatile destination; use Copy to retain the original");
+    }
+    if (std::all_of(log.items.begin(), log.items.end(), [](const auto &item) {
+        return persistent_volume(item.source.version) && persistent_volume(item.plan->source_parent.version) &&
+               persistent_volume(item.plan->destination_parent.version);
+    })) return ok();
+    if (!creating && !log.boot_cookie) return fail(EAGAIN, "unconfirmed volatile volume");
+    const auto path = "/tmp/.szponter-boot-" + std::to_string(geteuid());
+    const int flags = O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK;
+    int fd = open(path.c_str(), flags | O_RDONLY);
+    bool fresh = false;
+    if (fd < 0 && errno == ENOENT && creating) {
+        fd = open(path.c_str(), flags | O_WRONLY | O_CREAT | O_EXCL, 0600);
+        fresh = fd >= 0;
+    }
+    if (fd < 0) return fail(errno, "volatile volume session unavailable");
+    auto r = ok();
+    struct stat st{};
+    struct statfs fs{};
+    unsigned long cookie{};
+    if (fstat(fd, &st) || fstatfs(fd, &fs)) r = fail(errno, "inspect volatile session");
+    else if (fs.f_type != 0x01021994 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+             st.st_nlink != 1 || (st.st_mode & 0077)) r = fail(EACCES, "unsafe volatile session");
+    else if (fresh) {
+        if (getentropy(&cookie, sizeof(cookie)) || !cookie ||
+            retry([&] { return write(fd, &cookie, sizeof(cookie)); }) != sizeof(cookie))
+            r = fail(EIO, "create volatile session");
+    } else if (st.st_size != sizeof(cookie) || retry([&] { return read(fd, &cookie, sizeof(cookie)); }) != sizeof(cookie) || !cookie)
+        r = fail(EIO, "read volatile session");
+    finish(fd, r);
+    if (r.ok && !creating && cookie != log.boot_cookie) return fail(EAGAIN, "volatile volume restarted");
+    if (r.ok) log.boot_cookie = cookie;
+    return r;
 }
 
 Result checkpoint(TransferLog &log) {
@@ -99,8 +184,21 @@ Result checkpoint(TransferLog &log) {
 
 std::string pending_document(TransferLog &log) { return log.step->scratch; }
 
+Result stage_mutation(TransferLog &log, size_t index, mode_t initial, size_t owner) {
+    auto &s = *log.step;
+    s.mutation = s.index + index + 1;
+    s.initial_mode = initial;
+    s.alias_owner = initial ? 0 : s.index + owner + 1;
+    return checkpoint(log);
+}
+
 Result stage_intent(TransferLog &log, const std::string &scratch, const file_version_t &version) {
     auto &s = *log.step;
+    const auto &plan = *log.current->plan;
+    const auto &folder = s.index ? plan.tree[plan.tree[s.index].parent].staged : plan.destination_parent.version;
+    auto r = sync_folder(parent_of(scratch), folder);
+    if (!r.ok) return r;
+    s.mutation = s.alias_owner = s.initial_mode = 0;
     s.scratch = scratch;
     log.current->plan->tree[s.index + s.ready].staged = version;
     return checkpoint(log);
@@ -108,6 +206,16 @@ Result stage_intent(TransferLog &log, const std::string &scratch, const file_ver
 
 Result staged_prefix(TransferLog &log, const Tree &tree, const std::string &tmp, size_t ready, size_t finalized) {
     auto &s = *log.step;
+    // The state directory may be on a different disk. Its fsync cannot
+    // establish durability of the name we just added to the staging tree.
+    if (ready > s.ready) {
+        const auto &plan = *log.current->plan;
+        const auto &parent = ready > 1 ? tree[tree[ready - 1].parent].staged :
+            s.index ? plan.tree[plan.tree[s.index].parent].staged : plan.destination_parent.version;
+        auto r = sync_folder(parent_of(tmp + tree[ready - 1].suffix), parent);
+        if (!r.ok) return r;
+    }
+    s.mutation = s.alias_owner = s.initial_mode = 0;
     s.temporary = tmp;
     s.scratch.clear();
     s.ready = ready;
@@ -156,7 +264,7 @@ Result removal_checkpoint(TransferLog &log, size_t remaining) {
     item.removing = true;
     item.remaining = remaining;
     if (!remaining) {
-        auto r = sync_folder(item.plan->source_parent.path);
+        auto r = sync_folder(item.plan->source_parent.path, item.plan->source_parent.version);
         if (!r.ok) { log.error = r.error; return r; }
     }
     return checkpoint(log);
@@ -192,6 +300,8 @@ Result begin_transfer(Progress &p, Request &request, TransferLog &log) {
         if (!r.ok) return r;
         if (!same(item.source.version, plan.tree.front().source)) return fail(EAGAIN, "source changed");
     }
+    auto boot = guard_boot(log, true);
+    if (!boot.ok) return boot;
     return checkpoint(log);
 }
 
@@ -231,6 +341,98 @@ Result remaining_source(Progress &p, LogItem &item, Tree &tree) {
     return r;
 }
 
+Result reconcile_staging(Progress &p, TransferPlan &plan, LogStep &s) {
+    const auto &root = plan.tree[s.index];
+    auto path_of = [&](const Entry &e) { return s.temporary + e.suffix.substr(root.suffix.size()); };
+    if (s.mutation) {
+        auto &entry = plan.tree[s.mutation - 1];
+        auto path = path_of(entry);
+        file_version_t actual{};
+        if (s.alias_owner) {
+            if (!retry([&] { return szpont_lversion(path.c_str(), &actual); })) {
+                const auto owner = s.alias_owner - 1;
+                auto expected = plan.tree[owner].staged;
+                ++expected.changes;
+                if (!same(actual, expected)) return fail(EAGAIN, "staged hard link changed");
+                for (size_t i = s.index; i < s.index + s.ready; ++i)
+                    if (plan.tree[i].staged_owner == owner) plan.tree[i].staged = expected;
+                entry.staged = expected;
+                entry.staged_owner = owner;
+                ++plan.tree[entry.parent].staged.changes;
+                ++s.ready;
+            } else if (errno != ENOENT) return fail(errno, "inspect staged hard link");
+        } else {
+            struct stat st{};
+            const auto epoch = szpont_tree_epoch();
+            if (retry([&] { return szpont_lversion(path.c_str(), &actual); }) ||
+                retry([&] { return lstat(path.c_str(), &st); })) return fail(errno, "inspect staged metadata");
+            const auto mode = entry.st.st_mode & 0777;
+            const auto initial = s.initial_mode & 0777;
+            auto expected = entry.staged;
+            bool permitted = same(actual, expected) && (st.st_mode & 0777) == initial;
+            if (mode != initial) {
+                ++expected.changes;
+                permitted |= same(actual, expected) && (st.st_mode & 0777) == mode;
+            }
+            ++expected.changes;
+            permitted |= same(actual, expected) && (st.st_mode & 0777) == mode &&
+                st.st_mtim.tv_sec == entry.st.st_mtim.tv_sec &&
+                st.st_mtim.tv_nsec == (persistent_volume(actual) ? 0 : entry.st.st_mtim.tv_nsec);
+            if (!permitted || !S_ISDIR(st.st_mode) || epoch != szpont_tree_epoch())
+                return fail(EAGAIN, "staged directory metadata changed");
+            // A matching counter alone could also mean a new child. Check
+            // the direct names before accepting any metadata-only delta.
+            if (!same(entry.staged, actual)) {
+                Tree observed;
+                std::vector<PendingEntry> children;
+                auto r = inspect_entry(p, observed, path, {{}, 0}, children);
+                if (!r.ok) return r;
+                --p.total_entries;
+                std::set<std::string> expected_names;
+                for (size_t j = s.mutation; j < s.end; ++j) {
+                    const auto &child = plan.tree[j];
+                    if (child.parent == s.mutation - 1)
+                        expected_names.insert(child.suffix.substr(entry.suffix.size()));
+                }
+                if (!same(observed.front().source, actual) || children.size() != expected_names.size())
+                    return fail(EAGAIN, "staged directory contents changed");
+                for (const auto &child : children)
+                    if (!expected_names.erase(child.suffix)) return fail(EAGAIN, "unexpected staged child");
+            }
+            // Finalization is idempotent; retry the guarded metadata and sync.
+            entry.staged = actual;
+        }
+        s.mutation = s.alias_owner = s.initial_mode = 0;
+    }
+    if (!s.scratch.empty()) {
+        auto &entry = plan.tree[s.index + s.ready];
+        const auto dst = path_of(entry);
+        file_version_t v{};
+        if (retry([&] { return szpont_lversion(s.scratch.c_str(), &v); })) {
+            if (errno != ENOENT) return fail(errno, "inspect staged document");
+            auto r = check(dst, entry.staged);
+            if (!r.ok) return r;
+            ++plan.tree[entry.parent].staged.changes;
+            ++s.ready;
+            s.scratch.clear();
+        } else if (!same(v, entry.staged) || !retry([&] { return szpont_lversion(dst.c_str(), &v); }) || errno != ENOENT)
+            return fail(EAGAIN, "ambiguous staged document");
+    }
+    for (size_t i = s.index; i < s.end; ++i) {
+        if (p.stop) return cancelled();
+        auto &e = plan.tree[i];
+        if (i - s.index < s.ready) {
+            auto r = check(path_of(e), e.staged);
+            if (!r.ok) return fail(r.error, "temporary tree changed");
+        } else if (s.scratch.empty() || i != s.index + s.ready) {
+            e.staged = {};
+            e.staged_owner = i;
+        }
+        e.merged_suffix.clear();
+    }
+    return ok();
+}
+
 Result reconcile(Progress &p, TransferLog &log, LogItem &item) {
     auto &plan = *item.plan;
     Source parent;
@@ -243,7 +445,7 @@ Result reconcile(Progress &p, TransferLog &log, LogItem &item) {
         auto &root = plan.tree[step.index];
         auto path = branch_path(item, step);
         file_version_t v{};
-        bool exists = !szpont_lversion(path.c_str(), &v);
+        bool exists = !retry([&] { return szpont_lversion(path.c_str(), &v); });
         if (!exists && errno != ENOENT) return fail(errno, "inspect transfer destination");
         if (step.folder.filesystem) {
             if (!same_object(v, step.folder)) return fail(EAGAIN, "merge folder replaced");
@@ -263,54 +465,28 @@ Result reconcile(Progress &p, TransferLog &log, LogItem &item) {
             }
             if (!step.done) {
                 step.sync_failed = true;
-                r = sync_folder(parent_of(path));
+                const auto &folder = step.index ? plan.tree[root.parent].staged : plan.destination_parent.version;
+                r = sync_folder(parent_of(path), folder);
+                if (r.ok && rename) r = sync_folder(plan.source_parent.path, plan.source_parent.version);
                 if (!r.ok) return r;
                 step.sync_failed = false;
             }
             step.done = true;
             if (rename) item.removing = true;
-        } else if (step.done || step.sync_failed || (step.replace.filesystem ? !same(v, step.replace) :
-                   exists && (step.naming != Naming::Alternate || !step.published_name.empty())))
-            return fail(EAGAIN, "destination changed since planning");
-        else {
-            if (step.ready && szpont_lversion(step.temporary.c_str(), &v)) {
-                if (errno != ENOENT) return fail(errno, "inspect temporary tree");
-                return fail(EAGAIN, "staging tree missing");
-            }
+        } else {
+            if (step.done || step.sync_failed) return fail(EAGAIN, "published destination changed");
+            step.review_target |= step.replace.filesystem ? !same(v, step.replace) :
+                exists && (step.naming != Naming::Alternate || !step.published_name.empty());
             step.published_name.clear();
             if (!step.ready) step.temporary.clear();
-            if (!step.scratch.empty()) {
-                // Exactly one guarded rename may have occurred between the
-                // scratch intent and the next durable prefix.
-                auto &entry = plan.tree[step.index + step.ready];
-                const auto dst = step.temporary + entry.suffix.substr(root.suffix.size());
-                if (szpont_lversion(step.scratch.c_str(), &v)) {
-                    if (errno != ENOENT) return fail(errno, "inspect staged document");
-                    r = check(dst, entry.staged);
-                    if (!r.ok) return r;
-                    ++plan.tree[entry.parent].staged.changes;
-                    ++step.ready;
-                    step.scratch.clear();
-                } else if (!same(v, entry.staged) || !szpont_lversion(dst.c_str(), &v) || errno != ENOENT)
-                    return fail(EAGAIN, "ambiguous staged document");
-            }
-            for (size_t i = step.index; i < step.end; ++i) {
-                auto &e = plan.tree[i];
-                if (i - step.index < step.ready) {
-                    r = check(step.temporary + e.suffix.substr(root.suffix.size()), e.staged);
-                    if (!r.ok) return fail(r.error, "temporary tree changed");
-                } else if (step.scratch.empty() || i != step.index + step.ready) {
-                    e.staged = {};
-                    e.staged_owner = i;
-                }
-                e.merged_suffix.clear();
-            }
+            r = reconcile_staging(p, plan, step);
+            if (!r.ok) return r;
         }
     }
     if (pending_item(log, item) || item.removing) {
         Tree rest;
         r = remaining_source(p, item, rest);
-        if (r.ok && item.removing) r = sync_folder(plan.source_parent.path);
+        if (r.ok && item.removing) r = sync_folder(plan.source_parent.path, plan.source_parent.version);
     }
     return r;
 }
@@ -323,6 +499,17 @@ Result resume_removal(Progress &p, TransferLog &log, LogItem &item) {
     auto dst = branch_path(item, plan.steps.front());
     p.gate = Gate::Open;
     if (p.stop) return cancelled();
+    // A crash can precede the final merge directory flush even when all
+    // individual branches are acknowledged. Sync the pinned containers too.
+    p.phase = Phase::Syncing;
+    for (auto it = plan.steps.rbegin(); it != plan.steps.rend(); ++it) {
+        if (!it->folder.filesystem) continue;
+        if (p.stop) return cancelled();
+        r = sync_folder(branch_path(item, *it), it->folder);
+        if (!r.ok) return r;
+    }
+    r = sync_folder(plan.destination_parent.path, plan.destination_parent.version);
+    if (!r.ok) return r;
     r = compare_tree(p, tree, item.source.path, dst, Phase::ComparingPublished);
     Source parent;
     if (r.ok) r = pin_parent(item.source.path, parent, plan.source_parent.version);
@@ -411,6 +598,10 @@ Result recovery_report(TransferLog &log, Result r) {
         if (plan.steps.empty()) r.report.push_back("Not started");
         for (auto &s : plan.steps) {
             if (s.folder.filesystem) continue;
+            if (s.review_target) {
+                r.recovery_review = true;
+                r.report.push_back("Destination changed; review before continuing: " + item.target + plan.tree[s.index].suffix);
+            }
             if (s.done && !s.replace.filesystem) ++r.recovery.count;
             auto state = publication_state(s);
             r.report.push_back(std::string(state == PublicationState::NeedsSync ? "Sync required: " :
@@ -420,7 +611,11 @@ Result recovery_report(TransferLog &log, Result r) {
             if (!s.done && !s.temporary.empty()) r.report.push_back("Temporary path: " + s.temporary);
             if (!s.scratch.empty()) r.report.push_back("Temporary document: " + s.scratch);
         }
-        if (needs_removal(log, item)) r.report.push_back("Resume will verify the published data and remove the remaining source.");
+        if (needs_removal(log, item)) {
+            const auto remaining = item.removing ? item.remaining : plan.tree.size();
+            r.report.push_back("Verify published data before source removal: " + std::to_string(remaining) +
+                               "/" + std::to_string(plan.tree.size()) + " entries left.");
+        }
     }
     r.report.push_back("Discard removes the recovery record only. Published files stay in place.");
     return r;
@@ -453,6 +648,8 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
     };
     auto r = ok();
     if (recovering) {
+        r = guard_boot(log, false);
+        if (!r.ok) return recovery_report(log, std::move(r));
         for (auto &item : log.items) {
             if (item.skipped) continue;
             auto checked = reconcile(p, log, item);
@@ -491,13 +688,15 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
             if (!pending_item(log, item)) continue;
             if (needs_removal(log, item)) {
                 r = resume_removal(p, log, item);
-                if (!r.ok) return r;
+                if (!r.ok) return log.error ? r : recovery_report(log, std::move(r));
                 r.published = true;
                 continue;
             }
             auto &plan = *item.plan;
             if (request.redirected) {
-                if (plan.has_publications()) return fail(EAGAIN, "cannot redirect a partial merge");
+                if (plan.has_publications() || std::any_of(plan.steps.begin(), plan.steps.end(),
+                    [](const auto &s) { return s.ready || s.skipped; }))
+                    return fail(EAGAIN, "cannot redirect a staged or partially published transfer");
                 item.target = request.destination;
                 if (log.batch) item.target += (item.target == "/" ? "" : "/") +
                     item.source.path.substr(item.source.path.find_last_of('/') + 1);
@@ -512,7 +711,14 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
             else { next.source = item.source.path; next.version = item.source.version; }
             next.resume.push_back(plan.steps.empty() ? nullptr : item.plan);
         }
-        if (!next.resume.empty()) r = execute(p, next);
+        if (request.redirected) {
+            r = guard_boot(log, true);
+            if (!r.ok) return r;
+        }
+        if (!next.resume.empty()) {
+            p.count = next.sources.size();
+            r = execute(p, next);
+        }
     } else {
         r = begin_transfer(p, request, log);
         if (!r.ok) return r;
@@ -523,6 +729,10 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
     r.receipts.clear();
     if (r.remaining) {
         r.remaining->history_entry = {log.id, log.revision, 0, {}};
+        // A retained move is still pending even if the per-attempt result
+        // already counts its destination as published.
+        for (const auto &item : log.items)
+            if (needs_removal(log, item)) r.remaining->can_redirect = false;
     }
     // Failed writes (including late fsync errors) leave the last on-disk
     // envelope authoritative. Never follow them with a speculative save.
@@ -535,6 +745,7 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
         if (log.error || r.sync_failed || r.cleanup_failed) r.remaining.reset();
         if (log.error) { r.error = log.error; r.detail = "Transfer checkpoint failed: " + std::string(strerror(log.error)); }
         r.ok = false;
+        if (!log.error && !r.remaining && !r.cleanup_failed) return recovery_report(log, std::move(r));
         r.report.push_back("Open Undo history to review the interrupted transfer.");
         return r;
     }
