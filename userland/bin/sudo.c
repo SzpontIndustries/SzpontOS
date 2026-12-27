@@ -385,6 +385,12 @@ int main(int argc, char *argv[]) {
     if (login_shell_flag)
         return run_login_shell(target_pw->pw_dir, target_shell, argc - arg_idx, argv + arg_idx);
 
+    /* Commands and non-login shells use system defaults if the profile is unavailable. */
+    if (settings_login(target_pw->pw_dir, SETTINGS_BEST_EFFORT)) {
+        perror("sudo: cannot activate account settings");
+        return 1;
+    }
+
     char *shell_args[] = { (char *)target_shell, arg_idx < argc ? "-c" : NULL, argv[arg_idx], NULL };
     char **cmd_argv = shell_flag || arg_idx == argc ? shell_args : argv + arg_idx;
     execvp(cmd_argv[0], cmd_argv);
