@@ -20,6 +20,7 @@
 #include "Config.hpp"
 #include "DisplayProfile.hpp"
 #include "XdgApp.hpp"
+#include "MimeHistoryReview.hpp"
 #include "WindowPlacementStore.hpp"
 #include <cerrno>
 #include <X11/keysym.h>
@@ -54,6 +55,7 @@
 using namespace SzpontUI;
 using namespace SzpontTerminal;
 using SzpontDesktop::XdgRegistry;
+namespace MimeHistory = SzpontDesktop::MimeHistory;
 using SzpontDesktop::StartupPreference;
 using SzpontDesktop::StartupSchedule;
 using SzpontDesktop::TerminalChoice;
@@ -1508,6 +1510,8 @@ private:
 };
 
 class SettingsCenter final : public Widget {
+    // Construct the translation registry before any button() member initializer.
+    std::vector<std::pair<std::shared_ptr<Button>, std::string>> buttons_;
 public:
     SettingsCenter(Window &win, const SettingsJournal &startup, const WallpaperSource *proposal)
         : Widget("SettingsCenter"), window_(win), wallpaper_only_(proposal != nullptr) {
@@ -1556,7 +1560,7 @@ public:
              " język strefa czasowa czas zegar warszawa klawiatura układ klawiatury polski"},
             {Symbol::File, "Default Apps", "Choose how this account opens files and folders",
              "default applications open with mime text editor nano images png jpeg bmp terminal emulator szponterm xterm"
-             " repair audit broken associations naprawa diagnostyka skojarzenia .desktop"
+              " repair audit broken associations naprawa diagnostyka skojarzenia .desktop history undo historia cofnij"
              " file manager folders directories inode/directory szponter menedżer plików foldery katalogi"
              " aplikacje domyślne otwórz za pomocą dokumenty edytor tekstu obrazy dziedziczenie przypnij inherit pin"},
             {Symbol::Terminal, "Terminal", "Szponterm preferences for this account",
@@ -1936,6 +1940,7 @@ private:
         clear_catalog_error();
         if (active_tab_ == apps_tab_ || idx == apps_tab_) set_status({});
         active_tab_ = idx;
+        if (idx == apps_tab_) load_mime_history();
         update_actions(idx);
         refresh_catalog(false, false, idx == apps_tab_);
         for (size_t i = 0; i < tab_buttons_.size(); ++i) {
@@ -3341,6 +3346,126 @@ private:
         review_repairs_->set_enabled(!repairs_.empty());
     }
 
+    std::unique_ptr<MimeHistory::Journal> mime_log_;
+    std::optional<MimeHistory::Review> mime_review_;
+    std::shared_ptr<ListBox> mime_operations_{std::make_shared<ListBox>()};
+    std::shared_ptr<ListBox> mime_rows_{std::make_shared<ListBox>()};
+    std::vector<std::string> mime_keys_;
+    std::map<std::string, std::string> mime_blocked_;
+    size_t mime_operation_{};
+
+    void show_mime_operation(int index) {
+        mime_review_.reset();
+        mime_keys_.clear();
+        mime_blocked_.clear();
+        mime_rows_->set_entries({});
+        mime_rows_->set_selected(-1, false);
+        if (!mime_log_ || index < 0 || size_t(index) >= mime_log_->operations.size()) return;
+        mime_operation_ = mime_log_->operations.size() - 1 - index;
+        const auto &op = mime_log_->operations[mime_operation_];
+        auto &review = mime_review_.emplace(*mime_log_);
+        auto label = [](const std::string &id) { return id.empty() ? tr("Inherited") : id + ".desktop"; };
+        std::vector<ListEntry> entries;
+        for (const auto &[mime, row] : op.rows) {
+            mime_keys_.push_back(mime);
+            using E = MimeHistory::Eligibility;
+            std::string reason;
+            switch (review.inspect(op.id, mime, row, true)) {
+            case E::Undone: reason = tr("Already restored"); break;
+            case E::Uncertain: reason = tr("Uncertain publication"); break;
+            case E::Later: reason = tr("Later change #") + std::to_string(review.latest.at(mime)); break;
+            case E::Changed: reason = tr("Changed elsewhere"); break;
+            case E::Malformed: reason = tr("Multiple or invalid defaults"); break;
+            case E::Unavailable: reason = tr("Previous application unavailable"); break;
+            case E::ReadError: reason = tr("Cannot verify association"); break;
+            case E::Ready: break;
+            }
+            if (!reason.empty()) mime_blocked_[mime] = reason;
+            auto title = mime + " • " + (reason.empty() ? tr("Can restore") : reason);
+            auto before = row.malformed ? tr("Multiple or invalid defaults") : label(row.before);
+            std::string current;
+            const auto &version = review.versions.at(mime);
+            auto now = review.error ? tr("Unavailable") : MimeHistory::local_choice(version, current)
+                ? label(current) : tr("Multiple or invalid defaults");
+            if (!review.error && !version.has_local_default()) {
+                const auto &app = review.effective.at(mime);
+                now += " (" + (app.empty() ? tr("Unavailable") : app) + ")";
+            }
+            entries.push_back({title, before + " → " + label(row.after) + " • " + tr("Now: ") + now, {}});
+        }
+        mime_rows_->set_entries(std::move(entries));
+        mime_rows_->set_selected(-1, false);
+    }
+
+    void load_mime_history() {
+        mime_log_ = std::make_unique<MimeHistory::Journal>();
+        std::vector<ListEntry> entries;
+        if (mime_log_->read_history()) {
+            mime_log_.reset();
+            entries.push_back({tr("Cannot read association history."), {}, {}});
+        } else {
+            for (auto it = mime_log_->operations.rbegin(); it != mime_log_->operations.rend(); ++it) {
+                auto action = tr(it->action == "import" ? "Import" : it->action == "reset" ? "Restore inheritance" :
+                                 it->action == "repair" ? "Repair" : "Default apps");
+                entries.push_back({"#" + std::to_string(it->id) + " • " + action,
+                                   it->rows.begin()->first + " • " + tr("MIME types: ") + std::to_string(it->rows.size()), {}});
+            }
+            if (entries.empty()) entries.push_back({tr("No association changes yet."), {}, {}});
+        }
+        bool available = mime_log_ && !mime_log_->operations.empty();
+        mime_operations_->set_entries(std::move(entries));
+        mime_operations_->set_enabled(available);
+        mime_operations_->set_selected(available ? 0 : -1, false);
+        show_mime_operation(available ? 0 : -1);
+    }
+
+    // A parent preference can affect every subtype and an open import preview.
+    void reload_associations() {
+        if (active_tab_ == apps_tab_) load_mime_history();
+        if (!mime_preview_.rows.empty()) {
+            XdgRegistry::Choices choices;
+            for (const auto &row : mime_preview_.rows) choices.emplace(row.mime, row.target);
+            SettingsTransfer::Mime::Preview refreshed;
+            if (refreshed.read(choices)) mime_preview_ = std::move(refreshed);
+            else mime_preview_ = {};
+        }
+        app_versions_.clear();
+        issues_.clear();
+        displayed_mime_.clear();
+        handlers_.clear();
+        show_apps();
+    }
+
+    void restore_mime_history() {
+        if (saving_ || transaction_ || recovering() || active_tab_ != apps_tab_) return;
+        if (!mime_review_ || mime_rows_->selected_indices().empty()) return set_status(tr("Select at least one type."), true);
+        auto &op = mime_log_->operations[mime_operation_];
+        XdgRegistry::Choices changes;
+        for (int i : mime_rows_->selected_indices()) {
+            if (i < 0 || size_t(i) >= mime_keys_.size()) return;
+            const auto &mime = mime_keys_[i];
+            if (mime_blocked_.count(mime)) return set_status(mime + ": " + mime_blocked_.at(mime), true);
+            if (app_drafts_.count(mime)) return set_status(mime + ": " + tr("Apply or discard the pending edit first."), true);
+            changes.emplace(mime, op.rows.at(mime).before);
+        }
+        for (const auto &[mime, value] : changes) op.rows.at(mime).state = MimeHistory::Journal::Removing;
+        // Keep both the history revision and the handler/profile tokens from the preview.
+        int error;
+        auto result = mime_log_->update(changes, mime_review_->versions, error);
+        invalidate_catalog();
+        reload_associations();
+        refresh_catalog(false, false, true);
+        using S = XdgRegistry::UpdateStatus;
+        if (result.status == S::Published) return set_status(tr("Selected associations restored."));
+        if (result.status == S::PublishedUnsynced)
+            return set_status(tr("Associations restored. Synchronization not confirmed."), true);
+        if (result.status == S::Indeterminate)
+            return set_status(tr("Association publication uncertain. Refresh before retrying."), true);
+        if (result.status == S::Conflict || result.error == EAGAIN || result.error == ENOENT)
+            return set_status(tr("Association or application changed. Review the refreshed history."), true);
+        set_status(tr("Cannot restore associations.") + " " + tr(strerror(result.error)), true);
+    }
+
     void build_apps_tab() {
         apps_tab_ = static_cast<int>(pages_.size());
         auto page = std::make_shared<TabPage>("DefaultAppsPage");
@@ -3409,6 +3534,19 @@ private:
         card->add_full_widget(app_list_, 144);
         add_catalog_refresh(card);
         page->add_card(card);
+        auto history = std::make_shared<SectionCard>("Association history",
+            "Select a change, then Ctrl/Shift-select types. Restore saves immediately.");
+        auto reload = button("Refresh association history");
+        auto restore = button("Restore selected associations now");
+        mime_rows_->set_multiple(true);
+        mime_operations_->on_selected.connect([this](int i) { show_mime_operation(i); });
+        reload->on_click.connect([this] { if (!saving_) load_mime_history(); });
+        restore->on_click.connect([this] { restore_mime_history(); });
+        history->add_full_widget(mime_operations_, 144);
+        history->add_full_widget(reload, 36);
+        history->add_full_widget(mime_rows_, 180);
+        history->add_full_widget(restore, 36);
+        page->add_card(history);
         pages_.push_back(page);
     }
 
@@ -6586,12 +6724,15 @@ private:
             std::optional<WorkspaceImport> workspaces{};
             std::optional<BookmarkImport> bookmarks{};
             std::optional<RuleEdit> rules{};
+            bool imports_mime{};
         };
         const Draft draft;
         explicit Transaction(Draft d) : draft(std::move(d)) {}
         ProfileLock session_lock_, system_lock_;
         SettingsJournal journal;
         SettingsHistory::Store history;
+        MimeHistory::Journal mime_history;
+        bool mime_published{}, mime_rolled_back{}, mime_warning{};
         std::unique_ptr<ViewerTransfer::Lock> viewer_lock;
         file_version_t viewer_directory{};
         bool history_warning{};
@@ -6840,12 +6981,31 @@ private:
                     return false;
                 }
             }
+            if (mime_history.read_history()) {
+                save_error_ = tr("Cannot read association history.");
+                return false;
+            }
+            XdgRegistry::Audit audit;
+            for (const auto &[mime, issue] : draft.repairs) audit.push_back(issue);
+            auto action = draft.imports_mime ? "import" : audit.size() == draft.apps.size() ? "repair" :
+                std::all_of(draft.apps.begin(), draft.apps.end(), [](const auto &p) { return p.second.empty(); })
+                ? "reset" : "default";
+            auto changes = MimeHistory::record(mime_history, action, draft.apps, draft.versions, &audit);
+            if (changes.empty()) return true;
             FileSnapshot before;
-            auto result = XdgRegistry::update_defaults(draft.apps, draft.versions,
+            int history_error = 0;
+            auto result = XdgRegistry::update_defaults(changes, draft.versions,
                 [&](const std::string &path, const file_version_t &staged) {
                     before.published = staged;
-                    return !cancelled && before.capture(path) && reviewed_profile(path, before.base) && journal.record(before) ? 0 : EIO;
+                    if (cancelled || !before.capture(path) || !reviewed_profile(path, before.base) || !journal.record(before))
+                        return int(EIO);
+                    history_error = mime_history.prepare(path, staged);
+                    return history_error;
                 });
+            if (history_error) {
+                save_error_ = tr("Cannot save association history. Refresh and retry.");
+                return false;
+            }
             if (result.status == UpdateStatus::Conflict) {
                 if (draft.repairs.count(result.mime)) {
                     save_error_ = result.mime + ": " + tr("Repair out of date. Discard this type and review again.");
@@ -6861,10 +7021,11 @@ private:
                 return false;
             }
             if (result.status == UpdateStatus::Unchanged) return true;
+            mime_published = result.status != UpdateStatus::Indeterminate;
             bool synced = result.status == UpdateStatus::Published;
-            if (!synced) save_error_ = tr("Default apps sync failed.");
+            if (!synced) save_error_ = tr(mime_published ? "Default apps sync failed." : "Association publication uncertain. Refresh before retrying.");
             profiles.emplace_back(before.path, before.published);
-            undo_.push_back([file = std::move(before)] { return file.restore(); });
+            undo_.push_back([this, file = std::move(before)] { return mime_rolled_back = file.restore(); });
             return synced;
         }
 
@@ -7642,6 +7803,8 @@ private:
             // The journal commit is irreversible. A failed history rename
             // must never initiate rollback or expose an uncommitted stage.
             history_warning = !history.finish(committed);
+            if (mime_published && (committed || mime_rolled_back) && mime_history.finish(committed))
+                mime_warning = history_warning = true;
             finish_wallpaper();
             undo_.clear();
             viewer_lock.reset();
@@ -7863,7 +8026,8 @@ private:
                 set_status(tr("Previous settings saved. New edits are still pending."));
             } else report_failure(tx, stale);
             if (tx.committed && tx.journal.error) set_status(tr(tx.journal.error), true);
-            if (tx.committed && tx.history_warning) set_status(tr("Settings saved. Restore point publication could not be confirmed."), true);
+            if (tx.committed && tx.history_warning) set_status(tr(tx.mime_warning ? "Settings saved. Check association history before retrying." :
+                "Settings saved. Restore point publication could not be confirmed."), true);
             if (tx.workspace_failed) set_status(tr("Workspaces not saved. Draft retained. Review the current profile."), true);
             if (tx.workspace_unsynced) set_status(tr("Workspaces published. Synchronization not confirmed."), true);
             if (tx.rules_failed) set_status(tr(rule_error), true);
@@ -8065,20 +8229,9 @@ private:
             emulator_draft_.reset();
             show_emulators();
         }
-        // A parent preference can affect every subtype's version.
         if (!tx.draft.apps.empty()) {
             for (const auto &[mime, id] : tx.draft.apps) discard_app(mime);
-            if (!mime_preview_.rows.empty()) {
-                XdgRegistry::Choices choices;
-                for (const auto &row : mime_preview_.rows) choices.emplace(row.mime, row.target);
-                SettingsTransfer::Mime::Preview refreshed;
-                if (refreshed.read(choices)) mime_preview_ = std::move(refreshed);
-                else mime_preview_ = {};
-            }
-            app_versions_.clear();
-            issues_.clear();
-            displayed_mime_.clear();
-            show_apps();
+            reload_associations();
         }
         if (!tx.draft.startup_drafts.empty()) {
             startup_drafts_.clear();
@@ -8225,7 +8378,10 @@ private:
             if (!(applying_ & (repair ? Repairs : Apps))) continue;
             draft.apps.emplace(mime, id);
             draft.versions.emplace(mime, app_base_.at(mime));
-            if (auto it = imported_apps_.find(mime); it != imported_apps_.end()) draft.imports.push_back(it->second);
+            if (auto it = imported_apps_.find(mime); it != imported_apps_.end()) {
+                draft.imports.push_back(it->second);
+                draft.imports_mime = true;
+            }
             if (repair) draft.repairs.emplace(mime, repairs_.at(mime));
         }
         if (applying_ & Startup) {
@@ -8327,7 +8483,6 @@ private:
     DisplayMode selected_mode_, requested_, previous_mode_;
     std::shared_ptr<ListBox> mode_list_{std::make_shared<ListBox>()};
     std::vector<std::pair<std::shared_ptr<SegmentedControl>, std::shared_ptr<SegmentedControl>>> terminal_choices_;
-    std::vector<std::pair<std::shared_ptr<Button>, std::string>> buttons_;
 
     std::shared_ptr<Button> button(const char *key) {
         auto control = std::make_shared<Button>(key);

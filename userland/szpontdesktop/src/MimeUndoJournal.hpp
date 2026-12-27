@@ -237,26 +237,50 @@ public:
         return operations.back();
     }
 
-    int publish(const XdgRegistry::Choices &choices, const XdgRegistry::Versions &versions,
-                const std::function<int()> &check) {
-        int journal_error = 0;
-        auto prepare = [&](const std::string &target, const file_version_t &token) -> int {
-            if (target != profile || check()) return EAGAIN;
-            if (szpont_lversion(target.c_str(), &original) && errno != ENOENT) return errno;
-            staged = token;
-            journal_error = save();
-            return journal_error ? journal_error : check();
+    // Called under the registry directory lock. An enclosing Settings
+    // transaction can defer settlement until its own commit or rollback.
+    int prepare(const std::string &target, const file_version_t &token) {
+        if (target != profile) return EAGAIN;
+        if (!sequence) return EOVERFLOW;
+        if (szpont_lversion(target.c_str(), &original) && errno != ENOENT) return errno;
+        staged = token;
+        return save();
+    }
+
+    int finish(bool published) {
+        settle(published ? Outcome::Published : Outcome::Aborted);
+        return save(); // revision CAS: never overwrite a newer CLI operation
+    }
+
+    XdgRegistry::Result update(const XdgRegistry::Choices &choices, const XdgRegistry::Versions &versions,
+                               int &journal_error, const std::function<int()> &check = {}) {
+        journal_error = 0;
+        auto stage = [&](const std::string &target, const file_version_t &token) -> int {
+            if (check && check()) return EAGAIN;
+            journal_error = prepare(target, token);
+            return journal_error || !check ? journal_error : check();
         };
-        auto result = XdgRegistry::update_defaults(choices, versions, prepare);
-        if (journal_error) return failure(journal_error);
+        auto result = XdgRegistry::update_defaults(choices, versions, stage);
         using Status = XdgRegistry::UpdateStatus;
         if (result.status == Status::Published || result.status == Status::PublishedUnsynced) {
-            settle(Outcome::Published);
-            if (int error = save()) {
-                failure(error);
-                fputs("xdg-mime: defaults published; check history before retrying\n", stderr);
-                return XdgCli::PublishedUnsynced;
+            journal_error = finish(true);
+            if (journal_error) {
+                result.status = Status::PublishedUnsynced;
+                result.error = journal_error;
             }
+        }
+        return result;
+    }
+
+    int publish(const XdgRegistry::Choices &choices, const XdgRegistry::Versions &versions,
+                const std::function<int()> &check) {
+        int error;
+        auto result = update(choices, versions, error, check);
+        if (error) {
+            int status = failure(error);
+            if (result.status != XdgRegistry::UpdateStatus::PublishedUnsynced) return status;
+            fputs("xdg-mime: defaults published; check history before retrying\n", stderr);
+            return XdgCli::PublishedUnsynced;
         }
         return XdgCli::report_update("xdg-mime", result);
     }

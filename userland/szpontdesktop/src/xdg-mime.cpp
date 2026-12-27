@@ -1,5 +1,5 @@
 #include "XdgApp.hpp"
-#include "MimeUndoJournal.hpp"
+#include "MimeHistoryReview.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -52,11 +52,8 @@ bool supported(const std::string &mime) {
     return false;
 }
 
-bool parse_id(std::string &id) {
-    constexpr std::string_view suffix = ".desktop";
-    return id.size() > suffix.size() && !id.compare(id.size() - suffix.size(), suffix.size(), suffix) &&
-           XdgRegistry::valid_id(id.erase(id.size() - suffix.size()));
-}
+using MimeHistory::parse_id;
+using MimeHistory::local_choice;
 
 enum class Query { Default, Handlers, Origin };
 
@@ -121,10 +118,6 @@ int output(const std::string &data) {
         return AssociationError;
     }
     return 0;
-}
-
-bool local_choice(const XdgRegistry::Version &version, std::string &id) {
-    return version.stored_default(id) && (id.empty() || parse_id(id));
 }
 
 std::string display(const std::string &id) {
@@ -260,23 +253,7 @@ int record_changes(const char *action, const XdgRegistry::Choices &choices,
                    const XdgRegistry::Audit *audit) {
     MimeUndoJournal journal;
     if (int status = journal.read_history()) return status;
-    auto &op = journal.append(action);
-    XdgRegistry::Choices changed;
-    for (const auto &[mime, id] : choices) {
-        std::string old;
-        bool malformed = !local_choice(versions.at(mime), old);
-        if (audit) {
-            auto issue = std::find_if(audit->begin(), audit->end(), [&](const auto &row) { return row.mime == mime; });
-            if (issue != audit->end() && (issue->issue == XdgRegistry::DefaultIssue::InvalidValue ||
-                                          issue->issue == XdgRegistry::DefaultIssue::Ambiguous)) {
-                malformed = true;
-                old = issue->stored;
-            }
-        }
-        if (!malformed && old == id) continue;
-        op.rows.emplace(mime, MimeUndoJournal::Row{old, id, malformed});
-        changed.emplace(mime, id);
-    }
+    auto changed = MimeHistory::record(journal, action, choices, versions, audit);
     auto check = [&] { return collection ? collection->recheck() : 0; };
     if (changed.empty()) return check() ? Conflict : 0;
     return journal.publish(changed, versions, check);
@@ -314,7 +291,8 @@ int review_history(bool undo, int count, char **args) {
 
     Journal journal;
     if (int status = journal.read_history()) return status;
-    XdgRegistry::Version base;
+    MimeHistory::Review review(journal);
+    auto &base = review.base;
     Collection collection;
     if (!file.empty()) {
         int error = 0;
@@ -325,9 +303,9 @@ int review_history(bool undo, int count, char **args) {
         filter = collection.counts;
     }
     std::string report;
-    XdgRegistry::Versions versions;
+    auto &versions = review.versions;
     XdgRegistry::Choices changes;
-    std::map<std::string, unsigned long> latest;
+    const auto &latest = review.latest;
     bool found = false, conflict = false, unavailable = false;
     for (auto it = journal.operations.rbegin(); it != journal.operations.rend(); ++it) {
         auto &op = *it;
@@ -336,7 +314,6 @@ int review_history(bool undo, int count, char **args) {
         bool picked = false;
         for (auto &[mime, row] : op.rows) {
             if (!filter.empty() && !filter.count(mime)) continue;
-            if (row.state != Journal::Undone) latest.emplace(mime, op.id);
             if (!selected) continue;
             if (undo && !id && (row.state == Journal::Undone || latest.at(mime) != op.id)) continue;
             picked = true;
@@ -351,38 +328,28 @@ int review_history(bool undo, int count, char **args) {
                 continue;
             }
             if (!undo) { report += '\n'; continue; }
-            if (latest.at(mime) != op.id) {
+            using Eligibility = MimeHistory::Eligibility;
+            auto state = review.inspect(op.id, mime, row);
+            if (state == Eligibility::ReadError) return registry_error(tool, mime, review.error);
+            if (state == Eligibility::Later) {
                 report += " conflict: later operation " + std::to_string(latest.at(mime)) + "\n";
                 conflict = true;
                 continue;
             }
-            int error = 0;
-            auto &version = versions[mime];
-            XdgRegistry::read_only_default(mime, version, error);
-            if (error) return registry_error(tool, mime, error);
-            if (!base.valid()) base = version;
-            if (!version.require_profile(base)) return registry_error(tool, mime, EAGAIN);
-            std::string current;
-            if (!local_choice(version, current) || current != row.after) {
-                report += " conflict: current=" + current_choice(version) + "\n";
+            if (state == Eligibility::Changed) {
+                report += " conflict: current=" + current_choice(versions.at(mime)) + "\n";
                 conflict = true;
                 continue;
             }
-            if (row.malformed) {
+            if (state == Eligibility::Malformed) {
                 report += " skipped: previous value cannot be restored as a single desktop ID\n";
                 unavailable = true;
                 continue;
             }
-            if (!row.before.empty()) {
-                XdgRegistry::Version checked;
-                auto apps = XdgRegistry::scan_applications(mime, checked, error);
-                if (error || !checked.require_profile(base) || !checked.same_association(version))
-                    return registry_error(tool, mime, error ? error : EAGAIN);
-                if (std::none_of(apps.begin(), apps.end(), [&](const auto &app) { return app.id == row.before; })) {
-                    report += " skipped: previous handler unavailable; reinstall and retry\n";
-                    unavailable = true;
-                    continue;
-                }
+            if (state != Eligibility::Ready) {
+                report += " skipped: previous handler unavailable; reinstall and retry\n";
+                unavailable = true;
+                continue;
             }
             changes.emplace(mime, row.before);
             row.state = Journal::Removing;
