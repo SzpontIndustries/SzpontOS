@@ -37,6 +37,8 @@ protected:
 private:
     std::string current_file_;
     std::set<std::string> folder_images_;
+    // Pointers into the ordered set, built off-thread and swapped with it.
+    std::vector<const std::string *> folder_order_;
     std::string directory_, navigation_cursor_;
     struct Snapshot {
         struct stat info{};
@@ -62,6 +64,7 @@ private:
         OpenMode mode{OpenMode::Exact};
         size_t remaining{};
         Snapshot expected;
+        bool require_version{};
         ImagePixels original;
     };
     struct View {
@@ -73,6 +76,26 @@ private:
     struct Export;
     std::shared_ptr<Export> exporting_;
     std::unique_ptr<Worker> worker_;
+    std::unique_ptr<Worker> thumbnails_;
+    struct Thumbnail {
+        std::string path;
+        Snapshot version;
+        SzpontUI::BitmapSurface surface;
+        bool ready{}, checked{};
+    };
+    std::vector<Thumbnail> strip_;
+    SzpontUI::Rect strip_rect_{};
+    size_t first_tile_{}, active_tile_{};
+    int tile_width_{};
+    bool tile_pending_{};
+    size_t image_count() const;
+    const std::string &image_path(size_t position) const;
+    void layout_strip(bool reveal);
+    void invalidate_strip();
+    void request_tile();
+    void receive_tile();
+    void paint_strip(SzpontUI::Painter &painter);
+    void select_tile(size_t position);
     std::shared_ptr<Document> current_, loading_;
     bool unsaved_{}, pasting_{}, close_after_copy_{};
     size_t collection_cursor_{};
@@ -114,7 +137,7 @@ private:
     bool open_image(const std::string &path);
     bool start_open(const std::string &path, std::shared_ptr<const Collection> collection,
                     size_t position, OpenMode mode = OpenMode::Exact, size_t remaining = 0,
-                    unsigned long owner = 0, std::string png = {});
+                    unsigned long owner = 0, std::string png = {}, const Snapshot *required = nullptr);
     void navigate(bool forward);
     void request_index();
     void stop_monitor();

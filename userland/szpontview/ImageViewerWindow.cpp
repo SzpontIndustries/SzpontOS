@@ -140,6 +140,7 @@ struct ImageViewerWindow::Worker {
         uint64_t generation{};
         std::unique_ptr<DIR, decltype(&closedir)> dir{nullptr, closedir};
         std::set<std::string> entries;
+        std::vector<const std::string *> order;
         Snapshot target;
         std::string renamed;
         bool failed{};
@@ -156,6 +157,7 @@ struct ImageViewerWindow::Worker {
         BitmapSurface surface;
         Point offset{};
         const char *error{};
+        bool thumbnail{}, validate{}, unchanged{};
     };
     pthread_t thread{};
     pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -323,6 +325,9 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     });
     worker_ = std::make_unique<Worker>();
     if (worker_->started) {
+        thumbnails_ = std::make_unique<Worker>();
+        if (thumbnails_->started)
+            Application::instance()->watch_fd(thumbnails_->fd, [this] { receive_tile(); });
         Application::instance()->watch_fd(worker_->fd, [this] { receive_render(); });
         set_file_drop_handler([this](const std::vector<std::string> &paths) {
             if (worker_->stopping || confirm_->is_visible() ||
@@ -343,6 +348,10 @@ void ImageViewerWindow::stop_worker() {
     cancel_paste();
     cancel_export();
     if (worker_->started) Application::instance()->unwatch_fd(worker_->fd);
+    if (thumbnails_) {
+        if (thumbnails_->started) Application::instance()->unwatch_fd(thumbnails_->fd);
+        thumbnails_->stop();
+    }
     // Let close return immediately; destruction joins after the UI loop exits.
     worker_->stop();
 }
@@ -568,6 +577,13 @@ bool ImageViewerWindow::Worker::read_batch(Index &index) {
         if (!ent) {
             if (errno == EINTR) continue;
             index.failed = errno != 0;
+            if (!index.failed) {
+                index.order.reserve(index.entries.size());
+                for (const auto &path : index.entries) {
+                    if (index_generation.load() != index.generation) break;
+                    index.order.push_back(&path);
+                }
+            }
             return true;
         }
         std::string name = ent->d_name;
@@ -774,11 +790,20 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
     File file(path);
     Snapshot before, after, named;
     if (!before.capture(file.fd)) return fail("Cannot read image");
+    if (doc.require_version && !before.matches(doc.expected)) return fail("Selected image changed");
     if (doc.collection && !before.matches_choice((*doc.collection)[doc.position]))
         return fail("Selected image or folder was replaced");
     if (st.st_dev != before.info.st_dev || st.st_ino != before.info.st_ino)
         return fail("File changed before reading");
     if (!S_ISREG(before.info.st_mode)) return fail("Not a regular file");
+    if (job.thumbnail) {
+        if (job.validate && before.matches(doc.expected)) {
+            job.unchanged = true;
+            return true;
+        }
+        job.validate = false;
+        doc.expected = before;
+    }
     if (before.info.st_size <= 0) return fail("Empty image");
     if (before.info.st_size > (32 << 20)) return fail("File exceeds 32 MiB");
     const int size = static_cast<int>(before.info.st_size);
@@ -828,6 +853,27 @@ bool ImageViewerWindow::Worker::decode_pixels(Job &job, std::string &encoded) {
     const bool transpose = orientation >= 5;
     const bool flip_x = orientation == 2 || orientation == 3 || orientation == 6 || orientation == 7;
     const bool flip_y = orientation == 3 || orientation == 4 || orientation == 7 || orientation == 8;
+    if (job.thumbnail) {
+        // Sample directly from stb's buffer, without a second full-size RGBA copy.
+        const int sw = transpose ? h : w, sh = transpose ? w : h;
+        const float scale = std::min({1.f, float(job.canvas.width) / sw, float(job.canvas.height) / sh});
+        const int tw = std::max(1, int(sw * scale)), th = std::max(1, int(sh * scale));
+        job.surface.resize(tw, th);
+        if (!job.surface.pixman_image()) return fail("Cannot allocate thumbnail");
+        for (int y = 0; y < th; ++y) {
+            if (obsolete(job)) return false;
+            int v = (2 * y + 1) * sh / (2 * th);
+            if (flip_y) v = sh - 1 - v;
+            for (int x = 0; x < tw; ++x) {
+                int u = (2 * x + 1) * sw / (2 * tw);
+                if (flip_x) u = sw - 1 - u;
+                const auto *p = data.get() + 4 * (transpose ? u * w + v : v * w + u);
+                int a = p[3];
+                job.surface.scanline(y)[x] = Color(p[0] * a / 255, p[1] * a / 255, p[2] * a / 255, a).to_argb();
+            }
+        }
+        return true;
+    }
     ImagePixels original{transpose ? h : w, transpose ? w : h,
                          std::unique_ptr<unsigned char[]>(new unsigned char[w * h * 4])};
     for (int y = 0; y < original.height; ++y) {
@@ -849,6 +895,7 @@ bool ImageViewerWindow::Worker::decode_pixels(Job &job, std::string &encoded) {
 }
 
 void ImageViewerWindow::Worker::render(Job &job) {
+    if (job.thumbnail) { decode(job); return; }
     if (!job.document->original.rgba &&
         !(job.document->mode == OpenMode::Exact ? decode(job) : decode_collection(job))) return;
     if (stale(job)) return;
@@ -943,7 +990,7 @@ bool ImageViewerWindow::open_image(const std::string &input) {
 
 bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<const Collection> collection,
                                    size_t position, OpenMode mode, size_t remaining,
-                                   unsigned long owner, std::string png) try {
+                                   unsigned long owner, std::string png, const Snapshot *required) try {
     if (!worker_ || !worker_->started || worker_->stopping) return fail(input, "Image worker unavailable");
     if (!owner && mode != OpenMode::Selection && (input.empty() || input.find('\0') != std::string::npos))
         return fail(input, "Invalid path");
@@ -960,6 +1007,10 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
     view_ = painted_;
     is_dragging_ = false;
     auto doc = std::make_shared<Document>();
+    if (required) {
+        doc->expected = *required;
+        doc->require_version = true;
+    }
     doc->clipboard_owner = owner;
     doc->png = std::move(png);
     if (!owner) doc->path = input.find('/') == std::string::npos ? "./" + input : input;
@@ -1074,6 +1125,7 @@ void ImageViewerWindow::receive_render() try {
             fail(directory_, "Cannot read image folder");
         } else {
             folder_images_.swap(index->entries);
+            folder_order_.swap(index->order);
             // A replacement at the old path wins over a possible rename.
             if (!index->renamed.empty() && index->renamed != current_file_ &&
                 displayed_.same_object(index->target)) {
@@ -1087,6 +1139,7 @@ void ImageViewerWindow::receive_render() try {
                     if (!navigation_pending_) open_image(current_file_);
                 }
             }
+            layout_strip(true);
         }
     }
     if (index) worker.retire(index->entries);
@@ -1127,6 +1180,7 @@ void ImageViewerWindow::receive_render() try {
         fail(doc.clipboard_owner ? "Clipboard" : doc.path, job->error);
     } else {
         bool changed_dir = false;
+        const bool opened = bool(loading_);
         if (loading_) {
             // A single explicit open keeps normal folder navigation after validation.
             if (doc.mode == OpenMode::Exact && doc.collection && doc.collection->size() == 1 &&
@@ -1139,6 +1193,7 @@ void ImageViewerWindow::receive_render() try {
             if (changed_dir) {
                 stop_monitor();
                 directory_ = std::move(directory);
+                folder_order_.clear();
                 worker.retire(folder_images_);
             }
             current_ = std::move(loading_);
@@ -1155,6 +1210,15 @@ void ImageViewerWindow::receive_render() try {
         painted_ = view_ = job->view;
         rendered_offset_ = job->offset;
         rendered_surface_ = std::move(job->surface);
+        if (opened) {
+            for (auto &tile : strip_) {
+                if (tile.path == current_file_ && tile.ready && !tile.version.matches(displayed_)) {
+                    invalidate_strip();
+                    break;
+                }
+            }
+            layout_strip(true);
+        }
         update();
         if (changed_dir && !doc.clipboard_owner) {
             poll_timer_ = Application::instance()->set_interval(2000, [this] { synchronize(false); });
@@ -1233,6 +1297,7 @@ void ImageViewerWindow::drop_watch() {
 }
 
 void ImageViewerWindow::stop_monitor() {
+    invalidate_strip();
     ++worker_->index_generation;
     index_pending_ = false;
     restart_index_ = false;
@@ -1268,6 +1333,7 @@ void ImageViewerWindow::drain_events() {
         if (left) lost = true;
     }
     if (lost) drop_watch();
+    invalidate_strip();
     if (!refresh_timer_) {
         refresh_timer_ = Application::instance()->set_timeout(140, [this] {
             refresh_timer_ = 0;
@@ -1278,6 +1344,12 @@ void ImageViewerWindow::drain_events() {
 
 void ImageViewerWindow::synchronize(bool notified) try {
     if (directory_.empty()) return;
+    // Explicit selections may span directories outside the active watch.
+    // Revalidate the visible versions on the existing fallback tick.
+    if (!notified) {
+        for (auto &tile : strip_) tile.checked = false;
+        request_tile();
+    }
     // The live watch still belongs to the last successfully displayed file.
     // Resolve its events after the pending open commits or fails.
     if (loading_ || exporting_) { deferred_sync_ |= notified; return; }
@@ -1287,7 +1359,9 @@ void ImageViewerWindow::synchronize(bool notified) try {
         index_pending_ = false;
         if (!current_->collection) navigation_pending_ = false;
         drop_watch();
+        folder_order_.clear();
         worker_->retire(folder_images_);
+        layout_strip(false);
         if (!missing_) fail(current_file_, "Folder unavailable; showing last image");
         missing_ = true;
         return;
@@ -1311,6 +1385,7 @@ void ImageViewerWindow::synchronize(bool notified) try {
     bool rescan = notified || !folder.matches(folder_) ||
                   (!index_pending_ && (needs_watch || !folder.version.filesystem));
     folder_ = folder;
+    if (notified || strip_.empty()) layout_strip(false);
     if (rescan && !current_->collection) request_index();
 
     Snapshot now;
@@ -1365,6 +1440,155 @@ void ImageViewerWindow::rotate_90() {
     request_render();
 }
 
+size_t ImageViewerWindow::image_count() const {
+    if (!current_ || current_->clipboard_owner) return 0;
+    return current_->collection ? current_->collection->size() : folder_order_.size();
+}
+
+const std::string &ImageViewerWindow::image_path(size_t position) const {
+    return current_->collection ? (*current_->collection)[position].path : *folder_order_[position];
+}
+
+void ImageViewerWindow::invalidate_strip() {
+    if (thumbnails_) ++thumbnails_->generation;
+    tile_pending_ = false;
+    strip_.clear();
+    update();
+}
+
+void ImageViewerWindow::layout_strip(bool reveal) try {
+    const size_t count = image_count();
+    const int available = std::max(0, height() - toolbar_rect_.bottom());
+    const int panel = count && available >= ui_px(160) && width() >= ui_px(60) ? ui_px(92) : 0;
+    strip_rect_ = {0, height() - panel, width(), panel};
+    const int old_height = canvas_rect_.height;
+    canvas_rect_ = {0, toolbar_rect_.bottom(), width(), available - panel};
+    if (old_height != canvas_rect_.height) request_render();
+    if (!panel) { invalidate_strip(); return; }
+
+    // Keep only the visible page (at most 32 * 192 * 128 * 4 = 3 MiB).
+    const size_t slots = std::clamp(width() / ui_px(112), 1, 32);
+    const size_t visible = std::min(count, slots);
+    const int cell = width() / int(slots);
+    if (current_->collection) active_tile_ = current_->position;
+    else {
+        auto it = std::lower_bound(folder_order_.begin(), folder_order_.end(), current_file_,
+                                   [](const auto *path, const auto &name) { return *path < name; });
+        active_tile_ = it - folder_order_.begin();
+    }
+    if (reveal && (active_tile_ < first_tile_ || active_tile_ >= first_tile_ + visible))
+        first_tile_ = active_tile_ > visible / 2 ? active_tile_ - visible / 2 : 0;
+    first_tile_ = std::min(first_tile_, count - visible);
+
+    std::vector<Thumbnail> page;
+    page.reserve(visible);
+    for (size_t i = 0; i < visible; ++i) {
+        const auto &path = image_path(first_tile_ + i);
+        auto existing = std::find_if(strip_.begin(), strip_.end(), [&](const auto &t) { return t.path == path; });
+        if (cell == tile_width_ && existing != strip_.end()) page.push_back(std::move(*existing));
+        else {
+            page.emplace_back();
+            page.back().path = path;
+        }
+    }
+    invalidate_strip();
+    tile_width_ = cell;
+    strip_.swap(page);
+    request_tile();
+} catch (const std::bad_alloc &) {
+    invalidate_strip();
+}
+
+void ImageViewerWindow::request_tile() try {
+    if (tile_pending_ || !thumbnails_ || !thumbnails_->started || thumbnails_->stopping) return;
+    // A single replaceable job: fill empty slots before probing cached versions.
+    auto it = std::find_if(strip_.begin(), strip_.end(), [](const auto &t) { return !t.ready; });
+    if (it == strip_.end())
+        it = std::find_if(strip_.begin(), strip_.end(), [](const auto &t) { return !t.checked; });
+    if (it == strip_.end()) return;
+    auto &worker = *thumbnails_;
+    auto job = std::make_unique<Worker::Job>();
+    job->thumbnail = true;
+    job->generation = worker.generation.load();
+    job->canvas = {0, 0, std::min(192, tile_width_ - ui_px(12)), std::min(128, ui_px(60))};
+    job->document = std::make_shared<Document>();
+    job->document->collection = current_->collection;
+    job->document->position = first_tile_ + (it - strip_.begin());
+    job->document->path = it->path;
+    job->validate = it->ready;
+    job->document->expected = it->version;
+    pthread_mutex_lock(&worker.mutex);
+    worker.pending.swap(job);
+    pthread_cond_signal(&worker.wake);
+    pthread_mutex_unlock(&worker.mutex);
+    tile_pending_ = true;
+} catch (const std::bad_alloc &) {
+    // Retry on the next monitor tick, without disturbing the main image.
+    tile_pending_ = false;
+}
+
+void ImageViewerWindow::receive_tile() {
+    auto &worker = *thumbnails_;
+    eventfd_t count;
+    while (eventfd_read(worker.fd, &count) < 0 && errno == EINTR) {}
+    pthread_mutex_lock(&worker.mutex);
+    auto job = std::move(worker.ready);
+    pthread_mutex_unlock(&worker.mutex);
+    if (!job || worker.stale(*job)) return;
+    tile_pending_ = false;
+    const auto &doc = *job->document;
+    size_t slot = doc.position - first_tile_;
+    if (slot < strip_.size() && strip_[slot].path == doc.path) {
+        auto &tile = strip_[slot];
+        if (!job->unchanged) {
+            tile.version = job->validate ? Snapshot{} : doc.expected;
+            tile.surface = job->error ? BitmapSurface{} : std::move(job->surface);
+            tile.ready = true;
+            update();
+        }
+        tile.checked = true;
+    }
+    request_tile();
+}
+
+void ImageViewerWindow::select_tile(size_t position) {
+    if (position >= image_count() || exporting_ || pasting_ || confirm_->is_visible()) return;
+    const auto &path = image_path(position);
+    const size_t slot = position - first_tile_;
+    const Snapshot *required = slot < strip_.size() && strip_[slot].surface.pixman_image()
+                               ? &strip_[slot].version : nullptr;
+    if (start_open(path, current_->collection, position, OpenMode::Exact, 0, 0, {}, required)) {
+        if (current_->collection) collection_cursor_ = position;
+        else navigation_cursor_ = path;
+    }
+}
+
+void ImageViewerWindow::paint_strip(Painter &painter) {
+    if (!strip_rect_.height) return;
+    auto &theme = current_theme();
+    painter.fill_rect(strip_rect_, theme.surface());
+    for (size_t i = 0; i < strip_.size(); ++i) {
+        const auto &tile = strip_[i];
+        const int x = int(i) * tile_width_, y = strip_rect_.y;
+        Rect preview{x, y + ui_px(5), tile_width_, ui_px(60)};
+        if (tile.surface.pixman_image()) {
+            painter.draw_bitmap({x + (tile_width_ - tile.surface.width()) / 2,
+                                 preview.y + (preview.height - tile.surface.height()) / 2}, tile.surface);
+        } else {
+            painter.draw_text(preview, tile.ready ? "×" : "…", theme.default_font(),
+                              tile.ready ? theme.danger() : theme.text_secondary(), TextAlignment::Center);
+        }
+        const bool active = tile.path == current_file_;
+        Rect label{x + ui_px(5), preview.bottom(), tile_width_ - ui_px(10), ui_px(22)};
+        painter.push_clip(label);
+        painter.draw_text(label, filename_only(tile.path), theme.caption_font(),
+                          active ? theme.accent() : theme.text_secondary(), TextAlignment::Center);
+        painter.pop_clip();
+        painter.draw_rect({x + 1, y + 1, tile_width_ - 2, strip_rect_.height - 2},
+                          active ? theme.accent() : theme.surface_border());
+    }
+}
+
 void ImageViewerWindow::on_resize(ResizeEvent &event) {
     Window::on_resize(event);
     int pad = ui_px(8), x = pad, y = pad;
@@ -1377,7 +1601,7 @@ void ImageViewerWindow::on_resize(ResizeEvent &event) {
     }
     int toolbar_height = y + row + ui_px(30);
     toolbar_rect_ = {0, 0, width(), toolbar_height};
-    canvas_rect_ = {0, toolbar_height, width(), height() - toolbar_height};
+    layout_strip(true);
     if (confirm_) confirm_->arrange({0, 0, width(), height()});
     request_render();
 }
@@ -1387,6 +1611,7 @@ void ImageViewerWindow::on_paint(Painter &painter) {
     painter.fill_rect(toolbar_rect_, theme.surface());
     painter.fill_rect({0, toolbar_rect_.bottom() - 1, width(), 1}, theme.surface_border());
     painter.fill_rect(canvas_rect_, theme.background());
+    paint_strip(painter);
 
     std::string caption = pasting_ ? "Receiving PNG…" : loading_ ? (loading_->clipboard_owner ? "Decoding PNG…" :
                                      loading_->mode != OpenMode::Exact ? "Loading images…" :
@@ -1418,12 +1643,24 @@ void ImageViewerWindow::on_paint(Painter &painter) {
 }
 
 void ImageViewerWindow::on_mouse_wheel(MouseEvent &event) {
+    if (!strip_.empty() && strip_rect_.contains(event.pos())) {
+        if (event.wheel() > 0 && first_tile_ + strip_.size() < image_count()) ++first_tile_;
+        else if (event.wheel() < 0 && first_tile_) --first_tile_;
+        else return;
+        layout_strip(false);
+        return;
+    }
     if (!canvas_rect_.contains(event.pos())) return;
     if (event.wheel() < 0) zoom_in();
     else zoom_out();
 }
 
 void ImageViewerWindow::on_mouse_down(MouseEvent &event) {
+    if (event.button() == MouseButton::Left && !strip_.empty() && strip_rect_.contains(event.pos())) {
+        size_t slot = event.pos().x / tile_width_;
+        if (slot < strip_.size()) select_tile(first_tile_ + slot);
+        return;
+    }
     if (event.button() == MouseButton::Left && canvas_rect_.contains(event.pos())) {
         is_dragging_ = true;
         drag_start_mouse_ = event.pos();
@@ -1469,6 +1706,13 @@ void ImageViewerWindow::on_key_down(KeyEvent &event) {
     }
     if (event.modifiers().ctrl && (sym == XK_s || sym == XK_S)) { if (!exporting_) choose_export(); return; }
     if (event.modifiers().ctrl && sym == XK_o) { choose_file(); return; }
+    if (!strip_.empty()) {
+        const size_t last = image_count() - 1;
+        if (sym == XK_Home) { select_tile(0); return; }
+        if (sym == XK_End) { select_tile(last); return; }
+        if (sym == XK_Page_Up) { select_tile(active_tile_ > strip_.size() ? active_tile_ - strip_.size() : 0); return; }
+        if (sym == XK_Page_Down) { select_tile(std::min(last, active_tile_ + strip_.size())); return; }
+    }
     if (sym == XK_Left || sym == XK_BackSpace) {
         prev_image();
         return;
