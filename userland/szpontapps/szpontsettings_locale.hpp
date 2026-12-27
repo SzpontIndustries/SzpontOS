@@ -11,6 +11,14 @@ struct Message {
 };
 
 inline constexpr Message messages[] = {
+    {"Workspaces", "Pulpity"}, {"Workspace", "Pulpit"},
+    {"Startup workspace (next session)", "Pulpit startowy (następna sesja)"},
+    {"Export workspaces", "Eksportuj pulpity"},
+    {"Names and startup workspace", "Nazwy i pulpit startowy"},
+    {"No workspace preferences in backup.", "Brak ustawień pulpitów w kopii."},
+    {"Workspace profile changed or unavailable. Reopen the backup.", "Profil pulpitów zmieniony lub niedostępny. Otwórz kopię ponownie."},
+    {"Workspaces not saved. Draft retained. Review the current profile.", "Nie zapisano pulpitów. Zachowano szkic. Sprawdź bieżący profil."},
+    {"Workspaces published. Synchronization not confirmed.", "Opublikowano pulpity. Brak potwierdzenia synchronizacji."},
     {"Interrupted draft", "Przerwany szkic"}, {"Restore", "Przywróć"},
     {"Restore checked fields to review. Unchecked changes will be discarded.", "Przywróć zaznaczone pola do przeglądu. Pozostałe zmiany zostaną odrzucone."},
     {"Include field", "Uwzględnij pole"},

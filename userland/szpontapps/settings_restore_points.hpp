@@ -146,7 +146,9 @@ public:
         return local.valid() && attached();
     }
 
-    bool stage(const Local &local, const std::string &transfer) {
+    bool stage(const Local &local, const std::string &transfer,
+               const SettingsTransfer::Workspaces::Snapshot *workspaces = nullptr) {
+        if (workspaces && !workspaces->matches()) return false;
         if (!local.valid() || transfer.empty() || !open_history()) return false;
         std::string bytes = "SZPOINT1";
         auto put = [&](uint64_t n) { bytes.append(reinterpret_cast<const char *>(&n), sizeof(n)); };

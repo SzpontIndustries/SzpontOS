@@ -130,6 +130,13 @@ class Journal {
     }
 
 public:
+    static bool capture_workspaces(SettingsTransfer::Workspaces::Section &section) {
+        SettingsTransfer::Workspaces::Snapshot saved;
+        if (!saved.capture()) return false;
+        section = saved.values();
+        return true;
+    }
+
     static bool capture_viewer(SettingsTransfer::Viewer::Section &section) {
         SettingsTransfer::Viewer::Profile saved;
         if (!SettingsTransfer::Viewer::capture(saved)) return false;

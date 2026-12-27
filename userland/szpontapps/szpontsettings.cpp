@@ -145,6 +145,7 @@ constexpr int DirCount = FieldCount - DocumentsDir;
 namespace FoldersTransfer = SettingsTransfer::Directories;
 namespace ShellTransfer = SettingsTransfer::Shell;
 namespace ViewerTransfer = SettingsTransfer::Viewer;
+namespace Desks = SettingsTransfer::Workspaces;
 constexpr auto &dir_names = FoldersTransfer::names;
 static_assert(std::size(dir_names) == DirCount && std::size(field_names) == FieldCount);
 std::string dir_key(int key) { return std::string("XDG_") + dir_names[key - DocumentsDir] + "_DIR"; }
@@ -1805,7 +1806,8 @@ private:
 
     bool has_changes() const {
         return dirty_ || sys_dirty_ || login_dirty_ || terminal_dirty() || region_dirty_ || display_input_changed() ||
-               dirs_dirty() || emulator_draft_ || viewer_draft_ || !app_drafts_.empty() || !startup_drafts_.empty() || !mode_key_.empty();
+               dirs_dirty() || emulator_draft_ || viewer_draft_ || workspace_draft_ || !app_drafts_.empty() ||
+               !startup_drafts_.empty() || !mode_key_.empty();
     }
 
     void preview_terminal() {
@@ -3246,6 +3248,31 @@ private:
         }
     };
     std::optional<ImportField> imported_emulator_;
+    struct WorkspaceImport {
+        Desks::Snapshot base;
+        Desks::Values desired;
+        ImportField guard;
+    };
+    std::optional<WorkspaceImport> workspace_draft_;
+    Desks::Section backup_workspaces_;
+    Desks::Snapshot workspace_base_;
+    bool workspace_readable_{};
+    std::shared_ptr<Switch> export_workspaces_{std::make_shared<Switch>("", true)};
+    std::array<std::shared_ptr<Switch>, Desks::count + 1> workspace_fields_;
+    static constexpr auto workspace_error = "Workspace profile changed or unavailable. Reopen the backup.";
+
+    static std::string workspace_label(unsigned i) {
+        return i == Desks::count ? tr("Startup workspace (next session)") : tr("Workspace") + " " + std::to_string(i + 1);
+    }
+
+    static std::string workspace_key(unsigned i) { return "workspaces-v1:" + std::to_string(i); }
+
+    std::string workspace_detail(unsigned i) const {
+        if (workspace_draft_) return tr("Staged") + ": " + workspace_draft_->desired.field(i);
+        if (!backup_workspaces_) return tr("No workspace preferences in backup.");
+        if (!workspace_readable_) return tr(workspace_error);
+        return workspace_base_.values().field(i) + " → " + backup_workspaces_->field(i);
+    }
     struct ViewerImport {
         ViewerTransfer::Profile base;
         ViewerTransfer::Values desired;
@@ -3354,8 +3381,8 @@ private:
                               SettingsTransfer::Wallpaper::Snapshot *image = nullptr,
                               SettingsTransfer::Startup::Choices *startup = nullptr,
                               SettingsPins::Preview *preview = nullptr, std::string *shell = nullptr,
-                              ViewerTransfer::Section *viewer = nullptr) const {
-        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer) : draft.decode(bytes))
+                              ViewerTransfer::Section *viewer = nullptr, Desks::Section *workspaces = nullptr) const {
+        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces) : draft.decode(bytes))
             return error;
         if (portable) {
             auto pins = draft.look;
@@ -3434,7 +3461,8 @@ private:
         SettingsPins::Preview pins;
         std::string shell;
         ViewerTransfer::Section viewer;
-        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer))
+        Desks::Section workspaces;
+        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces))
             return set_status(tr(error), true);
         if (!preview.read(choices)) return set_status(tr(profile_changed), true);
         auto profiles = backup_profiles_;
@@ -3463,6 +3491,9 @@ private:
         history_emulator_ = std::move(emulator);
         history_local_ = std::move(local);
         backup_viewer_ = viewer;
+        backup_workspaces_ = std::move(workspaces);
+        workspace_readable_ = backup_workspaces_ && workspace_base_.capture();
+        for (auto &field : workspace_fields_) field->set_checked(false, false);
         viewer_readable_ = viewer && ViewerTransfer::capture(viewer_base_);
         include_viewer_->set_checked(false, false);
         include_emulator_->set_checked(false, false);
@@ -3626,9 +3657,14 @@ private:
                 validation_error = viewer_error;
                 return BackupState::Failed;
             }
+            Desks::Section workspaces;
+            if (target && export_workspaces_->is_checked() && !SettingsBackup::Journal::capture_workspaces(workspaces)) {
+                validation_error = workspace_error;
+                return BackupState::Failed;
+            }
             std::string bytes;
             if (target) bytes = SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_},
-                                                         choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer);
+                                                         choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces);
             std::string().swap(image);
             SettingsPresets::Draft check;
             validation_error = decode_preset(target ? bytes : journal.bytes, check, true);
@@ -4007,6 +4043,17 @@ private:
         include_wallpaper_->set_enabled(!backup_preview_->source().destination.empty() &&
                                         sections_[SettingsPresets::Look]->is_checked());
         std::vector<ListEntry> rows;
+        for (unsigned i = 0; i <= Desks::count; ++i) {
+            auto &field = workspace_fields_[i];
+            bool changed = backup_workspaces_ && workspace_readable_ && !workspace_draft_ &&
+                           workspace_base_.differs(*backup_workspaces_, i);
+            field->set_enabled(changed);
+            if (!changed) field->set_checked(false, false);
+            if (field->is_checked()) {
+                rows.push_back({workspace_label(i), workspace_base_.values().field(i), {}});
+                rows.push_back({workspace_label(i), "→ " + backup_workspaces_->field(i), {}});
+            }
+        }
         if (include_viewer_->is_checked()) {
             rows.push_back({"SzpontView", viewer_label(viewer_base_.values), {}});
             rows.push_back({"SzpontView", "→ " + viewer_label(*backup_viewer_), {}});
@@ -4078,6 +4125,7 @@ private:
     void select_preset(const SettingsPresets::Store *store) {
         portable_ = false;
         backup_viewer_.reset();
+        backup_workspaces_.reset();
         include_viewer_->set_checked(false, false);
         history_local_.reset();
         reset_shell_preview({});
@@ -4160,6 +4208,7 @@ private:
 
     void load_preset() {
         using namespace SettingsPresets;
+        std::optional<WorkspaceImport> workspaces;
         bool unchanged = false;
         if (portable_) {
             unchanged = preset_file_.matches(preset_file_.base);
@@ -4170,6 +4219,14 @@ private:
             for (const auto &profile : backup_profiles_)
                 if (!profile.matches(profile.base)) return set_status(tr(profile_changed), true);
             if (!validate_startup_preview()) return;
+            for (unsigned i = 0; i <= Desks::count; ++i) {
+                if (!workspace_fields_[i]->is_checked()) continue;
+                if (!backup_workspaces_ || workspace_draft_ || !workspace_readable_ || !workspace_base_.matches())
+                    return set_status(tr(workspace_error), true);
+                if (!workspaces) workspaces = WorkspaceImport{workspace_base_, workspace_base_.values(),
+                    {{}, preset_file_.path, preset_file_.base, workspace_base_.file}};
+                if (!workspaces->desired.set(i, backup_workspaces_->field(i))) return set_status(tr(SettingsTransfer::invalid), true);
+            }
             if (include_viewer_->is_checked() && (!backup_viewer_ || viewer_draft_ || !viewer_readable_ ||
                 !ViewerTransfer::matches(viewer_base_))) return set_status(tr(viewer_error), true);
             if (include_emulator_->is_checked() && (!history_local_ || emulator_draft_ ||
@@ -4248,6 +4305,7 @@ private:
             row.selected = false;
             dirs_page_->update();
         }
+        if (workspaces) workspace_draft_ = std::move(workspaces);
         if (include_viewer_->is_checked()) {
             FileSnapshot profile;
             profile.path = ViewerTransfer::path();
@@ -4346,6 +4404,7 @@ private:
         backup->add_row("Export startup apps", "Application IDs and login preferences only", export_startup_);
         backup->add_row("Export shell preference", "Only sh and zsh identifiers", export_shell_);
         backup->add_row("Export SzpontView defaults", "Zoom and slideshow only; no image history", export_viewer_);
+        backup->add_row("Export workspaces", "Names and startup workspace", export_workspaces_);
         backup->add_row("Export display mode", "First active screen with a confirmed mode", export_screen_);
         backup->add_row("Export user folders", "Only locations relative to HOME", export_dirs_);
         backup->add_row("Export custom wallpaper", "Include the original PNG or JPEG (up to 32 MiB)", export_wallpaper_);
@@ -4402,6 +4461,7 @@ private:
                                           i == SettingsPresets::Zone, false);
             for (auto toggle : {desktop_section_, include_screen_, include_shell_, include_emulator_, include_wallpaper_, include_viewer_})
                 toggle->set_checked(false, false);
+            for (auto &field : workspace_fields_) field->set_checked(false, false);
             for (auto &row : folder_rows_) row.selected = false;
             for (auto &row : startup_rows_) row.selected = false;
             for (auto &row : mime_preview_.rows) row.selected = false;
@@ -4416,6 +4476,11 @@ private:
         include_viewer_->on_toggled.connect([this](bool) { preview_preset(); });
         compare->add_row("Include SzpontView defaults", "Takes effect when SzpontView restarts", include_viewer_);
         compare->add_full_widget(viewer_summary_, 32);
+        for (unsigned i = 0; i <= Desks::count; ++i) {
+            auto field = workspace_fields_[i] = std::make_shared<Switch>("", false);
+            field->on_toggled.connect([this](bool) { preview_preset(); });
+            compare->add_dynamic_row([this, i] { return std::make_pair(workspace_label(i), workspace_detail(i)); }, field);
+        }
         compare->add_full_widget(shell_summary_, 32);
         include_shell_->on_toggled.connect([this](bool) { preview_preset(); });
         compare->add_row("Include shell preference", "Choose a local shell for new tabs", include_shell_);
@@ -4887,7 +4952,7 @@ private:
 
     enum Section : unsigned {
         Look = 1, Term = 2, Region = 4, Input = 8, Screen = 16, Startup = 32,
-        Apps = 64, Folders = 128, Services = 256, Login = 512, Repairs = 1024, Viewer = 2048
+        Apps = 64, Folders = 128, Services = 256, Login = 512, Repairs = 1024, Viewer = 2048, Workspaces = 4096
     };
     int review_tab_{-1};
     unsigned applying_{};
@@ -4948,6 +5013,7 @@ private:
     };
     std::map<std::string, Candidate> candidates_;
     ViewerTransfer::Section interrupted_viewer_;
+    Desks::Snapshot interrupted_workspaces_;
 
     bool recovering() const { return !interrupted_.empty(); }
 
@@ -5017,6 +5083,12 @@ private:
                 edits["start:" + id] = {std::to_string(entry->active()), std::to_string(enabled), startup_context(*entry)};
         if (viewer_draft_) edits["viewer"] = {ViewerTransfer::bytes(viewer_draft_->base.values),
                                              ViewerTransfer::bytes(viewer_draft_->desired), {}};
+        if (workspace_draft_) {
+            const auto &edit = *workspace_draft_;
+            for (unsigned i = 0; i <= Desks::count; ++i)
+                if (edit.base.differs(edit.desired, i))
+                    edits[workspace_key(i)] = {edit.base.values().field(i), edit.desired.field(i), {}};
+        }
         auto configs = config_fields();
         for (int file = 0; file < FileCount; ++file) {
             if (!config_base_[file].readable || (file != DirsFile && geteuid())) continue;
@@ -5068,6 +5140,7 @@ private:
     }
 
     static const char *section_title(Section section) {
+        if (section == Workspaces) return "Workspaces";
         return section == Look ? "Appearance" : section == Term ? "Terminal" :
             section == Region ? "Region & Language" : section == Input ? "Keyboard & Pointer" :
             section == Screen ? "Screen" : section == Startup ? "Startup Apps" :
@@ -5167,6 +5240,16 @@ private:
             offer(key, Startup, entry.app.id + " · " + startup_program(entry).exec,
                   std::to_string(entry.active()), startup_context(entry));
         }
+        if (interrupted_workspaces_.capture()) {
+            auto current = interrupted_workspaces_.values();
+            auto checked = current;
+            for (unsigned i = 0; i <= Desks::count; ++i) {
+                auto key = workspace_key(i);
+                auto it = interrupted_.find(key);
+                if (it != interrupted_.end() && checked.set(i, it->second.base) && checked.set(i, it->second.value))
+                    offer(key, Workspaces, workspace_label(i), current.field(i));
+            }
+        }
         if (auto it = interrupted_.find("viewer"); it != interrupted_.end()) {
             auto data = std::string(ViewerTransfer::header) + it->second.value;
             std::string_view tail(data);
@@ -5217,6 +5300,14 @@ private:
             selected[key] = interrupted_.at(key).value;
         }
         if (selected.empty()) return discard_interrupted();
+        std::optional<WorkspaceImport> workspaces;
+        for (unsigned i = 0; i <= Desks::count; ++i) {
+            auto it = selected.find(workspace_key(i));
+            if (it == selected.end()) continue;
+            if (!interrupted_workspaces_.matches()) return select_tab(review_tab_);
+            if (!workspaces) workspaces = WorkspaceImport{interrupted_workspaces_, interrupted_workspaces_.values(), {}};
+            if (!workspaces->desired.set(i, it->second)) return set_status(tr(SettingsTransfer::invalid), true);
+        }
         if (selected.count("copy") && !selected.count("Wallpaper") &&
             interrupted_.at("copy").context != pending_app_.wallpaper)
             return set_status(tr("Select the wallpaper to copy."), true);
@@ -5254,6 +5345,7 @@ private:
             if (key.rfind("start:", 0) == 0) startup_drafts_[key.substr(6)] = value == "1";
         }
         if (selected.count("viewer")) viewer_draft_ = ViewerImport{viewer_base_, *interrupted_viewer_, {}};
+        if (workspaces) workspace_draft_ = std::move(workspaces);
         auto text = [&](int key, const std::shared_ptr<TextBox> &box) {
             auto it = selected.find("config:" + std::string(field_names[key]));
             if (it != selected.end()) box->set_text(it->second);
@@ -5347,6 +5439,12 @@ private:
             add(Apps, mime, old.empty() ? tr("Inherited") : old, id.empty() ? tr("Inherited") : id);
         }
         if (viewer_draft_) add(Viewer, "SzpontView", viewer_label(viewer_draft_->base.values), viewer_label(viewer_draft_->desired));
+        if (workspace_draft_) {
+            const auto &edit = *workspace_draft_;
+            for (unsigned i = 0; i <= Desks::count; ++i)
+                if (edit.base.differs(edit.desired, i))
+                    add(Workspaces, workspace_label(i), edit.base.values().field(i), edit.desired.field(i));
+        }
         if (emulator_draft_) {
             const auto &records = emulator_base_.records;
             add(Apps, tr("Default terminal"), records.empty() ? tr("System default") : records.back(),
@@ -5416,6 +5514,7 @@ private:
         }
         if (mask & Folders) sync_configs(DirsFile, DirsFile);
         if (mask & Viewer) viewer_draft_.reset();
+        if (mask & Workspaces) workspace_draft_.reset();
         if (mask & Services) {
             sync_configs(HostFile, ServicesFile);
             sys_dirty_ = false;
@@ -5434,6 +5533,7 @@ private:
         if (active_tab_ == presets_tab_) {
             imported_fields_.clear();
             viewer_draft_.reset();
+            workspace_draft_.reset();
             if (imported_emulator_) { emulator_draft_.reset(); imported_emulator_.reset(); show_emulators(); }
             for (const auto &[i, item] : imported_dirs_)
                 if (dir_boxes_[i]->text() == item.target.value)
@@ -5626,6 +5726,7 @@ private:
             std::vector<DisplayMode> displays{};
             std::optional<ViewerImport> viewer{};
             std::optional<file_version_t> display_base{};
+            std::optional<WorkspaceImport> workspaces{};
         };
         const Draft draft;
         explicit Transaction(Draft d) : draft(std::move(d)) {}
@@ -5635,11 +5736,12 @@ private:
         std::unique_ptr<ViewerTransfer::Lock> viewer_lock;
         file_version_t viewer_directory{};
         bool history_warning{};
+        bool workspace_failed{}, workspace_unsynced{};
         std::map<std::string, file_version_t> history_versions;
         SettingsPresets::Draft prior;
 
         bool needs_history() const {
-            return draft.session || draft.appearance || draft.terminal || draft.emulator || draft.viewer || !draft.mode.empty() ||
+            return draft.session || draft.appearance || draft.terminal || draft.emulator || draft.viewer || draft.workspaces || !draft.mode.empty() ||
                    !draft.apps.empty() || !draft.startup_drafts.empty();
         }
 
@@ -5721,10 +5823,18 @@ private:
             }
             ViewerTransfer::Section viewer;
             if (draft.viewer) viewer = draft.viewer->base.values;
-            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer);
+            Desks::Snapshot captured;
+            const auto *snapshot = draft.workspaces ? &draft.workspaces->base : captured.capture() ? &captured : nullptr;
+            if (snapshot && !snapshot->matches()) {
+                save_error_ = tr(workspace_error);
+                return false;
+            }
+            Desks::Section workspaces;
+            if (snapshot) workspaces = snapshot->values();
+            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces);
             std::string().swap(image);
             SettingsPresets::Draft checked;
-            if (cancelled || SettingsTransfer::decode(data, prior, checked) || !history.stage(local, data) ||
+            if (cancelled || SettingsTransfer::decode(data, prior, checked) || !history.stage(local, data, snapshot) ||
                 !stable_history()) return false;
             save_error_.clear();
             return true;
@@ -6334,6 +6444,10 @@ private:
         }
 
         bool check_imports(bool published) {
+            if (draft.workspaces && !draft.workspaces->base.matches()) {
+                save_error_ = tr(workspace_error);
+                return false;
+            }
             if (!check_pins() || !check_folders()) return false;
             for (const auto &[id, guard] : draft.startup_imports) {
                 if (!guard.source.matches(guard.source.base)) {
@@ -6537,6 +6651,18 @@ private:
                     if (!save_error_.empty()) save_error_ += " ";
                     save_error_ += tr(journal.error);
                 }
+            }
+            // Workspaces have an independent desktop writer and lock. Publish
+            // only after the account commit, never roll back over a panel edit.
+            // The flushed per-field draft covers a crash on either side of save.
+            if (committed && draft.workspaces) {
+                const auto &edit = *draft.workspaces;
+                auto profile = edit.base.profile;
+                auto result = edit.base.matches() && (edit.guard.source.empty() ||
+                    settings_matches(edit.guard.source.c_str(), &edit.guard.version))
+                    ? profile.save(edit.desired.names, edit.desired.startup) : ProfileSave::Conflict;
+                workspace_unsynced = result == ProfileSave::PublishedUnsynced;
+                workspace_failed = !workspace_unsynced && result != ProfileSave::Saved;
             }
             // The journal commit is irreversible. A failed history rename
             // must never initiate rollback or expose an uncommitted stage.
@@ -6754,7 +6880,7 @@ private:
             auto finished = std::move(transaction_);
             mode_wait_->set_visible(false);
             window_.set_focus_scope(nullptr);
-            if (tx.committed && (tx.journal.error || tx.history_warning)) draft_store_.preserve();
+            if (tx.committed && (tx.journal.error || tx.history_warning || tx.workspace_unsynced)) draft_store_.preserve();
             if (tx.committed && tx.draft.session) apply_language(tx.merged_region_);
             if (tx.committed && !stale) finish_save(tx);
             else if (tx.committed) {
@@ -6764,6 +6890,8 @@ private:
             } else report_failure(tx, stale);
             if (tx.committed && tx.journal.error) set_status(tr(tx.journal.error), true);
             if (tx.committed && tx.history_warning) set_status(tr("Settings saved. Restore point publication could not be confirmed."), true);
+            if (tx.workspace_failed) set_status(tr("Workspaces not saved. Draft retained. Review the current profile."), true);
+            if (tx.workspace_unsynced) set_status(tr("Workspaces published. Synchronization not confirmed."), true);
             if (active_tab_ == system_tab_) refresh_live_stats();
             if (!mode_dialog_->is_visible()) refresh_catalog();
         }
@@ -6928,6 +7056,10 @@ private:
             if (!selector_base_.empty() || root != std::string(getenv("HOME")) + "/.config") selector_base_ = root;
             sync_configs(DirsFile, DirsFile);
         }
+        if (tx.draft.workspaces && !tx.workspace_failed) {
+            workspace_draft_.reset();
+            if (backup_workspaces_) workspace_readable_ = workspace_base_.capture();
+        }
         if (tx.draft.viewer) {
             viewer_draft_.reset();
             if (backup_viewer_) viewer_readable_ = ViewerTransfer::capture(viewer_base_);
@@ -6972,7 +7104,7 @@ private:
         set_status(regional ? tr("Saved. Sign in again for open apps.") : tr("Settings applied."));
         if (!flush_draft()) close_after_save_ = false;
         update();
-        if (tx.journal.error || tx.history_warning) close_after_save_ = false;
+        if (tx.journal.error || tx.history_warning || tx.workspace_failed || tx.workspace_unsynced) close_after_save_ = false;
         if (close_after_save_) {
             close_after_save_ = false;
             window_.close();
@@ -7066,6 +7198,10 @@ private:
             for (const auto &[i, field] : imported_fields_)
                 if ((applying_ & field_section(fields[i])) && fields[i].value == field.value &&
                     fields[i].value != saved[i].value) draft.imports.push_back(field);
+        }
+        if ((applying_ & Workspaces) && workspace_draft_) {
+            draft.workspaces = workspace_draft_;
+            if (!workspace_draft_->guard.source.empty()) draft.imports.push_back(workspace_draft_->guard);
         }
         if ((applying_ & Viewer) && viewer_draft_) {
             draft.viewer = viewer_draft_;
