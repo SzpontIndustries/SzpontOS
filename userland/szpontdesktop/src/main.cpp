@@ -12,6 +12,7 @@
 #include "Shell.hpp"
 #include "PlacementExitDialog.hpp"
 #include "StartupReview.hpp"
+#include "StartupDisable.hpp"
 #include "AutostartSchedule.hpp"
 #include "Wallpaper.hpp"
 #include "WindowManager.hpp"
@@ -393,6 +394,7 @@ public:
         app_.cancel_timer(document_timer_);
         if (history_.fd >= 0) app_.unwatch_fd(history_.fd);
         if (pin_job_) app_.unwatch_fd(pin_job_->fd);
+        if (disable_job_) app_.unwatch_fd(disable_job_->fd);
         clipboard_.on_history_changed = {};
         app_.cancel_timer(maintenance_);
         app_.cancel_timer(session_timer_);
@@ -710,6 +712,7 @@ public:
             // A withdrawn frame or a missed RandR notification must also abort the trial.
             if (trial_owner_ || recovery_.pending || settling_ || ++display_ticks_ >= 5) display_changed();
             if (scan_ && scan_->done) complete_scan();
+            if (disable_job_ && disable_job_->done) complete_disable();
             if (pending_startup_ && pending_startup_->startup_changed()) invalidate_catalog();
             if (!scan_ && !scan_timer_) {
                 for (const auto &path : missing_roots_) {
@@ -882,9 +885,18 @@ private:
         pending_startup_.reset();
     }
 
+    void complete_disable() {
+        if (!disable_job_ || !disable_job_->done) return;
+        app_.unwatch_fd(disable_job_->fd);
+        auto job = std::move(disable_job_);
+        for (auto &[id, result] : job->rows) startup_failures_[id] = std::move(result);
+        if (startup_prompt_->is_visible()) show_startup_review();
+        else panel_.report("F8: Startup save results", "F8: Wyniki zapisu autostartu");
+    }
+
     void show_startup_review() {
         if (logout_ != Logout::Idle || !autostarted_ || startup_failures_.empty()) return;
-        Size size{std::min(workarea_.width, ui_px(680)), std::min(workarea_.height, ui_px(360))};
+        Size size{std::min(workarea_.width, ui_px(820)), std::min(workarea_.height, ui_px(360))};
         if (!startup_prompt_) {
             startup_prompt_ = std::make_unique<SzpontUI::Window>(size, "Startup");
             startup_prompt_->set_visible(false);
@@ -899,6 +911,30 @@ private:
             startup_dialog_->choose = [this](StartupReview::Choice choice, std::set<std::string> ids) {
                 using Choice = StartupReview::Choice;
                 if (logout_ != Logout::Idle || !autostarted_) return;
+                if (disable_job_ && choice != Choice::Later) return;
+                if (choice == Choice::Disable) {
+                    auto job = std::make_shared<StartupDisable>();
+                    for (const auto &id : ids) {
+                        auto it = startup_failures_.find(id);
+                        if (!id.empty() && it != startup_failures_.end()) job->rows.emplace(*it);
+                    }
+                    if (job->rows.empty()) return show_startup_review();
+                    if (start_worker(job)) {
+                        disable_job_ = job;
+                        app_.watch_fd(job->fd, [this] { complete_disable(); });
+                    } else {
+                        for (auto &[id, row] : job->rows) {
+                            row.kind = StartupFailure::WorkerFailed;
+                            row.error = 0;
+                            startup_failures_[id] = std::move(row);
+                        }
+                    }
+                    return show_startup_review();
+                }
+                for (auto it = startup_failures_.begin(); it != startup_failures_.end();) {
+                    if (it->second.kind == StartupFailure::Disabled) it = startup_failures_.erase(it);
+                    else ++it;
+                }
                 if (choice == Choice::Skip) {
                     for (const auto &id : ids) {
                         skipped_ids_.insert(id);
@@ -923,7 +959,7 @@ private:
         if (startup_prompt_->size() != size) startup_prompt_->resize(size);
         startup_prompt_->set_position({workarea_.x + (workarea_.width - size.width) / 2,
                                        workarea_.y + (workarea_.height - size.height) / 2});
-        startup_dialog_->present(startup_failures_);
+        startup_dialog_->present(startup_failures_, !!disable_job_);
         if (!startup_prompt_->is_visible()) startup_prompt_->show();
         startup_dialog_->focus_list();
         focus_popup(*startup_prompt_);
@@ -985,7 +1021,8 @@ private:
                 attempted_ids_.insert(app.id);
                 bool missing = entry.skip_reason == "TryExec unavailable" ||
                                (entry.skip_reason == "Invalid or unavailable Exec" && !app.exec.empty());
-                startup_failures_[app.id] = {missing ? StartupFailure::Missing : StartupFailure::Invalid, app.name};
+                startup_failures_[app.id] = {missing ? StartupFailure::Missing : StartupFailure::Invalid, app.name,
+                                             0, std::make_shared<XdgRegistry::AutostartEntry>(entry)};
                 continue;
             }
             // Delays are minimum offsets, not cumulative sleeps. Keep the
@@ -996,6 +1033,9 @@ private:
             }
             attempted_ids_.insert(app.id);
             launch(app, false);
+            auto failed = startup_failures_.find(app.id);
+            if (failed != startup_failures_.end())
+                failed->second.reviewed = std::make_shared<XdgRegistry::AutostartEntry>(entry);
             return arm_startup(1);
         }
         retry_startup(job.startup_error);
@@ -1846,6 +1886,7 @@ private:
             shell_text("Sign out of the live desktop to continue.\nSave your work and close any open windows first.",
                        "Wyloguj się z sesji live, aby kontynuować.\nNajpierw zapisz pracę i zamknij otwarte okna."),
             shell_text("Sign out and continue", "Wyloguj i kontynuuj"), [this] {
+                if (disable_job_) return panel_.report("Saving startup preferences…", "Zapisywanie ustawień autostartu…");
                 if (wm_.clients().empty()) {
                     install_after_logout_ = true;
                     logout();
@@ -2027,6 +2068,8 @@ private:
     }
 
     void logout(SessionMenu::Action action = SessionMenu::Action::Logout) {
+        if (disable_job_) return panel_.report("Saving startup preferences — try again shortly",
+                                               "Trwa zapis autostartu — spróbuj za chwilę");
         end_trial(false);
         settling_modes_.clear();
         if (logout_ != Logout::Idle) return show_remaining(true);
@@ -2477,6 +2520,7 @@ private:
     std::set<std::string> started_ids_, skipped_ids_, requested_ids_, attempted_ids_;
     bool discover_pending_{true};
     std::map<std::string, StartupFailure> startup_failures_;
+    std::shared_ptr<StartupDisable> disable_job_;
     std::unique_ptr<SzpontUI::Window> startup_prompt_;
     std::shared_ptr<StartupReview> startup_dialog_;
     AutostartTimeline timeline_;

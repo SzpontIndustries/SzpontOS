@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Shell.hpp"
+#include "XdgApp.hpp"
 #include <SzpontUI/SzpontUI.hpp>
 #include <X11/keysym.h>
 #include <map>
@@ -9,12 +10,23 @@
 namespace SzpontDesktop {
 
 struct StartupFailure {
-    enum Kind { Catalog, Invalid, Missing, Directory, Terminal, Exec } kind;
+    enum Kind { Catalog, Invalid, Missing, Directory, Terminal, Exec, Disabled, Uneditable,
+                Changed, SaveFailed, Busy, Recovery, Unsynced, VerifyFailed, WorkerFailed } kind;
     std::string name;
     int error{};
+    std::shared_ptr<const XdgRegistry::AutostartEntry> reviewed{};
 
     std::string reason() const {
         switch (kind) {
+        case Disabled: return shell_text("Disabled for this account", "Wyłączono dla tego konta");
+        case Uneditable: return shell_text("Cannot disable: invalid, protected or non-XDG entry", "Nie można wyłączyć: wpis błędny, chroniony lub spoza XDG");
+        case Changed: return shell_text("Entry or schedule changed — review in Settings", "Wpis lub harmonogram zmieniony — sprawdź w Ustawieniach");
+        case SaveFailed: return shell_text("Cannot save startup preference", "Nie można zapisać ustawienia autostartu");
+        case Busy: return shell_text("Settings busy — retry after the other save", "Ustawienia zajęte — ponów po zakończeniu zapisu");
+        case Recovery: return shell_text("Save interrupted — open Settings for recovery", "Zapis przerwany — otwórz Ustawienia, aby odzyskać dane");
+        case Unsynced: return shell_text("Committed, sync unconfirmed — reopen Settings", "Zapisano bez potwierdzenia synchronizacji — otwórz Ustawienia");
+        case VerifyFailed: return shell_text("Cannot confirm disable in catalog", "Nie potwierdzono wyłączenia w katalogu");
+        case WorkerFailed: return shell_text("Cannot start save worker", "Nie można uruchomić wątku zapisu");
         case Catalog: return error == EAGAIN ? shell_text("Catalog changed during scan", "Katalog zmienił się podczas odczytu") :
             shell_text("Cannot read startup catalog", "Nie można odczytać katalogu autostartu");
         case Invalid: return shell_text("Unreadable or invalid entry", "Nieczytelny lub błędny wpis");
@@ -29,18 +41,37 @@ struct StartupFailure {
 
 class StartupReview final : public SzpontUI::Widget {
 public:
-    enum class Choice { Retry, Skip, Settings, Later };
+    enum class Choice { Retry, Skip, Disable, Settings, Later };
     std::function<void(Choice, std::set<std::string>)> choose;
 
     StartupReview() : Widget("StartupReview") {
         list_->set_multiple(true);
         add_child(list_);
-        for (auto choice : {Choice::Retry, Choice::Skip, Choice::Settings, Choice::Later}) {
+        for (auto choice : {Choice::Retry, Choice::Skip, Choice::Disable, Choice::Settings, Choice::Later}) {
             auto &button = buttons_[static_cast<int>(choice)];
             button = std::make_shared<SzpontUI::Button>();
             button->on_click.connect([this, choice] {
+                if (!confirm_.empty()) {
+                    if (choice == Choice::Retry) choose(Choice::Disable, std::move(confirm_));
+                    else cancel_confirmation();
+                    return;
+                }
                 std::set<std::string> ids;
-                for (int i : list_->selected_indices()) ids.insert(ids_[i]);
+                for (int i : list_->selected_indices()) {
+                    const auto &id = ids_[i];
+                    if (!disabled_.count(id) && (choice != Choice::Disable || !id.empty())) ids.insert(id);
+                }
+                if (choice == Choice::Disable) {
+                    if (ids.empty()) return;
+                    confirm_ = std::move(ids);
+                    list_->set_enabled(false);
+                    buttons_[0]->set_text(shell_text("Confirm disable", "Wyłącz trwale"));
+                    buttons_[1]->set_text(shell_text("Cancel", "Anuluj"));
+                    for (int i = 2; i < 5; ++i) buttons_[i]->set_enabled(false);
+                    buttons_[1]->set_focus();
+                    update();
+                    return;
+                }
                 if (!ids.empty() || choice == Choice::Settings || choice == Choice::Later)
                     choose(choice, std::move(ids));
             });
@@ -49,10 +80,13 @@ public:
         buttons_[0]->set_style(SzpontUI::ButtonStyle::Primary);
     }
 
-    void present(const std::map<std::string, StartupFailure> &failures) {
+    void present(const std::map<std::string, StartupFailure> &failures, bool saving) {
         std::vector<SzpontUI::ListEntry> rows;
         ids_.clear();
+        disabled_.clear();
+        saving_ = saving;
         for (const auto &[id, failure] : failures) {
+            if (failure.kind == StartupFailure::Disabled) disabled_.insert(id);
             ids_.push_back(id);
             std::string title = id.empty() ? shell_text("Startup catalog", "Katalog autostartu") :
                 failure.name.empty() || failure.name == id ? id : failure.name + "  (" + id + ")";
@@ -61,10 +95,19 @@ public:
             rows.push_back({std::move(title), std::move(detail), {}});
         }
         list_->set_entries(std::move(rows));
+        cancel_confirmation();
+    }
+
+    void cancel_confirmation() {
+        confirm_.clear();
+        list_->set_enabled(true);
+        for (int i = 0; i < 4; ++i) buttons_[i]->set_enabled(!saving_ && (i == 3 || ids_.size() > disabled_.size()));
         buttons_[0]->set_text(shell_text("Retry", "Ponów"));
         buttons_[1]->set_text(shell_text("Skip for session", "Pomiń w tej sesji"));
-        buttons_[2]->set_text(shell_text("Settings", "Ustawienia"));
-        buttons_[3]->set_text(shell_text("Later", "Później"));
+        buttons_[2]->set_text(shell_text("Disable always…", "Wyłącz trwale…"));
+        buttons_[3]->set_text(shell_text("Settings", "Ustawienia"));
+        buttons_[4]->set_enabled(true);
+        buttons_[4]->set_text(disabled_.size() == ids_.size() ? shell_text("Close", "Zamknij") : shell_text("Later", "Później"));
         update();
     }
 
@@ -74,16 +117,17 @@ public:
         using namespace SzpontUI;
         Widget::arrange(bounds);
         int gap = ui_px(8), h = ThemeManager::instance().control_height();
-        int w = (bounds.width - gap * 5) / 4;
+        int w = (bounds.width - gap * 6) / 5;
         int y = bounds.height - gap - h;
         list_->set_bounds({gap, ui_px(68), bounds.width - 2 * gap, std::max(1, y - gap - ui_px(68))});
-        for (int i = 0; i < 4; ++i) buttons_[i]->set_bounds({gap + i * (w + gap), y, w, h});
+        for (int i = 0; i < 5; ++i) buttons_[i]->set_bounds({gap + i * (w + gap), y, w, h});
     }
 
 protected:
     void on_key_down(SzpontUI::KeyEvent &event) override {
         if (event.keysym() != XK_Escape) return;
         event.accept();
+        if (!confirm_.empty()) return cancel_confirmation();
         choose(Choice::Later, {});
     }
 
@@ -93,15 +137,19 @@ protected:
         p.fill_rect({0, 0, width(), height()}, theme.surface());
         p.draw_text({ui_px(12), ui_px(4), width() - ui_px(24), ui_px(32)},
             shell_text("Startup problems", "Problemy z autostartem"), theme.title_font(), theme.text_primary());
-        p.draw_text({ui_px(12), ui_px(36), width() - ui_px(24), ui_px(26)},
-            shell_text("Ctrl/Shift: select apps · Reopen: Session menu → F8",
-                       "Ctrl/Shift: zaznacz aplikacje · Otwórz ponownie: menu sesji → F8"),
-            theme.default_font(), theme.text_secondary());
+        std::string hint = shell_text("Ctrl/Shift: select apps · Reopen: Session menu → F8",
+                                      "Ctrl/Shift: zaznacz aplikacje · Otwórz ponownie: menu sesji → F8");
+        if (saving_) hint = shell_text("Saving startup preferences…", "Zapisywanie ustawień autostartu…");
+        if (!confirm_.empty()) hint = shell_text("Disable at future logins for this account? Selected: ",
+                                                 "Wyłączyć przy kolejnych logowaniach na to konto? Zaznaczono: ") + std::to_string(confirm_.size());
+        p.draw_text({ui_px(12), ui_px(36), width() - ui_px(24), ui_px(26)}, hint, theme.default_font(), theme.text_secondary());
     }
 
 private:
     std::shared_ptr<SzpontUI::ListBox> list_{std::make_shared<SzpontUI::ListBox>()};
-    std::shared_ptr<SzpontUI::Button> buttons_[4];
+    std::shared_ptr<SzpontUI::Button> buttons_[5];
+    std::set<std::string> confirm_, disabled_;
+    bool saving_{};
     std::vector<std::string> ids_;
 };
 

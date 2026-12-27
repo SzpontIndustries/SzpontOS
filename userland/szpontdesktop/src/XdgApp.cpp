@@ -2038,10 +2038,17 @@ int XdgRegistry::update_schedules(const ScheduleEdits &edits, const BeforeAutost
 }
 
 int XdgRegistry::update_autostart(const AutostartEntry &entry, bool enable, const BeforeAutostart &before) {
-    if (!entry.version || !entry.editable || !before) return EINVAL;
-    if (entry.active() == enable) return 0;
+    if (!entry.version || !before) return EINVAL;
     auto base = entry.version;
     const auto &local = base->local;
+    // A missing executable prevents launching now, but is not a persistent
+    // opt-out. Allow only disabling it, with the usual source and owner checks.
+    const auto &effective = entry.user ? local : base->system;
+    bool unavailable = !enable && !entry.app.hidden && !base->directory.empty() &&
+        (!entry.user || local.writable) && effective.section &&
+        (effective.reason == "TryExec unavailable" || effective.reason == "Invalid or unavailable Exec");
+    if (!entry.editable && !unavailable) return EINVAL;
+    if (!unavailable && entry.active() == enable) return 0;
     bool managed = local.data == startup_mask;
     bool remove = enable && managed;
     const auto &source = entry.user && !managed ? local : base->system;
