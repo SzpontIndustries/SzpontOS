@@ -89,6 +89,9 @@ struct XdgApp {
     enum class LaunchMode { Inherit, Detached };
     enum class Receiver { External, Editor, Viewer };
     Receiver document_receiver() const;
+    // Position syntax is independent of the versioned DocumentLaunch protocol.
+    enum class PositionFormat { Unsupported, SzpontEdit, Nano };
+    PositionFormat position_format() const;
     pid_t launch_documents(const std::vector<DocumentLaunch::File> &documents,
                            const std::string &terminal_bin = default_terminal,
                            const std::string &directory = {}, LaunchMode mode = LaunchMode::Inherit) const;
@@ -213,6 +216,7 @@ struct Document {
     int invalid() const { return approved ? DocumentLaunch::stale_result : DocumentError; }
     bool fail(const char *reason) const;
     bool current() const;
+    bool require_utf8() const;
     bool probe(std::string &type) const;
     bool prepare(const char *arg, const DocumentLaunch::File *approval = nullptr, bool containing_folder = false);
 };

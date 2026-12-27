@@ -145,7 +145,7 @@ static constexpr size_t probe_limit = 4096;
 
 enum class Utf8Probe { Text, Control, Invalid };
 
-static Utf8Probe utf8_text(const unsigned char *p, size_t n) {
+static Utf8Probe utf8_text(const unsigned char *p, size_t n, size_t *consumed = nullptr) {
     size_t i = n >= 3 && !memcmp(p, "\xef\xbb\xbf", 3) ? 3 : 0;
     // Use up to three lookahead bytes only to finish the last sampled character.
     while (i < n && i < probe_limit) {
@@ -166,6 +166,7 @@ static Utf8Probe utf8_text(const unsigned char *p, size_t n) {
             (code >= 0xd800 && code <= 0xdfff) || code > 0x10ffff) return Utf8Probe::Invalid;
         if (code < 0xa0) return Utf8Probe::Control;
     }
+    if (consumed) *consumed = i;
     return Utf8Probe::Text;
 }
 
@@ -1715,6 +1716,9 @@ const XdgAction *XdgApp::find_action(const std::string &action_id) const {
     return nullptr;
 }
 
+static pid_t launch_checked(std::vector<std::string> args, const std::string &directory, XdgApp::LaunchMode mode,
+                            SzpontUI::X11Startup *startup, const DocumentLaunch::File *guard);
+
 static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, const std::vector<std::string> &documents,
                           const std::string &directory, const XdgAction *action,
                           XdgApp::LaunchMode mode = XdgApp::LaunchMode::Inherit,
@@ -1722,13 +1726,27 @@ static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, co
                           const std::vector<DocumentLaunch::File> *approved = nullptr) {
     auto args = arguments(app, documents, false, action);
     if (args.empty()) { errno = EINVAL; return -1; }
+    const DocumentLaunch::File *guard = nullptr;
     if (approved) {
-        const auto &first = approved->front();
-        if (app.document_receiver() == XdgApp::Receiver::Editor && first.line) {
-            if (approved->size() != 1 || !first.column) { errno = EINVAL; return -1; }
-            args.insert(args.begin() + 1, "+" + std::to_string(first.line) + ":" + std::to_string(first.column));
+        for (const auto &file : *approved) {
+            if (!file.line && !file.column) continue;
+            if (approved->size() != 1 || !file.line || !file.column || file.line > LONG_MAX || file.column > LONG_MAX) {
+                errno = EINVAL;
+                return -1;
+            }
+            const auto format = app.position_format();
+            if (format == XdgApp::PositionFormat::Unsupported) { errno = ENOTSUP; return -1; }
+            if (format == XdgApp::PositionFormat::Nano) {
+                if (args.size() != 2 || args.back() != file.path || file.path.front() != '/' ||
+                    file.path.back() == '/' || !file.version.filesystem || !file.parent.filesystem) {
+                    errno = EINVAL;
+                    return -1;
+                }
+                guard = &file;
+            }
+            args.insert(args.begin() + 1, "+" + std::to_string(file.line) + (guard ? "," : ":") + std::to_string(file.column));
         }
-        if (!DocumentLaunch::attach(args, *approved)) return -1;
+        if (app.document_receiver() != XdgApp::Receiver::External && !DocumentLaunch::attach(args, *approved)) return -1;
     }
     if (!app.try_exec.empty() && !executable(app.try_exec)) { errno = ENOENT; return -1; }
     // A desktop entry's Path is authoritative; callers only provide a fallback.
@@ -1741,7 +1759,7 @@ static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, co
     SzpontUI::X11Startup local;
     if (!startup) startup = &local;
     startup->wm_class = app.terminal ? terminal_bin.substr(terminal_bin.find_last_of('/') + 1) : app.startup_class;
-    return XdgApp::launch_command(std::move(args), cwd, mode, startup);
+    return launch_checked(std::move(args), cwd, mode, startup, guard);
 }
 
 pid_t XdgApp::launch_desktop(const std::string &terminal_bin, const std::string &action_id,
@@ -1769,6 +1787,18 @@ XdgApp::Receiver XdgApp::document_receiver() const {
     return Receiver::External;
 }
 
+XdgApp::PositionFormat XdgApp::position_format() const {
+    if (document_receiver() == Receiver::Editor) return PositionFormat::SzpontEdit;
+    if (id == "nano" && desktop_file == "/usr/share/applications/nano.desktop" &&
+        application_dir == "/usr/share/applications" && terminal && exec == "/bin/nano %f" &&
+        try_exec == "/bin/nano" && path.empty()) {
+        // The general registry also admits symlinks to entries outside its root.
+        char resolved[PATH_MAX];
+        if (realpath(desktop_file.c_str(), resolved) && desktop_file == resolved) return PositionFormat::Nano;
+    }
+    return PositionFormat::Unsupported;
+}
+
 size_t XdgApp::document_batch_size() const {
     if (document_receiver() != Receiver::External) return DocumentLaunch::limit;
     bool multiple = false;
@@ -1784,8 +1814,7 @@ pid_t XdgApp::launch_documents(const std::vector<DocumentLaunch::File> &document
     if (documents.empty()) { errno = EINVAL; return -1; }
     std::vector<std::string> paths;
     for (const auto &document : documents) paths.push_back(document.path);
-    return launch_entry(*this, terminal_bin, paths, directory, nullptr, mode, nullptr,
-                        document_receiver() == Receiver::External ? nullptr : &documents);
+    return launch_entry(*this, terminal_bin, paths, directory, nullptr, mode, nullptr, &documents);
 }
 
 static int detach_terminal() {
@@ -1801,7 +1830,23 @@ static int detach_terminal() {
 
 pid_t XdgApp::launch_command(std::vector<std::string> args, const std::string &directory, LaunchMode mode,
                              SzpontUI::X11Startup *startup) {
+    return launch_checked(std::move(args), directory, mode, startup, nullptr);
+}
+
+static pid_t launch_checked(std::vector<std::string> args, const std::string &directory, XdgApp::LaunchMode mode,
+                            SzpontUI::X11Startup *startup, const DocumentLaunch::File *guard) {
+    using LaunchMode = XdgApp::LaunchMode;
     if (args.empty() || args.front().empty()) { errno = EINVAL; return -1; }
+    if (args.size() > 128) { errno = E2BIG; return -1; }
+    for (const auto &arg : args) {
+        if (arg.size() >= 4096) { errno = E2BIG; return -1; }
+        if (arg.find('\0') != arg.npos) { errno = EINVAL; return -1; }
+    }
+    std::string parent;
+    if (guard) {
+        const auto slash = guard->path.rfind('/');
+        parent = guard->path.substr(0, slash ? slash : 1);
+    }
     if (!valid_command(args, directory)) { errno = ENOENT; return -1; }
     std::vector<char *> argv;
     for (auto &arg : args) argv.push_back(arg.data());
@@ -1862,6 +1907,14 @@ pid_t XdgApp::launch_command(std::vector<std::string> args, const std::string &d
         signal(SIGTSTP, SIG_DFL);
         signal(SIGCHLD, SIG_DFL);
         if (!error && !directory.empty() && chdir(directory.c_str()) < 0) error = errno;
+        // Nano cannot consume the envelope. Check immediately before exec of
+        // the terminal and propagate a stale selection through the status pipe.
+        if (!error && guard) {
+            file_version_t dir{}, file{};
+            if (szpont_lversion(parent.c_str(), &dir) || !DocumentLaunch::same_object(guard->parent, dir) ||
+                szpont_lversion(guard->path.c_str(), &file) || !DocumentLaunch::same_object(guard->version, file) ||
+                guard->version.changes != file.changes) error = ECANCELED;
+        }
         if (!error) {
             errno = 0;
             int rc = execvp(argv.front(), argv.data());
@@ -1991,6 +2044,43 @@ bool Document::current() const {
     if (!DocumentLaunch::same_object(version, file) || version.changes != file.changes)
         return fail("document changed");
     return true;
+}
+
+// MIME detection also accepts UTF-16 and legacy Polish code pages. For a
+// nano position, check the entire file, including multibyte block boundaries.
+bool Document::require_utf8() const {
+    int fd;
+    do fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY);
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) return fail(strerror(errno));
+    struct stat st{};
+    file_version_t opened{};
+    int error = 0;
+    if (fstat(fd, &st) || fversion(fd, &opened)) error = errno;
+    else if (!S_ISREG(st.st_mode) || !DocumentLaunch::same_object(version, opened) || version.changes != opened.changes)
+        error = EAGAIN;
+    unsigned char buf[probe_limit + 3];
+    size_t pending = 0;
+    off_t remaining = st.st_size;
+    while (!error && (remaining > 0 || pending)) {
+        if (remaining > 0 && pending < sizeof(buf)) {
+            ssize_t n = read(fd, buf + pending, std::min<size_t>(remaining, sizeof(buf) - pending));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { error = n ? errno : EIO; break; }
+            remaining -= n;
+            pending += n;
+            continue;
+        }
+        size_t consumed = 0;
+        if (utf8_text(buf, pending, &consumed) != Utf8Probe::Text) { error = EILSEQ; break; }
+        pending -= consumed;
+        memmove(buf, buf + consumed, pending);
+    }
+    if (close(fd) && !error) error = errno;
+    if (!current()) return false;
+    if (error == EILSEQ) return fail("nano positions require UTF-8 text; use --app szpontedit for other encodings");
+    if (error == EAGAIN) return fail("document changed during encoding check");
+    return !error || fail(strerror(error));
 }
 
 bool Document::probe(std::string &type) const {

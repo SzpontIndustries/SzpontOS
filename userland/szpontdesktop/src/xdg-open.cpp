@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <charconv>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,7 +22,7 @@ namespace {
 constexpr const char *usage =
     "Usage: xdg-open [--list | --query | --reset | --choose | --app ID] [--remember] [--] PATH|file:///PATH ...\n"
     "       xdg-open [--choose | --app ID] [--remember] +LINE[:COLUMN] [--] PATH|file:///PATH\n"
-    "  --line N [--column N]  Same as +LINE[:COLUMN] for one text file in SzpontEdit\n"
+    "  --line N [--column N]  Same as +LINE[:COLUMN] for one file in SzpontEdit or system nano (UTF-8)\n"
     "                         Lines and character columns start at 1; column defaults to 1\n"
     "  --list       List compatible applications per MIME type (* = default)\n"
     "  --query      Print MIME type and default application ID\n"
@@ -38,7 +39,7 @@ struct Position {
         if (value || text.empty()) return false;
         const auto end = text.data() + text.size();
         const auto result = std::from_chars(text.data(), end, value);
-        return result.ec == std::errc{} && result.ptr == end && value != 0;
+        return result.ec == std::errc{} && result.ptr == end && value != 0 && value <= LONG_MAX;
     }
 
     bool parse(std::string_view arg) {
@@ -147,7 +148,7 @@ struct Handler {
     // Include every field that can change Exec expansion or the launch context
     // if the desktop entry is replaced between MIME lookups.
     static auto key(const XdgApp &app) {
-        return std::tie(app.id, app.desktop_file, app.exec, app.name, app.icon,
+        return std::tie(app.id, app.desktop_file, app.application_dir, app.exec, app.name, app.icon,
                         app.path, app.try_exec, app.terminal, app.startup_class);
     }
 };
@@ -349,11 +350,13 @@ int main(int argc, char **argv) {
         auto &handler = handlers.at(doc.mime);
         if (doc.position.line) {
             if (!doc.current()) return doc.invalid();
-            if (handler.app.document_receiver() != XdgApp::Receiver::Editor) {
-                fprintf(stderr, "xdg-open: %s cannot open a text position; use --app szpontedit\n",
+            const auto format = handler.app.position_format();
+            if (format == XdgApp::PositionFormat::Unsupported) {
+                fprintf(stderr, "xdg-open: %s cannot open a text position; use --app szpontedit or the system nano.desktop\n",
                         printable(handler.app.id).c_str());
                 return AssociationError;
             }
+            if (format == XdgApp::PositionFormat::Nano && !doc.require_utf8()) return doc.invalid();
         }
         if (options.remember) choices[doc.mime] = handler.app.id;
         const auto limit = mode == Mode::Reset ? documents.size() : handler.app.document_batch_size();
@@ -402,9 +405,14 @@ int main(int argc, char **argv) {
                     continue;
                 }
                 if (errno == E2BIG && count > 1) { limit = count / 2; continue; }
-                fprintf(stderr, "xdg-open: cannot launch %s for %s: %s\n",
-                        app.id.c_str(), files.front().path.c_str(), strerror(errno));
-                error = LaunchError;
+                if (errno == ECANCELED && files.front().line && app.document_receiver() == XdgApp::Receiver::External) {
+                    batch.documents[start].fail("document or parent directory changed before launching nano");
+                    error = batch.documents[start].invalid();
+                } else {
+                    fprintf(stderr, "xdg-open: cannot launch %s for %s: %s\n",
+                            app.id.c_str(), files.front().path.c_str(), strerror(errno));
+                    error = LaunchError;
+                }
             }
             if (options.remember) fputs("xdg-open: account defaults already saved\n", stderr);
             if (!launched) return error;
