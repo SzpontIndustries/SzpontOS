@@ -27,8 +27,11 @@ struct Workspace {
     bool command_mode{};
     bool save_on_close{}, partial_restore{};
     file_version_t version{};
-    std::vector<WindowLayout> closed;
-    uint64_t next_id{1}, next_order{};
+    // Last local snapshot corresponding to version. Remote-only tabs need
+    // not have live PTYs when the user stays open after a merged save.
+    std::vector<WindowLayout> baseline, closed;
+    bool needs_merge{}, unreadable{};
+    uint64_t next_id{}, next_order{};
     std::set<uint64_t> used_ids;
     uint64_t allocate_id(uint64_t requested = 0);
     std::map<TerminalTabs *, std::shared_ptr<SzpontUI::Window>> windows;

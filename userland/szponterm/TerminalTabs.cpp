@@ -149,9 +149,198 @@ bool read_session(file_version_t &version, std::vector<WindowLayout> &layouts) {
     return pos == data.size();
 }
 
-enum class Publication { Failed, Conflict, Unsynced, Saved };
+using Layouts = std::vector<WindowLayout>;
+using Id = uint64_t;
 
-Publication publish_session(file_version_t &base, std::vector<WindowLayout> &layouts) {
+bool same_version(const file_version_t &a, const file_version_t &b) {
+    return !std::memcmp(&a, &b, sizeof(a));
+}
+
+bool same_location(const SessionDirectory &a, const SessionDirectory &b) {
+    return a.path == b.path && a.identity.filesystem == b.identity.filesystem &&
+        a.identity.inode == b.identity.inode && a.identity.generation == b.identity.generation;
+}
+
+// Index globally: detaching a tab changes its parent, not its identity.
+struct LayoutIndex {
+    struct Slot {
+        Id parent;
+        size_t position;
+        const SessionDirectory *tab; // null for windows
+    };
+    std::map<Id, Slot> slots;
+    std::map<Id, Id> active;
+
+    explicit LayoutIndex(const Layouts &layouts) {
+        for (size_t w = 0; w < layouts.size(); ++w) {
+            const auto &window = layouts[w];
+            slots[window.id] = {0, w, nullptr};
+            active[window.id] = window.dirs[window.active].id;
+            for (size_t i = 0; i < window.dirs.size(); ++i)
+                slots[window.dirs[i].id] = {window.id, i, &window.dirs[i]};
+        }
+    }
+
+    Id selection(Id window) const {
+        auto it = active.find(window);
+        return it == active.end() ? 0 : it->second;
+    }
+
+    // Zero means this branch has no ordering constraint for the pair.
+    int relation(Id parent, Id a, Id b) const {
+        auto x = slots.find(a), y = slots.find(b);
+        if (x == slots.end() || y == slots.end() || x->second.parent != parent ||
+            y->second.parent != parent) return 0;
+        return x->second.position < y->second.position ? -1 : 1;
+    }
+};
+
+struct LayoutMerge {
+    LayoutIndex base, local, disk;
+    const std::vector<bool> &choices;
+    size_t choice{};
+    std::string conflict, detail;
+    LayoutMerge(const Layouts &b, const Layouts &l, const Layouts &d, const std::vector<bool> &answers)
+        : base(b), local(l), disk(d), choices(answers) {}
+
+    bool choose_disk(Id id, const std::string &field, const std::string &mine, const std::string &theirs) {
+        if (choice < choices.size()) return choices[choice++];
+        conflict = field + " #" + std::to_string(id);
+        detail = "Local: " + mine + "\nDisk: " + theirs;
+        return false;
+    }
+
+    bool reject(const std::string &reason, Id id) {
+        conflict = reason + " (#" + std::to_string(id) + ")";
+        return false;
+    }
+
+    // Merge pairwise changes, then topologically sort. Independent insertions
+    // in one gap are tied by ID; incompatible moves can form a cycle.
+    bool order(Id parent, std::vector<Id> &ids) {
+        std::map<Id, std::vector<Id>> edges;
+        std::map<Id, size_t> incoming;
+        for (Id a : ids) for (Id b : ids) {
+            if (a >= b) continue;
+            int l = local.relation(parent, a, b), d = disk.relation(parent, a, b);
+            int old = base.relation(parent, a, b);
+            if (l && d && l != d && !old) return reject("Conflicting placement", a);
+            int direction = !l || (d && l == old) ? d : l;
+            if (!direction) continue;
+            Id first = direction < 0 ? a : b, last = direction < 0 ? b : a;
+            edges[first].push_back(last);
+            ++incoming[last];
+        }
+        std::set<Id> ready;
+        for (Id id : ids) if (!incoming[id]) ready.insert(id);
+        for (auto &id : ids) {
+            if (ready.empty()) return reject("Incompatible ordering", parent ? parent : id);
+            id = *ready.begin();
+            ready.erase(ready.begin());
+            for (Id next : edges[id]) if (!--incoming[next]) ready.insert(next);
+        }
+        return true;
+    }
+
+    bool merge(Layouts &out) {
+        std::set<Id> ids;
+        for (auto *index : {&base, &local, &disk})
+            for (auto &entry : index->slots) ids.insert(entry.first);
+        if (ids.count(0)) return reject("Legacy layout lacks stable IDs", 0);
+        std::map<Id, SessionDirectory> tabs;
+        std::map<Id, std::vector<Id>> groups;
+        for (Id id : ids) {
+            auto lookup = [id](const LayoutIndex &index) -> const LayoutIndex::Slot * {
+                auto it = index.slots.find(id);
+                return it == index.slots.end() ? nullptr : &it->second;
+            };
+            auto b = lookup(base), l = lookup(local), d = lookup(disk);
+            if ((!b && l && d) || (b && ((l && bool(l->tab) != bool(b->tab)) ||
+                                         (d && bool(d->tab) != bool(b->tab)))))
+                return reject("Session ID collision", id);
+            if (!l && !d) continue;
+            auto surviving = l ? l : d;
+            if (!surviving->tab) continue;
+            if (b && (!l || !d)) {
+                auto &branch = l ? local : disk;
+                bool edited = b->parent != surviving->parent || b->tab->name != surviving->tab->name ||
+                    !same_location(*b->tab, *surviving->tab);
+                for (auto &entry : base.slots) {
+                    int before = base.relation(b->parent, id, entry.first);
+                    if (before && branch.relation(b->parent, id, entry.first) == -before) edited = true;
+                }
+                if (!edited) continue;
+                auto &tab = *surviving->tab;
+                auto label = "Keep " + (tab.name.empty() ? tab.path : tab.name);
+                bool use_disk = choose_disk(id, "Closed vs edited tab", l ? label : "Closed", d ? label : "Closed");
+                if (!conflict.empty()) return false;
+                if (use_disk == bool(d)) {
+                    tabs[id] = tab;
+                    groups[surviving->parent].push_back(id);
+                }
+                continue;
+            }
+            auto &tab = tabs[id] = *surviving->tab;
+            Id parent = surviving->parent;
+            if (b) {
+                if (l->parent != d->parent && l->parent != b->parent && d->parent != b->parent)
+                    return reject("Tab moved to different windows", id);
+                if (l->parent == b->parent) parent = d->parent;
+                if (!same_location(*l->tab, *d->tab) && !same_location(*d->tab, *b->tab)) {
+                    if (same_location(*l->tab, *b->tab) ||
+                        choose_disk(id, "Directory", l->tab->path, d->tab->path)) {
+                        tab.path = d->tab->path;
+                        tab.identity = d->tab->identity;
+                    }
+                    if (!conflict.empty()) return false;
+                }
+                if (l->tab->name != d->tab->name && d->tab->name != b->tab->name) {
+                    if (l->tab->name == b->tab->name || choose_disk(id, "Tab name",
+                        l->tab->name.empty() ? "(automatic)" : l->tab->name,
+                        d->tab->name.empty() ? "(automatic)" : d->tab->name)) tab.name = d->tab->name;
+                    if (!conflict.empty()) return false;
+                }
+            }
+            groups[parent].push_back(id);
+        }
+        if (tabs.size() > max_tabs) return reject("Merged layout exceeds 128 tabs", tabs.size());
+        if (tabs.empty()) return reject("No common surviving tabs", 0);
+        std::vector<Id> windows;
+        for (auto &entry : groups) windows.push_back(entry.first);
+        if (!order(0, windows)) return false;
+        for (Id window : windows) {
+            auto &members = groups[window];
+            if (!order(window, members)) return false;
+            Id old = base.selection(window), l = local.selection(window), d = disk.selection(window);
+            // Concurrent opens both select their new tab. Prefer the local
+            // selection when both changed, falling back to a surviving tab.
+            Id selected = l == old ? d : l;
+            auto contains = [&](Id id) { return std::find(members.begin(), members.end(), id) != members.end(); };
+            if (l != d && l != old && d != old && contains(old) && contains(l) && contains(d) &&
+                base.slots.count(l) && base.slots.count(d)) {
+                auto label = [&](Id id) {
+                    auto &tab = tabs.at(id);
+                    return tab.name.empty() ? tab.path : tab.name;
+                };
+                if (choose_disk(window, "Active tab", label(l), label(d))) selected = d;
+                if (!conflict.empty()) return false;
+            }
+            if (!contains(selected)) selected = contains(l) ? l : d;
+            WindowLayout layout{{}, 0, window};
+            for (Id id : members) {
+                if (id == selected) layout.active = layout.dirs.size();
+                layout.dirs.push_back(std::move(tabs.at(id)));
+            }
+            out.push_back(std::move(layout));
+        }
+        return true;
+    }
+};
+
+enum class Publication { Failed, Conflict, Unknown, Unsynced, Saved };
+
+Publication publish_session(const file_version_t &base, Layouts &layouts, file_version_t &staged,
+                            bool &version_race) {
     auto path = session_path();
     if (path.empty() || layouts.size() > max_tabs) return Publication::Failed;
     // SZT4 extends each SZT3 count/selection with a LE64 window ID and
@@ -197,25 +386,23 @@ Publication publish_session(file_version_t &base, std::vector<WindowLayout> &lay
         if (n <= 0) break;
         offset += n;
     }
-    file_version_t staged{};
     bool known = !fversion(fd, &staged);
     bool ok = known && offset == data.size() && !fsync(fd);
     if (close(fd)) ok = false;
-    // Only a restore or an explicit replacement decision supplies the base.
     // The kernel checks both versions under the rename lock.
     if (!ok || szpont_publish_file(temp.c_str(), path.c_str(), base.filesystem ? 0 : RENAME_NOREPLACE,
                                    &staged, base.filesystem ? &base : nullptr)) {
-        bool conflict = ok && (errno == EAGAIN || errno == EEXIST);
+        version_race = ok && (errno == EAGAIN || errno == EEXIST);
         if (known) szpont_publish_file(temp.c_str(), nullptr, 0, &staged, nullptr);
-        return conflict ? Publication::Conflict : Publication::Failed;
+        return ok ? Publication::Unknown : Publication::Failed;
     }
-    base = staged;
     return sync_parent_directory(path) ? Publication::Saved : Publication::Unsynced;
 }
 } // namespace
 
 uint64_t Workspace::allocate_id(uint64_t requested) {
     if (requested && used_ids.insert(requested).second) return requested;
+    if (!next_id && getentropy(&next_id, sizeof(next_id))) next_id = uint64_t(getpid()) << 32;
     while (!next_id || used_ids.count(next_id)) ++next_id;
     used_ids.insert(next_id);
     return next_id++;
@@ -223,15 +410,111 @@ uint64_t Workspace::allocate_id(uint64_t requested) {
 
 // The worker owns only a snapshot, never a widget or a live PTY.
 struct TerminalTabs::SessionWrite {
-    enum class Task { Restore, InspectClear, Publish, Sync } task{Task::Publish};
-    file_version_t version{}, observed{};
-    std::vector<WindowLayout> layouts;
+    enum class Task { Restore, InspectClear, Publish, Verify, Sync } task{Task::Publish};
+    file_version_t version{}, observed{}, staged{};
+    Layouts baseline, layouts, candidate;
     Review approved;
     std::string title;
     pthread_t thread{};
     Publication result{Publication::Failed};
-    bool cleared{};
+    bool replace{}, needs_merge{}, unreadable{}, merged{}, version_race{};
+    std::string conflict, detail;
+    std::vector<bool> choices;
     std::atomic<bool> done{false};
+
+    bool target_version(file_version_t &current) const {
+        auto path = session_path();
+        if (path.empty()) return false;
+        if (!szpont_lversion(path.c_str(), &current)) return true;
+        current = {};
+        return errno == ENOENT;
+    }
+
+    void sync() {
+        task = Task::Sync;
+        auto path = session_path();
+        file_version_t current{};
+        result = Publication::Unsynced;
+        if (path.empty() || !sync_parent_directory(path) || !target_version(current)) return;
+        if (same_version(current, staged)) result = Publication::Saved;
+        else {
+            conflict = "Another layout superseded this save.";
+            result = Publication::Conflict;
+        }
+    }
+
+    bool verify_publication() {
+        task = Task::Verify;
+        file_version_t current{};
+        if (!target_version(current)) return false;
+        if (same_version(current, staged)) {
+            sync();
+            return false;
+        }
+        task = Task::Publish;
+        result = Publication::Failed;
+        if (same_version(current, observed)) return false;
+        if (version_race) return true;
+        // An intervening writer may already have merged our staged file.
+        // Do not replay this snapshot over that writer's later edits.
+        choices.clear();
+        observed = current;
+        conflict = "Layout changed after a write error.";
+        result = Publication::Conflict;
+        return false;
+    }
+
+    void publish() {
+        // Rebuild from the immutable local snapshot on each CAS race. Never
+        // treat a previous merge candidate as a fresh set of local edits.
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            file_version_t current{};
+            if (!target_version(current)) return;
+            candidate.clear();
+            detail.clear();
+            merged = false;
+            if (replace || layouts.empty()) {
+                if (!same_version(current, version)) {
+                    observed = current;
+                    conflict = "Layout changed since review.";
+                    result = Publication::Conflict;
+                    return;
+                }
+                observed = version;
+                candidate = layouts;
+            } else if (!unreadable && !needs_merge && same_version(current, version)) {
+                observed = version;
+                candidate = layouts;
+            } else {
+                Layouts disk;
+                file_version_t inspected{};
+                if (!read_session(inspected, disk)) return;
+                // Choices are ordered by ID and field for this exact pair of snapshots.
+                if (!same_version(inspected, observed)) choices.clear();
+                observed = inspected;
+                result = Publication::Conflict;
+                if (unreadable || disk.empty()) {
+                    conflict = disk.empty() ? "Saved session was cleared." : "No shared session baseline.";
+                    return;
+                }
+                LayoutMerge merge(baseline, layouts, disk, choices);
+                if (!merge.merge(candidate)) {
+                    conflict = merge.conflict;
+                    detail = merge.detail;
+                    return;
+                }
+                merged = true;
+            }
+            staged = {};
+            result = publish_session(observed, candidate, staged, version_race);
+            if (result != Publication::Unknown) return;
+            // An I/O error can be returned after the rename committed.
+            // Resolve by generation before allowing another publication.
+            if (!verify_publication()) return;
+        }
+        conflict = "Session keeps changing. Retry the merge.";
+        result = Publication::Conflict;
+    }
 
     void execute() {
         if (task == Task::Restore || task == Task::InspectClear) {
@@ -239,27 +522,9 @@ struct TerminalTabs::SessionWrite {
                 result = Publication::Saved;
             return;
         }
-        if (task == Task::Sync) {
-            // Publication already succeeded. Never rename again on a sync retry.
-            auto path = session_path();
-            if (path.empty() || !sync_parent_directory(path)) {
-                result = Publication::Unsynced;
-                return;
-            }
-            file_version_t current{};
-            if (!szpont_lversion(path.c_str(), &current) && !std::memcmp(&current, &version, sizeof(version))) {
-                result = Publication::Saved;
-                return;
-            }
-            result = Publication::Conflict;
-        } else result = publish_session(version, layouts);
-        if (result != Publication::Conflict) return;
-
-        // Inspect the competing generation without advancing the original base.
-        std::vector<WindowLayout> disk;
-        observed = {};
-        if (!read_session(observed, disk)) result = Publication::Failed;
-        else cleared = disk.empty();
+        if (task == Task::Sync) return sync();
+        if (task == Task::Verify && !verify_publication()) return;
+        publish();
     }
 
     static void *run(void *arg) {
@@ -272,16 +537,17 @@ struct TerminalTabs::SessionWrite {
 
 void TerminalTabs::run_session_job(Job job) {
     job->done = false;
-    job->result = job->task == SessionWrite::Task::Sync ? Publication::Unsynced : Publication::Failed;
+    job->result = job->task == SessionWrite::Task::Sync ? Publication::Unsynced :
+        job->task == SessionWrite::Task::Verify ? Publication::Unknown : Publication::Failed;
     stay_open_ = false;
     write_ = job;
+    bool saving = job->task != SessionWrite::Task::Restore && job->task != SessionWrite::Task::InspectClear;
     if (pthread_create(&job->thread, nullptr, SessionWrite::run, job.get())) {
         write_.reset();
         return session_result(job);
     }
     if (!tabs_.empty()) {
         if (auto *focus = window_.focused_widget()) previous_focus_ = focus->weak_from_this();
-        bool saving = job->task == SessionWrite::Task::Publish || job->task == SessionWrite::Task::Sync;
         if (saving)
             dialog_->present("Saving terminal session…", "The write will finish in the background.\nCancel keeps this window open.", "Stay Open", {});
         else dialog_->present("Reading terminal session…", "Cancel returns to your tabs.", "Back", {});
@@ -325,7 +591,14 @@ void TerminalTabs::session_result(Job job) {
 
     bool clearing = job->layouts.empty();
     if (job->result == Publication::Saved || job->result == Publication::Unsynced) {
-        workspace_.version = job->version;
+        workspace_.version = job->staged;
+        workspace_.baseline = job->layouts;
+        workspace_.needs_merge = job->merged;
+        workspace_.unreadable = false;
+        for (const auto &window : job->candidate) {
+            workspace_.used_ids.insert(window.id);
+            for (const auto &tab : window.dirs) workspace_.used_ids.insert(tab.id);
+        }
         workspace_.partial_restore = false;
         if (clearing) {
             workspace_.save_on_close = false;
@@ -341,16 +614,31 @@ void TerminalTabs::session_result(Job job) {
     case Publication::Saved:
         return proceed();
     case Publication::Conflict:
-        dialog_->present(job->cleared ? "Saved session was cleared" : "Saved session changed",
-            clearing ? "Keep the newer layout or review replacement?" : "Keep Disk closes without saving.\nReview to retry or replace. Cancel stays open.",
+        if (!job->detail.empty()) {
+            dialog_->present(job->conflict, job->detail,
+                "Use Local", [job, retry] { job->choices.push_back(false); retry(); },
+                "Use Disk", [job, retry] { job->choices.push_back(true); retry(); });
+            break;
+        }
+        if (job->task == Task::Sync) {
+            dialog_->present("Saved session changed", job->conflict + "\nCancel returns to your tabs.",
+                             "Keep Disk", proceed);
+            break;
+        }
+        dialog_->present("Session conflict", job->conflict + "\nKeep Disk discards local changes.",
             "Keep Disk", proceed, "Review", [this, job, retry, clearing] {
-                dialog_->present("Replace saved session?", "Retry checks the original version.\nReplacement stops if the disk changes again.",
+                dialog_->present("Replace saved session?", "Retry checks the latest layout.\nReplacement discards all disk-only edits.",
                     "Retry", retry, clearing ? "Clear" : "Replace", [this, job] {
                         job->version = job->observed;
+                        job->replace = true;
                         job->task = Task::Publish;
                         run_session_job(job);
                     });
             });
+        break;
+    case Publication::Unknown:
+        dialog_->present("Save outcome unknown", "Check the published version before retrying.\nCancel returns to your tabs.",
+                         "Check", retry);
         break;
     case Publication::Unsynced:
         job->task = Task::Sync;
@@ -602,6 +890,9 @@ void TerminalTabs::apply_restore(Job job) {
     if (tabs_.empty() || (loaded && !job->layouts.empty())) {
         // An unreadable profile is never an approved replacement target.
         workspace_.version = loaded ? job->version : file_version_t{};
+        workspace_.baseline.clear();
+        workspace_.needs_merge = false;
+        workspace_.unreadable = !loaded;
         workspace_.save_on_close = true;
     }
     if (!loaded || job->layouts.empty()) {
@@ -611,6 +902,7 @@ void TerminalTabs::apply_restore(Job job) {
     }
     workspace_.closed.clear();
     workspace_.partial_restore = false;
+    workspace_.baseline = job->layouts;
     // Reserve the complete layout before launching any PTY. A new tab in a
     // faster window must not take the ID of a slot still waiting to start.
     for (auto &layout : job->layouts) {
@@ -779,6 +1071,9 @@ bool TerminalTabs::begin_session_commit(Review approved) {
     }
     auto job = std::make_shared<SessionWrite>();
     job->version = workspace_.version;
+    job->baseline = workspace_.baseline;
+    job->needs_merge = workspace_.needs_merge;
+    job->unreadable = workspace_.unreadable;
     job->layouts = workspace_.closed;
     if (!dirs.empty()) job->layouts.push_back({std::move(dirs), active, window_id_, window_order_});
     std::sort(job->layouts.begin(), job->layouts.end(), [](const auto &a, const auto &b) {
