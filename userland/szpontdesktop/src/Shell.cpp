@@ -8,6 +8,7 @@
 #include "ClipboardManager.hpp"
 #include <X11/keysym.h>
 #include <algorithm>
+#include <charconv>
 #include <hb.h>
 #include <wctype.h>
 #include <ctime>
@@ -884,6 +885,8 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
       kind_button_(std::make_shared<Button>()), location_button_(std::make_shared<Button>()),
       clear_filters_(std::make_shared<Button>()),
       previous_page_(std::make_shared<Button>()), next_page_(std::make_shared<Button>()),
+      date_from_(std::make_shared<TextBox>()), date_to_(std::make_shared<TextBox>()),
+      min_size_(std::make_shared<TextBox>()), max_size_(std::make_shared<TextBox>()),
       scope_(ProfileIO::read_profile<DocumentScope>(scope_profile(), DocumentScope::Both, load_scope)),
       apps_(std::move(apps)),
       actions_(std::make_shared<Button>()),
@@ -892,6 +895,11 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     set_override_redirect(true);
     set_visible(false);
     add_child(search_);
+    for (auto &box : {date_from_, date_to_, min_size_, max_size_}) {
+        add_child(box);
+        box->on_text_changed.connect([this](const std::string &) { if (files_) filter(); });
+        box->on_return_pressed.connect([this](const std::string &) { launch(list_->selected()); });
+    }
     add_child(mode_);
     add_child(scope_button_);
     scope_button_->on_click.connect([this] { cycle_scope(); });
@@ -973,10 +981,16 @@ void LauncherWindow::cycle_kind() {
     search_->set_focus();
 }
 
+void LauncherWindow::reset_ranges() {
+    for (auto &box : {date_from_, date_to_, min_size_, max_size_}) box->set_text({});
+    range_error_ = nullptr;
+}
+
 void LauncherWindow::cycle_scope(bool reset) {
     if (!files_) return;
     location_.clear();
     if (reset) {
+        reset_ranges();
         choosing_location_ = false;
         kind_ = DocumentKind::Any;
         if (scope_ == DocumentScope::Both && !scope_unsaved_) {
@@ -1047,12 +1061,88 @@ void LauncherWindow::cancel_search() {
     search_failed_ = false;
 }
 
+static bool parse_size(std::string_view text, std::optional<off_t> &bytes) {
+    if (text.empty()) return true;
+    if (text.size() > 32 || text.front() < '0' || text.front() > '9') return false;
+    off_t value;
+    auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (error != std::errc{}) return false;
+    std::string unit(end, text.data() + text.size());
+    unit.erase(0, unit.find_first_not_of(' '));
+    for (auto &c : unit) if (c >= 'a' && c <= 'z') c -= 'a' - 'A';
+    off_t scale = 1;
+    if (!unit.empty() && unit != "B") {
+        auto power = std::string_view("KMGT").find(unit.front());
+        if (power == text.npos || (unit.substr(1) != "B" && unit.substr(1) != "IB")) return false;
+        for (size_t i = 0; i <= power; ++i) scale *= unit.size() == 3 ? 1024 : 1000;
+    }
+    if (value > INT64_MAX / scale) return false;
+    bytes = value * scale;
+    return true;
+}
+
+// Resolve each calendar boundary independently in the session's TZ. The
+// midnight after the last day may be 23 or 25 hours after its start.
+static time_t day_start(struct tm day, int offset = 0) {
+    day.tm_hour = day.tm_min = day.tm_sec = 0;
+    day.tm_mday += offset;
+    day.tm_isdst = -1;
+    return mktime(&day);
+}
+
+static bool parse_date(std::string_view text, bool inclusive_end, std::optional<time_t> &bound) {
+    if (text.empty()) return true;
+    if (text.size() != 10 || text[4] != '-' || text[7] != '-') return false;
+    for (size_t i = 0; i < text.size(); ++i)
+        if (i != 4 && i != 7 && (text[i] < '0' || text[i] > '9')) return false;
+    auto pair = [&](int i) { return 10 * (text[i] - '0') + (text[i + 1] - '0'); };
+    struct tm day{}, checked{};
+    day.tm_year = 100 * pair(0) + pair(2) - 1900;
+    day.tm_mon = pair(5) - 1;
+    day.tm_mday = pair(8);
+    auto start = day_start(day);
+    if (day.tm_year == -1900 || !localtime_r(&start, &checked) || checked.tm_year != day.tm_year ||
+        checked.tm_mon != day.tm_mon || checked.tm_mday != day.tm_mday) return false;
+    bound = inclusive_end ? day_start(day, 1) : start;
+    return true;
+}
+
+static const char *parse_dates(std::string_view from, std::string_view to, DocumentFilters &filters) {
+    bool today = from == "today" || from == "dziś" || from == "dzis";
+    if (today || (!from.empty() && from.back() == 'd')) {
+        if (!to.empty()) return shell_text("Leave To empty for relative dates", "Dla dat względnych pozostaw pole Do puste");
+        unsigned days = 1;
+        if (!today) {
+            auto last = from.data() + from.size() - 1;
+            auto [end, error] = std::from_chars(from.data(), last, days);
+            if (error != std::errc{} || end != last || !days || days > 36500)
+                return shell_text("Use 1d to 36500d", "Użyj zakresu od 1d do 36500d");
+        }
+        auto now = time(nullptr);
+        struct tm local{};
+        if (now == -1 || !localtime_r(&now, &local)) return shell_text("Clock unavailable", "Zegar niedostępny");
+        filters.modified_from = day_start(local, 1 - int(days));
+        filters.modified_before = day_start(local, 1);
+    } else if (!parse_date(from, false, filters.modified_from) || !parse_date(to, true, filters.modified_before)) {
+        return shell_text("Use YYYY-MM-DD, today or 7d", "Użyj RRRR-MM-DD, dziś lub 7d");
+    }
+    if (filters.modified_from && filters.modified_before && *filters.modified_from >= *filters.modified_before)
+        return shell_text("Start date is after end date", "Data początkowa jest późniejsza niż końcowa");
+    return nullptr;
+}
+
 void LauncherWindow::find_documents(std::u32string query) {
     visible_apps_.clear();
     list_->set_entries({});
-    if (choosing_location_ || !query.empty()) {
-        if (choosing_location_) query.clear();
-        DocumentFilters filters{scope_, kind_, location_};
+    DocumentFilters filters{scope_, kind_, location_};
+    range_error_ = nullptr;
+    if (choosing_location_) query.clear();
+    else if (!parse_size(min_size_->text(), filters.min_size) || !parse_size(max_size_->text(), filters.max_size))
+        range_error_ = shell_text("Enter whole sizes, e.g. 512 B, 2 MB or 1 GiB", "Podaj całkowity rozmiar, np. 512 B, 2 MB lub 1 GiB");
+    else if (filters.min_size && filters.max_size && *filters.min_size > *filters.max_size)
+        range_error_ = shell_text("Minimum exceeds maximum size", "Rozmiar minimalny przekracza maksymalny");
+    else range_error_ = parse_dates(date_from_->text(), date_to_->text(), filters);
+    if (!range_error_ && (choosing_location_ || !query.empty() || filters.has_range())) {
         debounce_ = Application::instance()->set_timeout(choosing_location_ ? 1 : 140,
             [this, generation = search_generation_, query = std::move(query), filters = std::move(filters)] {
                 if (generation != search_generation_) return;
@@ -1109,7 +1199,13 @@ void LauncherWindow::finish_search() {
     } else {
         for (const auto &match : documents_->results) {
             bool folder = match.kind == DocumentSearch::Match::Kind::Directory;
-            entries.push_back({folder ? match.name + '/' : match.name, match.directory, folder ? ":folder" : ":file"});
+            struct tm local{};
+            char stamp[40]{};
+            if (localtime_r(&match.modified, &local)) strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M", &local);
+            std::string detail = stamp;
+            if (!folder) detail += " · " + std::to_string(match.size) + " B";
+            entries.push_back({folder ? match.name + '/' : match.name, detail + " · " + match.directory,
+                               folder ? ":folder" : ":file"});
         }
     }
     list_->set_entries(std::move(entries));
@@ -1254,6 +1350,10 @@ void LauncherWindow::update_button() {
     kind_button_->set_visible(files_);
     location_button_->set_visible(files_);
     clear_filters_->set_visible(files_);
+    for (auto &box : {date_from_, date_to_, min_size_, max_size_}) {
+        box->set_visible(files_);
+        box->set_enabled(!choosing_location_);
+    }
     previous_page_->set_visible(files_ && !choosing_location_);
     next_page_->set_visible(files_ && !choosing_location_);
     previous_page_->set_enabled(documents_ && !pending_search_ && documents_->has_previous);
@@ -1295,6 +1395,10 @@ void LauncherWindow::update_button() {
             location_.empty() ? shell_text("All locations (F5)", "Wszystkie lokalizacje (F5)") :
             "F5: " + location_.substr(location_.rfind('/') + 1));
         clear_filters_->set_text(shell_text("Reset (F4)", "Wyczyść (F4)"));
+        date_from_->set_placeholder(shell_text("From: today / 7d", "Od: dziś / 7d"));
+        date_to_->set_placeholder(shell_text("To: YYYY-MM-DD", "Do: RRRR-MM-DD"));
+        min_size_->set_placeholder("Min: 1 KiB");
+        max_size_->set_placeholder("Max: 10 MB");
         actions_->set_text(choosing_location_ ? shell_text("Select (F10)", "Wybierz (F10)") :
                            shell_text("Parent folder (F10)", "Katalog nadrzędny (F10)"));
         actions_->set_enabled(index >= 0 && !pending_search_);
@@ -1400,6 +1504,7 @@ void LauncherWindow::open(Rect area, int anchor_center_x) {
 
 void LauncherWindow::dismiss() {
     cancel_search();
+    reset_ranges();
     choosing_location_ = false;
     location_.clear();
     kind_ = DocumentKind::Any;
@@ -1423,11 +1528,12 @@ void LauncherWindow::layout_controls() {
     int tab = std::min((width() - 3 * pad) / 2, ui_px(142));
     mode_->set_bounds({width() - pad - tab, pad, tab, row});
     history_->set_bounds({width() - 2 * pad - 2 * tab, pad, tab, row});
-    int y = pad * 2 + row;
+    int gap = files_ ? ui_px(6) : pad;
+    int y = pad + gap + row;
     search_->set_bounds({pad, y, width() - 3 * pad - button, row});
     remove_->set_bounds(search_->bounds());
     actions_->set_bounds({width() - pad - button, y, button, row});
-    y += row + pad;
+    y += row + gap;
     if (recent_) {
         remember_->set_bounds({pad, y, width() - 2 * pad, row});
         y += row + pad;
@@ -1436,17 +1542,25 @@ void LauncherWindow::layout_controls() {
         int left = width() - 3 * pad - tab;
         scope_button_->set_bounds({pad, y, left, row});
         kind_button_->set_bounds({width() - pad - tab, y, tab, row});
-        y += row + pad;
+        y += row + gap;
         location_button_->set_bounds({pad, y, left, row});
         clear_filters_->set_bounds({width() - pad - tab, y, tab, row});
-        y += row + pad;
+        y += row + gap;
+        int x = pad + std::min(width() / 4, ui_px(94));
+        int field = (width() - pad - x - gap) / 2;
+        date_from_->set_bounds({x, y, field, row});
+        date_to_->set_bounds({x + field + gap, y, field, row});
+        y += row + gap;
+        min_size_->set_bounds({x, y, field, row});
+        max_size_->set_bounds({x + field + gap, y, field, row});
+        y += row + gap;
     }
     pick_->set_bounds({pad, height() - pad - row, width() - 2 * pad, row});
-    int bottom = pick_->bounds().y - pad;
+    int bottom = pick_->bounds().y - gap;
     if (files_) {
         previous_page_->set_bounds({pad, bottom - row, tab, row});
         next_page_->set_bounds({width() - pad - tab, bottom - row, tab, row});
-        bottom -= row + pad;
+        bottom -= row + gap;
     }
     list_->set_bounds({pad, y, width() - 2 * pad, std::max(0, bottom - y)});
 }
@@ -1465,6 +1579,14 @@ void LauncherWindow::on_paint(Painter &painter) {
     else if (ready && documents_->partial) heading = shell_text("Scan incomplete", "Niepełny skan");
     painter.draw_text({ui_px(14), ui_px(14), std::max(0, history_->bounds().x - ui_px(20)), mode_->height()}, heading,
                       theme.title_font(), theme.text_primary());
+    if (files_) {
+        auto label = [&](Rect box, const char *text) {
+            painter.draw_text({ui_px(14), box.y, box.x - ui_px(16), box.height}, text,
+                              theme.caption_font(), theme.text_secondary());
+        };
+        label(date_from_->bounds(), shell_text("Modified", "Modyfikacja"));
+        label(min_size_->bounds(), shell_text("Size", "Rozmiar"));
+    }
     if (files_ && !choosing_location_ && ready && !documents_->results.empty()) {
         std::string status = shell_text("Page ", "Strona ") + std::to_string(documents_->page);
         if (pending_search_) status = shell_text("Searching…", "Szukam…");
@@ -1481,7 +1603,8 @@ void LauncherWindow::on_paint(Painter &painter) {
         if (recent_ && !history_enabled_ && remember_->is_enabled())
             message = shell_text("History is off", "Historia jest wyłączona");
         if (files_) {
-            if (search_failed_) message = shell_text("Search failed", "Wyszukiwanie nie powiodło się");
+            if (range_error_) message = range_error_;
+            else if (search_failed_) message = shell_text("Search failed", "Wyszukiwanie nie powiodło się");
             else if (choosing_location_) message = shell_text("Loading locations…", "Wczytywanie lokalizacji…");
             else if (ready) message = shell_text("No matching files or folders", "Nie znaleziono plików ani katalogów");
             else if (debounce_ || pending_search_) message = shell_text("Searching…", "Wyszukiwanie…");

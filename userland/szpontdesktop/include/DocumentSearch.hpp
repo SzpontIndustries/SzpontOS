@@ -35,6 +35,18 @@ struct DocumentFilters {
     DocumentScope scope;
     DocumentKind kind;
     std::string location;
+    std::optional<off_t> min_size{}, max_size{};
+    std::optional<time_t> modified_from{}, modified_before{};
+
+    bool has_range() const { return min_size || max_size || modified_from || modified_before; }
+
+    bool accepts(const struct stat &st) const {
+        // Directory inode sizes do not measure the contents of a folder.
+        if ((min_size || max_size) && !S_ISREG(st.st_mode)) return false;
+        return (!min_size || st.st_size >= *min_size) && (!max_size || st.st_size <= *max_size) &&
+               (!modified_from || st.st_mtime >= *modified_from) &&
+               (!modified_before || st.st_mtime < *modified_before);
+    }
 };
 
 // A job owns its wakeup descriptor and never refers back to the popup. Only
@@ -48,6 +60,8 @@ public:
         std::u32string key;
         size_t position;
         file_version_t version{}, parent{};
+        off_t size{};
+        time_t modified{};
 
         // Raw path components break ties even for Unicode-equivalent names.
         bool operator<(const Match &other) const {
@@ -67,6 +81,7 @@ public:
             // A folder can gain or lose entries without becoming a different object.
             return canonical(target) && !lstat(target.c_str(), &st) &&
                    (folder ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode)) &&
+                   (folder || (st.st_size == size && st.st_mtime == modified)) &&
                    !access(target.c_str(), folder ? R_OK | X_OK : R_OK) &&
                    (!open_parent || !access(directory.c_str(), R_OK | X_OK)) &&
                    !szpont_lversion(target.c_str(), &now) && DocumentLaunch::same_object(now, version) &&
@@ -171,14 +186,16 @@ private:
     }
 
     void consider(const std::string &dir, const std::string &name, Match::Kind kind,
-                  const file_version_t &parent, ino_t inode, file_version_t version = {}) {
+                  const file_version_t &parent, const struct stat &st, file_version_t version = {}) {
+        if (!filters_.accepts(st)) return;
+        const auto inode = st.st_ino;
         const auto wanted = filters_.kind;
         if (wanted != DocumentKind::Any && (kind == DocumentKind::Directory) != (wanted == DocumentKind::Directory))
             return;
         auto key = search_key(name);
         auto pos = key.find(query_);
         if (pos == key.npos) return;
-        Match match{kind, dir, name, std::move(key), pos, version, parent};
+        Match match{kind, dir, name, std::move(key), pos, version, parent, st.st_size, st.st_mtime};
         if (wanted == DocumentKind::Text || wanted == DocumentKind::Image) {
             // Pin the version before probing; current() verifies it again after the read.
             auto path = match.path();
@@ -285,8 +302,8 @@ private:
             for (const auto &pin : pins) add_root(roots, pin);
         }
         if (roots.empty() && partial) { failed = true; return; }
-        // An empty query lists selectable roots only, without walking their contents.
-        if (query_.empty()) {
+        // The location picker submits neither a name nor a metadata range.
+        if (query_.empty() && !filters_.has_range()) {
             for (const auto &root : roots) {
                 if (cancelled) return;
                 struct stat st{};
@@ -331,8 +348,9 @@ private:
                 auto slash = dir.rfind('/');
                 auto container = dir.substr(0, slash ? slash : 1);
                 file_version_t outer{};
-                if (!szpont_lversion(container.c_str(), &outer))
-                    consider(container, dir.substr(slash + 1), Match::Kind::Directory, outer, parent.inode, parent);
+                struct stat st{};
+                if (!fstat(handle, &st) && !szpont_lversion(container.c_str(), &outer))
+                    consider(container, dir.substr(slash + 1), Match::Kind::Directory, outer, st, parent);
                 else partial = true;
             }
             stack.push_back({dir, std::move(stream), parent});
@@ -356,9 +374,9 @@ private:
                 // The kernel's version lookup takes a 256-byte pathname.
                 if (path.size() >= 256) { partial = true; continue; }
                 if (lstat(path.c_str(), &st)) { partial = true; continue; }
-                if (S_ISREG(st.st_mode)) consider(dir, name, Match::Kind::File, parent, st.st_ino);
+                if (S_ISREG(st.st_mode)) consider(dir, name, Match::Kind::File, parent, st);
                 else if (S_ISDIR(st.st_mode) && !roots.count(path)) {
-                    consider(dir, name, Match::Kind::Directory, parent, st.st_ino);
+                    consider(dir, name, Match::Kind::Directory, parent, st);
                     if (dir != home) descend(path);
                 }
             }

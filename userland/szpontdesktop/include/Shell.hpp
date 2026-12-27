@@ -210,6 +210,9 @@ private:
     uint64_t search_generation_{};
     std::shared_ptr<SzpontUI::Button> mode_, scope_button_, kind_button_, location_button_, clear_filters_;
     std::shared_ptr<SzpontUI::Button> previous_page_, next_page_;
+    std::shared_ptr<SzpontUI::TextBox> date_from_, date_to_, min_size_, max_size_;
+    const char *range_error_{};
+    void reset_ranges();
     DocumentScope scope_{};
     DocumentKind kind_{};
     std::string location_;
