@@ -125,6 +125,7 @@ private:
         bool operator==(const ProfileVersion &other) const;
     };
     enum class Library { Legacy, Browse, Create, Open, Rename, Update, Remove };
+    struct CollectionJournal;
     struct ProfileTask {
         Library operation{Library::Legacy};
         std::vector<NamedList> catalog;

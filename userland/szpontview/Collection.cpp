@@ -76,7 +76,9 @@ bool valid_view(float zoom, double x, double y) {
     return zoom >= 1.0f / 16384 && zoom <= 10 && x >= -1000000 && x <= 1000000 &&
            y >= -1000000 && y <= 1000000;
 }
+bool same(const file_version_t &a, const file_version_t &b);
 bool exact(const file_version_t &a, const file_version_t &b);
+bool private_file(int fd);
 } // namespace
 
 // Store individual scalars, never struct stat padding, pixel buffers or edit history.
@@ -166,6 +168,177 @@ bool ImageViewerWindow::ProfileVersion::operator==(const ProfileVersion &other) 
     return exact(token, other.token) && bytes == other.bytes;
 }
 
+// The catalog lock covers both the resume list and all named slots. There can
+// be only one intent, so the prepared sibling needs no path from disk. A crash
+// before intent publication leaves a reusable stage, never a pending save.
+struct ImageViewerWindow::CollectionJournal {
+    using File = ProfileIO::ProfileFile;
+    const std::string root = ProfileIO::profile_directory();
+    const std::string name = profile_name() + "-collections";
+    const std::string stage = name + "-prepared";
+    const std::string path = root + "/" + name + ".conf";
+    File guard{name};
+    std::optional<File> reader;
+    file_version_t record{}, parent{}, base{}, prepared{};
+    int32_t slot = -1;
+    uint32_t clear{}, payload_crc{};
+
+    // Fixed-width LP64 fields, no paths, image data or struct padding.
+    std::string encode() const {
+        std::string bytes("SVJ1");
+        auto put = [&](const auto &v) { bytes.append(reinterpret_cast<const char *>(&v), sizeof v); };
+        put(slot); put(clear); put(payload_crc);
+        for (auto v : {parent, base, prepared}) {
+            put(v.filesystem); put(v.inode); put(v.generation); put(v.changes);
+        }
+        put(checksum(bytes, bytes.size()));
+        return bytes;
+    }
+
+    bool decode(int fd) {
+        std::string bytes;
+        if (!private_file(fd) || fversion(fd, &record) || !record.filesystem ||
+            !load_bytes(fd, bytes) || bytes.size() != encode().size()) return false;
+        size_t pos = 4;
+        auto get = [&](auto &v) { memcpy(&v, bytes.data() + pos, sizeof v); pos += sizeof v; };
+        get(slot); get(clear); get(payload_crc);
+        for (auto *v : {&parent, &base, &prepared}) {
+            get(v->filesystem); get(v->inode); get(v->generation); get(v->changes);
+        }
+        return slot >= -1 && slot < library_slots && clear <= 1 && parent.filesystem &&
+               prepared.filesystem && !same(prepared, base) && bytes == encode();
+    }
+
+    bool valid(const std::string &bytes) const {
+        std::string label, payload;
+        Session decoded;
+        if (bytes.size() < 4 || checksum(bytes, bytes.size() - 4) != payload_crc) return false;
+        if (slot >= 0 && (!unwrap(bytes, label, payload) || label.empty() != bool(clear))) return false;
+        return decoded.decode(slot < 0 ? bytes : payload) && decoded.files.empty() == bool(clear);
+    }
+
+    // Refresh only the directory change counter and tree epoch. The original
+    // parent, journal inode and both publication endpoints stay pinned.
+    bool change(const std::string &from, const char *to, const file_version_t &source) const {
+        for (int retry = 0; retry < 4; ++retry) {
+            auto epoch = szpont_tree_epoch();
+            file_version_t dir{}, current{};
+            if (szpont_lversion(root.c_str(), &dir) || !same(dir, parent) ||
+                szpont_lversion(path.c_str(), &current) || !exact(current, record)) return false;
+            if (!szpont_publish_sibling(from.c_str(), to, &source, to && base.filesystem ? &base : nullptr,
+                                        &dir, epoch)) return true;
+            if (errno != EAGAIN) break;
+        }
+        return false;
+    }
+
+    int resolve(File &target, ProfileTask *publisher = nullptr) {
+        const auto destination = root + "/" + (slot < 0 ? profile_name() : slot_name(slot)) + ".conf";
+        file_version_t dir{}, current{};
+        if (szpont_lversion(root.c_str(), &dir) || !same(dir, parent)) return EIO;
+        // A live publisher already checked the exact staged bytes. On restart
+        // decode once, then rely on the pinned inode and change counter.
+        bool verified = publisher != nullptr;
+        auto verify = [&](int fd) {
+            std::string bytes;
+            if (!private_file(fd)) return false;
+            if (!verified) verified = load_bytes(fd, bytes, slot >= 0) && valid(bytes);
+            return verified;
+        };
+        auto observe = [&] {
+            current = {};
+            auto state = target.snapshot([&](int fd, const std::string &) {
+                if (fversion(fd, &current) || !current.filesystem) return false;
+                return !exact(current, prepared) || verify(fd);
+            });
+            return state == ProfileRead::Loaded || state == ProfileRead::Missing;
+        };
+        if (!observe()) return EIO;
+        if (exact(current, base)) {
+            File pending(stage);
+            if (pending.open_locked(false) != ProfileRead::Loaded ||
+                pending.snapshot([&](int fd, const std::string &) {
+                    file_version_t token{};
+                    return !fversion(fd, &token) && exact(token, prepared) && verify(fd);
+                }) != ProfileRead::Loaded) return EIO;
+            // An interrupted journal publication may itself still need its barrier.
+            if (!publisher && !sync_parent_directory(path)) return EIO;
+            // Even a late rename error can mean installed. Observe before
+            // deciding whether to retain the intent for another attempt.
+            change(root + "/" + stage + ".conf", destination.c_str(), prepared);
+            if (!observe() || exact(current, base)) return EIO;
+        }
+        // A third version wins. Never install the old stage over it. Sync
+        // the winner before dropping the only durable evidence of the intent.
+        const auto winner = current;
+        bool installed = exact(winner, prepared);
+        if (publisher && installed) publisher->action = ProfileTask::Action::Sync;
+        if (!sync_parent_directory(destination) || !observe() || !exact(current, winner)) return EIO;
+        // A superseded stage is reusable even if guarded cleanup fails.
+        if (!installed) change(root + "/" + stage + ".conf", nullptr, prepared);
+        if (!change(path, nullptr, record) || !sync_parent_directory(path)) return EIO;
+        return publisher && !installed ? EEXIST : 0;
+    }
+
+    int recover(bool reading) {
+        // Ordinary reads also work on a read-only profile. Release the shared
+        // lock before upgrading and re-read the intent under exclusive lock.
+        if (reading) {
+            reader.emplace(name);
+            auto state = reader->open_locked(false);
+            if (state == ProfileRead::Loaded)
+                state = reader->snapshot([](int, const std::string &) { return true; });
+            if (state == ProfileRead::Missing) return 0;
+            if (state != ProfileRead::Loaded) return EIO;
+            reader.reset();
+        }
+        if (guard.open_locked(true) != ProfileRead::Loaded) return EIO;
+        auto state = guard.snapshot([&](int fd, const std::string &) { return decode(fd); });
+        if (state == ProfileRead::Missing) return 0;
+        if (state != ProfileRead::Loaded) return EIO;
+        File target(slot < 0 ? profile_name() : slot_name(slot));
+        if (target.open_locked(true) != ProfileRead::Loaded) return EIO;
+        int error = resolve(target);
+        if (error) return error;
+        // Reset ProfileFile's expected destination for a subsequent save.
+        return guard.snapshot([](int, const std::string &) { return false; }) == ProfileRead::Missing ? 0 : EIO;
+    }
+
+    int publish(File &target, ProfileTask &task, const file_version_t &original) {
+        slot = task.operation == Library::Legacy ? -1 : task.session->named.slot;
+        clear = task.clear;
+        base = original;
+        auto &candidate = *task.candidate;
+        if (candidate.bytes.size() < 4) return EINVAL;
+        payload_crc = checksum(candidate.bytes, candidate.bytes.size() - 4);
+        if (!valid(candidate.bytes)) return EINVAL;
+        if (szpont_lversion(root.c_str(), &parent) || !parent.filesystem) return EIO;
+        auto store = [&](File &file, const std::string &bytes, file_version_t &token) {
+            return file.publish([&](FILE *out) {
+                return fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size();
+            }, {}, task.message, [&](int fd, const std::string &) {
+                std::string check;
+                return private_file(fd) && !fversion(fd, &token) && token.filesystem &&
+                       load_bytes(fd, check, true) && check == bytes;
+            });
+        };
+        {
+            File pending(stage);
+            if (pending.open_locked(true) != ProfileRead::Loaded) return EIO;
+            auto state = pending.snapshot([](int fd, const std::string &) { return private_file(fd); });
+            if (state != ProfileRead::Missing && state != ProfileRead::Loaded) return EIO;
+            if (store(pending, candidate.bytes, prepared) != ProfileSave::Saved) return EIO;
+        }
+        candidate.token = prepared;
+        task.action = ProfileTask::Action::Verify;
+        auto result = store(guard, encode(), record);
+        if (result == ProfileSave::Conflict) return EEXIST;
+        if (result != ProfileSave::Saved) return EAGAIN;
+        int error = resolve(target, &task);
+        return error == EIO ? EAGAIN : error;
+    }
+};
+
 int ImageViewerWindow::ProfileTask::scan() {
     auto &target = session->named;
     for (int slot = 0; slot < library_slots; ++slot) {
@@ -221,15 +394,11 @@ int ImageViewerWindow::ProfileTask::run() {
     auto &target = session->named;
     // Serialize allocation and uniqueness checks through publication. No
     // shared index needs rewriting when a single collection changes.
-    ProfileIO::ProfileFile guard(profile_name() + "-collections");
-    if (operation == Library::Browse || (named && writing)) {
-        auto lock = guard.open_locked(writing);
-        if (lock == ProfileRead::Missing && !writing) return 0;
-        if (lock != ProfileRead::Loaded) return EIO;
-        if (operation == Library::Browse || operation == Library::Create || operation == Library::Rename) {
-            int error = scan();
-            if (error || operation == Library::Browse) return error;
-        }
+    CollectionJournal journal;
+    if (int error = journal.recover(action == Action::Read)) return error;
+    if (operation == Library::Browse || (writing && (operation == Library::Create || operation == Library::Rename))) {
+        int error = scan();
+        if (error || operation == Library::Browse) return error;
     }
     ProfileIO::ProfileFile file(named ? slot_name(target.slot) : profile_name());
     auto state = file.open_locked(writing);
@@ -307,24 +476,7 @@ int ImageViewerWindow::ProfileTask::run() {
             }
         }
     }
-    auto &bytes = candidate->bytes;
-    // If allocation fails after rename, retry through observation too.
-    action = Action::Verify;
-    auto result = file.publish([&](FILE *out) {
-        return fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size();
-    }, {}, message, [&](int fd, const std::string &) {
-        std::string staged;
-        return !fversion(fd, &candidate->token) && candidate->token.filesystem &&
-               load_bytes(fd, staged, named) && staged == bytes;
-    });
-    if (result == ProfileSave::Saved) return 0;
-    if (result == ProfileSave::Conflict) return EEXIST;
-    if (result == ProfileSave::Failed) {
-        action = clear ? Action::Clear : Action::Save;
-        return EIO;
-    }
-    if (result == ProfileSave::PublishedUnsynced) action = Action::Sync;
-    return EAGAIN;
+    return journal.publish(file, *this, observed.token);
 }
 
 void ImageViewerWindow::submit_profile(const std::shared_ptr<ProfileTask> &task) {
@@ -1256,7 +1408,9 @@ int ImageViewerWindow::RecoverySearch::run() {
 
 void ImageViewerWindow::start_session(RecoveryWindow separate) {
     if (!worker_available()) { fail("collection", "Image worker unavailable"); return; }
-    if (separate) read_profile(false);
+    // Resolve collection intents even when image recovery takes precedence
+    // or an explicit launch never requests automatic Resume.
+    read_profile(false, true);
     review_recovery(true, 0, std::move(separate));
 }
 
