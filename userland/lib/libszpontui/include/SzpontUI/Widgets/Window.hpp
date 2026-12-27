@@ -18,6 +18,9 @@ public:
     void show();
     void refresh_style();
     void set_app_id(const std::string &id);
+    // Start from a left-button motion handler. Drops contain local absolute paths.
+    bool drag_files(const std::vector<std::string> &paths);
+    void set_file_drop_handler(std::function<bool(const std::vector<std::string> &)> handler);
     void set_close_guard(std::function<bool()> guard) { close_guard_ = std::move(guard); }
     void hide();
     void close();

@@ -20,9 +20,14 @@ class FileList : public SzpontUI::ListBox {
 public:
     SzpontUI::KeyModifiers modifiers{};
     bool pointer{};
+    std::function<void(bool drag)> pending_click;
 protected:
     void on_mouse_down(SzpontUI::MouseEvent &event) override;
+    void on_mouse_move(SzpontUI::MouseEvent &event) override;
+    void on_mouse_up(SzpontUI::MouseEvent &event) override;
     void on_key_down(SzpontUI::KeyEvent &event) override;
+private:
+    SzpontUI::Point press_{};
 };
 
 enum class FileType { Directory, Image, DesktopApp, Text, Executable, Other };

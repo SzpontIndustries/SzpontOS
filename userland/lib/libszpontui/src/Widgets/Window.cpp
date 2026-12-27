@@ -86,6 +86,16 @@ void Window::set_app_id(const std::string &id) {
     if (backend_handle_) X11Backend::instance().set_app_id(backend_handle_, id);
 }
 
+bool Window::drag_files(const std::vector<std::string> &paths) {
+    if (!X11Backend::instance().drag_files(backend_handle_, paths)) return false;
+    captured_mouse_widget_ = nullptr;
+    return true;
+}
+
+void Window::set_file_drop_handler(std::function<bool(const std::vector<std::string> &)> handler) {
+    X11Backend::instance().set_file_drop_handler(backend_handle_, std::move(handler));
+}
+
 void Window::hide() {
     set_visible(false);
     if (auto app = Application::instance()) {

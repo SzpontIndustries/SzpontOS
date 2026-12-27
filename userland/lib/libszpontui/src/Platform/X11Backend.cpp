@@ -191,7 +191,9 @@ bool X11Backend::initialize() {
         "text/plain;charset=utf-8", "text/plain", "TEXT",
         "WM_PROTOCOLS", "_NET_WM_PING",
         "x-special/gnome-copied-files", "text/uri-list", "application/x-szponter-file-v1",
-        "application/x-kde-cutselection"
+        "application/x-kde-cutselection",
+        "XdndAware", "XdndEnter", "XdndPosition", "XdndStatus", "XdndLeave", "XdndDrop",
+        "XdndFinished", "XdndSelection", "XdndTypeList", "XdndActionCopy"
     };
     constexpr int atom_count = sizeof(atom_names) / sizeof(atom_names[0]);
     Atom atoms[atom_count] = {};
@@ -223,6 +225,8 @@ bool X11Backend::initialize() {
     uri_list_ = atoms[19];
     szponter_files_ = atoms[20];
     kde_cut_ = atoms[21];
+    xdnd_ = {atoms[22], atoms[23], atoms[24], atoms[25], atoms[26], atoms[27],
+             atoms[28], atoms[29], atoms[30], atoms[31]};
 
     static const unsigned char cursor_bits[] = {
         0x01, 0x00, 0x03, 0x00, 0x07, 0x00, 0x0f, 0x00,
@@ -354,6 +358,7 @@ static void reset_composition(X11WindowData &data) {
 void X11Backend::destroy_window(void *handle) {
     auto data = static_cast<X11WindowData*>(handle);
     if (!data || !dpy_) return;
+    cancel_dnd(data->x_win);
     reset_composition(*data);
     if (data->input_context) XDestroyIC(static_cast<XIC>(data->input_context));
     data->input_context = nullptr;
@@ -529,6 +534,7 @@ void X11Backend::show_window(void *handle) {
 void X11Backend::hide_window(void *handle) {
     auto data = static_cast<X11WindowData*>(handle);
     if (!data || !dpy_) return;
+    cancel_dnd(data->x_win);
     if (primary_offer_.publisher == data->x_win) release_selection(XA_PRIMARY);
     XUnmapWindow(dpy_, data->x_win);
     data->presentation.reset();
@@ -623,6 +629,7 @@ void X11Backend::set_app_id(void *handle, const std::string &id) {
 
 namespace {
 constexpr size_t clipboard_limit = 8 * 1024 * 1024;
+constexpr size_t drag_limit = 64 * 1024;
 constexpr size_t transfer_limit = 8;
 constexpr auto idle_limit = std::chrono::seconds(10);
 
@@ -930,6 +937,7 @@ bool X11Backend::restore_mode(const DisplayMode &previous) {
 }
 
 X11Backend::Offer &X11Backend::offer(XID selection) {
+    if (selection == xdnd_.selection) return drag_offer_;
     return selection == XA_PRIMARY ? primary_offer_ : clipboard_offer_;
 }
 
@@ -1167,6 +1175,261 @@ bool X11Backend::decode_files(const std::string &format, std::string_view bytes,
     return true;
 }
 
+void X11Backend::set_file_drop_handler(void *handle, std::function<bool(const std::vector<std::string> &)> handler) {
+    auto *data = static_cast<X11WindowData *>(handle);
+    if (!data || !dpy_) return;
+    if (drop_.window == data->x_win) end_drop();
+    data->file_drop = std::move(handler);
+    unsigned long version = 5;
+    if (data->file_drop)
+        XChangeProperty(dpy_, data->x_win, xdnd_.aware, XA_ATOM, 32, PropModeReplace,
+                        reinterpret_cast<unsigned char *>(&version), 1);
+    else XDeleteProperty(dpy_, data->x_win, xdnd_.aware);
+    XFlush(dpy_);
+}
+
+bool X11Backend::dnd_message(XID window, XID type, XID sender, XID a, XID b, XID c, XID d) {
+    XEvent event{};
+    auto &msg = event.xclient;
+    msg.type = ClientMessage;
+    msg.window = window;
+    msg.message_type = type;
+    msg.format = 32;
+    msg.data.l[0] = sender;
+    msg.data.l[1] = a;
+    msg.data.l[2] = b;
+    msg.data.l[3] = c;
+    msg.data.l[4] = d;
+    PeerRequests peer(dpy_);
+    return XSendEvent(dpy_, window, False, NoEventMask, &event) && peer.ok();
+}
+
+bool X11Backend::drag_files(void *handle, const std::vector<std::string> &paths) {
+    auto *data = static_cast<X11WindowData *>(handle);
+    if (!dpy_ || !data || drag_offer_.owner || !motion_ || motion_->xmotion.window != data->x_win ||
+        !(motion_->xmotion.state & Button1Mask) || paths.empty() || paths.size() > max_files) return false;
+    FileOffer offer;
+    size_t remaining = drag_limit;
+    for (const auto &path : paths) {
+        if (path.size() >= 256 || path.size() + 9 > remaining) return false;
+        remaining -= path.size() + 9;
+        offer.files.push_back({path, {}});
+    }
+    auto formats = encode_files(offer);
+    if (formats.empty() || formats.at(uri_files).size() > drag_limit) return false;
+    auto bytes = std::make_shared<const std::string>(std::move(formats.at(uri_files)));
+    auto id = data->x_win;
+    const auto &m = motion_->xmotion;
+    if (XGrabPointer(dpy_, id, False, PointerMotionMask | ButtonReleaseMask | ButtonPressMask,
+                     GrabModeAsync, GrabModeAsync, None, None, m.time) != GrabSuccess) return false;
+    if (XGrabKeyboard(dpy_, id, False, GrabModeAsync, GrabModeAsync, m.time) != GrabSuccess) {
+        XUngrabPointer(dpy_, CurrentTime);
+        return false;
+    }
+    XSetSelectionOwner(dpy_, xdnd_.selection, id, m.time);
+    if (XGetSelectionOwner(dpy_, xdnd_.selection) != id) {
+        XUngrabPointer(dpy_, CurrentTime);
+        XUngrabKeyboard(dpy_, CurrentTime);
+        return false;
+    }
+    drag_offer_ = {id, id, m.time, {{uri_list_, std::move(bytes)}}};
+    drag_.deadline = Clock::now() + idle_limit;
+    drag_position({m.x_root, m.y_root}, m.time);
+    return true;
+}
+
+void X11Backend::end_drag() {
+    if (!drag_offer_.owner) return;
+    if (!drag_.released) {
+        XUngrabPointer(dpy_, CurrentTime);
+        XUngrabKeyboard(dpy_, CurrentTime);
+    }
+    if (drag_.target && !drag_.dropped) dnd_message(drag_.target, xdnd_.leave, drag_offer_.owner);
+    if (XGetSelectionOwner(dpy_, xdnd_.selection) == drag_offer_.owner)
+        XSetSelectionOwner(dpy_, xdnd_.selection, None, drag_offer_.timestamp);
+    release_selection(xdnd_.selection);
+    drag_ = {};
+    XFlush(dpy_);
+}
+
+void X11Backend::end_drop() {
+    if (drop_.converting) cancel_pastes(&drop_);
+    drop_ = {};
+}
+
+void X11Backend::cancel_dnd(XID window) {
+    if (drag_offer_.owner == window || drag_.target == window) end_drag();
+    if (drop_.window == window || drop_.source == window) end_drop();
+}
+
+void X11Backend::drag_position(Point point, XID time) {
+    XID target = None, version = 0;
+    // Traverse the reparenting WM's frames using the event coordinates, not
+    // the current pointer (which may have moved by the time we dispatch).
+    {
+        PeerRequests peer(dpy_);
+        XID parent = root_;
+        for (int depth = 0; depth < 32; ++depth) {
+            int x, y;
+            XID child;
+            if (!XTranslateCoordinates(dpy_, root_, parent, point.x, point.y, &x, &y, &child) || !child) break;
+            Property p;
+            if (XGetWindowProperty(dpy_, child, xdnd_.aware, 0, 1, False, XA_ATOM, &p.type, &p.format,
+                                   &p.count, &p.more, &p.data) != Success) break;
+            if (p.type == XA_ATOM && p.format == 32 && p.count == 1 && !p.more && p.data) {
+                version = std::min(5UL, *reinterpret_cast<unsigned long *>(p.data));
+                if (version >= 3) target = child;
+                break;
+            }
+            parent = child;
+        }
+    }
+    drag_.point = point;
+    drag_.time = time;
+    if (target != drag_.target) {
+        if (drag_.target) dnd_message(drag_.target, xdnd_.leave, drag_offer_.owner);
+        drag_.target = target;
+        drag_.waiting = drag_.answered = drag_.accepted = false;
+        if (target && !dnd_message(target, xdnd_.enter, drag_offer_.owner, version << 24, uri_list_))
+            return end_drag();
+    }
+    advance_drag();
+}
+
+void X11Backend::advance_drag() {
+    // Coalesce motion while awaiting Status. A reply covers the reported
+    // point and, unless the peer asks for every motion, its status rectangle.
+    if (drag_.waiting) return;
+    drag_.deadline = Clock::now() + idle_limit;
+    if (!drag_.target) {
+        if (drag_.released) end_drag();
+        return;
+    }
+    auto point = drag_.point;
+    bool same = point.x == drag_.sent.x && point.y == drag_.sent.y;
+    if (!drag_.answered || (!same && !drag_.status_area.contains(point))) {
+        drag_.sent = point;
+        drag_.waiting = true;
+        XID packed = (XID(uint16_t(point.x)) << 16) | uint16_t(point.y);
+        if (!dnd_message(drag_.target, xdnd_.position, drag_offer_.owner, 0, packed, drag_.time, xdnd_.copy)) end_drag();
+        return;
+    }
+    if (!drag_.released) return;
+    if (!drag_.accepted) return end_drag();
+    drag_.dropped = true;
+    if (!dnd_message(drag_.target, xdnd_.drop, drag_offer_.owner, 0, drag_.time)) end_drag();
+}
+
+static bool valid_document_uris(std::string_view bytes) {
+    // The clipboard decoder also accepts directory URIs and literal UTF-8.
+    // Document drops require URI syntax and must not strip a trailing slash.
+    while (!bytes.empty()) {
+        auto line = take_line(bytes);
+        if (line.empty() || line.front() == '#') continue;
+        if (line.back() == '/') return false;
+        for (unsigned char c : line)
+            if (c >= 127 || strchr("\"<>[]\\^`{|}", c)) return false;
+    }
+    return true;
+}
+
+bool X11Backend::drag_event(const XEvent &event) {
+    if (event.type == DestroyNotify || event.type == UnmapNotify) {
+        cancel_dnd(event.type == DestroyNotify ? event.xdestroywindow.window : event.xunmap.window);
+        return false;
+    }
+    if (event.type == SelectionClear && event.xselectionclear.selection == xdnd_.selection) {
+        if (XGetSelectionOwner(dpy_, xdnd_.selection) != drag_offer_.owner) end_drag();
+        return true;
+    }
+    if (drag_offer_.owner && !drag_.released && event.xany.window == drag_offer_.owner) {
+        if (event.type == KeyPress || event.type == KeyRelease) {
+            if (event.type == KeyPress && event.xkey.keycode == XKeysymToKeycode(dpy_, XK_Escape)) end_drag();
+            return true;
+        }
+        if (event.type == MotionNotify) {
+            drag_position({event.xmotion.x_root, event.xmotion.y_root}, event.xmotion.time);
+            return true;
+        }
+        if (event.type == ButtonRelease && event.xbutton.button == Button1) {
+            XUngrabPointer(dpy_, CurrentTime);
+            XUngrabKeyboard(dpy_, CurrentTime);
+            drag_.released = true;
+            drag_position({event.xbutton.x_root, event.xbutton.y_root}, event.xbutton.time);
+            return true;
+        }
+        if (event.type == ButtonPress || event.type == ButtonRelease) return true;
+    }
+    if (event.type != ClientMessage || event.xclient.format != 32) return false;
+    const auto &msg = event.xclient;
+    auto word = [&](int i) -> XID { return uint32_t(msg.data.l[i]); };
+    XID sender = word(0), window = msg.window, type = msg.message_type;
+    if (!sender || !windows_.count(window)) return false;
+    if (type == xdnd_.status || type == xdnd_.finished) {
+        if (window != drag_offer_.owner || sender != drag_.target) return true;
+        if (type == xdnd_.finished && drag_.dropped) end_drag();
+        else if (type == xdnd_.status && drag_.waiting) {
+            drag_.waiting = false;
+            drag_.answered = true;
+            drag_.status_area = (word(1) & 2) ? Rect{} :
+                Rect{int16_t(word(2) >> 16), int16_t(word(2)), uint16_t(word(3) >> 16), uint16_t(word(3))};
+            drag_.accepted = (word(1) & 1) && word(4) == xdnd_.copy;
+            advance_drag();
+        }
+        return true;
+    }
+    auto *data = windows_.at(window);
+    if (!data->file_drop || !data->ui_window->is_visible()) return false;
+    if (type == xdnd_.enter) {
+        if (XGetSelectionOwner(dpy_, xdnd_.selection) != sender) return true;
+        end_drop();
+        auto version = word(1) >> 24;
+        bool uri = word(2) == uri_list_ || word(3) == uri_list_ || word(4) == uri_list_;
+        if (word(1) & 1) {
+            PeerRequests peer(dpy_);
+            Property p;
+            uri = false;
+            if (XGetWindowProperty(dpy_, sender, xdnd_.types, 0, 256, False, XA_ATOM, &p.type, &p.format,
+                                   &p.count, &p.more, &p.data) == Success && p.type == XA_ATOM &&
+                p.format == 32 && !p.more && p.data) {
+                auto types = reinterpret_cast<Atom *>(p.data);
+                uri = std::find(types, types + p.count, uri_list_) != types + p.count;
+            }
+        }
+        drop_ = {sender, window, uri && version >= 3 && version <= 5, false, false, Clock::now() + idle_limit, {}};
+        return true;
+    }
+    if (window != drop_.window || sender != drop_.source) return false;
+    if (type == xdnd_.leave) end_drop();
+    else if (type == xdnd_.position && !drop_.converting) {
+        drop_.deadline = Clock::now() + idle_limit;
+        drop_.accepted = drop_.supported && word(4) == xdnd_.copy;
+        if (!dnd_message(sender, xdnd_.status, window, drop_.accepted ? 3 : 2, 0, 0,
+                         drop_.accepted ? xdnd_.copy : None)) end_drop();
+    } else if (type == xdnd_.drop && !drop_.converting) {
+        if (!drop_.accepted) {
+            dnd_message(sender, xdnd_.finished, window);
+            end_drop();
+            return true;
+        }
+        drop_.converting = true;
+        request_data(xdnd_.selection, window, {{uri_list_, uri_files}}, [this, sender, window](auto result) {
+            drop_ = {};
+            FileOffer files;
+            bool accepted = false;
+            if (result && windows_.count(window) && valid_document_uris(result->bytes) &&
+                decode_files(uri_files, result->bytes, files)) {
+                std::vector<std::string> paths;
+                for (auto &file : files.files) paths.push_back(std::move(file.path));
+                auto handler = windows_.at(window)->file_drop;
+                accepted = handler && handler(paths);
+            }
+            dnd_message(sender, xdnd_.finished, window, accepted, accepted ? xdnd_.copy : None);
+        }, &drop_, false, sender, {}, word(2));
+    } else return false;
+    return true;
+}
+
 bool X11Backend::file_copy(const ClipboardSnapshot &formats) const {
     if (!formats.count(gnome_files_) || !formats.count(uri_list_) || formats.count(kde_cut_)) return false;
     FileOffer reference;
@@ -1221,7 +1484,7 @@ void X11Backend::paste_data(void *handle, const std::vector<std::string> &prefer
 }
 
 void X11Backend::request_data(XID selection, XID window, Preferences choices, SelectionCallback callback,
-                              const void *recipient, bool text, XID source, SnapshotCallback saving) {
+                              const void *recipient, bool text, XID source, SnapshotCallback saving, XID time) {
     if (!callback && !saving) return;
     auto fail = [&] {
         if (saving) saving({});
@@ -1242,11 +1505,14 @@ void X11Backend::request_data(XID selection, XID window, Preferences choices, Se
     auto id = XCreateSimpleWindow(dpy_, root_, 0, 0, 1, 1, 0, 0, 0);
     if (!id) return fail();
     XSelectInput(dpy_, id, PropertyChangeMask);
-    auto deadline = Clock::now() + (saving ? std::chrono::seconds(5) : idle_limit);
+    // XDND already negotiated the target in Enter/Position. Convert at Drop time.
+    bool drop = selection == xdnd_.selection;
+    auto target = drop ? uri_list_ : targets_;
+    auto deadline = Clock::now() + (saving || drop ? std::chrono::seconds(5) : idle_limit);
     incoming_.emplace(id, Incoming{selection, window, owner, recipient, std::move(callback),
-                                   std::move(choices), text, std::move(saving), targets_, None, false, 0, {},
-                                   deadline, {}, clipboard_limit});
-    XConvertSelection(dpy_, selection, targets_, clipboard_data_, id, CurrentTime);
+                                   std::move(choices), text, std::move(saving), target, None, false, 0, {},
+                                   deadline, {}, drop ? drag_limit : clipboard_limit});
+    XConvertSelection(dpy_, selection, target, clipboard_data_, id, time);
     XFlush(dpy_);
 }
 
@@ -1384,6 +1650,23 @@ int X11Backend::presentation_timeout() {
 
 int X11Backend::clipboard_timeout() {
     auto now = Clock::now();
+    // Check peers without changing their event masks (also used by INCR).
+    if (drag_offer_.owner && now >= drag_.check) {
+        drag_.check = now + std::chrono::milliseconds(250);
+        bool alive = XGetSelectionOwner(dpy_, xdnd_.selection) == drag_offer_.owner;
+        if (alive && drag_.target) {
+            PeerRequests peer(dpy_);
+            XWindowAttributes attrs{};
+            alive = XGetWindowAttributes(dpy_, drag_.target, &attrs) && attrs.map_state == IsViewable;
+        }
+        if (!alive) end_drag();
+    }
+    if (drag_offer_.owner && now >= drag_.deadline) end_drag();
+    if (drop_.source && !drop_.converting && now >= drop_.check) {
+        drop_.check = now + std::chrono::milliseconds(250);
+        if (XGetSelectionOwner(dpy_, xdnd_.selection) != drop_.source) end_drop();
+    }
+    if (drop_.source && !drop_.converting && now >= drop_.deadline) end_drop();
     for (auto it = outgoing_.begin(); it != outgoing_.end();) {
         auto current = it++;
         if (current->second.deadline <= now) stop_send(current->first);
@@ -1391,6 +1674,7 @@ int X11Backend::clipboard_timeout() {
     bool check = (!incoming_.empty() || saving_clipboard()) && now >= owner_check_;
     std::optional<XID> clipboard_owner, primary_owner;
     auto owner_for = [&](XID selection) {
+        if (selection == xdnd_.selection) return XGetSelectionOwner(dpy_, selection);
         auto &cached = selection == XA_PRIMARY ? primary_owner : clipboard_owner;
         if (!cached) cached = XGetSelectionOwner(dpy_, selection);
         return *cached;
@@ -1412,7 +1696,7 @@ int X11Backend::clipboard_timeout() {
     int wait = presentation_timeout();
     // Synchronous Xlib calls may already have consumed the fd's readable bytes.
     if (XPending(dpy_)) return 0;
-    if (incoming_.empty() && outgoing_.empty() && !saving_clipboard()) return wait;
+    if (incoming_.empty() && outgoing_.empty() && !saving_clipboard() && !drag_offer_.owner && !drop_.source) return wait;
     return wait < 0 ? 25 : std::min(wait, 25);
 }
 
@@ -1424,7 +1708,7 @@ void X11Backend::receive_property(Window_X11 id) {
     if (XGetWindowProperty(dpy_, id, clipboard_data_, 0, words, True, AnyPropertyType,
                            &p.type, &p.format, &p.count, &p.more, &p.data) != Success ||
         p.more || (p.count && !p.data)) return finish_paste(id);
-    if (in.saving) {
+    if (in.saving || in.selection == xdnd_.selection) {
         if (Clock::now() >= in.deadline) return finish_paste(id);
     } else in.deadline = Clock::now() + idle_limit;
     if (targets) {
@@ -1590,7 +1874,7 @@ bool X11Backend::clipboard_event(const XEvent &event) {
     }
     if (event.type != SelectionRequest) return false;
     const auto &r = event.xselectionrequest;
-    if (r.selection != clipboard_ && r.selection != XA_PRIMARY) return false;
+    if (r.selection != clipboard_ && r.selection != XA_PRIMARY && r.selection != xdnd_.selection) return false;
     const auto &published = offer(r.selection);
     Atom property = r.property ? r.property : r.target;
     XEvent reply{};
@@ -1612,7 +1896,7 @@ bool X11Backend::clipboard_event(const XEvent &event) {
             return true;
         }
         if (target == timestamp_) {
-            uint32_t value = static_cast<uint32_t>(published.timestamp);
+            unsigned long value = published.timestamp;
             XChangeProperty(dpy_, r.requestor, destination, XA_INTEGER, 32, PropModeReplace,
                             reinterpret_cast<const unsigned char *>(&value), 1);
             return true;
@@ -1919,7 +2203,7 @@ void X11Backend::pump_events() {
             continue;
         }
 
-        if (clipboard_event(xev)) continue;
+        if (drag_event(xev) || clipboard_event(xev)) continue;
         KeyRoute route = KeyRoute::Normal;
         if (xev.type == KeyPress || xev.type == KeyRelease || xev.type == FocusOut || xev.type == DestroyNotify) {
             auto id = xev.type == DestroyNotify ? xev.xdestroywindow.window : xev.xany.window;
@@ -1961,7 +2245,9 @@ void X11Backend::pump_events() {
             case MotionNotify: {
                 MouseEvent me(EventType::MouseMove, Point{xev.xmotion.x, xev.xmotion.y},
                               MouseButton{}, modifiers(xev.xmotion.state));
+                motion_ = &xev;
                 ui_win->handle_backend_event(me);
+                motion_ = nullptr;
                 break;
             }
             case ButtonPress: {

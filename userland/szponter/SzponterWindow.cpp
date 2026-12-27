@@ -5,6 +5,7 @@
 #include <X11/keysym.h>
 #include <algorithm>
 #include <tuple>
+#include <utility>
 #include <set>
 #include <cctype>
 #include <cerrno>
@@ -262,6 +263,8 @@ struct SzponterWindow::Navigation {
 };
 
 void FileList::on_mouse_down(MouseEvent &event) {
+    pending_click = {};
+    press_ = event.pos();
     modifiers = event.modifiers();
     pointer = true;
     ListBox::on_mouse_down(event);
@@ -269,7 +272,20 @@ void FileList::on_mouse_down(MouseEvent &event) {
     modifiers = {};
 }
 
+void FileList::on_mouse_move(MouseEvent &event) {
+    if (!pending_click || (std::abs(event.x() - press_.x) < ui_px(6) &&
+                           std::abs(event.y() - press_.y) < ui_px(6))) return;
+    auto click = std::exchange(pending_click, {});
+    click(true);
+}
+
+void FileList::on_mouse_up(MouseEvent &event) {
+    auto click = std::exchange(pending_click, {});
+    if (click && event.button() == MouseButton::Left) click(false);
+}
+
 void FileList::on_key_down(KeyEvent &event) {
+    pending_click = {};
     modifiers = event.modifiers();
     if (!modifiers.alt) ListBox::on_key_down(event);
     modifiers = {};
@@ -369,19 +385,35 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     });
 
     list_->set_grid(true);
-    list_->on_selected.connect([this](int row) { select_row(row); });
-    list_->on_activated.connect([this](int index) {
+    auto press = [this](int index, bool activate) {
         if (index < 0 || static_cast<size_t>(index) >= visible_.size()) return;
-        if (list_->modifiers.ctrl || list_->modifiers.shift ||
-            (list_->pointer && (selected_.size() != 1 || !selected_.count(cursor_)))) {
-            // ListBox activates a second click on the cursor. Modified clicks
-            // and Ctrl+Space must toggle it instead, even when already focused.
-            select_row(index, false, true);
-            return;
-        }
         auto item = files_[visible_[index]];
-        open_item(item);
-    });
+        if (list_->modifiers.ctrl || list_->modifiers.shift) return select_row(index, false, activate);
+        if (!list_->pointer) return activate ? open_item(item) : select_row(index);
+
+        // Preserve a group until release, even when pressing a non-cursor member.
+        bool selected = selected_.count(item.full_path);
+        bool open = activate && selected && selected_.size() == 1;
+        if (!selected) select_row(index);
+        list_->pending_click = [this, item, index, open, navigation = navigation_](bool drag) {
+            if (navigation != navigation_ || request_ || size_t(index) >= visible_.size() ||
+                files_[visible_[index]].full_path != item.full_path || !selected_.count(item.full_path) ||
+                !same_object(selected_.at(item.full_path), item.version)) return;
+            if (!drag) return open ? open_item(item) : select_row(index);
+            if (in_trash() || !current_directory()) return;
+            std::vector<std::string> paths;
+            for (auto row : visible_) {
+                const auto &file = files_[row];
+                if (!selected_.count(file.full_path)) continue;
+                if (!S_ISREG(file.mode) || file.is_symlink || !still_present(file))
+                    return paste_status("Select available regular files to drag.");
+                paths.push_back(file.full_path);
+            }
+            if (!drag_files(paths)) paste_status("Cannot start file drag.");
+        };
+    };
+    list_->on_selected.connect([press](int row) { press(row, false); });
+    list_->on_activated.connect([press](int row) { press(row, true); });
 
     path_->set_placeholder("Folder path (supports ~)");
     path_->on_return_pressed.connect([this](const std::string &folder) { navigate_to(folder); });

@@ -207,7 +207,7 @@ private:
 };
 
 class Editor final : public Widget {
-    enum class Transition { Idle, New, Open, Close };
+    enum class Transition { Idle, New, Open, Drop, Close };
     enum class PickerMode { Open, Save, Copy };
     struct PendingTransition {
         Transition action{Transition::Idle};
@@ -368,6 +368,7 @@ public:
     bool ready() const { return io_.fd() >= 0; }
 
     void shutdown() {
+        window_.set_file_drop_handler({});
         X11Backend::instance().set_raw_event_filter({});
         window_.editor = nullptr;
         window_.set_close_guard({});
@@ -431,6 +432,22 @@ public:
         case DiskChange::Metadata: notice("File metadata changed on disk."); break;
         case DiskChange::Folder: notice("Original folder unavailable. Save a copy elsewhere."); break;
         }
+    }
+
+    bool drop_files(const std::vector<std::string> &paths) {
+        if (paths.size() != 1 || closing_ || saving_ || modal()) return false;
+        if (!dirty()) {
+            open_file(paths.front());
+            return true;
+        }
+        // Validate with the worker's normal text loader before asking to discard
+        // edits. Reload reads without claiming the other document's recovery slot.
+        drop_check_ = ++generation_;
+        auto job = request(Operation::Reload);
+        job->path = paths.front();
+        status("Checking dropped document…");
+        io_.submit(std::move(job));
+        return true;
     }
 
     void open_initial(const std::string &argument, Position position) {
@@ -687,6 +704,11 @@ private:
         case Operation::Open:
         case Operation::Reload:
             if (current(*job) && !modal()) {
+                if (job->op == Operation::Reload && job->generation == drop_check_) {
+                    if (!job->error.empty()) return status(job->error, true);
+                    dropped_path_ = job->path;
+                    return transition(Transition::Drop);
+                }
                 opened(*job);
                 if (job->op == Operation::Open) {
                     // Installing the disk buffer may advance the revision. Bind
@@ -916,6 +938,7 @@ private:
             status("New document — UTF-8");
             break;
         case Transition::Open: choose_file(PickerMode::Open); break;
+        case Transition::Drop: open_file(std::exchange(dropped_path_, {})); break;
         case Transition::Close: finish_close(); break;
         case Transition::Idle: break;
         }
@@ -930,7 +953,7 @@ private:
         ++generation_;
         if (!dirty()) return perform(action);
         const char *prompt = action == Transition::New ? "Save changes before creating a document?" :
-                             action == Transition::Open ? "Save changes before opening a file?" :
+                             action == Transition::Open || action == Transition::Drop ? "Save changes before opening a file?" :
                                                           "Save changes before closing?";
         dialog_->present(prompt, document_->sync_pending ? "Folder sync failed. Save again to confirm your changes."
                                                         : "Discarding will lose your unsaved changes.",
@@ -1103,7 +1126,7 @@ private:
             if (dirty()) publish();
             if (job->result == StoreResult::Saved) {
                 if (pending.action != Transition::Idle && job->revision == revision_ && !dirty()) {
-                    if (pending.action == Transition::Open) {
+                    if (pending.action == Transition::Open || pending.action == Transition::Drop) {
                         retire_session();
                         status("Saved");
                     }
@@ -1257,6 +1280,8 @@ private:
     Position initial_position_;
     std::unique_ptr<FileJob> repeat_save_;
     PendingTransition pending_;
+    unsigned long drop_check_{};
+    std::string dropped_path_;
     bool saving_{false}, awaiting_replace_{false}, closing_{false};
     std::shared_ptr<RecoveryStore> recovery_{std::make_shared<RecoveryStore>()};
     Inspection observed_;
@@ -1302,6 +1327,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     window->editor = editor.get();
+    window->set_file_drop_handler([target = editor.get()](const auto &paths) { return target->drop_files(paths); });
     window->set_root_widget(editor);
     if (argc > file) editor->open_initial(argv[file], position);
     window->show();

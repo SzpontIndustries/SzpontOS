@@ -56,6 +56,7 @@ struct X11WindowData {
         std::u32string prefix;
     } compose;
     std::bitset<256> local_keys;
+    std::function<bool(const std::vector<std::string> &)> file_drop;
 };
 
 class X11Backend : public IPlatformBackend {
@@ -78,6 +79,8 @@ public:
     void pump_events() override;
 
     void set_app_id(void *handle, const std::string &id);
+    bool drag_files(void *handle, const std::vector<std::string> &paths);
+    void set_file_drop_handler(void *handle, std::function<bool(const std::vector<std::string> &)> handler);
     using PasteResult = std::optional<std::string>;
     using PasteCallback = std::function<void(PasteResult)>;
     enum class Channel { Clipboard, Primary };
@@ -186,7 +189,30 @@ private:
         Window_X11 owner{}, publisher{};
         XID timestamp{};
         ClipboardSnapshot formats;
-    } clipboard_offer_, primary_offer_;
+    } clipboard_offer_, primary_offer_, drag_offer_;
+    struct {
+        XID aware, enter, position, status, leave, drop, finished, selection, types, copy;
+    } xdnd_{};
+    struct Drag {
+        XID target{}, time{};
+        Point point{}, sent{};
+        Rect status_area{};
+        bool waiting{}, answered{}, accepted{}, released{}, dropped{};
+        Clock::time_point deadline{}, check{};
+    } drag_;
+    struct Drop {
+        XID source{}, window{};
+        bool supported{}, accepted{}, converting{};
+        Clock::time_point deadline{}, check{};
+    } drop_;
+    const union _XEvent *motion_{};
+    bool drag_event(const union _XEvent &event);
+    void drag_position(Point point, XID time);
+    void advance_drag();
+    void end_drag();
+    void end_drop();
+    void cancel_dnd(XID window);
+    bool dnd_message(XID window, XID type, XID sender, XID a = 0, XID b = 0, XID c = 0, XID d = 0);
     Offer &offer(XID selection);
     void release_selection(XID selection);
     std::function<void()> selection_cleared_;
@@ -202,7 +228,7 @@ private:
     using Preferences = std::vector<std::pair<XID, std::string>>;
     Preferences text_preferences() const;
     void request_data(XID selection, XID window, Preferences preferences, SelectionCallback callback,
-                      const void *recipient, bool text, XID source = 0, SnapshotCallback saving = {});
+                      const void *recipient, bool text, XID source = 0, SnapshotCallback saving = {}, XID time = 0);
     struct Incoming {
         XID selection;
         Window_X11 window, owner;
