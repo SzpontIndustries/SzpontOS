@@ -124,6 +124,9 @@ struct ImageViewerWindow::Worker {
         Snapshot target;
         std::string renamed;
         bool failed{};
+
+        static std::shared_ptr<const Collection> selection(const Collection &paths,
+            const std::atomic<uint64_t> &generation, uint64_t ticket);
     };
     struct Job {
         std::shared_ptr<Document> document;
@@ -150,7 +153,7 @@ struct ImageViewerWindow::Worker {
     bool obsolete(const Job &job) const { return generation.load() != job.generation; }
     bool stale(const Job &job) const { return obsolete(job) || revision.load() != job.revision; }
     bool decode(Job &job);
-    bool decode_drop(Job &job);
+    bool decode_collection(Job &job);
     void render(Job &job);
     int save(Export &job);
     bool read_batch(Index &index);
@@ -282,13 +285,9 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     if (worker_->started) {
         Application::instance()->watch_fd(worker_->fd, [this] { receive_render(); });
         set_file_drop_handler([this](const Collection &paths) {
-            if (paths.empty() || worker_->stopping || confirm_->is_visible() ||
+            if (worker_->stopping || confirm_->is_visible() ||
                 (picker_ && picker_->is_visible())) return false;
-            try {
-                return start_open(paths.front(), std::make_shared<Collection>(paths), 0, true);
-            } catch (const std::bad_alloc &) {
-                return fail(paths.front(), "Not enough memory for image collection");
-            }
+            return open_files(paths);
         });
     }
 }
@@ -564,17 +563,18 @@ static bool complete_payload(const unsigned char *p, size_t size, int w, int h) 
     return bits && ((w * bits + 31) / 32) * 4 * h <= size - offset;
 }
 
-// Probe only signatures for later entries. Full validation and pixel allocation
-// happen on demand, so a large drop never retains a gallery of decoded images.
-bool ImageViewerWindow::Worker::decode_drop(Job &job) {
-    auto &doc = *job.document;
+// Keep input order, including across directories. Probe signatures only;
+// full validation and pixel allocation happen on demand.
+std::shared_ptr<const ImageViewerWindow::Collection> ImageViewerWindow::Worker::Index::selection(
+    const Collection &input, const std::atomic<uint64_t> &generation, uint64_t ticket) {
     auto images = std::make_shared<Collection>();
     std::set<std::string> paths;
     std::set<std::tuple<uint64_t, uint64_t, uint64_t>> objects;
-    for (const auto &path : *doc.collection) {
-        if (obsolete(job)) return false;
-        if (path.empty() || path.front() != '/' || path.find('\0') != std::string::npos ||
-            !paths.insert(path).second) continue;
+    for (const auto &input_path : input) {
+        if (generation.load() != ticket) return {};
+        if (input_path.empty() || input_path.find('\0') != std::string::npos) continue;
+        auto path = input_path.find('/') == std::string::npos ? "./" + input_path : input_path;
+        if (!paths.insert(path).second) continue;
         struct stat st{};
         if (stat(path.c_str(), &st) || !S_ISREG(st.st_mode)) continue;
         File file(path);
@@ -590,18 +590,32 @@ bool ImageViewerWindow::Worker::decode_drop(Job &job) {
         if (v.filesystem && !objects.emplace(v.filesystem, v.inode, v.generation).second) continue;
         if (!v.filesystem && snap.info.st_ino &&
             !objects.emplace(snap.info.st_dev, snap.info.st_ino, 0).second) continue;
-        images->push_back(path);
+        images->push_back(std::move(path));
     }
-    for (auto it = images->begin(); it != images->end(); ++it) {
-        if (obsolete(job)) return false;
-        doc.path = *it;
-        job.error = nullptr;
-        if (!decode(job)) continue;
-        images->erase(images->begin(), it);
+    return images;
+}
+
+bool ImageViewerWindow::Worker::decode_collection(Job &job) {
+    auto &doc = *job.document;
+    if (doc.mode == OpenMode::Selection) {
+        auto images = Index::selection(*doc.collection, generation, job.generation);
+        if (!images) return false;
         doc.collection = std::move(images);
-        return true;
+        doc.position = 0;
+        doc.remaining = doc.collection->size();
     }
-    if (!job.error) job.error = "No readable PNG, JPEG or BMP in drop";
+    // A bounded pass skips unreadable entries without removing their slots:
+    // an atomic replacement can make a previously corrupt image usable again.
+    const auto &images = *doc.collection;
+    while (doc.remaining) {
+        if (obsolete(job)) return false;
+        doc.path = images[doc.position];
+        --doc.remaining;
+        job.error = nullptr;
+        if (decode(job)) return true;
+        doc.position = (doc.position + (doc.mode == OpenMode::Previous ? images.size() - 1 : 1)) % images.size();
+    }
+    if (!job.error) job.error = "No readable PNG, JPEG or BMP in selection";
     return false;
 }
 
@@ -661,7 +675,8 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
 }
 
 void ImageViewerWindow::Worker::render(Job &job) {
-    if (!job.document->original.rgba && !(job.document->dropped ? decode_drop(job) : decode(job))) return;
+    if (!job.document->original.rgba &&
+        !(job.document->mode == OpenMode::Exact ? decode(job) : decode_collection(job))) return;
     if (stale(job)) return;
     const auto &source = job.document->original;
     auto canvas = job.canvas;
@@ -726,13 +741,23 @@ void ImageViewerWindow::Worker::render(Job &job) {
     }
 }
 
+bool ImageViewerWindow::open_files(const Collection &paths) try {
+    if (paths.empty() || exporting_) return false;
+    if (paths.size() == 1) return open_image(paths.front());
+    return start_open(paths.front(), std::make_shared<Collection>(paths), 0, OpenMode::Selection);
+} catch (const std::bad_alloc &) {
+    return fail(paths.front(), "Not enough memory for image collection");
+}
+
 bool ImageViewerWindow::open_image(const std::string &input) {
     return start_open(input, nullptr, 0);
 }
 
 bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<const Collection> collection,
-                                   size_t position, bool dropped) try {
+                                   size_t position, OpenMode mode, size_t remaining) try {
     if (!worker_ || !worker_->started || worker_->stopping) return fail(input, "Image worker unavailable");
+    if (mode != OpenMode::Selection && (input.empty() || input.find('\0') != std::string::npos))
+        return fail(input, "Invalid path");
     confirm_->dismiss();
     cancel_export();
     notice_.clear();
@@ -744,13 +769,13 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
     loading_.reset();
     view_ = painted_;
     is_dragging_ = false;
-    if (input.empty() || input.find('\0') != std::string::npos) return fail(input, "Invalid path");
     auto doc = std::make_shared<Document>();
     doc->path = input.find('/') == std::string::npos ? "./" + input : input;
     doc->collection = std::move(collection);
     doc->position = position;
-    doc->dropped = dropped;
-    if (dropped || doc->path != current_file_) view_ = {};
+    doc->mode = mode;
+    doc->remaining = remaining;
+    if (mode == OpenMode::Selection || doc->path != current_file_) view_ = {};
     loading_ = std::move(doc);
     status_.clear();
     update();
@@ -807,6 +832,10 @@ void ImageViewerWindow::receive_render() try {
             else fail(output->path, strerror(output->error));
         }
         update();
+        if (deferred_sync_ && !loading_) {
+            deferred_sync_ = false;
+            synchronize(true);
+        }
     }
     if (index && index->generation == worker.index_generation.load() && index->directory == directory_ &&
         current_ && !current_->collection) {
@@ -847,10 +876,21 @@ void ImageViewerWindow::receive_render() try {
     // A queued result may have outlived a rename or an atomic replacement.
     // A view-only request, however, can always use the last good original.
     Snapshot named;
-    if (loading_ && !job->error && (!named.lookup(doc.path) || !doc.expected.matches(named)))
+    if (loading_ && !job->error && (!named.lookup(doc.path) || !doc.expected.matches(named))) {
+        if (doc.remaining) {
+            const auto &images = *doc.collection;
+            bool back = doc.mode == OpenMode::Previous;
+            size_t next = (doc.position + (back ? images.size() - 1 : 1)) % images.size();
+            bool queued = navigation_pending_;
+            if (start_open(images[next], doc.collection, next, back ? OpenMode::Previous : OpenMode::Next,
+                           doc.remaining)) navigation_pending_ = queued;
+            return;
+        }
         job->error = "File changed before display";
+    }
     if (job->error) {
         if (loading_) navigation_pending_ = false;
+        if (current_) collection_cursor_ = current_->position;
         loading_.reset();
         view_ = painted_;
         is_dragging_ = false;
@@ -902,9 +942,9 @@ void ImageViewerWindow::receive_render() try {
 }
 
 void ImageViewerWindow::navigate(bool forward) try {
-    // During a drop the worker owns the provisional path and collection.
+    // During selection the worker owns the provisional path and collection.
     // Queue input until both can be committed with the first good frame.
-    if (loading_ && (loading_->dropped || !current_ || loading_->collection != current_->collection)) {
+    if (loading_ && (loading_->mode == OpenMode::Selection || !current_ || loading_->collection != current_->collection)) {
         navigation_pending_ = true;
         navigation_forward_ = forward;
         return;
@@ -913,7 +953,12 @@ void ImageViewerWindow::navigate(bool forward) try {
         const auto &images = *current_->collection;
         if (images.size() == 1) return;
         collection_cursor_ = (collection_cursor_ + (forward ? 1 : images.size() - 1)) % images.size();
-        start_open(images[collection_cursor_], current_->collection, collection_cursor_);
+        // Stop before wrapping onto the displayed image, even after rapid key repeats.
+        size_t distance = forward ? current_->position + images.size() - collection_cursor_
+                                  : collection_cursor_ + images.size() - current_->position;
+        size_t remaining = distance % images.size();
+        start_open(images[collection_cursor_], current_->collection, collection_cursor_,
+                   forward ? OpenMode::Next : OpenMode::Previous, remaining ? remaining : 1);
         return;
     }
     // Navigation can precede the very first frame. Do not replace the live
@@ -997,12 +1042,12 @@ void ImageViewerWindow::drain_events() {
 void ImageViewerWindow::synchronize(bool notified) try {
     // The live watch still belongs to the last successfully displayed file.
     // Resolve its events after the pending open commits or fails.
-    if (loading_) { deferred_sync_ |= notified; return; }
+    if (loading_ || exporting_) { deferred_sync_ |= notified; return; }
     Snapshot folder;
     if (!folder.lookup(directory_, true)) {
         ++worker_->index_generation;
         index_pending_ = false;
-        navigation_pending_ = false;
+        if (!current_->collection) navigation_pending_ = false;
         drop_watch();
         worker_->retire(folder_images_);
         if (!missing_) fail(current_file_, "Folder unavailable; showing last image");
@@ -1028,7 +1073,7 @@ void ImageViewerWindow::synchronize(bool notified) try {
     bool rescan = notified || !folder.matches(folder_) ||
                   (!index_pending_ && (needs_watch || !folder.version.filesystem));
     folder_ = folder;
-    if (rescan) request_index();
+    if (rescan && !current_->collection) request_index();
 
     Snapshot now;
     if (!now.lookup(current_file_)) {
@@ -1105,7 +1150,7 @@ void ImageViewerWindow::on_paint(Painter &painter) {
     painter.fill_rect({0, toolbar_rect_.bottom() - 1, width(), 1}, theme.surface_border());
     painter.fill_rect(canvas_rect_, theme.background());
 
-    std::string caption = loading_ ? (loading_->dropped ? "Loading dropped images…" :
+    std::string caption = loading_ ? (loading_->mode != OpenMode::Exact ? "Loading images…" :
                                      "Loading " + filename_only(loading_->path)) : status_;
     if (caption.empty() && exporting_) caption = exporting_->cancelled ? "Cancelling…" : "Saving PNG copy… (Esc to cancel)";
     if (caption.empty()) caption = notice_;

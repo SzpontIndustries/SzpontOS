@@ -9,7 +9,10 @@ int main(int argc, char *argv[]) {
 
     auto window = std::make_shared<ImageViewerWindow>();
     window->show();
-    if (argc > 1 && argv[1] && *argv[1]) window->open_image(argv[1]);
+    std::vector<std::string> documents;
+    for (int i = 1; i < argc; ++i)
+        if (argv[i] && *argv[i]) documents.emplace_back(argv[i]);
+    if (!documents.empty()) window->open_files(documents);
 
     return app.exec();
 }

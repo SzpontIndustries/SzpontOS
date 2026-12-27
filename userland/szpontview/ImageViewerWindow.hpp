@@ -16,7 +16,7 @@ public:
     ImageViewerWindow(int width = 920, int height = 620);
     ~ImageViewerWindow() override;
 
-    bool open_image(const std::string &path);
+    bool open_files(const std::vector<std::string> &paths);
     void next_image();
     void prev_image();
     void zoom_in();
@@ -51,11 +51,13 @@ private:
     bool missing_{false};
 
     using Collection = std::vector<std::string>;
+    enum class OpenMode { Exact, Selection, Next, Previous };
     struct Document {
         std::string path;
         std::shared_ptr<const Collection> collection;
         size_t position{};
-        bool dropped{};
+        OpenMode mode{OpenMode::Exact};
+        size_t remaining{};
         Snapshot expected;
         ImagePixels original;
     };
@@ -99,8 +101,9 @@ private:
     void prepare_export(std::string path, uint64_t generation, int rotation);
     void cancel_export();
     void choose_file();
+    bool open_image(const std::string &path);
     bool start_open(const std::string &path, std::shared_ptr<const Collection> collection,
-                    size_t position, bool dropped = false);
+                    size_t position, OpenMode mode = OpenMode::Exact, size_t remaining = 0);
     void navigate(bool forward);
     void request_index();
     void stop_monitor();
