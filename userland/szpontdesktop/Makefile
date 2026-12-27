@@ -24,10 +24,12 @@ CXXFLAGS_DESKTOP := $(filter-out -MMD,$(USER_CXXFLAGS)) \
 
 all: $(TARGET_BIN) $(SYMLINK_BIN) $(OPEN_BIN)
 
+# GNU Make 3.81 lacks private target-specific variables. Select libraries at link time.
+GUI_LIBS_szpontdesktop := -lharfbuzz -lfreetype -lz -lpixman-1 -lX11 -lXext -lxcb -lXau -lXdmcp
+GUI_LIBS_xdg-open := -lX11
+
 $(TARGET_BIN): $(OBJS) $(ROOTFS_DIR)/usr/lib/libX11.so
-$(TARGET_BIN): private GUI_LIBS := -lharfbuzz -lfreetype -lz -lpixman-1 -lX11 -lXext -lxcb -lXau -lXdmcp
 $(OPEN_BIN): $(OPEN_OBJS) $(ROOTFS_DIR)/usr/lib/libX11.so
-$(OPEN_BIN): private GUI_LIBS := -lX11
 
 $(BUILD_OBJ_DIR):
 	@mkdir -p $@
@@ -45,7 +47,7 @@ $(TARGET_BIN) $(OPEN_BIN): $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) $(ROO
 		$(CRT0_O) $(CRTI_O) $$($(CC) -print-file-name=crtbegin.o) $(filter $(BUILD_OBJ_DIR)/%.o,$^) $$($(CC) -print-file-name=crtend.o) $(CRTN_O) \
 		-L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib \
 		-Wl,-rpath-link=$(ROOTFS_DIR)/usr/lib \
-		-lszpontui $(GUI_LIBS) -lstdc++ -lm -lc -o $@
+		-lszpontui $(GUI_LIBS_$(@F)) -lstdc++ -lm -lc -o $@
 	@chmod +x $@
 
 $(SYMLINK_BIN): $(TARGET_BIN)
