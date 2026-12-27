@@ -6,6 +6,7 @@
 #include <SzpontUI/Widgets/Controls.hpp>
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -49,7 +50,7 @@ inline std::string failure(int code) {
 }
 
 // Picker targets already carry the approved versions. Capture them here for argv.
-inline std::string read_sheet(Target &target, std::string &bytes) {
+inline std::string read_sheet(Target &target, std::string &bytes, size_t limit = max_bytes) {
     if (!target.version) {
         file_version_t version{};
         if (szpont_lversion(folder(target.path).c_str(), &target.parent) ||
@@ -64,7 +65,7 @@ inline std::string read_sheet(Target &target, std::string &bytes) {
     if (file.fd < 0 || fversion(file.fd, &opened) || fstat(file.fd, &st)) return failure(errno);
     if (!S_ISREG(st.st_mode) || !same(opened, *target.version) || opened.changes != target.version->changes)
         return failure(EAGAIN);
-    if (st.st_size < 0 || st.st_size > static_cast<off_t>(max_bytes)) return "Worksheet exceeds 1 MiB.";
+    if (st.st_size < 0 || st.st_size > static_cast<off_t>(limit)) return "Worksheet exceeds size limit.";
     bytes.resize(st.st_size);
     for (size_t pos = 0; pos < bytes.size();) {
         auto n = read(file.fd, bytes.data() + pos, bytes.size() - pos);
@@ -102,7 +103,18 @@ inline int stage(int fd, const std::string &bytes, const struct stat *original, 
     return 0;
 }
 
-inline std::string save_sheet(Target &target, const std::string &bytes) {
+inline std::string confirm_sync(const Target &target) {
+    Descriptor parent(open(folder(target.path).c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    file_version_t id{};
+    if (parent.fd < 0 || fversion(parent.fd, &id)) return failure(errno);
+    if (!same(id, target.parent) || !current(target)) return failure(EAGAIN);
+    if (fsync(parent.fd)) return "Published, folder sync failed. Retry Save.";
+    return current(target) ? std::string{} : failure(EAGAIN);
+}
+
+inline std::string save_sheet(Target &target, const std::string &bytes, bool &published,
+                              Descriptor *draft_lock = nullptr) {
+    published = false;
     const auto dir = folder(target.path);
     Descriptor parent(open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
     file_version_t id{};
@@ -112,6 +124,8 @@ inline std::string save_sheet(Target &target, const std::string &bytes) {
     if (target.version) {
         if (!current(target)) return "File changed. Reopen it or use Save As.";
         if (lstat(target.path.c_str(), &original) || access(target.path.c_str(), W_OK)) return failure(errno);
+        if (draft_lock && (original.st_uid != geteuid() || (original.st_mode & 0777) != 0600))
+            return failure(EPERM);
         if (!S_ISREG(original.st_mode) || original.st_nlink != 1 || !(original.st_mode & 0222) ||
             (original.st_mode & 07000)) return "Protected or linked file. Use Save As.";
     }
@@ -119,12 +133,17 @@ inline std::string save_sheet(Target &target, const std::string &bytes) {
     if (getentropy(&nonce, sizeof(nonce))) return failure(errno);
     const auto leaf = ".szpontcalc-" + std::to_string(nonce);
     const auto temporary = (dir == "/" ? dir : dir + "/") + leaf;
-    int fd = openat(parent.fd, leaf.c_str(), O_CREAT | O_EXCL | O_NOFOLLOW | O_RDWR | O_CLOEXEC, 0600);
+    Descriptor staging(openat(parent.fd, leaf.c_str(), O_CREAT | O_EXCL | O_NOFOLLOW | O_RDWR | O_CLOEXEC, 0600));
+    int fd = staging.fd;
     if (fd < 0) return failure(errno);
     file_version_t staged{};
-    int error = stage(fd, bytes, target.version ? &original : nullptr, staged);
+    int error = draft_lock && (flock(fd, LOCK_EX | LOCK_NB) || fchmod(fd, 0600)) ? errno : 0;
+    if (!error) error = stage(fd, bytes, target.version ? &original : nullptr, staged);
     if (error) fversion(fd, &staged);
-    if (close(fd) && !error) error = errno;
+    if (!draft_lock) {
+        staging.fd = -1;
+        if (close(fd) && !error) error = errno;
+    }
 
     // Creating the sibling changes the directory counter. Refresh only that
     // counter, retaining the approved folder identity and destination version.
@@ -144,6 +163,9 @@ inline std::string save_sheet(Target &target, const std::string &bytes) {
         return failure(error);
     }
     target.version = staged;
+    published = true;
+    // Lock the new inode before it becomes visible; only now drop the old lease.
+    if (draft_lock) std::swap(staging.fd, draft_lock->fd);
     if (fsync(parent.fd)) return "Published, folder sync failed. Retry Save.";
     return current(target) ? std::string{} : failure(EAGAIN);
 }
