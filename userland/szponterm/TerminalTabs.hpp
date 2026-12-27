@@ -106,6 +106,12 @@ private:
     void run_session_job(Job job);
     void session_result(Job job);
     void apply_restore(Job job);
+    void review_directories(Job job, int selected = 0);
+    void prompt_prefix(Job job, bool destination);
+    void select_repair(int index);
+    Job repair_job_;
+    std::vector<size_t> repair_rows_;
+    std::shared_ptr<SzpontUI::ListBox> repairs_;
     void manage_sets();
     void show_sets(Job job);
     void select_set(int index);

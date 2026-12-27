@@ -175,6 +175,85 @@ bool decode_layout(const std::string &data, std::vector<WindowLayout> &layouts) 
 using Layouts = std::vector<WindowLayout>;
 using Id = uint64_t;
 
+bool under_prefix(const std::string &path, const std::string &prefix) {
+    return !prefix.empty() && !path.compare(0, prefix.size(), prefix) &&
+           (prefix == "/" || path.size() == prefix.size() || path[prefix.size()] == '/');
+}
+
+bool clean_path(const std::string &path) {
+    if (path.empty() || path.front() != '/' || !valid_name(path)) return false;
+    if (path == "/") return true;
+    auto terminated = path + '/';
+    return terminated.find("//") == std::string::npos && terminated.find("/./") == std::string::npos &&
+           terminated.find("/../") == std::string::npos;
+}
+
+// Coordinates refer to an immutable decoded layout, including legacy layouts
+// without IDs and multiple tabs that used the same working directory.
+struct DirectoryRepair {
+    size_t window, tab;
+    std::string reason;
+    SessionDirectory target{};
+    std::string error{};
+    bool selected{};
+};
+
+struct RestorePlan {
+    Layouts windows;
+    std::vector<DirectoryRepair> repairs;
+    std::string prefix, base;
+    bool approved{};
+
+    void inspect(const Layouts &original) {
+        windows = original;
+        for (size_t w = 0; w < windows.size(); ++w) {
+            for (size_t t = 0; t < windows[w].dirs.size(); ++t) {
+                auto &dir = windows[w].dirs[t];
+                auto error = prepare_directory(dir);
+                if (error.empty()) continue;
+                dir = original[w].dirs[t];
+                dir.failed = true;
+                repairs.push_back({w, t, std::move(error)});
+                if (!clean_path(dir.path)) continue;
+                if (prefix.empty()) prefix = dir.path;
+                while (!under_prefix(dir.path, prefix))
+                    prefix.resize(std::max<size_t>(1, prefix.rfind('/')));
+            }
+        }
+    }
+
+    void preview(const SessionDirectory &root) {
+        base = root.path;
+        for (auto &row : repairs) {
+            const auto &path = windows[row.window].dirs[row.tab].path;
+            row.selected = false;
+            row.target = {};
+            if (!clean_path(path) || !under_prefix(path, prefix)) {
+                row.error = "Outside prefix";
+                continue;
+            }
+            auto suffix = path.substr(prefix.size());
+            if (prefix == "/" && !suffix.empty()) suffix.insert(0, "/");
+            row.target.path = base == "/" && !suffix.empty() ? suffix : base + suffix;
+            row.error = prepare_directory(row.target);
+            if (row.error.empty() && (!clean_path(row.target.path) || !under_prefix(row.target.path, base)))
+                row.error = "Outside new base";
+            row.selected = row.error.empty();
+        }
+    }
+
+    void approve() {
+        for (auto &row : repairs) {
+            if (!row.selected) continue;
+            auto &dir = windows[row.window].dirs[row.tab];
+            dir.path = row.target.path;
+            dir.identity = row.target.identity;
+            dir.failed = false;
+        }
+        approved = true;
+    }
+};
+
 bool read_session(file_version_t &version, Layouts &layouts) {
     std::string data;
     return read_private(session_path(ProfileKind::Automatic), version, data, max_profile) &&
@@ -801,6 +880,7 @@ struct TerminalTabs::SessionWrite {
     file_version_t version{}, observed{}, directory{};
     Intent intent;
     Layouts baseline, layouts, candidate;
+    RestorePlan restore;
     Review approved;
     uint64_t close_generation{};
     std::string title;
@@ -979,6 +1059,19 @@ struct TerminalTabs::SessionWrite {
             if (catalog.read(version)) result = Publication::Saved;
             return;
         }
+        if (task == Task::Restore && restore.approved) {
+            // The review may have stayed open while another process saved.
+            file_version_t current{};
+            if (named_restore) {
+                Catalog latest;
+                if (!latest.read(current)) return;
+                result = latest.payload(key) == encoded ? Publication::Saved : Publication::Conflict;
+            } else {
+                if (!version_at(session_path(ProfileKind::Automatic), current)) return;
+                result = same_version(current, version) ? Publication::Saved : Publication::Conflict;
+            }
+            return;
+        }
         if (task == Task::Restore && (startup || !key.empty())) {
             file_version_t catalog_version{};
             Catalog latest;
@@ -1010,6 +1103,8 @@ struct TerminalTabs::SessionWrite {
     static void *run(void *arg) {
         auto &job = *static_cast<SessionWrite *>(arg);
         job.execute();
+        if (job.task == Task::Restore && job.result == Publication::Saved && !job.restore.approved)
+            job.restore.inspect(job.layouts);
         job.done = true;
         return nullptr;
     }
@@ -1212,6 +1307,8 @@ TerminalTabs::TerminalTabs(Window &window, Workspace &workspace)
         apply_name(tab, name);
     });
     dialog_->on_dismissed.connect([this] {
+        if (repairs_) repairs_->set_visible(false);
+        repair_job_.reset();
         if (waiting_history_) workspace_.history->notified = false;
         if (write_) stay_open_ = true;
         name_input_->set_visible(false);
@@ -1274,6 +1371,7 @@ void TerminalTabs::arrange(Rect bounds) {
     layout_tabs(true);
     for (auto &tab : tabs_) tab->arrange({0, top, width(), std::max(0, height() - top)});
     dialog_->arrange({0, 0, width(), height()});
+    if (repairs_) repairs_->arrange({0, 0, width(), height()});
     // Use the empty message area of the rename dialog.
     int input_w = std::max(1, std::min(width() - ui_px(24), ui_px(460)) - ui_px(40));
     int input_h = ThemeManager::instance().control_height();
@@ -1402,13 +1500,132 @@ void TerminalTabs::restore_session(const std::string &title, const std::string &
     run_session_job(job);
 }
 
+void TerminalTabs::review_directories(Job job, int selected) {
+    if (!repairs_) {
+        repairs_ = std::make_shared<ListBox>();
+        repairs_->set_wants_tab(true);
+        repairs_->on_activated.connect([this](int index) { select_repair(index); });
+        dialog_->add_child(repairs_);
+    }
+    if (!dialog_->is_visible()) {
+        add_child(dialog_);
+        dialog_->arrange({0, 0, width(), height()});
+        dialog_->present("Unavailable directories", "", "Cancel", {});
+    }
+    repair_job_ = job;
+    const auto &plan = job->restore;
+    size_t count = std::count_if(plan.repairs.begin(), plan.repairs.end(),
+                                 [](const auto &row) { return row.selected; });
+    std::vector<ListEntry> entries{
+        {"Map folder prefix…", std::to_string(plan.repairs.size()) + " unavailable tabs", {}},
+        {"Open session", std::to_string(count) + " mapped, " +
+            std::to_string(plan.repairs.size() - count) + " Retry", {}},
+        {"Cancel restore", plan.base.empty() ? "" : "Enter on a tab toggles its mapping", {}}
+    };
+    repair_rows_.clear();
+    // Keep the distinguishing tail of deep paths visible, and make every
+    // continuation line toggle the same slot as its header.
+    size_t columns = std::max(12, (width() - ui_px(72)) / ui_px(13));
+    auto append_path = [&](std::string label, const std::string &path) {
+        if (!valid_name(path)) {
+            entries.push_back({label + "Invalid path text", {}, {}});
+            return;
+        }
+        for (size_t start = 0; start < path.size();) {
+            size_t end = std::min(path.size(), start + columns);
+            while (end < path.size() && Utf8::continuation(path[end])) --end;
+            entries.push_back({label + path.substr(start, end - start), {}, {}});
+            label = "    ";
+            start = end;
+        }
+    };
+    for (size_t i = 0; i < plan.repairs.size(); ++i) {
+        const auto &row = plan.repairs[i];
+        const auto &dir = job->layouts[row.window].dirs[row.tab];
+        auto slot = "Window " + std::to_string(row.window + 1) + " · Tab " + std::to_string(row.tab + 1);
+        if (!dir.name.empty()) slot += " · " + dir.name;
+        bool mapped = !plan.base.empty();
+        if (mapped) slot.insert(0, row.selected ? "[x] " : row.error.empty() ? "[ ] " : "Retry · ");
+        entries.push_back({slot, mapped && !row.error.empty() ? row.error : row.reason, {}});
+        append_path("From: ", dir.path);
+        if (mapped) append_path("To: ", row.target.path);
+        repair_rows_.resize(entries.size() - 3, i);
+    }
+    repairs_->arrange({0, 0, width(), height()});
+    repairs_->set_entries(std::move(entries), selected != 0);
+    repairs_->set_selected(selected);
+    repairs_->set_visible(true);
+    repairs_->set_focus();
+}
+
+void TerminalTabs::select_repair(int index) {
+    auto job = repair_job_;
+    if (!job || index < 0) return;
+    auto &plan = job->restore;
+    if (index >= 3) {
+        if (plan.base.empty()) return;
+        if (size_t(index - 3) >= repair_rows_.size()) return;
+        size_t slot = repair_rows_[index - 3];
+        if (!plan.repairs[slot].error.empty()) return;
+        plan.repairs[slot].selected = !plan.repairs[slot].selected;
+        return review_directories(job, index);
+    }
+    dialog_->dismiss();
+    if (index == 0) return prompt_prefix(job, false);
+    if (index == 1) {
+        plan.approve();
+        run_session_job(job);
+    }
+}
+
+void TerminalTabs::prompt_prefix(Job job, bool destination) {
+    auto &plan = job->restore;
+    name_input_->set_placeholder(destination ? "New absolute base directory" : "Old absolute folder prefix");
+    name_input_->set_text(destination ? plan.base : plan.prefix);
+    name_input_->set_visible(true);
+    submit_input_ = [this, job, destination](std::string path) {
+        auto &plan = job->restore;
+        while (path.size() > 1 && path.back() == '/') path.pop_back();
+        auto invalid = [this, job, destination](std::string message) {
+            dialog_->present("Cannot map folders", std::move(message), "Edit",
+                [this, job, destination] { prompt_prefix(job, destination); }, "Review",
+                [this, job] { review_directories(job); });
+        };
+        if (!clean_path(path)) return invalid("Use an absolute path without . or .. components.");
+        if (!destination) {
+            if (std::none_of(plan.repairs.begin(), plan.repairs.end(), [&](const auto &row) {
+                const auto &source = job->layouts[row.window].dirs[row.tab].path;
+                return clean_path(source) && under_prefix(source, path);
+            })) return invalid("No unavailable tabs match this folder prefix.");
+            plan.prefix = path;
+            plan.base.clear();
+            for (auto &row : plan.repairs) row.selected = false;
+            return prompt_prefix(job, true);
+        }
+        SessionDirectory root{path};
+        auto error = prepare_directory(root);
+        if (!error.empty()) return invalid(error);
+        if (!clean_path(root.path)) return invalid("Invalid resolved folder name.");
+        plan.preview(root);
+        review_directories(job);
+    };
+    dialog_->present(destination ? "New base directory" : "Old folder prefix", "",
+        destination ? "Preview" : "Next", [this, submit = submit_input_] { submit(name_input_->text()); },
+        "Back", [this, job] { review_directories(job); });
+    name_input_->set_focus();
+}
+
 void TerminalTabs::apply_restore(Job job) {
+    if (job->restore.approved && job->result != Publication::Saved)
+        return launch_error("The saved session changed or could not be verified. Reopen it to review.");
     if (job->result == Publication::Conflict) {
         dialog_->present("Session set conflict", "The reviewed set changed. Reopen the list to review.",
                          "Reload", [this] { manage_sets(); });
         return;
     }
     bool loaded = job->result == Publication::Saved;
+    if (loaded && !job->restore.approved && !job->restore.repairs.empty())
+        return review_directories(job);
     // Manual opens are copies. Never rebind a running window or its
     // automatic save target, even when only some new windows can start.
     std::shared_ptr<SessionSet> group;
@@ -1438,12 +1655,12 @@ void TerminalTabs::apply_restore(Job job) {
     // Reserve the complete layout before launching any PTY. A new tab in a
     // faster window must not take the ID of a slot still waiting to start.
     LayoutIds &pool = group ? static_cast<LayoutIds &>(*group) : workspace_.ids;
-    for (auto &layout : job->layouts) {
+    for (auto &layout : job->restore.windows) {
         layout.id = pool.allocate_id(layout.id);
         for (auto &dir : layout.dirs) dir.id = pool.allocate_id(dir.id);
     }
     bool reuse = tabs_.empty();
-    for (auto &layout : job->layouts) {
+    for (auto &layout : job->restore.windows) {
         auto *dest = reuse ? this : workspace_.create();
         reuse = false;
         if (!dest) {
@@ -1459,7 +1676,11 @@ void TerminalTabs::apply_restore(Job job) {
 
 void TerminalTabs::restore_layout(WindowLayout layout, const std::string &title) {
     if (!window_id_) window_id_ = layout.id;
-    for (auto &dir : layout.dirs) restore_dirs_.push_back({std::move(dir), {{}, title, {}, true}});
+    for (auto &dir : layout.dirs) {
+        // A skipped path may have reappeared during review. Require explicit Retry.
+        std::string error = dir.failed ? "Directory not approved during restore" : "";
+        restore_dirs_.push_back({std::move(dir), {{}, title, std::move(error), true}});
+    }
     failed_spawns_ = restore_index_ = 0;
     restore_active_ = layout.active;
     restored_active_.reset();
