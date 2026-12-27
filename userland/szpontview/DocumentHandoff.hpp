@@ -1,10 +1,12 @@
 #pragma once
 
+#include "CollectionInput.hpp"
 #include "../szpontdesktop/include/DocumentLaunch.hpp"
 #include <cerrno>
 #include <fcntl.h>
 #include <map>
 #include <set>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -41,23 +43,99 @@ inline Applications compatible(const std::string &listing) {
     return names;
 }
 
+// Stage the entire selection before the final snapshot audit. A pipe could
+// block before exec or expose a valid prefix after a failed write.
+class Input {
+    int fd_{-1};
+public:
+    Input() = default;
+    Input(const Input &) = delete;
+    Input &operator=(const Input &) = delete;
+    ~Input() { if (fd_ >= 0) close(fd_); }
+
+    template<class Files, class Cancelled>
+    int prepare(const Files &files, Cancelled cancelled) {
+        if (files.empty() || fd_ >= 0) return EINVAL;
+        if (files.size() > CollectionInput::max_records) return E2BIG;
+        std::string bytes;
+        for (const auto &entry : files) {
+            if (cancelled()) return ECANCELED;
+            const auto &path = entry.path;
+            if (path.empty() || path.front() != '/' || path.find('\0') != path.npos) return EINVAL;
+            if (path.size() > CollectionInput::max_path || path.size() + 1 > CollectionInput::max_bytes - bytes.size())
+                return E2BIG;
+            bytes.append(path.c_str(), path.size() + 1);
+        }
+        fd_ = memfd_create("szpontview-files", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        if (fd_ < 0) return errno;
+        if (fd_ <= STDERR_FILENO) {
+            int copy = fcntl(fd_, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+            if (copy < 0) return errno;
+            close(fd_);
+            fd_ = copy;
+        }
+        for (size_t offset = 0; offset < bytes.size();) {
+            if (cancelled()) return ECANCELED;
+            ssize_t n = write(fd_, bytes.data() + offset, bytes.size() - offset);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return n ? errno : EIO;
+            offset += n;
+        }
+        constexpr unsigned long seals = F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL;
+        if (fcntl(fd_, F_ADD_SEALS, seals) < 0 || lseek(fd_, 0, SEEK_SET) < 0) return errno;
+        return 0;
+    }
+
+    int fd() const { return fd_; }
+};
+
+// Keep process outcomes distinct from local preparation errors (errno).
+enum Outcome { Rejected = -1, Partial = -2, Stale = -3, NoApp = -4, Unknown = -5, DiscoveryFailed = -6 };
+
+inline const char *diagnosis(int error) {
+    switch (error) {
+    case ECANCELED: return "Document changed; launch cancelled";
+    case E2BIG: return "Cannot prepare selection: path list exceeds xdg-open limits";
+    case Stale: return "Image or folder removed, replaced or unreadable";
+    case NoApp: return "No compatible application available";
+    case Rejected: return "Cannot start xdg-open or application launch rejected";
+    case Partial: return "Only part of the selection opened; check before retrying";
+    case Unknown: return "Launch not confirmed; check before retrying";
+    case DiscoveryFailed: return "Cannot read compatible applications from xdg-open";
+    default: return "Cannot prepare image selection for xdg-open";
+    }
+}
+
 // Worker only. Capture stdout for discovery only: a launched application
 // must never inherit a pipe whose EOF the viewer is waiting for.
-inline int run(std::vector<std::string> &args, Applications *choices) {
+template<class Cancelled>
+int run(const Input &input, const std::string &app, Applications *choices, Cancelled cancelled) {
+    std::vector<std::string> args{Launch::opener};
+    if (choices) args.emplace_back("--list");
+    else if (app.empty()) args.emplace_back("--show-in-folder");
+    else { args.emplace_back("--app"); args.push_back(app); }
+    args.emplace_back("--files0-from=-");
     std::vector<char *> argv;
     for (auto &arg : args) argv.push_back(arg.data());
     argv.push_back(nullptr);
     int output[2];
     if (choices && pipe2(output, O_CLOEXEC)) return errno;
+    if (cancelled()) {
+        if (choices) { close(output[0]); close(output[1]); }
+        return ECANCELED;
+    }
     pid_t child = fork();
     if (!child) {
         if (choices) {
             close(output[0]);
-            if (dup2(output[1], STDOUT_FILENO) < 0) _exit(127);
+            if (output[1] == STDOUT_FILENO ? fcntl(output[1], F_SETFD, 0UL) < 0 :
+                dup2(output[1], STDOUT_FILENO) < 0) _exit(127);
             if (output[1] != STDOUT_FILENO) close(output[1]);
         }
+        if (dup2(input.fd(), STDIN_FILENO) < 0) _exit(127);
+        close(input.fd());
         execv(Launch::opener, argv.data());
-        _exit(errno == E2BIG ? 126 : 127);
+        _exit(127);
     }
     int error = child < 0 ? errno : 0;
     std::string listing;
@@ -76,19 +154,16 @@ inline int run(std::vector<std::string> &args, Applications *choices) {
         }
         close(output[0]);
     }
-    if (child < 0) return error;
+    if (child < 0) return Rejected;
     int status;
-    while (waitpid(child, &status, 0) < 0) if (errno != EINTR) return errno;
-    if (error) return error;
-    if (!WIFEXITED(status)) return EIO;
+    while (waitpid(child, &status, 0) < 0) if (errno != EINTR) return choices ? DiscoveryFailed : Unknown;
+    if (error || !WIFEXITED(status)) return choices ? DiscoveryFailed : Unknown;
     switch (WEXITSTATUS(status)) {
     case 0: break;
-    case 2: case Launch::stale_result: return ENOENT;
-    case 3: return ENODEV;
-    case 8: case Launch::partial_stale_result: return EINPROGRESS;
-    case 126: return E2BIG;
-    case 127: return ENOEXEC;
-    default: return EIO;
+    case 2: case Launch::stale_result: return Stale;
+    case 3: return NoApp;
+    case 8: case Launch::partial_stale_result: return Partial;
+    default: return Rejected;
     }
     if (choices) *choices = compatible(listing);
     return 0;

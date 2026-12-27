@@ -2149,8 +2149,6 @@ struct ImageViewerWindow::BatchWindow final : Window {
         for (int i : list->selected_indices())
             if (!rows[i].undo && rows[i].state == Row::Saved && !rows[i].conflict) selected_rows.insert(i);
         if (selected_rows.empty()) return message->set_text("Ctrl/Shift to select confirmed files. Verify batch to refresh.");
-        if (op == Operation::Reveal && selected_rows.size() > 123)
-            return message->set_text("Select at most 123 files to show in Szponter.");
         operation = op;
         results = std::make_shared<ListExport>();
         if (op != Operation::List) return run_results();
@@ -2190,9 +2188,14 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 results->include.resize(results->files.size(), false);
                 return results->save(engine.generation);
             }
-            std::vector<std::string> args{Handoff::Launch::opener, "--show-in-folder", "--"};
+            auto cancelled = [&] { return task.cancelled || engine.generation != task.generation; };
+            Handoff::Input input;
+            if (operation == Operation::Reveal) {
+                if (int error = input.prepare(results->files, cancelled)) return error;
+            }
             size_t position = 0;
             for (int index : selected_rows) {
+                if (cancelled()) return ECANCELED;
                 const auto &entry = results->files[position++];
                 Snapshot named;
                 if (entry.audit(named) != Entry::Valid) {
@@ -2200,10 +2203,9 @@ struct ImageViewerWindow::BatchWindow final : Window {
                     rows[index].result = "Output changed during verification";
                     return EAGAIN;
                 }
-                if (operation == Operation::Reveal) args.push_back(entry.path);
             }
-            if (task.cancelled) return ECANCELED;
-            return operation == Operation::Reveal ? Handoff::run(args, nullptr) : 0;
+            if (cancelled()) return ECANCELED;
+            return operation == Operation::Reveal ? Handoff::run(input, {}, nullptr, cancelled) : 0;
         };
         message->set_text("Checking selected file versions and checksums…");
         submit(job);
@@ -2215,6 +2217,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         if (error) {
             report(false);
             if (verified->phase == ListExport::Published) return message->set_text("List published; directory sync failed");
+            if (operation == Operation::Reveal && error != EAGAIN) return message->set_text(Handoff::diagnosis(error));
             return message->set_text(error == EAGAIN ? "File or destination changed. Verify batch and select again." :
                 error == E2BIG ? "Selection too large; select fewer files." : strerror(error));
         }
@@ -3645,7 +3648,6 @@ void ImageViewerWindow::choose_transfer(bool folder) try {
             }
             if (request->files.empty() || (export_png && request->active == SIZE_MAX))
                 return ui->hint->set_text(export_png ? "Select the current image to export it." : "Select an image.");
-            if (request->files.size() > 123) return ui->hint->set_text("Select at most 123 images per launch.");
             ui->close();
             if (export_png) choose_export({}, request);
             else send_transfer(request);
@@ -3671,33 +3673,26 @@ void ImageViewerWindow::send_transfer(std::shared_ptr<Transfer> request, std::st
     const bool discover = !request->folder && app.empty();
     status_.clear();
     notice_ = discover ? "Finding compatible applications…" : "Opening selection…";
-    dispatch([request, discover, app, engine = worker_.get()] {
-        std::vector<std::string> args{Handoff::Launch::opener};
-        if (request->folder) args.emplace_back("--show-in-folder");
-        else if (discover) args.emplace_back("--list");
-        else { args.emplace_back("--app"); args.push_back(app); }
-        args.emplace_back("--");
+    dispatch([request, discover, app, engine = worker_.get()]() -> int {
+        auto cancelled = [&] { return engine->generation != request->ticket; };
+        Handoff::Input input;
+        if (int error = input.prepare(request->files, cancelled)) return error;
+        // Discovery and launch each get a fresh stream and a fresh audit:
+        // the application chooser may have been open for an arbitrary time.
         for (const auto &entry : request->files) {
+            if (cancelled()) return ECANCELED;
             Snapshot named;
-            if (!named.lookup(entry.path) || !S_ISREG(named.info.st_mode) || !entry.accepts(named)) {
+            if (entry.audit(named) != Entry::Valid) {
                 request->failed_path = entry.path;
-                return ENOENT;
+                return Handoff::Stale;
             }
-            args.push_back(entry.path);
         }
-        if (engine->generation != request->ticket) return ECANCELED;
-        return Handoff::run(args, discover ? &request->apps : nullptr);
+        return Handoff::run(input, app, discover ? &request->apps : nullptr, cancelled);
     }, [this, request, discover](int error) {
         transfer_busy_ = false;
         notice_.clear();
         if (error) {
-            fail(request->failed_path.empty() ? "xdg-open" : request->failed_path,
-                 error == ENOENT ? "Image or folder removed, replaced or unreadable" :
-                 error == ENODEV ? "No compatible application available" :
-                 error == EINPROGRESS ? "Only part of the selection opened" :
-                 error == E2BIG ? "Too many paths; select fewer images" :
-                 error == ECANCELED ? "Document changed; launch cancelled" :
-                 error == ENOEXEC ? "Cannot run xdg-open" : "Application launch failed");
+            fail(request->failed_path.empty() ? "xdg-open" : request->failed_path, Handoff::diagnosis(error));
         } else if (!discover) {
             notice_ = request->folder ? "Opened containing folders" : "Opened selection";
             update();
