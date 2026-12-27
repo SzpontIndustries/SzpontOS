@@ -50,6 +50,7 @@ struct ClientWindow {
     Placement placement{Placement::Floating};
     bool fullscreen{false};
     bool minimized{false};
+    unsigned workspace{};
     std::vector<unsigned long> pending_unmaps;
     std::string title;
     std::string app_id;
@@ -69,6 +70,9 @@ public:
     bool initialize();
     void update_layout(SzpontUI::Size size, SzpontUI::Rect workarea, const DesktopConfig &config);
     bool handle_event(const XEvent &event);
+    static constexpr unsigned workspace_count = 4;
+    unsigned workspace() const { return workspace_; }
+    void switch_workspace(unsigned index);
 
     void minimize_window(ClientWindow *window);
     void activate_window(ClientWindow *window, Time time = CurrentTime);
@@ -95,6 +99,12 @@ public:
 
 private:
     uint32_t server_time();
+    bool read_value(Window id, Atom property, Atom type, uint32_t &value) const;
+    void publish_workspace(const ClientWindow &window);
+    void assign_workspace(ClientWindow &window, unsigned index);
+    void move_family(ClientWindow &window, unsigned index);
+    void sync_visibility(const ClientWindow &window);
+    void release_focus();
     bool user_time(Window client, uint32_t &time) const;
     bool request_activation(ClientWindow &window, long source, uint32_t time, Window requester);
     void map_client(ClientWindow &window);
@@ -166,7 +176,8 @@ private:
     DesktopConfig config_;
     std::vector<std::unique_ptr<ClientWindow>> clients_;
     std::vector<ClientWindow *> stacking_; // Root children, bottom to top, including iconic frames.
-    std::vector<ClientWindow *> recent_;
+    unsigned workspace_{};
+    std::vector<ClientWindow *> recent_[workspace_count];
     struct DesktopView {
         bool showing{};
         Window focus{None};
@@ -199,6 +210,7 @@ private:
     bool super_pressed_{false};
     bool super_alone_{false};
     Time desktop_key_release_{};
+    Time workspace_key_release_[workspace_count]{};
     mutable std::unordered_map<std::string, Atom> atom_cache_;
     Atom atom(const char *name) const;
 };

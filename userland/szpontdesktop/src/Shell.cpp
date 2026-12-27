@@ -225,6 +225,12 @@ static const XdgApp *catalog_entry(const AppCatalog &apps, const std::string &id
 }
 
 void PanelWindow::refresh(Size screen, const DesktopConfig &config, AppCatalog apps) {
+    if (workspace_ != wm_.workspace()) {
+        workspace_ = wm_.workspace();
+        first_ = 0;
+        hovered_item_ = -1;
+        group_.hide();
+    }
     if (apps_ != apps) hovered_item_ = -1;
     apps_ = std::move(apps);
     align_ = config.taskbar_align == "left" ? "left" : "center";
@@ -235,7 +241,7 @@ void PanelWindow::refresh(Size screen, const DesktopConfig &config, AppCatalog a
         if (app) items_.push_back({app->id, app->name, app->icon, true, {}});
     }
     for (const auto &entry : wm_.clients()) {
-        if (entry->owner) continue;
+        if (entry->owner || entry->workspace != workspace_) continue;
         auto *root = entry.get();
         const auto *app = XdgRegistry::find_by_id(*apps_, root->app_id);
         auto id = app ? app->id : root->app_id;
@@ -271,7 +277,7 @@ void PanelWindow::update_layout() {
     // Right system tray: clock + session pill
     int sess_w = std::max(ui_px(68), ui_px(30) + text_width(shell_text("Session", "Sesja"),
                           current_theme().caption_font().with_weight(FontWeight::Bold)));
-    int clk_w = ui_px(height() >= ui_px(44) ? 100 : 144);
+    int clk_w = width() < ui_px(480) ? ui_px(60) : ui_px(height() >= ui_px(44) ? 100 : 144);
     session_rect_ = {width() - pad_x - sess_w, pad_y, sess_w, inner_h};
     clock_rect_ = {session_rect_.x - ui_px(8) - clk_w, pad_y, clk_w, inner_h};
 
@@ -280,6 +286,13 @@ void PanelWindow::update_layout() {
     int gap = ui_px(4);
 
     int left_bound = pad_x;
+    workspace_rects_.clear();
+    const int button_w = width() < ui_px(480) ? ui_px(18) : ui_px(28);
+    for (unsigned i = 0; i < WindowManager::workspace_count; ++i) {
+        workspace_rects_.push_back({left_bound, pad_y, button_w, inner_h});
+        left_bound += button_w;
+    }
+    left_bound += ui_px(8);
     int right_bound = std::max(left_bound + start_w, clock_rect_.x - ui_px(12));
     int avail_for_icons = std::max(0, right_bound - left_bound - start_w - ui_px(8));
     int max_visible = avail_for_icons > 0 ? std::max(0, (avail_for_icons + gap) / (cell_w_ + gap)) : 0;
@@ -305,7 +318,7 @@ void PanelWindow::update_layout() {
     }
 
     if (align_ != "left") {
-        message_rect_ = {pad_x + ui_px(4), pad_y, std::max(0, start_x - pad_x - ui_px(14)), inner_h};
+        message_rect_ = {left_bound, pad_y, std::max(0, start_x - left_bound - ui_px(10)), inner_h};
     } else {
         int msg_x = (item_rects_.empty() ? start_rect_.right() : item_rects_.back().right()) + ui_px(12);
         message_rect_ = {msg_x, pad_y, std::max(0, clock_rect_.x - msg_x - ui_px(10)), inner_h};
@@ -333,6 +346,14 @@ void PanelWindow::on_paint(Painter &painter) {
         painter.draw_text(message_rect_.shrunk_by({ui_px(8), 0}), polish_shell ? polish_message_ : message_, theme.caption_font(),
                           theme.warning(), TextAlignment::Left, VerticalAlignment::Center);
         painter.pop_clip();
+    }
+
+    for (size_t i = 0; i < workspace_rects_.size(); ++i) {
+        const auto cell = workspace_rects_[i];
+        const bool active = i == workspace_;
+        if (active) painter.fill_rounded_rect(cell, theme.corner_radius_button(), theme.accent().with_opacity(0.18f));
+        painter.draw_text(cell, std::to_string(i + 1), theme.caption_font().with_weight(FontWeight::Bold),
+                          active ? theme.accent() : theme.text_secondary(), TextAlignment::Center, VerticalAlignment::Center);
     }
 
     // Start / Applications button
@@ -476,6 +497,11 @@ void PanelWindow::on_mouse_wheel(MouseEvent &event) {
 
 void PanelWindow::on_mouse_down(MouseEvent &event) {
     if (event.button() == MouseButton::Left) {
+        for (unsigned i = 0; i < workspace_rects_.size(); ++i) {
+            if (!workspace_rects_[i].contains(event.pos())) continue;
+            wm_.switch_workspace(i);
+            return;
+        }
         if (start_rect_.contains(event.pos())) {
             if (on_launcher) on_launcher();
             return;
@@ -518,7 +544,8 @@ void PanelWindow::on_mouse_down(MouseEvent &event) {
 ClientWindow *PanelWindow::resolve(WindowId id) const {
     // A client XID can be reused after withdrawal; its WM frame identifies this mapping.
     for (const auto &entry : wm_.clients()) {
-        if (!entry->owner && entry->client == id.client && entry->frame == id.frame) return entry.get();
+        if (!entry->owner && entry->workspace == wm_.workspace() &&
+            entry->client == id.client && entry->frame == id.frame) return entry.get();
     }
     return nullptr;
 }

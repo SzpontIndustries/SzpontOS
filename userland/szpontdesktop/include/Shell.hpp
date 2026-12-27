@@ -125,6 +125,8 @@ private:
     GroupMenu group_;
     std::vector<Item> items_;
     std::vector<SzpontUI::Rect> item_rects_;
+    std::vector<SzpontUI::Rect> workspace_rects_;
+    unsigned workspace_{};
     SzpontUI::Rect start_rect_;
     SzpontUI::Rect message_rect_;
     SzpontUI::Rect clock_rect_;
