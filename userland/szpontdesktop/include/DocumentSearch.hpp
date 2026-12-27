@@ -1,5 +1,6 @@
 #pragma once
 
+#include "DocumentLaunch.hpp"
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <algorithm>
 #include <atomic>
@@ -35,18 +36,18 @@ public:
         std::string directory, name;
         std::u32string key;
         size_t position;
-        file_version_t version{};
+        file_version_t version{}, parent{};
 
         std::string path() const { return directory + '/' + name; }
 
         bool current() const {
             auto file = path();
             struct stat st{};
-            file_version_t now{};
+            file_version_t now{}, dir{};
             return canonical(file) && !lstat(file.c_str(), &st) && S_ISREG(st.st_mode) &&
                    !access(file.c_str(), R_OK) && !szpont_lversion(file.c_str(), &now) &&
-                   now.filesystem == version.filesystem && now.inode == version.inode &&
-                   now.generation == version.generation && now.changes == version.changes;
+                   DocumentLaunch::same_object(now, version) && now.changes == version.changes &&
+                   !szpont_lversion(directory.c_str(), &dir) && DocumentLaunch::same_object(dir, parent);
         }
     };
 
@@ -118,7 +119,8 @@ private:
         }
     }
 
-    void consider(const std::string &dir, const std::string &name, const struct stat &st) {
+    void consider(const std::string &dir, const std::string &name, const struct stat &st,
+                  const file_version_t &parent) {
         auto key = search_key(name);
         auto pos = key.find(query_);
         if (pos == key.npos) return;
@@ -134,8 +136,11 @@ private:
         if (at != results.end() && at->directory == dir && at->name == name) return;
         if (results.size() == limit && at == results.end()) return;
         auto path = match.path();
-        if (access(path.c_str(), R_OK) || szpont_lversion(path.c_str(), &match.version) ||
-            match.version.inode != st.st_ino) return;
+        // Bind the candidate to the directory actually enumerated, even when
+        // the same inode is hard-linked into a replacement directory.
+        match.parent = parent;
+        if (szpont_lversion(path.c_str(), &match.version) || match.version.inode != st.st_ino ||
+            !match.current()) return;
         results.insert(at, std::move(match));
         if (results.size() > limit) results.pop_back();
     }
@@ -222,6 +227,8 @@ private:
             if (handle < 0) continue;
             std::unique_ptr<DIR, decltype(&closedir)> stream(fdopendir(handle), closedir);
             if (!stream) { close(handle); partial = true; continue; }
+            file_version_t parent{};
+            if (fversion(handle, &parent)) { partial = true; continue; }
             while (!cancelled) {
                 auto *entry = readdir(stream.get());
                 if (!entry) break;
@@ -233,7 +240,7 @@ private:
                 // The kernel's version lookup takes a 256-byte pathname.
                 if (path.size() >= 256) { partial = true; continue; }
                 if (lstat(path.c_str(), &st)) continue;
-                if (S_ISREG(st.st_mode)) consider(dir, name, st);
+                if (S_ISREG(st.st_mode)) consider(dir, name, st, parent);
                 else if (S_ISDIR(st.st_mode) && dir != home && !roots.count(path)) {
                     if (pending.size() < 2048) pending.push_back(std::move(path));
                     else partial = true;

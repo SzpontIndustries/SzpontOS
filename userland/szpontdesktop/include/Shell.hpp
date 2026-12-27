@@ -154,7 +154,7 @@ class LauncherWindow final : public SzpontUI::Window {
 public:
     explicit LauncherWindow(AppCatalog apps);
     ~LauncherWindow() override;
-    std::function<void(const std::string &, bool)> on_document;
+    std::function<void(const DocumentLaunch::File &, bool)> on_document;
     std::function<void()> on_stale_document;
     std::function<void()> on_recent;
     std::function<void(std::string)> on_remove_recent, on_launch_recent;

@@ -35,8 +35,20 @@ struct Options {
     bool remember{};
     std::string id;
     std::vector<const char *> operands;
+    std::vector<DocumentLaunch::File> approved;
+    bool folder{};
 
     bool parse(int argc, char **argv) {
+        if (DocumentLaunch::present(argc, argv)) {
+            // The launcher checksums the action and one absolute document path
+            // together. Never retry a damaged request as ordinary CLI input.
+            if (argc != 4) return false;
+            folder = !strcmp(argv[2], DocumentLaunch::containing_folder);
+            if ((!folder && strcmp(argv[2], "--")) ||
+                !DocumentLaunch::decode(argc, argv, 3, DocumentLaunch::opener, approved)) return false;
+            operands.push_back(argv[3]);
+            return true;
+        }
         bool options = true;
         for (int i = 1; i < argc; ++i) {
             std::string_view arg(argv[i]);
@@ -181,13 +193,12 @@ int choose(int tty, const std::string &mime, Handler &handler) {
     }
 }
 
-bool same_object(const file_version_t &a, const file_version_t &b) {
-    return a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
-}
-
 struct Document {
     std::string operand, path, parent, mime;
     file_version_t version{}, directory{};
+    bool approved{}, folder{};
+
+    int invalid() const { return approved ? DocumentLaunch::stale_result : DocumentError; }
 
     bool fail(const char *reason) const {
         fprintf(stderr, "xdg-open: %s: %s\n", operand.c_str(), reason);
@@ -200,11 +211,12 @@ struct Document {
         file_version_t dir{}, file{};
         if (!realpath(operand.c_str(), absolute)) return fail(strerror(errno));
         if (path != absolute) return fail("document path changed");
-        if (szpont_lversion(parent.c_str(), &dir) < 0 || szpont_lversion(path.c_str(), &file) < 0)
+        if (approved && access(path.c_str(), R_OK)) return fail(strerror(errno));
+        if (szpont_lversion(path.c_str(), &file) < 0 || szpont_lversion(parent.c_str(), &dir) < 0)
             return fail(strerror(errno));
         // Unrelated sibling changes do not invalidate the parent identity.
-        if (!same_object(directory, dir)) return fail("parent directory changed");
-        if (!same_object(version, file) || version.changes != file.changes)
+        if (!DocumentLaunch::same_object(directory, dir)) return fail("parent directory changed");
+        if (!DocumentLaunch::same_object(version, file) || version.changes != file.changes)
             return fail("document changed");
         return true;
     }
@@ -213,13 +225,24 @@ struct Document {
         struct stat st{};
         if (lstat(path.c_str(), &st) < 0) return fail(strerror(errno));
         if (!current()) return false;
-        if (S_ISDIR(st.st_mode)) type = "inode/directory";
+        if (approved && !S_ISREG(st.st_mode)) return fail("expected a regular search result");
+        if (folder || S_ISDIR(st.st_mode)) type = "inode/directory";
         else if (S_ISREG(st.st_mode)) type = XdgRegistry::document_type(path.substr(path.rfind('/') + 1), path);
-        if (!current()) return false;
-        return !type.empty() || fail("unsupported or unreadable document");
+        return current();
     }
 
-    bool prepare() {
+    bool prepare(const Options &options) {
+        if (!options.approved.empty()) {
+            const auto &file = options.approved.front();
+            approved = true;
+            folder = options.folder;
+            path = file.path;
+            parent = path.substr(0, path.rfind('/'));
+            version = file.version;
+            directory = file.parent;
+            if (parent.empty() || path.size() >= 256 || path != operand) return fail("invalid search result");
+            return probe(mime);
+        }
         char absolute[PATH_MAX];
         if (!realpath(operand.c_str(), absolute)) return fail(strerror(errno));
         path = absolute;
@@ -240,13 +263,21 @@ struct Batch {
         for (size_t i = start; i < start + count; ++i) {
             const auto &doc = documents[i];
             std::string type;
-            if (!doc.probe(type)) return DocumentError;
+            if (!doc.probe(type)) return doc.invalid();
             if (type != doc.mime) {
                 doc.fail("document type changed");
-                return DocumentError;
+                return doc.invalid();
             }
             types.insert(type);
-            if (files) files->push_back({doc.path, doc.version, doc.directory});
+            if (files && doc.folder) {
+                // Only project to the directory for Exec. Keep validating the
+                // original document through the final handler lookup below.
+                auto grandparent = doc.parent.substr(0, doc.parent.rfind('/'));
+                file_version_t outer{};
+                if (szpont_lversion(grandparent.empty() ? "/" : grandparent.c_str(), &outer))
+                    return doc.invalid();
+                files->push_back({doc.parent, doc.directory, outer});
+            } else if (files) files->push_back({doc.path, doc.version, doc.directory});
         }
         // A shared %F/%U entry must still be eligible for every type in this exec.
         for (const auto &mime : types) {
@@ -264,7 +295,7 @@ struct Batch {
         }
         // Probing later operands can take time. Check earlier versions again.
         for (size_t i = start; i < start + count; ++i)
-            if (!documents[i].current()) return DocumentError;
+            if (!documents[i].current()) return documents[i].invalid();
         return 0;
     }
 };
@@ -273,7 +304,7 @@ int validate_selection(const std::vector<Batch> &batches, Mode mode) {
     for (const auto &batch : batches)
         if (int error = batch.validate(0, batch.documents.size(), mode)) return error;
     for (const auto &batch : batches)
-        for (const auto &doc : batch.documents) if (!doc.current()) return DocumentError;
+        for (const auto &doc : batch.documents) if (!doc.current()) return doc.invalid();
     return 0;
 }
 
@@ -314,6 +345,10 @@ int main(int argc, char **argv) {
     }
     Options options;
     if (!options.parse(argc, argv)) {
+        if (DocumentLaunch::present(argc, argv)) {
+            fputs("xdg-open: invalid search result; search again\n", stderr);
+            return DocumentLaunch::stale_result;
+        }
         fputs(usage, stderr);
         return Usage;
     }
@@ -328,7 +363,11 @@ int main(int argc, char **argv) {
             fprintf(stderr, "xdg-open: invalid or unsupported URI: %s\n", operand);
             return DocumentError;
         }
-        if (!doc.prepare()) return DocumentError;
+        if (!doc.prepare(options)) return doc.invalid();
+        if (doc.mime.empty()) {
+            doc.fail("unsupported or unreadable document");
+            return DocumentError;
+        }
         if (!handlers[doc.mime].count++) types.push_back(doc.mime);
     }
 

@@ -1013,7 +1013,7 @@ void LauncherWindow::open_document(int index, bool folder) {
         if (on_stale_document) on_stale_document();
         return;
     }
-    if (on_document) on_document(folder ? match.directory : match.path(), folder);
+    if (on_document) on_document({match.path(), match.version, match.parent}, folder);
 }
 
 void LauncherWindow::rebuild_index() {

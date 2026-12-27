@@ -8,6 +8,14 @@
 
 namespace SzpontDesktop::DocumentLaunch {
 
+inline constexpr char opener[] = "/usr/bin/xdg-open";
+inline constexpr char containing_folder[] = "--containing-folder";
+inline constexpr int stale_result = 9;
+
+inline bool same_object(const file_version_t &a, const file_version_t &b) {
+    return a.filesystem && a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
+}
+
 struct File {
     std::string path;
     file_version_t version{}, parent{};

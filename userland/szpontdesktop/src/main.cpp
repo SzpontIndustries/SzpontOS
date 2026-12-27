@@ -526,14 +526,17 @@ public:
         };
         launcher_.on_stale_document = [this] {
             panel_.set_launcher_active(false);
-            panel_.report("File changed or unavailable. Search again.", "Plik zmieniony lub niedostępny. Wyszukaj ponownie.");
+            report_stale_result();
         };
-        launcher_.on_document = [this](const std::string &path, bool) {
+        launcher_.on_document = [this](const DocumentLaunch::File &file, bool folder) {
             panel_.set_launcher_active(false);
             if (logout_ != Logout::Idle) return;
             // xdg-open validates the target and announces the actual handler's PID and startup token.
+            std::vector<std::string> args{DocumentLaunch::opener,
+                                          folder ? DocumentLaunch::containing_folder : "--", file.path};
+            if (!DocumentLaunch::attach(args, {file})) return report_stale_result();
             auto startup = wm_.startup_context(false);
-            auto pid = XdgApp::launch_command({"/usr/bin/xdg-open", "--", path}, {},
+            auto pid = XdgApp::launch_command(std::move(args), {},
                                               XdgApp::LaunchMode::Inherit, &startup);
             if (pid <= 0) return panel_.report("Cannot open file location or document", "Nie można otworzyć folderu lub dokumentu");
             children_.push_back(pid);
@@ -1081,6 +1084,11 @@ private:
         panel_.refresh(size_, config_, apps_);
     }
 
+    void report_stale_result() {
+        panel_.report("File or folder changed or unavailable. Search again.",
+                      "Plik lub folder zmieniony albo niedostępny. Wyszukaj ponownie.");
+    }
+
     void toggle_launcher() {
         if (logout_ != Logout::Idle) return show_remaining(true);
         session_.dismiss();
@@ -1292,7 +1300,9 @@ private:
             auto opener = std::find(openers_.begin(), openers_.end(), pid);
             if (opener != openers_.end()) {
                 openers_.erase(opener);
-                if (!WIFEXITED(status) || WEXITSTATUS(status))
+                if (WIFEXITED(status) && WEXITSTATUS(status) == DocumentLaunch::stale_result)
+                    report_stale_result();
+                else if (!WIFEXITED(status) || WEXITSTATUS(status))
                     panel_.report("Could not open folder or document", "Nie można otworzyć folderu lub dokumentu");
                 continue;
             }
