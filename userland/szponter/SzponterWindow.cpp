@@ -877,14 +877,15 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         update();
     });
     report_->redirect->on_click.connect([this] {
-        if (report_->pending.operation == Operation::Resume) return recover_transfer(Operation::Rollback);
+        if (report_->pending.operation == Operation::ResumeRename) return recover_operation(Operation::RollbackRename);
+        if (report_->pending.operation == Operation::Resume) return recover_operation(Operation::Rollback);
         redirect_transfer();
     });
     report_->folder->on_return_pressed.connect([this](const std::string &) { redirect_transfer(); });
     report_->retry->on_click.connect([this] {
         if (executor_.active() || waiting_ || closing_ || !report_->is_visible()) return;
-        if (report_->pending.operation == Operation::Resume) {
-            if (!report_->recheck) return recover_transfer(Operation::Resume);
+        if (report_->pending.operation == Operation::Resume || report_->pending.operation == Operation::ResumeRename) {
+            if (!report_->recheck) return recover_operation(report_->pending.operation);
             report_->done->on_click();
             return load_history(true);
         }
@@ -902,7 +903,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         } else if (!request.items.empty()) run_trash_action(std::move(request));
     });
     report_->discard->on_click.connect([this] {
-        if (report_->pending.operation == Operation::Resume) return recover_transfer(Operation::Discard);
+        if (report_->pending.operation == Operation::Resume) return recover_operation(Operation::Discard);
         history_action(true);
     });
     history_action_.on_click.connect([this] { load_history(true); });
@@ -3216,6 +3217,8 @@ void SzponterWindow::start_operation(FileOperations::Request request, Completion
                        operation == Operation::LocateLink ? "Locate target" :
                        operation == Operation::PreviewRename ? "Podgląd nazw" :
                        operation == Operation::BatchRename ? "Zmiana nazw" :
+                       operation == Operation::ResumeRename ? "Wznawianie zmiany nazw" :
+                       operation == Operation::RollbackRename ? "Przywracanie nazw" :
                        operation == Operation::Rename ? "Rename" :
                        operation == Operation::Undo ? "Undo" :
                        operation == Operation::Restore ? "Restore" :
@@ -3316,6 +3319,7 @@ void SzponterWindow::poll_operation() {
         active_operation_ != Operation::Restore && active_operation_ != Operation::Trash &&
         active_operation_ != Operation::Undo && active_operation_ != Operation::History &&
         active_operation_ != Operation::Resume && active_operation_ != Operation::Rollback &&
+        active_operation_ != Operation::ResumeRename && active_operation_ != Operation::RollbackRename &&
         active_operation_ != Operation::Discard && active_operation_ != Operation::Forget) return;
     completion(std::move(result), std::move(plan), current);
 }
@@ -3660,7 +3664,7 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     bool recovery = result.recovery.id != 0;
     report_->recheck = recovery && !result.ok;
     if (recovery) {
-        retry.operation = Operation::Resume;
+        retry.operation = result.rename_recovery ? Operation::ResumeRename : Operation::Resume;
         retry.history_entry = result.recovery;
     }
     bool transfer = bool(result.remaining);
@@ -3707,13 +3711,14 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     bool preview = report_->pending.operation == Operation::PreviewRename;
     report_->done->set_text(preview ? "Edytuj" : "Close");
     const char *resume = !result.ok ? "Recheck" : result.recovery_review ? "Review conflicts" : "Resume";
+    if (result.rename_recovery) resume = result.ok ? "Dokończ" : "Sprawdź ponownie";
     report_->retry->set_text(recovery ? resume : history ? "Undo selected" : preview ? "Zmień nazwy" : transfer || undo ? "Retry remaining" : "Retry failed");
     report_->retry->set_visible(recovery || history || transfer || undo || !report_->pending.items.empty() || (preview && !report_->pending.rename_targets.empty()));
     report_->discard->set_text(recovery ? "Discard record" : "Forget undo");
-    report_->discard->set_visible(recovery || undo || history);
+    report_->discard->set_visible((recovery && !result.rename_recovery) || undo || history);
     report_->folder->set_text("");
     report_->folder->set_visible(transfer && report_->pending.can_redirect);
-    report_->redirect->set_text(recovery ? "Undo confirmed" : "Change destination");
+    report_->redirect->set_text(result.rename_recovery ? "Przywróć nazwy" : recovery ? "Undo confirmed" : "Change destination");
     report_->redirect->set_visible((recovery && result.ok && result.recovery.count) || (transfer && report_->pending.can_redirect));
     report_->arrange({0, 0, width(), height()});
     if (history) report_->rows->set_selected(0);
@@ -3737,20 +3742,25 @@ void SzponterWindow::load_history(bool present) {
     });
 }
 
-void SzponterWindow::recover_transfer(Operation action) {
+void SzponterWindow::recover_operation(Operation action) {
     if (executor_.active() || waiting_ || closing_ || !report_->is_visible()) return;
     FileOperations::Request request{action, {}, {}};
     request.history_entry = report_->pending.history_entry;
     report_->done->on_click();
     auto run = [this, request]() mutable {
         if (executor_.active() || waiting_ || closing_) return;
-        start_operation(std::move(request), [this](auto result, auto, bool current) {
-            if (result.recovery.id) return show_report(std::move(result));
+        bool rename = request.operation == Operation::ResumeRename || request.operation == Operation::RollbackRename;
+        bool here = !rename || current_path_ == request.history_entry.label;
+        start_operation(std::move(request), [this, here](auto result, auto, bool current) {
+            if (result.recovery.id && !result.rename_recovery) return show_report(std::move(result));
             if (recursive_ && result.published) restart_search();
             if (result.remaining) result.remaining.reset(); // Reopen the durable record, independent of X11.
-            finish_transfer(std::move(result), current);
+            finish_transfer(std::move(result), current && here);
         });
     };
+    if (action == Operation::RollbackRename)
+        return dialog_->present("Przywrócić pierwotne nazwy?", request.history_entry.label,
+                                "Przywróć", run);
     if (action == Operation::Discard)
         return dialog_->present("Discard interrupted transfer?", "Keep all files but forget transfer progress and undo steps.",
                                 "Discard record", run);

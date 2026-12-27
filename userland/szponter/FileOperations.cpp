@@ -3155,15 +3155,15 @@ Result rename_step(const Request &req, file_version_t &expected, const Source &f
     return fail(EAGAIN, "filesystem busy");
 }
 
-Result batch_rename(Progress &p, const Request &req) {
+Result prepare_rename(Progress &p, const Request &req, std::vector<std::string> &temporary) {
     p.phase = Phase::Verifying;
     auto r = plan_rename(p, req);
-    if (req.operation == Operation::PreviewRename || !r.ok) return r;
+    if (!r.ok) return r;
     if (req.rename_targets != r.rename_targets) return fail(EAGAIN, "preview changed");
     const auto &targets = req.rename_targets;
     std::set<std::string> reserved(targets.begin(), targets.end());
     for (const auto &src : req.sources) reserved.insert(src.path);
-    std::vector<std::string> temporary(targets.size());
+    temporary.resize(targets.size());
     auto prefix = (req.destination == "/" ? "" : req.destination) + "/.szr-" + std::to_string(getpid()) + "-";
     size_t serial = 0;
     for (size_t i = 0; i < targets.size(); ++i) {
@@ -3180,80 +3180,7 @@ Result batch_rename(Progress &p, const Request &req) {
             break;
         }
     }
-    struct Step { size_t index; std::string before, after; };
-    std::vector<Step> journal;
-    journal.reserve(2 * targets.size());
-    auto locations = req.sources;
-    auto parent = req.directory;
-    r = ok();
-    p.phase = Phase::Publishing;
-    // Moving into the vacant temporary name is itself the atomic reservation.
-    for (int pass = 0; pass < 2; ++pass) {
-        for (size_t i = 0; i < targets.size() && r.ok; ++i) {
-            p.item = i + 1;
-            if (p.stop) { r = cancelled(); break; }
-            if (temporary[i].empty()) continue;
-            auto &src = locations[i];
-            const auto &to = pass ? targets[i] : temporary[i];
-            auto step = rename_step(req, parent, src, to, false);
-            if (!step.ok) step.detail += ": " + src.path + " → " + to;
-            if (step.published) {
-                journal.push_back({i, src.path, to});
-                src.path = to;
-            }
-            if (!step.ok) r = std::move(step);
-        }
-        if (!r.ok) break;
-    }
-    if (r.ok && !journal.empty()) {
-        p.phase = Phase::Syncing;
-        r = sync_folder(req.destination);
-    }
-    if (r.ok) {
-        p.phase = Phase::Verifying;
-        for (const auto &src : locations) {
-            if (p.stop) { r = cancelled(); break; }
-            r = check(src.path, src.version);
-            if (!r.ok) { r.detail += ": " + src.path; break; }
-        }
-        if (r.ok) r = check(req.destination, parent);
-        if (r.ok && !p.commit()) r = cancelled();
-    }
-    if (!r.ok) {
-        p.phase = Phase::Cleanup;
-        r.report.push_back(r.detail);
-        size_t undone = 0;
-        for (auto it = journal.rbegin(); it != journal.rend(); ++it) {
-            auto &src = locations[it->index];
-            auto label = it->before + " → " + it->after;
-            if (src.path != it->after) {
-                r.report.push_back("Nie cofnięto (zależność): " + label);
-                continue;
-            }
-            auto back = rename_step(req, parent, src, it->before, true);
-            if (back.published) { src.path = it->before; ++undone; }
-            if (back.published && !back.ok) r.sync_failed = true;
-            r.report.push_back((back.published ? "Cofnięto: " : "Nie cofnięto: ") + label +
-                               (back.ok ? "" : " · " + back.detail));
-        }
-        for (size_t i = 0; i < locations.size(); ++i) {
-            const auto &src = locations[i];
-            if (src.path == req.sources[i].path) continue;
-            r.report.push_back(req.sources[i].path + (check(src.path, src.version).ok ? " · pozostał: " :
-                               " · nie potwierdzono obiektu pod: ") + src.path);
-        }
-        if (!journal.empty()) {
-            auto sync = sync_folder(req.destination);
-            if (!sync.ok) { r.sync_failed = true; r.report.push_back(sync.detail); }
-        }
-        r.partial = undone != journal.size();
-        r.cleanup_failed = r.partial || r.sync_failed;
-        r.detail = "Kroki: " + std::to_string(journal.size()) + ", cofnięto: " + std::to_string(undone) +
-                   ", nie cofnięto: " + std::to_string(journal.size() - undone);
-    } else r.detail = "Zmieniono nazw: " + std::to_string(journal.size() / 2);
-    r.published = r.ok ? !journal.empty() : r.partial;
-    r.selection = std::move(locations);
-    return r;
+    return ok();
 }
 } // namespace
 
@@ -3617,8 +3544,8 @@ Result execute(Progress &progress, Request &request) {
     if (request.operation == Operation::Measure) result = measure(progress, request);
     else if (request.operation == Operation::Inspect || request.operation == Operation::Permissions)
         result = property_batch(progress, request);
-    else if (request.operation == Operation::PreviewRename || request.operation == Operation::BatchRename)
-        result = batch_rename(progress, request);
+    else if (request.operation == Operation::PreviewRename)
+        result = plan_rename(progress, request);
     else if (request.operation == Operation::CreateLink) result = create_link(progress, request);
     else if (request.operation == Operation::LocateLink) result = locate_link(progress, request);
     else if (request.creating()) result = create_entry(progress, request);
@@ -3643,11 +3570,12 @@ Result execute(Progress &progress, Request &request) {
 }
 
 #include "UndoJournal.inc"
+#include "RenameJournal.inc"
 } // namespace
 
 void *Executor::run(void *self) {
     auto &job = *static_cast<Executor *>(self);
-    job.result_ = journaled(job.progress_, job.request_);
+    job.result_ = dispatch_journal(job.progress_, job.request_);
     job.progress_.phase = Phase::Finished;
     return nullptr;
 }

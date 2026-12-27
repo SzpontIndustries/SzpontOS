@@ -194,7 +194,7 @@ private:
     void run_trash_action(FileOperations::Request request);
     void undo_last();
     void load_history(bool present);
-    void recover_transfer(FileOperations::Operation action);
+    void recover_operation(FileOperations::Operation action);
     void history_action(bool forget);
     void apply_history(FileOperations::HistoryEntry entry, bool forget);
     SzpontUI::Button history_action_{"Undo history"};
