@@ -59,8 +59,17 @@ public:
     // One version per MIME type, captured with the displayed application.
     class Version {
         friend class XdgRegistry;
+        struct Layer {
+            std::string path, defaults, added, removed;
+            bool operator==(const Layer &other) const {
+                return path == other.path && defaults == other.defaults &&
+                       added == other.added && removed == other.removed;
+            }
+        };
+        // Only the primary desktop in CONFIG_HOME is writable. Keep the
+        // remaining sources even when none of their IDs can currently run.
         std::string directory, filename, mime, lines;
-        std::vector<std::string> profiles; // ordered desktop-specific filenames
+        std::vector<Layer> inherited;
         std::vector<std::string> handlers; // ordered desktop paths, including inherited choices
     public:
         bool valid() const { return !directory.empty(); }
@@ -111,7 +120,7 @@ public:
 private:
     static Result transact(const Choices &choices, const Versions &base, const Versions *restore);
     static std::vector<XdgApp> resolve(const std::string &mime, Version *version, int *error,
-                                       const std::string *user_data = nullptr, const std::string &filename = {});
+                                       const std::string *user_data = nullptr);
 };
 
 } // namespace SzpontDesktop

@@ -860,6 +860,14 @@ struct Association {
     size_t section{std::string::npos};
     std::vector<std::pair<size_t, size_t>> lines;
     std::vector<std::string> ids;
+
+    std::string extract(const std::string &data) const {
+        std::string result;
+        for (auto [pos, length] : lines) result.append(data, pos, length);
+        // Appending an unrelated key may terminate the previous last line.
+        if (!result.empty() && result.back() != '\n') result += '\n';
+        return result;
+    }
 };
 
 struct MimeLayer {
@@ -890,16 +898,7 @@ static MimeLayer lookup(const std::string &data, const std::string &mime, bool d
     return layer;
 }
 
-std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *version, int *error,
-                                         const std::string *user_data, const std::string &filename) {
-    if (error) *error = 0;
-    if (version) *version = {};
-    if (mime.empty()) return {};
-    auto config = config_directory();
-    auto dirs = application_dirs();
-    auto apps = installed_apps(dirs, EntryMode::Mime);
-    std::vector<std::string> defaults, added;
-    std::set<std::string> decided, eligible;
+static std::vector<std::string> mime_profiles() {
     std::vector<std::string> profiles;
     for (auto name : current_desktops()) {
         if (name == "." || name == ".." || name.size() > 241 ||
@@ -910,12 +909,32 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
         if (std::find(profiles.begin(), profiles.end(), name) == profiles.end()) profiles.push_back(std::move(name));
     }
     if (profiles.empty()) profiles.emplace_back("szpontos-mimeapps.list");
-    auto apply_file = [&](const std::string &directory, const std::string &name, bool user, bool desktop) {
+    return profiles;
+}
+
+std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *version, int *error,
+                                         const std::string *user_data) {
+    if (error) *error = 0;
+    if (version) *version = {};
+    if (mime.empty()) return {};
+    auto config = config_directory();
+    auto dirs = application_dirs();
+    auto apps = installed_apps(dirs, EntryMode::Mime);
+    std::vector<std::string> defaults, added;
+    std::set<std::string> decided, eligible, visited;
+    const auto profiles = mime_profiles();
+    if (version) {
+        version->directory = config;
+        version->filename = profiles.front();
+        version->mime = mime;
+    }
+    auto apply_file = [&](const std::string &directory, const std::string &name, bool desktop) {
+        const bool primary = directory == config && name == profiles.front();
+        auto path = directory + "/" + name;
         std::string contents;
-        const bool staged = user && user_data && name == filename;
+        const bool staged = primary && user_data;
         if (!staged) {
-            int err = read_list(directory + "/" + name, contents);
-            if (err == ENOENT && desktop) return;
+            int err = read_list(path, contents);
             if (err && err != ENOENT) {
                 if (error && !*error) *error = err;
                 return;
@@ -923,17 +942,10 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
         }
         const auto &data = staged ? *user_data : contents;
         auto layer = lookup(data, mime, desktop);
-        // Edit the first existing profile, falling back to the generic user
-        // file. All MIME keys in a settings transaction share one target.
-        if (user && version && version->filename.empty()) {
-            version->directory = config;
-            version->filename = name;
-            version->profiles = profiles;
-            version->mime = mime;
-            for (auto [pos, length] : layer.defaults.lines) {
-                version->lines.append(data, pos, length);
-                if (version->lines.back() != '\n') version->lines += '\n';
-            }
+        if (version) {
+            if (primary) version->lines = layer.defaults.extract(data);
+            else version->inherited.push_back({std::move(path), layer.defaults.extract(data),
+                                               layer.added.extract(data), layer.removed.extract(data)});
         }
         // Defaults rank compatible handlers; they cannot revive a removed ID.
         defaults.insert(defaults.end(), layer.defaults.ids.begin(), layer.defaults.ids.end());
@@ -944,11 +956,12 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
             added.push_back(id);
         }
     };
-    auto apply = [&](const std::string &directory, bool user = false) {
-        for (const auto &name : profiles) apply_file(directory, name, user, true);
-        apply_file(directory, "mimeapps.list", user, false);
+    auto apply = [&](const std::string &directory) {
+        if (!visited.insert(directory).second) return;
+        for (const auto &name : profiles) apply_file(directory, name, true);
+        apply_file(directory, "mimeapps.list", false);
     };
-    if (!config.empty()) apply(config, true);
+    if (!config.empty()) apply(config);
     else if (error) *error = EINVAL;
     for (const auto &dir : system_dirs("XDG_CONFIG_DIRS", "/etc/xdg")) apply(dir);
     for (const auto &dir : dirs) {
@@ -1030,8 +1043,8 @@ static void replace_association(std::string &data, const std::string &mime, cons
 }
 
 static int publish_list(int dir, const std::string &config, const std::string &filename,
-                        const std::vector<std::string> &profiles, const file_version_t &original,
-                        const std::string &data) {
+                        const file_version_t &original, const std::string &data,
+                        const std::function<int()> &validate) {
     if (data.size() > 4 * 1024 * 1024) return EFBIG;
     auto path = config + "/" + filename;
     auto temp = config + "/.mimeapps-XXXXXX";
@@ -1048,17 +1061,12 @@ static int publish_list(int dir, const std::string &config, const std::string &f
     file_version_t staged{}, parent{};
     if (fversion(fd, &staged) && !error) error = errno;
     if (close(fd) && !error) error = errno;
-    // Even writers ignoring flock must not replace the target or introduce
-    // a higher-priority profile between validation and publication.
+    // Recheck inherited preferences inside the publication epoch. The
+    // destination version separately guards the entire file we merged.
     for (int attempt = 0; !error && attempt < 3; ++attempt) {
         auto epoch = szpont_tree_epoch();
         if (fversion(dir, &parent)) { error = errno; break; }
-        for (const auto &name : profiles) {
-            if (name == filename) break;
-            struct stat st{};
-            if (!lstat((config + "/" + name).c_str(), &st)) { error = EAGAIN; break; }
-            if (errno != ENOENT) { error = errno; break; }
-        }
+        error = validate();
         if (error) break;
         if (!szpont_publish_sibling(temp.c_str(), path.c_str(), &staged,
                                     original.filesystem ? &original : nullptr, &parent, epoch)) return 0;
@@ -1206,7 +1214,7 @@ XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions
         ~Directory() { if (fd >= 0) close(fd); }
     } dir{open_config(config, true)};
     if (dir.fd < 0 || flock(dir.fd, LOCK_EX)) return fail(errno);
-    const auto &target = base.at(choices.begin()->first);
+    const auto filename = mime_profiles().front();
     auto publication_error = [&](int error, const std::string &mime) {
         if (error == EAGAIN) {
             result.mime = mime;
@@ -1216,18 +1224,17 @@ XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions
     };
     std::string original;
     file_version_t snapshot{};
-    int load = read_list(config + "/" + target.filename, original, nullptr, &snapshot);
-    if (load && load != ENOENT) return publication_error(load, target.mime);
-    if (load == ENOENT && target.filename != "mimeapps.list") return publication_error(EAGAIN, target.mime);
+    int load = read_list(config + "/" + filename, original, nullptr, &snapshot);
+    if (load && load != ENOENT) return publication_error(load, choices.begin()->first);
     std::string data = original;
     for (const auto &[mime, id] : choices) {
         Version current;
         int error = 0;
-        auto apps = resolve(mime, &current, &error, &original, target.filename);
+        auto apps = resolve(mime, &current, &error, &original);
         if (error) return fail(error);
         const auto &expected = base.at(mime);
-        if (current.filename != target.filename || current.filename != expected.filename ||
-            current.profiles != expected.profiles || current.lines != expected.lines || current.handlers != expected.handlers) {
+        if (current.directory != config || current.filename != filename || current.filename != expected.filename ||
+            current.inherited != expected.inherited || current.lines != expected.lines || current.handlers != expected.handlers) {
             result.mime = mime;
             result.current = std::move(current);
             if (restore) continue; // Undo only keys still owned by this publication.
@@ -1242,14 +1249,26 @@ XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions
         if (current.lines == lines) continue;
         replace_association(data, mime, lines);
         result.before.emplace(mime, std::move(current));
-        resolve(mime, &result.after[mime], &error, &data, target.filename);
-        if (error) return fail(error);
-        if (result.after[mime].filename != target.filename) return publication_error(EAGAIN, mime);
     }
     if (data == original) result.status = UpdateStatus::Unchanged;
     else {
-        if (int error = publish_list(dir.fd, config, target.filename, target.profiles, snapshot, data))
-            return publication_error(error, target.mime);
+        std::string conflict = result.before.begin()->first;
+        auto validate = [&]() -> int {
+            for (const auto &[mime, before] : result.before) {
+                conflict = mime;
+                int error = 0;
+                auto &after = result.after[mime];
+                auto apps = resolve(mime, &after, &error, &data);
+                if (error) return error;
+                if (after.directory != config || after.filename != filename || after.inherited != before.inherited)
+                    return EAGAIN;
+                const auto &id = choices.at(mime);
+                if (!id.empty() && (apps.empty() || apps.front().id != id)) return EAGAIN;
+            }
+            return 0;
+        };
+        if (int error = publish_list(dir.fd, config, filename, snapshot, data, validate))
+            return publication_error(error, conflict);
         result.status = UpdateStatus::Published;
         if (fsync(dir.fd)) result.error = errno;
         if (close(dir.fd) && !result.error) result.error = errno;
