@@ -21,6 +21,7 @@ struct ProcessInfo {
     size_t mem_kb{SIZE_MAX};
     int threads{-1};
     std::string command, executable, cwd;
+    bool command_denied{}, executable_denied{}, cwd_denied{};
     bool details_loaded{false};
 };
 
@@ -92,6 +93,8 @@ private:
     std::shared_ptr<SzpontUI::ListBox> processes_{std::make_shared<SzpontUI::ListBox>()};
     std::shared_ptr<SzpontUI::TextBox> search_{std::make_shared<SzpontUI::TextBox>()};
     std::shared_ptr<SzpontUI::Button> refresh_{std::make_shared<SzpontUI::Button>("Refresh")};
+    std::shared_ptr<SzpontUI::Button> parent_{std::make_shared<SzpontUI::Button>("Parent")};
+    std::shared_ptr<SzpontUI::Button> branch_{std::make_shared<SzpontUI::Button>("Expand")};
     std::shared_ptr<SzpontUI::Button> stop_{std::make_shared<SzpontUI::Button>("Stop")};
     std::shared_ptr<SzpontUI::Button> resume_{std::make_shared<SzpontUI::Button>("Resume")};
     std::shared_ptr<SzpontUI::Button> terminate_{std::make_shared<SzpontUI::Button>("Terminate")};
@@ -113,6 +116,7 @@ private:
     void update_selection();
     void update_filter();
     void navigate_tree(int direction);
+    void select_parent();
     std::string format_uptime(uint32_t sec) const;
     std::string format_kb(size_t kb) const;
 };

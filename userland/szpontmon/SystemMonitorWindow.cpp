@@ -28,12 +28,17 @@ static uint64_t monotonic_ms() {
 SystemMonitorWindow::SystemMonitorWindow(int width, int height)
     : Window(Size{ui_px(width), ui_px(height)}, "System Monitor") {
     set_app_id("szpontmon");
-    for (auto &item : std::vector<std::shared_ptr<Widget>>{search_, view_, sort_, refresh_, processes_, stop_, resume_,
+    for (auto &item : std::vector<std::shared_ptr<Widget>>{search_, view_, sort_, refresh_, processes_, parent_, branch_, stop_, resume_,
                                                          terminate_, force_, dialog_})
         add_child(item);
     view_->set_options({"List", "Tree"});
     view_->on_selected.connect([this](int) { update_filter(); });
     processes_->on_activated.connect([this](int) { navigate_tree(0); });
+    parent_->on_click.connect([this] { select_parent(); });
+    branch_->on_click.connect([this] {
+        navigate_tree(0);
+        processes_->set_focus();
+    });
     sort_->set_options({"PID", "Name", "Memory", "Threads", "CPU"});
     sort_->on_selected.connect([this](int) { update_filter(); });
     search_->set_placeholder("Find by name or PID");
@@ -56,6 +61,8 @@ SystemMonitorWindow::SystemMonitorWindow(int width, int height)
         pid_t pid = item ? item->pid : 0;
         std::string start = item ? item->start_ticks : "";
         if (selected_pid_ == pid && selected_start_ == start) return;
+        // Returning to a row before the next scan must not reactivate old details.
+        if (item) item->details_loaded = false;
         selected_start_ = std::move(start);
         selected_pid_ = pid;
         if (operation_.signal) finish_action("Selection changed. Operation tracking canceled.");
@@ -232,7 +239,7 @@ void SystemMonitorWindow::publish_snapshot() {
     if (selected_pid_ && result->inspected != selected_pid_) return;
     // Merge the two PID-ordered snapshots. Without a start time, retain UI
     // state only for a matching named entry; restriction() still blocks signals.
-    bool keep_selection = !selected_start_.empty();
+    bool keep_selection = false;
     size_t old = 0;
     for (size_t i = 0; i < result->processes.size(); ++i) {
         const auto &p = result->processes[i];
@@ -245,7 +252,10 @@ void SystemMonitorWindow::publish_snapshot() {
             if (p.pid == selected_pid_) keep_selection = true;
         }
     }
-    if (!keep_selection) selected_pid_ = 0;
+    if (!keep_selection && selected_pid_ && selected_start_.empty()) {
+        selected_pid_ = 0;
+        status_ = "The selected process disappeared or changed identity.";
+    }
     snapshot_ = std::move(*result);
     cpu_history_.push_back(snapshot_.stats.cpu_usage_pct);
     cpu_history_.pop_front();
@@ -329,18 +339,30 @@ void SystemMonitorWindow::read_system_stats(SystemStats &stats_) {
     }
 }
 
-static std::string proc_text(pid_t pid, const char *file, bool link = false) {
+static std::string proc_text(pid_t pid, const char *file, bool link = false, bool *denied = nullptr) {
     char path[64], data[4096];
     snprintf(path, sizeof(path), "/proc/%d/%s", pid, file);
     // Native procfs exposes exe and cwd as text; Linux exposes symlinks.
-    ssize_t n = link ? readlink(path, data, sizeof(data)) : -1;
-    if (link && n < 0 && errno != EINVAL && errno != ENOSYS) return {};
-    if (n < 0) {
-        int fd = open(path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) return {};
-        do { n = read(fd, data, sizeof(data)); } while (n < 0 && errno == EINTR);
-        ::close(fd);
+    auto failure = [&](int error) {
+        if (denied) *denied = error == EACCES || error == EPERM;
+        errno = error;
+        return std::string{};
+    };
+    ssize_t n = -1;
+    if (link) {
+        do { n = readlink(path, data, sizeof(data)); } while (n < 0 && errno == EINTR);
+        if (n < 0 && errno != EINVAL && errno != ENOSYS) return failure(errno);
     }
+    if (n < 0) {
+        int fd;
+        do { fd = open(path, O_RDONLY | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
+        if (fd < 0) return failure(errno);
+        do { n = read(fd, data, sizeof(data)); } while (n < 0 && errno == EINTR);
+        int error = errno;
+        ::close(fd);
+        if (n < 0) return failure(error);
+    }
+    if (link && n == sizeof(data)) return failure(ENAMETOOLONG);
     if (n <= 0) return {};
     while (n && (data[n-1] == '\0' || data[n-1] == '\n' || data[n-1] == '\r')) --n;
     std::string value(data, n);
@@ -436,12 +458,8 @@ void SystemMonitorWindow::scan_processes(Snapshot &result) {
     for (auto pid : ids) {
         if (stopping_) return;
         ProcessInfo p;
-        if (pid == result.inspected) {
-            p.command = proc_text(pid, "cmdline");
-            p.executable = proc_text(pid, "exe", true);
-            p.cwd = proc_text(pid, "cwd", true);
-            p.details_loaded = true;
-        }
+        ProcessInfo before;
+        if (pid == result.inspected) read_stat(pid, before);
         if (!read_status(pid, p)) {
             // Retain inaccessible entries without trusting them for signals.
             if (p.pid || p.state == "Z" || p.state == "X") continue;
@@ -454,10 +472,25 @@ void SystemMonitorWindow::scan_processes(Snapshot &result) {
             }
             p = ProcessInfo{};
             p.pid = pid;
-            p.details_loaded = pid == result.inspected;
             p.name = proc_text(pid, "comm");
         }
+        if (pid == result.inspected) {
+            p.command = proc_text(pid, "cmdline", false, &p.command_denied);
+            p.executable = proc_text(pid, "exe", true, &p.executable_denied);
+            p.cwd = proc_text(pid, "cwd", true, &p.cwd_denied);
+            p.details_loaded = true;
+        }
         read_stat(pid, p);
+        if (pid == result.inspected) {
+            if (p.start_ticks.empty() && kill(pid, 0) < 0 && errno == ESRCH) continue;
+            // Never combine paths from one incarnation with another PID owner.
+            if (before.start_ticks != p.start_ticks) {
+                p.command.clear();
+                p.executable.clear();
+                p.cwd.clear();
+                p.command_denied = p.executable_denied = p.cwd_denied = false;
+            }
+        }
         if (p.state == "R") ++result.stats.running_tasks;
         result.processes.push_back(std::move(p));
     }
@@ -510,11 +543,27 @@ static const char *action_name(int signal) {
 void SystemMonitorWindow::update_selection() {
     auto *p = selection();
     bool ready = p && !operation_.signal && !scan_failed_;
+    const auto *node = p ? &snapshot_.families[filtered_processes_[processes_->selected()]] : nullptr;
+    bool tree = view_->selected() == 1;
+    parent_->set_enabled(tree && node && node->parent != SIZE_MAX && !dialog_->is_visible());
+    branch_->set_enabled(tree && node && node->descendants && search_->text().empty() && !dialog_->is_visible());
+    branch_->set_text(node && node->descendants && !node->collapsed ? "Collapse" : "Expand");
     stop_->set_enabled(ready && allowed(*p, SIGSTOP));
     resume_->set_enabled(ready && allowed(*p, SIGCONT));
     terminate_->set_enabled(ready && allowed(*p, SIGTERM));
     force_->set_enabled(ready && allowed(*p, SIGKILL));
     update();
+}
+
+void SystemMonitorWindow::select_parent() {
+    if (!view_->selected() || dialog_->is_visible() || !selection()) return;
+    size_t id = filtered_processes_[processes_->selected()];
+    size_t parent = snapshot_.families[id].parent;
+    if (parent == SIZE_MAX) return;
+    auto row = std::find(filtered_processes_.begin(), filtered_processes_.end(), parent);
+    if (row == filtered_processes_.end()) return;
+    processes_->set_selected(row - filtered_processes_.begin(), true);
+    processes_->set_focus();
 }
 
 void SystemMonitorWindow::navigate_tree(int direction) {
@@ -526,9 +575,8 @@ void SystemMonitorWindow::navigate_tree(int direction) {
         (direction == 0 || (direction > 0) == node.collapsed)) {
         node.collapsed = !node.collapsed;
         update_filter();
-    } else if (direction < 0 && node.parent != SIZE_MAX) {
-        auto parent = std::find(filtered_processes_.begin(), filtered_processes_.end(), node.parent);
-        if (parent != filtered_processes_.end()) processes_->set_selected(parent - filtered_processes_.begin(), true);
+    } else if (direction < 0) {
+        select_parent();
     } else if (direction > 0 && row + 1 < filtered_processes_.size() &&
                snapshot_.families[filtered_processes_[row + 1]].parent == filtered_processes_[row]) {
         processes_->set_selected(row + 1, true);
@@ -547,7 +595,8 @@ void SystemMonitorWindow::update_filter() {
     const bool tree = view_->selected() == 1;
     const auto &items = snapshot_.processes;
     auto &families = snapshot_.families;
-    std::vector<bool> visible(items.size());
+    enum Visibility { Hidden, Ancestor, Match };
+    std::vector<Visibility> visible(items.size(), Hidden);
     auto query = search_->text();
     auto lower = [](unsigned char ch) { return static_cast<char>(tolower(ch)); };
     std::transform(query.begin(), query.end(), query.begin(), lower);
@@ -568,7 +617,7 @@ void SystemMonitorWindow::update_filter() {
             if (name.find(query) == std::string::npos && std::to_string(p.pid).find(query) == std::string::npos)
                 continue;
         }
-        visible[i] = true;
+        visible[i] = Match;
         if (!tree) filtered_processes_.push_back(i);
     }
     if (!found && selected_pid_) {
@@ -596,7 +645,7 @@ void SystemMonitorWindow::update_filter() {
             const auto &order = snapshot_.parent_first;
             for (auto it = order.rbegin(); it != order.rend(); ++it) {
                 size_t parent = families[*it].parent;
-                if (visible[*it] && parent != SIZE_MAX) visible[parent] = true;
+                if (visible[*it] && parent != SIZE_MAX && !visible[parent]) visible[parent] = Ancestor;
             }
         }
         // Depth-first projection: sort only siblings, keeping each family together.
@@ -630,6 +679,7 @@ void SystemMonitorWindow::update_filter() {
             else if (query.empty()) prefix += node.collapsed ? "[+]  " : "[-]  ";
             else prefix += "›  ";
             title = prefix + title;
+            if (!query.empty()) title += visible[id] == Match ? "   ·   Match" : "   ·   Ancestor";
             if (node.descendants) title += "   ·   " + std::to_string(node.descendants) + " descendants";
             if (node.parent == SIZE_MAX && p->ppid > 0) title += "   ·   Parent unavailable";
         }
@@ -756,6 +806,14 @@ void SystemMonitorWindow::on_resize(ResizeEvent &event) {
                              action_y + (i / columns) * (row + gap), action_width, row});
         ++i;
     }
+    int navigation_width = (action_x - pad - 2 * gap) / 2;
+    for (auto &control : {parent_, branch_}) {
+        control->set_visible(navigation_width >= ui_px(90));
+        if (control->is_visible()) {
+            int w = std::min(navigation_width, ui_px(116));
+            control->set_bounds({pad + (control == parent_ ? 0 : w + gap), action_y, w, row});
+        }
+    }
     int panel = std::clamp(action_y - y - row - 3 * gap, 0, ui_px(128));
     details_ = {pad, action_y - gap - panel, available, panel};
     processes_->set_bounds({pad, y, available, std::max(1, details_.y - y - gap)});
@@ -817,29 +875,39 @@ void SystemMonitorWindow::on_paint(Painter &painter) {
         painter.draw_rounded_rect(details_, theme.corner_radius_card(), theme.surface_border());
         painter.push_clip(details_);
         Rect line{details_.x + gap, details_.y + gap, details_.width - 2 * gap, ui_px(22)};
-        if (auto *p = selection()) {
+        if (scan_failed_) {
+            painter.draw_text(details_, "Process details unavailable. Retrying…", text,
+                              theme.text_secondary(), TextAlignment::Center);
+        } else if (auto *p = selection()) {
+            const auto &family = snapshot_.families[filtered_processes_[processes_->selected()]];
+            auto parent = p->ppid < 0 ? "—" : std::to_string(p->ppid);
+            if (family.parent != SIZE_MAX) {
+                const auto &name = snapshot_.processes[family.parent].name;
+                if (!name.empty()) parent += " (" + name + ")";
+            } else if (p->ppid > 0) parent += " (unavailable)";
             auto summary = (p->name.empty() ? "Unavailable" : p->name) + "   ·   PID " + std::to_string(p->pid) +
-                "   ·   Parent " + (p->ppid < 0 ? "—" : std::to_string(p->ppid)) +
+                "   ·   Parent " + parent +
                 "   ·   UID " + (p->uid.empty() ? "—" : p->uid) + "   ·   State " + p->state;
             painter.draw_text(line, summary, text, theme.text_primary());
-            const auto &family = snapshot_.families[filtered_processes_[processes_->selected()]];
             auto usage = [&](double cpu, size_t kb) {
                 return "CPU " + format_cpu(cpu) + "  ·  " + (kb == SIZE_MAX ? "—" : format_kb(kb));
             };
             line.y += line.height;
             painter.draw_text(line, "Family (self + " + std::to_string(family.descendants) + "):  " +
                               usage(family.cpu, family.memory_kb) + "      |      Process:  " +
-                              usage(p->cpu_percent, p->mem_kb), caption, theme.text_primary());
-            auto field = [&](const char *label, const std::string &value) {
+                              usage(p->cpu_percent, p->mem_kb) + "  ·  Threads " +
+                              (p->threads < 0 ? "—" : std::to_string(p->threads)), caption, theme.text_primary());
+            auto field = [&](const char *label, const std::string &value, bool denied) {
                 line.y += line.height;
                 painter.draw_text(line, label, caption, theme.text_secondary());
                 Rect content{line.x + ui_px(112), line.y, line.width - ui_px(112), line.height};
-                painter.draw_text(content, !p->details_loaded ? "Loading…" : value.empty() ? "Unavailable" : value,
+                painter.draw_text(content, !p->details_loaded ? "Loading…" : denied ? "Permission denied" :
+                                  value.empty() ? "Unavailable" : value,
                                   caption, theme.text_primary());
             };
-            field("Command", p->command);
-            field("Executable", p->executable);
-            field("Working directory", p->cwd);
+            field("Command", p->command, p->command_denied);
+            field("Executable", p->executable, p->executable_denied);
+            field("Working directory", p->cwd, p->cwd_denied);
         } else {
             painter.draw_text(details_, selected_pid_ ? "Selected process hidden by filter" :
                               "Select a process to see details", text, theme.text_secondary(), TextAlignment::Center);
