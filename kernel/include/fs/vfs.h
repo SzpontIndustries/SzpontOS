@@ -224,6 +224,8 @@ typedef struct vfs_path {
     vfs_entry_t entry;
     char path[256];
 } vfs_path_t;
+#define VFS_PATH_CAPACITY sizeof(((vfs_path_t *)0)->path)
+#define VFS_NAME_CAPACITY sizeof(((vfs_entry_t *)0)->name)
 enum {
     VFS_FOLLOW = 1,
     VFS_CREATE = 2,
@@ -255,7 +257,7 @@ int vfs_link(const char *oldpath, const char *newpath);
 ssize_t vfs_readlink(const char *path, char *buf, size_t bufsiz);
 int vfs_access(const char *path, int mode);
 int vfs_check_permission(vfs_node_t *node, int mask);
-void vfs_normalize_path(const char *src, char *dst, size_t dst_size);
+int vfs_normalize_path(const char *src, char *dst, size_t dst_size);
 int vfs_resolve_path(const char *src, char *dst, size_t dst_size);
 size_t vfs_get_mount_list(vfs_mount_info_t *buf, size_t max_count);
 uint32_t vfs_device_id(const vfs_node_t *node);

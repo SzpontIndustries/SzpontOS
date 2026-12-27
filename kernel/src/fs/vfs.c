@@ -89,9 +89,9 @@ int vfs_mount(const char *path, vfs_node_t *node) {
 }
 
 int vfs_mount_fs(const char *path, vfs_node_t *node, const char *source, const char *type, uint32_t flags) {
-    if (!path || *path != '/' || !node || !source || !type ||
-        strlen(path) >= sizeof(g_mounts[0].info.path) || strlen(source) >= sizeof(g_mounts[0].info.name) ||
-        strlen(type) >= sizeof(g_mounts[0].info.type)) return -22;
+    if (!path || *path != '/' || !node || !source || !type) return -22;
+    if (strlen(path) >= sizeof(g_mounts[0].info.path) || strlen(source) >= sizeof(g_mounts[0].info.name) ||
+        strlen(type) >= sizeof(g_mounts[0].info.type)) return -36;
 
     /* Auto-create mount point directory in parent filesystem if not existing */
     if (g_vfs_root && g_vfs_root->ops && g_vfs_root->ops->mkdir) {
@@ -214,14 +214,16 @@ int vfs_mount_device(const char *source, const char *target, const char *type, u
     if (staged && (flags != (VFS_MOUNT_RO | SZPONT_MS_BOOT_STAGE) || !process_boot_isolated(proc))) return -16;
     if (flags & ~(VFS_MOUNT_RO | SZPONT_MS_OWNER_ONLY | SZPONT_MS_BOOT_STAGE) || !*target ||
         ((flags & SZPONT_MS_OWNER_ONLY) && !proc)) return -22;
-    char path[256];
-    vfs_resolve_path(target, path, sizeof(path));
+    vfs_path_t resolved;
+    int error = vfs_walk_at(NULL, target, 0, &resolved);
+    if (error) return error;
+    const char *path = resolved.path;
     if (strlen(path) >= sizeof(g_mounts[0].info.path)) return -36;
-    vfs_node_t *dir = vfs_lookup_nofollow(path);
-    if (!dir) return -2;
-    if (dir->flags != VFS_TYPE_DIRECTORY) return -20;
-    vfs_node_t *device = vfs_lookup(source);
-    if (!device) return -2;
+    if (resolved.node->flags != VFS_TYPE_DIRECTORY) return -20;
+    vfs_path_t device_path;
+    error = vfs_walk_at(NULL, source, VFS_FOLLOW, &device_path);
+    if (error) return error;
+    vfs_node_t *device = device_path.node;
     if (device->flags != VFS_TYPE_BLOCKDEVICE) return -15;
     block_device_t *dev = block_device_get(device->name);
     if (!dev || dev != device->device_data) return -15;
@@ -279,9 +281,10 @@ int vfs_mount_device(const char *source, const char *target, const char *type, u
 }
 
 int vfs_unmount(const char *target) {
-    char path[256];
+    char path[sizeof(g_mounts[0].info.path)];
     if (!*target) return -22;
-    vfs_resolve_path(target, path, sizeof(path));
+    int error = vfs_resolve_path(target, path, sizeof(path));
+    if (error) return error;
     if (!strcmp(path, "/")) return -16;
     size_t len = strlen(path);
     vfs_mount_t *slot = NULL;
@@ -327,12 +330,15 @@ static bool path_below(const char *path, const char *parent) {
 int vfs_move_mount(const char *source, const char *target) {
     process_t *proc = sched_get_current_process();
     if (!process_boot_isolated(proc)) return -16;
-    char from[256], to[256];
-    vfs_resolve_path(source, from, sizeof(from));
-    vfs_resolve_path(target, to, sizeof(to));
+    char from[sizeof(g_mounts[0].info.path)];
+    vfs_path_t dest;
+    int error = vfs_resolve_path(source, from, sizeof(from));
+    if (!error) error = vfs_walk_at(NULL, target, VFS_FOLLOW, &dest);
+    if (error) return error;
+    const char *to = dest.path;
+    if (strlen(to) >= sizeof(from)) return -36;
     if (!strcmp(from, "/") || !strcmp(to, "/") || path_below(to, from)) return -22;
-    vfs_node_t *dir = vfs_lookup(to);
-    if (!dir || dir->flags != VFS_TYPE_DIRECTORY) return -20;
+    if (dest.node->flags != VFS_TYPE_DIRECTORY) return -20;
     vfs_release_lookups(sched_get_current_thread());
     spinlock_acquire(&g_vfs_lock);
     vfs_mount_t *moving = NULL;
@@ -354,7 +360,7 @@ int vfs_move_mount(const char *source, const char *target) {
     for (size_t i = 0; i < MAX_MOUNTS; ++i) {
         vfs_mount_t *m = &g_mounts[i];
         if (!m->node || (m != moving && !path_below(m->info.path, from))) continue;
-        char path[128];
+        char path[sizeof(m->info.path)];
         ksnprintf(path, sizeof(path), "%s%s", to, m->info.path + strlen(from));
         strcpy(m->info.path, path);
     }
@@ -366,18 +372,21 @@ int vfs_move_mount(const char *source, const char *target) {
 int vfs_pivot_root(const char *new_root, const char *put_old) {
     process_t *proc = sched_get_current_process();
     if (!process_boot_isolated(proc)) return -16;
-    char root_path[256], old_path[256];
-    vfs_resolve_path(new_root, root_path, sizeof(root_path));
-    vfs_resolve_path(put_old, old_path, sizeof(old_path));
+    vfs_path_t root, previous;
+    int error = vfs_walk_at(NULL, new_root, VFS_FOLLOW, &root);
+    if (!error) error = vfs_walk_at(NULL, put_old, VFS_FOLLOW, &previous);
+    if (error) return error;
+    const char *root_path = root.path, *old_path = previous.path;
     if (!strcmp(root_path, "/") || !path_below(old_path, root_path)) return -22;
-    vfs_node_t *new = vfs_lookup(root_path), *old = vfs_lookup(old_path);
+    if (strlen(root_path) >= sizeof(g_mounts[0].info.path) ||
+        strlen(old_path) - strlen(root_path) >= sizeof(g_mounts[0].info.path)) return -36;
+    vfs_node_t *new = root.node, *old = previous.node;
     if (!new || !old || old->flags != VFS_TYPE_DIRECTORY || old->mount != new->mount) return -20;
     vfs_release_lookups(sched_get_current_thread());
     spinlock_acquire(&g_vfs_lock);
     vfs_mount_t *current = g_vfs_root->mount, *next = new->mount;
     const char *old_name = old_path + strlen(root_path);
-    if (new != next->node || strcmp(next->info.path, root_path) || current == next ||
-        strlen(old_name) >= sizeof(current->info.path)) {
+    if (new != next->node || strcmp(next->info.path, root_path) || current == next) {
         spinlock_release(&g_vfs_lock);
         return -22;
     }
@@ -418,8 +427,9 @@ int vfs_pivot_root(const char *new_root, const char *put_old) {
 
 int vfs_remount(const char *target, bool readonly) {
     if (!readonly && !process_boot_isolated(sched_get_current_process())) return -16;
-    char path[256];
-    vfs_resolve_path(target, path, sizeof(path));
+    char path[sizeof(g_mounts[0].info.path)];
+    int error = vfs_resolve_path(target, path, sizeof(path));
+    if (error) return error;
     spinlock_acquire(&g_vfs_lock);
     vfs_mount_t *mount = NULL;
     for (size_t i = 0; i < MAX_MOUNTS; ++i)
@@ -545,7 +555,10 @@ int vfs_statfs(vfs_node_t *node, struct statfs *stats) {
     stats->f_frsize = stats->f_bsize = PAGE_SIZE;
     if (root->ops && root->ops->statfs) {
         int rc = root->ops->statfs(root, stats);
-        if (!rc) stats->f_flags |= mount->info.flags & SZPONT_MS_OWNER_ONLY;
+        if (!rc) {
+            stats->f_flags |= mount->info.flags & SZPONT_MS_OWNER_ONLY;
+            if (stats->f_namelen >= VFS_NAME_CAPACITY) stats->f_namelen = VFS_NAME_CAPACITY - 1;
+        }
         return rc;
     }
     if (!strcmp(type, "devfs")) stats->f_type = 0x1373;
@@ -559,78 +572,60 @@ int vfs_statfs(vfs_node_t *node, struct statfs *stats) {
     return 0;
 }
 
-void vfs_normalize_path(const char *src, char *dst, size_t dst_size) {
-    if (!src || !dst || dst_size == 0)
-        return;
+/* Check byte counts before consuming any components, even those later
+ * cancelled by '..'. Capacity includes the terminating NUL. */
+static int check_path(const char *path, size_t prefix) {
+    size_t length = strnlen(path, VFS_PATH_CAPACITY);
+    if (prefix + length >= VFS_PATH_CAPACITY) return -36;
+    size_t component = 0;
+    for (size_t i = 0; i < length; ++i) {
+        if (path[i] == '/') component = 0;
+        else if (++component >= VFS_NAME_CAPACITY) return -36;
+    }
+    return 0;
+}
 
-    char temp[512];
-    strncpy(temp, src, sizeof(temp) - 1);
-    temp[sizeof(temp) - 1] = '\0';
-
-    char *tokens[64];
-    int token_count = 0;
-
-    char *p = temp;
-    while (*p == '/')
-        p++;
-
-    while (*p) {
-        char *slash = strchr(p, '/');
-        if (slash)
-            *slash = '\0';
-
-        if (strcmp(p, ".") == 0 || *p == '\0') {
-            /* ignore current dir reference */
-        } else if (strcmp(p, "..") == 0) {
-            if (token_count > 0) {
-                token_count--;
-            }
-        } else {
-            if (token_count < 64) {
-                tokens[token_count++] = p;
-            }
+int vfs_normalize_path(const char *src, char *dst, size_t dst_size) {
+    if (!src || !dst) return -22;
+    int rc = check_path(src, *src != '/');
+    if (rc) return rc;
+    char result[VFS_PATH_CAPACITY] = "/";
+    size_t used = 1;
+    while (*src) {
+        while (*src == '/') ++src;
+        const char *start = src;
+        while (*src && *src != '/') ++src;
+        size_t len = src - start;
+        if (!len || (len == 1 && start[0] == '.')) continue;
+        if (len == 2 && !strncmp(start, "..", 2)) {
+            while (used > 1 && result[used - 1] != '/') --used;
+            if (used > 1) --used;
+            continue;
         }
-
-        if (slash)
-            p = slash + 1;
-        else
-            break;
+        if (used > 1) result[used++] = '/';
+        memcpy(result + used, start, len);
+        used += len;
     }
-
-    if (token_count == 0) {
-        strncpy(dst, "/", dst_size - 1);
-        dst[dst_size - 1] = '\0';
-        return;
-    }
-
-    dst[0] = '\0';
-    for (int i = 0; i < token_count; i++) {
-        size_t cur_len = strlen(dst);
-        ksnprintf(dst + cur_len, dst_size - cur_len, "/%s", tokens[i]);
-    }
+    if (used >= dst_size) return -36;
+    result[used] = 0;
+    memcpy(dst, result, used + 1);
+    return 0;
 }
 
 int vfs_resolve_path(const char *src, char *dst, size_t dst_size) {
-    if (!src || !dst || dst_size == 0)
-        return -1;
-
-    char combined[512];
+    if (!src || !dst) return -22;
+    if (!*src) return -2;
+    if (*src == '/') return vfs_normalize_path(src, dst, dst_size);
     process_t *proc = sched_get_current_process();
-
-    if (src[0] == '/') {
-        strncpy(combined, src, sizeof(combined) - 1);
-    } else {
-        const char *cwd = (proc && proc->cwd[0]) ? proc->cwd : "/";
-        if (strcmp(cwd, "/") == 0) {
-            ksnprintf(combined, sizeof(combined), "/%s", src);
-        } else {
-            ksnprintf(combined, sizeof(combined), "%s/%s", cwd, src);
-        }
-    }
-    combined[sizeof(combined) - 1] = '\0';
-
-    vfs_normalize_path(combined, dst, dst_size);
-    return 0;
+    const char *cwd = proc && *proc->cwd ? proc->cwd : "/";
+    char combined[VFS_PATH_CAPACITY];
+    size_t len = strnlen(cwd, sizeof(combined));
+    size_t offset = len + (len > 1);
+    if (check_path(src, offset)) return -36;
+    memcpy(combined, cwd, len);
+    if (len > 1) combined[len] = '/';
+    strcpy(combined + offset, src);
+    return vfs_normalize_path(combined, dst, dst_size);
 }
 
 static void pin_mount_locked(vfs_node_t *current) {
@@ -643,149 +638,25 @@ static void pin_mount_locked(vfs_node_t *current) {
     }
 }
 
-static vfs_node_t *vfs_lookup_internal(const char *path, bool follow_symlinks, int depth, int *error,
-                                       vfs_entry_t *entry) {
-    if (!path || !g_vfs_root || depth > 16)
-        return NULL;
-
-    char norm_path[256];
-    vfs_resolve_path(path, norm_path, sizeof(norm_path));
-    /* Check mount point prefix matching */
-    vfs_node_t *current = g_vfs_root;
-    const char *subpath = norm_path;
-    char parent_dir[256] = "/";
-
-    size_t longest = 1;
-    spinlock_acquire(&g_vfs_lock);
-    for (size_t i = 0; i < MAX_MOUNTS; i++) {
-        const char *prefix = g_mounts[i].info.path;
-        size_t mlen = strlen(prefix);
-        if (mlen <= longest || strncmp(norm_path, prefix, mlen) ||
-            (norm_path[mlen] && norm_path[mlen] != '/')) continue;
-        if (g_mounts[i].changing || !mount_access(&g_mounts[i], sched_get_current_process())) {
-            spinlock_release(&g_vfs_lock);
-            return NULL;
-        }
-        current = g_mounts[i].node;
-        strcpy(parent_dir, prefix);
-        longest = mlen;
-    }
-    pin_mount_locked(current);
-    spinlock_release(&g_vfs_lock);
-    subpath = norm_path + longest;
-    if (*subpath == '/') subpath++;
-    if (!*subpath) return current;
-    vfs_mount_t *mount = current->mount;
-
-    /* Tokenize path and traverse down */
-    char temp[256];
-    strncpy(temp, subpath, sizeof(temp) - 1);
-    temp[sizeof(temp) - 1] = '\0';
-
-    char *token = temp;
-    while (*token == '/')
-        token++;
-
-    char *next_slash;
-    while (token && *token) {
-        next_slash = strchr(token, '/');
-        if (next_slash) {
-            *next_slash = '\0';
-        }
-
-        if (strcmp(token, ".") == 0) {
-            /* Current directory */
-        } else if (strcmp(token, "..") == 0) {
-            /* Handled in normalization */
-        } else {
-            /* A readable leaf must not bypass a private ancestor. */
-            if (!current->ops || !current->ops->finddir || vfs_check_permission(current, VFS_EXEC)) {
-                return NULL;
-            }
-            vfs_node_t *next = error && current->ops->finddir_checked ?
-                current->ops->finddir_checked(current, token, error) : current->ops->finddir(current, token);
-            if (!next) {
-                return NULL;
-            }
-            if (next->ptr) {
-                next = next->ptr;
-            }
-            __atomic_store_n(&next->mount, mount, __ATOMIC_RELEASE);
-
-            /* Handle symlinks */
-            if (next->flags == VFS_TYPE_SYMLINK) {
-                bool is_last = (next_slash == NULL || *(next_slash + 1) == '\0');
-                if (follow_symlinks || !is_last) {
-                    char target[256] = {0};
-                    if (next->ops && next->ops->readlink) {
-                        next->ops->readlink(next, target, sizeof(target) - 1);
-                    } else if (next->device_data) {
-                        strncpy(target, (const char *)next->device_data, sizeof(target) - 1);
-                    }
-
-                    if (target[0]) {
-                        char full_target[512];
-                        if (target[0] == '/') {
-                            strncpy(full_target, target, sizeof(full_target) - 1);
-                        } else {
-                            /* Resolve relative to parent directory */
-                            if (strcmp(parent_dir, "/") == 0) {
-                                ksnprintf(full_target, sizeof(full_target), "/%s", target);
-                            } else {
-                                ksnprintf(full_target, sizeof(full_target), "%s/%s", parent_dir, target);
-                            }
-                        }
-                        full_target[sizeof(full_target) - 1] = '\0';
-
-                        if (!is_last && next_slash) {
-                            size_t tlen = strlen(full_target);
-                            ksnprintf(full_target + tlen, sizeof(full_target) - tlen, "/%s", next_slash + 1);
-                        }
-
-                        return vfs_lookup_internal(full_target, follow_symlinks, depth + 1, error, entry);
-                    }
-                }
-            }
-
-            if (entry && !next_slash && strlen(token) < sizeof(entry->name)) {
-                entry->parent = current;
-                strcpy(entry->name, token);
-            }
-            current = next;
-            if (strcmp(parent_dir, "/") == 0) {
-                ksnprintf(parent_dir, sizeof(parent_dir), "/%s", token);
-            } else {
-                size_t used = strlen(parent_dir);
-                ksnprintf(parent_dir + used, sizeof(parent_dir) - used, "/%s", token);
-            }
-        }
-
-        if (next_slash) {
-            token = next_slash + 1;
-        } else {
-            break;
-        }
-    }
-
-    return current;
-}
-
 vfs_node_t *vfs_lookup_entry(const char *path, bool follow, vfs_entry_t *entry) {
-    *entry = (vfs_entry_t){0};
-    return vfs_lookup_internal(path, follow, 0, NULL, entry);
+    vfs_path_t result;
+    int rc = vfs_walk_at(NULL, path, follow ? VFS_FOLLOW : 0, &result);
+    if (entry) *entry = rc ? (vfs_entry_t){0} : result.entry;
+    return rc ? NULL : result.node;
 }
 
 vfs_node_t *vfs_lookup(const char *path) {
-    return vfs_lookup_internal(path, true, 0, NULL, NULL);
+    return vfs_lookup_entry(path, true, NULL);
 }
 
 vfs_node_t *vfs_lookup_nofollow(const char *path) {
-    return vfs_lookup_internal(path, false, 0, NULL, NULL);
+    return vfs_lookup_entry(path, false, NULL);
 }
 
 vfs_node_t *vfs_lookup_nofollow_checked(const char *path, int *error) {
-    *error = -2;
-    return vfs_lookup_internal(path, false, 0, error, NULL);
+    vfs_path_t result;
+    *error = vfs_walk_at(NULL, path, 0, &result);
+    return *error ? NULL : result.node;
 }
 
 static int check_permission(vfs_node_t *node, int mask, bool real_ids) {
@@ -890,10 +761,13 @@ int vfs_walk_at(file_descriptor_t *base, const char *path, unsigned flags, vfs_p
     char pending[sizeof(out->path)];
     for (int phase = prefix ? 0 : 1; phase <= 1; ++phase) {
         const char *part = phase ? path : prefix;
+        size_t base_len = phase ? strlen(out->path) : 0;
         size_t length = strnlen(part, sizeof(pending));
         if (length == sizeof(pending)) return -36;
         memcpy(pending, part, length);
         pending[length] = 0;
+        if (check_path(pending, base_len + (base_len > 1))) return -36;
+        if (!phase && check_path(path, length + (length > 1))) return -36;
         if (!phase && pending[0] != '/') return -11;
         char *p = pending;
         unsigned opts = phase ? flags : VFS_FOLLOW | (flags & VFS_REAL_IDS);
@@ -958,6 +832,8 @@ int vfs_walk_at(file_descriptor_t *base, const char *path, unsigned flags, vfs_p
                 memmove(pending + n + slash, p, rest + 1);
                 memcpy(pending, target, n);
                 if (slash) pending[n] = '/';
+                size_t prefix_bytes = pending[0] == '/' ? 0 : used + (used > 1);
+                if (check_path(pending, prefix_bytes)) return -36;
                 p = pending;
                 out->path[used] = 0;
                 continue;
@@ -978,54 +854,14 @@ int vfs_walk_at(file_descriptor_t *base, const char *path, unsigned flags, vfs_p
     return 0;
 }
 
-static int vfs_split_parent(const char *path, char *parent_out, size_t parent_sz, char *name_out, size_t name_sz) {
-    if (!path || !parent_out || !name_out)
-        return -1;
-
-    char resolved[256];
-    if (vfs_resolve_path(path, resolved, sizeof(resolved)) != 0)
-        return -1;
-
-    /* Strip trailing slashes */
-    size_t plen = strlen(resolved);
-    while (plen > 1 && resolved[plen - 1] == '/') {
-        resolved[--plen] = '\0';
-    }
-
-    char *last_slash = strrchr(resolved, '/');
-    if (!last_slash) {
-        strncpy(name_out, resolved, name_sz - 1);
-        name_out[name_sz - 1] = '\0';
-        strncpy(parent_out, "/", parent_sz - 1);
-        parent_out[parent_sz - 1] = '\0';
-    } else if (last_slash == resolved) {
-        strncpy(name_out, last_slash + 1, name_sz - 1);
-        name_out[name_sz - 1] = '\0';
-        strncpy(parent_out, "/", parent_sz - 1);
-        parent_out[parent_sz - 1] = '\0';
-    } else {
-        strncpy(name_out, last_slash + 1, name_sz - 1);
-        name_out[name_sz - 1] = '\0';
-        *last_slash = '\0';
-        strncpy(parent_out, resolved, parent_sz - 1);
-        parent_out[parent_sz - 1] = '\0';
-    }
-
-    return 0;
-}
-
 int vfs_chmod(const char *path, mode_t mode) {
     if (!path)
         return -22;
 
-    char full_path[256];
-    if (vfs_resolve_path(path, full_path, sizeof(full_path)) != 0)
-        return -2;
-
-    vfs_entry_t entry;
-    vfs_node_t *node = vfs_lookup_entry(full_path, true, &entry);
-    if (!node)
-        return -2;
+    vfs_path_t resolved;
+    int error = vfs_walk_at(NULL, path, VFS_FOLLOW, &resolved);
+    if (error) return error;
+    vfs_node_t *node = resolved.node;
 
     process_t *curr = sched_get_current_process();
     if (curr && curr->euid != 0 && curr->euid != node->uid) {
@@ -1033,7 +869,7 @@ int vfs_chmod(const char *path, mode_t mode) {
     }
 
     int rc = vfs_chmod_node(node, mode);
-    if (!rc) inotify_change(node, &entry, IN_ATTRIB);
+    if (!rc) inotify_change(node, &resolved.entry, IN_ATTRIB);
     return rc;
 }
 
@@ -1050,14 +886,10 @@ int vfs_chown(const char *path, uid_t uid, gid_t gid) {
     if (!path)
         return -22;
 
-    char full_path[256];
-    if (vfs_resolve_path(path, full_path, sizeof(full_path)) != 0)
-        return -2;
-
-    vfs_entry_t entry;
-    vfs_node_t *node = vfs_lookup_entry(full_path, true, &entry);
-    if (!node)
-        return -2;
+    vfs_path_t resolved;
+    int error = vfs_walk_at(NULL, path, VFS_FOLLOW, &resolved);
+    if (error) return error;
+    vfs_node_t *node = resolved.node;
 
     process_t *curr = sched_get_current_process();
     if (curr && curr->euid != 0) {
@@ -1065,7 +897,7 @@ int vfs_chown(const char *path, uid_t uid, gid_t gid) {
     }
 
     int rc = vfs_chown_node(node, uid, gid);
-    if (!rc) inotify_change(node, &entry, IN_ATTRIB);
+    if (!rc) inotify_change(node, &resolved.entry, IN_ATTRIB);
     return rc;
 }
 
@@ -1155,14 +987,14 @@ uint64_t vfs_epoch(void) { return __atomic_load_n(&mutation_epoch, __ATOMIC_SEQ_
 void vfs_mutated(void) { __atomic_add_fetch(&mutation_epoch, 1, __ATOMIC_SEQ_CST); }
 
 int vfs_stage(const char *path, const char *target, file_version_t *out) {
-    char parent_path[256], name[128];
-    const char *leaf = strrchr(path, '/');
-    leaf = leaf ? leaf + 1 : path;
-    if (!*leaf || !strcmp(leaf, ".") || !strcmp(leaf, "..")) return -22;
-    if (strlen(leaf) >= sizeof(name)) return -36;
-    if (vfs_split_parent(path, parent_path, sizeof(parent_path), name, sizeof(name))) return -22;
-    vfs_node_t *parent = vfs_lookup(parent_path);
-    if (!parent) return -2;
+    if (!path) return -22;
+    if (target && check_path(target, 0)) return -36;
+    vfs_path_t dest;
+    int error = vfs_walk_at(NULL, path, VFS_CREATE, &dest);
+    if (error) return error;
+    vfs_node_t *parent = dest.entry.parent;
+    const char *name = dest.entry.name;
+    if (!parent) return -22;
     if (parent->flags != VFS_TYPE_DIRECTORY) return -20;
     if (vfs_check_permission(parent, VFS_WRITE | VFS_EXEC)) return -13;
     if (vfs_readonly(parent)) return -30;
@@ -1193,31 +1025,19 @@ int vfs_publish(const char *oldpath, const char *newpath, unsigned flags, const 
     if (!oldpath || (!newpath && !cleanup))
         return -22;
 
-    char full_old[256], full_new[256];
-    if (vfs_resolve_path(oldpath, full_old, sizeof(full_old)) != 0)
-        return -2;
-    if (vfs_resolve_path(cleanup ? oldpath : newpath, full_new, sizeof(full_new)) != 0)
-        return -2;
-
-    char old_parent_path[256], old_name[128];
-    char new_parent_path[256], new_name[128];
-
-    if (guard || (flags & RENAME_NOREPLACE)) {
-        const char *from = strrchr(full_old, '/'), *to = strrchr(full_new, '/');
-        if (!from || !to || !from[1] || !to[1]) return -22;
-        if (strlen(from + 1) >= sizeof(old_name) || strlen(to + 1) >= sizeof(new_name)) return -36;
+    /* Resolve each complete name once, including the leaf in the symlink
+     * expansion budget. Let the backend check existence under its lock. */
+    vfs_path_t from, to;
+    int rc = vfs_walk_at(NULL, oldpath, VFS_CREATE | VFS_REMOVE, &from);
+    if (rc) return rc;
+    if (cleanup) to = from;
+    else {
+        rc = vfs_walk_at(NULL, newpath, VFS_CREATE | VFS_REMOVE, &to);
+        if (rc) return rc;
     }
-
-    if (vfs_split_parent(full_old, old_parent_path, sizeof(old_parent_path), old_name, sizeof(old_name)) != 0)
-        return -2;
-    if (vfs_split_parent(full_new, new_parent_path, sizeof(new_parent_path), new_name, sizeof(new_name)) != 0)
-        return -2;
-
-    vfs_node_t *old_parent = vfs_lookup(old_parent_path);
-    vfs_node_t *new_parent = vfs_lookup(new_parent_path);
-
-    if (!old_parent || !new_parent)
-        return -2;
+    vfs_node_t *old_parent = from.entry.parent, *new_parent = to.entry.parent;
+    const char *old_name = from.entry.name, *new_name = to.entry.name;
+    if (!old_parent || !new_parent) return -16;
     /* The filesystem checks the destination parent under its mutation lock.
      * For guarded siblings that check must also cover the staging name. */
     if (guard && !guard->tree && guard->parent.filesystem && old_parent != new_parent) return -11;
@@ -1235,10 +1055,10 @@ int vfs_publish(const char *oldpath, const char *newpath, unsigned flags, const 
     if (guard && (!old_parent->ops || !old_parent->ops->publish || old_parent->ops != new_parent->ops))
         return -95;
     if (old_parent->ops && old_parent->ops->rename) {
-        vfs_node_t *source = vfs_lookup_nofollow(full_old);
-        vfs_node_t *dest = cleanup ? NULL : vfs_lookup_nofollow(full_new);
+        vfs_node_t *source = from.node;
+        vfs_node_t *dest = cleanup ? NULL : to.node;
         uint32_t type = source && source->flags == VFS_TYPE_DIRECTORY ? IN_ISDIR : 0;
-        bool unchanged = !cleanup && (!strcmp(full_old, full_new) || (source && source == dest));
+        bool unchanged = !cleanup && (!strcmp(from.path, to.path) || (source && source == dest));
         inotify_victim_t victim = inotify_snapshot(cleanup ? source : dest);
         int r = guard ? old_parent->ops->publish(old_parent, old_name, new_parent,
                                                 cleanup ? NULL : new_name, flags, guard)
@@ -1260,14 +1080,10 @@ int vfs_truncate(const char *path, off_t length) {
     if (!path || length < 0)
         return -22;
 
-    char full_path[256];
-    if (vfs_resolve_path(path, full_path, sizeof(full_path)) != 0)
-        return -2;
-
-    vfs_entry_t entry;
-    vfs_node_t *node = vfs_lookup_entry(full_path, true, &entry);
-    if (!node)
-        return -2;
+    vfs_path_t resolved;
+    int error = vfs_walk_at(NULL, path, VFS_FOLLOW, &resolved);
+    if (error) return error;
+    vfs_node_t *node = resolved.node;
     if (node->flags == VFS_TYPE_DIRECTORY)
         return -21; /* EISDIR */
     if (vfs_readonly(node)) return -30;
@@ -1277,7 +1093,7 @@ int vfs_truncate(const char *path, off_t length) {
         return -13;
 
     int rc = vfs_truncate_node(node, length);
-    if (!rc) inotify_change(node, &entry, IN_MODIFY);
+    if (!rc) inotify_change(node, &resolved.entry, IN_MODIFY);
     return rc;
 }
 
@@ -1293,18 +1109,13 @@ int vfs_symlink(const char *target, const char *linkpath) {
     if (!target || !linkpath)
         return -22;
 
-    char full_link[256];
-    if (vfs_resolve_path(linkpath, full_link, sizeof(full_link)) != 0)
-        return -2;
-
-    char parent_path[256];
-    char link_name[128];
-    if (vfs_split_parent(full_link, parent_path, sizeof(parent_path), link_name, sizeof(link_name)) != 0)
-        return -2;
-
-    vfs_node_t *parent = vfs_lookup(parent_path);
-    if (!parent)
-        return -2;
+    if (check_path(target, 0)) return -36;
+    vfs_path_t dest;
+    int error = vfs_walk_at(NULL, linkpath, VFS_CREATE, &dest);
+    if (error) return error;
+    if (dest.node) return -17;
+    vfs_node_t *parent = dest.entry.parent;
+    const char *link_name = dest.entry.name;
     if (parent->flags != VFS_TYPE_DIRECTORY)
         return -20;
 

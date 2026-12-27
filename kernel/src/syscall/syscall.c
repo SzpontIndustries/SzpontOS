@@ -108,14 +108,15 @@ static void release_at(at_path_t *at) {
 /* Hold the description through every return, including both sides of linkat. */
 #define AT_PATH(name) at_path_t name __attribute__((cleanup(release_at))) = {0}
 
+static int copy_path(char *dst, uintptr_t src) {
+    ssize_t len = copy_string_from_user(dst, src, VFS_PATH_CAPACITY);
+    return len < 0 ? (int)len : 0;
+}
+
 static int resolve_at(at_path_t *at, int dirfd, const char *user_path, unsigned flags) {
-    /* copy_string_from_user writes the reserved last byte only on exhaustion,
-     * leaving it untouched on a fault. Allow all 255 bytes plus the NUL. */
-    char name[sizeof(at->path.path) + 1];
-    name[sizeof(name) - 1] = 1;
-    if (!user_path) return -14;
-    if (copy_string_from_user(name, (uintptr_t)user_path, sizeof(name)) < 0)
-        return name[sizeof(name) - 1] ? -14 : -36;
+    char name[VFS_PATH_CAPACITY];
+    int rc = copy_path(name, (uintptr_t)user_path);
+    if (rc) return rc;
     if (*name != '/' && dirfd != AT_FDCWD) {
         at->base = fd_get(sched_get_current_process(), dirfd);
         if (!at->base) return -9;
@@ -192,17 +193,6 @@ static inline bool get_user_buffer(void *dst, const void *src, size_t len) {
         return true;
     }
     return copy_from_user(dst, (uintptr_t)src, len);
-}
-
-static inline bool get_user_string(char *dst, const char *src, size_t max_len) {
-    if (!src || !dst || max_len == 0)
-        return false;
-    if ((uintptr_t)src > USER_ADDR_MAX) {
-        strncpy(dst, src, max_len - 1);
-        dst[max_len - 1] = '\0';
-        return true;
-    }
-    return copy_string_from_user(dst, (uintptr_t)src, max_len) >= 0;
 }
 
 /* Validate all pages, including permissions at every paging level. */
@@ -863,71 +853,35 @@ static int64_t sys_getcwd(char *buf, size_t size) {
     return (int64_t)buf;
 }
 
+static int change_directory(process_t *proc, const vfs_path_t *target) {
+    if (target->node->flags != VFS_TYPE_DIRECTORY) return -20;
+    if (vfs_check_permission(target->node, VFS_EXEC)) return -13;
+    if (strlen(target->path) >= sizeof(proc->cwd)) return -36;
+    vfs_set_cwd_mount(proc, target->node->mount);
+    strcpy(proc->cwd, target->path);
+    return 0;
+}
+
 static int64_t sys_chdir(const char *path) {
     process_t *proc = sched_get_current_process();
-    if (!proc || !path)
-        return -22;
-
-    char kpath[256];
-    if (!get_user_string(kpath, path, sizeof(kpath)))
-        return -14; /* -EFAULT */
-
-    char full_path[256];
-    if (kpath[0] == '/') {
-        strncpy(full_path, kpath, sizeof(full_path) - 1);
-    } else {
-        if (strcmp(proc->cwd, "/") == 0) {
-            ksnprintf(full_path, sizeof(full_path), "/%s", kpath);
-        } else {
-            ksnprintf(full_path, sizeof(full_path), "%s/%s", proc->cwd, kpath);
-        }
-    }
-    full_path[sizeof(full_path) - 1] = '\0';
-
-    vfs_node_t *node = vfs_lookup(full_path);
-    if (!node || node->flags != VFS_TYPE_DIRECTORY)
-        return -1;
-
-    if (vfs_check_permission(node, VFS_EXEC) != 0) {
-        return -1; /* EACCES */
-    }
-
-    char norm_cwd[256];
-    vfs_normalize_path(full_path, norm_cwd, sizeof(norm_cwd));
-    vfs_set_cwd_mount(proc, node->mount);
-    strncpy(proc->cwd, norm_cwd, sizeof(proc->cwd) - 1);
-    proc->cwd[sizeof(proc->cwd) - 1] = '\0';
-    return 0;
+    if (!proc) return -22;
+    AT_PATH(target);
+    int rc = resolve_at(&target, AT_FDCWD, path, VFS_FOLLOW);
+    return rc ? rc : change_directory(proc, &target.path);
 }
 
 static int64_t sys_fchdir(int fd) {
     process_t *proc = sched_get_current_process();
-    if (!proc || fd < 0 || fd >= MAX_FD || !proc->fds[fd] || !proc->fds[fd]->node)
-        return -9; /* -EBADF */
-
-    vfs_node_t *node = proc->fds[fd]->node;
-    if (node->flags != VFS_TYPE_DIRECTORY)
-        return -20; /* -ENOTDIR */
-
-    if (vfs_check_permission(node, VFS_EXEC) != 0)
-        return -13; /* -EACCES */
-
-    char full_path[256];
-    if (proc->fds[fd]->open_path) {
-        strcpy(full_path, proc->fds[fd]->open_path);
-    } else if (node->name[0] == '/') {
-        strncpy(full_path, node->name, sizeof(full_path) - 1);
-    } else {
-        ksnprintf(full_path, sizeof(full_path), "/%s", node->name);
-    }
-    full_path[sizeof(full_path) - 1] = '\0';
-
-    char norm_cwd[256];
-    vfs_normalize_path(full_path, norm_cwd, sizeof(norm_cwd));
-    vfs_set_cwd_mount(proc, node->mount);
-    strncpy(proc->cwd, norm_cwd, sizeof(proc->cwd) - 1);
-    proc->cwd[sizeof(proc->cwd) - 1] = '\0';
-    return 0;
+    AT_PATH(target);
+    target.base = fd_get(proc, fd);
+    if (!target.base || !target.base->node) return -9;
+    if (target.base->node->flags != VFS_TYPE_DIRECTORY) return -20;
+    const char *path = target.base->open_path;
+    if (!path || *path != '/') return -11;
+    int rc = vfs_walk_at(NULL, path, VFS_FOLLOW, &target.path);
+    if (rc) return rc;
+    if (target.path.node != target.base->node) return -11;
+    return change_directory(proc, &target.path);
 }
 
 static int64_t sys_setuid(uid_t uid) {
@@ -1166,11 +1120,9 @@ static int64_t sys_syslog_syscall(int type, char *bufp, int len) {
 }
 
 static int64_t sys_chmod(const char *path, mode_t mode) {
-    if (!path)
-        return -22;
-    char kpath[256];
-    if (!get_user_string(kpath, path, sizeof(kpath)))
-        return -14; /* -EFAULT */
+    char kpath[VFS_PATH_CAPACITY];
+    int rc = copy_path(kpath, (uintptr_t)path);
+    if (rc) return rc;
     return vfs_chmod(kpath, mode);
 }
 
@@ -1239,11 +1191,9 @@ static int64_t sys_fchmod(int fd, mode_t mode) {
 }
 
 static int64_t sys_chown(const char *path, uid_t uid, gid_t gid) {
-    if (!path)
-        return -22;
-    char kpath[256];
-    if (!get_user_string(kpath, path, sizeof(kpath)))
-        return -14; /* -EFAULT */
+    char kpath[VFS_PATH_CAPACITY];
+    int rc = copy_path(kpath, (uintptr_t)path);
+    if (rc) return rc;
     return vfs_chown(kpath, uid, gid);
 }
 
@@ -1258,32 +1208,27 @@ static int64_t sys_fchown(int fd, uid_t uid, gid_t gid) {
 }
 
 static int64_t sys_mkdir(const char *path, mode_t mode) {
-    if (!path)
-        return -22;
-    char kpath[256];
-    if (!get_user_string(kpath, path, sizeof(kpath)))
-        return -14; /* -EFAULT */
+    char kpath[VFS_PATH_CAPACITY];
+    int rc = copy_path(kpath, (uintptr_t)path);
+    if (rc) return rc;
     process_t *proc = sched_get_current_process();
     mode_t actual_mode = (mode ? mode : 0777) & ~(proc ? proc->umask : 0022);
     return vfs_mkdir(kpath, actual_mode);
 }
 
 static int64_t sys_access(const char *path, int mode) {
-    if (!path)
-        return -22;
-    char kpath[256];
-    if (!get_user_string(kpath, path, sizeof(kpath)))
-        return -14; /* -EFAULT */
+    char kpath[VFS_PATH_CAPACITY];
+    int rc = copy_path(kpath, (uintptr_t)path);
+    if (rc) return rc;
     return vfs_access(kpath, mode);
 }
 
 static int64_t sys_rename(const char *oldpath, const char *newpath) {
-    if (!oldpath || !newpath)
-        return -22;
-    char kold[256];
-    char knew[256];
-    if (!get_user_string(kold, oldpath, sizeof(kold)) || !get_user_string(knew, newpath, sizeof(knew)))
-        return -14; /* -EFAULT */
+    char kold[VFS_PATH_CAPACITY];
+    char knew[VFS_PATH_CAPACITY];
+    int rc = copy_path(kold, (uintptr_t)oldpath);
+    if (!rc) rc = copy_path(knew, (uintptr_t)newpath);
+    if (rc) return rc;
     return vfs_rename(kold, knew, 0);
 }
 
@@ -1302,9 +1247,10 @@ static int64_t sys_fversion(int fd, uintptr_t out) {
 
 static int64_t sys_tree_op(unsigned op, uintptr_t path, uintptr_t to, uintptr_t data, uint64_t epoch) {
     if (!op) return vfs_epoch();
-    char name[256], target[256];
-    if (copy_string_from_user(name, path, sizeof(name)) < 0 ||
-        (to && copy_string_from_user(target, to, sizeof(target)) < 0)) return -14;
+    char name[VFS_PATH_CAPACITY], target[VFS_PATH_CAPACITY];
+    int rc = copy_path(name, path);
+    if (!rc && to) rc = copy_path(target, to);
+    if (rc) return rc;
     if (op == 4) {
         file_version_t versions[3];
         if (!copy_from_user(versions, data, sizeof(versions))) return -14;
@@ -1322,7 +1268,6 @@ static int64_t sys_tree_op(unsigned op, uintptr_t path, uintptr_t to, uintptr_t 
         return vfs_publish(name, to ? target : NULL, to ? RENAME_NOREPLACE : 0, &guard);
     }
     file_version_t version;
-    int rc;
     if (op == 1) {
         vfs_node_t *node = vfs_lookup_nofollow_checked(name, &rc);
         if (!node) return rc ? rc : -2;
@@ -1340,39 +1285,39 @@ static int64_t sys_publish_file(uintptr_t from, uintptr_t to, unsigned flags,
                                 uintptr_t source, uintptr_t destination) {
     if ((flags & ~RENAME_NOREPLACE) || (!to && flags) || (!!destination != (to && !flags)))
         return -22;
-    char oldpath[256], newpath[256];
+    char oldpath[VFS_PATH_CAPACITY], newpath[VFS_PATH_CAPACITY];
     publish_guard_t guard = {0};
-    if (copy_string_from_user(oldpath, from, sizeof(oldpath)) < 0 ||
-        (to && copy_string_from_user(newpath, to, sizeof(newpath)) < 0) ||
-        !copy_from_user(&guard.source, source, sizeof(guard.source)) ||
+    int rc = copy_path(oldpath, from);
+    if (!rc && to) rc = copy_path(newpath, to);
+    if (rc) return rc;
+    if (!copy_from_user(&guard.source, source, sizeof(guard.source)) ||
         (destination && !copy_from_user(&guard.destination, destination, sizeof(guard.destination))))
         return -14;
     return vfs_publish(oldpath, to ? newpath : NULL, flags, &guard);
 }
 
 static int64_t sys_renameat2(const char *oldpath, const char *newpath, unsigned flags) {
-    if (!oldpath || !newpath || (flags & ~RENAME_NOREPLACE)) return -22;
-    char kold[256], knew[256];
-    if (!get_user_string(kold, oldpath, sizeof(kold)) || !get_user_string(knew, newpath, sizeof(knew)))
-        return -14;
+    if (flags & ~RENAME_NOREPLACE) return -22;
+    char kold[VFS_PATH_CAPACITY], knew[VFS_PATH_CAPACITY];
+    int rc = copy_path(kold, (uintptr_t)oldpath);
+    if (!rc) rc = copy_path(knew, (uintptr_t)newpath);
+    if (rc) return rc;
     return vfs_rename(kold, knew, flags);
 }
 
 static int64_t sys_rmdir(const char *path) {
-    if (!path)
-        return -22;
-    char kpath[256];
-    if (!get_user_string(kpath, path, sizeof(kpath)))
-        return -14; /* -EFAULT */
+    char kpath[VFS_PATH_CAPACITY];
+    int rc = copy_path(kpath, (uintptr_t)path);
+    if (rc) return rc;
     return vfs_rmdir(kpath);
 }
 
 static int64_t sys_truncate(const char *path, off_t length) {
-    if (!path || length < 0)
+    if (length < 0)
         return -22;
-    char kpath[256];
-    if (!get_user_string(kpath, path, sizeof(kpath)))
-        return -14; /* -EFAULT */
+    char kpath[VFS_PATH_CAPACITY];
+    int rc = copy_path(kpath, (uintptr_t)path);
+    if (rc) return rc;
     return vfs_truncate(kpath, length);
 }
 
@@ -1400,21 +1345,20 @@ static int64_t sys_umask(mode_t mask) {
 }
 
 static int64_t sys_symlink(const char *target, const char *linkpath) {
-    if (!target || !linkpath)
-        return -22;
-    char ktarget[256];
-    char klink[256];
-    if (!get_user_string(ktarget, target, sizeof(ktarget)) || !get_user_string(klink, linkpath, sizeof(klink)))
-        return -14; /* -EFAULT */
+    char ktarget[VFS_PATH_CAPACITY];
+    char klink[VFS_PATH_CAPACITY];
+    int rc = copy_path(ktarget, (uintptr_t)target);
+    if (!rc) rc = copy_path(klink, (uintptr_t)linkpath);
+    if (rc) return rc;
     return vfs_symlink(ktarget, klink);
 }
 
 static int64_t sys_readlink(const char *path, char *buf, size_t bufsiz) {
-    if (!path || !buf || bufsiz == 0)
+    if (!buf || bufsiz == 0)
         return -22;
-    char kpath[256];
-    if (!get_user_string(kpath, path, sizeof(kpath)))
-        return -14; /* -EFAULT */
+    char kpath[VFS_PATH_CAPACITY];
+    int rc = copy_path(kpath, (uintptr_t)path);
+    if (rc) return rc;
     char kbuf[256];
     size_t kbufsiz = (bufsiz < sizeof(kbuf)) ? bufsiz : sizeof(kbuf);
     ssize_t ret = vfs_readlink(kpath, kbuf, kbufsiz);
@@ -1426,12 +1370,11 @@ static int64_t sys_readlink(const char *path, char *buf, size_t bufsiz) {
 }
 
 static int64_t sys_link(const char *oldpath, const char *newpath) {
-    if (!oldpath || !newpath)
-        return -22; /* -EINVAL */
-    char kold[256];
-    char knew[256];
-    if (!get_user_string(kold, oldpath, sizeof(kold)) || !get_user_string(knew, newpath, sizeof(knew)))
-        return -14; /* -EFAULT */
+    char kold[VFS_PATH_CAPACITY];
+    char knew[VFS_PATH_CAPACITY];
+    int rc = copy_path(kold, (uintptr_t)oldpath);
+    if (!rc) rc = copy_path(knew, (uintptr_t)newpath);
+    if (rc) return rc;
     return (int64_t)vfs_link(kold, knew);
 }
 
@@ -2245,8 +2188,8 @@ static int exec_copy_vector(char *const user[], const char **strings, size_t lim
         if (!copy_from_user(&ptr, slot, sizeof(ptr))) return -14;
         if (!ptr) return 0;
         if (*count == limit) return -7;
-        ssize_t len = copy_string_from_user(scratch, ptr, ELF_STRING_BYTES + 1);
-        if (len < 0) return verify_user_read(ptr, ELF_STRING_BYTES) ? -7 : -14;
+        ssize_t len = copy_string_from_user(scratch, ptr, ELF_STRING_BYTES);
+        if (len < 0) return len == -36 ? -7 : -14;
         size_t bytes = (size_t)len + 1;
         if (bytes > *budget) return -7;
         char *copy = kmalloc(bytes);
@@ -2259,17 +2202,12 @@ static int exec_copy_vector(char *const user[], const char **strings, size_t lim
 }
 
 static int64_t sys_execve(const char *pathname, char *const argv[], char *const envp[]) {
-    if (!pathname)
-        return -1;
-
-    char resolved_path[256];
-    char path_copy[256];
-    if (copy_string_from_user(path_copy, (uintptr_t)pathname, sizeof(path_copy)) < 0) return -14;
-    vfs_resolve_path(path_copy, resolved_path, sizeof(resolved_path));
-
-    vfs_node_t *file = vfs_lookup(resolved_path);
-    if (!file)
-        return -1;
+    char path_copy[VFS_PATH_CAPACITY];
+    vfs_path_t resolved;
+    int rc = copy_path(path_copy, (uintptr_t)pathname);
+    if (!rc) rc = vfs_walk_at(NULL, path_copy, VFS_FOLLOW, &resolved);
+    if (rc) return rc;
+    vfs_node_t *file = resolved.node;
 
     /* Check execute permission */
     if (vfs_check_permission(file, VFS_EXEC) != 0) {
@@ -2296,7 +2234,7 @@ static int64_t sys_execve(const char *pathname, char *const argv[], char *const 
         .gid = proc->gid, .egid = setgid ? file->gid : proc->egid
     };
     size_t budget = ELF_INITIAL_STACK_BYTES;
-    int rc = exec_copy_vector(argv, strings, ELF_MAX_ARGS, &startup.argc, scratch, &budget);
+    rc = exec_copy_vector(argv, strings, ELF_MAX_ARGS, &startup.argc, scratch, &budget);
     if (!rc) rc = exec_copy_vector(envp, strings + ELF_MAX_ARGS, ELF_MAX_ENVS,
                                    &startup.envc, scratch, &budget);
     kfree(scratch);
@@ -2319,7 +2257,7 @@ static int64_t sys_execve(const char *pathname, char *const argv[], char *const 
         return rc;
     }
 
-    pagemap_t *old_map = process_exec_image(proc, new_map, elf_info.brk_start, resolved_path);
+    pagemap_t *old_map = process_exec_image(proc, new_map, elf_info.brk_start, resolved.path);
     thread_t *exec_thread = sched_get_current_thread();
     if (exec_thread) {
         exec_thread->name[0] = '\0';
@@ -2399,10 +2337,9 @@ static int64_t statfs_node(vfs_node_t *node, struct statfs *buf) {
 }
 
 static int64_t sys_statfs(const char *path, struct statfs *buf) {
-    char kpath[256];
-    if (copy_string_from_user(kpath, (uintptr_t)path, sizeof(kpath)) < 0) return -14;
-    if (!kpath[0]) return -2;
-    return statfs_node(vfs_lookup(kpath), buf);
+    AT_PATH(target);
+    int rc = resolve_at(&target, AT_FDCWD, path, VFS_FOLLOW);
+    return rc ? rc : statfs_node(target.path.node, buf);
 }
 
 static int64_t sys_fstatfs(int fd, struct statfs *buf) {
@@ -2430,11 +2367,9 @@ static int64_t sys_getprocs(proc_info_t *buf, size_t max_count) {
 }
 
 static int64_t sys_unlink(const char *pathname) {
-    if (!pathname)
-        return -22;
-    char kpath[256];
-    if (!get_user_string(kpath, pathname, sizeof(kpath)))
-        return -14; /* -EFAULT */
+    char kpath[VFS_PATH_CAPACITY];
+    int rc = copy_path(kpath, (uintptr_t)pathname);
+    if (rc) return rc;
     return (int64_t)vfs_unlink(kpath);
 }
 
@@ -3950,27 +3885,32 @@ static uint64_t syscall_dispatch_inner(uint64_t sys_no, uint64_t a1, uint64_t a2
     case SYS_pivot_root: {
         process_t *proc = sched_get_current_process();
         if (!proc || proc->euid || proc->pid != 1) return -1;
-        char root[256], old[256];
-        if (copy_string_from_user(root, a1, sizeof(root)) < 0 ||
-            copy_string_from_user(old, a2, sizeof(old)) < 0) return -14;
+        char root[VFS_PATH_CAPACITY], old[VFS_PATH_CAPACITY];
+        int rc = copy_path(root, a1);
+        if (!rc) rc = copy_path(old, a2);
+        if (rc) return rc;
         return vfs_pivot_root(root, old);
     }
     case SYS_mount:
     case SYS_umount2: {
         process_t *proc = sched_get_current_process();
         if (!proc || proc->euid) return -1;
-        char target[256], source[256], type[16];
-        if (copy_string_from_user(target, sys_no == SYS_mount ? a2 : a1, sizeof(target)) < 0) return -14;
+        char target[VFS_PATH_CAPACITY], source[VFS_PATH_CAPACITY], type[16];
+        int rc = copy_path(target, sys_no == SYS_mount ? a2 : a1);
+        if (rc) return rc;
         if (sys_no == SYS_umount2) return a2 ? -22 : vfs_unmount(target);
         if (a4 == VFS_MOUNT_MOVE && !a5) {
-            if (copy_string_from_user(source, a1, sizeof(source)) < 0) return -14;
+            rc = copy_path(source, a1);
+            if (rc) return rc;
             return vfs_move_mount(source, target);
         }
         if ((a4 & ~((uint64_t)VFS_MOUNT_RO)) == VFS_MOUNT_REMOUNT && !a5)
             return vfs_remount(target, a4 & VFS_MOUNT_RO);
         if (a4 & ~(uint64_t)(VFS_MOUNT_RO | SZPONT_MS_OWNER_ONLY | SZPONT_MS_BOOT_STAGE)) return -22;
-        if (copy_string_from_user(source, a1, sizeof(source)) < 0 ||
-            copy_string_from_user(type, a3, sizeof(type)) < 0) return -14;
+        rc = copy_path(source, a1);
+        if (rc) return rc;
+        ssize_t len = copy_string_from_user(type, a3, sizeof(type));
+        if (len < 0) return len;
         file_descriptor_t *reservation = NULL;
         if (a5) {
             int fd;
@@ -3979,7 +3919,7 @@ static uint64_t syscall_dispatch_inner(uint64_t sys_no, uint64_t a1, uint64_t a2
             reservation = fd_get(proc, fd);
             if (!reservation) return -9;
         }
-        int rc = vfs_mount_device(source, target, type, a4, reservation);
+        rc = vfs_mount_device(source, target, type, a4, reservation);
         if (rc && reservation) fd_release(reservation);
         return rc;
     }

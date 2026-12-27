@@ -57,7 +57,7 @@ bool copy_to_user_pagemap(pagemap_t *pagemap, uintptr_t user_dst, const void *sr
  * @max_len:  Maximum number of bytes to copy (including NUL terminator)
  *
  * Returns the length of the copied string (excluding NUL) on success,
- * or -1 if the address is invalid or the string exceeds max_len.
+ * or -EFAULT for an invalid address, -ENAMETOOLONG if no NUL fits.
  */
 ssize_t copy_string_from_user(char *dst, uintptr_t user_src, size_t max_len);
 

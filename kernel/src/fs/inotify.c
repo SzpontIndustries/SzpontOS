@@ -278,18 +278,16 @@ static int add_watch(file_descriptor_t *fdesc, const char *pathname, uint32_t ma
     if (!pathname)
         return -14; /* -EFAULT */
 
-    char kpath[256];
-    if (copy_string_from_user(kpath, (uintptr_t)pathname, sizeof(kpath)) < 0) return -14;
-    if (!*kpath) return -2;
-
-    char resolved[256];
-    if (vfs_resolve_path(kpath, resolved, sizeof(resolved))) return -2;
+    vfs_path_t resolved;
+    char kpath[sizeof(resolved.path)];
+    ssize_t len = copy_string_from_user(kpath, (uintptr_t)pathname, sizeof(kpath));
+    if (len < 0) return (int)len;
 
     /* Verify that path exists */
     if ((mask & IN_MASK_CREATE) && (mask & IN_MASK_ADD)) return -22;
-    vfs_node_t *target = (mask & IN_DONT_FOLLOW) ? vfs_lookup_nofollow(resolved) : vfs_lookup(resolved);
-    if (!target)
-        return -2; /* -ENOENT */
+    int rc = vfs_walk_at(NULL, kpath, (mask & IN_DONT_FOLLOW) ? 0 : VFS_FOLLOW, &resolved);
+    if (rc) return rc;
+    vfs_node_t *target = resolved.node;
 
     if ((mask & IN_ONLYDIR) && target->flags != VFS_TYPE_DIRECTORY)
         return -20; /* -ENOTDIR */

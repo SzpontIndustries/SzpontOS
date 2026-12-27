@@ -131,36 +131,36 @@ bool copy_to_user(uintptr_t user_dst, const void *src, size_t len)
 ssize_t copy_string_from_user(char *dst, uintptr_t user_src, size_t max_len)
 {
     if (!dst || max_len == 0)
-        return -1;
+        return -14;
 
     process_t *proc = sched_get_current_process();
     if (!proc || !proc->pagemap)
-        return -1;
+        return -14;
 
-    if (user_src > USER_ADDR_MAX)
-        return -1;
+    if (!user_src || user_src > USER_ADDR_MAX)
+        return -14;
 
     pagemap_t *pagemap = proc->pagemap;
     size_t i = 0;
 
-    while (i < max_len - 1) {
+    while (i < max_len) {
         uintptr_t addr = user_src + i;
 
         /* Check canonical range on each page boundary */
         if (addr > USER_ADDR_MAX)
-            return -1;
+            return -14;
 
         /* Resolve the page with read permission check */
         size_t page_offset = addr & (VMM_PAGE_SIZE - 1);
         uintptr_t phys = vmm_user_page_phys(pagemap, addr, false);
         if (phys == 0)
-            return -1;
+            return -14;
 
         /* Access through HHDM — copy byte-by-byte until page boundary or NUL */
         const uint8_t *src_page = (const uint8_t *)(phys + g_hhdm_base);
         size_t remaining_in_page = VMM_PAGE_SIZE - page_offset;
 
-        while (remaining_in_page > 0 && i < max_len - 1) {
+        while (remaining_in_page > 0 && i < max_len) {
             char c = (char)*src_page++;
             dst[i] = c;
             if (c == '\0') {
@@ -173,7 +173,7 @@ ssize_t copy_string_from_user(char *dst, uintptr_t user_src, size_t max_len)
 
     /* String too long — NUL-terminate and report failure */
     dst[max_len - 1] = '\0';
-    return -1;
+    return -36;
 }
 
 bool verify_user_read(uintptr_t user_addr, size_t len)
