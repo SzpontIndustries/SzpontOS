@@ -189,9 +189,9 @@ struct Recovery {
 };
 
 struct SavedVersion {
-    std::string date;
-    size_t bytes{};
-    Buffer buffer;
+    std::string path, date, format;
+    size_t bytes{}, chain{}, record{};
+    unsigned long identity{};
 };
 
 struct FileJob;
@@ -329,7 +329,7 @@ struct SearchTask {
 };
 
 enum class Operation { Page, EditRange, Export, SearchTabs, RecoverProfile, LoadPreferences, SavePreferences, ResetPreferences,
-                       ListVersions, ClearVersions,
+                       ListVersions, ListArchive, ReadVersion, RestoreVersion, ClearVersions,
                        CompareDocument, ApplyDocument,
                        LoadSession, ResolveSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
                        ListRecent, RefreshRecent, SetHistory, Forget, ClearRecent, Remember, RenameRecent, UpdateVersion, UpdatePosition };
@@ -380,6 +380,7 @@ struct FileJob {
     std::vector<RecentEntry> recent;
     std::optional<std::vector<RecentEntry>> clear_selection;
     std::vector<SavedVersion> versions;
+    SavedVersion selected_version;
     file_version_t archive{};
     bool damaged_archive{}, version_preview{};
     EditorPreferences previous_preferences, preferences;

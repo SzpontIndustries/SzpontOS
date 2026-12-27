@@ -1994,6 +1994,7 @@ struct VersionArchive {
         VersionHeader header;
         std::string_view path, data;
         Encoding interpretation;
+        unsigned long identity{};
     };
     std::string storage;
     std::vector<Entry> entries;
@@ -2017,6 +2018,7 @@ struct VersionArchive {
         while (!rest.empty()) {
             VersionHeader h{};
             if (entries.size() >= archive_count || rest.size() < sizeof(h)) return false;
+            auto record = rest;
             std::memcpy(&h, rest.data(), sizeof(h));
             rest.remove_prefix(sizeof(h));
             // Path lengths occupy 13 bits including the 4096-byte maximum.
@@ -2028,10 +2030,44 @@ struct VersionArchive {
                 !same_generation(h.before.parent, h.after.parent)) return false;
             auto path = rest.substr(0, h.length), data = rest.substr(h.length, h.size);
             if (!valid_name(std::string(path)) || fingerprint(data) != h.before.hash) return false;
-            entries.push_back({h, path, data, interpretation_from_id(id)});
+            entries.push_back({h, path, data, interpretation_from_id(id),
+                               fingerprint(record.substr(0, sizeof(h) + h.length + h.size))});
             rest.remove_prefix(h.length + h.size);
         }
         return true;
+    }
+
+    void list(FileJob &job) const {
+        // Walk newest first. Each disconnected successor starts a new lineage,
+        // even when the path has been reused or the saves are interleaved.
+        struct Chain { std::string_view path; SessionBase head; };
+        std::vector<Chain> chains;
+        const bool account = job.op == Operation::ListArchive;
+        if (!account) chains.push_back({job.base->path, SessionBase::capture(*job.base)});
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const auto &e = entries[i];
+            size_t chain = 0;
+            while (chain < chains.size() && (chains[chain].path != e.path ||
+                   !follows(e.header.after, chains[chain].head))) ++chain;
+            if (chain == chains.size()) {
+                if (!account) continue;
+                chains.push_back({e.path, e.header.before});
+            } else chains[chain].head = e.header.before;
+            if (!account && e.header.before.hash == e.header.after.hash) continue;
+            Buffer decoded;
+            if (!decoded.decode(e.data, e.interpretation)) continue;
+            struct tm local{};
+            char date[48];
+            std::string stamp = localtime_r(&e.header.archived, &local) &&
+                strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &local) ? date : std::to_string(e.header.archived);
+            job.versions.push_back({std::string(e.path), std::move(stamp), decoded.format(), e.data.size(),
+                                    chain + 1, i, e.identity});
+        }
+        if (account) std::sort(job.versions.begin(), job.versions.end(), [](const auto &a, const auto &b) {
+            if (a.path != b.path) return a.path < b.path;
+            if (a.chain != b.chain) return a.chain < b.chain;
+            return a.record < b.record;
+        });
     }
 
     bool write(const Directory &dir, const file_version_t &lease, ProfileWrite &p) {
@@ -2093,7 +2129,8 @@ bool RecoveryStore::stage_version(const Destination &target, const Document &suc
 }
 
 bool RecoveryStore::versions(FileJob &job) {
-    if (!job.base || !valid_name(job.base->path)) return false;
+    if ((job.op == Operation::ListVersions || (job.op == Operation::ClearVersions && !job.damaged_archive)) &&
+        (!job.base || !valid_name(job.base->path))) return false;
     return with_profile_lock("versions", [&](const Directory &dir, const file_version_t &lease) {
         VersionArchive archive;
         if (job.profile.folder.filesystem) return resume_profile(dir, "versions", lease, job.profile);
@@ -2111,26 +2148,26 @@ bool RecoveryStore::versions(FileJob &job) {
             }), items.end());
             return archive.write(dir, lease, job.profile);
         }
+        if (job.op == Operation::ReadVersion || job.op == Operation::RestoreVersion || job.version_preview) {
+            const auto &key = job.selected_version;
+            file_version_t live{};
+            if (valid && job.archive.filesystem && same_version(archive.expected, job.archive) &&
+                key.record < archive.entries.size()) {
+                const auto &e = archive.entries[key.record];
+                if (e.identity == key.identity && e.path == key.path && e.data.size() == key.bytes &&
+                    job.document.baseline.decode(e.data, e.interpretation) && dir.valid() &&
+                    !szpont_lversion((dir.path + "/versions").c_str(), &live) && same_version(live, job.archive))
+                    return true;
+            }
+            job.error = "Archive changed or unavailable. Reopen Versions (F9) and select again.";
+            return false;
+        }
         job.archive = archive.expected;
         if (!valid) {
             job.damaged_archive = archive.expected.filesystem != 0;
             return false;
         }
-        auto head = SessionBase::capture(*job.base);
-        for (const auto &e : archive.entries) {
-            if (e.path != job.base->path || !follows(e.header.after, head)) continue;
-            head = e.header.before;
-            if (head.hash == e.header.after.hash) continue;
-            SavedVersion item;
-            if (!item.buffer.decode(e.data, e.interpretation)) continue; // A replaced non-text Save As destination.
-            item.bytes = e.data.size();
-            struct tm local{};
-            char date[48];
-            if (localtime_r(&e.header.archived, &local) && strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &local))
-                item.date = date;
-            else item.date = std::to_string(e.header.archived);
-            job.versions.push_back(std::move(item));
-        }
+        archive.list(job);
         return true;
     }, !job.profile.folder.filesystem);
 }
@@ -3513,7 +3550,8 @@ void FileJob::run() {
     auto failed_profile = [&](const char *name) {
         if (profile.state == RecoveryState::Ready) profile.state = RecoveryState::Unpublished;
         if (error.empty()) {
-            if (op == Operation::LoadPreferences || op == Operation::ListVersions || op == Operation::ListRecent ||
+            if (op == Operation::LoadPreferences || op == Operation::ListVersions || op == Operation::ListArchive ||
+                op == Operation::ReadVersion || op == Operation::RestoreVersion || version_preview || op == Operation::ListRecent ||
                 op == Operation::RefreshRecent)
                 error = std::string(name) + ": cannot read profile. " + std::strerror(errno ? errno : EIO);
             else error = profile_error(name, profile.state, errno);
@@ -3544,6 +3582,9 @@ void FileJob::run() {
         search->run();
         break;
     case Operation::ListVersions:
+    case Operation::ListArchive:
+    case Operation::ReadVersion:
+    case Operation::RestoreVersion:
     case Operation::ClearVersions:
         if (!RecoveryStore::versions(*this)) failed_profile("Versions");
         break;
@@ -3604,6 +3645,7 @@ void FileJob::run() {
         [[fallthrough]];
     case Operation::CompareDocument:
         if (op == Operation::CompareDocument && (source_tab || version_preview)) {
+            if (version_preview && !RecoveryStore::versions(*this)) { failed_profile("Versions"); break; }
             if (!compare_text(*this)) error = "Comparison exceeds line or complexity limits.";
             break;
         }
