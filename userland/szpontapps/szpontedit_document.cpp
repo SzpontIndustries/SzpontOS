@@ -891,18 +891,81 @@ bool private_path(std::string &path) {
     return true;
 }
 
-bool recent_operation(FileJob &job) {
+template<class Transaction>
+bool with_profile_lock(const std::string &name, Transaction transaction) {
     std::string path;
     if (!private_path(path)) return false;
     Directory dir(path);
     if (!dir.valid() || !dir.private_folder()) return false;
     // Lock a stable sibling, not the inode replaced on each publication.
-    int lock = openat(dir.fd, "recent.lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    auto sibling = name + ".lock";
+    int lock = openat(dir.fd, sibling.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
     if (lock < 0) return false;
-    auto transaction = [&]() {
-        file_version_t lease{}, expected{};
-        if (!private_file(lock) || flock(lock, LOCK_EX) || fversion(lock, &lease) ||
-            !dir.valid() || !dir.private_folder() || !attached(path + "/recent.lock", lease)) return false;
+    file_version_t lease{};
+    bool ok = private_file(lock) && !flock(lock, LOCK_EX) && !fversion(lock, &lease) &&
+              dir.valid() && dir.private_folder() && attached(path + "/" + sibling, lease) &&
+              transaction(dir, lease);
+    close(lock);
+    return ok;
+}
+
+bool preferences_operation(FileJob &job) {
+    return with_profile_lock("preferences", [&](const Directory &dir, const file_version_t &lease) {
+        constexpr std::string_view magic = "SZEDPRF1";
+        file_version_t expected{};
+        EditorPreferences disk;
+        int fd = openat(dir.fd, "preferences", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd >= 0) {
+            std::string bytes;
+            bool valid = read_checked(fd, expected, magic, 4, bytes);
+            close(fd);
+            std::string_view fields(bytes);
+            if (valid) fields.remove_prefix(magic.size());
+            if (valid && fields.size() == 4 && (fields[0] == '0' || fields[0] == '1') &&
+                (fields[1] == '0' || fields[1] == '1') && fields[2] >= '0' && fields[2] <= '3' &&
+                (fields[3] == Buffer::lf || fields[3] == Buffer::crlf || fields[3] == Buffer::cr)) {
+                disk = {fields[0] == '1', fields[1] == '1', Encoding(fields[2] - '0'), fields[3]};
+            } else if (job.op != Operation::ResetPreferences || !expected.filesystem) {
+                job.error = "Cannot read defaults. Use Reset to repair.";
+                return false;
+            }
+        } else if (errno != ENOENT) return false;
+        if (job.op == Operation::LoadPreferences) {
+            job.preferences = disk;
+            return true;
+        }
+
+        // Merge against the values displayed when the action was requested.
+        // Reset explicitly targets every field, including unchanged ones.
+        const auto &before = job.previous_preferences;
+        auto merged = disk;
+        auto merge = [&](auto field) {
+            auto value = job.preferences.*field;
+            if (job.op != Operation::ResetPreferences && value == before.*field) return true;
+            if (disk.*field != before.*field && disk.*field != value) return false;
+            merged.*field = value;
+            return true;
+        };
+        if (!merge(&EditorPreferences::wrap) || !merge(&EditorPreferences::numbers) ||
+            !merge(&EditorPreferences::encoding) || !merge(&EditorPreferences::ending)) {
+            job.preferences = disk;
+            job.error = "Defaults changed elsewhere. Reloaded; try again.";
+            return true;
+        }
+        std::string bytes(magic);
+        bytes += char('0' + merged.wrap);
+        bytes += char('0' + merged.numbers);
+        bytes += char('0' + int(merged.encoding));
+        bytes += merged.ending;
+        if (!write_checked(dir, "preferences", bytes, expected, lease)) return false;
+        job.preferences = merged;
+        return true;
+    });
+}
+
+bool recent_operation(FileJob &job) {
+    return with_profile_lock("recent", [&](const Directory &dir, const file_version_t &lease) {
+        file_version_t expected{};
         auto &items = job.recent;
         int fd = openat(dir.fd, "recent", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (fd >= 0) {
@@ -958,10 +1021,7 @@ bool recent_operation(FileJob &job) {
             bytes += item.path;
         }
         return write_checked(dir, "recent", bytes, expected, lease);
-    };
-    bool ok = transaction();
-    close(lock);
-    return ok;
+    });
 }
 
 } // namespace
@@ -1525,6 +1585,14 @@ bool assemble(FileJob &job) {
 
 void FileJob::run() {
     switch (op) {
+    case Operation::LoadPreferences:
+    case Operation::SavePreferences:
+    case Operation::ResetPreferences:
+        if (!preferences_operation(*this)) {
+            preferences = previous_preferences;
+            if (error.empty()) error = "Editor defaults unavailable. Check your private folder.";
+        }
+        break;
     case Operation::LoadSession:
         if (!session->load(layout)) error = "Cannot read saved session.";
         break;

@@ -59,6 +59,12 @@ struct Buffer {
     void edit(const SzpontUI::TextArea::Change &change);
 };
 
+struct EditorPreferences {
+    bool wrap{}, numbers{};
+    Encoding encoding{Encoding::Utf8}; // UTF-16 always carries its byte order mark.
+    char ending{Buffer::lf};
+};
+
 struct Document {
     // saved is always the exact disk snapshot used for conflict checks.
     std::string path, saved;
@@ -156,7 +162,8 @@ private:
     file_version_t lease_{}, expected_{};
 };
 
-enum class Operation { LoadSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
+enum class Operation { LoadPreferences, SavePreferences, ResetPreferences,
+                       LoadSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
                        ListRecent, Forget, ClearRecent, Remember, RenameRecent, UpdateVersion, UpdatePosition };
 
 // Ownership passes GUI -> worker -> GUI. The live buffer and widgets never
@@ -187,6 +194,7 @@ struct FileJob {
     std::string recovery_error;
     RecentEntry entry;
     std::vector<RecentEntry> recent;
+    EditorPreferences previous_preferences, preferences;
     std::shared_ptr<SessionStore> session;
     std::vector<SessionTab> layout;
     std::optional<SessionTab> view;

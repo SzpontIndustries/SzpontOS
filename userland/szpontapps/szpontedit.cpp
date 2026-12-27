@@ -464,6 +464,8 @@ class EditorWindow final : public SzpontUI::Window {
 public:
     EditorWindow() : Window({ui_px(707), ui_px(492)}, "Text Editor") {}
     Editor *editor{nullptr};
+    void focus_ready();
+    bool closed{false};
 protected:
     void on_focus_in(Event &event) override;
     void on_key_down(KeyEvent &event) override;
@@ -477,6 +479,8 @@ public:
     bool ready() const { return io_.fd() >= 0; }
     void shutdown();
     void add();
+    const EditorPreferences &preferences() const { return preferences_; }
+    void save_preferences(EditorPreferences value, bool reset = false);
     bool shortcut(XKeyEvent key);
     void open(const std::string &path, Position position = {},
               std::unique_ptr<Document> reviewed = {}, bool skip_position = false);
@@ -494,6 +498,8 @@ public:
     void arrange(Rect bounds) override;
     DocumentIO io_;
 private:
+    EditorPreferences preferences_;
+    bool saving_preferences_{};
     void loaded(FileJob &job);
     void advance_restore();
     std::shared_ptr<SessionStore> session_{std::make_shared<SessionStore>()};
@@ -561,10 +567,47 @@ public:
     Editor(EditorWindow &window, EditorTabs &tabs, unsigned long id)
         : Widget("Editor"), window_(window), tabs_(tabs), id_(id), io_(tabs.io_) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 new_, open_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, keep_, copy_, query_, previous_, next_,
+                 new_, open_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, defaults_, default_wrap_, default_numbers_,
+                 default_encoding_, default_ending_, reset_defaults_, keep_, copy_, query_, previous_, next_,
                  case_, regex_, selection_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
                  compare_, format_, utf8_, bom_, le_, be_, lf_, crlf_, cr_, recent_, text_, alternate_, review_, recents_, dialog_}) add_child(item);
         alternate_->set_visible(false);
+        const auto &prefs = tabs_.preferences();
+        auto blank = std::make_shared<Document>();
+        blank->baseline.encoding = prefs.encoding;
+        blank->baseline.preferred = prefs.ending;
+        buffer_ = blank->baseline;
+        document_ = std::move(blank);
+        refresh_format();
+        apply_view(prefs.wrap, prefs.numbers);
+        show_defaults(false);
+        defaults_->on_click.connect([this]() {
+            show_defaults(!default_wrap_->is_visible());
+            arrange(bounds());
+            update();
+            focus_editor();
+        });
+        default_wrap_->on_click.connect([this]() {
+            auto value = tabs_.preferences();
+            value.wrap = !value.wrap;
+            tabs_.save_preferences(value);
+        });
+        default_numbers_->on_click.connect([this]() {
+            auto value = tabs_.preferences();
+            value.numbers = !value.numbers;
+            tabs_.save_preferences(value);
+        });
+        default_encoding_->on_click.connect([this]() {
+            auto value = tabs_.preferences();
+            value.encoding = Encoding((int(value.encoding) + 1) % 4);
+            tabs_.save_preferences(value);
+        });
+        default_ending_->on_click.connect([this]() {
+            auto value = tabs_.preferences();
+            value.ending = value.ending == Buffer::lf ? Buffer::crlf : value.ending == Buffer::crlf ? Buffer::cr : Buffer::lf;
+            tabs_.save_preferences(value);
+        });
+        reset_defaults_->on_click.connect([this]() { tabs_.save_preferences({}, true); });
         for (auto &button : {utf8_, bom_, le_, be_, lf_, crlf_, cr_}) button->set_visible(false);
         format_->on_click.connect([this]() {
             bool show = !bom_->is_visible();
@@ -859,14 +902,25 @@ public:
         int pad = ui_px(12), gap = ThemeManager::instance().spacing();
         int row = ThemeManager::instance().control_height();
         int left = pad, top = pad;
-        for (auto &button : {new_, open_, recent_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_}) {
+        for (auto &button : {new_, open_, recent_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, defaults_}) {
             int w = button == recent_ ? ui_px(142) :
+                    button == defaults_ ? ui_px(114) :
                     button == save_as_ || button == wrap_ || button == numbers_ ? ui_px(90) : ui_px(62);
             if (left + w > width() - pad && left > pad) { left = pad; top += row + gap; }
             button->set_bounds({left, top, w, row});
             left += w + gap;
         }
         int y = top + row + gap;
+        if (default_wrap_->is_visible()) {
+            int x = pad;
+            for (auto &button : {default_wrap_, default_numbers_, default_encoding_, default_ending_, reset_defaults_}) {
+                int w = ui_px(button == default_encoding_ ? 156 : button == reset_defaults_ ? 84 : 126);
+                if (x + w > width() - pad && x > pad) { x = pad; y += row + gap; }
+                button->set_bounds({x, y, w, row});
+                x += w + gap;
+            }
+            y += row + gap;
+        }
         if (!notice_.empty()) {
             const int w = std::min(ui_px(108), (width() - 2 * pad - 2 * gap) / 3);
             int available = width() - 2 * pad - 3 * (w + gap);
@@ -991,14 +1045,42 @@ private:
             buffer_.endings == document_->baseline.endings) buffer_.converted = false;
     }
 
-    void changed() {
-        ++revision_;
-        reconcile_format();
+    void apply_view(bool wrap, bool numbers) {
+        text_->set_word_wrap(wrap);
+        text_->set_line_numbers(numbers);
+        wrap_->set_accent(wrap);
+        numbers_->set_accent(numbers);
+    }
+
+    void show_defaults(bool show) {
+        defaults_->set_accent(show);
+        for (auto &button : {default_wrap_, default_numbers_, default_encoding_, default_ending_, reset_defaults_})
+            button->set_visible(show);
+    }
+
+    void refresh_defaults(bool busy) {
+        const auto &p = tabs_.preferences();
+        default_wrap_->set_text(p.wrap ? "Wrap: On" : "Wrap: Off");
+        default_numbers_->set_text(p.numbers ? "Lines: On" : "Lines: Off");
+        default_encoding_->set_text(p.encoding == Encoding::Utf8 ? "UTF-8" : p.encoding == Encoding::Utf8Bom ? "UTF-8 BOM" :
+                                    p.encoding == Encoding::Utf16LE ? "UTF-16LE BOM" : "UTF-16BE BOM");
+        default_ending_->set_text(p.ending == Buffer::lf ? "EOL: LF" : p.ending == Buffer::crlf ? "EOL: CRLF" : "EOL: CR");
+        for (auto &button : {default_wrap_, default_numbers_, default_encoding_, default_ending_, reset_defaults_})
+            button->set_enabled(!busy);
+    }
+
+    void refresh_format() {
         format_->set_text(buffer_.format());
         utf8_->set_accent(buffer_.encoding == Encoding::Utf8);
         bom_->set_accent(buffer_.encoding == Encoding::Utf8Bom);
         le_->set_accent(buffer_.encoding == Encoding::Utf16LE);
         be_->set_accent(buffer_.encoding == Encoding::Utf16BE);
+    }
+
+    void changed() {
+        ++revision_;
+        reconcile_format();
+        refresh_format();
         selection_->set_accent(text_->selection_limited());
         title();
         update();
@@ -1086,6 +1168,9 @@ private:
             return;
         }
         switch (job->op) {
+        case Operation::LoadPreferences:
+        case Operation::SavePreferences:
+        case Operation::ResetPreferences:
         case Operation::LoadSession:
         case Operation::SaveSession:
         case Operation::ClearSession:
@@ -1572,10 +1657,8 @@ private:
         }
         install(std::move(job.document));
         const auto *view = job.reopen ? &job.reopen->view : job.view ? &*job.view : nullptr;
-        if (view) {
-            if (text_->word_wrap() != view->wrap) toggle_wrap();
-            if (text_->line_numbers() != view->numbers) toggle_numbers();
-        }
+        if (view) apply_view(view->wrap, view->numbers);
+        else if (!reload) apply_view(tabs_.preferences().wrap, tabs_.preferences().numbers);
         status(reload ? "Reloaded — " + buffer_.format() : buffer_.format());
         if (job.reopen && job.reopen->selection) {
             if (!text_->restore_view(*job.reopen->selection)) text_->set_cursor(view->line, view->column);
@@ -1833,6 +1916,12 @@ private:
     std::shared_ptr<Button> find_{std::make_shared<Button>("Find")};
     std::shared_ptr<Button> wrap_{std::make_shared<Button>("Wrap (F6)")};
     std::shared_ptr<Button> numbers_{std::make_shared<Button>("Lines (F8)")};
+    std::shared_ptr<Button> defaults_{std::make_shared<Button>("Defaults")};
+    std::shared_ptr<Button> default_wrap_{std::make_shared<Button>()};
+    std::shared_ptr<Button> default_numbers_{std::make_shared<Button>()};
+    std::shared_ptr<Button> default_encoding_{std::make_shared<Button>()};
+    std::shared_ptr<Button> default_ending_{std::make_shared<Button>()};
+    std::shared_ptr<Button> reset_defaults_{std::make_shared<Button>("Reset")};
     std::shared_ptr<TextBox> destination_{std::make_shared<TextBox>()};
     std::shared_ptr<Button> go_{std::make_shared<Button>("Go to")};
     std::shared_ptr<Button> cancel_go_{std::make_shared<Button>("Cancel")};
@@ -1857,7 +1946,7 @@ private:
     Rect status_rect_, notice_rect_, count_rect_;
     bool match_case_{false}, recovery_published_{false};
     DocumentIO &io_;
-    std::shared_ptr<const Document> document_{std::make_shared<Document>()};
+    std::shared_ptr<const Document> document_;
     unsigned long generation_{0}, revision_{0}, closing_revision_{0};
     std::unique_ptr<FileJob> deferred_;
     // Hold queued session prompts until the recovered tab's review is ready.
@@ -1893,7 +1982,8 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
     close_->on_click.connect([this]() {
         if (!blocked()) window_.editor->transition(Editor::Transition::Close);
     });
-    add();
+    // The first editable tab must already have the account's clean baseline.
+    io_.submit(std::make_unique<FileJob>(Operation::LoadPreferences, 0, 0));
     window_.set_close_guard([this]() {
         if (tabs_.empty()) return true;
         if (!committing_ && !window_.editor->modal() && !window_.editor->closing_) {
@@ -1906,6 +1996,25 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
     });
     Application::instance()->watch_fd(io_.fd(), [this]() {
         for (auto &job : io_.take()) {
+            if (window_.closed) return;
+            if (job->op == Operation::LoadPreferences) {
+                preferences_ = job->preferences;
+                add();
+                window_.focus_ready();
+                if (!job->error.empty()) window_.editor->status(job->error, true);
+                continue;
+            }
+            if (job->op == Operation::SavePreferences || job->op == Operation::ResetPreferences) {
+                preferences_ = job->preferences;
+                saving_preferences_ = false;
+                for (auto &tab : tabs_) tab->refresh_defaults(false);
+                if (window_.editor) {
+                    if (!job->error.empty()) window_.editor->status(job->error, true);
+                    else if (window_.editor->default_wrap_->is_visible())
+                        window_.editor->status("Defaults saved for future documents.");
+                }
+                continue;
+            }
             if (job->op == Operation::SaveSession || job->op == Operation::ClearSession) {
                 if (window_.editor && !job->error.empty()) window_.editor->status(job->error, true);
                 else if (window_.editor && job->op == Operation::ClearSession) window_.editor->status("Saved session cleared.");
@@ -1925,6 +2034,17 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
         }
         dispatch();
     });
+}
+
+void EditorTabs::save_preferences(EditorPreferences value, bool reset) {
+    if (saving_preferences_ || blocked()) return;
+    auto job = std::make_unique<FileJob>(reset ? Operation::ResetPreferences : Operation::SavePreferences, 0, 0);
+    job->previous_preferences = preferences_;
+    job->preferences = value;
+    saving_preferences_ = true;
+    preferences_ = value;
+    for (auto &tab : tabs_) tab->refresh_defaults(true);
+    io_.submit(std::move(job));
 }
 
 bool EditorTabs::shortcut(XKeyEvent key) {
@@ -1965,6 +2085,7 @@ void EditorTabs::add() {
     if (!tabs_.empty() && blocked()) return;
     if (!tabs_.empty()) placeholder_ = false;
     auto tab = std::make_shared<Editor>(window_, *this, ++serial_);
+    tab->refresh_defaults(saving_preferences_);
     tab->tab_->on_click.connect([this, id = serial_]() {
         if (blocked()) return;
         for (size_t i = 0; i < tabs_.size(); ++i)
@@ -1974,7 +2095,7 @@ void EditorTabs::add() {
     add_child(tab);
     tabs_.push_back(tab);
     activate(tabs_.size() - 1);
-    tab->status("New document — UTF-8");
+    tab->status("New document — " + tab->buffer_.format());
 }
 
 void EditorTabs::cycle(bool backwards) {
@@ -2087,13 +2208,17 @@ void EditorTabs::accept_reopen(std::unique_ptr<FileJob> job) {
 
 void EditorTabs::open(const std::string &path, Position position,
                       std::unique_ptr<Document> reviewed, bool skip_position) {
-    if (path.empty()) return window_.editor->status("No file selected.", true);
     auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
     job->path = path;
-    if (path.front() != '/') {
+    if (path.empty()) job->error = "No file selected.";
+    else if (path.front() != '/') {
         char cwd[4096];
-        if (!getcwd(cwd, sizeof(cwd))) return window_.editor->status("Current folder unavailable: " + path, true);
-        job->path = std::string(cwd) + "/" + path;
+        if (!getcwd(cwd, sizeof(cwd))) job->error = "Current folder unavailable:";
+        else job->path = std::string(cwd) + "/" + path;
+    }
+    if (!job->error.empty()) {
+        arrivals_.push_back(std::move(job));
+        return dispatch();
     }
     job->start_line = position.line;
     job->start_column = position.column;
@@ -2532,6 +2657,10 @@ void EditorTabs::closed(Editor &editor) {
 
 void EditorWindow::on_focus_in(Event &) {
     if (editor) editor->check_disk();
+    focus_ready();
+}
+
+void EditorWindow::focus_ready() {
     if (ready_reported_ || !editor || !editor->focus_editor()) return;
     ready_reported_ = true;
     std::printf("[SzpontEdit] Editor ready\n");
@@ -2592,14 +2721,15 @@ private:
         window->set_file_drop_handler([this](const auto &paths) {
             return !paths.empty() && start(paths, {});
         });
-        window->on_close.connect([this]() {
+        window->on_close.connect([this, current = window.get()]() {
+            current->closed = true;
             // close() still needs the native window, and the last tab's I/O
             // callback may still be on the stack. Reap on the next UI turn.
             if (cleanup_) return;
             cleanup_ = app_.set_timeout(0, [this]() {
                 cleanup_ = 0;
                 for (auto it = windows_.begin(); it != windows_.end();) {
-                    if (it->window->editor) { ++it; continue; }
+                    if (!it->window->closed) { ++it; continue; }
                     it->tabs->shutdown();
                     it = windows_.erase(it);
                 }
@@ -2609,7 +2739,6 @@ private:
         else if (path) tabs->open(*path, position);
         else tabs->restore(true);
         window->show();
-        window->editor->focus_editor();
         return true;
     }
 
