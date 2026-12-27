@@ -16,6 +16,41 @@ class WindowController {
 public:
     explicit WindowController(Application &app) : app_(app) {}
 
+    int run(int argc, char **argv) {
+        // A registered, unmapped window keeps the UI loop alive during profile I/O.
+        first_ = std::make_shared<SzponterWindow>(profile_);
+        job_ = std::make_unique<Session::Job>();
+        job_->start();
+        timer_ = app_.set_interval(20, [this, argc, argv] {
+            if (!job_->done) return;
+            app_.cancel_timer(timer_);
+            profile_ = std::move(job_->loaded);
+            job_.reset();
+            auto &space = profile_.workspace;
+            // A one-off CLI/XDG launch must not replace an existing workspace.
+            owns_session_ = argc < 2 || space.windows.empty();
+            if (argc > 1) {
+                for (int i = 1; i < argc; ++i) {
+                    if (int error = open(argv[i]))
+                        fprintf(stderr, "szponter: cannot open directory '%s': %s\n", argv[i], strerror(error));
+                }
+                if (windows_.empty()) return app_.quit(1);
+            } else if (profile_.restore && !space.windows.empty()) {
+                // The last mapped window receives focus from the window manager.
+                for (size_t i = 0; i < space.windows.size(); ++i)
+                    if (i != space.active) show({}, nullptr, &space.windows[i]);
+                show({}, nullptr, &space.windows[space.active]);
+            } else show();
+            space = {};
+            timer_ = app_.set_interval(300, [this] { flush(false); });
+        });
+        int result = app_.exec();
+        app_.cancel_timer(timer_);
+        if (close_timer_) app_.cancel_timer(close_timer_);
+        flush(true);
+        return result;
+    }
+
     int open(const std::string &path, const file_version_t *expected = nullptr) {
         // Resolve relative arguments against the invoking process's cwd.
         char *resolved = realpath(path.c_str(), nullptr);
@@ -42,27 +77,108 @@ public:
         return 0;
     }
 
-    void show(const std::string &path = {}, const file_version_t *expected = nullptr) {
-        auto window = std::make_shared<SzponterWindow>(880, 560, path, expected);
+    void show(const std::string &path = {}, const file_version_t *expected = nullptr,
+              const Session::Location *saved = nullptr) {
+        auto window = first_ ? std::move(first_) : std::make_shared<SzponterWindow>(profile_);
         auto id = ++next_id_;
+        active_ = id;
         windows_.emplace(id, window);
+        if (saved) locations_[id] = *saved;
+        window->activated = [this, id] {
+            if (active_ == id) return;
+            active_ = id;
+            changed_ = true;
+        };
+        window->navigated = [this, id] {
+            locations_[id] = windows_.at(id)->location();
+            changed_ = true;
+        };
+        window->view_changed = [this](const std::string &path, Session::View view) {
+            Session::remember(profile_.views, path, view);
+            Session::remember(pending_.views, path, view);
+        };
+        window->toggle_restore = [this] {
+            pending_.toggle = true;
+            pending_.restore = profile_.restore = !profile_.restore;
+            changed_ = owns_session_ = true;
+        };
         window->open_window = [this](const std::string &target, const file_version_t *identity) {
             return open(target, identity);
         };
         window->on_close.connect([this, id] {
+            // Coalesce WM_DELETE_WINDOW bursts during logout. If exec exits
+            // first, persist the workspace as it was before the first close.
+            if (!close_timer_) before_close_ = active_;
+            else app_.cancel_timer(close_timer_);
+            closing_.push_back(id);
+            close_timer_ = app_.set_timeout(500, [this] {
+                close_timer_ = 0;
+                for (auto closed : closing_) locations_.erase(closed);
+                closing_.clear();
+                changed_ = true;
+            });
             // Window::close still has to save the selection and unregister.
             // For the last window exec() drains X11 before controller teardown.
             app_.set_timeout(0, [this, id] { windows_.erase(id); });
         });
+        window->start(path, expected, saved);
         window->show();
         window->focus_files();
     }
 
-    bool empty() const { return windows_.empty(); }
-
 private:
+    void flush(bool exiting) {
+        if (job_) {
+            if (!job_->done && !exiting) return;
+            job_->join();
+            if (!job_->saved && !job_->changes.empty()) {
+                auto &old = job_->changes;
+                for (auto &[key, view] : pending_.views) Session::remember(old.views, key, view);
+                pending_.views = std::move(old.views);
+                pending_.toggle |= old.toggle;
+                pending_.restore = profile_.restore;
+                changed_ = true;
+                if (!exiting) retry_ = 16;
+            }
+            job_.reset();
+        }
+        if (!exiting && retry_) { --retry_; return; }
+        if (exiting && close_timer_) {
+            active_ = before_close_;
+            changed_ = true;
+        }
+        if (changed_ && owns_session_ && profile_.restore && (!close_timer_ || exiting)) {
+            auto &space = pending_.workspace;
+            for (auto &[id, location] : locations_) {
+                if (location.history.empty()) continue;
+                if (space.windows.size() == Session::max_windows) {
+                    if (id != active_) continue;
+                    space.windows.pop_back();
+                }
+                if (id == active_) space.active = space.windows.size();
+                space.windows.push_back(location);
+            }
+        }
+        changed_ = false;
+        if (pending_.empty()) return;
+        if (exiting) { pending_.save(); return; }
+        job_ = std::make_unique<Session::Job>();
+        job_->changes = std::move(pending_);
+        pending_ = {};
+        job_->start();
+    }
+
     Application &app_;
-    unsigned long next_id_{};
+    TimerId timer_{}, close_timer_{};
+    Session::Profile profile_;
+    Session::Changes pending_;
+    std::unique_ptr<Session::Job> job_;
+    bool changed_{}, owns_session_{};
+    unsigned retry_{};
+    unsigned long next_id_{}, active_{}, before_close_{};
+    std::vector<unsigned long> closing_;
+    std::shared_ptr<SzponterWindow> first_;
+    std::map<unsigned long, Session::Location> locations_;
     std::map<unsigned long, std::shared_ptr<SzponterWindow>> windows_;
 };
 }
@@ -70,11 +186,5 @@ private:
 int main(int argc, char *argv[]) {
     Application app(argc, argv);
     WindowController windows(app);
-    if (argc < 2) windows.show();
-    for (int i = 1; i < argc; ++i) {
-        if (int error = windows.open(argv[i]))
-            fprintf(stderr, "szponter: cannot open directory '%s': %s\n", argv[i], strerror(error));
-    }
-    if (windows.empty()) return 1;
-    return app.exec();
+    return windows.run(argc, argv);
 }

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "FileOperations.hpp"
+#include "SzponterSession.hpp"
 #include <functional>
 #include <map>
 #include <SzpontUI/SzpontUI.hpp>
@@ -59,14 +60,18 @@ struct FileItem {
 
 class SzponterWindow : public SzpontUI::Window {
 public:
-    SzponterWindow(int width = 880, int height = 560, const std::string &initial_path = "",
-                   const file_version_t *expected = nullptr);
+    explicit SzponterWindow(const Session::Profile &profile);
+    void start(const std::string &path, const file_version_t *expected, const Session::Location *saved);
+    Session::Location location() const;
+    std::function<void()> navigated, activated, toggle_restore;
+    std::function<void(const std::string &, Session::View)> view_changed;
     ~SzponterWindow() override;
     std::function<int(const std::string &, const file_version_t *)> open_window;
     void navigate_to(const std::string &path);
     void focus_files() { list_->set_focus(); }
 
 protected:
+    void on_focus_in(SzpontUI::Event &event) override;
     void on_resize(SzpontUI::ResizeEvent &event) override;
     void on_paint(SzpontUI::Painter &painter) override;
     void on_key_down(SzpontUI::KeyEvent &event) override;
@@ -79,7 +84,7 @@ private:
     };
 
     void setup_xdg_places();
-    enum class Route { Open, Bookmark, History, Refresh, Parent, Initial };
+    enum class Route { Open, Bookmark, History, Refresh, Parent, Initial, Restore };
     struct BookmarkEdit;
     std::unique_ptr<BookmarkEdit> bookmark_edit_;
     SzpontUI::TimerId bookmark_timer_{};
@@ -101,7 +106,12 @@ private:
     void update_filter(const std::string &select_name = {}, bool preserve_view = false,
                        const std::string &top = {});
     struct Scan;
-    enum class SortBy { Name, Size, Modified, Type };
+    const Session::Profile &profile_;
+    using SortBy = Session::SortBy;
+    Session::View view_for(const std::string &path) const;
+    void remember_view();
+    void sync_view_controls();
+    bool hidden_preference_{};
     struct SortOrder {
         SortBy by{SortBy::Name};
         bool descending{};
@@ -246,6 +256,7 @@ private:
     std::shared_ptr<SzpontUI::Button> open_folders_{std::make_shared<SzpontUI::Button>("Open folders in windows  Ctrl+Shift+T")};
     std::shared_ptr<SzpontUI::Button> terminal_btn_{std::make_shared<SzpontUI::Button>("Terminal  F4")};
     std::shared_ptr<SzpontUI::Button> hidden_btn_{std::make_shared<SzpontUI::Button>("Hidden files  Ctrl+H")};
+    SzpontUI::Button restore_windows_{"Restore windows on startup"};
     std::shared_ptr<SzpontUI::Button> duplicate_btn_{std::make_shared<SzpontUI::Button>("Duplicate  Ctrl+D")};
     std::shared_ptr<SzpontUI::Button> open_with_btn_{std::make_shared<SzpontUI::Button>("Open with…  F3")};
     std::shared_ptr<AppChooser> chooser_;
