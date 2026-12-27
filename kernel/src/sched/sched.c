@@ -162,7 +162,8 @@ void sched_block_current_thread(void) {
     sched_handle_zombie_or_exit(curr, proc);
 }
 
-bool sched_block_on_waitq_timeout(volatile bool *woken_flag, uint64_t timeout_ms, bool has_timeout) {
+static bool block_on_waitq(volatile bool *woken_flag, uint64_t timeout_ms, bool has_timeout,
+                           bool interruptible) {
     thread_t *curr = sched_get_current_thread();
     if (!curr)
         return false;
@@ -197,7 +198,7 @@ bool sched_block_on_waitq_timeout(volatile bool *woken_flag, uint64_t timeout_ms
     }
     /* A signal may have unblocked the running thread just before this lock
      * was taken. Do not overwrite that wakeup with a new blocked state. */
-    if (proc && ((proc->pending_signals | curr->thread_pending) & ~curr->blocked_signals)) {
+    if (interruptible && proc && ((proc->pending_signals | curr->thread_pending) & ~curr->blocked_signals)) {
         spinlock_release_irqrestore(&g_sched_lock, flags);
         return false;
     }
@@ -217,6 +218,17 @@ bool sched_block_on_waitq_timeout(volatile bool *woken_flag, uint64_t timeout_ms
     sched_yield_locked(flags);
     sched_handle_zombie_or_exit(curr, proc);
     return woken_flag ? __atomic_load_n(woken_flag, __ATOMIC_ACQUIRE) : true;
+}
+
+bool sched_block_on_waitq_timeout(volatile bool *woken_flag, uint64_t timeout_ms, bool has_timeout) {
+    return block_on_waitq(woken_flag, timeout_ms, has_timeout, true);
+}
+
+/* A storage lock cannot return EINTR. Refusing to park with a pending
+ * signal would spin inside the syscall, starving the lock owner. */
+void wait_queue_commit_uninterruptible(wait_queue_t *wq, wait_node_t *node) {
+    block_on_waitq(&node->woken, 0, false, false);
+    wait_queue_cancel(wq, node);
 }
 
 /* waitpid has already detached this child. Finish reclamation even when a

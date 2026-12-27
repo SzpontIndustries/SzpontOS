@@ -109,7 +109,7 @@ static void wait_for_buffer(wait_queue_t *queue) {
     wait_node_t waiter;
     wait_queue_prepare(queue, &waiter, NULL);
     spinlock_release(&g_bcache_lock);
-    wait_queue_commit_timeout(queue, &waiter, 0, false);
+    wait_queue_commit_uninterruptible(queue, &waiter);
 }
 
 /* Publish the release and drop the cache lock before waking either kind of waiter. */

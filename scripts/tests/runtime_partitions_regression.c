@@ -39,8 +39,8 @@ void wait_queue_prepare(wait_queue_t *q, wait_node_t *n, volatile bool *w) {
     (void)q; (void)n; (void)w; abort();
 }
 void wait_queue_cancel(wait_queue_t *q, wait_node_t *n) { (void)q; (void)n; abort(); }
-bool wait_queue_commit_timeout(wait_queue_t *q, wait_node_t *n, uint64_t ms, bool timed) {
-    (void)q; (void)n; (void)ms; (void)timed; abort();
+void wait_queue_commit_uninterruptible(wait_queue_t *q, wait_node_t *n) {
+    (void)q; (void)n; abort();
 }
 static int read_disk(block_device_t *d, uint64_t lba, uint32_t count, void *buf) {
     assert(media && d->busy && count <= d->max_sectors);

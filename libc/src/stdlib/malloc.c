@@ -45,6 +45,16 @@ static inline void malloc_unlock(void) {
     __atomic_store_n(&g_malloc_lock, 0, __ATOMIC_RELEASE);
 }
 
+/* Fork must snapshot complete free lists. Only the calling thread survives
+ * in the child, so it must own and release the copied lock itself. */
+__attribute__((visibility("hidden"))) void __malloc_fork_prepare(void) {
+    malloc_lock();
+}
+
+__attribute__((visibility("hidden"))) void __malloc_fork_finish(void) {
+    malloc_unlock();
+}
+
 static inline int size_to_bin(size_t size) {
     if (size <= 256) {
         return (int)((size >> 4) - 1);

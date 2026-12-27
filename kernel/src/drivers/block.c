@@ -207,7 +207,7 @@ static void begin_io(block_device_t *dev) {
         wait_node_t waiter;
         wait_queue_prepare(&dev->available, &waiter, NULL);
         if (__atomic_load_n(&dev->busy, __ATOMIC_ACQUIRE))
-            wait_queue_commit_timeout(&dev->available, &waiter, 0, false);
+            wait_queue_commit_uninterruptible(&dev->available, &waiter);
         else
             wait_queue_cancel(&dev->available, &waiter);
     }

@@ -261,7 +261,7 @@ static int transfer(block_device_t *disk, uint8_t opcode, uint64_t lba, uint32_t
         wait_node_t waiter;
         wait_queue_prepare(&c->available, &waiter, NULL);
         if (__atomic_load_n(&c->busy, __ATOMIC_ACQUIRE))
-            wait_queue_commit_timeout(&c->available, &waiter, 0, false);
+            wait_queue_commit_uninterruptible(&c->available, &waiter);
         else wait_queue_cancel(&c->available, &waiter);
     }
     int rc = -5;

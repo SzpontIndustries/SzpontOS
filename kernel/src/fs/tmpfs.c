@@ -31,6 +31,7 @@ typedef struct tmpfs_node {
     struct tmpfs_node **children;
     size_t child_count;
     size_t child_capacity;
+    size_t lookup_hint;
     struct tmpfs_node *parent;
     struct tmpfs_node *alias; /* Additional directory entries pin the original inode. */
     file_version_t version;
@@ -317,9 +318,19 @@ static struct vfs_dirent *tmpfs_dir_readdir(vfs_node_t *node, uint32_t index) {
     strncpy(entry->name, tnode->children[index]->node.name, sizeof(entry->name) - 1);
     entry->inode = tnode->children[index]->node.inode;
     entry->type = tnode->children[index]->node.flags;
+    tnode->lookup_hint = index;
 
     spinlock_release(&tnode->lock);
     return entry;
+}
+
+static size_t tmpfs_child_index_locked(tmpfs_node_t *parent, const char *name) {
+    /* Revalidate the slot under the lock: unlink and rename can move it. */
+    size_t hint = parent->lookup_hint;
+    if (hint < parent->child_count && !strcmp(parent->children[hint]->node.name, name)) return hint;
+    for (size_t i = 0; i < parent->child_count; ++i)
+        if (!strcmp(parent->children[i]->node.name, name)) return i;
+    return parent->child_count;
 }
 
 static vfs_node_t *tmpfs_dir_finddir(vfs_node_t *node, const char *name) {
@@ -328,19 +339,18 @@ static vfs_node_t *tmpfs_dir_finddir(vfs_node_t *node, const char *name) {
         return NULL;
 
     spinlock_acquire(&tnode->lock);
-    for (size_t i = 0; i < tnode->child_count; i++) {
-        if (strcmp(tnode->children[i]->node.name, name) == 0) {
-            vfs_node_t *res = &tmpfs_inode(tnode->children[i])->node;
-            /* Pin under the directory lock, before unlink can drop its
-             * reference. VFS releases this pin at the end of the syscall. */
-            if (res->ops && res->ops->retain && sched_get_current_thread() && vfs_pin_lookup(res))
-                res = NULL;
-            spinlock_release(&tnode->lock);
-            return res;
-        }
+    size_t i = tmpfs_child_index_locked(tnode, name);
+    vfs_node_t *res = NULL;
+    if (i < tnode->child_count) {
+        tnode->lookup_hint = i;
+        res = &tmpfs_inode(tnode->children[i])->node;
+        /* Pin under the directory lock, before unlink can drop its
+         * reference. VFS releases this pin at the end of the syscall. */
+        if (res->ops && res->ops->retain && sched_get_current_thread() && vfs_pin_lookup(res))
+            res = NULL;
     }
     spinlock_release(&tnode->lock);
-    return NULL;
+    return res;
 }
 
 static int tmpfs_reserve_child_locked(tmpfs_node_t *parent) {
@@ -541,12 +551,6 @@ static ssize_t tmpfs_readlink(vfs_node_t *node, char *buf, size_t bufsiz) {
 
     memcpy(buf, tnode->data, len);
     return (ssize_t)len;
-}
-
-static size_t tmpfs_child_index_locked(tmpfs_node_t *parent, const char *name) {
-    for (size_t i = 0; i < parent->child_count; ++i)
-        if (!strcmp(parent->children[i]->node.name, name)) return i;
-    return parent->child_count;
 }
 
 static void tmpfs_erase_slot_locked(tmpfs_node_t *parent, size_t index) {

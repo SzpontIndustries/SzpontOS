@@ -1156,7 +1156,11 @@ def compile_host(folder):
     subprocess.run([gui.resolve()], cwd=folder, check=True, timeout=15)
     for fs in ('devfs', 'sysfs', 'runtime_partitions', 'boot_options', 'root_device'):
         regression = folder / f'{fs}-regression'
-        subprocess.run(host_cc + [root / f'scripts/tests/{fs}_regression.c', '-pthread', '-o', regression], check=True)
+        # DevFS pins managed nodes through the real VFS lookup helpers.
+        support = [root / 'kernel/src/fs/vfs.c'] if fs in ('devfs', 'runtime_partitions') else []
+        if fs == 'devfs':
+            support.append('-Dkmalloc=kzalloc')
+        subprocess.run(host_cc + [root / f'scripts/tests/{fs}_regression.c', *support, '-pthread', '-o', regression], check=True)
         subprocess.run([regression.resolve()], cwd=folder if fs == 'root_device' else None, check=True, timeout=15)
     subprocess.run(host_cc + ['-D_DEFAULT_SOURCE', '-idirafter', root / 'kernel/include/uapi',
                    root / 'scripts/tests/partition_regression.c',

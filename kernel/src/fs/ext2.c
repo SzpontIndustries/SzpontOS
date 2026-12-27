@@ -32,6 +32,9 @@ typedef struct ext2_node_info {
     vfs_node_t node;
     uint32_t refs;
     struct ext2_node_info *next, *orphan_next;
+    /* Protected by the volume guard. Only directories allocate last_name. */
+    uint32_t next_index, next_offset, last_ino;
+    char last_name[];
 } ext2_node_info_t;
 
 static vfs_ops_t g_ext2_file_ops;
@@ -45,7 +48,7 @@ static ext2_fs_t *ext2_enter(ext2_fs_t *fs) {
         wait_node_t waiter;
         wait_queue_prepare(&fs->available, &waiter, NULL);
         if (__atomic_load_n(&fs->busy, __ATOMIC_ACQUIRE))
-            wait_queue_commit_timeout(&fs->available, &waiter, 0, false);
+            wait_queue_commit_uninterruptible(&fs->available, &waiter);
         else
             wait_queue_cancel(&fs->available, &waiter);
     }
@@ -89,6 +92,8 @@ static ext2_node_info_t *ext2_cached(ext2_fs_t *fs, uint32_t ino) {
 }
 
 static void ext2_update_node(ext2_node_info_t *info, const ext2_inode_t *inode) {
+    /* Directory edits and undo both refresh the cached parent inode. */
+    info->next_index = 0;
     info->inode = *inode;
     info->node.length = inode->i_size;
     info->node.uid = inode->i_uid;
@@ -893,13 +898,21 @@ static int ext2_readdir_checked(vfs_node_t *node, uint32_t wanted, vfs_dirent_t 
     if (!info) return EIO_ERR;
     EXT2_GUARD(info->fs);
     vfs_dirent_t *out = &sched_get_current_thread()->dirent;
-    uint32_t current = 0;
-    for (uint32_t index = 0; (uint64_t)index * info->fs->block_size < info->inode.i_size; ++index) {
+    /* getdents uses live-entry ordinals, not byte offsets. Resume only
+     * when this reader asks for the exact successor of the last record. */
+    uint32_t current = 0, start = 0;
+    if (wanted && wanted == info->next_index) {
+        current = wanted;
+        start = info->next_offset;
+    }
+    uint32_t size = info->fs->block_size;
+    for (uint32_t index = start / size; (uint64_t)index * size < info->inode.i_size; ++index) {
         uint32_t disk = 0;
         if (ext2_lookup_block(info->fs, &info->inode, index, &disk) || !disk) return EIO_ERR;
         buffer_t *buf = bread(info->fs->dev, disk, info->fs->block_size);
         if (!buf) return EIO_ERR;
-        uint32_t off = 0;
+        uint32_t off = start % size;
+        start = 0;
         while (off + 8 <= info->fs->block_size && off < info->inode.i_size - index * info->fs->block_size) {
             ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(buf->data + off);
             if (entry->rec_len < 8 || (entry->rec_len & 3) || entry->rec_len > info->fs->block_size - off ||
@@ -912,6 +925,10 @@ static int ext2_readdir_checked(vfs_node_t *node, uint32_t wanted, vfs_dirent_t 
                 size_t n = MIN((size_t)entry->name_len, sizeof(out->name) - 1);
                 memcpy(out->name, entry->name, n);
                 out->inode = entry->inode;
+                info->next_index = current;
+                info->next_offset = index * size + off + entry->rec_len;
+                info->last_ino = entry->inode;
+                memcpy(info->last_name, out->name, n + 1);
                 out->type = entry->file_type == EXT2_FT_DIR ? VFS_TYPE_DIRECTORY :
                            entry->file_type == EXT2_FT_SYMLINK ? VFS_TYPE_SYMLINK : VFS_TYPE_FILE;
                 brelse(buf);
@@ -947,7 +964,8 @@ static vfs_node_t *ext2_get_node_from(ext2_fs_t *fs, uint32_t ino, const ext2_in
     if (known) inode = *known;
     else if (ext2_read_inode(fs, ino, &inode)) return NULL;
     if (!inode.i_links_count) return NULL;
-    ext2_node_info_t *info = kzalloc(sizeof(*info));
+    bool directory = (inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR;
+    ext2_node_info_t *info = kzalloc(sizeof(*info) + (directory ? EXT2_NAME_LEN + 1 : 0));
     if (!info) return NULL;
     vfs_node_t *node = &info->node;
     info->fs = fs;
@@ -1122,9 +1140,12 @@ static vfs_node_t *ext2_finddir_checked(vfs_node_t *node, const char *name, int 
     ext2_node_info_t *info = node ? node->device_data : NULL;
     if (!info || !name) { *error = EINVAL_ERR; return NULL; }
     EXT2_GUARD(info->fs);
-    uint32_t child;
-    int rc = ext2_find_entry(info->fs, &info->inode, name, &child, NULL, NULL);
-    if (rc) { *error = rc; return NULL; }
+    /* lstat and version queries usually follow readdir for the same name. */
+    uint32_t child = info->last_ino;
+    if (!info->next_index || strcmp(info->last_name, name)) {
+        int rc = ext2_find_entry(info->fs, &info->inode, name, &child, NULL, NULL);
+        if (rc) { *error = rc; return NULL; }
+    }
     vfs_node_t *found = ext2_get_node(info->fs, child);
     if (!found || vfs_pin_lookup(found)) { *error = EIO_ERR; return NULL; }
     return found;

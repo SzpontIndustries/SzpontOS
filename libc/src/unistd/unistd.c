@@ -249,8 +249,14 @@ int unlink(const char *pathname) {
     return (int)__check_syscall(__syscall1(SYS_unlink, (int64_t)pathname));
 }
 
+extern void __malloc_fork_prepare(void) __attribute__((visibility("hidden")));
+extern void __malloc_fork_finish(void) __attribute__((visibility("hidden")));
+
 pid_t fork(void) {
-    return (pid_t)__syscall0(SYS_fork);
+    __malloc_fork_prepare();
+    int64_t result = __syscall0(SYS_fork);
+    __malloc_fork_finish(); /* Parent, child and failure path. */
+    return (pid_t)__check_syscall(result);
 }
 
 pid_t vfork(void) {

@@ -40,6 +40,8 @@ void wait_queue_init(wait_queue_t *wq);
 void wait_queue_prepare(wait_queue_t *wq, wait_node_t *node, volatile bool *ext_woken);
 void wait_queue_cancel(wait_queue_t *wq, wait_node_t *node);
 bool wait_queue_commit_timeout(wait_queue_t *wq, wait_node_t *node, uint64_t timeout_ms, bool has_timeout);
+/* Internal resource acquisition only. Recheck ownership after waking. */
+void wait_queue_commit_uninterruptible(wait_queue_t *wq, wait_node_t *node);
 void wait_queue_wait(wait_queue_t *wq);
 bool wait_queue_wait_timeout(wait_queue_t *wq, uint64_t timeout_ms);
 void wait_queue_wake_one(wait_queue_t *wq);
