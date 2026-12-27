@@ -95,7 +95,7 @@ private:
         size_t active{}, skipped{}, cursor{};
         std::string first_skipped;
         std::vector<std::pair<size_t, bool>> changes;
-        uint64_t ticket{};
+        uint64_t ticket{}, lease{};
         bool inspected{};
         bool encode(std::string &data) const;
         bool decode(const std::string &data);
@@ -105,7 +105,9 @@ private:
     };
     std::string profile_base_;
     bool profile_known_{};
-    bool read_profile();
+    void read_profile(bool resume = false, bool startup = false);
+    bool worker_available() const;
+    uint64_t worker_ticket() const;
     void save_collection(bool clear);
     void review_collection(const std::shared_ptr<Session> &session);
     bool session_current(uint64_t ticket) const;
@@ -187,10 +189,24 @@ private:
         Recovery &operator=(const Recovery &) = delete;
         int directory{-1}, lock{-1};
         std::string root, leaf;
-        file_version_t base{}, parent{};
+        file_version_t parent{}, guard{};
+        uint64_t lease{};
+        struct Artifact {
+            file_version_t version{};
+            uint64_t generation{}; // zero: absent or not verified
+            uint32_t width{}, height{}, pixels_crc{};
+        } files[3];
+        static constexpr int none = 3;
+        int newest{none}, from{none}, to{none};
+        bool dirty{}, sync_file{};
+        std::string name(int index) const;
+        bool attached() const;
+        bool observe(Artifact *actual) const;
+        int commit(int source, int destination = none);
+        int settle();
+        int scan(std::string &label);
         ~Recovery();
         bool acquire(unsigned slot, bool create);
-        int commit(const std::string &from, const file_version_t &version, bool publish);
         int remove();
         bool read(Document &doc, bool pixels);
     };
@@ -202,8 +218,17 @@ private:
         View view;
         Frame saved_frame;
         uint64_t generation{};
+        std::function<int()> work;
+        std::function<void(int)> finish;
+        int error{};
         int run();
     };
+    void enqueue(std::unique_ptr<Checkpoint> task);
+    void dispatch(std::function<int()> work, std::function<void(int)> finish);
+    void retry_recovery();
+    std::unique_ptr<Checkpoint> failed_;
+    unsigned outstanding_{};
+    bool closing_{}, abandon_{}, profile_busy_{};
     void checkpoint(bool remove = false);
     std::string recovery_error_;
     struct Worker;

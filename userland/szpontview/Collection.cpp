@@ -46,8 +46,8 @@ bool valid_view(float zoom, double x, double y) {
 bool ImageViewerWindow::Session::encode(std::string &data) const {
     if (files.size() > max_files || (!files.empty() && active >= files.size()) ||
         !valid_view(view.zoom, view.pan_x, view.pan_y)) return false;
-    uint64_t nonce;
-    if (getentropy(&nonce, sizeof nonce)) return false;
+    uint64_t nonce = lease;
+    if (!nonce && getentropy(&nonce, sizeof nonce)) return false;
     auto put = [&](const auto &value) {
         data.append(reinterpret_cast<const char *>(&value), sizeof value);
     };
@@ -101,6 +101,7 @@ bool ImageViewerWindow::Session::decode(const std::string &data) {
     if (!get(magic) || magic != format || !get(nonce) || !get(count) || count > max_files ||
         !get(index) || index >= std::max(count, 1u) || !get(fit) || fit > 1 || !get(view.zoom) ||
         !get(view.pan_x) || !get(view.pan_y) || !valid_view(view.zoom, view.pan_x, view.pan_y)) return false;
+    lease = nonce;
     active = index;
     view.fit = fit;
     files.resize(count);
@@ -123,15 +124,31 @@ bool ImageViewerWindow::Session::decode(const std::string &data) {
     return pos == end;
 }
 
-bool ImageViewerWindow::read_profile() {
-    ProfileRead state;
-    profile_base_ = ProfileIO::read_profile<std::string>(profile_name(), {}, load_bytes, &state);
-    profile_known_ = state == ProfileRead::Loaded || state == ProfileRead::Missing;
-    return profile_known_;
+void ImageViewerWindow::read_profile(bool resume, bool startup) {
+    auto data = std::make_shared<std::string>();
+    auto session = std::make_shared<Session>();
+    dispatch([data, session, resume] {
+        ProfileRead state;
+        *data = ProfileIO::read_profile<std::string>(profile_name(), {}, load_bytes, &state);
+        if (state != ProfileRead::Loaded && state != ProfileRead::Missing) return EIO;
+        return resume && !data->empty() && !session->decode(*data) ? EINVAL : 0;
+    }, [this, data, session, resume, startup, ticket = worker_ticket()](int error) {
+        if (resume) profile_busy_ = false;
+        profile_known_ = !error || error == EINVAL;
+        profile_base_.swap(*data);
+        if (!resume || closing_ || !session_current(ticket) || refresh_blocked()) return;
+        if (error) { fail("collection", error == EINVAL ? "Invalid saved list; use Clear list" : "Cannot read saved list"); return; }
+        if (session->files.empty()) {
+            if (!startup) fail("collection", "No saved list");
+            return;
+        }
+        start_open(session->files[session->active].path, {}, 0, OpenMode::Inspect, 0, 0, {}, nullptr, false, session);
+    });
+    if (resume) profile_busy_ = true;
 }
 
 void ImageViewerWindow::save_collection(bool clear) try {
-    if (refresh_blocked()) return;
+    if (refresh_blocked() || profile_busy_ || !worker_available()) return;
     if (!profile_known_) { fail("collection", "Cannot verify profile; retry Resume"); return; }
     Session session;
     if (!clear) {
@@ -153,33 +170,30 @@ void ImageViewerWindow::save_collection(bool clear) try {
         }
     }
     // A fresh nonce even for an empty list makes a clear visible to stale windows.
-    std::string bytes, error, actual;
-    if (!session.encode(bytes)) { fail("collection", "List too large or missing document identity"); return; }
-    auto result = ProfileIO::publish_profile(profile_name(), profile_base_, actual, load_bytes,
-        [&](FILE *file) { return fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size(); },
-        error, "Saved list changed in another window. Resume before saving.");
-    if (result == ProfileSave::Saved || (result == ProfileSave::PublishedUnsynced && actual == bytes))
-        profile_base_.swap(bytes);
-    if (result == ProfileSave::Saved) {
-        status_.clear();
-        notice_ = clear ? "Saved collection cleared" : "Collection and view saved · image edits are not included";
-    } else status_ = error;
-    update();
+    auto bytes = std::make_shared<std::string>(), message = std::make_shared<std::string>();
+    dispatch([session = std::move(session), base = profile_base_, bytes, message] {
+        if (!session.encode(*bytes)) return EINVAL;
+        std::string actual;
+        auto result = ProfileIO::publish_profile(profile_name(), base, actual, load_bytes,
+            [&](FILE *file) { return fwrite(bytes->data(), 1, bytes->size(), file) == bytes->size(); },
+            *message, "Saved list changed in another window. Resume before saving.");
+        if (result == ProfileSave::Saved) return 0;
+        return result == ProfileSave::PublishedUnsynced && actual == *bytes ? EAGAIN : EIO;
+    }, [this, clear, bytes, message](int error) {
+        profile_busy_ = false;
+        if (!error || error == EAGAIN) profile_base_.swap(*bytes);
+        if (!error) {
+            status_.clear();
+            notice_ = clear ? "Saved collection cleared" : "Collection and view saved · image edits are not included";
+        } else status_ = message->empty() ? strerror(error) : *message;
+        update();
+    });
+    profile_busy_ = true;
 } catch (const std::bad_alloc &) { fail("collection", "Not enough memory to save"); }
 
 void ImageViewerWindow::resume_collection(bool startup) try {
-    if (refresh_blocked()) return;
-    if (!(startup ? profile_known_ : read_profile())) { fail("collection", "Cannot read saved list"); return; }
-    auto session = std::make_shared<Session>();
-    if (!profile_base_.empty() && !session->decode(profile_base_)) {
-        fail("collection", "Invalid saved list; use Clear list");
-        return;
-    }
-    if (session->files.empty()) {
-        if (!startup) fail("collection", "No saved list");
-        return;
-    }
-    start_open(session->files[session->active].path, {}, 0, OpenMode::Inspect, 0, 0, {}, nullptr, false, session);
+    if (refresh_blocked() || profile_busy_ || !worker_available()) return;
+    read_profile(true, startup);
 } catch (const std::bad_alloc &) { fail("collection", "Not enough memory to resume"); }
 
 void ImageViewerWindow::Session::skip(size_t index) {
@@ -243,6 +257,7 @@ namespace {
 constexpr unsigned slots = 32;
 constexpr uint32_t legacy_magic = 0x31525653; // SVR1
 constexpr uint32_t recovery_magic = 0x32525653; // SVR2
+constexpr uint32_t leased_magic = 0x33525653; // SVR3: session nonce matches the locked sibling
 // Only fixed-width integers on disk. The variable session contains at most
 // one source identity. The payload is straight, EXIF-normalized RGBA.
 struct DiskFrame { uint32_t flags, x, y, width, height; };
@@ -280,6 +295,10 @@ bool same(const file_version_t &a, const file_version_t &b) {
     return a.filesystem && a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
 }
 
+bool exact(const file_version_t &a, const file_version_t &b) {
+    return (!a.filesystem && !b.filesystem) || (same(a, b) && a.changes == b.changes);
+}
+
 template<class Byte> int transfer(int fd, Byte *data, size_t length) {
     while (length) {
         ssize_t n;
@@ -311,37 +330,129 @@ bool ImageViewerWindow::Recovery::acquire(unsigned slot, bool create) {
     struct stat st{};
     if (directory < 0 || fstat(directory, &st) || st.st_uid != getuid() || (st.st_mode & 0077) ||
         fversion(directory, &parent)) return false;
-    lock = openat(directory, (leaf + ".lock").c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC |
-                  (create ? O_CREAT : 0), 0600);
+    const auto lock_name = leaf + ".lock";
+    const int flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+    lock = openat(directory, lock_name.c_str(), flags);
+    if (create && lock < 0 && errno == ENOENT) {
+        // Never manufacture a legacy (empty) lease for orphaned data.
+        for (int i = 0; i < none; ++i) {
+            file_version_t v{};
+            if (!szpont_lversion((root + "/" + name(i)).c_str(), &v) || errno != ENOENT) return false;
+        }
+        lock = openat(directory, lock_name.c_str(), flags | O_CREAT | O_EXCL, 0600);
+    }
     if (!private_file(lock) || flock(lock, LOCK_EX | LOCK_NB)) return false;
-    Handle file{openat(directory, leaf.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
-    if (create) return file.fd < 0 && errno == ENOENT;
-    return private_file(file.fd) && !fversion(file.fd, &base);
+    if (fversion(lock, &guard) || !guard.filesystem || !observe(files)) return false;
+    bool occupied = false;
+    for (auto &file : files) occupied |= !!file.version.filesystem;
+    if (occupied == create || fstat(lock, &st)) return false;
+    if (st.st_size && st.st_size != sizeof lease) return false;
+    if (create) {
+        if (getentropy(&lease, sizeof lease) || !lease || !attached() ||
+            transfer(lock, reinterpret_cast<const char *>(&lease), sizeof lease) || fsync(lock) ||
+            fversion(lock, &guard) || fsync(directory) || !sync_parent_directory(root)) return false;
+    } else if (st.st_size && (transfer(lock, reinterpret_cast<char *>(&lease), sizeof lease) || !lease)) return false;
+    return attached();
 }
 
-int ImageViewerWindow::Recovery::commit(const std::string &from, const file_version_t &version, bool publish) {
-    const auto path = root + "/" + leaf;
-    for (int i = 0; i < 4; ++i) {
-        auto epoch = szpont_tree_epoch();
-        file_version_t now{};
-        if (szpont_lversion(root.c_str(), &now) || !same(now, parent)) return EAGAIN;
-        if (!szpont_publish_sibling(from.c_str(), publish ? path.c_str() : nullptr, &version,
-                                    publish && base.filesystem ? &base : nullptr, &now, epoch)) return 0;
-        int reason = errno;
-        if (reason != EAGAIN || epoch == szpont_tree_epoch()) return reason;
+std::string ImageViewerWindow::Recovery::name(int i) const {
+    return leaf + (i == 0 ? "" : i == 1 ? ".prev" : ".tmp");
+}
+
+bool ImageViewerWindow::Recovery::attached() const {
+    file_version_t now{};
+    return private_file(lock) && !fversion(lock, &now) && exact(now, guard) &&
+           !szpont_lversion(root.c_str(), &now) && same(now, parent) &&
+           !szpont_lversion((root + "/" + leaf + ".lock").c_str(), &now) && exact(now, guard);
+}
+
+bool ImageViewerWindow::Recovery::observe(Artifact *actual) const {
+    if (!attached()) return false;
+    for (int i = 0; i < none; ++i) {
+        auto &v = actual[i].version;
+        if (szpont_lversion((root + "/" + name(i)).c_str(), &v)) {
+            if (errno != ENOENT) return false;
+            v = {};
+        } else if (!v.filesystem) return false;
     }
-    return EAGAIN;
+    return attached();
+}
+
+// A syscall error does not tell us whether the namespace changed. Remember
+// both expected layouts until a stable observation proves which one exists.
+int ImageViewerWindow::Recovery::commit(int source, int destination) {
+    from = source;
+    to = destination;
+    const auto src = root + "/" + name(from);
+    const auto dst = to == none ? std::string{} : root + "/" + name(to);
+    int reason = 0;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        const auto epoch = szpont_tree_epoch();
+        Artifact actual[none]{};
+        file_version_t folder{};
+        if (!epoch || !observe(actual) || szpont_lversion(root.c_str(), &folder) || !same(folder, parent)) return EAGAIN;
+        if (epoch != szpont_tree_epoch()) continue;
+        bool before = true, after = true;
+        for (int i = 0; i < none; ++i) {
+            before &= exact(actual[i].version, files[i].version);
+            after &= exact(actual[i].version, i == from ? file_version_t{} :
+                                             i == to ? files[from].version : files[i].version);
+        }
+        if (after) {
+            if (to != none) files[to] = files[from];
+            if (newest == from) newest = to;
+            files[from] = {};
+            from = to = none;
+            dirty = true;
+            return 0;
+        }
+        if (!before || !files[from].generation || (to != none && files[to].version.filesystem)) return EAGAIN;
+        if (reason && reason != EAGAIN) return reason;
+        reason = szpont_publish_sibling(src.c_str(), to == none ? nullptr : dst.c_str(),
+                                        &files[from].version, nullptr, &folder, epoch) ? errno : EIO;
+    }
+    return reason ? reason : EAGAIN;
+}
+
+int ImageViewerWindow::Recovery::settle() {
+    if (from != none) {
+        if (int error = commit(from, to)) return error;
+    }
+    if (!dirty) return 0;
+    if (sync_file && newest != none) {
+        Handle f{openat(directory, name(newest).c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
+        file_version_t v{};
+        if (!private_file(f.fd) || fversion(f.fd, &v) || !exact(v, files[newest].version)) return EAGAIN;
+        if (fsync(f.fd)) return errno;
+        sync_file = false;
+    }
+    if (fsync(directory)) return errno;
+    const auto epoch = szpont_tree_epoch();
+    Artifact actual[none]{};
+    if (!epoch || !observe(actual) || epoch != szpont_tree_epoch()) return EAGAIN;
+    for (int i = 0; i < none; ++i)
+        if (!exact(actual[i].version, files[i].version)) return EAGAIN;
+    dirty = false;
+    return 0;
 }
 
 int ImageViewerWindow::Recovery::remove() {
-    if (!base.filesystem) return 0;
-    int error = commit(root + "/" + leaf, base, false);
-    if (error) return error;
-    base = {};
-    return fsync(directory) ? errno : 0;
+    if (int error = settle()) return error;
+    // Retire older generations first, so an interruption never resurrects
+    // an older edit in place of a more recent, still complete one.
+    for (int i = 0; i < none; ++i) {
+        if (i == newest || !files[i].generation) continue;
+        if (int error = commit(i)) return error;
+        if (int error = settle()) return error;
+    }
+    if (newest != none) {
+        if (int error = commit(newest)) return error;
+    }
+    return settle();
 }
 
 int ImageViewerWindow::Checkpoint::run() {
+    if (work) return work();
     if (!document) return record->remove();
     if (record->lock < 0) {
         for (unsigned slot = 0; slot < slots; ++slot) {
@@ -352,17 +463,23 @@ int ImageViewerWindow::Checkpoint::run() {
             record->root.swap(candidate.root);
             record->leaf.swap(candidate.leaf);
             record->parent = candidate.parent;
+            record->guard = candidate.guard;
+            record->lease = candidate.lease;
             break;
         }
         if (record->lock < 0) return ENOSPC;
     }
     auto &r = *record;
+    if (int error = r.settle()) return error;
+    if (!generation || generation == UINT64_MAX) return EOVERFLOW;
+    if (r.newest != Recovery::none && generation <= r.files[r.newest].generation) return 0;
+    source.lease = r.lease;
     const auto &image = document->original;
     if (!image.oriented_size().valid()) return EFBIG;
     std::string metadata;
     if (!source.encode(metadata) || metadata.size() > 8192) return EINVAL;
     Header h{};
-    h.magic = recovery_magic; h.uid = getuid(); h.length = metadata.size();
+    h.magic = r.lease ? leased_magic : recovery_magic; h.uid = getuid(); h.length = metadata.size();
     h.width = image.width; h.height = image.height;
     h.low = generation; h.high = generation >> 32;
     auto frame = [&](const Frame &f, DiskEdit &edit) {
@@ -386,32 +503,84 @@ int ImageViewerWindow::Checkpoint::run() {
     const auto crc = checksum(metadata, metadata.size());
     metadata.append(reinterpret_cast<const char *>(&crc), sizeof crc);
 
-    // A crash can leave one staging inode per slot. Reclaim it only under
-    // the same lease and with its exact version, never by an unchecked unlink.
-    const auto temp = r.leaf + ".tmp", path = r.root + "/" + temp;
-    Handle old{openat(r.directory, temp.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
-    file_version_t staged{};
-    if (old.fd >= 0) {
-        if (!private_file(old.fd) || fversion(old.fd, &staged)) return EACCES;
-        if (int error = r.commit(path, staged, false)) return error;
-        ::close(old.fd); old.fd = -1;
+    // The previous winner has passed both barriers. Only older verified
+    // generations can now be reclaimed. Never overwrite an occupied name.
+    int stage = Recovery::none, target = Recovery::none;
+    for (int i = 0; i < Recovery::none; ++i) {
+        if (i == r.newest) continue;
+        if (r.files[i].generation) {
+            if (int error = r.commit(i)) return error;
+            if (int error = r.settle()) return error;
+        }
+        if (!r.files[i].version.filesystem) {
+            if (target == Recovery::none) target = stage;
+            stage = i;
+        }
     }
-    int fd = openat(r.directory, temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (stage == Recovery::none) return ENOSPC;
+    if (!r.attached()) return EAGAIN;
+    int fd = openat(r.directory, r.name(stage).c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return errno;
     int error = transfer(fd, metadata.c_str(), metadata.size());
     if (!error) error = transfer(fd, static_cast<const unsigned char *>(image.rgba.get()), bytes);
-    if (!error && fsync(fd)) error = errno;
-    bool known = !fversion(fd, &staged);
+    const bool complete = !error;
+    if (complete && fsync(fd)) error = errno;
+    auto &staged = r.files[stage];
+    bool known = private_file(fd) && !fversion(fd, &staged.version) && staged.version.filesystem;
     if (::close(fd) && !error) error = errno;
-    if (!known) return error ? error : EIO;
-    if (!error) error = r.commit(path, staged, true);
-    if (error) { r.commit(path, staged, false); return error; }
-    r.base = staged;
-    return fsync(r.directory) ? errno : 0;
+    if (!known || !complete) return error ? error : EIO;
+    staged.generation = generation;
+    r.newest = stage;
+    r.dirty = true;
+    r.sync_file = !!error;
+    if (error) return error;
+    if (target != Recovery::none) {
+        // Anchor the complete staging name before moving it, including for
+        // the very first checkpoint where there is no previous generation.
+        if (int result = r.settle()) return result;
+        if (int result = r.commit(stage, target)) return result;
+    }
+    return r.settle();
 }
+
+int ImageViewerWindow::Recovery::scan(std::string &label) {
+    int best = none;
+    bool ambiguous = false, damaged = false;
+    for (int i = 0; i < none; ++i) {
+        if (!files[i].version.filesystem) continue;
+        newest = i;
+        Document summary;
+        if (!read(summary, false)) { damaged = true; continue; }
+        // SVR1/2 predate lease nonces. Never rank or retire a different
+        // original alongside the published image on generation alone.
+        if (!lease && best != none && (files[i].width != files[best].width ||
+            files[i].height != files[best].height || files[i].pixels_crc != files[best].pixels_crc)) {
+            damaged = true;
+            continue;
+        }
+        files[i].generation = summary.restored_generation;
+        if (best != none && files[i].generation == files[best].generation) ambiguous = true;
+        if (best == none || files[i].generation > files[best].generation) {
+            ambiguous = false;
+            best = i;
+            label = summary.path.empty() ? "Clipboard" : summary.path;
+        }
+    }
+    newest = best;
+    if (ambiguous || best == none) return EINVAL;
+    label += " · revision " + std::to_string(files[best].generation);
+    if (damaged) label += "\nUnverified files will be kept.";
+    dirty = sync_file = true;
+    return 0;
+}
+
 bool ImageViewerWindow::Recovery::read(Document &doc, bool pixels) {
-    Handle file{openat(directory, leaf.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
+    if (newest == none || !attached()) return false;
+    const auto &base = files[newest].version;
     struct stat st{};
+    if (lstat((root + "/" + name(newest)).c_str(), &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
+        st.st_nlink != 1 || (st.st_mode & 0077)) return false;
+    Handle file{openat(directory, name(newest).c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
     file_version_t now{};
     auto unchanged = [&] {
         return !fversion(file.fd, &now) && same(now, base) && now.changes == base.changes;
@@ -419,7 +588,7 @@ bool ImageViewerWindow::Recovery::read(Document &doc, bool pixels) {
     uint32_t magic;
     if (!private_file(file.fd) || !unchanged() || fstat(file.fd, &st) ||
         transfer(file.fd, reinterpret_cast<char *>(&magic), sizeof magic) ||
-        (magic != legacy_magic && magic != recovery_magic)) return false;
+        (lease ? magic != leased_magic : (magic != legacy_magic && magic != recovery_magic))) return false;
     const bool legacy = magic == legacy_magic;
     const size_t header_size = legacy ? sizeof(LegacyHeader) : sizeof(Header);
     std::string data(header_size, '\0');
@@ -438,7 +607,7 @@ bool ImageViewerWindow::Recovery::read(Document &doc, bool pixels) {
     Session source;
     if (transfer(file.fd, data.data() + header_size, h.length) ||
         transfer(file.fd, reinterpret_cast<char *>(&crc), sizeof crc) || checksum(data, data.size()) != crc ||
-        !source.decode(data.substr(header_size)) || source.files.size() > 1) return false;
+        !source.decode(data.substr(header_size)) || source.files.size() > 1 || (lease && source.lease != lease)) return false;
     const PngSize original{int(h.width), int(h.height)};
     if (legacy) {
         LegacyHeader old;
@@ -484,9 +653,24 @@ bool ImageViewerWindow::Recovery::read(Document &doc, bool pixels) {
         doc.recovered_source = source.files.front();
         doc.path = doc.recovered_source->path;
     }
-    if (!pixels) return true;
-    auto rgba = std::make_unique<unsigned char[]>(bytes);
-    if (transfer(file.fd, rgba.get(), bytes) || crc32(0, rgba.get(), bytes) != h.pixels_crc || !unchanged()) return false;
+    if (pixels && doc.restored_generation != files[newest].generation) return false;
+    auto rgba = std::make_unique<unsigned char[]>(pixels ? bytes : 65536);
+    uint32_t digest = 0;
+    for (size_t pos = 0; pos < bytes;) {
+        auto chunk = std::min<size_t>(bytes - pos, 65536);
+        auto out = rgba.get() + (pixels ? pos : 0);
+        if (transfer(file.fd, out, chunk)) return false;
+        digest = crc32(digest, out, chunk);
+        pos += chunk;
+    }
+    if (digest != h.pixels_crc || !unchanged() || !attached() ||
+        szpont_lversion((root + "/" + name(newest)).c_str(), &now) || !exact(now, base)) return false;
+    if (!pixels) {
+        files[newest].width = h.width;
+        files[newest].height = h.height;
+        files[newest].pixels_crc = h.pixels_crc;
+        return true;
+    }
     doc.original = {int(h.width), int(h.height), std::move(rgba)};
     doc.saved_frame = saved;
     doc.restored = std::move(view);
@@ -502,30 +686,30 @@ bool ImageViewerWindow::Recovery::read(Document &doc, bool pixels) {
 }
 
 bool ImageViewerWindow::review_recovery(std::function<void()> fallback, unsigned first) try {
-    if (refresh_blocked()) return false;
+    if (refresh_blocked() || !worker_available()) return false;
     for (unsigned slot = first; slot < slots; ++slot) {
         auto record = std::make_shared<Recovery>();
         if (!record->acquire(slot, false)) {
             if (record->directory < 0 && errno == ENOENT) break;
             continue;
         }
-        Document summary;
-        bool valid = record->read(summary, false);
-        auto label = valid ? (summary.path.empty() ? "Clipboard" : summary.path) : "Invalid recovery record";
+        auto label = std::make_shared<std::string>();
         auto next = [this, slot, fallback] {
             if (!review_recovery(fallback, slot + 1)) fallback();
         };
-        confirm_->present("Unsaved image · " + std::to_string(slot + 1), label + "\nSkip keeps the snapshot for later.",
-            valid ? "Recover" : "Delete", [this, record, valid, next] {
-                if (!valid) {
-                    confirm_->present("Delete damaged snapshot?", "This cannot be undone.", "Delete", [this, record, next] {
-                        if (int error = record->remove()) fail("recovery", strerror(error));
-                        else next();
-                    });
+        dispatch([record, label] { return record->scan(*label); },
+            [this, record, label, slot, next, ticket = worker_ticket()](int error) {
+                if (!session_current(ticket) || refresh_blocked() || closing_) return;
+                if (error) {
+                    confirm_->present("Unverified recovery files", "No unique complete snapshot. Files kept for later.",
+                                      "Continue", next);
                     return;
                 }
-                start_open("Recovered image", {}, 0, OpenMode::Recover, 0, 0, {}, nullptr, false, {}, record);
-            }, "Skip", next);
+                confirm_->present("Unsaved image · " + std::to_string(slot + 1), *label + "\nSkip keeps the snapshot for later.",
+                    "Recover", [this, record] {
+                        start_open("Recovered image", {}, 0, OpenMode::Recover, 0, 0, {}, nullptr, false, {}, record);
+                    }, "Skip", next);
+            });
         return true;
     }
     return false;

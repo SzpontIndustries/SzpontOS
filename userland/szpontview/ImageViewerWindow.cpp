@@ -306,7 +306,7 @@ struct ImageViewerWindow::Worker {
     std::unique_ptr<Job> preview;
     std::shared_ptr<Export> pending_export, ready_export;
     std::unique_ptr<Checkpoint> checkpoints;
-    std::optional<int> recovery_result;
+    std::unique_ptr<Checkpoint> completed;
     std::unique_ptr<Index> pending_index, ready_index;
     std::unique_ptr<Audit> pending_audit, ready_audit;
     std::atomic<uint64_t> audit_generation{0};
@@ -347,11 +347,17 @@ struct ImageViewerWindow::Worker {
                 auto task = std::move(checkpoints);
                 checkpoints = std::move(task->next);
                 pthread_mutex_unlock(&mutex);
-                int error;
-                try { error = task->run(); }
-                catch (const std::bad_alloc &) { error = ENOMEM; }
+                try {
+                    task->error = task->run();
+                    // Reconcile once immediately. A completed publication or
+                    // unlink only needs observation and a durability barrier.
+                    if (task->error && task->record && (task->record->dirty || task->record->from != Recovery::none))
+                        task->error = task->run();
+                } catch (const std::bad_alloc &) { task->error = ENOMEM; }
                 pthread_mutex_lock(&mutex);
-                if (error || !recovery_result) recovery_result = error;
+                auto *tail = &completed;
+                while (*tail) tail = &(*tail)->next;
+                *tail = std::move(task);
                 pthread_mutex_unlock(&mutex);
                 while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
                 continue;
@@ -485,20 +491,53 @@ void ImageViewerWindow::checkpoint(bool remove) try {
         else if (!current_->detached() && current_->source_parent.inode)
             task->source.files.push_back({{current_file_, displayed_.token(), current_->source_parent}, displayed_});
     } else current_->recovery.reset();
-    // Serialize retirement behind any in-flight write. A queued older snapshot
-    // for this lease can be replaced before the worker starts it.
+    enqueue(std::move(task));
+} catch (const std::bad_alloc &) { fail("recovery", "Not enough memory for snapshot"); }
+
+void ImageViewerWindow::dispatch(std::function<int()> work, std::function<void(int)> finish) {
+    auto task = std::make_unique<Checkpoint>();
+    task->work = std::move(work);
+    task->finish = std::move(finish);
+    enqueue(std::move(task));
+}
+
+void ImageViewerWindow::enqueue(std::unique_ptr<Checkpoint> task) {
+    if (task->record) {
+        auto *old = &failed_;
+        while (*old && (*old)->record != task->record) old = &(*old)->next;
+        if (*old) { auto removed = std::move(*old); *old = std::move(removed->next); }
+    }
+    // Serialize retirement behind any in-flight write. Coalesce only queued
+    // snapshots for the same lease, never independent profile operations.
     pthread_mutex_lock(&worker_->mutex);
     auto *link = &worker_->checkpoints;
-    while (*link && (*link)->record != task->record) link = &(*link)->next;
+    while (*link && (!task->record || (*link)->record != task->record)) link = &(*link)->next;
     if (*link) task->next = std::move((*link)->next);
+    else ++outstanding_;
     link->swap(task);
     pthread_cond_signal(&worker_->wake);
     pthread_mutex_unlock(&worker_->mutex);
-} catch (const std::bad_alloc &) { fail("recovery", "Not enough memory for snapshot"); }
+}
+
+void ImageViewerWindow::retry_recovery() {
+    while (failed_) {
+        auto task = std::move(failed_);
+        failed_ = std::move(task->next);
+        enqueue(std::move(task));
+    }
+    recovery_error_ = "Retrying recovery storage…";
+    update();
+}
 
 bool ImageViewerWindow::session_current(uint64_t ticket) const {
     return worker_ && !worker_->stopping && worker_->generation == ticket;
 }
+
+bool ImageViewerWindow::worker_available() const {
+    return worker_ && worker_->started && !worker_->stopping;
+}
+
+uint64_t ImageViewerWindow::worker_ticket() const { return worker_->generation.load(); }
 
 ImageViewerWindow::ImageViewerWindow(int width, int height)
     : Window(Size{ui_px(width), ui_px(height)}, "Image Viewer") {
@@ -527,6 +566,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     button("Crop", [this] { toggle_crop(); });
     button("Save list", [this] { save_collection(false); });
     button("Resume", [this] {
+        if (failed_ && !outstanding_) { retry_recovery(); return; }
         if (!review_recovery([this] { resume_collection(); })) resume_collection();
     });
     button("Clear list", [this] {
@@ -557,7 +597,15 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
             };
             return false;
         }
-        if (!needs_resolution()) return true;
+        if (!needs_resolution()) {
+            if (outstanding_) { closing_ = true; return false; }
+            if (failed_ && !abandon_) {
+                confirm_->present("Recovery storage not confirmed", recovery_error_, "Retry",
+                    [this] { closing_ = true; retry_recovery(); }, "Close anyway", [this] { abandon_ = true; close(); });
+                return false;
+            }
+            return true;
+        }
         cancel_paste();
         cancel_open();
         confirm_discard([this] { checkpoint(true); unsaved_ = false; close(); });
@@ -569,12 +617,12 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         if (picker_ && picker_->is_visible()) picker_->close();
     });
     worker_ = std::make_unique<Worker>();
-    read_profile();
     if (worker_->started) {
         thumbnails_ = std::make_unique<Worker>();
         if (thumbnails_->started)
             Application::instance()->watch_fd(thumbnails_->fd, [this] { receive_tile(); });
         Application::instance()->watch_fd(worker_->fd, [this] { receive_render(); });
+        read_profile();
         set_file_drop_handler([this](const std::vector<std::string> &paths) {
             if (worker_->stopping || confirm_->is_visible() ||
                 (picker_ && picker_->is_visible())) return false;
@@ -2063,13 +2111,34 @@ void ImageViewerWindow::receive_render() try {
     auto index = std::move(worker.ready_index);
     auto audit = std::move(worker.ready_audit);
     auto output = std::move(worker.ready_export);
-    auto recovery = std::exchange(worker.recovery_result, std::nullopt);
+    auto recovery = std::move(worker.completed);
     pthread_mutex_unlock(&worker.mutex);
-    if (recovery) {
-        recovery_error_.clear();
-        if (*recovery) recovery_error_ = std::string("Recovery write or sync failed: ") +
-            (*recovery == ENOSPC ? "No space or free snapshot slot" : strerror(*recovery));
+    while (recovery) {
+        auto task = std::move(recovery);
+        recovery = std::move(task->next);
+        --outstanding_;
+        if (task->finish) {
+            task->finish(task->error);
+            continue;
+        }
+        auto *old = &failed_;
+        while (*old && (*old)->record != task->record) old = &(*old)->next;
+        if (*old) { auto removed = std::move(*old); *old = std::move(removed->next); }
+        if (task->error) {
+            task->next = std::move(failed_);
+            failed_ = std::move(task);
+        }
+        if (failed_) {
+            recovery_error_ = failed_->document ? "Snapshot unconfirmed: " : "Snapshot deletion unconfirmed: ";
+            recovery_error_ += failed_->error == ENOSPC ? "No space or free slot" : strerror(failed_->error);
+            recovery_error_ += " · Resume to retry";
+        } else recovery_error_.clear();
         update();
+    }
+    if (closing_ && !outstanding_) {
+        closing_ = false;
+        close();
+        if (worker.stopping) return;
     }
     if (audit && audit->generation == worker.audit_generation) {
         auditing_ = false;
@@ -2224,13 +2293,7 @@ void ImageViewerWindow::receive_render() try {
         view_ = painted_;
         is_dragging_ = false;
         fail(doc.clipboard_owner ? "Clipboard" : doc.path, job->error);
-        if (job->restoring && !doc.restored && !confirm_->is_visible()) {
-            confirm_->present("Recovery failed", "Keep this snapshot to retry later, or delete it permanently?",
-                "Delete", [this, record = doc.recovery] {
-                    if (int error = record->remove()) fail("recovery", strerror(error));
-                    else { status_.clear(); notice_ = "Snapshot deleted"; update(); }
-                });
-        }
+        if (job->restoring && !doc.restored) fail("recovery", "Cannot verify snapshot; kept for later");
         if (job->conflict) resolve_conflict(doc);
     } else {
         bool changed_dir = false;
@@ -2293,7 +2356,9 @@ void ImageViewerWindow::receive_render() try {
             unsaved_ = current_->recovered_unsaved || !(job->view.frame() == current_->saved_frame);
         }
         painted_ = view_ = job->view;
-        if (edited || (opened && doc.clipboard_owner)) checkpoint(!unsaved_ && !pending_sync_);
+        // A restored generation needs only the file/directory barriers; the
+        // writer recognizes that generation and never serializes it again.
+        if (edited || (opened && doc.detached())) checkpoint(!unsaved_ && !pending_sync_);
         rendered_offset_ = job->offset;
         if (selecting_ && (rendered_bounds_.x != job->bounds.x || rendered_bounds_.y != job->bounds.y ||
                            rendered_bounds_.width != job->bounds.width || rendered_bounds_.height != job->bounds.height))
