@@ -17,6 +17,10 @@ constexpr const char *usage =
     "       xdg-mime query origin MIME     (local or inherited)\n"
     "       xdg-mime default APPLICATION.desktop MIME...\n"
     "       xdg-mime reset MIME...         (remove local overrides)\n"
+    "       xdg-mime audit [MIME...]       (report broken local overrides)\n"
+    "       xdg-mime repair [--dry-run] (--inherit | --replace APPLICATION.desktop)\n"
+    "                       (--all | MIME...)\n"
+    "Repair skips healthy and inherited choices. Effective shows the current opener.\n"
     "       xdg-mime export > FILE\n"
     "       xdg-mime import [--dry-run] < FILE\n"
     "Format (64 KiB max, LF endings): xdg-mime-v1, then one or more unique\n"
@@ -31,16 +35,10 @@ bool supported(const std::string &mime) {
     return false;
 }
 
-bool valid_id(const std::string &id) {
-    return !id.empty() && id.front() != '-' && id.front() != ' ' && id.back() != ' ' &&
-           id.find_first_of("/;") == id.npos &&
-           std::none_of(id.begin(), id.end(), [](unsigned char c) { return c < 32 || c == 127; });
-}
-
 bool parse_id(std::string &id) {
     constexpr std::string_view suffix = ".desktop";
     return id.size() > suffix.size() && !id.compare(id.size() - suffix.size(), suffix.size(), suffix) &&
-           valid_id(id.erase(id.size() - suffix.size()));
+           XdgRegistry::valid_id(id.erase(id.size() - suffix.size()));
 }
 
 enum class Query { Default, Handlers, Origin };
@@ -51,7 +49,7 @@ int query(Query mode, const std::string &mime) {
     std::vector<XdgApp> apps;
     if (int error = resolve(tool, mime, apps, mode != Query::Handlers, version)) return error;
     for (const auto &app : apps) {
-        if (!valid_id(app.id)) {
+        if (!XdgRegistry::valid_id(app.id)) {
             fputs("xdg-mime: invalid desktop ID in registry\n", stderr);
             return AssociationError;
         }
@@ -109,6 +107,83 @@ bool local_choice(const XdgRegistry::Version &version, std::string &id) {
 
 std::string display(const std::string &id) {
     return id.empty() ? "inherit" : id + ".desktop";
+}
+
+const char *reason(XdgRegistry::DefaultIssue issue) {
+    using Issue = XdgRegistry::DefaultIssue;
+    switch (issue) {
+    case Issue::InvalidValue: return "invalid-value";
+    case Issue::Ambiguous: return "ambiguous";
+    case Issue::MissingDesktop: return "missing-desktop";
+    case Issue::InvalidDesktop: return "invalid-desktop";
+    case Issue::Hidden: return "hidden-desktop";
+    case Issue::ProgramUnavailable: return "program-unavailable";
+    case Issue::UnsupportedMime: return "unsupported-mime";
+    case Issue::Removed: return "removed-association";
+    }
+    return "unknown";
+}
+
+std::string quoted_id(const std::string &value) {
+    std::string text = "\"";
+    for (unsigned char c : value) {
+        if (c < 32 || c == 127) {
+            constexpr char hex[] = "0123456789abcdef";
+            text += "\\x";
+            text += hex[c >> 4];
+            text += hex[c & 15];
+        } else {
+            if (c == '"' || c == '\\') text += '\\';
+            text += c;
+        }
+    }
+    return text + '"';
+}
+
+int inspect(bool repair, int count, char **args) {
+    bool preview = false, action = false, all = false;
+    std::string replacement;
+    std::vector<std::string> types;
+    auto invalid = [] { fputs(usage, stderr); return Usage; };
+    for (int i = 0; i < count; ++i) {
+        std::string arg = args[i];
+        if (arg == "--dry-run" && !preview) preview = true;
+        else if (arg == "--all" && !all) all = true;
+        else if (repair && !action && (arg == "--inherit" || arg == "--replace")) {
+            action = true;
+            if (arg == "--replace") {
+                if (++i == count) return invalid();
+                replacement = args[i];
+                if (!parse_id(replacement)) return invalid();
+            }
+        } else {
+            if (arg.empty() || arg.front() == '-') return invalid();
+            if (!supported(arg)) return AssociationError;
+            types.push_back(std::move(arg));
+        }
+    }
+    if ((all && !types.empty()) || (repair && (!action || (!all && types.empty())))) return invalid();
+    if (types.empty()) types = XdgRegistry::document_types();
+    XdgRegistry::Audit issues;
+    auto result = repair ? XdgRegistry::repair_defaults(types, replacement, preview, issues)
+                         : XdgRegistry::audit_defaults(types, issues);
+    if (result.status == XdgRegistry::UpdateStatus::Failed) {
+        if (result.error == ENOENT && !replacement.empty()) {
+            fprintf(stderr, "xdg-mime: %s.desktop is not an available handler for %s\n",
+                    replacement.c_str(), result.mime.c_str());
+            return AssociationError;
+        }
+        return registry_error(tool, result.mime, result.error);
+    }
+    if (int error = report_update(tool, result)) return error;
+    std::string report;
+    for (const auto &row : issues) {
+        report += row.mime + ": stored=" + quoted_id(row.stored) + " reason=" + reason(row.issue);
+        report += " effective=" + (row.effective.empty() ? "none" : quoted_id(row.effective));
+        if (repair) report += std::string(preview ? " would-set=" : " set=") + display(replacement);
+        report += '\n';
+    }
+    return output(report.empty() ? "No broken local defaults.\n" : report);
 }
 
 int export_defaults() {
@@ -219,6 +294,8 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc == 2 && !strcmp(argv[1], "export")) return export_defaults();
+    if (argc >= 2 && !strcmp(argv[1], "audit")) return inspect(false, argc - 2, argv + 2);
+    if (argc >= 2 && !strcmp(argv[1], "repair")) return inspect(true, argc - 2, argv + 2);
     if (argc >= 2 && !strcmp(argv[1], "import")) {
         if (argc == 2) return import_defaults(false);
         if (argc == 3 && !strcmp(argv[2], "--dry-run")) return import_defaults(true);

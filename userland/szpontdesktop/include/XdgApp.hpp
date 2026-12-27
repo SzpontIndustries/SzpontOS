@@ -161,6 +161,18 @@ public:
     static Result update_checked_defaults(const Choices &choices, const Versions &base,
                                           const std::function<int()> &check);
     static Result rollback_defaults(const Result &published);
+    enum class DefaultIssue { InvalidValue, Ambiguous, MissingDesktop, InvalidDesktop,
+                              Hidden, ProgramUnavailable, UnsupportedMime, Removed };
+    struct DefaultAudit {
+        std::string mime, stored, effective; // desktop IDs include the suffix; empty effective means no handler
+        DefaultIssue issue{DefaultIssue::MissingDesktop};
+    };
+    using Audit = std::vector<DefaultAudit>; // only problematic local overrides
+    static bool valid_id(std::string_view id); // without .desktop
+    static Result audit_defaults(const std::vector<std::string> &types, Audit &issues);
+    // Empty replacement restores inheritance. Healthy local choices are never rewritten.
+    static Result repair_defaults(const std::vector<std::string> &types, const std::string &replacement,
+                                  bool preview, Audit &issues);
     static const std::vector<std::string> &document_types();
     static std::string_view document_parent(std::string_view mime);
     static std::string document_type(const std::string &name, const std::string &probe_path = {});
@@ -201,10 +213,12 @@ public:
     static bool reset_default(const std::string &mime_type);
     static const XdgApp *find_by_id(const std::vector<XdgApp> &apps, const std::string &id);
 private:
+    static Result inspect_defaults(const std::vector<std::string> &types, Audit &issues,
+                                   const std::string *replacement, bool preview);
     static Result transact(const Choices &choices, const Versions &base, const BeforeDefaults &before,
                            const std::function<int()> &check = {});
     static std::vector<XdgApp> resolve(const std::string &mime, Version *version, int *error,
-                                       const std::string *user_data = nullptr);
+                                       const std::string *user_data = nullptr, DefaultAudit *audit = nullptr);
 };
 
 namespace XdgCli {

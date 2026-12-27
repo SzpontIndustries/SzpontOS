@@ -752,8 +752,11 @@ XdgApp XdgRegistry::load_entry(const std::string &filepath) {
     return app;
 }
 
+using DefaultIssue = XdgRegistry::DefaultIssue;
+
 static std::vector<XdgApp> installed_apps(const std::vector<std::string> &directories, EntryMode mode,
-                                          int &error, const XdgRegistry::DirectoryObserver &observe = {}) {
+                                          int &error, const XdgRegistry::DirectoryObserver &observe = {},
+                                          XdgRegistry::DefaultAudit *audit = nullptr) {
     error = 0;
     auto fail = [&](int reason) {
         error = observed_error(reason);
@@ -806,6 +809,8 @@ static std::vector<XdgApp> installed_apps(const std::vector<std::string> &direct
                 // Claim the ID before validation: Hidden and invalid overrides mask lower layers.
                 auto id = desktop_id(path, root.size() + 1);
                 if (!seen.insert(id).second) continue;
+                const bool tracked = audit && audit->stored == id + ".desktop";
+                if (tracked) audit->issue = DefaultIssue::InvalidDesktop;
                 // Allow symlinked files, never descend through a symlink or open a FIFO.
                 if (S_ISLNK(st.st_mode) && stat(path.c_str(), &st)) {
                     if (errno == ENOENT || errno == ENOTDIR || errno == ELOOP) continue;
@@ -816,9 +821,22 @@ static std::vector<XdgApp> installed_apps(const std::vector<std::string> &direct
                 if (int err = read_list(path, data, nullptr, nullptr, &st)) return fail(err);
                 if (data.empty()) continue;
                 auto app = parse_entry(path, mode, data);
-                if (app.hidden || app.name.empty() || (!app.try_exec.empty() && !executable(app.try_exec))) continue;
+                if (app.hidden) {
+                    if (tracked) audit->issue = DefaultIssue::Hidden;
+                    continue;
+                }
+                if (app.name.empty()) continue;
+                if (!app.try_exec.empty() && !executable(app.try_exec)) {
+                    if (tracked) audit->issue = DefaultIssue::ProgramUnavailable;
+                    continue;
+                }
                 if (menu && app.no_display) continue;
-                if (!valid_command(arguments(app, {}, mode == EntryMode::Mime), app.path)) continue;
+                auto args = arguments(app, {}, mode == EntryMode::Mime);
+                if (!valid_command(args, app.path)) {
+                    if (tracked && !args.empty()) audit->issue = DefaultIssue::ProgramUnavailable;
+                    continue;
+                }
+                if (tracked && app.document_batch_size()) audit->issue = DefaultIssue::UnsupportedMime;
                 app.id = std::move(id);
                 app.application_dir = root;
                 apps.push_back(std::move(app));
@@ -1140,15 +1158,15 @@ static std::vector<std::string> mime_profiles() {
     return profiles;
 }
 
-static int recover_associations(const std::string &directory, file_version_t &parent);
+static int recover_associations(const std::string &directory, file_version_t &parent, bool read_only = false);
 
 std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *version, int *error,
-                                         const std::string *user_data) {
+                                         const std::string *user_data, DefaultAudit *audit) {
     if (error) *error = 0;
     if (version) *version = {};
     if (mime.empty()) return {};
     auto config = config_directory();
-    // Staged reads already run under the writer's exclusive directory lock.
+    // Staged reads and audits supply an already captured profile.
     file_version_t config_parent{};
     if (!user_data && !config.empty()) {
         if (int reason = recover_associations(config, config_parent)) {
@@ -1159,7 +1177,8 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
     }
     auto dirs = application_dirs();
     int failure = 0;
-    auto apps = installed_apps(dirs, EntryMode::Mime, failure);
+    auto apps = installed_apps(dirs, EntryMode::Mime, failure, {},
+                               audit && audit->issue == DefaultIssue::MissingDesktop ? audit : nullptr);
     if (failure || config.empty()) {
         if (error) *error = failure ? failure : EINVAL;
         return {};
@@ -1277,6 +1296,11 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
         }
         // A translated display name is not a change to the MIME configuration.
         if (version) std::sort(version->handlers.begin() + ranked, version->handlers.end());
+    }
+    if (audit) {
+        if (!ordered.empty()) audit->effective = ordered.front().id + ".desktop";
+        if (audit->issue == DefaultIssue::UnsupportedMime && exact.removed.count(audit->stored))
+            audit->issue = DefaultIssue::Removed;
     }
     return ordered;
 }
@@ -1493,12 +1517,13 @@ static Publication recover_locked(int dir, const std::string &directory) {
     return finish_association(dir, directory, intent, record);
 }
 
-static int recover_associations(const std::string &directory, file_version_t &parent) {
+static int recover_associations(const std::string &directory, file_version_t &parent, bool read_only) {
     if (int error = named_version(directory, parent)) return error;
     if (!parent.filesystem) return 0;
     file_version_t record{};
     if (int error = named_version(directory + AssociationJournal::name, record)) return error;
     if (!record.filesystem) return 0;
+    if (read_only) return ENOTRECOVERABLE;
     DirectoryLock dir{open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
     if (dir.fd < 0 || flock(dir.fd, LOCK_EX)) return errno;
     file_version_t held{};
@@ -1506,6 +1531,104 @@ static int recover_associations(const std::string &directory, file_version_t &pa
     auto result = recover_locked(dir.fd, directory);
     if (result.status == Status::PublishedUnsynced) return EINPROGRESS;
     return result.error ? ENOTRECOVERABLE : 0;
+}
+
+bool XdgRegistry::valid_id(std::string_view id) {
+    return !id.empty() && id.front() != '-' && id.front() != ' ' && id.back() != ' ' &&
+           id.find_first_of("/;") == id.npos &&
+           std::none_of(id.begin(), id.end(), [](unsigned char c) { return c < 32 || c == 127; });
+}
+
+XdgRegistry::Result XdgRegistry::audit_defaults(const std::vector<std::string> &types, Audit &issues) {
+    return inspect_defaults(types, issues, nullptr, true);
+}
+
+XdgRegistry::Result XdgRegistry::repair_defaults(const std::vector<std::string> &types,
+                                                 const std::string &replacement, bool preview, Audit &issues) {
+    return inspect_defaults(types, issues, &replacement, preview);
+}
+
+XdgRegistry::Result XdgRegistry::inspect_defaults(const std::vector<std::string> &types, Audit &issues,
+                                                  const std::string *replacement, bool preview) {
+    issues.clear();
+    Result result;
+    auto fail = [&](int error) {
+        result.error = error;
+        if (error == EAGAIN) result.status = Status::Conflict;
+        return std::move(result);
+    };
+    const auto config = config_directory();
+    if (config.empty() || types.empty() || (replacement && !replacement->empty() && !valid_id(*replacement)))
+        return fail(EINVAL);
+    const auto filename = mime_profiles().front();
+    result.mime = filename;
+    file_version_t parent{}, profile{};
+    if (int error = recover_associations(config, parent, preview)) return fail(error);
+    const auto path = config + "/" + filename;
+    std::string data;
+    int error = read_list(path, data, nullptr, &profile);
+    if (error && error != ENOENT) return fail(error);
+
+    Choices changes;
+    Versions versions;
+    Audit findings;
+    const auto &supported = document_types();
+    for (const auto &mime : types) {
+        result.mime = mime;
+        if (std::find(supported.begin(), supported.end(), mime) == supported.end()) return fail(EINVAL);
+        auto [it, inserted] = versions.try_emplace(mime);
+        if (!inserted) continue;
+        auto &version = it->second;
+        const auto local = lookup(data, mime).defaults;
+        if (local.lines.empty()) continue;
+        version.mime = mime;
+        version.lines = local.extract(data);
+        DefaultAudit row;
+        row.mime = mime;
+        constexpr std::string_view suffix = ".desktop";
+        if (!version.stored_default(row.stored)) {
+            row.issue = local.lines.size() > 1 || local.ids.size() > 1
+                ? DefaultIssue::Ambiguous : DefaultIssue::InvalidValue;
+            for (auto [pos, length] : local.lines) {
+                auto line = data.substr(pos, length);
+                if (pos != local.lines.front().first) row.stored += '\n';
+                row.stored += trim(line.substr(line.find('=') + 1));
+            }
+        } else {
+            const std::string_view id(row.stored);
+            auto value = trim(version.lines.substr(version.lines.find('=') + 1));
+            if (!value.empty() && value.back() == ';') value.pop_back();
+            if (trim(value) != id || id.size() <= suffix.size() || id.substr(id.size() - suffix.size()) != suffix ||
+                !valid_id(id.substr(0, id.size() - suffix.size()))) {
+                row.issue = DefaultIssue::InvalidValue;
+                row.stored = trim(version.lines.substr(version.lines.find('=') + 1));
+            }
+        }
+        // Track only well-formed single IDs through the same precedence and
+        // command checks used for opening documents. Lists still need ranking.
+        const bool single = row.issue == DefaultIssue::MissingDesktop;
+        auto apps = resolve(mime, &version, &error, &data, &row);
+        if (error) return fail(error);
+        if (single && version.has_local_default()) continue;
+        if (replacement) {
+            if (!replacement->empty() && std::none_of(apps.begin(), apps.end(), [&](const auto &app) {
+                    return app.id == *replacement;
+                })) return fail(ENOENT);
+            version.parent = parent;
+            version.profile = profile;
+            version.guard_profile = true;
+            changes.emplace(mime, *replacement);
+        }
+        findings.push_back(std::move(row));
+    }
+    result.mime = filename;
+    file_version_t current{};
+    if (int reason = named_version(path, current)) return fail(reason);
+    if (!same_version(current, profile)) return fail(EAGAIN);
+    issues = std::move(findings);
+    if (!preview) return update_defaults(changes, versions);
+    result.status = Status::Unchanged;
+    return result;
 }
 
 // A null replacement is a guarded unlink. Journal the staged inode only once,
