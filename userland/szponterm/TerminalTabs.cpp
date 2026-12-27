@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -21,6 +22,20 @@ using namespace SzpontTerminal;
 namespace {
 constexpr size_t max_tabs = 128;
 constexpr size_t max_directory = 255; // TerminalSession's cwd buffer includes the NUL.
+
+std::string home_directory() {
+    const char *home = getenv("HOME");
+    return home && *home == '/' && std::strlen(home) <= max_directory ? home : "/";
+}
+
+bool usable_directory(const std::string &path) {
+    struct stat st{};
+    if (stat(path.c_str(), &st) || !S_ISDIR(st.st_mode) || access(path.c_str(), X_OK)) return false;
+    int fd = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return false;
+    close(fd);
+    return true;
+}
 
 std::string session_path() {
     const char *state = getenv("XDG_STATE_HOME");
@@ -72,12 +87,12 @@ bool read_session(file_version_t &version, std::vector<std::string> &dirs, size_
 
 bool publish_session(const file_version_t &base, const std::vector<std::string> &dirs, size_t active) {
     auto path = session_path();
-    if (path.empty() || dirs.size() > max_tabs) return false;
+    if (path.empty() || dirs.size() > max_tabs || (dirs.empty() ? active != 0 : active >= dirs.size())) return false;
     std::string data = "SZT1";
     data.push_back(static_cast<char>(dirs.size()));
     data.push_back(static_cast<char>(active));
     for (const auto &dir : dirs) {
-        if (dir.empty() || dir.front() != '/' || dir.size() > max_directory) return false;
+        if (dir.empty() || dir.front() != '/' || dir.size() > max_directory || dir.find('\0') != std::string::npos) return false;
         data.append(dir).push_back('\0');
     }
     std::string temp = path + ".XXXXXX";
@@ -105,6 +120,54 @@ bool publish_session(const file_version_t &base, const std::vector<std::string> 
     return true;
 }
 } // namespace
+
+// The worker owns only a snapshot, never a widget or a live PTY.
+struct TerminalTabs::SessionWrite {
+    file_version_t version;
+    std::vector<std::string> dirs;
+    size_t active;
+    pthread_t thread{};
+    bool saved{};
+    std::atomic<bool> done{false};
+
+    static void *run(void *arg) {
+        auto &job = *static_cast<SessionWrite *>(arg);
+        job.saved = publish_session(job.version, job.dirs, job.active);
+        job.done = true;
+        return nullptr;
+    }
+};
+
+void TerminalTabs::write_session(file_version_t version, std::vector<std::string> dirs, size_t active) {
+    bool clearing = dirs.empty();
+    write_.reset(new SessionWrite{version, std::move(dirs), active});
+    if (pthread_create(&write_->thread, nullptr, SessionWrite::run, write_.get())) {
+        write_.reset();
+        std::fprintf(stderr, "szponterm: could not start session writer\n");
+        if (clearing) session_notice("Could not clear the saved session.");
+        return;
+    }
+    // Exit writes drain after app.exec(); only a clear needs live UI feedback.
+    if (clearing) write_timer_ = Application::instance()->set_interval(25, [weak = weak_from_this()] {
+        auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
+        if (!self || !self->write_ || !self->write_->done) return;
+        bool saved = self->write_->saved;
+        self->finish_session_write();
+        if (saved) self->save_on_close_ = false;
+        else if (!self->closing_window_ && !self->dialog_->is_visible())
+            self->session_notice("Session changed or could not be cleared. Try again.");
+    });
+}
+
+void TerminalTabs::finish_session_write() {
+    if (!write_) return;
+    if (write_timer_ && Application::instance()) Application::instance()->cancel_timer(write_timer_);
+    write_timer_ = 0;
+    pthread_join(write_->thread, nullptr);
+    if (!write_->saved)
+        std::fprintf(stderr, "szponterm: session changed or could not be saved; keeping disk state\n");
+    write_.reset();
+}
 
 std::string TerminalTabs::tab_title(const TerminalWidget &tab) const {
     auto it = names_.find(&tab);
@@ -181,6 +244,8 @@ TerminalTabs::TerminalTabs(Window &window) : Widget("TerminalTabs"), window_(win
 }
 
 TerminalTabs::~TerminalTabs() {
+    finish_session_write();
+    if (directory_timer_ && Application::instance()) Application::instance()->cancel_timer(directory_timer_);
     if (drag_timer_ && Application::instance()) Application::instance()->cancel_timer(drag_timer_);
     TerminalProfiles::instance().changed.disconnect(profile_connection_);
 }
@@ -305,7 +370,7 @@ void TerminalTabs::session_notice(const std::string &message) {
 }
 
 void TerminalTabs::restore_session(const std::string &title) {
-    if (closing_window_ || dialog_->is_visible() || pending_ || !restore_dirs_.empty()) return;
+    if (closing_window_ || write_ || dialog_->is_visible() || pending_ || !restore_dirs_.empty()) return;
     hide_sessions();
     file_version_t version{};
     std::vector<std::string> dirs;
@@ -330,10 +395,12 @@ void TerminalTabs::restore_session(const std::string &title) {
 
 void TerminalTabs::restore_next() {
     if (closing_window_ || dialog_->is_visible() || pending_ || restore_dirs_.empty()) return;
-    while (restore_index_ < restore_dirs_.size()) {
-        const auto &dir = restore_dirs_[restore_index_++];
-        struct stat st{};
-        if (stat(dir.c_str(), &st) || !S_ISDIR(st.st_mode) || access(dir.c_str(), X_OK)) continue;
+    if (restore_index_ < restore_dirs_.size()) {
+        auto &dir = restore_dirs_[restore_index_++];
+        if (!usable_directory(dir)) {
+            dir = home_directory();
+            if (!usable_directory(dir)) dir = "/";
+        }
         start_tab({}, restore_title_, dir);
         return;
     }
@@ -347,7 +414,7 @@ void TerminalTabs::restore_next() {
 }
 
 void TerminalTabs::clear_session() {
-    if (closing_window_ || dialog_->is_visible() || pending_ || !restore_dirs_.empty()) return;
+    if (closing_window_ || write_ || dialog_->is_visible() || pending_ || !restore_dirs_.empty()) return;
     hide_sessions();
     file_version_t version{};
     std::vector<std::string> dirs;
@@ -359,24 +426,37 @@ void TerminalTabs::clear_session() {
         "Clear", [this, version] {
             // Publish an empty generation so even windows opened before the
             // first save cannot resurrect the session after a clear.
-            if (publish_session(version, {}, 0)) save_on_close_ = false;
-            else session_notice("Session changed or could not be cleared. Try again.");
+            write_session(version, {}, 0);
         });
 }
 
+void TerminalTabs::remember_directory(const Tab &tab) {
+    auto it = shell_dirs_.find(tab.get());
+    if (it == shell_dirs_.end() || tab->closing() || tab->finished()) return;
+    auto dir = tab->working_directory();
+    if (!dir.empty()) it->second = std::move(dir);
+}
+
 void TerminalTabs::save_session() {
-    if (!save_on_close_ || !restore_dirs_.empty()) return;
+    if (!save_on_close_ || write_ || !restore_dirs_.empty()) return;
     std::vector<std::string> dirs;
     size_t active = 0;
     for (size_t i = 0; i < tabs_.size(); ++i) {
-        if (tabs_[i]->closing()) continue;
-        auto dir = tabs_[i]->working_directory();
-        if (dir.empty()) continue;
+        auto shell = shell_dirs_.find(tabs_[i].get());
+        if (tabs_[i]->closing() || shell == shell_dirs_.end()) continue;
+        remember_directory(tabs_[i]);
         if (static_cast<int>(i) <= active_tab_) active = dirs.size();
-        dirs.push_back(std::move(dir));
+        dirs.push_back(shell->second.empty() ? home_directory() : shell->second);
     }
-    if (!dirs.empty() && !publish_session(session_version_, dirs, active))
-        std::fprintf(stderr, "szponterm: session changed or could not be saved; keeping disk state\n");
+    if (dirs.empty()) return;
+    // Keep a contiguous range containing the selection even for oversized windows.
+    if (dirs.size() > max_tabs) {
+        size_t first = active >= max_tabs ? active + 1 - max_tabs : 0;
+        dirs.erase(dirs.begin(), dirs.begin() + first);
+        dirs.resize(max_tabs);
+        active -= first;
+    }
+    write_session(session_version_, std::move(dirs), active);
 }
 
 void TerminalTabs::add_tab(const std::vector<std::string> &command, const std::string &title) {
@@ -393,20 +473,23 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
     int top = tab_bar_visible(true) ? ui_px(36) : 0;
     tab->arrange({0, top, width(), std::max(0, height() - top)});
     pending_ = tab;
-    tab->start_async(command, title, directory, [weak = weak_from_this()](bool ok) {
+    tab->start_async(command, title, directory, [weak = weak_from_this(), shell = command.empty()](bool ok) {
         auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
         if (!self || !self->pending_) return;
         auto tab = std::move(self->pending_);
         if (self->restore_dirs_.empty()) {
             if (!ok) self->launch_error(tab->start_error());
-            else self->attach_tab(std::move(tab));
+            else self->attach_tab(std::move(tab), shell);
             return;
         }
         if (ok) {
             if (self->restored_active_.expired() || self->restore_index_ - 1 <= self->restore_active_)
                 self->restored_active_ = tab;
-            self->attach_tab(std::move(tab));
-        } else std::fprintf(stderr, "szponterm: %s\n", tab->start_error().c_str());
+            self->attach_tab(std::move(tab), true);
+        } else {
+            self->save_on_close_ = false; // Do not replace a complete profile with a partial restore.
+            std::fprintf(stderr, "szponterm: %s\n", tab->start_error().c_str());
+        }
         // begin_spawn can fail synchronously. Unwind before trying another PTY.
         Application::instance()->set_timeout(0, [weak] {
             if (auto owner = std::dynamic_pointer_cast<TerminalTabs>(weak.lock())) owner->restore_next();
@@ -414,7 +497,17 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
     });
 }
 
-void TerminalTabs::attach_tab(Tab tab) {
+void TerminalTabs::attach_tab(Tab tab, bool shell) {
+    if (shell) {
+        shell_dirs_[tab.get()] = tab->working_directory();
+        // After child exit /proc no longer supplies a cwd. Sample only the
+        // visible shell and refresh all surviving shells at close review.
+        if (save_on_close_ && !directory_timer_) directory_timer_ = Application::instance()->set_interval(1000, [weak = weak_from_this()] {
+            auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
+            if (self && self->save_on_close_ && !self->closing_window_ && !self->tabs_.empty())
+                self->remember_directory(self->tabs_[self->active_tab_]);
+        });
+    }
     tab->bell.connect([this, view = tab.get()] {
         if (closing_window_ || view->closing() || view->parent() != this || viewing(view)) return;
         if (!unread_bells_.insert(view).second) return;
@@ -496,10 +589,9 @@ void TerminalTabs::request_close(Tab target, const Review &approved) {
         return;
     }
     // Commit only after every live session has passed the same review.
-    if (!target || (sessions.size() == 1 && !pending_ &&
-        std::all_of(tabs_.begin(), tabs_.end(), [&](const Tab &t) { return t == target || t->closing(); })))
+    if (!target || (sessions.size() == 1 && !pending_ && restore_dirs_.empty() &&
+        std::all_of(tabs_.begin(), tabs_.end(), [&](const Tab &t) { return t == target || t->closing(); }))) {
         save_session();
-    if (!target) {
         closing_window_ = true;
         set_window_attention(false);
         pending_.reset();
@@ -519,6 +611,7 @@ void TerminalTabs::remove_tab(TerminalWidget *view) {
     cancel_drag();
     bool dismiss = reviewed_tab_.lock() == *it || editing_.lock() == *it;
     names_.erase(view);
+    shell_dirs_.erase(view);
     unread_bells_.erase(view);
     remove_child(tabs_[index]);
     tabs_.erase(tabs_.begin() + index);
@@ -541,7 +634,10 @@ void TerminalTabs::switch_tab(int index) {
     active_tab_ = std::clamp(index, 0, static_cast<int>(tabs_.size()) - 1);
     for (size_t i = 0; i < tabs_.size(); ++i) {
         bool active = static_cast<int>(i) == active_tab_;
-        if (!active && tabs_[i]->is_visible()) tabs_[i]->cancel_paste();
+        if (!active && tabs_[i]->is_visible()) {
+            if (save_on_close_) remember_directory(tabs_[i]);
+            tabs_[i]->cancel_paste();
+        }
         tabs_[i]->set_visible(active);
     }
     arrange(bounds());

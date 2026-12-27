@@ -13,6 +13,7 @@ public:
     ~TerminalTabs() override;
     void add_tab(const std::vector<std::string> &command = {}, const std::string &title = {});
     void restore_session(const std::string &title = {});
+    void finish_session_write();
     void launch_error(const std::string &message);
     void close_window();
     void sync_attention();
@@ -26,6 +27,12 @@ private:
     void restore_next();
     void clear_session();
     void save_session();
+    struct SessionWrite;
+    void write_session(file_version_t version, std::vector<std::string> dirs, size_t active);
+    std::unique_ptr<SessionWrite> write_;
+    SzpontUI::TimerId write_timer_{}, directory_timer_{};
+    std::map<const SzpontTerminal::TerminalWidget *, std::string> shell_dirs_;
+    void remember_directory(const Tab &tab);
     void session_notice(const std::string &message);
     file_version_t session_version_{};
     bool save_on_close_{};
@@ -33,7 +40,7 @@ private:
     size_t restore_index_{}, restore_active_{};
     std::weak_ptr<SzpontTerminal::TerminalWidget> restored_active_;
     std::string restore_title_;
-    void attach_tab(Tab tab);
+    void attach_tab(Tab tab, bool shell);
     Tab pending_;
     using Review = std::vector<SzpontTerminal::TerminalSession::Activity>;
     void request_close(Tab target, const Review &approved = {});
