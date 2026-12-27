@@ -940,23 +940,28 @@ Result measure_blocks(Progress &p, const Entry &e, const std::string &path, size
 }
 
 Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &source, bool moving,
-                     bool measure = false) {
+                     bool measure = false, bool synchronization = false) {
     const auto &parent = plan.destination_parent;
     if (moving && plan.tree.front().source.filesystem == parent.version.filesystem &&
         !plan.steps.front().replace.filesystem) return ok(); // Guarded rename, no staging.
-    int fd = retry([&] { return open(parent.path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); });
-    if (fd < 0) return fail(errno, "open destination directory");
-    file_version_t version{};
-    auto r = ok();
-    if (retry([&] { return fversion(fd, &version); })) r = fail(errno, "identify destination");
-    else if (!same_object(version, parent.version)) r = fail(EAGAIN, "destination replaced");
     struct statvfs stats{};
-    bool known = r.ok && !retry([&] { return fstatvfs(fd, &stats); });
     // statvfs has no type field. Ext2 allocates a block for '.' and '..';
     // memory-backed mounts instead report a shared pool of free pages.
     struct statfs type{};
-    bool ext2 = known && !retry([&] { return fstatfs(fd, &type); }) && type.f_type == 0xef53;
-    finish(fd, r);
+    bool known = false, ext2 = false;
+    auto sample = [&](bool identify_type) {
+        int fd = retry([&] { return open(parent.path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); });
+        if (fd < 0) return fail(errno, "open destination directory");
+        file_version_t version{};
+        auto r = ok();
+        if (retry([&] { return fversion(fd, &version); })) r = fail(errno, "identify destination");
+        else if (!same_object(version, parent.version)) r = fail(EAGAIN, "destination replaced");
+        known = r.ok && !retry([&] { return fstatvfs(fd, &stats); });
+        if (identify_type) ext2 = known && !retry([&] { return fstatfs(fd, &type); }) && type.f_type == 0xef53;
+        finish(fd, r);
+        return r;
+    };
+    auto r = sample(true);
     if (!r.ok) return r;
     size_t unit = stats.f_frsize ? stats.f_frsize : stats.f_bsize;
     Capacity c{SpaceState::Estimate};
@@ -1023,7 +1028,6 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
         size_t budget = c.available;
         add(budget, reclaim);
         shortage |= c.blocks_known && (ext2 ? minimum > budget / unit : live_bytes > budget);
-        c.node_shortage |= c.nodes_known && live_nodes > c.free_nodes;
         c.nodes = std::max(c.nodes, live_nodes);
         c.blocks = std::max(c.blocks, estimated - std::min(estimated, reclaim / unit));
         if (step.ready < step.end - step.index && step.replace.filesystem &&
@@ -1034,6 +1038,21 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
     }
     if (c.nodes) add(c.blocks, 1);
     c.required = bytes(c.blocks);
+    if (synchronization) {
+        // Sparse scans can take a long time. Sample the pool again after the
+        // last read, and include rounded allocations and the staging name.
+        r = sample(false);
+        if (!r.ok) return r;
+        c.blocks_known &= known && unit == (stats.f_frsize ? stats.f_frsize : stats.f_bsize) &&
+                          stats.f_blocks && stats.f_bavail <= stats.f_blocks;
+        c.nodes_known &= known && stats.f_files && stats.f_favail <= stats.f_files;
+        if (!c.blocks_known && !c.nodes_known) c.state = SpaceState::Unavailable;
+        c.free_blocks = stats.f_bavail;
+        c.available = bytes(c.free_blocks);
+        c.free_nodes = stats.f_favail;
+        shortage = c.blocks_known && c.blocks > c.free_blocks;
+    }
+    c.node_shortage = c.nodes_known && c.nodes > c.free_nodes;
     if (shortage && !c.node_shortage && !measure && ext2 && sparse_unit(type) == unit)
         return plan_capacity(p, plan, source, moving, true);
     if (shortage || c.node_shortage) c.state = SpaceState::Shortage;
@@ -3682,7 +3701,8 @@ int open_directory_tree(const Request &request) {
 void *Executor::run(void *self) {
     auto &job = *static_cast<Executor *>(self);
     job.result_ = job.request_.operation == Operation::Compare ? compare_directories(job.progress_, job.request_)
-                : (job.request_.operation == Operation::Synchronize || job.request_.operation == Operation::Recompare ||
+                : (job.request_.operation == Operation::Synchronize || job.request_.operation == Operation::EstimateSync ||
+                   job.request_.operation == Operation::Recompare ||
                    job.request_.operation == Operation::DiscardComparison) ? synchronize(job.progress_, job.request_)
                 : job.request_.operation == Operation::History ? journaled(job.progress_, job.request_)
                                                              : dispatch_journal(job.progress_, job.request_);

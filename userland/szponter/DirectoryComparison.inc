@@ -354,18 +354,114 @@ Result sync_document(Progress &p, UndoJournal &journal, const std::string &path,
     return r;
 }
 
+// Nested mounts are excluded by compare_directories and archive_comparison.
+// Each document is staged independently on the destination root's filesystem.
+Result comparison_capacity(Progress &p, UndoJournal &journal, const std::vector<std::string> &queue) {
+    auto &data = *journal.comparison;
+    const unsigned from = data.from, to = 1 - from;
+    TransferPlan plan;
+    plan.destination_parent = data.roots[to];
+    std::set<std::string> missing;
+    auto append = [&](Entry entry) -> TransferPlan::Step & {
+        auto &step = plan.steps.emplace_back();
+        step.index = plan.tree.size();
+        plan.tree.push_back(std::move(entry));
+        step.end = plan.tree.size();
+        return step;
+    };
+    for (const auto &path : queue) {
+        if (p.stop) return cancelled();
+        const auto &row = data.rows.at(path);
+        const TransferPlan::Step *active = nullptr;
+        if (row.state == SyncState::Active) {
+            const auto &item = journal.active.items.front();
+            if (!pending_item(journal.active, item)) continue;
+            if (!item.plan->steps.empty()) active = &item.plan->steps.front();
+            // Reconciliation owns a staged or possibly published document.
+            if (active && (active->ready || !active->published_name.empty())) continue;
+        }
+        Entry file{};
+        file.source = row.sides[from].version;
+        file.suffix = "/" + path;
+        auto inspect = [&](unsigned side) {
+            const auto &root = data.roots[side];
+            Request base{Operation::DirectoryTree, {}, root.path, {}, root.version};
+            std::vector<DirectoryLevel> levels;
+            size_t start = 0;
+            std::string absent;
+            for (size_t end = path.find('/'); end != path.npos; end = path.find('/', start)) {
+                auto prefix = path.substr(0, end);
+                auto identity = data.rows.at(prefix).sides[side].version;
+                if (identity.filesystem) levels.push_back({path.substr(start, end - start), identity});
+                else {
+                    if (side == from) return fail(EAGAIN, "missing source parent");
+                    if (absent.empty()) absent = path.substr(start, end - start);
+                    if (missing.insert(prefix).second) {
+                        Entry folder{};
+                        folder.st.st_mode = S_IFDIR;
+                        append(std::move(folder));
+                    }
+                }
+                start = end + 1;
+            }
+            int fd;
+            file_version_t parent{};
+            auto r = tree_parent(base, levels, levels.size(), fd, parent);
+            auto expected = row.sides[side].version;
+            if (r.ok && parent.filesystem != root.version.filesystem) r = fail(EXDEV, "nested mount");
+            if (r.ok && !expected.filesystem) {
+                struct stat st{};
+                if (absent.empty()) absent = path.substr(start);
+                if (!retry([&] { return fstatat(fd, absent.c_str(), &st, AT_SYMLINK_NOFOLLOW); }))
+                    r = fail(EAGAIN, "destination appeared");
+                else if (errno != ENOENT) r = fail(errno, "inspect destination");
+            } else if (r.ok) {
+                const auto full = root.path + file.suffix;
+                if (side == from && retry([&] { return lstat(full.c_str(), &file.st); })) r = fail(errno, "inspect source");
+                if (r.ok) r = check(full, expected);
+            }
+            if (fd >= 0) finish(fd, r);
+            return r;
+        };
+        auto r = inspect(from);
+        if (r.ok) r = inspect(to);
+        if (!r.ok) {
+            r.detail = encode_path(path) + ": " + r.detail;
+            return r;
+        }
+        auto &step = append(std::move(file));
+        // Until a conflict decision is durable, Keep Both is possible. Never
+        // finance a later stage with an unconfirmed replacement.
+        if (active && active->replace.filesystem) {
+            step.replace = active->replace;
+            step.target_links = active->target_links;
+            step.reclaim_sectors = active->reclaim_sectors;
+        }
+    }
+    auto r = plan_capacity(p, plan, data.roots[from].path, false, true, true);
+    r.capacity = p.capacity;
+    return r;
+}
+
 Result synchronize(Progress &p, Request &req) {
     if (!req.comparison || req.comparison->from > 1) return fail(EINVAL, "comparison");
     UndoJournal journal;
-    auto r = journal.load(true);
-    if (!r.ok) return r;
     auto &preview = *req.comparison;
     const bool fresh = !preview.checkpoint.filesystem;
+    const bool estimate = req.operation == Operation::EstimateSync;
+    auto r = fresh && estimate ? ok() : journal.load(true);
+    if (!r.ok) return r;
+    // A preview only needs the checkpoint snapshot. Do not lock history
+    // across sparse reads; execution loads and validates it again.
+    if (estimate && journal.fd >= 0) {
+        close(journal.fd);
+        journal.fd = -1;
+    }
     if (fresh) {
-        if (req.operation != Operation::Synchronize || journal.comparison || journal.active.id || journal.trash.id)
+        if ((!estimate && req.operation != Operation::Synchronize) || journal.comparison || journal.active.id || journal.trash.id)
             return fail(EBUSY, "Sprawdź niedokończoną operację w historii");
         struct stat st{};
-        if (!fstatat(journal.fd, "rename", &st, AT_SYMLINK_NOFOLLOW) || errno != ENOENT)
+        if (!estimate && (!fstatat(journal.fd, "rename", &st, AT_SYMLINK_NOFOLLOW) || errno != ENOENT))
             return fail(EBUSY, "Sprawdź dziennik zmiany nazw");
         journal.comparison = std::make_shared<Comparison>();
         auto &plan = *journal.comparison;
@@ -390,7 +486,8 @@ Result synchronize(Progress &p, Request &req) {
         return r;
     }
     auto &data = *journal.comparison;
-    r = comparison_boot(data, fresh);
+    // Creating the volatile-volume cookie is itself a write.
+    if (!fresh) r = comparison_boot(data, false);
     if (!r.ok) return r;
     if (req.operation == Operation::Recompare) return recompare(p, req, journal);
     std::vector<std::string> queue;
@@ -411,7 +508,16 @@ Result synchronize(Progress &p, Request &req) {
     }
     if (queue.empty() && skipped.empty()) return fail(EINVAL, "Brak zaznaczonych dokumentów");
     p.count = queue.size();
+    r = comparison_capacity(p, journal, queue);
+    if (estimate || !r.ok) {
+        if (!estimate && r.error != ECANCELED) r.comparison = req.comparison;
+        return r;
+    }
     if (p.stop) return cancelled();
+    if (fresh) {
+        r = comparison_boot(data, true);
+        if (!r.ok) return r;
+    }
     if (!skipped.empty()) {
         if (!p.commit()) return cancelled();
         r = promote(journal.active, false);
@@ -426,8 +532,10 @@ Result synchronize(Progress &p, Request &req) {
         p.gate = Gate::Open;
         if (p.stop) { r = cancelled(); break; }
         ++p.item;
+        show_capacity(p, {});
         auto &row = data.rows.at(path);
         r = sync_document(p, journal, path, row, summary.report);
+        if (!r.ok && r.capacity.state == SpaceState::None) r.capacity = p.capacity;
         summary.published |= r.published;
         if (!r.ok) {
             summary.report.push_back(path + ": " + r.detail);

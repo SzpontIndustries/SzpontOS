@@ -329,6 +329,9 @@ public:
         add_child(redirect);
         add_child(direction);
         add_child(rescan);
+        add_child(recalculate);
+        recalculate->set_visible(false);
+        recalculate->on_click.connect([this] { request_balance(); });
         add_child(earlier);
         add_child(later);
         earlier->set_visible(false);
@@ -342,6 +345,7 @@ public:
             pending.comparison->from ^= 1;
             for (auto &entry : pending.comparison->rows) entry.second.selected = false;
             preview_comparison();
+            request_balance();
             arrange(bounds());
             update();
         });
@@ -363,7 +367,10 @@ public:
         rescan->set_bounds({card.right() - pad - ui_px(180), y - extra, ui_px(180), row});
         earlier->set_bounds({card.x + w / 2 - ui_px(50), y - extra, ui_px(46), row});
         later->set_bounds({card.x + w / 2 + ui_px(4), y - extra, ui_px(46), row});
-        rows->set_bounds({card.x + pad, card.y + ui_px(52), w - 2 * pad, h - row - ui_px(84) - extra});
+        int balance_height = pending.comparison ? ui_px(52) : 0;
+        recalculate->set_bounds({card.right() - pad - ui_px(124), card.y + ui_px(8), ui_px(124), row});
+        rows->set_bounds({card.x + pad, card.y + ui_px(52) + balance_height, w - 2 * pad,
+                          h - row - ui_px(84) - extra - balance_height});
         folder->set_bounds({card.x + pad, y - extra, w - 2 * pad - ui_px(188), row});
         redirect->set_bounds({card.right() - pad - ui_px(180), y - extra, ui_px(180), row});
         done->set_bounds({card.x + pad, y, ui_px(120), row});
@@ -427,7 +434,62 @@ public:
         direction->set_text(recovery ? "Porzuć plan…" : data.from ? "Kierunek: B → A" : "Kierunek: A → B");
         discard->set_text(pending.skip_active ? "Pomiń i kontynuuj…" :
                           (recovery ? "Wznów: " : "Kopiuj: ") + std::to_string(count));
-        discard->set_enabled(count != 0 || pending.skip_active);
+        has_selection = count != 0 || pending.skip_active;
+        discard->set_enabled(has_selection && balance_ready);
+    }
+
+    ~TrashReport() override { stop_balance(); }
+
+    void stop_balance() {
+        if (balance_timer) Application::instance()->cancel_timer(balance_timer);
+        balance_timer = 0;
+        if (probe.active()) probe.cancel();
+        balance_ready = false;
+    }
+
+    void request_balance() {
+        stop_balance();
+        discard->set_enabled(false);
+        recalculate->set_enabled(has_selection);
+        balance = has_selection ? "Obliczanie miejsca…" : "Zaznacz dokumenty, aby sprawdzić miejsce.";
+        resources.clear();
+        update();
+        if (!has_selection || !pending.comparison) return;
+        // Coalesce rapid toggles. Never consume a result from an older snapshot.
+        restart_probe = true;
+        balance_timer = Application::instance()->set_interval(90, [this] {
+            using namespace FileOperations;
+            if (probe.active() && probe.progress().phase != Phase::Finished) return;
+            RemovePlan unused;
+            if (restart_probe) {
+                if (probe.active()) probe.join(unused);
+                restart_probe = false;
+                auto job = pending;
+                job.operation = Operation::EstimateSync;
+                job.comparison = std::make_shared<Comparison>(*pending.comparison);
+                if (!probe.start(std::move(job))) return;
+                stop_balance();
+                balance = "Nie można rozpocząć obliczeń. Spróbuj ponownie.";
+            } else {
+                auto result = probe.join(unused);
+                stop_balance();
+                auto &c = result.capacity;
+                if (c.state == SpaceState::None) {
+                    balance = "Sprawdź wybór lub porównaj ponownie.";
+                    resources = result.detail;
+                } else {
+                    balance = c.state == SpaceState::Shortage ? "Za mało miejsca · " : "";
+                    balance += c.blocks_known ? "Potrzeba ~" + file_size(c.required) + " · dostępne " + file_size(c.available)
+                                              : "Dostępne miejsce nieznane";
+                    if (c.blocks_known) resources = "Bloki: " + std::to_string(c.blocks) + "/" + std::to_string(c.free_blocks) + " · ";
+                    resources += "I-węzły: " + (c.nodes_known ? std::to_string(c.nodes) + "/" + std::to_string(c.free_nodes) : "?");
+                    resources += " · Konflikty: założono zachowanie obu kopii";
+                    balance_ready = result.ok;
+                    discard->set_enabled(balance_ready);
+                }
+            }
+            update();
+        });
     }
 
     void toggle_change() {
@@ -437,6 +499,7 @@ public:
         if (!row) return;
         row->selected = !row->selected;
         preview_comparison();
+        request_balance();
         arrange(bounds());
         rows->set_focus();
         update();
@@ -479,8 +542,14 @@ public:
         auto &theme = current_theme();
         painter.fill_rect({0, 0, width(), height()}, Color(0, 0, 0, 112));
         painter.fill_rounded_rect(card, theme.corner_radius_card(), theme.surface());
-        painter.draw_text({card.x + ui_px(16), card.y + ui_px(8), card.width - ui_px(32), ui_px(36)},
+        painter.draw_text({card.x + ui_px(16), card.y + ui_px(8), card.width - ui_px(pending.comparison ? 164 : 32), ui_px(36)},
                           summary, theme.title_font(), theme.text_primary());
+        if (pending.comparison) {
+            painter.draw_text({card.x + ui_px(16), card.y + ui_px(44), card.width - ui_px(32), ui_px(26)},
+                              balance, theme.default_font(), theme.text_primary());
+            painter.draw_text({card.x + ui_px(16), card.y + ui_px(70), card.width - ui_px(32), ui_px(26)},
+                              resources, theme.caption_font(), theme.text_secondary());
+        }
     }
 
     Rect card;
@@ -494,6 +563,11 @@ public:
     std::shared_ptr<Button> later{std::make_shared<Button>("›")};
     std::shared_ptr<Button> direction{std::make_shared<Button>()};
     std::shared_ptr<Button> rescan{std::make_shared<Button>("Porównaj ponownie")};
+    std::shared_ptr<Button> recalculate{std::make_shared<Button>("Przelicz")};
+    FileOperations::Executor probe;
+    TimerId balance_timer{};
+    bool has_selection{}, balance_ready{}, restart_probe{};
+    std::string balance, resources;
     std::vector<std::pair<size_t, size_t>> documents;
     FileOperations::Request pending{};
     bool recheck{};
@@ -1248,6 +1322,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         if (!closing_ && !executor_.active()) run_properties(true);
     });
     report_->done->on_click.connect([this] {
+        report_->stop_balance();
         review_.reset();
         auto pending = std::move(report_->pending);
         report_->set_visible(false);
@@ -4629,6 +4704,10 @@ void SzponterWindow::run_comparison(FileOperations::Request request) {
     FileOperations::Request scan{Operation::Compare, request.source, request.destination, request.version, request.directory};
     auto action = request.operation;
     start_operation(std::move(request), [this, copying, action, scan = std::move(scan)](auto result, auto, bool current) mutable {
+        if (copying && result.comparison) {
+            scan.comparison = std::move(result.comparison);
+            return show_report(std::move(result), std::move(scan));
+        }
         if (copying && current) refresh_operation(result.detail);
         if (action == Operation::DiscardComparison) return paste_status(result.detail);
         if (copying || (action == Operation::Recompare && !result.comparison)) {
@@ -4812,6 +4891,7 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     report_->later->set_visible(false);
     report_->direction->set_visible(comparing);
     report_->rescan->set_visible(comparing);
+    report_->recalculate->set_visible(comparing);
     if (report_->pending.operation == Operation::Synchronize) {
         report_->retry->set_visible(true);
         report_->retry->set_text("Otwórz historię");
@@ -4822,6 +4902,7 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
         if (comparing) {
             report_->discard->set_visible(true);
             report_->preview_comparison();
+            report_->request_balance();
         }
     }
     if (!report_->groups.empty()) {
