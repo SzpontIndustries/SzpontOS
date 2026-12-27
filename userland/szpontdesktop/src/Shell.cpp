@@ -3458,11 +3458,14 @@ SessionMenu::SessionMenu(ClipboardManager &clipboard) : Window({200, 125}, shell
     add_child(filter_);
     add_child(choices_);
     filter_->on_text_changed.connect([this](const std::string &) {
-        if (!browsing_) return;
+        if (!browsing_ || editing_pin_) return;
         refresh_history();
         choices_->set_selected(visible_ids_.empty() ? 0 : first_history_entry_);
     });
-    filter_->on_return_pressed.connect([this](const std::string &) { choices_->set_focus(); });
+    filter_->on_return_pressed.connect([this](const std::string &) {
+        if (editing_pin_) activate_history(1);
+        else choices_->set_focus();
+    });
     choices_->on_activated.connect([this](int index) {
         if (browsing_) return activate_history(index);
         if (index == 4) {
@@ -3482,7 +3485,12 @@ SessionMenu::SessionMenu(ClipboardManager &clipboard) : Window({200, 125}, shell
 
 bool SessionMenu::back() {
     if (!browsing_) return false;
-    if (removing_) removing_ = false;
+    if (editing_pin_) {
+        editing_pin_ = 0;
+        filter_->set_text(std::move(saved_query_));
+    } else if (confirm_clear_) confirm_clear_ = false;
+    else if (managing_pins_) managing_pins_ = false;
+    else if (removing_) removing_ = false;
     else if (combining_) {
         combining_ = false;
         clipboard_.reset_selection();
@@ -3496,6 +3504,9 @@ bool SessionMenu::back() {
 void SessionMenu::reset_history_panel() {
     clipboard_.reset_selection();
     browsing_ = removing_ = combining_ = false;
+    managing_pins_ = confirm_clear_ = false;
+    editing_pin_ = 0;
+    saved_query_.clear();
     filter_->clear();
     filter_->set_visible(false);
     visible_ids_.clear();
@@ -3511,8 +3522,8 @@ void SessionMenu::refresh_history() {
     if (!is_visible()) return;
     if (!browsing_) return open(area_, right_x_);
     if (!clipboard_.available()) return dismiss();
-    if (clipboard_.history().empty()) {
-        removing_ = false;
+    if (clipboard_.history().empty()) removing_ = false;
+    if (!editing_pin_ && clipboard_.history().empty() && clipboard_.pins().empty()) {
         filter_->clear();
         if (clipboard_.selection().empty()) combining_ = false;
         choices_->set_focus();
@@ -3520,15 +3531,47 @@ void SessionMenu::refresh_history() {
     open(area_, right_x_);
 }
 
+void SessionMenu::edit_pin(size_t id) {
+    auto *entry = clipboard_.find(id);
+    if (!entry || clipboard_.pin_state() == ClipboardManager::PinState::Busy) return;
+    editing_pin_ = id;
+    saved_query_ = filter_->text();
+    filter_->set_text(entry->name);
+    refresh_history();
+    choices_->set_selected(1);
+    filter_->set_focus();
+}
+
 void SessionMenu::activate_history(int index) {
+    using Action = ClipboardManager::PinAction;
     if (index < 0) return;
     if (index == 0) { back(); return; }
+    if (confirm_clear_) {
+        if (index == 1 && clipboard_.edit_pins(Action::Clear)) back();
+        else refresh_history();
+        return;
+    }
+    if (editing_pin_) {
+        bool submitted = false;
+        if (index == 1) submitted = clipboard_.edit_pins(Action::Name, editing_pin_, filter_->text());
+        if (index == 2) submitted = clipboard_.edit_pins(Action::Earlier, editing_pin_);
+        if (index == 3) submitted = clipboard_.edit_pins(Action::Later, editing_pin_);
+        if (index == 4) submitted = clipboard_.edit_pins(Action::DeletePin, editing_pin_);
+        if (submitted) {
+            managing_pins_ = false;
+            back();
+            choices_->set_selected(5);
+        } else refresh_history();
+        return;
+    }
     if (index == 1) clipboard_.set_collecting(!clipboard_.collecting());
     else if (index == 2) clipboard_.clear_history();
-    else if (index == 3 && !clipboard_.history().empty()) removing_ = !removing_;
-    else if (index == retry_row_) clipboard_.retry_preference();
+    else if (index == 3 && !clipboard_.history().empty()) {
+        managing_pins_ = false;
+        removing_ = !removing_;
+    } else if (index == retry_row_) clipboard_.retry_preference();
     else if (index == 4 && index < first_history_entry_) {
-        removing_ = false;
+        removing_ = managing_pins_ = false;
         combining_ = !combining_;
         clipboard_.reset_selection();
     } else if (combining_ && index == 5) clipboard_.next_separator();
@@ -3540,9 +3583,18 @@ void SessionMenu::activate_history(int index) {
             return dismiss();
         }
     } else if (combining_ && index == 7) clipboard_.reset_selection();
-    else if (index >= first_history_entry_) {
+    else if (!combining_ && index == 5) {
+        removing_ = false;
+        managing_pins_ = !managing_pins_;
+    } else if (managing_pins_ && index == 6) clipboard_.edit_pins(Action::Reload);
+    else if (managing_pins_ && index == 7 && index < first_history_entry_ && !clipboard_.pins().empty() &&
+             clipboard_.pin_state() != ClipboardManager::PinState::Busy) {
+        confirm_clear_ = true;
+        choices_->set_selected(0);
+    } else if (index >= first_history_entry_) {
         const auto entry = focused_entry();
         if (!entry) return;
+        if (managing_pins_) return edit_pin(entry);
         if (removing_) clipboard_.remove(entry);
         else if (combining_) clipboard_.toggle(entry);
         else {
@@ -3609,8 +3661,38 @@ void SessionMenu::open(Rect area, int right_x) {
     const int old_retry = retry_row_;
     retry_row_ = -1;
     visible_ids_.clear();
-    filter_->set_visible(browsing_ && !clipboard_.history().empty());
-    if (browsing_) {
+    const auto &pins = clipboard_.pins();
+    const bool has_entries = !clipboard_.history().empty() || !pins.empty();
+    filter_->set_visible(browsing_ && !confirm_clear_ && (editing_pin_ || has_entries));
+    using PinState = ClipboardManager::PinState;
+    const char *pin_detail = "";
+    switch (clipboard_.pin_state()) {
+    case PinState::Ready: break;
+    case PinState::Busy: pin_detail = shell_text("Updating pins…", "Aktualizowanie przypięć…"); break;
+    case PinState::Invalid: pin_detail = shell_text("Check name or expired entry", "Sprawdź nazwę lub wygasły wpis"); break;
+    case PinState::Full: pin_detail = shell_text("Limit: 32 pins, 1 MiB", "Limit: 32 wpisy, 1 MiB"); break;
+    case PinState::Failed: pin_detail = shell_text("Pin storage error", "Błąd magazynu przypięć"); break;
+    case PinState::Conflict: pin_detail = shell_text("Pins changed — reload", "Przypięcia zmienione — odśwież"); break;
+    case PinState::Unsynced: pin_detail = shell_text("Sync failed", "Błąd synchronizacji"); break;
+    }
+    if (confirm_clear_) {
+        rows.push_back({shell_text("‹ Cancel", "‹ Anuluj"), {}, {}});
+        rows.push_back({shell_text("Permanently delete all pins", "Trwale usuń wszystkie przypięcia"), pin_detail, {}});
+        first_history_entry_ = rows.size();
+    } else if (editing_pin_) {
+        filter_->set_placeholder(shell_text("Name (up to 96 UTF-8 bytes)", "Nazwa (do 96 bajtów UTF-8)"));
+        auto *entry = clipboard_.find(editing_pin_);
+        bool pinned = entry && !entry->name.empty();
+        rows.push_back({shell_text("‹ Cancel", "‹ Anuluj"), entry ? clipboard_preview(entry->text) : "", {}});
+        rows.push_back({pinned ? shell_text("Rename", "Zmień nazwę") : shell_text("Save pin", "Zapisz przypięcie"),
+                        entry ? pin_detail : shell_text("Entry expired", "Wpis wygasł"), {}});
+        if (pinned) {
+            rows.push_back({shell_text("Move up", "Przesuń wyżej"), {}, {}});
+            rows.push_back({shell_text("Move down", "Przesuń niżej"), {}, {}});
+            rows.push_back({shell_text("Delete pin", "Usuń przypięcie"), {}, {}});
+        }
+        first_history_entry_ = rows.size();
+    } else if (browsing_) {
         filter_->set_placeholder(shell_text("Search clipboard (Ctrl+F)", "Szukaj w schowku (Ctrl+F)"));
         rows.push_back({shell_text("‹ Back", "‹ Wstecz"), {}, {}});
         std::string toggle = std::string(status) + (clipboard_.collecting() ? shell_text(" — Pause", " — Wstrzymaj")
@@ -3622,8 +3704,7 @@ void SessionMenu::open(Rect area, int right_x) {
         else rows.push_back({removing_ ? shell_text("Done removing", "Zakończ usuwanie")
                                       : shell_text("Remove an entry…", "Usuń wpis…"), {}, {}});
         const auto &selection = clipboard_.selection();
-        if (!entries.empty() || combining_)
-            rows.push_back({combining_ ? shell_text("Cancel combining", "Anuluj łączenie")
+        rows.push_back({combining_ ? shell_text("Cancel combining", "Anuluj łączenie")
                                       : shell_text("Combine entries…", "Połącz wpisy…"),
                             combining_ ? shell_text("Select in order · ← / → to reorder", "Wybieraj kolejno · ← / → zmieniają kolejność") : "", {}});
         if (combining_) {
@@ -3653,25 +3734,40 @@ void SessionMenu::open(Rect area, int right_x) {
             rows.push_back({std::string(shell_text("Reset selection", "Wyzeruj wybór")) + " (" +
                             std::to_string(selection.size()) + ")", {}, {}});
         }
+        if (!combining_) {
+            rows.push_back({managing_pins_ ? shell_text("Done managing pins", "Zakończ zarządzanie przypięciami")
+                                            : shell_text("Pin or edit…", "Przypnij lub edytuj…"), pin_detail, {}});
+            if (managing_pins_) {
+                rows.push_back({shell_text("Reload pins", "Odśwież przypięcia"), {}, {}});
+                if (!pins.empty()) rows.push_back({shell_text("Clear pins…", "Wyczyść przypięcia…"), {}, {}});
+            }
+        }
         if (retry) {
             retry_row_ = static_cast<int>(rows.size());
             rows.push_back({retry, detail, {}});
         }
         first_history_entry_ = static_cast<int>(rows.size());
         const auto key = search_key(filter_->text());
-        for (const auto &entry : entries) {
-            if (!key.empty() && search_key(entry.text).find(key) == key.npos) continue;
+        auto append = [&](const ClipboardManager::Entry &entry) {
+            bool pinned = !entry.name.empty();
+            if (pinned && removing_) return;
+            if (!key.empty() && search_key(entry.name).find(key) == key.npos &&
+                search_key(entry.text).find(key) == key.npos) return;
             visible_ids_.push_back(entry.id);
             std::string action;
-            if (removing_) action = shell_text("Remove: ", "Usuń: ");
+            if (managing_pins_) action = pinned ? shell_text("Edit: ", "Edytuj: ") : shell_text("Pin: ", "Przypnij: ");
+            else if (removing_) action = shell_text("Remove: ", "Usuń: ");
             else if (!combining_) action = shell_text("Copy: ", "Kopiuj: ");
             else {
                 auto pos = std::find(selection.begin(), selection.end(), entry.id);
                 action = pos == selection.end() ? "[ ] " : "[" + std::to_string(pos - selection.begin() + 1) + "] ";
             }
-            rows.push_back({action + clipboard_preview(entry.text), {}, {}});
-        }
-        if (visible_ids_.empty() && !entries.empty())
+            if (pinned) rows.push_back({action + "★ " + clipboard_preview(entry.name), clipboard_preview(entry.text), {}});
+            else rows.push_back({action + clipboard_preview(entry.text), {}, {}});
+        };
+        for (const auto &entry : pins) append(entry);
+        for (const auto &entry : entries) append(entry);
+        if (visible_ids_.empty() && has_entries)
             rows.push_back({shell_text("No matches", "Brak wyników"), {}, {}});
     } else {
         rows = {{settings, {}, "szpontsettings"}, {logout, {}, {}}, {restart, {}, {}}, {off, {}, {}}};
@@ -3744,11 +3840,14 @@ void SessionMenu::on_key_down(KeyEvent &event) {
         event.accept();
     } else if (browsing_ && filter_->is_focused() && key == XK_Down) {
         choices_->set_focus();
-        choices_->set_selected(visible_ids_.empty() ? 0 : first_history_entry_);
+        choices_->set_selected(editing_pin_ ? 1 : visible_ids_.empty() ? 0 : first_history_entry_);
         event.accept();
     } else if (browsing_ && choices_->is_focused() && focused_entry() &&
                (key == XK_Delete || (combining_ && (key == XK_Left || key == XK_Right)))) {
-        if (key == XK_Delete) clipboard_.remove(focused_entry());
+        auto *entry = clipboard_.find(focused_entry());
+        if (key == XK_Delete && entry && !entry->name.empty()) {
+            if (!combining_) edit_pin(entry->id);
+        } else if (key == XK_Delete) clipboard_.remove(focused_entry());
         else clipboard_.move(focused_entry(), key == XK_Left ? -1 : 1);
         refresh_history();
         event.accept();

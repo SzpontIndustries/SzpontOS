@@ -1,4 +1,5 @@
 #pragma once
+#include "ClipboardPins.hpp"
 
 #include <SzpontUI/App/Application.hpp>
 #include <SzpontUI/Platform/X11Backend.hpp>
@@ -25,15 +26,21 @@ public:
     Preference preference() const { return preference_; }
     void set_collecting(bool enabled);
     void retry_preference();
-    bool preference_pending() const { return decision_.has_value(); }
+    bool preference_pending() const { return decision_.has_value() || (pin_job_ && pin_job_->saving); }
     bool enabling_history() const { return decision_.value_or(false); }
-    bool preference_busy() const { return job_ || preference_ == Preference::Saving; }
+    bool preference_busy() const { return job_ || pin_job_ || preference_ == Preference::Saving; }
     bool preference_conflict() const { return conflict_; }
     void drain_preference(bool retry);
     void resume_preference() { draining_ = false; }
     using Id = size_t;
     static constexpr Id joined = 0; // Reserved for the panel's combined-copy action.
-    struct Entry { Id id; std::string text; };
+    using Entry = ClipboardEntry;
+    using PinState = ClipboardPins::State;
+    PinState pin_state() const { return pin_state_; }
+    const auto &pins() const { return pins_; }
+    const Entry *find(Id id) const;
+    enum class PinAction { Reload, Name, Earlier, Later, DeletePin, Clear };
+    bool edit_pins(PinAction action, Id id = 0, const std::string &name = {});
     enum class Separator { Line, Space, Comma, Empty };
     enum class Result { Empty, Ready, Missing, TooLarge };
     const std::vector<Entry> &history() const { return history_; }
@@ -70,6 +77,7 @@ private:
         std::optional<bool> save;
         std::atomic<bool> done{}, recovering_{};
         Transaction resolve_preference(std::optional<bool> edit);
+        void run() { result = resolve_preference(save); }
     };
     bool start_preference(std::optional<bool> save);
     bool can_record() const { return collecting() && transaction_.enabled && (!job_ || !job_->recovering_); }
@@ -97,8 +105,11 @@ private:
     unsigned poll_ticks_{};
     bool readable_{}, initial_{true}, draining_{}, conflict_{};
     std::vector<Atom> text_targets_;
-    static constexpr size_t max_item = 256 * 1024;
-    const Entry *find(Id id) const;
+    static constexpr size_t max_item = ClipboardPins::max_item;
+    std::shared_ptr<ClipboardPins> pin_job_;
+    ClipboardPins::List pins_;
+    PinState pin_state_{PinState::Busy};
+    void poll_pins();
     Id next_id_{1};
     std::vector<Entry> history_;
     std::vector<Id> selection_;

@@ -120,14 +120,10 @@ ClipboardManager::Transaction ClipboardManager::PreferenceJob::resolve_preferenc
     return {};
 }
 
-bool ClipboardManager::start_preference(std::optional<bool> save) try {
-    // A timed-out worker may outlive the desktop. Give it only profile metadata.
-    auto job = std::make_shared<PreferenceJob>();
-    job->profile_ = profile_;
-    job->directory_ = directory_;
-    job->transaction_ = transaction_;
-    job->save = save;
-    auto *owner = new std::shared_ptr<PreferenceJob>(job);
+// Detached workers own their snapshots and never access X11 or the desktop.
+template<class Job>
+static bool start_worker(const std::shared_ptr<Job> &job) {
+    auto *owner = new std::shared_ptr<Job>(job);
     pthread_attr_t attr;
     if (pthread_attr_init(&attr)) {
         delete owner;
@@ -136,9 +132,9 @@ bool ClipboardManager::start_preference(std::optional<bool> save) try {
     pthread_t thread;
     int error = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     if (!error) error = pthread_create(&thread, &attr, [](void *arg) -> void * {
-        std::unique_ptr<std::shared_ptr<PreferenceJob>> hold(static_cast<std::shared_ptr<PreferenceJob> *>(arg));
+        std::unique_ptr<std::shared_ptr<Job>> hold(static_cast<std::shared_ptr<Job> *>(arg));
         auto &work = **hold;
-        work.result = work.resolve_preference(work.save);
+        work.run();
         work.done = true;
         return nullptr;
     }, owner);
@@ -147,6 +143,16 @@ bool ClipboardManager::start_preference(std::optional<bool> save) try {
         delete owner;
         return false;
     }
+    return true;
+}
+
+bool ClipboardManager::start_preference(std::optional<bool> save) try {
+    auto job = std::make_shared<PreferenceJob>();
+    job->profile_ = profile_;
+    job->directory_ = directory_;
+    job->transaction_ = transaction_;
+    job->save = save;
+    if (!start_worker(job)) return false;
     job_ = std::move(job);
     return true;
 } catch (const std::bad_alloc &) {
@@ -186,6 +192,7 @@ void ClipboardManager::accept_preference() {
 }
 
 void ClipboardManager::poll_preference() {
+    poll_pins();
     const bool was_enabled = collecting();
     const auto previous = preference_;
     const auto base = transaction_;
@@ -258,6 +265,7 @@ void ClipboardManager::initialize() {
         }
         profile_ = clipboard_profile();
         directory_ = SzpontUI::ProfileIO::profile_directory();
+        edit_pins(PinAction::Reload);
         initial_ = true;
         readable_ = false;
         transaction_ = {};
@@ -349,7 +357,60 @@ void ClipboardManager::clear_history() {
 
 const ClipboardManager::Entry *ClipboardManager::find(Id id) const {
     for (const auto &entry : history_) if (entry.id == id) return &entry;
+    for (const auto &entry : pins_) if (entry.id == id) return &entry;
     return nullptr;
+}
+
+bool ClipboardManager::edit_pins(PinAction action, Id id, const std::string &name) try {
+    if (!window_ || draining_ || pin_job_) return false;
+    auto job = std::make_shared<ClipboardPins>();
+    job->directory = directory_;
+    if (action != PinAction::Reload) {
+        job->saving = true;
+        job->base = pins_;
+        auto &list = job->entries;
+        list = pins_;
+        auto it = std::find_if(list.begin(), list.end(), [id](const Entry &e) { return e.id == id; });
+        if (action == PinAction::Clear) list.clear();
+        else if (action == PinAction::Name) {
+            auto *entry = find(id);
+            if (!entry || !ClipboardPins::valid_name(name)) {
+                pin_state_ = PinState::Invalid;
+                return false;
+            }
+            if (it == list.end()) list.push_back({next_id_++, entry->text, name});
+            else it->name = name;
+        } else if (it == list.end()) return false;
+        else if (action == PinAction::DeletePin) list.erase(it);
+        else if (action == PinAction::Earlier && it != list.begin()) std::iter_swap(it, it - 1);
+        else if (action == PinAction::Later && it + 1 != list.end()) std::iter_swap(it, it + 1);
+        else return false;
+        if (!ClipboardPins::fits(list)) {
+            pin_state_ = PinState::Full;
+            return false;
+        }
+    }
+    if (!start_worker(job)) {
+        pin_state_ = PinState::Failed;
+        return false;
+    }
+    pin_state_ = PinState::Busy;
+    pin_job_ = std::move(job);
+    return true;
+} catch (const std::bad_alloc &) {
+    pin_state_ = PinState::Failed;
+    return false;
+}
+
+void ClipboardManager::poll_pins() {
+    if (!pin_job_ || !pin_job_->done) return;
+    auto job = std::move(pin_job_);
+    pin_state_ = job->result;
+    if (pin_state_ == PinState::Ready || pin_state_ == PinState::Unsynced) {
+        pins_ = std::move(job->entries);
+        for (auto &entry : pins_) if (!entry.id) entry.id = next_id_++;
+    }
+    if (on_history_changed) on_history_changed();
 }
 
 void ClipboardManager::remove(Id id) {
@@ -362,7 +423,7 @@ void ClipboardManager::toggle(Id id) {
     if (!find(id)) return;
     auto it = std::find(selection_.begin(), selection_.end(), id);
     if (it != selection_.end()) selection_.erase(it);
-    else if (selection_.size() < history_.size()) selection_.push_back(id);
+    else if (selection_.size() < history_.size() + pins_.size()) selection_.push_back(id);
 }
 
 void ClipboardManager::move(Id id, int direction) {
@@ -408,7 +469,14 @@ ClipboardManager::Result ClipboardManager::compose(std::string *text) const {
 }
 
 bool ClipboardManager::publish(Id id, void *panel_handle) {
-    if (!window_ || !panel_handle || draining_ || !can_record()) return false;
+    if (!window_ || !panel_handle || draining_) return false;
+    if (!can_record()) {
+        auto pinned = [this](Id value) {
+            auto *entry = find(value);
+            return entry && !entry->name.empty();
+        };
+        if (id == joined ? !std::all_of(selection_.begin(), selection_.end(), pinned) : !pinned(id)) return false;
+    }
     if (id == joined) {
         std::string text;
         if (compose(&text) != Result::Ready || !backend_.copy_text(panel_handle, text)) return false;
@@ -439,6 +507,8 @@ void ClipboardManager::release_selection() {
     cancel_history();
     reset_selection();
     history_.clear();
+    pins_.clear();
+    pin_job_.reset();
     cancel();
     backend_.discard_snapshot(publisher_);
     backend_.discard_snapshot(window_);
