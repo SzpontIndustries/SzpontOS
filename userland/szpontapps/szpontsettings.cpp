@@ -12,6 +12,7 @@
 #include "szpontsettings_locale.hpp"
 #include "settings_catalog.hpp"
 #include "settings_backup_journal.hpp"
+#include "settings_pins_transfer.hpp"
 #include "Config.hpp"
 #include "DisplayProfile.hpp"
 #include "XdgApp.hpp"
@@ -1880,6 +1881,10 @@ private:
         search_->set_placeholder(tr("Search settings…"));
         pin_search_->set_placeholder(tr("Search by name or desktop ID…"));
         for (auto &[button, key] : buttons_) button->set_text(tr(key));
+        pin_mode_->set_options(polish_ui ? std::vector<std::string>{"Z kopii", "Zachowaj lokalne", "Dziedzicz"}
+                                         : std::vector<std::string>{"Backup pins", "Keep local order", "Inherit"});
+        replace_pin_->set_text(polish_ui ? "Zastąp" : "Replace");
+        skip_pin_->set_text(polish_ui ? "Pomiń" : "Skip");
         if (backup_state_) backup_state_->set_text(tr(backup_message_));
         update_actions(active_tab_);
         accent_seg_->set_options({"Auto", tr("Turq"), tr("Emerald"), tr("Cyan"), tr("Teal")});
@@ -2025,6 +2030,7 @@ private:
     }
 
     void edit_pins(const std::vector<std::string> &ids, int selected) {
+        local_pins_.reset();
         pending_app_.pinned_apps = join_csv(ids);
         // An empty override must suppress the desktop defaults on next login.
         pending_app_.has_pinned_apps = true;
@@ -3099,6 +3105,14 @@ private:
     std::shared_ptr<ListBox> preset_list_{std::make_shared<ListBox>()}, differences_{std::make_shared<ListBox>()};
     std::array<std::shared_ptr<Switch>, SettingsPresets::Count> sections_;
     std::shared_ptr<Switch> desktop_section_{std::make_shared<Switch>("", true)};
+    enum PinMode { RestorePins, LocalPins, InheritPins };
+    SettingsPins::Preview pin_preview_;
+    SettingsPins::Guard imported_pins_;
+    std::optional<Appearance> local_pins_;
+    std::shared_ptr<SegmentedControl> pin_mode_{std::make_shared<SegmentedControl>()};
+    std::shared_ptr<ListBox> pin_comparison_{std::make_shared<ListBox>()}, replacements_{std::make_shared<ListBox>()};
+    std::vector<std::string> replacement_ids_;
+    std::shared_ptr<Button> replace_pin_, skip_pin_, reset_pin_, refresh_import_pins_;
     std::shared_ptr<Button> cancel_import_;
     std::shared_ptr<Switch> export_wallpaper_{std::make_shared<Switch>("", true)};
     std::shared_ptr<Switch> include_wallpaper_{std::make_shared<Switch>("", false)};
@@ -3174,7 +3188,8 @@ private:
                               std::optional<SettingsTransfer::Screen::Mode> *screen = nullptr,
                               std::optional<FoldersTransfer::Locations> *dirs = nullptr,
                               SettingsTransfer::Wallpaper::Snapshot *image = nullptr,
-                              SettingsTransfer::Startup::Choices *startup = nullptr) const {
+                              SettingsTransfer::Startup::Choices *startup = nullptr,
+                              SettingsPins::Preview *preview = nullptr) const {
         if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup) : draft.decode(bytes))
             return error;
         if (portable) {
@@ -3182,7 +3197,12 @@ private:
             pins.has_pinned_apps = true;
             SzpontDesktop::DesktopConfig parsed;
             parsed.apply(pins);
-            if (join_csv(parsed.pinned_apps) != pins.pinned_apps) return SettingsTransfer::invalid;
+            if (pins.pinned_apps.size() > 1024 || join_csv(parsed.pinned_apps) != pins.pinned_apps)
+                return SettingsTransfer::invalid;
+            if (preview) {
+                for (const auto &id : parsed.pinned_apps) preview->rows.push_back({id, id});
+                preview->scan();
+            }
         }
         for (const auto &theme : themes_list_) if (theme.id == draft.look.theme) return nullptr;
         return "This theme could not be loaded.";
@@ -3200,7 +3220,8 @@ public:
         std::optional<FoldersTransfer::Locations> dirs;
         WallpaperSource source;
         SettingsTransfer::Startup::Choices startup;
-        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup))
+        SettingsPins::Preview pins;
+        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins))
             return set_status(tr(error), true);
         if (!preview.read(choices)) return set_status(tr(profile_changed), true);
         auto profiles = backup_profiles_;
@@ -3248,6 +3269,12 @@ public:
             }
         }
         mime_preview_ = std::move(preview);
+        pin_preview_ = std::move(pins);
+        local_pins_.reset();
+        // Preserve the source's effective order when account defaults differ.
+        pin_mode_->set_selected(check.look.has_pinned_apps || check.look.pinned_apps != displayed_app_.pinned_apps
+                                ? RestorePins : InheritPins);
+        pin_comparison_->set_selected(-1, false);
         backup_startup_ = std::move(startup);
         refresh_startup_preview(file);
         startup_comparison_->set_selected(-1, false);
@@ -3407,7 +3434,28 @@ private:
             look.wallpaper = source.destination;
         SettingsTransfer::copy_desktop(look, desktop_section_->is_checked() ? next.look : pending_app_);
         // Show an explicit override when the target inherits different pins.
-        if (desktop_section_->is_checked() && !look.has_pinned_apps &&
+        if (portable_ && desktop_section_->is_checked()) {
+            if (pin_mode_->selected() == LocalPins) {
+                const auto &local = local_pins_ ? *local_pins_ : pending_app_;
+                look.has_pinned_apps = local.has_pinned_apps;
+                look.pinned_apps = local.pinned_apps;
+            } else if (pin_mode_->selected() == InheritPins) {
+                look.has_pinned_apps = false;
+                look.pinned_apps = displayed_app_.has_pinned_apps ? "" : displayed_app_.pinned_apps;
+            } else {
+                std::vector<std::string> ids;
+                for (const auto &row : pin_preview_.rows) {
+                    if (row.target.empty()) continue;
+                    if (!pin_preview_.available.count(row.target)) return "Unavailable or incompatible application";
+                    ids.push_back(row.target);
+                }
+                look.has_pinned_apps = true;
+                look.pinned_apps = join_csv(ids);
+                SzpontDesktop::DesktopConfig parsed;
+                parsed.apply(look);
+                if (look.pinned_apps.size() > 1024 || parsed.pinned_apps != ids) return SettingsTransfer::invalid;
+            }
+        } else if (desktop_section_->is_checked() && !look.has_pinned_apps &&
             look.pinned_apps != join_csv(SzpontDesktop::DesktopConfig::load().pinned_apps)) look.has_pinned_apps = true;
         next.look = std::move(look);
         return nullptr;
@@ -3600,8 +3648,78 @@ private:
         sync_folder_switch();
     }
 
+    bool restoring_pins() const {
+        return portable_ && desktop_section_->is_checked() && pin_mode_->selected() == RestorePins;
+    }
+
+    void sync_pin_actions() {
+        int i = pin_comparison_->selected();
+        bool active = restoring_pins() && i >= 0 && size_t(i) < pin_preview_.rows.size();
+        int candidate = replacements_->selected();
+        replace_pin_->set_enabled(active && candidate >= 0 && size_t(candidate) < replacement_ids_.size());
+        skip_pin_->set_enabled(active && !pin_preview_.rows[i].target.empty());
+        reset_pin_->set_enabled(active && !pin_preview_.used(pin_preview_.rows[i].original));
+    }
+
+    void preview_pins() {
+        pin_mode_->set_enabled(portable_ && desktop_section_->is_checked());
+        refresh_import_pins_->set_enabled(portable_);
+        std::vector<ListEntry> rows, choices;
+        int selected = pin_comparison_->selected();
+        for (const auto &row : pin_preview_.rows) {
+            auto title = row.original;
+            if (row.target.empty()) title += polish_ui ? " → pomiń" : " → skip";
+            else if (row.target != row.original) title += " → " + row.target;
+            auto issue = pin_preview_.issues.find(row.target);
+            if (issue != pin_preview_.issues.end()) {
+                if (selected < 0) selected = int(rows.size());
+                rows.push_back({"! " + title, issue_reason(issue->second), {}});
+            } else {
+                auto app = XdgRegistry::find_by_id(pin_preview_.menu, row.target);
+                rows.push_back({title, app ? app->name : "", app ? app->icon : ""});
+            }
+        }
+        if (rows.empty()) rows.push_back({tr("No pinned applications"), {}, {}});
+        pin_comparison_->set_entries(std::move(rows));
+        pin_comparison_->set_selected(std::max(0, selected), false);
+        replacement_ids_.clear();
+        if (restoring_pins()) for (const auto &app : pin_preview_.menu) {
+            if (!pin_preview_.available.count(app.id) || pin_preview_.used(app.id)) continue;
+            replacement_ids_.push_back(app.id);
+            choices.push_back({app.name, app.id + ".desktop", app.icon});
+        }
+        replacements_->set_entries(std::move(choices));
+        replacements_->set_selected(replacement_ids_.empty() ? -1 : 0, false);
+        sync_pin_actions();
+    }
+
+    enum class PinAction { Replace, Skip, Reset };
+    void change_pin(PinAction action) {
+        int i = pin_comparison_->selected();
+        if (!restoring_pins() || i < 0 || size_t(i) >= pin_preview_.rows.size()) return;
+        auto &row = pin_preview_.rows[i];
+        std::string id;
+        if (action == PinAction::Reset) id = row.original;
+        if (action == PinAction::Replace) {
+            int index = replacements_->selected();
+            if (index < 0 || size_t(index) >= replacement_ids_.size()) return;
+            id = replacement_ids_[index];
+        }
+        if (!id.empty() && pin_preview_.used(id)) return;
+        row.target = id;
+        preview_preset();
+    }
+
+    void refresh_import_pins(const std::string &changed = {}) {
+        pin_preview_.scan();
+        for (size_t i = 0; i < pin_preview_.rows.size(); ++i)
+            if (pin_preview_.rows[i].target == changed && !changed.empty()) pin_comparison_->set_selected(int(i), false);
+        preview_preset();
+    }
+
     void preview_preset() {
         stage_preset_->set_enabled(false);
+        preview_pins();
         include_wallpaper_->set_enabled(!backup_preview_->source().destination.empty() &&
                                         sections_[SettingsPresets::Look]->is_checked());
         std::vector<ListEntry> rows;
@@ -3621,6 +3739,13 @@ private:
         auto current = current_preset();
         compared_draft_ = current.encode();
         compared_result_ = next.encode();
+        // A reinstalled application may keep its ID. Let the user approve
+        // the new entry even when the CSV in the staged draft is identical.
+        if (restoring_pins()) for (const auto &row : pin_preview_.rows) {
+            auto old = imported_pins_.entries.find(row.target);
+            if (old != imported_pins_.entries.end() && !old->second.same(pin_preview_.available.at(row.target)))
+                rows.push_back({row.target, pin_preview_.available.at(row.target).path, {}});
+        }
         auto before = current.fields(), after = next.fields();
         for (size_t i = 0; i < before.size(); ++i) {
             const auto &field = after[i];
@@ -3641,6 +3766,8 @@ private:
 
     void select_preset(const SettingsPresets::Store *store) {
         portable_ = false;
+        pin_preview_ = {};
+        local_pins_.reset();
         backup_preview_->set_embedded({});
         include_wallpaper_->set_checked(false, false);
         backup_screen_.reset();
@@ -3728,6 +3855,13 @@ private:
             for (const auto &profile : backup_profiles_)
                 if (!profile.matches(profile.base)) return set_status(tr(profile_changed), true);
             if (!validate_startup_preview()) return;
+            if (restoring_pins()) {
+                auto changed = pin_preview_.guard().changed();
+                if (!changed.empty()) {
+                    refresh_import_pins(changed);
+                    return set_status(changed + ": " + tr("Preview changed. Review the differences again."), true);
+                }
+            }
             if (backup_dirs_) for (int i = 0; i < DirCount; ++i) {
                 auto &row = folder_rows_[i];
                 if (!row.selected) continue;
@@ -3822,6 +3956,11 @@ private:
         }
         sync_region();
         region_dirty_ = session_difference(&saved_region_, &pending_region_) & (SESSION_LANG | SESSION_LAYOUT | SESSION_ZONE);
+        if (portable_ && desktop_section_->is_checked()) {
+            if (!local_pins_) local_pins_ = pending_app_;
+            if (restoring_pins()) imported_pins_ = pin_preview_.guard();
+            else if (pin_mode_->selected() == InheritPins) imported_pins_ = {};
+        }
         if (!(pending_app_ == next.look)) {
             bool same_image = pending_app_.wallpaper == next.look.wallpaper;
             bool copy = wall_copy_->is_checked(), edited = wallpaper_edited_;
@@ -3915,6 +4054,21 @@ private:
         }
         desktop_section_->on_toggled.connect([this](bool) { preview_preset(); });
         compare->add_row("Desktop", "Taskbar and pinned applications", desktop_section_);
+        pin_mode_->on_selected.connect([this](int) { preview_preset(); });
+        compare->add_full_widget(pin_mode_, 38);
+        pin_comparison_->on_selected.connect([this](int) { sync_pin_actions(); });
+        replacements_->on_selected.connect([this](int) { sync_pin_actions(); });
+        compare->add_full_widget(pin_comparison_, 160);
+        compare->add_full_widget(replacements_, 136);
+        replace_pin_ = button("Replace");
+        skip_pin_ = button("Skip");
+        reset_pin_ = button("Reset");
+        refresh_import_pins_ = button("Refresh");
+        replace_pin_->on_click.connect([this] { change_pin(PinAction::Replace); });
+        skip_pin_->on_click.connect([this] { change_pin(PinAction::Skip); });
+        reset_pin_->on_click.connect([this] { change_pin(PinAction::Reset); });
+        refresh_import_pins_->on_click.connect([this] { refresh_import_pins(); });
+        compare->add_full_widget(dir_actions({replace_pin_, skip_pin_, reset_pin_, refresh_import_pins_}), 38);
         compare->add_full_widget(backup_preview_, 96);
         include_wallpaper_->on_toggled.connect([this](bool) { preview_preset(); });
         compare->add_row("Include custom wallpaper", "Save a private copy with Appearance", include_wallpaper_);
@@ -4155,6 +4309,7 @@ private:
         if (active_tab_ == presets_tab_) {
             if (browse_index_ >= 0) select_tab(presets_tab_);
             refresh_backup();
+            if (portable_) return refresh_import_pins();
             return reload_presets(selected_preset());
         }
         if (active_tab_ == dirs_tab_) {
@@ -4379,6 +4534,8 @@ private:
         if (!mask) return set_status(tr("Select a changed section."), true);
         if (mask & Look) {
             pending_app_ = displayed_app_;
+            imported_pins_ = {};
+            local_pins_.reset();
             sync_appearance();
         }
         if (mask & Term) {
@@ -4609,6 +4766,7 @@ private:
             AssociationIssues repairs;
             std::vector<FolderImport> folders;
             StartupImports startup_imports;
+            SettingsPins::Guard pins;
         };
         const Draft draft;
         explicit Transaction(Draft d) : draft(std::move(d)) {}
@@ -5130,11 +5288,20 @@ private:
             return true;
         }
 
+        std::string changed_pin;
+        bool check_pins() {
+            changed_pin = draft.pins.changed();
+            if (changed_pin.empty()) return true;
+            save_error_ = changed_pin + ": " + tr("Preview changed. Review the differences again.");
+            return false;
+        }
+
         bool save_ui_profile(bool terminal) {
             FileSnapshot before;
             auto capture = [&](const std::string &path, int staged) {
                 if (cancelled || !before.capture(path) || fversion(staged, &before.published)) return false;
                 if (!reviewed_profile(path, before.base)) return false;
+                if (!terminal && !check_pins()) return false;
                 if (!terminal && draft.wallpaper) {
                     if (!draft.wallpaper->matches(nullptr, &cancelled)) return false;
                     if (importing() && published_app.wallpaper == draft.wallpaper->destination &&
@@ -5174,7 +5341,7 @@ private:
         }
 
         bool check_imports(bool published) {
-            if (!check_folders()) return false;
+            if (!check_pins() || !check_folders()) return false;
             for (const auto &[id, guard] : draft.startup_imports) {
                 if (!guard.source.matches(guard.source.base)) {
                     save_error_ = tr(backup_changed);
@@ -5628,6 +5795,12 @@ private:
         if (!restored) {
             mode_dialog_->present(tr("Rollback incomplete"), save_error_ + tr("\nCheck current settings before retrying."),
                                   tr("Review"), [this] { update(); });
+        } else if (!tx.changed_pin.empty()) {
+            if (portable_) {
+                select_tab(presets_tab_);
+                refresh_import_pins(tx.changed_pin);
+            }
+            set_status(tx.changed_pin + ": " + tr("Preview changed. Review the differences again."), true);
         } else if (session_conflicts_) resolve_session(close_after);
         else if (config_conflict_) resolve_config(close_after);
         else if (tx.startup_conflict) {
@@ -5837,7 +6010,14 @@ private:
             (applying_ & Look) && dirty_, applying_, saved_region_, session, pending_region_,
             terminal_.draft(), saved_terminal_, appearance_draft(), saved_app_,
             {}, {}, {}, desktop_path_, emulator_base_, {}, {}, {}, {},
-            (applying_ & Folders) && dirs_dirty() ? dirs_path_ : std::string{}, selector_base_, {}, {}, {}, {}};
+            (applying_ & Folders) && dirs_dirty() ? dirs_path_ : std::string{}, selector_base_, {}, {}, {}, {}, {}};
+        if (draft.appearance && draft.appearance_draft.has_pinned_apps &&
+            (!saved_app_.has_pinned_apps || draft.appearance_draft.pinned_apps != saved_app_.pinned_apps)) {
+            for (const auto &id : split_csv(draft.appearance_draft.pinned_apps)) {
+                auto it = imported_pins_.entries.find(id);
+                if (it != imported_pins_.entries.end()) draft.pins.entries.insert(*it);
+            }
+        }
         if (!draft.dirs_path.empty()) for (const auto &[i, item] : imported_dirs_) {
             if (dir_value(dir_boxes_[i]->text()) != item.target.value) continue;
             draft.folders.push_back(item);
@@ -5900,6 +6080,8 @@ private:
     }
 
     void load_appearance(const Appearance &profile, const Appearance *effective = nullptr) {
+        imported_pins_ = {};
+        local_pins_.reset();
         // Compare the raw profile on Apply, not the effective desktop defaults.
         saved_app_ = profile;
         pending_app_ = effective ? *effective : profile;
