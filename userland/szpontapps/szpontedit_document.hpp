@@ -17,7 +17,7 @@ namespace SzpontEdit {
 inline constexpr size_t session_limit = 512;
 
 enum class FileResult { Ok, Missing, Unavailable, TooLarge, Changed };
-enum class StoreResult { Rejected, Unrepresentable, NotPublished, Conflict, InspectPending, SyncPending, SyncedEarlier, Saved };
+enum class StoreResult { Rejected, Unrepresentable, NotPublished, Conflict, MultipleLinks, InspectPending, SyncPending, SyncedEarlier, Saved };
 enum class DiskChange { Unchanged, Contents, Replaced, Deleted, Unavailable, Metadata, Folder };
 
 struct Inspection {
@@ -134,6 +134,9 @@ struct Publication {
     unsigned long boot{};
     Encoding previous{Encoding::Utf8};
     bool archived{};
+    // Only a confirmed split carries the reviewed parent metadata. The exact
+    // name, version, bytes and original link count are in target.
+    std::optional<struct stat> split_parent{};
 };
 
 struct PageMark {
@@ -187,7 +190,7 @@ struct Document {
     Inspection follow_move(const Document &source, const file_version_t &destination_parent,
                            const SzpontUI::FilePicker::OpenFile *picked, std::string &error);
     StoreResult save(const Destination &target, const Buffer &buffer, std::string &error,
-                     RecoveryStore &store, bool rescue);
+                     RecoveryStore &store, bool rescue, bool split_link);
 };
 
 struct SessionBase {
@@ -471,6 +474,7 @@ struct FileJob {
     std::vector<ChangeFragment> fragments;
     std::optional<UnifiedPatch> patch;
     std::string overwrite_blocked;
+    bool offer_split{}, split_link{};
     Inspection inspection;
     StoreResult result{StoreResult::Rejected};
     std::unique_ptr<Recovery> snapshot;

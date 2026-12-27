@@ -426,7 +426,8 @@ public:
         arrange(bounds());
         index_ = first_ = offset_ = 0;
         reload->set_enabled(true);
-        overwrite->set_enabled(job_->overwrite_blocked.empty());
+        overwrite->set_text(job_->offer_split ? "Split link…" : "Overwrite");
+        overwrite->set_enabled(job_->offer_split || job_->overwrite_blocked.empty());
         previous_->set_enabled(job_->fragments.size() > 1);
         next_->set_enabled(job_->fragments.size() > 1);
         for (size_t i = 0; i < job_->fragments.size(); ++i) {
@@ -972,6 +973,7 @@ public:
     void toggle_bookmark();
     Editor *source(unsigned long id) const;
     void invalidate_source(unsigned long id);
+    void link_split(unsigned long id, const Destination &original);
     const EditorPreferences &preferences() const { return preferences_; }
     void save_preferences(EditorPreferences value, bool reset = false);
     void submit_profile(std::unique_ptr<FileJob> job);
@@ -1515,7 +1517,9 @@ public:
         auto label = item->path.empty() ? "Untitled" : display_path(item->path);
         if (intent) {
             label = display_path(intent->target.path);
-            label += item->snapshot->publication == StoreResult::SyncPending ? "\nSave retries folder sync only." :
+            label += intent->split_parent && item->snapshot->publication == StoreResult::NotPublished ?
+                     "\nSave finishes the approved split." :
+                     item->snapshot->publication == StoreResult::SyncPending ? "\nSave retries folder sync only." :
                      item->snapshot->publication == StoreResult::NotPublished ? "\nSave finishes the prepared revision." :
                      "\nOutcome unknown. Save checks both files again.";
             label += " Save as writes a separate copy.";
@@ -2884,15 +2888,21 @@ private:
 
     void resolve(bool overwrite) {
         auto item = end_review();
-        dialog_->present(overwrite ? "Overwrite the reviewed file?" : "Reload the reviewed file?",
+        const bool split = overwrite && item->offer_split;
+        dialog_->present(split ? "Save this name independently?" :
+            overwrite ? "Overwrite the reviewed file?" : "Reload the reviewed file?",
+            split ? std::to_string(item->document.identity.st_nlink) + " hard links: " + display_path(item->path) +
+                "\nOnly this name changes. Others keep the disk contents." :
             overwrite ? "All external edits will be replaced by your buffer." : "Unsaved local edits will be discarded.",
-            overwrite ? "Overwrite" : "Reload", [this, item, overwrite]() {
+            split ? "Split and save" : overwrite ? "Overwrite" : "Reload", [this, item, overwrite, split]() {
                 if (!current(*item)) return status("Buffer changed. Compare again (F7).", true);
                 ++generation_;
                 auto job = request(overwrite ? Operation::Save : Operation::Reload);
                 job->path = item->path;
                 job->reviewed = std::make_unique<Document>(std::move(item->document));
                 if (overwrite) {
+                    job->split_link = split;
+                    cancel_autosave();
                     saving_ = true;
                     job->buffer = std::move(item->buffer);
                 }
@@ -3205,6 +3215,9 @@ private:
             if (job->automatic && job->result == StoreResult::Saved) tabs_.autosave_result(*job, document_);
             reconcile_format();
             monitor_document();
+            const auto &intent = job->base->unresolved;
+            bool split = job->split_link || (intent && intent->split_parent);
+            if (split) tabs_.link_split(id_, intent ? intent->target : *job->target);
             title();
             cancel_recovery();
             if (dirty()) publish();
@@ -3231,7 +3244,8 @@ private:
                 }
                 if (pending.action != Transition::Idle && dirty()) return transition(pending.action);
                 schedule_autosave();
-                status(dirty() ? "Earlier revision saved. New edits are unsaved." : job->automatic ? "Autosaved" : "Saved");
+                status(dirty() ? "Earlier revision saved. New edits are unsaved." : split ? "Independent copy saved. Other links unchanged." :
+                       job->automatic ? "Autosaved" : "Saved");
             } else {
                 status(job->error, job->result != StoreResult::SyncedEarlier);
                 if (pending.action == Transition::Window || pending.action == Transition::Close)
@@ -3252,6 +3266,9 @@ private:
                 status(job->error, true);
                 if (pending.action == Transition::Window || pending.action == Transition::Close)
                     return transition(pending.action);
+            } else if (job->result == StoreResult::MultipleLinks) {
+                notice("Hard links: review (F7) to save independently under this name.");
+                status(job->error, true);
             } else if (job->result == StoreResult::Conflict) {
                 if (job->path == document_->path) notice("Save conflict. Review changes (F7).");
                 else notice("Destination changed. Choose another name.", false);
@@ -4505,6 +4522,17 @@ void EditorTabs::choose_source(Editor &target) {
         panel.sources.push_back(tab->id_);
     }
     panel.show_rows(std::move(rows), false, true);
+}
+
+void EditorTabs::link_split(unsigned long id, const Destination &original) {
+    invalidate_source(id);
+    for (auto &tab : tabs_) {
+        if (tab->id_ == id) continue;
+        if (tab->document_->path == original.path || same_file(tab->document_->identity, original.expected)) {
+            tab->cancel_autosave();
+            tab->check_disk();
+        }
+    }
 }
 
 void EditorTabs::invalidate_source(unsigned long id) {

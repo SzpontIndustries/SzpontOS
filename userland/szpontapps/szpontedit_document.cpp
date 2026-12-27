@@ -68,6 +68,8 @@ static bool attached(const std::string &path, const file_version_t &id) {
     return id.filesystem && !szpont_lversion(path.c_str(), &current) && same_generation(id, current);
 }
 
+static bool same_folder_metadata(const std::string &directory, const struct stat &expected);
+
 struct Directory {
     std::string path;
     int fd;
@@ -108,7 +110,7 @@ struct Directory {
     bool publish(const std::string &from, const char *to, const file_version_t &source,
                  const file_version_t *destination = nullptr, const std::string *session = nullptr,
                  const file_version_t *lease = nullptr, const RecoveryStore *intent = nullptr,
-                 const std::vector<Relocation> *moves = nullptr) const {
+                 const std::vector<Relocation> *moves = nullptr, const struct stat *split_parent = nullptr) const {
         for (int attempt = 0; attempt < 4; ++attempt) {
             auto epoch = szpont_tree_epoch();
             // Bind the entire mapping to the same namespace epoch as rename.
@@ -118,6 +120,7 @@ struct Directory {
             }
             file_version_t current{}, locked{};
             if (!valid() || fversion(fd, &current) || !same_generation(current, id) || (intent && !intent->current_intent()) ||
+                (split_parent && !same_folder_metadata(path, *split_parent)) ||
                 (session && (!lease || !private_folder() || szpont_lversion(session->c_str(), &locked) ||
                              !same_version(locked, *lease)))) {
                 errno = EAGAIN;
@@ -258,10 +261,11 @@ enum class Conflict {
     None, Deleted, Unavailable, Created, Contents, Replaced, Ownership, Permissions, SpecialBits, MultipleLinks
 };
 
-Conflict replacement_conflict(const struct stat &target) {
+Conflict replacement_conflict(const struct stat &target, bool split_link = false) {
     // Never transfer special permissions to a new inode or silently discard them.
     if (target.st_mode & (S_ISUID | S_ISGID | S_ISVTX)) return Conflict::SpecialBits;
     // rename would detach this name from the other names for the same inode.
+    if (split_link) return target.st_nlink > 1 ? Conflict::None : Conflict::Replaced;
     return target.st_nlink != 1 ? Conflict::MultipleLinks : Conflict::None;
 }
 
@@ -327,7 +331,8 @@ bool report_conflict(Conflict conflict, Phase phase, std::string &error) {
         reason = opened ? "file has special permission bits" : "destination has special permission bits";
         break;
     case Conflict::MultipleLinks:
-        error = "The file has multiple hard links. Use Save as with a new name to keep your edits.";
+        error = opened ? "Multiple hard links. Review (F7) to split this name or use Save as."
+                       : "The destination has multiple hard links. Choose a new name.";
         reason = opened ? "file has multiple hard links" : "destination has multiple hard links";
         break;
     case Conflict::None:
@@ -402,6 +407,11 @@ StoreResult reconcile(const Directory &dir, const Publication &attempt, std::str
         return StoreResult::SyncPending;
     }
     if (!matches(stage)) return StoreResult::InspectPending;
+    if (attempt.split_parent && (!same_folder_metadata(dir.path, *attempt.split_parent) ||
+        access(target.path.c_str(), W_OK) || access(dir.path.c_str(), W_OK | X_OK))) {
+        error = "Folder changed or write access denied. Retry Save or save a copy.";
+        return StoreResult::InspectPending;
+    }
     const bool original = disk.state == target.state && (disk.state == FileResult::Missing ||
         (disk.state == FileResult::Ok && same_version(disk.version, target.version) &&
          same_file(disk.expected, target.expected) && same_metadata(disk.expected, target.expected) &&
@@ -992,7 +1002,8 @@ static StoreResult finish_publication(Document &doc, const Directory &dir, std::
         }
         if (reconcile(dir, *attempt, error) != StoreResult::NotPublished) return StoreResult::InspectPending;
         bool renamed = dir.publish(attempt->temporary, target.path.c_str(), attempt->staged,
-                                   target.state == FileResult::Ok ? &target.version : nullptr, nullptr, nullptr, &store);
+                                   target.state == FileResult::Ok ? &target.version : nullptr, nullptr, nullptr, &store,
+                                   nullptr, attempt->split_parent ? &*attempt->split_parent : nullptr);
         int cause = errno;
         state = reconcile(dir, *attempt, error);
         if (!renamed && state == StoreResult::NotPublished)
@@ -1021,13 +1032,21 @@ static StoreResult finish_publication(Document &doc, const Directory &dir, std::
 }
 
 StoreResult Document::save(const Destination &target, const Buffer &buffer, std::string &error,
-                           RecoveryStore &store, bool rescue) {
+                           RecoveryStore &store, bool rescue, bool split_link) {
     error.clear();
     if (preview) {
         error = "Read-only preview. Export a selection to a new file.";
         return StoreResult::Rejected;
     }
     Directory dir(folder(target.path));
+    if (split_link && (rescue || unresolved || sync_pending || path != target.path ||
+        target.state != FileResult::Ok || !same_version(parent, dir.id) || !same_version(parent, target.parent) ||
+        !S_ISDIR(parent_info.identity.st_mode) || !same_folder_metadata(dir.path, parent_info.identity) ||
+        !same_metadata(identity, target.expected) || identity.st_nlink <= 1 || !(identity.st_mode & 0222) ||
+        access(path.c_str(), W_OK) || access(dir.path.c_str(), W_OK | X_OK))) {
+        error = "File, links, folder or write access changed. Review again (F7).";
+        return StoreResult::Conflict;
+    }
     if (unresolved && !rescue) {
         if (target.path != unresolved->target.path) {
             error = "Finish the pending save or choose a new filename for a copy.";
@@ -1047,7 +1066,10 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
     if (target.path == path) {
         const bool sync_only = sync_pending && (publication_barrier || text == saved);
         auto conflict = classify(target, saved, &identity, sync_only);
-        if (report_conflict(conflict, Phase::OpenDocument, error)) return StoreResult::Conflict;
+        if (split_link && conflict == Conflict::MultipleLinks)
+            conflict = replacement_conflict(target.expected, true);
+        if (report_conflict(conflict, Phase::OpenDocument, error))
+            return conflict == Conflict::MultipleLinks ? StoreResult::MultipleLinks : StoreResult::Conflict;
         if (!same_version(target.version, version)) {
             error = "The file changed since you opened it. Save as a new file to keep your edits.";
             return StoreResult::Conflict;
@@ -1075,6 +1097,7 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
     auto attempt = std::make_shared<Publication>();
     auto result = prepare_file(dir, target, text, buffer, *attempt, error);
     if (result != StoreResult::NotPublished) return result;
+    if (split_link) attempt->split_parent = parent_info.identity;
     if (rescue) {
         // Emergency export remains possible even when HOME is full/read-only.
         // It can only create a new name and never consumes the pending save.
@@ -1155,7 +1178,9 @@ struct SaveIntent {
     char suffix[6];
 };
 
-constexpr size_t intent_limit = sizeof(SaveIntent) + 4096 + 3 * SzpontUI::max_text_bytes;
+// R9 adds the approved parent to a split intent. R8 never authorizes
+// replacing a shared inode, even if a malformed record claims otherwise.
+constexpr size_t intent_limit = sizeof(struct stat) + sizeof(SaveIntent) + 4096 + 3 * SzpontUI::max_text_bytes;
 bool valid_name(const std::string &name);
 
 bool encode_intent(std::string &payload, const Publication &p, const file_version_t &directory,
@@ -1182,7 +1207,9 @@ bool encode_intent(std::string &payload, const Publication &p, const file_versio
     h.original = p.target.expected;
     h.written = p.written;
     std::memcpy(h.suffix, p.temporary.data() + prefix.size(), sizeof(h.suffix));
-    std::string bytes(reinterpret_cast<const char *>(&h), sizeof(h));
+    std::string bytes;
+    if (p.split_parent) bytes.append(reinterpret_cast<const char *>(&*p.split_parent), sizeof(struct stat));
+    bytes.append(reinterpret_cast<const char *>(&h), sizeof(h));
     bytes += p.target.path;
     bytes += p.target.before;
     bytes += p.contents;
@@ -1193,7 +1220,15 @@ bool encode_intent(std::string &payload, const Publication &p, const file_versio
 }
 
 bool decode_intent(std::string &payload, Document &doc, const file_version_t &directory,
-                   const file_version_t &lease) {
+                   const file_version_t &lease, bool split_link) {
+    auto p = std::make_shared<Publication>();
+    if (split_link) {
+        if (payload.size() < sizeof(struct stat)) return false;
+        auto &parent = p->split_parent.emplace();
+        std::memcpy(&parent, payload.data(), sizeof(parent));
+        if (!S_ISDIR(parent.st_mode)) return false;
+        payload.erase(0, sizeof(parent));
+    }
     SaveIntent h{};
     if (payload.size() < sizeof(h)) return false;
     std::memcpy(&h, payload.data(), sizeof(h));
@@ -1206,7 +1241,6 @@ bool decode_intent(std::string &payload, Document &doc, const file_version_t &di
         !same_generation(directory, h.folder) || !same_version(lease, h.lease)) return false;
     for (char c : h.suffix)
         if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9')) return false;
-    auto p = std::make_shared<Publication>();
     auto &target = p->target;
     target.path = payload.substr(sizeof(h), h.name);
     if (!valid_name(target.path)) return false;
@@ -1217,8 +1251,10 @@ bool decode_intent(std::string &payload, Document &doc, const file_version_t &di
     if (target.state == FileResult::Ok) {
         if (h.expected.filesystem != h.parent.filesystem || same_generation(h.expected, h.staged) ||
             !S_ISREG(h.original.st_mode) || h.original.st_size != off_t(h.before) ||
-            replacement_conflict(target) != Conflict::None || !same_metadata(h.original, h.written)) return false;
-    } else if (h.before || !h.archived) return false;
+            replacement_conflict(h.original, split_link) != Conflict::None ||
+            !same_ownership(h.original, h.written) || h.original.st_mode != h.written.st_mode ||
+            same_file(h.original, h.written)) return false;
+    } else if (split_link || h.before || !h.archived) return false;
     target.before = payload.substr(sizeof(h) + h.name, h.before);
     p->contents = payload.substr(sizeof(h) + h.name + h.before, h.contents);
     p->temporary = folder(target.path) + "/.szpontedit-" + std::string(h.suffix, sizeof(h.suffix));
@@ -1244,10 +1280,10 @@ bool read_record(int fd, Recovery &item, unsigned long &sequence, const RecordOw
                  unsigned long &expected, bool staging, const file_version_t &directory, const file_version_t &lease) {
     RecoveryHeader h{};
     if (!private_file(fd) || !read_exact(fd, reinterpret_cast<char *>(&h), sizeof(h)) ||
-        std::memcmp(h.magic, recovery_magic, 7) || h.magic[7] < (staging ? '7' : '1') || h.magic[7] > '8' || !h.sequence ||
+        std::memcmp(h.magic, recovery_magic, 7) || h.magic[7] < (staging ? '7' : '1') || h.magic[7] > '9' || !h.sequence ||
         h.path_size > 4096 || h.saved_size > SzpontUI::max_text_bytes ||
         h.text_size > (h.magic[7] >= '3' ? 2 * SzpontUI::max_text_bytes + 3 + (h.magic[7] >= '6') : SzpontUI::max_text_bytes)
-                      + (h.magic[7] == '8' ? intent_limit : 0) ||
+                      + (h.magic[7] >= '8' ? intent_limit : 0) ||
         h.sync_pending > (h.magic[7] >= '5' ? 2UL : 1UL)) return false;
     auto &doc = item.document;
     // Legacy snapshots have no trustworthy parent. Restore their text but
@@ -1264,7 +1300,7 @@ bool read_record(int fd, Recovery &item, unsigned long &sequence, const RecordOw
         doc.path.find('\0') != std::string::npos || (!doc.path.empty() && doc.path.front() != '/') ||
         (h.magic[7] < '4' && Utf16::has_bom(doc.saved))) return false;
     if (h.magic[7] != '1' && checksum(h, doc, payload, owner) != expected) return false;
-    if (h.magic[7] == '8' && !decode_intent(payload, doc, directory, lease)) return false;
+    if (h.magic[7] >= '8' && !decode_intent(payload, doc, directory, lease, h.magic[7] == '9')) return false;
     if (!SzpontUI::Utf8::valid(payload)) return false;
     Encoding original = Encoding::Utf8;
     if (h.magic[7] >= '6') {
@@ -3198,7 +3234,7 @@ bool RecoveryStore::publish(const Document &doc, const Buffer &buffer, std::stri
     std::memcpy(h.magic, recovery_magic, sizeof(h.magic));
     // R5 retains a mandatory sync-only retry even if the recovered buffer
     // already contains edits newer than the published snapshot.
-    h.magic[7] = doc.unresolved ? '8' : '7';
+    h.magic[7] = !doc.unresolved ? '7' : doc.unresolved->split_parent ? '9' : '8';
     if (doc.publication_barrier) h.sync_pending = 2;
     auto digest = [&](const file_version_t &record) {
         return checksum(h, doc, text, {directory_->id.inode, lease_.inode, record.inode});
@@ -5020,6 +5056,14 @@ void FileJob::run() {
                 case Conflict::None: break;
                 case Conflict::Ownership: overwrite_blocked = "Ownership changed. Save a copy."; break;
                 case Conflict::Permissions: overwrite_blocked = "Permissions changed. Save a copy."; break;
+                case Conflict::MultipleLinks:
+                    offer_split = base->same_identity(document) && !base->sync_pending && !base->unresolved &&
+                                  document.identity.st_nlink > 1 && (document.identity.st_mode & 0222) &&
+                                  !access(path.c_str(), W_OK) && !access(folder(path).c_str(), W_OK | X_OK);
+                    overwrite_blocked = offer_split ? std::to_string(document.identity.st_nlink) +
+                        " hard links. Split saves only this name; other names keep the disk contents."
+                        : "Linked file replaced or not writable. Save a copy.";
+                    break;
                 default: overwrite_blocked = "Protected or linked file. Save a copy."; break;
                 }
             }
@@ -5123,6 +5167,12 @@ void FileJob::run() {
     }
     case Operation::Save:
         if (base->preview) { error = "Read-only preview. Export the selection instead."; break; }
+        if (split_link && (!reviewed || automatic || batch || selection || copy || target ||
+                           !base->same_identity(*reviewed) || base->sync_pending)) {
+            error = "Review the linked document again (F7).";
+            result = StoreResult::Conflict;
+            break;
+        }
         if (batch && !selection && !base->unresolved && !same_folder_metadata(folder(path), base->parent_info.identity)) {
             result = StoreResult::Conflict;
             error = "Original folder or its permissions changed. Review before saving.";
@@ -5196,8 +5246,9 @@ void FileJob::run() {
             // again under the filesystem lock.
             if (path != base->path || path != reviewed->path || !same_generation(base->parent, reviewed->parent) ||
                 (base->recovered && !base->same_identity(*reviewed)) ||
-                metadata_conflict(reviewed->identity, base->identity) != Conflict::None ||
-                target->state != FileResult::Ok || !same_version(target->version, reviewed->version)) {
+                metadata_conflict(reviewed->identity, base->identity) != (split_link ? Conflict::MultipleLinks : Conflict::None) ||
+                target->state != FileResult::Ok || !same_version(target->version, reviewed->version) ||
+                !same_metadata(target->expected, reviewed->identity) || target->before != reviewed->saved) {
                 result = StoreResult::Conflict;
                 error = "Disk changed again. Review before replacing.";
                 break;
@@ -5208,7 +5259,7 @@ void FileJob::run() {
                 document.publication_barrier = base->publication_barrier;
             }
         } else document = *base;
-        result = document.save(*target, buffer, error, *store, rescue);
+        result = document.save(*target, buffer, error, *store, rescue, split_link);
         if (batch && result == StoreResult::Saved) batch->complete(*this);
         break;
     case Operation::Publish:
