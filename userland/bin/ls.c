@@ -26,6 +26,9 @@ static bool full_path, absolute_path;
 static bool tty, error_tty;
 static bool printed;
 static int status;
+static enum { SORT_NAME, SORT_TIME, SORT_SIZE, SORT_EXTENSION, SORT_NONE } sort_key;
+static enum { TIME_MTIME, TIME_ATIME, TIME_CTIME } time_field;
+static bool reverse;
 
 typedef struct {
     const char *name; /* Leaf within label for directory entries. */
@@ -40,7 +43,13 @@ typedef struct {
 } List;
 
 static void usage(FILE *stream) {
-    fprintf(stream, "Usage: ls [-aAdlhRC10] [--full-path | --absolute-path] [--] [file ...]\n"
+    fprintf(stream, "Usage: ls [-aAdlhRC10tSXr] [options] [--files0-from=FILE | [--] file ...]\n"
+                    "       --sort=name|time|size|extension|none (default: name)\n"
+                    "       -t newest first, -S largest first, -X by final extension\n"
+                    "       -r reverse order, including input order with --sort=none\n"
+                    "       --time=mtime|atime|ctime  timestamp for -t and -l (default: mtime)\n"
+                    "       --files0-from=FILE  literal NUL-terminated paths (- reads stdin)\n"
+                    "       Files precede directory contents; -d lists directories as entries.\n"
                     "       -C columns, -1 one per line, -l long format\n"
                     "       -0, --zero  NUL-separated names only (paths with -R or multiple operands)\n"
                     "       --full-path      prefix entries with their directory operand\n"
@@ -197,10 +206,71 @@ static void append(List *list, const char *parent, const char *name, const struc
     push(list, (Entry){.name = leaf, .label = label, .st = *st});
 }
 
-static int compare(const void *a, const void *b) {
-    const Entry *left = a, *right = b;
-    int order = strcoll(left->name, right->name);
-    return order ? order : strcmp(left->name, right->name);
+static const struct timespec *timestamp(const struct stat *st) {
+    if (time_field == TIME_ATIME) return &st->st_atim;
+    if (time_field == TIME_CTIME) return &st->st_ctim;
+    return &st->st_mtim;
+}
+
+static const char *extension(const char *path) {
+    const char *slash = strrchr(path, '/');
+    const char *leaf = slash ? slash + 1 : path;
+    const char *dot = strrchr(leaf, '.');
+    return dot && dot != leaf ? dot + 1 : "";
+}
+
+static int collate(const char *a, const char *b) {
+    int order = strcoll(a, b);
+    return order ? order : strcmp(a, b);
+}
+
+static int compare(const Entry *a, const Entry *b) {
+    if (sort_key == SORT_TIME) {
+        const struct timespec *x = timestamp(&a->st), *y = timestamp(&b->st);
+        if (x->tv_sec != y->tv_sec) return x->tv_sec > y->tv_sec ? -1 : 1;
+        if (x->tv_nsec != y->tv_nsec) return x->tv_nsec > y->tv_nsec ? -1 : 1;
+    } else if (sort_key == SORT_SIZE) {
+        if (a->st.st_size != b->st.st_size) return a->st.st_size > b->st.st_size ? -1 : 1;
+    } else if (sort_key == SORT_EXTENSION) {
+        int order = collate(extension(a->name), extension(b->name));
+        if (order) return order;
+    }
+    return collate(a->name, b->name);
+}
+
+/* Bottom-up merge sort avoids quadratic libc qsort on large collections. */
+static void sort_list(List *list) {
+    size_t n = list->count;
+    if (n < 2) return;
+    if (sort_key != SORT_NONE) {
+        Entry *src = list->items, *dst = malloc(n * sizeof(Entry));
+        if (!dst) no_memory();
+        for (size_t width = 1; width < n; width *= 2) {
+            for (size_t start = 0; start < n; start += 2 * width) {
+                size_t mid = start + width < n ? start + width : n;
+                size_t end = mid + width < n ? mid + width : n;
+                size_t i = start, j = mid;
+                for (size_t k = start; k < end; ++k) {
+                    if (j == end || (i < mid && compare(&src[i], &src[j]) <= 0))
+                        dst[k] = src[i++];
+                    else dst[k] = src[j++];
+                }
+            }
+            Entry *swap = src;
+            src = dst;
+            dst = swap;
+        }
+        free(dst);
+        list->items = src;
+        list->capacity = n;
+    }
+    if (reverse) {
+        for (size_t i = 0; i < n / 2; ++i) {
+            Entry tmp = list->items[i];
+            list->items[i] = list->items[n - 1 - i];
+            list->items[n - 1 - i] = tmp;
+        }
+    }
 }
 
 static bool dot_entry(const char *name) {
@@ -251,9 +321,10 @@ static void print_metadata(const struct stat *st) {
     format_mode(st->st_mode, mode);
     format_size(st->st_size, size, sizeof(size));
     struct tm local;
-    if (!localtime_r(&st->st_mtime, &local) ||
+    const struct timespec *when = timestamp(st);
+    if (!localtime_r(&when->tv_sec, &local) ||
         !strftime(date, sizeof(date), "%Y-%m-%d %H:%M", &local))
-        snprintf(date, sizeof(date), "%ld", (long)st->st_mtime);
+        snprintf(date, sizeof(date), "%ld", (long)when->tv_sec);
     struct passwd *pw = getpwuid(st->st_uid);
     struct group *gr = getgrgid(st->st_gid);
     if (!pw) snprintf(uid, sizeof(uid), "%u", (unsigned)st->st_uid);
@@ -313,7 +384,7 @@ static size_t layout(List *list, size_t *stride) {
 }
 
 static void display(List *list, int fd, const char *parent, List *pending) {
-    if (list->count > 1) qsort(list->items, list->count, sizeof(Entry), compare);
+    sort_list(list);
     size_t stride = 0, per_row = layout(list, &stride);
     for (size_t i = 0; i < list->count; ++i) {
         Entry *e = &list->items[i];
@@ -425,6 +496,88 @@ static int output_status(void) {
     return status;
 }
 
+typedef struct {
+    List files, dirs;
+    size_t count;
+    char cwd[PATH_MAX];
+} Operands;
+
+static void add_operand(Operands *ops, const char *path) {
+    ++ops->count;
+    if (!*path) {
+        diagnostic(NULL, path, strerror(ENOENT));
+        return;
+    }
+    struct stat st;
+    if (lstat(path, &st) < 0) {
+        report(NULL, path);
+        return;
+    }
+    char *anchored = NULL;
+    if (absolute_path && *path != '/') {
+        if (!*ops->cwd && !getcwd(ops->cwd, sizeof(ops->cwd))) {
+            report(NULL, "getcwd");
+            exit(1);
+        }
+        if (!strcmp(path, ".")) path = ops->cwd;
+        else {
+            anchored = join_path(ops->cwd, path);
+            if (!anchored) return;
+            path = anchored;
+        }
+    }
+    append(!directory && S_ISDIR(st.st_mode) ? &ops->dirs : &ops->files, NULL, path, &st);
+    free(anchored);
+}
+
+static void record_error(const char *source, size_t number, const char *reason) {
+    char message[128];
+    snprintf(message, sizeof(message), "record %zu: %s", number, reason);
+    diagnostic(NULL, source, message);
+}
+
+static void read_collection(Operands *ops, const char *source) {
+    bool from_stdin = !strcmp(source, "-");
+    int fd = STDIN_FILENO;
+    if (!from_stdin) {
+        do fd = open(source, O_RDONLY); while (fd < 0 && errno == EINTR);
+        if (fd < 0) {
+            report(NULL, source);
+            return;
+        }
+    }
+    char buf[8192], path[PATH_MAX];
+    size_t used = 0, number = 1;
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) {
+            report(NULL, source);
+            break;
+        }
+        if (!n) {
+            if (used) record_error(source, number, "missing terminating NUL");
+            break;
+        }
+        for (ssize_t i = 0; i < n; ++i) {
+            if (buf[i]) {
+                /* Saturate at PATH_MAX and discard through the next delimiter. */
+                if (used < sizeof(path)) path[used++] = buf[i];
+                continue;
+            }
+            if (!used) record_error(source, number, "empty file name");
+            else if (used == sizeof(path)) record_error(source, number, "path too long");
+            else {
+                path[used] = 0;
+                add_operand(ops, path);
+            }
+            used = 0;
+            ++number;
+        }
+    }
+    if (!from_stdin && close(fd) < 0) report(NULL, source);
+}
+
 int main(int argc, char *argv[]) {
     setlocale(LC_CTYPE, "C.UTF-8");
     setlocale(LC_COLLATE, "");
@@ -453,6 +606,7 @@ int main(int argc, char *argv[]) {
     }
 
     bool options = true;
+    const char *collection = NULL;
     int count = 0;
     for (int i = 1; i < argc; ++i) {
         char *arg = argv[i];
@@ -472,6 +626,39 @@ int main(int argc, char *argv[]) {
             zero = true;
             continue;
         }
+        if (!strncmp(arg, "--files0-from=", 14) || !strcmp(arg, "--files0-from")) {
+            const char *source = arg[13] ? arg + 14 : argv[++i];
+            if (collection || !source || !*source) {
+                fputs("ls: specify one nonempty --files0-from=FILE\n", stderr);
+                return 1;
+            }
+            collection = source;
+            continue;
+        }
+        if (!strncmp(arg, "--sort=", 7)) {
+            const char *key = arg + 7;
+            if (!strcmp(key, "name")) sort_key = SORT_NAME;
+            else if (!strcmp(key, "time")) sort_key = SORT_TIME;
+            else if (!strcmp(key, "size")) sort_key = SORT_SIZE;
+            else if (!strcmp(key, "extension")) sort_key = SORT_EXTENSION;
+            else if (!strcmp(key, "none")) sort_key = SORT_NONE;
+            else {
+                diagnostic(NULL, arg, "invalid sort key");
+                return 1;
+            }
+            continue;
+        }
+        if (!strncmp(arg, "--time=", 7)) {
+            const char *field = arg + 7;
+            if (!strcmp(field, "mtime")) time_field = TIME_MTIME;
+            else if (!strcmp(field, "atime")) time_field = TIME_ATIME;
+            else if (!strcmp(field, "ctime")) time_field = TIME_CTIME;
+            else {
+                diagnostic(NULL, arg, "invalid time field");
+                return 1;
+            }
+            continue;
+        }
         if (!strcmp(arg, "--full-path") || !strcmp(arg, "--absolute-path")) {
             full_path = true;
             absolute_path = !strcmp(arg, "--absolute-path");
@@ -485,6 +672,10 @@ int main(int argc, char *argv[]) {
             case 'l': detailed = true; break;
             case 'h': human = true; break;
             case 'R': recursive = true; break;
+            case 't': sort_key = SORT_TIME; break;
+            case 'S': sort_key = SORT_SIZE; break;
+            case 'X': sort_key = SORT_EXTENSION; break;
+            case 'r': reverse = true; break;
             case '1': columns = false; break;
             case 'C': columns = true; detailed = false; break;
             case '0': zero = true; break;
@@ -497,42 +688,20 @@ int main(int argc, char *argv[]) {
             }
         }
     }
-    if (!count) argv[count++] = ".";
-    List files = {0}, dirs = {0};
-    char cwd[PATH_MAX] = {0};
-    for (int i = 0; i < count; ++i) {
-        struct stat st;
-        const char *path = argv[i];
-        if (!*path) {
-            diagnostic(NULL, path, strerror(ENOENT));
-            continue;
-        }
-        if (lstat(path, &st) < 0) {
-            report(NULL, path);
-            continue;
-        }
-        char *anchored = NULL;
-        if (absolute_path && *path != '/') {
-            if (!*cwd && !getcwd(cwd, sizeof(cwd))) {
-                report(NULL, "getcwd");
-                return 1;
-            }
-            if (!strcmp(path, ".")) path = cwd;
-            else {
-                anchored = join_path(cwd, path);
-                if (!anchored) continue;
-                path = anchored;
-            }
-        }
-        append(!directory && S_ISDIR(st.st_mode) ? &dirs : &files, NULL, path, &st);
-        free(anchored);
+    Operands ops = {0};
+    if (collection && count) {
+        fputs("ls: cannot combine --files0-from with file operands\n", stderr);
+        return 1;
     }
-    display(&files, AT_FDCWD, NULL, NULL);
-    if (dirs.count > 1) qsort(dirs.items, dirs.count, sizeof(Entry), compare);
+    if (collection) read_collection(&ops, collection);
+    else if (!count) add_operand(&ops, ".");
+    else for (int i = 0; i < count; ++i) add_operand(&ops, argv[i]);
+    display(&ops.files, AT_FDCWD, NULL, NULL);
+    sort_list(&ops.dirs);
     List pending = {0};
-    for (size_t i = 0; i < dirs.count; ++i) {
-        list_directory(&dirs.items[i], recursive || count > 1, &pending);
-        free(dirs.items[i].label);
+    for (size_t i = 0; i < ops.dirs.count; ++i) {
+        list_directory(&ops.dirs.items[i], recursive || ops.count > 1, &pending);
+        free(ops.dirs.items[i].label);
         while (pending.count) {
             Entry next = pending.items[--pending.count];
             list_directory(&next, true, &pending);
@@ -540,6 +709,6 @@ int main(int argc, char *argv[]) {
         }
     }
     free(pending.items);
-    free(dirs.items);
+    free(ops.dirs.items);
     return output_status();
 }
