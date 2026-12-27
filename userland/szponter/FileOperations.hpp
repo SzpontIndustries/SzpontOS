@@ -39,6 +39,9 @@ struct TrashItem {
     file_version_t files{}, info{};
 };
 
+struct Receipt;
+using Receipts = std::vector<std::shared_ptr<Receipt>>;
+
 struct Result {
     bool ok{false};
     int error{0};
@@ -58,6 +61,8 @@ struct Result {
     bool sync_failed{};
     bool skipped{};
     bool merged{};
+    Receipts receipts{};
+    bool irreversible{};
 };
 
 struct Transfer {
@@ -68,7 +73,7 @@ struct Transfer {
 struct Removal;
 using RemovePlan = std::shared_ptr<Removal>;
 
-enum class Operation { Copy, Move, Rename, CreateDirectory, CreateDocument, OpenTrash, Trash, Restore, PrepareEmpty, Empty };
+enum class Operation { Copy, Move, Rename, Undo, CreateDirectory, CreateDocument, OpenTrash, Trash, Restore, PrepareEmpty, Empty };
 std::string encode_path(const std::string &path);
 bool decode_path(const std::string &encoded, std::string &path);
 std::string trash_volume(const std::string &root);
@@ -90,6 +95,9 @@ struct Progress {
     std::atomic<Decision> decision{Decision::Waiting};
     // Published by conflict_item; immutable until the UI answers via decision.
     Conflict conflict{};
+    // Worker-only journal, independent of per-item result aggregation.
+    Receipts journal{};
+    bool irreversible{};
 
     bool cancelled() const { return gate == Gate::Cancelled; }
     bool commit() {
@@ -107,6 +115,7 @@ struct Request {
     std::vector<TrashItem> items{};
     std::string name{}; // Single component relative to destination for creation.
     bool snapshot_sources{}; // URI-only copies: pin all versions before the first transfer.
+    Receipts receipts{};
     bool undoing() const { return operation == Operation::Restore && !items.empty() && items.front().files.filesystem; }
     bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::CreateDocument; }
 };

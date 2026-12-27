@@ -226,7 +226,8 @@ public:
     void present(const FileOperations::Conflict &conflict) {
         folders = conflict.folders;
         title = folders ? "Merge folders? Keep existing items and ask on conflicts." :
-            conflict.changed ? "Destination changed — compare again" : "Replace existing document?";
+            conflict.changed ? "Changed! Replace is permanent and clears undo history." :
+                               "Replace is permanent and clears undo history.";
         buttons[3]->set_text(folders ? "Merge" : "Replace");
         documents[0] = conflict.incoming;
         documents[1] = conflict.existing;
@@ -329,6 +330,7 @@ public:
         add_child(rows);
         add_child(done);
         add_child(retry);
+        add_child(discard);
         retry->set_style(ButtonStyle::Primary);
         set_visible(false);
     }
@@ -342,6 +344,7 @@ public:
         int y = card.bottom() - pad - row;
         rows->set_bounds({card.x + pad, card.y + ui_px(52), w - 2 * pad, h - row - ui_px(84)});
         done->set_bounds({card.x + pad, y, ui_px(120), row});
+        discard->set_bounds({card.x + pad + ui_px(128), y, ui_px(160), row});
         retry->set_bounds({card.right() - pad - ui_px(180), y, ui_px(180), row});
         std::vector<ListEntry> entries;
         int columns = std::max(8, (w - 4 * pad) / ui_px(12));
@@ -372,6 +375,7 @@ public:
     std::shared_ptr<ListBox> rows{std::make_shared<ListBox>()};
     std::shared_ptr<Button> done{std::make_shared<Button>("Close")};
     std::shared_ptr<Button> retry{std::make_shared<Button>("Retry failed")};
+    std::shared_ptr<Button> discard{std::make_shared<Button>("Forget undo")};
 };
 
 struct SzponterWindow::Navigation {
@@ -679,7 +683,14 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path, co
     report_->retry->on_click.connect([this] {
         auto request = std::move(report_->pending);
         report_->done->on_click();
-        if (!request.items.empty()) run_trash_action(std::move(request));
+        if (request.operation == Operation::Undo) undo_last();
+        else if (!request.items.empty()) run_trash_action(std::move(request));
+    });
+    report_->discard->on_click.connect([this] {
+        if (report_->pending.operation != Operation::Undo || undo_history_.empty()) return;
+        undo_history_.pop_back();
+        report_->done->on_click();
+        layout_controls();
     });
     cancel_operation_->set_visible(false);
     cancel_operation_->on_click.connect([this] { executor_.cancel(); });
@@ -779,7 +790,7 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path, co
     cut_btn_->on_click.connect([this]() { copy_selected(true); });
     paste_btn_->on_click.connect([this]() { paste_clipboard(); });
     trash_btn_->on_click.connect([this] { prompt_delete_selected(); });
-    undo_btn_->on_click.connect([this] { undo_trash(); });
+    undo_btn_->on_click.connect([this] { undo_last(); });
     restore_btn_->on_click.connect([this] { prompt_trash_action(false); });
     empty_btn_->on_click.connect([this] { prompt_trash_action(true); });
     open_with_btn_->on_click.connect([this]() { open_selection(true); });
@@ -2628,6 +2639,7 @@ void SzponterWindow::start_operation(FileOperations::Request request, Completion
         release_cut({});
         return paste_status(std::string("Cannot start file operation: ") + strerror(error));
     }
+    active_operation_ = operation;
     operation_navigation_ = navigation_;
     operation_request_ = request_serial_;
     completion_ = std::move(completion);
@@ -2635,6 +2647,7 @@ void SzponterWindow::start_operation(FileOperations::Request request, Completion
                        operation == Operation::CreateDirectory ? "New folder" :
                        operation == Operation::CreateDocument ? "New document" :
                        operation == Operation::Rename ? "Rename" :
+                       operation == Operation::Undo ? "Undo" :
                        operation == Operation::Restore ? "Restore" :
                        operation == Operation::PrepareEmpty || operation == Operation::Empty ? "Empty Trash" : "Trash";
     progress_text_ = operation_label_ + "…";
@@ -2696,6 +2709,12 @@ void SzponterWindow::poll_operation() {
     if (documents_->is_visible()) documents_->buttons[0]->on_click();
     auto result = executor_.join(plan);
     release_cut(result);
+    // Record publications even if the user navigated away during the job.
+    if (result.irreversible) undo_history_.clear();
+    if (active_operation_ != Operation::Undo && (!result.receipts.empty() || !result.undo_items.empty())) {
+        if (undo_history_.size() >= 32) undo_history_.erase(undo_history_.begin());
+        undo_history_.push_back({std::move(result.undo_items), std::move(result.receipts)});
+    }
     auto completion = std::move(completion_);
     progress_text_.clear();
     cancel_operation_->set_visible(false);
@@ -2709,7 +2728,9 @@ void SzponterWindow::poll_operation() {
                    operation_navigation_ == navigation_ && current_directory();
     // Batch reports belong to their snapshot, independent of the active view.
     // Suppress stale confirmations for single operations after navigation.
-    if (!current && result.ok && result.report.empty() && !result.emptied.filesystem) return;
+    if (!current && result.ok && result.report.empty() && !result.emptied.filesystem &&
+        active_operation_ != Operation::Restore && active_operation_ != Operation::Trash &&
+        active_operation_ != Operation::Undo) return;
     completion(std::move(result), std::move(plan), current);
 }
 
@@ -2953,8 +2974,10 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     report_->lines = std::move(result.report);
     report_->pending = std::move(retry);
     report_->pending.items = std::move(result.retry_items);
-    report_->retry->set_text(report_->pending.undoing() ? "Retry remaining" : "Retry failed");
-    report_->retry->set_visible(!report_->pending.items.empty());
+    bool undo = report_->pending.operation == Operation::Undo;
+    report_->retry->set_text(undo || report_->pending.undoing() ? "Retry remaining" : "Retry failed");
+    report_->retry->set_visible(undo || !report_->pending.items.empty());
+    report_->discard->set_visible(undo);
     report_->arrange({0, 0, width(), height()});
     report_->set_visible(true);
     set_focus_scope(report_.get());
@@ -2962,13 +2985,32 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     update();
 }
 
-void SzponterWindow::undo_trash() {
+void SzponterWindow::undo_last() {
     if (executor_.active() || waiting_ || closing_ || editing_name() || dialog_->is_visible() ||
         report_->is_visible() || documents_->is_visible() || chooser_->is_visible()) return;
-    if (trash_history_.empty()) return paste_status("Nothing to undo.");
+    if (undo_history_.empty()) return paste_status("Nothing to undo.");
+    if (!undo_history_.back().transfers.empty()) {
+        FileOperations::Request undo{Operation::Undo, {}, {}};
+        undo.receipts = undo_history_.back().transfers;
+        return start_operation(std::move(undo), [this](auto result, auto, bool current) {
+            bool remaining = !result.receipts.empty();
+            if (remaining) undo_history_.back().transfers = std::move(result.receipts);
+            else undo_history_.pop_back();
+            layout_controls();
+            if (request_ && result.published) request_->rescan = true;
+            if (recursive_ && result.published) restart_search();
+            if (current) refresh_operation(result.detail);
+            else paste_status(result.detail);
+            if (!result.report.empty()) {
+                FileOperations::Request retry{};
+                if (remaining) retry.operation = Operation::Undo;
+                show_report(std::move(result), std::move(retry));
+            }
+        });
+    }
     // Keep the group until the worker returns, including on start failure.
     FileOperations::Request request{Operation::Restore, {}, {}};
-    request.items = trash_history_.back();
+    request.items = undo_history_.back().trash;
     run_trash_action(std::move(request));
 }
 
@@ -2980,27 +3022,24 @@ void SzponterWindow::run_trash_action(FileOperations::Request request) {
     start_operation(std::move(request), [this, operation, root, directory, undo](auto result, auto, bool current) {
         std::string message;
         if (operation == Operation::Trash) {
-            if (!result.undo_items.empty()) {
-                if (trash_history_.size() >= 32) trash_history_.erase(trash_history_.begin());
-                trash_history_.push_back(std::move(result.undo_items));
-            }
             refresh_trashes();
         } else if (undo) {
-            if (result.retry_items.empty()) trash_history_.pop_back();
-            else trash_history_.back() = result.retry_items;
+            if (result.retry_items.empty()) undo_history_.pop_back();
+            else undo_history_.back().trash = result.retry_items;
         } else if (result.emptied.filesystem || !result.published_paths.empty()) {
             // Explicit Restore and Empty can consume entries in older groups.
             std::set<std::string> restored(result.published_paths.begin(), result.published_paths.end());
-            for (auto &group : trash_history_) {
+            for (auto &entry : undo_history_) {
+                auto &group = entry.trash;
                 group.erase(std::remove_if(group.begin(), group.end(), [&](const auto &item) {
                     return same_object(item.files, directory) &&
                            (result.emptied.filesystem || restored.count(item.source.path));
                 }), group.end());
             }
-            trash_history_.erase(std::remove_if(trash_history_.begin(), trash_history_.end(),
-                [](const auto &group) { return group.empty(); }), trash_history_.end());
+            undo_history_.erase(std::remove_if(undo_history_.begin(), undo_history_.end(),
+                [](const auto &group) { return group.trash.empty() && group.transfers.empty(); }), undo_history_.end());
         }
-        undo_btn_->set_enabled(!trash_history_.empty() && !editing_name());
+        undo_btn_->set_enabled(!undo_history_.empty() && !editing_name());
         if (!result.report.empty()) {
             if (request_) request_->rescan = true;
             schedule_scan();
@@ -3028,7 +3067,7 @@ void SzponterWindow::layout_controls() {
 
     bool trash = in_trash();
     restore_btn_->set_visible(trash);
-    undo_btn_->set_enabled(!trash_history_.empty() && !executor_.active() && !editing_name());
+    undo_btn_->set_enabled(!undo_history_.empty() && !executor_.active() && !editing_name());
     empty_btn_->set_visible(trash);
     for (auto &button : {new_folder_btn_, new_document_btn_, rename_btn_, cut_btn_, paste_btn_, trash_btn_})
         button->set_visible(!recursive_ && !protected_path(current_path_));
@@ -3246,7 +3285,7 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
     if (mods.ctrl) {
         if (!mods.shift && !mods.alt && (key == XK_z || key == XK_Z) && !editing_name() &&
             focused_widget() != path_.get() && focused_widget() != search_.get()) {
-            undo_trash();
+            undo_last();
             event.accept();
             return;
         }
