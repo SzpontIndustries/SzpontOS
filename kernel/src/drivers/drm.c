@@ -689,6 +689,31 @@ static drm_dumb_bo_t *pin_crtc_fb(file_descriptor_t *file, const drm_fb_t *fb, c
     return bo;
 }
 
+static int present_virgl(drm_client_t *c, drm_dumb_bo_t *bo, size_t stride, virtio_gpu_rect_t view,
+                         const virtio_gpu_rect_t *damage, uint64_t expected, uint64_t *generation) {
+    if (!g_virtual || !virtio_gpu_has_virgl() || !bo->hw_res_handle) return -5;
+    virgl_lock(c);
+    /* A pinned FB can outlive GEM_CLOSE. Borrow the attachment only for
+     * readback, keeping handle changes serialized through device completion. */
+    bool temporary = !c->handles[bo - g_dumb_buffers];
+    int ret = temporary ? virtio_gpu_context_resource(c->ctx_id, bo->hw_res_handle, true) : 0;
+    if (!ret) {
+        if (damage)
+            ret = virtio_gpu_present_damage(bo->kernel_virt, stride, bo->size, view, *damage,
+                                            c->ctx_id, bo->hw_res_handle, expected);
+        else
+            ret = virtio_gpu_present(bo->kernel_virt, stride, view, c->ctx_id, bo->hw_res_handle,
+                                     expected, generation);
+        if (temporary) {
+            int detached = virtio_gpu_context_resource(c->ctx_id, bo->hw_res_handle, false);
+            /* A completed surface swap must still publish its new generation. */
+            if (damage && !ret) ret = detached;
+        }
+    }
+    virgl_unlock(c);
+    return ret;
+}
+
 static int commit_crtc(file_descriptor_t *file, const drm_crtc_state_t *state, bool flip,
                        i915_latch_t *completion) {
     drm_fb_t *fb = drm_find_fb(state->fb_id);
@@ -700,25 +725,11 @@ static int commit_crtc(file_descriptor_t *file, const drm_crtc_state_t *state, b
     uint64_t generation = 0;
     int ret = 0;
     bool dma_pending = false;
-    if (bo->is_3d && !virtio_gpu_has_virgl()) {
-        ret = -5;
-    } else if (g_virtual) {
+    if (g_virtual || bo->is_3d) {
         virtio_gpu_rect_t view = {state->x, state->y, w, h};
-        drm_client_t *c = client(file);
-        bool temporary = false;
-        if (bo->is_3d) {
-            virgl_lock(c);
-            /* A framebuffer can outlive GEM_CLOSE. Only borrow an attachment
-             * for readback in that case; the FB itself pins the resource. */
-            temporary = !c->handles[bo - g_dumb_buffers];
-            if (temporary) ret = virtio_gpu_context_resource(c->ctx_id, bo->hw_res_handle, true);
-        }
-        if (!ret) {
-            ret = virtio_gpu_present(bo->kernel_virt, stride, view, bo->is_3d ? c->ctx_id : 0,
-                                     bo->is_3d ? bo->hw_res_handle : 0, flip ? g_generation : 0, &generation);
-            if (temporary) virtio_gpu_context_resource(c->ctx_id, bo->hw_res_handle, false);
-        }
-        if (bo->is_3d) virgl_unlock(c);
+        uint64_t expected = flip ? g_generation : 0;
+        ret = bo->is_3d ? present_virgl(client(file), bo, stride, view, NULL, expected, &generation)
+                        : virtio_gpu_present(bo->kernel_virt, stride, view, 0, 0, expected, &generation);
     } else if (g_intel) {
         i915_device_t *dev = i915_get_device();
         bool was_wedged = dev->bcs.wedged;
@@ -1176,23 +1187,16 @@ static int drm_ioctl_dirty_fb(file_descriptor_t *file, struct drm_mode_fb_dirty_
     right = MIN(right, g_crtc.x + g_crtc.mode.hdisplay);
     bottom = MIN(bottom, g_crtc.y + g_crtc.mode.vdisplay);
     if (left >= right || top >= bottom) return 0;
-    spinlock_acquire(&g_drm_lock);
-    drm_dumb_bo_t *bo = drm_find_bo(fb->bo_handle);
-    if (!viewport_valid(fb, bo, &g_crtc)) {
-        spinlock_release(&g_drm_lock);
-        return -22;
-    }
-    if (bo->is_3d) {
-        spinlock_release(&g_drm_lock);
-        drm_crtc_state_t state = g_crtc;
-        return commit_crtc(file, &state, true, NULL);
-    }
-    bo->refcount++;
-    spinlock_release(&g_drm_lock);
+    drm_dumb_bo_t *bo = pin_crtc_fb(file, fb, &g_crtc);
+    if (!bo) return -22;
     size_t stride = fb->pitch / 4;
     const uint32_t *src = (const uint32_t *)bo->kernel_virt + g_crtc.y * stride + g_crtc.x;
     int ret = 0;
-    if (g_intel) {
+    if (bo->is_3d) {
+        virtio_gpu_rect_t view = {g_crtc.x, g_crtc.y, g_crtc.mode.hdisplay, g_crtc.mode.vdisplay};
+        virtio_gpu_rect_t damage = {left - view.x, top - view.y, right - left, bottom - top};
+        ret = present_virgl(client(file), bo, stride, view, &damage, g_generation, NULL);
+    } else if (g_intel) {
         ret = i915_damage(bo->i915_gtt_offset, fb->pitch, left, top, right - left, bottom - top);
     } else if (!bo->is_direct_vram) {
         ret = drm_blit_to_screen(src, stride, left - g_crtc.x, top - g_crtc.y, right - left, bottom - top);

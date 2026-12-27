@@ -264,6 +264,10 @@ void virtio_gpu_cursor_release(void);
 bool virtio_gpu_has_virgl(void);
 int virtio_gpu_present(const uint32_t *src, size_t pitch, virtio_gpu_rect_t view,
                        uint32_t ctx_id, uint32_t host_resource, uint64_t expected_generation, uint64_t *generation);
+/* Pitch in pixels; damage is relative to the active viewport. */
+int virtio_gpu_present_damage(const uint32_t *src, size_t pitch, size_t bo_bytes,
+                              virtio_gpu_rect_t view, virtio_gpu_rect_t damage,
+                              uint32_t ctx_id, uint32_t host_resource, uint64_t generation);
 bool virtio_gpu_unref_resource(uint32_t id);
 int virtio_gpu_disable(uint64_t preserve_generation);
 void virtio_gpu_resume_console(void);

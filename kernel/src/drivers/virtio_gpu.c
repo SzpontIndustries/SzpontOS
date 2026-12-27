@@ -294,7 +294,7 @@ static bool virtio_gpu_send_batch_xfer_and_flush(const virtio_gpu_transfer_to_ho
 
     /* The queue owner can sleep without blocking console producers. */
     bool sleepable = __atomic_load_n(&g_deferred_present, __ATOMIC_ACQUIRE) &&
-                     sched_is_started() && sched_get_current_thread() == g_present_thread;
+                     sched_is_started() && interrupts_enabled() && sched_get_current_thread();
     wait_queue_t *irq_wq = virtio_gpu_get_irq_vector() >= 0 ? &g_completion_wq : NULL;
     int rc = virtqueue_wait_used(&g_ctrl_queue, 2, irq_wq, 1000000000ULL, sleepable, &g_wait_sleeps);
     if (rc) {
@@ -867,14 +867,57 @@ void virtio_gpu_resume_console(void) {
     virtio_gpu_unlock();
 }
 
+static bool valid_view(const uint32_t *src, size_t pitch, size_t bytes, virtio_gpu_rect_t view) {
+    uint32_t w = view.width, h = view.height;
+    if (!src || !w || !h || w > 3840 || h > 2160 || pitch < (size_t)view.x + w ||
+        pitch > UINT32_MAX / 4 || view.y > UINT32_MAX - h) return false;
+    size_t end = (view.y + h - 1) * pitch + view.x + w;
+    return end <= bytes / 4 && (uintptr_t)src <= UINT64_MAX - end * 4;
+}
+
+/* The box addresses the host texture; offset and stride address its BO backing.
+ * Keep queue ownership through the fenced read and the scanout snapshot. */
+static bool readback_locked(uint32_t ctx_id, uint32_t resource, size_t pitch, virtio_gpu_rect_t box) {
+    if (!ctx_id || !resource || !virtio_gpu_has_virgl()) return false;
+    virtio_gpu_transfer_host_3d_t read = {
+        .hdr = { .type = VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D, .ctx_id = ctx_id },
+        .resource_id = resource, .stride = pitch * 4, .offset = (box.y * pitch + box.x) * 4,
+        .box = {box.x, box.y, 0, box.width, box.height, 1}
+    };
+    return surface_command(&read, sizeof(read), NULL);
+}
+
+int virtio_gpu_present_damage(const uint32_t *src, size_t pitch, size_t bo_bytes,
+                              virtio_gpu_rect_t view, virtio_gpu_rect_t damage,
+                              uint32_t ctx_id, uint32_t host_resource, uint64_t generation) {
+    if (!generation || !valid_view(src, pitch, bo_bytes, view) || !damage.width || !damage.height ||
+        damage.x >= view.width || damage.width > view.width - damage.x ||
+        damage.y >= view.height || damage.height > view.height - damage.y) return -22;
+
+    virtio_gpu_lock();
+    int ret = -5;
+    if (!virtio_gpu_has_virgl() || g_disabled || generation != scanout_generation(&g_scanout) ||
+        view.width != g_screen_width || view.height != g_screen_height) goto out;
+    check_display_locked();
+    if (g_ctrl_failed || g_disconnected) goto out;
+    virtio_gpu_rect_t box = {view.x + damage.x, view.y + damage.y, damage.width, damage.height};
+    if (!readback_locked(ctx_id, host_resource, pitch, box)) goto out;
+
+    /* Update the persistent replay image, then consume its damage here rather
+     * than returning before the worker has confirmed transfer and flush. */
+    if (scanout_blit_generation(&g_scanout, src + view.y * pitch + view.x, pitch,
+                                damage.x, damage.y, damage.width, damage.height, generation) &&
+        virtio_gpu_present_pending()) ret = 0;
+out:
+    virtio_gpu_unlock();
+    return ret;
+}
+
 int virtio_gpu_present(const uint32_t *src, size_t pitch, virtio_gpu_rect_t view,
                        uint32_t ctx_id, uint32_t host_resource, uint64_t expected_generation, uint64_t *generation) {
+    if (!generation || !valid_view(src, pitch, UINT64_MAX, view)) return -22;
     uint32_t w = view.width, h = view.height;
-    if (!src || !generation || !w || !h || w > 3840 || h > 2160 || pitch < (size_t)view.x + w ||
-        pitch > UINT32_MAX / 4 || (size_t)view.y + h - 1 >
-        (UINT64_MAX / 4 - view.x - w) / pitch) return -22;
     size_t offset = view.y * pitch + view.x;
-    if ((uintptr_t)src > UINT64_MAX - (offset + (h - 1) * pitch + w) * 4) return -22;
     virtio_gpu_lock();
     int ret = -5;
     /* KMS also uses a generation-checked full upload to resume DPMS. */
@@ -882,17 +925,7 @@ int virtio_gpu_present(const uint32_t *src, size_t pitch, virtio_gpu_rect_t view
         expected_generation != scanout_generation(&g_scanout))) goto out;
     check_display_locked();
     if (g_ctrl_failed || g_disconnected) goto out;
-    /* A Virgl-rendered front buffer lives on the host. Read it back under
-     * the same queue ownership as the snapshot and scanout commands. */
-    if (host_resource) {
-        if (!ctx_id || !virtio_gpu_has_virgl()) goto out;
-        virtio_gpu_transfer_host_3d_t read = {
-            .hdr = { .type = VIRTIO_GPU_CMD_TRANSFER_FROM_HOST_3D, .ctx_id = ctx_id },
-            .resource_id = host_resource, .stride = pitch * 4, .offset = offset * 4,
-            .box = {view.x, view.y, 0, w, h, 1}
-        };
-        if (!surface_command(&read, sizeof(read), NULL)) goto out;
-    }
+    if (host_resource && !readback_locked(ctx_id, host_resource, pitch, view)) goto out;
     ret = prepare_spare(w, h);
     if (ret) goto out;
     gpu_surface_t next = g_spare;
