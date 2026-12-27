@@ -48,17 +48,23 @@ class LaunchHistory {
         }
     }
 
-    static bool load(int fd, State &state) {
+    static bool read_private(int fd, std::string &data, off_t maximum) {
         struct stat st{};
         if (fstat(fd, &st) || st.st_uid != geteuid() || st.st_nlink != 1 || (st.st_mode & 0077) ||
-            st.st_size < 0 || st.st_size > off_t(1025 * limit + 64)) return false;
-        std::string data(st.st_size, '\0');
+            st.st_size < 0 || st.st_size > maximum) return false;
+        data.resize(st.st_size);
         for (size_t pos = 0; pos < data.size();) {
             auto n = read(fd, data.data() + pos, data.size() - pos);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return false;
             pos += n;
         }
+        return true;
+    }
+
+    static bool load(int fd, State &state) {
+        std::string data;
+        if (!read_private(fd, data, 1025 * limit + 64)) return false;
         // A slash cannot start a legacy desktop ID. Legacy lists belong to generation zero.
         size_t pos = 0;
         if (!data.empty() && data.front() == '/') {
@@ -88,6 +94,29 @@ class LaunchHistory {
         return true;
     }
 
+    // Redo only an empty reset, never a snapshot of application IDs. The
+    // launch-history lock serializes both files, including journal retirement.
+    struct Reset {
+        uint64_t revision{}, base{}, target{};
+        bool enabled{};
+
+        static bool load_record(int fd, Reset &record) {
+            std::string data;
+            if (!read_private(fd, data, 80)) return false;
+            if (data == "/done\n") return true;
+            if (data.compare(0, 4, "/v1 ")) return false;
+            const char *cursor = data.data() + 4, *end = data.data() + data.size();
+            for (auto field : {&record.revision, &record.base, &record.target}) {
+                auto number = std::from_chars(cursor, end, *field);
+                cursor = number.ptr;
+                if (number.ec != std::errc{} || cursor == end || *cursor++ != ' ') return false;
+            }
+            if (end - cursor != 2 || cursor[1] != '\n' || (*cursor != '0' && *cursor != '1')) return false;
+            record.enabled = *cursor == '1';
+            return record.revision != UINT64_MAX && record.target && record.base != record.target;
+        }
+    };
+
     // A blocked profile lock can outlive logout. The worker owns its wakeup
     // descriptor and account snapshot, never the desktop or its callbacks.
     struct Job {
@@ -111,63 +140,103 @@ class LaunchHistory {
 
         Edits batch;
         State published;
-        uint64_t base{};
+        uint64_t base{}, target{}, attempted{};
         Save result{};
-        bool sync{}, uncertain{}, stale{};
-        std::atomic<bool> done{false}, cancelled{false};
+        bool stale{}, barrier{};
+        std::atomic<bool> done{false}, cancelled{false}, recovering{false};
 
-        Save process() {
+        static constexpr const char *journal = "launch-history-reset";
+
+        Save record(const Reset &reset) {
             using namespace SzpontUI;
-            stale = false;
-            if (cancelled || !attached()) return Save::Failed;
-            if (batch.empty()) {
-                ProfileRead state;
-                published = ProfileIO::read_profile<State>(profile, {}, load, &state);
-                if (state == ProfileRead::Conflict) return Save::Conflict;
-                if (state == ProfileRead::Unreadable) return Save::Failed;
-                stale = published.generation != base;
-                if (sync && (!attached() || !sync_parent_directory(directory_ + "/launch-history.conf")))
-                    return Save::PublishedUnsynced;
-                return Save::Saved;
-            }
-            // Rebase operations, never a cached list, on the latest locked snapshot.
+            Reset actual;
             std::string error;
-            bool skipped = false;
-            auto status = ProfileIO::update_profile(profile, published, load, [&](State &current) {
-                if (cancelled || !attached()) return Save::Failed;
-                // Never replay an ambiguous transaction over a newer revision. A reset
-                // also invalidates edits queued while this worker waited for the lock.
-                bool advanced = uncertain && current.revision >= published.revision &&
-                                current.generation == published.generation;
-                stale = current.generation != (advanced ? published.generation : base);
-                if (advanced || stale) {
-                    published = std::move(current);
-                    skipped = true;
-                    return Save::Conflict; // stop before publish
-                }
-                uncertain = false;
-                if (current.revision == UINT64_MAX) return Save::Failed;
-                ++current.revision;
-                // Two writers may attempt the same revision after an ambiguous
-                // rename. Only our own reset may carry our queued launches forward.
-                if (std::any_of(batch.begin(), batch.end(), [](const Edit &e) { return e.id.empty(); })) {
-                    if (getentropy(&current.generation, sizeof(current.generation)) ||
-                        !current.generation || current.generation == base) return Save::Failed;
-                }
-                apply(current, batch);
-                published = std::move(current);
-                return Save::Saved;
-            }, [&](FILE *out) {
+            return ProfileIO::update_profile(journal, actual, Reset::load_record,
+                [](const Reset &) { return Save::Saved; }, [&](FILE *out) {
+                    if (!reset.target) return fputs("/done\n", out) >= 0;
+                    return fprintf(out, "/v1 %lu %lu %lu %d\n", (unsigned long)reset.revision,
+                                   (unsigned long)reset.base, (unsigned long)reset.target, int(reset.enabled)) > 0;
+                }, error, [&](const std::string &path, int) {
+                    return !cancelled && attached() && path == directory_ + "/launch-history-reset.conf";
+                });
+        }
+
+        Save publish(SzpontUI::ProfileIO::ProfileFile &file) {
+            std::string error;
+            State actual;
+            return file.publish([&](FILE *out) {
                 if (fprintf(out, "/v1 %lu %lu %d\n", (unsigned long)published.revision,
                             (unsigned long)published.generation, int(published.enabled)) < 0) return false;
                 for (const auto &id : published.ids) if (fprintf(out, "%s\n", id.c_str()) < 0) return false;
                 return true;
-            }, error, [&](const std::string &path, int) {
+            }, [&](const std::string &path, int) {
                 return !cancelled && attached() && path == directory_ + "/launch-history.conf";
-            });
-            if (skipped) return sync || uncertain ? Save::PublishedUnsynced : Save::Saved;
-            if (status == Save::Indeterminate) uncertain = true;
-            return status;
+            }, error, SzpontUI::ProfileIO::reader(actual, load));
+        }
+
+        Save process() {
+            using namespace SzpontUI;
+            if (cancelled || !attached()) return Save::Failed;
+            ProfileIO::ProfileFile file(profile);
+            auto state = file.open_locked(true);
+            if (state != ProfileRead::Loaded || cancelled || !attached()) return Save::Failed;
+            published = {};
+            state = ProfileIO::snapshot(file, published, load);
+            if (state == ProfileRead::Conflict) return Save::Conflict;
+            if (state == ProfileRead::Unreadable) return Save::Failed;
+            auto reset = ProfileIO::read_profile<Reset>(journal, {}, Reset::load_record, &state);
+            if (reset.target || !published.enabled) recovering = true;
+            if (state == ProfileRead::Conflict) return Save::Conflict;
+            if (state == ProfileRead::Unreadable || cancelled || !attached()) return Save::Failed;
+
+            // An observed rename may still lack its directory barrier. Confirm
+            // it before relying on the journal or retiring an installed reset.
+            if ((reset.target || barrier || attempted) && !sync_parent_directory(directory_ + "/launch-history.conf"))
+                return Save::PublishedUnsynced;
+            barrier = false;
+            if (reset.target) {
+                if (published.revision == reset.revision && published.generation == reset.base) {
+                    published = {{}, reset.revision + 1, reset.target, reset.enabled};
+                    auto status = publish(file);
+                    if (status != Save::Saved) return status;
+                }
+                barrier = true;
+                auto status = record({});
+                if (status != Save::Saved) return status;
+                barrier = false;
+                // Recovery consumed this snapshot. Never reuse its old CAS base.
+                if (published.generation == reset.target) {
+                    stale = published.generation != (target ? target : base);
+                    return Save::Saved;
+                }
+            }
+
+            stale = published.generation != base;
+            if (target && published.generation == target) {
+                stale = false;
+                return Save::Saved;
+            }
+            if (stale || batch.empty() || (attempted && published.revision >= attempted)) return Save::Saved;
+            if (published.revision == UINT64_MAX) return Save::Failed;
+            const bool resetting = batch.front().id.empty();
+            if (resetting) {
+                uint64_t token;
+                if (getentropy(&token, sizeof(token)) || !token || token == base) return Save::Failed;
+                target = token;
+                reset = {published.revision, base, target, batch.front().action == Action::Enable ||
+                         (batch.front().action == Action::Clear && published.enabled)};
+                auto status = record(reset);
+                if (status != Save::Saved) return status;
+                published.generation = target;
+            }
+            ++published.revision;
+            apply(published, batch);
+            attempted = published.revision;
+            auto status = publish(file);
+            if (status == Save::Failed) attempted = 0;
+            if (status != Save::Saved || !resetting) return status;
+            barrier = true;
+            return record({});
         }
     };
 
@@ -178,12 +247,12 @@ class LaunchHistory {
     bool ready_{}, enabled_{};
     Clock::time_point check_{};
     pthread_t thread_{};
-    bool running_{}, refresh_{}, finished_{};
+    bool running_{}, refresh_{}, finished_{}, draining_{}, paused_{}, conflict_{};
     Clock::time_point next_{};
     int delay_{1};
     Save last_{Save::Saved};
 
-    bool dirty() const { return !job_->batch.empty() || !pending_.empty() || job_->sync; }
+    bool dirty() const { return !job_->batch.empty() || !pending_.empty(); }
 
     void retry(Save status) {
         next_ = Clock::now() + std::chrono::seconds(delay_);
@@ -192,11 +261,22 @@ class LaunchHistory {
     }
 
     void start() {
-        if (running_ || finished_ || (!refresh_ && !dirty()) || Clock::now() < next_) return;
+        if (running_ || finished_ || paused_ || (!refresh_ && !dirty()) || Clock::now() < next_) return;
+        // A pending disable supersedes even a failed launch write. Resolve
+        // earlier resets in order, since they may already own a generation.
+        if (!pending_.empty() && pending_.front().action == Action::Disable &&
+            !job_->batch.empty() && !job_->batch.front().id.empty()) {
+            job_->batch.clear();
+            job_->attempted = 0;
+        }
         // Keep the unacknowledged prefix intact, even across thread creation failures.
         if (job_->batch.empty()) {
             job_->base = saved_.generation;
-            job_->batch.swap(pending_);
+            // Publish resets separately so recovery never needs to log IDs.
+            auto end = std::find_if(pending_.begin(), pending_.end(), [](const Edit &e) { return e.id.empty(); });
+            if (end == pending_.begin() && end != pending_.end()) ++end;
+            job_->batch.assign(pending_.begin(), end);
+            pending_.erase(pending_.begin(), end);
         }
         job_->done = false;
         auto *owner = new (std::nothrow) std::shared_ptr<Job>(job_);
@@ -218,7 +298,8 @@ class LaunchHistory {
         auto view = saved_;
         apply(view, job_->batch);
         apply(view, pending_);
-        enabled_ = ready_ && view.enabled;
+        enabled_ = ready_ && view.enabled && !conflict_;
+        if (!enabled()) view.ids.clear();
         if (changed) changed(view.ids, ready_, enabled_, dirty(), status);
     }
 
@@ -229,18 +310,19 @@ public:
     LaunchHistory(const LaunchHistory &) = delete;
     LaunchHistory &operator=(const LaunchHistory &) = delete;
     ~LaunchHistory() { finish(); }
-    void refresh() { refresh_ = true; start(); }
-    bool enabled() const { return enabled_; }
+    void refresh() { if (!draining_) { refresh_ = true; start(); } }
+    bool enabled() const { return enabled_ && last_ == Save::Saved && !job_->recovering; }
     uint64_t generation() const { return saved_.generation; }
     void set_enabled(bool value) {
-        if (!ready_ || value == enabled_) return;
+        if (draining_ || !ready_ || value == enabled_) return;
+        conflict_ = false;
         pending_.clear();
         pending_.push_back({{}, value ? Action::Enable : Action::Disable});
         notify(last_);
         start();
     }
     void edit(const std::string &id, bool remove) {
-        if (!enabled_ || (!valid(id) && !(remove && id.empty()))) return;
+        if (draining_ || !enabled() || (!valid(id) && !(remove && id.empty()))) return;
         pending_.push_back({id, id.empty() ? Action::Clear : remove ? Action::Remove : Action::Launch});
         notify(last_);
         start();
@@ -248,7 +330,7 @@ public:
     void poll() {
         if (finished_) return;
         if (!running_) {
-            if (Clock::now() >= check_) refresh_ = true;
+            if (!draining_ && Clock::now() >= check_) refresh_ = true;
             return start();
         }
         if (!job_->done) return;
@@ -257,30 +339,49 @@ public:
         if (fd >= 0) while (eventfd_read(fd, &count) < 0 && errno == EINTR) {}
         running_ = false;
         auto status = job_->result;
-        if (status != Save::Saved && status != Save::PublishedUnsynced) {
+        if (status != Save::Saved) {
             refresh_ = true;
             return retry(status);
         }
         auto preference = [](const Edit &e) { return e.action == Action::Enable || e.action == Action::Disable; };
-        bool overridden = job_->stale && enabled_ != job_->published.enabled &&
-                          (std::any_of(pending_.begin(), pending_.end(), preference) ||
-                           std::any_of(job_->batch.begin(), job_->batch.end(), preference));
+        auto desired = saved_;
+        apply(desired, job_->batch);
+        apply(desired, pending_);
+        bool overridden = job_->stale && desired.enabled != job_->published.enabled &&
+            (std::any_of(pending_.begin(), pending_.end(), preference) ||
+             std::any_of(job_->batch.begin(), job_->batch.end(), preference));
         if (job_->stale) pending_.clear();
         saved_ = std::move(job_->published);
         ready_ = true;
         check_ = Clock::now() + std::chrono::seconds(3);
         job_->batch.clear();
-        job_->uncertain = false;
-        job_->sync = status == Save::PublishedUnsynced;
-        if (job_->sync && pending_.empty()) return retry(status);
-        if (overridden) {
-            refresh_ = true;
-            return retry(Save::Conflict);
-        }
+        job_->target = job_->attempted = 0;
+        job_->barrier = false;
+        job_->recovering = false;
+        if (overridden) conflict_ = true;
+        if (!saved_.enabled) conflict_ = false;
         delay_ = 1;
         next_ = {};
-        notify(status);
+        notify(conflict_ ? Save::Conflict : status);
         start();
+    }
+    void drain() {
+        draining_ = true;
+        paused_ = false;
+        next_ = {};
+        if (conflict_) refresh_ = true;
+        poll();
+    }
+    bool unresolved() const {
+        return !job_->directory_.empty() && (running_ || dirty() || refresh_ || conflict_ || !ready_);
+    }
+    Save status() const { return last_; }
+    bool busy() const { return running_; }
+    void pause() { paused_ = true; }
+    void resume() {
+        if (!draining_) return;
+        draining_ = paused_ = false;
+        refresh();
     }
     void finish() {
         if (finished_) return;
@@ -288,7 +389,7 @@ public:
         refresh_ = false;
         const auto deadline = Clock::now() + std::chrono::milliseconds(500);
         next_ = {}; // Give deferred changes one final chance without waiting for backoff.
-        while ((running_ || dirty()) && Clock::now() < deadline) {
+        while (!draining_ && (running_ || dirty()) && Clock::now() < deadline) {
             poll();
             if (!running_) break;
             usleep(5000);
@@ -298,8 +399,7 @@ public:
             job_->cancelled = true;
             pthread_detach(thread_);
         }
-        if (dirty()) fprintf(stderr, "[szpontdesktop] Launch history at logout: %zu unconfirmed edits%s.\n",
-                             job_->batch.size() + pending_.size(), job_->sync ? ", disk sync pending" : "");
+        if (unresolved()) fputs("[szpontdesktop] Launch history unconfirmed at exit.\n", stderr);
     }
 };
 
