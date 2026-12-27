@@ -120,8 +120,6 @@ static std::string make_monogram(const std::string &name) {
 
 static std::vector<UserInfo> discover_users(const LoginConfig &config) {
     std::vector<UserInfo> users;
-    int lock = account_lock(LOCK_SH);
-    if (lock < 0) return users;
     setpwent();
     struct passwd *pw = nullptr;
 
@@ -164,7 +162,6 @@ static std::vector<UserInfo> discover_users(const LoginConfig &config) {
         users.push_back(u);
     }
     endpwent();
-    close(lock);
 
     std::sort(users.begin(), users.end(), [&config](const UserInfo &a, const UserInfo &b) {
         const auto rank = [&](const UserInfo &user) {
@@ -191,6 +188,11 @@ static bool authenticate_user(const std::string &username, const std::string &pa
 }
 
 class LoginView final : public Widget {
+    enum class Phase { Idle, Authenticating, Preparing, Executing, Desktop, Installer, Rejected, Failed, Interrupted };
+    // Each byte is a complete record. Only Preparing authorizes cookie handoff;
+    // only Executing followed by CLOEXEC EOF can denote a running desktop.
+    enum class Reply : unsigned char { Rejected, Failed, Preparing, Executing, ExecFailed };
+
 public:
     LoginView(SzpontUI::Window &window, LoginConfig config, LoginLanguage language, const char *system_layout)
         : Widget("Login"), window_(window), config_(std::move(config)), tr(language), system_layout_(system_layout) {
@@ -247,7 +249,7 @@ public:
         restart_->on_click.connect([this]() { confirm_power(false); });
         power_off_->on_click.connect([this]() { confirm_power(true); });
         auto console = [this]() {
-            if (session_ > 0) return;
+            if (busy()) return;
             console_requested_ = true;
             Application::instance()->quit();
         };
@@ -297,17 +299,17 @@ public:
     }
 
     void tick() {
-        if (session_ > 0) {
-            poll_session();
-            return;
-        }
+        if (busy()) poll_session();
+        if (phase_ == Phase::Installer || phase_ == Phase::Desktop) return;
         auto now = time(nullptr);
         if (now != last_scan_) {
             last_scan_ = now;
             refresh_layout();
             struct stat st;
-            if (!lstat("/etc/shadow", &st) && (st.st_ino != shadow_inode_ || users_.empty())) {
+            if (!busy() && !lstat("/etc/shadow", &st) && (st.st_ino != shadow_inode_ || users_.empty())) {
+                bool empty = users_.empty();
                 load_accounts();
+                if (empty && !users_.empty() && !dialog_->is_visible() && !restart_->is_visible()) password_->set_focus();
                 update(card_);
             }
         }
@@ -338,9 +340,10 @@ public:
     }
 
     bool console_requested() const { return console_requested_; }
+    bool busy() const { return phase_ != Phase::Idle; }
 
     void switch_layout() {
-        if (session_ > 0 || dialog_->is_visible()) return;
+        if (busy() || dialog_->is_visible()) return;
         if (restart_->is_visible()) power_->on_click();
         refresh_layout();
         apply_layout(active_layout_.empty() ? system_layout_ : active_layout_ == "pl" ? "us" : "pl");
@@ -348,7 +351,7 @@ public:
     }
 
     void install() {
-        if (!installer_->is_visible() || session_ > 0 || dialog_->is_visible() || restart_->is_visible()) return;
+        if (!installer_->is_visible() || busy() || dialog_->is_visible() || restart_->is_visible()) return;
         password_->clear();
         session_ = fork();
         if (!session_) {
@@ -359,11 +362,18 @@ public:
             _exit(125);
         }
         if (session_ < 0) return set_status(tr("Cannot start the installer.", "Nie można uruchomić instalatora."), true);
-        installing_ = true;
+        phase_ = Phase::Installer;
         window_.hide();
     }
 
     void handle_escape() {
+        if (busy()) {
+            if (phase_ == Phase::Authenticating && !cancelled_) {
+                cancelled_ = true;
+                kill(session_, SIGKILL);
+            }
+            return;
+        }
         if (dialog_->is_visible()) { dialog_->dismiss(); return; }
         if (restart_->is_visible()) { power_->on_click(); return; }
         password_->clear();
@@ -466,11 +476,21 @@ private:
     }
 
     void load_accounts() {
+        // A concurrent account transaction must not stall the greeter, even
+        // between attempts. Retain the current snapshot and retry next tick.
+        int lock = account_lock(LOCK_SH | LOCK_NB);
+        if (lock < 0) {
+            shadow_inode_ = 0;
+            if (!users_.empty()) return;
+        }
         std::string previous = users_.empty() ? config_.default_user : users_[selected_].username;
         struct stat st;
-        shadow_inode_ = !lstat("/etc/shadow", &st) ? st.st_ino : 0;
+        shadow_inode_ = lock >= 0 && !lstat("/etc/shadow", &st) ? st.st_ino : 0;
         password_->clear();
-        users_ = discover_users(config_);
+        if (lock >= 0) {
+            users_ = discover_users(config_);
+            close(lock);
+        }
         std::vector<ListEntry> list;
         selected_ = 0;
         for (size_t i = 0; i < users_.size(); ++i) {
@@ -487,7 +507,7 @@ private:
     }
 
     void choose_user(int index) {
-        if (index < 0 || static_cast<size_t>(index) >= users_.size() || selected_ == static_cast<size_t>(index))
+        if (busy() || index < 0 || static_cast<size_t>(index) >= users_.size() || selected_ == static_cast<size_t>(index))
             return;
         selected_ = static_cast<size_t>(index);
         password_->clear();
@@ -496,6 +516,7 @@ private:
     }
 
     void confirm_power(bool off) {
+        if (busy()) return;
         power_->on_click();
         dialog_->present(off ? tr("Turn off SzpontOS?", "Wyłączyć SzpontOS?")
                              : tr("Restart SzpontOS?", "Uruchomić SzpontOS ponownie?"),
@@ -508,52 +529,58 @@ private:
     }
 
     void sign_in() {
-        if (users_.empty() || session_ > 0) return;
-        struct passwd *account = nullptr;
-        int lock = account_lock(LOCK_SH);
-        bool valid = lock >= 0 && authenticate_user(users_[selected_].username, password_->text(), &account);
-        password_->clear();
-        if (!valid || !account || account->pw_uid != users_[selected_].uid || account->pw_gid != users_[selected_].gid ||
-            (account->pw_uid == 0 ? !config_.allow_root : account->pw_uid < config_.min_uid)) {
-            if (lock >= 0) close(lock);
-            set_status(tr("Sign-in failed. Check your password.", "Logowanie nie powiodło się. Sprawdź hasło."), true);
-            password_->set_focus();
-            return;
-        }
-
-        // Fork before rendering again: getpwnam owns a single static record.
+        if (busy() || users_.empty() || console_requested_ || dialog_->is_visible() || restart_->is_visible()) return;
         int reply[2];
-        if (session_parent(&runtime_) || pipe2(reply, O_CLOEXEC | O_NONBLOCK) != 0) {
-            close(lock);
-            set_status(tr("The session could not be started.", "Nie można uruchomić sesji."), true);
-            return;
-        }
+        if (pipe2(reply, O_CLOEXEC | O_NONBLOCK) != 0) return restore_form(Phase::Failed);
+        const int connection = ConnectionNumber(X11Backend::instance().display());
         session_ = fork();
         if (session_ == 0) {
             close(reply[0]);
-            start_session(account, reply[1], lock);
+            close(connection);
+            start_session(reply[1]);
         }
-        close(lock);
         close(reply[1]);
         if (session_ < 0) {
             close(reply[0]);
-            set_status(tr("The session could not be started.", "Nie można uruchomić sesji."), true);
-            return;
+            return restore_form(Phase::Failed);
         }
         reply_ = reply[0];
-        launch_failed_ = false;
-        window_.hide();
+        phase_ = Phase::Authenticating;
+        cancelled_ = false;
+        password_->clear();
+        sign_in_->set_enabled(false);
+        set_status(tr("Signing in… (Esc to cancel)", "Logowanie… (Esc, aby anulować)"));
     }
 
-    [[noreturn]] void start_session(const struct passwd *account, int reply, int lock) {
-        auto fail = [reply]() {
-            int error = errno;
-            write(reply, &error, sizeof(error));
+    static void send_reply(int fd, Reply message) {
+        ssize_t n;
+        do { n = write(fd, &message, sizeof(message)); } while (n < 0 && errno == EINTR);
+        if (n != sizeof(message)) _exit(125);
+    }
+
+    [[noreturn]] void start_session(int reply) {
+        auto fail = [reply](Reply reason) {
+            send_reply(reply, reason);
             _exit(125);
         };
-        auto *display = X11Backend::instance().display();
-        close(ConnectionNumber(display));
-        if (prepare_login_session(account, &runtime_, true, installer_->is_visible())) fail();
+        const auto &selected = users_[selected_];
+        session_parent_t runtime;
+        int lock;
+        do { lock = account_lock(LOCK_SH); } while (lock < 0 && errno == EINTR);
+        if (lock < 0) fail(Reply::Failed);
+        struct passwd *account = nullptr;
+        // Use the fork snapshot directly. Do not dispatch widget events after
+        // closing X; erase the inherited buffer before dropping privileges.
+        const auto &password = password_->text();
+        bool valid = authenticate_user(selected.username, password, &account);
+        volatile char *secret = const_cast<char *>(password.data());
+        for (size_t i = 0; i < password.size(); ++i) secret[i] = 0;
+        if (!valid) fail(Reply::Rejected);
+        if (!account || account->pw_uid != selected.uid || account->pw_gid != selected.gid ||
+            (account->pw_uid == 0 ? !config_.allow_root : account->pw_uid < config_.min_uid) ||
+            session_parent(&runtime)) fail(Reply::Failed);
+        send_reply(reply, Reply::Preparing);
+        if (prepare_login_session(account, &runtime, true, installer_->is_visible())) fail(Reply::Failed);
         close(lock);
 
         std::vector<std::string> arguments;
@@ -569,42 +596,101 @@ private:
         std::vector<char *> argv;
         for (auto &argument : arguments) argv.push_back(argument.data());
         argv.push_back(nullptr);
+        send_reply(reply, Reply::Executing);
         execvp(argv.front(), argv.data());
         if (arguments.front() == "/usr/bin/szpontdesktop") {
             argv[0] = const_cast<char *>("/bin/szpontdesktop");
             execvp(argv.front(), argv.data());
         }
-        fail();
+        fail(Reply::ExecFailed);
         __builtin_unreachable();
     }
 
-    void poll_session() {
-        if (reply_ >= 0) {
-            int error = 0;
-            auto size = read(reply_, &error, sizeof(error));
-            if (size > 0 || size == 0 || (errno != EAGAIN && errno != EINTR)) {
-                if (size > 0) {
-                    launch_failed_ = true;
-                    fprintf(stderr, "[szpontlogin] Session startup failed: %s\n", strerror(error));
-                }
-                close(reply_);
-                reply_ = -1;
-            }
+    void restore_form(Phase reason) {
+        phase_ = Phase::Idle;
+        sign_in_->set_enabled(true);
+        password_->clear();
+        if (reason == Phase::Failed) {
+            load_accounts();
+            update(card_);
         }
+        set_status(reason == Phase::Rejected ? tr("Sign-in failed. Check your password.", "Logowanie nie powiodło się. Sprawdź hasło.") :
+                   reason == Phase::Interrupted ? tr("Sign-in interrupted.", "Logowanie przerwane.") :
+                   tr("The session could not be started.", "Nie można uruchomić sesji."), true);
+        focus_login();
+    }
+
+    bool accept_reply(Reply message) {
+        switch (message) {
+        case Reply::Preparing:
+            if (phase_ != Phase::Authenticating) return false;
+            phase_ = Phase::Preparing;
+            rotate_ = true;
+            window_.hide();
+            return true;
+        case Reply::Executing:
+            if (phase_ != Phase::Preparing) return false;
+            phase_ = Phase::Executing;
+            return true;
+        case Reply::Rejected:
+            if (phase_ != Phase::Authenticating) return false;
+            phase_ = Phase::Rejected;
+            return true;
+        case Reply::Failed:
+            if (phase_ != Phase::Authenticating && phase_ != Phase::Preparing) return false;
+            phase_ = Phase::Failed;
+            return true;
+        case Reply::ExecFailed:
+            if (phase_ != Phase::Executing) return false;
+            fprintf(stderr, "[szpontlogin] Cannot execute session command.\n");
+            phase_ = Phase::Failed;
+            return true;
+        }
+        return false;
+    }
+
+    void drain_replies(bool reaped) {
+        for (;;) {
+            Reply message;
+            ssize_t n = read(reply_, &message, sizeof(message));
+            if (n > 0 && accept_reply(message)) continue;
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && errno == EAGAIN && !reaped) return;
+            if (!n) {
+                if (phase_ == Phase::Executing) phase_ = Phase::Desktop;
+                else if (phase_ == Phase::Authenticating || phase_ == Phase::Preparing) phase_ = Phase::Interrupted;
+                break;
+            }
+            // A lost record may have announced the Xauthority handoff.
+            rotate_ = true;
+            phase_ = Phase::Interrupted;
+            if (!reaped) kill(session_, SIGKILL);
+            break;
+        }
+        close(reply_);
+        reply_ = -1;
+    }
+
+    void poll_session() {
         int status = 0;
         auto result = waitpid(session_, &status, WNOHANG);
-        if (result == 0 || (result < 0 && errno == EINTR)) return;
-        if (result < 0 || revoke_session(session_)) _exit(1);
-        if (!installing_) {
-            // Never present another login or a privileged installer on a
-            // display whose cookie was handed to a desktop.
-            if (!launch_failed_ && WIFEXITED(status) && WEXITSTATUS(status) == INSTALL_SESSION_START &&
-                installer_->is_visible()) _exit(INSTALL_SESSION_START);
-            _exit(!launch_failed_ && WIFEXITED(status) && !WEXITSTATUS(status) ? SESSION_ROTATE : 1);
-        }
+        if (result < 0 && errno == EINTR) return;
+        if (result < 0) _exit(1);
+        // Reap first so even a child that exited between ticks has its final
+        // records consumed. Never recycle the PID/pipe while cancellation races.
+        if (reply_ >= 0) drain_replies(result == session_);
+        if (!result) return;
+        while (revoke_session(session_)) if (errno != EINTR) _exit(1);
         session_ = -1;
-        if (reply_ >= 0) close(reply_);
-        reply_ = -1;
+        if (phase_ != Phase::Installer) {
+            if (cancelled_ || !WIFEXITED(status)) phase_ = Phase::Interrupted;
+            if (!rotate_) return restore_form(phase_);
+            // Never present another login or a privileged installer on a
+            // display whose cookie may have been published, even on exec failure.
+            if (phase_ == Phase::Desktop && WEXITSTATUS(status) == INSTALL_SESSION_START &&
+                installer_->is_visible()) _exit(INSTALL_SESSION_START);
+            _exit(SESSION_ROTATE);
+        }
 
         load_accounts();
         restore_layout();
@@ -615,10 +701,9 @@ private:
                    !failed ? tr("Installation verified. Power off and remove the ISO.", "Instalacja sprawdzona. Wyłącz komputer i wyjmij ISO.") :
                    closed ? tr("Installer closed without a verified installation.", "Zamknięto instalator bez weryfikacji instalacji.") :
                             tr("Installer failed.", "Błąd instalatora."), failed);
-        installing_ = false;
+        phase_ = Phase::Idle;
         window_.show();
         focus_login();
-        tick();
         puts("[szpontlogin] Returned to sign-in.");
         fflush(stdout);
         if (power_off && kill(1, SIGUSR2) != 0)
@@ -634,7 +719,6 @@ private:
     std::shared_ptr<Button> theme_{std::make_shared<Button>()};
     std::shared_ptr<Button> power_{std::make_shared<Button>(tr("Power", "Zasilanie"))};
     std::shared_ptr<Button> installer_{std::make_shared<Button>(tr("Install SzpontOS (F8)", "Zainstaluj SzpontOS (F8)"))};
-    bool installing_{false};
     bool console_requested_{false};
     std::shared_ptr<ListBox> accounts_{std::make_shared<ListBox>()};
     std::shared_ptr<TextBox> password_{std::make_shared<TextBox>()};
@@ -652,9 +736,10 @@ private:
     std::unique_ptr<BitmapSurface> wallpaper_;
     std::string wallpaper_path_, time_, date_, short_date_, status_;
     pid_t session_{-1};
-    session_parent_t runtime_{};
+    Phase phase_{Phase::Idle};
     int reply_{-1};
-    bool launch_failed_{false};
+    bool cancelled_{false};
+    bool rotate_{false};
     bool caps_{false};
     bool error_{false};
 };
@@ -699,6 +784,11 @@ int main(int argc, char **argv) {
     XSelectInput(backend.display(), backend.root_window(), StructureNotifyMask);
     backend.set_raw_event_filter([&](const void *native) {
         const auto &event = *static_cast<const XEvent *>(native);
+        if (view->busy() && (event.type == KeyPress || event.type == ButtonPress)) {
+            if (event.type == KeyPress && !event.xkey.send_event &&
+                event.xkey.keycode == XKeysymToKeycode(backend.display(), XK_Escape)) view->handle_escape();
+            return true;
+        }
         if (event.type == KeyPress && !event.xkey.send_event &&
             event.xkey.keycode == XKeysymToKeycode(backend.display(), XK_F6)) {
             view->switch_layout();
