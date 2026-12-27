@@ -65,9 +65,23 @@ struct Indentation {
     std::string description() const;
 };
 
-struct IndentEdit {
+struct LayoutEdit {
     std::vector<SzpontUI::TextArea::Match> ranges;
     SzpontUI::TextArea::Replacement replacement;
+};
+
+struct CleanupOptions {
+    bool selection{}, trim{true}, blanks{true}, final_break{true};
+};
+
+struct CleanupPreview {
+    struct Trim { uint32_t line, spaces, tabs; };
+    std::vector<Trim> trims;
+    size_t removed_lines{};
+    char added_break{};
+    std::string error;
+    size_t count() const { return trims.size() + removed_lines + (added_break != 0); }
+    LayoutEdit edit;
 };
 
 struct Buffer {
@@ -87,7 +101,8 @@ struct Buffer {
     void restore_metadata(std::string_view data);
     void edit(const SzpontUI::TextArea::Change &change);
     Indentation indentation(const SzpontUI::TextArea::ViewState &view) const;
-    bool reindent(const SzpontUI::TextArea::ViewState &view, bool tabs, IndentEdit &edit, std::string &error) const;
+    bool reindent(const SzpontUI::TextArea::ViewState &view, bool tabs, LayoutEdit &edit, std::string &error) const;
+    CleanupPreview cleanup(const SzpontUI::TextArea::ViewState &view, CleanupOptions options) const;
 };
 
 struct EditorPreferences {

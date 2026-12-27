@@ -685,7 +685,10 @@ std::string Indentation::description() const {
     return std::string(style) + " · Suggested step: " + std::to_string(step) + " · Tab: " + std::to_string(stop);
 }
 
-bool Buffer::reindent(const View &view, bool tabs, IndentEdit &edit, std::string &error) const {
+static void layout_edit(const Buffer &source, Buffer &&target, const View &view,
+                        size_t mapped_low, size_t mapped_high, LayoutEdit &edit);
+
+bool Buffer::reindent(const View &view, bool tabs, LayoutEdit &edit, std::string &error) const {
     constexpr size_t stop = Indentation::stop;
     Buffer target = *this;
     target.text.clear();
@@ -715,6 +718,71 @@ bool Buffer::reindent(const View &view, bool tabs, IndentEdit &edit, std::string
     });
     out.append(text, copied, text.npos);
     if (!target.valid_edit(error)) return false;
+    layout_edit(*this, std::move(target), view, mapped_low, mapped_high, edit);
+    return true;
+}
+
+CleanupPreview Buffer::cleanup(const View &view, CleanupOptions options) const {
+    CleanupPreview plan;
+    const auto low = std::min(view.anchor, view.cursor), high = std::max(view.anchor, view.cursor);
+    if (text.empty() || high > text.size() || (options.selection && low == high)) return plan;
+    const size_t begin = options.selection ? low : 0, limit = options.selection ? high : text.size();
+    Buffer target = *this;
+    auto &out = target.text;
+    size_t mapped_low = low, mapped_high = high;
+    if (options.trim) {
+        out.clear();
+        size_t copied = 0;
+        uint32_t line = 0;
+        for (size_t start = 0; start < limit;) {
+            ++line;
+            const auto end = std::min(text.find('\n', start), text.size());
+            // A partial selection must reach the real end of the line.
+            if (end > limit) break;
+            size_t cut = end;
+            uint32_t tabs = 0;
+            while (cut > start && cut > begin && (text[cut - 1] == ' ' || text[cut - 1] == '\t'))
+                tabs += text[--cut] == '\t';
+            if (cut != end) {
+                plan.trims.push_back({line, uint32_t(end - cut) - tabs, tabs});
+                out.append(text, copied, cut - copied);
+                copied = end;
+                if (low > cut) mapped_low -= std::min(low, end) - cut;
+                if (high > cut) mapped_high -= std::min(high, end) - cut;
+            }
+            start = end + 1;
+        }
+        out.append(text, copied, text.npos);
+    }
+    if (limit == text.size() && !out.empty()) {
+        // Retain the first separator with its original tag. Never consume a
+        // whitespace-only line unless trimming actually emptied it.
+        if (options.blanks) {
+            const size_t floor = options.selection ? mapped_low : 0;
+            while (out.size() > floor && out.size() >= 2 && out.back() == '\n' && out[out.size() - 2] == '\n') {
+                out.pop_back();
+                target.endings.pop_back();
+                ++plan.removed_lines;
+            }
+            mapped_low = std::min(mapped_low, out.size());
+            mapped_high = std::min(mapped_high, out.size());
+        }
+        if (options.final_break && out.back() != '\n') {
+            out += '\n';
+            target.endings += preferred;
+            plan.added_break = preferred;
+            if (high == text.size() && low != high) ++mapped_high;
+        }
+    }
+    if (plan.count() && target.valid_edit(plan.error))
+        layout_edit(*this, std::move(target), view, mapped_low, mapped_high, plan.edit);
+    return plan;
+}
+
+static void layout_edit(const Buffer &source, Buffer &&target, const View &view,
+                        size_t mapped_low, size_t mapped_high, LayoutEdit &edit) {
+    const auto low = std::min(view.anchor, view.cursor), high = std::max(view.anchor, view.cursor);
+    auto &out = target.text;
 
     // TextArea records a single splice, mapping a leading endpoint to the
     // start of its hit and a trailing endpoint to the end. Split at both
@@ -727,13 +795,10 @@ bool Buffer::reindent(const View &view, bool tabs, IndentEdit &edit, std::string
     };
     if (low) range(0, low, mapped_low);
     if (low != high) range(low, high, mapped_high - mapped_low);
-    if (high < text.size()) {
-        range(high, text.size(), 0);
-        range(text.size(), text.size(), out.size() - mapped_high);
-    }
+    if (high < source.text.size()) range(high, source.text.size(), 0);
+    if (out.size() > mapped_high) range(source.text.size(), source.text.size(), out.size() - mapped_high);
     edit.replacement.text = std::move(out);
-    edit.replacement.metadata = {endings, endings};
-    return true;
+    edit.replacement.metadata = {source.endings, std::move(target.endings)};
 }
 
 void Buffer::edit(const SzpontUI::TextArea::Change &change) {

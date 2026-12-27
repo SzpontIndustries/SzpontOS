@@ -698,6 +698,109 @@ protected:
     }
 };
 
+class CleanupPanel final : public Widget {
+public:
+    CleanupPanel() : Widget("CleanupPanel") {
+        add_child(list_);
+        for (auto &button : {scope_, trim_, blanks_, final_, previous_, next_, cancel, apply}) add_child(button);
+        scope_->on_click.connect([this]() { options.selection = !options.selection; refresh(); });
+        trim_->on_click.connect([this]() { options.trim = !options.trim; refresh(); });
+        blanks_->on_click.connect([this]() { options.blanks = !options.blanks; refresh(); });
+        final_->on_click.connect([this]() { options.final_break = !options.final_break; refresh(); });
+        previous_->on_click.connect([this]() { if (first_) { first_ -= page; show_page(); } });
+        next_->on_click.connect([this]() { if (first_ + page < plan.trims.size()) { first_ += page; show_page(); } });
+        set_visible(false);
+    }
+
+    void present(TextArea::ViewState selection, size_t bytes) {
+        size_ = bytes;
+        view = selection;
+        options = {};
+        options.selection = view.anchor != view.cursor;
+        scope_->set_enabled(options.selection);
+        set_visible(true);
+        window()->set_focus_scope(this);
+        cancel->set_focus();
+        refresh();
+    }
+
+    void preview(CleanupPreview result) {
+        plan = std::move(result);
+        scope_->set_text(options.selection ? "Scope: selection" : "Scope: document");
+        auto toggle = [](Button &button, const char *label, bool enabled) {
+            button.set_text(std::string(enabled ? "[x] " : "[ ] ") + label);
+            button.set_accent(enabled);
+        };
+        toggle(*trim_, "Trim spaces/tabs", options.trim);
+        toggle(*blanks_, "Trim blank lines", options.blanks);
+        toggle(*final_, "Add final EOL", options.final_break);
+        apply->set_enabled(plan.count() && plan.error.empty());
+        first_ = 0;
+        show_page();
+    }
+
+    void arrange(Rect bounds) override {
+        Widget::arrange(bounds);
+        const int gap = ui_px(10), row = ThemeManager::instance().control_height();
+        const int w = (width() - 5 * gap) / 4;
+        int x = gap;
+        for (auto &button : {scope_, trim_, blanks_, final_}) {
+            button->set_bounds({x, row + gap, w, row});
+            x += w + gap;
+        }
+        x = gap;
+        for (auto &button : {previous_, next_, cancel, apply}) {
+            button->set_bounds({x, height() - gap - row, w, row});
+            x += w + gap;
+        }
+        list_->set_bounds({gap, 2 * (row + gap), width() - 2 * gap, std::max(1, height() - 3 * row - 4 * gap)});
+    }
+
+    TextArea::ViewState view{};
+    CleanupOptions options;
+    CleanupPreview plan;
+    Signal<> refresh;
+    std::shared_ptr<Button> cancel{std::make_shared<Button>("Cancel (Esc)")};
+    std::shared_ptr<Button> apply{std::make_shared<Button>("Apply")};
+
+private:
+    void show_page() {
+        std::vector<ListEntry> rows;
+        auto row = [&](std::string label) { rows.push_back({std::move(label), {}, {}}); };
+        if (!plan.error.empty()) row(plan.error);
+        if (options.selection && std::max(view.anchor, view.cursor) != size_) row("Selection excludes EOF — end-of-file options skipped.");
+        else if (options.blanks) row("Only redundant empty lines at the end of the document are removed.");
+        if (!plan.count()) row("No changes needed with these options.");
+        if (plan.removed_lines) row("EOF: remove empty lines: " + std::to_string(plan.removed_lines));
+        if (plan.added_break) row(std::string("EOF: append ") + (plan.added_break == Buffer::lf ? "LF" : plan.added_break == Buffer::cr ? "CR" : "CRLF"));
+        const size_t end = std::min(first_ + page, plan.trims.size());
+        for (size_t i = first_; i < end; ++i) {
+            auto t = plan.trims[i];
+            row("Line " + std::to_string(t.line) + " — remove trailing spaces: " + std::to_string(t.spaces) +
+                ", tabs: " + std::to_string(t.tabs));
+        }
+        previous_->set_enabled(first_ != 0);
+        next_->set_enabled(end < plan.trims.size());
+        list_->set_entries(std::move(rows));
+        update();
+    }
+
+    void on_paint(Painter &painter) override {
+        auto &theme = current_theme();
+        painter.fill_rect({0, 0, width(), height()}, theme.surface());
+        painter.draw_text({ui_px(10), 0, width() - ui_px(20), scope_->bounds().y},
+            "Cleanup — changes: " + std::to_string(plan.count()) + " · Lines to trim: " + std::to_string(plan.trims.size()) +
+            " · Save manually after applying", theme.default_font(), theme.text_primary());
+    }
+
+    static constexpr size_t page = 128;
+    size_t first_{}, size_{};
+    std::shared_ptr<ListBox> list_{std::make_shared<ListBox>()};
+    std::shared_ptr<Button> scope_{std::make_shared<Button>()}, trim_{std::make_shared<Button>()},
+        blanks_{std::make_shared<Button>()}, final_{std::make_shared<Button>()},
+        previous_{std::make_shared<Button>("Previous")}, next_{std::make_shared<Button>("Next")};
+};
+
 class Editor;
 
 class EditorWindow final : public SzpontUI::Window {
@@ -852,10 +955,10 @@ public:
     Editor(EditorWindow &window, EditorTabs &tabs, unsigned long id)
         : Widget("Editor"), window_(window), tabs_(tabs), id_(id), io_(tabs.io_) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 new_, open_, pair_, versions_, reload_, save_, save_as_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, defaults_, default_wrap_, default_numbers_,
+                 new_, open_, pair_, versions_, reload_, save_, save_as_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_, default_wrap_, default_numbers_,
                  default_encoding_, default_ending_, autosave_, reset_defaults_, keep_, copy_, locate_, query_, previous_, next_,
                   case_, regex_, selection_, all_tabs_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
-                 compare_, format_, utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, recent_, text_, alternate_, review_, recents_, dialog_}) add_child(item);
+                 compare_, format_, utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, recent_, text_, alternate_, review_, recents_, cleanup_panel_, dialog_}) add_child(item);
         alternate_->set_visible(false);
         const auto &prefs = tabs_.preferences();
         auto blank = std::make_shared<Document>();
@@ -1073,6 +1176,18 @@ public:
         wrap_->on_click.connect([this]() { toggle_wrap(); focus_editor(); });
         numbers_->on_click.connect([this]() { toggle_numbers(); focus_editor(); });
         indent_->on_click.connect([this]() { preview_indent(); });
+        cleanup_->on_click.connect([this]() {
+            if (modal() || closing_ || saving_ || document_->preview) return;
+            cleanup_revision_ = revision_;
+            cleanup_generation_ = generation_;
+            cleanup_panel_->present(text_->view_state(), buffer_.text.size());
+        });
+        cleanup_panel_->refresh.connect([this]() {
+            if (!cleanup_current()) return finish_cleanup(false);
+            cleanup_panel_->preview(buffer_.cleanup(cleanup_panel_->view, cleanup_panel_->options));
+        });
+        cleanup_panel_->cancel->on_click.connect([this]() { finish_cleanup(false); });
+        cleanup_panel_->apply->on_click.connect([this]() { finish_cleanup(true); });
         previous_->on_click.connect([this]() { navigate(true); });
         next_->on_click.connect([this]() { navigate(false); });
         query_->on_return_pressed.connect([this](const std::string &) { navigate(false); });
@@ -1276,6 +1391,10 @@ public:
 
     void shortcut(KeyEvent &event) {
         const auto key = event.keysym();
+        if (cleanup_panel_->is_visible()) {
+            if (key == XK_Escape) { finish_cleanup(false); event.accept(); }
+            return;
+        }
         if (recents_->is_visible()) {
             if (key == XK_Escape) hide_recent();
             else if (!recents_->versions && !recents_->report && !recents_->choosing && key == XK_Delete) (event.modifiers().shift ? recents_->clear : recents_->forget)->on_click();
@@ -1353,9 +1472,9 @@ public:
         int pad = ui_px(12), gap = ThemeManager::instance().spacing();
         int row = ThemeManager::instance().control_height();
         int left = pad, top = pad;
-        for (auto &button : {new_, open_, recent_, pair_, versions_, reload_, save_, save_as_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, defaults_}) {
+        for (auto &button : {new_, open_, recent_, pair_, versions_, reload_, save_, save_as_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_}) {
             int w = button == recent_ || button == pair_ || button == mark_button_ || button == marks_button_ ? ui_px(142) :
-                    button == defaults_ || button == versions_ ? ui_px(114) :
+                    button == defaults_ || button == versions_ || button == cleanup_ ? ui_px(114) :
                     button == save_as_ || button == wrap_ || button == numbers_ || button == indent_ ? ui_px(90) : ui_px(62);
             if (left + w > width() - pad && left > pad) { left = pad; top += row + gap; }
             button->set_bounds({left, top, w, row});
@@ -1446,6 +1565,7 @@ public:
         text_->set_bounds({pad, y, width() - 2 * pad, std::max(0, status_rect_.y - y - gap)});
         review_->arrange({0, 0, width(), height()});
         recents_->arrange({0, 0, width(), height()});
+        cleanup_panel_->arrange({0, 0, width(), height()});
         dialog_->arrange({0, 0, width(), height()});
     }
 
@@ -1567,6 +1687,37 @@ private:
         else if (recovery_published_ && !saving_ && !closing_) retire_session();
     }
 
+    bool apply_layout(LayoutEdit edit) {
+        if (query_->is_visible()) show_search(false);
+        text_->set_match_index([ranges = std::move(edit.ranges)](const auto &, size_t, size_t, auto &hits) mutable {
+            hits = std::move(ranges);
+        });
+        bool applied = text_->apply_replacement(std::move(edit.replacement), true);
+        text_->set_search({}, match_case_);
+        return applied;
+    }
+
+    bool cleanup_current() {
+        auto current = text_->view_state();
+        return !closing_ && !saving_ && !document_->preview && cleanup_revision_ == revision_ &&
+            cleanup_generation_ == generation_ && current.anchor == cleanup_panel_->view.anchor &&
+            current.cursor == cleanup_panel_->view.cursor;
+    }
+
+    void finish_cleanup(bool apply) {
+        auto plan = std::exchange(cleanup_panel_->plan, CleanupPreview{});
+        window_.set_focus_scope(nullptr);
+        cleanup_panel_->set_visible(false);
+        focus_editor();
+        update();
+        if (!cleanup_current()) return status("Document or selection changed. Preview cleanup again.", true);
+        if (!apply || !plan.count() || !plan.error.empty()) return;
+        if (!apply_layout(std::move(plan.edit))) return status("Cannot apply cleanup. Buffer kept.", true);
+        autosave_paused_ = true;
+        cancel_autosave();
+        status("Cleanup: " + std::to_string(plan.count()) + " changes. Ctrl+Z to undo. Save manually.");
+    }
+
     void preview_indent() {
         if (modal() || closing_) return;
         auto view = text_->view_state();
@@ -1577,17 +1728,10 @@ private:
                 current.anchor != view.anchor || current.cursor != view.cursor)
                 return status("Document or selection changed. Preview indentation again.", true);
             if (!count) return status("No indentation changes needed.");
-            IndentEdit edit;
+            LayoutEdit edit;
             std::string error;
             if (!buffer_.reindent(view, tabs, edit, error)) return status(error, true);
-            if (query_->is_visible()) show_search(false);
-            text_->set_match_index([ranges = std::move(edit.ranges)](const std::string &, size_t, size_t,
-                                                                    std::vector<TextArea::Match> &hits) {
-                hits = ranges;
-            });
-            bool applied = text_->apply_replacement(std::move(edit.replacement), true);
-            text_->set_search({}, match_case_);
-            if (!applied) return status("Cannot apply indentation. Buffer kept.", true);
+            if (!apply_layout(std::move(edit))) return status("Cannot apply indentation. Buffer kept.", true);
             status("Changed indentation on " + std::to_string(count) + " line(s). Ctrl+Z to undo.");
         };
         dialog_->present(view.anchor == view.cursor ? "Indent: whole document" : "Indent: selected lines",
@@ -1624,7 +1768,8 @@ private:
     }
 
     bool modal() const {
-        return recents_->is_visible() || review_->is_visible() || dialog_->is_visible() || (picker_ && picker_->is_visible());
+        return cleanup_panel_->is_visible() || recents_->is_visible() || review_->is_visible() ||
+               dialog_->is_visible() || (picker_ && picker_->is_visible());
     }
 
     void show_versions(bool account = false) {
@@ -2276,7 +2421,7 @@ private:
             text_->set_search({}, match_case_);
         }
         if (preview != was_preview) {
-            for (auto &button : {versions_, indent_, utf8_, bom_, le_, be_, windows_, iso_, lf_, crlf_, cr_,
+            for (auto &button : {versions_, indent_, cleanup_, utf8_, bom_, le_, be_, windows_, iso_, lf_, crlf_, cr_,
                                  regex_, selection_, all_tabs_, replace_, replace_all_}) button->set_enabled(!preview);
             replacement_->set_enabled(!preview);
             pair_->set_text(preview ? "Edit copy (Ctrl+E)" : "Compare (Shift+F7)");
@@ -2991,6 +3136,9 @@ private:
     std::shared_ptr<Button> wrap_{std::make_shared<Button>("Wrap (F6)")};
     std::shared_ptr<Button> numbers_{std::make_shared<Button>("Lines (F8)")};
     std::shared_ptr<Button> indent_{std::make_shared<Button>("Indent…")};
+    std::shared_ptr<Button> cleanup_{std::make_shared<Button>("Cleanup…")};
+    std::shared_ptr<CleanupPanel> cleanup_panel_{std::make_shared<CleanupPanel>()};
+    unsigned long cleanup_revision_{}, cleanup_generation_{};
     std::shared_ptr<Button> defaults_{std::make_shared<Button>("Defaults")};
     std::shared_ptr<Button> default_wrap_{std::make_shared<Button>()};
     std::shared_ptr<Button> default_numbers_{std::make_shared<Button>()};
