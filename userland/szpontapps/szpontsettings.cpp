@@ -2869,6 +2869,7 @@ private:
     std::array<std::shared_ptr<Switch>, SettingsPresets::Count> sections_;
     std::shared_ptr<Button> stage_preset_, rename_preset_, delete_preset_;
     FileSnapshot preset_file_;
+    file_version_t preset_generation_{};
     std::string compared_draft_;
 
     SettingsPresets::Draft current_preset() const {
@@ -2916,12 +2917,11 @@ private:
         differences_->set_entries(std::move(rows));
     }
 
-    void select_preset() {
+    void select_preset(const SettingsPresets::Store *store) {
         std::string name = selected_preset();
         preset_name_->set_text(name);
-        SettingsPresets::Store store;
         preset_file_ = {};
-        bool ready = !name.empty() && store.open(false) && store.read(name, preset_file_);
+        bool ready = !name.empty() && store && store->current(preset_generation_) && store->read(name, preset_file_);
         if (!ready) preset_file_ = {};
         rename_preset_->set_enabled(ready);
         delete_preset_->set_enabled(ready);
@@ -2932,9 +2932,10 @@ private:
     void reload_presets(std::string name) {
         SettingsPresets::Store store;
         preset_names_.clear();
-        bool ok = store.open(true) && store.list(preset_names_);
-        // Keep the bounded prefix accessible for deletion even if another
-        // writer exceeded the limit or enumeration was interrupted.
+        // Keep deletion available if a legacy directory exceeds the cap.
+        bool ok = store.open(true) && store.list(preset_names_, true);
+        if (!ok) preset_names_.clear();
+        preset_generation_ = ok ? store.generation : file_version_t{};
         std::vector<ListEntry> rows;
         int index = preset_names_.empty() ? -1 : 0;
         for (const auto &item : preset_names_) {
@@ -2943,8 +2944,19 @@ private:
         }
         preset_list_->set_entries(std::move(rows));
         preset_list_->set_selected(index, false);
-        select_preset();
-        if (!ok) set_status(tr(SettingsPresets::io_error), true);
+        select_preset(ok ? &store : nullptr);
+        if (!ok) set_status(tr("Presets busy or recovery incomplete. Refresh to retry."), true);
+    }
+
+    void finish_preset(SettingsPresets::Result result, const std::string &name) {
+        using SettingsPresets::Result;
+        if (result == Result::Rejected) return set_status(tr(SettingsPresets::io_error), true);
+        if (result == Result::Committed) set_status(tr(name.empty() ? "Preset deleted." : "Preset saved."));
+        reload_presets(name);
+        if (result == Result::Published)
+            set_status(tr("Preset change published. Sync failed. Refresh to verify."), true);
+        if (result == Result::Pending)
+            set_status(tr("Preset change recorded. Refresh to finish recovery."), true);
     }
 
     void save_preset(bool rename) {
@@ -2952,27 +2964,36 @@ private:
         if (!SettingsPresets::valid_name(name)) return set_status(tr("Enter a valid preset name (1–64 bytes)."), true);
         if (std::find(preset_names_.begin(), preset_names_.end(), name) != preset_names_.end())
             return set_status(tr("Preset name already in use."), true);
-        SettingsPresets::Store store;
-        if (!store.open(true)) return set_status(tr(SettingsPresets::io_error), true);
-        if (rename) {
-            if (!store.move(preset_file_, name, false)) return set_status(tr(SettingsPresets::io_error), true);
-        } else {
-            if (preset_names_.size() >= 256) return set_status(tr("Preset limit reached."), true);
-            auto bytes = current_preset().encode();
-            SettingsPresets::Draft check;
-            if (auto error = decode_preset(bytes, check)) return set_status(tr(error), true);
-            if (wallpaper_edited_ && !wall_preview_->valid()) return set_status(tr("Invalid or changed image"), true);
-            if (!store.create(name, bytes)) return set_status(tr(SettingsPresets::io_error), true);
+        SettingsPresets::Result result;
+        {
+            SettingsPresets::Store store;
+            if (!store.open(true)) return set_status(tr("Presets busy or recovery incomplete. Refresh to retry."), true);
+            if (!store.current(preset_generation_)) return set_status(tr(SettingsPresets::io_error), true);
+            if (rename) {
+                result = store.move(preset_file_, name, false, preset_generation_);
+            } else {
+                if (preset_names_.size() >= 256) return set_status(tr("Preset limit reached."), true);
+                auto bytes = current_preset().encode();
+                SettingsPresets::Draft check;
+                if (auto error = decode_preset(bytes, check)) return set_status(tr(error), true);
+                if (wallpaper_edited_ && !wall_preview_->valid()) return set_status(tr("Invalid or changed image"), true);
+                if (check.look.wallpaper.find(wallpaper_directory() + "/import-") == 0 &&
+                    access(check.look.wallpaper.c_str(), R_OK)) return set_status(tr("Invalid or changed image"), true);
+                result = store.create(name, bytes, preset_generation_);
+            }
         }
-        set_status(tr("Preset saved."));
-        reload_presets(name);
+        finish_preset(result, name);
     }
 
     void load_preset() {
         using namespace SettingsPresets;
-        Store store;
-        if (!store.open(false) || store.path(selected_preset()) != preset_file_.path ||
-            !preset_file_.matches(preset_file_.base) || compared_draft_ != current_preset().encode()) {
+        bool unchanged;
+        {
+            Store store;
+            unchanged = store.open(false) && store.current(preset_generation_) &&
+                        store.path(selected_preset()) == preset_file_.path && preset_file_.matches(preset_file_.base);
+        }
+        if (!unchanged || compared_draft_ != current_preset().encode()) {
             reload_presets(selected_preset());
             return set_status(tr("Preview changed. Review the differences again."), true);
         }
@@ -3021,14 +3042,21 @@ private:
         create->on_click.connect([this] { save_preset(false); });
         rename_preset_->on_click.connect([this] { save_preset(true); });
         delete_preset_->on_click.connect([this] {
-            mode_dialog_->present(tr("Delete preset?"), selected_preset(), tr("Delete"), [this, file = preset_file_] {
-                SettingsPresets::Store store;
-                if (!store.open(false) || !store.move(file, {}, true)) return set_status(tr(SettingsPresets::io_error), true);
-                set_status(tr("Preset deleted."));
-                reload_presets({});
+            mode_dialog_->present(tr("Delete preset?"), selected_preset(), tr("Delete"),
+                                  [this, file = preset_file_, generation = preset_generation_] {
+                SettingsPresets::Result result;
+                {
+                    SettingsPresets::Store store;
+                    if (!store.open(false)) return set_status(tr("Presets busy or recovery incomplete. Refresh to retry."), true);
+                    result = store.move(file, {}, true, generation);
+                }
+                finish_preset(result, {});
             });
         });
-        preset_list_->on_selected.connect([this](int) { select_preset(); });
+        preset_list_->on_selected.connect([this](int) {
+            SettingsPresets::Store store;
+            select_preset(store.open(false) ? &store : nullptr);
+        });
         files->add_full_widget(dir_actions({create, rename_preset_, delete_preset_}), 38);
         page->add_card(files);
         auto compare = std::make_shared<SectionCard>("Sections to load", "Current draft → preset. Apply saves all pending changes.");
@@ -3922,7 +3950,9 @@ private:
                     if (ref->empty() || *ref == "auto") continue;
                     if (!stat(ref->c_str(), &other) && other.st_dev == st.st_dev && other.st_ino == st.st_ino) return false;
                 }
-                return !szpont_publish_file(path.c_str(), nullptr, 0, &v, nullptr);
+                SettingsPresets::Store presets;
+                return presets.open(true) && !presets.retains(path, st) &&
+                       !szpont_publish_file(path.c_str(), nullptr, 0, &v, nullptr);
             };
             if (imported.filesystem) {
                 const auto &path = draft.wallpaper->destination;
@@ -3933,7 +3963,7 @@ private:
                     if (replace_text(path + ".owner", receipt(path, imported), 0600, {}, token)) settings_sync(path.c_str());
                 }
             }
-            if (!retire || SettingsPresets::Store::retains(old)) return;
+            if (!retire) return;
             FileSnapshot proof;
             file_version_t version{};
             if (szpont_lversion(old.c_str(), &version) || !proof.capture(old + ".owner", 1024) ||
