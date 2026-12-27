@@ -10,6 +10,10 @@ namespace SzpontView {
 
 struct PngSize {
     int width{}, height{};
+    bool operator==(const PngSize &other) const { return width == other.width && height == other.height; }
+    PngSize oriented(int rotation) const {
+        return rotation == 90 || rotation == 270 ? PngSize{height, width} : *this;
+    }
     static constexpr int max_side = 16384;
     bool valid() const {
         return width > 0 && height > 0 && width <= max_side && height <= max_side &&
@@ -23,7 +27,7 @@ struct ImagePixels {
     std::unique_ptr<unsigned char[]> rgba;
 
     PngSize oriented_size(int rotation) const {
-        return rotation == 90 || rotation == 270 ? PngSize{height, width} : PngSize{width, height};
+        return PngSize{width, height}.oriented(rotation);
     }
 
     const unsigned char *pixel(int x, int y, int rotation) const {
@@ -36,6 +40,10 @@ struct ImagePixels {
         return rgba.get() + 4 * (sy * width + sx);
     }
 };
+
+// Resample normalized straight RGBA, before the lossless manual rotation.
+int resample(const ImagePixels &source, PngSize size, bool nearest, ImagePixels &result,
+             const std::atomic<uint64_t> &revision, uint64_t ticket);
 
 // Returns zero or an errno value. The caller owns the private staging fd.
 int encode_png(int fd, const ImagePixels &image, int rotation, PngSize size, const std::atomic<bool> &cancelled,

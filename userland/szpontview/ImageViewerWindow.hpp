@@ -57,6 +57,11 @@ private:
     bool missing_{false};
 
     enum class OpenMode { Exact, Paths, Selection, Next, Previous };
+    struct Resize {
+        PngSize size; // EXIF-normalized axes; manual rotation is applied afterwards.
+        bool nearest{};
+        bool operator==(const Resize &other) const { return size == other.size && nearest == other.nearest; }
+    };
     struct Document {
         std::string path;
         unsigned long clipboard_owner{};
@@ -72,6 +77,10 @@ private:
         bool require_version{};
         bool matches_path() const;
         ImagePixels original;
+        Resize applied, saved;
+        int saved_rotation{};
+        std::shared_ptr<const ImagePixels> resized;
+        const ImagePixels &pixels() const { return resized ? *resized : original; }
     };
     struct View {
         bool fit{true};
@@ -127,7 +136,13 @@ private:
 
     std::vector<std::shared_ptr<SzpontUI::Button>> controls_;
     std::shared_ptr<SzpontUI::FilePicker> picker_;
-    std::shared_ptr<SzpontUI::Window> export_options_;
+    std::shared_ptr<SzpontUI::Window> resize_options_;
+    Resize requested_;
+    bool previewing_{};
+    bool transforming() const;
+    void cancel_transform();
+    void choose_resize();
+    void update_title();
     std::shared_ptr<SzpontUI::DialogPanel> confirm_;
     std::string notice_;
     std::string status_;
@@ -148,7 +163,8 @@ private:
     bool open_image(const std::string &path);
     bool start_open(const std::string &path, std::shared_ptr<const Collection> collection,
                     size_t position, OpenMode mode = OpenMode::Exact, size_t remaining = 0,
-                    unsigned long owner = 0, std::string png = {}, const Snapshot *required = nullptr);
+                    unsigned long owner = 0, std::string png = {}, const Snapshot *required = nullptr,
+                    bool approved = false);
     void navigate(bool forward);
     void resolve_conflict(const Document &doc);
     void request_index();

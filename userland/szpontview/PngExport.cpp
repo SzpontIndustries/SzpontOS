@@ -105,13 +105,43 @@ void interpolate(unsigned char *out, const ImagePixels &image, int rotation, con
     for (int c = 0; c < 3; ++c) out[c] = alpha ? (rgb[c] + alpha / 2) / alpha : 0;
 }
 
+} // namespace
+
+int resample(const ImagePixels &source, PngSize size, bool nearest, ImagePixels &result,
+             const std::atomic<uint64_t> &revision, uint64_t ticket) {
+    if (!source.rgba || !source.oriented_size(0).valid() || !size.valid()) return EINVAL;
+    if (revision.load() != ticket) return ECANCELED;
+    // valid() bounds the entire destination to 64 MiB. No intermediate bitmap.
+    const int w = size.width, h = size.height;
+    std::unique_ptr<unsigned char[]> pixels(new (std::nothrow) unsigned char[size_t(w) * h * 4]);
+    if (!pixels) return ENOMEM;
+    for (int y = 0; y < h; ++y) {
+        if (revision.load() != ticket) return ECANCELED;
+        auto *row = pixels.get() + size_t(y) * w * 4;
+        if (nearest) {
+            int sy = (2LL * y + 1) * source.height / (2 * h);
+            for (int x = 0; x < w; ++x) {
+                int sx = (2LL * x + 1) * source.width / (2 * w);
+                memcpy(row + 4 * x, source.pixel(sx, sy, 0), 4);
+            }
+        } else {
+            const Axis vertical(y, source.height, h);
+            for (int x = 0; x < w; ++x)
+                interpolate(row + 4 * x, source, 0, Axis(x, source.width, w), vertical);
+        }
+    }
+    result = {w, h, std::move(pixels)};
+    return 0;
+}
+
+namespace {
 int write_png(Writer &writer, const ImagePixels &image, int rotation, PngSize size) {
     const auto source = image.oriented_size(rotation);
     if (!image.rgba || !source.valid() || !size.valid() || rotation < 0 || rotation > 270 || rotation % 90)
         return EINVAL;
     if (writer.cancelled.load()) return ECANCELED;
     const int w = size.width, h = size.height;
-    const bool original = w == source.width && h == source.height;
+    if (!(size == source)) return EINVAL; // Never silently rescale the approved preview.
     // One scanline and one IDAT block in addition to zlib's fixed workspace.
     std::unique_ptr<unsigned char[]> row(new (std::nothrow) unsigned char[1 + w * 4]);
     if (!row) return ENOMEM;
@@ -132,13 +162,7 @@ int write_png(Writer &writer, const ImagePixels &image, int rotation, PngSize si
     for (int y = 0; y < h; ++y) {
         if (writer.cancelled.load()) return ECANCELED;
         row[0] = 0; // no PNG filter
-        if (original) {
-            for (int x = 0; x < w; ++x) memcpy(row.get() + 1 + 4 * x, image.pixel(x, y, rotation), 4);
-        } else {
-            const Axis vertical(y, source.height, h);
-            for (int x = 0; x < w; ++x)
-                interpolate(row.get() + 1 + 4 * x, image, rotation, Axis(x, source.width, w), vertical);
-        }
+        for (int x = 0; x < w; ++x) memcpy(row.get() + 1 + 4 * x, image.pixel(x, y, rotation), 4);
         stream.next_in = row.get();
         stream.avail_in = 1 + 4 * w;
         const bool last = y == h - 1;

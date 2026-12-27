@@ -140,7 +140,7 @@ struct ImageViewerWindow::Export {
     FilePicker::SaveTarget target;
     Snapshot displayed;
     const char *conflict{};
-    bool confirmed{};
+    bool confirmed{}, detached{};
     uint64_t generation{};
     int rotation{}, error{};
     PngSize size;
@@ -169,6 +169,8 @@ struct ImageViewerWindow::Worker {
         std::shared_ptr<Document> document;
         uint64_t generation{}, revision{};
         View view;
+        Resize resize;
+        std::shared_ptr<const ImagePixels> resized;
         Rect canvas;
         int margin{};
         BitmapSurface surface;
@@ -182,6 +184,8 @@ struct ImageViewerWindow::Worker {
     pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
     std::atomic<uint64_t> generation{0}, revision{0};
     std::unique_ptr<Job> pending, ready;
+    // UI thread only: retain the provisional frame until Apply or Cancel.
+    std::unique_ptr<Job> preview;
     std::shared_ptr<Export> pending_export, ready_export;
     std::unique_ptr<Index> pending_index, ready_index;
     std::set<std::string> retired;
@@ -282,6 +286,7 @@ struct ImageViewerWindow::Worker {
     void stop() {
         pthread_mutex_lock(&mutex);
         stopping = true;
+        ++revision;
         ++generation;
         ++index_generation;
         pending.reset();
@@ -316,13 +321,19 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     button("Fit", [this]() { zoom_fit(); });
     button("100%", [this]() { zoom_actual(); });
     button("Rotate", [this]() { rotate_90(); });
+    button("Resize", [this]() { choose_resize(); });
     button("Save PNG copy", [this]() { if (exporting_) cancel_export(); else choose_export(); });
     confirm_ = std::make_shared<DialogPanel>();
     add_child(confirm_);
     refresh_style();
     set_close_guard([this] {
         if (confirm_->is_visible() || (picker_ && picker_->is_visible()) ||
-            (export_options_ && export_options_->is_visible())) return false;
+            (resize_options_ && resize_options_->is_visible())) return false;
+        if (transforming()) {
+            confirm_->present("Transformation in progress", "Cancel the transformation and close?",
+                              "Cancel edit", [this] { cancel_transform(); close(); });
+            return false;
+        }
         if (exporting_) {
             if (!exporting_->cancelled) exporting_->proceed = [this] { close(); };
             return false;
@@ -372,7 +383,8 @@ void ImageViewerWindow::stop_worker() {
 }
 
 void ImageViewerWindow::choose_file() {
-    if (confirm_->is_visible() || exporting_ || worker_->stopping) return;
+    if (confirm_->is_visible() || exporting_ || worker_->stopping || transforming() ||
+        (resize_options_ && resize_options_->is_visible())) return;
     cancel_paste();
     cancel_open();
     if (picker_ && picker_->is_visible()) picker_->close();
@@ -399,22 +411,25 @@ void ImageViewerWindow::cancel_export() {
 }
 
 namespace {
-class PngOptions final : public Window {
+class ResizeOptions final : public Window {
     const PngSize source_;
     PngSize result_{};
     bool width_last_{true};
+    std::function<void(PngSize, bool, bool)> change_;
     std::shared_ptr<TextBox> width_box_ = std::make_shared<TextBox>();
     std::shared_ptr<TextBox> height_box_ = std::make_shared<TextBox>();
-    std::shared_ptr<CheckBox> lock_ = std::make_shared<CheckBox>("Lock aspect ratio", true);
+    std::shared_ptr<TextBox> scale_ = std::make_shared<TextBox>();
+    std::shared_ptr<CheckBox> lock_ = std::make_shared<CheckBox>("Lock original aspect ratio", true);
+    std::shared_ptr<CheckBox> nearest_ = std::make_shared<CheckBox>("Pixel art (nearest) — off: photo (bilinear)");
     std::shared_ptr<Label> preview_ = std::make_shared<Label>();
-    std::shared_ptr<Button> next_ = std::make_shared<Button>("Save as…");
+    std::shared_ptr<Button> next_ = std::make_shared<Button>("Apply");
 
-    static int dimension(const std::string &text) {
+    static int dimension(const std::string &text, int limit = PngSize::max_side) {
         int n = 0;
         for (char c : text) {
             if (c < '0' || c > '9') return 0;
             n = n * 10 + (c - '0');
-            if (n > PngSize::max_side) return 0;
+            if (n > limit) return 0;
         }
         return n;
     }
@@ -430,16 +445,30 @@ class PngOptions final : public Window {
             linked = value ? std::max<int64_t>(1, (int64_t(value) * other + base / 2) / base) : 0;
             (from_width ? height_box_ : width_box_)->set_text(linked ? std::to_string(linked) : "");
         }
+        const int percent = result_.valid() ? (100 * result_.width + source_.width / 2) / source_.width : 0;
+        scale_->set_text(result_.valid() && percent && scaled(percent) == result_ ? std::to_string(percent) : "");
+        validate();
+    }
+
+    void validate() {
         next_->set_enabled(result_.valid());
-        preview_->set_text(result_.valid() ? "PNG: " + std::to_string(result_.width) + " × " +
+        preview_->set_text(result_.valid() ? "Document: " + std::to_string(result_.width) + " × " +
                            std::to_string(result_.height) + " px" : "Use 1–16384 px per side, up to 16,777,216 pixels");
+        if (change_) change_(result_, nearest_->is_checked(), false);
         update();
     }
 
-    void reset() {
-        width_box_->set_text(std::to_string(source_.width));
-        height_box_->set_text(std::to_string(source_.height));
-        refresh(true);
+    PngSize scaled(int percent) const {
+        if (!percent) return {};
+        auto side = [percent](int n) { return std::max(1, int((int64_t(n) * percent + 50) / 100)); };
+        return {side(source_.width), side(source_.height)};
+    }
+
+    void set_size(PngSize size) {
+        result_ = size;
+        width_box_->set_text(size.width ? std::to_string(size.width) : "");
+        height_box_->set_text(size.height ? std::to_string(size.height) : "");
+        validate();
     }
 
     void on_key_down(KeyEvent &event) override {
@@ -447,58 +476,96 @@ class PngOptions final : public Window {
     }
 
 public:
-    PngOptions(PngSize source, std::function<void(PngSize)> accept)
-        : Window({ui_px(440), ui_px(220)}, "Save PNG copy"), source_(source) {
+    ResizeOptions(PngSize source, PngSize initial, bool nearest, std::function<void(PngSize, bool, bool)> change)
+        : Window({ui_px(440), ui_px(300)}, "Resize image"), source_(source) {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int w) {
             add_child(widget);
             widget->set_bounds({ui_px(x), ui_px(y), ui_px(w), ui_px(32)});
         };
-        place(std::make_shared<Label>("Width (px)"), 16, 6, 196);
-        place(std::make_shared<Label>("Height (px)"), 228, 6, 196);
-        place(width_box_, 16, 40, 196);
-        place(height_box_, 228, 40, 196);
+        place(std::make_shared<Label>("Width (px)"), 16, 6, 128);
+        place(std::make_shared<Label>("Height (px)"), 156, 6, 128);
+        place(std::make_shared<Label>("Original (%)"), 296, 6, 128);
+        place(width_box_, 16, 40, 128);
+        place(height_box_, 156, 40, 128);
+        place(scale_, 296, 40, 128);
         place(lock_, 16, 80, 408);
-        place(preview_, 16, 120, 408);
+        place(nearest_, 16, 120, 408);
+        place(preview_, 16, 166, 408);
+        place(std::make_shared<Label>("Live preview in the main window"), 16, 198, 408);
+        nearest_->set_checked(nearest);
+        const int linked_height = (initial.width * source.height + source.width / 2) / source.width;
+        lock_->set_checked(initial.height == std::max(1, linked_height));
         auto original = std::make_shared<Button>("Original size");
         auto cancel = std::make_shared<Button>("Cancel");
-        place(original, 16, 170, 140);
-        place(cancel, 192, 170, 100);
-        place(next_, 304, 170, 120);
+        place(original, 16, 244, 140);
+        place(cancel, 192, 244, 100);
+        place(next_, 304, 244, 120);
         next_->set_accent(true);
         width_box_->on_text_changed.connect([this](const auto &) { refresh(true); });
         height_box_->on_text_changed.connect([this](const auto &) { refresh(false); });
         lock_->on_toggled.connect([this](bool) { refresh(width_last_); });
-        original->on_click.connect([this] { reset(); });
-        cancel->on_click.connect([this] { close(); });
-        next_->on_click.connect([this, accept = std::move(accept)] {
-            if (!result_.valid()) return;
-            close();
-            accept(result_);
+        nearest_->on_toggled.connect([this](bool) { validate(); });
+        scale_->on_text_changed.connect([this](const auto &text) {
+            set_size(scaled(dimension(text, 100 * PngSize::max_side)));
         });
-        reset();
+        original->on_click.connect([this] { set_size(source_); scale_->set_text("100"); });
+        cancel->on_click.connect([this] { close(); });
+        next_->on_click.connect([this] {
+            if (!result_.valid()) return;
+            change_(result_, nearest_->is_checked(), true);
+            close();
+        });
+        set_size(initial);
+        refresh(true);
+        change_ = std::move(change);
         set_focused_widget(width_box_.get());
     }
 };
 } // namespace
 
-void ImageViewerWindow::choose_export(std::function<void()> proceed) try {
-    if (export_options_ && export_options_->is_visible()) return;
+void ImageViewerWindow::choose_resize() try {
+    if (resize_options_ && resize_options_->is_visible()) return;
     if (exporting_ || (picker_ && picker_->is_visible())) return;
     if (!current_ || loading_ || pasting_ || worker_->stopping || confirm_->is_visible()) return;
-    export_options_ = std::make_shared<PngOptions>(current_->original.oriented_size(view_.rotation),
-        [this, ticket = worker_->generation.load(), rotation = view_.rotation,
-         proceed = std::move(proceed)](PngSize size) mutable {
+    const auto initial = requested_;
+    if (transforming()) cancel_transform();
+    resize_options_ = std::make_shared<ResizeOptions>(current_->original.oriented_size(view_.rotation),
+        initial.size.oriented(view_.rotation), initial.nearest,
+        [this, ticket = worker_->generation.load(), rotation = view_.rotation](PngSize size, bool nearest, bool apply) {
             if (worker_->stopping || exporting_ || confirm_->is_visible() || (picker_ && picker_->is_visible())) return;
             if (ticket != worker_->generation || loading_ || pasting_ || rotation != view_.rotation) {
-                fail(current_file_, "Image changed; choose the PNG size again");
+                fail(current_file_, "Image changed; choose the size again");
                 return;
             }
-            choose_destination(size, std::move(proceed));
+            previewing_ = !apply && size.valid();
+            requested_ = size.valid() ? Resize{size.oriented(rotation), nearest} : current_->applied;
+            if (requested_.size == current_->original.oriented_size(0)) requested_.nearest = false;
+            notice_.clear();
+            status_.clear();
+            if (apply) view_.pan_x = view_.pan_y = 0;
+            request_render();
+            worker_->preview.reset();
+            update();
         });
-    export_options_->show();
+    resize_options_->on_close.connect([this] {
+        if (!previewing_) return;
+        previewing_ = false;
+        worker_->preview.reset();
+        requested_ = current_->applied;
+        request_render();
+        update();
+    });
+    resize_options_->show();
 } catch (const std::bad_alloc &) {
-    fail(current_file_, "Not enough memory for PNG export");
+    fail(current_file_, "Not enough memory to resize image");
+}
+
+void ImageViewerWindow::choose_export(std::function<void()> proceed) {
+    if (!current_ || loading_ || pasting_ || exporting_ || transforming() || worker_->stopping ||
+        confirm_->is_visible() || (picker_ && picker_->is_visible()) ||
+        (resize_options_ && resize_options_->is_visible())) return;
+    choose_destination(current_->pixels().oriented_size(painted_.rotation), std::move(proceed));
 }
 
 void ImageViewerWindow::choose_destination(PngSize size, std::function<void()> proceed) try {
@@ -520,7 +587,8 @@ void ImageViewerWindow::choose_destination(PngSize size, std::function<void()> p
 void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uint64_t generation, int rotation,
                                        PngSize size, std::function<void()> proceed) try {
     if (worker_->stopping || exporting_) return;
-    if (generation != worker_->generation || loading_ || view_.rotation != rotation) {
+    if (generation != worker_->generation || loading_ || transforming() || view_.rotation != rotation ||
+        !(size == current_->pixels().oriented_size(rotation))) {
         fail(target.path, "Image changed; choose the destination again");
         return;
     }
@@ -532,6 +600,21 @@ void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uin
     job->generation = generation;
     job->rotation = rotation;
     job->document = current_;
+    if (!current_->clipboard_owner && !current_->matches_path()) {
+        // Recovery is create-only. Never allow a replacement of the new source
+        // or an existing destination when the original identity was lost.
+        if (target.version || target.path == current_file_) {
+            export_failed(*job, "Source changed; choose a new file name");
+            return;
+        }
+        confirm_->present("Source changed", "Save the displayed image to a new PNG file?", "Save copy", [this, job] {
+            if (worker_->stopping || exporting_ || loading_ || transforming() ||
+                job->generation != worker_->generation || job->document != current_) return;
+            job->detached = true;
+            submit_export(job);
+        });
+        return;
+    }
     submit_export(job);
 } catch (const std::bad_alloc &) {
     fail(target.path, "Not enough memory for PNG export");
@@ -550,7 +633,8 @@ void ImageViewerWindow::submit_export(const std::shared_ptr<Export> &job) {
 }
 
 void ImageViewerWindow::copy_image(std::function<void()> proceed) try {
-    if (!current_ || loading_ || exporting_ || pasting_ || worker_->stopping) return;
+    if (!current_ || loading_ || exporting_ || pasting_ || transforming() || worker_->stopping ||
+        (resize_options_ && resize_options_->is_visible())) return;
     auto job = std::make_shared<Export>();
     job->clipboard = true;
     job->proceed = std::move(proceed);
@@ -592,7 +676,7 @@ void ImageViewerWindow::paste_image() try {
 
 void ImageViewerWindow::confirm_discard(std::function<void()> proceed) {
     auto save = [this, proceed]() mutable { choose_export(std::move(proceed)); };
-    confirm_->present("Discard pasted image?", "This clipboard image has not been saved.",
+    confirm_->present("Discard unsaved changes?", "Save the current image as a PNG copy before continuing?",
                       "Discard", std::move(proceed), "Save PNG", std::move(save));
 }
 
@@ -610,7 +694,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
     auto cancelled = [&] { return job.cancelled.load() || job.generation != generation.load(); };
     if (cancelled()) return ECANCELED;
     if (job.clipboard)
-        return encode_png(job.png, X11Backend::clipboard_limit, job.document->original, job.rotation, job.cancelled);
+        return encode_png(job.png, X11Backend::clipboard_limit, job.document->pixels(), job.rotation, job.cancelled);
     if (!job.size.valid()) return EINVAL;
     const auto &path = job.target.path;
     auto slash = path.rfind('/');
@@ -649,7 +733,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
     }
     if (out < 0) return errno;
     file_version_t staged{};
-    int error = encode_png(out, job.document->original, job.rotation, job.size, job.cancelled, staged);
+    int error = encode_png(out, job.document->pixels(), job.rotation, job.size, job.cancelled, staged);
     if (error) fversion(out, &staged);
     if (::close(out) && !error) error = errno;
 
@@ -663,7 +747,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
             if (!remove) {
                 Snapshot source;
                 if (cancelled()) return ECANCELED;
-                if (!job.document->clipboard_owner &&
+                if (!job.document->clipboard_owner && !job.detached &&
                     (!source.lookup(job.document->path) || !source.matches(job.document->expected))) return EAGAIN;
                 pthread_mutex_lock(&mutex);
                 if (cancelled() || stopping) {
@@ -1047,7 +1131,17 @@ void ImageViewerWindow::Worker::render(Job &job) {
     if (!job.document->original.rgba &&
         !(job.document->mode == OpenMode::Exact ? decode(job) : decode_collection(job))) return;
     if (stale(job)) return;
-    const auto &source = job.document->original;
+    const auto &original = job.document->original;
+    if (job.resize.size.valid() && !job.resized && !(job.resize.size == original.oriented_size(0))) {
+        auto pixels = std::make_shared<ImagePixels>();
+        int error = resample(original, job.resize.size, job.resize.nearest, *pixels, revision, job.revision);
+        if (error) {
+            job.error = error == ENOMEM ? "Not enough memory to resize image" : "Cannot resize image";
+            return;
+        }
+        job.resized = std::move(pixels);
+    }
+    const auto &source = job.resized ? *job.resized : original;
     auto canvas = job.canvas;
     auto &zoom = job.view.zoom;
     const int rotation = job.view.rotation;
@@ -1127,16 +1221,9 @@ bool ImageViewerWindow::open_files(const std::vector<std::string> &paths) try {
 }
 
 bool ImageViewerWindow::open_selection(std::shared_ptr<const Collection> files, OpenMode mode) {
-    if (files->empty() || exporting_ || confirm_->is_visible()) return false;
-    auto open = [this, files, mode, ticket = worker_->generation.load()] {
-        if (worker_->stopping || ticket != worker_->generation) return false;
-        if (files->size() == 1) return start_open(files->front().path, files, 0);
-        return start_open(files->front().path, files, 0, mode, files->size());
-    };
-    if (!unsaved_) return open();
-    if (loading_ || pasting_) return false;
-    confirm_discard(open);
-    return true;
+    if (files->empty()) return false;
+    if (files->size() == 1) return start_open(files->front().path, files, 0);
+    return start_open(files->front().path, files, 0, mode, files->size());
 }
 
 void ImageViewerWindow::cancel_open() {
@@ -1162,11 +1249,22 @@ bool ImageViewerWindow::open_image(const std::string &input) {
 
 bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<const Collection> collection,
                                    size_t position, OpenMode mode, size_t remaining,
-                                   unsigned long owner, std::string png, const Snapshot *required) try {
+                                   unsigned long owner, std::string png, const Snapshot *required, bool approved) try {
     if (!worker_ || !worker_->started || worker_->stopping) return fail(input, "Image worker unavailable");
     if (!owner && mode != OpenMode::Paths && (input.empty() || input.find('\0') != std::string::npos))
         return fail(input, "Invalid path");
-    if (exporting_ || confirm_->is_visible()) return false;
+    if (exporting_ || confirm_->is_visible() || transforming() ||
+        (resize_options_ && resize_options_->is_visible())) return false;
+    // All file opens (arrows, thumbnails, reloads, drops and picker) pass here.
+    // Keep the dirty state until a replacement actually reaches the canvas.
+    if (unsaved_ && !owner && !approved && !loading_) {
+        confirm_discard([this, input, collection, position, mode, remaining, pinned = required != nullptr,
+                         snapshot = required ? *required : Snapshot{}, ticket = worker_->generation.load()] {
+            if (ticket == worker_->generation)
+                start_open(input, collection, position, mode, remaining, 0, {}, pinned ? &snapshot : nullptr, true);
+        });
+        return true;
+    }
     cancel_paste();
     notice_.clear();
     ++worker_->generation;
@@ -1190,6 +1288,7 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
     doc->mode = mode;
     doc->remaining = remaining;
     if (owner || mode == OpenMode::Paths || mode == OpenMode::Selection || doc->path != current_file_) view_ = {};
+    view_.rotation = 0;
     loading_ = std::move(doc);
     status_.clear();
     update();
@@ -1208,7 +1307,13 @@ bool ImageViewerWindow::request_render() try {
     job->generation = worker.generation.load();
     job->revision = revision;
     job->document = loading_ ? loading_ : current_;
+    if (!loading_) {
+        job->resize = requested_;
+        if (requested_ == current_->applied) job->resized = current_->resized;
+        else if (worker.preview && worker.preview->resize == requested_) job->resized = worker.preview->resized;
+    }
     job->view = view_;
+    if (previewing_) job->view.pan_x = job->view.pan_y = 0;
     job->canvas = canvas_rect_;
     job->margin = ui_px(32);
     pthread_mutex_lock(&worker.mutex);
@@ -1220,6 +1325,7 @@ bool ImageViewerWindow::request_render() try {
 } catch (const std::bad_alloc &) {
     loading_.reset();
     view_ = painted_;
+    if (current_) requested_ = current_->applied;
     return fail(current_file_, "Not enough memory for preview");
 }
 
@@ -1255,10 +1361,10 @@ void ImageViewerWindow::receive_render() try {
             } else if (output->published) {
                 if (output->error) export_failed(*output, "PNG published but folder sync failed");
                 else {
-                    if (unsaved_) {
-                        unsaved_ = false;
-                        set_title("SzpontView - Clipboard");
-                    }
+                    current_->saved = current_->applied;
+                    current_->saved_rotation = output->rotation;
+                    unsaved_ = false;
+                    update_title();
                     notice_ = "Saved PNG copy: " + filename_only(output->target.path);
                     succeeded = true;
                 }
@@ -1307,7 +1413,8 @@ void ImageViewerWindow::receive_render() try {
             if (!index->renamed.empty() && index->renamed != current_file_ &&
                 displayed_.same_object(index->target)) {
                 Snapshot named;
-                if (loading_ || exporting_ || confirm_->is_visible()) deferred_sync_ = true;
+                if (loading_ || exporting_ || confirm_->is_visible() || unsaved_ || transforming() ||
+                    (resize_options_ && resize_options_->is_visible())) deferred_sync_ = true;
                 else if (!named.lookup(current_file_) && errno == ENOENT &&
                     named.lookup(index->renamed) && named.same_object(displayed_)) {
                     current_file_ = index->renamed;
@@ -1330,6 +1437,11 @@ void ImageViewerWindow::receive_render() try {
         return;
     }
 
+    if (previewing_ && !job->error) {
+        worker.preview = std::move(job);
+        update();
+        return;
+    }
     const auto &doc = *job->document;
     // A queued result may have outlived a rename or an atomic replacement.
     // A view-only request, however, can always use the last good original.
@@ -1340,16 +1452,19 @@ void ImageViewerWindow::receive_render() try {
         job->error = "File changed before display";
     }
     if (job->error) {
+        worker.preview.reset();
         if (loading_) navigation_pending_ = false;
         if (current_) collection_cursor_ = current_->position;
         loading_.reset();
         view_ = painted_;
+        if (current_) requested_ = current_->applied;
         is_dragging_ = false;
         fail(doc.clipboard_owner ? "Clipboard" : doc.path, job->error);
         if (job->conflict) resolve_conflict(doc);
     } else {
         bool changed_dir = false;
         const bool opened = bool(loading_);
+        const bool edited = transforming();
         if (loading_) {
             // A single explicit open keeps normal folder navigation after validation.
             if (doc.mode == OpenMode::Exact && doc.collection && doc.collection->size() == 1 &&
@@ -1370,6 +1485,8 @@ void ImageViewerWindow::receive_render() try {
                 worker.retire(folder_images_);
             }
             current_ = std::move(loading_);
+            requested_ = current_->applied = {doc.original.oriented_size(0), false};
+            if (!doc.clipboard_owner) current_->saved = requested_;
             collection_cursor_ = doc.position;
             unsaved_ = doc.clipboard_owner != 0;
             // Keep the last file identity protected against export over it.
@@ -1379,10 +1496,15 @@ void ImageViewerWindow::receive_render() try {
             navigation_cursor_.clear();
             status_.clear();
             set_title(title);
+        } else if (edited) {
+            current_->applied = job->resize;
+            current_->resized = std::move(job->resized);
+            unsaved_ = !(current_->applied == current_->saved) || job->view.rotation != current_->saved_rotation;
         }
         painted_ = view_ = job->view;
         rendered_offset_ = job->offset;
         rendered_surface_ = std::move(job->surface);
+        if (edited) update_title();
         if (opened) {
             for (auto &tile : strip_) {
                 if (tile.path == current_file_ && tile.ready && !tile.version.matches(displayed_)) {
@@ -1411,6 +1533,7 @@ void ImageViewerWindow::receive_render() try {
 } catch (const std::bad_alloc &) {
     loading_.reset();
     view_ = painted_;
+    if (current_) requested_ = current_->applied;
     fail(current_file_, "Not enough memory to display image");
 }
 
@@ -1458,7 +1581,7 @@ void ImageViewerWindow::resolve_conflict(const Document &doc) {
 }
 
 void ImageViewerWindow::navigate(bool forward) try {
-    if (exporting_ || confirm_->is_visible()) return;
+    if (exporting_ || confirm_->is_visible() || transforming() || (resize_options_ && resize_options_->is_visible())) return;
     if ((loading_ && loading_->clipboard_owner) || (!loading_ && current_ && current_->clipboard_owner)) return;
     // During selection the worker owns the provisional path and collection.
     // Queue input until both can be committed with the first good frame.
@@ -1471,13 +1594,14 @@ void ImageViewerWindow::navigate(bool forward) try {
     if (current_ && current_->collection) {
         const auto &images = *current_->collection;
         if (images.size() == 1) return;
-        collection_cursor_ = (collection_cursor_ + (forward ? 1 : images.size() - 1)) % images.size();
+        const auto cursor = (collection_cursor_ + (forward ? 1 : images.size() - 1)) % images.size();
         // Stop before wrapping onto the displayed image, even after rapid key repeats.
-        size_t distance = forward ? current_->position + images.size() - collection_cursor_
-                                  : collection_cursor_ + images.size() - current_->position;
+        size_t distance = forward ? current_->position + images.size() - cursor
+                                  : cursor + images.size() - current_->position;
         size_t remaining = distance % images.size();
-        start_open(images[collection_cursor_].path, current_->collection, collection_cursor_,
-                   forward ? OpenMode::Next : OpenMode::Previous, remaining ? remaining : 1);
+        if (start_open(images[cursor].path, current_->collection, cursor,
+                       forward ? OpenMode::Next : OpenMode::Previous, remaining ? remaining : 1) && loading_)
+            collection_cursor_ = cursor;
         return;
     }
     // Navigation can precede the very first frame. Do not replace the live
@@ -1498,8 +1622,7 @@ void ImageViewerWindow::navigate(bool forward) try {
     if (forward && it == end) it = begin;
     if (!forward) it = std::prev(it == begin ? end : it);
     // Advance past a broken entry on the next click without changing the displayed image.
-    navigation_cursor_ = *it;
-    open_image(navigation_cursor_);
+    if (open_image(*it) && loading_) navigation_cursor_ = *it;
 } catch (const std::bad_alloc &) {
     fail(directory_, "Not enough memory to navigate folder");
 }
@@ -1570,7 +1693,8 @@ void ImageViewerWindow::synchronize(bool notified) try {
     }
     // The live watch still belongs to the last successfully displayed file.
     // Resolve its events after the pending open commits or fails.
-    if (loading_ || exporting_ || confirm_->is_visible()) { deferred_sync_ |= notified; return; }
+    if (loading_ || exporting_ || confirm_->is_visible() || transforming() ||
+        (resize_options_ && resize_options_->is_visible())) { deferred_sync_ |= notified; return; }
     Snapshot folder;
     if (!folder.lookup(directory_, true)) {
         ++worker_->index_generation;
@@ -1617,6 +1741,10 @@ void ImageViewerWindow::synchronize(bool notified) try {
     // Remember even a failed revision to avoid decoding a corrupt file every tick.
     observed_ = now;
     missing_ = false;
+    if (unsaved_) {
+        fail(current_file_, "Source changed; edits kept. Save a new PNG or press F5 to reload");
+        return;
+    }
     start_open(current_file_, current_->collection ? current_->collection : current_->single_choice,
                current_->position);
 } catch (const std::bad_alloc &) {
@@ -1653,10 +1781,33 @@ void ImageViewerWindow::zoom_actual() {
     request_render();
 }
 
+bool ImageViewerWindow::transforming() const {
+    return current_ && !loading_ && (!(requested_ == current_->applied) || view_.rotation != painted_.rotation);
+}
+
+void ImageViewerWindow::cancel_transform() {
+    if (!transforming()) return;
+    requested_ = current_->applied;
+    view_ = painted_;
+    notice_ = "Transformation cancelled";
+    request_render(); // invalidate even a completed result waiting in the event queue
+    update();
+}
+
+void ImageViewerWindow::update_title() {
+    set_title("SzpontView - " + (current_->clipboard_owner ? "Clipboard" : filename_only(current_file_)) +
+              (unsaved_ ? " (unsaved)" : ""));
+}
+
 void ImageViewerWindow::rotate_90() {
-    if (exporting_ || confirm_->is_visible()) return;
+    if (!current_ || loading_ || pasting_ || exporting_ || confirm_->is_visible() ||
+        (resize_options_ && resize_options_->is_visible()) || (picker_ && picker_->is_visible())) return;
+    notice_.clear();
+    status_.clear();
     view_.rotation = (view_.rotation + 90) % 360;
+    view_.pan_x = view_.pan_y = 0;
     request_render();
+    update();
 }
 
 size_t ImageViewerWindow::image_count() const {
@@ -1784,7 +1935,7 @@ void ImageViewerWindow::select_tile(size_t position) {
                                ? &strip_[slot].version : nullptr;
     const bool single = current_->single_choice && path == current_file_;
     if (start_open(path, single ? current_->single_choice : current_->collection,
-                   single ? 0 : position, OpenMode::Exact, 0, 0, {}, required)) {
+                   single ? 0 : position, OpenMode::Exact, 0, 0, {}, required) && loading_) {
         if (current_->collection) collection_cursor_ = position;
         else navigation_cursor_ = path;
     }
@@ -1821,7 +1972,7 @@ void ImageViewerWindow::on_resize(ResizeEvent &event) {
     int pad = ui_px(8), x = pad, y = pad;
     int row = ThemeManager::instance().control_height();
     for (size_t i = 0; i < controls_.size(); ++i) {
-        int w = ui_px(i == 3 || i == 4 ? 34 : i == 8 ? 138 : 62);
+        int w = ui_px(i == 3 || i == 4 ? 34 : i + 1 == controls_.size() ? 138 : 62);
         if (x + w > width() - pad && x > pad) { x = pad; y += row + pad; }
         controls_[i]->set_bounds({x, y, w, row});
         x += w + pad;
@@ -1843,12 +1994,19 @@ void ImageViewerWindow::on_paint(Painter &painter) {
     std::string caption = pasting_ ? "Receiving PNG…" : loading_ ? (loading_->clipboard_owner ? "Decoding PNG…" :
                                      loading_->mode != OpenMode::Exact ? "Loading images…" :
                                      "Loading " + filename_only(loading_->path)) : status_;
+    const auto *preview = worker_ ? worker_->preview.get() : nullptr;
+    if (preview) {
+        const auto size = preview->resize.size.oriented(preview->view.rotation);
+        caption = "Preview: " + std::to_string(size.width) + " × " + std::to_string(size.height) + " px";
+    } else if (transforming()) caption = "Transforming image… (Esc to cancel)";
     if (caption.empty() && exporting_) caption = exporting_->cancelled ? "Cancelling…" :
         exporting_->clipboard ? "Copying PNG… (Esc to cancel)" : "Saving PNG copy… (Esc to cancel)";
     if (caption.empty()) caption = notice_;
     if (caption.empty() && current_) {
-        caption = (current_->clipboard_owner ? "Clipboard" : filename_only(current_file_)) + "   ·   " + std::to_string(current_->original.width) + " × " +
-                  std::to_string(current_->original.height) + "   ·   " + std::to_string(static_cast<int>(painted_.zoom * 100)) + "%";
+        const auto size = current_->pixels().oriented_size(painted_.rotation);
+        caption = (current_->clipboard_owner ? "Clipboard" : filename_only(current_file_)) + "   ·   " +
+                  std::to_string(size.width) + " × " + std::to_string(size.height) + " px   ·   Zoom " +
+                  std::to_string(static_cast<int>(painted_.zoom * 100)) + "%";
     }
     if (current_ && current_->collection)
         caption = std::to_string(current_->position + 1) + "/" + std::to_string(current_->collection->size()) +
@@ -1860,12 +2018,14 @@ void ImageViewerWindow::on_paint(Painter &painter) {
                           theme.text_secondary(), TextAlignment::Center);
         return;
     }
-    if (!rendered_surface_.pixman_image()) return;
+    const auto &surface = preview ? preview->surface : rendered_surface_;
+    const auto offset = preview ? preview->offset : rendered_offset_;
+    if (!surface.pixman_image()) return;
     painter.push_clip(canvas_rect_);
-    int x = canvas_rect_.x + rendered_offset_.x;
-    int y = canvas_rect_.y + rendered_offset_.y;
-    painter.draw_bitmap({x, y}, rendered_surface_);
-    painter.draw_rect({x - 1, y - 1, rendered_surface_.width() + 2, rendered_surface_.height() + 2}, theme.surface_border());
+    int x = canvas_rect_.x + offset.x;
+    int y = canvas_rect_.y + offset.y;
+    painter.draw_bitmap({x, y}, surface);
+    painter.draw_rect({x - 1, y - 1, surface.width() + 2, surface.height() + 2}, theme.surface_border());
     painter.pop_clip();
 }
 
@@ -1912,12 +2072,15 @@ void ImageViewerWindow::on_mouse_move(MouseEvent &event) {
 void ImageViewerWindow::on_key_down(KeyEvent &event) {
     uint32_t sym = event.keysym();
     if (confirm_->is_visible()) return;
+    if (sym == XK_Escape && resize_options_ && resize_options_->is_visible()) { resize_options_->close(); return; }
     if (sym == XK_Escape && pasting_) { cancel_paste(); return; }
     if (sym == XK_Escape && loading_) { cancel_open(); return; }
     if (sym == XK_Escape && exporting_) { cancel_export(); return; }
+    if (sym == XK_Escape && transforming()) { cancel_transform(); return; }
+    if (event.modifiers().ctrl && (sym == XK_r || sym == XK_R)) { choose_resize(); return; }
     if (event.modifiers().ctrl && (sym == XK_c || sym == XK_C)) { copy_image(); return; }
     if (event.modifiers().ctrl && (sym == XK_v || sym == XK_V)) {
-        if (loading_ || exporting_) return;
+        if (loading_ || exporting_ || transforming() || (resize_options_ && resize_options_->is_visible())) return;
         cancel_paste();
         if (unsaved_) confirm_discard([this] { paste_image(); });
         else paste_image();
