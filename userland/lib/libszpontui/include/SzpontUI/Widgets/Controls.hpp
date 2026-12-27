@@ -105,12 +105,15 @@ public:
         // Used on the worker after the picker normalizes the extensions.
         bool matches_extension(std::string_view folded_name) const;
     };
+    // Empty initial resumes the account's last folder and list position for
+    // this application, operation and filter. An explicit path always wins.
     FilePicker(std::string title, bool save, const std::string &initial, Window *parent = nullptr);
     // First filter is active initially. All files is always available.
     FilePicker(std::string title, bool save, const std::string &initial, Window *parent,
                std::vector<Filter> filters);
     ~FilePicker() override;
-    // Open mode: collect up to 128 documents across folders and projections.
+    // Open mode: Add to list stages a batch; Open validates the ordered list.
+    static constexpr size_t collection_limit = 128;
     void set_multiple(bool enabled);
     // In collection order. Consumers can check identity again after queued reads.
     struct OpenFile {

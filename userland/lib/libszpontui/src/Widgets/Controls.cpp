@@ -553,8 +553,8 @@ void save_picker_view_profile(PickerViewProfile &profile, ProfileIO::Entries &ch
     // submission, but drop coalesced edits that returned to our baseline.
     for (auto &[key, value] : changes) {
         auto old = profile.base.find(key);
-        // An acceptance is a new use even if another instance changed our baseline.
-        if (key != profile.location_key && old != profile.base.end() && old->second == value) profile.dirty.erase(key);
+        // A visit is a new use even if another instance changed our baseline.
+        if (key.compare(0, 9, "location.") && old != profile.base.end() && old->second == value) profile.dirty.erase(key);
         else profile.dirty[key] = std::move(value);
     }
     if (profile.dirty.empty()) return;
@@ -727,7 +727,45 @@ struct PickerSnapshot {
     std::vector<std::shared_ptr<const Row>> results;
 };
 
-constexpr size_t collection_limit = 128;
+// A single INI field keeps the directory and both cursors together when
+// concurrent dialogs merge edits. Basenames cannot contain the separator.
+struct PickerPosition {
+    std::string directory;
+    PickerIdentity folder;
+    std::string top, focus;
+
+    static std::string token(const PickerIdentity &id) {
+        const auto &v = id.object;
+        return std::to_string(v.filesystem) + "." + std::to_string(v.inode) + "." + std::to_string(v.generation);
+    }
+
+    static std::string cursor(const PickerIdentity &id, const std::string &name) {
+        if (name.find_first_of("\r\n") != std::string::npos) return {};
+        return token(id) + ":" + name;
+    }
+
+    static std::string cursor(const PickerSnapshot::Choice &row) {
+        return row && !row->location ? cursor(row->identity, row->entry.title) : std::string{};
+    }
+
+    std::string encode() const {
+        return token(folder) + "/" + top + "/" + focus + "/" + directory + "/";
+    }
+
+    bool decode(const std::string &value) {
+        auto a = value.find('/');
+        if (a == value.npos) return false;
+        auto b = value.find('/', a + 1);
+        if (b == value.npos) return false;
+        auto c = value.find('/', b + 1);
+        if (c == value.npos || c + 2 >= value.size() || value.back() != '/') return false;
+        directory = PickerLocations::directory(value.substr(c + 1, value.size() - c - 2));
+        if (directory.empty() || folder.read(directory) || token(folder) != value.substr(0, a)) return false;
+        top = value.substr(a + 1, b - a - 1);
+        focus = value.substr(b + 1, c - b - 1);
+        return true;
+    }
+};
 
 struct DocumentVersion {
     PickerIdentity file, parent;
@@ -835,6 +873,9 @@ struct PickerIO {
         bool descending{};
         uint64_t generation;
         std::string target, initial_name, folder_name;
+        std::string filter_key;
+        std::vector<std::string> filter_ids;
+        std::optional<PickerPosition> position;
         std::string save_extension;
         PickerIdentity parent;
         std::optional<PickerIdentity> checked, rescan;
@@ -908,6 +949,7 @@ struct PickerIO {
     std::list<RecentEdit> recent_pending;
     bool recent_error{};
     ProfileIO::Entries view_pending, view_ready;
+    std::map<std::string, PickerPosition> positions;
     PickerSnapshot discarded;
     bool stopping{};
 
@@ -978,6 +1020,18 @@ struct PickerIO {
         pthread_mutex_unlock(&mutex);
     }
 
+    void remember_position(const std::string &filter, PickerPosition position) {
+        if (profile.location_key.empty() || !valid_bookmark(position.directory)) return;
+        std::map<std::string, PickerPosition> edit;
+        auto key = profile.location_key + "." + filter;
+        edit.emplace(key, std::move(position));
+        pthread_mutex_lock(&mutex);
+        positions.erase(key);
+        positions.merge(edit);
+        pthread_cond_signal(&wake);
+        pthread_mutex_unlock(&mutex);
+    }
+
     void edit_recent(RecentEdit edit) {
         std::list<RecentEdit> queued;
         queued.push_back(std::move(edit));
@@ -1021,10 +1075,11 @@ struct PickerIO {
         for (;;) {
             ProfileIO::Entries changes;
             pthread_mutex_lock(&mutex);
-            while (!pending && !bookmark_pending && recent_pending.empty() && !retired && view_pending.empty() && !stopping)
+            while (!pending && !bookmark_pending && recent_pending.empty() && !retired && view_pending.empty() && positions.empty() && !stopping)
                 pthread_cond_wait(&wake, &mutex);
             bool done = stopping;
             changes.swap(view_pending);
+            auto locations = std::move(positions);
             auto old = std::move(retired);
             auto bookmarks = std::move(bookmark_pending);
             std::list<RecentEdit> edits;
@@ -1035,8 +1090,17 @@ struct PickerIO {
                 try { recent_error = account != geteuid() || !profile.attached() || !recent.apply(recent_name); }
                 catch (const std::bad_alloc &) { recent_error = true; }
             }
-            if (!changes.empty() || (done && !profile.dirty.empty())) {
-                try { save_picker_view_profile(profile, changes); }
+            if (!locations.empty() || !changes.empty() || (done && !profile.dirty.empty())) {
+                try {
+                    for (auto &[key, pos] : locations) {
+                        if (!profile.attached() || check_folder(pos.directory, pos.folder)) continue;
+                        pos.directory = PickerLocations::directory(pos.directory);
+                        if (pos.directory.empty()) continue;
+                        auto value = pos.encode();
+                        if (key.size() + value.size() + 2 <= 2047) changes[key] = std::move(value);
+                    }
+                    save_picker_view_profile(profile, changes);
+                }
                 catch (const std::bad_alloc &) { /* Preferences are best effort. */ }
             }
             if (bookmarks && (!done || bookmarks->operation != BookmarkJob::Operation::Load)) {
@@ -1457,9 +1521,21 @@ struct PickerIO {
         // A remembered location can only start a directory scan. In particular,
         // a folder replaced by a file must never become an initial selection.
         if (job.action == Action::Initial && target.empty()) {
-            auto saved = profile.base.find(profile.location_key);
-            if (profile.attached() && saved != profile.base.end())
-                target = PickerLocations::directory(saved->second);
+            if (profile.attached() && !profile.location_key.empty()) {
+                auto filter = job.filter_ids.front();
+                auto choice = profile.base.find(job.filter_key);
+                if (choice != profile.base.end() && std::find(job.filter_ids.begin(), job.filter_ids.end(),
+                    choice->second) != job.filter_ids.end()) filter = choice->second;
+                auto saved = profile.base.find(profile.location_key + "." + filter);
+                if (saved != profile.base.end()) {
+                    PickerPosition pos;
+                    if (pos.decode(saved->second)) {
+                        target = pos.directory;
+                        job.position = std::move(pos);
+                    }
+                } else if (auto legacy = profile.base.find(profile.location_key); legacy != profile.base.end())
+                    target = PickerLocations::directory(legacy->second);
+            }
             if (target.empty()) target = PickerLocations::directory(home);
             if (target.empty()) target = "/";
             return scan(job);
@@ -1635,7 +1711,9 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<Switch> remember{std::make_shared<Switch>("Remember opens")};
     bool showing_recent{};
     std::optional<RecentEdit> approved;
-    std::string approved_directory;
+    std::optional<PickerPosition> resume;
+    std::optional<PickerPosition> accepted_position;
+    std::string active_filter{"all"};
     std::shared_ptr<Button> add{std::make_shared<Button>("Add bookmark")};
     std::shared_ptr<Button> remove{std::make_shared<Button>("Remove bookmark")};
     std::shared_ptr<TextBox> folder_name{std::make_shared<NavigationInput<TextBox>>()};
@@ -1686,6 +1764,7 @@ struct FilePicker::Content : Widget {
     std::vector<CollectedEntry> collection;
     std::shared_ptr<ListBox> collected{std::make_shared<NavigationInput<ListBox>>()};
     std::shared_ptr<Button> collect{std::make_shared<Button>("Add to list")};
+    std::shared_ptr<Button> basket{std::make_shared<Button>("List (0)")};
     std::shared_ptr<Button> earlier{std::make_shared<Button>("Move up")};
     std::shared_ptr<Button> later{std::make_shared<Button>("Move down")};
     std::shared_ptr<Button> discard{std::make_shared<Button>("Remove")};
@@ -1840,12 +1919,11 @@ struct FilePicker::Content : Widget {
             for (const auto &id : std::set<std::string>(filter_ids.begin(), filter_ids.end()))
                 filter_key += ":" + id;
             filter_ids.push_back("all");
-            // Keep oversized collections usable without blocking other profile edits.
-            for (const auto &id : filter_ids)
-                if (filter_key.size() + id.size() + 2 > 2047) filter_key.clear();
             labels.push_back("All files");
             types->set_options(std::move(labels));
             types->on_selected.connect([this](int index) {
+                remember_position();
+                active_filter = filter_ids[index];
                 if (!filter_key.empty()) change_view(filter_key, filter_ids[index]);
                 schedule_filter();
             });
@@ -1883,12 +1961,13 @@ struct FilePicker::Content : Widget {
             schedule_filter();
         });
         add_child(files);
-        for (const auto &button : {collect, earlier, later, discard, use_current, recheck}) {
+        for (const auto &button : {basket, collect, earlier, later, discard, use_current, recheck}) {
             add_child(button);
             button->set_visible(false);
         }
         add_child(collected);
         collected->set_visible(false);
+        basket->on_click.connect([this] { show_collection(!collected->is_visible()); });
         collect->on_click.connect([this] { collect_selection(); });
         earlier->on_click.connect([this] { move_document(-1); });
         later->on_click.connect([this] { move_document(1); });
@@ -1896,13 +1975,16 @@ struct FilePicker::Content : Widget {
             if (checking_collection() || collected->selected() < 0) return;
             int index = collected->selected();
             collection.erase(collection.begin() + index);
+            if (!unresolved()) status.clear();
             refresh_collection(std::min(index, int(collection.size()) - 1));
+            if (collection.empty()) show_collection(false);
         });
         use_current->on_click.connect([this] {
             int index = collected->selected();
             if (checking_collection() || index < 0 || !collection[index].issue.observed) return;
             collection[index].document.approved = *collection[index].issue.observed;
             collection[index].issue = {};
+            if (!unresolved()) status.clear();
             refresh_collection(index);
         });
         recheck->on_click.connect([this] { verify_collection(true); });
@@ -1973,6 +2055,7 @@ struct FilePicker::Content : Widget {
         });
         files->on_activated.connect([this](int index) {
             if (showing_recent && !files->can_mark(index)) return;
+            if (!files->multiple_ && !selection) files->set_selected(index, true);
             if (files->multiple_) {
                 const auto &row = files->row_at(index);
                 if (S_ISDIR(row.identity.type)) {
@@ -2000,6 +2083,8 @@ struct FilePicker::Content : Widget {
 
     void show_recent(bool visible) {
         if (!io || !files->snapshot.rows) return;
+        if (collected->is_visible()) show_collection(false);
+        if (visible) remember_position();
         showing_recent = visible;
         if (!visible) reset_recent();
         recent_controls(visible);
@@ -2050,15 +2135,33 @@ struct FilePicker::Content : Widget {
         });
     }
 
+    void show_collection(bool visible) {
+        bool multiple = files->multiple_;
+        visible = visible && multiple && !collection.empty();
+        files->set_visible(!visible);
+        collected->set_visible(visible);
+        basket->set_visible(multiple);
+        collect->set_visible(multiple && !visible);
+        for (const auto &button : {earlier, later, discard, use_current, recheck}) button->set_visible(visible);
+        update_collection_buttons();
+        arrange(bounds());
+        if (visible) collected->set_focus();
+        else if (multiple) files->set_focus();
+        update();
+    }
+
     void update_collection_buttons() {
         int index = collected->selected();
         bool idle = !checking_collection(), selected = idle && index >= 0;
+        basket->set_text(collected->is_visible() ? "Browse" : "List (" + std::to_string(collection.size()) + ")");
+        basket->set_enabled(!collection.empty());
+        if (!save) apply->set_text(collection.empty() ? "Open" : "Open list");
         collect->set_enabled(io && idle);
         earlier->set_enabled(selected && index > 0);
         later->set_enabled(selected && index + 1 < int(collection.size()));
         discard->set_enabled(selected);
         use_current->set_enabled(selected && collection[index].issue.observed.has_value());
-        recheck->set_enabled(io && idle && unresolved());
+        recheck->set_enabled(io && idle && !collection.empty());
         apply->set_enabled(!files->multiple_ || (io && idle && !unresolved()));
     }
 
@@ -2116,9 +2219,13 @@ struct FilePicker::Content : Widget {
             request(Action::Collect, std::move(name), -1, false, open_after);
             return;
         }
-        if (open_after && !added.empty() && added.size() <= collection_limit)
-            verify_collection(false, std::move(added));
-        else if (!added.empty()) append_documents(added);
+        if (!added.empty()) {
+            if (append_documents(added) && open_after) verify_collection(false);
+        } else if (open_after && !collection.empty()) verify_collection(false);
+        else if (!choices.empty()) {
+            status = "Document already collected.";
+            update();
+        }
     }
 
     bool append_documents(std::vector<CollectedDocument> &added) {
@@ -2132,25 +2239,22 @@ struct FilePicker::Content : Widget {
         for (auto &doc : added) collection.push_back({std::move(doc), {}});
         clear_choices();
         selection.reset();
-        files->set_selected(-1);
+        files->marks_.clear();
+        files->update();
         path->set_text({});
         status.clear();
         refresh_collection(first);
         return true;
     }
 
-    void verify_collection(bool review_only, std::vector<CollectedDocument> direct = {}) {
-        if (!io || checking_collection() || (collection.empty() && direct.empty()) || (!review_only && unresolved())) return;
+    void verify_collection(bool review_only) {
+        if (!io || checking_collection() || collection.empty() || (!review_only && unresolved())) return;
         if (busy && active != Action::Refresh) return;
         auto job = std::make_unique<PickerIO::Job>();
         job->action = Action::VerifyCollection;
         job->review_only = review_only;
-        job->open_after_collect = !direct.empty();
-        if (job->open_after_collect) job->documents = std::move(direct);
-        else {
-            job->documents.reserve(collection.size());
-            for (const auto &entry : collection) job->documents.push_back(entry.document);
-        }
+        job->documents.reserve(collection.size());
+        for (const auto &entry : collection) job->documents.push_back(entry.document);
         if (searching || (busy && active == Action::Refresh)) dirty = true;
         searching = false;
         busy = true;
@@ -2182,7 +2286,10 @@ struct FilePicker::Content : Widget {
         auto choice = fields.find(filter_key);
         if (choice != fields.end()) {
             auto it = std::find(filter_ids.begin(), filter_ids.end(), choice->second);
-            if (it != filter_ids.end()) types->set_selected(static_cast<int>(it - filter_ids.begin()));
+            if (it != filter_ids.end()) {
+                types->set_selected(static_cast<int>(it - filter_ids.begin()));
+                active_filter = *it;
+            }
         }
     }
 
@@ -2294,6 +2401,24 @@ struct FilePicker::Content : Widget {
             files->set_selected(job.selected);
         }
         restore_choices(&job);
+        if (resume) {
+            // Restore navigation only: no marks, save draft or replacement
+            // permission can be reconstructed from a previous dialog.
+            auto locate = [&](const std::string &cursor) {
+                auto split = cursor.find(':');
+                if (split == cursor.npos) return -1;
+                auto it = job.by_name.find(std::string_view(cursor).substr(split + 1));
+                return it != job.by_name.end() && PickerPosition::cursor(files->choice(it->second)) == cursor
+                    ? it->second : -1;
+            };
+            if (!edited && query.empty() && resume->folder == files->snapshot.folder) {
+                int index = locate(resume->focus);
+                files->focus_row(index);
+                files->anchor_ = index;
+                files->restore_view(locate(resume->top));
+            }
+            resume.reset();
+        }
         sync_preview();
     }
 
@@ -2331,7 +2456,7 @@ struct FilePicker::Content : Widget {
         job.filter_query = query;
         job.hidden = hidden->is_checked();
         job.restore = selection;
-        job.track_renames = focus || !choices.empty() || (pending_view && pending_view->top) ||
+        job.track_renames = resume || focus || !choices.empty() || (pending_view && pending_view->top) ||
                             job.action == Action::Refresh;
         job.preserve_view = preserve_view;
         auto type = static_cast<size_t>(types->selected());
@@ -2357,6 +2482,8 @@ struct FilePicker::Content : Widget {
     }
 
     void schedule_filter() {
+        resume.reset();
+        if (collected->is_visible()) show_collection(false);
         capture_focus();
         // Local names and recursive paths have different parent bindings.
         // Within one scope keep the marks that survive the new filter.
@@ -2428,6 +2555,14 @@ struct FilePicker::Content : Widget {
         if (save) draft = start.substr(start.find_last_of('/') + 1);
         path->set_text(start);
         io = std::make_shared<PickerIO>(save, application, home_path);
+        if (filter_ids.empty()) filter_ids.push_back("all");
+        active_filter = filter_ids.front();
+        if (!filter_key.empty()) {
+            if (!io->profile.location_key.empty()) filter_key = io->profile.location_key + "." + filter_key;
+            // Keep oversized collections usable without blocking other profile edits.
+            for (const auto &id : filter_ids)
+                if (filter_key.size() + id.size() + 2 > 2047) filter_key.clear();
+        }
         if (int error = PickerIO::start(io)) {
             io.reset();
             status = std::strerror(error);
@@ -2484,6 +2619,7 @@ struct FilePicker::Content : Widget {
     // Commit only after generation, directory version and watch checks. The
     // outgoing view stays live during a scan, including scrolling and edits.
     void enter_directory(const PickerIO::Job &job, int destination) {
+        resume = job.position;
         if (cursor >= 0) {
             history[cursor] = {directory, files->snapshot.folder, selection, search->text(),
                                types->selected(), viewport(), hidden->is_checked(),
@@ -2589,8 +2725,23 @@ struct FilePicker::Content : Widget {
         request(Action::Refresh, directory);
     }
 
+    void remember_position() {
+        if (accepted_position) {
+            io->remember_position(active_filter, std::move(*accepted_position));
+            return;
+        }
+        if (!io || showing_recent || directory.empty() || !files->snapshot.rows) return;
+        PickerPosition pos{directory, files->snapshot.folder, {}, {}};
+        if (!tree_search() && !filter_pending) {
+            pos.top = PickerPosition::cursor(files->choice(files->first_visible()));
+            pos.focus = PickerPosition::cursor(files->choice(files->selected()));
+        }
+        io->remember_position(active_filter, std::move(pos));
+    }
+
     void stop() {
         if (!io) return;
+        remember_position();
         drop_watch();
         if (auto *app = Application::instance()) {
             app->cancel_timer(timer);
@@ -2600,11 +2751,6 @@ struct FilePicker::Content : Widget {
         clear_choices();
         files->set_selected(-1);
         if (approved) io->edit_recent(std::move(*approved));
-        if (!io->profile.location_key.empty() && valid_bookmark(approved_directory)) {
-            // Protect trailing whitespace in a directory name from INI trimming.
-            if (approved_directory.back() == ' ' || approved_directory.back() == '\t') approved_directory += '/';
-            io->change_view(io->profile.location_key, approved_directory);
-        }
         io->stop();
         io.reset();
     }
@@ -2617,6 +2763,7 @@ struct FilePicker::Content : Widget {
             busy = false;
             pending_cursor = -1;
             update_buttons();
+            update_collection_buttons();
         }
         pending_parent.clear();
         status.clear();
@@ -2627,6 +2774,7 @@ struct FilePicker::Content : Widget {
                  bool open_after_collect = false) {
         if (!io) return;
         if (action == Action::Browse || action == Action::Create) {
+            if (collected->is_visible()) show_collection(false);
             cancel_replacement();
             clear_preview();
         }
@@ -2651,6 +2799,10 @@ struct FilePicker::Content : Widget {
         }
         auto job = std::make_unique<PickerIO::Job>();
         job->action = action;
+        if (action == Action::Initial && target.empty()) {
+            job->filter_key = filter_key;
+            job->filter_ids = filter_ids;
+        }
         job->target = std::move(target);
         if (from_list || action == Action::Refresh || action == Action::Create ||
             parent_dir(job->target) == directory) job->parent = files->snapshot.folder;
@@ -2724,9 +2876,18 @@ struct FilePicker::Content : Widget {
             if (!batch.items.empty()) approved = std::move(batch);
         }
         auto keep_alive = picker.weak_from_this().lock();
-        approved_directory = parent_dir(multiple ? job.paths.back().path : job.target);
+        // Typed paths, recent items and recursive hits can be outside the
+        // listing. Reordering a basket, however, must not redirect browsing.
+        if (!multiple) {
+            auto parent = parent_dir(job.target);
+            PickerPosition pos{parent, job.parent, {}, {}};
+            if (parent == directory && !showing_recent && !tree_search() && files->snapshot.folder == job.parent)
+                pos.top = PickerPosition::cursor(files->choice(files->first_visible()));
+            if (job.checked) pos.focus = PickerPosition::cursor(*job.checked, job.target.substr(job.target.rfind('/') + 1));
+            accepted_position = std::move(pos);
+        }
         picker.close();
-        approved_directory.clear();
+        accepted_position.reset();
         approved.reset();
         if (io) return;
         if (multiple) picker.on_paths(job.paths);
@@ -2751,14 +2912,6 @@ struct FilePicker::Content : Widget {
             accept(job);
             return;
         }
-        if (job.open_after_collect) {
-            // Direct Open must return to the file list on a version mismatch,
-            // not retain a stale batch that overrides the next selection.
-            selection_conflict();
-            dirty = true;
-            if (showing_recent) project_current();
-            return;
-        }
         int first = -1;
         for (size_t i = 0; i < collection.size(); ++i) {
             collection[i].issue = std::move(job.issues[i]);
@@ -2766,7 +2919,7 @@ struct FilePicker::Content : Widget {
         }
         status = first >= 0 ? "Review or remove the marked documents." : "Documents checked. Ready to open.";
         refresh_collection(first < 0 ? collected->selected() : first);
-        if (first >= 0) collected->set_focus();
+        if (first >= 0) show_collection(true);
     }
 
     void receive() {
@@ -2803,8 +2956,7 @@ struct FilePicker::Content : Widget {
             if (contains_document(job->documents.front().path)) {
                 status = "Document already collected.";
                 update_collection_buttons();
-            } else if (job->open_after_collect) verify_collection(false, std::move(job->documents));
-            else append_documents(job->documents);
+            } else if (append_documents(job->documents) && job->open_after_collect) verify_collection(false);
             update_collection_buttons();
             update();
             return;
@@ -2864,6 +3016,7 @@ struct FilePicker::Content : Widget {
             retry->action = job->action;
             retry->target = std::move(job->target);
             retry->initial_name = std::move(job->initial_name);
+            retry->position = std::move(job->position);
             retry->rescan = job->snapshot.folder;
             retry->parent = job->parent;
             retry->expected = std::move(job->expected);
@@ -3010,6 +3163,23 @@ struct FilePicker::Content : Widget {
         if (!filters.empty()) types->set_bounds({split, filter_y, width() - split - gap, row});
         int sort_y = filter_y + row + gap;
         int top = sort_y + row + ui_px(28), list_height = height() - top - row - gap * 2;
+        if (files->multiple_) {
+            list_height -= row + gap;
+            int y = top + list_height + gap;
+            if (collected->is_visible()) {
+                int space = ui_px(6), unit = (width() - gap * 2 - space * 5) / 7;
+                int left = gap;
+                for (const auto &control : {basket, earlier, later, discard, use_current, recheck}) {
+                    int w = control == use_current ? unit * 2 : unit;
+                    if (control == recheck) w = width() - left - gap;
+                    control->set_bounds({left, y, w, row});
+                    left += w + space;
+                }
+            } else {
+                basket->set_bounds({width() - gap - action, y, action, row});
+                collect->set_bounds({width() - 2 * (gap + action), y, action, row});
+            }
+        }
         int sidebar = width() / 3;
         recent->set_bounds({gap, sort_y, sidebar, row});
         review->set_bounds({sidebar + gap * 2, sort_y, width() - sidebar - gap * 3, row});
@@ -3022,6 +3192,7 @@ struct FilePicker::Content : Widget {
         places->set_bounds({gap, top, sidebar, preview_toggle->is_checked() ? list_height * 2 / 5 : list_height});
         preview_toggle->set_bounds({gap, height() - row - gap, ui_px(128), row});
         files->set_bounds({sidebar + gap * 2, top, width() - sidebar - gap * 3, list_height});
+        collected->set_bounds(files->bounds());
         cancel->set_bounds({width() - button * 2 - gap * 2, height() - row - gap, button, row});
         apply->set_bounds({width() - button - gap, height() - row - gap, button, row});
     }
@@ -3031,7 +3202,8 @@ struct FilePicker::Content : Widget {
         int y = places->bounds().y - ui_px(28);
         painter.draw_text({places->bounds().x, y, places->width(), ui_px(28)}, "Places",
                           theme.caption_font(), theme.text_secondary());
-        auto heading = (files->multiple_ ? std::to_string(files->marks_.size()) + " selected · " : "") +
+        auto heading = collected->is_visible() ? "Opening order · " + std::to_string(collection.size()) :
+                       (files->multiple_ ? std::to_string(files->marks_.size()) + " selected · " : "") +
                        (showing_recent ? "Recent documents" : directory);
         painter.draw_text({files->bounds().x, y, files->width(), ui_px(28)}, heading,
                           theme.caption_font(), theme.text_secondary());
@@ -3119,7 +3291,8 @@ void FilePicker::set_save_extension(std::string extension) {
 
 void FilePicker::set_multiple(bool enabled) {
     if (content_->save || content_->files->multiple_ == enabled) return;
-    if (content_->busy && content_->active == Content::Action::Open) content_->invalidate_request();
+    if (content_->checking_collection() || (content_->busy && content_->active == Content::Action::Open))
+        content_->invalidate_request();
     bool reset = !content_->choices.empty();
     content_->clear_choices();
     if (reset) {
@@ -3128,8 +3301,11 @@ void FilePicker::set_multiple(bool enabled) {
         content_->path->set_text({});
     }
     content_->files->set_multiple(enabled);
-    if (enabled) content_->files->set_focus();
-    content_->update();
+    if (!enabled) {
+        content_->collection.clear();
+        content_->refresh_collection(-1);
+    }
+    content_->show_collection(false);
 }
 
 void FilePicker::on_key_down(KeyEvent &event) {
