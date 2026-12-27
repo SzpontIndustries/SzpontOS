@@ -217,7 +217,8 @@ public:
         return true;
     }
 
-    bool store(const Snapshot &snapshot) {
+    bool store(const Snapshot &snapshot, bool *installed = nullptr) {
+        if (installed) *installed = false;
         if (!finish_removal()) return false;
         std::string path;
         file_version_t id{};
@@ -232,12 +233,14 @@ public:
         // A failed directory sync still published the locked inode. Retry that
         // sync without needing space for a second copy of the same snapshot.
         if (bytes == unsynced_) {
+            if (installed) *installed = true;
             if (!confirm_sync(file_).empty()) return false;
             unsynced_.clear();
             return true;
         }
         bool published;
         bool ok = save_sheet(file_, bytes, published, &lease_).empty();
+        if (installed) *installed = published;
         if (ok) unsynced_.clear();
         else if (published) unsynced_ = std::move(bytes);
         return ok;

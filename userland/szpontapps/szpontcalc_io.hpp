@@ -3,13 +3,26 @@
  */
 #pragma once
 
-#include "szpontcalc_recovery.hpp"
+#include "szpontcalc_relocation.hpp"
 #include <deque>
 #include <functional>
 #include <pthread.h>
 #include <sys/eventfd.h>
 
 namespace CalcDocument {
+
+enum class BindingResult { Stale, Failed, RetrySync, Ready };
+
+// A barrier on the ordered worker: older checkpoints have completed and UI
+// edits are frozen until the new binding has been installed. A rename that
+// succeeded before fsync failed already changed the leased draft on disk.
+inline BindingResult commit_binding(Draft &draft, const Snapshot &next, const Target &approved, bool keep) {
+    if (!observe(approved.path).matches(approved)) return BindingResult::Stale;
+    if (!keep) return draft.discard() ? BindingResult::Ready : BindingResult::Failed;
+    bool installed;
+    if (draft.store(next, &installed)) return BindingResult::Ready;
+    return installed ? BindingResult::RetrySync : BindingResult::Failed;
+}
 
 // Called on the ordered worker. Resolve against the immutable plan so the
 // user can revisit decisions without realigning or re-reading the file.

@@ -7,7 +7,6 @@
 #include <X11/keysym.h>
 #include "szpontcalc_io.hpp"
 #include "szpontcalc_history.hpp"
-#include "szpontcalc_watch.hpp"
 #include "DocumentLaunch.hpp"
 #include <cerrno>
 #include <cmath>
@@ -454,7 +453,7 @@ private:
     void check_disk() {
         if (closed_ || !sheet_.target.version) return;
         watch_.tick();
-        if (checking_ || busy() || !candidates_.empty() || !watch_.take()) return;
+        if (checking_ || busy() || locating_ || !candidates_.empty() || !watch_.take()) return;
         checking_ = true;
         io_.submit([this, path = sheet_.target.path, operation = operation_](CalcDocument::Draft &) {
             auto state = CalcDocument::observe(path);
@@ -678,6 +677,8 @@ private:
     }
 
     void end_review() {
+        locating_ = false;
+        locations_.clear();
         stale_ = false;
         review_->set_visible(false);
         review_->set_entries({});
@@ -764,14 +765,129 @@ private:
         }, true);
     }
 
-    void compare() {
+    void show_locations(CalcDocument::Locations found, const CalcDocument::Observation &state) {
+        locating_ = true;
+        preview_.reset();
+        locations_ = std::move(found.matches);
+        std::vector<ListEntry> rows;
+        for (const auto &file : locations_) {
+            auto detail = file.version->changes == sheet_.target.version->changes ?
+                "Same file · inspect new location" : "Same file · version changed";
+            rows.push_back({file.path, detail, {}});
+        }
+        if (!state.error) {
+            locations_.push_back({sheet_.target.path, state.parent, state.file});
+            rows.push_back({sheet_.target.path, "Old path replaced · compare separately", {}});
+        }
+        rows.push_back({found.status, "Previous path: " + sheet_.target.path, {}});
+        if (sheet_.edited) rows.push_back({"Unfinished input kept", sheet_.input, {}});
+        show_review(std::move(rows), "Worksheet moved or replaced", "Inspect…", "Locate…", "Save copy…");
+        actions_[0]->set_enabled(!locations_.empty());
+    }
+
+    void choose_location() {
+        picker_ = std::make_shared<FilePicker>("Locate moved worksheet", false, sheet_.target.path, window());
+        picker_->set_multiple(true);
+        picker_->on_paths.connect([this](const auto &files) {
+            if (!locating_ || files.size() != 1)
+                return dialog_->present("Locate worksheet", "Choose one worksheet.", "OK", {});
+            const auto &file = files.front();
+            inspect_location({file.path, file.parent, file.version});
+        });
+        picker_->show();
+    }
+
+    void inspect_location(CalcDocument::Target file) {
+        if (!file.version || file.path.empty() || file.path.front() != '/' || file.path.size() > 4096 ||
+            !Utf8::valid(file.path)) return dialog_->present("Invalid location", "Choose another file.", "OK", {});
+        command([this, file, local = sheet_](CalcDocument::Draft &) -> Action {
+            Worksheet disk;
+            disk.target = file;
+            size_t line = 0;
+            auto error = disk.load(line);
+            if (!error.empty()) return [this, error] {
+                dialog_->present("Cannot use this worksheet", error, "OK", {});
+            };
+            auto kind = CalcDocument::classify(local, disk, line != 0);
+            return [this, kind, disk = std::move(disk)]() mutable {
+                using CalcDocument::Relation;
+                auto path = disk.target.path;
+                if (kind == Relation::Unrelated) {
+                    if (path != sheet_.target.path && sheet_.review)
+                        return dialog_->present("Unrelated worksheet", "Cancel the current merge before comparing another file.", "OK", {});
+                    return dialog_->present("Different file and base rows", "Possibly unrelated. Compare with local work?\n" + path,
+                        "Compare", [this, target = disk.target] { compare(target); });
+                }
+                auto title = kind == Relation::Copy ? "Matching rows · different file" :
+                             kind == Relation::Modified ? "Moved worksheet changed" : "Same worksheet found";
+                std::string detail = kind == Relation::Modified ? "Keep local work and review disk changes?" :
+                                     kind == Relation::Copy ? "Use this copy for future saves?" : "Use this location for future saves?";
+                dialog_->present(title, detail + "\n" + path, kind == Relation::Modified ? "Review" : "Relink",
+                    [this, kind, disk = std::move(disk)]() mutable { relink(std::move(disk), kind); });
+            };
+        });
+    }
+
+    void relink(Worksheet disk, CalcDocument::Relation kind) {
+        auto next = sheet_;
+        bool modified = kind == CalcDocument::Relation::Modified;
+        next.target = disk.target;
+        // Never bless unseen edits as a save baseline. Until reload or merge,
+        // the old change counter forces even a later Save through comparison.
+        if (modified) next.target.version = sheet_.target.version;
+        else {
+            next.base = std::move(disk.base);
+            next.review.reset();
+            if (kind == CalcDocument::Relation::Copy) next.pending_sync = false;
+        }
+        bool keep = dirty_ || next.edited || next.pending_sync || next.review;
+        command([this, next = std::move(next), approved = disk.target, keep, modified]
+                (CalcDocument::Draft &draft) mutable -> Action {
+            auto result = CalcDocument::commit_binding(draft, next, approved, keep);
+            return [this, next = std::move(next), modified, result]() mutable {
+                using CalcDocument::BindingResult;
+                if (result == BindingResult::Stale || result == BindingResult::Failed)
+                    return dialog_->present("Location not changed", result == BindingResult::Stale ?
+                        "File changed. Locate it again." : "Cannot update the recovery draft. Retry.", "OK", {});
+                sheet_ = std::move(next);
+                ++generation_;
+                checkpoint_pending_ = false;
+                draft_failed_ = result == BindingResult::RetrySync;
+                changed_ = modified;
+                previous_.reset();
+                bind_watch();
+                locating_ = false;
+                locations_.clear();
+                refresh_title();
+                if (modified) return compare();
+                end_review();
+            };
+        }, true);
+    }
+
+    void compare(std::optional<CalcDocument::Target> replacement = {}) {
         changed_ = true;
         refresh_title();
-        command([this, path = sheet_.target.path, base = sheet_.base, local = sheet_.expressions(),
-                 generation = generation_](CalcDocument::Draft &) {
+        command([this, source = sheet_.target, base = sheet_.base, local = sheet_.expressions(),
+                 generation = generation_, replacement](CalcDocument::Draft &) -> Action {
+            const auto &path = replacement ? replacement->path : source.path;
             Worksheet external;
             external.target.path = path;
             auto state = CalcDocument::observe(path);
+            if (replacement && !state.matches(*replacement)) return [this] {
+                dialog_->present("File changed", "Locate the worksheet again.", "OK", {});
+            };
+            if (!replacement && state.lost_binding(source)) {
+                auto found = CalcDocument::locate(source);
+                return [this, generation, state, found = std::move(found)]() mutable {
+                    if (generation != generation_) {
+                        observed_.reset();
+                        return watch_.request();
+                    }
+                    observed_ = state;
+                    show_locations(std::move(found), state);
+                };
+            }
             if (!state.error) external.target = {path, state.parent, state.file};
             size_t line = 0;
             std::vector<std::string> disk;
@@ -784,10 +900,15 @@ private:
                     observed_.reset();
                     return watch_.request();
                 }
-                observed_ = state;
+                // A manually selected different object is only a comparison
+                // until Reload or an explicit merge. Keep watching the source.
+                bool alternate = external.target.path != sheet_.target.path;
+                if (!alternate) observed_ = state;
+                locating_ = false;
+                locations_.clear();
                 watch_.request();
                 stale_ = false;
-                changed_ = !state.matches(sheet_.target);
+                changed_ = alternate || !state.matches(sheet_.target);
                 refresh_title();
                 if (sheet_.review) {
                     if (!error.empty() || !state.matches(external.target)) return invalidate_review();
@@ -804,6 +925,8 @@ private:
 
     void show_comparison(const std::vector<std::string> &disk, const std::string &error) {
         std::vector<ListEntry> entries;
+        if (external_.target.path != sheet_.target.path)
+            entries.push_back({"Different file · reload or merge to use this location", external_.target.path, {}});
         if (!error.empty()) {
             entries.push_back({"Cannot load external worksheet", error, {}});
             external_ = {};
@@ -943,10 +1066,14 @@ private:
     }
 
     void apply_merge() {
-        command([this, next = std::move(*preview_)](CalcDocument::Draft &) mutable -> Action {
-            if (!CalcDocument::observe(next.target.path).matches(next.target))
-                return [this] { invalidate_review(); };
-            return [this, next = std::move(next)]() mutable {
+        command([this, next = *preview_](CalcDocument::Draft &draft) mutable -> Action {
+            using CalcDocument::BindingResult;
+            auto result = CalcDocument::commit_binding(draft, next, next.target, true);
+            if (result == BindingResult::Stale) return [this] { invalidate_review(); };
+            if (result == BindingResult::Failed) return [this] {
+                dialog_->present("Merge not applied", "Cannot update the recovery draft. Retry.", "OK", {});
+            };
+            return [this, next = std::move(next), result]() mutable {
                 sheet_.review.reset();
                 end_review();
                 auto local = std::move(sheet_);
@@ -954,7 +1081,32 @@ private:
                 display_sheet(std::move(next), true);
                 previous_ = std::move(local);
                 arrange(bounds());
-                checkpoint();
+                draft_failed_ = result == BindingResult::RetrySync;
+                refresh_title();
+            };
+        }, true);
+    }
+
+    void merge_at_location() {
+        auto next = sheet_;
+        auto approved = external_.target;
+        // Preserve the original identity as a write guard if the review is
+        // cancelled. Only the rendered merge adopts the new disk version.
+        next.target.path = approved.path;
+        next.target.parent = approved.parent;
+        next.review = CalcDocument::MergeReview{approved.parent, *approved.version, *external_.base, {}};
+        command([this, next = std::move(next), approved](CalcDocument::Draft &draft) mutable -> Action {
+            auto result = CalcDocument::commit_binding(draft, next, approved, true);
+            return [this, next = std::move(next), result]() mutable {
+                using CalcDocument::BindingResult;
+                if (result == BindingResult::Stale) return invalidate_review();
+                if (result == BindingResult::Failed)
+                    return dialog_->present("Location not changed", "Cannot update the recovery draft. Retry.", "OK", {});
+                sheet_ = std::move(next);
+                previous_.reset();
+                bind_watch();
+                part_ = 0;
+                next_conflict();
             };
         }, true);
     }
@@ -962,6 +1114,14 @@ private:
     void review_action(int index) {
         if (busy()) return;
         if (index == 3) return end_review();
+        if (locating_) {
+            if (index == 1) return choose_location();
+            if (index == 2) return save(true, {}, true);
+            auto row = review_->selected();
+            if (row < 0 || static_cast<size_t>(row) >= locations_.size())
+                return dialog_->present("Locate worksheet", "Select a file or use Locate.", "OK", {});
+            return inspect_location(locations_[row]);
+        }
         if (stale_) {
             if (!index) return compare();
             if (index == 1) save(true, {}, true);
@@ -1020,6 +1180,9 @@ private:
                     install(std::move(next), external_change_ != 0);
                 });
         } else if (unsaved() && sheet_.base && external_.target.version && !sheet_.row_input) {
+            if (sheet_.target.path != external_.target.path)
+                return dialog_->present("Merge at new location?", "Use this path for the draft and merge?\n" + external_.target.path,
+                                        "Merge", [this] { merge_at_location(); });
             sheet_.review = CalcDocument::MergeReview{external_.target.parent, *external_.target.version,
                                                        std::move(*external_.base), {}};
             part_ = 0;
@@ -1123,6 +1286,7 @@ private:
 
     void save(bool as, Action after = {}, bool copy = false) {
         if (busy()) return;
+        if (!as && changed_ && sheet_.target.version) return compare();
         if (!as && sheet_.target.version) return prepare_write(sheet_.target, after);
         picker_ = std::make_shared<FilePicker>("Save worksheet as", true, sheet_.target.path, window(),
             std::vector<FilePicker::Filter>{{"Text worksheet", {"txt"}}});
@@ -1271,6 +1435,8 @@ private:
     std::shared_ptr<ListBox> review_{std::make_shared<ListBox>()};
     std::vector<std::shared_ptr<Button>> actions_;
     std::vector<CalcDocument::Target> candidates_;
+    std::vector<CalcDocument::Target> locations_;
+    bool locating_{};
     std::string heading_;
     Worksheet external_;
     CalcDocument::Merge plan_;

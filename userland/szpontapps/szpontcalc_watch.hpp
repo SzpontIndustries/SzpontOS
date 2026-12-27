@@ -17,6 +17,10 @@ struct Observation {
     file_version_t parent{}, file{};
     int error{};
 
+    bool lost_binding(const Target &target) const {
+        return target.version && (error || !same(parent, target.parent) || !same(file, *target.version));
+    }
+
     bool matches(const Target &target) const {
         return !error && target.version && same(parent, target.parent) &&
                same(file, *target.version) && file.changes == target.version->changes;
