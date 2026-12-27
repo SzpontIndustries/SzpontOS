@@ -1,30 +1,36 @@
 /* SzpontOS libc - filename pattern matching */
+#include <errno.h>
 #include <fnmatch.h>
 #include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 #include <wctype.h>
 
 /* Filenames can contain arbitrary bytes. Keep malformed bytes distinct from
  * valid Unicode scalars, and never swallow a following wildcard or slash. */
 static wint_t next_char(const char **cursor) {
-    const unsigned char *s = (const unsigned char *)*cursor;
-    unsigned lead = *s;
+    unsigned char lead = **cursor;
     if (!lead) return 0;
-    ++*cursor;
-    if (lead < 128) return lead;
-    unsigned invalid = 0x110000 + lead;
-    if (lead < 0xc2 || lead > 0xf4) return invalid;
-    unsigned n = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
-    unsigned value = lead & (0x3f >> n);
-    for (unsigned i = 1; i <= n; ++i) {
-        if ((s[i] & 0xc0) != 0x80) return invalid;
-        value = (value << 6) | (s[i] & 63);
+    if (lead < 128) {
+        ++*cursor;
+        return lead;
     }
-    if ((n == 2 && value < 0x800) || (n == 3 && value < 0x10000) ||
-        (value >= 0xd800 && value <= 0xdfff) || value > 0x10ffff)
-        return invalid;
-    *cursor += n;
-    return value;
+
+    size_t width = MB_CUR_MAX;
+    if (width > 1) {
+        mbstate_t state = {0};
+        wchar_t wc;
+        int saved_errno = errno;
+        size_t used = mbrtowc(&wc, *cursor, width, &state);
+        if (used > 0 && used <= width) {
+            *cursor += used;
+            return wc;
+        }
+        errno = saved_errno;
+    }
+    ++*cursor;
+    return 0x110000 + lead;
 }
 
 static wint_t fold(wint_t c, int flags) {
@@ -33,14 +39,22 @@ static wint_t fold(wint_t c, int flags) {
 
 static wint_t literal(const char **p, int flags) {
     if (**p == '\\' && !(flags & FNM_NOESCAPE)) ++*p;
-    return fold(next_char(p), flags);
+    return next_char(p);
+}
+
+/* Folding the endpoints would lose punctuation in ranges such as [A-z]. */
+static bool in_range(wint_t c, wint_t lo, wint_t hi, int flags) {
+    if (lo <= c && c <= hi) return true;
+    if (!(flags & FNM_CASEFOLD) || c > 0x10ffff) return false;
+    wint_t lower = towlower(c), upper = towupper(c);
+    return (lo <= lower && lower <= hi) || (lo <= upper && upper <= hi);
 }
 
 /* Return NULL for an unmatched '[' so the caller can match it literally. */
 static const char *bracket(const char *p, wint_t c, int flags, bool *matched) {
     bool negate = *p == '!' || *p == '^';
     if (negate) ++p;
-    bool hit = false;
+    bool hit = false, valid = true;
     wint_t key = fold(c, flags);
     do {
         if (!*p) return NULL;
@@ -52,19 +66,20 @@ static const char *bracket(const char *p, wint_t c, int flags, bool *matched) {
                 memcpy(name, p + 2, n);
                 name[n] = 0;
                 wctype_t type = wctype(name);
-                if (type && c <= 0x10ffff && iswctype(c, type)) hit = true;
+                if (!type) valid = false;
+                else if (c <= 0x10ffff && iswctype(c, type)) hit = true;
                 p += n + 4;
                 continue;
             }
         }
-        wint_t lo = literal(&p, flags), hi = lo;
+        wint_t lo = literal(&p, flags);
         if (*p == '-' && p[1] && p[1] != ']') {
             ++p;
-            hi = literal(&p, flags);
-        }
-        if (lo <= key && key <= hi) hit = true;
+            wint_t hi = literal(&p, flags);
+            if (in_range(c, lo, hi, flags)) hit = true;
+        } else if (fold(lo, flags) == key) hit = true;
     } while (*p != ']'); /* ']' is literal in the first position. */
-    *matched = hit != negate;
+    *matched = valid && (hit != negate);
     return p + 1;
 }
 
@@ -96,7 +111,7 @@ int fnmatch(const char *pattern, const char *string, int flags) {
                 p = end ? end : p + 1;
                 if (dot || separator) matched = false;
             } else {
-                matched = literal(&p, flags) == fold(c, flags);
+                matched = fold(literal(&p, flags), flags) == fold(c, flags);
             }
             if (matched) {
                 if (separator) star = NULL;
