@@ -11,7 +11,7 @@
 #include <SzpontSession/session_settings.h>
 #include "szpontsettings_locale.hpp"
 #include "settings_catalog.hpp"
-#include "settings_presets.hpp"
+#include "settings_transfer.hpp"
 #include "Config.hpp"
 #include "XdgApp.hpp"
 #include <cerrno>
@@ -1425,7 +1425,7 @@ public:
              "xdg user-dirs documents downloads desktop pictures music videos folders directories "
              "dokumenty pobrane pulpit obrazy zdjęcia muzyka filmy katalogi foldery"},
             {Symbol::File, "Session presets", "Save drafts and compare selected sections before applying",
-             "presets profile restore compare session zestawy sesja profil przywróć porównaj"}
+             "presets profile restore compare session zestawy sesja profil przywróć porównaj backup export import kopia eksport"}
         };
 
         for (size_t i = 0; i < std::size(tab_defs); ++i) {
@@ -2867,10 +2867,13 @@ private:
     std::shared_ptr<TextBox> preset_name_{std::make_shared<TextBox>()};
     std::shared_ptr<ListBox> preset_list_{std::make_shared<ListBox>()}, differences_{std::make_shared<ListBox>()};
     std::array<std::shared_ptr<Switch>, SettingsPresets::Count> sections_;
+    std::shared_ptr<Switch> desktop_section_{std::make_shared<Switch>("", true)};
+    std::shared_ptr<Button> cancel_import_;
+    bool portable_{};
     std::shared_ptr<Button> stage_preset_, rename_preset_, delete_preset_;
     FileSnapshot preset_file_;
     file_version_t preset_generation_{};
-    std::string compared_draft_;
+    std::string compared_draft_, compared_result_;
 
     SettingsPresets::Draft current_preset() const {
         return {pending_region_, pending_app_, terminal_.draft()};
@@ -2881,10 +2884,70 @@ private:
         return i >= 0 && size_t(i) < preset_names_.size() ? preset_names_[i] : std::string{};
     }
 
-    const char *decode_preset(const std::string &bytes, SettingsPresets::Draft &draft) const {
-        if (auto error = draft.decode(bytes)) return error;
+    const char *decode_preset(const std::string &bytes, SettingsPresets::Draft &draft, bool portable = false) const {
+        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft) : draft.decode(bytes))
+            return error;
+        if (portable) {
+            auto pins = draft.look;
+            pins.has_pinned_apps = true;
+            SzpontDesktop::DesktopConfig parsed;
+            parsed.apply(pins);
+            if (join_csv(parsed.pinned_apps) != pins.pinned_apps) return SettingsTransfer::invalid;
+        }
         for (const auto &theme : themes_list_) if (theme.id == draft.look.theme) return nullptr;
         return "This theme could not be loaded.";
+    }
+
+    void pick_backup(bool save) {
+        const char *home = getenv("HOME");
+        std::string initial = home && *home == '/' ? home : "/";
+        if (save) initial += initial == "/" ? "settings.szsettings" : "/settings.szsettings";
+        picker_ = std::make_shared<FilePicker>(tr(save ? "Export backup" : "Import backup"), save, initial, &window_,
+            std::vector<FilePicker::Filter>{{tr("Settings backup"), {"szsettings"}}});
+        if (save) {
+            picker_->set_save_extension(".szsettings");
+            picker_->on_save().connect([this](const FilePicker::SaveTarget &target) {
+                auto bytes = SettingsTransfer::encode(current_preset());
+                SettingsPresets::Draft check;
+                if (auto error = decode_preset(bytes, check, true)) return set_status(tr(error), true);
+                auto expected = target.version.value_or(file_version_t{});
+                file_version_t published{};
+                if (!settings_replace_in(target.path.c_str(), bytes.data(), bytes.size(), 0600, &expected,
+                                         &published, nullptr, nullptr, &target.parent))
+                    return set_status(tr("Cannot export backup. Check destination and retry."), true);
+                if (!settings_sync(target.path.c_str())) return set_status(tr("Backup written, but sync failed."), true);
+                set_status(tr("Backup exported."));
+            });
+        } else {
+            picker_->on_path.connect([this](const std::string &path) {
+                FileSnapshot file;
+                if (!file.capture(path, SettingsTransfer::limit) || !file.base.filesystem)
+                    return set_status(tr("Backup unreadable or too large."), true);
+                SettingsPresets::Draft check;
+                if (auto error = decode_preset(file.data, check, true)) return set_status(tr(error), true);
+                preset_list_->set_selected(-1, false);
+                preset_name_->set_text({});
+                rename_preset_->set_enabled(false);
+                delete_preset_->set_enabled(false);
+                portable_ = true;
+                cancel_import_->set_enabled(true);
+                preset_file_ = std::move(file);
+                preview_preset();
+                set_status(tr("Review the backup below. No changes staged."));
+            });
+        }
+        picker_->show();
+    }
+
+    const char *selected_draft(SettingsPresets::Draft &next) const {
+        if (auto error = decode_preset(preset_file_.data, next, portable_)) return error;
+        auto look = sections_[SettingsPresets::Look]->is_checked() ? next.look : pending_app_;
+        SettingsTransfer::copy_desktop(look, desktop_section_->is_checked() ? next.look : pending_app_);
+        // Show an explicit override when the target inherits different pins.
+        if (desktop_section_->is_checked() && !look.has_pinned_apps &&
+            look.pinned_apps != join_csv(SzpontDesktop::DesktopConfig::load().pinned_apps)) look.has_pinned_apps = true;
+        next.look = std::move(look);
+        return nullptr;
     }
 
     void preview_preset() {
@@ -2894,17 +2957,19 @@ private:
             differences_->set_entries({});
             return;
         }
-        if (auto error = decode_preset(preset_file_.data, next)) {
+        if (auto error = selected_draft(next)) {
             differences_->set_entries({{tr(error), {}, {}}});
             return;
         }
         auto current = current_preset();
         compared_draft_ = current.encode();
+        compared_result_ = next.encode();
         auto before = current.fields(), after = next.fields();
         std::vector<ListEntry> rows;
         for (size_t i = 0; i < before.size(); ++i) {
             const auto &field = after[i];
-            if (!sections_[field.section]->is_checked() || before[i].value == field.value) continue;
+            if ((field.section != SettingsPresets::Look && !sections_[field.section]->is_checked()) ||
+                before[i].value == field.value) continue;
             auto from = before[i].value.empty() ? "—" : before[i].value;
             auto to = field.value.empty() ? "—" : field.value;
             if (from.size() + to.size() > 52) {
@@ -2914,10 +2979,13 @@ private:
         }
         stage_preset_->set_enabled(!rows.empty());
         if (rows.empty()) rows.push_back({tr("No differences in selected sections."), {}, {}});
+        if (portable_) rows.insert(rows.begin(), ListEntry{tr("Settings backup"), preset_file_.path, {}});
         differences_->set_entries(std::move(rows));
     }
 
     void select_preset(const SettingsPresets::Store *store) {
+        portable_ = false;
+        cancel_import_->set_enabled(false);
         std::string name = selected_preset();
         preset_name_->set_text(name);
         preset_file_ = {};
@@ -2987,18 +3055,25 @@ private:
 
     void load_preset() {
         using namespace SettingsPresets;
-        bool unchanged;
-        {
+        bool unchanged = false;
+        if (portable_) {
+            unchanged = preset_file_.matches(preset_file_.base);
+            if (!unchanged) {
+                stage_preset_->set_enabled(false);
+                return set_status(tr("Backup changed. Import it again."), true);
+            }
+        } else {
             Store store;
             unchanged = store.open(false) && store.current(preset_generation_) &&
                         store.path(selected_preset()) == preset_file_.path && preset_file_.matches(preset_file_.base);
         }
-        if (!unchanged || compared_draft_ != current_preset().encode()) {
-            reload_presets(selected_preset());
+        Draft next;
+        if (auto error = selected_draft(next)) return set_status(tr(error), true);
+        if (!unchanged || compared_draft_ != current_preset().encode() || compared_result_ != next.encode()) {
+            if (portable_) preview_preset();
+            else reload_presets(selected_preset());
             return set_status(tr("Preview changed. Review the differences again."), true);
         }
-        Draft next;
-        if (auto error = decode_preset(preset_file_.data, next)) return set_status(tr(error), true);
         // Only change the form. Retain the original baselines for three-way
         // merges and let Apply perform validation, journal and activation.
         if (sections_[Language]->is_checked()) strcpy(pending_region_.lang, next.session.lang);
@@ -3011,15 +3086,14 @@ private:
         }
         sync_region();
         region_dirty_ = session_difference(&saved_region_, &pending_region_) & (SESSION_LANG | SESSION_LAYOUT | SESSION_ZONE);
-        if (sections_[Look]->is_checked() && !(pending_app_ == next.look)) {
-            // If inherited pins changed since capture, restore the list
-            // shown in the preview instead of silently inheriting new pins.
-            if (!next.look.has_pinned_apps && next.look.pinned_apps !=
-                join_csv(SzpontDesktop::DesktopConfig::load().pinned_apps)) next.look.has_pinned_apps = true;
+        if (!(pending_app_ == next.look)) {
+            bool same_image = pending_app_.wallpaper == next.look.wallpaper;
+            bool copy = wall_copy_->is_checked(), edited = wallpaper_edited_;
             pending_app_ = next.look;
             sync_appearance();
             dirty_ = !(appearance_draft() == saved_app_);
-            wallpaper_edited_ = pending_app_.wallpaper != displayed_app_.wallpaper;
+            if (same_image) wall_copy_->set_checked(copy, false);
+            wallpaper_edited_ = same_image ? edited : pending_app_.wallpaper != displayed_app_.wallpaper;
         }
         if (sections_[Terminal]->is_checked()) {
             terminal_.load(next.term);
@@ -3027,13 +3101,22 @@ private:
         }
         mark_dirty(false);
         preview_preset();
-        set_status(tr("Preset loaded. Click Apply to save all drafts."));
+        set_status(tr("Sections loaded. Click Apply to save all drafts."));
     }
 
     void build_presets_tab() {
         presets_tab_ = int(pages_.size());
         auto page = std::make_shared<TabPage>("SessionPresets");
-        auto files = std::make_shared<SectionCard>("Session presets", "Save all six sections of the current draft under a new name.");
+        auto backup = std::make_shared<SectionCard>("Settings backup", "Export the draft without custom wallpaper paths or shell commands.");
+        auto save = button("Export backup"), open = button("Import backup");
+        cancel_import_ = button("Close preview");
+        cancel_import_->set_enabled(false);
+        save->on_click.connect([this] { pick_backup(true); });
+        open->on_click.connect([this] { pick_backup(false); });
+        cancel_import_->on_click.connect([this] { set_status({}); reload_presets({}); });
+        backup->add_full_widget(dir_actions({save, open, cancel_import_}), 38);
+        page->add_card(backup);
+        auto files = std::make_shared<SectionCard>("Session presets", "Save the current draft under a new name.");
         files->add_full_widget(preset_list_, 132);
         files->add_row("Preset name", {}, preset_name_);
         auto create = button("Save as new");
@@ -3059,12 +3142,14 @@ private:
         });
         files->add_full_widget(dir_actions({create, rename_preset_, delete_preset_}), 38);
         page->add_card(files);
-        auto compare = std::make_shared<SectionCard>("Sections to load", "Current draft → preset. Apply saves all pending changes.");
+        auto compare = std::make_shared<SectionCard>("Sections to load", "Current draft → selection. Apply saves all pending changes.");
         for (size_t i = 0; i < sections_.size(); ++i) {
             sections_[i] = std::make_shared<Switch>("", true);
             sections_[i]->on_toggled.connect([this](bool) { preview_preset(); });
             compare->add_row(SettingsPresets::sections[i], i == SettingsPresets::Input ? "Screen power" : "", sections_[i]);
         }
+        desktop_section_->on_toggled.connect([this](bool) { preview_preset(); });
+        compare->add_row("Desktop", "Taskbar and pinned applications", desktop_section_);
         compare->add_full_widget(differences_, 220);
         stage_preset_ = button("Load selected sections into draft");
         stage_preset_->on_click.connect([this] { load_preset(); });
