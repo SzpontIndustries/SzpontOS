@@ -2,6 +2,7 @@
 #define SZPONT_LOGIN_SESSION_H
 
 #include <SzpontSession/settings_recovery.h>
+#include <SzpontSession/settings_console_repair.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -376,24 +377,12 @@ static inline int choose_console_profile(const char *home, bool *system_profile)
             fputs("Retry later or use startx --system-profile -- CLIENT [ARGS...]\n", stderr);
             return -1;
         }
-        for (;;) {
-            fputs("[r]etry, [s]ystem settings for this session only, or [c]ancel (default): ", stderr);
-            fflush(stderr);
-            int choice = getchar();
-            if (choice == EOF || choice == '\n') return -1;
-            int end = getchar();
-            if (end != '\n') {
-                while (end != EOF && end != '\n') end = getchar();
-                if (end == EOF) return -1;
-                continue;
-            }
-            if (choice == 'c' || choice == 'C') return -1;
-            if (choice == 'r' || choice == 'R') break;
-            if (choice == 's' || choice == 'S') {
-                *system_profile = true;
-                break;
-            }
-        }
+        if (result == SETTINGS_CONFLICT) fputs("[v]iew and resolve transaction, ", stderr);
+        int choice = settings_answer("[r]etry, [s]ystem settings for this session only, or [c]ancel (default): ",
+                                     result == SETTINGS_CONFLICT ? "vrsc" : "rsc");
+        if (choice == 'c') return -1;
+        if (choice == 's') *system_profile = true;
+        if (choice == 'v') settings_console_repair(home);
     }
     return 0;
 }
