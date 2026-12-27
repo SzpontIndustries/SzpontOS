@@ -6,6 +6,7 @@ static bool backup, numbered;
 static const char *suffix = "~";
 static char **batch;
 static int batch_count;
+static char **planned_backups;
 
 static const char *leaf(const char *path) {
     const char *slash = strrchr(path, '/');
@@ -27,6 +28,7 @@ static bool reserved(const char *name) {
         size_t len;
         const char *base = source_name(batch[i], &len);
         if (strlen(name) == len && !memcmp(name, base, len)) return true;
+        if (planned_backups && planned_backups[i] && !strcmp(name, leaf(planned_backups[i]))) return true;
     }
     return false;
 }
@@ -50,6 +52,22 @@ static int check_version(const char *path, int fd, file_version_t expected) {
     file_version_t now;
     if (fd >= 0 ? fversion(fd, &now) : szpont_lversion(path, &now)) return -1;
     return same(now, expected) && now.changes == expected.changes ? 0 : path_error(EAGAIN);
+}
+
+static int stage_link(const char *dir, const char *source, const char *saved, char *tmp,
+                      file_version_t *staged) {
+    for (unsigned i = 0; i < 64; ++i) {
+        char name[64];
+        snprintf(name, sizeof(name), ".ln-%ld-%u", (long)getpid(), i);
+        if ((saved && !strcmp(name, leaf(saved))) || reserved(name)) continue;
+        if (join(tmp, dir, name, strlen(name))) return -1;
+        if (!(symbolic ? szpont_stage(tmp, source, staged) : link(source, tmp))) {
+            if (!symbolic) ++staged->changes;
+            return 0;
+        }
+        if (errno != EEXIST) return -1;
+    }
+    return path_error(EEXIST);
 }
 
 static void discard(const char *dir, file_version_t parent, const char *tmp, file_version_t staged) {
@@ -123,7 +141,7 @@ static int save_backup(const char *dir, file_version_t *parent, int fd, const ch
         if (i == 64) return path_error(EEXIST);
         char name[64];
         snprintf(name, sizeof(name), ".ln-backup-%ld-%u", (long)getpid(), i);
-        if (!strcmp(name, leaf(saved))) continue;
+        if (!strcmp(name, leaf(saved)) || reserved(name)) continue;
         if (join(tmp, dir, name, strlen(name))) return -1;
         if (symlink) {
             if (!szpont_stage(tmp, text, copy)) break;

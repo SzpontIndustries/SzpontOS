@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdbool.h>
 #include <fcntl.h>
+#include <stdlib.h>
 #include "link_paths.h"
 
 static bool symbolic, force, relative, no_deref, exact;
@@ -49,6 +50,7 @@ static bool same(file_version_t a, file_version_t b) {
 }
 
 #include "ln_backup.h"
+#include "ln_collection.h"
 
 /* The parent spelling includes its final slash, so even a directory symlink
  * is followed. Keep the original destination version through publication. */
@@ -72,21 +74,12 @@ static int replace(const char *source, const char *dest, const char *dir,
     char tmp[PATH_MAX], saved[PATH_MAX];
     if (backup && backup_name(dest, saved)) return -1;
     if (!epoch || epoch != szpont_tree_epoch()) return path_error(EAGAIN);
-    for (unsigned i = 0;; ++i) {
-        if (i == 64) return path_error(EEXIST);
-        char name[64];
-        snprintf(name, sizeof(name), ".ln-%ld-%u", (long)getpid(), i);
-        if (join(tmp, dir, name, strlen(name))) return -1;
-        if (backup && !strcmp(name, leaf(saved))) continue;
-        if (!(symbolic ? szpont_stage(tmp, source, &staged) : link(resolved, tmp))) break;
-        if (errno != EEXIST) return -1;
-    }
+    if (stage_link(dir, symbolic ? source : resolved, backup ? saved : NULL, tmp, &staged)) return -1;
 
     /* Both filesystems advance the parent once for insertion, and the
      * source once for an increased link count. Never adopt a replacement
      * found by looking up the temporary name after creation. */
     ++parent.changes;
-    if (!symbolic) ++staged.changes;
     if (backup) return backed_replace(dir, parent, dest, old, st, saved, tmp, staged);
     return publish(dir, parent, tmp, staged, dest, &old, szpont_tree_epoch(), -1);
 }
@@ -128,9 +121,21 @@ static int make_link(const char *source, const char *dest, unsigned long epoch, 
 
 int main(int argc, char **argv) {
     int i = 1, failed = 0;
-    const char *directory = NULL;
+    const char *directory = NULL, *files = NULL;
+    bool preview = false;
     for (; i < argc && argv[i][0] == '-' && argv[i][1]; ++i) {
         if (!strcmp(argv[i], "--")) { ++i; break; }
+        if (!strcmp(argv[i], "--dry-run")) { preview = true; continue; }
+        if (!strncmp(argv[i], "--files0-from=", 14)) {
+            if (files || !argv[i][14]) goto usage;
+            files = argv[i] + 14;
+            continue;
+        }
+        if (!strncmp(argv[i], "--target-directory=", 19)) {
+            if (directory || !argv[i][19]) goto usage;
+            directory = argv[i] + 19;
+            continue;
+        }
         if (!strcmp(argv[i], "--relative")) { relative = true; continue; }
         if (!strcmp(argv[i], "--backup") || !strcmp(argv[i], "--backup=simple") ||
             !strcmp(argv[i], "--backup=numbered")) {
@@ -159,7 +164,7 @@ int main(int argc, char **argv) {
             else goto usage;
         }
     }
-    if (!*suffix || strchr(suffix, '/') || i == argc || (relative && !symbolic) ||
+    if (!*suffix || strchr(suffix, '/') || (files ? (!directory || i != argc) : i == argc) || (relative && !symbolic) ||
         (exact && (directory || argc - i != 2))) goto usage;
     if (backup) force = true;
     if (!directory && argc - i == 1) directory = ".";
@@ -174,6 +179,7 @@ int main(int argc, char **argv) {
             return 1;
         }
     }
+    if (files || preview) return collection(files, directory, dest, argv + i, argc - i, preview);
     file_version_t folder = {0};
     if (backup && directory) {
         batch = argv + i;
@@ -200,6 +206,10 @@ int main(int argc, char **argv) {
 usage:
     fprintf(stderr, "usage: ln [-sfbnrT] [OPTIONS] [--] TARGET [LINK_NAME]\n"
                     "       ln [-sfbnr] [OPTIONS] [-t DIRECTORY] [--] TARGET... [DIRECTORY]\n"
+                    "       ln [-sfbnr] [OPTIONS] --files0-from=FILE -t DIRECTORY\n"
+                    "  --files0-from=FILE  NUL-terminated source paths (- for stdin); -s uses absolute paths\n"
+                    "  -sr, -s --relative  make portable links relative to DIRECTORY\n"
+                    "  --dry-run  validate and print the plan without creating links or backups\n"
                     "  -b, --backup[=simple|numbered]  save the previous entry before replacing it\n"
                     "  --suffix=TEXT  simple backup suffix (default ~); collisions use .~N~\n");
     return 2;
