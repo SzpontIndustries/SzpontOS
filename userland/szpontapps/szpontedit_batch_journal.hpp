@@ -37,14 +37,14 @@ inline bool thaw(const SaveBatch::Entry &entry, Recovery &draft) {
     std::memcpy(&h, data.data(), sizeof(h));
     data.remove_prefix(sizeof(h));
     if (h.before > SzpontUI::max_text_bytes || h.text > SzpontUI::max_text_bytes ||
-        h.interpretation > size_t(Encoding::Iso88592) || h.sync > 2 || data.size() < h.before + h.text + 2) return false;
+        h.interpretation > size_t(Encoding::Utf16RawBE) || h.sync > 2 || data.size() < h.before + h.text + 2) return false;
     auto &doc = draft.document;
     doc.saved = data.substr(0, h.before);
     if (!doc.baseline.decode(doc.saved, Encoding(h.interpretation))) return false;
     auto &buffer = draft.buffer;
     buffer.text = data.substr(h.before, h.text);
     data.remove_prefix(h.before + h.text);
-    if (data[1] < '0' || data[1] > '0' + 11 || data.size() > h.text + 2) return false;
+    if (data[1] < '0' || data[1] > '0' + 15 || data.size() > h.text + 2) return false;
     buffer.restore_metadata(data);
     const auto &base = entry.record.target;
     doc.path = entry.path;

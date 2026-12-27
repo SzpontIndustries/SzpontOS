@@ -104,11 +104,13 @@ constexpr const char *usage =
 enum class Mode { Open, List, Query, Reset, Choose, App, FilterMime, FilterApp, Print0 };
 struct Position {
     size_t line{}, column{};
+    std::string encoding{};
 
     static bool valid(size_t value) { return value != 0 && value <= LONG_MAX; }
 
     void print_fields() const {
         if (line) printf("\tline=%zu\tcolumn=%zu", line, column);
+        if (!encoding.empty()) printf("\tencoding=%s", encoding.c_str());
     }
 
     static bool number(std::string_view text, size_t &value) {
@@ -473,6 +475,22 @@ struct OpenDocument : Document {
         return !position.line || mime == "text/plain" || XdgRegistry::document_parent(mime) == "text/plain";
     }
 
+    bool probe(std::string &type) const {
+        if (!Document::probe(type)) return false;
+        if (!type.empty() || position.encoding.empty()) return true;
+        struct stat st{};
+        if (lstat(path.c_str(), &st) || !S_ISREG(st.st_mode) || !current()) return false;
+        // The bounded MIME probe cannot recognize BOM-less UTF-16 or
+        // extensionless legacy text. Only checked grep snapshots have an
+        // explicit interpretation; retain any concrete text association.
+        auto name = path.substr(path.rfind('/') + 1);
+        auto named = XdgRegistry::document_type(name, "");
+        if (named == "text/plain" || XdgRegistry::document_parent(named) == "text/plain") type = named;
+        else if (named.empty() && (name.size() < 8 || strcasecmp(name.c_str() + name.size() - 8, ".desktop")))
+            type = "text/plain";
+        return true;
+    }
+
     bool base_current() const {
         return !root || root->current() || fail("collection base directory changed");
     }
@@ -509,6 +527,15 @@ struct OpenDocument : Document {
     }
 
     bool prepare_path(const std::string &arg, const Options &options, const OpenCollectionRoot *collection) {
+        if (options.grep) {
+            operand = arg; // Literal absolute path from SZGREP1.
+            char resolved[PATH_MAX];
+            if (!realpath(arg.c_str(), resolved)) return false;
+            path = resolved;
+            parent = path.substr(0, std::max<size_t>(1, path.rfind('/')));
+            return !szpont_lversion(parent.c_str(), &directory) && !szpont_lversion(path.c_str(), &version) &&
+                   probe(mime) && !mime.empty();
+        }
         check_access = options.failures.name;
         if (options.failures.relocate || (options.failures.created && !options.failures.items[input_index].mapped.empty())) {
             root = collection;
@@ -765,7 +792,8 @@ struct Batch {
                 }
                 files->push_back({doc.parent, doc.directory, outer});
             } else if (files) {
-                files->push_back({doc.path, doc.version, doc.directory, doc.position.line, doc.position.column});
+                files->push_back({doc.path, doc.version, doc.directory, doc.position.line, doc.position.column,
+                                  doc.position.encoding});
             }
         }
         // A shared %F/%U entry must still be eligible for every type in this exec.
@@ -792,7 +820,7 @@ struct Batch {
 // Both initial selection and journal relocation can expand relative names
 // beyond the byte budget. Start a new run before recording its intent.
 bool fit_position(OpenPositionBatch &budget, const OpenDocument &doc, bool &split) {
-    auto add = [&] { return budget.add(doc.path, doc.version, doc.position.line, doc.position.column); };
+    auto add = [&] { return budget.add(doc.path, doc.version, doc.position.line, doc.position.column, doc.position.encoding); };
     if (split) budget = {};
     if (add()) return true;
     if (!split && errno == E2BIG) {
@@ -804,6 +832,22 @@ bool fit_position(OpenPositionBatch &budget, const OpenDocument &doc, bool &spli
             doc.input_index + 1, printable(doc.path).c_str(), strerror(errno));
     return false;
 }
+
+// Check aliases across the entire selection, before byte limits split it
+// into editor runs. Journal corrections can also turn two paths into aliases.
+struct PositionInterpretations {
+    std::map<std::tuple<unsigned long, unsigned long, unsigned long>, std::string> names;
+    static auto key(const file_version_t &v) { return std::make_tuple(v.filesystem, v.inode, v.generation); }
+    void add(const OpenDocument &doc) {
+        if (doc.position.encoding.empty()) return;
+        auto [it, fresh] = names.emplace(key(doc.version), doc.position.encoding);
+        if (!fresh && it->second != doc.position.encoding) it->second.clear();
+    }
+    bool conflicting(const OpenDocument &doc) const {
+        auto it = names.find(key(doc.version));
+        return it != names.end() && it->second.empty();
+    }
+};
 
 #include "OpenDispatchReview.hpp"
 #include "OpenDispatchRelocation.hpp"
@@ -1196,6 +1240,12 @@ int main(int argc, char **argv) {
 
     // Preserve operand order when different MIME types share one %F/%U.
     std::map<std::tuple<unsigned long, unsigned long, unsigned long>, size_t> folders;
+    PositionInterpretations interpretations;
+    if (options.grep) for (const auto &doc : documents) {
+        const auto &handler = handlers.at(doc.mime);
+        if (!handler.count || (!handler.selected && !doc.selected)) continue;
+        interpretations.add(doc);
+    }
     OpenPositionBatch positions;
     for (auto &doc : documents) {
         auto &handler = handlers.at(doc.mime);
@@ -1215,6 +1265,12 @@ int main(int argc, char **argv) {
         }
         if (options.remember) choices[doc.mime] = handler.app.id;
         if (doc.position.line) {
+            if (interpretations.conflicting(doc)) {
+                fprintf(stderr, "xdg-open: conflicting encodings for %s; select matches in one encoding only\n",
+                        printable(doc.path).c_str());
+                review.failure = DocumentError;
+                continue;
+            }
             if (doc.grep && !doc.grep->verify(doc.grep_index, doc)) {
                 fprintf(stderr, "xdg-open: skipping stale grep match #%zu: %s\n", doc.input_index + 1,
                         printable(doc.path).c_str());
@@ -1222,6 +1278,7 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (!doc.current()) {
+                if (doc.grep) { review.failure = doc.invalid(); continue; }
                 if (!report.name) return doc.invalid();
                 report.mark(doc.input_index, report.Changed);
                 review.failure = DocumentError;
@@ -1369,7 +1426,10 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
                 // intent, immediately before handing off the original envelope.
                 error = batch.validate(start, count, mode, nullptr, &rejected);
                 validation_issue = errno;
-                if (report.name && rejected < batch.documents.size() && batch.documents[start].base_current()) {
+                if ((report.name || options.grep || options.resume) && rejected < batch.documents.size() &&
+                    batch.documents[start].base_current()) {
+                    if (!dispatch.record(batch, start, count, Dispatch::Failed, ECANCELED))
+                        return launched ? PartialLaunch : DocumentError;
                     mark(report.Unsent);
                     skip_invalid();
                     continue;
@@ -1401,6 +1461,19 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
                 if (issue != EIO && !dispatch.record(batch, start, count, Dispatch::Failed, issue))
                     return launched ? PartialLaunch : DocumentError;
                 if (issue == E2BIG && files.size() > 1) { mark(report.Unsent); limit = count / 2; continue; }
+                if (issue == ECANCELED && !files.front().encoding.empty() &&
+                    app.document_receiver() == XdgApp::Receiver::Editor) {
+                    // The child rejected the entire exec. Drop only stale
+                    // snapshots and stage a fresh sealed stream for survivors.
+                    for (size_t i = start; i < start + count; ++i) {
+                        if (batch.documents[i].current()) continue;
+                        rejected = i;
+                        error = DocumentError;
+                        skip_invalid();
+                        break;
+                    }
+                    if (error) continue;
+                }
                 if (report.name) {
                     mark(issue == EIO ? report.Unknown : issue == ECANCELED ? report.Changed :
                          issue == EILSEQ ? report.Encoding : issue == EACCES || issue == EPERM ? report.Denied :

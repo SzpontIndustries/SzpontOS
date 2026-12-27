@@ -102,7 +102,7 @@ struct Dispatch {
                 items[next++].position = doc.position;
             }
             if (next != items.size()) return false;
-            plan.word(OpenDispatchJournal::grouped_positions);
+            plan.word(options.grep ? OpenDispatchJournal::encoded_positions : OpenDispatchJournal::grouped_positions);
         }
         plan.word(options.mode == Mode::Open);
         if (!options.positioned_list) {
@@ -128,6 +128,7 @@ struct Dispatch {
                 if (!Position::valid(location.line) || !Position::valid(location.column)) return false;
                 plan.word(location.line);
                 plan.word(location.column);
+                if (options.grep) plan.text(location.encoding);
             }
         }
         plan.word(batches.size());
@@ -152,7 +153,8 @@ struct Dispatch {
         size_t defaults, folder = 0, rooted, count, total;
         auto &pos = options.position;
         if (!in.word(defaults)) return false;
-        const bool grouped = defaults == OpenDispatchJournal::grouped_positions;
+        const bool encoded = defaults == OpenDispatchJournal::encoded_positions;
+        const bool grouped = encoded || defaults == OpenDispatchJournal::grouped_positions;
         const bool positioned = grouped || defaults == OpenDispatchJournal::positioned_plan;
         if (positioned) {
             if (!in.word(defaults)) return false;
@@ -175,6 +177,8 @@ struct Dispatch {
             if (positioned) {
                 if (record.size() >= PATH_MAX || !in.word(location.line) || !Position::valid(location.line) ||
                     !in.word(location.column) || !Position::valid(location.column)) return false;
+                if (encoded && (!in.text(location.encoding, 12) ||
+                                !DocumentLaunch::position_encoding(location.encoding))) return false;
                 // Bound the original list across groups, independently of the
                 // expanded absolute paths checked per editor invocation below.
                 const size_t coordinates = std::to_string(location.line).size() +
@@ -202,7 +206,8 @@ struct Dispatch {
                 if (!in.text(doc.operand) || doc.operand.front() != '/' || !in.text(doc.path) || doc.path.front() != '/' ||
                     !in.text(doc.mime) || !doc.valid_position_type() || !in.version(doc.version) ||
                     !in.version(doc.directory)) return false;
-                if (grouped && !budget.add(doc.path, doc.version, doc.position.line, doc.position.column)) return false;
+                if (grouped && !budget.add(doc.path, doc.version, doc.position.line, doc.position.column,
+                                           doc.position.encoding)) return false;
                 items[index].group = i + 1;
                 doc.folder = folder;
                 auto slash = doc.path.rfind('/');
@@ -326,6 +331,9 @@ struct Dispatch {
             return item.group && item.result != Confirmed && item.destination.empty();
         })) fputs("xdg-open: collection base changed or unavailable\n", stderr);
         std::vector<std::string> status(items.size(), "skipped");
+        PositionInterpretations interpretations;
+        for (const auto &batch : saved) for (const auto &doc : batch.documents)
+            if (items[doc.input_index].result != Confirmed) interpretations.add(doc);
         Candidates candidates;
         for (size_t i = 0; i < saved.size(); ++i) {
             auto &batch = saved[i];
@@ -344,6 +352,13 @@ struct Dispatch {
                 const auto &item = items[doc.input_index];
                 auto &label = status[doc.input_index];
                 if (item.result == Confirmed) { label = "confirmed"; continue; }
+                if (interpretations.conflicting(doc)) {
+                    label = "conflicting-encodings";
+                    if (options.resume) fprintf(stderr, "xdg-open: conflicting encodings for %s; review matches again\n",
+                                                printable(doc.path).c_str());
+                    review.failure = Conflict;
+                    continue;
+                }
                 bool unknown = item.result == Unknown;
                 if (unknown && options.resume && !options.retry_unknown) {
                     fprintf(stderr, "xdg-open: unknown result for %s; use --retry-unknown to repeat\n", printable(doc.path).c_str());

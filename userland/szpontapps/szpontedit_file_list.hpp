@@ -6,6 +6,8 @@
 #include <charconv>
 #include <fcntl.h>
 #include <limits.h>
+#include <map>
+#include <tuple>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -29,12 +31,14 @@ inline std::string display_path(std::string_view path) {
 
 struct Position {
     size_t line{}, column{1}; // One-based; zero line means no startup request.
+    std::optional<Encoding> encoding{};
 };
 
 struct FileList {
     struct Record {
         std::string path;
         Position position;
+        file_version_t expected{};
     };
     std::vector<SzpontUI::FilePicker::OpenFile> files;
     // Only populated for positional lists, in the same order as files.
@@ -57,9 +61,16 @@ struct FileList {
             prefix = cwd;
             if (prefix.back() != '/') prefix += '/';
         }
+        auto key = [](const file_version_t &v) { return std::make_tuple(v.filesystem, v.inode, v.generation); };
+        std::map<decltype(key({})), std::optional<Encoding>> interpretations;
+        for (const auto &r : records) if (r.position.encoding) {
+            auto [it, fresh] = interpretations.emplace(key(r.expected), r.position.encoding);
+            if (!fresh && it->second != r.position.encoding) it->second.reset();
+        }
         for (size_t i = 0; i < records.size(); ++i) {
-            const auto &[name, location] = records[i];
-            if (auto reason = verify(name, prefix, location))
+            const auto &[name, location, expected] = records[i];
+            if (auto reason = location.encoding && !interpretations.at(key(expected)) ?
+                    "Conflicting encodings. Select one interpretation." : verify(name, prefix, location, expected))
                 problems.push_back({"#" + std::to_string(i + 1) + " — " + reason, display_path(name), ":file"});
             if (files.size() > session_limit) return "File list exceeds the tab limit";
         }
@@ -67,6 +78,25 @@ struct FileList {
     }
 
 private:
+    static bool metadata(std::string_view field, Record &record) {
+        auto split = field.find(':');
+        if (split == field.npos || field.size() != split + 65) return false;
+        auto name = field.substr(0, split);
+        if (!SzpontDesktop::DocumentLaunch::position_encoding(name)) return false;
+        record.position.encoding = name == "Windows-1250" ? Encoding::Windows1250 :
+            name == "ISO-8859-2" ? Encoding::Iso88592 : name == "UTF-16LE" ? Encoding::Utf16LE :
+            name == "UTF-16BE" ? Encoding::Utf16BE : Encoding::Utf8;
+        field.remove_prefix(split + 1);
+        auto &v = record.expected;
+        for (auto word : {&v.filesystem, &v.inode, &v.generation, &v.changes}) {
+            auto end = field.data() + 16;
+            auto result = std::from_chars(field.data(), end, *word, 16);
+            if (result.ec != std::errc{} || result.ptr != end) return false;
+            field.remove_prefix(16);
+        }
+        return v.filesystem != 0;
+    }
+
     static bool coordinate(const std::string &field, size_t &value) {
         const auto end = field.data() + field.size();
         const auto result = std::from_chars(field.data(), end, value);
@@ -82,6 +112,9 @@ private:
         std::string field;
         char block[4096];
         size_t bytes = 0;
+        size_t header = 0;
+        bool metadata_due = false;
+        constexpr auto magic = SzpontDesktop::DocumentLaunch::position_header;
         for (;;) {
             ssize_t n = read(fd, block, sizeof(block));
             if (n < 0 && errno == EINTR) continue;
@@ -90,6 +123,10 @@ private:
             bytes += n;
             if (positioned && bytes > 512 * 1024) return "Position list exceeds 512 KiB";
             for (ssize_t i = 0; i < n; ++i) {
+                if (positioned && header < magic.size() && (header || (bytes == size_t(n) && !i && !block[i]))) {
+                    if (block[i] != magic[header++]) return "Unknown position stream version";
+                    continue;
+                }
                 if (records.size() == (positioned ? 4096 : session_limit))
                     return positioned ? "Position list exceeds 4096 records" : "File list exceeds the tab limit";
                 if (block[i]) {
@@ -105,7 +142,17 @@ private:
                     if (!coordinate(field, record.position.line)) return "Invalid or out-of-range line";
                     field.clear();
                     continue;
-                } else if (!coordinate(field, record.position.column)) return "Invalid or out-of-range column";
+                } else if (metadata_due) {
+                    if (!metadata(field, record)) return "Invalid position encoding or file version";
+                    metadata_due = false;
+                } else {
+                    if (!coordinate(field, record.position.column)) return "Invalid or out-of-range column";
+                    if (header) {
+                        metadata_due = true;
+                        field.clear();
+                        continue;
+                    }
+                }
                 records.push_back(std::move(record));
                 record = {};
                 field.clear();
@@ -119,7 +166,8 @@ private:
         return records.empty() ? "Empty file list" : nullptr;
     }
 
-    const char *verify(const std::string &name, const std::string &prefix, Position location) {
+    const char *verify(const std::string &name, const std::string &prefix, Position location,
+                       const file_version_t &expected) {
         Document doc;
         if (name.front() != '/' && prefix.empty()) return "Current directory unavailable";
         doc.path = name.front() == '/' ? name : prefix + name;
@@ -130,6 +178,9 @@ private:
         if (!S_ISREG(doc.identity.st_mode)) return "Not a regular file";
         if (szpont_lversion(parent.c_str(), &doc.parent) || szpont_lversion(doc.path.c_str(), &doc.version) ||
             doc.inspect().change != DiskChange::Unchanged) return "Cannot verify file or folder";
+        if (location.encoding && (!SzpontDesktop::DocumentLaunch::same_object(expected, doc.version) ||
+                                  expected.changes != doc.version.changes))
+            return "Document changed or replaced. Review matches again.";
         for (size_t i = 0; i < files.size(); ++i) {
             const auto &file = files[i];
             const bool same = SzpontDesktop::DocumentLaunch::same_object(file.version, doc.version);
@@ -139,7 +190,7 @@ private:
             positions[i].push_back(location);
             return nullptr;
         }
-        files.push_back({std::move(doc.path), doc.version, doc.parent});
+        files.push_back({std::move(doc.path), location.encoding ? expected : doc.version, doc.parent});
         if (location.line) positions.push_back({location});
         return nullptr;
     }

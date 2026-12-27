@@ -51,7 +51,13 @@ struct Destination {
     explicit Destination(const std::string &name);
 };
 
-enum class Encoding { Utf8, Utf8Bom, Utf16LE, Utf16BE, Windows1250, Iso88592 };
+enum class Encoding { Utf8, Utf8Bom, Utf16LE, Utf16BE, Windows1250, Iso88592, Utf16RawLE, Utf16RawBE };
+inline bool raw_utf16(Encoding kind) {
+    return kind == Encoding::Utf16RawLE || kind == Encoding::Utf16RawBE;
+}
+inline bool little_utf16(Encoding kind) {
+    return kind == Encoding::Utf16LE || kind == Encoding::Utf16RawLE;
+}
 const char *encoding_name(Encoding encoding);
 inline bool single_byte(Encoding encoding) {
     return encoding == Encoding::Windows1250 || encoding == Encoding::Iso88592;
@@ -500,6 +506,7 @@ struct FileJob {
     std::optional<SzpontUI::FilePicker::OpenFile> compare_source;
     Document document;
     std::optional<Encoding> interpretation;
+    bool verified_position{};
     bool preview_encoding{};
     std::string windows_preview, iso_preview;
     std::string insert_preview;

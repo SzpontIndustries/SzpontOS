@@ -2332,7 +2332,8 @@ static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, co
         }
         if (!doc.require_utf8()) return -1;
     }
-    const bool positions = approved && approved->size() > 1 && approved->front().line &&
+    const bool positions = approved && !approved->empty() && approved->front().line &&
+                           (approved->size() > 1 || !approved->front().encoding.empty()) &&
                            receiver == XdgApp::Receiver::Editor && mode == XdgApp::LaunchMode::Detached;
     if (positions) {
         args = {"/usr/bin/szpontedit", "--positions0-from=-"};
@@ -2593,8 +2594,8 @@ static pid_t launch_checked(std::vector<std::string> args, const std::string &di
         signal(SIGTSTP, SIG_DFL);
         signal(SIGCHLD, SIG_DFL);
         if (!error && !directory.empty() && chdir(directory.c_str()) < 0) error = errno;
-        // Neither nano nor the NUL stream carries version tokens. Check every
-        // snapshot just before exec and report stale selections to the caller.
+        // Check every snapshot just before exec, including legacy streams
+        // and nano launches which cannot repeat the check in the receiver.
         for (size_t i = 0; !error && i < parents.size(); ++i) {
             file_version_t dir{}, file{};
             if (szpont_lversion(parents[i].c_str(), &dir) || !DocumentLaunch::same_object(guard[i].parent, dir) ||

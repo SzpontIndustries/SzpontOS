@@ -85,8 +85,8 @@ struct GrepMatchReport {
                 r.path.size() >= PATH_MAX || !number(r.position.line) || !r.position.line) return false;
             if (tag == "M" && (!number(r.position.column) || !r.position.column || !number(r.start) ||
                 !number(r.end) || r.end < r.start || (r.position.column - 1 + 3) / 4 > r.start)) return false;
-            if (!field(r.encoding) || (!r.page() && r.encoding != "UTF-8" &&
-                r.encoding != "UTF-16LE" && r.encoding != "UTF-16BE")) return false;
+            if (!field(r.encoding) || !DocumentLaunch::position_encoding(r.encoding)) return false;
+            r.position.encoding = r.encoding;
             size_t length{};
             if (!r.context() && (!field(r.match) || !r.valid_text(r.match, &length) || length != r.end - r.start))
                 return false;

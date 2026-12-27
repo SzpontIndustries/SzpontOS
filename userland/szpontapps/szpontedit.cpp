@@ -1618,7 +1618,8 @@ public:
                 tabs_.checkpoint();
                 if (target.document_->unresolved) target.pending_notice();
                 else target.status(detached ? "Recovered copy. Use Save as to choose a destination." : "Recovered unsaved document — " + target.buffer_.format());
-                if (!detached && item->op == Operation::Open && item->start_line) {
+                if (item->verified_position) target.positions_.clear();
+                else if (!detached && item->op == Operation::Open && item->start_line) {
                     if (separate) target.positions_ = positions_;
                     target.start_position(*item);
                 }
@@ -5299,6 +5300,8 @@ void EditorTabs::open_selected(const std::vector<FilePicker::OpenFile> &files, P
         auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
         job->picked = files[i];
         if (!positions.empty()) position = positions[i].front();
+        job->interpretation = position.encoding;
+        job->verified_position = position.encoding.has_value();
         job->start_line = position.line;
         job->start_column = position.column;
         queued_opens_.push_back({std::move(job), {}});
@@ -6069,12 +6072,20 @@ void EditorTabs::advance_saves() {
 // have acquired this file while the worker was decoding it.
 bool EditorTabs::route_positions(const FileJob &job) {
     if (!job.picked || reading_positions_.empty()) return false;
+    // A live tab is not proof that the reviewed descriptor still exists.
+    if (job.verified_position && (job.document.path.empty() || !job.error.empty())) return false;
     const auto &file = *job.picked;
     for (size_t i = 0; i < tabs_.size(); ++i) {
         auto &tab = *tabs_[i];
         if (!SzpontDesktop::DocumentLaunch::same_object(file.version, tab.document_->version)) {
             if (tab.document_->path != file.path && (job.path.empty() || tab.document_->path != job.path)) continue;
             failed_opens_.push_back({"Document replaced. Local buffer kept.", display_path(file.path), ":file"});
+            return true;
+        }
+        if (job.verified_position && (tab.dirty() || file.version.changes != tab.document_->version.changes ||
+            tab.document_->baseline.encoding != job.document.baseline.encoding ||
+            job.document.inspect().change != DiskChange::Unchanged)) {
+            failed_opens_.push_back({"Open buffer differs from reviewed matches. Review again.", display_path(file.path), ":file"});
             return true;
         }
         activate(i);

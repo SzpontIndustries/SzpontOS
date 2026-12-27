@@ -22,10 +22,19 @@ inline bool same_object(const file_version_t &a, const file_version_t &b) {
     return a.filesystem && a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
 }
 
+// An empty first path is invalid in positions0. SZPOS1 adds a fourth NUL
+// field to every triple: encoding ':' followed by four 16-digit hex words.
+inline constexpr std::string_view position_header{"\0SZPOS1\0", 8};
+inline bool position_encoding(std::string_view name) {
+    return name == "Windows-1250" || name == "ISO-8859-2" || name == "UTF-8" ||
+           name == "UTF-16LE" || name == "UTF-16BE";
+}
+
 struct File {
     std::string path;
     file_version_t version{}, parent{};
     size_t line{}, column{};
+    std::string encoding{};
 };
 
 // One private argv element, never inherited by child processes. Each LP64
