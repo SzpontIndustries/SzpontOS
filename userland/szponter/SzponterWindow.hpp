@@ -297,7 +297,8 @@ private:
     void redirect_transfer();
     void finish_transfer(FileOperations::Result result, bool current);
     void show_report(FileOperations::Result result, FileOperations::Request retry = {});
-    void paste_clipboard(const std::string &name = {});
+    SzpontUI::Button clipboard_document_{"Dokument ze schowka…  Ctrl+Shift+V"};
+    void paste_clipboard(const std::string &name = {}, bool document_only = false);
     void begin_name_edit(NameEdit mode, const std::string &initial = {});
     void finish_name_edit();
     void run_directory_tree(FileOperations::Request request);
@@ -388,6 +389,7 @@ private:
         std::string path;
         bool cut{};
     } conflict_;
+    void choose_clipboard_document(Paste request, SzpontUI::X11Backend::SelectionData data);
     void receive_paste(Paste request, const std::string &name, const SzpontUI::X11Backend::SelectionData &data);
     void paste_status(const std::string &message);
     using Completion = std::function<void(FileOperations::Result, FileOperations::RemovePlan, bool)>;

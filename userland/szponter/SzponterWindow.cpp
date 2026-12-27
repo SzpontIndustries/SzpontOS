@@ -2069,6 +2069,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     });
     cut_btn_->on_click.connect([this]() { copy_selected(true); });
     paste_btn_->on_click.connect([this]() { paste_clipboard(); });
+    clipboard_document_.on_click.connect([this] { paste_clipboard({}, true); });
     trash_btn_->on_click.connect([this] { prompt_delete_selected(); });
     undo_btn_->on_click.connect([this] { undo_last(); });
     restore_btn_->on_click.connect([this] { prompt_trash_action(false); });
@@ -5379,6 +5380,7 @@ void SzponterWindow::launch_operation(FileOperations::Request request, Completio
     operation_request_ = request_serial_;
     completion_ = std::move(completion);
     operation_label_ = operation == Operation::Copy ? "Copy" : operation == Operation::Move ? "Move" :
+                       operation == Operation::ClipboardDocument ? "Dokument ze schowka" :
                        operation == Operation::Resume ? "Resume transfer" : operation == Operation::Rollback ? "Undo transfer" :
                        operation == Operation::Discard ? "Discard recovery record" :
                        operation == Operation::History || operation == Operation::Forget ? "Undo history" :
@@ -5423,6 +5425,8 @@ void SzponterWindow::poll_operation() {
     auto phase = p.phase.load();
     if (phase != Phase::Finished) {
         if (closing_) executor_.cancel();
+        if (auto owner = p.check_owner.load())
+            executor_.confirm_owner(!closing_ && X11Backend::instance().selection_current(owner));
         if (properties_->scanning) {
             properties_->progress = (p.stop ? "Anulowanie… " : operation_label_ + "… ") +
                 (active_operation_ == Operation::Measure ? measurement_text(p) :
@@ -5474,7 +5478,8 @@ void SzponterWindow::poll_operation() {
                                              std::to_string(p.free_nodes.load());
         if (phase == Phase::ComparingConflict)
             progress_text_ += " · " + file_size(p.verified_bytes.load()) + " / " + file_size(p.verify_bytes.load());
-        else if ((!executor_.creating() || active_operation_ == Operation::CreateDocument) && (!p.count || p.total_entries))
+        else if ((!executor_.creating() || active_operation_ == Operation::CreateDocument ||
+                  active_operation_ == Operation::ClipboardDocument) && (!p.count || p.total_entries))
             progress_text_ += " · " + entries + " items · " + bytes;
         update(status_);
         return;
@@ -5714,7 +5719,47 @@ void SzponterWindow::finish_transfer(FileOperations::Result result, bool current
         (!result.transfers.empty() && result.published))) show_report(std::move(result));
 }
 
-void SzponterWindow::paste_clipboard(const std::string &requested_name) {
+void SzponterWindow::choose_clipboard_document(Paste request, X11Backend::SelectionData data) {
+    if (closing_ || request_ || request.navigation != navigation_ || !current_directory() ||
+        !same_object(request.directory, directory_) || editing_name() || executor_.active() || manifest_ ||
+        (manifest_picker_ && manifest_picker_->is_visible()) || !X11Backend::instance().selection_current(data.owner))
+        return paste_status("Schowek lub katalog zmienił się. Ponów wklejanie.");
+    if (data.bytes.empty() || data.bytes.size() > X11Backend::clipboard_limit)
+        return paste_status("Pusty lub zbyt duży dokument w schowku.");
+    bool png = data.format == X11Backend::png_format;
+    std::string title = png ? "Obraz PNG" : "Tekst UTF-8";
+    title += " · " + std::to_string(data.bytes.size()) + " B · Zapisz ze schowka";
+    auto initial = (current_path_ == "/" ? "" : current_path_) + std::string(png ? "/Obraz.png" : "/Notatka.txt");
+    manifest_picker_ = std::make_shared<FilePicker>(title, true, initial, this);
+    manifest_picker_->set_save_extension(png ? ".png" : ".txt");
+    auto snapshot = std::make_shared<X11Backend::SelectionData>(std::move(data));
+    manifest_picker_->on_save().connect([this, request, snapshot, png](const FilePicker::SaveTarget &target) {
+        if (closing_ || request_ || executor_.active() || request.navigation != navigation_ || !current_directory() ||
+            !X11Backend::instance().selection_current(snapshot->owner))
+            return paste_status("Schowek lub katalog zmienił się. Ponów wklejanie.");
+        if (protected_path(target.path) || !target.parent.filesystem || (target.version && !target.version->filesystem))
+            return paste_status("Nie można bezpiecznie zapisać dokumentu w tym miejscu.");
+        FileOperations::Request job{Operation::ClipboardDocument, {}, target.path, {}, target.parent};
+        if (target.version) job.target_version = *target.version;
+        job.clipboard_owner = snapshot->owner;
+        job.clipboard_png = png;
+        job.clipboard_bytes = std::move(snapshot->bytes);
+        cancel_open();
+        start_operation(std::move(job), [this, parent = target.parent](auto result, auto, bool current) {
+            if (result.skipped) return paste_status("Pominięto zapis dokumentu.");
+            if (!result.published) return paste_status(result.detail);
+            auto message = result.sync_failed ? "Zapisano dokument, ale synchronizacja nie powiodła się: " + result.detail :
+                           !result.ok ? "Zapisano dokument z ostrzeżeniem: " + result.detail :
+                                        "Zapisano: " + result.published_name;
+            if (current && same_object(parent, directory_))
+                refresh_operation(message, result.published_name, result.created);
+            else paste_status(message);
+        });
+    });
+    manifest_picker_->show();
+}
+
+void SzponterWindow::paste_clipboard(const std::string &requested_name, bool document_only) {
     if (recursive_) return;
     if (protected_path(current_path_)) return paste_status("Use Trash to move items here.");
     if (unavailable_ || waiting_ || executor_.active() || editing_name() || dialog_->is_visible() || chooser_->is_visible()) return;
@@ -5728,13 +5773,19 @@ void SzponterWindow::paste_clipboard(const std::string &requested_name) {
     }
     waiting_ = true;
     paste_btn_->set_enabled(false);
-    paste_status("Reading file clipboard…");
-    X11Backend::instance().paste_data(backend_handle(), {search_cut, private_files, gnome_files, uri_list},
+    paste_status("Reading clipboard…");
+    std::vector<std::string> formats;
+    if (!document_only) formats = {search_cut, private_files, gnome_files, uri_list};
+    if (requested_name.empty()) formats.insert(formats.end(), {X11Backend::png_format, "UTF8_STRING", "text/plain;charset=utf-8", "text/plain"});
+    X11Backend::instance().paste_data(backend_handle(), formats,
         [this, request, requested_name](std::optional<X11Backend::SelectionData> data) {
             if (!waiting_) return;
             waiting_ = false;
             paste_btn_->set_enabled(true);
-            if (!data) return paste_status("No file selection, owner changed or clipboard timed out.");
+            if (!data) return paste_status("Brak obsługiwanej zawartości lub schowek jest niedostępny.");
+            if (data->format == X11Backend::png_format || data->format == "UTF8_STRING" ||
+                data->format == "text/plain;charset=utf-8" || data->format == "text/plain")
+                return choose_clipboard_document(request, std::move(*data));
             receive_paste(request, requested_name, *data);
         }, this);
 }
@@ -6255,6 +6306,8 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
     }
     if (context && trash) add(empty_btn_.get());
     if (writable_view) {
+        clipboard_document_.set_enabled(!executor_.active() && !waiting_ && !unavailable_ && !manifest_);
+        add(&clipboard_document_);
         find_copies_.set_enabled(!executor_.active() && !waiting_ && !unavailable_);
         compare_.set_enabled(find_copies_.is_enabled() && !manifest_);
         add(&compare_);
@@ -6665,7 +6718,7 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
         if (key == XK_r || key == XK_R) { load_directory(current_path_, Route::Refresh); event.accept(); return; }
         if (key == XK_c || key == XK_C) { copy_selected(false); event.accept(); return; }
         if (key == XK_x || key == XK_X) { copy_selected(true); event.accept(); return; }
-        if (key == XK_v || key == XK_V) { paste_clipboard(); event.accept(); return; }
+        if (key == XK_v || key == XK_V) { paste_clipboard({}, mods.shift); event.accept(); return; }
     } else if (mods.alt) {
         if (key == XK_Left) { visit(-1); event.accept(); return; }
         if (key == XK_Right) { visit(1); event.accept(); return; }

@@ -343,7 +343,7 @@ Result journaled(Progress &p, Request &request) {
     const bool recovery = op == Operation::Resume || op == Operation::Discard || op == Operation::Rollback;
     if (op != Operation::History && op != Operation::Forget && op != Operation::Undo &&
         op != Operation::ResumeTrash && op != Operation::StopTrash && op != Operation::OpenTrash &&
-        !transfer && !recovery && op != Operation::Rename && op != Operation::SplitLink &&
+        !transfer && !recovery && op != Operation::Rename && op != Operation::SplitLink && op != Operation::ClipboardDocument &&
         op != Operation::RepairLink && op != Operation::CreateLink && op != Operation::Trash && op != Operation::Restore && op != Operation::Empty)
         return execute(p, request);
 

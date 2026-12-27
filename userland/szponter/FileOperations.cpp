@@ -1,6 +1,7 @@
 #include "FileOperations.hpp"
 #include "ConflictComparison.hpp"
 #include "DuplicateSearch.hpp"
+#include "ClipboardDocument.hpp"
 
 #include <cerrno>
 #include <cstdlib>
@@ -3872,13 +3873,15 @@ int Executor::start(Request request) {
 
 void Executor::cancel() {
     // A failed conditional publish reopens the gate for another epoch pass.
-    if (!creating() || request_.operation == Operation::DirectoryTree || !request_.document_template.file.path.empty()) progress_.stop = true;
+    if (!creating() || request_.operation == Operation::DirectoryTree || request_.operation == Operation::ClipboardDocument ||
+        !request_.document_template.file.path.empty()) progress_.stop = true;
     Gate expected = Gate::Open;
     progress_.gate.compare_exchange_strong(expected, Gate::Cancelled);
 }
 
 namespace {
 #include "DirectoryTreeCreation.inc"
+#include "ClipboardDocument.inc"
 
 Result execute(Progress &progress, Request &request) {
     Result result;
@@ -3894,6 +3897,7 @@ Result execute(Progress &progress, Request &request) {
     else if (request.operation == Operation::CreateLink) result = create_link(progress, request);
     else if (request.operation == Operation::LocateLink) result = locate_link(progress, request);
     else if (request.operation == Operation::DirectoryTree) result = directory_tree(progress, request);
+    else if (request.operation == Operation::ClipboardDocument) result = clipboard_document(progress, request);
     else if (request.creating()) result = create_entry(progress, request);
     else if (request.operation == Operation::Duplicate && request.sources.empty()) result = fail(EINVAL, "empty selection");
     else if (!request.sources.empty()) result = transfer_group(progress, request);
@@ -3958,6 +3962,8 @@ Result Executor::join(RemovePlan &plan) {
     active_ = false;
     plan = std::move(request_.plan);
     request_.resume.clear();
+    std::string{}.swap(request_.clipboard_bytes);
+    progress_.check_owner = 0;
     if (!progress_.count && result_.ok && !result_.published && progress_.cancelled()) return cancelled();
     return std::move(result_);
 }
