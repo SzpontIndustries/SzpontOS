@@ -79,7 +79,8 @@ int main(int argc, char *argv[]) {
     auto window = std::make_shared<TerminalWindow>(Size{init_w, init_h},
                                            custom_title.empty() ? "SzponTerm" : custom_title);
     window->set_app_id("szponterm");
-    auto terminal = std::make_shared<SzponTerm::TerminalTabs>(*window);
+    const bool command_mode = missing_command || !exec_cmd.empty();
+    auto terminal = std::make_shared<SzponTerm::TerminalTabs>(*window, command_mode);
     window->set_file_drop_handler([terminal](const std::vector<std::string> &paths) {
         return terminal->paste_paths(paths);
     });
@@ -92,7 +93,7 @@ int main(int argc, char *argv[]) {
     window->set_root_widget(terminal);
     window->show();
     if (missing_command) terminal->launch_error("A program name is required");
-    else if (!exec_cmd.empty() || !restore || (!custom_title.empty() && !explicit_restore))
+    else if (command_mode || !restore || (!custom_title.empty() && !explicit_restore))
         terminal->add_tab(exec_cmd, custom_title);
     else terminal->restore_session(custom_title);
 

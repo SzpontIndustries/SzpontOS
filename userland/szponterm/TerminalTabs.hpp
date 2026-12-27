@@ -7,9 +7,14 @@
 
 namespace SzponTerm {
 
+struct SessionDirectory {
+    std::string path;
+    file_version_t identity{};
+};
+
 class TerminalTabs final : public SzpontUI::Widget {
 public:
-    explicit TerminalTabs(SzpontUI::Window &window);
+    explicit TerminalTabs(SzpontUI::Window &window, bool command_mode);
     ~TerminalTabs() override;
     void add_tab(const std::vector<std::string> &command = {}, const std::string &title = {});
     void restore_session(const std::string &title = {});
@@ -36,12 +41,14 @@ private:
     Job write_;
     bool stay_open_{}, close_after_spawn_{};
     SzpontUI::TimerId write_timer_{}, directory_timer_{};
-    std::map<const SzpontTerminal::TerminalWidget *, std::string> shell_dirs_;
+    std::map<const SzpontTerminal::TerminalWidget *, SessionDirectory> shell_dirs_;
     void remember_directory(const Tab &tab);
     void session_notice(const std::string &message);
     file_version_t session_version_{};
-    bool save_on_close_{};
-    std::vector<std::string> restore_dirs_;
+    const bool command_mode_;
+    bool save_on_close_{}, partial_restore_{};
+    std::vector<SessionDirectory> restore_dirs_;
+    size_t missing_{}, replaced_{}, inaccessible_{}, failed_spawns_{};
     size_t restore_index_{}, restore_active_{};
     std::weak_ptr<SzpontTerminal::TerminalWidget> restored_active_;
     std::string restore_title_;

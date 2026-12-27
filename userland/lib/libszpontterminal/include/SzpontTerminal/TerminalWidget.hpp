@@ -51,6 +51,10 @@ public:
     void reset_zoom();
     void copy_selection();
     void export_text(TerminalSession::ExportRange range);
+    bool export_pending() const {
+        return exporting_ || (replace_dialog_ && replace_dialog_->is_visible()) ||
+               (export_picker_ && export_picker_->is_visible());
+    }
     void paste_clipboard();
     bool paste_paths(const std::vector<std::string> &paths);
     void cancel_paste();
