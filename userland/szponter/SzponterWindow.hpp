@@ -53,8 +53,10 @@ struct FileItem {
 
 class SzponterWindow : public SzpontUI::Window {
 public:
-    SzponterWindow(int width = 880, int height = 560, const std::string &initial_path = "");
+    SzponterWindow(int width = 880, int height = 560, const std::string &initial_path = "",
+                   const file_version_t *expected = nullptr);
     ~SzponterWindow() override;
+    std::function<int(const std::string &, const file_version_t *)> open_window;
     void navigate_to(const std::string &path);
     void focus_files() { list_->set_focus(); }
 
@@ -71,7 +73,7 @@ private:
     };
 
     void setup_xdg_places();
-    enum class Route { Open, Bookmark, History, Refresh, Parent, Initial, HomeFallback };
+    enum class Route { Open, Bookmark, History, Refresh, Parent, Initial };
     struct BookmarkEdit;
     std::unique_ptr<BookmarkEdit> bookmark_edit_;
     SzpontUI::TimerId bookmark_timer_{};
@@ -140,6 +142,7 @@ private:
     unsigned checks_{};
     bool unavailable_{false}, dirty_{false};
     void open_item(const FileItem &item);
+    void open_windows(bool selected);
     void open_selection(bool choose);
     struct OpenJob;
     std::shared_ptr<OpenJob> opening_, queued_open_, choosing_;
@@ -211,6 +214,8 @@ private:
     std::shared_ptr<SzpontUI::Button> up_{std::make_shared<SzpontUI::Button>("Up")};
     std::shared_ptr<SzpontUI::Button> home_btn_{std::make_shared<SzpontUI::Button>("Home")};
     std::shared_ptr<SzpontUI::Button> refresh_{std::make_shared<SzpontUI::Button>("Refresh")};
+    std::shared_ptr<SzpontUI::Button> new_window_{std::make_shared<SzpontUI::Button>("New window  Ctrl+T")};
+    std::shared_ptr<SzpontUI::Button> open_folders_{std::make_shared<SzpontUI::Button>("Open folders in windows  Ctrl+Shift+T")};
     std::shared_ptr<SzpontUI::Button> new_folder_btn_{std::make_shared<SzpontUI::Button>("New folder")};
     std::shared_ptr<SzpontUI::Button> new_document_btn_{std::make_shared<SzpontUI::Button>("New document")};
     std::shared_ptr<SzpontUI::Button> terminal_btn_{std::make_shared<SzpontUI::Button>("Terminal")};

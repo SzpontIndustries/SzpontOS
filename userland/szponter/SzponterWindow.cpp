@@ -633,7 +633,7 @@ struct SzponterWindow::BookmarkEdit {
     }
 };
 
-SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
+SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path, const file_version_t *expected)
     : Window({ui_px(w), ui_px(h)}, "Szponter") {
     set_app_id("szponter");
     set_close_guard([this] {
@@ -645,6 +645,7 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     });
     on_close.connect([this] {
         closing_ = true;
+        set_file_drop_handler({});
         cancel_open();
         stop_search();
         stop_monitor();
@@ -655,7 +656,7 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     report_ = std::make_shared<TrashReport>();
     documents_ = std::make_shared<DocumentConflict>();
     for (auto &widget : std::vector<std::shared_ptr<Widget>>{
-             back_, forward_, up_, home_btn_, refresh_, new_folder_btn_, new_document_btn_, terminal_btn_,
+             back_, forward_, up_, home_btn_, refresh_, new_window_, open_folders_, new_folder_btn_, new_document_btn_, terminal_btn_,
              hidden_btn_, mode_, sort_btn_, direction_btn_, rename_btn_, copy_btn_, cut_btn_, paste_btn_, path_, search_, recursive_btn_, contents_btn_, case_btn_, reveal_btn_, new_folder_name_, create_folder_btn_,
              cancel_folder_btn_, open_with_btn_, trash_btn_, undo_btn_, restore_btn_, empty_btn_, pin_, unpin_, places_, list_, cancel_operation_, dialog_, chooser_, report_, documents_}) {
         add_child(widget);
@@ -755,6 +756,8 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     up_->on_click.connect([this]() { go_up(); });
     home_btn_->on_click.connect([this]() { navigate_to(home_dir_); });
     refresh_->on_click.connect([this]() { load_directory(current_path_, Route::Refresh); });
+    new_window_->on_click.connect([this] { open_windows(false); });
+    open_folders_->on_click.connect([this] { open_windows(true); });
     new_folder_btn_->on_click.connect([this]() { begin_name_edit(NameEdit::Folder); });
     new_document_btn_->on_click.connect([this]() { begin_name_edit(NameEdit::Document); });
     terminal_btn_->on_click.connect([this]() { open_terminal(); });
@@ -818,7 +821,15 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
 
     signal(SIGCHLD, SIG_IGN);
     navigation_state();
-    load_directory(resolve_path(initial_path.empty() ? home_dir_ : initial_path), Route::Initial);
+    if (initial_path.empty()) load_directory(resolve_path(home_dir_), Route::Initial);
+    else {
+        // The controller supplies a canonical path, not editable location text.
+        load_directory(initial_path);
+        if (expected) {
+            request_->identity = *expected;
+            request_->opened = true;
+        }
+    }
     refresh_style();
 }
 
@@ -2039,9 +2050,7 @@ void SzponterWindow::finish_navigation(Scan &scan) {
             })) scan.error = ENOENT;
     }
     if (scan.error) {
-        if (next->route == Route::Initial && target != home_dir_)
-            return load_directory(resolve_path(home_dir_), Route::HomeFallback);
-        if ((next->route == Route::Initial || next->route == Route::HomeFallback) && target != "/")
+        if (next->route == Route::Initial && target != "/")
             return load_directory("/");
         if (next->route == Route::Parent && unavailable_ && target != "/")
             return load_directory(normalize_path(target.substr(0, target.find_last_of('/'))), Route::Parent);
@@ -2053,7 +2062,7 @@ void SzponterWindow::finish_navigation(Scan &scan) {
             error_ = "Bookmark unavailable: " + std::string(strerror(scan.error)) + " — " + target;
         } else {
             restore_location();
-            error_ = "Could not refresh \"" + target + "\": " + strerror(scan.error);
+            error_ = (same_dir ? "Could not refresh \"" : "Could not open \"") + target + "\": " + strerror(scan.error);
         }
         update();
         return;
@@ -2211,6 +2220,34 @@ void SzponterWindow::open_item(const FileItem &item) {
         return update(status_);
     }
     begin_open({item}, false);
+}
+
+void SzponterWindow::open_windows(bool selected) {
+    if (!open_window || closing_ || request_ || editing_name()) return;
+    if (!current_directory()) return paste_status("Current folder unavailable or replaced.");
+    if (!selected) {
+        if (int error = open_window(current_path_, &directory_))
+            paste_status("Cannot open " + current_path_ + ": " + strerror(error));
+        return;
+    }
+    if (in_trash()) return paste_status("Restore folders before opening them.");
+    bool found = false;
+    std::string failure;
+    for (auto row : visible_) {
+        const auto &item = files_[row];
+        auto it = selected_.find(item.full_path);
+        if (it == selected_.end() || item.type != FileType::Directory) continue;
+        found = true;
+        if (!same_object(it->second, item.version) || !still_present(item) ||
+            (item.is_symlink && !OpenJob::present(item))) {
+            failure = "Folder unavailable or replaced: " + item.name;
+            continue;
+        }
+        if (int error = open_window(item.full_path, item.is_symlink ? nullptr : &item.version))
+            failure = "Cannot open " + item.name + ": " + strerror(error);
+    }
+    if (!found) return paste_status("Select one or more folders first.");
+    if (!failure.empty()) paste_status(failure);
 }
 
 void SzponterWindow::open_selection(bool choose) {
@@ -2690,8 +2727,9 @@ void SzponterWindow::copy_selected(bool cut) {
     auto formats = X11Backend::encode_files(offer);
     if (formats.empty()) return paste_status("Invalid, duplicate, nested or oversized file selection.");
     auto status = (cut ? "Cut: " : "Copied: ") + std::to_string(offer.files.size()) + " items";
-    auto cleared = [this, cut, status, navigation = navigation_] {
-        if (navigation != navigation_) return;
+    auto cleared = [this, weak = weak_from_this(), cut, status, navigation = navigation_] {
+        auto window = weak.lock();
+        if (!window || closing_ || navigation != navigation_) return;
         if (cut) schedule_scan();
         if (error_ == status) error_.clear();
         update(status_);
@@ -2991,6 +3029,7 @@ void SzponterWindow::layout_controls() {
     case_btn_->set_visible(recursive_);
     hidden_btn_->set_visible(!trash);
     open_with_btn_->set_visible(!trash);
+    open_folders_->set_visible(!trash);
 
     struct ToolbarBtn {
         std::shared_ptr<Button> btn;
@@ -3002,6 +3041,8 @@ void SzponterWindow::layout_controls() {
         {up_, ui_px(48)},
         {home_btn_, ui_px(62)},
         {refresh_, ui_px(76)},
+        {new_window_, ui_px(160)},
+        {open_folders_, ui_px(282)},
         {new_folder_btn_, ui_px(94)},
         {new_document_btn_, ui_px(128)},
         {terminal_btn_, ui_px(84)},
@@ -3220,6 +3261,10 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
             search_->set_focus(); event.accept(); return;
         }
         if (key == XK_h || key == XK_H) { toggle_hidden(); event.accept(); return; }
+        if (!mods.alt && (key == XK_t || key == XK_T)) {
+            open_windows(mods.shift);
+            event.accept(); return;
+        }
         if (!mods.alt && (key == XK_n || key == XK_N)) {
             begin_name_edit(mods.shift ? NameEdit::Folder : NameEdit::Document);
             event.accept(); return;
