@@ -32,7 +32,8 @@ namespace {
 
 bool same_link(const Link &a, const Link &b) {
     return a == b || (a && b && a->first.line >= 0 && a->first == b->first &&
-                      a->last == b->last && a->path == b->path);
+                      a->last == b->last && a->path == b->path &&
+                      a->line == b->line && a->column == b->column);
 }
 
 Color brighten_bold(Color c) {
@@ -1903,7 +1904,7 @@ void TerminalWidget::on_paint(Painter &painter) {
                                                 : (tracking ? "Shift+right-click to copy" : "Right-click to copy");
         if (!toast_text_.empty() && std::chrono::steady_clock::now() < toast_until_) hint = toast_text_;
         painter.fill_rect(bar, pal.chrome_bg);
-        painter.draw_text(bar, (link->path.empty() ? link->address : link->path) + "  ·  " + hint, current_theme().caption_font(), pal.accent,
+        painter.draw_text(bar, (link->path.empty() || link->line ? link->address : link->path) + "  ·  " + hint, current_theme().caption_font(), pal.accent,
                           TextAlignment::Left, VerticalAlignment::Center);
     } else if (profile_.status_bar) paint_status_bar(painter, pal);
     if (!state_.notice_message.empty() || unresolved_export_) {
@@ -2164,7 +2165,8 @@ void TerminalWidget::paint_context_menu(Painter &painter, const Palette &pal) {
         }
         int item = int(i) - link_rows();
         painter.draw_text({r.x + ui_px(10), r.y, r.width - ui_px(16), r.height},
-                          item == -2 ? "Open document" : item == -1 ? "Copy link address" :
+                          item == -3 ? (menu_link_->line ? "Open at position" : "Open document") :
+                          item == -2 ? "Show in folder" : item == -1 ? "Copy link address" :
                           item == 1 && finished() ? "Restart" : menu_items_[item],
                           theme.caption_font(), theme.text_primary(),
                           TextAlignment::Left, VerticalAlignment::Center);
@@ -2196,8 +2198,10 @@ namespace {
 namespace Launch = SzpontDesktop::DocumentLaunch;
 
 struct LinkJob {
-    std::string path;
+    Launch::File target;
+    bool containing_folder{};
     std::vector<std::string> args;
+    std::vector<char *> argv;
     pthread_t thread{};
     bool running{};
     std::atomic<bool> ready{};
@@ -2208,15 +2212,20 @@ struct LinkJob {
     ~LinkJob() { if (running) pthread_join(thread, nullptr); }
 
     const char *prepare() {
+        const auto &path = target.path;
+        const char *unavailable = target.version.filesystem ? "Document or folder changed" : "Document unavailable";
         char absolute[PATH_MAX];
-        if (!realpath(path.c_str(), absolute)) return "Document unavailable";
+        if (!realpath(path.c_str(), absolute)) return unavailable;
         Launch::File file{absolute};
         auto parent = file.path.substr(0, file.path.rfind('/'));
         // The approved form of xdg-open requires a nonempty parent and a
         // path shorter than 256 bytes. Never downgrade to a path-only launch.
         if (parent.empty() || file.path.size() >= 256) return "Unsupported document path";
         if (szpont_lversion(parent.c_str(), &file.parent) || szpont_lversion(absolute, &file.version))
-            return "Document unavailable";
+            return unavailable;
+        if (target.version.filesystem && (!Launch::same_object(target.version, file.version) ||
+            target.version.changes != file.version.changes || !Launch::same_object(target.parent, file.parent)))
+            return "Document or folder changed";
 
         struct stat st{};
         bool readable = !lstat(absolute, &st) && S_ISREG(st.st_mode) && !access(absolute, R_OK);
@@ -2226,17 +2235,20 @@ struct LinkJob {
             file.version.changes != current.changes || szpont_lversion(parent.c_str(), &directory) ||
             !Launch::same_object(file.parent, directory)) return "Document or folder changed";
         if (!readable) return "Not a readable regular file";
-        args = {Launch::opener, "--", file.path};
-        return Launch::attach(args, {file}) ? nullptr : "Cannot prepare document request";
+        file.line = target.line;
+        file.column = target.column;
+        if (!Launch::opener_arguments({file}, containing_folder, args)) return "Cannot prepare document request";
+        for (auto &arg : args) argv.push_back(arg.data());
+        argv.push_back(nullptr);
+        return nullptr;
     }
 
     void launch() {
-        char *argv[] = {args[0].data(), args[1].data(), args[2].data(), args[3].data(), nullptr};
         pid = fork();
         if (pid < 0) error = "Cannot start xdg-open";
         if (pid != 0) return;
         setsid();
-        execv(Launch::opener, argv);
+        execv(Launch::opener, argv.data());
         _exit(127);
     }
 
@@ -2259,14 +2271,15 @@ struct LinkJob {
 };
 } // namespace
 
-void TerminalWidget::open_link(const Hyperlink &link) try {
+void TerminalWidget::open_link(const Hyperlink &link, bool containing_folder) try {
     auto *app = Application::instance();
     if (!app || closing()) return;
     if (link.path.empty() || link.path.front() != '/' || link.path.find('\0') != std::string::npos)
         return show_notice("Only local documents can be opened");
     if (state_.opening_link) return show_notice("Already opening a document");
     auto job = std::make_shared<LinkJob>();
-    job->path = link.path;
+    job->target = {link.path, link.version, link.parent, link.line, link.column};
+    job->containing_folder = containing_folder;
     if (pthread_create(&job->thread, nullptr, [](void *data) -> void * {
         auto &job = *static_cast<LinkJob *>(data);
         try { job.error = job.prepare(); }
@@ -2289,7 +2302,7 @@ void TerminalWidget::open_link(const Hyperlink &link) try {
         app->cancel_timer(job->timer);
         if (active) {
             self->state_.opening_link = false;
-            if (job->error) self->show_notice(std::string(job->error) + ": " + job->path);
+            if (job->error) self->show_notice(std::string(job->error) + ": " + job->target.path);
         }
     });
     state_.opening_link = true;
@@ -2371,7 +2384,8 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
             int idx = (event.y() - menu_rect_.y - ui_px(4)) / ui_px(28);
             menu_open_ = false;
             idx -= link_rows();
-            if (idx == -2 && menu_link_) open_link(*menu_link_);
+            if (idx == -3 && menu_link_) open_link(*menu_link_);
+            else if (idx == -2 && menu_link_) open_link(*menu_link_, true);
             else if (idx == -1 && menu_link_) {
                 bool copied = X11Backend::instance().copy_text(window()->backend_handle(), menu_link_->address,
                                                                 X11Backend::Channel::Clipboard);

@@ -52,6 +52,8 @@ struct Hyperlink {
     std::string address, id;
     std::string path; // Absolute, decoded once; empty for copy-only addresses.
     TermCoord first{-1, 0}, last{}; // Only inferred links span coordinates.
+    size_t line{}, column{}; // One-based document position; zero for plain opens.
+    file_version_t version{}, parent{}; // Snapshot for inferred local links.
 };
 using Link = std::shared_ptr<const Hyperlink>;
 using Directory = std::shared_ptr<const std::string>;

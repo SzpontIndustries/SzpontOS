@@ -9,6 +9,7 @@
 #include <locale.h>
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -186,8 +187,9 @@ bool link_text(std::string_view text) {
     return true;
 }
 
-std::string absolute_path(std::string_view name, const Directory &base) {
-    if (name.empty() || name.substr(0, 2) == "//" || name.find_first_of(":\\") != name.npos ||
+std::string absolute_path(std::string_view name, const Directory &base, bool inferred = false) {
+    if (name.empty() || name.substr(0, 2) == "//" || name.find('\\') != name.npos ||
+        (inferred ? name.find("://") : name.find(':')) != name.npos ||
         name.front() == '~' || !link_text(name)) return {};
     std::string path;
     if (name.front() != '/') {
@@ -2532,6 +2534,29 @@ Link TerminalSession::path_at(TermCoord point) {
     return cached_path_;
 }
 
+namespace {
+// Parse only terminal decimal fields, using the same bounds as xdg-open.
+bool diagnostic_position(std::string_view &name, size_t &line, size_t &column) {
+    auto pop = [&](size_t &value) {
+        auto colon = name.rfind(':');
+        if (colon == name.npos || !colon) return false;
+        auto end = name.data() + name.size();
+        auto result = std::from_chars(name.data() + colon + 1, end, value);
+        if (result.ec != std::errc{} || result.ptr != end || !value || value > LONG_MAX) return false;
+        name = name.substr(0, colon);
+        return true;
+    };
+    if (!pop(line)) return false;
+    column = 1;
+    auto colon = name.rfind(':');
+    if (colon != name.npos && name.find_first_not_of("0123456789", colon + 1) == name.npos) {
+        column = line;
+        if (!pop(line)) return false;
+    }
+    return true;
+}
+} // namespace
+
 Link TerminalSession::infer_path(TermCoord point) const {
     auto cell = [&](TermCoord p) -> const Cell & { return line_at(p.line).cells[p.col]; };
     const auto &base = cell(point).directory;
@@ -2572,7 +2597,7 @@ Link TerminalSession::infer_path(TermCoord point) const {
     // Spaces may separate fields or belong to the filename. Only accept a
     // unique regular file under the pointer. Bound filesystem probes even on
     // hostile output, failing closed rather than picking the first match.
-    Link match;
+    std::shared_ptr<Hyperlink> match;
     int budget = 32;
     for (size_t a = 0; a <= hit; ++a) {
         if (a && (quoted || text[a - 1] != ' ')) continue;
@@ -2582,12 +2607,39 @@ Link TerminalSession::infer_path(TermCoord point) const {
             if (!quoted && text[b - 1] == ' ') continue;
             if (!budget--) return {};
             auto name = std::string_view(text).substr(a, b - a);
-            auto path = absolute_path(name, base);
+            auto path = absolute_path(name, base, true);
+            if (path.empty()) continue;
             struct stat st{};
-            if (path.empty() || stat(path.c_str(), &st) || !S_ISREG(st.st_mode)) continue;
+            size_t line = 0, column = 0;
+            // lstat keeps even dangling literal symlinks from being treated
+            // as positions. Try the compiler's message separator separately.
+            int result = lstat(path.c_str(), &st);
+            if (result && errno == ENOENT && name.back() == ':' && name.size() > 1) {
+                name.remove_suffix(1);
+                path.pop_back();
+                result = lstat(path.c_str(), &st);
+            }
+            std::string address;
+            if (result) {
+                if (errno != ENOENT || !diagnostic_position(name, line, column)) continue;
+                address = std::move(path);
+                path = absolute_path(name, base, true);
+                if (path.empty() || stat(path.c_str(), &st)) continue;
+            } else if (S_ISLNK(st.st_mode) && stat(path.c_str(), &st)) continue;
+            if (!S_ISREG(st.st_mode)) continue;
             if (match) return {};
-            match = std::make_shared<Hyperlink>(Hyperlink{path, {}, path, positions[a], positions[b - 1]});
+            if (!line) address = path;
+            match = std::make_shared<Hyperlink>(Hyperlink{std::move(address), {}, std::move(path),
+                                                         positions[a], positions[b - 1], line, column});
         }
+    }
+    if (match) {
+        char canonical[PATH_MAX];
+        if (!realpath(match->path.c_str(), canonical)) return {};
+        std::string parent(canonical);
+        parent.resize(std::max<size_t>(1, parent.rfind('/')));
+        if (szpont_lversion(parent.c_str(), &match->parent) || szpont_lversion(canonical, &match->version) ||
+            !match->version.filesystem || !match->parent.filesystem) return {};
     }
     return match;
 }

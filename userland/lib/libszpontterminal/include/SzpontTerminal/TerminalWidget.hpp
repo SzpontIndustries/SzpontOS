@@ -180,10 +180,10 @@ private:
                             SzpontUI::Color color);
     TermCoord hit_cell(SzpontUI::Point pos) const;
     Link link_at(SzpontUI::Point pos) const;
-    void open_link(const Hyperlink &link);
+    void open_link(const Hyperlink &link, bool containing_folder = false);
     SzpontUI::Point pointer_{-1, -1};
     Link pressed_link_, menu_link_;
-    int link_rows() const { return menu_link_ ? 1 + int(!menu_link_->path.empty()) : 0; }
+    int link_rows() const { return !menu_link_ ? 0 : menu_link_->path.empty() ? 1 : 3; }
     size_t menu_rows() const { return menu_items_.size() + link_rows(); }
     void report_mouse(SzpontUI::MouseEvent &event, int code, bool release = false, size_t repeat = 1);
     bool send_special_key(uint32_t sym, SzpontUI::KeyModifiers mods, std::string_view text = {}, size_t repeat = 1);
