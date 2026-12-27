@@ -57,6 +57,8 @@ typedef struct thread {
     uint32_t lookup_mounts; /* Transient VFS references held until syscall return. */
     struct vfs_lookup_ref *lookup_nodes;
     vfs_dirent_t dirent;
+    uint64_t start_time_ns;
+    uint64_t cpu_time_ns;
 } thread_t;
 
 thread_t *thread_create(struct process *proc, void (*entry_point)(void), bool is_user);

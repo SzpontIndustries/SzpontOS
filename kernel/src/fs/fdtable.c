@@ -40,6 +40,23 @@ file_descriptor_t *fd_get(process_t *proc, int fd) {
     return file;
 }
 
+/* Compare an unowned node identity without dereferencing it. */
+file_descriptor_t *fd_get_by_node(process_t *proc, const vfs_node_t *node) {
+    if (!proc || !node) return NULL;
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_fd_lock, &flags);
+    file_descriptor_t *result = NULL;
+    for (int i = 0; i < MAX_FD; ++i) {
+        file_descriptor_t *file = proc->fds[i];
+        if (file && file->node == node && fd_try_retain(file)) {
+            result = file;
+            break;
+        }
+    }
+    spinlock_release_irqrestore(&g_fd_lock, flags);
+    return result;
+}
+
 file_descriptor_t *fd_take(process_t *proc, int fd) {
     if (!proc || fd < 0 || fd >= MAX_FD) return NULL;
     uint64_t flags;

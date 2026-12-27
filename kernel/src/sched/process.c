@@ -1,4 +1,5 @@
 #include <sched/process.h>
+#include <drivers/rtc.h>
 #include <sched/sched.h>
 #include <sched/futex.h>
 #include <kernel/signal.h>
@@ -242,6 +243,7 @@ bool process_publish_child(process_t *parent, process_t *child, thread_t *first)
         child->terminal_scope = parent->terminal_scope;
         child->login_scope = parent->login_scope;
         child->supervisor = parent->supervises_children ? parent->pid : parent->supervisor;
+        first->start_time_ns = rtc_get_monotonic_ns();
         list_add_tail(&child->threads, &first->proc_node);
         list_add_tail(&g_process_list, &child->proc_list_node);
         sched_add_thread(first);
@@ -291,6 +293,7 @@ bool process_attach_thread(process_t *proc, thread_t *t) {
         spinlock_release(&g_process_lock);
         return false;
     }
+    t->start_time_ns = rtc_get_monotonic_ns();
     list_add_tail(&proc->threads, &t->proc_node);
     sched_add_thread(t);
     spinlock_release(&g_process_lock);
@@ -366,6 +369,7 @@ thread_t *thread_create_with_context(process_t *proc, void (*entry_point)(void),
         kfree(t);
         return NULL;
     }
+    t->start_time_ns = rtc_get_monotonic_ns();
     list_add_tail(&proc->threads, &t->proc_node);
     spinlock_release(&g_process_lock);
 
@@ -1720,6 +1724,27 @@ pid_t process_waitpid(pid_t pid, int *status, int options) {
         waiter->blocked_signals = saved;
         spinlock_release(&g_process_lock);
     }
+}
+
+bool process_inspect(pid_t pid, void (*visit)(process_t *, void *), void *ctx) {
+    spinlock_acquire(&g_process_lock);
+    process_t *p = find_locked(pid);
+    bool found = p != NULL;
+    if (found && visit) visit(p, ctx);
+    spinlock_release(&g_process_lock);
+    return found;
+}
+
+/* Drain readers of the old page tables before exec frees them. */
+pagemap_t *process_exec_image(process_t *proc, pagemap_t *map, uintptr_t brk, const char *name) {
+    spinlock_acquire(&g_process_lock);
+    pagemap_t *old = proc->pagemap;
+    proc->pagemap = map;
+    proc->brk_start = proc->brk_current = brk;
+    proc->mmap_current = 0x0000600000000000ULL;
+    strncpy(proc->name, name, sizeof(proc->name) - 1);
+    spinlock_release(&g_process_lock);
+    return old;
 }
 
 process_t *process_get_by_pid(pid_t pid) {

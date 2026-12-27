@@ -406,6 +406,7 @@ static void sched_yield_locked(uint64_t flags) {
             prev->scheduled_at_ns = 0;
             if (started > 0 && now_ns > started) {
                 uint64_t span = now_ns - started;
+                __atomic_fetch_add(&prev->cpu_time_ns, span, __ATOMIC_RELAXED);
                 __atomic_fetch_add(&prev->process->cpu_time_ns, span, __ATOMIC_RELAXED);
             }
         }

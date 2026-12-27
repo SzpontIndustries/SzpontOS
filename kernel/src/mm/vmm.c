@@ -445,6 +445,7 @@ size_t vmm_count_user_pages(pagemap_t *map) {
     if (!map || !map->pml4_virt)
         return 0;
 
+    uint64_t irq_flags = vmm_lock();
     size_t count = 0;
     for (size_t i = 0; i < 256; i++) {
         if (map->pml4_virt->entries[i] & VMM_FLAG_PRESENT) {
@@ -472,6 +473,7 @@ size_t vmm_count_user_pages(pagemap_t *map) {
             }
         }
     }
+    vmm_unlock(irq_flags);
     return count;
 }
 

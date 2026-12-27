@@ -15,6 +15,8 @@
 #include <kernel/module.h>
 #include <kernel/sysctl.h>
 #include <drivers/pci.h>
+#include <drivers/tty.h>
+#include <drivers/pty.h>
 #include <drivers/usb.h>
 #include <arch/x86_64/pit.h>
 #include <kernel/smp.h>
@@ -322,57 +324,131 @@ static size_t procfs_gen_usb(char *buf, size_t max_len) {
  * Content Generators for Per-Process Files (/proc/<pid>/)
  * ========================================================================= */
 
-static size_t procfs_gen_proc_status(process_t *proc, char *buf, size_t max_len) {
-    const char *state_str = "R (running)";
-    if (proc->status == PROCESS_ZOMBIE)
-        state_str = "Z (zombie)";
-    else if (proc->status == PROCESS_DEAD)
-        state_str = "X (dead)";
+/* No process or thread pointer survives process_inspect(). The optional
+ * terminal description is retained separately and released outside the lock. */
+typedef struct {
+    const procfs_file_data_t *file;
+    char name[64], cwd[256];
+    uintptr_t brk_start, brk_current;
+    pid_t pid, ppid, pgid, sid, id;
+    const char *state;
+    uid_t uid, euid, suid;
+    gid_t gid, egid, sgid, groups[NGROUPS_MAX];
+    int ngroups, nice, cpu;
+    mode_t umask;
+    size_t threads, pages;
+    uint64_t minflt, majflt, ticks, start, rss_limit;
+    file_descriptor_t *tty;
+} procfs_snapshot_t;
 
-    size_t rss_pages = (proc->pagemap) ? vmm_count_user_pages(proc->pagemap) : 0;
-    size_t rss_kb = rss_pages * 4;
-    size_t vmsize_kb = rss_kb;
-    if (proc->brk_current > proc->brk_start) {
-        vmsize_kb += (proc->brk_current - proc->brk_start) / 1024;
-    }
-    if (vmsize_kb < rss_kb + 4096) {
-        vmsize_kb = rss_kb + 4096;
-    }
-    if (proc->status == PROCESS_ZOMBIE) {
-        rss_kb = 0;
-        vmsize_kb = 0;
-    }
-
-    tid_t tids[128];
-    size_t nthreads = process_get_tid_list(proc, tids, 128);
-    if (nthreads == 0)
-        nthreads = 1;
-
-    return ksnprintf(buf, max_len,
-                     "Name:\t%s\n"
-                     "Umask:\t0022\n"
-                     "State:\t%s\n"
-                     "Tgid:\t%d\n"
-                     "Pid:\t%d\n"
-                     "PPid:\t%d\n"
-                     "Uid:\t%d\t%d\t%d\t%d\n"
-                     "Gid:\t%d\t%d\t%d\t%d\n"
-                     "FDSize:\t%d\n"
-                     "Groups:\t%d\n"
-                     "Threads:\t%zu\n"
-                     "VmPeak:\t    %zu kB\n"
-                     "VmSize:\t    %zu kB\n"
-                     "VmRSS:\t      %zu kB\n",
-                     proc->name, state_str, proc->pid, proc->pid, proc->ppid, proc->uid, proc->euid, proc->uid,
-                     proc->euid, proc->gid, proc->egid, proc->gid, proc->egid, MAX_FD, proc->gid,
-                     nthreads, vmsize_kb, vmsize_kb, rss_kb);
+static const char *procfs_state(process_status_t status, thread_state_t state) {
+    if (status == PROCESS_DEAD) return "X (dead)";
+    if (status == PROCESS_ZOMBIE || state == THREAD_ZOMBIE) return "Z (zombie)";
+    if (status == PROCESS_STOPPED || state == THREAD_STOPPED) return "T (stopped)";
+    if (state == THREAD_SLEEPING || state == THREAD_BLOCKED) return "S (sleeping)";
+    return "R (running)";
 }
 
-static size_t procfs_gen_proc_cmdline(process_t *proc, char *buf, size_t max_len) {
+/* AT_CLKTCK and times(2) use 100 Hz, independent of the scheduler timer. */
+#define PROCFS_NS_PER_TICK 10000000ULL
+
+static void procfs_snapshot(process_t *p, void *ctx) {
+    procfs_snapshot_t *s = ctx;
+    const procfs_file_data_t *file = s->file;
+    s->pid = s->id = p->pid;
+    memcpy(s->name, p->name, sizeof(s->name) - 1);
+    if (file->type == PROCFS_PID_CWD)
+        memcpy(s->cwd, p->cwd, sizeof(s->cwd) - 1);
+    if (file->type == PROCFS_PID_MAPS) {
+        s->brk_start = p->brk_start;
+        s->brk_current = p->brk_current;
+    }
+    bool task = file->type == PROCFS_TID_STAT || file->type == PROCFS_TID_STATUS || file->type == PROCFS_TID_COMM;
+    bool stat = file->type == PROCFS_PID_STAT || file->type == PROCFS_TID_STAT;
+    if (!task && !stat && file->type != PROCFS_PID_STATUS && file->type != PROCFS_PID_STATM) return;
+
+    thread_t *selected = NULL;
+    thread_state_t state = THREAD_ZOMBIE;
+    list_node_t *pos;
+    list_for_each(pos, &p->threads) {
+        thread_t *t = list_entry(pos, thread_t, proc_node);
+        thread_state_t current = __atomic_load_n(&t->state, __ATOMIC_RELAXED);
+        if (t->tid == p->pid) s->start = t->start_time_ns / PROCFS_NS_PER_TICK;
+        if (task && t->tid == file->tid) {
+            selected = t;
+            state = current;
+        }
+        if (current == THREAD_ZOMBIE) continue;
+        ++s->threads;
+        /* A runnable sibling keeps the group runnable even if the leader
+         * is asleep or has already exited. */
+        if (!task && (state == THREAD_ZOMBIE || current == THREAD_RUNNING || current == THREAD_READY)) {
+            state = current;
+            selected = t;
+        }
+    }
+    if (task) {
+        if (!selected) return;
+        s->id = selected->tid;
+        s->start = selected->start_time_ns / PROCFS_NS_PER_TICK;
+        if (selected->name[0]) {
+            memcpy(s->name, selected->name, sizeof(selected->name));
+            s->name[sizeof(selected->name)] = '\0';
+        }
+    }
+    s->state = procfs_state(p->status, state);
+    if (file->type == PROCFS_TID_COMM) return;
+    s->ppid = p->ppid;
+    s->pgid = p->pgid;
+    s->sid = p->sid;
+    if (p->status != PROCESS_ZOMBIE && p->status != PROCESS_DEAD)
+        s->pages = vmm_count_user_pages(p->pagemap);
+    if (stat) {
+        s->nice = p->priority;
+        int cpu = selected ? selected->running_cpu : -1;
+        s->cpu = cpu >= 0 ? cpu : 0;
+        s->rss_limit = p->rlimits[RLIMIT_RSS].rlim_cur;
+        if (!task) {
+            s->minflt = p->minflt;
+            s->majflt = p->majflt;
+        }
+        s->ticks = __atomic_load_n(task ? &selected->cpu_time_ns : &p->cpu_time_ns, __ATOMIC_RELAXED) / PROCFS_NS_PER_TICK;
+        if (p->has_ctty) s->tty = fd_get_by_node(p, p->ctty);
+    } else if (file->type != PROCFS_PID_STATM) {
+        s->umask = p->umask;
+        s->uid = p->uid;
+        s->euid = p->euid;
+        s->suid = p->suid;
+        s->gid = p->gid;
+        s->egid = p->egid;
+        s->sgid = p->sgid;
+        s->ngroups = p->ngroups;
+        memcpy(s->groups, p->groups, sizeof(s->groups));
+    }
+}
+
+static size_t procfs_gen_proc_status(const procfs_snapshot_t *s, char *buf, size_t max_len) {
+    size_t kb = s->pages * (VMM_PAGE_SIZE / 1024);
+    size_t len = ksnprintf(buf, max_len,
+                     "Name:\t%s\nUmask:\t0%u%u%u\nState:\t%s\n"
+                     "Tgid:\t%d\nPid:\t%d\nPPid:\t%d\nPGid:\t%d\nSid:\t%d\n"
+                     "Uid:\t%u\t%u\t%u\t%u\nGid:\t%u\t%u\t%u\t%u\nFDSize:\t%d\nGroups:",
+                     s->name, (s->umask >> 6) & 7, (s->umask >> 3) & 7, s->umask & 7, s->state,
+                     s->pid, s->id, s->ppid, s->pgid, s->sid, s->uid, s->euid, s->suid, s->euid,
+                     s->gid, s->egid, s->sgid, s->egid, MAX_FD);
+    for (int i = 0; i < s->ngroups && i < NGROUPS_MAX; ++i)
+        len += ksnprintf(buf + len, max_len - len, " %u", s->groups[i]);
+    return len + ksnprintf(buf + len, max_len - len,
+                     "\nNStgid:\t%d\nNSpid:\t%d\nNSpgid:\t%d\nNSsid:\t%d\n"
+                     "Threads:\t%zu\nVmSize:\t%zu kB\nVmRSS:\t%zu kB\n",
+                     s->pid, s->id, s->pgid, s->sid, s->threads, kb, kb);
+}
+
+static size_t procfs_gen_proc_cmdline(const procfs_snapshot_t *proc, char *buf, size_t max_len) {
     return ksnprintf(buf, max_len, "%s\n", proc->name);
 }
 
-static size_t procfs_gen_proc_comm(process_t *proc, char *buf, size_t max_len) {
+static size_t procfs_gen_proc_comm(const procfs_snapshot_t *proc, char *buf, size_t max_len) {
     const char *comm = proc->name;
     const char *slash = strrchr(proc->name, '/');
     if (slash)
@@ -380,11 +456,11 @@ static size_t procfs_gen_proc_comm(process_t *proc, char *buf, size_t max_len) {
     return ksnprintf(buf, max_len, "%s\n", comm);
 }
 
-static size_t procfs_gen_proc_cwd(process_t *proc, char *buf, size_t max_len) {
+static size_t procfs_gen_proc_cwd(const procfs_snapshot_t *proc, char *buf, size_t max_len) {
     return ksnprintf(buf, max_len, "%s\n", proc->cwd[0] ? proc->cwd : "/");
 }
 
-static size_t procfs_gen_proc_exe(process_t *proc, char *buf, size_t max_len) {
+static size_t procfs_gen_proc_exe(const procfs_snapshot_t *proc, char *buf, size_t max_len) {
     if (!proc || !buf || max_len == 0)
         return 0;
     if (proc->name[0] == '/') {
@@ -394,30 +470,45 @@ static size_t procfs_gen_proc_exe(process_t *proc, char *buf, size_t max_len) {
     }
 }
 
-static size_t procfs_gen_proc_stat(process_t *proc, char *buf, size_t max_len) {
-    char state_char = 'R';
-    if (proc->status == PROCESS_ZOMBIE)
-        state_char = 'Z';
-    else if (proc->status == PROCESS_DEAD)
-        state_char = 'X';
-
-    const char *comm = proc->name;
-    const char *slash = strrchr(proc->name, '/');
-    if (slash)
-        comm = slash + 1;
-
+static size_t procfs_gen_proc_stat(const procfs_snapshot_t *s, char *buf, size_t max_len) {
+    const char *slash = strrchr(s->name, '/');
+    unsigned dev = 0;
+    pid_t foreground = -1;
+    if (s->tty) {
+        vfs_node_t *node = s->tty->node;
+        dev = node->rdev;
+        if (pty_is_slave_node(node)) {
+            /* PTY clones carry the devfs ptsN name but no rdev. Their
+             * TIOCGPGRP accepts only a userspace output address. */
+            if (!dev && !strncmp(node->name, "pts", 3)) {
+                unsigned n = 0;
+                const char *p = node->name + 3;
+                while (*p >= '0' && *p <= '9' && n < MAX_PTS) n = n * 10 + (*p++ - '0');
+                if (!*p && p != node->name + 3 && n < MAX_PTS) dev = (136u << 8) | n;
+            }
+        } else if (dev) {
+            tty_ioctl(0x540F, &foreground, dev == ((4u << 8) | 64));
+        }
+        fd_release(s->tty);
+    }
+    /* Only total CPU time and present user mappings are accounted. Put
+     * unsplit ticks in utime; do not add brk pages a second time. */
     return ksnprintf(buf, max_len,
-                     "%d (%s) %c %d %d %d 0 -1 4194304 0 0 0 0 10 5 0 0 20 0 1 0 100 8388608 16 18446744073709551615 "
-                     "4194304 4362240 140737218686976 0 0 0 0 0 0 0 0 0 17 0 0 0 0 0 0\n",
-                     proc->pid, comm, state_char, proc->ppid, proc->pid, proc->pid);
+                     "%d (%s) %c %d %d %d %u %d 0 "          /* 1-9 */
+                     "%lu 0 %lu 0 %lu 0 0 0 "                /* 10-17 */
+                     "%d %d %zu 0 %lu %zu %zu %lu "         /* 18-25 */
+                     "0 0 0 0 0 0 0 0 0 0 0 0 0 %d "       /* 26-39 */
+                     "0 0 0 0 0 0 0 0 0 0 0 0 0\n",        /* 40-52 */
+                     s->id, slash ? slash + 1 : s->name, s->state[0], s->ppid, s->pgid, s->sid,
+                     dev, foreground, s->minflt, s->majflt, s->ticks, 20 + s->nice, s->nice,
+                     s->threads, s->start, s->pages * VMM_PAGE_SIZE, s->pages, s->rss_limit, s->cpu);
 }
 
-static size_t procfs_gen_proc_statm(process_t *proc, char *buf, size_t max_len) {
-    size_t rss_pages = (proc->pagemap) ? vmm_count_user_pages(proc->pagemap) : 0;
-    return ksnprintf(buf, max_len, "%zu %zu 0 0 0 %zu 0\n", rss_pages, rss_pages, rss_pages);
+static size_t procfs_gen_proc_statm(const procfs_snapshot_t *s, char *buf, size_t max_len) {
+    return ksnprintf(buf, max_len, "%zu %zu 0 0 0 0 0\n", s->pages, s->pages);
 }
 
-static size_t procfs_gen_proc_maps(process_t *proc, char *buf, size_t max_len) {
+static size_t procfs_gen_proc_maps(const procfs_snapshot_t *proc, char *buf, size_t max_len) {
     uintptr_t brk_c = proc->brk_current ? proc->brk_current : proc->brk_start + 4096;
     return ksnprintf(buf, max_len,
                      "00400000-00428000 r-xp 00000000 00:00 0 %s\n"
@@ -427,68 +518,33 @@ static size_t procfs_gen_proc_maps(process_t *proc, char *buf, size_t max_len) {
                      proc->name, proc->name, proc->brk_start, brk_c);
 }
 
-static size_t procfs_gen_proc_environ(process_t *proc, char *buf, size_t max_len) {
+static size_t procfs_gen_proc_environ(const procfs_snapshot_t *proc, char *buf, size_t max_len) {
     (void)proc;
     return ksnprintf(buf, max_len, "PATH=/bin:/usr/bin:/usr/tbin\nUSER=root\nHOME=/root\nTERM=xterm-256color\n");
 }
 
-static const char *procfs_thread_state_str(thread_state_t state) {
-    switch (state) {
-    case THREAD_RUNNING:
-    case THREAD_READY:
-        return "R (running)";
-    case THREAD_BLOCKED:
-    case THREAD_SLEEPING:
-        return "S (sleeping)";
-    case THREAD_ZOMBIE:
-        return "Z (zombie)";
-    default:
-        return "? (unknown)";
+typedef struct {
+    int number;
+    uint32_t index;
+    file_descriptor_t *file;
+} procfs_entry_t;
+
+static void procfs_find_fd(process_t *proc, void *ctx) {
+    procfs_entry_t *entry = ctx;
+    if (entry->number >= 0) {
+        entry->file = fd_get(proc, entry->number);
+        return;
+    }
+    for (int i = 0; i < MAX_FD; ++i) {
+        if (__atomic_load_n(&proc->fds[i], __ATOMIC_ACQUIRE) && entry->index-- == 0) {
+            entry->number = i;
+            return;
+        }
     }
 }
 
-static size_t procfs_gen_tid_status(process_t *proc, thread_t *t, char *buf, size_t max_len) {
-    const char *name = t->name[0] ? t->name : proc->name;
-    return ksnprintf(buf, max_len,
-                     "Name:\t%s\n"
-                     "State:\t%s\n"
-                     "Tgid:\t%d\n"
-                     "Pid:\t%d\n"
-                     "PPid:\t%d\n"
-                     "Uid:\t%d\t%d\t%d\t%d\n"
-                     "Gid:\t%d\t%d\t%d\t%d\n",
-                     name, procfs_thread_state_str(t->state), proc->pid, t->tid, proc->ppid, proc->uid, proc->euid,
-                     proc->uid, proc->euid, proc->gid, proc->egid, proc->gid, proc->egid);
-}
-
-static size_t procfs_gen_tid_comm(process_t *proc, thread_t *t, char *buf, size_t max_len) {
-    const char *comm = t->name[0] ? t->name : proc->name;
-    const char *slash = strrchr(comm, '/');
-    if (slash)
-        comm = slash + 1;
-    return ksnprintf(buf, max_len, "%s\n", comm);
-}
-
-static size_t procfs_gen_tid_stat(process_t *proc, thread_t *t, char *buf, size_t max_len) {
-    char state_char = 'R';
-    if (t->state == THREAD_BLOCKED || t->state == THREAD_SLEEPING)
-        state_char = 'S';
-    else if (t->state == THREAD_ZOMBIE)
-        state_char = 'Z';
-
-    const char *comm = t->name[0] ? t->name : proc->name;
-    const char *slash = strrchr(comm, '/');
-    if (slash)
-        comm = slash + 1;
-
-    return ksnprintf(buf, max_len, "%d (%s) %c %d %d %d 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n",
-                     t->tid, comm, state_char, proc->ppid, proc->pid, proc->pgid);
-}
-
-static size_t procfs_gen_fd_link(process_t *proc, int fd, char *buf, size_t max_len) {
-    if (!proc || fd < 0 || fd >= MAX_FD || !proc->fds[fd] || !proc->fds[fd]->node)
-        return 0;
-    vfs_node_t *target = proc->fds[fd]->node;
+static size_t procfs_gen_fd_link(vfs_node_t *target, char *buf, size_t max_len) {
+    if (!target) return 0;
     if (target->flags == VFS_TYPE_SOCKET)
         return ksnprintf(buf, max_len, "socket:[%u]", target->inode);
     if (target->flags == VFS_TYPE_PIPE)
@@ -527,13 +583,6 @@ static size_t procfs_gen_sys_file(int id, char *buf, size_t max_len) {
     default:
         return 0;
     }
-}
-
-/* Resolve a pid-dir pid to a process, mapping 0 to the caller. */
-static process_t *procfs_resolve_pid(pid_t pid) {
-    if (pid == 0)
-        return sched_get_current_process();
-    return process_get_by_pid(pid);
 }
 
 /* =========================================================================
@@ -602,57 +651,44 @@ static ssize_t procfs_file_read(vfs_node_t *node, off_t offset, size_t size, voi
     case PROCFS_TYPE_USB:
         content_len = procfs_gen_usb(tmp_buf, sizeof(tmp_buf));
         break;
+    case PROCFS_SYS_FILE:
+        content_len = procfs_gen_sys_file(data->index, tmp_buf, sizeof(tmp_buf));
+        break;
     default: {
-        process_t *proc = procfs_resolve_pid(data->pid);
-        if (!proc)
-            return 0;
-
+        procfs_snapshot_t snapshot = {.file = data};
+        if (!process_inspect(data->pid, procfs_snapshot, &snapshot)) return 0;
+        if (!snapshot.state && (data->type == PROCFS_TID_STAT || data->type == PROCFS_TID_STATUS ||
+                                data->type == PROCFS_TID_COMM)) return 0;
         switch (data->type) {
+        case PROCFS_TID_STATUS:
         case PROCFS_PID_STATUS:
-            content_len = procfs_gen_proc_status(proc, tmp_buf, sizeof(tmp_buf));
+            content_len = procfs_gen_proc_status(&snapshot, tmp_buf, sizeof(tmp_buf));
             break;
         case PROCFS_PID_CMDLINE:
-            content_len = procfs_gen_proc_cmdline(proc, tmp_buf, sizeof(tmp_buf));
+            content_len = procfs_gen_proc_cmdline(&snapshot, tmp_buf, sizeof(tmp_buf));
             break;
+        case PROCFS_TID_COMM:
         case PROCFS_PID_COMM:
-            content_len = procfs_gen_proc_comm(proc, tmp_buf, sizeof(tmp_buf));
+            content_len = procfs_gen_proc_comm(&snapshot, tmp_buf, sizeof(tmp_buf));
             break;
         case PROCFS_PID_CWD:
-            content_len = procfs_gen_proc_cwd(proc, tmp_buf, sizeof(tmp_buf));
+            content_len = procfs_gen_proc_cwd(&snapshot, tmp_buf, sizeof(tmp_buf));
             break;
         case PROCFS_PID_EXE:
-            content_len = procfs_gen_proc_exe(proc, tmp_buf, sizeof(tmp_buf));
+            content_len = procfs_gen_proc_exe(&snapshot, tmp_buf, sizeof(tmp_buf));
             break;
+        case PROCFS_TID_STAT:
         case PROCFS_PID_STAT:
-            content_len = procfs_gen_proc_stat(proc, tmp_buf, sizeof(tmp_buf));
+            content_len = procfs_gen_proc_stat(&snapshot, tmp_buf, sizeof(tmp_buf));
             break;
         case PROCFS_PID_STATM:
-            content_len = procfs_gen_proc_statm(proc, tmp_buf, sizeof(tmp_buf));
+            content_len = procfs_gen_proc_statm(&snapshot, tmp_buf, sizeof(tmp_buf));
             break;
         case PROCFS_PID_MAPS:
-            content_len = procfs_gen_proc_maps(proc, tmp_buf, sizeof(tmp_buf));
+            content_len = procfs_gen_proc_maps(&snapshot, tmp_buf, sizeof(tmp_buf));
             break;
         case PROCFS_PID_ENVIRON:
-            content_len = procfs_gen_proc_environ(proc, tmp_buf, sizeof(tmp_buf));
-            break;
-        case PROCFS_TID_STATUS:
-        case PROCFS_TID_COMM:
-        case PROCFS_TID_STAT: {
-            thread_t *t = process_get_thread_by_tid(proc, data->tid);
-            if (!t)
-                return 0;
-            if (data->type == PROCFS_TID_STATUS)
-                content_len = procfs_gen_tid_status(proc, t, tmp_buf, sizeof(tmp_buf));
-            else if (data->type == PROCFS_TID_COMM)
-                content_len = procfs_gen_tid_comm(proc, t, tmp_buf, sizeof(tmp_buf));
-            else
-                content_len = procfs_gen_tid_stat(proc, t, tmp_buf, sizeof(tmp_buf));
-            break;
-        }
-        case PROCFS_SYS_FILE:
-            content_len = procfs_gen_sys_file(data->index, tmp_buf, sizeof(tmp_buf));
-            break;
-        default:
+            content_len = procfs_gen_proc_environ(&snapshot, tmp_buf, sizeof(tmp_buf));
             break;
         }
         break;
@@ -706,12 +742,13 @@ static ssize_t procfs_fdlink_readlink(vfs_node_t *node, char *buf, size_t bufsiz
     procfs_file_data_t *data = (procfs_file_data_t *)node->device_data;
     if (!data)
         return -2; /* -ENOENT */
-    process_t *proc = procfs_resolve_pid(data->pid);
-    if (!proc)
+    procfs_entry_t entry = {.number = data->index};
+    if (!process_inspect(data->pid, procfs_find_fd, &entry) || !entry.file)
         return -2; /* -ENOENT */
 
     char target[160];
-    size_t len = procfs_gen_fd_link(proc, data->index, target, sizeof(target));
+    size_t len = procfs_gen_fd_link(entry.file->node, target, sizeof(target));
+    fd_release(entry.file);
     if (len == 0)
         return -2; /* -ENOENT: fd closed since lookup */
     if (len > bufsiz)
@@ -784,22 +821,36 @@ static struct vfs_node *procfs_pid_dir_finddir(vfs_node_t *node, const char *nam
  * directory can never describe a thread that has already gone.
  * ========================================================================= */
 
+static void procfs_find_task(process_t *proc, void *ctx) {
+    procfs_entry_t *entry = ctx;
+    int wanted = entry->number;
+    entry->number = -1;
+    list_node_t *pos;
+    list_for_each(pos, &proc->threads) {
+        thread_t *t = list_entry(pos, thread_t, proc_node);
+        if (wanted < 0 ? (t->state != THREAD_ZOMBIE && entry->index-- == 0) : t->tid == wanted) {
+            entry->number = t->tid;
+            return;
+        }
+    }
+}
+
+static bool procfs_has_task(pid_t pid, tid_t tid) {
+    procfs_entry_t entry = {.number = tid};
+    return tid >= 0 && process_inspect(pid, procfs_find_task, &entry) && entry.number == tid;
+}
+
 static struct vfs_dirent *procfs_taskdir_readdir(vfs_node_t *node, uint32_t index) {
     static vfs_dirent_t dirent;
     if (!node)
         return NULL;
     procfs_file_data_t *data = (procfs_file_data_t *)node->device_data;
-    process_t *proc = data ? procfs_resolve_pid(data->pid) : NULL;
-    if (!proc)
+    procfs_entry_t entry = {.number = -1, .index = index};
+    if (!data || !process_inspect(data->pid, procfs_find_task, &entry) || entry.number < 0)
         return NULL;
 
-    tid_t tids[64];
-    size_t count = process_get_tid_list(proc, tids, 64);
-    if (index >= count)
-        return NULL;
-
-    ksnprintf(dirent.name, sizeof(dirent.name), "%d", tids[index]);
-    dirent.inode = 2000 + tids[index];
+    ksnprintf(dirent.name, sizeof(dirent.name), "%d", entry.number);
+    dirent.inode = 2000 + entry.number;
     dirent.type = VFS_TYPE_DIRECTORY;
     return &dirent;
 }
@@ -825,8 +876,7 @@ static struct vfs_node *procfs_taskdir_finddir(vfs_node_t *node, const char *nam
         tid = tid * 10 + (name[i] - '0');
     }
 
-    process_t *proc = procfs_resolve_pid(pid);
-    if (!proc || !process_get_thread_by_tid(proc, tid))
+    if (!procfs_has_task(pid, tid))
         return NULL;
     return procfs_create_node(name, PROCFS_TID_DIR, pid, tid, 0, &g_procfs_tiddir_ops, VFS_TYPE_DIRECTORY, 0555);
 }
@@ -854,8 +904,7 @@ static struct vfs_node *procfs_tiddir_finddir(vfs_node_t *node, const char *name
         return NULL;
 
     /* The thread may have exited since the task/ listing; re-validate. */
-    process_t *proc = procfs_resolve_pid(data->pid);
-    if (!proc || !process_get_thread_by_tid(proc, data->tid))
+    if (!procfs_has_task(data->pid, data->tid))
         return NULL;
 
     if (strcmp(name, "status") == 0)
@@ -879,23 +928,13 @@ static struct vfs_dirent *procfs_fddir_readdir(vfs_node_t *node, uint32_t index)
     if (!node)
         return NULL;
     procfs_file_data_t *data = (procfs_file_data_t *)node->device_data;
-    process_t *proc = data ? procfs_resolve_pid(data->pid) : NULL;
-    if (!proc)
+    procfs_entry_t entry = {.number = -1, .index = index};
+    if (!data || !process_inspect(data->pid, procfs_find_fd, &entry) || entry.number < 0)
         return NULL;
-
-    uint32_t seen = 0;
-    for (int fd = 0; fd < MAX_FD; fd++) {
-        if (!proc->fds[fd])
-            continue;
-        if (seen == index) {
-            ksnprintf(dirent.name, sizeof(dirent.name), "%d", fd);
-            dirent.inode = 3000 + fd;
-            dirent.type = VFS_TYPE_SYMLINK;
-            return &dirent;
-        }
-        seen++;
-    }
-    return NULL;
+    ksnprintf(dirent.name, sizeof(dirent.name), "%d", entry.number);
+    dirent.inode = 3000 + entry.number;
+    dirent.type = VFS_TYPE_SYMLINK;
+    return &dirent;
 }
 
 static struct vfs_node *procfs_fddir_finddir(vfs_node_t *node, const char *name) {
@@ -921,9 +960,10 @@ static struct vfs_node *procfs_fddir_finddir(vfs_node_t *node, const char *name)
     if (fd < 0 || fd >= MAX_FD)
         return NULL;
 
-    process_t *proc = procfs_resolve_pid(pid);
-    if (!proc || !proc->fds[fd])
+    procfs_entry_t entry = {.number = fd};
+    if (!process_inspect(pid, procfs_find_fd, &entry) || !entry.file)
         return NULL;
+    fd_release(entry.file);
     return procfs_create_node(name, PROCFS_FD_LINK, pid, 0, fd, &g_procfs_fdlink_ops, VFS_TYPE_SYMLINK, 0777);
 }
 
@@ -1091,8 +1131,7 @@ static struct vfs_node *procfs_root_finddir(vfs_node_t *node, const char *name) 
             pid = pid * 10 + (name[i] - '0');
         }
 
-        process_t *proc = process_get_by_pid(pid);
-        if (proc) {
+        if (process_inspect(pid, NULL, NULL)) {
             return procfs_create_pid_dir(pid);
         }
     }

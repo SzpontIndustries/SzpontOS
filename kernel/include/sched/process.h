@@ -139,6 +139,10 @@ void process_exit(int exit_code);
 void process_destroy_unstarted(process_t *proc);
 pid_t process_waitpid(pid_t pid, int *status, int options);
 process_t *process_get_by_pid(pid_t pid);
+/* Callback runs under the process list lock: no sleeping, re-entry or
+ * retaining borrowed process/thread pointers. NULL checks existence only. */
+bool process_inspect(pid_t pid, void (*visit)(process_t *, void *), void *ctx);
+pagemap_t *process_exec_image(process_t *proc, pagemap_t *map, uintptr_t brk, const char *name);
 tid_t process_alloc_tid(void);
 bool process_attach_thread(process_t *proc, thread_t *t);
 bool process_is_main_thread(process_t *proc, thread_t *t);

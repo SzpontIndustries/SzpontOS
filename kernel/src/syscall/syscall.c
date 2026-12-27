@@ -2396,12 +2396,7 @@ static int64_t sys_execve(const char *pathname, char *const argv[], char *const 
         return rc;
     }
 
-    pagemap_t *old_map = proc->pagemap;
-    proc->pagemap = new_map;
-    proc->brk_start = elf_info.brk_start;
-    proc->brk_current = proc->brk_start;
-    proc->mmap_current = 0x0000600000000000ULL;
-    strncpy(proc->name, resolved_path, sizeof(proc->name) - 1);
+    pagemap_t *old_map = process_exec_image(proc, new_map, elf_info.brk_start, resolved_path);
     thread_t *exec_thread = sched_get_current_thread();
     if (exec_thread) {
         exec_thread->name[0] = '\0';
