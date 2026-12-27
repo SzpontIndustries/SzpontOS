@@ -1,0 +1,83 @@
+#pragma once
+
+#include "BatchExportJournal.hpp"
+
+namespace SzpontView {
+
+// A slot is immutable from publication of the intent until retirement. Hold
+// the profile lock only during worker operations, never across a UI prompt.
+struct SingleExportJournal {
+    using Profile = SzpontUI::ProfileIO::ProfileFile;
+    static constexpr unsigned slots = 32;
+    unsigned slot{slots};
+    file_version_t version{};
+
+    static std::string name(unsigned i) {
+        return "szpontview-png-" + std::to_string(getuid()) + "-" + std::to_string(i);
+    }
+    static std::string path(unsigned i) {
+        return SzpontUI::ProfileIO::profile_directory() + "/" + name(i) + ".conf";
+    }
+    static bool present(unsigned i) {
+        file_version_t v{};
+        return !szpont_lversion(path(i).c_str(), &v) || errno != ENOENT;
+    }
+    static bool read_record(int fd, file_version_t &v, std::string &bytes) {
+        struct stat st{};
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
+            st.st_nlink != 1 || (st.st_mode & 0077) || st.st_size < 8 || st.st_size > 2048 ||
+            fversion(fd, &v) || !v.filesystem) return false;
+        bytes.resize(st.st_size);
+        for (size_t at = 0; at < bytes.size();) {
+            auto n = read(fd, bytes.data() + at, bytes.size() - at);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            at += n;
+        }
+        return true;
+    }
+    int create(std::unique_ptr<Profile> &lock, const std::string &bytes, bool &unchanged) {
+        using namespace SzpontUI;
+        unchanged = true;
+        for (unsigned i = 0; i < slots; ++i) {
+            if (present(i)) continue;
+            lock = std::make_unique<Profile>(name(i));
+            if (lock->open_locked(true) != ProfileRead::Loaded) return EACCES;
+            if (lock->snapshot([](int, const std::string &) { return true; }) != ProfileRead::Missing) continue;
+            slot = i;
+            std::string error;
+            auto result = lock->publish([&](FILE *out) {
+                return fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size();
+            }, {}, error, [&](int fd, const std::string &) {
+                std::string check;
+                return read_record(fd, version, check) && check == bytes;
+            });
+            unchanged = result == ProfileSave::Failed;
+            return result == ProfileSave::Saved ? 0 : EIO;
+        }
+        return ENOSPC;
+    }
+    bool load(Profile &lock, std::string &bytes) {
+        using namespace SzpontUI;
+        return lock.open_locked(true) == ProfileRead::Loaded &&
+            lock.snapshot([&](int fd, const std::string &) {
+                return read_record(fd, version, bytes);
+            }) == ProfileRead::Loaded;
+    }
+    bool current() const {
+        file_version_t v{};
+        return version.filesystem && !szpont_lversion(path(slot).c_str(), &v) &&
+            v.filesystem == version.filesystem && v.inode == version.inode &&
+            v.generation == version.generation && v.changes == version.changes;
+    }
+    int retire() const {
+        auto root = SzpontUI::ProfileIO::profile_directory();
+        auto record = path(slot);
+        file_version_t parent{};
+        auto epoch = szpont_tree_epoch();
+        if (szpont_lversion(root.c_str(), &parent) ||
+            szpont_publish_sibling(record.c_str(), nullptr, &version, nullptr, &parent, epoch)) return EAGAIN;
+        return SzpontUI::sync_parent_directory(record) ? 0 : EIO;
+    }
+};
+} // namespace SzpontView

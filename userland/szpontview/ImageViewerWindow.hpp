@@ -296,6 +296,12 @@ private:
     std::string recovery_error_;
     struct Worker;
     struct Export;
+    std::shared_ptr<SzpontUI::Button> recovery_button_;
+    bool checking_png_{};
+    unsigned png_count_{};
+    void scan_png();
+    void review_png(unsigned first = 0);
+    void recover_png(std::shared_ptr<Export> job, std::optional<SzpontUI::FilePicker::SaveTarget> copy = {});
     struct SheetWindow;
     std::shared_ptr<SzpontUI::Window> sheet_window_;
     void choose_sheet();

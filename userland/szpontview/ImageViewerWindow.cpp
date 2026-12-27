@@ -1,5 +1,5 @@
 #include "ImageViewerWindow.hpp"
-#include "BatchExportJournal.hpp"
+#include "SingleExportJournal.hpp"
 #include <cstdio>
 #include <cerrno>
 #include <sys/inotify.h>
@@ -178,8 +178,55 @@ struct ImageViewerWindow::Export {
     std::string folder, temporary;
     file_version_t staged{};
     PngProof proof;
+    SingleExportJournal journal;
+    PngSize original;
+    uint64_t lease{};
+    std::shared_ptr<Recovery> snapshot;
+    file_version_t checkpoint_version{};
+    int copy_fd{-1};
+    bool transfer(std::string &bytes, bool reading);
+    int resume();
+    bool verified(int fd) const;
     int reconcile(int cause = EIO, bool inspect_only = false);
 };
+
+bool ImageViewerWindow::Export::transfer(std::string &bytes, bool reading) {
+    BatchExportJournal::Codec io{bytes, reading};
+    uint32_t magic = 0x31565053; // SPV1
+    auto previous = target.version.value_or(file_version_t{});
+    auto &resize = frame.resize;
+    auto &src = resize.source;
+    auto &t = frame.transform;
+    auto crop = frame.crop.value_or(PngRegion{});
+    uint8_t flags = t.transpose | (t.flip_x << 1) | (t.flip_y << 2) | (bool(frame.crop) << 3) | (resize.nearest << 4);
+    if (!io.scalar(magic) || magic != 0x31565053 || !io.path(target.path) || target.path.empty() ||
+        !io.token(target.parent) || !target.parent.filesystem || !io.token(previous) ||
+        !io.path(temporary) || !io.token(staged) || !staged.filesystem || !io.scalar(proof.length) ||
+        proof.length <= 0 || proof.length > (80 << 20) || !io.scalar(proof.checksum) ||
+        !io.scalar(lease) || !io.token(checkpoint_version) || !io.scalar(edit_generation) ||
+        !io.scalar(original.width) || !io.scalar(original.height) ||
+        !io.scalar(flags) || flags > 31 || !io.scalar(resize.size.width) || !io.scalar(resize.size.height) ||
+        !io.scalar(src.left) || !io.scalar(src.top) || !io.scalar(src.right) || !io.scalar(src.bottom) ||
+        !io.scalar(crop.x) || !io.scalar(crop.y) || !io.scalar(crop.size.width) || !io.scalar(crop.size.height) ||
+        !io.finish()) return false;
+    if (reading) {
+        if (previous.filesystem) target.version = previous;
+        folder = parent_path(target.path);
+        t = {bool(flags & 1), bool(flags & 2), bool(flags & 4)};
+        if (flags & 8) frame.crop = crop;
+        resize.nearest = flags & 16;
+    }
+    auto leaf = temporary.substr(temporary.rfind('/') + 1);
+    return frame.valid(original) && target.path != temporary && parent_path(temporary) == folder &&
+           leaf.size() == 24 && !leaf.compare(0, 12, ".szpontview-") &&
+           leaf.find_first_not_of("0123456789abcdef", 12) == std::string::npos;
+}
+
+bool ImageViewerWindow::Export::verified(int fd) const {
+    Snapshot file;
+    return fd >= 0 && !proof.verify(fd, cancelled) && file.capture(fd) && file.matches_token(staged) &&
+           file.version.changes == staged.changes;
+}
 
 static constexpr uint32_t watch_mask = IN_ONLYDIR | IN_CREATE | IN_DELETE | IN_MOVE | IN_ATTRIB |
                                        IN_MODIFY | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF;
@@ -603,6 +650,13 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     });
     button("Batch PNG", [this] { choose_batch(); });
     button("Sheet PNG", [this] { choose_sheet(); });
+    button("PNG log", [this] {
+        stop_slides();
+        if (checking_png_ || refresh_blocked() || !worker_available()) return;
+        if (pending_sync_) return resolve_sync({});
+        review_png();
+    });
+    recovery_button_ = controls_.back();
     button("Save PNG copy", [this]() { if (exporting_) cancel_export(); else choose_export(); });
     confirm_ = std::make_shared<DialogPanel>();
     add_child(confirm_);
@@ -661,6 +715,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         if (thumbnails_->started)
             Application::instance()->watch_fd(thumbnails_->fd, [this] { receive_tile(); });
         Application::instance()->watch_fd(worker_->fd, [this] { receive_render(); });
+        scan_png();
         set_file_drop_handler([this](const std::vector<std::string> &paths) {
             if (worker_->stopping || confirm_->is_visible() ||
                 (picker_ && picker_->is_visible())) return false;
@@ -1628,6 +1683,145 @@ void ImageViewerWindow::choose_resize() try {
     fail(current_file_, "Not enough memory to resize image");
 }
 
+void ImageViewerWindow::scan_png() {
+    auto count = std::make_shared<unsigned>(0);
+    dispatch([count] {
+        for (unsigned i = 0; i < SingleExportJournal::slots; ++i)
+            if (SingleExportJournal::present(i)) ++*count;
+        return 0;
+    }, [this, count](int error) {
+        if (!error) png_count_ = *count;
+        recovery_button_->set_text(png_count_ ? "PNG · " + std::to_string(png_count_) : "PNG log");
+        update();
+    });
+}
+
+void ImageViewerWindow::review_png(unsigned first) {
+    auto job = std::make_shared<Export>();
+    dispatch([job, first] {
+        auto &record = job->journal;
+        for (unsigned i = first; i < SingleExportJournal::slots; ++i) {
+            if (!SingleExportJournal::present(i)) continue;
+            record.slot = i;
+            SingleExportJournal::Profile lock(SingleExportJournal::name(i));
+            std::string bytes;
+            if (!record.load(lock, bytes) || !job->transfer(bytes, true)) return EIO;
+            job->directory = std::make_unique<File>(job->folder, O_DIRECTORY | O_NOFOLLOW);
+            job->outcome = Export::Unknown;
+            int error = job->reconcile(0, true);
+            bool installed = job->outcome == Export::Published;
+            if (!installed) job->outcome = Export::Unknown;
+            File png(installed ? job->target.path : job->temporary, O_NOFOLLOW);
+            if (!job->verified(png.fd)) return EIO;
+            return error;
+        }
+        return ENOENT;
+    }, [this, job, first](int error) {
+        checking_png_ = false;
+        update();
+        if (refresh_blocked()) return;
+        if (error == ENOENT) {
+            notice_ = first ? "End of PNG log" : "No interrupted PNG exports";
+            scan_png();
+            return;
+        }
+        auto next = [this, job] { review_png(job->journal.slot + 1); };
+        if (error && error != EAGAIN) {
+            auto forget = [this, job] {
+                confirm_->present("Forget PNG record?", "Only the record will be removed. Image files and snapshots stay on disk.",
+                    "Forget", [this, job] {
+                        dispatch([job] {
+                            SingleExportJournal::Profile lock(SingleExportJournal::name(job->journal.slot));
+                            if (lock.open_locked(true) != ProfileRead::Loaded) return EIO;
+                            return job->journal.retire();
+                        }, [this](int failure) {
+                            if (failure) fail("PNG log", "Record removal not confirmed");
+                            scan_png();
+                        });
+                    });
+            };
+            if (job->journal.version.filesystem)
+                confirm_->present("Unverified PNG export", "Files kept. Use Resume for unsaved edits.", "Next", next, "Forget…", forget);
+            else confirm_->present("Unreadable PNG record", "Files kept. Use Resume for unsaved edits.", "Next", next);
+            return;
+        }
+        auto options = [this, job, next] {
+            confirm_->present("Recover PNG copy", "Choose an unused name or keep this record for later.",
+                "Save as…", [this, job] {
+                    picker_ = std::make_shared<FilePicker>("Recover PNG", true, "Recovered-copy.png", this,
+                        std::vector<FilePicker::Filter>{{"PNG", {".png"}}});
+                    picker_->set_save_extension(".png");
+                    picker_->on_save().connect([this, job](const auto &target) {
+                        if (target.version || target.path == job->target.path || target.path == job->temporary)
+                            return (void)fail(target.path, "Choose an unused name for recovery");
+                        recover_png(job, target);
+                    });
+                    picker_->show();
+                }, "Next", next);
+        };
+        if (error) return options();
+        bool installed = job->outcome == Export::Published;
+        confirm_->present(installed ? "Published PNG · verify and sync" : "Interrupted PNG export",
+            job->target.path + (installed ? "\nNo re-encoding needed." : job->target.version ?
+                "\nReplace the previously approved version?" : "\nPublish the verified image?"),
+            installed ? "Sync" : "Finish", [this, job] { recover_png(job); }, "More…", options);
+    });
+    checking_png_ = true;
+    update();
+}
+
+void ImageViewerWindow::recover_png(std::shared_ptr<Export> job, std::optional<FilePicker::SaveTarget> copy) {
+    job->snapshot = current_ ? current_->recovery : nullptr;
+    dispatch([this, job, copy] {
+        // Only an exact checkpoint may become the saved baseline. A newer
+        // generation, even in the same slot, remains independently recoverable.
+        if (job->snapshot) {
+            auto &r = *job->snapshot;
+            auto &expected = job->checkpoint_version;
+            auto actual = r.newest == Recovery::none ? file_version_t{} : r.files[r.newest].version;
+            if (!job->lease || job->lease != r.lease || !expected.filesystem ||
+                expected.filesystem != actual.filesystem || expected.inode != actual.inode ||
+                expected.generation != actual.generation || expected.changes != actual.changes ||
+                !r.attached()) job->snapshot.reset();
+        }
+        SingleExportJournal::Profile lock(SingleExportJournal::name(job->journal.slot));
+        if (lock.open_locked(true) != ProfileRead::Loaded || !job->journal.current()) return EAGAIN;
+        if (!copy) return job->resume();
+        File input(job->outcome == Export::Published ? job->target.path : job->temporary, O_NOFOLLOW);
+        if (!job->verified(input.fd)) return EIO;
+        Export output;
+        output.target = *copy;
+        output.generation = worker_->generation.load();
+        output.copy_fd = input.fd;
+        output.original = job->original;
+        output.frame = job->frame;
+        output.edit_generation = job->edit_generation;
+        output.lease = job->lease;
+        output.checkpoint_version = job->checkpoint_version;
+        output.proof = job->proof;
+        if (int error = worker_->save(output)) return error;
+        return job->journal.retire();
+    }, [this, job, copy](int error) {
+        checking_png_ = false;
+        scan_png();
+        if (error) fail(job->target.path, "PNG recovery unconfirmed; check PNG log and Resume");
+        else {
+            if (job->snapshot && current_ && job->snapshot == current_->recovery && !pending_sync_ &&
+                !exporting_ && !loading_ && !transforming() && edit_generation_ == job->edit_generation &&
+                painted_.frame() == job->frame) {
+                current_->saved_frame = job->frame;
+                current_->recovered_unsaved = unsaved_ = false;
+                checkpoint(true);
+                update_title();
+            }
+            notice_ = "PNG confirmed: " + filename_only(copy ? copy->path : job->target.path);
+        }
+        update();
+    });
+    checking_png_ = true;
+    update();
+}
+
 void ImageViewerWindow::choose_export(std::function<void()> proceed) try {
     stop_slides();
     if (!current_ || cropping_ || loading_ || pasting_ || exporting_ || transforming() || worker_->stopping ||
@@ -1662,6 +1856,7 @@ void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uin
     job->displayed = displayed_;
     job->generation = generation;
     job->edit_generation = edit_generation_;
+    job->snapshot = current_->recovery;
     job->frame = frame;
     job->resized = current_->resized;
     job->document = current_;
@@ -1777,8 +1972,10 @@ void ImageViewerWindow::resolve_sync(std::function<void()> proceed) {
     confirm_->present(unknown ? "PNG export unresolved" : job.conflict ? "PNG sync conflict" : "PNG published; sync pending",
                       filename_only(job.target.path) + "\n" + (job.conflict ? job.conflict : message),
                       job.retry_label(), [this, proceed] { retry_sync(proceed); },
-                      unknown ? "Abandon export" : "Skip sync", [this, proceed] {
+                      job.sheet ? "Skip sync" : "Keep for later", [this, proceed] {
+                          bool recorded = !pending_sync_->sheet;
                           pending_sync_.reset();
+                          if (recorded) scan_png();
                           controls_.back()->set_text("Save PNG copy");
                           update_title();
                           if (!proceed) return;
@@ -1865,6 +2062,36 @@ int ImageViewerWindow::Export::reconcile(int cause, bool inspect_only) {
     return EAGAIN;
 }
 
+// Called under the slot lock. A published file never enters the rename path,
+// even if the original image or its checkpoint no longer exists.
+int ImageViewerWindow::Export::resume() {
+    conflict = "PNG recovery record changed";
+    if (!journal.current()) return EAGAIN;
+    if (int error = reconcile(0, true)) return error;
+    bool installed = outcome == Published;
+    if (!installed) outcome = Unknown;
+    File png(installed ? target.path : temporary, O_NOFOLLOW);
+    conflict = "PNG missing, damaged or changed";
+    if (!verified(png.fd)) return EIO;
+    if (!installed) {
+        // A previous profile commit may have stopped at its directory barrier.
+        if (!sync_parent_directory(SingleExportJournal::path(journal.slot))) return EIO;
+        auto epoch = szpont_tree_epoch();
+        Snapshot parent;
+        conflict = "PNG destination or folder changed";
+        if (!directory || !parent.capture(directory->fd) || !parent.matches_token(target.parent) ||
+            !journal.current() || (target.version && access(target.path.c_str(), W_OK))) return EAGAIN;
+        if (szpont_publish_sibling(temporary.c_str(), target.path.c_str(), &staged,
+                                   target.version ? &*target.version : nullptr, &parent.version, epoch)) return errno;
+        outcome = Published;
+    }
+    if (int error = reconcile()) return error;
+    // The image is durable. A failed record cleanup can at worst offer
+    // another verification; it must not turn into an impossible sync retry.
+    journal.retire();
+    return 0;
+}
+
 int ImageViewerWindow::Worker::compose(Export &job, ImagePixels &canvas) {
     if (int error = job.layout.create(canvas, job.sheet->size(), job.cancelled)) return error;
     for (size_t i = 0; i < job.sheet->size(); ++i) {
@@ -1894,14 +2121,33 @@ int ImageViewerWindow::Worker::compose(Export &job, ImagePixels &canvas) {
 int ImageViewerWindow::Worker::save(Export &job) {
     auto cancelled = [&] { return job.cancelled.load() || job.generation != generation.load(); };
     if (cancelled()) return ECANCELED;
-    if (job.retry) return job.reconcile();
-    if (!job.frame.valid(job.document->original.oriented_size()) ||
-        !(job.frame.resize.size == job.pixels().oriented_size())) return EINVAL;
+    const bool single = !job.batch_step && !job.sheet && !job.clipboard;
+    std::unique_ptr<SingleExportJournal::Profile> lock;
+    if (job.retry) {
+        if (!single) return job.reconcile();
+        lock = std::make_unique<SingleExportJournal::Profile>(SingleExportJournal::name(job.journal.slot));
+        if (lock->open_locked(true) != ProfileRead::Loaded) return EIO;
+        return job.resume();
+    }
+    if (job.copy_fd < 0) {
+        job.original = job.document->original.oriented_size();
+        if (!job.frame.valid(job.original) || !(job.frame.resize.size == job.pixels().oriented_size())) return EINVAL;
+    }
     const auto region = job.frame.region();
     if (job.clipboard)
         return encode_png(job.png, X11Backend::clipboard_limit, job.pixels(), job.frame.transform, region, job.cancelled);
-    if (!job.sheet && job.frame.cropped(job.document->original.oriented_size()) && !job.document->detached() &&
+    if (job.copy_fd < 0 && !job.sheet && job.frame.cropped(job.original) && !job.document->detached() &&
         !job.document->matches_path()) return EAGAIN;
+    if (single && job.snapshot) {
+        auto &record = *job.snapshot;
+        if (record.newest == Recovery::none || record.files[record.newest].generation != job.edit_generation ||
+            record.dirty || !record.attached()) {
+            job.conflict = "Retry the unsaved image snapshot with Resume first";
+            return EIO;
+        }
+        job.lease = record.lease;
+        job.checkpoint_version = record.files[record.newest].version;
+    }
     const auto &path = job.target.path;
     job.folder = parent_path(path);
     const auto &folder = job.folder;
@@ -1947,7 +2193,8 @@ int ImageViewerWindow::Worker::save(Export &job) {
     }
     if (out < 0) return errno;
     auto &staged = job.staged;
-    int error = job.sheet ? encode_png(out, canvas, {}, {0, 0, canvas.oriented_size()}, job.cancelled, staged, &job.proof)
+    int error = job.copy_fd >= 0 ? job.proof.copy(job.copy_fd, out, job.cancelled, staged)
+                : job.sheet ? encode_png(out, canvas, {}, {0, 0, canvas.oriented_size()}, job.cancelled, staged, &job.proof)
                           : encode_png(out, job.pixels(), job.frame.transform, region, job.cancelled, staged, &job.proof);
     if (error) fversion(out, &staged);
     if (::close(out) && !error) error = errno;
@@ -1964,17 +2211,26 @@ int ImageViewerWindow::Worker::save(Export &job) {
     };
     if (error) return abandon(error);
     if (cancelled()) return abandon(ECANCELED);
-    if (job.before_publish) {
+    if (single) {
+        if (fsync(directory.fd)) return abandon(errno);
+        std::string bytes;
+        if (!job.transfer(bytes, false)) return abandon(EINVAL);
+        int failure = job.journal.create(lock, bytes, job.checkpoint_unchanged);
+        if (failure && job.checkpoint_unchanged) return abandon(failure);
+        job.outcome = Export::Unknown;
+        if (failure) return failure;
+    } else if (job.before_publish) {
         // Persist the stage name before recording its version. The journal
         // commit itself changes the tree epoch, so sample it only afterwards.
         if (fsync(directory.fd)) return abandon(errno);
         if (int failure = job.before_publish()) return job.checkpoint_unchanged ? abandon(failure) : failure;
     }
-    auto stop = [&](int reason) { return job.before_publish ? reason : abandon(reason); };
+    auto stop = [&](int reason) { return single || job.before_publish ? reason : abandon(reason); };
     auto epoch = szpont_tree_epoch();
     try {
         if (!parent.capture(directory.fd) || !parent.same_object(selected_parent) ||
-            (!job.sheet && !job.document->detached() && !job.detached && !job.document->matches_path())) return stop(EAGAIN);
+            (single && !job.journal.current()) ||
+            (job.document && !job.sheet && !job.document->detached() && !job.detached && !job.document->matches_path())) return stop(EAGAIN);
         if (job.sheet) {
             for (const auto &entry : *job.sheet) {
                 if (cancelled()) return stop(ECANCELED);
@@ -2000,7 +2256,11 @@ int ImageViewerWindow::Worker::save(Export &job) {
     int cause = rc ? errno : 0;
     job.outcome = rc ? Export::Unknown : Export::Published;
     pthread_mutex_unlock(&mutex);
-    return job.reconcile(cause);
+    if (!single) return job.reconcile(cause);
+    if (rc) return cause;
+    if (int failure = job.reconcile()) return failure;
+    job.journal.retire();
+    return 0;
 }
 
 std::string ImageViewerWindow::filename_only(const std::string &path) const {
@@ -2671,6 +2931,7 @@ void ImageViewerWindow::receive_render() try {
     }
     if (output) {
         exporting_.reset();
+        if (output->journal.version.filesystem) scan_png();
         if (output->outcome == Export::Published) {
             if (current_ && current_->collection) full_audit_ = deferred_sync_ = true;
             else request_index();
@@ -3817,6 +4078,8 @@ void ImageViewerWindow::on_paint(Painter &painter) {
         exporting_->sheet ? "Saving contact sheet… (Esc to cancel)" :
         exporting_->clipboard ? "Copying PNG… (Esc to cancel)" : "Saving PNG copy… (Esc to cancel)";
     if (caption.empty()) caption = recovery_error_;
+    if (caption.empty() && checking_png_) caption = "Checking PNG recovery…";
+    if (caption.empty() && png_count_ && notice_.empty()) caption = "Interrupted PNG export · open PNG log to recover";
     if (caption.empty() && profile_busy_) caption = "Processing saved collection…";
     if (caption.empty()) caption = notice_;
     if (caption.empty() && !problems_.empty()) {

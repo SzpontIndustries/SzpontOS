@@ -286,6 +286,25 @@ int PngProof::verify(int fd, const std::atomic<bool> &cancelled) const {
     return crc == checksum ? 0 : EIO;
 }
 
+int PngProof::copy(int input, int output, const std::atomic<bool> &cancelled, file_version_t &staged) const {
+    unsigned char buffer[16384];
+    for (off_t pos = 0; pos < length;) {
+        if (cancelled) return ECANCELED;
+        auto n = pread(input, buffer, std::min<int64_t>(sizeof buffer, length - pos), pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return n ? errno : EIO;
+        for (ssize_t at = 0; at < n;) {
+            auto written = write(output, buffer + at, n - at);
+            if (written < 0 && errno == EINTR) continue;
+            if (written <= 0) return written ? errno : EIO;
+            at += written;
+        }
+        pos += n;
+    }
+    if (fversion(output, &staged) || fsync(output)) return errno;
+    return verify(output, cancelled);
+}
+
 int encode_png(int fd, const ImagePixels &image, Orientation transform, PngRegion region, const std::atomic<bool> &cancelled,
                file_version_t &staged, PngProof *proof) {
     Writer writer{fd, cancelled};

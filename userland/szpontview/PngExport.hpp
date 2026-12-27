@@ -118,6 +118,7 @@ struct PngProof {
     int64_t length{};
     uint32_t checksum{};
     int verify(int fd, const std::atomic<bool> &cancelled) const;
+    int copy(int input, int output, const std::atomic<bool> &cancelled, file_version_t &staged) const;
 };
 
 // Returns zero or an errno value. The caller owns the private staging fd.
