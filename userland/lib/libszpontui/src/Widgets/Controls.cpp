@@ -900,6 +900,8 @@ struct CollectionIssue {
     std::optional<DocumentVersion> observed; // Exactly the revision offered for review.
 };
 
+#include "PickerCollections.hpp"
+
 struct DocumentPreview {
     struct Match {
         size_t line, column; // One-based scalar coordinates, independent of file encoding.
@@ -1160,6 +1162,7 @@ struct PickerIO {
     std::atomic<uint64_t> generation{0};
     std::unique_ptr<Job> pending, ready, retired;
     std::unique_ptr<BookmarkJob> bookmark_pending, bookmark_ready;
+    std::unique_ptr<CollectionEdit> sets_pending, sets_ready;
     PickerViewProfile profile;
     const uid_t account = profile.account;
     const std::string home;
@@ -1270,6 +1273,13 @@ struct PickerIO {
         pthread_mutex_unlock(&mutex);
     }
 
+    void edit_sets(std::unique_ptr<CollectionEdit> edit) {
+        pthread_mutex_lock(&mutex);
+        sets_pending = std::move(edit);
+        pthread_cond_signal(&wake);
+        pthread_mutex_unlock(&mutex);
+    }
+
     void change_view(const std::string &key, const std::string &value) {
         ProfileIO::Entries edit{{key, value}};
         pthread_mutex_lock(&mutex);
@@ -1308,13 +1318,15 @@ struct PickerIO {
         pthread_mutex_unlock(&mutex);
     }
 
-    std::unique_ptr<Job> take(std::unique_ptr<BookmarkJob> &bookmarks, ProfileIO::Entries &view,
+    std::unique_ptr<Job> take(std::unique_ptr<BookmarkJob> &bookmarks, std::unique_ptr<CollectionEdit> &sets,
+                               ProfileIO::Entries &view,
                               std::optional<PickerSaveResult> &result, std::optional<PickerSaveResult> &history) {
         eventfd_t count;
         while (eventfd_read(fd, &count) < 0 && errno == EINTR) {}
         pthread_mutex_lock(&mutex);
         auto job = std::move(ready);
         bookmarks = std::move(bookmark_ready);
+        sets = std::move(sets_ready);
         view.swap(view_ready);
         result.swap(view_result);
         history.swap(recent_result);
@@ -1389,7 +1401,7 @@ struct PickerIO {
         for (;;) {
             ProfileIO::Entries changes;
             pthread_mutex_lock(&mutex);
-            while (!pending && !bookmark_pending && recent_pending.empty() && !retired && view_pending.empty() &&
+            while (!pending && !bookmark_pending && !sets_pending && recent_pending.empty() && !retired && view_pending.empty() &&
                    positions.empty() && !view_retry && !recent_retry && !stopping)
                 pthread_cond_wait(&wake, &mutex);
             bool done = stopping;
@@ -1399,6 +1411,7 @@ struct PickerIO {
             auto locations = std::move(positions);
             auto old = std::move(retired);
             auto bookmarks = std::move(bookmark_pending);
+            auto sets = std::move(sets_pending);
             bool retry_history = recent_retry;
             bool process_recent = retry_history || done || !recent_pending.empty();
             recent_retry = false;
@@ -1455,6 +1468,15 @@ struct PickerIO {
                 catch (const std::bad_alloc &) { bookmarks->loaded = false; bookmarks->error = "Out of memory"; }
                 pthread_mutex_lock(&mutex);
                 bookmark_ready = std::move(bookmarks);
+                pthread_mutex_unlock(&mutex);
+                while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
+            }
+            // Explicit edits survive navigation, scan cancellation and dialog close.
+            if (sets && (!done || sets->operation != CollectionEdit::Read)) {
+                try { sets->execute(profile); }
+                catch (const std::bad_alloc &) { sets->state = ProfileSave::Failed; }
+                pthread_mutex_lock(&mutex);
+                sets_ready = std::move(sets);
                 pthread_mutex_unlock(&mutex);
                 while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
             }
@@ -2028,7 +2050,9 @@ struct PickerIO {
             if (generation != job.generation) return ECANCELED;
             const auto &doc = job.documents[i];
             DocumentVersion current;
-            if (int error = read_document(doc.path, current))
+            if (job.filter && !job.filter->matches_extension(picker_key(doc.path.substr(doc.path.rfind('/') + 1))))
+                job.issues[i].reason = "Outside file type filter";
+            else if (int error = read_document(doc.path, current))
                 job.issues[i].reason = document_error(error);
             else if (!doc.approved.same_parent(current))
                 job.issues[i] = {"Folder replaced", current};
@@ -2418,6 +2442,7 @@ struct FilePicker::Content : Widget {
         CollectionIssue issue;
     };
     std::vector<CollectedEntry> collection;
+    int reselect_index{-1};
     std::shared_ptr<ListBox> collected{std::make_shared<NavigationInput<ListBox>>()};
     std::shared_ptr<Button> collect{std::make_shared<Button>("Add to list")};
     std::shared_ptr<Button> basket{std::make_shared<Button>("List (0)")};
@@ -2426,6 +2451,16 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<Button> discard{std::make_shared<Button>("Remove")};
     std::shared_ptr<Button> use_current{std::make_shared<Button>("Use current version")};
     std::shared_ptr<Button> recheck{std::make_shared<Button>("Check again")};
+    PickerCollections saved_sets;
+    bool sets_busy{}, sets_loaded{};
+    std::shared_ptr<ListBox> set_list{std::make_shared<NavigationInput<ListBox>>()};
+    std::shared_ptr<TextBox> set_name{std::make_shared<NavigationInput<TextBox>>()};
+    std::shared_ptr<Button> reload_sets{std::make_shared<Button>("Reload sets")};
+    std::shared_ptr<Button> load_set{std::make_shared<Button>("Load")};
+    std::shared_ptr<Button> save_set{std::make_shared<Button>("Save new")};
+    std::shared_ptr<Button> update_set{std::make_shared<Button>("Update")};
+    std::shared_ptr<Button> delete_set{std::make_shared<Button>("Delete")};
+    Button *confirm_set{};
     bool filter_pending{}, conflict{};
     bool searching{};
     std::string search_info;
@@ -2462,7 +2497,7 @@ struct FilePicker::Content : Widget {
     // Previews borrow the scan mailbox only when idle. A real operation
     // always supersedes them and never waits for a preview to complete.
     void sync_preview(bool recheck = false, bool switch_encoding = false) {
-        if (!io || busy || searching || filter_pending || !preview_toggle->is_checked()) return;
+        if (!io || busy || searching || filter_pending || collected->is_visible() || !preview_toggle->is_checked()) return;
         const auto *row = selection ? &*selection : focus && focus->changed ? focus.get() :
             choices.empty() ? nullptr : files->marks_.count(files->selected_) ? focus.get() : choices.front().get();
         if (!replacement && (!row || !S_ISREG(row->identity.type))) {
@@ -2683,6 +2718,22 @@ struct FilePicker::Content : Widget {
         }
         add_child(collected);
         collected->set_visible(false);
+        add_child(set_list);
+        add_child(set_name);
+        set_name->set_placeholder("New set name");
+        set_name->set_visible(false);
+        set_list->set_visible(false);
+        for (const auto &button : {reload_sets, load_set, save_set, update_set, delete_set}) {
+            add_child(button);
+            button->set_visible(false);
+        }
+        set_list->on_selected.connect([this](int) { reset_confirmation(); update_collection_buttons(); });
+        set_list->on_activated.connect([this](int) { restore_set(); });
+        load_set->on_click.connect([this] { restore_set(); });
+        reload_sets->on_click.connect([this] { edit_sets(CollectionEdit::Read); });
+        save_set->on_click.connect([this] { edit_sets(CollectionEdit::Create); });
+        update_set->on_click.connect([this] { edit_sets(CollectionEdit::Update); });
+        delete_set->on_click.connect([this] { edit_sets(CollectionEdit::Delete); });
         basket->on_click.connect([this] { show_collection(!collected->is_visible()); });
         collect->on_click.connect([this] { collect_selection(); });
         earlier->on_click.connect([this] { move_document(-1); });
@@ -2693,11 +2744,21 @@ struct FilePicker::Content : Widget {
             collection.erase(collection.begin() + index);
             if (!unresolved()) status.clear();
             refresh_collection(std::min(index, int(collection.size()) - 1));
-            if (collection.empty()) show_collection(false);
         });
         use_current->on_click.connect([this] {
             int index = collected->selected();
-            if (checking_collection() || index < 0 || !collection[index].issue.observed) return;
+            if (checking_collection() || index < 0 || !collection[index].issue.reason) return;
+            if (!collection[index].issue.observed) {
+                reselect_index = index;
+                clear_choices();
+                selection.reset();
+                files->set_selected(-1);
+                path->set_text({});
+                show_collection(false);
+                status = "Choose one replacement, or return to List to cancel.";
+                update();
+                return;
+            }
             collection[index].document.approved = *collection[index].issue.observed;
             collection[index].issue = {};
             if (!unresolved()) status.clear();
@@ -2916,10 +2977,125 @@ struct FilePicker::Content : Widget {
         });
     }
 
+    void reset_confirmation() {
+        if (!confirm_set) return;
+        confirm_set = nullptr;
+        load_set->set_text("Load");
+        update_set->set_text("Update");
+        delete_set->set_text("Delete");
+        status.clear();
+    }
+
+    bool confirmed(Button *button, const std::string &message) {
+        bool ready = confirm_set == button;
+        reset_confirmation();
+        if (!ready) {
+            confirm_set = button;
+            button->set_text("Confirm");
+            status = message;
+            update();
+        }
+        return ready;
+    }
+
+    void restore_set() {
+        int index = set_list->selected();
+        if (!io || !sets_loaded || sets_busy || index < 0 || !collected->is_visible() ||
+            (busy && active != Action::Refresh)) return;
+        const auto &name = set_list->item_at(index).title;
+        if (!collection.empty() && !confirmed(load_set.get(), "Replace current list with " + name + "?")) return;
+        reset_confirmation();
+        collection.clear();
+        for (const auto &doc : saved_sets.sets.at(name))
+            collection.push_back({doc, {"Not checked", {}}});
+        clear_choices();
+        selection.reset();
+        files->set_selected(-1);
+        path->set_text({});
+        refresh_collection(0);
+        verify_collection(true);
+    }
+
+    void edit_sets(CollectionEdit::Operation op) {
+        if (!io || sets_busy || !files->multiple_) return;
+        auto edit = std::make_unique<CollectionEdit>();
+        edit->operation = op;
+        edit->expected = saved_sets.revision;
+        if (op != CollectionEdit::Read) {
+            if (!sets_loaded || checking_collection()) return;
+            if (op == CollectionEdit::Create) {
+                edit->name = ProfileIO::trim(set_name->text());
+                if (!PickerCollections::valid_text(edit->name, 64)) {
+                    status = "Enter a set name (1–64 UTF-8 bytes).";
+                    set_name->set_focus();
+                    update();
+                    return;
+                }
+            } else {
+                if (set_list->selected() < 0) return;
+                edit->name = set_list->item_at(set_list->selected()).title;
+                bool deleting = op == CollectionEdit::Delete;
+                if (!confirmed(deleting ? delete_set.get() : update_set.get(),
+                               (deleting ? "Delete set " : "Overwrite set ") + edit->name + "?")) return;
+            }
+            if (op != CollectionEdit::Delete) {
+                if (collection.empty() || unresolved()) return;
+                for (const auto &entry : collection) edit->documents.push_back(entry.document);
+            }
+        }
+        reset_confirmation();
+        sets_busy = true;
+        status = op == CollectionEdit::Read ? "Reading document sets…" : "Saving document sets…";
+        io->edit_sets(std::move(edit));
+        update_collection_buttons();
+        update();
+    }
+
+    void receive_sets(CollectionEdit &edit) {
+        sets_busy = false;
+        if (!files->multiple_ || !io || io->account != geteuid() || io->account != getuid()) return;
+        bool installed = edit.state == ProfileSave::Saved || edit.state == ProfileSave::PublishedUnsynced;
+        if (installed) {
+            saved_sets = std::move(edit.result);
+            sets_loaded = true;
+            std::vector<ListEntry> rows;
+            int selected = -1;
+            for (const auto &[name, docs] : saved_sets.sets) {
+                if (name == edit.name) selected = int(rows.size());
+                rows.push_back({name, std::to_string(docs.size()) + " documents", ":folder"});
+            }
+            set_list->set_entries(std::move(rows));
+            set_list->set_selected(selected);
+            if (edit.operation == CollectionEdit::Create) set_name->set_text({});
+            if (edit.state == ProfileSave::PublishedUnsynced) status = "Sets saved; disk sync failed.";
+            else if (edit.operation != CollectionEdit::Read) status = "Document sets saved.";
+            else if (!unresolved()) status = saved_sets.sets.empty() ? "No saved sets yet." : "Select a set and choose Load.";
+            else status = "Review or remove the marked documents.";
+        } else {
+            if (edit.state == ProfileSave::Conflict) status = "Sets changed elsewhere. Reload sets.";
+            else if (edit.state == ProfileSave::Indeterminate) status = "Save uncertain. Reload sets.";
+            else status = edit.error.empty() ? "Cannot read document sets. Reload sets." : edit.error;
+            if (edit.operation == CollectionEdit::Read || edit.state != ProfileSave::Failed) sets_loaded = false;
+        }
+        update_collection_buttons();
+        update();
+    }
+
     void show_collection(bool visible) {
         cancel_rename();
         bool multiple = files->multiple_;
-        visible = visible && multiple && !collection.empty();
+        visible = visible && multiple;
+        if (visible || !multiple) reselect_index = -1;
+        collect->set_text(reselect_index < 0 ? "Add to list" : "Replace #" + std::to_string(reselect_index + 1));
+        reset_confirmation();
+        if (visible) clear_preview();
+        places->set_visible(!visible);
+        preview_toggle->set_visible(!visible);
+        set_list->set_visible(visible);
+        set_name->set_visible(visible);
+        for (const auto &button : {reload_sets, load_set, save_set, update_set, delete_set})
+            button->set_visible(visible);
+        if (visible && !sets_loaded) edit_sets(CollectionEdit::Read);
         files->set_visible(!visible);
         collected->set_visible(visible);
         basket->set_visible(multiple);
@@ -2927,7 +3103,8 @@ struct FilePicker::Content : Widget {
         for (const auto &button : {earlier, later, discard, use_current, recheck}) button->set_visible(visible);
         update_collection_buttons();
         arrange(bounds());
-        if (visible) collected->set_focus();
+        if (visible && collection.empty()) set_list->set_focus();
+        else if (visible) collected->set_focus();
         else if (multiple) files->set_focus();
         update();
     }
@@ -2935,19 +3112,32 @@ struct FilePicker::Content : Widget {
     void update_collection_buttons() {
         int index = collected->selected();
         bool idle = !checking_collection(), selected = idle && index >= 0;
-        basket->set_text(collected->is_visible() ? "Browse" : "List (" + std::to_string(collection.size()) + ")");
-        basket->set_enabled(!collection.empty());
+        basket->set_text(collected->is_visible() ? "Browse" : collection.empty() ? "Saved sets" :
+                         "List (" + std::to_string(collection.size()) + ")");
+        basket->set_enabled(io && idle);
+        bool ready = io && sets_loaded && !sets_busy && idle;
+        bool named = ready && set_list->selected() >= 0;
+        bool writable = ready && !collection.empty() && !unresolved();
+        reload_sets->set_enabled(io && !sets_busy && idle);
+        load_set->set_enabled(named);
+        delete_set->set_enabled(named);
+        update_set->set_enabled(named && writable);
+        save_set->set_enabled(writable);
         if (!save && !repair_source) apply->set_text(collection.empty() ? "Open" : "Open list");
         collect->set_enabled(io && idle);
         earlier->set_enabled(selected && index > 0);
         later->set_enabled(selected && index + 1 < int(collection.size()));
         discard->set_enabled(selected);
-        use_current->set_enabled(selected && collection[index].issue.observed.has_value());
+        bool issue = selected && collection[index].issue.reason;
+        use_current->set_enabled(issue);
+        use_current->set_text(issue && !collection[index].issue.observed ? "Choose again" : "Use current version");
         recheck->set_enabled(io && idle && !collection.empty());
-        apply->set_enabled(repair_source ? !replacement : !files->multiple_ || (io && idle && !unresolved()));
+        apply->set_enabled(repair_source ? !replacement : !files->multiple_ ||
+                           (io && idle && !unresolved() && (!collected->is_visible() || !collection.empty())));
     }
 
     void refresh_collection(int index) {
+        reset_confirmation();
         std::vector<ListEntry> entries;
         entries.reserve(collection.size());
         for (const auto &entry : collection) {
@@ -2971,15 +3161,20 @@ struct FilePicker::Content : Widget {
     }
 
     bool contains_document(const std::string &name) const {
-        return std::any_of(collection.begin(), collection.end(), [&](const auto &entry) {
-            return entry.document.path == name;
-        });
+        for (int i = 0; i < int(collection.size()); ++i)
+            if (i != reselect_index && collection[i].document.path == name) return true;
+        return false;
     }
 
     void collect_selection(bool open_after = false) {
         if (renaming) return;
         if (!io || checking_collection() || (busy && active != Action::Refresh)) return;
         if (filter_pending || (searching && !files->item_count()) || conflict) return;
+        if (reselect_index >= 0 && choices.size() > 1) {
+            status = "Select one replacement document.";
+            update();
+            return;
+        }
         if (choices.empty() && selection && S_ISDIR(selection->identity.type)) {
             request(Action::Browse, join_path(directory, selection->entry.title), -1, true);
             return;
@@ -3012,14 +3207,16 @@ struct FilePicker::Content : Widget {
     }
 
     bool append_documents(std::vector<CollectedDocument> &added) {
-        if (added.size() + collection.size() > collection_limit) {
+        bool replacing = reselect_index >= 0;
+        if (!replacing && added.size() + collection.size() > collection_limit) {
             status = "Selection exceeds the " + std::to_string(collection_limit) + "-document limit.";
             update();
             return false;
         }
-        int first = int(collection.size());
+        int first = replacing ? reselect_index : int(collection.size());
         clear_preview();
-        for (auto &doc : added) collection.push_back({std::move(doc), {}});
+        if (replacing) collection[first] = {std::move(added.front()), {"Not checked", {}}};
+        else for (auto &doc : added) collection.push_back({std::move(doc), {}});
         clear_choices();
         selection.reset();
         files->marks_.clear();
@@ -3027,6 +3224,10 @@ struct FilePicker::Content : Widget {
         path->set_text({});
         status.clear();
         refresh_collection(first);
+        if (replacing) {
+            show_collection(true);
+            verify_collection(true);
+        }
         return true;
     }
 
@@ -3035,6 +3236,8 @@ struct FilePicker::Content : Widget {
         if (busy && active != Action::Refresh) return;
         auto job = std::make_unique<PickerIO::Job>();
         job->action = Action::VerifyCollection;
+        auto type = static_cast<size_t>(types->selected());
+        if (type < filters.size()) job->filter = filters[type];
         job->review_only = review_only;
         job->documents.reserve(collection.size());
         for (const auto &entry : collection) job->documents.push_back(entry.document);
@@ -3706,7 +3909,7 @@ struct FilePicker::Content : Widget {
         if (replacement && preview_toggle->is_checked() && preview.format.empty()) return;
         if (files->multiple_) {
             if (!collection.empty()) verify_collection(false);
-            else collect_selection(true);
+            else if (!collected->is_visible()) collect_selection(true);
             return;
         }
         if (showing_recent && (busy || (!selection && choices.empty()))) return;
@@ -3794,7 +3997,7 @@ struct FilePicker::Content : Widget {
         }
         status = first >= 0 ? "Review or remove the marked documents." : "Documents checked. Ready to open.";
         refresh_collection(first < 0 ? collected->selected() : first);
-        if (first >= 0) show_collection(true);
+        if (first >= 0 && !collected->is_visible()) show_collection(true);
     }
 
     // Refreshes carry only a selection hint, never mutation arguments.
@@ -3869,7 +4072,9 @@ struct FilePicker::Content : Widget {
         std::unique_ptr<BookmarkJob> marks;
         ProfileIO::Entries view;
         std::optional<PickerSaveResult> result, recent_save;
-        auto job = io->take(marks, view, result, recent_save);
+        std::unique_ptr<CollectionEdit> sets;
+        auto job = io->take(marks, sets, view, result, recent_save);
+        if (sets) receive_sets(*sets);
         if (recent_save) {
             switch (recent_save->state) {
                 case ProfileSave::Saved: recent_error.clear(); break;
@@ -4186,6 +4391,16 @@ struct FilePicker::Content : Widget {
             list_height -= row + gap;
             int y = top + list_height + gap;
             if (collected->is_visible()) {
+                list_height -= row + gap;
+                int controls_y = y - row - gap;
+                int right = width() - gap;
+                for (const auto &control : {delete_set, update_set, load_set, save_set}) {
+                    right -= button;
+                    control->set_bounds({right, controls_y, button, row});
+                    right -= gap;
+                }
+                set_name->set_bounds({gap, controls_y, right - gap, row});
+                reload_sets->set_bounds({gap, height() - row - gap, ui_px(128), row});
                 int space = ui_px(6), unit = (width() - gap * 2 - space * 5) / 7;
                 int left = gap;
                 for (const auto &control : {basket, earlier, later, discard, use_current, recheck}) {
@@ -4200,6 +4415,7 @@ struct FilePicker::Content : Widget {
             }
         }
         int sidebar = width() / 3;
+        set_list->set_bounds({gap, top, sidebar, list_height});
         recent->set_bounds({gap, sort_y, sidebar, row});
         review->set_bounds({sidebar + gap * 2, sort_y, width() - sidebar - gap * 3, row});
         forget->set_bounds({gap, toolbar, ui_px(144), row});
@@ -4221,14 +4437,15 @@ struct FilePicker::Content : Widget {
     void on_paint(Painter &painter) override {
         auto &theme = current_theme();
         int y = places->bounds().y - ui_px(28);
-        painter.draw_text({places->bounds().x, y, places->width(), ui_px(28)}, "Places",
+        painter.draw_text({places->bounds().x, y, places->width(), ui_px(28)},
+                          collected->is_visible() ? "Saved sets" : "Places",
                           theme.caption_font(), theme.text_secondary());
         auto heading = collected->is_visible() ? "Opening order · " + std::to_string(collection.size()) :
                        (files->multiple_ ? std::to_string(files->marks_.size()) + " selected · " : "") +
                        (showing_recent ? "Recent documents" : directory);
         painter.draw_text({files->bounds().x, y, files->width(), ui_px(28)}, heading,
                           theme.caption_font(), theme.text_secondary());
-        if (preview_toggle->is_checked()) {
+        if (!collected->is_visible() && preview_toggle->is_checked()) {
             int top = places->bounds().bottom() + ui_px(6);
             Rect panel{places->bounds().x, top, places->width(), files->bounds().bottom() - top};
             painter.fill_rounded_rect(panel, theme.corner_radius_input(), theme.control_bg());
@@ -4369,6 +4586,10 @@ void FilePicker::set_multiple(bool enabled) {
     content_->files->set_multiple(enabled);
     if (!enabled) {
         content_->collection.clear();
+        content_->saved_sets = {};
+        content_->sets_loaded = false;
+        content_->set_list->set_entries({});
+        content_->set_name->set_text({});
         content_->refresh_collection(-1);
     }
     content_->show_collection(false);
