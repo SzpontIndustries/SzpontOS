@@ -4,6 +4,7 @@
 #include <SzpontUI/Platform/X11Backend.hpp>
 #include <X11/Xlib.h>
 #include <atomic>
+#include <cstdio>
 #include <optional>
 #include <pthread.h>
 
@@ -18,7 +19,7 @@ public:
     bool handle_event(const XEvent &event);
     void shutdown();
     bool available() const { return window_ != None; }
-    bool collecting() const { return decision_.value_or(loaded_.value_or(false)); }
+    bool collecting() const { return readable_ && decision_.value_or(transaction_.enabled); }
     enum class Preference { Ready, Saving, ReadError, SaveError, Indeterminate, PublishedUnsynced };
     Preference preference() const { return preference_; }
     void set_collecting(bool enabled);
@@ -37,14 +38,17 @@ private:
     void reset_history_watch();
     void cancel_history();
     void remember(const std::string &text);
-    void load_preference();
     struct Transaction {
-        Preference state{Preference::SaveError};
-        std::optional<bool> published;
+        Preference state{Preference::ReadError};
+        bool enabled{};
+        file_version_t version{}; // Zero denotes a confirmed missing profile.
+        bool superseded{};
+        bool matches(const Transaction &other) const;
     };
-    Transaction save_preference(bool enabled, bool verify_only) const;
-    bool pending_sync() const;
-    void queue_preference();
+    Transaction load_preference() const;
+    Transaction save_preference(bool enabled) const;
+    bool start_preference(std::optional<bool> save);
+    bool can_record() const { return collecting() && transaction_.enabled; }
     void join_preference();
     void poll_preference();
     void finish_preference();
@@ -60,13 +64,14 @@ private:
     SzpontUI::X11Backend::ClipboardWatch watch_{};
     uint64_t reading_{};
     Window publisher_{};
-    std::optional<bool> loaded_, decision_;
+    std::optional<bool> decision_, saving_value_;
     Transaction transaction_, worker_result_;
-    Preference preference_{Preference::Ready};
+    Preference preference_{Preference::Saving};
     std::string profile_, directory_;
     SzpontUI::TimerId save_timer_{};
-    pthread_t writer_{};
-    bool writing_{}, saving_value_{}, verify_only_{};
+    pthread_t worker_{};
+    unsigned poll_ticks_{};
+    bool running_{}, readable_{}, initial_{true};
     std::atomic<bool> done_{};
     std::vector<Atom> text_targets_;
     std::vector<std::string> history_;
