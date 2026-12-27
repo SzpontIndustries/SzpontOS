@@ -9,6 +9,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include "head_encoding.h"
+
 #define BLOCK_SIZE 16384
 
 struct limit {
@@ -46,7 +48,7 @@ static bool write_all(const char *data, size_t len) {
     return true;
 }
 
-static ssize_t read_block(int fd, char *data, size_t len) {
+static ssize_t read_block(int fd, void *data, size_t len) {
     ssize_t n;
     do {
         n = read(fd, data, len);
@@ -73,7 +75,51 @@ static bool can_rewind(int fd) {
 
 enum result { OK, INPUT_ERROR, OUTPUT_ERROR };
 
-static enum result prefix(int fd, struct limit limit) {
+/* Leave at least four output bytes for each scalar. Only rewind source bytes,
+ * never the (possibly different) length of the converted UTF-8 suffix. */
+static ssize_t read_decoded(int fd, struct decoder *d, char *out, size_t capacity,
+                            uint64_t *lines, bool rewindable) {
+    size_t used = 0;
+    while (capacity - used >= 4) {
+        if (d->pos < d->end) {
+            unsigned c;
+            int width = decode_scalar(d, &c);
+            if (width < 0) {
+                d->error = "invalid input encoding";
+                return used ? (ssize_t)used : -1;
+            }
+            if (width) {
+                if (d->offset || c != 0xfeff) used += encode_utf8(out + used, c);
+                d->offset += width;
+                d->pos += width;
+                if (lines && c == '\n' && --*lines == 0) {
+                    if (d->pos < d->end && seek_relative(fd, -(off_t)(d->end - d->pos)) < 0)
+                        return -1;
+                    break;
+                }
+                continue;
+            }
+        }
+        if (used) break; /* Deliver available lines before blocking again. */
+        size_t carry = d->end - d->pos;
+        if (carry) memmove(d->data, d->data + d->pos, carry);
+        d->pos = 0;
+        d->end = carry;
+        size_t want = sizeof(d->data) - carry;
+        if (lines && !rewindable && *lines < want) want = *lines;
+        ssize_t n = read_block(fd, d->data + carry, want);
+        if (n < 0) return -1;
+        if (!n) {
+            if (!carry) return 0;
+            d->error = "incomplete sequence";
+            return -1;
+        }
+        d->end += n;
+    }
+    return used;
+}
+
+static enum result prefix(int fd, struct limit limit, struct decoder *d) {
     if (!limit.count) return OK;
     bool rewindable = !limit.bytes && can_rewind(fd);
     char buf[BLOCK_SIZE];
@@ -81,8 +127,9 @@ static enum result prefix(int fd, struct limit limit) {
     while (limit.count) {
         size_t want = sizeof(buf) - used;
         /* On streams each byte could be a newline. Never take the next record. */
-        if (!rewindable && limit.count < want) want = limit.count;
-        ssize_t n = read_block(fd, buf + used, want);
+        if (!d && !rewindable && limit.count < want) want = limit.count;
+        ssize_t n = d ? read_decoded(fd, d, buf + used, want, &limit.count, rewindable)
+                      : read_block(fd, buf + used, want);
         if (n <= 0) {
             int saved = errno;
             if (!write_all(buf, used)) return OUTPUT_ERROR;
@@ -91,7 +138,10 @@ static enum result prefix(int fd, struct limit limit) {
         }
         size_t end = used + n;
         bool flush = limit.bytes;
-        if (limit.bytes) {
+        if (d) {
+            flush = memchr(buf + used, '\n', n) != NULL;
+            used = end;
+        } else if (limit.bytes) {
             limit.count -= n;
             used = end;
         } else {
@@ -103,7 +153,7 @@ static enum result prefix(int fd, struct limit limit) {
             if (used < end && seek_relative(fd, -(off_t)(end - used)) < 0)
                 return INPUT_ERROR;
         }
-        if (flush || used == sizeof(buf)) {
+        if (flush || sizeof(buf) - used < (d ? 4u : 1u)) {
             if (!write_all(buf, used)) return OUTPUT_ERROR;
             used = 0;
         }
@@ -119,7 +169,7 @@ struct block {
 
 /* Grow only with the actual suffix, even for counts close to UINT64_MAX.
  * Count line starts so an unterminated final record needs no EOF correction. */
-static enum result omit_suffix(int fd, struct limit limit) {
+static enum result omit_suffix(int fd, struct limit limit, struct decoder *d) {
     /* Negative zero omits nothing, including a partial final line. */
     if (!limit.count) limit.bytes = true;
     struct block *first = NULL, *last = NULL;
@@ -127,7 +177,7 @@ static enum result omit_suffix(int fd, struct limit limit) {
     bool line_start = true;
     enum result result = OK;
     for (;;) {
-        if (!last || last->end == BLOCK_SIZE) {
+        if (!last || BLOCK_SIZE - last->end < (d ? 4u : 1u)) {
             struct block *b = malloc(sizeof(*b));
             if (!b) {
                 errno = ENOMEM;
@@ -141,7 +191,9 @@ static enum result omit_suffix(int fd, struct limit limit) {
             last = b;
         }
         char *data = last->data + last->end;
-        ssize_t n = read_block(fd, data, BLOCK_SIZE - last->end);
+        size_t space = BLOCK_SIZE - last->end;
+        ssize_t n = d ? read_decoded(fd, d, data, space, NULL, false)
+                      : read_block(fd, data, space);
         if (n <= 0) {
             if (n < 0) result = INPUT_ERROR;
             break;
@@ -194,6 +246,12 @@ done:
 
 int main(int argc, char **argv) {
     struct limit limit = {.count = 10};
+    Encoding encoding = RAW;
+    bool byte_option = false;
+    const char *usage = "Usage: head [-qv] [--encoding=NAME] [-n COUNT | -c COUNT] [--] [FILE ...]\n"
+                        "  --encoding=NAME  Convert lines to UTF-8; incompatible with -c.\n"
+                        "    auto (UTF BOM, otherwise UTF-8), UTF-8, UTF-16LE, UTF-16BE,\n"
+                        "    Windows-1250 (cp1250), ISO-8859-2 (latin2)\n";
     int headers = 0;
     int i = 1;
     for (; i < argc && argv[i][0] == '-' && argv[i][1]; i++) {
@@ -201,16 +259,29 @@ int main(int argc, char **argv) {
             i++;
             break;
         }
+        if (!strcmp(argv[i], "--help")) {
+            fputs(usage, stdout);
+            return 0;
+        }
+        if (!strncmp(argv[i], "--encoding=", 11) || !strcmp(argv[i], "--encoding")) {
+            const char *name = argv[i][10] ? argv[i] + 11 : argv[++i];
+            if (!name || !parse_encoding(name, &encoding)) {
+                fprintf(stderr, "head: invalid --encoding: %s\n", name ? name : "missing argument");
+                return 1;
+            }
+            continue;
+        }
         for (const char *p = argv[i] + 1; *p; p++) {
             if (*p == 'q' || *p == 'v') {
                 headers = *p == 'v' ? 1 : -1;
                 continue;
             }
             if (*p != 'n' && *p != 'c') {
-                fprintf(stderr, "Usage: head [-qv] [-n COUNT | -c COUNT] [--] [FILE ...]\n");
+                fputs(usage, stderr);
                 return 1;
             }
             limit.bytes = *p == 'c';
+            if (limit.bytes) byte_option = true;
             const char *arg = p[1] ? p + 1 : argv[++i];
             if (!arg || !parse_count(arg, &limit)) {
                 fprintf(stderr, "head: invalid count for -%c: '%s'\n", *p, arg ? arg : "");
@@ -220,6 +291,10 @@ int main(int argc, char **argv) {
         }
     }
 
+    if (byte_option && encoding != RAW) {
+        fprintf(stderr, "head: --encoding cannot be combined with -c\n");
+        return 1;
+    }
     signal(SIGPIPE, SIG_IGN);
     bool show = headers > 0 || (!headers && argc - i > 1);
     bool printed = false;
@@ -246,11 +321,16 @@ int main(int argc, char **argv) {
                 result = OUTPUT_ERROR;
             printed = true;
         }
+        struct decoder decoder = {.encoding = encoding};
+        struct decoder *d = encoding == RAW ? NULL : &decoder;
         if (result == OK)
-            result = limit.omit ? omit_suffix(fd, limit) : prefix(fd, limit);
+            result = limit.omit ? omit_suffix(fd, limit, d) : prefix(fd, limit, d);
         if (result != OK) {
-            fprintf(stderr, "head: %s: %s\n", result == OUTPUT_ERROR ? "standard output" : name,
-                    strerror(errno));
+            if (result == INPUT_ERROR && decoder.error)
+                fprintf(stderr, "head: %s: %s at byte offset %zu\n", name, decoder.error, decoder.offset);
+            else
+                fprintf(stderr, "head: %s: %s\n", result == OUTPUT_ERROR ? "standard output" : name,
+                        strerror(errno));
             status = 1;
         }
         if (!from_stdin && close(fd) < 0) {
