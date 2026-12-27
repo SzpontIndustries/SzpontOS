@@ -80,7 +80,10 @@ static void leave(void) {
  * Regular files use only a single aligned block and can be revisited freely. */
 static struct {
     int fd, error;
-    bool file, eof;
+    bool file, eof, pending;
+    enum { UNKNOWN, UTF8, UTF16LE, UTF16BE } encoding;
+    const char *problem;
+    off_t problem_at;
     off_t first, end, block;
     size_t count;
 } src;
@@ -95,7 +98,19 @@ static void fill(void) {
     } else if (!got) src.eof = true;
     else {
         src.end += got;
-        if (src.end > HISTORY) src.first = src.end - HISTORY;
+        if (src.end - src.first > HISTORY) {
+            src.first = src.end - HISTORY;
+            /* Never expose the tail of an evicted scalar as a row start. */
+            if (src.encoding == UTF8) {
+                while (src.first < src.end && (data[src.first % HISTORY] & 0xc0) == 0x80)
+                    ++src.first;
+            } else {
+                src.first += src.first % 2;
+                size_t i = src.first % HISTORY;
+                unsigned char high = data[i + (src.encoding == UTF16LE)];
+                if (high >= 0xdc && high <= 0xdf) src.first += 2;
+            }
+        }
     }
 }
 
@@ -120,6 +135,92 @@ static int byte_at(off_t pos) {
     return data[pos - src.block];
 }
 
+static void detect_encoding(void) {
+    int a = byte_at(src.first);
+    if (a < 0) return;
+    if (a == 0xff || a == 0xfe) {
+        int b = byte_at(src.first + 1);
+        if (b < 0 && (!src.eof || exiting || suspend_job)) return;
+        if (b == (a ^ 1)) {
+            src.encoding = a == 0xff ? UTF16LE : UTF16BE;
+            src.first += 2;
+            return;
+        }
+    }
+    src.encoding = UTF8;
+}
+
+static int unit_at(off_t pos) {
+    int a = byte_at(pos);
+    if (a < 0 || src.encoding == UTF8) return a;
+    int b = byte_at(pos + 1);
+    if (b < 0) return -1;
+    return src.encoding == UTF16LE ? a | (b << 8) : (a << 8) | b;
+}
+
+typedef struct {
+    wchar_t wc;
+    char bytes[4];
+    size_t len;
+    off_t next;
+} scalar_t;
+
+static bool decode_error(off_t pos, const char *problem) {
+    if (!src.error && !exiting && !suspend_job) {
+        src.problem = problem;
+        src.problem_at = pos;
+        src.error = EILSEQ;
+    }
+    return false;
+}
+
+/* Keep the cursor on the first source byte until a whole scalar is available.
+ * A short pipe read is not an encoding error until the writer closes. */
+static bool decode(off_t pos, scalar_t *s) {
+    if (pos >= src.end) return false;
+    if (src.encoding == UNKNOWN) { src.pending = true; return false; }
+    mbstate_t state = {0};
+    if (src.encoding == UTF8) {
+        for (size_t i = 0; i < sizeof s->bytes; ++i) {
+            int b = byte_at(pos + i);
+            if (b < 0) {
+                if (!src.eof) { src.pending = true; return false; }
+                break;
+            }
+            s->bytes[i] = (char)b;
+            size_t n = mbrtowc(&s->wc, s->bytes + i, 1, &state);
+            if (n == (size_t)-2) continue;
+            if (n == (size_t)-1) break;
+            s->len = i + 1;
+            s->next = pos + s->len;
+            return true;
+        }
+        s->wc = s->bytes[0] = '?';
+        s->len = 1;
+        s->next = pos + 1;
+        return !src.error && !exiting && !suspend_job;
+    }
+    int u = unit_at(pos);
+    s->next = pos + 2;
+    if (u >= 0xd800 && u <= 0xdbff) {
+        int low = unit_at(pos + 2);
+        if (low < 0) u = -1;
+        else if (low < 0xdc00 || low > 0xdfff) return decode_error(pos, "invalid surrogate pair");
+        else {
+            u = 0x10000 + ((u - 0xd800) << 10) + low - 0xdc00;
+            s->next += 2;
+        }
+    } else if (u >= 0xdc00 && u <= 0xdfff) return decode_error(pos, "unexpected low surrogate");
+    if (u < 0) {
+        if (!src.eof) { src.pending = true; return false; }
+        return decode_error(pos, "incomplete sequence");
+    }
+    s->wc = u;
+    s->len = wcrtomb(s->bytes, s->wc, &state);
+    if (s->len > sizeof s->bytes) return decode_error(pos, "cannot encode scalar");
+    return true;
+}
+
 static char output[BLOCK];
 static size_t used;
 
@@ -142,34 +243,25 @@ static off_t row(off_t pos, bool paint) {
     int col = 0;
     bool highlighted = false;
     for (;;) {
-        int c = byte_at(pos);
-        if (c < 0) break;
-        if (c == '\n') { ++pos; break; }
-        if (c == '\r' && byte_at(pos + 1) == '\n') { pos += 2; break; }
-        char bytes[4] = { (char)c };
-        int len = 1, width = 1;
+        scalar_t s;
+        if (!decode(pos, &s)) break;
+        wchar_t c = s.wc;
+        if (c == '\n') { pos = s.next; break; }
+        if (c == '\r') {
+            int following = unit_at(s.next);
+            if (following < 0 && !src.eof) { src.pending = true; break; }
+            if (following == '\n') { pos = s.next + (src.encoding == UTF8 ? 1 : 2); break; }
+        }
+        int width;
         if (c == '\t') {
             if (col == cols) break;
             width = 8 - col % 8;
             if (width > cols - col) width = cols - col;
         } else {
-            if (c >= 128) {
-                mbstate_t state = {0};
-                wchar_t wc;
-                for (;;) {
-                    size_t ret = mbrtowc(&wc, bytes + len - 1, 1, &state);
-                    if (ret != (size_t)-2) {
-                        width = ret == (size_t)-1 ? -1 : wcwidth(wc);
-                        break;
-                    }
-                    int next = byte_at(pos + len);
-                    if (next < 0 || len == 4) { width = -1; break; }
-                    bytes[len++] = (char)next;
-                }
-            } else if (c < 32 || c == 127) width = -1;
+            width = c < 32 || c == 127 ? -1 : wcwidth(c);
             if (width < 0 || width > cols) {
-                bytes[0] = '?';
-                len = width = 1;
+                s.bytes[0] = '?';
+                s.len = width = 1;
             }
             if (col + width > cols) break;
         }
@@ -178,10 +270,10 @@ static off_t row(off_t pos, bool paint) {
             if (highlight != highlighted) text(highlight ? "\033[7m" : "\033[0m");
             highlighted = highlight;
             if (c == '\t') emit("        ", width);
-            else emit(bytes, len);
+            else emit(s.bytes, s.len);
         }
         col += width;
-        pos += len;
+        pos = s.next;
     }
     if (highlighted) text("\033[0m");
     return pos;
@@ -192,10 +284,11 @@ static off_t row(off_t pos, bool paint) {
 static off_t rewind_rows(off_t anchor, int count) {
     off_t p = anchor, starts[MAX_ROWS + 1];
     int lines = count;
-    while (p > src.first) {
-        int c = byte_at(p - 1);
+    int step = src.encoding == UTF8 ? 1 : 2;
+    while (p - src.first >= step) {
+        int c = unit_at(p - step);
         if (c < 0 || (c == '\n' && lines-- == 0)) break;
-        --p;
+        p -= step;
     }
     size_t n = 0;
     for (;;) {
@@ -267,6 +360,8 @@ static int page(int fd) {
         }
     }
     off_t top = src.first, scan = 0;
+    off_t origins[QUERY];
+    size_t cursor = 0;
     match = -1;
     char query[QUERY] = "", prompt[QUERY + 1] = "/";
     size_t typed = 1, matched = 0, prefix[QUERY] = {0};
@@ -279,35 +374,44 @@ static int page(int fd) {
             leave();
             if (kill(getpid(), SIGSTOP) || enter()) return -1;
         }
+        if (src.encoding == UNKNOWN) detect_encoding();
         if (top < src.first) top = src.first;
+        if (match < src.first) match = -1;
         if (resize) {
             dimensions();
-            top = rewind_rows(top, 0);
+            top = rewind_rows(match >= top ? match : top, 0);
             dirty = true;
         }
         if (searching) {
-            /* Incremental KMP keeps a match across reads, even after older
-             * bytes have fallen out of the history window. */
+            /* KMP consumes UTF-8, but its last QUERY bytes carry source
+             * offsets so a hit can be replayed at any terminal width. */
+            src.pending = false;
+            if (scan < src.first) scan = src.first;
             for (int i = 0; i < BLOCK && scan < src.end; ++i) {
-                int c = byte_at(scan);
-                if (c < 0) break;
-                ++scan;
-                while (matched && (unsigned char)query[matched] != c) matched = prefix[matched - 1];
-                if ((unsigned char)query[matched] == c) ++matched;
-                if (!query[matched]) {
-                    match = scan - matched;
-                    match_end = scan;
-                    top = rewind_rows(match, 0);
-                    searching = false;
-                    break;
+                scalar_t s;
+                if (!decode(scan, &s)) break;
+                for (size_t j = 0; j < s.len; ++j) {
+                    origins[cursor++ % QUERY] = scan;
+                    while (matched && query[matched] != s.bytes[j]) matched = prefix[matched - 1];
+                    if (query[matched] == s.bytes[j]) ++matched;
+                    if (!query[matched]) {
+                        match = origins[(cursor - matched) % QUERY];
+                        match_end = s.next;
+                        top = rewind_rows(match, 0);
+                        searching = false;
+                        break;
+                    }
                 }
+                scan = s.next;
+                if (!searching) break;
             }
             if (searching && scan >= src.end && src.eof) {
                 searching = false;
                 message = "Not found";
             }
             if (searching) {
-                int key = event(scan >= src.end, scan >= src.end ? 150 : 0);
+                bool need_data = scan >= src.end || src.pending;
+                int key = event(need_data, need_data ? 150 : 0);
                 if (key == 'q') quit = true;
                 if (key == 27) searching = false;
             }
@@ -315,14 +419,16 @@ static int page(int fd) {
             continue;
         }
         if (dirty) {
+            src.pending = false;
             text("\033[H\033[2J");
             bottom = next = top;
             for (int i = 0; i < rows && bottom < src.end; ++i) {
                 if (i) text("\r\n");
                 bottom = row(bottom, true);
                 if (!i) next = bottom;
+                if (src.pending || src.error) break;
             }
-            waiting = bottom >= src.end && !src.eof;
+            waiting = (bottom >= src.end || src.pending) && !src.eof;
             dirty = false;
             status(editing ? prompt : message ? message : waiting ? "Reading...  q quit" :
                    bottom >= src.end ? "(END)  b back  / search  q quit" :
@@ -367,7 +473,7 @@ static int page(int fd) {
         case 'q': case 'Q': quit = true; break;
         case ' ': case 'f': case '\r': case '\n': case 'j':
             if (bottom >= src.end && src.eof) return 0;
-            if (bottom < src.end) top = key == ' ' || key == 'f' ? bottom : next;
+            if (!waiting && bottom < src.end) top = key == ' ' || key == 'f' ? bottom : next;
             match = -1;
             break;
         case 'b': case 8: case 127: case 'k':
@@ -387,7 +493,12 @@ static int page(int fd) {
                 if (query[i] == query[j]) ++j;
                 prefix[i] = j;
             }
-            scan = match >= top ? match + 1 : top;
+            scan = top;
+            if (match >= top) {
+                scalar_t first_char;
+                if (!decode(match, &first_char)) break;
+                scan = first_char.next; /* Allow overlapping matches. */
+            }
             matched = 0;
             searching = true;
             status("Searching...  Esc cancel");
@@ -423,11 +534,18 @@ int main(int argc, char **argv) {
             fprintf(stderr, "more: specify a file or pipe input\n");
             result = 1;
         } else {
+            src.problem = NULL;
             int rc = interactive ? enter() : 0;
             if (!rc) rc = interactive ? page(fd) : copy_input(fd);
             int error = errno;
             leave();
-            if (rc) { errno = error; perror(name); result = 1; }
+            if (rc) {
+                if (interactive && src.problem)
+                    fprintf(stderr, "more: %s: UTF-16%s: %s at byte %lld\n", name,
+                            src.encoding == UTF16LE ? "LE" : "BE", src.problem, (long long)src.problem_at);
+                else { errno = error; perror(name); }
+                result = 1;
+            }
         }
         if (!standard) close(fd);
     }
