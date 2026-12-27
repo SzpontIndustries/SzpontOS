@@ -11,6 +11,7 @@
 #include <SzpontSession/session_settings.h>
 #include "szpontsettings_locale.hpp"
 #include "settings_catalog.hpp"
+#include "settings_presets.hpp"
 #include "Config.hpp"
 #include "XdgApp.hpp"
 #include <cerrno>
@@ -1422,7 +1423,9 @@ public:
              " aplikacje startowe uruchamianie logowanie sesja"},
             {Symbol::File, "User Folders", "Choose folder locations for this account",
              "xdg user-dirs documents downloads desktop pictures music videos folders directories "
-             "dokumenty pobrane pulpit obrazy zdjęcia muzyka filmy katalogi foldery"}
+             "dokumenty pobrane pulpit obrazy zdjęcia muzyka filmy katalogi foldery"},
+            {Symbol::File, "Session presets", "Save drafts and compare selected sections before applying",
+             "presets profile restore compare session zestawy sesja profil przywróć porównaj"}
         };
 
         for (size_t i = 0; i < std::size(tab_defs); ++i) {
@@ -1454,6 +1457,7 @@ public:
         build_terminal_tab();
         build_startup_tab();
         build_dirs_tab();
+        build_presets_tab();
         mode_wait_->set_visible(false);
         add_child(mode_wait_);
         add_child(mode_dialog_);
@@ -1555,10 +1559,11 @@ public:
         search_->arrange({pad, ui_px(62), sb_w - 2 * pad, row});
 
         int y = ui_px(62) + row + ui_px(12);
+        const int step = std::clamp((height() - y - ui_px(36)) / int(tab_buttons_.size()), ui_px(28), ui_px(38) + gap);
         for (size_t i = 0; i < tab_buttons_.size(); ++i) {
             if (tab_buttons_[i]->is_visible()) {
-                tab_buttons_[i]->arrange({pad, y, sb_w - 2 * pad, ui_px(38)});
-                y += ui_px(38) + gap;
+                tab_buttons_[i]->arrange({pad, y, sb_w - 2 * pad, std::min(step, ui_px(38))});
+                y += step;
             }
         }
 
@@ -1730,6 +1735,7 @@ private:
             tab_buttons_[i]->set_active(static_cast<int>(i) == idx);
         }
         scroll_->set_content(pages_[idx]);
+        if (idx == presets_tab_) reload_presets(selected_preset());
         if (idx == system_tab_) refresh_live_stats();
         int ch = pages_[idx]->layout_cards(scroll_->viewport_width());
         scroll_->set_content_height(ch);
@@ -1737,7 +1743,8 @@ private:
     }
 
     void update_actions(int idx) {
-        defaults_btn_->set_text(idx == apps_tab_ || idx == startup_tab_ ? tr("Reset") : tr("Defaults"));
+        defaults_btn_->set_text(idx == presets_tab_ ? tr("Refresh") :
+                                idx == apps_tab_ || idx == startup_tab_ ? tr("Reset") : tr("Defaults"));
         revert_btn_->set_text(idx == apps_tab_ ? tr("Discard") :
             idx == terminal_tab_ || idx == startup_tab_ ? tr("Reload") : tr("Revert"));
     }
@@ -2855,6 +2862,189 @@ private:
         app_list_->set_selected(selected, false);
     }
 
+    int presets_tab_{-1};
+    std::vector<std::string> preset_names_;
+    std::shared_ptr<TextBox> preset_name_{std::make_shared<TextBox>()};
+    std::shared_ptr<ListBox> preset_list_{std::make_shared<ListBox>()}, differences_{std::make_shared<ListBox>()};
+    std::array<std::shared_ptr<Switch>, SettingsPresets::Count> sections_;
+    std::shared_ptr<Button> stage_preset_, rename_preset_, delete_preset_;
+    FileSnapshot preset_file_;
+    std::string compared_draft_;
+
+    SettingsPresets::Draft current_preset() const {
+        return {pending_region_, pending_app_, terminal_.draft()};
+    }
+
+    std::string selected_preset() const {
+        int i = preset_list_->selected();
+        return i >= 0 && size_t(i) < preset_names_.size() ? preset_names_[i] : std::string{};
+    }
+
+    const char *decode_preset(const std::string &bytes, SettingsPresets::Draft &draft) const {
+        if (auto error = draft.decode(bytes)) return error;
+        for (const auto &theme : themes_list_) if (theme.id == draft.look.theme) return nullptr;
+        return "This theme could not be loaded.";
+    }
+
+    void preview_preset() {
+        stage_preset_->set_enabled(false);
+        SettingsPresets::Draft next;
+        if (!preset_file_.base.filesystem) {
+            differences_->set_entries({});
+            return;
+        }
+        if (auto error = decode_preset(preset_file_.data, next)) {
+            differences_->set_entries({{tr(error), {}, {}}});
+            return;
+        }
+        auto current = current_preset();
+        compared_draft_ = current.encode();
+        auto before = current.fields(), after = next.fields();
+        std::vector<ListEntry> rows;
+        for (size_t i = 0; i < before.size(); ++i) {
+            const auto &field = after[i];
+            if (!sections_[field.section]->is_checked() || before[i].value == field.value) continue;
+            auto from = before[i].value.empty() ? "—" : before[i].value;
+            auto to = field.value.empty() ? "—" : field.value;
+            if (from.size() + to.size() > 52) {
+                rows.push_back({tr(field.label) + " (1)", from, {}});
+                rows.push_back({tr(field.label) + " (2)", "→ " + to, {}});
+            } else rows.push_back({tr(field.label), from + " → " + to, {}});
+        }
+        stage_preset_->set_enabled(!rows.empty());
+        if (rows.empty()) rows.push_back({tr("No differences in selected sections."), {}, {}});
+        differences_->set_entries(std::move(rows));
+    }
+
+    void select_preset() {
+        std::string name = selected_preset();
+        preset_name_->set_text(name);
+        SettingsPresets::Store store;
+        preset_file_ = {};
+        bool ready = !name.empty() && store.open(false) && store.read(name, preset_file_);
+        if (!ready) preset_file_ = {};
+        rename_preset_->set_enabled(ready);
+        delete_preset_->set_enabled(ready);
+        preview_preset();
+        if (!ready && !name.empty()) set_status(tr(SettingsPresets::io_error), true);
+    }
+
+    void reload_presets(std::string name) {
+        SettingsPresets::Store store;
+        preset_names_.clear();
+        bool ok = store.open(true) && store.list(preset_names_);
+        // Keep the bounded prefix accessible for deletion even if another
+        // writer exceeded the limit or enumeration was interrupted.
+        std::vector<ListEntry> rows;
+        int index = preset_names_.empty() ? -1 : 0;
+        for (const auto &item : preset_names_) {
+            if (item == name) index = int(rows.size());
+            rows.push_back({item, {}, {}});
+        }
+        preset_list_->set_entries(std::move(rows));
+        preset_list_->set_selected(index, false);
+        select_preset();
+        if (!ok) set_status(tr(SettingsPresets::io_error), true);
+    }
+
+    void save_preset(bool rename) {
+        auto name = trim(preset_name_->text());
+        if (!SettingsPresets::valid_name(name)) return set_status(tr("Enter a valid preset name (1–64 bytes)."), true);
+        if (std::find(preset_names_.begin(), preset_names_.end(), name) != preset_names_.end())
+            return set_status(tr("Preset name already in use."), true);
+        SettingsPresets::Store store;
+        if (!store.open(true)) return set_status(tr(SettingsPresets::io_error), true);
+        if (rename) {
+            if (!store.move(preset_file_, name, false)) return set_status(tr(SettingsPresets::io_error), true);
+        } else {
+            if (preset_names_.size() >= 256) return set_status(tr("Preset limit reached."), true);
+            auto bytes = current_preset().encode();
+            SettingsPresets::Draft check;
+            if (auto error = decode_preset(bytes, check)) return set_status(tr(error), true);
+            if (wallpaper_edited_ && !wall_preview_->valid()) return set_status(tr("Invalid or changed image"), true);
+            if (!store.create(name, bytes)) return set_status(tr(SettingsPresets::io_error), true);
+        }
+        set_status(tr("Preset saved."));
+        reload_presets(name);
+    }
+
+    void load_preset() {
+        using namespace SettingsPresets;
+        Store store;
+        if (!store.open(false) || store.path(selected_preset()) != preset_file_.path ||
+            !preset_file_.matches(preset_file_.base) || compared_draft_ != current_preset().encode()) {
+            reload_presets(selected_preset());
+            return set_status(tr("Preview changed. Review the differences again."), true);
+        }
+        Draft next;
+        if (auto error = decode_preset(preset_file_.data, next)) return set_status(tr(error), true);
+        // Only change the form. Retain the original baselines for three-way
+        // merges and let Apply perform validation, journal and activation.
+        if (sections_[Language]->is_checked()) strcpy(pending_region_.lang, next.session.lang);
+        if (sections_[SettingsPresets::Layout]->is_checked()) strcpy(pending_region_.layout, next.session.layout);
+        if (sections_[Zone]->is_checked()) strcpy(pending_region_.zone, next.session.zone);
+        if (sections_[Input]->is_checked()) {
+            pending_region_.input = next.session.input;
+            pending_region_.dpms_minutes = next.session.dpms_minutes;
+            sync_display_input();
+        }
+        sync_region();
+        region_dirty_ = session_difference(&saved_region_, &pending_region_) & (SESSION_LANG | SESSION_LAYOUT | SESSION_ZONE);
+        if (sections_[Look]->is_checked() && !(pending_app_ == next.look)) {
+            // If inherited pins changed since capture, restore the list
+            // shown in the preview instead of silently inheriting new pins.
+            if (!next.look.has_pinned_apps && next.look.pinned_apps !=
+                join_csv(SzpontDesktop::DesktopConfig::load().pinned_apps)) next.look.has_pinned_apps = true;
+            pending_app_ = next.look;
+            sync_appearance();
+            dirty_ = !(appearance_draft() == saved_app_);
+            wallpaper_edited_ = pending_app_.wallpaper != displayed_app_.wallpaper;
+        }
+        if (sections_[Terminal]->is_checked()) {
+            terminal_.load(next.term);
+            preview_terminal();
+        }
+        mark_dirty(false);
+        preview_preset();
+        set_status(tr("Preset loaded. Click Apply to save all drafts."));
+    }
+
+    void build_presets_tab() {
+        presets_tab_ = int(pages_.size());
+        auto page = std::make_shared<TabPage>("SessionPresets");
+        auto files = std::make_shared<SectionCard>("Session presets", "Save all six sections of the current draft under a new name.");
+        files->add_full_widget(preset_list_, 132);
+        files->add_row("Preset name", {}, preset_name_);
+        auto create = button("Save as new");
+        rename_preset_ = button("Rename");
+        delete_preset_ = button("Delete");
+        create->on_click.connect([this] { save_preset(false); });
+        rename_preset_->on_click.connect([this] { save_preset(true); });
+        delete_preset_->on_click.connect([this] {
+            mode_dialog_->present(tr("Delete preset?"), selected_preset(), tr("Delete"), [this, file = preset_file_] {
+                SettingsPresets::Store store;
+                if (!store.open(false) || !store.move(file, {}, true)) return set_status(tr(SettingsPresets::io_error), true);
+                set_status(tr("Preset deleted."));
+                reload_presets({});
+            });
+        });
+        preset_list_->on_selected.connect([this](int) { select_preset(); });
+        files->add_full_widget(dir_actions({create, rename_preset_, delete_preset_}), 38);
+        page->add_card(files);
+        auto compare = std::make_shared<SectionCard>("Sections to load", "Current draft → preset. Apply saves all pending changes.");
+        for (size_t i = 0; i < sections_.size(); ++i) {
+            sections_[i] = std::make_shared<Switch>("", true);
+            sections_[i]->on_toggled.connect([this](bool) { preview_preset(); });
+            compare->add_row(SettingsPresets::sections[i], i == SettingsPresets::Input ? "Screen power" : "", sections_[i]);
+        }
+        compare->add_full_widget(differences_, 220);
+        stage_preset_ = button("Load selected sections into draft");
+        stage_preset_->on_click.connect([this] { load_preset(); });
+        compare->add_full_widget(stage_preset_, 38);
+        page->add_card(compare);
+        pages_.push_back(page);
+    }
+
     void filter_zones() {
         auto query = lower_str(trim(zone_search_->text()));
         std::replace(query.begin(), query.end(), ' ', '_');
@@ -3032,6 +3222,7 @@ private:
 
     void reset_defaults() {
         if (pending_mode_ || saving_) return;
+        if (active_tab_ == presets_tab_) return reload_presets(selected_preset());
         if (active_tab_ == dirs_tab_) {
             if (dirs_loading_ || !config_base_[DirsFile].readable) return;
             if (browse_index_ >= 0) select_tab(dirs_tab_);
@@ -3108,6 +3299,17 @@ private:
 
     void revert_changes() {
         if (pending_mode_ || saving_) return;
+        if (active_tab_ == presets_tab_) {
+            pending_region_ = saved_region_;
+            sync_region();
+            sync_display_input();
+            reload_terminal();
+            load_appearance(ThemeManager::instance().read_appearance());
+            sync_appearance();
+            preview_preset();
+            set_status(tr("Changes reverted."));
+            return;
+        }
         if (active_tab_ == apps_tab_ && editing_emulator_) return discard_emulator();
         if (active_tab_ == startup_tab_ || active_tab_ == apps_tab_) return refresh_catalog(true);
         if (catalog_pending_ && catalog_view_ == CatalogView::Defaults) invalidate_catalog();
@@ -3555,6 +3757,12 @@ private:
                 save_error_ = tr("Session profile changed elsewhere. Draft not applied.");
                 return false;
             }
+            auto checked = merged_region_;
+            if (!session_setting(&checked, "TZ", merged_region_.zone + 3)) {
+                session_lock_.release();
+                save_error_ = tr("Time zone unavailable");
+                return false;
+            }
             return true;
         }
 
@@ -3725,7 +3933,7 @@ private:
                     if (replace_text(path + ".owner", receipt(path, imported), 0600, {}, token)) settings_sync(path.c_str());
                 }
             }
-            if (!retire) return;
+            if (!retire || SettingsPresets::Store::retains(old)) return;
             FileSnapshot proof;
             file_version_t version{};
             if (szpont_lversion(old.c_str(), &version) || !proof.capture(old + ".owner", 1024) ||
@@ -4228,6 +4436,7 @@ private:
         if (!tx.draft.startup_drafts.empty()) startup_valid_ = false;
         show_startup_list();
         saving_ = false;
+        if (active_tab_ == presets_tab_) preview_preset();
         set_status(regional ? tr("Saved. Sign in again for open apps.") : tr("Settings applied."));
         update();
         if (tx.journal.error) close_after_save_ = false;

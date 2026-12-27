@@ -11,6 +11,23 @@ struct Message {
 };
 
 inline constexpr Message messages[] = {
+    {"Session presets", "Zestawy sesji"},
+    {"Save drafts and compare selected sections before applying", "Zapisz ustawienia i porównaj wybrane sekcje przed zastosowaniem"},
+    {"Save all six sections of the current draft under a new name.", "Zapisz wszystkie sześć sekcji formularza pod nową nazwą."},
+    {"Preset name", "Nazwa zestawu"}, {"Save as new", "Zapisz jako nowy"},
+    {"Rename", "Zmień nazwę"}, {"Delete", "Usuń"}, {"Delete preset?", "Usunąć zestaw?"},
+    {"Sections to load", "Sekcje do wczytania"}, {"Custom pins", "Własne przypięcia"},
+    {"Current draft → preset. Apply saves all pending changes.", "Formularz → zestaw. Zastosuj zapisuje wszystkie zmiany."},
+    {"Load selected sections into draft", "Wczytaj wybrane sekcje do formularza"},
+    {"Preset changed or inaccessible. Refresh and retry.", "Zmieniono zestaw lub brak dostępu. Odśwież i ponów próbę."},
+    {"Invalid or unsupported preset.", "Uszkodzony zestaw lub nieobsługiwana wersja."},
+    {"Enter a valid preset name (1–64 bytes).", "Podaj poprawną nazwę zestawu (1–64 bajty)."},
+    {"Preset name already in use.", "Ta nazwa jest już zajęta."},
+    {"Preset limit reached.", "Osiągnięto limit zestawów."},
+    {"Preset saved.", "Zapisano zestaw."}, {"Preset deleted.", "Usunięto zestaw."},
+    {"No differences in selected sections.", "Brak różnic w wybranych sekcjach."},
+    {"Preview changed. Review the differences again.", "Podgląd się zmienił. Sprawdź ponownie różnice."},
+    {"Preset loaded. Click Apply to save all drafts.", "Wczytano zestaw. Zastosuj zapisze wszystkie zmiany."},
     {"System settings only. Profile protected. Sign in again to retry recovery.", "Ustawienia systemowe. Profil chroniony. Zaloguj się ponownie, aby ponowić odzyskiwanie."},
     {"Settings journal I/O failed. Check disk space and permissions.", "Błąd dziennika ustawień. Sprawdź miejsce na dysku i uprawnienia."},
     {"Invalid settings journal. Recovery data retained. Run szpontsettings --status.", "Uszkodzony dziennik. Zachowano dane. Uruchom szpontsettings --status."},
