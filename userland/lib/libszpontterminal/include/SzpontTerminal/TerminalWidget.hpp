@@ -195,6 +195,9 @@ private:
     TermCoord hit_cell(SzpontUI::Point pos) const;
     Link link_at(SzpontUI::Point pos) const;
     using OpenResult = std::function<void(const char *)>;
+    struct LinkJob;
+    void start_open(std::shared_ptr<LinkJob> job, OpenResult complete);
+    void open_selection(bool containing_folder);
     void open_link(const Hyperlink &link, bool containing_folder = false, bool exact_name = false,
                    OpenResult complete = {});
     struct DocumentReview;

@@ -1,6 +1,7 @@
 #include <SzpontTerminal/TerminalWidget.hpp>
 #include "ExportJournal.hpp"
 #include "SearchBookmarks.hpp"
+#include "TerminalDocumentOpen.hpp"
 #include "../../../szpontdesktop/include/DocumentLaunch.hpp"
 #include "../../../szpontdesktop/include/LegacyText.hpp"
 #include <SzpontUI/Core/String.hpp>
@@ -732,6 +733,8 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
 
     auto &tm = ThemeManager::instance();
     if (mode_ == Mode::Interactive) {
+        add_menu_action("Open selection  Ctrl+Shift+E", [this] { open_selection(false); });
+        add_menu_action("Show in folder  Ctrl+Shift+G", [this] { open_selection(true); });
         add_menu_action("Paste document…  Ctrl+Shift+I", [this] { pick_document(DocumentPaste::Contents); });
         add_menu_action("Insert paths…  Ctrl+Shift+B", [this] { pick_document(DocumentPaste::Paths); });
         add_menu_action("Browse history  Ctrl+Shift+M", [this] { toggle_history(); });
@@ -2652,11 +2655,11 @@ Link TerminalWidget::link_at(Point pos) const {
     return sess.path_at({sess.visible_first_line() + y, x});
 }
 
-namespace {
 namespace Launch = SzpontDesktop::DocumentLaunch;
 
-struct LinkJob {
+struct TerminalWidget::LinkJob {
     Launch::File target;
+    std::string selection, cwd;
     std::string approved_parent;
     bool containing_folder{};
     std::vector<std::string> args;
@@ -2670,7 +2673,7 @@ struct LinkJob {
 
     ~LinkJob() { if (running) pthread_join(thread, nullptr); }
 
-    const char *prepare() {
+    const char *prepare_link() {
         const auto &path = target.path;
         const char *unavailable = target.version.filesystem ? "Document or folder changed" : "Document unavailable";
         char absolute[PATH_MAX];
@@ -2697,6 +2700,13 @@ struct LinkJob {
         file.line = target.line;
         file.column = target.column;
         if (!Launch::opener_arguments({file}, containing_folder, args)) return "Cannot prepare document request";
+        return nullptr;
+    }
+
+    const char *prepare() {
+        auto failure = selection.empty() ? prepare_link() :
+            DocumentOpen::prepare(selection, cwd, containing_folder, target, args);
+        if (failure) return failure;
         for (auto &arg : args) argv.push_back(arg.data());
         argv.push_back(nullptr);
         return nullptr;
@@ -2739,25 +2749,54 @@ struct LinkJob {
         return true;
     }
 };
-} // namespace
+
+void TerminalWidget::open_selection(bool containing_folder) try {
+    menu_open_ = false;
+    update();
+    auto &session = *state_.session;
+    if (session.frame_) return show_notice("Screen updating; retry opening");
+    if (!session.selection().active) return show_notice("Select a document path first");
+    auto text = session.extract_range(session.selection(), 3 * PATH_MAX);
+    if (!text) return show_notice("Selected path too long");
+    if (text->empty() || !DocumentOpen::printable(*text)) return show_notice("Select a single document path");
+    if (state_.browse && state_.browse->text != text) return show_notice("History selection changed");
+
+    // Snapshot both values on the dispatch thread, before the user can switch
+    // tabs or the shell can report a different directory to the widget.
+    auto job = std::make_shared<LinkJob>();
+    job->selection = std::move(*text);
+    job->cwd = session.working_directory();
+    job->containing_folder = containing_folder;
+    start_open(std::move(job), {});
+} catch (const std::bad_alloc &) {
+    show_notice("Not enough memory to open document");
+}
 
 void TerminalWidget::open_link(const Hyperlink &link, bool containing_folder, bool exact_name,
                                OpenResult complete) try {
-    auto fail = [&](const char *message) {
-        if (complete) complete(message);
-        else show_notice(message);
-    };
-    auto *app = Application::instance();
-    if (!app || closing()) return fail("Terminal unavailable");
-    if (link.path.empty() || link.path.front() != '/' || link.path.find('\0') != std::string::npos)
-        return fail("Only local documents can be opened");
-    if (state_.opening_link) return fail("Already opening a document");
     auto job = std::make_shared<LinkJob>();
     job->target = {link.path, link.version, link.parent, link.line, link.column};
     // Inferred links may intentionally follow symlinks. An export approves
     // the actual directory entry that was published, not just its referent.
     if (exact_name) job->approved_parent = link.path.substr(0, std::max<size_t>(1, link.path.rfind('/')));
     job->containing_folder = containing_folder;
+    start_open(std::move(job), std::move(complete));
+} catch (const std::bad_alloc &) {
+    if (complete) complete("Not enough memory to open document");
+    else show_notice("Not enough memory to open document");
+}
+
+void TerminalWidget::start_open(std::shared_ptr<LinkJob> job, OpenResult complete) try {
+    auto fail = [&](const char *message) {
+        if (complete) complete(message);
+        else show_notice(message);
+    };
+    auto *app = Application::instance();
+    if (!app || closing()) return fail("Terminal unavailable");
+    const auto &path = job->target.path;
+    if (job->selection.empty() && (path.empty() || path.front() != '/' || path.find('\0') != std::string::npos))
+        return fail("Only local documents can be opened");
+    if (state_.opening_link) return fail("Already opening a document");
     if (pthread_create(&job->thread, nullptr, [](void *data) -> void * {
         auto &job = *static_cast<LinkJob *>(data);
         try { job.error = job.prepare(); }
@@ -2781,6 +2820,7 @@ void TerminalWidget::open_link(const Hyperlink &link, bool containing_folder, bo
         if (active) {
             self->state_.opening_link = false;
             if (complete) complete(job->error);
+            else if (job->error && !job->selection.empty()) self->show_notice(job->error);
             else if (job->error) self->show_notice(std::string(job->error) + ": " + job->target.path);
         }
     });
@@ -3612,6 +3652,11 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     }
 
     auto &sess = *state_.session;
+    if (ctrl && shift && !alt && !state_.review &&
+        (sym == XK_e || sym == XK_E || sym == XK_g || sym == XK_G)) {
+        event.accept();
+        return open_selection(sym == XK_g || sym == XK_G);
+    }
     if (ctrl && shift && !alt && (sym == XK_l || sym == XK_L)) {
         event.accept();
         return review_documents();
