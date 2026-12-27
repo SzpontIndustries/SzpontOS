@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ExportEncoding.hpp"
 #include <cerrno>
 #include <cstddef>
 #include <cstdio>
@@ -53,7 +54,19 @@ class ExportJournal {
 public:
     enum class Outcome : unsigned long { Unpublished, Published, SyncPending, Ambiguous };
     struct Record {
-        unsigned long magic{0x535A544558500001UL};
+        // Keep the original eight-byte header and checksum coverage. Version 1
+        // had a zero reserved byte and always staged UTF-8 with LF.
+        unsigned long header{0x535A544558500002UL};
+        void set_format(ExportFormat f) {
+            header = 0x535A544558500002UL | (unsigned(f.encoding) << 8) | (unsigned(f.ending) << 12);
+        }
+        ExportFormat format() const {
+            return {ExportFormat::Encoding((header >> 8) & 15), ExportFormat::Ending((header >> 12) & 15)};
+        }
+        bool valid_header() const {
+            return header == 0x535A544558500001UL ||
+                   ((header & ~0xff00UL) == 0x535A544558500002UL && format().valid());
+        }
         Outcome outcome{};
         file_version_t parent{}, staged{}, previous{};
         unsigned long owner{}, group{}, mode{};
@@ -126,7 +139,7 @@ public:
         }
         file_version_t named{};
         if (szpont_lversion((root_ + "/" + id).c_str(), &named) || !version_equal(before, named)) return EAGAIN;
-        if (record.magic != Record{}.magic || record.checksum != record.digest() ||
+        if (!record.valid_header() || record.checksum != record.digest() ||
             record.outcome > Outcome::Ambiguous || !record.staged.filesystem || !record.parent.filesystem ||
             record.path[0] != '/' || record.path[255]) return EINVAL;
         std::string path(record.path);

@@ -100,8 +100,9 @@ private:
     void show_search_controls(bool visible);
     void paint_search_review(SzpontUI::Painter &p);
     void search_review_key(uint32_t key);
-    void pick_export(TerminalSession::ExportRange range, std::string text);
-    void prepare_export(std::shared_ptr<ExportJob> job, const SzpontUI::FilePicker::SaveTarget &target);
+    void begin_export(std::optional<TerminalSession::ExportRange> range);
+    void pick_export(std::optional<TerminalSession::ExportRange> range, std::string text);
+    void choose_export_format(std::shared_ptr<ExportJob> job, bool endings = false);
     void cancel_export();
     void start_export(std::shared_ptr<ExportJob> job);
     void confirm_export();

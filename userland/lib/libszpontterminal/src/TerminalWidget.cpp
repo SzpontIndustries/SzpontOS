@@ -221,6 +221,9 @@ struct TerminalWidget::SearchReview {
 struct TerminalWidget::ExportJob {
     std::weak_ptr<TerminalSession> session;
     std::string text;
+    ExportFormat format;
+    unsigned unsupported{};
+    bool encoded{};
     FilePicker::SaveTarget target;
     using Outcome = ExportJournal::Outcome;
     enum class Action { Save, Discover, Review, Resume, Forget };
@@ -306,6 +309,7 @@ struct TerminalWidget::ExportJob {
 
     ExportJournal::Record record() const {
         ExportJournal::Record r{};
+        r.set_format(format);
         r.parent = target.parent;
         r.staged = staged;
         r.outcome = outcome;
@@ -320,6 +324,7 @@ struct TerminalWidget::ExportJob {
     }
 
     void restore(const ExportJournal::Record &r) {
+        format = r.format();
         target.path = r.path;
         target.parent = r.parent;
         if (r.previous.filesystem) {
@@ -438,6 +443,10 @@ struct TerminalWidget::ExportJob {
 
     int save() {
         if (cancelled) return ECANCELED;
+        if (!encoded) {
+            if (int rc = format.convert(text, unsupported, cancelled)) return rc;
+            encoded = true; // Replacement confirmation re-enters save().
+        }
         const auto &path = target.path;
         auto slash = path.rfind('/');
         if (slash == std::string::npos || slash + 1 == path.size()) return EINVAL;
@@ -717,6 +726,7 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
         add_menu_action("Browse history  Ctrl+Shift+M", [this] { toggle_history(); });
         add_menu_action("Export selection…  Ctrl+Shift+S", [this] { export_text(TerminalSession::ExportRange::Selection); });
         add_menu_action("Export history…  Ctrl+Shift+H", [this] { export_text(TerminalSession::ExportRange::History); });
+        add_menu_action("Export command output…", [this] { begin_export(std::nullopt); });
         add_menu_action("Review unfinished exports…", [this] { find_export(false); });
         replace_dialog_ = std::make_shared<DialogPanel>();
         add_child(replace_dialog_);
@@ -1358,7 +1368,12 @@ void TerminalWidget::show_notice(std::string message) {
     update();
 }
 
-void TerminalWidget::export_text(TerminalSession::ExportRange range) try {
+void TerminalWidget::export_text(TerminalSession::ExportRange range) {
+    begin_export(range);
+}
+
+// Command output uses shell markers rather than a screen range.
+void TerminalWidget::begin_export(std::optional<TerminalSession::ExportRange> range) try {
     if (!window() || mode_ != Mode::Interactive || closing() || starting_ || state_.review) return;
     if (unresolved_export_) return review_export();
     if (export_pending())
@@ -1383,8 +1398,9 @@ void TerminalWidget::export_text(TerminalSession::ExportRange range) try {
         set_focus();
         return update();
     }
-    auto text = state_.session->export_snapshot(range);
-    if (!text) return show_notice("Export exceeds SzpontEdit's 2 MiB limit; select less text");
+    auto text = range ? state_.session->export_snapshot(*range) : state_.session->command_output();
+    if (!text) return show_notice(range ? "Export exceeds SzpontEdit's 2 MiB limit; select less text" :
+                                          "Command output unavailable or too large");
     if (text->empty()) return show_notice("No text to export");
     pick_export(range, std::move(*text));
 } catch (const std::bad_alloc &) {
@@ -1530,19 +1546,26 @@ void TerminalWidget::paint_search_review(Painter &p) {
     r.painted = true;
 }
 
-void TerminalWidget::pick_export(TerminalSession::ExportRange range, std::string text) {
+void TerminalWidget::pick_export(std::optional<TerminalSession::ExportRange> range, std::string text) {
     const bool matching = range == TerminalSession::ExportRange::MatchingLines;
     auto job = std::make_shared<ExportJob>();
     job->session = state_.session;
     job->text = std::move(text);
     bool selection = range == TerminalSession::ExportRange::Selection;
-    export_picker_ = std::make_shared<FilePicker>(matching ? "Export matching lines" :
+    export_picker_ = std::make_shared<FilePicker>(!range ? "Export command output" : matching ? "Export matching lines" :
         selection ? "Export selection" : "Export history", true,
-        matching ? "matches.txt" : selection ? "selection.txt" : "history.txt", window(),
+        !range ? "output.txt" : matching ? "matches.txt" : selection ? "selection.txt" : "history.txt", window(),
         std::vector<FilePicker::Filter>{{"Text", {".txt"}}});
     export_picker_->on_save().connect([weak = weak_from_this(), job](const FilePicker::SaveTarget &target) {
         auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
-        if (self && !self->closing() && self->state_.session == job->session.lock()) self->prepare_export(job, target);
+        if (!self || self->closing() || self->state_.session != job->session.lock()) return;
+        try {
+            job->target = target;
+            self->exporting_ = job;
+            self->confirm_export();
+        } catch (const std::bad_alloc &) {
+            self->show_notice("Not enough memory for export");
+        }
     });
     // FilePicker emits on_save just after on_close. Release cancelled snapshots
     // only after that dispatch has finished.
@@ -1555,9 +1578,29 @@ void TerminalWidget::pick_export(TerminalSession::ExportRange range, std::string
     export_picker_->show();
 }
 
-void TerminalWidget::prepare_export(std::shared_ptr<ExportJob> job, const FilePicker::SaveTarget &target) try {
-    job->target = target;
-    start_export(std::move(job));
+void TerminalWidget::choose_export_format(std::shared_ptr<ExportJob> job, bool endings) try {
+    if (closing() || job->session.lock() != state_.session || exporting_) return;
+    cancel_paste();
+    auto &format = job->format;
+    if (!endings) {
+        replace_dialog_->present(std::string("Encoding: ") + format.name(),
+            "UTF-8 · UTF-8 BOM · UTF-16LE · UTF-16BE\nWindows-1250 · ISO-8859-2",
+            "Continue", [this, job] { choose_export_format(job, true); },
+            "Next encoding", [this, job] {
+                auto &f = job->format;
+                f.encoding = f.encoding == ExportFormat::Iso88592 ? ExportFormat::Utf8 : ExportFormat::Encoding(f.encoding + 1);
+                choose_export_format(job);
+            });
+        return;
+    }
+    replace_dialog_->present("Export: " + format.label(), "Line endings: LF (Unix) · CRLF (Windows) · CR\n" + job->target.path,
+        "Export", [this, job] {
+            if (!closing() && job->session.lock() == state_.session && !exporting_) start_export(job);
+        }, "Next ending", [this, job] {
+            auto &f = job->format;
+            f.ending = f.ending == ExportFormat::CR ? ExportFormat::LF : ExportFormat::Ending(f.ending + 1);
+            choose_export_format(job, true);
+        });
 } catch (const std::bad_alloc &) {
     show_notice("Not enough memory for export");
 }
@@ -1579,7 +1622,26 @@ void TerminalWidget::confirm_export() {
     auto job = std::move(exporting_);
     if (closing() || job->session.lock() != state_.session) return;
     cancel_paste();
-    replace_dialog_->present("Replace existing document?", job->target.path + "\nPrevious contents will be replaced.",
+    if (!job->encoded) {
+        if (!job->error) return choose_export_format(job);
+        if (job->error == EFBIG) {
+            replace_dialog_->present("Export exceeds 2 MiB", job->format.label() + " exceeds SzpontEdit's size limit.",
+                "Change format", [this, job] { choose_export_format(job); });
+            return;
+        }
+        char message[128];
+        std::snprintf(message, sizeof(message), "%s cannot preserve U+%04X.", job->format.name(), job->unsupported);
+        bool bom = job->text.compare(0, 3, "\xef\xbb\xbf") == 0;
+        replace_dialog_->present("Choose another format", std::string(message) + "\nDestination untouched.",
+            "Change format", [this, job] { choose_export_format(job); },
+            bom ? "Use UTF-8 BOM" : "Use UTF-8", [this, job, bom] {
+                if (closing() || job->session.lock() != state_.session || exporting_) return;
+                job->format.encoding = bom ? ExportFormat::Utf8Bom : ExportFormat::Utf8;
+                start_export(job);
+            });
+        return;
+    }
+    replace_dialog_->present("Replace existing document?", job->format.label() + " · Previous contents will be replaced.\n" + job->target.path,
         "Replace", [this, job] {
             if (closing() || job->session.lock() != state_.session) return;
             job->confirmed = true;
@@ -1611,7 +1673,7 @@ void TerminalWidget::review_export() {
         prepared ? (job->target.version ? "Resume replaces the approved document" : "Resume saves the prepared document") :
                    "Confirm the saved document without rewriting it";
     replace_dialog_->present(job->error ? "Unfinished export" : prepared ? "Resume export?" : "Export saved; sync pending",
-        detail + "\n" + job->target.path,
+        job->format.label() + " · " + detail + "\n" + job->target.path,
         job->error ? "Recheck" : prepared ? "Resume" : "Retry sync", [this, job] {
             if (exporting_) return;
             job->action = job->error ? ExportJob::Action::Review : ExportJob::Action::Resume;
@@ -1668,7 +1730,7 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
             result.version = job->staged;
             result.parent = job->target.parent;
             return self->show_notice((job->error ? "Export synced; journal cleanup failed: " :
-                "Exported UTF-8 · Shift+right-click for actions: ") + result.path);
+                "Exported " + job->format.label() + " · Shift+right-click for actions: ") + result.path);
         }
         if (job->manifest.filesystem) {
             self->export_cursor_ = job->id;
@@ -1677,7 +1739,8 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
             return self->review_export();
         }
         if (self->closing() || self->state_.session != job->session.lock()) return;
-        if (!job->error && job->outcome == ExportJob::Outcome::Unpublished) {
+        if ((!job->error && job->outcome == ExportJob::Outcome::Unpublished) ||
+            (!job->encoded && (job->error == EILSEQ || job->error == EFBIG))) {
             self->exporting_ = std::move(job);
             return self->confirm_export();
         }
