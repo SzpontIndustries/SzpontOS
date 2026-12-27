@@ -143,7 +143,16 @@ struct Archive {
 
 bool archive_transfer(Archive &, TransferLog &);
 
+struct TrashLog {
+    unsigned long id{}, revision{}, cookie{};
+    unsigned restoring{};
+    std::vector<TrashStep> steps;
+    int error{};
+    bool archive(Archive &a);
+};
+
 struct UndoJournal {
+    TrashLog trash;
     TransferLog active{};
     std::string dir, path;
     int fd{-1};
@@ -153,9 +162,10 @@ struct UndoJournal {
 
     bool decode(std::string &data) {
         unsigned long sum;
+        const bool has_trash = !data.compare(0, 4, "SZU4");
         const bool latest = !data.compare(0, 4, "SZU3");
         const bool pending = latest || !data.compare(0, 4, "SZU2");
-        if (data.size() < 20 || (!pending && data.compare(0, 4, "SZU1"))) return false;
+        if (data.size() < 20 || (!pending && !has_trash && data.compare(0, 4, "SZU1"))) return false;
         memcpy(&sum, data.data() + data.size() - sizeof(sum), sizeof(sum));
         data.resize(data.size() - sizeof(sum));
         if (sum != checksum(data)) return false;
@@ -168,10 +178,11 @@ struct UndoJournal {
         for (auto &g : groups) if (!in.group(g) || !ids.insert(g.id).second) return false;
         active.owner = this;
         if (pending && (!archive_transfer(in, active) || ids.count(active.id))) return false;
+        if (has_trash && !trash.archive(in)) return false;
         return in.pos == data.size();
     }
 
-    Result load() {
+    Result load(bool allow_trash = false) {
         active.owner = this;
         const char *state = getenv("XDG_STATE_HOME"), *home = getenv("HOME");
         if (state && *state == '/') dir = state;
@@ -211,6 +222,7 @@ struct UndoJournal {
         finish(input, r);
         if (r.ok) r = check(path, base);
         if (r.ok && !decode(bytes)) r = fail(EINVAL, "corrupt undo history; file preserved");
+        if (r.ok && trash.id && !allow_trash) return fail(EBUSY, "Review pending Trash operation first");
         return r;
     }
 
@@ -230,13 +242,16 @@ struct UndoJournal {
             records.push_back(std::move(record));
         }
         groups.erase(groups.begin(), groups.end() - records.size());
-        std::string bytes = active.id ? "SZU3" : "SZU1";
+        std::string bytes = trash.id ? "SZU4" : active.id ? "SZU3" : "SZU1";
         bytes.reserve(size);
         Archive out{bytes, false};
         size_t count = groups.size();
         out.number(count);
         for (auto it = records.rbegin(); it != records.rend(); ++it) bytes += *it;
-        if (active.id) {
+        if (trash.id) {
+            out.limit = bytes.size() + journal_limit;
+            if (active.id || !trash.archive(out)) return fail(EFBIG, "cannot encode Trash operation");
+        } else if (active.id) {
             out.limit = bytes.size() + journal_limit;
             if (!archive_transfer(out, active)) return fail(EFBIG, "cannot encode active transfer");
         }
@@ -279,18 +294,22 @@ struct UndoJournal {
 };
 
 #include "TransferJournal.inc"
+#include "TrashJournal.inc"
+
+Result dispatch_journal(Progress &, Request &);
 
 Result journaled(Progress &p, Request &request) {
     const auto op = request.operation;
     const bool transfer = op == Operation::Copy || op == Operation::Move || op == Operation::Duplicate;
     const bool recovery = op == Operation::Resume || op == Operation::Discard || op == Operation::Rollback;
     if (op != Operation::History && op != Operation::Forget && op != Operation::Undo &&
+        op != Operation::ResumeTrash && op != Operation::StopTrash && op != Operation::OpenTrash &&
         !transfer && !recovery && op != Operation::Rename &&
         op != Operation::CreateLink && op != Operation::Trash && op != Operation::Restore && op != Operation::Empty)
         return execute(p, request);
 
     UndoJournal journal;
-    auto result = journal.load();
+    auto result = journal.load(true);
     if (!result.ok) {
         result.detail = "Undo history: " + result.detail;
         return result;
@@ -301,6 +320,21 @@ Result journaled(Progress &p, Request &request) {
         result.history.clear();
         for (auto &g : groups) result.history.push_back(g.describe());
     };
+    if (journal.trash.id || op == Operation::ResumeTrash || op == Operation::StopTrash) {
+        result = trash_journal(p, request, journal);
+        if (!journal.trash.error) describe();
+        return result;
+    }
+    if (op == Operation::OpenTrash) return execute(p, request);
+    if (op == Operation::History) {
+        struct stat st{};
+        if (!fstatat(journal.fd, "rename", &st, AT_SYMLINK_NOFOLLOW) || errno != ENOENT) {
+            // Rename recovery owns its own lock and revalidates the manifest.
+            close(journal.fd);
+            journal.fd = -1;
+            return dispatch_journal(p, request);
+        }
+    }
     if (journal.active.id || transfer || recovery) {
         const bool starting = !journal.active.id && op == Operation::Move && request.resume.empty();
         const bool resuming = journal.active.id && journal.active.id == request.history_entry.id &&
@@ -329,19 +363,20 @@ Result journaled(Progress &p, Request &request) {
         describe();
         return result;
     }
+    if (op == Operation::Trash || op == Operation::Restore || (undo && !selected->trash.empty())) {
+        if (undo) request.items = selected->trash;
+        result = trash_journal(p, request, journal);
+        if (!journal.trash.error) describe();
+        return result;
+    }
     if (forget) {
         if (!p.commit()) return cancelled();
         groups.erase(selected);
         result.detail = "Undo entry removed.";
     } else if (undo) {
-        if (selected->trash.empty()) result = undo_group(p, selected->transfers);
-        else {
-            request.items = std::move(selected->trash);
-            result = trash_group(p, request);
-        }
+        result = undo_group(p, selected->transfers);
         selected->transfers = std::move(result.receipts);
-        selected->trash = std::move(result.retry_items);
-        if (selected->transfers.empty() && selected->trash.empty()) groups.erase(selected);
+        if (selected->transfers.empty()) groups.erase(selected);
         else ++selected->revision;
     } else {
         if (getentropy(&key.id, sizeof(key.id)) || !key.id ||
@@ -350,13 +385,11 @@ Result journaled(Progress &p, Request &request) {
         result = execute(p, request);
         bool changed = false;
         if (result.irreversible) { groups.clear(); changed = true; }
-        if (op == Operation::Restore || op == Operation::Empty) {
-            std::set<std::string> restored(result.published_paths.begin(), result.published_paths.end());
+        if (op == Operation::Empty) {
             for (auto &g : groups) {
                 auto &items = g.trash;
                 auto end = std::remove_if(items.begin(), items.end(), [&](const auto &item) {
                     if (!same_object(item.files, request.directory)) return false;
-                    if (op == Operation::Restore) return restored.count(item.source.path) != 0;
                     return result.emptied.filesystem || (result.partial && expired(item));
                 });
                 if (end == items.end()) continue;
@@ -368,9 +401,9 @@ Result journaled(Progress &p, Request &request) {
                 return g.trash.empty() && g.transfers.empty();
             }), groups.end());
         }
-        if (!result.receipts.empty() || !result.undo_items.empty()) {
+        if (!result.receipts.empty()) {
             if (groups.size() == group_limit) groups.erase(groups.begin());
-            groups.push_back({key.id, key.revision + 1, std::move(result.undo_items), std::move(result.receipts)});
+            groups.push_back({key.id, key.revision + 1, {}, std::move(result.receipts)});
             changed = true;
         }
         if (!changed) { describe(); return result; }

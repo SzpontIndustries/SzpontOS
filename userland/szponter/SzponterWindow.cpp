@@ -1025,7 +1025,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     report_->retry->on_click.connect([this] {
         if (executor_.active() || waiting_ || closing_ || !report_->is_visible()) return;
         if (!report_->groups.empty()) return report_->choose_keeper();
-        if (report_->pending.operation == Operation::Resume || report_->pending.operation == Operation::ResumeRename) {
+        if (report_->pending.operation == Operation::ResumeTrash || report_->pending.operation == Operation::Resume || report_->pending.operation == Operation::ResumeRename) {
             if (!report_->recheck) return recover_operation(report_->pending.operation);
             report_->done->on_click();
             return load_history(true);
@@ -1045,6 +1045,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     });
     report_->discard->on_click.connect([this] {
         if (!report_->groups.empty()) return confirm_duplicates();
+        if (report_->pending.operation == Operation::ResumeTrash) return recover_operation(Operation::StopTrash);
         if (report_->pending.operation == Operation::Resume) return recover_operation(Operation::Discard);
         history_action(true);
     });
@@ -1439,13 +1440,17 @@ std::string SzponterWindow::expand_user_path(const std::string &raw) const {
 }
 
 void SzponterWindow::navigate_to(const std::string &path) {
-    if (path == trash_root_ + "/files" && !in_trash()) {
+    if (auto root = trash_for(path); !root.empty() && path != current_path_) {
         if (waiting_ || request_) return restore_location();
         cancel_open();
         // A running batch already owns the executor. Scan an existing Trash
         // through the normal validated navigation path instead of creating it.
         if (executor_.active()) return load_directory(path);
-        return start_operation({Operation::OpenTrash, {}, trash_root_}, [this, path](auto result, auto, bool current) {
+        return start_operation({Operation::OpenTrash, {}, root}, [this, path](auto result, auto, bool current) {
+            if (result.trash_recovery) {
+                restore_location();
+                return show_report(std::move(result));
+            }
             if (!result.ok) {
                 restore_location();
                 return paste_status("Cannot open Trash: " + result.detail);
@@ -3480,6 +3485,7 @@ void SzponterWindow::launch_operation(FileOperations::Request request, Completio
                        operation == Operation::RollbackRename ? "Przywracanie nazw" :
                        operation == Operation::Rename ? "Rename" :
                        operation == Operation::Undo ? "Undo" :
+                       operation == Operation::ResumeTrash || operation == Operation::StopTrash ? "Trash recovery" :
                        operation == Operation::Restore ? "Restore" :
                        operation == Operation::PrepareEmpty || operation == Operation::Empty ? "Empty Trash" : "Trash";
     progress_text_ = operation_label_ + "…";
@@ -3990,9 +3996,9 @@ void SzponterWindow::prompt_trash_action(bool empty) {
 
 void SzponterWindow::show_report(FileOperations::Result result, FileOperations::Request retry) {
     bool recovery = result.recovery.id != 0;
-    report_->recheck = recovery && !result.ok;
+    report_->recheck = recovery && !result.ok && (!result.trash_recovery || !result.recovery.revision);
     if (recovery) {
-        retry.operation = result.rename_recovery ? Operation::ResumeRename : Operation::Resume;
+        retry.operation = result.trash_recovery ? Operation::ResumeTrash : result.rename_recovery ? Operation::ResumeRename : Operation::Resume;
         retry.history_entry = result.recovery;
     }
     bool transfer = bool(result.remaining);
@@ -4034,21 +4040,21 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     report_->groups = std::move(result.duplicates);
     report_->lines = std::move(result.report);
     report_->pending = std::move(retry);
-    report_->pending.items = std::move(result.retry_items);
     bool undo = report_->pending.operation == Operation::Undo;
     bool history = report_->pending.operation == Operation::History;
     bool preview = report_->pending.operation == Operation::PreviewRename;
     report_->done->set_text(preview ? "Edytuj" : "Close");
     const char *resume = !result.ok ? "Recheck" : result.recovery_review ? "Review conflicts" : "Resume";
     if (result.rename_recovery) resume = result.ok ? "Dokończ" : "Sprawdź ponownie";
+    if (result.trash_recovery && !report_->recheck) resume = "Retry pending";
     report_->retry->set_text(recovery ? resume : history ? "Undo selected" : preview ? "Zmień nazwy" : transfer || undo ? "Retry remaining" : "Retry failed");
     report_->retry->set_visible(recovery || history || transfer || undo || !report_->pending.items.empty() || (preview && !report_->pending.rename_targets.empty()));
-    report_->discard->set_text(recovery ? "Discard record" : "Forget undo");
-    report_->discard->set_visible((recovery && !result.rename_recovery) || undo || history);
+    report_->discard->set_text(result.trash_recovery ? "Stop pending" : recovery ? "Discard record" : "Forget undo");
+    report_->discard->set_visible((recovery && !result.rename_recovery && (!result.trash_recovery || !report_->recheck)) || undo || history);
     report_->folder->set_text("");
     report_->folder->set_visible(transfer && report_->pending.can_redirect);
     report_->redirect->set_text(result.rename_recovery ? "Przywróć nazwy" : recovery ? "Undo confirmed" : "Change destination");
-    report_->redirect->set_visible((recovery && result.ok && result.recovery.count) || (transfer && report_->pending.can_redirect));
+    report_->redirect->set_visible((recovery && !result.trash_recovery && result.ok && result.recovery.count) || (transfer && report_->pending.can_redirect));
     if (!report_->groups.empty()) {
         report_->keepers.assign(report_->groups.size(), size_t(-1));
         report_->preview_duplicates();
@@ -4085,6 +4091,8 @@ void SzponterWindow::recover_operation(Operation action) {
     report_->done->on_click();
     auto run = [this, request]() mutable {
         if (executor_.active() || waiting_ || closing_) return;
+        if (request.operation == Operation::ResumeTrash || request.operation == Operation::StopTrash)
+            return run_trash_action(std::move(request));
         bool rename = request.operation == Operation::ResumeRename || request.operation == Operation::RollbackRename;
         bool here = !rename || current_path_ == request.history_entry.label;
         start_operation(std::move(request), [this, here](auto result, auto, bool current) {
@@ -4093,6 +4101,8 @@ void SzponterWindow::recover_operation(Operation action) {
             finish_transfer(std::move(result), current && here);
         });
     };
+    if (action == Operation::StopTrash)
+        return dialog_->present("Stop pending Trash operations?", "Forget pending steps. Keep files and confirmed undo entries.", "Stop pending", run);
     if (action == Operation::RollbackRename)
         return dialog_->present("Przywrócić pierwotne nazwy?", request.history_entry.label,
                                 "Przywróć", run);
@@ -4132,6 +4142,7 @@ void SzponterWindow::apply_history(FileOperations::HistoryEntry entry, bool forg
         if (recursive_ && result.published) restart_search();
         if (current && result.published) refresh_operation(result.detail);
         else paste_status(result.detail);
+        if (result.trash_recovery) return show_report(std::move(result));
         if (forget || result.ok || !result.history_loaded) return;
         FileOperations::Request retry{};
         for (auto &item : undo_history_) if (item.id == id) {
@@ -4148,7 +4159,7 @@ void SzponterWindow::run_trash_action(FileOperations::Request request) {
     auto directory = request.directory;
     start_operation(std::move(request), [this, operation, root, directory](auto result, auto, bool current) {
         std::string message;
-        if (operation == Operation::Trash) refresh_trashes();
+        if (operation == Operation::Trash || operation == Operation::ResumeTrash || operation == Operation::StopTrash) refresh_trashes();
         undo_btn_->set_enabled(!undo_history_.empty() && !editing_name());
         if (!result.report.empty()) {
             if (request_) request_->rescan = true;

@@ -112,8 +112,6 @@ struct Result {
     bool source_retained{false};
     bool cleanup_failed{false};
     std::vector<std::string> published_paths{};
-    std::vector<TrashItem> retry_items{};
-    std::vector<TrashItem> undo_items{};
     file_version_t emptied{};
     std::vector<std::string> report{};
     file_version_t created{};
@@ -132,7 +130,7 @@ struct Result {
     bool history_loaded{};
     std::vector<HistoryEntry> history{};
     HistoryEntry recovery{};
-    bool rename_recovery{};
+    bool rename_recovery{}, trash_recovery{};
     bool recovery_review{}; // Resume requires a fresh destination decision.
     std::vector<PropertyEntry> properties{};
     std::vector<DocumentTemplate> templates{};
@@ -150,7 +148,7 @@ using RemovePlan = std::shared_ptr<Removal>;
 
 Result inspect(Source source, Properties &out);
 
-enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates, FindDuplicates };
+enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates, FindDuplicates, ResumeTrash, StopTrash };
 std::string encode_path(const std::string &path);
 bool decode_path(const std::string &encoded, std::string &path);
 std::string trash_volume(const std::string &root);

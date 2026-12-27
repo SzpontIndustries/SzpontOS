@@ -1914,7 +1914,44 @@ Result relocate(Progress &progress, const Request &req, const GuardedPath &info,
     return fail(EAGAIN, "filesystem busy");
 }
 
-Result move_to_trash(Progress &progress, const Request &req, const Trash &trash) {
+enum class TrashPhase : unsigned { Planned, Reserving, Ready, Done };
+struct TrashStep {
+    TrashItem item;
+    std::string root, destination;
+    file_version_t parent{}, metadata{};
+    TrashPhase phase{};
+};
+struct TrashBatch {
+    UndoJournal &journal;
+    std::map<std::string, file_version_t> directories, created;
+    TrashStep *step{};
+    Result prepare(const Trash &, const std::string &, file_version_t, file_version_t);
+    Result remember(const Source &folder);
+};
+
+// Never expose a .trashinfo until its exact version is durable in the log.
+// The staging name fits even at the VFS path limit.
+std::string pending_info(const std::string &path) {
+    return path.substr(0, path.size() - strlen(".trashinfo")) + ".szpart";
+}
+
+Result publish_info(const Trash &trash, const Source &info) {
+    auto temp = pending_info(info.path);
+    for (unsigned pass = 0; pass < 8; ++pass) {
+        auto epoch = szpont_tree_epoch();
+        Source dir;
+        auto r = directories(trash.info.path, dir, trash.root);
+        if (!r.ok) return r;
+        if (!same_object(dir.version, trash.info.version)) return fail(EAGAIN, "Trash info folder replaced");
+        if (!szpont_publish_sibling(temp.c_str(), info.path.c_str(), &info.version, nullptr, &dir.version, epoch))
+            return sync_folder(dir.path, dir.version);
+        int error = errno;
+        if (error != EAGAIN || epoch == szpont_tree_epoch()) return fail(error, "publish Trash metadata");
+    }
+    return fail(EAGAIN, "Trash metadata busy");
+}
+
+Result move_to_trash(Progress &progress, const Request &req, const Trash &trash, TrashBatch &batch) {
     if (!fits(req.source) || req.source.front() != '/' || inside(req.source, trash.root) || inside(trash.root, req.source))
         return fail(EINVAL, "cannot trash this path");
     if (req.version.filesystem != trash.files.version.filesystem) return fail(EXDEV, "Trash is on another filesystem");
@@ -1941,21 +1978,25 @@ Result move_to_trash(Progress &progress, const Request &req, const Trash &trash)
         struct stat st{};
         if (!lstat(dst.c_str(), &st)) continue;
         if (errno != ENOENT) return fail(errno, "check Trash entry");
-        int fd = open(info.path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+        if (!lstat(info.path.c_str(), &st)) continue;
+        if (errno != ENOENT) return fail(errno, "check Trash metadata");
+        auto intent = batch.prepare(trash, dst, trash.files.version, {});
+        if (!intent.ok) return intent;
+        Source staged{pending_info(info.path)};
+        int fd = open(staged.path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
         if (fd < 0) {
             if (errno == EEXIST || errno == ELOOP) continue;
             return fail(errno, "reserve Trash name");
         }
-        auto r = write_info(fd, info, data, trash);
-        if (r.ok) r = relocate(progress, req, info, trash.files, dst, trash);
-        // A directory sync can fail after the atomic rename. Record the
-        // versions used by that rename, never a later occupant of dst.
-        if (r.published) {
-            r.undo_items.push_back({{dst, req.version},
-                {req.source, info.version, {parent_of(req.source), req.directory}},
-                trash.files.version, trash.info.version});
+        auto r = write_info(fd, staged, data, trash);
+        info.version = staged.version;
+        if (r.ok) r = batch.prepare(trash, dst, trash.files.version, info.version);
+        if (!r.ok) {
+            if (batch.step->phase == TrashPhase::Reserving) cleanup(staged, r);
+            return r;
         }
-        if (!r.published && !r.cleanup_failed) cleanup(info, r, dst);
+        r = publish_info(trash, info);
+        if (r.ok) r = relocate(progress, req, info, trash.files, dst, trash);
         if (r.ok) r.detail = "Moved to Trash: " + trash.root;
         else if (r.published && !r.cleanup_failed) r.detail += "; recovery record: " + info.path;
         return r;
@@ -2037,16 +2078,9 @@ Decision ask_conflict(Progress &p, Conflict conflict = {}) {
     return p.decision.load();
 }
 
-struct TrashBatch {
-    std::map<std::string, file_version_t> directories;
-    std::map<std::string, file_version_t> created;
-    const TrashItem *item{};
-    bool skipped{};
-};
-
 Result restore(Progress &progress, const Request &req, const Trash &trash, TrashBatch &batch) {
-    const auto &target = batch.item->target;
-    if (batch.item->info.filesystem && !same_object(batch.item->info, trash.info.version))
+    const auto &target = batch.step->item.target;
+    if (batch.step->item.info.filesystem && !same_object(batch.step->item.info, trash.info.version))
         return fail(EAGAIN, "Trash info folder replaced");
     GuardedPath info{trash.metadata(req.source)};
     std::string original;
@@ -2062,7 +2096,6 @@ Result restore(Progress &progress, const Request &req, const Trash &trash, Trash
     if (!r.ok) return r;
     if (!same_object(target.ancestor.version, parent.version)) return fail(EAGAIN, "restore location changed");
     if (parent.version.filesystem != req.version.filesystem) return fail(EXDEV, "restore location");
-    std::vector<GuardedPath> created;
     while (r.ok && parent.path != folder) {
         if (progress.cancelled()) { r = cancelled(); break; }
         auto end = folder.find('/', parent.path.size() + 1);
@@ -2080,10 +2113,10 @@ Result restore(Progress &progress, const Request &req, const Trash &trash, Trash
             r = fail(errno, "recreate original folder");
             break;
         }
-        if (!created.empty()) ++created.back().version.changes;
-        created.push_back(child);
         ++parent.version.changes;
         r = check(parent.path, parent.version);
+        if (r.ok) r = sync_folder(parent.path, parent.version);
+        if (r.ok) r = batch.remember(child);
         parent = child;
     }
     auto destination = original;
@@ -2092,15 +2125,19 @@ Result restore(Progress &progress, const Request &req, const Trash &trash, Trash
         struct stat st{};
         if (lstat(destination.c_str(), &st)) {
             if (errno != ENOENT) { r = fail(errno, "inspect restore location"); break; }
+            r = batch.prepare(trash, destination, parent.version, info.version);
+            if (!r.ok) break;
             r = relocate(progress, req, info, parent, destination, trash);
             if (r.error != EEXIST || r.published || r.cleanup_failed) break;
             progress.gate = Gate::Open;
             r = ok();
         }
         if (!suffix) {
-            auto choice = ask_conflict(progress);
+            Conflict conflict{};
+            conflict.existing.file.path = original;
+            auto choice = ask_conflict(progress, std::move(conflict));
             if (progress.stop) { r = cancelled(); break; }
-            if (choice == Decision::Skip) { batch.skipped = true; r = fail(EEXIST, "name conflict"); break; }
+            if (choice == Decision::Skip) { r = fail(EEXIST, "name conflict"); break; }
         }
         auto slash = original.find_last_of('/') + 1;
         auto prefix = "(" + std::to_string(suffix + 1) + ") ";
@@ -2111,23 +2148,12 @@ Result restore(Progress &progress, const Request &req, const Trash &trash, Trash
         destination = original.substr(0, slash) + prefix + original.substr(slash, end - slash);
         if (suffix >= 9999) r = fail(EEXIST, "no free restore name");
     }
-    if (r.published) {
-        for (const auto &dir : created) batch.created.emplace(dir.path, dir.version);
-        batch.created.emplace(destination, req.version);
-    }
+    if (r.published) batch.created.emplace(destination, req.version);
     if (r.ok) {
         cleanup(info, r, req.source);
         if (r.ok) r = sync_folder(parent_of(info.path));
         r.published = true;
         if (r.ok) r.detail = "Restored to " + destination;
-    } else if (!r.published) {
-        progress.phase = Phase::Cleanup;
-        while (!created.empty()) {
-            cleanup(created.back(), r);
-            if (r.cleanup_failed) break;
-            created.pop_back();
-            if (!created.empty()) ++created.back().version.changes;
-        }
     }
     return r;
 }
@@ -2214,7 +2240,7 @@ Result trash_operation(Progress &progress, Request &req, TrashBatch *batch = nul
             if (!inserted && !same_object(it->second, dir->version)) return fail(EAGAIN, "Trash folder replaced");
         }
     }
-    if (moving) return move_to_trash(progress, req, trash);
+    if (moving && batch) return move_to_trash(progress, req, trash, *batch);
     if (!same(req.directory, trash.files.version)) return fail(EAGAIN, "Trash changed");
     if (req.operation == Operation::PrepareEmpty) return prepare_empty(progress, req, trash);
     if (req.operation == Operation::Empty && req.plan) {
@@ -2311,83 +2337,6 @@ bool expired(const TrashItem &item) {
            changed(item.source.path, item.source.version, false) ||
            changed(info + item.source.path.substr(files.size()) + ".trashinfo", item.target.metadata, false) ||
            changed(item.target.ancestor.path, item.target.ancestor.version, true);
-}
-
-Result trash_group(Progress &p, const Request &request) {
-    Result summary;
-    TrashBatch batch;
-    const bool undo = request.operation == Operation::Undo;
-    const auto operation = undo ? Operation::Restore : request.operation;
-    size_t done = 0, failed = 0, skipped = 0;
-    for (const auto &item : request.items) {
-        const auto &src = item.source;
-        const auto label = encode_path(src.path);
-        if (p.stop) {
-            ++skipped;
-            if (undo) summary.retry_items.push_back(item);
-            summary.report.push_back("Skipped (cancelled): " + label);
-            continue;
-        }
-        p.gate = Gate::Open;
-        ++p.item;
-        p.phase = Phase::Verifying;
-        batch.item = &item;
-        batch.skipped = false;
-        // Each rename advances the parent counter. Never adopt a different
-        // inode, generation or mount, even when retrying from another view.
-        GuardedPath parent;
-        auto r = directories(parent_of(src.path), parent);
-        bool duplicate = operation == Operation::Trash && !item.keeper.path.empty();
-        auto expected = undo ? item.files : duplicate ? item.source_parent : request.directory;
-        if (r.ok && !same_object(expected, parent.version)) r = fail(EAGAIN, "source folder replaced");
-        if (r.ok && duplicate && DuplicateSearch::compare(p, item.keeper, src) != DuplicateSearch::Match::Equal)
-            r = fail(EAGAIN, "cannot confirm identical documents");
-        if (r.ok && p.stop) r = cancelled();
-        if (r.ok) {
-            auto root = undo ? parent_of(parent.path) : request.destination;
-            Request one{operation, src.path, root, src.version, parent.version};
-            if (duplicate) one.keeper = item.keeper;
-            r = trash_operation(p, one, &batch);
-        }
-        for (auto &receipt : r.undo_items) summary.undo_items.push_back(std::move(receipt));
-        if (r.published && operation == Operation::Restore) summary.published_paths.push_back(src.path);
-        summary.published |= r.published;
-        summary.cleanup_failed |= r.cleanup_failed;
-        if (r.ok) {
-            ++done;
-            summary.report.push_back(label + " — " + r.detail);
-        } else if ((batch.skipped || r.error == ECANCELED) && !r.cleanup_failed && !r.published) {
-            ++skipped;
-            if (undo) summary.retry_items.push_back(item);
-            summary.report.push_back((batch.skipped ? "Skipped (name conflict): " : "Skipped (cancelled): ") + label);
-        } else {
-            ++failed;
-            if (!summary.error) summary.error = r.error;
-            if (!r.published && (undo || !r.cleanup_failed)) {
-                if (undo && expired(item)) r.detail += "; undo entry expired";
-                summary.retry_items.push_back(item);
-            }
-            summary.report.push_back((r.published ? "Moved with errors: " : r.cleanup_failed ? "Check manually: " : "Failed: ") +
-                                     label + " — " + r.detail);
-        }
-    }
-    // Retain the identity of any missing ancestor recreated by this batch.
-    for (auto &item : summary.retry_items) {
-        if (item.target.original.empty()) continue;
-        auto path = parent_of(item.target.original);
-        while (path != "/" && path != item.target.ancestor.path) {
-            auto known = batch.created.find(path);
-            if (known != batch.created.end()) { item.target.ancestor = {path, known->second}; break; }
-            path = parent_of(path);
-        }
-    }
-    summary.ok = done == request.items.size();
-    summary.partial = summary.published && !summary.ok;
-    if (p.stop && !summary.ok && !summary.error) summary.error = ECANCELED;
-    summary.detail = std::string(p.stop && !summary.ok ? "Cancelled. " : "") +
-        (request.operation == Operation::Trash ? "Trashed " : "Restored ") + std::to_string(done) +
-        ", skipped " + std::to_string(skipped) + ", failed " + std::to_string(failed);
-    return summary;
 }
 
 // Reject aliases in parent components. A selected symlink itself is an entry,
@@ -3665,7 +3614,6 @@ Result execute(Progress &progress, Request &request) {
     else if (request.operation == Operation::LocateLink) result = locate_link(progress, request);
     else if (request.creating()) result = create_entry(progress, request);
     else if (request.operation == Operation::Duplicate && request.sources.empty()) result = fail(EINVAL, "empty selection");
-    else if (!request.items.empty()) result = trash_group(progress, request);
     else if (!request.sources.empty()) result = transfer_group(progress, request);
     else if (request.operation == Operation::Copy || request.operation == Operation::Move) {
         TransferOutcome item{{request.source, request.version}, request.destination};
@@ -3690,7 +3638,8 @@ Result execute(Progress &progress, Request &request) {
 
 void *Executor::run(void *self) {
     auto &job = *static_cast<Executor *>(self);
-    job.result_ = dispatch_journal(job.progress_, job.request_);
+    job.result_ = job.request_.operation == Operation::History ? journaled(job.progress_, job.request_)
+                                                             : dispatch_journal(job.progress_, job.request_);
     job.progress_.phase = Phase::Finished;
     return nullptr;
 }
