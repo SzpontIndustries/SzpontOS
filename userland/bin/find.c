@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <limits.h>
 #include <locale.h>
 #include <pwd.h>
 #include <stdbool.h>
@@ -617,22 +618,94 @@ static void walk(const char *root, const Expr *expr) {
     free(entry.path);
 }
 
+typedef struct {
+    char **paths;
+    size_t count;
+    const char *source;
+} Roots;
+
+/* Only the command-line prefix selects roots. Predicate arguments may
+ * themselves be named -files0-from. */
+static char **parse_roots(char **args, Roots *roots) {
+    while (*args && (!strcmp(*args, "-P") || !strcmp(*args, "-H") || !strcmp(*args, "-L"))) {
+        follow = (*args++)[1];
+    }
+    if (*args && !strcmp(*args, "--")) ++args;
+    roots->paths = args;
+    while (*args && ((*args)[0] != '-' || !(*args)[1]) && strcmp(*args, "!") &&
+           strcmp(*args, "(") && strcmp(*args, ")")) ++args;
+    roots->count = args - roots->paths;
+    if (*args && !strcmp(*args, "-files0-from")) {
+        if (roots->count) fatal("cannot combine -files0-from with starting paths", *roots->paths);
+        ++args;
+        if (!*args || !**args) fatal("missing list file for", "-files0-from");
+        roots->source = *args++;
+    }
+    return args;
+}
+
+/* Keep memory bounded even for a pipe with no terminating NUL. Each
+ * complete record starts a fresh walk, including literal '-' and '!'. */
+static void walk_list(const char *source, const Expr *expr) {
+    bool from_stdin = !strcmp(source, "-");
+    int fd = STDIN_FILENO;
+    if (from_stdin) source = "standard input";
+    else {
+        do fd = open(source, O_RDONLY); while (fd < 0 && errno == EINTR);
+        if (fd < 0) fatal(source, strerror(errno));
+    }
+
+    char buf[8192], path[PATH_MAX];
+    size_t len = 0, record = 1;
+    const char *error = NULL;
+    for (;;) {
+        ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (n < 0) report(source);
+            else if (len) error = "missing terminating NUL";
+            break;
+        }
+        for (ssize_t i = 0; i < n; ++i) {
+            if (buf[i]) {
+                if (len == sizeof(path) - 1) {
+                    error = "path too long";
+                    break;
+                }
+                path[len++] = buf[i];
+            } else {
+                if (!len) {
+                    error = "empty file name";
+                    break;
+                }
+                path[len] = 0;
+                walk(path, expr);
+                ++record;
+                len = 0;
+            }
+        }
+        if (error) break;
+    }
+    if (error) {
+        fprintf(stderr, "find: %s: record %zu: %s\n", source, record, error);
+        status = 1;
+    }
+    if (!from_stdin && close(fd) < 0) report(source);
+}
+
 int main(int argc, char **argv) {
     setlocale(LC_CTYPE, "C.UTF-8");
-    int first = 1;
-    while (first < argc && (!strcmp(argv[first], "-P") || !strcmp(argv[first], "-H") ||
-                            !strcmp(argv[first], "-L"))) {
-        follow = argv[first++][1];
-    }
-    if (first < argc && !strcmp(argv[first], "--")) ++first;
-    int end = first;
-    while (end < argc && (argv[end][0] != '-' || !argv[end][1]) && strcmp(argv[end], "!") &&
-           strcmp(argv[end], "(") && strcmp(argv[end], ")")) ++end;
-    tokens = argv + end;
+    Roots roots = {0};
+    tokens = parse_roots(argc ? argv + 1 : argv, &roots);
     Expr *expr = *tokens ? parse_or(0) : node(ALWAYS, NULL, NULL);
     if (*tokens) fatal("unexpected token", *tokens);
     if (need_clock && clock_gettime(CLOCK_REALTIME, &started) < 0) fatal("clock", strerror(errno));
-    if (first == end) walk(".", expr);
-    for (int i = first; i < end; ++i) walk(argv[i], expr);
+    if (roots.source) {
+        walk_list(roots.source, expr);
+    } else if (!roots.count) {
+        walk(".", expr);
+    } else {
+        for (size_t i = 0; i < roots.count; ++i) walk(roots.paths[i], expr);
+    }
     return status;
 }
