@@ -123,6 +123,12 @@ struct Handler {
     }
 };
 
+int registry_error(const std::string &mime, int error) {
+    fprintf(stderr, "xdg-open: XDG applications and preferences (%s): %s\n", mime.c_str(),
+            error == EAGAIN ? "changed during lookup; retry" : strerror(error));
+    return error == EAGAIN ? Conflict : AssociationError;
+}
+
 // The registry returns eligible handlers in default-first order. Capture the
 // version in that same scan so a later prompt cannot silently rebase a choice.
 int resolve(const std::string &mime, std::vector<XdgApp> &apps, bool only_default,
@@ -132,10 +138,7 @@ int resolve(const std::string &mime, std::vector<XdgApp> &apps, bool only_defaul
         auto app = XdgRegistry::default_application(mime, &error);
         if (!app.id.empty()) apps.push_back(std::move(app));
     } else apps = XdgRegistry::scan_applications(mime, version, error);
-    if (error) {
-        fprintf(stderr, "xdg-open: mimeapps.list (%s): %s\n", mime.c_str(), strerror(error));
-        return AssociationError;
-    }
+    if (error) return registry_error(mime, error);
     // The bundled file manager accepts one directory but has no MIME entry.
     if (apps.empty() && mime == "inode/directory") {
         auto &app = apps.emplace_back();
@@ -227,7 +230,11 @@ struct Document {
         if (!current()) return false;
         if (approved && !S_ISREG(st.st_mode)) return fail("expected a regular search result");
         if (folder || S_ISDIR(st.st_mode)) type = "inode/directory";
-        else if (S_ISREG(st.st_mode)) type = XdgRegistry::document_type(path.substr(path.rfind('/') + 1), path);
+        else if (S_ISREG(st.st_mode)) {
+            int error;
+            type = XdgRegistry::document_type(path.substr(path.rfind('/') + 1), path, error);
+            if (error) return fail(error == EAGAIN ? "document changed during MIME detection" : strerror(error));
+        }
         return current();
     }
 
@@ -383,10 +390,7 @@ int main(int argc, char **argv) {
             return AssociationError;
         }
         if (mode == Mode::Reset) {
-            if (int error = XdgRegistry::read_version(mime, versions[mime])) {
-                fprintf(stderr, "xdg-open: mimeapps.list (%s): %s\n", mime.c_str(), strerror(error));
-                return AssociationError;
-            }
+            if (int error = XdgRegistry::read_version(mime, versions[mime])) return registry_error(mime, error);
             choices[mime] = {};
             continue;
         }
@@ -400,6 +404,8 @@ int main(int argc, char **argv) {
             handler.app = *found;
         } else handler.app = apps.front();
     }
+    if (mode == Mode::List || mode == Mode::Query || mode == Mode::Choose)
+        for (const auto &doc : documents) if (!doc.current()) return doc.invalid();
     if (mode == Mode::List || mode == Mode::Query) {
         for (const auto &mime : types) {
             const auto &handler = handlers.at(mime);
@@ -449,9 +455,8 @@ int main(int argc, char **argv) {
     const auto terminal = DesktopConfig::load().terminal;
     if (options.remember) {
         if (int error = publish(batches, mode, choices, versions)) return error;
-    } else if (mode == Mode::Choose && batches.size() > 1) {
-        // A change during the prompt should fail the entire selection before
-        // opening an earlier, still valid group, even for one-shot choices.
+    } else if (batches.size() > 1) {
+        // Reject a stale selection before launching the first group.
         if (int error = validate_selection(batches, mode)) return error;
     }
     size_t launched = 0;

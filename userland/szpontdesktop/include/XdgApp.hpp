@@ -146,6 +146,8 @@ public:
     static Result rollback_defaults(const Result &published);
     static const std::vector<std::string> &document_types();
     static std::string document_type(const std::string &name, const std::string &probe_path = {});
+    // Empty with error == 0 means unsupported content, EAGAIN means a stale sample.
+    static std::string document_type(const std::string &name, const std::string &probe_path, int &error);
     static XdgApp load_entry(const std::string &path);
     // Called before reading each directory so concurrent edits are observable.
     using DirectoryObserver = std::function<bool(const std::string &)>; // false cancels the scan

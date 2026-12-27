@@ -163,36 +163,50 @@ static bool utf8_text(const unsigned char *p, size_t n) {
     return true;
 }
 
-static std::string probe_document(const std::string &path, bool desktop_entry) {
+static int observed_error(int error) {
+    return error == ENOENT || error == ENOTDIR ? EAGAIN : error;
+}
+
+// Check both in-place changes and replacement of the name while the fd was open.
+static int verify_read(int fd, const std::string &path, const struct stat &opened, const file_version_t &before) {
+    struct stat named{};
+    file_version_t after{};
+    if (stat(path.c_str(), &named)) return observed_error(errno);
+    if (fversion(fd, &after)) return observed_error(errno);
+    if (named.st_dev != opened.st_dev || named.st_ino != opened.st_ino || named.st_size != opened.st_size ||
+        memcmp(&before, &after, sizeof(after))) return EAGAIN;
+    return 0;
+}
+
+static std::string probe_document(const std::string &path, bool desktop_entry, int &error) {
     struct stat before{}, opened{};
     int rc;
     do rc = stat(path.c_str(), &before); while (rc < 0 && errno == EINTR);
-    if (rc < 0) return {};
+    if (rc < 0) { error = errno; return {}; }
     if (S_ISDIR(before.st_mode)) return "inode/directory";
     if (desktop_entry || !S_ISREG(before.st_mode)) return {};
     int fd;
     do fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY); while (fd < 0 && errno == EINTR);
-    if (fd < 0) return {};
+    if (fd < 0) { error = observed_error(errno); return {}; }
+    file_version_t version{};
     do rc = fstat(fd, &opened); while (rc < 0 && errno == EINTR);
-    if (rc < 0 || !S_ISREG(opened.st_mode) || opened.st_size < 0 ||
-        opened.st_dev != before.st_dev || opened.st_ino != before.st_ino) {
-        close(fd);
-        return {};
-    }
+    if (rc < 0 || fversion(fd, &version)) error = errno;
+    else if (!S_ISREG(opened.st_mode) || opened.st_size != before.st_size ||
+             opened.st_dev != before.st_dev || opened.st_ino != before.st_ino) error = EAGAIN;
+    else if (opened.st_size < 0) error = EIO;
     unsigned char buf[probe_limit + 3];
     size_t n = 0, size = static_cast<size_t>(opened.st_size);
-    while (n < sizeof(buf)) {
+    while (!error && n < sizeof(buf)) {
         ssize_t count = read(fd, buf + n, sizeof(buf) - n);
         if (count < 0 && errno == EINTR) continue;
-        if (count < 0 || (count == 0 && n < size)) {
-            close(fd);
-            return {};
-        }
+        if (count < 0) { error = errno; break; }
         if (!count) break;
         n += count;
     }
-    close(fd);
-    size = std::max(size, n);
+    if (!error) error = verify_read(fd, path, opened, version);
+    if (!error && n != std::min(size, sizeof(buf))) error = EIO;
+    if (close(fd) && !error) error = errno;
+    if (error) return {};
     if (png_header(buf, n)) return "image/png";
     if (jpeg_header(buf, n, size)) return "image/jpeg";
     if (bmp_header(buf, n, size)) return "image/bmp";
@@ -211,10 +225,16 @@ const std::vector<std::string> &XdgRegistry::document_types() {
 }
 
 std::string XdgRegistry::document_type(const std::string &name, const std::string &probe_path) {
+    int error;
+    return document_type(name, probe_path, error);
+}
+
+std::string XdgRegistry::document_type(const std::string &name, const std::string &probe_path, int &error) {
+    error = 0;
     auto dot = name.find_last_of('.');
     auto ext = dot == std::string::npos ? std::string{} : name.substr(dot);
     for (char &c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-    if (!probe_path.empty()) return probe_document(probe_path, ext == ".desktop");
+    if (!probe_path.empty()) return probe_document(probe_path, ext == ".desktop", error);
     if (ext == ".desktop") return {};
     if (ext == ".png") return "image/png";
     if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
@@ -462,13 +482,14 @@ struct StartupFile {
     size_t section{}, hidden{std::string::npos}, hidden_length{};
 };
 
-static XdgApp parse_entry(const std::string &filepath, EntryMode mode, StartupFile *startup = nullptr) {
+static int read_list(const std::string &path, std::string &data, StartupFile *startup = nullptr,
+                     file_version_t *snapshot = nullptr, const struct stat *entry = nullptr);
+
+static XdgApp parse_entry(const std::string &filepath, EntryMode mode, const std::string &data,
+                          StartupFile *startup = nullptr) {
     XdgApp app;
-    FILE *file = startup ? nullptr : fopen(filepath.c_str(), "r");
-    if (!startup && !file) return app;
     app.desktop_file = filepath;
 
-    char line[2048];
     bool in_entry = false, application = mode != EntryMode::Autostart;
     bool desktop_visible = true;
     const auto locales = locale_order();
@@ -490,32 +511,18 @@ static XdgApp parse_entry(const std::string &filepath, EntryMode mode, StartupFi
     } translations[] = {{"Name", app.name}, {"GenericName", app.generic_name}, {"Comment", app.comment},
                         {"Keywords", raw_keywords}};
     size_t offset = 0;
-    for (;;) {
+    while (offset < data.size()) {
         auto start = offset;
-        if (mode == EntryMode::Menu) memset(line, 0xff, sizeof(line));
-        if (startup) {
-            if (offset == startup->data.size()) break;
-            auto end = startup->data.find('\n', offset);
-            if (end == std::string::npos) end = startup->data.size();
-            if (end - offset >= sizeof(line) - 1) { startup->reason = "Line too long"; return app; }
-            memcpy(line, startup->data.data() + offset, end - offset);
-            line[end - offset] = 0;
-            offset = end + (end < startup->data.size());
-        } else if (!fgets(line, sizeof(line), file)) break;
-        if (mode == EntryMode::Menu && !strchr(line, '\n')) {
-            // A second NUL is the terminator written by fgets after binary data.
-            size_t end = strlen(line) + 1;
-            if (!feof(file) || memchr(line + end, 0, sizeof(line) - end)) {
-                if (section) section->invalid = true;
-                if (trim(line).find('[') == 0) { section = nullptr; in_entry = false; }
-                if (!memchr(line, '\n', sizeof(line))) {
-                    int c;
-                    do { c = fgetc(file); } while (c != EOF && c != '\n');
-                }
-                continue;
-            }
+        auto end = data.find('\n', start);
+        if (end == std::string::npos) end = data.size();
+        offset = end + (end < data.size());
+        if (end - start >= 2047) {
+            if (startup) { startup->reason = "Line too long"; return app; }
+            if (section) section->invalid = true;
+            else if (in_entry) return {};
+            continue;
         }
-        auto text = trim(line);
+        auto text = trim(data.substr(start, end - start));
         if (text.empty() || text.front() == '#' || text.front() == ';') continue;
         if (text.front() == '[') {
             in_entry = text == "[Desktop Entry]";
@@ -607,9 +614,6 @@ static XdgApp parse_entry(const std::string &filepath, EntryMode mode, StartupFi
         else if (!valid_command(arguments(app), app.path)) startup->reason = "Invalid or unavailable Exec";
         return app;
     }
-    bool failed = ferror(file);
-    fclose(file);
-    if (failed) return {};
     // Menu restrictions do not invalidate an otherwise usable MIME handler.
     app.no_display = app.no_display || !desktop_visible;
     if (!application || app.hidden) { app.no_display = true; app.exec.clear(); }
@@ -656,7 +660,11 @@ static std::string desktop_id(const std::string &path, size_t start) {
 }
 
 XdgApp XdgRegistry::load_entry(const std::string &filepath) {
-    auto app = parse_entry(filepath, EntryMode::Menu);
+    struct stat st{};
+    std::string data;
+    if (stat(filepath.c_str(), &st) || !S_ISREG(st.st_mode) ||
+        read_list(filepath, data, nullptr, nullptr, &st) || data.empty()) return {};
+    auto app = parse_entry(filepath, EntryMode::Menu, data);
     if (app.desktop_file.empty()) return app;
     auto start = filepath.find_last_of('/') + 1;
     for (const auto &root : application_dirs()) {
@@ -671,29 +679,53 @@ XdgApp XdgRegistry::load_entry(const std::string &filepath) {
 }
 
 static std::vector<XdgApp> installed_apps(const std::vector<std::string> &directories, EntryMode mode,
-                                          const XdgRegistry::DirectoryObserver &observe = {}) {
+                                          int &error, const XdgRegistry::DirectoryObserver &observe = {}) {
+    error = 0;
+    auto fail = [&](int reason) {
+        error = observed_error(reason);
+        return std::vector<XdgApp>{};
+    };
     const bool menu = mode == EntryMode::Menu;
     std::vector<XdgApp> apps;
     std::set<std::string> seen;
     for (const auto &root : directories) {
         // Finish each layer before the next. Visit flat files first and break
         // ID collisions between subdirectories in deterministic path order.
-        std::set<std::string> pending{root};
+        std::map<std::string, file_version_t> pending{{root, {}}};
         while (!pending.empty()) {
-            auto directory = *pending.begin();
+            auto [directory, expected] = *pending.begin();
             pending.erase(pending.begin());
-            if (observe && !observe(directory)) return {};
+            if (observe && !observe(directory)) return fail(ECANCELED);
             std::unique_ptr<DIR, int (*)(DIR *)> dir(opendir(directory.c_str()), closedir);
-            if (!dir) continue;
-            while (auto *entry = readdir(dir.get())) {
+            if (!dir) {
+                if (directory == root && errno == ENOENT) continue;
+                return fail(errno);
+            }
+            int fd = dirfd(dir.get());
+            file_version_t before{};
+            struct stat opened{};
+            if (fversion(fd, &before) || fstat(fd, &opened)) return fail(errno);
+            if (!S_ISDIR(opened.st_mode)) return fail(directory == root ? EINVAL : EAGAIN);
+            if (directory != root && memcmp(&before, &expected, sizeof(before))) return fail(EAGAIN);
+            for (;;) {
+                errno = 0;
+                auto *entry = readdir(dir.get());
+                if (!entry) {
+                    if (errno == EINTR) continue;
+                    if (errno) return fail(errno);
+                    break;
+                }
                 std::string name(entry->d_name);
                 if (name == "." || name == "..") continue;
                 bool desktop = name.size() > 8 && name.compare(name.size() - 8, 8, ".desktop") == 0;
                 auto path = directory + "/" + name;
                 struct stat st{};
-                if (lstat(path.c_str(), &st)) continue;
+                if (lstat(path.c_str(), &st)) return fail(errno);
                 if (S_ISDIR(st.st_mode)) {
-                    pending.insert(std::move(path));
+                    // The parent may already be closed when this child is visited.
+                    file_version_t child{};
+                    if (szpont_lversion(path.c_str(), &child)) return fail(errno);
+                    pending.emplace(std::move(path), child);
                     continue;
                 }
                 if (!desktop) continue;
@@ -701,9 +733,15 @@ static std::vector<XdgApp> installed_apps(const std::vector<std::string> &direct
                 auto id = desktop_id(path, root.size() + 1);
                 if (!seen.insert(id).second) continue;
                 // Allow symlinked files, never descend through a symlink or open a FIFO.
-                if (S_ISLNK(st.st_mode) && stat(path.c_str(), &st)) continue;
+                if (S_ISLNK(st.st_mode) && stat(path.c_str(), &st)) {
+                    if (errno == ENOENT || errno == ENOTDIR || errno == ELOOP) continue;
+                    return fail(errno);
+                }
                 if (!S_ISREG(st.st_mode)) continue;
-                auto app = parse_entry(path, mode);
+                std::string data;
+                if (int err = read_list(path, data, nullptr, nullptr, &st)) return fail(err);
+                if (data.empty()) continue;
+                auto app = parse_entry(path, mode, data);
                 if (app.hidden || app.name.empty() || (!app.try_exec.empty() && !executable(app.try_exec))) continue;
                 if (menu && app.no_display) continue;
                 if (!valid_command(arguments(app, {}, mode == EntryMode::Mime), app.path)) continue;
@@ -711,6 +749,8 @@ static std::vector<XdgApp> installed_apps(const std::vector<std::string> &direct
                 app.application_dir = root;
                 apps.push_back(std::move(app));
             }
+            if (int err = verify_read(fd, directory, opened, before)) return fail(err);
+            if (closedir(dir.release())) return fail(errno);
         }
     }
     XdgNameOrder order;
@@ -725,35 +765,42 @@ static std::string config_directory() {
     return {};
 }
 
-static int read_list(const std::string &path, std::string &data, StartupFile *startup = nullptr,
-                     file_version_t *snapshot = nullptr) {
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | (startup ? 0 : O_NOFOLLOW));
+static int read_list(const std::string &path, std::string &data, StartupFile *startup,
+                     file_version_t *snapshot, const struct stat *entry) {
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY | (startup || entry ? 0 : O_NOFOLLOW));
     if (fd < 0) return errno;
     struct stat st{};
-    int error = fstat(fd, &st) ? errno : 0;
+    file_version_t local{};
+    if (!startup && !snapshot) snapshot = &local;
+    int error = snapshot && fversion(fd, snapshot) ? errno : 0;
+    if (!error && fstat(fd, &st)) error = errno;
+    if (!error && entry && (entry->st_dev != st.st_dev || entry->st_ino != st.st_ino ||
+                            entry->st_size != st.st_size || !S_ISREG(st.st_mode))) error = EAGAIN;
     if (!error && !S_ISREG(st.st_mode)) error = EINVAL;
-    if (!error && snapshot && fversion(fd, snapshot)) error = errno;
     if (startup && !error) {
         startup->writable = !fversion(fd, &startup->version) && st.st_uid == geteuid() && st.st_nlink == 1;
     }
+    constexpr size_t max_size = 4 * 1024 * 1024;
+    bool oversized = !error && st.st_size > static_cast<off_t>(max_size);
     char buf[4096];
-    while (!error) {
+    while (!error && !oversized) {
         ssize_t n = read(fd, buf, sizeof(buf));
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) error = errno;
         if (n <= 0) break;
-        if (data.size() + n > 4 * 1024 * 1024) error = EFBIG;
-        else if (memchr(buf, 0, n)) error = EINVAL;
+        if (data.size() + n > max_size) error = EIO;
         else data.append(buf, n);
     }
-    if (!error && data.size() != static_cast<size_t>(st.st_size)) error = EIO;
     if (startup && startup->version.filesystem) snapshot = &startup->version;
-    if (!error && snapshot) {
-        file_version_t after{};
-        if (fversion(fd, &after) || memcmp(&after, snapshot, sizeof(after))) error = EAGAIN;
-    }
+    if (!error && snapshot) error = verify_read(fd, path, st, *snapshot);
+    if (!error && !oversized && data.size() != static_cast<size_t>(st.st_size)) error = EIO;
     if (close(fd) && !error) error = errno;
-    return error;
+    if (error) return observed_error(error);
+    if (oversized || data.find('\0') != std::string::npos) {
+        if (!entry) return oversized ? EFBIG : EINVAL;
+        data.clear(); // Invalid desktop entry: still masks the same ID in lower layers.
+    }
+    return 0;
 }
 
 struct XdgRegistry::AutostartVersion {
@@ -789,7 +836,7 @@ static bool startup_file(const std::string &path, StartupFile &file) {
 
 static XdgApp startup_app(StartupFile &file, const std::string &id) {
     XdgApp app;
-    if (file.reason.empty()) app = parse_entry(file.path, EntryMode::Autostart, &file);
+    if (file.reason.empty()) app = parse_entry(file.path, EntryMode::Autostart, file.data, &file);
     app.desktop_file = file.path;
     app.id = id;
     return app;
@@ -956,7 +1003,12 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
     if (mime.empty()) return {};
     auto config = config_directory();
     auto dirs = application_dirs();
-    auto apps = installed_apps(dirs, EntryMode::Mime);
+    int failure = 0;
+    auto apps = installed_apps(dirs, EntryMode::Mime, failure);
+    if (failure || config.empty()) {
+        if (error) *error = failure ? failure : EINVAL;
+        return {};
+    }
     std::vector<std::string> defaults, added;
     std::set<std::string> decided, eligible, visited;
     const auto profiles = mime_profiles();
@@ -966,6 +1018,7 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
         version->mime = mime;
     }
     auto apply_file = [&](const std::string &directory, const std::string &name, bool desktop) {
+        if (failure) return;
         const bool primary = directory == config && name == profiles.front();
         auto path = directory + "/" + name;
         std::string contents;
@@ -973,7 +1026,7 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
         if (!staged) {
             int err = read_list(path, contents);
             if (err && err != ENOENT) {
-                if (error && !*error) *error = err;
+                failure = err;
                 return;
             }
         }
@@ -998,8 +1051,7 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
         for (const auto &name : profiles) apply_file(directory, name, true);
         apply_file(directory, "mimeapps.list", false);
     };
-    if (!config.empty()) apply(config);
-    else if (error) *error = EINVAL;
+    apply(config);
     for (const auto &dir : system_dirs("XDG_CONFIG_DIRS", "/etc/xdg")) apply(dir);
     for (const auto &dir : dirs) {
         apply(dir);
@@ -1010,6 +1062,11 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
             const auto &types = app.mime_types;
             if (std::find(types.begin(), types.end(), mime) != types.end()) eligible.insert(id);
         }
+    }
+    if (failure) {
+        if (error) *error = failure;
+        if (version) *version = {};
+        return {};
     }
     std::map<std::string, XdgApp *> available;
     for (auto &app : apps) available.emplace(app.id + ".desktop", &app);
@@ -1034,7 +1091,8 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
 }
 
 std::vector<XdgApp> XdgRegistry::scan_menu(const DirectoryObserver &observe) {
-    return installed_apps(application_dirs(), EntryMode::Menu, observe);
+    int error;
+    return installed_apps(application_dirs(), EntryMode::Menu, error, observe);
 }
 
 std::vector<XdgApp> XdgRegistry::scan_applications(const std::string &mime) {
