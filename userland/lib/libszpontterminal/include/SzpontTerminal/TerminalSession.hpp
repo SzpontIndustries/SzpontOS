@@ -82,6 +82,9 @@ struct Selection {
     bool active{};
     // Keep both edges of the initial unit when a drag reverses direction.
     std::optional<std::pair<TermCoord, TermCoord>> origin{};
+    bool rectangular{};
+    // Half-open physical span, expanded only on rows intersecting a wide graphic.
+    std::pair<int, int> columns(int line, const std::vector<Cell> &cells) const;
     void extend(std::pair<TermCoord, TermCoord> base, std::pair<TermCoord, TermCoord> target);
     void invalidate(TermCoord first, TermCoord last);
     void drop_front(int count);
@@ -212,7 +215,7 @@ private:
     bool attempted_{};
     std::optional<int> early_exit_;
     const char *spawn_stage() const;
-    std::optional<std::string> extract_range(TermCoord a, TermCoord b, size_t limit) const;
+    std::optional<std::string> extract_range(const Selection &range, size_t limit) const;
     bool validate_paste(std::string_view text);
     pid_t foreground_group() const;
     // A reset (including spawn) or a mode round trip invalidates a review

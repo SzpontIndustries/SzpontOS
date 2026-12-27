@@ -853,7 +853,7 @@ void TerminalWidget::publish_selection(X11Backend::Channel channel) {
     const auto &sel = state_.session->selection();
     if (!sel.active) return;
     std::string extracted;
-    if (!state_.browse) extracted = state_.session->extract_text(sel.anchor, sel.end);
+    if (!state_.browse) extracted = *state_.session->extract_range(sel, SIZE_MAX);
     const auto &text = state_.browse ? *state_.browse->text : extracted;
     if (!text.empty()) {
         bool copied = X11Backend::instance().copy_text(window()->backend_handle(), text, channel);
@@ -1321,8 +1321,7 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
     }
 
     const auto &sel = sess.frame_ ? sess.frame_->selection : state_.session->selection();
-    TermCoord sel_a = sel.anchor, sel_b = sel.end;
-    if (sel_b < sel_a) std::swap(sel_a, sel_b);
+    const bool highlight = sel.active && (!state_.browse || state_.browse->marked);
     const int first_abs = sess.visible_first_line();
     const auto *command = sess.selected_command();
     const auto *index = search_open_ && state_.search && !state_.search_pending && !sess.frame_
@@ -1372,6 +1371,7 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
     for (int r = 0; r < sess.rows(); ++r) {
         const auto &row = sess.visible_row(r);
         const int abs_line = first_abs + r;
+        const auto selected = highlight ? sel.columns(abs_line, row) : std::pair<int, int>{};
         const int py = grid_rect_.y + r * cell_h_;
         const int search_line = index ? abs_line + index->origin : 0;
         const int extent = index ? sess.line_at(abs_line).extent() : 0;
@@ -1403,12 +1403,8 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
                     painter.fill_rect(cr, pal.accent.with_opacity(0.18f));
             }
 
-            if (sel.active && (!state_.browse || state_.browse->marked)) {
-                TermCoord here{abs_line, c};
-                if (!(TermCoord{abs_line, c + cell.width - 1} < sel_a) && !(sel_b < here)) {
-                    painter.fill_rect(cr, pal.accent.with_opacity(0.32f));
-                }
-            }
+            if (c >= selected.first && c < selected.second)
+                painter.fill_rect(cr, pal.accent.with_opacity(0.32f));
 
             if (c >= span.second && c < extent) {
                 ++mi;
@@ -1627,9 +1623,15 @@ void TerminalWidget::extend_drag() {
     auto &sess = *state_.session;
     auto &sel = sess.selection();
     if (!sel.origin || sess.frame_ || !window() || !is_visible()) return stop_drag();
-    auto target = sess.unit_at(hit_cell(drag_pos_), click_streak_);
-    sel.extend(*sel.origin, target);
-    sel.active = click_streak_ != 1 || target != *sel.origin;
+    auto hit = hit_cell(drag_pos_);
+    if (sel.rectangular) {
+        // Keep the raw column even over a continuation or a soft-wrap gap.
+        sel.end = hit;
+    } else {
+        auto target = sess.unit_at(hit, click_streak_);
+        sel.extend(*sel.origin, target);
+        sel.active = click_streak_ != 1 || target != *sel.origin;
+    }
     update();
 
     bool outside = drag_pos_.y < grid_rect_.y || drag_pos_.y >= grid_rect_.bottom();
@@ -1746,6 +1748,17 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
 
     // Selection (single / double / triple click)
     if (!grid_rect_.contains(event.pos()) || closing()) return;
+    drag_pos_ = event.pos();
+    // Shift+Alt avoids the desktop's Alt+button window move grab and
+    // overrides application mouse tracking through the normal Shift path.
+    if (event.modifiers().alt && event.modifiers().shift) {
+        click_streak_ = 0;
+        auto hit = hit_cell(drag_pos_);
+        sess.selection() = {hit, hit, true, std::make_pair(hit, hit), true};
+        event.accept();
+        update();
+        return;
+    }
     auto now = std::chrono::steady_clock::now();
     auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_click_time_).count();
     if (dt < 380 && std::abs(event.x() - last_click_pos_.x) < 6 &&
@@ -1757,7 +1770,6 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
     last_click_time_ = now;
     last_click_pos_ = event.pos();
 
-    drag_pos_ = event.pos();
     auto bounds = sess.unit_at(hit_cell(drag_pos_), click_streak_);
     sess.selection() = {bounds.first, bounds.second, click_streak_ != 1, bounds};
     event.accept();
@@ -1851,7 +1863,7 @@ void TerminalWidget::on_mouse_wheel(MouseEvent &event) {
     auto &sess = *state_.session;
     const auto mods = event.modifiers();
     const bool up = event.wheel() < 0;
-    const bool to_pty = !mods.shift && grid_rect_.contains(event.pos()) && sess.accepts_input();
+    const bool to_pty = !sess.selection().origin && !mods.shift && grid_rect_.contains(event.pos()) && sess.accepts_input();
     if (to_pty && sess.mouse_tracking()) {
         report_mouse(event, up ? 64 : 65);
     } else if (to_pty && sess.alt_screen() && sess.alt_scroll()) {

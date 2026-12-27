@@ -1064,7 +1064,9 @@ void TerminalSession::fit_screen(int cols, int rows) {
     int old_rows = static_cast<int>(s.grid.size());
     int old_cols = static_cast<int>(s.grid.front().cells.size());
     if (old_rows == rows && old_cols == cols) return;
-    s.selection.origin.reset();
+    // Physical columns have no stable mapping across logical-line reflow.
+    if (s.selection.rectangular) s.selection = {};
+    else s.selection.origin.reset();
     if (s.at_margin && cols != old_cols) s.cluster = ClusterState::Closed;
     s.bottom = s.bottom == old_rows - 1 ? rows - 1 : std::min(s.bottom, rows - 1);
     if (s.top >= s.bottom) {
@@ -1265,7 +1267,22 @@ void TerminalSession::set_scrollback_limit(int limit) {
     }
 }
 
+std::pair<int, int> Selection::columns(int line, const std::vector<Cell> &cells) const {
+    auto first = std::min(anchor, end), last = std::max(anchor, end);
+    if (line < first.line || line > last.line) return {};
+    int width = static_cast<int>(cells.size());
+    int left = rectangular ? std::min(anchor.col, end.col) : (line == first.line ? first.col : 0);
+    int right = rectangular ? std::max(anchor.col, end.col) : (line == last.line ? last.col : width - 1);
+    left = std::clamp(left, 0, width);
+    int stop = std::clamp(right, -1, width - 1) + 1;
+    if (left >= stop) return {};
+    if (left && !cells[left].width) --left;
+    if (stop < width && !cells[stop].width) ++stop;
+    return {left, stop};
+}
+
 void Selection::extend(std::pair<TermCoord, TermCoord> base, std::pair<TermCoord, TermCoord> target) {
+    rectangular = false;
     bool backward = target.first < base.first;
     anchor = backward ? base.second : base.first;
     end = backward ? target.first : target.second;
@@ -1273,6 +1290,14 @@ void Selection::extend(std::pair<TermCoord, TermCoord> base, std::pair<TermCoord
 }
 
 void Selection::invalidate(TermCoord first, TermCoord last) {
+    if (rectangular) {
+        if (last.line < std::min(anchor.line, end.line) || first.line > std::max(anchor.line, end.line)) return;
+        // Multi-row edits move entire rows; single-row edits include split graphics.
+        if (first.line == last.line && (last.col < std::min(anchor.col, end.col) ||
+                                       first.col > std::max(anchor.col, end.col))) return;
+        *this = {};
+        return;
+    }
     if ((active || origin) && !(last < std::min(anchor, end)) && !(std::max(anchor, end) < first))
         *this = {};
 }
@@ -1394,7 +1419,8 @@ void TerminalSession::shift_anchors(int top, int delta, bool columns) {
     const int bottom = columns ? cols_ - 1 : history + screen_.bottom;
     if (columns) {
         int line = history + screen_.cursor.y;
-        screen_.selection.invalidate({line, top}, {line, bottom});
+        const auto &cells = screen_.grid[screen_.cursor.y].cells;
+        screen_.selection.invalidate({line, top - int(!cells[top].width)}, {line, bottom});
     } else screen_.selection.invalidate({top, 0}, {bottom, cols_ - 1});
     auto shift = [&](TermCoord &anchor, int origin) {
         if (columns && anchor.line != origin + history + screen_.cursor.y) return true;
@@ -1844,6 +1870,8 @@ void TerminalSession::put_codepoint(uint32_t cp) {
             s.cluster = cp == 0x200d && pictograph(base.codepoint)
                 ? ClusterState::AfterJoiner : ClusterState::Open;
             if (base.suffix && base.suffix->size() >= Cell::max_suffix) return;
+            int line = scrollback_count() + c.y;
+            s.selection.invalidate({line, x}, {line, end - 1});
             auto suffix = std::make_shared<std::u32string>();
             if (base.suffix) *suffix = *base.suffix;
             suffix->push_back(cp);
@@ -1901,8 +1929,9 @@ void TerminalSession::put_graphic(Cell graphic, bool widening) {
     auto &line = screen_.grid[c.y];
     auto &cells = line.cells;
     int absolute = scrollback_count() + c.y;
+    int stop = c.x + graphic.width;
     screen_.selection.invalidate({absolute, c.x - int(!cells[c.x].width)},
-                                 {absolute, c.x + graphic.width - 1});
+                                 {absolute, stop - 1 + int(stop < cols_ && !cells[stop].width)});
     Cell blank{' ', c.fg, c.bg};
     split_at(cells, c.x, blank);
     split_at(cells, c.x + graphic.width, blank);
@@ -2025,7 +2054,7 @@ std::optional<std::string> TerminalSession::command_output() const {
     a.line -= screen_.command_origin;
     b.line -= screen_.command_origin;
     --b.col; // -1 includes the previous hard newline, not the next prompt.
-    return extract_range(a, b, SzpontUI::max_text_bytes);
+    return extract_range({a, b}, SzpontUI::max_text_bytes);
 }
 
 void TerminalSession::set_link(std::string_view fields) {
@@ -2288,14 +2317,14 @@ void TerminalSession::put_byte(uint8_t byte) {
 }
 
 std::string TerminalSession::extract_text(TermCoord a, TermCoord b) const {
-    return *extract_range(a, b, SIZE_MAX);
+    return *extract_range({a, b}, SIZE_MAX);
 }
 
 std::optional<std::string> TerminalSession::export_snapshot(ExportRange range) const {
     if (range == ExportRange::Selection) {
         const auto &sel = screen_.selection;
         if (!sel.active) return std::string{};
-        return extract_range(sel.anchor, sel.end, SzpontUI::max_text_bytes);
+        return extract_range(sel, SzpontUI::max_text_bytes);
     }
     // Keep real line breaks up to the cursor but omit unused grid rows.
     // line_at and scrollback_count both address only the active screen.
@@ -2305,30 +2334,30 @@ std::optional<std::string> TerminalSession::export_snapshot(ExportRange range) c
         if (std::any_of(cells.begin(), cells.end(), [](const Cell &c) { return c.printed; })) break;
         --last;
     }
-    return extract_range({0, 0}, {last, cols_ - 1}, SzpontUI::max_text_bytes);
+    return extract_range({{0, 0}, {last, cols_ - 1}}, SzpontUI::max_text_bytes);
 }
 
-std::optional<std::string> TerminalSession::extract_range(TermCoord a, TermCoord b, size_t limit) const {
-    if (b < a) std::swap(a, b);
+std::optional<std::string> TerminalSession::extract_range(const Selection &range, size_t limit) const {
+    auto [first, last] = std::minmax(range.anchor.line, range.end.line);
     std::string out;
-    for (int line = a.line; line <= b.line; ++line) {
+    for (int line = first; line <= last; ++line) {
         const auto *row = row_at(line);
         if (!row) continue;
-        int c0 = (line == a.line) ? std::clamp(a.col, 0, static_cast<int>(row->size())) : 0;
-        int c1 = (line == b.line) ? std::clamp(b.col, -1, static_cast<int>(row->size()) - 1)
-                                  : static_cast<int>(row->size()) - 1;
+        auto [start, stop] = range.columns(line, *row);
         const auto &source = line_at(line);
-        if (c0 <= c1 && !(*row)[c0].width) --c0;
-        if (source.wrapped && source.padded) c1 = std::min(c1, cols_ - 2);
-        if (!source.wrapped || line == b.line)
-            while (c1 >= c0 && !(*row)[c1].printed) --c1;
-        for (int c = c0; c <= c1; ++c) {
+        // A rectangle retains blank columns, including the soft-wrap gap.
+        if (!range.rectangular) {
+            if (source.wrapped && source.padded) stop = std::min(stop, cols_ - 1);
+            if (!source.wrapped || line == last)
+                while (stop > start && !(*row)[stop - 1].printed) --stop;
+        }
+        for (int c = start; c < stop; ++c) {
             const auto &cell = (*row)[c];
             if (!cell.width) continue;
             if (!cell.suffix && cell.codepoint < 128) out += static_cast<char>(cell.codepoint);
             else out += cell.utf8();
         }
-        if (!source.wrapped && line < b.line) out += '\n';
+        if ((range.rectangular || !source.wrapped) && line < last) out += '\n';
         if (out.size() > limit) return std::nullopt;
     }
     return out;
