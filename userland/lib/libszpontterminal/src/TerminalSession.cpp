@@ -949,23 +949,24 @@ void TerminalSession::paste(std::string_view text) {
     if (validate_paste(text)) enqueue_input(text, bracketed_paste_);
 }
 
-void TerminalSession::enqueue_input(std::string_view data, bool bracketed, bool reply) {
-    if (!accepts_input() || data.empty()) return;
+void TerminalSession::enqueue_input(std::string_view data, bool bracketed, bool reply, size_t repeat) {
+    if (!accepts_input() || data.empty() || !repeat) return;
     constexpr size_t limit = 16 * 1024 * 1024;
     constexpr std::string_view begin = "\033[200~", end = "\033[201~";
     size_t framing = bracketed ? begin.size() + end.size() : 0;
     size_t available = limit - (pending_input_.size() - input_offset_);
-    if (write_failed_ || available < framing || data.size() > available - framing) {
+    // Admit a coalesced wheel event as one batch before expanding its pulses.
+    if (write_failed_ || available < framing || repeat > (available - framing) / data.size()) {
         if (on_input_error) on_input_error(write_failed_ ? EIO : ENOBUFS);
         return;
     }
     if (input_offset_ && (input_offset_ >= pending_input_.size() / 2 ||
-                          pending_input_.size() + data.size() + framing > limit)) {
+                          pending_input_.size() + data.size() * repeat + framing > limit)) {
         pending_input_.erase(0, input_offset_);
         input_offset_ = 0;
     }
     if (bracketed) pending_input_.append(begin);
-    pending_input_.append(data);
+    for (size_t i = 0; i < repeat; ++i) pending_input_.append(data);
     if (bracketed) pending_input_.append(end);
     flush_input();
     if (reply) return; // Device reports must not scroll the user's viewport.
@@ -977,7 +978,7 @@ void TerminalSession::enqueue_input(std::string_view data, bool bracketed, bool 
     }
 }
 
-void TerminalSession::send_mouse(int button_code, int col, int row, bool pressed) {
+void TerminalSession::send_mouse(int button_code, int col, int row, bool pressed, size_t repeat) {
     if (!mouse_tracking_ || master_fd_ < 0) return;
     char seq[64];
     int len = 0;
@@ -989,7 +990,7 @@ void TerminalSession::send_mouse(int button_code, int col, int row, bool pressed
         len = snprintf(seq, sizeof(seq), "\033[M%c%c%c",
                        32 + button_code, 33 + col, 33 + row);
     }
-    if (len > 0) write_input(std::string_view(seq, static_cast<size_t>(len)));
+    if (len > 0) enqueue_input(std::string_view(seq, static_cast<size_t>(len)), false, false, repeat);
 }
 
 void TerminalSession::cancel_resize() {
@@ -1679,7 +1680,11 @@ void TerminalSession::handle_csi(char final_char) {
         return;
     }
     if (csi_intermediate_ == '!') {
-        if (final_char == 'p' && !csi_argc_) set_input_mode(modify_other_keys_, 0); // DECSTR
+        if (final_char == 'p' && !csi_argc_) { // DECSTR
+            set_input_mode(modify_other_keys_, 0);
+            set_input_mode(alt_scroll_, false);
+            set_input_mode(app_cursor_, false);
+        }
         return;
     }
     int arg1 = (csi_argc_ > 0 && csi_args_[0] > 0) ? csi_args_[0] : 1;

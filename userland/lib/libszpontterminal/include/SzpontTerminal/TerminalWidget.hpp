@@ -163,8 +163,8 @@ private:
     Link pressed_link_, menu_link_;
     int link_rows() const { return menu_link_ ? 1 + int(!menu_link_->path.empty()) : 0; }
     size_t menu_rows() const { return menu_items_.size() + link_rows(); }
-    void report_mouse(SzpontUI::MouseEvent &event, int code, bool release = false);
-    bool send_special_key(uint32_t sym, SzpontUI::KeyModifiers mods, std::string_view text = {});
+    void report_mouse(SzpontUI::MouseEvent &event, int code, bool release = false, size_t repeat = 1);
+    bool send_special_key(uint32_t sym, SzpontUI::KeyModifiers mods, std::string_view text = {}, size_t repeat = 1);
     void reset_blink();
     void show_toast(std::string text);
     void paint_terminal(SzpontUI::Painter &painter, const Palette &pal);

@@ -1645,7 +1645,7 @@ void TerminalWidget::open_link(const Hyperlink &link) {
     });
 }
 
-void TerminalWidget::report_mouse(MouseEvent &event, int code, bool release) {
+void TerminalWidget::report_mouse(MouseEvent &event, int code, bool release, size_t repeat) {
     auto &sess = *state_.session;
     int col = std::clamp((event.x() - grid_rect_.x) / cell_w_, 0, sess.cols() - 1);
     int row = std::clamp((event.y() - grid_rect_.y) / cell_h_, 0, sess.rows() - 1);
@@ -1653,7 +1653,7 @@ void TerminalWidget::report_mouse(MouseEvent &event, int code, bool release) {
     state_.last_mouse = {row, col};
     if (event.modifiers().alt) code |= 8;
     if (event.modifiers().ctrl) code |= 16;
-    sess.send_mouse(code, col, row, !release);
+    sess.send_mouse(code, col, row, !release, repeat);
     event.accept();
 }
 
@@ -1906,16 +1906,21 @@ void TerminalWidget::on_mouse_wheel(MouseEvent &event) {
     if (mode_ == Mode::Preview || !window()) return;
     auto &sess = *state_.session;
     const auto mods = event.modifiers();
-    const bool up = event.wheel() < 0;
-    const bool to_pty = !sess.selection().origin && !mods.shift && grid_rect_.contains(event.pos()) && sess.accepts_input();
+    const int64_t delta = event.wheel();
+    const bool up = delta < 0;
+    const size_t pulses = static_cast<size_t>(up ? -delta : delta);
+    const auto &sel = sess.selection();
+    const bool to_pty = !mods.shift && !sel.origin && !sel.active && !sess.scroll_offset() &&
+                        !dragging_scrollbar_ && grid_rect_.contains(event.pos()) && sess.accepts_input();
     if (to_pty && sess.mouse_tracking()) {
-        report_mouse(event, up ? 64 : 65);
+        report_mouse(event, up ? 64 : 65, false, pulses);
     } else if (to_pty && sess.alt_screen() && sess.alt_scroll()) {
         reset_blink();
-        send_special_key(up ? XK_Up : XK_Down, mods);
+        send_special_key(up ? XK_Up : XK_Down, mods, {}, pulses);
     } else {
-        sess.scroll_by(up ? 3 : -3);
-        if (sess.selection().origin) extend_drag();
+        const int64_t offset = sess.screen_.offset - 3 * delta;
+        sess.scroll_to(static_cast<int>(std::clamp<int64_t>(offset, 0, sess.scrollback_count())));
+        if (sel.origin) extend_drag();
     }
     event.accept();
 }
@@ -2083,14 +2088,14 @@ bool TerminalWidget::extend_keyboard(uint32_t sym) {
     return true;
 }
 
-bool TerminalWidget::send_special_key(uint32_t sym, KeyModifiers mods, std::string_view text) {
+bool TerminalWidget::send_special_key(uint32_t sym, KeyModifiers mods, std::string_view text, size_t repeat) {
     auto &sess = *state_.session;
     const int modifier = 1 + mods.shift + 2 * mods.alt + 4 * mods.ctrl;
     auto seq = special_key(sym, modifier, sess, text);
     if (seq.empty()) return false;
     stop_drag();
     sess.selection() = {};
-    sess.write_input(seq);
+    sess.enqueue_input(seq, false, false, repeat);
     return true;
 }
 

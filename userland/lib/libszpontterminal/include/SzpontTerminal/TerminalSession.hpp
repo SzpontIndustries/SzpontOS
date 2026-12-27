@@ -126,7 +126,7 @@ public:
     void write_input(std::string_view data);
     void set_input_focus(bool focused);
     void paste(std::string_view text);
-    void send_mouse(int button_code, int col, int row, bool pressed);
+    void send_mouse(int button_code, int col, int row, bool pressed, size_t repeat = 1);
     void resize(int cols, int rows, int cell_width = 0, int cell_height = 0);
     void cancel_resize();
     void clear_scrollback_and_screen();
@@ -419,7 +419,7 @@ private:
     bool accepts_input() const {
         return alive_ && !hung_up_ && !closing() && child_pid_ > 1 && master_fd_ >= 0;
     }
-    void enqueue_input(std::string_view data, bool bracketed, bool reply = false);
+    void enqueue_input(std::string_view data, bool bracketed, bool reply = false, size_t repeat = 1);
     void flush_input();
     uint32_t utf8_min_{0};
     uint32_t utf8_cp_{0};
