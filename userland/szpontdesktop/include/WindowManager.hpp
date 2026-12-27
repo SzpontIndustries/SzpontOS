@@ -17,6 +17,8 @@
 
 namespace SzpontDesktop {
 
+class WindowPlacementStore;
+
 enum class Placement { Floating, Left, Right, TopLeft, TopRight, BottomLeft, BottomRight,
                        Horizontal, Vertical, Maximized };
 enum class WindowLayer { Lower, Normal, Upper, ActiveFullscreen };
@@ -46,7 +48,7 @@ struct NormalHints {
     SzpontUI::Size aspect_base;
     SzpontUI::Size min_aspect, max_aspect;
     int gravity{NorthWestGravity};
-    bool positioned{};
+    bool positioned{}, user_sized{};
 
     bool fixed() const { return minimum == maximum; }
 };
@@ -79,6 +81,8 @@ struct ClientWindow {
     std::vector<unsigned long> pending_unmaps;
     std::string title;
     std::string app_id;
+    int placement_slot{-1};
+    bool placement_edited{};
     Window transient_for_id{None};
     Window window_group{None}, client_leader{None};
     Window group_id{None}; // Resolved identity, never a pointer to a leader.
@@ -186,6 +190,8 @@ private:
     void remove(ClientWindow &window, bool destroyed);
     void paint_frame(ClientWindow &window);
     void read_identity(ClientWindow &window);
+    bool bind_placement(ClientWindow &window, bool restore);
+    void remember_placement(ClientWindow &window, bool closing = false);
     void read_normal_hints(ClientWindow &window);
     void refresh_properties();
     bool read_stack(bool enforce_layers = false);
@@ -256,6 +262,8 @@ private:
     };
     std::unordered_map<Window, Panel> panels_;
     DesktopConfig config_;
+    std::unique_ptr<WindowPlacementStore> placements_;
+    uint64_t placement_timer_{};
     std::vector<std::unique_ptr<ClientWindow>> clients_;
     std::vector<ClientWindow *> stacking_; // Root children, bottom to top, including iconic frames.
     unsigned workspace_{};

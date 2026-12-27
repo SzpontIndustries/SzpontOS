@@ -3,6 +3,7 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 #include "WindowManager.hpp"
+#include "WindowPlacementStore.hpp"
 #include "RoundedShape.hpp"
 #include <SzpontUI/App/Application.hpp>
 #include <SzpontUI/Gfx/Artwork.hpp>
@@ -300,6 +301,7 @@ WindowManager::WindowManager(Display *display, int screen, Window root)
 }
 
 WindowManager::~WindowManager() {
+    if (placement_timer_) SzpontUI::Application::instance()->cancel_timer(placement_timer_);
     for (const auto &launch : launches_) complete_launch(launch);
     on_windows_changed = nullptr;
     set_showing_desktop(false, false);
@@ -459,6 +461,10 @@ bool WindowManager::initialize() {
         }
     }
     XSelectInput(display_, check_window_, PropertyChangeMask);
+
+    placements_ = std::make_unique<WindowPlacementStore>();
+    if (auto *app = SzpontUI::Application::instance())
+        placement_timer_ = app->set_interval(750, [this] { placements_->flush(); });
 
     Window root, parent, *children = nullptr;
     unsigned int count = 0;
@@ -641,6 +647,7 @@ void WindowManager::read_normal_hints(ClientWindow &window) {
     if (!XGetWMNormalHints(display_, window.client, &raw, &supplied)) return;
     const long flags = raw.flags & supplied;
     h.positioned = flags & (USPosition | PPosition);
+    h.user_sized = flags & USSize;
     if ((flags & PWinGravity) && raw.win_gravity >= NorthWestGravity && raw.win_gravity <= StaticGravity)
         h.gravity = raw.win_gravity;
     if (flags & PMinSize) h.minimum = {std::max(1, raw.min_width), std::max(1, raw.min_height)};
@@ -668,6 +675,7 @@ void WindowManager::read_normal_hints(ClientWindow &window) {
 
 void WindowManager::read_identity(ClientWindow &window) {
     XClassHint hint{};
+    window.app_id.clear();
     if (XGetClassHint(display_, window.client, &hint)) {
         if (hint.res_class && *hint.res_class) window.app_id = hint.res_class;
         else if (hint.res_name) window.app_id = hint.res_name;
@@ -1117,6 +1125,60 @@ ClientWindow *WindowManager::focus_target(ClientWindow *window, const std::vecto
     return modal;
 }
 
+static bool placement_candidate(const ClientWindow &window) {
+    return window.kind == WindowKind::Normal && !window.owner && !window.transient_for_id &&
+           !window.orphaned && !window.modal && WindowPlacementStore::valid_id(window.app_id);
+}
+
+bool WindowManager::bind_placement(ClientWindow &window, bool restore) {
+    if (!placement_candidate(window)) {
+        window.placement_slot = -1;
+        return false;
+    }
+    if (window.placement_slot >= 0) return false;
+    // Slots follow the lifetime of a managed window, never stacking or focus
+    // order. Closing a sibling leaves a hole for the next main window.
+    std::array<bool, WindowPlacementStore::slots> used{};
+    for (const auto &entry : clients_)
+        if (entry->placement_slot >= 0 && entry->app_id == window.app_id) used[entry->placement_slot] = true;
+    auto free = std::find(used.begin(), used.end(), false);
+    if (free == used.end()) return false;
+    window.placement_slot = free - used.begin();
+    if (!restore || window.hints.positioned || window.hints.user_sized || window.placement_edited ||
+        window.fullscreen || drag_.window == &window || window.placement != Placement::Floating) return false;
+    auto *row = placements_->find(window.app_id, window.placement_slot);
+    if (!row) return false;
+
+    const auto area = area_for(window);
+    const auto margins = frame_extents(window);
+    auto bounds = constrain(window, row->floating);
+    // Preserve relative position in the available travel, keeping a window
+    // at the right/bottom edge anchored there across resolution changes.
+    auto project = [](int offset, int old_span, int new_span) {
+        if (old_span <= 0 || new_span <= 0) return 0;
+        return int((int64_t(std::clamp(offset, 0, old_span)) * new_span + old_span / 2) / old_span);
+    };
+    const auto &r = row->floating, &a = row->area;
+    bounds.x = area.x + project(r.x - a.x, a.width - r.width - margins.horizontal(),
+                               area.width - bounds.width - margins.horizontal());
+    bounds.y = area.y + project(r.y - a.y, a.height - r.height - margins.vertical(),
+                               area.height - bounds.height - margins.vertical());
+    window.saved = clamp_frame(bounds, margins, area, Placement::Floating);
+    window.saved_extents = margins;
+    window.placement = supported_placement(row->placement, capabilities(window));
+    return true;
+}
+
+void WindowManager::remember_placement(ClientWindow &window, bool closing) {
+    if (window.fullscreen || drag_.window == &window) return;
+    if (!closing) window.placement_edited = true;
+    if (window.placement_slot < 0 || !placement_candidate(window)) return;
+    // Merely viewing an existing profile on a smaller screen must not
+    // permanently replace the original floating rectangle with its fit.
+    if (closing && placements_->find(window.app_id, window.placement_slot)) return;
+    placements_->remember({window.app_id, window.placement_slot, window.placement, window.saved, area_for(window)});
+}
+
 ClientWindow *WindowManager::manage(Window id) {
     if (id == root_ || id == check_window_) return nullptr;
     if (auto *existing = find(id)) return existing;
@@ -1522,6 +1584,11 @@ void WindowManager::apply_state(ClientWindow &window, long action, const std::ve
     const unsigned allowed = initial ? capabilities(window) : window.actions & capabilities(window);
     const bool horz = (allowed & CanMaxX) && requested("_NET_WM_STATE_MAXIMIZED_HORZ");
     const bool vert = (allowed & CanMaxY) && requested("_NET_WM_STATE_MAXIMIZED_VERT");
+    if (initial || modal_changed) {
+        bind_placement(window, initial);
+        // Explicit EWMH axes supersede the profile, but keep its restore rectangle.
+        if (initial && (horz || vert)) window.placement = Placement::Floating;
+    }
     const bool full = (allowed & CanFullscreen) && requested("_NET_WM_STATE_FULLSCREEN");
     if ((horz || vert || full) && drag_.window == &window) finish_drag(true);
     auto placement = window.placement;
@@ -1577,11 +1644,13 @@ void WindowManager::place(ClientWindow &window, Placement placement, bool fullsc
     fullscreen = fullscreen && (mask & CanFullscreen);
     const bool leaving_fullscreen = window.fullscreen && !fullscreen;
     if (drag_.window == &window) finish_drag(true);
+    const auto previous = window.placement;
     window.placement = supported_placement(placement, mask);
     window.fullscreen = fullscreen;
     refresh_actions(window);
     configure(window, restored_geometry(window));
     publish_state(window);
+    if (previous != window.placement) remember_placement(window);
     if (leaving_fullscreen) refresh_properties();
 }
 
@@ -2567,6 +2636,7 @@ void WindowManager::remove(ClientWindow &window, bool destroyed) {
         drag_.pending.reset();
         finish_drag(false);
     }
+    remember_placement(window, true);
     auto *owner = window.owner;
     // DestroyWindow can queue UnmapNotify before DestroyNotify.
     if (!destroyed) destroyed = !attached_to_frame(window);
@@ -2703,6 +2773,7 @@ void WindowManager::finish_drag(bool cancel) {
         resize_drag(*drag_.pending, true);
     }
     drag_ = {};
+    if (!cancel) remember_placement(window);
 }
 
 void WindowManager::update_drag(Point delta) {
@@ -2762,6 +2833,7 @@ void WindowManager::drag_key(KeySym key, unsigned state) {
 }
 
 void WindowManager::configure_requested(ClientWindow &window, unsigned mask, Rect request, int gravity) {
+    const auto previous = window.saved;
     auto geometry = window.geometry;
     if (mask & CWWidth) geometry.width = request.width;
     if (mask & CWHeight) geometry.height = request.height;
@@ -2783,6 +2855,7 @@ void WindowManager::configure_requested(ClientWindow &window, unsigned mask, Rec
         window.saved_extents.left = window.extents.left;
         window.saved_extents.right = window.extents.right;
     } else save_floating(window);
+    if (previous != window.saved) remember_placement(window);
 }
 
 void WindowManager::moveresize_window(ClientWindow &window, const long *data) {
@@ -3023,7 +3096,15 @@ bool WindowManager::handle_event(const XEvent &event) {
                 }
                 if (event.xproperty.atom == XA_WM_NAME || event.xproperty.atom == XA_WM_CLASS ||
                     event.xproperty.atom == atom("_NET_WM_NAME")) {
+                    const auto previous = window->app_id;
                     read_identity(*window);
+                    if (previous != window->app_id) {
+                        window->placement_slot = -1;
+                        if (bind_placement(*window, previous.empty()))
+                            place(*window, window->placement);
+                        else if (previous.empty() && window->placement_edited)
+                            remember_placement(*window);
+                    }
                     paint_frame(*window);
                     if (switcher_.overlay) paint_switcher();
                     if (on_windows_changed) on_windows_changed();
@@ -3049,6 +3130,7 @@ bool WindowManager::handle_event(const XEvent &event) {
                     const bool passive = window->passive();
                     if (!read_window_relationship(*window, event.xproperty.atom)) return true;
                     refresh_relationships();
+                    bind_placement(*window, false);
                     if (passive != window->passive() || window->fullscreen || window->placement != Placement::Floating)
                         place(*window, window->placement, window->fullscreen);
                     sync_family(*window);
