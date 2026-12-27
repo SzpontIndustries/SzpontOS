@@ -2324,6 +2324,39 @@ private:
     std::optional<ConfigConflict> config_conflict_;
     std::map<int, ConfigConflict> config_choices_;
 
+    using StartupEntry = XdgRegistry::AutostartEntry;
+    struct StartupConflict {
+        std::string id;
+        bool local;
+        std::optional<StartupEntry> external;
+        bool keep{};
+    };
+    using StartupChoices = std::map<std::string, StartupConflict>;
+    StartupChoices startup_choices_;
+
+    static const auto &startup_program(const StartupEntry &entry) {
+        // A Hidden-only account mask inherits its command from the system file.
+        return entry.app.hidden && entry.app.exec.empty() ? entry.system : entry.app;
+    }
+
+    static bool same_program(const SzpontDesktop::XdgApp &a, const SzpontDesktop::XdgApp &b,
+                             bool translated = false) {
+        return a.id == b.id && (translated || a.name == b.name) && a.exec == b.exec && a.try_exec == b.try_exec &&
+               a.path == b.path && a.terminal == b.terminal && a.icon == b.icon;
+    }
+
+    static bool same_startup(const StartupEntry &a, const StartupEntry &b, bool translated = false) {
+        return a.user == b.user && a.editable == b.editable && a.default_enabled == b.default_enabled &&
+               a.skip_reason == b.skip_reason && a.app.desktop_file == b.app.desktop_file &&
+               a.system.desktop_file == b.system.desktop_file && a.system.hidden == b.system.hidden &&
+               same_program(a.app, b.app, translated) && same_program(a.system, b.system, translated);
+    }
+
+    static const StartupEntry *find_startup(const std::vector<StartupEntry> &entries, const std::string &id) {
+        for (const auto &entry : entries) if (entry.app.id == id) return &entry;
+        return nullptr;
+    }
+
     void sync_configs(int first, int last) {
         if (first == HostFile) {
             hostname_box_->set_text(config_base_[HostFile].displayed(Host));
@@ -2388,6 +2421,7 @@ private:
             XdgRegistry::Versions versions;
             std::vector<XdgRegistry::AutostartEntry> startup;
             std::map<std::string, bool> startup_drafts;
+            StartupChoices startup_choices;
             std::string visible_mime;
             bool startup_visible;
         };
@@ -2412,17 +2446,56 @@ private:
         std::vector<std::pair<std::string, file_version_t>> profiles;
         std::vector<ConfigChange> config_changes_;
         std::vector<std::function<bool()>> undo_;
-        bool save_startup() {
-            for (const auto &entry : draft.startup) {
+        std::optional<StartupConflict> startup_conflict;
+        bool conflict_startup(const std::string &id) {
+            startup_conflict = StartupConflict{id, draft.startup_drafts.at(id), std::nullopt};
+            save_error_ = tr("Startup ") + id + tr(" changed elsewhere.");
+            return false;
+        }
+
+        enum class StartupPass { Check, Write, Verify };
+        bool save_startup(StartupPass pass) {
+            if (draft.startup_drafts.empty()) return true;
+            // The UI may have exported a new LANG between the two verification
+            // passes. XDG resolves localized names again on every scan.
+            bool translated = phase == Phase::Committing && draft.session &&
+                              (session_difference(&draft.saved_region_, &merged_region_) & SESSION_LANG);
+            auto entries = XdgRegistry::autostart_entries();
+            for (const auto &[id, local] : draft.startup_drafts) {
                 if (cancelled) return false;
-                auto choice = draft.startup_drafts.find(entry.app.id);
-                if (choice == draft.startup_drafts.end()) continue;
+                auto current = find_startup(entries, id);
+                auto base = find_startup(draft.startup, id);
+                auto reviewed = draft.startup_choices.find(id);
+                if (reviewed != draft.startup_choices.end()) {
+                    const auto &choice = reviewed->second;
+                    base = choice.external ? &*choice.external : nullptr;
+                    if (choice.local != local) return conflict_startup(id);
+                    if (!choice.keep) {
+                        if (bool(base) != bool(current) || (base && !same_startup(*base, *current, translated)))
+                            return conflict_startup(id);
+                        continue;
+                    }
+                }
+                if (!base || !current || !current->editable) return conflict_startup(id);
+                // Two windows may already agree. Adding/removing a mask changes
+                // the source path, so compare the program that would actually run.
+                if (current->active() == local) {
+                    if (!same_program(startup_program(*base), startup_program(*current), translated))
+                        return conflict_startup(id);
+                    continue;
+                }
+                if (pass == StartupPass::Verify || !same_startup(*base, *current))
+                    return conflict_startup(id);
+                if (pass == StartupPass::Check) continue;
+
+                // Use the reviewed version, not the scan's newer opaque file
+                // tokens: even changes invisible in XdgApp must pass the CAS.
                 std::function<bool()> undo;
-                int error = XdgRegistry::update_autostart(entry, choice->second, undo);
+                int error = XdgRegistry::update_autostart(*base, local, undo);
                 if (undo) undo_.push_back(std::move(undo));
                 if (error) {
-                    save_error_ = error == EAGAIN ? tr("Startup changed. Reload Startup Apps: ") + entry.app.id
-                                                 : tr("Startup ") + entry.app.id + ": " + tr(strerror(error));
+                    if (error == EAGAIN) return conflict_startup(id);
+                    save_error_ = tr("Startup ") + id + ": " + tr(strerror(error));
                     return false;
                 }
             }
@@ -2637,6 +2710,7 @@ private:
         }
 
         bool verify() {
+            if (!save_startup(StartupPass::Verify)) return false;
             for (const auto &change : config_changes_) {
                 if (!change.before.matches(change.before.published)) {
                     save_error_ = change.before.path + tr(" changed during save.");
@@ -2659,6 +2733,7 @@ private:
         }
 
         bool prepare() {
+            if (!save_startup(StartupPass::Check)) return false;
             if (draft.wallpaper && !draft.wallpaper->matches()) {
                 save_error_ = tr("Wallpaper changed. Select it again.");
                 return false;
@@ -2686,7 +2761,7 @@ private:
 
         bool publish() {
             if (cancelled || !prepare_session() || cancelled || !save_system_configs(save_error_) ||
-                cancelled || !save_apps() || !save_startup()) return false;
+                cancelled || !save_apps() || !save_startup(StartupPass::Write)) return false;
             if (cancelled || (draft.terminal && !save_ui_profile(true))) return false;
             if (cancelled || (draft.appearance && !save_ui_profile(false))) return false;
             if (draft.appearance) {
@@ -2741,6 +2816,11 @@ private:
             system_lock_.release();
             session_lock_.release();
             journal.release();
+            // Never present a transient definition from our own rolled-back write.
+            if (restored && startup_conflict) {
+                auto entries = XdgRegistry::autostart_entries();
+                if (auto current = find_startup(entries, startup_conflict->id)) startup_conflict->external = *current;
+            }
             if (committed && draft.startup_visible) startup = XdgRegistry::autostart_entries();
             if (committed && !draft.visible_mime.empty()) apps.emplace(draft.visible_mime);
             phase = Phase::Done;
@@ -2764,6 +2844,34 @@ private:
         }
 
     };
+
+    void resolve_startup(const StartupConflict &conflict, bool close_after) {
+        const auto &current = conflict.external;
+        auto decide = [this, conflict, close_after](bool keep) {
+            startup_choices_[conflict.id] = {conflict.id, conflict.local, conflict.external, keep};
+            continue_apply(close_after);
+        };
+        auto state = [](bool active) { return active ? tr("On") : tr("Off"); };
+        std::string definition = tr("Startup entry removed");
+        std::string external = tr("(missing)");
+        if (current) {
+            const auto &app = startup_program(*current);
+            definition = app.exec.empty() ? current->app.desktop_file : app.exec;
+            if (app.terminal) definition = tr("Terminal") + ": " + definition;
+            if (!app.path.empty()) definition += "  •  " + app.path;
+            external = current->editable ? state(current->active()) :
+                current->active() ? tr("On") + tr(" (read only)") : tr("Unavailable");
+        }
+        auto title = tr("Conflict: ") + conflict.id;
+        if (current && !startup_program(*current).name.empty()) title += "  •  " + startup_program(*current).name;
+        auto message = definition + "\n" + tr("Local: ") + state(conflict.local) + tr("  •  Current: ") + external;
+        auto accept = [decide] { decide(false); };
+        if (!current || !current->editable)
+            mode_dialog_->present(title, message, tr("Use external"), accept);
+        else
+            mode_dialog_->present(title, message, tr("Keep mine"), [decide] { decide(true); },
+                                  tr("Use external"), accept);
+    }
 
     void resolve_config(bool close_after) {
         auto conflict = *config_conflict_;
@@ -2960,6 +3068,7 @@ private:
                                   tr("Review"), [this] { update(); });
         } else if (session_conflicts_) resolve_session(close_after);
         else if (config_conflict_) resolve_config(close_after);
+        else if (tx.startup_conflict) resolve_startup(*tx.startup_conflict, close_after);
         else if (terminal_merge_.conflicted()) resolve_terminal(close_after);
         else if (!appearance_merge_.conflict.field.empty()) resolve_appearance(close_after);
         else if (!tx.app_conflict_.empty()) {
@@ -3003,6 +3112,7 @@ private:
         }
         app_drafts_.clear();
         startup_drafts_.clear();
+        startup_choices_.clear();
         if (tx.draft.startup_visible) refresh_startup(true, &tx.startup);
         if (tx.apps) show_apps(std::move(*tx.apps));
         saving_ = false;
@@ -3019,6 +3129,7 @@ private:
         if (saving_ || pending_mode_ || mode_dialog_->is_visible()) return;
         session_choices_ = {};
         config_choices_.clear();
+        startup_choices_.clear();
         config_conflict_.reset();
         terminal_merge_ = {};
         appearance_merge_ = {};
@@ -3043,7 +3154,7 @@ private:
         Transaction::Draft draft{++generation_, mode_key_, config_base_, {}, config_choices_,
             sys_dirty_, login_dirty_, region_dirty_ || display_input_changed(), terminal_dirty(), dirty_,
             saved_region_, pending_region_, terminal_.draft(), saved_terminal_, appearance_draft(), saved_app_,
-            {}, app_drafts_, app_base_, startup_entries_, startup_drafts_,
+            {}, app_drafts_, app_base_, startup_entries_, startup_drafts_, startup_choices_,
             active_tab_ == apps_tab_ ? selected_mime() : std::string{}, active_tab_ == startup_tab_};
         if (wallpaper_edited_) draft.wallpaper = wall_preview_->source();
         draft.fields[HostFile] = {{Host, hostname_box_->text()}};
