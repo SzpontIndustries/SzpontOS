@@ -33,6 +33,7 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -89,7 +90,8 @@ bool read_file_lines(const std::string &path, std::vector<std::string> &lines) {
     return fclose(f) == 0 && ok;
 }
 
-bool replace_text(const std::string &path, const std::string &content, mode_t mode) {
+bool replace_text(const std::string &path, const std::string &content, mode_t mode,
+                  const file_version_t &expected, file_version_t &published) {
     std::string temp = path + ".XXXXXX";
     int fd = mkstemp(temp.data());
     if (fd < 0) return false;
@@ -101,23 +103,36 @@ bool replace_text(const std::string &path, const std::string &content, mode_t mo
         done += n;
     }
     bool ok = done == content.size() && !fchmod(fd, mode) && !fsync(fd);
-    ok = !close(fd) && ok && !rename(temp.c_str(), path.c_str());
-    if (!ok) unlink(temp.c_str());
-    return ok;
+    file_version_t staged{};
+    bool known = !fversion(fd, &staged);
+    if (close(fd) || !known || !ok ||
+        szpont_publish_file(temp.c_str(), path.c_str(), expected.filesystem ? 0 : RENAME_NOREPLACE,
+                            &staged, expected.filesystem ? &expected : nullptr)) {
+        if (known) szpont_publish_file(temp.c_str(), nullptr, 0, &staged, nullptr);
+        return false;
+    }
+    published = staged;
+    return true;
 }
 
 // All participating writers publish by rename. Never undo a newer replacement
 // from another settings window while waiting for the display confirmation.
 struct FileSnapshot {
     std::string path, data;
-    struct stat original{}, published{};
-    bool existed{};
+    struct stat original{};
+    file_version_t base{}, published{};
+
+    bool matches(const file_version_t &expected) const {
+        file_version_t now{};
+        if (szpont_lversion(path.c_str(), &now)) return !expected.filesystem && errno == ENOENT;
+        return session_same_object(&expected, &now) && expected.changes == now.changes;
+    }
 
     bool capture(const std::string &name) {
         path = name;
         int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) return errno == ENOENT;
-        bool ok = !fstat(fd, &original) && S_ISREG(original.st_mode) && original.st_size >= 0 &&
+        if (fd < 0) return errno == ENOENT && matches(base);
+        bool ok = !fversion(fd, &base) && !fstat(fd, &original) && S_ISREG(original.st_mode) && original.st_size >= 0 &&
                   original.st_size <= 4 * 1024 * 1024;
         if (ok) {
             data.resize(original.st_size);
@@ -129,15 +144,13 @@ struct FileSnapshot {
                 done += n;
             }
         }
-        existed = true;
-        return !close(fd) && ok;
+        return !close(fd) && ok && matches(base);
     }
 
     bool restore() const {
-        struct stat now{};
-        if (lstat(path.c_str(), &now) || now.st_dev != published.st_dev || now.st_ino != published.st_ino ||
-            now.st_size != published.st_size || now.st_mtime != published.st_mtime) return false;
-        return (existed ? replace_text(path, data, original.st_mode & 0777) : !unlink(path.c_str())) &&
+        file_version_t restored{};
+        return (base.filesystem ? replace_text(path, data, original.st_mode & 0777, published, restored)
+                                : !szpont_publish_file(path.c_str(), nullptr, 0, &published, nullptr)) &&
                sync_parent_directory(path);
     }
 };
@@ -147,6 +160,140 @@ std::string unquote(std::string s) {
     if (s.size() >= 2 && ((s.front() == '"' && s.back() == '"') || (s.front() == '\'' && s.back() == '\'')))
         return s.substr(1, s.size() - 2);
     return s;
+}
+
+enum ConfigFile { HostFile, ResolverFile, ServicesFile, LoginFile, FileCount };
+enum ConfigField { Host, Primary, Secondary, Network, Httpd, Sshd, Title, Username, AllowRoot, FieldCount };
+constexpr const char *config_paths[] = {"/etc/hostname", "/etc/resolv.conf", "/etc/rc.conf", "/etc/szpontlogin.conf"};
+constexpr const char *field_names[] = {"hostname", "Primary DNS", "Secondary DNS", "network_enable",
+                                       "httpd_enable", "sshd_enable", "title", "default_user", "allow_root"};
+constexpr const char *fallbacks[] = {"szpontos", "", "", "true", "true", "true", "Welcome to SzpontOS", "szpont", "true"};
+using FieldValue = std::optional<std::string>;
+struct ConfigBase {
+    bool readable{};
+    file_version_t version{};
+    std::array<FieldValue, FieldCount> values{};
+
+    std::string displayed(int key) const {
+        // Unknown boolean spellings display as off, but keep their raw value
+        // for conflict detection and never rewrite them on unrelated edits.
+        if ((key >= Network && key <= Sshd) || key == AllowRoot)
+            return !values[key] || *values[key] == "true" ? "true" : "false";
+        return values[key].value_or(fallbacks[key]);
+    }
+};
+
+// Offsets refer to the current file, never the copy used to populate the form.
+// Only the effective assignment and the first two resolver slots are editable.
+struct ConfigDocument : ConfigBase {
+    struct Span { size_t begin{}, end{}, directive{}; };
+    std::array<Span, FieldCount> spans{};
+    size_t login_insert{};
+    bool general_header{};
+
+    ConfigDocument(int file, const std::string &text, file_version_t id) {
+        version = id;
+        readable = text.find('\0') == std::string::npos;
+        if (!readable) return;
+        bool general = true;
+        int resolver = Primary;
+        login_insert = text.size();
+        for (size_t pos = 0, next; pos < text.size(); pos = next) {
+            size_t nl = text.find('\n', pos);
+            next = nl == std::string::npos ? text.size() : nl + 1;
+            auto line = text.substr(pos, nl - pos);
+            auto comment = line.find_first_of(file == ServicesFile || file == HostFile ? "#" : "#;");
+            // A literal punctuation mark in a greeter title is not a comment.
+            while (file == LoginFile && comment != std::string::npos && comment &&
+                   line[comment - 1] != ' ' && line[comment - 1] != '\t')
+                comment = line.find_first_of("#;", comment + 1);
+            if (comment != std::string::npos) line.resize(comment);
+            auto start = line.find_first_not_of(" \t\r");
+            if (start == std::string::npos) continue;
+            size_t begin = start, end = line.find_last_not_of(" \t\r") + 1;
+            int key = Host;
+            if (file == ResolverFile) {
+                auto space = line.find_first_of(" \t", start);
+                if (line.substr(start, space - start) != "nameserver" || space >= end) continue;
+                begin = line.find_first_not_of(" \t", space);
+                end = std::min(end, line.find_first_of(" \t", begin));
+                key = resolver++;
+            } else if (file == ServicesFile || file == LoginFile) {
+                if (file == LoginFile && line[start] == '[') {
+                    if (general) login_insert = pos;
+                    general = trim(line) == "[General]";
+                    if (general) { general_header = true; login_insert = text.size(); }
+                    continue;
+                }
+                auto eq = line.find('=');
+                if (!general || eq == std::string::npos) continue;
+                auto name = trim(line.substr(0, eq));
+                int last = file == ServicesFile ? Sshd : AllowRoot;
+                key = file == ServicesFile ? Network : Title;
+                while (key <= last && name != field_names[key]) ++key;
+                if (key > last) continue;
+                begin = std::min(end, line.find_first_not_of(" \t", eq + 1));
+            }
+            auto value = line.substr(begin, end - begin);
+            if ((key >= Network && key <= Sshd) || key == AllowRoot) {
+                value = lower_str(unquote(value));
+                if (value == "yes" || value == "1") value = "true";
+                if (value == "no" || value == "0") value = "false";
+            }
+            values[key] = value;
+            spans[key] = {pos + begin, pos + end, pos + start};
+            if (key == Host || key == Secondary) break;
+        }
+    }
+
+    std::string render(int file, const std::string &text, const std::map<int, std::string> &edits) const {
+        std::string out = text, added;
+        std::map<size_t, std::pair<size_t, std::string>> replacements;
+        for (const auto &[key, draft] : edits) {
+            auto value = file == ServicesFile ? std::string(draft == "true" ? "\"YES\"" : "\"NO\"") : draft;
+            if (values[key]) {
+                auto span = spans[key];
+                auto begin = file == ResolverFile && value.empty() ? span.directive : span.begin;
+                replacements[begin] = {span.end - begin, value};
+            } else if (file == HostFile) added += value + "\n";
+            else if (file == ResolverFile) added += "nameserver " + value + "\n";
+            else added += std::string(field_names[key]) + (file == LoginFile ? " = " : "=") + value + "\n";
+        }
+        if (!added.empty()) {
+            size_t at = file == LoginFile ? login_insert : out.size();
+            if (file == LoginFile && !general_header && at != out.size()) added = "[General]\n" + added;
+            if (at && out[at - 1] != '\n') added.insert(0, "\n");
+            out.insert(at, added);
+        }
+        for (auto it = replacements.rbegin(); it != replacements.rend(); ++it)
+            out.replace(it->first, it->second.first, it->second.second);
+        return out;
+    }
+};
+
+bool valid_config_field(int key, const std::string &value) {
+    if (std::any_of(value.begin(), value.end(), [](unsigned char c) { return c < 32 || c == 127; })) return false;
+    if (key == Primary || key == Secondary) {
+        struct in_addr address{};
+        return value.empty() || (value.size() <= 15 && inet_pton(AF_INET, value.c_str(), &address) == 1);
+    }
+    if (value.empty()) return false;
+    if (key == Title) return value.size() <= 192 && value.front() != '#' && value.front() != ';' &&
+        value.find(" #") == std::string::npos && value.find(" ;") == std::string::npos;
+    if (key == Username) return value.size() <= 32 && value.front() != '-' &&
+        value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") == std::string::npos;
+    if (key != Host) return value == "true" || value == "false";
+    if (value.size() > 253 || value.back() == '.') return false;
+    for (size_t pos = 0; pos < value.size();) {
+        auto dot = value.find('.', pos);
+        auto label = value.substr(pos, dot - pos);
+        if (label.empty() || label.size() > 63 || label.front() == '-' || label.back() == '-' ||
+            label.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-") != std::string::npos)
+            return false;
+        if (dot == std::string::npos) break;
+        pos = dot + 1;
+    }
+    return true;
 }
 
 std::string format_kb(size_t kb) {
@@ -204,17 +351,8 @@ struct SystemSnapshot {
     size_t mem_used_kb{0};
     uint32_t uptime_sec{0};
     std::string gpu_driver{"Framebuffer / Modesetting"};
-    std::string hostname{"szpontos-box"};
-    std::string dns1{"10.0.2.3"};
-    std::string dns2{"1.1.1.1"};
-    bool network_enable{true};
-    bool httpd_enable{true};
-    bool sshd_enable{true};
     bool httpd_running{false};
     bool sshd_running{false};
-    std::string login_title{"Welcome to SzpontOS"};
-    std::string login_default_user{"szpont"};
-    bool login_allow_root{true};
     std::vector<NetIfInfo> interfaces;
     std::vector<FsMountInfo> mounts;
 };
@@ -285,56 +423,6 @@ SystemSnapshot collect_snapshot() {
             snap.gpu_driver = std::string(name_buf) + " (DRM/KMS)";
         }
         close(drm_fd);
-    }
-
-    // Hostname
-    char hbuf[256]{};
-    if (gethostname(hbuf, sizeof(hbuf)) == 0 && hbuf[0]) snap.hostname = hbuf;
-    else if (read_file_lines("/etc/hostname", lines) && !lines.empty()) snap.hostname = trim(lines.front());
-
-    // DNS
-    if (read_file_lines("/etc/resolv.conf", lines)) {
-        std::vector<std::string> ns;
-        for (const auto &line : lines) {
-            auto t = trim(line);
-            if (t.rfind("nameserver", 0) == 0) {
-                auto val = trim(t.substr(10));
-                if (!val.empty()) ns.push_back(val);
-            }
-        }
-        if (ns.size() >= 1) snap.dns1 = ns[0];
-        if (ns.size() >= 2) snap.dns2 = ns[1];
-    }
-
-    // rc.conf services
-    if (read_file_lines("/etc/rc.conf", lines)) {
-        for (const auto &line : lines) {
-            auto t = trim(line);
-            if (t.empty() || t.front() == '#') continue;
-            auto eq = t.find('=');
-            if (eq == std::string::npos) continue;
-            auto k = trim(t.substr(0, eq));
-            auto v = lower_str(unquote(t.substr(eq + 1)));
-            bool yes = (v == "yes" || v == "true" || v == "1");
-            if (k == "network_enable") snap.network_enable = yes;
-            else if (k == "httpd_enable") snap.httpd_enable = yes;
-            else if (k == "sshd_enable") snap.sshd_enable = yes;
-        }
-    }
-
-    // szpontlogin.conf
-    if (read_file_lines("/etc/szpontlogin.conf", lines)) {
-        for (const auto &line : lines) {
-            auto t = trim(line);
-            if (t.empty() || t.front() == '#' || t.front() == '[') continue;
-            auto eq = t.find('=');
-            if (eq == std::string::npos) continue;
-            auto k = trim(t.substr(0, eq));
-            auto v = trim(t.substr(eq + 1));
-            if (k == "title" && !v.empty()) snap.login_title = v;
-            else if (k == "default_user" && !v.empty()) snap.login_default_user = v;
-            else if (k == "allow_root") snap.login_allow_root = (v == "true" || v == "1" || v == "yes");
-        }
     }
 
     // Running daemons via /proc
@@ -1578,17 +1666,14 @@ private:
         auto login_card = std::make_shared<SectionCard>("Display Manager (/etc/szpontlogin.conf)",
                                                         geteuid() == 0 ? "Sign-in screen policy (Administrator)"
                                                                        : "Read-only preview (root required to edit /etc)");
-        login_title_box_->set_text(snapshot_.login_title);
         login_title_box_->set_enabled(geteuid() == 0);
         login_title_box_->on_text_changed.connect([this](const std::string &) { login_dirty_ = true; mark_dirty(false); });
         login_card->add_row("Greeter Heading", "Title shown on the graphical login card", login_title_box_);
 
-        login_user_box_->set_text(snapshot_.login_default_user);
         login_user_box_->set_enabled(geteuid() == 0);
         login_user_box_->on_text_changed.connect([this](const std::string &) { login_dirty_ = true; mark_dirty(false); });
         login_card->add_row("Default Username", "Pre-selected user account on sign-in", login_user_box_);
 
-        login_root_switch_->set_checked(snapshot_.login_allow_root, false);
         login_root_switch_->set_enabled(geteuid() == 0);
         login_root_switch_->on_toggled.connect([this](bool) { login_dirty_ = true; mark_dirty(false); });
         login_card->add_row("Allow Root Sign-In", "Show root account in graphical greeter", login_root_switch_);
@@ -1618,36 +1703,30 @@ private:
         auto host_card = std::make_shared<SectionCard>("Hostname & DNS Resolvers",
                                                        is_root ? "System identity and /etc/resolv.conf"
                                                                : "Read-only preview (root required to edit /etc)");
-        hostname_box_->set_text(snapshot_.hostname);
         hostname_box_->set_enabled(is_root);
         hostname_box_->on_text_changed.connect([this](const std::string &) { sys_dirty_ = true; mark_dirty(false); });
         host_card->add_row("System Hostname", "/etc/hostname", hostname_box_);
 
-        dns1_box_->set_text(snapshot_.dns1);
         dns1_box_->set_enabled(is_root);
         dns1_box_->on_text_changed.connect([this](const std::string &) { sys_dirty_ = true; mark_dirty(false); });
         host_card->add_row("Primary DNS", "Preferred nameserver in /etc/resolv.conf", dns1_box_);
 
-        dns2_box_->set_text(snapshot_.dns2);
         dns2_box_->set_enabled(is_root);
         dns2_box_->on_text_changed.connect([this](const std::string &) { sys_dirty_ = true; mark_dirty(false); });
         host_card->add_row("Secondary DNS", "Fallback nameserver in /etc/resolv.conf", dns2_box_);
         page->add_card(host_card);
 
         auto svc_card = std::make_shared<SectionCard>("Boot Services (/etc/rc.conf)", "Manage daemons started at boot and inspect running state");
-        svc_net_switch_->set_checked(snapshot_.network_enable, false);
         svc_net_switch_->set_enabled(is_root);
         svc_net_switch_->on_toggled.connect([this](bool) { sys_dirty_ = true; mark_dirty(false); });
         svc_card->add_row("Network Initialization (network_enable)", "Bring up lo and eth0 during boot", svc_net_switch_);
 
-        svc_sshd_switch_->set_checked(snapshot_.sshd_enable, false);
         svc_sshd_switch_->set_enabled(is_root);
         svc_sshd_switch_->on_toggled.connect([this](bool) { sys_dirty_ = true; mark_dirty(false); });
         svc_card->add_row("OpenSSH Server (sshd_enable)",
                           std::string("Current state: ") + (snapshot_.sshd_running ? "Running" : "Stopped"),
                           svc_sshd_switch_);
 
-        svc_httpd_switch_->set_checked(snapshot_.httpd_enable, false);
         svc_httpd_switch_->set_enabled(is_root);
         svc_httpd_switch_->on_toggled.connect([this](bool) { sys_dirty_ = true; mark_dirty(false); });
         svc_card->add_row("HTTP Daemon (httpd_enable)",
@@ -1949,6 +2028,7 @@ private:
     }
 
     void sync_controls_from_state() {
+        reload_configs(HostFile, LoginFile);
         sync_region();
         sync_display_input();
         sync_appearance();
@@ -2098,19 +2178,10 @@ private:
             pending_region_.input = saved_region_.input;
             pending_region_.dpms_minutes = saved_region_.dpms_minutes;
             sync_display_input();
-            snapshot_ = collect_snapshot();
-            login_title_box_->set_text(snapshot_.login_title);
-            login_user_box_->set_text(snapshot_.login_default_user);
-            login_root_switch_->set_checked(snapshot_.login_allow_root, false);
+            if (!reload_configs(LoginFile, LoginFile)) return;
             login_dirty_ = false;
         } else if (active_tab_ == network_tab_) {
-            snapshot_ = collect_snapshot();
-            hostname_box_->set_text(snapshot_.hostname);
-            dns1_box_->set_text(snapshot_.dns1);
-            dns2_box_->set_text(snapshot_.dns2);
-            svc_net_switch_->set_checked(snapshot_.network_enable, false);
-            svc_sshd_switch_->set_checked(snapshot_.sshd_enable, false);
-            svc_httpd_switch_->set_checked(snapshot_.httpd_enable, false);
+            if (!reload_configs(HostFile, ServicesFile)) return;
             sys_dirty_ = false;
         } else {
             load_appearance(ThemeManager::instance().read_appearance());
@@ -2118,117 +2189,6 @@ private:
         }
         update(header_rect_);
         set_status("Changes reverted.");
-    }
-
-    bool remember_write(FileSnapshot before) {
-        if (lstat(before.path.c_str(), &before.published)) {
-            save_error_ = "Cannot verify " + before.path;
-            return false;
-        }
-        undo_.push_back([file = std::move(before)] { return file.restore(); });
-        return true;
-    }
-
-    bool write_file_text(const std::string &path, const std::string &content) {
-        FileSnapshot before;
-        if (!before.capture(path) || !replace_text(path, content, before.existed ? before.original.st_mode & 0777 : 0644))
-            return false;
-        return remember_write(std::move(before)) && sync_parent_directory(path);
-    }
-
-    bool save_system_configs(std::string &error) {
-        if (!sys_dirty_ && !login_dirty_) return true;
-        if (geteuid() != 0) {
-            error = "Root privileges required to update /etc system files.";
-            return false;
-        }
-        if (sys_dirty_ && !save_network(error)) return false;
-        return !login_dirty_ || save_login(error);
-    }
-
-    bool save_network(std::string &error) {
-        auto host = trim(hostname_box_->text());
-        char name[256]{};
-        if (host.empty() || gethostname(name, sizeof(name))) {
-            error = "Cannot determine hostname.";
-            return false;
-        }
-        if (host != name) {
-            // SzpontOS gethostname reads this file directly; sethostname would truncate it again.
-            if (!write_file_text("/etc/hostname", host + "\n")) {
-                error = "Failed to update /etc/hostname.";
-                return false;
-            }
-        }
-        std::string resolv = "# SzpontOS /etc/resolv.conf\n";
-        if (!trim(dns1_box_->text()).empty()) resolv += "nameserver " + trim(dns1_box_->text()) + "\n";
-        if (!trim(dns2_box_->text()).empty()) resolv += "nameserver " + trim(dns2_box_->text()) + "\n";
-        resolv += "timeout 2\nattempts 2\n";
-        if (!write_file_text("/etc/resolv.conf", resolv)) {
-            error = "Failed to update /etc/resolv.conf.";
-            return false;
-        }
-
-        // Update /etc/rc.conf keys cleanly while preserving unrelated lines
-        std::vector<std::string> rc_lines;
-        if (read_file_lines("/etc/rc.conf", rc_lines)) {
-            std::string rc_out;
-            bool seen_net = false, seen_httpd = false, seen_sshd = false;
-            for (const auto &line : rc_lines) {
-                auto t = trim(line);
-                if (t.rfind("network_enable=", 0) == 0) {
-                    rc_out += std::string("network_enable=\"") + (svc_net_switch_->is_checked() ? "YES" : "NO") + "\"\n";
-                    seen_net = true;
-                } else if (t.rfind("httpd_enable=", 0) == 0) {
-                    rc_out += std::string("httpd_enable=\"") + (svc_httpd_switch_->is_checked() ? "YES" : "NO") + "\"\n";
-                    seen_httpd = true;
-                } else if (t.rfind("sshd_enable=", 0) == 0) {
-                    rc_out += std::string("sshd_enable=\"") + (svc_sshd_switch_->is_checked() ? "YES" : "NO") + "\"\n";
-                    seen_sshd = true;
-                } else {
-                    rc_out += line;
-                    if (line.empty() || line.back() != '\n') rc_out += '\n';
-                }
-            }
-            if (!seen_net) rc_out += std::string("network_enable=\"") + (svc_net_switch_->is_checked() ? "YES" : "NO") + "\"\n";
-            if (!seen_httpd) rc_out += std::string("httpd_enable=\"") + (svc_httpd_switch_->is_checked() ? "YES" : "NO") + "\"\n";
-            if (!seen_sshd) rc_out += std::string("sshd_enable=\"") + (svc_sshd_switch_->is_checked() ? "YES" : "NO") + "\"\n";
-            if (!write_file_text("/etc/rc.conf", rc_out)) {
-                error = "Failed to update /etc/rc.conf.";
-                return false;
-            }
-        } else {
-            error = "Failed to read /etc/rc.conf.";
-            return false;
-        }
-        return true;
-    }
-
-    bool save_login(std::string &error) {
-        std::vector<std::string> login_lines;
-        if (read_file_lines("/etc/szpontlogin.conf", login_lines)) {
-            std::string out;
-            std::map<std::string, std::string> fields{
-                {"title", trim(login_title_box_->text())},
-                {"default_user", trim(login_user_box_->text())},
-                {"allow_root", login_root_switch_->is_checked() ? "true" : "false"}
-            };
-            for (const auto &line : login_lines) {
-                auto equals = line.find('=');
-                if (equals != std::string::npos && fields.count(trim(line.substr(0, equals)))) continue;
-                out += line;
-                if (line.empty() || line.back() != '\n') out += '\n';
-            }
-            for (const auto &[key, value] : fields) out += key + " = " + value + "\n";
-            if (!write_file_text("/etc/szpontlogin.conf", out)) {
-                error = "Failed to update /etc/szpontlogin.conf.";
-                return false;
-            }
-        } else {
-            error = "Failed to read /etc/szpontlogin.conf.";
-            return false;
-        }
-        return true;
     }
 
     // A batch may still be rejected by the WM after rename. Keep the lock
@@ -2240,7 +2200,170 @@ private:
             fd = -1;
         }
         ~ProfileLock() { release(); }
-    } session_lock_;
+    } session_lock_, system_lock_;
+
+    using ConfigState = std::array<ConfigBase, FileCount>;
+    ConfigState config_base_, config_pending_;
+    struct ConfigChange {
+        int file;
+        FileSnapshot before;
+        std::string content;
+    };
+    std::vector<ConfigChange> config_changes_;
+    struct ConfigConflict {
+        int key;
+        std::string local;
+        FieldValue external;
+        bool keep{};
+    };
+    std::optional<ConfigConflict> config_conflict_;
+    std::map<int, ConfigConflict> config_choices_;
+
+    void sync_configs(int first, int last) {
+        if (first == HostFile) {
+            hostname_box_->set_text(config_base_[HostFile].displayed(Host));
+            dns1_box_->set_text(config_base_[ResolverFile].displayed(Primary));
+            dns2_box_->set_text(config_base_[ResolverFile].displayed(Secondary));
+            const auto &services = config_base_[ServicesFile];
+            svc_net_switch_->set_checked(services.displayed(Network) == "true", false);
+            svc_httpd_switch_->set_checked(services.displayed(Httpd) == "true", false);
+            svc_sshd_switch_->set_checked(services.displayed(Sshd) == "true", false);
+        }
+        if (last == LoginFile) {
+            const auto &login = config_base_[LoginFile];
+            login_title_box_->set_text(login.displayed(Title));
+            login_user_box_->set_text(login.displayed(Username));
+            login_root_switch_->set_checked(login.displayed(AllowRoot) == "true", false);
+        }
+    }
+
+    bool reload_configs(int first, int last) {
+        auto loaded = config_base_;
+        std::string failed;
+        for (int file = first; file <= last; ++file) {
+            FileSnapshot snap;
+            loaded[file] = {};
+            if (snap.capture(config_paths[file])) loaded[file] = ConfigDocument(file, snap.data, snap.base);
+            if (!loaded[file].readable) failed = config_paths[file];
+        }
+        if (!failed.empty()) {
+            set_status("Cannot load " + failed + ". Retry Revert.", true);
+            if (sys_dirty_ || login_dirty_) return false;
+        }
+        config_base_ = std::move(loaded);
+        sync_configs(first, last);
+        return failed.empty();
+    }
+
+    bool merge_config(int file, std::map<int, std::string> draft, std::string &error) {
+        const auto &base = config_base_[file];
+        for (auto it = draft.begin(); it != draft.end();) {
+            auto &[key, value] = *it;
+            if (value == base.displayed(key)) { it = draft.erase(it); continue; }
+            if (value.find_first_of("\r\n") != std::string::npos || !valid_config_field(key, trim(value))) {
+                error = std::string("Invalid ") + field_names[key] + ".";
+                return false;
+            }
+            value = trim(value);
+            if (value == base.displayed(key)) it = draft.erase(it);
+            else ++it;
+        }
+        FileSnapshot current;
+        if (!base.readable || !current.capture(config_paths[file])) {
+            if (draft.empty()) return true;
+            error = std::string("Cannot verify ") + config_paths[file] + ". Reload with Revert.";
+            return false;
+        }
+        ConfigDocument disk(file, current.data, current.base);
+        if (!disk.readable) {
+            if (draft.empty()) return true;
+            error = "Invalid content in " + current.path;
+            return false;
+        }
+        bool unchanged = session_same_object(&base.version, &disk.version) && base.version.changes == disk.version.changes;
+        std::map<int, std::string> edits;
+        for (const auto &[key, local] : draft) {
+            const auto &external = disk.values[key];
+            if (external == local || (!external && local.empty())) continue;
+            if (!unchanged && external != base.values[key]) {
+                auto choice = config_choices_.find(key);
+                if (choice == config_choices_.end() || choice->second.external != external || choice->second.local != local) {
+                    config_conflict_ = ConfigConflict{key, local, external};
+                    error = std::string(field_names[key]) + " changed elsewhere.";
+                    return false;
+                }
+                if (!choice->second.keep) continue;
+            }
+            edits[key] = local;
+        }
+        config_pending_[file] = disk;
+        if (edits.empty()) return true;
+        auto content = disk.render(file, current.data, edits);
+        if (content.size() > 4 * 1024 * 1024) { error = current.path + " is too large."; return false; }
+        config_pending_[file] = ConfigDocument(file, content, {});
+        config_changes_.push_back({file, std::move(current), std::move(content)});
+        return true;
+    }
+
+    bool save_network(std::string &error) {
+        return merge_config(HostFile, {{Host, hostname_box_->text()}}, error) &&
+               merge_config(ResolverFile, {{Primary, dns1_box_->text()}, {Secondary, dns2_box_->text()}}, error) &&
+               merge_config(ServicesFile, {{Network, svc_net_switch_->is_checked() ? "true" : "false"},
+                                           {Httpd, svc_httpd_switch_->is_checked() ? "true" : "false"},
+                                           {Sshd, svc_sshd_switch_->is_checked() ? "true" : "false"}}, error);
+    }
+
+    bool save_login(std::string &error) {
+        return merge_config(LoginFile, {{Title, login_title_box_->text()}, {Username, login_user_box_->text()},
+                                        {AllowRoot, login_root_switch_->is_checked() ? "true" : "false"}}, error);
+    }
+
+    bool save_system_configs(std::string &error, bool preview = false) {
+        config_conflict_.reset();
+        config_changes_.clear();
+        config_pending_ = config_base_;
+        if (!sys_dirty_ && !login_dirty_) return true;
+        if (geteuid() != 0) { error = "Root privileges required to update /etc system files."; return false; }
+        if (!preview) {
+            system_lock_.fd = open("/etc", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (system_lock_.fd < 0 || flock(system_lock_.fd, LOCK_EX | LOCK_NB)) {
+                error = "Cannot lock /etc. Retry Apply.";
+                return false;
+            }
+        }
+        bool ready = (!sys_dirty_ || save_network(error)) && (!login_dirty_ || save_login(error));
+        if (!ready || preview) {
+            config_changes_.clear();
+            return ready;
+        }
+        for (auto &change : config_changes_) {
+            auto &file = change.before;
+            if (!replace_text(file.path, change.content, file.base.filesystem ? file.original.st_mode & 0777 : 0644,
+                              file.base, file.published)) {
+                error = "Cannot publish " + file.path + ". Retry Apply.";
+                return false;
+            }
+            config_pending_[change.file].version = file.published;
+            // The rename already took effect even if the directory sync fails.
+            undo_.push_back([&file] { return file.restore(); });
+            if (fsync(system_lock_.fd)) { error = "Cannot sync " + file.path; return false; }
+        }
+        return true;
+    }
+
+    void resolve_config(bool close_after) {
+        auto conflict = *config_conflict_;
+        config_conflict_.reset();
+        auto decide = [this, conflict, close_after](bool keep) mutable {
+            conflict.keep = keep;
+            config_choices_[conflict.key] = conflict;
+            continue_apply(close_after);
+        };
+        mode_dialog_->present(std::string("Conflict: ") + field_names[conflict.key],
+            "Local: " + (conflict.local.empty() ? "(remove)" : conflict.local) +
+            "\nExternal: " + conflict.external.value_or("(missing)"),
+            "Keep mine", [decide]() mutable { decide(true); }, "Use external", [decide]() mutable { decide(false); });
+    }
     session_update_t session_update_{};
 
     bool prepare_session() {
@@ -2371,7 +2494,7 @@ private:
     bool save_ui_profile(bool terminal) {
         FileSnapshot before;
         auto capture = [&](const std::string &path, int staged) {
-            return before.capture(path) && !fstat(staged, &before.published) &&
+            return before.capture(path) && !fversion(staged, &before.published) &&
                    (terminal || !wallpaper_edited_ || wall_preview_->valid());
         };
         auto result = terminal
@@ -2423,6 +2546,8 @@ private:
         bool restored = true;
         for (auto it = undo_.rbegin(); it != undo_.rend(); ++it) restored = (*it)() && restored;
         undo_.clear();
+        config_changes_.clear();
+        system_lock_.release();
         session_lock_.release();
         ThemeManager::instance().refresh_profile(true);
         TerminalProfiles::instance().refresh();
@@ -2430,6 +2555,7 @@ private:
         saving_ = close_after_save_ = false;
         set_status(restored ? save_error_ : save_error_ + " Rollback incomplete.", true);
         if (session_conflicts_) resolve_session(close_after);
+        else if (restored && config_conflict_) resolve_config(close_after);
         else if (restored && terminal_merge_.conflicted()) resolve_terminal(close_after);
         else if (restored && !appearance_merge_.conflict.field.empty()) resolve_appearance(close_after);
         else if (!app_conflict_.empty()) {
@@ -2451,12 +2577,21 @@ private:
     }
 
     void finish_save() {
+        for (const auto &change : config_changes_) {
+            if (!change.before.matches(change.before.published)) {
+                save_error_ = change.before.path + " changed during save.";
+                rollback_save();
+                return;
+            }
+        }
         if (session_lock_.fd >= 0 && !session_matches(&session_update_, &session_update_.published)) {
             save_error_ = "Session profile changed during save.";
             rollback_save();
             return;
         }
         undo_.clear();
+        config_changes_.clear();
+        system_lock_.release();
         session_lock_.release();
         bool regional = region_dirty_;
         if (regional || display_input_changed()) {
@@ -2470,7 +2605,11 @@ private:
             sync_appearance();
         }
         if (terminal_dirty()) reload_terminal();
-        sys_dirty_ = login_dirty_ = false;
+        if (sys_dirty_ || login_dirty_) {
+            config_base_ = std::move(config_pending_);
+            sync_configs(HostFile, LoginFile);
+            sys_dirty_ = login_dirty_ = false;
+        }
         app_drafts_.clear();
         startup_drafts_.clear();
         if (active_tab_ == startup_tab_) refresh_startup(true);
@@ -2487,6 +2626,8 @@ private:
     void apply_all(bool close_after = false) {
         if (saving_ || pending_mode_ || mode_dialog_->is_visible()) return;
         session_choices_ = {};
+        config_choices_.clear();
+        config_conflict_.reset();
         terminal_merge_ = {};
         appearance_merge_ = {};
         continue_apply(close_after);
@@ -2519,6 +2660,11 @@ private:
                 return;
             }
             session_lock_.release();
+            if (!save_system_configs(save_error_, true)) {
+                set_status(save_error_, true);
+                if (config_conflict_) resolve_config(close_after);
+                return;
+            }
         }
         close_after_save_ = close_after;
         if (!mode_key_.empty()) start_preview(true);
