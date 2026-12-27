@@ -257,6 +257,20 @@ struct ChangeFragment {
     std::optional<char> ending; // independent separator edit; zero means EOF
 };
 
+// Native diff counts LF records (a bare CR is data). Keep byte ranges in
+// the expanded UTF-8 snapshot, independent of TextArea's logical lines.
+struct UnifiedPatch {
+    struct Hunk {
+        size_t begin{}, end{}, line{};
+        std::string replacement;
+    };
+    std::string target;
+    std::vector<Hunk> hunks;
+
+    bool parse(FileJob &job);
+    bool apply(FileJob &job, bool preview = false) const;
+};
+
 struct RecentEntry {
     std::string path;
     file_version_t version{}, parent{};
@@ -379,6 +393,7 @@ struct FileJob {
     std::unique_ptr<Document> previewed;
     std::unique_ptr<Document> reviewed;
     std::vector<ChangeFragment> fragments;
+    std::optional<UnifiedPatch> patch;
     std::string overwrite_blocked;
     Inspection inspection;
     StoreResult result{StoreResult::Rejected};

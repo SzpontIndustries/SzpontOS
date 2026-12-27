@@ -842,7 +842,7 @@ private:
 class Editor final : public Widget {
     friend class EditorTabs;
     enum class Transition { Idle, Close, Window, Batch };
-    enum class PickerMode { Open, Save, Copy, Compare, Locate };
+    enum class PickerMode { Open, Save, Copy, Compare, Patch, Locate };
     struct PendingTransition {
         Transition action{Transition::Idle};
         unsigned long revision{0};
@@ -1005,7 +1005,7 @@ public:
                 if (i < 0 || size_t(i) >= recents_->sources.size()) return;
                 auto id = recents_->sources[i];
                 hide_recent();
-                if (!id) return choose_file(PickerMode::Compare);
+                if (!id) return choose_file(i == 0 ? PickerMode::Compare : PickerMode::Patch);
                 return compare_document(id);
             }
             if (i < 0 || size_t(i) >= recents_->items.size()) return;
@@ -2322,11 +2322,12 @@ private:
         return other && other != this && other->revision_ == job.source_revision && other->document_ == job.source_base;
     }
 
-    void compare_document(unsigned long id, const FilePicker::OpenFile *file = nullptr) {
+    void compare_document(unsigned long id, const FilePicker::OpenFile *file = nullptr, bool patch = false) {
         if (saving_ || closing_ || modal() || window_.editor != this) return;
         ++generation_;
         go_error_.clear();
         auto job = request(Operation::CompareDocument);
+        if (patch) job->patch.emplace();
         if (file) job->picked = *file;
         else {
             auto *other = tabs_.source(id);
@@ -2341,7 +2342,7 @@ private:
             job->path = other->document_->path.empty() ? "Untitled " + std::to_string(id) : other->document_->path;
         }
         job->buffer = buffer_;
-        status("Comparing documents…");
+        status(patch ? "Checking unified diff…" : "Comparing documents…");
         io_.submit(std::move(job));
     }
 
@@ -2448,6 +2449,7 @@ private:
         ++generation_;
         const bool copy = mode == PickerMode::Copy, save = mode == PickerMode::Save || copy;
         const char *caption = mode == PickerMode::Locate ? "Locate moved document" :
+                              mode == PickerMode::Patch ? "Review unified diff" :
                               mode == PickerMode::Compare ? "Compare with one document" :
                                copy && document_->preview ? "Export text range" :
                               copy ? "Save Copy As" : save ? "Save Document" : "Open Document";
@@ -2466,7 +2468,7 @@ private:
                     status("Checking moved document…");
                     return io_.submit(std::move(job));
                 }
-                compare_document(0, &files.front());
+                compare_document(0, &files.front(), mode == PickerMode::Patch);
             });
         } else {
             picker_->on_save().connect([this, after, copy, range, revision = revision_, generation = generation_](const FilePicker::SaveTarget &selected) {
@@ -3673,8 +3675,9 @@ void EditorTabs::choose_source(Editor &target) {
     if (blocked() || target.saving_ || window_.editor != &target) return;
     ++target.generation_;
     auto &panel = *target.recents_;
-    panel.sources = {0};
-    std::vector<ListEntry> rows{{"Choose a file…", "Read an independent snapshot", ":file"}};
+    panel.sources = {0, 0};
+    std::vector<ListEntry> rows{{"Choose a file…", "Read an independent snapshot", ":file"},
+                                {"Review patch…", "Apply selected unified diff hunks to this tab", ":file"}};
     for (const auto &tab : tabs_) {
         if (tab.get() == &target || tab->closing_ || tab->document_->preview) continue;
         auto path = tab->document_->path;

@@ -11,6 +11,7 @@
 #include <SzpontUI/Core/Utf8.hpp>
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -3659,6 +3660,167 @@ void page_job(FileJob &job) {
 }
 } // namespace
 
+namespace {
+bool consume(std::string_view &input, std::string_view prefix) {
+    if (input.substr(0, prefix.size()) != prefix) return false;
+    input.remove_prefix(prefix.size());
+    return true;
+}
+
+bool patch_range(std::string_view &header, size_t &start, size_t &count) {
+    auto number = [&](size_t &value) {
+        auto result = std::from_chars(header.data(), header.data() + header.size(), value);
+        if (result.ec != std::errc{} || value > 65536) return false;
+        header.remove_prefix(result.ptr - header.data());
+        return true;
+    };
+    count = 1;
+    if (!number(start) || (consume(header, ",") && !number(count))) return false;
+    if (count && !start) return false;
+    if (count) --start; // Empty ranges already name the gap after N lines.
+    return count <= 65536 - start;
+}
+
+bool patch_row(ChangeFragment &fragment, char op, std::string_view data, size_t &rows) {
+    const bool newline = data.back() == '\n';
+    if (newline) data.remove_suffix(1);
+    const bool crlf = newline && !data.empty() && data.back() == '\r';
+    if (crlf) data.remove_suffix(1);
+    do {
+        if (++rows > 32768) return false;
+        std::string row{op, ' '};
+        for (int col = 0; col < 40 && !data.empty(); ++col) {
+            unsigned char c = data.front();
+            auto next = SzpontUI::Utf8::next(data, 0);
+            if (c < 32) row += SzpontUI::Utf8::encode(0x2400 + c);
+            else row.append(data.substr(0, next));
+            data.remove_prefix(next);
+        }
+        if (data.empty()) row += !newline ? "  [EOF]" : crlf ? "  [CRLF]" : "  [LF]";
+        else row += " ↪";
+        fragment.rows.push_back(std::move(row));
+    } while (!data.empty());
+    return true;
+}
+} // namespace
+
+bool UnifiedPatch::parse(FileJob &job) {
+    // Re-expand separators after decoding. The native diff emits the UTF-8
+    // BOM as part of the first record, and always uses LF for its own syntax.
+    auto expand = [&](const Buffer &buffer, std::string &out, bool keep_bom) {
+        if (buffer.encoding == Encoding::Utf8 || (keep_bom && buffer.encoding == Encoding::Utf8Bom))
+            return buffer.serialize(out, job.error);
+        Buffer unicode = buffer;
+        unicode.encoding = Encoding::Utf8;
+        return unicode.serialize(out, job.error);
+    };
+    std::string bytes;
+    if (!expand(job.buffer, target, true) || !expand(job.document.baseline, bytes, false)) return false;
+    std::string_view input(bytes);
+    auto record = [&](std::string_view &line) {
+        auto end = input.find('\n');
+        if (end == input.npos) return false;
+        line = input.substr(0, end);
+        input.remove_prefix(end + 1);
+        return true;
+    };
+    // Names are opaque labels. Only the picker snapshot is ever opened.
+    std::string_view header;
+    for (auto prefix : {"--- ", "+++ "})
+        if (!record(header) || !consume(header, prefix) || header.empty()) return false;
+
+    size_t old = 0, updated = 0, offset = 0, logical = 1, rows = 0;
+    bool new_eof = false;
+    auto advance = [&](size_t end) {
+        while (offset < end) {
+            char c = target[offset++];
+            if (c == '\n' || (c == '\r' && (offset == end || target[offset] != '\n'))) ++logical;
+        }
+    };
+    while (!input.empty()) {
+        size_t a, b, removed, added;
+        if (new_eof || hunks.size() >= 2048 || !record(header) || !consume(header, "@@ -") ||
+            !patch_range(header, a, removed) || !consume(header, " +") ||
+            !patch_range(header, b, added) || header != " @@" || a < old || b < updated ||
+            a - old != b - updated || (!hunks.empty() && a == old)) return false;
+        for (; old < a; ++old) {
+            auto end = target.find('\n', offset);
+            if (end == target.npos) return false;
+            advance(end + 1);
+        }
+        updated = b;
+        auto &hunk = hunks.emplace_back();
+        hunk.begin = offset;
+        hunk.line = logical;
+        auto &fragment = job.fragments.emplace_back();
+        fragment.title = "Patch at line " + std::to_string(logical);
+        bool changed = false, inserting = false;
+        while (old < a + removed || updated < b + added) {
+            std::string_view line;
+            if (!record(line) || line.empty()) return false;
+            char op = line.front();
+            if (op != ' ' && op != '-' && op != '+') return false;
+            if (op == '-' && inserting) return false;
+            inserting = op == '+';
+            changed |= op != ' ';
+            // Include the physical LF after the payload unless diff added it
+            // solely to separate an unterminated record from its marker.
+            bool eof = consume(input, "\\ No newline at end of file\n");
+            std::string_view data(line.data() + 1, eof ? line.size() - 1 : line.size());
+            if (data.empty()) return false;
+            if (op != '+') {
+                if (++old > a + removed) return false;
+                if (target.compare(offset, data.size(), data) || (eof && offset + data.size() != target.size())) {
+                    job.error = "Patch context mismatch at line " + std::to_string(logical) + ". Buffer kept.";
+                    return false;
+                }
+                advance(offset + data.size());
+            }
+            if (op != '-') {
+                if (new_eof || ++updated > b + added) return false;
+                hunk.replacement.append(data);
+                new_eof = eof;
+            }
+            if (!patch_row(fragment, op, data, rows)) return false;
+        }
+        hunk.end = offset;
+        if (!changed || (new_eof && offset != target.size()) ||
+            !target.compare(hunk.begin, offset - hunk.begin, hunk.replacement)) return false;
+    }
+    return !hunks.empty() && apply(job, true);
+}
+
+bool UnifiedPatch::apply(FileJob &job, bool preview) const {
+    if (hunks.size() != job.fragments.size()) return false;
+    size_t cursor = 0, first = 0;
+    std::string result;
+    for (size_t i = 0; i < hunks.size(); ++i) {
+        if (!preview && !job.fragments[i].selected) continue;
+        auto &h = hunks[i];
+        if (!first) first = h.line;
+        result.append(target, cursor, h.begin - cursor);
+        result += h.replacement;
+        cursor = h.end;
+    }
+    result.append(target, cursor);
+    if (!first || result == target) return false;
+    std::string_view content(result);
+    if (job.buffer.encoding == Encoding::Utf8Bom && !consume(content, "\xef\xbb\xbf")) {
+        job.error = "Patch would remove the document BOM.";
+        return false;
+    }
+    auto out = normalize_lines(content, job.buffer.encoding);
+    out.preferred = job.buffer.preferred;
+    out.converted = job.buffer.converted;
+    std::string encoded;
+    if (!out.serialize(encoded, job.error)) return false;
+    if (!preview) {
+        job.start_line = first;
+        job.buffer = std::move(out);
+    }
+    return true;
+}
+
 void FileJob::run() {
     if (discard_profile) {
         if (session) return session->stop_tracking();
@@ -3714,7 +3876,7 @@ void FileJob::run() {
         if (!RecoveryStore::versions(*this)) failed_profile("Versions");
         break;
     case Operation::ApplyDocument:
-        if (!transfer(*this) && error.empty()) error = "Cannot apply the selected changes.";
+        if (!(patch ? patch->apply(*this) : transfer(*this)) && error.empty()) error = "Cannot apply the selected changes.";
         break;
     case Operation::LoadPreferences:
     case Operation::SavePreferences:
@@ -3830,8 +3992,10 @@ void FileJob::run() {
         if (previewed && !error.empty()) break;
         previewed.reset();
         if (error.empty() && op == Operation::CompareDocument) {
-            if (!compare_text(*this)) error = "Comparison exceeds line or complexity limits.";
-            else if (document.inspect().change != DiskChange::Unchanged)
+            if (patch) {
+                if (!patch->parse(*this) && error.empty()) error = "Invalid, mismatched or oversized unified diff.";
+            } else if (!compare_text(*this)) error = "Comparison exceeds line or complexity limits.";
+            if (error.empty() && document.inspect().change != DiskChange::Unchanged)
                 error = "File changed during comparison. Select it again.";
         }
         if (error.empty() && op == Operation::Compare) {
