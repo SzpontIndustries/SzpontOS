@@ -22,7 +22,7 @@ all: $(TARGET_BIN) $(SYMLINK_BIN)
 $(BUILD_OBJ_DIR):
 	@mkdir -p $@
 
-$(BUILD_OBJ_DIR)/%.o: %.cpp Makefile | $(SYSROOT_STAMP) $(BUILD_OBJ_DIR)
+$(BUILD_OBJ_DIR)/%.o: %.cpp SystemMonitorWindow.hpp Makefile | $(SYSROOT_STAMP) $(BUILD_OBJ_DIR)
 	@mkdir -p $(BUILD_OBJ_DIR)
 	@echo "  [CXX-SZPONTMON] $<"
 	@$(CXX) $(CXXFLAGS_MON) -MD -MP -MF $(BUILD_OBJ_DIR)/$*.d -c $< -o $@

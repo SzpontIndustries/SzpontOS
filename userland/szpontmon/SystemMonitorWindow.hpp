@@ -13,7 +13,7 @@ namespace SzpontMon {
 struct ProcessInfo {
     pid_t pid{0};
     pid_t ppid{-1};
-    std::string uid;
+    std::string uid, credentials, start_ticks;
     std::string name;
     std::string state{"?"};
     size_t mem_kb{SIZE_MAX};
@@ -51,6 +51,7 @@ private:
         SystemStats stats;
         std::vector<ProcessInfo> processes;
         pid_t inspected{};
+        uint64_t generation{};
         bool complete{};
     } snapshot_;
     std::vector<const ProcessInfo *> filtered_processes_;
@@ -67,11 +68,20 @@ private:
     int ready_fd_{-1};
     std::unique_ptr<Snapshot> pending_;
     std::atomic<pid_t> selected_pid_{0};
+    std::atomic<uint64_t> generation_{0};
+    struct Operation {
+        ProcessInfo target;
+        int signal{};
+        uint64_t deadline_ms{}; // Zero until confirmed and sent.
+    } operation_;
     std::shared_ptr<SzpontUI::SegmentedControl> sort_{std::make_shared<SzpontUI::SegmentedControl>()};
     std::shared_ptr<SzpontUI::ListBox> processes_{std::make_shared<SzpontUI::ListBox>()};
     std::shared_ptr<SzpontUI::TextBox> search_{std::make_shared<SzpontUI::TextBox>()};
     std::shared_ptr<SzpontUI::Button> refresh_{std::make_shared<SzpontUI::Button>("Refresh")};
-    std::shared_ptr<SzpontUI::Button> terminate_{std::make_shared<SzpontUI::Button>("End task")};
+    std::shared_ptr<SzpontUI::Button> stop_{std::make_shared<SzpontUI::Button>("Stop")};
+    std::shared_ptr<SzpontUI::Button> resume_{std::make_shared<SzpontUI::Button>("Resume")};
+    std::shared_ptr<SzpontUI::Button> terminate_{std::make_shared<SzpontUI::Button>("Terminate")};
+    std::shared_ptr<SzpontUI::Button> force_{std::make_shared<SzpontUI::Button>("Force Quit")};
     std::shared_ptr<SzpontUI::DialogPanel> dialog_{std::make_shared<SzpontUI::DialogPanel>()};
     std::string status_;
     bool scan_failed_{false};
@@ -82,6 +92,10 @@ private:
     void read_system_stats(SystemStats &stats);
     void scan_processes(Snapshot &result);
     const ProcessInfo *selection() const;
+    void request_action(int signal);
+    void send_action(const ProcessInfo &target, int signal);
+    void finish_action(std::string message);
+    void observe_action();
     void update_selection();
     void update_filter();
     std::string format_uptime(uint32_t sec) const;

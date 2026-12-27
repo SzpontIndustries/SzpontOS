@@ -11,30 +11,47 @@
 #include <fcntl.h>
 #include <sys/eventfd.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <X11/keysym.h>
 
 namespace SzpontMon {
 
 using namespace SzpontUI;
 
+static uint64_t monotonic_ms() {
+    timespec now{};
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return uint64_t(now.tv_sec) * 1000 + now.tv_nsec / 1000000;
+}
+
 SystemMonitorWindow::SystemMonitorWindow(int width, int height)
     : Window(Size{ui_px(width), ui_px(height)}, "System Monitor") {
     set_app_id("szpontmon");
-    for (auto &item : std::vector<std::shared_ptr<Widget>>{search_, sort_, refresh_, terminate_, processes_, dialog_})
+    for (auto &item : std::vector<std::shared_ptr<Widget>>{search_, sort_, refresh_, processes_, stop_, resume_,
+                                                         terminate_, force_, dialog_})
         add_child(item);
     sort_->set_options({"PID", "Name", "Memory", "Threads"});
     sort_->on_selected.connect([this](int) { update_filter(); });
     search_->set_placeholder("Find by name or PID");
     search_->on_text_changed.connect([this](const std::string &) { update_filter(); });
     refresh_->on_click.connect([this]() { refresh_data(); });
-    terminate_->set_style(ButtonStyle::Danger);
-    terminate_->set_enabled(false);
+    stop_->on_click.connect([this] { request_action(SIGSTOP); });
+    resume_->on_click.connect([this] { request_action(SIGCONT); });
     terminate_->on_click.connect([this]() { kill_selected_process(); });
-    dialog_->on_dismissed.connect([this]() { processes_->set_focus(); });
+    force_->set_style(ButtonStyle::Danger);
+    force_->on_click.connect([this] { request_action(SIGKILL); });
+    dialog_->on_dismissed.connect([this]() {
+        operation_ = {};
+        processes_->set_focus();
+        update_selection();
+    });
+    update_selection();
     processes_->on_selected.connect([this](int index) {
-        if (index < 0 || index >= static_cast<int>(filtered_processes_.size())) return;
-        selected_pid_ = filtered_processes_[index]->pid;
-        status_.clear();
+        pid_t pid = index >= 0 && index < static_cast<int>(filtered_processes_.size()) ? filtered_processes_[index]->pid : 0;
+        if (selected_pid_ == pid) return;
+        selected_pid_ = pid;
+        if (operation_.signal) finish_action("Selection changed. Operation tracking canceled.");
+        else status_.clear();
         update_selection();
         refresh_data();
     });
@@ -93,6 +110,7 @@ void SystemMonitorWindow::worker_loop() {
         if (stopping_) return;
 
         auto result = std::make_unique<Snapshot>();
+        result->generation = generation_.load();
         read_system_stats(result->stats);
         scan_processes(*result);
         if (stopping_) return;
@@ -110,10 +128,14 @@ void SystemMonitorWindow::publish_snapshot() {
     pthread_mutex_lock(&lock_);
     auto result = std::move(pending_);
     pthread_mutex_unlock(&lock_);
-    if (!result) return;
+    // A scan already in flight when kill() succeeded cannot confirm its effect.
+    if (!result || result->generation != generation_) return;
     scan_failed_ = !result->complete;
     if (scan_failed_) {
-        update();
+        if (dialog_->is_visible()) finish_action("Cannot verify the process. No signal sent.");
+        else if (operation_.signal && monotonic_ms() >= operation_.deadline_ms)
+            finish_action("Timed out verifying the process state.");
+        update_selection();
         return;
     }
     if (selected_pid_ && result->inspected != selected_pid_) return;
@@ -235,13 +257,28 @@ static bool read_status(pid_t pid, ProcessInfo &p) {
         else if (isdigit(static_cast<unsigned char>(*value))) {
             if (!strcmp(line, "Pid")) p.pid = atoi(value);
             else if (!strcmp(line, "PPid")) p.ppid = atoi(value);
-            else if (!strcmp(line, "Uid")) p.uid.assign(value, strspn(value, "0123456789"));
+            else if (!strcmp(line, "Uid")) {
+                p.uid.assign(value, strspn(value, "0123456789"));
+                p.credentials = value;
+            }
             else if (!strcmp(line, "Threads")) p.threads = atoi(value);
             else if (!strcmp(line, "VmRSS") || (!strcmp(line, "VmSize") && p.mem_kb == SIZE_MAX))
                 p.mem_kb = strtoul(value, nullptr, 10);
         }
     }
     return p.pid == pid && p.state != "Z" && p.state != "X";
+}
+
+static void read_identity(pid_t pid, ProcessInfo &p) {
+    p.executable = proc_text(pid, "exe", true);
+    // Field 22 follows the parenthesized comm, which may itself contain ')' or spaces.
+    auto stat = proc_text(pid, "stat");
+    auto end = stat.rfind(')');
+    if (end == std::string::npos) return;
+    char *save = nullptr;
+    char *field = strtok_r(stat.data() + end + 1, " ", &save);
+    for (int i = 3; field && i < 22; ++i) field = strtok_r(nullptr, " ", &save);
+    if (field && field[strspn(field, "0123456789")] == 0) p.start_ticks = field;
 }
 
 void SystemMonitorWindow::scan_processes(Snapshot &result) {
@@ -275,7 +312,7 @@ void SystemMonitorWindow::scan_processes(Snapshot &result) {
         ProcessInfo p;
         if (pid == result.inspected) {
             p.command = proc_text(pid, "cmdline");
-            p.executable = proc_text(pid, "exe", true);
+            read_identity(pid, p);
             p.cwd = proc_text(pid, "cwd", true);
             p.details_loaded = true;
         }
@@ -285,9 +322,13 @@ void SystemMonitorWindow::scan_processes(Snapshot &result) {
             char path[48];
             snprintf(path, sizeof(path), "/proc/%d", pid);
             struct stat info{};
-            if (stat(path, &info) != 0 && errno != EACCES && errno != EPERM) continue;
+            if (stat(path, &info) != 0 && errno != EACCES && errno != EPERM) {
+                // A failed procfs lookup alone does not establish that the target exited.
+                if (pid != result.inspected || (kill(pid, 0) < 0 && errno == ESRCH)) continue;
+            }
             p = ProcessInfo{};
             p.pid = pid;
+            p.details_loaded = pid == result.inspected;
             p.name = proc_text(pid, "comm");
         }
         if (p.state == "R") ++result.stats.running_tasks;
@@ -303,14 +344,49 @@ const ProcessInfo *SystemMonitorWindow::selection() const {
     return p->pid == selected_pid_ ? p : nullptr;
 }
 
-static bool can_terminate(const ProcessInfo &p) {
-    return p.pid > 1 && p.pid != getpid() && p.ppid >= 0 && !p.name.empty() &&
-           !p.uid.empty() && p.state != "?" && p.details_loaded;
+static const char *restriction(const ProcessInfo &p) {
+    if (p.pid <= 1 || p.pid == getpid()) return "Protected process.";
+    if (!p.uid.empty() && geteuid() != 0 && p.uid != std::to_string(geteuid()))
+        return "Permission denied: process belongs to another user.";
+    if (!p.details_loaded) return "Loading process details…";
+    if (p.ppid < 0 || p.name.empty() || p.uid.empty() || p.start_ticks.empty() || p.executable.empty() ||
+        (p.state != "R" && p.state != "S" && p.state != "D" && p.state != "T"))
+        return "Cannot verify process identity or state.";
+    return nullptr;
+}
+
+static bool allowed(const ProcessInfo &p, int signal) {
+    if (restriction(p)) return false;
+    switch (signal) {
+    case SIGSTOP:
+    case SIGTERM: return p.state != "T";
+    case SIGCONT: return p.state == "T";
+    case SIGKILL: return true;
+    default: return false;
+    }
+}
+
+static bool same_process(const ProcessInfo &a, const ProcessInfo &b) {
+    return a.pid == b.pid && a.start_ticks == b.start_ticks && a.ppid == b.ppid &&
+           a.credentials == b.credentials && a.name == b.name && a.executable == b.executable;
+}
+
+static const char *action_name(int signal) {
+    switch (signal) {
+    case SIGSTOP: return "Stop";
+    case SIGCONT: return "Resume";
+    case SIGTERM: return "Terminate";
+    default: return "Force Quit";
+    }
 }
 
 void SystemMonitorWindow::update_selection() {
     auto *p = selection();
-    terminate_->set_enabled(p && can_terminate(*p));
+    bool ready = p && !operation_.signal && !scan_failed_;
+    stop_->set_enabled(ready && allowed(*p, SIGSTOP));
+    resume_->set_enabled(ready && allowed(*p, SIGCONT));
+    terminate_->set_enabled(ready && allowed(*p, SIGTERM));
+    force_->set_enabled(ready && allowed(*p, SIGKILL));
     update();
 }
 
@@ -332,7 +408,7 @@ void SystemMonitorWindow::update_filter() {
     }
     if (!found && selected_pid_) {
         selected_pid_ = 0;
-        status_ = "The selected process has exited.";
+        if (!operation_.signal) status_ = "The selected process disappeared.";
     }
     std::sort(filtered_processes_.begin(), filtered_processes_.end(), [key = sort_->selected()](auto a, auto b) {
         if (key == 1) {
@@ -350,33 +426,96 @@ void SystemMonitorWindow::update_filter() {
         auto memory = p->mem_kb == SIZE_MAX ? "—" : format_kb(p->mem_kb);
         auto threads = p->threads < 0 ? "—" : std::to_string(p->threads);
         rows.push_back({p->name.empty() ? "Unavailable" : p->name,
-                        "PID " + std::to_string(p->pid) + "   ·   " + p->state + "   ·   " +
+                        "PID " + std::to_string(p->pid) + "   ·   " + (p->state == "T" ? "Stopped" : p->state) + "   ·   " +
                         memory + "   ·   " + threads + " threads", {}});
     }
     processes_->set_entries(std::move(rows), true);
     if (index != processes_->selected()) processes_->set_selected(index, false);
+    if (operation_.signal) observe_action();
     update_selection();
 }
 
 void SystemMonitorWindow::kill_selected_process() {
+    request_action(SIGTERM);
+}
+
+void SystemMonitorWindow::request_action(int signal) {
     auto *item = selection();
-    if (!item || !can_terminate(*item) || dialog_->is_visible()) return;
-    dialog_->present("End " + item->name + " (PID " + std::to_string(item->pid) + ")?",
-                     "The application may have unsaved work.", "End task", [this, selected = *item]() {
-        // SzpontOS allocates non-recycling PIDs. Recheck exec and credentials
-        // against live procfs after confirmation, including during a refresh.
-        auto *current = selection();
-        ProcessInfo live;
-        if (!current || current->pid != selected.pid || !can_terminate(*current) ||
-            proc_text(selected.pid, "exe", true) != selected.executable ||
-            !read_status(selected.pid, live) || live.name != selected.name || live.state == "?" ||
-            live.ppid != selected.ppid || live.uid != selected.uid) {
-            status_ = "Process changed or unavailable. No signal sent.";
-        } else if (kill(selected.pid, SIGTERM) != 0) status_ = "The task could not be ended.";
-        else status_ = "Termination requested for " + selected.name;
-        update();
-        refresh_data();
-    });
+    if (!item || scan_failed_ || operation_.signal || !allowed(*item, signal)) return;
+    if (signal == SIGSTOP || signal == SIGCONT) return send_action(*item, signal);
+
+    operation_ = {*item, signal, 0};
+    status_.clear();
+    update_selection();
+    std::string action = action_name(signal);
+    dialog_->present(action + " PID " + std::to_string(item->pid) + "?",
+                     item->name + (signal == SIGKILL ? "\nQuit immediately. Unsaved work will be lost." :
+                                                       "\nAsk the application to exit (SIGTERM)."),
+                     action, [this, target = *item, signal] { send_action(target, signal); });
+}
+
+void SystemMonitorWindow::send_action(const ProcessInfo &target, int signal) {
+    auto *current = selection();
+    if (!current || scan_failed_ || !same_process(target, *current) || !allowed(*current, signal)) {
+        finish_action("Selection changed. No signal sent.");
+        update_selection();
+        return;
+    }
+    ProcessInfo live;
+    read_identity(target.pid, live);
+    live.details_loaded = true;
+    errno = 0;
+    if (!read_status(target.pid, live)) {
+        if (errno == EACCES || errno == EPERM) status_ = "Permission denied reading process status.";
+        else if (errno == ESRCH || errno == ENOENT || live.state == "Z" || live.state == "X")
+            status_ = "Process disappeared. No signal sent.";
+        else status_ = "Cannot verify process. No signal sent.";
+    } else if (auto reason = restriction(live)) {
+        status_ = reason;
+    } else if (!same_process(target, live) || !allowed(live, signal)) {
+        status_ = "Process identity or state changed. No signal sent.";
+    } else if (kill(target.pid, signal) != 0) {
+        if (errno == EPERM || errno == EACCES) status_ = "Permission denied sending signal.";
+        else if (errno == ESRCH) status_ = "Process disappeared. No signal sent.";
+        else status_ = std::string("Signal failed: ") + strerror(errno);
+    } else {
+        ++generation_;
+        operation_ = {target, signal, monotonic_ms() + 5000};
+        status_ = std::string(action_name(signal)) + " requested for PID " + std::to_string(target.pid) + "…";
+    }
+    update_selection();
+    refresh_data();
+}
+
+void SystemMonitorWindow::finish_action(std::string message) {
+    status_ = std::move(message);
+    operation_ = {};
+    if (dialog_->is_visible()) dialog_->dismiss();
+}
+
+void SystemMonitorWindow::observe_action() {
+    auto *p = selection();
+    int signal = operation_.signal;
+    bool sent = operation_.deadline_ms != 0;
+    auto label = "PID " + std::to_string(operation_.target.pid);
+    if (!p) {
+        if (selected_pid_) finish_action("Selection hidden. Operation tracking canceled.");
+        else if (sent && (signal == SIGTERM || signal == SIGKILL)) finish_action(label + " exited.");
+        else finish_action(label + " disappeared. Operation canceled.");
+    } else if (auto reason = restriction(*p)) {
+        finish_action(reason);
+    } else if (!same_process(operation_.target, *p)) {
+        finish_action("Process identity changed. Operation canceled.");
+    } else if (!sent) {
+        if (!allowed(*p, signal)) finish_action("Process state changed. No signal sent.");
+    } else if (signal == SIGSTOP && p->state == "T") {
+        finish_action(label + " stopped.");
+    } else if (signal == SIGCONT && p->state != "T") {
+        finish_action(label + " resumed.");
+    } else if (monotonic_ms() >= operation_.deadline_ms) {
+        finish_action(std::string(action_name(signal)) + " timed out for " + label +
+                      (signal == SIGTERM ? ". You can use Force Quit." : "."));
+    }
 }
 
 void SystemMonitorWindow::on_resize(ResizeEvent &event) {
@@ -387,15 +526,25 @@ void SystemMonitorWindow::on_resize(ResizeEvent &event) {
     int available = width() - 2 * pad;
     bool stacked = available < ui_px(710);
     int sort_width = stacked ? available : ui_px(328);
-    int search_width = available - 2 * (button + gap) - (stacked ? 0 : sort_width + gap);
+    int search_width = available - button - gap - (stacked ? 0 : sort_width + gap);
     search_->set_bounds({pad, y, std::max(1, search_width), row});
     sort_->set_bounds({stacked ? pad : pad + search_width + gap, stacked ? y + row + gap : y, sort_width, row});
-    refresh_->set_bounds({width() - pad - 2 * button - gap, y, button, row});
-    terminate_->set_bounds({width() - pad - button, y, button, row});
+    refresh_->set_bounds({width() - pad - button, y, button, row});
     y += (row + gap) * (stacked ? 2 : 1);
     status_rect_ = {pad, height() - ui_px(28), width() - 2 * pad, ui_px(24)};
-    int panel = std::clamp(status_rect_.y - y - row - 3 * gap, 0, ui_px(106));
-    details_ = {pad, status_rect_.y - gap - panel, available, panel};
+    bool wrap = available < ui_px(440);
+    int columns = wrap ? 2 : 4;
+    int action_width = std::min(ui_px(116), (available + gap) / columns - gap);
+    int action_y = status_rect_.y - (wrap ? 2 : 1) * (row + gap);
+    int action_x = width() - pad - columns * (action_width + gap) + gap;
+    int i = 0;
+    for (auto &control : {stop_, resume_, terminate_, force_}) {
+        control->set_bounds({action_x + (i % columns) * (action_width + gap),
+                             action_y + (i / columns) * (row + gap), action_width, row});
+        ++i;
+    }
+    int panel = std::clamp(action_y - y - row - 3 * gap, 0, ui_px(106));
+    details_ = {pad, action_y - gap - panel, available, panel};
     processes_->set_bounds({pad, y, available, std::max(1, details_.y - y - gap)});
     dialog_->arrange({0, 0, width(), height()});
 }
@@ -477,8 +626,11 @@ void SystemMonitorWindow::on_paint(Painter &painter) {
         painter.pop_clip();
     }
     auto message = status_;
-    if (scan_failed_) message = "Cannot read /proc. Retrying…";
-    else if (message.empty()) message = snapshot_.complete ?
+    if (scan_failed_) message = "Cannot read /proc. Retrying… " + message;
+    if (message.empty() && selection()) {
+        if (auto reason = restriction(*selection())) message = reason;
+    }
+    if (message.empty()) message = snapshot_.complete ?
         std::to_string(filtered_processes_.size()) + " processes shown" : "Reading processes…";
     painter.draw_text(status_rect_, message, caption, theme.text_secondary());
 }
