@@ -23,7 +23,7 @@ $(OBJECT_DIR)/szpontsettings.o: | $(SESSION_HEADERS) $(TERMINAL_HEADERS)
 vpath XdgApp.cpp $(ROOT_DIR)/userland/szpontdesktop/src
 vpath Config.cpp $(ROOT_DIR)/userland/szpontdesktop/src
 $(ROOTFS_DIR)/usr/bin/szpontsettings: $(OBJECT_DIR)/XdgApp.o $(OBJECT_DIR)/Config.o $(ROOTFS_DIR)/usr/lib/libszpontterminal.so
-$(ROOTFS_DIR)/usr/bin/szpontsettings: APP_LIBS := -lszpontterminal
+$(ROOTFS_DIR)/usr/bin/szpontsettings: APP_LIBS := -lszpontterminal -lz
 
 $(OBJECT_DIR)/%.o: %.cpp Makefile | $(SYSROOT_STAMP) $(UI_HEADERS)
 	@mkdir -p $(dir $@)

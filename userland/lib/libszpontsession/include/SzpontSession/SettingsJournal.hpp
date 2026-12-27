@@ -66,7 +66,7 @@ class SettingsJournal {
         if (!bytes_.empty()) return true;
         std::string config = std::string(getenv("HOME")) + "/.config";
         if (!settings_sync(config.c_str()) || !settings_sync((config + "/szpontos").c_str())) return fail();
-        bytes_ = "SZPSET04";
+        bytes_ = "SZPSET05";
         put(bytes_, geteuid());
         return true;
     }
@@ -230,7 +230,10 @@ public:
             state = plan.states[i];
             if (plan.count && plan.paths[i][0]) path = plan.paths[i];
             else if (i == 2 || i == SETTINGS_XDG) path = std::string(dir) + settings_suffix[i];
-            else path = root + settings_suffix[i];
+            else {
+                char viewer[64];
+                path = root + settings_profile_suffix(i, viewer);
+            }
             if (state != SETTINGS_UNKNOWN || i >= SETTINGS_COUNT) continue;
             struct stat st{};
             if (i == SETTINGS_XDG && !selected) state = SETTINGS_UNREADABLE;
@@ -264,8 +267,10 @@ public:
         if (getuid() != geteuid() || getgid() != getegid()) return fail(message(SETTINGS_OWNER));
         if (session_profile_path(getenv("HOME"), dir, 1)) return fail(message(errno == EACCES ? SETTINGS_OWNER : SETTINGS_IO));
         auto root = ui.substr(0, ui.rfind('/'));
+        char viewer[64];
         paths_ = {ui + "/appearance.conf", ui + "/terminal.conf", std::string(dir) + "/session.conf", defaults,
-                  root + "/user-dirs.dirs", std::string(dir) + "/.settings.xdg", root + settings_suffix[SETTINGS_DESKTOP]};
+                  root + "/user-dirs.dirs", std::string(dir) + "/.settings.xdg", root + settings_suffix[SETTINGS_DESKTOP],
+                  root + settings_profile_suffix(SETTINGS_VIEWER, viewer)};
         auto result = settings_open_profile(&journal_, dir, getenv("HOME"), startup);
         if (result > SETTINGS_CONFLICT) return fail(message(result));
         if (result != SETTINGS_OK) notice = message(result);
@@ -274,15 +279,15 @@ public:
 
     const std::string &path(size_t index) const { return paths_[index]; }
 
-    bool publish(FileSnapshot &file, const std::string &content) {
+    bool publish(FileSnapshot &file, const std::string &content, const file_version_t *directory = nullptr) {
         struct Context { SettingsJournal *journal; FileSnapshot *file; } context{this, &file};
         auto before = [](void *arg, const file_version_t *staged) -> int {
             auto &ctx = *static_cast<Context *>(arg);
             ctx.file->published = *staged;
             return ctx.journal->record(*ctx.file);
         };
-        return settings_replace_checked(file.path.c_str(), content.data(), content.size(), 0600,
-                                        &file.base, &file.published, before, &context);
+        return settings_replace_in(file.path.c_str(), content.data(), content.size(), 0600,
+                                   &file.base, &file.published, before, &context, directory);
     }
 
     // Called under each publisher's lock after staging and before rename. An

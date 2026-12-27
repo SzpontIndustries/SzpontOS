@@ -22,7 +22,7 @@ static inline int settings_answer(const char *prompt, const char *choices) {
 
 static inline int settings_review(const settings_plan_t *p, settings_repair_t *repair) {
     memset(repair, 0, sizeof(*repair));
-    memcpy(repair->magic, "SZPREP01", 8);
+    memcpy(repair->magic, "SZPREP02", 8);
     repair->count = p->count;
     fputs(p->repairing ? "Interrupted repair: review changed versions again.\n" :
                          "Interrupted save: review the account files.\n", stderr);
@@ -76,7 +76,7 @@ static inline int settings_review_valid(void *arg, const file_version_t *staged)
  * authoritative until a single guarded rename publishes all choices. */
 static inline int settings_publish_review(settings_journal_t *j, const settings_plan_t *p,
                                           const settings_repair_t *repair) {
-    size_t offset = p->repairing ? sizeof(*repair) : 0;
+    size_t offset = p->repairing ? settings_repair_size(p->repair.magic) : 0;
     size_t inner = p->log.st.st_size - offset - (p->repairing ? 8 : 0);
     size_t len = sizeof(*repair) + inner;
     char *data = (char *)malloc(len + 8);

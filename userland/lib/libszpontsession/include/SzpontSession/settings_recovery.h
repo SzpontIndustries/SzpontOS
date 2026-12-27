@@ -10,7 +10,7 @@ extern "C" {
 
 enum { SETTINGS_MAX = 4 * 1024 * 1024, SETTINGS_LEGACY_COUNT = 4,
        SETTINGS_DIRS = 4, SETTINGS_XDG = 5, SETTINGS_V3_COUNT = 6,
-       SETTINGS_DESKTOP = 6, SETTINGS_COUNT = 7,
+       SETTINGS_DESKTOP = 6, SETTINGS_V4_COUNT = 7, SETTINGS_VIEWER = 7, SETTINGS_COUNT = 8,
        SETTINGS_STARTUP_MAX = 64, SETTINGS_RECORDS = SETTINGS_COUNT + SETTINGS_STARTUP_MAX,
        SETTINGS_LOG_MAX = SETTINGS_COUNT * SETTINGS_MAX + 4096 + 2 * SETTINGS_MAX,
        SETTINGS_PATH_MAX = 512 };
@@ -210,10 +210,23 @@ static inline int settings_startup_path(const char *home, const char *path, cons
            S_ISDIR(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 0022) ? 1 : -1;
 }
 
-static const char *const settings_suffix[SETTINGS_COUNT] = {
+static const char *const settings_suffix[SETTINGS_V4_COUNT] = {
     "/szpontos/appearance.conf", "/szpontos/terminal.conf", "/session.conf",
     "/szpontos-mimeapps.list", "/user-dirs.dirs", "/.settings.xdg", "/szpontdesktop.conf"
 };
+
+static inline const char *settings_profile_suffix(unsigned index, char viewer[64]) {
+    if (index != SETTINGS_VIEWER) return settings_suffix[index];
+    snprintf(viewer, 64, "/szpontos/szpontview-defaults-%u.conf", (unsigned)geteuid());
+    return viewer;
+}
+
+static inline unsigned settings_slots(const char *magic) {
+    if (!memcmp(magic, "SZPSET01", 8)) return SETTINGS_LEGACY_COUNT;
+    if (!memcmp(magic, "SZPSET04", 8)) return SETTINGS_V4_COUNT;
+    if (!memcmp(magic, "SZPSET05", 8)) return SETTINGS_COUNT;
+    return SETTINGS_V3_COUNT;
+}
 
 /* Decode the entire log before touching any destination. Return the record
  * count, zero for corruption, -1 for inaccessible paths or -2 for a foreign UID.
@@ -225,9 +238,8 @@ static inline int settings_decode(const settings_snapshot_t *log, const char *ho
     uint64_t uid, checksum;
     if (left < 24) return 0;
     int legacy = !memcmp(p, "SZPSET01", 8);
-    int current = !memcmp(p, "SZPSET04", 8);
-    int extended = current || !memcmp(p, "SZPSET03", 8);
-    unsigned slots = legacy ? SETTINGS_LEGACY_COUNT : current ? SETTINGS_COUNT : SETTINGS_V3_COUNT;
+    unsigned slots = settings_slots(p);
+    int extended = slots >= SETTINGS_V4_COUNT || !memcmp(p, "SZPSET03", 8);
     if (!legacy && !extended && memcmp(p, "SZPSET02", 8)) return 0;
     char root[256] = {0};
     memcpy(&uid, p + 8, 8);
@@ -243,7 +255,7 @@ static inline int settings_decode(const settings_snapshot_t *log, const char *ho
         memcpy(h, p, sizeof(h));
         uint64_t i = h[0], len = h[1], size = h[2];
         if (extended && i >= slots) {
-            /* Map v3 startup indices past the new fixed desktop slot. */
+            /* Map earlier startup indices past all current fixed slots. */
             if (i - slots != next - SETTINGS_COUNT) return 0;
             i = next;
             /* v3: common header, parent token, result hash/size/mode, sibling
@@ -293,9 +305,11 @@ static inline int settings_decode(const settings_snapshot_t *log, const char *ho
         if (i >= slots || (seen & (1u << i)) || h[3] > 0777 || size > SETTINGS_MAX ||
             len >= 256 || len + size > left - sizeof(h) || !h[8] ||
             (!h[4] && (size || h[3] || h[5] || h[6] || h[7]))) return 0;
-        size_t tail = strlen(settings_suffix[i]);
+        char viewer[64];
+        const char *suffix = settings_profile_suffix(i, viewer);
+        size_t tail = strlen(suffix);
         const char *name = p + sizeof(h);
-        if (len <= tail || memchr(name, 0, len) || memcmp(name + len - tail, settings_suffix[i], tail)) return 0;
+        if (len <= tail || memchr(name, 0, len) || memcmp(name + len - tail, suffix, tail)) return 0;
         memcpy(paths[i], name, len);
         paths[i][len - tail] = 0;
         if (i == 2 || i == SETTINGS_XDG) {
@@ -304,12 +318,12 @@ static inline int settings_decode(const settings_snapshot_t *log, const char *ho
             if (*root && strcmp(root, paths[i])) return 0;
             strcpy(root, paths[i]);
             if (!settings_config_root(home, root, SETTINGS_EXISTING)) return -1;
-            if (i < 2) {
+            if (i < 2 || i == SETTINGS_VIEWER) {
                 char ui[256];
                 if (!settings_config_root(home, strcat(strcpy(ui, root), "/szpontos"), SETTINGS_EXISTING)) return -1;
             }
         }
-        strcpy(paths[i] + len - tail, settings_suffix[i]);
+        strcpy(paths[i] + len - tail, suffix);
         seen |= 1u << i;
         settings_record_t *r = &files[count++];
         file_version_t base = {h[4], h[5], h[6], h[7]}, staged = {h[8], h[9], h[10], h[11]};
@@ -336,7 +350,7 @@ enum settings_result { SETTINGS_OK, SETTINGS_ROLLED_BACK, SETTINGS_CONFLICT, SET
 enum settings_file_state { SETTINGS_UNKNOWN, SETTINGS_BASE, SETTINGS_PUBLISHED, SETTINGS_CHANGED,
                            SETTINGS_PRESENT, SETTINGS_ABSENT, SETTINGS_UNREADABLE, SETTINGS_FOREIGN };
 
-/* SZPREP01 wraps the complete original log, including its checksum. Entries
+/* SZPREP02 wraps the complete original log, including its checksum. Entries
  * follow log order (not slot order). All fields are little-endian u64s. */
 typedef struct {
     uint64_t restore, content, size, mode;
@@ -347,6 +361,10 @@ typedef struct {
     uint64_t count;
     settings_decision_t items[SETTINGS_RECORDS];
 } settings_repair_t;
+
+static inline size_t settings_repair_size(const char *magic) {
+    return sizeof(settings_repair_t) - (!memcmp(magic, "SZPREP01", 8) ? sizeof(settings_decision_t) : 0);
+}
 
 /* Records borrow their payloads from log. Inspection never publishes or removes
  * anything; keep the profile lock until the plan has been consumed. */
@@ -520,14 +538,16 @@ static inline enum settings_result settings_inspect(settings_journal_t *j, const
     if (!settings_capture(settings_artifact(j, committed), limit, &p->log) || !p->log.bytes ||
         !settings_unchanged(j, p)) return SETTINGS_IO;
     settings_snapshot_t inner = p->log, *log = &inner;
-    if (log->st.st_size >= 8 && !memcmp(log->bytes, "SZPREP01", 8)) {
-        if (committed || log->st.st_size < (off_t)sizeof(p->repair) + 8) return SETTINGS_INVALID;
+    if (log->st.st_size >= 8 && (!memcmp(log->bytes, "SZPREP01", 8) || !memcmp(log->bytes, "SZPREP02", 8))) {
+        size_t prefix = settings_repair_size(log->bytes);
+        if (committed || log->st.st_size < (off_t)prefix + 8) return SETTINGS_INVALID;
         uint64_t checksum;
         memcpy(&checksum, log->bytes + log->st.st_size - 8, 8);
         if (checksum != settings_hash(log->bytes, log->st.st_size - 8)) return SETTINGS_INVALID;
-        memcpy(&p->repair, log->bytes, sizeof(p->repair));
-        log->bytes += sizeof(p->repair);
-        log->st.st_size -= sizeof(p->repair) + 8;
+        memcpy(&p->repair, log->bytes, prefix);
+        if (prefix < sizeof(p->repair) && p->repair.count >= SETTINGS_RECORDS) return SETTINGS_INVALID;
+        log->bytes += prefix;
+        log->st.st_size -= prefix + 8;
         p->repairing = 1;
     }
     if (log->st.st_size > SETTINGS_LOG_MAX) return SETTINGS_INVALID;
@@ -547,8 +567,7 @@ static inline enum settings_result settings_inspect(settings_journal_t *j, const
     p->witnessed = side.bytes != NULL;
     if (fixed && !p->witnessed && memcmp(log->bytes, "SZPSET01", 8)) return SETTINGS_INVALID;
     if (p->witnessed) {
-        size_t slots = !memcmp(log->bytes, "SZPSET01", 8) ? SETTINGS_LEGACY_COUNT :
-                       !memcmp(log->bytes, "SZPSET04", 8) ? SETTINGS_COUNT : SETTINGS_V3_COUNT;
+        size_t slots = settings_slots(log->bytes);
         size_t bytes = slots * sizeof(settings_witness_t);
         int valid = side.st.st_size == (off_t)(bytes + sizeof(p->proof.checksum)) && side.st.st_uid == geteuid();
         if (valid) {

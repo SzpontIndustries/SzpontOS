@@ -142,6 +142,7 @@ constexpr const char *field_names[] = {"hostname", "Primary DNS", "Secondary DNS
 constexpr int DirCount = FieldCount - DocumentsDir;
 namespace FoldersTransfer = SettingsTransfer::Directories;
 namespace ShellTransfer = SettingsTransfer::Shell;
+namespace ViewerTransfer = SettingsTransfer::Viewer;
 constexpr auto &dir_names = FoldersTransfer::names;
 static_assert(std::size(dir_names) == DirCount && std::size(field_names) == FieldCount);
 std::string dir_key(int key) { return std::string("XDG_") + dir_names[key - DocumentsDir] + "_DIR"; }
@@ -1778,7 +1779,7 @@ private:
 
     bool has_changes() const {
         return dirty_ || sys_dirty_ || login_dirty_ || terminal_dirty() || region_dirty_ || display_input_changed() ||
-               dirs_dirty() || emulator_draft_ || !app_drafts_.empty() || !startup_drafts_.empty() || !mode_key_.empty();
+               dirs_dirty() || emulator_draft_ || viewer_draft_ || !app_drafts_.empty() || !startup_drafts_.empty() || !mode_key_.empty();
     }
 
     void preview_terminal() {
@@ -3138,6 +3139,26 @@ private:
         }
     };
     std::optional<ImportField> imported_emulator_;
+    struct ViewerImport {
+        ViewerTransfer::Profile base;
+        ViewerTransfer::Values desired;
+        ImportField guard;
+    };
+    std::optional<ViewerImport> viewer_draft_;
+    ViewerTransfer::Section backup_viewer_;
+    ViewerTransfer::Profile viewer_base_;
+    bool viewer_readable_{};
+    std::shared_ptr<Switch> export_viewer_{std::make_shared<Switch>("", true)};
+    std::shared_ptr<Switch> include_viewer_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<Label> viewer_summary_{std::make_shared<Label>()};
+    static constexpr auto viewer_error = "SzpontView defaults changed or unavailable. Check SzpontView and retry.";
+
+    static std::string viewer_label(const ViewerTransfer::Values &p) {
+        char zoom[32];
+        snprintf(zoom, sizeof zoom, "%.9g%%", double(p.zoom) * 100);
+        return (p.fit ? tr("Fit image") : std::string(zoom)) + " · " + std::to_string(p.seconds) + " s · " +
+               tr(p.forward ? "Forward" : "Reverse") + " · " + tr(p.loop ? "Loop on" : "Loop off");
+    }
     std::optional<SettingsHistory::Local> history_local_;
     FileSnapshot history_desktop_;
     TerminalChoice history_emulator_;
@@ -3205,8 +3226,9 @@ private:
                               std::optional<FoldersTransfer::Locations> *dirs = nullptr,
                               SettingsTransfer::Wallpaper::Snapshot *image = nullptr,
                               SettingsTransfer::Startup::Choices *startup = nullptr,
-                              SettingsPins::Preview *preview = nullptr, std::string *shell = nullptr) const {
-        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell) : draft.decode(bytes))
+                              SettingsPins::Preview *preview = nullptr, std::string *shell = nullptr,
+                              ViewerTransfer::Section *viewer = nullptr) const {
+        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer) : draft.decode(bytes))
             return error;
         if (portable) {
             auto pins = draft.look;
@@ -3283,7 +3305,8 @@ private:
         SettingsTransfer::Startup::Choices startup;
         SettingsPins::Preview pins;
         std::string shell;
-        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell))
+        ViewerTransfer::Section viewer;
+        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer))
             return set_status(tr(error), true);
         if (!preview.read(choices)) return set_status(tr(profile_changed), true);
         auto profiles = backup_profiles_;
@@ -3311,6 +3334,9 @@ private:
         history_desktop_ = std::move(desktop);
         history_emulator_ = std::move(emulator);
         history_local_ = std::move(local);
+        backup_viewer_ = viewer;
+        viewer_readable_ = viewer && ViewerTransfer::capture(viewer_base_);
+        include_viewer_->set_checked(false, false);
         include_emulator_->set_checked(false, false);
         reset_shell_preview(history_local_ ? history_local_->shell : std::move(shell));
         include_wallpaper_->set_checked(!source.destination.empty(), false);
@@ -3467,9 +3493,14 @@ private:
                     return BackupState::Failed;
                 }
             }
+            ViewerTransfer::Section viewer;
+            if (target && export_viewer_->is_checked() && !SettingsBackup::Journal::capture_viewer(viewer)) {
+                validation_error = viewer_error;
+                return BackupState::Failed;
+            }
             std::string bytes;
             if (target) bytes = SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_},
-                                                         choices, screen, dirs, image, startup, export_shell_->is_checked());
+                                                         choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer);
             std::string().swap(image);
             SettingsPresets::Draft check;
             validation_error = decode_preset(target ? bytes : journal.bytes, check, true);
@@ -3837,10 +3868,21 @@ private:
     void preview_preset() {
         stage_preset_->set_enabled(false);
         update_shell_preview(shell_target_->selected());
+        bool selectable_viewer = backup_viewer_ && viewer_readable_ && !viewer_draft_ &&
+            ViewerTransfer::Profile::encode(*backup_viewer_) != ViewerTransfer::Profile::encode(viewer_base_.values);
+        include_viewer_->set_enabled(selectable_viewer);
+        if (!selectable_viewer) include_viewer_->set_checked(false, false);
+        viewer_summary_->set_text(viewer_draft_ ? tr("Staged") + ": " + viewer_label(viewer_draft_->desired) :
+            !backup_viewer_ ? tr("No SzpontView defaults in backup.") : !viewer_readable_ ? tr(viewer_error) :
+            viewer_label(viewer_base_.values) + " → " + viewer_label(*backup_viewer_));
         preview_pins();
         include_wallpaper_->set_enabled(!backup_preview_->source().destination.empty() &&
                                         sections_[SettingsPresets::Look]->is_checked());
         std::vector<ListEntry> rows;
+        if (include_viewer_->is_checked()) {
+            rows.push_back({"SzpontView", viewer_label(viewer_base_.values), {}});
+            rows.push_back({"SzpontView", "→ " + viewer_label(*backup_viewer_), {}});
+        }
         auto emulator = history_emulator_.records.empty() ? std::string{} : history_emulator_.records.back();
         bool selectable = history_local_ && !emulator_draft_ && emulator != history_local_->emulator &&
                           (history_local_->emulator.empty() || TerminalChoice::available(history_local_->emulator));
@@ -3907,6 +3949,8 @@ private:
 
     void select_preset(const SettingsPresets::Store *store) {
         portable_ = false;
+        backup_viewer_.reset();
+        include_viewer_->set_checked(false, false);
         history_local_.reset();
         reset_shell_preview({});
         pin_preview_ = {};
@@ -3998,6 +4042,8 @@ private:
             for (const auto &profile : backup_profiles_)
                 if (!profile.matches(profile.base)) return set_status(tr(profile_changed), true);
             if (!validate_startup_preview()) return;
+            if (include_viewer_->is_checked() && (!backup_viewer_ || viewer_draft_ || !viewer_readable_ ||
+                !ViewerTransfer::matches(viewer_base_))) return set_status(tr(viewer_error), true);
             if (include_emulator_->is_checked() && (!history_local_ || emulator_draft_ ||
                 !history_desktop_.matches(history_desktop_.base) || (!history_local_->emulator.empty() &&
                 !TerminalChoice::available(history_local_->emulator)))) return set_status(tr(profile_changed), true);
@@ -4073,6 +4119,12 @@ private:
                                  folder_selector_.base};
             row.selected = false;
             dirs_page_->update();
+        }
+        if (include_viewer_->is_checked()) {
+            FileSnapshot profile;
+            profile.path = ViewerTransfer::path();
+            profile.base = viewer_base_.version;
+            viewer_draft_ = ViewerImport{viewer_base_, *backup_viewer_, {{}, preset_file_.path, preset_file_.base, profile}};
         }
         if (include_emulator_->is_checked()) {
             emulator_base_ = history_emulator_;
@@ -4164,6 +4216,7 @@ private:
         backup->add_row("Export document associations", "Desktop IDs and inheritance only", export_mime_);
         backup->add_row("Export startup apps", "Application IDs and login preferences only", export_startup_);
         backup->add_row("Export shell preference", "Only sh and zsh identifiers", export_shell_);
+        backup->add_row("Export SzpontView defaults", "Zoom and slideshow only; no image history", export_viewer_);
         backup->add_row("Export display mode", "First active screen with a confirmed mode", export_screen_);
         backup->add_row("Export user folders", "Only locations relative to HOME", export_dirs_);
         backup->add_row("Export custom wallpaper", "Include the original PNG or JPEG (up to 32 MiB)", export_wallpaper_);
@@ -4218,7 +4271,7 @@ private:
             for (size_t i = 0; i < sections_.size(); ++i)
                 sections_[i]->set_checked(i == SettingsPresets::Language || i == SettingsPresets::Layout ||
                                           i == SettingsPresets::Zone, false);
-            for (auto toggle : {desktop_section_, include_screen_, include_shell_, include_emulator_, include_wallpaper_})
+            for (auto toggle : {desktop_section_, include_screen_, include_shell_, include_emulator_, include_wallpaper_, include_viewer_})
                 toggle->set_checked(false, false);
             for (auto &row : folder_rows_) row.selected = false;
             for (auto &row : startup_rows_) row.selected = false;
@@ -4231,6 +4284,9 @@ private:
             sections_[i]->on_toggled.connect([this](bool) { preview_preset(); });
             compare->add_row(SettingsPresets::sections[i], i == SettingsPresets::Input ? "Screen power" : "", sections_[i]);
         }
+        include_viewer_->on_toggled.connect([this](bool) { preview_preset(); });
+        compare->add_row("Include SzpontView defaults", "Takes effect when SzpontView restarts", include_viewer_);
+        compare->add_full_widget(viewer_summary_, 32);
         compare->add_full_widget(shell_summary_, 32);
         include_shell_->on_toggled.connect([this](bool) { preview_preset(); });
         compare->add_row("Include shell preference", "Choose a local shell for new tabs", include_shell_);
@@ -4575,7 +4631,7 @@ private:
 
     enum Section : unsigned {
         Look = 1, Term = 2, Region = 4, Input = 8, Screen = 16, Startup = 32,
-        Apps = 64, Folders = 128, Services = 256, Login = 512, Repairs = 1024
+        Apps = 64, Folders = 128, Services = 256, Login = 512, Repairs = 1024, Viewer = 2048
     };
     int review_tab_{-1};
     unsigned applying_{};
@@ -4634,7 +4690,7 @@ private:
                     section == Region ? "Region & Language" : section == Input ? "Keyboard & Pointer" :
                     section == Screen ? "Screen" : section == Startup ? "Startup Apps" :
                     section == Repairs ? "Repair defaults" : section == Apps ? "Default Apps" : section == Folders ? "User Folders" :
-                    section == Services ? "Network" : "Display Manager (/etc/szpontlogin.conf)";
+                    section == Viewer ? "SzpontView" : section == Services ? "Network" : "Display Manager (/etc/szpontlogin.conf)";
                 card = std::make_shared<SectionCard>(title, "Saved → Draft");
                 auto toggle = review_switches_[section] = std::make_shared<Switch>("", true);
                 const char *note = section == Region || section == Folders ? "Sign in again for open apps." :
@@ -4692,6 +4748,7 @@ private:
             if (!app_base_.at(mime).stored_default(old)) old = tr("Multiple or invalid defaults");
             add(Apps, mime, old.empty() ? tr("Inherited") : old, id.empty() ? tr("Inherited") : id);
         }
+        if (viewer_draft_) add(Viewer, "SzpontView", viewer_label(viewer_draft_->base.values), viewer_label(viewer_draft_->desired));
         if (emulator_draft_) {
             const auto &records = emulator_base_.records;
             add(Apps, tr("Default terminal"), records.empty() ? tr("System default") : records.back(),
@@ -4751,6 +4808,7 @@ private:
             show_emulators();
         }
         if (mask & Folders) sync_configs(DirsFile, DirsFile);
+        if (mask & Viewer) viewer_draft_.reset();
         if (mask & Services) {
             sync_configs(HostFile, ServicesFile);
             sys_dirty_ = false;
@@ -4768,6 +4826,7 @@ private:
         if (active_tab_ == review_tab_) return revert_selected();
         if (active_tab_ == presets_tab_) {
             imported_fields_.clear();
+            viewer_draft_.reset();
             if (imported_emulator_) { emulator_draft_.reset(); imported_emulator_.reset(); show_emulators(); }
             for (const auto &[i, item] : imported_dirs_)
                 if (dir_boxes_[i]->text() == item.target.value)
@@ -4956,18 +5015,21 @@ private:
             StartupImports startup_imports;
             SettingsPins::Guard pins;
             std::vector<DisplayMode> displays{};
+            std::optional<ViewerImport> viewer{};
         };
         const Draft draft;
         explicit Transaction(Draft d) : draft(std::move(d)) {}
         ProfileLock session_lock_, system_lock_;
         SettingsJournal journal;
         SettingsHistory::Store history;
+        std::unique_ptr<ViewerTransfer::Lock> viewer_lock;
+        file_version_t viewer_directory{};
         bool history_warning{};
         std::map<std::string, file_version_t> history_versions;
         SettingsPresets::Draft prior;
 
         bool needs_history() const {
-            return draft.session || draft.appearance || draft.terminal || draft.emulator || !draft.mode.empty() ||
+            return draft.session || draft.appearance || draft.terminal || draft.emulator || draft.viewer || !draft.mode.empty() ||
                    !draft.apps.empty() || !draft.startup_drafts.empty();
         }
 
@@ -5047,7 +5109,9 @@ private:
                 SettingsTransfer::Screen::Mode candidate{mode.name, mode.width, mode.height, mode.millihertz};
                 if (!candidate.encode().empty()) { screen = candidate; break; }
             }
-            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false);
+            ViewerTransfer::Section viewer;
+            if (draft.viewer) viewer = draft.viewer->base.values;
+            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer);
             std::string().swap(image);
             SettingsPresets::Draft checked;
             if (cancelled || SettingsTransfer::decode(data, prior, checked) || !history.stage(local, data) ||
@@ -5261,8 +5325,32 @@ private:
             return true;
         }
 
-        bool publish_account_file(FileSnapshot &file, const std::string &content, std::string &error) {
-            if (cancelled || !journal.publish(file, content)) {
+        bool save_viewer() {
+            if (!draft.viewer) return true;
+            const auto &base = draft.viewer->base;
+            auto root = ProfileIO::profile_directory();
+            auto path = ViewerTransfer::path();
+            if (path != journal.path(SETTINGS_VIEWER) || !settings_config_root(getenv("HOME"), root.c_str(), SETTINGS_CREATE)) {
+                save_error_ = tr(viewer_error);
+                return false;
+            }
+            viewer_lock = std::make_unique<ViewerTransfer::Lock>(ViewerTransfer::Profile::name());
+            FileSnapshot file;
+            if (viewer_lock->open_locked(true) != ProfileRead::Loaded || szpont_lversion(root.c_str(), &viewer_directory) ||
+                (base.directory.filesystem && !ViewerTransfer::Profile::same(base.directory, viewer_directory)) ||
+                !ViewerTransfer::clean(viewer_directory) || !file.capture(path, sizeof(ViewerTransfer::Profile::Record)) ||
+                !ViewerTransfer::Profile::exact(file.base, base.version) || (file.base.filesystem &&
+                (file.original.st_uid != geteuid() || file.original.st_nlink != 1 || (file.original.st_mode & 0077) ||
+                 file.data != ViewerTransfer::bytes(base.values)))) {
+                save_error_ = tr(viewer_error);
+                return false;
+            }
+            return publish_account_file(file, ViewerTransfer::bytes(draft.viewer->desired), save_error_, &viewer_directory);
+        }
+
+        bool publish_account_file(FileSnapshot &file, const std::string &content, std::string &error,
+                                  const file_version_t *directory = nullptr) {
+            if (cancelled || !journal.publish(file, content, directory)) {
                 error = tr("Cannot publish ") + file.path + tr(". Retry Apply.");
                 return false;
             }
@@ -5289,8 +5377,8 @@ private:
             bool ready = (!draft.sys_dirty_ || (merge_config(HostFile, error) && merge_config(ResolverFile, error) &&
                                                 merge_config(ServicesFile, error))) &&
                          (!draft.login_dirty_ || merge_config(LoginFile, error));
-            if (ready && (!draft.dirs_path.empty() || draft.emulator)) {
-                auto &path = draft.emulator ? draft.desktop_path : draft.dirs_path;
+            if (ready && (!draft.dirs_path.empty() || draft.emulator || draft.viewer)) {
+                auto &path = draft.emulator || draft.viewer ? draft.desktop_path : draft.dirs_path;
                 auto root = path.substr(0, path.rfind('/'));
                 if ((!draft.dirs_path.empty() && draft.dirs_path != journal.path(SETTINGS_DIRS)) ||
                     (draft.emulator && draft.desktop_path != journal.path(SETTINGS_DESKTOP)) ||
@@ -5660,6 +5748,10 @@ private:
         }
 
         bool verify() {
+            if (draft.viewer && !ViewerTransfer::clean(viewer_directory)) {
+                save_error_ = tr(viewer_error);
+                return false;
+            }
             if (!history.ready()) { save_error_ = tr(SettingsHistory::unavailable); return false; }
             if (!check_imports(true)) return false;
             if (draft.emulator && !draft.emulator->empty() && !TerminalChoice::available(*draft.emulator)) {
@@ -5764,7 +5856,7 @@ private:
             if (!check_imports(false) || !stable_history()) return false;
             if (cancelled || !prepare_session() || cancelled || !save_configs(save_error_) ||
                 cancelled || !save_emulator() || !save_apps() || !save_startup(StartupPass::Write)) return false;
-            if (cancelled || (draft.terminal && !save_ui_profile(true))) return false;
+            if (cancelled || !save_viewer() || (draft.terminal && !save_ui_profile(true))) return false;
             if (cancelled || (draft.appearance && !save_ui_profile(false))) return false;
             if (draft.appearance) {
                 effective_app = published_app;
@@ -5828,6 +5920,7 @@ private:
             history_warning = !history.finish(committed);
             finish_wallpaper();
             undo_.clear();
+            viewer_lock.reset();
             system_lock_.release();
             session_lock_.release();
             journal.release();
@@ -6207,6 +6300,10 @@ private:
             if (!selector_base_.empty() || root != std::string(getenv("HOME")) + "/.config") selector_base_ = root;
             sync_configs(DirsFile, DirsFile);
         }
+        if (tx.draft.viewer) {
+            viewer_draft_.reset();
+            if (backup_viewer_) viewer_readable_ = ViewerTransfer::capture(viewer_base_);
+        }
         if (tx.draft.emulator) {
             imported_emulator_.reset();
             emulator_base_.records.clear();
@@ -6336,6 +6433,10 @@ private:
             for (const auto &[i, field] : imported_fields_)
                 if ((applying_ & field_section(fields[i])) && fields[i].value == field.value &&
                     fields[i].value != saved[i].value) draft.imports.push_back(field);
+        }
+        if ((applying_ & Viewer) && viewer_draft_) {
+            draft.viewer = viewer_draft_;
+            draft.imports.push_back(viewer_draft_->guard);
         }
         if (applying_ & Apps) {
             draft.emulator = emulator_draft_;

@@ -130,6 +130,14 @@ class Journal {
     }
 
 public:
+    static bool capture_viewer(SettingsTransfer::Viewer::Section &section) {
+        SettingsTransfer::Viewer::Profile saved;
+        if (!SettingsTransfer::Viewer::capture(saved)) return false;
+        section.reset();
+        if (saved.version.filesystem) section = saved.values;
+        return true;
+    }
+
     std::string path, bytes;
     file_version_t version{};
     Journal() = default;
