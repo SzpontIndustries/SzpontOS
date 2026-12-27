@@ -1942,7 +1942,8 @@ MESA_BUILD_DIR := $(BUILD_DIR)/third_party/mesa
 MESA_CROSS_FILE := $(BUILD_DIR)/mesa-cross.ini
 MESA_NATIVE_FILE := $(BUILD_DIR)/mesa-native.ini
 
-$(MESA_CROSS_FILE): $(BUILD_DIR)/szpontos_cross.ini $(PORT_TOOLCHAIN)
+# Ninja tracks the wrapper paths, but not changes to their implicit CRT inputs.
+$(MESA_CROSS_FILE): $(BUILD_DIR)/szpontos_cross.ini $(PORT_TOOLCHAIN) scripts/szpontos-gcc scripts/szpontos-g++
 	@sed -e "s|^ar = .*|ar = '$(AR)'|" -e "s|^ranlib = .*|ranlib = '$(RANLIB)'|" \
 	    -e "s|^c_args = \\[|c_args = ['--sysroot=$(abspath $(SYSROOT_DIR))', |" \
 	    -e "s|^cpp_args = \\[|cpp_args = ['--sysroot=$(abspath $(SYSROOT_DIR))', |" $< > $@
