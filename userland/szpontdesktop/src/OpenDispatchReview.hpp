@@ -27,6 +27,7 @@ struct Dispatch {
     file_version_t identity{};
     size_t sequence{};
     bool awaiting_receipt{};
+    std::vector<size_t> intent;
 
     static std::string absolute(const std::string &name) {
         if (name.empty() || name.front() == '/') return name;
@@ -93,9 +94,15 @@ struct Dispatch {
 
     bool create(const Options &options, const std::vector<Batch> &batches, const std::string &terminal) {
         Writer plan;
+        items.resize(options.operands.size());
         if (options.positioned_list) {
-            if (batches.size() != options.operands.size()) return false;
-            plan.word(OpenDispatchJournal::positioned_plan);
+            size_t next = 0;
+            for (const auto &batch : batches) for (const auto &doc : batch.documents) {
+                if (next >= items.size() || doc.input_index != next) return false;
+                items[next++].position = doc.position;
+            }
+            if (next != items.size()) return false;
+            plan.word(OpenDispatchJournal::grouped_positions);
         }
         plan.word(options.mode == Mode::Open);
         if (!options.positioned_list) {
@@ -117,17 +124,12 @@ struct Dispatch {
         for (size_t i = 0; i < options.operands.size(); ++i) {
             plan.text(options.operands[i]);
             if (options.positioned_list) {
-                // Each editor invocation accepts one position. Persist the
-                // exact pair that will be handed to DocumentLaunch.
-                const auto &docs = batches[i].documents;
-                if (docs.size() != 1 || docs.front().input_index != i) return false;
-                const auto &location = docs.front().position;
+                const auto &location = items[i].position;
                 if (!Position::valid(location.line) || !Position::valid(location.column)) return false;
                 plan.word(location.line);
                 plan.word(location.column);
             }
         }
-        items.resize(options.operands.size());
         plan.word(batches.size());
         for (const auto &batch : batches) {
             const auto &app = batch.handler->app;
@@ -150,7 +152,8 @@ struct Dispatch {
         size_t defaults, folder = 0, rooted, count, total;
         auto &pos = options.position;
         if (!in.word(defaults)) return false;
-        const bool positioned = defaults == OpenDispatchJournal::positioned_plan;
+        const bool grouped = defaults == OpenDispatchJournal::grouped_positions;
+        const bool positioned = grouped || defaults == OpenDispatchJournal::positioned_plan;
         if (positioned) {
             if (!in.word(defaults)) return false;
         } else if (!in.word(folder) || folder > 1 || !in.word(pos.line) || !in.word(pos.column) ||
@@ -173,23 +176,26 @@ struct Dispatch {
                     !in.word(location.column) || !Position::valid(location.column)) return false;
             } else location = pos;
         }
-        if (!in.word(total) || total > count || (positioned && total != count)) return false;
+        if (!in.word(total) || total > count) return false;
+        size_t next = 0;
         groups.resize(total);
         for (size_t i = 0; i < total; ++i) {
             auto &group = groups[i];
             auto &id = group.handler.app.id;
             size_t n;
             if (!in.text(id) || !XdgRegistry::valid_id(id) || !in.word(group.fingerprint) ||
-                !in.word(n) || !n || n > count || (positioned && n != 1)) return false;
+                !in.word(n) || !n || n > count || (positioned && n > 1 && (!grouped || id != "szpontedit"))) return false;
             Batch batch{&group.handler, {}};
+            OpenPositionBatch budget;
             for (size_t j = 0; j < n; ++j) {
                 size_t index;
-                if (!in.word(index) || index >= count || items[index].group || (positioned && index != i)) return false;
+                if (!in.word(index) || index >= count || items[index].group || (positioned && index != next++)) return false;
                 auto &doc = batch.documents.emplace_back(items[index].position);
                 doc.input_index = index;
                 if (!in.text(doc.operand) || doc.operand.front() != '/' || !in.text(doc.path) || doc.path.front() != '/' ||
                     !in.text(doc.mime) || !doc.valid_position_type() || !in.version(doc.version) ||
                     !in.version(doc.directory)) return false;
+                if (grouped && !budget.add(doc.path, doc.version, doc.position.line, doc.position.column)) return false;
                 items[index].group = i + 1;
                 doc.folder = folder;
                 auto slash = doc.path.rfind('/');
@@ -200,7 +206,7 @@ struct Dispatch {
             }
             batches.push_back(std::move(batch));
         }
-        return true;
+        return !positioned || next == count;
     }
 
     bool replay_correction(Reader &in);
@@ -213,8 +219,10 @@ struct Dispatch {
         if (result == OpenDispatchJournal::correction) return replay_correction(in);
         if (result < Unknown || result > Failed || !in.word(error) || error > INT_MAX ||
             !in.word(count) || !count || count > items.size()) return false;
-        if (result == Unknown) ++sequence;
-        else if (!awaiting_receipt) return false;
+        if (result == Unknown) {
+            ++sequence;
+            intent.clear();
+        } else if (!awaiting_receipt || count != intent.size()) return false;
         awaiting_receipt = result == Unknown;
         for (size_t i = 0; i < count; ++i) {
             size_t index;
@@ -224,11 +232,13 @@ struct Dispatch {
                 (result != Unknown && item.result != Unknown)) return false;
             group = item.group;
             if (result == Unknown) {
+                if (item.attempt == sequence) return false;
+                intent.push_back(index);
                 // Failure of an explicit retry says nothing about delivery of
                 // the original attempt. Never turn it into an automatic retry.
                 item.unresolved = item.result == Unknown;
                 item.attempt = sequence;
-            } else if (item.attempt != sequence) return false;
+            } else if (item.attempt != sequence || intent[i] != index) return false;
             item.result = result == Failed && item.unresolved ? Unknown : static_cast<Result>(result);
             item.error = error;
         }
@@ -259,8 +269,9 @@ struct Dispatch {
         auto app = select_app("xdg-open", mime, apps, handler.app.id);
         unsigned long key;
         if (!app || !signature(*app, terminal, key) || key != group.fingerprint ||
-            (doc.position.line && (count != 1 || app->position_format() == XdgApp::PositionFormat::Unsupported)) ||
-            (!options.folder && count > app->document_batch_size())) {
+            (doc.position.line && (app->position_format() == XdgApp::PositionFormat::Unsupported ||
+                                   (count > 1 && app->position_format() != XdgApp::PositionFormat::SzpontEdit))) ||
+            (!doc.position.line && !options.folder && count > app->document_batch_size())) {
             fprintf(stderr, "xdg-open: application changed or unavailable: %s (%s)\n", handler.app.id.c_str(), mime.c_str());
             return false;
         }
@@ -319,6 +330,7 @@ struct Dispatch {
                 return entry->second;
             };
             size_t previous = 0;
+            OpenPositionBatch budget;
             for (auto &doc : batch.documents) {
                 const auto &item = items[doc.input_index];
                 auto &label = status[doc.input_index];
@@ -348,10 +360,12 @@ struct Dispatch {
                     continue;
                 }
                 if (!options.resume) continue;
-                // Preserve distinct attempt boundaries after E2BIG splitting.
-                if (previous != item.attempt || batches.empty() || batches.back().handler != &handler ||
-                    (doc.folder && !DocumentLaunch::same_object(doc.directory, batches.back().documents.front().directory)))
-                    batches.push_back({&handler, {}});
+                // A correction may lengthen paths or turn aliases into distinct
+                // tabs. Repartition before writing an intent for the new run.
+                bool split = previous != item.attempt || batches.empty() || batches.back().handler != &handler ||
+                    (doc.folder && !DocumentLaunch::same_object(doc.directory, batches.back().documents.front().directory));
+                if (doc.position.line && batch.documents.size() > 1 && !fit_position(budget, doc, split)) return DocumentError;
+                if (split) batches.push_back({&handler, {}});
                 previous = item.attempt;
                 batches.back().documents.push_back(std::move(doc));
             }

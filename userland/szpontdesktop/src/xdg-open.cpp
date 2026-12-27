@@ -3,6 +3,7 @@
 #include "OpenRemainder.hpp"
 #include "XdgApp.hpp"
 #include "OpenDispatchJournal.hpp"
+#include "OpenPositionBatch.hpp"
 #include "../../szponter/DocumentSearch.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -39,6 +40,7 @@ constexpr const char *usage =
     "  --show-in-folder       Open each distinct containing directory once in the default file manager\n"
     "  --files0-from=FILE     Read NUL-terminated literal paths from FILE (- for stdin)\n"
     "  --positions0-from=FILE Read literal PATH NUL LINE NUL COLUMN NUL records (- for stdin)\n"
+    "                         SzpontEdit groups up to 512 tabs; repeated files keep all positions.\n"
     "                         Open each match separately in SzpontEdit or system nano (UTF-8).\n"
     "                         Both input formats: at most 4096 records and 512 KiB including NULs.\n"
     "  --base-directory=DIR   For either input format, require relative paths beneath DIR (no ..)\n"
@@ -759,6 +761,16 @@ struct Batch {
     }
 };
 
+// Both initial selection and journal relocation can expand relative names
+// beyond the byte budget. Start a new run before recording its intent.
+bool fit_position(OpenPositionBatch &budget, const OpenDocument &doc, bool &split) {
+    auto add = [&] { return budget.add(doc.path, doc.version, doc.position.line, doc.position.column); };
+    if (!split && add()) return true;
+    split = true;
+    budget = {};
+    return add();
+}
+
 #include "OpenDispatchReview.hpp"
 #include "OpenDispatchRelocation.hpp"
 #include "OpenPendingExport.hpp"
@@ -1157,6 +1169,7 @@ int main(int argc, char **argv) {
 
     // Preserve operand order when different MIME types share one %F/%U.
     std::map<std::tuple<unsigned long, unsigned long, unsigned long>, size_t> folders;
+    OpenPositionBatch positions;
     for (auto &doc : documents) {
         auto &handler = handlers.at(doc.mime);
         if (!handler.count) continue;
@@ -1196,9 +1209,12 @@ int main(int argc, char **argv) {
                 review.failure = AssociationError;
                 continue;
             }
-            // Both receivers accept only one +LINE argument per invocation,
-            // even though SzpontEdit accepts %F for unpositioned documents.
-            batches.push_back({&handler, {}});
+            // Only extend the last compatible run: never move a match ahead
+            // of an intervening launch or collapse repeated locations.
+            bool split = format != XdgApp::PositionFormat::SzpontEdit || batches.empty() ||
+                         Handler::key(batches.back().handler->app) != Handler::key(handler.app);
+            if (format == XdgApp::PositionFormat::SzpontEdit && !fit_position(positions, doc, split)) return DocumentError;
+            if (split) batches.push_back({&handler, {}});
             batches.back().documents.push_back(std::move(doc));
             continue;
         }
@@ -1212,11 +1228,9 @@ int main(int argc, char **argv) {
     if (mode == Mode::Reset) return publish(batches, mode, choices, versions);
     const auto terminal = DesktopConfig::load().terminal;
     if (options.state && options.review && options.positioned_list) {
-        // Positioned journals require one contiguous index per editor launch.
         // Compact only after review, so skipped records cannot be resumed.
         std::vector<std::string> selected;
-        for (auto &batch : batches) {
-            auto &doc = batch.documents.front();
+        for (auto &batch : batches) for (auto &doc : batch.documents) {
             selected.push_back(std::move(options.operands[doc.input_index]));
             doc.input_index = selected.size() - 1;
         }

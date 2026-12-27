@@ -1,4 +1,5 @@
 #include "XdgApp.hpp"
+#include "OpenPositionBatch.hpp"
 #include "AssociationJournal.hpp"
 #include "LegacyText.hpp"
 #include <SzpontSession/session_settings.h>
@@ -2188,7 +2189,8 @@ const XdgAction *XdgApp::find_action(const std::string &action_id) const {
 }
 
 static pid_t launch_checked(std::vector<std::string> args, const std::string &directory, XdgApp::LaunchMode mode,
-                            SzpontUI::X11Startup *startup, const DocumentLaunch::File *guard);
+                            SzpontUI::X11Startup *startup, const DocumentLaunch::File *guard,
+                            size_t guard_count = 1, int input = -1);
 
 static bool nano_entry(const XdgApp &app) {
     return app.id == "nano" && app.desktop_file == "/usr/share/applications/nano.desktop" &&
@@ -2253,7 +2255,11 @@ static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, co
         }
         if (!doc.require_utf8()) return -1;
     }
-    if (approved) {
+    const bool positions = approved && approved->size() > 1 && approved->front().line &&
+                           receiver == XdgApp::Receiver::Editor && mode == XdgApp::LaunchMode::Detached;
+    if (positions) {
+        args = {"/usr/bin/szpontedit", "--positions0-from=-"};
+    } else if (approved) {
         // %f consumes exactly one worksheet. Never attach a collection to
         // an argv that expanded only its first path.
         if (receiver == XdgApp::Receiver::Calculator &&
@@ -2283,6 +2289,15 @@ static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, co
     SzpontUI::X11Startup local;
     if (!startup) startup = &local;
     startup->wm_class = app.terminal ? terminal_bin.substr(terminal_bin.find_last_of('/') + 1) : app.startup_class;
+    if (positions) {
+        int input = OpenPositionBatch::input(*approved);
+        if (input < 0) return -1;
+        auto pid = launch_checked(std::move(args), cwd, mode, startup, approved->data(), approved->size(), input);
+        int error = errno;
+        close(input);
+        errno = error;
+        return pid;
+    }
     auto pid = launch_checked(std::move(args), cwd, mode, startup, guard);
     if (pid < 0 && guard && errno == ECANCELED) {
         fprintf(stderr, "nano: %s: %s\n", guard->path.c_str(), nano_error(ECANCELED));
@@ -2421,7 +2436,8 @@ static bool replaced_launch_variable(std::string_view entry) {
 }
 
 static pid_t launch_checked(std::vector<std::string> args, const std::string &directory, XdgApp::LaunchMode mode,
-                            SzpontUI::X11Startup *startup, const DocumentLaunch::File *guard) {
+                            SzpontUI::X11Startup *startup, const DocumentLaunch::File *guard,
+                            size_t guard_count, int input) {
     using LaunchMode = XdgApp::LaunchMode;
     if (args.empty() || args.front().empty()) { errno = EINVAL; return -1; }
     if (args.size() > 128) { errno = E2BIG; return -1; }
@@ -2429,10 +2445,10 @@ static pid_t launch_checked(std::vector<std::string> args, const std::string &di
         if (arg.size() >= 4096) { errno = E2BIG; return -1; }
         if (arg.find('\0') != arg.npos) { errno = EINVAL; return -1; }
     }
-    std::string parent;
-    if (guard) {
-        const auto slash = guard->path.rfind('/');
-        parent = guard->path.substr(0, slash ? slash : 1);
+    std::vector<std::string> parents;
+    for (size_t i = 0; guard && i < guard_count; ++i) {
+        const auto slash = guard[i].path.rfind('/');
+        parents.push_back(guard[i].path.substr(0, slash ? slash : 1));
     }
     if (!valid_command(args, directory)) { errno = ENOENT; return -1; }
     std::vector<char *> argv;
@@ -2493,19 +2509,20 @@ static pid_t launch_checked(std::vector<std::string> args, const std::string &di
         environ = env.data();
         if (mode == LaunchMode::Detached) {
             if (!error) error = detach_terminal();
+            if (!error && input >= 0 && dup2(input, STDIN_FILENO) < 0) error = errno;
         } else setpgid(0, 0);
         signal(SIGINT, SIG_DFL);
         signal(SIGQUIT, SIG_DFL);
         signal(SIGTSTP, SIG_DFL);
         signal(SIGCHLD, SIG_DFL);
         if (!error && !directory.empty() && chdir(directory.c_str()) < 0) error = errno;
-        // Nano cannot consume the envelope. Check immediately before exec of
-        // the terminal and propagate a stale selection through the status pipe.
-        if (!error && guard) {
+        // Neither nano nor the NUL stream carries version tokens. Check every
+        // snapshot just before exec and report stale selections to the caller.
+        for (size_t i = 0; !error && i < parents.size(); ++i) {
             file_version_t dir{}, file{};
-            if (szpont_lversion(parent.c_str(), &dir) || !DocumentLaunch::same_object(guard->parent, dir) ||
-                szpont_lversion(guard->path.c_str(), &file) || !DocumentLaunch::same_object(guard->version, file) ||
-                guard->version.changes != file.changes) error = ECANCELED;
+            if (szpont_lversion(parents[i].c_str(), &dir) || !DocumentLaunch::same_object(guard[i].parent, dir) ||
+                szpont_lversion(guard[i].path.c_str(), &file) || !DocumentLaunch::same_object(guard[i].version, file) ||
+                guard[i].version.changes != file.changes) error = ECANCELED;
         }
         if (!error) {
             errno = 0;
@@ -2535,7 +2552,7 @@ static pid_t launch_checked(std::vector<std::string> args, const std::string &di
     if (mode != LaunchMode::Detached) setpgid(pid, pid);
     ssize_t count;
     do { count = read(report[0], &error, sizeof(error)); } while (count < 0 && errno == EINTR);
-    if (count < 0) error = errno;
+    if (count < 0) error = EIO; // No reliable exec receipt; do not automatically retry.
     close(report[0]);
     if (count == 0) return pid;
     startup->complete();

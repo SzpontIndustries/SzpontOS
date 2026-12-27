@@ -61,6 +61,9 @@ public:
     // introduces a positioned list: defaults, rooted prefix, count, then
     // (operand, line, column) triples. Groups and event frames are unchanged.
     static constexpr unsigned long positioned_plan = 2;
+    // Tag 3 retains the triples, partitioned in order into editor runs.
+    // Delivery frames still identify every record handed off in one exec.
+    static constexpr unsigned long grouped_positions = 3;
 
     // Outside the v1 delivery result range. One frame commits the entire edit.
     static constexpr unsigned long correction = 4, correction_version = 1;

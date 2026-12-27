@@ -1,0 +1,68 @@
+#pragma once
+
+#include "DocumentLaunch.hpp"
+#include <cerrno>
+#include <climits>
+#include <fcntl.h>
+#include <set>
+#include <sys/mman.h>
+#include <tuple>
+#include <unistd.h>
+
+namespace SzpontDesktop {
+
+// Mirror SzpontEdit FileList: repeated identities cost records, not tabs.
+class OpenPositionBatch {
+    std::set<std::tuple<unsigned long, unsigned long, unsigned long>> tabs;
+    size_t records{}, bytes{};
+
+public:
+    bool add(const std::string &path, const file_version_t &version, size_t line, size_t column,
+             std::string *stream = nullptr) {
+        if (path.empty() || path.front() != '/' || path.size() >= PATH_MAX || path.find('\0') != path.npos ||
+            !version.filesystem || !line || !column || line > LONG_MAX || column > LONG_MAX) {
+            errno = EINVAL;
+            return false;
+        }
+        auto row = std::to_string(line), col = std::to_string(column);
+        const size_t size = path.size() + row.size() + col.size() + 3;
+        auto key = std::make_tuple(version.filesystem, version.inode, version.generation);
+        if (records == 4096 || size > 512 * 1024 - bytes || (tabs.size() == 512 && !tabs.count(key))) {
+            errno = E2BIG;
+            return false;
+        }
+        tabs.insert(key);
+        ++records;
+        bytes += size;
+        if (stream) stream->append(path).append(1, '\0').append(row).append(1, '\0').append(col).append(1, '\0');
+        return true;
+    }
+
+    // Stage before fork: a pipe can fill before the exec receipt arrives.
+    static int input(const std::vector<DocumentLaunch::File> &files) {
+        OpenPositionBatch batch;
+        std::string data;
+        for (const auto &file : files)
+            if (!batch.add(file.path, file.version, file.line, file.column, &data)) return -1;
+        int fd = memfd_create("szpontedit-positions", MFD_CLOEXEC);
+        if (fd < 0) return -1;
+        if (fd <= STDERR_FILENO) {
+            int copy = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+            int error = errno;
+            close(fd);
+            if (copy < 0) { errno = error; return -1; }
+            fd = copy;
+        }
+        auto fail = [&](int error) { close(fd); errno = error; return -1; };
+        for (size_t offset = 0; offset < data.size();) {
+            ssize_t n = write(fd, data.data() + offset, data.size() - offset);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return fail(n ? errno : ENOSPC);
+            offset += n;
+        }
+        if (lseek(fd, 0, SEEK_SET) < 0) return fail(errno);
+        return fd;
+    }
+};
+
+} // namespace SzpontDesktop
