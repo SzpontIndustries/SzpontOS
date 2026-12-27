@@ -14,7 +14,7 @@
 namespace SzpontEdit {
 
 enum class FileResult { Ok, Missing, Unavailable, TooLarge, Changed };
-enum class StoreResult { Rejected, Conflict, SyncPending, Saved };
+enum class StoreResult { Rejected, NotPublished, Conflict, InspectPending, SyncPending, SyncedEarlier, Saved };
 enum class DiskChange { Unchanged, Contents, Replaced, Deleted, Unavailable, Metadata, Folder };
 
 struct Inspection {
@@ -71,6 +71,14 @@ struct EditorPreferences {
     char ending{Buffer::lf};
 };
 
+struct Publication {
+    Destination target;
+    std::string temporary, contents;
+    struct stat written;
+    file_version_t staged;
+    Buffer submitted;
+};
+
 struct Document {
     // saved is always the exact disk snapshot used for conflict checks.
     std::string path, saved;
@@ -80,7 +88,11 @@ struct Document {
     file_version_t parent {};
     file_version_t version {};
     bool sync_pending{false};
+    // After a failed rename, even a newer revision must wait for an
+    // independent directory barrier before another replacement is allowed.
+    bool publication_barrier{false};
     bool recovered{false};
+    std::shared_ptr<const Publication> unresolved;
 
     bool dirty(const Buffer &buffer) const;
     bool same_identity(const Document &other) const;

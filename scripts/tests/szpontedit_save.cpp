@@ -1,5 +1,5 @@
 // Run in a private temporary directory (make check-szpontedit-host).
-#include "szpontedit_document.hpp"
+#include <sys/stat.h>
 #include <SzpontUI/Core/TextLimits.hpp>
 #include <cassert>
 #include <cerrno>
@@ -11,7 +11,69 @@
 #include <utility>
 #include <unistd.h>
 
-using namespace SzpontEdit;
+// Linux host adapter for the versioned sibling operations used by the model.
+struct file_version_t { unsigned long filesystem, inode, generation, changes; };
+static bool fail_lookup;
+static file_version_t version_of(const struct stat &s) {
+    return {s.st_dev, s.st_ino, static_cast<unsigned long>(s.st_mtim.tv_sec),
+            static_cast<unsigned long>(s.st_mtim.tv_nsec) ^ (s.st_nlink << 32) ^ s.st_mode};
+}
+static int fversion(int fd, file_version_t *v) {
+    struct stat s{};
+    if (fstat(fd, &s)) return -1;
+    *v = version_of(s);
+    return 0;
+}
+static int szpont_lversion(const char *path, file_version_t *v) {
+    if (std::exchange(fail_lookup, false)) { errno = EIO; return -1; }
+    struct stat s{};
+    if (lstat(path, &s)) return -1;
+    *v = version_of(s);
+    return 0;
+}
+static unsigned long szpont_tree_epoch() { return std::filesystem::hash_value(std::filesystem::current_path()); }
+static int szpont_publish_sibling(const char *from, const char *to, const file_version_t *source,
+                                  const file_version_t *dest, const file_version_t *dir, unsigned long epoch) {
+    auto matches = [](const char *path, const file_version_t *expected) {
+        file_version_t v{};
+        if (szpont_lversion(path, &v)) return !expected && errno == ENOENT;
+        return expected && v.filesystem == expected->filesystem && v.inode == expected->inode &&
+               v.generation == expected->generation && v.changes == expected->changes;
+    };
+    if (epoch != szpont_tree_epoch() || !matches(std::filesystem::path(from).parent_path().c_str(), dir) ||
+        !matches(from, source) || (to && !matches(to, dest))) {
+        errno = EAGAIN;
+        return -1;
+    }
+    return to ? rename(from, to) : unlink(from);
+}
+
+#include "szpontedit_document.cpp"
+using SzpontEdit::Destination;
+using SzpontEdit::FileResult;
+using SzpontEdit::StoreResult;
+using SzpontEdit::same_file;
+using SzpontEdit::same_ownership;
+
+struct Document : SzpontEdit::Document {
+    explicit Document(const Destination &opened) {
+        path = opened.path;
+        identity = opened.expected;
+        saved = opened.before;
+        version = opened.version;
+        parent = opened.parent;
+        assert(baseline.decode(saved));
+    }
+    static SzpontEdit::Buffer decode(const std::string &text) {
+        SzpontEdit::Buffer buffer;
+        assert(buffer.decode(text));
+        return buffer;
+    }
+    bool dirty(const std::string &text) const { return SzpontEdit::Document::dirty(decode(text)); }
+    StoreResult save(const Destination &target, const std::string &text, std::string &error) {
+        return SzpontEdit::Document::save(target, decode(text), error);
+    }
+};
 
 static int directories, files, renames;
 static bool fail_directory, fail_file;
@@ -21,14 +83,15 @@ static std::function<void()> after_file_sync;
 static int temporary_fd = -1;
 static int create_error, write_error, close_error;
 
-extern "C" int __real_mkstemp(char *name);
-extern "C" int __wrap_mkstemp(char *name) {
+extern "C" int __real_openat(int, const char *, int, ...);
+extern "C" int __wrap_openat(int dir, const char *name, int flags, mode_t mode) {
+    if (!(flags & O_CREAT)) return __real_openat(dir, name, flags);
     assert(temporary_fd == -1);
     if (create_error) {
         errno = std::exchange(create_error, 0);
         return -1;
     }
-    temporary_fd = __real_mkstemp(name);
+    temporary_fd = __real_openat(dir, name, flags, mode);
     return temporary_fd;
 }
 
@@ -71,9 +134,17 @@ extern "C" int __wrap_fchmod(int fd, mode_t mode) {
 }
 
 extern "C" int __real_rename(const char *from, const char *to);
+enum class Failure { None, Before, After, Unreadable, External };
+static Failure failure;
 extern "C" int __wrap_rename(const char *from, const char *to) {
     ++renames;
-    return __real_rename(from, to);
+    auto fault = std::exchange(failure, Failure::None);
+    if (fault == Failure::None) return __real_rename(from, to);
+    if (fault != Failure::Before) assert(__real_rename(from, to) == 0);
+    if (fault == Failure::Unreadable) fail_lookup = true;
+    if (fault == Failure::External) std::ofstream(to) << "external";
+    errno = EIO;
+    return -1;
 }
 
 enum class Change { None, Uid, Gid };
@@ -87,7 +158,7 @@ static void change_owner(struct stat &st, Change change) {
 extern "C" int __real_fstat(int fd, struct stat *st);
 extern "C" int __wrap_fstat(int fd, struct stat *st) {
     int result = __real_fstat(fd, st);
-    // Only mkstemp opens a read/write descriptor during a save.
+    // Only staging opens a read/write descriptor during a save.
     if (result == 0 && temporary_change != Change::None && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDWR)
         change_owner(*st, temporary_change);
     return result;
@@ -130,7 +201,7 @@ static void check(const Document &doc, const std::string &path, const std::strin
 static void exercise(bool save_as) {
     put("original", "old");
     Destination opened("original");
-    Document doc{opened.path, opened.before, opened.expected};
+    Document doc(opened);
     std::string path = save_as ? "copy" : "original";
     std::string error;
     auto save = [&](const std::string &name, const std::string &text, StoreResult result) {
@@ -186,10 +257,10 @@ static void exercise(bool save_as) {
     auto conflict = [&](const char *reason) {
         // A fresh snapshot checks the sync-only retry. A stale one with new
         // edits must reach the second check after writing the temporary file.
-        save(path, "fourth", StoreResult::Rejected);
+        save(path, "fourth", StoreResult::Conflict);
         assert(error.find(reason) != std::string::npos && doc.sync_pending);
         error.clear();
-        assert(doc.save(snapshot, "fifth", error) == StoreResult::Rejected);
+        assert(doc.save(snapshot, "fifth", error) == StoreResult::Conflict);
         assert(error.find(reason) != std::string::npos && error.find("Save as") != std::string::npos);
         assert(doc.sync_pending && doc.saved == "fourth" && same_file(doc.identity, fourth));
     };
@@ -211,34 +282,34 @@ static void exercise(bool save_as) {
     put(free_name.path, "other writer");
     Destination created(free_name.path);
     error.clear();
-    assert(doc.save(free_name, "fifth", error) == StoreResult::Rejected);
+    assert(doc.save(free_name, "fifth", error) == StoreResult::Conflict);
     assert(error.find("created") != std::string::npos && error.find("Save as") != std::string::npos);
     assert(doc.path == path && doc.saved == "fourth" && doc.sync_pending && same_file(doc.identity, fourth));
     Destination intact(free_name.path);
     assert(intact.before == "other writer" && same_file(intact.expected, created.expected));
     assert(unlink(free_name.path.c_str()) == 0);
-    assert(directories == dirs_before && files == files_before);
+    assert(directories == dirs_before && files == files_before + 4);
     if (save_as) assert(Destination("original").before == "old");
 }
 
 static void recover_deleted() {
     put("deleted", "base\n");
     Destination opened("deleted");
-    Document doc{opened.path, opened.before, opened.expected};
+    Document doc(opened);
     const std::string edits = "base\nedit\n";
     std::string error;
     assert(unlink("deleted") == 0);
     for (const auto &target : {Destination("deleted"), opened}) {
         // Also cover deletion between taking the snapshot and committing the save.
         error.clear();
-        assert(doc.save(target, edits, error) == StoreResult::Rejected);
+        assert(doc.save(target, edits, error) == StoreResult::Conflict);
         assert(error.find("deleted") != std::string::npos && error.find("Save as") != std::string::npos);
         assert(doc.dirty(edits) && doc.saved == opened.before && doc.path == opened.path);
         assert(Destination("deleted").state == FileResult::Missing);
     }
     assert(mkdir("deleted", 0700) == 0);
     error.clear();
-    assert(doc.save(Destination("deleted"), edits, error) == StoreResult::Rejected);
+    assert(doc.save(Destination("deleted"), edits, error) == StoreResult::Conflict);
     assert(!error.empty() && error.find("deleted") == std::string::npos);
     assert(rmdir("deleted") == 0);
     error.clear();
@@ -252,7 +323,7 @@ static void recover_symlink() {
     put("linked", "local\n");
     put("target", "control\n");
     Destination opened("linked");
-    Document doc{opened.path, opened.before, opened.expected};
+    Document doc(opened);
     const std::string edits = "local\npending\n";
     std::string error;
     assert(unlink("linked") == 0 && symlink("target", "linked") == 0);
@@ -266,7 +337,7 @@ static void recover_symlink() {
     assert(replaced.state == FileResult::Unavailable && replaced.before.empty());
     for (const auto &snapshot : {replaced, opened}) {
         error.clear();
-        assert(doc.save(snapshot, edits, error) == StoreResult::Rejected);
+        assert(doc.save(snapshot, edits, error) == StoreResult::Conflict);
         assert(error.find("unavailable") != std::string::npos && error.find("Save as") != std::string::npos);
         assert(doc.dirty(edits) && doc.saved == opened.before && doc.path == opened.path);
         intact();
@@ -281,11 +352,11 @@ static void hard_link_conflicts() {
     put("shared", "base");
     assert(chmod("shared", 0640) == 0);
     Destination single("shared");
-    Document opened{single.path, single.before, single.expected};
+    Document opened(single);
     assert(link("shared", "alias") == 0);
     Destination linked("shared");
     assert(linked.state == FileResult::Ok && linked.before == "base");
-    Document reopened{linked.path, linked.before, linked.expected};
+    Document reopened(linked);
     std::string edits = "unsaved edits";
     std::string error;
     auto intact = [](const Destination &original) {
@@ -300,7 +371,7 @@ static void hard_link_conflicts() {
     auto reject = [&](Document &doc, const Destination &target, const Destination &original) {
         auto prior = doc;
         error.clear();
-        assert(doc.save(target, edits, error) == StoreResult::Rejected);
+        assert(doc.save(target, edits, error) == StoreResult::Conflict);
         assert(error.find("multiple hard links") != std::string::npos && error.find("Save as") != std::string::npos);
         check(doc, prior.path, prior.saved, prior.sync_pending);
         assert(doc.dirty(edits) && same_file(doc.identity, prior.identity));
@@ -325,6 +396,7 @@ static void hard_link_conflicts() {
 
     assert(unlink("alias") == 0);
     error.clear();
+    reopened = Document(Destination("shared"));
     assert(reopened.save(Destination("shared"), "solo", error) == StoreResult::Saved);
     check(reopened, "shared", "solo", false);
     assert(!same_file(reopened.identity, single.expected));
@@ -336,9 +408,9 @@ static void hard_link_conflicts() {
     int dirs_before = directories, files_before = files;
     reject(reopened, Destination("shared"), updated);
     error.clear();
-    assert(reopened.save(Destination("shared"), "updated", error) == StoreResult::Saved);
-    assert(directories == dirs_before + 1 && files == files_before);
-    check(reopened, "shared", "updated", false);
+    assert(reopened.save(Destination("shared"), "updated", error) == StoreResult::Conflict);
+    assert(directories == dirs_before && files == files_before);
+    check(reopened, "shared", "updated", true);
     intact(updated);
 }
 
@@ -347,18 +419,18 @@ static void special_bit_conflicts(mode_t bit) {
     put("ordinary", "source");
     assert(chmod("special", 0640) == 0);
     Destination plain("special"), source("ordinary");
-    Document opened{plain.path, plain.before, plain.expected};
-    Document other{source.path, source.before, source.expected};
+    Document opened(plain);
+    Document other(source);
     assert(chmod("special", 0640 | bit) == 0);
     Destination special("special");
     assert((special.expected.st_mode & 07777) == (0640 | bit));
-    Document reopened{special.path, special.before, special.expected};
+    Document reopened(special);
     const std::string edits = "unsaved edits";
     std::string error;
     auto reject = [&](Document &doc, const Destination &target, const char *reason) {
         auto prior = doc;
         error.clear();
-        assert(doc.save(target, edits, error) == StoreResult::Rejected);
+        assert(doc.save(target, edits, error) == StoreResult::Conflict);
         assert(error.find(reason) != std::string::npos && error.find("Save as with a new name") != std::string::npos);
         assert(doc.dirty(edits) && doc.path == prior.path && doc.saved == prior.saved);
         assert(same_file(doc.identity, prior.identity) && same_ownership(doc.identity, prior.identity));
@@ -377,7 +449,7 @@ static void special_bit_conflicts(mode_t bit) {
     int dirs_before = directories, files_before = files;
     opened.sync_pending = true;
     error.clear();
-    assert(opened.save(special, opened.saved, error) == StoreResult::Rejected);
+    assert(opened.save(special, opened.saved, error) == StoreResult::Conflict);
     assert(opened.sync_pending && directories == dirs_before && files == files_before);
     reopened.sync_pending = true;
     error.clear();
@@ -400,20 +472,21 @@ static void ownership_conflicts(Change change) {
     put("source", "old");
     put("existing", "other");
     Destination opened("source"), existing("existing");
-    Document doc{opened.path, opened.before, opened.expected};
+    Document doc(opened);
     const std::string edits = "unsaved";
     std::string error;
     auto reject = [&](const Destination &target, const std::string &text) {
         auto prior = doc;
         int syncs = directories;
         error.clear();
-        assert(doc.save(target, text, error) == StoreResult::Rejected);
+        assert(doc.save(target, text, error) == (target.path == doc.path && !same_ownership(doc.identity, target.expected)
+                                                ? StoreResult::Conflict : StoreResult::Rejected));
         assert(error.find("ownership") != std::string::npos && error.find("Save as") != std::string::npos);
         assert(doc.dirty(text) && doc.sync_pending == prior.sync_pending && directories == syncs);
         assert(doc.path == prior.path && doc.saved == prior.saved && same_file(doc.identity, prior.identity));
         assert(same_ownership(doc.identity, prior.identity) && doc.identity.st_mode == prior.identity.st_mode);
         for (const auto &before : {opened, existing})
-            check(Document{before.path, before.before, before.expected}, before.path, before.before, false);
+            check(Document(before), before.path, before.before, false);
         for (const auto &entry : std::filesystem::directory_iterator("."))
             assert(entry.path().filename().string().find(".szpontedit-") != 0);
     };
@@ -446,7 +519,7 @@ static void ownership_conflicts(Change change) {
 static void recover_io_errors() {
     put("io-source", "original");
     Destination opened("io-source");
-    Document doc{opened.path, opened.before, opened.expected};
+    Document doc(opened);
     std::string error;
     auto retry = [&](const char *reason, bool reaches_sync) {
         Destination before(doc.path);
@@ -484,7 +557,7 @@ static void recover_fchmod(bool save_as, mode_t mode, int failure, mode_t mode_x
     put("mode-source", "original\n");
     assert(chmod("mode-source", save_as ? mode ^ 0040 : mode) == 0);
     Destination opened("mode-source");
-    Document doc{opened.path, opened.before, opened.expected};
+    Document doc(opened);
     if (save_as) {
         put("mode-copy", "previous copy\n");
         assert(chmod("mode-copy", mode) == 0);
@@ -535,7 +608,7 @@ static void sync_conflicts() {
         put("sync-source", "original");
         assert(chmod("sync-source", 0600) == 0);
         Destination opened("sync-source");
-        Document doc{opened.path, opened.before, opened.expected};
+        Document doc(opened);
         Destination target(save_as ? "sync-copy" : opened.path);
         assert(target.state == (save_as ? FileResult::Missing : FileResult::Ok));
         Destination external = target;
@@ -547,7 +620,7 @@ static void sync_conflicts() {
         const int prior = renames, dirs_before = directories, files_before = files;
         const std::string edits = "unsaved edits\n";
         std::string error;
-        assert(doc.save(target, edits, error) == StoreResult::Rejected);
+        assert(doc.save(target, edits, error) == StoreResult::Conflict);
         assert(!after_file_sync && files == files_before + 1 && directories == dirs_before && renames == prior);
         assert(error.find(reason) != std::string::npos && error.find("Save as") != std::string::npos);
         assert(doc.path == opened.path && doc.saved == opened.before && !doc.sync_pending && doc.dirty(edits));
@@ -580,6 +653,34 @@ static void sync_conflicts() {
     exercise_change("created", [](const char *path) { put(path, "other writer"); }, true);
 }
 
+static void publication_errors() {
+    put("publication", "old");
+    Document doc(Destination("publication"));
+    std::string error;
+    auto save = [&] { return doc.save(Destination(doc.path), "new", error); };
+    failure = Failure::Before;
+    assert(save() == StoreResult::NotPublished);
+    check(doc, "publication", "old", false);
+    failure = Failure::After;
+    assert(save() == StoreResult::SyncPending);
+    check(doc, "publication", "new", true);
+    int published = renames, synced = directories;
+    assert(save() == StoreResult::Saved && renames == published && directories == synced + 1);
+
+    failure = Failure::Unreadable;
+    assert(doc.save(Destination("publication-copy"), "copy", error) == StoreResult::InspectPending);
+    assert(doc.unresolved && doc.dirty("new") && doc.path == "publication");
+    assert(doc.save(Destination("publication-copy"), "later", error) == StoreResult::SyncedEarlier);
+    assert(doc.dirty("later"));
+    assert(!doc.unresolved && renames == published + 1);
+    check(doc, "publication-copy", "copy", false);
+
+    failure = Failure::External;
+    assert(save() == StoreResult::InspectPending && doc.saved == "copy");
+    assert(save() == StoreResult::InspectPending && renames == published + 2);
+    assert(Destination(doc.path).before == "external" && doc.dirty("new"));
+}
+
 static void recover_denied() {
     // Root bypasses directory mode checks. Drop privileges in a private workspace.
     assert(mkdir("permission-test", 0700) == 0 && chdir("permission-test") == 0);
@@ -590,7 +691,7 @@ static void recover_denied() {
     assert(mkdir("locked", 0700) == 0);
     put("locked/source", "original\n");
     Destination opened("locked/source");
-    Document doc{opened.path, opened.before, opened.expected};
+    Document doc(opened);
     const std::string buffer = opened.before + "unsaved\nlast line\n";
     assert(chmod("locked", 0555) == 0);
     assert(access(opened.path.c_str(), W_OK) == 0);
@@ -637,6 +738,7 @@ int main() {
         }
     }
     sync_conflicts();
+    publication_errors();
     recover_denied();
     std::puts("PASS: SzpontEdit Save and Save As directory sync recovery");
 }

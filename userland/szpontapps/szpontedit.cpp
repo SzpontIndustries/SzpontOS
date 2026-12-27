@@ -1604,7 +1604,8 @@ private:
         }
         ++generation_;
         if (!dirty()) return perform(action);
-        dialog_->present("Save changes before closing?", document_->sync_pending ? "Folder sync failed. Save again to confirm your changes."
+        dialog_->present("Save changes before closing?", document_->unresolved ? "Save outcome unknown. Save again to check the destination."
+                                                        : document_->sync_pending ? "Folder sync unconfirmed. Save again to confirm your changes."
                                                         : "Discarding will lose your unsaved changes.",
             "Save", [this, action]() { save_document(false, action); },
             "Discard", [this, action, revision = revision_]() {
@@ -1804,7 +1805,8 @@ private:
             status("Save in progress…");
             return;
         }
-        if (choose || document_->path.empty()) choose_file(PickerMode::Save, after);
+        if (!choose && document_->unresolved) save_to(document_->unresolved->target.path, after);
+        else if (choose || document_->path.empty()) choose_file(PickerMode::Save, after);
         else save_to(document_->path, after);
     }
 
@@ -1857,7 +1859,8 @@ private:
         }
         // Advance only the disk baseline. Never install the submitted text
         // into the widget: undo history and intervening edits belong to it.
-        if (job->result == StoreResult::Saved || job->result == StoreResult::SyncPending) {
+        if (job->result == StoreResult::Saved || job->result == StoreResult::SyncPending ||
+            job->result == StoreResult::SyncedEarlier) {
             if (job->document.path != document_->path) remember_position();
             document_ = std::make_shared<Document>(std::move(job->document));
             reconcile_format();
@@ -1886,14 +1889,33 @@ private:
                 }
                 if (pending.action != Transition::Idle && dirty()) return transition(pending.action);
                 status(dirty() ? "Earlier revision saved. New edits are unsaved." : "Saved");
-            } else status(job->error, true);
+            } else {
+                status(job->error, job->result != StoreResult::SyncedEarlier);
+                if (pending.action == Transition::Window || pending.action == Transition::Close)
+                    return transition(pending.action);
+            }
         } else {
-            if (job->result == StoreResult::Conflict) {
+            if (job->result == StoreResult::InspectPending || job->result == StoreResult::NotPublished) {
+                // An attempted overwrite may have used a private reviewed
+                // baseline. Keep the live baseline until publication is proven.
+                auto previous = std::make_shared<Document>(*document_);
+                previous->unresolved = job->document.unresolved;
+                document_ = std::move(previous);
+                title();
+                cancel_recovery();
+                if (dirty()) publish();
+                if (document_->unresolved) notice("Publication uncertain. Retry Save or save a copy.", job->path == document_->path);
+                else notice({});
+                status(job->error, true);
+                if (pending.action == Transition::Window || pending.action == Transition::Close)
+                    return transition(pending.action);
+            } else if (job->result == StoreResult::Conflict) {
                 if (job->path == document_->path) notice("Save conflict. Review changes (F7).");
                 else notice("Destination changed. Choose another name.", false);
                 status("Save conflict: " + job->error, true);
             } else status(job->error, true);
-            if (dirty()) schedule_recovery();
+            if (dirty() && job->result != StoreResult::InspectPending && job->result != StoreResult::NotPublished)
+                schedule_recovery();
             check_disk();
         }
         focus_editor();
