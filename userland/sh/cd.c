@@ -34,6 +34,8 @@
 
 #include <sys/types.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -58,6 +60,7 @@
 #include "show.h"
 #include "cd.h"
 #include "builtins.h"
+#include "user_directories.h"
 
 static int cdlogical(char *);
 static int cdphysical(char *);
@@ -78,11 +81,11 @@ cdcmd(int argc __unused, char **argv __unused)
 	char *p;
 	struct stat statb;
 	int ch, phys, print = 0, getcwderr = 0;
-	int rc;
+	int rc, xdg = 0;
 	int errno1 = ENOENT;
 
 	phys = Pflag;
-	while ((ch = nextopt("eLP")) != '\0') {
+	while ((ch = nextopt("eLPX")) != '\0') {
 		switch (ch) {
 		case 'e':
 			getcwderr = 1;
@@ -93,13 +96,21 @@ cdcmd(int argc __unused, char **argv __unused)
 		case 'P':
 			phys = 1;
 			break;
+		case 'X':
+			xdg = 1;
+			break;
 		}
 	}
 
 	if (*argptr != NULL && argptr[1] != NULL)
 		error("too many arguments");
 
-	if ((dest = *argptr) == NULL && (dest = bltinlookup("HOME", 1)) == NULL)
+	dest = *argptr;
+	if (xdg) {
+		dest = user_directory(dest, phys);
+		if (dest == NULL)
+			return 0;
+	} else if (dest == NULL && (dest = bltinlookup("HOME", 1)) == NULL)
 		error("HOME not set");
 	if (dest[0] == '-' && dest[1] == '\0') {
 		dest = bltinlookup("OLDPWD", 1);
