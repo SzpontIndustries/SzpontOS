@@ -27,6 +27,7 @@ class TrashReport;
 class PropertyPanel;
 class SessionPanel;
 class UnavailableLocations;
+class SavedSearchPanel;
 
 class FileList : public SzpontUI::ListBox {
 public:
@@ -163,6 +164,11 @@ private:
     bool sort_ready(Scan &scan);
     std::string replace_entries(std::vector<FileItem> &entries, bool preserve);
     struct Search;
+    std::shared_ptr<SavedSearchPanel> searches_;
+    SzpontUI::Button searches_action_{"Saved searches…"};
+    void show_searches();
+    void run_saved_search();
+    bool restore_search_hidden_{};
     std::unique_ptr<Search> job_;
     std::shared_ptr<Search> manifest_, review_;
     std::shared_ptr<SzpontUI::FilePicker> manifest_picker_;

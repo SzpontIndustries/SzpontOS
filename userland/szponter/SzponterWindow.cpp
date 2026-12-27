@@ -3,6 +3,7 @@
 #include "Toolbar.hpp"
 #include "FileProperties.hpp"
 #include "DocumentSearch.hpp"
+#include "SavedSearches.hpp"
 #include "DocumentManifest.hpp"
 #include "DuplicateSearch.hpp"
 #include "Config.hpp"
@@ -807,6 +808,7 @@ public:
 };
 
 struct SzponterWindow::Navigation {
+    std::optional<SavedSearches::Definition> saved_search;
     std::string target, search, input, select;
     Session::Location saved;
     std::unique_ptr<FileItem> reveal;
@@ -1205,6 +1207,197 @@ struct SzponterWindow::BookmarkEdit : DirectoryBookmarks::Job {
 };
 
 // Separate from file-operation dialogs: monitor refreshes can dismiss those.
+class SavedSearchPanel final : public Widget {
+    using Job = SavedSearches::Job;
+    using Definition = SavedSearches::Definition;
+    using Btn = std::shared_ptr<Button>;
+    Btn create = std::make_shared<Button>("New from here"), save = std::make_shared<Button>("Save"),
+        remove = std::make_shared<Button>("Delete…"), bind = std::make_shared<Button>("Use this folder…"),
+        contents = std::make_shared<Button>("Document text"), exact = std::make_shared<Button>("Match case"),
+        hidden = std::make_shared<Button>("Include hidden");
+    std::shared_ptr<TextBox> name = std::make_shared<TextBox>(), query = std::make_shared<TextBox>();
+    SavedSearches::Catalog catalog;
+    Definition here, draft;
+    std::string original, message;
+    Rect card, note, location;
+    Job::Action confirmation{Job::Load};
+    std::unique_ptr<Job> job;
+    TimerId timer{};
+    bool ready{};
+
+    void controls() {
+        bool edit = ready && !job;
+        bool selected = edit && !original.empty();
+        for (auto &b : {save, create, contents, exact, hidden}) b->set_enabled(edit);
+        for (auto &b : {remove, run, bind}) b->set_enabled(selected);
+        rows->set_enabled(edit);
+        name->set_enabled(edit);
+        query->set_enabled(edit);
+        close->set_enabled(!job);
+        contents->set_text(draft.contents ? "Document text" : "File names");
+        exact->set_style(draft.exact ? ButtonStyle::Primary : ButtonStyle::Default);
+        hidden->set_style(draft.hidden ? ButtonStyle::Primary : ButtonStyle::Default);
+        bind->set_text(confirmation == Job::Rebind ? "Confirm folder" : "Use this folder…");
+        remove->set_text(confirmation == Job::Remove ? "Confirm delete" : "Delete…");
+        update();
+    }
+
+    void reset_confirmation() {
+        confirmation = Job::Load;
+        message.clear();
+        controls();
+    }
+
+    void select(int index) {
+        if (job || !ready) return;
+        original.clear();
+        draft = here;
+        if (size_t(index) < catalog.size()) {
+            auto it = std::next(catalog.begin(), index);
+            original = it->first;
+            draft = it->second;
+        }
+        rows->set_selected(index, false);
+        name->set_text(original);
+        query->set_text(draft.query);
+        reset_confirmation();
+    }
+
+    void complete() {
+        if (!job->done) return;
+        Application::instance()->cancel_timer(timer);
+        timer = 0;
+        auto finished = std::move(job);
+        pthread_join(finished->thread, nullptr);
+        if (finished->loaded) {
+            ready = true;
+            catalog = std::move(finished->entries);
+            std::vector<ListEntry> list;
+            int selected = -1;
+            for (const auto &[key, d] : catalog) {
+                if (key == finished->name) selected = int(list.size());
+                list.push_back({key, (d.contents ? "Text: " : "File: ") + d.query + " · " +
+                                     FileOperations::encode_path(d.base.path), ":folder"});
+            }
+            rows->set_entries(std::move(list));
+            if (selected < 0 && !catalog.empty() && here.query.empty()) selected = 0;
+            select(selected);
+        }
+        message = finished->message;
+        controls();
+        if (original.empty()) name->set_focus(); else rows->set_focus();
+    }
+
+    void submit(Job::Action action) {
+        if (job || (action != Job::Load && !ready)) return;
+        auto next = std::make_unique<Job>();
+        next->action = action;
+        next->original = original;
+        if (!original.empty()) next->expected = catalog.at(original);
+        if (action == Job::Save || action == Job::Rebind) {
+            next->name = trim(name->text());
+            next->proposed = draft;
+            next->proposed.query = trim(query->text());
+            if (action == Job::Rebind) next->proposed.base = here.base;
+            if (!SavedSearches::valid_text(next->name, 128) ||
+                !SavedSearches::valid_text(next->proposed.query, SavedSearches::max_query))
+                return notify("Enter a name (128 bytes max) and query (1024 bytes max).");
+            if (!SavedSearches::valid_base(next->proposed.base.path) || !Session::usable(next->proposed.base.identity))
+                return notify("Open an available folder outside Trash first.");
+        }
+        if ((action == Job::Remove || action == Job::Rebind) && confirmation != action) {
+            confirmation = action;
+            message = action == Job::Remove ? "Delete the selected saved search?" :
+                "Save edits and bind to: " + FileOperations::encode_path(here.base.path);
+            controls();
+            return;
+        }
+        confirmation = Job::Load;
+        if (pthread_create(&next->thread, nullptr, Job::run, next.get())) return notify("Cannot start search profile worker.");
+        job = std::move(next);
+        message = action == Job::Load ? "Loading…" : "Saving…";
+        controls();
+        timer = Application::instance()->set_interval(50, [this] { complete(); });
+    }
+
+public:
+    Btn run = std::make_shared<Button>("Run saved"), close = std::make_shared<Button>("Close");
+    std::shared_ptr<ListBox> rows = std::make_shared<ListBox>();
+    SavedSearchPanel() : Widget("SavedSearchPanel") {
+        add_child(rows); add_child(name); add_child(query);
+        for (auto &b : {create, save, remove, bind, contents, exact, hidden, run, close}) add_child(b);
+        name->set_placeholder("Search name");
+        query->set_placeholder("Search query");
+        rows->on_selected.connect([this](int i) { select(i); });
+        create->on_click.connect([this] { select(-1); name->set_focus(); });
+        save->on_click.connect([this] { submit(Job::Save); });
+        remove->on_click.connect([this] { submit(Job::Remove); });
+        bind->on_click.connect([this] { submit(Job::Rebind); });
+        contents->on_click.connect([this] { draft.contents = !draft.contents; reset_confirmation(); });
+        exact->on_click.connect([this] { draft.exact = !draft.exact; reset_confirmation(); });
+        hidden->on_click.connect([this] { draft.hidden = !draft.hidden; reset_confirmation(); });
+        for (auto &field : {name, query}) field->on_text_changed.connect([this](const auto &) { reset_confirmation(); });
+        set_visible(false);
+    }
+    ~SavedSearchPanel() override {
+        if (timer) Application::instance()->cancel_timer(timer);
+        if (job) pthread_join(job->thread, nullptr);
+    }
+    bool busy() const { return !!job; }
+    const Definition *selected() const {
+        return !job && ready && !original.empty() ? &catalog.at(original) : nullptr;
+    }
+    void notify(std::string text) { message = std::move(text); update(); }
+    void open(Definition current) {
+        here = std::move(current);
+        ready = false;
+        original.clear();
+        catalog.clear();
+        rows->set_entries({});
+        name->set_text({}); query->set_text({});
+        draft = here;
+        set_visible(true);
+        controls();
+        submit(Job::Load);
+    }
+    void arrange(Rect bounds) override {
+        Widget::arrange(bounds);
+        int pad = ui_px(8), w = std::min(width() - 2 * pad, ui_px(760)), h = std::min(height(), ui_px(490));
+        card = {(width() - w) / 2, (height() - h) / 2, w, h};
+        int row = ThemeManager::instance().control_height(), x = card.x + pad, y = card.bottom();
+        auto group = [&](std::initializer_list<Btn> buttons) {
+            y -= row + pad;
+            int step = (w - pad) / int(buttons.size()), left = x;
+            for (auto &b : buttons) { b->set_bounds({left, y, step - pad, row}); left += step; }
+        };
+        group({run, bind, remove, close});
+        group({contents, exact, hidden});
+        y -= row + pad;
+        query->set_bounds({x, y, w - 2 * pad, row});
+        y -= row + pad;
+        name->set_bounds({x, y, w / 2 - pad, row});
+        create->set_bounds({x + w / 2, y, w / 4 - pad, row});
+        save->set_bounds({x + 3 * w / 4, y, w / 4 - 2 * pad, row});
+        y -= row;
+        note = {x, y, w - 2 * pad, row};
+        y -= row;
+        location = {x, y, w - 2 * pad, row};
+        rows->set_bounds({x, card.y + row + pad, w - 2 * pad, std::max(1, y - card.y - row - pad)});
+    }
+    void on_paint(Painter &p) override {
+        auto &theme = current_theme();
+        p.fill_rect({0, 0, width(), height()}, Color(0, 0, 0, 112));
+        p.fill_rounded_rect(card, theme.corner_radius_card(), theme.surface());
+        p.push_clip(card);
+        p.draw_text({location.x, card.y, location.width, location.height}, "Saved searches", theme.title_font(), theme.text_primary());
+        p.draw_text(location, (original.empty() ? "New · " : "Base · ") + FileOperations::encode_path(draft.base.path),
+                    theme.caption_font(), theme.text_primary());
+        p.draw_text(note, message.empty() ? "To change the base, open the new folder first, then choose Use this folder." : message,
+                    theme.caption_font(), theme.text_secondary());
+        p.pop_clip();
+    }
+};
+
 class UnavailableLocations final : public Widget {
 public:
     UnavailableLocations() : Widget("UnavailableLocations") {
@@ -1336,6 +1529,16 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     : Window({ui_px(880), ui_px(560)}, "Szponter"), profile_(profile) {
     set_app_id("szponter");
     session_panel_ = std::make_shared<SessionPanel>();
+    searches_ = std::make_shared<SavedSearchPanel>();
+    searches_action_.on_click.connect([this] { show_searches(); });
+    searches_->run->on_click.connect([this] { run_saved_search(); });
+    searches_->rows->on_activated.connect([this](int) { run_saved_search(); });
+    searches_->close->on_click.connect([this] {
+        if (searches_->busy()) return;
+        searches_->set_visible(false);
+        set_focus_scope(nullptr);
+        focus_files();
+    });
     locations_panel_ = std::make_shared<UnavailableLocations>();
     locations_action_.on_click.connect([this] { show_locations(); });
     repair_action_.on_click.connect([this] { review_places(selected_bookmark()); });
@@ -1354,6 +1557,8 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     session_panel_->leave->on_click.connect([this] { session_close(CloseAction::Leave); });
     set_close_guard([this] {
         if (approved_) return true;
+        if (searches_->busy()) return false;
+        if (searches_->is_visible()) searches_->close->on_click();
         if (manifest_picker_ && manifest_picker_->is_visible()) return false;
         if (manifest_) { paste_status("Wait for the document list operation to finish."); return false; }
         if (closing_ || !session_close) return false;
@@ -1422,7 +1627,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
              contents_btn_, case_btn_, reveal_btn_, restore_btn_, empty_btn_, copy_btn_, cut_btn_, paste_btn_,
              rename_btn_, trash_btn_, undo_btn_, mode_, sort_btn_, direction_btn_, more_, new_folder_name_,
              create_folder_btn_, cancel_folder_btn_, folder_mode_, link_mode_, link_preview_, template_list_, pin_, unpin_, places_, list_, cancel_operation_, hint_, menu_,
-             locations_panel_, dialog_, chooser_, report_, documents_, properties_, session_panel_}) add_child(widget);
+             locations_panel_, searches_, dialog_, chooser_, report_, documents_, properties_, session_panel_}) add_child(widget);
 
     more_->on_click.connect([this] {
         auto r = more_->bounds();
@@ -2393,7 +2598,7 @@ struct SzponterWindow::Scan {
 // A single producer owns the traversal. Once published, a slot belongs to
 // the UI and is never touched again by the worker, even on cancellation.
 struct SzponterWindow::Search {
-    static constexpr size_t limit = 1024, max_depth = 32, max_query = 1024;
+    static constexpr size_t limit = 1024, max_depth = 32, max_query = SavedSearches::max_query;
     static constexpr size_t max_document = 64 * 1024 * 1024, context = 12, preview = 80;
     FileItem hits[limit];
     std::atomic<size_t> published{};
@@ -2858,7 +3063,7 @@ void SzponterWindow::accept_collection(std::shared_ptr<Search> job) {
 }
 
 bool SzponterWindow::drained() const {
-    return !executor_.active() && !opening_ && !bookmark_edit_ &&
+    return !executor_.active() && !opening_ && !bookmark_edit_ && !searches_->busy() &&
            (!job_ || job_->done) && (!retired_sort_ || retired_sort_->done);
 }
 
@@ -2870,6 +3075,31 @@ void SzponterWindow::stop_search() {
     if (job_) job_->cancelled = true;
     if (search_timer_) Application::instance()->cancel_timer(search_timer_);
     search_timer_ = 0;
+}
+
+void SzponterWindow::show_searches() {
+    if (closing_ || request_ || executor_.active() || waiting_ || editing_name() || opening_ || manifest_ ||
+        pending_created_.filesystem || !pending_selection_.empty() || searches_->busy()) return;
+    SavedSearches::Definition current;
+    if (!unavailable_ && !protected_path(current_path_)) current.base = {current_path_, directory_};
+    current.query = collection_ ? std::string{} : trim(search_->text());
+    current.contents = !recursive_ || collection_ || search_contents_;
+    current.exact = match_case_;
+    current.hidden = show_hidden_;
+    searches_->open(std::move(current));
+    set_focus_scope(searches_.get());
+}
+
+void SzponterWindow::run_saved_search() {
+    auto d = searches_->selected();
+    if (!d || closing_ || request_ || executor_.active() || waiting_) return;
+    if (protected_path(d->base.path))
+        return searches_->notify("Invalid base. Open a replacement and choose Use this folder.");
+    searches_->close->on_click();
+    load_directory(d->base.path);
+    request_->identity = d->base.identity;
+    request_->opened = true;
+    request_->saved_search = *d;
 }
 
 void SzponterWindow::toggle_search() {
@@ -2884,6 +3114,11 @@ void SzponterWindow::toggle_search() {
     } else {
         collection_ = false;
         recursive_ = false;
+        if (restore_search_hidden_) {
+            restore_search_hidden_ = false;
+            show_hidden_ = hidden_preference_;
+            sync_view_controls();
+        }
         restart_search();
         local_files_.swap(files_);
         search_->set_text({});
@@ -3405,9 +3640,11 @@ void SzponterWindow::begin_navigation(int delay) {
         batch_timer_ = 0;
         auto &next = *request_;
         next.candidate = watch_directory(next.target);
-        bool replay = next.route == Route::Restore || next.route == Route::History;
+        bool replay = next.saved_search || next.route == Route::Restore || next.route == Route::History;
         scan_ = std::make_unique<Scan>(next.target, trash_for(next.target), replay, AT_FDCWD, next.tree.get());
-        if (replay && !scan_->error && access(next.target.c_str(), R_OK | X_OK)) scan_->error = errno;
+        if (next.saved_search && !scan_->error) {
+            if (!Session::confirm(next.saved_search->base, true)) scan_->error = ENOENT;
+        } else if (replay && !scan_->error && access(next.target.c_str(), R_OK | X_OK)) scan_->error = errno;
         scan_->generation = generation;
         scan_->navigation = navigation;
         if (!scan_->error) {
@@ -3460,7 +3697,10 @@ void SzponterWindow::finish_navigation(Scan &scan) {
         if (same_dir && !current_directory()) unavailable();
         else if (same_dir || dirty_) schedule_scan();
         if (path_->text() == next->input) path_->set_text(current_path_);
-        if (next->route == Route::Restore || next->route == Route::History) {
+        if (next->saved_search) {
+            restore_location();
+            error_ = "Search folder unavailable or changed. Open its replacement → Saved searches → Use this folder.";
+        } else if (next->route == Route::Restore || next->route == Route::History) {
             restore_location();
             error_ = "Folder unavailable or changed. More → Repair places and session…";
         } else if (next->route == Route::Bookmark) {
@@ -3557,6 +3797,18 @@ void SzponterWindow::finish_navigation(Scan &scan) {
     apply_scan(scan, preserve && !restoring);
     if (!preserve || restoring) navigated();
     if (replay) schedule_scan();
+    if (next->saved_search) {
+        const auto &d = *next->saved_search;
+        search_contents_ = d.contents;
+        match_case_ = d.exact;
+        restore_search_hidden_ = true;
+        show_hidden_ = d.hidden;
+        sync_view_controls();
+        contents_btn_->set_style(search_contents_ ? ButtonStyle::Primary : ButtonStyle::Default);
+        case_btn_->set_style(match_case_ ? ButtonStyle::Primary : ButtonStyle::Default);
+        search_->set_text(d.query);
+        toggle_search();
+    }
 }
 
 void SzponterWindow::restore_location() {
@@ -5260,6 +5512,7 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
         add(&find_copies_);
         if (item && !selected_.empty()) add(&find_selected_);
     }
+    if (!context) add(&searches_action_);
     if (!protected_path(current_path_) && !manifest_) {
         add(&import_list_);
         add(&collect_files_);
@@ -5398,6 +5651,7 @@ void SzponterWindow::layout_controls() {
     properties_->arrange({0, 0, width(), height()});
     session_panel_->arrange({0, 0, width(), height()});
     locations_panel_->arrange({0, 0, width(), height()});
+    searches_->arrange({0, 0, width(), height()});
 }
 
 void SzponterWindow::on_resize(ResizeEvent &event) {
@@ -5478,6 +5732,11 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
     }
     auto mods = event.modifiers();
 
+    if (searches_->is_visible()) {
+        if (key == XK_Escape) searches_->close->on_click();
+        event.accept();
+        return;
+    }
     if (locations_panel_->is_visible()) {
         if (key == XK_Escape) locations_panel_->done->on_click();
         event.accept();
