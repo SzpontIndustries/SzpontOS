@@ -1,7 +1,7 @@
 UI_DIR := $(FRAMEWORK_DIR)/libszpontui
 UI_OBJ_DIR := $(BUILD_DIR)/userland/lib/libszpontui/src
 UI_OBJS := $(patsubst $(UI_DIR)/src/%.cpp,$(UI_OBJ_DIR)/%.o,$(wildcard $(UI_DIR)/src/*/*.cpp))
-UI_DEPS := $(addprefix $(ROOTFS_DIR)/usr/lib/,libX11.so libXrandr.so libXext.so libharfbuzz.so libfreetype.so libpixman-1.so) $(LIBSTDCXX_SO)
+UI_DEPS := $(addprefix $(ROOTFS_DIR)/usr/lib/,libX11.so libXrandr.so libXext.so libXfixes.so libharfbuzz.so libfreetype.so libpixman-1.so) $(LIBSTDCXX_SO)
 UI_SONAME := libszpontui.so.1
 UI_FILE := $(UI_SONAME).0.0
 UI_SDK := $(SYSROOT_DIR)/usr/lib/$(UI_FILE)
@@ -19,7 +19,7 @@ $(UI_SDK): $(UI_OBJS) $(UI_DEPS) $(LIBC_SO) $(LIBM_SO)
 	@mkdir -p $(@D)
 	@echo "  [LD-SZPONTUI] $@"
 	@$(LD) -shared --hash-style=sysv -soname $(UI_SONAME) -z defs -o $@ $(UI_OBJS) \
-		-L$(SYSROOT_DIR)/usr/lib -lharfbuzz -lfreetype -lpixman-1 -lXrandr -lX11 -lXext -lstdc++ -lm -lc
+		-L$(SYSROOT_DIR)/usr/lib -lharfbuzz -lfreetype -lpixman-1 -lXrandr -lXfixes -lX11 -lXext -lstdc++ -lm -lc
 	@chmod go-w $@
 
 $(UI_RUNTIME): $(UI_SDK)

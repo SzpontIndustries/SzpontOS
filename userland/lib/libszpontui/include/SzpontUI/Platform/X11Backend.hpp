@@ -132,6 +132,15 @@ public:
     void paste_data(void *handle, const std::vector<std::string> &preferences,
                     SelectionCallback callback, const void *recipient);
     bool selection_current(Window_X11 owner) const;
+    struct ClipboardWatch {
+        Window_X11 window{}, owner{};
+        int event_type{-1};
+        unsigned long baseline{};
+        uint64_t generation{};
+    };
+    ClipboardWatch watch_clipboard(Window_X11 window);
+    void reset_clipboard_watch(ClipboardWatch &watch);
+    bool update_clipboard_watch(ClipboardWatch &watch, const union _XEvent &event);
     bool begin_cut(void *handle, Window_X11 owner);
     void end_cut(void *handle, Window_X11 owner, bool published, const FileFormats &remaining = {});
     void cancel_pastes(const void *recipient);

@@ -27,7 +27,8 @@ private:
     void request(const XSelectionRequestEvent &event);
     void reply(const XSelectionRequestEvent &event, Atom property);
     void cancel();
-    void poll_owner();
+    void read_generation();
+    void reset_history_watch();
     void cancel_history();
     void remember(const std::string &text);
 
@@ -39,7 +40,9 @@ private:
     XSelectionRequestEvent pending_{};
     SzpontUI::TimerId timeout_{};
     SzpontUI::TimerId monitor_{};
-    Window observed_{}, reading_{}, publisher_{};
+    SzpontUI::X11Backend::ClipboardWatch watch_{};
+    uint64_t reading_{};
+    Window publisher_{};
     bool collecting_{true};
     std::vector<Atom> text_targets_;
     std::vector<std::string> history_;

@@ -24,31 +24,45 @@ void ClipboardManager::initialize() {
         for (auto name : {"UTF8_STRING", "text/plain;charset=utf-8", "text/plain", "COMPOUND_TEXT", "TEXT"})
             text_targets_.push_back(XInternAtom(display_, name, False));
         text_targets_.push_back(XA_STRING);
-        monitor_ = app_.set_interval(250, [this] { poll_owner(); });
+        watch_ = backend_.watch_clipboard(window_);
+        if (watch_.event_type < 0) {
+            // Older servers without XFixes can still report owner transitions.
+            monitor_ = app_.set_interval(250, [this] {
+                if (!window_ || !collecting_) return;
+                Window owner = XGetSelectionOwner(display_, clipboard_);
+                if (owner == watch_.owner) return;
+                watch_.owner = owner;
+                ++watch_.generation;
+                read_generation();
+            });
+        }
+        read_generation();
     }
     XFlush(display_);
 }
 
 void ClipboardManager::cancel_history() {
     if (!reading_) return;
-    reading_ = None;
+    reading_ = 0;
     backend_.cancel_pastes(&reading_);
 }
 
-void ClipboardManager::poll_owner() {
-    if (!window_ || !collecting_) return;
-    Window owner = XGetSelectionOwner(display_, clipboard_);
-    if (owner == observed_) return;
+void ClipboardManager::reset_history_watch() {
     cancel_history();
-    observed_ = owner;
-    if (!owner || owner == window_) return;
+    if (window_) backend_.reset_clipboard_watch(watch_);
+}
+
+void ClipboardManager::read_generation() {
+    cancel_history();
+    const Window owner = watch_.owner;
+    if (!collecting_ || !owner || owner == window_) return;
 
     // Snapshot negotiation checks the complete TARGETS for cut/file offers,
     // pins the source and bounds INCR by the backend's five-second deadline.
-    reading_ = owner;
-    backend_.request_snapshot(window_, owner, text_targets_, [this, owner](auto formats) {
-        if (reading_ != owner) return;
-        reading_ = None;
+    reading_ = watch_.generation;
+    backend_.request_snapshot(window_, owner, text_targets_, [this, owner, generation = reading_](auto formats) {
+        if (reading_ != generation || watch_.generation != generation) return;
+        reading_ = 0;
         auto text = formats.find(text_targets_.front());
         if (collecting_ && text != formats.end() && backend_.selection_current(owner))
             remember(*text->second);
@@ -73,15 +87,14 @@ void ClipboardManager::remember(const std::string &text) {
 }
 
 void ClipboardManager::set_collecting(bool enabled) {
-    cancel_history();
+    if (enabled == collecting_) return;
     // Do not import the clipboard left behind while collection was paused.
-    observed_ = XGetSelectionOwner(display_, clipboard_);
+    reset_history_watch();
     collecting_ = enabled;
 }
 
 void ClipboardManager::clear_history() {
-    cancel_history();
-    observed_ = XGetSelectionOwner(display_, clipboard_);
+    reset_history_watch();
     history_.clear();
 }
 
@@ -92,9 +105,7 @@ void ClipboardManager::remove(size_t index) {
 bool ClipboardManager::publish(size_t index, void *panel_handle) {
     if (!window_ || index >= history_.size() || !backend_.copy_text(panel_handle, history_[index])) return false;
     publisher_ = static_cast<SzpontUI::X11WindowData *>(panel_handle)->x_win;
-    cancel_history();
-    // copy_text uses a fresh offer window, distinct from the panel itself.
-    observed_ = XGetSelectionOwner(display_, clipboard_);
+    reset_history_watch();
     return true;
 }
 
@@ -106,7 +117,7 @@ void ClipboardManager::cancel() {
 
 void ClipboardManager::shutdown() {
     if (!window_) return;
-    app_.cancel_timer(monitor_);
+    if (monitor_) app_.cancel_timer(monitor_);
     cancel_history();
     history_.clear();
     cancel();
@@ -121,6 +132,14 @@ void ClipboardManager::shutdown() {
 
 bool ClipboardManager::handle_event(const XEvent &event) {
     if (!window_) return false;
+    const auto previous = watch_.generation;
+    if (backend_.update_clipboard_watch(watch_, event)) {
+        // SelectionRequest and XFixes notifications arrive in server order.
+        // Never adopt an obsolete save, even if the XID was reused.
+        cancel();
+        if (watch_.generation != previous) read_generation();
+        return true;
+    }
     if (event.type == SelectionRequest && event.xselectionrequest.owner == window_ &&
         event.xselectionrequest.selection == manager_) {
         request(event.xselectionrequest);
@@ -134,9 +153,9 @@ bool ClipboardManager::handle_event(const XEvent &event) {
     if (event.type == DestroyNotify && source_ &&
         (event.xdestroywindow.window == source_ || event.xdestroywindow.window == pending_.requestor))
         cancel();
-    if (event.type == DestroyNotify && event.xdestroywindow.window == observed_) {
+    if (event.type == DestroyNotify && event.xdestroywindow.window == watch_.owner) {
         cancel_history();
-        observed_ = None;
+        watch_.owner = None;
     }
     return false; // The window manager also needs DestroyNotify.
 }
@@ -197,8 +216,8 @@ void ClipboardManager::request(const XSelectionRequestEvent &r) {
         // Do not re-import an already handled (or explicitly cleared) offer
         // under the new identity created by SAVE_TARGETS. An unseen offer
         // remains eligible for the independent history reader after exit.
-        if (saved && observed_ == source_ && !reading_)
-            observed_ = XGetSelectionOwner(display_, clipboard_);
+        if (saved && watch_.owner == source_ && !reading_)
+            reset_history_watch();
         reply(pending_, saved ? property : None);
         source_ = None;
         pending_ = {};

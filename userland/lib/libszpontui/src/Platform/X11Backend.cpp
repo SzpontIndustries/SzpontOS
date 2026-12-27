@@ -16,6 +16,7 @@
 #include <sys/shm.h>
 #include <X11/extensions/XShm.h>
 #include <X11/extensions/Xrandr.h>
+#include <X11/extensions/Xfixes.h>
 #include <cstdio>
 #include <cstdlib>
 #include <unistd.h>
@@ -1534,6 +1535,41 @@ bool X11Backend::copy_data(void *handle, const std::map<std::string, std::string
 
 bool X11Backend::selection_current(Window_X11 owner) const {
     return dpy_ && owner && XGetSelectionOwner(dpy_, clipboard_) == owner;
+}
+
+X11Backend::ClipboardWatch X11Backend::watch_clipboard(Window_X11 window) {
+    ClipboardWatch watch;
+    watch.window = window;
+    int base, error;
+    if (XFixesQueryExtension(dpy_, &base, &error)) {
+        watch.event_type = base + XFixesSelectionNotify;
+        // The subscription ends when the manager window is destroyed.
+        XFixesSelectSelectionInput(dpy_, window, clipboard_, XFixesSetSelectionOwnerNotifyMask |
+                                    XFixesSelectionWindowDestroyNotifyMask | XFixesSelectionClientCloseNotifyMask);
+    }
+    reset_clipboard_watch(watch);
+    return watch;
+}
+
+void X11Backend::reset_clipboard_watch(ClipboardWatch &watch) {
+    // Events queued before this round trip describe the discarded baseline.
+    watch.baseline = NextRequest(dpy_);
+    watch.owner = XGetSelectionOwner(dpy_, clipboard_);
+    ++watch.generation;
+}
+
+bool X11Backend::update_clipboard_watch(ClipboardWatch &watch, const XEvent &event) {
+    if (event.type != watch.event_type || event.xany.send_event || event.xany.window != watch.window)
+        return false;
+    const auto &change = reinterpret_cast<const XFixesSelectionNotifyEvent &>(event);
+    if (change.selection != clipboard_) return false;
+    // Still report the event to independent SAVE_TARGETS transfers, which
+    // are not reset when the user clears or pauses history.
+    if (change.serial < watch.baseline) return true;
+    watch.owner = change.subtype == XFixesSetSelectionOwnerNotify ? change.owner : None;
+    // Even the same XID and millisecond can represent distinct acquisitions.
+    ++watch.generation;
+    return true;
 }
 
 // Serialize consumers across processes. Only the compare-and-set needs a
