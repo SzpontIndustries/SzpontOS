@@ -265,6 +265,7 @@ void ClipboardManager::initialize() {
         }
         profile_ = clipboard_profile();
         directory_ = SzpontUI::ProfileIO::profile_directory();
+        pin_uid_ = geteuid();
         edit_pins(PinAction::Reload);
         initial_ = true;
         readable_ = false;
@@ -362,9 +363,10 @@ const ClipboardManager::Entry *ClipboardManager::find(Id id) const {
 }
 
 bool ClipboardManager::edit_pins(PinAction action, Id id, const std::string &name) try {
-    if (!window_ || draining_ || pin_job_) return false;
+    if (!window_ || draining_ || pin_job_ || getuid() != pin_uid_ || geteuid() != pin_uid_) return false;
     if (pin_draft_ && action != PinAction::Retry && action != PinAction::Discard) return false;
     auto job = std::make_shared<ClipboardPins>();
+    job->uid = pin_uid_;
     job->directory = directory_;
     if (action == PinAction::Retry) {
         if (!pin_draft_) return false;
@@ -406,6 +408,9 @@ bool ClipboardManager::edit_pins(PinAction action, Id id, const std::string &nam
         pin_state_ = PinState::Failed;
         return false;
     }
+    // An edit takes priority over a background read, even if it has finished.
+    // The writer rechecks the displayed base under the profile lock.
+    pin_probe_.reset();
     pin_state_ = PinState::Busy;
     pin_job_ = std::move(job);
     return true;
@@ -414,15 +419,56 @@ bool ClipboardManager::edit_pins(PinAction action, Id id, const std::string &nam
     return false;
 }
 
+void ClipboardManager::probe_pins() try {
+    auto job = std::make_shared<ClipboardPins>();
+    job->uid = pin_uid_;
+    job->directory = directory_;
+    job->baseline = pin_revision_;
+    if (start_worker(job)) pin_probe_ = std::move(job);
+} catch (const std::bad_alloc &) {
+    // Keep the last committed snapshot and retry on the next interval.
+}
+
 void ClipboardManager::poll_pins() {
-    if (!pin_job_ || !pin_job_->done) return;
-    auto job = std::move(pin_job_);
-    pin_state_ = job->result;
-    if (pin_state_ == PinState::Ready || pin_state_ == PinState::Unsynced) {
-        pin_draft_.reset();
-        pins_ = std::move(job->entries);
-        for (auto &entry : pins_) if (!entry.id) entry.id = next_id_++;
-    } else if (job->saving && (job->review_ready || !pin_draft_)) pin_draft_ = std::move(job);
+    if (!window_) return;
+    if (getuid() != pin_uid_ || geteuid() != pin_uid_) return release_selection();
+    if (!pin_job_ && !pin_probe_) {
+        if (draining_ || (pin_ticks_ && --pin_ticks_)) return;
+        pin_ticks_ = 10; // 100 ms preference timer, independent of history consent.
+        return probe_pins();
+    }
+    const bool background = bool(pin_probe_);
+    auto &pending = background ? pin_probe_ : pin_job_;
+    if (!pending->done) return;
+    auto job = std::move(pending);
+    pin_ticks_ = 10;
+    const auto previous = pin_state_;
+    if (job->result == PinState::Ready || job->result == PinState::Unsynced) {
+        if (background && job->unchanged()) {
+            if (pin_draft_ || previous != PinState::Failed) return;
+            pin_state_ = PinState::Ready;
+        } else {
+            // Preserve handles across moves and renames, but never retarget a
+            // pending combined copy to different text or a same-name duplicate.
+            for (auto &entry : job->entries) {
+                int old = ClipboardPinMerge::position(pins_, entry.key);
+                if (old >= 0 && pins_[old].text == entry.text) entry.id = pins_[old].id;
+                if (!entry.id) entry.id = next_id_++;
+            }
+            pin_revision_ = job->revision;
+            pins_ = std::move(job->entries);
+            // A draft (including checked review rows) owns its original base.
+            // Retry merges against the latest locked snapshot, not this probe.
+            if (!background) pin_draft_.reset();
+            if (!pin_draft_) pin_state_ = job->result;
+        }
+    } else if (background) {
+        if (pin_draft_ || previous != PinState::Ready) return;
+        pin_state_ = PinState::Failed;
+    } else {
+        pin_state_ = job->result;
+        if (job->saving && (job->review_ready || !pin_draft_)) pin_draft_ = std::move(job);
+    }
     if (on_history_changed) on_history_changed();
 }
 
@@ -521,6 +567,9 @@ void ClipboardManager::release_selection() {
     reset_selection();
     history_.clear();
     pins_.clear();
+    pin_probe_.reset();
+    pin_revision_.reset();
+    pin_ticks_ = 0;
     pin_job_.reset();
     pin_draft_.reset();
     cancel();

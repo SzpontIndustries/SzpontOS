@@ -110,10 +110,14 @@ private:
     bool readable_{}, initial_{true}, draining_{}, conflict_{};
     std::vector<Atom> text_targets_;
     static constexpr size_t max_item = ClipboardPins::max_item;
-    std::shared_ptr<ClipboardPins> pin_job_, pin_draft_;
+    std::shared_ptr<ClipboardPins> pin_job_, pin_draft_, pin_probe_;
+    std::optional<file_version_t> pin_revision_;
+    unsigned pin_ticks_{};
+    uid_t pin_uid_{};
     ClipboardPins::List pins_;
     PinState pin_state_{PinState::Busy};
     void poll_pins();
+    void probe_pins();
     Id next_id_{1};
     std::vector<Entry> history_;
     std::vector<Id> selection_;

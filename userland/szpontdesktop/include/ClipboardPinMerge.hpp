@@ -50,7 +50,10 @@ struct ClipboardPinMerge {
             // Keeping both names forks the local version into a separate pin.
             if (row.origin == Origin::Local && std::any_of(rows.begin(), rows.end(), [&](const Row &other) {
                 return other.keep && other.origin == Origin::Disk && other.entry.key == entry.key;
-            })) entry.key = 0;
+            })) {
+                entry.key = 0;
+                entry.id = 0; // The original selection handle stays with the disk key.
+            }
             list.push_back(std::move(entry));
         }
         return list;

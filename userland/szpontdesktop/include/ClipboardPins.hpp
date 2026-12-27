@@ -4,6 +4,7 @@
 #include <SzpontUI/Core/Utf8.hpp>
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <atomic>
+#include <optional>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -29,6 +30,13 @@ struct ClipboardPins {
 
     std::string directory;
     uid_t uid{geteuid()};
+    // No baseline means a full load. A zero version is a verified absence.
+    std::optional<file_version_t> baseline;
+    file_version_t revision{};
+    bool unchanged() const {
+        return baseline && baseline->filesystem == revision.filesystem && baseline->inode == revision.inode &&
+               baseline->generation == revision.generation && baseline->changes == revision.changes;
+    }
     List base, entries, reviewed;
     ClipboardPinMerge merge;
     bool saving{}, retry{}, review_ready{};
@@ -37,13 +45,26 @@ struct ClipboardPins {
 
     void run() try {
         using namespace SzpontUI;
-        if (directory.empty() || getuid() != uid || geteuid() != uid || directory != ProfileIO::profile_directory())
-            return;
+        auto attached = [&] {
+            return !directory.empty() && getuid() == uid && geteuid() == uid &&
+                   directory == ProfileIO::profile_directory();
+        };
+        if (!attached()) return;
         auto profile = "clipboard-pins-" + std::to_string(uid);
+        auto load = [&](int fd, List &out) {
+            if (fversion(fd, &revision) || !revision.filesystem) return false;
+            return decode(fd, out, !saving && unchanged());
+        };
         if (!saving) {
-            ProfileRead status;
-            entries = ProfileIO::read_profile<List>(profile, {}, decode, &status);
-            if (status == ProfileRead::Loaded || status == ProfileRead::Missing) result = State::Ready;
+            ProfileIO::ProfileFile file(profile);
+            auto status = file.open_locked(false);
+            if (status == ProfileRead::Loaded) {
+                status = file.snapshot([&](int fd, const std::string &path) {
+                    return path == directory + "/" + profile + ".conf" && load(fd, entries);
+                });
+            }
+            if (attached() && (status == ProfileRead::Loaded || status == ProfileRead::Missing))
+                result = State::Ready;
             return;
         }
         for (auto &entry : entries) if (!entry.key) {
@@ -53,7 +74,8 @@ struct ClipboardPins {
         }
         List installed, candidate;
         std::string error;
-        auto status = ProfileIO::update_profile(profile, installed, decode, [&](const List &current) {
+        // update_profile also calls load on the validated file about to be installed.
+        auto status = ProfileIO::update_profile(profile, installed, load, [&](const List &current) {
             if (current == base) candidate = entries;
             else {
                 merge.compare(base, entries, current, retry);
@@ -69,7 +91,9 @@ struct ClipboardPins {
         }, [&](FILE *file) {
             auto data = encode(candidate);
             return fwrite(data.data(), 1, data.size(), file) == data.size();
-        }, error);
+        }, error, [&](const std::string &path, int) {
+            return attached() && path == directory + "/" + profile + ".conf";
+        });
         if (status == ProfileSave::Conflict) result = State::Conflict;
         else if (installed == candidate) {
             if (status == ProfileSave::Saved || status == ProfileSave::PublishedUnsynced)
@@ -107,11 +131,12 @@ private:
         return data;
     }
 
-    static bool decode(int fd, List &out) {
+    static bool decode(int fd, List &out, bool cached) {
         struct stat st{};
         if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
             (st.st_mode & 0077) || st.st_size < 17 ||
             size_t(st.st_size) > 17 + max_bytes + max_count * (16 + max_name)) return false;
+        if (cached) return true;
         std::string data(st.st_size, '\0');
         for (size_t pos = 0; pos < data.size();) {
             auto n = read(fd, data.data() + pos, data.size() - pos);
