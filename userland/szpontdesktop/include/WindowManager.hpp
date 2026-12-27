@@ -14,6 +14,7 @@
 #include <X11/Xlib.h>
 #include <X11/extensions/sync.h>
 #include "Config.hpp"
+#include "WorkspacePreferences.hpp"
 
 namespace SzpontDesktop {
 
@@ -119,6 +120,9 @@ public:
     void update_layout(SzpontUI::Size size, SzpontUI::Rect workarea, const DesktopConfig &config);
     bool handle_event(const XEvent &event);
     static constexpr unsigned workspace_count = 4;
+    using Preferences = WorkspacePreferences<workspace_count>;
+    const Preferences &workspaces() const { return preferences_; }
+    SzpontUI::ProfileSave save_workspaces(const Preferences::Names &names, unsigned startup);
     unsigned workspace() const { return workspace_; }
     void switch_workspace(unsigned index);
     void move_family(ClientWindow &window, std::optional<unsigned> destination);
@@ -165,6 +169,7 @@ private:
     void refit_family(ClientWindow &root, bool layout);
     SzpontUI::Rect area_for(const ClientWindow &window) const;
     void publish_workspace(const ClientWindow &window);
+    void publish_workspace_names();
     void assign_workspace(ClientWindow &window, std::optional<unsigned> destination);
     void forget_window(ClientWindow &window, std::optional<unsigned> keep = std::nullopt);
     void sync_visibility(const ClientWindow &window);
@@ -274,6 +279,7 @@ private:
     std::vector<std::unique_ptr<ClientWindow>> clients_;
     std::vector<ClientWindow *> stacking_; // Root children, bottom to top, including iconic frames.
     unsigned workspace_{};
+    Preferences preferences_;
     std::vector<ClientWindow *> recent_[workspace_count];
     struct DesktopView {
         // Like stacking_, these references are pruned before freeing a client.

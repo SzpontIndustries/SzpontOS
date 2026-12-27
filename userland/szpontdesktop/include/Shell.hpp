@@ -86,6 +86,24 @@ private:
         bool attention{false};
     };
 
+    class WorkspaceMenu final : public SzpontUI::Window {
+    public:
+        explicit WorkspaceMenu(PanelWindow &panel);
+        void open(unsigned index);
+    private:
+        void choose();
+        void save();
+        void dismiss();
+        void on_key_down(SzpontUI::KeyEvent &event) override;
+        void on_focus_out(SzpontUI::Event &event) override;
+        void on_paint(SzpontUI::Painter &painter) override;
+        PanelWindow &panel_;
+        std::shared_ptr<SzpontUI::TextBox> field_;
+        std::shared_ptr<SzpontUI::Button> start_, reset_, cancel_, save_;
+        unsigned index_{}, startup_{};
+        std::string heading_;
+    };
+
     class GroupMenu final : public SzpontUI::Window {
     public:
         explicit GroupMenu(PanelWindow &panel);
@@ -132,6 +150,7 @@ private:
     WindowManager &wm_;
     RecoveryWindow recovery_;
     GroupMenu group_;
+    WorkspaceMenu workspace_menu_;
     std::vector<Item> items_;
     std::vector<SzpontUI::Rect> item_rects_;
     std::vector<SzpontUI::Rect> workspace_rects_;

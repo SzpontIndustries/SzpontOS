@@ -444,11 +444,10 @@ bool WindowManager::initialize() {
     for (auto action : window_actions) supported.push_back(atom(action.name));
     XChangeProperty(display_, root_, atom("_NET_SUPPORTED"), XA_ATOM, 32, PropModeReplace,
                     reinterpret_cast<const unsigned char *>(supported.data()), supported.size());
+    preferences_.load();
+    workspace_ = preferences_.startup;
     const unsigned long desktops = workspace_count, current = workspace_;
-    std::string names;
-    for (unsigned i = 0; i < workspace_count; ++i) names += std::to_string(i + 1) + '\0';
-    XChangeProperty(display_, root_, atom("_NET_DESKTOP_NAMES"), atom("UTF8_STRING"), 8, PropModeReplace,
-                    reinterpret_cast<const unsigned char *>(names.data()), names.size());
+    publish_workspace_names();
     XChangeProperty(display_, root_, atom("_NET_NUMBER_OF_DESKTOPS"), XA_CARDINAL, 32, PropModeReplace,
                     reinterpret_cast<const unsigned char *>(&desktops), 1);
     XChangeProperty(display_, root_, atom("_NET_CURRENT_DESKTOP"), XA_CARDINAL, 32, PropModeReplace,
@@ -921,6 +920,20 @@ void WindowManager::refresh_actions(ClientWindow &window) {
     XChangeProperty(display_, window.client, atom("_NET_WM_ALLOWED_ACTIONS"), XA_ATOM, 32, PropModeReplace,
                     reinterpret_cast<const unsigned char *>(actions.data()), actions.size());
     paint_frame(window);
+}
+
+void WindowManager::publish_workspace_names() {
+    std::string names;
+    for (const auto &name : preferences_.names) names += name + '\0';
+    XChangeProperty(display_, root_, atom("_NET_DESKTOP_NAMES"), atom("UTF8_STRING"), 8, PropModeReplace,
+                    reinterpret_cast<const unsigned char *>(names.data()), names.size());
+}
+
+SzpontUI::ProfileSave WindowManager::save_workspaces(const Preferences::Names &names, unsigned startup) {
+    auto result = preferences_.save(names, startup);
+    if (result == SzpontUI::ProfileSave::Conflict) preferences_.load();
+    if (result != SzpontUI::ProfileSave::Failed) publish_workspace_names();
+    return result;
 }
 
 void WindowManager::publish_workspace(const ClientWindow &window) {

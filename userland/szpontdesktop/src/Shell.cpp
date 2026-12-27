@@ -169,7 +169,8 @@ void RecoveryWindow::on_key_down(KeyEvent &event) {
 }
 
 PanelWindow::PanelWindow(WindowManager &wm)
-    : Window({960, 48}, shell_text("Szpont Taskbar", "Pasek zadań Szpont")), wm_(wm), recovery_(wm), group_(*this) {
+    : Window({960, 48}, shell_text("Szpont Taskbar", "Pasek zadań Szpont")), wm_(wm), recovery_(wm), group_(*this),
+      workspace_menu_(*this) {
     set_override_redirect(true);
     set_visible(false);
     update_time();
@@ -313,8 +314,12 @@ void PanelWindow::update_layout() {
 
     int left_bound = pad_x;
     workspace_rects_.clear();
-    const int button_w = width() < ui_px(480) ? ui_px(18) : ui_px(28);
+    const int minimum = width() < ui_px(480) ? ui_px(18) : ui_px(28);
+    const int maximum = std::clamp((clock_rect_.x - pad_x - start_w - cell_w_ * 2 - ui_px(32)) /
+                                   int(WindowManager::workspace_count), minimum, ui_px(128));
+    auto font = current_theme().caption_font().with_weight(FontWeight::Bold);
     for (unsigned i = 0; i < WindowManager::workspace_count; ++i) {
+        int button_w = std::clamp(text_width(wm_.workspaces().names[i].c_str(), font) + ui_px(12), minimum, maximum);
         workspace_rects_.push_back({left_bound, pad_y, button_w, inner_h});
         left_bound += button_w;
     }
@@ -383,8 +388,17 @@ void PanelWindow::on_paint(Painter &painter) {
         const auto cell = workspace_rects_[i];
         const bool active = i == workspace_;
         if (active) painter.fill_rounded_rect(cell, theme.corner_radius_button(), theme.accent().with_opacity(0.18f));
-        painter.draw_text(cell, std::to_string(i + 1), theme.caption_font().with_weight(FontWeight::Bold),
+        auto font = theme.caption_font().with_weight(FontWeight::Bold);
+        auto label = wm_.workspaces().names[i];
+        if (text_width(label.c_str(), font) > cell.width - ui_px(4)) {
+            do label.resize(Utf8::previous_grapheme(label, label.size()));
+            while (!label.empty() && text_width((label + "…").c_str(), font) > cell.width - ui_px(4));
+            label = label.empty() ? std::to_string(i + 1) : label + "…";
+        }
+        painter.push_clip(cell);
+        painter.draw_text(cell, label, font,
                           active ? theme.accent() : theme.text_secondary(), TextAlignment::Center, VerticalAlignment::Center);
+        painter.pop_clip();
     }
 
     // Start / Applications button
@@ -527,12 +541,13 @@ void PanelWindow::on_mouse_wheel(MouseEvent &event) {
 }
 
 void PanelWindow::on_mouse_down(MouseEvent &event) {
+    for (unsigned i = 0; i < workspace_rects_.size(); ++i) {
+        if (!workspace_rects_[i].contains(event.pos())) continue;
+        if (event.button() == MouseButton::Right) workspace_menu_.open(i);
+        else if (event.button() == MouseButton::Left) wm_.switch_workspace(i);
+        return;
+    }
     if (event.button() == MouseButton::Left) {
-        for (unsigned i = 0; i < workspace_rects_.size(); ++i) {
-            if (!workspace_rects_[i].contains(event.pos())) continue;
-            wm_.switch_workspace(i);
-            return;
-        }
         if (start_rect_.contains(event.pos())) {
             if (on_launcher) on_launcher();
             return;
@@ -594,6 +609,117 @@ ClientWindow *PanelWindow::action_target(WindowId id) const {
     return parent == id.frame ? client : nullptr;
 }
 
+PanelWindow::WorkspaceMenu::WorkspaceMenu(PanelWindow &panel)
+    : Window({1, 1}, shell_text("Workspace", "Pulpit")), panel_(panel), field_(std::make_shared<TextBox>()),
+      start_(std::make_shared<Button>()), reset_(std::make_shared<Button>()),
+      cancel_(std::make_shared<Button>()), save_(std::make_shared<Button>()) {
+    set_override_redirect(true);
+    set_visible(false);
+    set_close_guard([this] { dismiss(); return false; });
+    add_child(field_);
+    for (auto &button : {start_, reset_, cancel_, save_}) add_child(button);
+    field_->on_return_pressed.connect([this](const std::string &) { save(); });
+    start_->on_click.connect([this] { choose(); });
+    reset_->on_click.connect([this] { field_->set_text(std::to_string(index_ + 1)); });
+    cancel_->on_click.connect([this] { dismiss(); });
+    save_->on_click.connect([this] { save(); });
+}
+
+void PanelWindow::WorkspaceMenu::choose() {
+    startup_ = index_;
+    start_->set_text(shell_text("Selected for login", "Wybrany jako pulpit startowy"));
+    start_->set_enabled(false);
+}
+
+void PanelWindow::WorkspaceMenu::open(unsigned index) {
+    index_ = index;
+    heading_ = shell_text("Workspace name: ", "Nazwa pulpitu: ") + std::to_string(index + 1);
+    auto &prefs = panel_.wm_.workspaces();
+    field_->set_text(prefs.names[index]);
+    startup_ = prefs.startup;
+    if (startup_ == index) choose();
+    else {
+        start_->set_enabled(true);
+        start_->set_text(shell_text("Open this workspace at login", "Otwieraj ten pulpit po zalogowaniu"));
+    }
+    reset_->set_text(shell_text("Reset name", "Przywróć numer"));
+    cancel_->set_text(shell_text("Cancel", "Anuluj"));
+    save_->set_text(shell_text("Save", "Zapisz"));
+    auto area = panel_.wm_.workarea();
+    int pad = ui_px(10), row = ThemeManager::instance().control_height();
+    int y = ui_px(40), w = std::min(area.width, ui_px(450));
+    resize({w, y + 3 * (row + pad)});
+    field_->set_bounds({pad, y, w - 2 * pad, row});
+    y += row + pad;
+    start_->set_bounds({pad, y, w - 2 * pad, row});
+    y += row + pad;
+    int x = pad, cell = (w - 4 * pad) / 3;
+    for (auto &button : {reset_, cancel_, save_}) {
+        button->set_bounds({x, y, cell, row});
+        x += cell + pad;
+    }
+    set_position({std::clamp(panel_.pos().x + panel_.workspace_rects_[index].x, area.x, area.right() - w),
+                  std::max(area.y, area.bottom() - height())});
+    show();
+    field_->set_focus();
+    focus_popup(*this);
+    update();
+}
+
+void PanelWindow::WorkspaceMenu::save() {
+    auto labels = panel_.wm_.workspaces().names;
+    labels[index_] = ProfileIO::trim(field_->text());
+    if (!WindowManager::Preferences::valid(labels[index_])) {
+        heading_ = shell_text("Enter a name (1–96 UTF-8 bytes)", "Podaj nazwę (1–96 bajtów UTF-8)");
+        field_->set_focus();
+        update();
+        return;
+    }
+    auto result = panel_.wm_.save_workspaces(labels, startup_);
+    if (result == ProfileSave::Failed || result == ProfileSave::Indeterminate) {
+        heading_ = shell_text("Could not confirm save", "Nie udało się potwierdzić zapisu");
+        update();
+        return;
+    }
+    panel_.update_layout();
+    panel_.update();
+    panel_.group_.refresh();
+    if (result == ProfileSave::Conflict) {
+        open(index_);
+        heading_ = shell_text("Profile changed. Review before saving.", "Profil zmieniony. Sprawdź przed zapisem.");
+        update();
+        return;
+    }
+    if (result == ProfileSave::PublishedUnsynced)
+        panel_.report("Workspace sync pending", "Niepotwierdzona trwałość ustawień");
+    dismiss();
+}
+
+void PanelWindow::WorkspaceMenu::dismiss() {
+    hide();
+    panel_.wm_.activate_window(panel_.wm_.focused_client());
+}
+
+void PanelWindow::WorkspaceMenu::on_key_down(KeyEvent &event) {
+    if (event.keysym() == XK_Escape) dismiss();
+}
+
+void PanelWindow::WorkspaceMenu::on_focus_out(Event &) {
+    if (!is_visible()) return;
+    ::Window focus;
+    int revert;
+    XGetInputFocus(X11Backend::instance().display(), &focus, &revert);
+    auto *handle = static_cast<X11WindowData *>(backend_handle());
+    if (!handle || focus != handle->x_win) hide();
+}
+
+void PanelWindow::WorkspaceMenu::on_paint(Painter &painter) {
+    auto &theme = current_theme();
+    painter.fill_rect({0, 0, width(), height()}, theme.surface());
+    painter.draw_text({ui_px(10), 0, width() - ui_px(20), ui_px(40)}, heading_,
+                      theme.default_font(), theme.text_primary());
+}
+
 PanelWindow::GroupMenu::GroupMenu(PanelWindow &panel)
     : Window({1, 1}, shell_text("Application windows", "Okna aplikacji")), panel_(panel), list_(std::make_shared<ListBox>()),
       activate_(std::make_shared<Button>()), minimize_(std::make_shared<Button>()),
@@ -601,7 +727,6 @@ PanelWindow::GroupMenu::GroupMenu(PanelWindow &panel)
       all_desktops_(std::make_shared<Button>()) {
     for (unsigned i = 0; i < WindowManager::workspace_count; ++i) {
         auto button = std::make_shared<Button>();
-        button->set_text(std::to_string(i + 1));
         button->on_click.connect([this, i] { move_to(i); });
         desktops_.push_back(button);
         add_child(button);
@@ -717,7 +842,7 @@ void PanelWindow::GroupMenu::populate(const Item &item, bool opening) {
     int count = std::min(8, static_cast<int>(entries.size()));
     int actions = button_row_width(ui_px(10), {activate_, minimize_, close_, launch_});
     Size desired{std::min(area.width, std::max(ui_px(500), actions)),
-                 std::min(area.height, ui_px(72) + 2 * row + count * (row + ui_px(4)))};
+                 std::min(area.height, ui_px(82) + 3 * row + count * (row + ui_px(4)))};
     if (opening || size() != desired) {
         resize(desired);
         shape_popup_window(*this, current_theme().corner_radius_card());
@@ -742,8 +867,10 @@ void PanelWindow::GroupMenu::update_actions() {
     minimize_->set_enabled(root && root->allows(CanMinimize));
     bool movable = root && root->allows(CanChangeDesktop);
     all_desktops_->set_enabled(movable && root->workspace.has_value());
-    for (unsigned i = 0; i < desktops_.size(); ++i)
+    for (unsigned i = 0; i < desktops_.size(); ++i) {
+        desktops_[i]->set_text(panel_.wm_.workspaces().names[i]);
         desktops_[i]->set_enabled(movable && root->workspace != i);
+    }
     close_->set_enabled(root && root->allows(CanClose));
     launch_->set_enabled(panel_.on_launch && catalog_entry(panel_.apps_, id_));
 }
@@ -837,11 +964,11 @@ void PanelWindow::GroupMenu::on_resize(ResizeEvent &event) {
     Window::on_resize(event);
     int pad = ui_px(10), row = ThemeManager::instance().control_height();
     int y = height() - pad - row;
-    int desktop_y = y - pad - row;
+    int desktop_y = y - 2 * (pad + row);
     list_->set_bounds({pad, ui_px(42), width() - 2 * pad, desktop_y - pad - ui_px(42)});
     constexpr int count = WindowManager::workspace_count;
-    int cell = (width() / 2 - pad) / count;
-    all_desktops_->set_bounds({pad, desktop_y, width() - 2 * pad - cell * count, row});
+    int cell = (width() - pad) / count;
+    all_desktops_->set_bounds({pad, desktop_y + pad + row, width() - 2 * pad, row});
     for (int i = 0; i < count; ++i)
         desktops_[i]->set_bounds({width() - cell * (count - i), desktop_y, cell - pad, row});
     int x = pad, w = (width() - 5 * pad) / 4;
