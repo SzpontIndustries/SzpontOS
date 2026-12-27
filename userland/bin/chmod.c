@@ -15,13 +15,18 @@ typedef struct {
     bool conditional_x;
 } Change;
 
-static Change *changes;
-static size_t count;
-static mode_t numeric, creation_mask;
-static bool recursive;
+typedef struct {
+    Change *changes;
+    size_t count;
+    mode_t numeric;
+} Mode;
+
+static Mode target, from;
+static mode_t creation_mask;
+static bool recursive, dry_run, conditional;
 static char traversal = 'H';
 static enum { QUIET, VERBOSE, CHANGED } output;
-static int status;
+static unsigned long planned, unchanged, skipped, errors;
 
 static bool is_op(char c) {
     return c == '+' || c == '-' || c == '=';
@@ -29,18 +34,23 @@ static bool is_op(char c) {
 
 /* Compile all clauses before touching any operand. A copy must be the
  * entire right-hand side of one operation, e.g. g=u-w,o=g. */
-static bool parse_mode(const char *p) {
+static bool parse_mode(Mode *spec, const char *p) {
     if (*p >= '0' && *p <= '9') {
         /* At most four permission digits, optionally prefixed by zero. */
         if (*p == '0') ++p;
         const char *digits = p;
         for (; *p; ++p) {
             if (*p < '0' || *p > '7' || p - digits >= 4) return false;
-            numeric = numeric * 8 + (*p - '0');
+            spec->numeric = spec->numeric * 8 + (*p - '0');
         }
         return true;
     }
 
+    spec->changes = calloc(strlen(p) + 1, sizeof(Change));
+    if (!spec->changes) {
+        perror("chmod: mode");
+        return false;
+    }
     do {
         mode_t who = 0;
         while (*p && strchr("ugoa", *p)) {
@@ -53,7 +63,7 @@ static bool parse_mode(const char *p) {
         }
         if (!is_op(*p)) return false;
         do {
-            Change *c = &changes[count++];
+            Change *c = &spec->changes[spec->count++];
             c->who = who;
             c->op = *p++;
             if (*p && strchr("ugo", *p)) {
@@ -81,11 +91,11 @@ static bool parse_mode(const char *p) {
     return false;
 }
 
-static mode_t new_mode(mode_t original) {
-    if (!count) return numeric;
+static mode_t evaluate(const Mode *spec, mode_t original) {
+    if (!spec->count) return spec->numeric;
     mode_t mode = original & 07777;
-    for (size_t i = 0; i < count; ++i) {
-        const Change *c = &changes[i];
+    for (size_t i = 0; i < spec->count; ++i) {
+        const Change *c = &spec->changes[i];
         mode_t bits = c->bits;
         if (c->copy) {
             int shift = c->copy == 'u' ? 6 : c->copy == 'g' ? 3 : 0;
@@ -106,7 +116,7 @@ static mode_t new_mode(mode_t original) {
 
 static void report(const char *path, int error) {
     fprintf(stderr, "chmod: %s: %s\n", path, strerror(error));
-    status = 1;
+    ++errors;
 }
 
 static char *child_path(const char *path, const char *name) {
@@ -128,54 +138,122 @@ typedef struct ancestor {
 
 static void replaced(const char *path) {
     fprintf(stderr, "chmod: %s: entry changed during lookup\n", path);
-    status = 1;
+    ++errors;
+}
+
+static bool matches(mode_t mode) {
+    /* An exact symbolic filter starts with empty permissions, retaining
+     * the file type so X can distinguish directories. */
+    return !conditional || (mode & 07777) == evaluate(&from, mode & S_IFMT);
+}
+
+static void skip(const char *path, mode_t mode, const char *reason) {
+    ++skipped;
+    if (dry_run || output == VERBOSE)
+        printf("%s: skipped (%s), %04o -> %04o\n", path, reason, mode & 07777, mode & 07777);
+}
+
+typedef struct {
+    int parent;
+    const char *name, *path;
+    struct stat entry, expected;
+} Object;
+
+static bool same_object(const char *path, const struct stat *a, const struct stat *b) {
+    if (a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+        !((a->st_mode ^ b->st_mode) & S_IFMT)) return true;
+    replaced(path);
+    return false;
 }
 
 /* Follow only a link actually observed under the selected policy. Never
  * retry a failed descriptor operation by changing permissions by name. */
-static int open_verified(int parent, const char *name, const char *path, ino_t ino,
-                         bool follow, bool require_dir, struct stat *actual) {
-    struct stat expected;
-    if (fstatat(parent, name, &expected, AT_SYMLINK_NOFOLLOW) < 0) {
+static bool lookup(Object *obj, ino_t ino, bool follow, bool require_dir) {
+    const char *path = obj->path;
+    if (fstatat(obj->parent, obj->name, &obj->entry, AT_SYMLINK_NOFOLLOW) < 0) {
         report(path, errno);
-        return -1;
+        return false;
     }
-    if (ino && ino != expected.st_ino) {
+    if (ino && ino != obj->entry.st_ino) {
         replaced(path);
-        return -1;
+        return false;
     }
-    int flags = O_NONBLOCK | O_NOCTTY | O_CLOEXEC;
-    if (S_ISLNK(expected.st_mode)) {
-        if (!follow) return -1;
-        if (fstatat(parent, name, &expected, 0) < 0) {
-            report(path, errno);
-            return -1;
+    obj->expected = obj->entry;
+    if (S_ISLNK(obj->entry.st_mode)) {
+        if (!follow) {
+            skip(path, obj->entry.st_mode, "symbolic link");
+            return false;
         }
-    } else flags |= O_NOFOLLOW;
-    if (require_dir || S_ISDIR(expected.st_mode)) flags |= O_DIRECTORY;
-    int fd = openat(parent, name, O_RDONLY | flags);
-    if (fd < 0 && errno == EACCES && S_ISREG(expected.st_mode))
-        fd = openat(parent, name, O_WRONLY | flags);
+        if (fstatat(obj->parent, obj->name, &obj->expected, 0) < 0) {
+            report(path, errno);
+            return false;
+        }
+    }
+    if (require_dir && !S_ISDIR(obj->expected.st_mode)) {
+        report(path, ENOTDIR);
+        return false;
+    }
+    return true;
+}
+
+static int open_verified(const Object *obj, struct stat *actual) {
+    const char *path = obj->path;
+    int flags = O_NONBLOCK | O_NOCTTY | O_CLOEXEC;
+    if (!S_ISLNK(obj->entry.st_mode)) flags |= O_NOFOLLOW;
+    if (S_ISDIR(obj->expected.st_mode)) flags |= O_DIRECTORY;
+    int fd = openat(obj->parent, obj->name, O_RDONLY | flags);
+    if (fd < 0 && errno == EACCES && S_ISREG(obj->expected.st_mode) && !dry_run)
+        fd = openat(obj->parent, obj->name, O_WRONLY | flags);
     if (fd < 0) {
         report(path, errno);
         return -1;
     }
     if (fstat(fd, actual) < 0) report(path, errno);
-    else if (actual->st_dev != expected.st_dev || actual->st_ino != expected.st_ino ||
-             ((actual->st_mode ^ expected.st_mode) & S_IFMT)) replaced(path);
-    else return fd;
+    else if (same_object(path, &obj->expected, actual)) return fd;
     close(fd);
     return -1;
 }
 
-static void apply_mode(int fd, const char *path) {
+static void apply_mode(const Object *obj, int fd) {
+    const char *path = obj->path;
     struct stat st;
-    if (fstat(fd, &st) < 0 || fchmod(fd, new_mode(st.st_mode)) < 0) {
+    /* Descent may have taken arbitrarily long. Verify the entry as well
+     * as any followed target, then read permissions from the pinned fd. */
+    if (fstatat(obj->parent, obj->name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
+        report(path, errno);
+        return;
+    }
+    if (!same_object(path, &obj->entry, &st)) return;
+    if (S_ISLNK(st.st_mode) && fstatat(obj->parent, obj->name, &st, 0) < 0) {
+        report(path, errno);
+        return;
+    }
+    if (!same_object(path, &obj->expected, &st)) return;
+    if (fd >= 0) {
+        if (fstat(fd, &st) < 0) {
+            report(path, errno);
+            return;
+        }
+        if (!same_object(path, &obj->expected, &st)) return;
+    }
+    if (!matches(obj->expected.st_mode) || !matches(st.st_mode)) {
+        skip(path, st.st_mode, "--from mismatch");
+        return;
+    }
+    unsigned before = st.st_mode & 07777;
+    unsigned requested = evaluate(&target, st.st_mode);
+    if (dry_run) {
+        if (before == requested) ++unchanged;
+        else ++planned;
+        printf("%s: %s %04o -> %04o\n", path,
+               before == requested ? "unchanged" : "would change", before, requested);
+        return;
+    }
+    if (fchmod(fd, requested) < 0) {
         report(path, errno);
         return;
     }
     if (output == QUIET) return;
-    unsigned before = st.st_mode & 07777;
     if (fstat(fd, &st) < 0) {
         report(path, errno);
         return;
@@ -188,11 +266,23 @@ static void apply_mode(int fd, const char *path) {
 static void visit(int parent, const char *name, const char *path, ino_t ino,
                   const Ancestor *chain, bool require_dir) {
     bool follow = !recursive || traversal == 'L' || (traversal == 'H' && !chain);
+    Object obj = { .parent = parent, .name = name, .path = path };
+    if (!lookup(&obj, ino, follow, require_dir)) return;
+    bool descend = recursive && S_ISDIR(obj.expected.st_mode);
+    if (!descend && !matches(obj.expected.st_mode)) {
+        skip(path, obj.expected.st_mode, "--from mismatch");
+        return;
+    }
+    /* Metadata suffices for preview; even opening a device can affect it. */
+    if (!descend && dry_run) {
+        apply_mode(&obj, -1);
+        return;
+    }
     struct stat st;
-    int fd = open_verified(parent, name, path, ino, follow, require_dir, &st);
+    int fd = open_verified(&obj, &st);
     if (fd < 0) return;
-    if (!recursive || !S_ISDIR(st.st_mode)) {
-        apply_mode(fd, path);
+    if (!descend) {
+        apply_mode(&obj, fd);
         if (close(fd) < 0) report(path, errno);
         return;
     }
@@ -204,6 +294,17 @@ static void visit(int parent, const char *name, const char *path, ino_t ino,
         }
     }
     Ancestor here = { st.st_dev, st.st_ino, chain };
+    /* An owner may read names but need the new search bit to resolve them. */
+    bool early = st.st_uid == geteuid() && !(st.st_mode & 0100) &&
+                 (evaluate(&target, st.st_mode) & 0100);
+    if (early) {
+        unsigned long prior_errors = errors;
+        apply_mode(&obj, fd);
+        if (errors != prior_errors) {
+            close(fd);
+            return;
+        }
+    }
     DIR *dir = fdopendir(fd);
     if (!dir) report(path, errno);
     while (dir) {
@@ -229,17 +330,30 @@ static void visit(int parent, const char *name, const char *path, ino_t ino,
         free(display);
     }
     /* Keep search permission until the last child has been visited. */
-    apply_mode(fd, path);
+    if (!early) apply_mode(&obj, fd);
     if ((dir ? closedir(dir) : close(fd)) < 0) report(path, errno);
 }
 
 int main(int argc, char **argv) {
-    const char *reference = NULL;
+    const char *reference = NULL, *filter = NULL;
     int i = 1;
     while (i < argc && argv[i][0] == '-') {
         if (!strcmp(argv[i], "--")) {
             ++i;
             break;
+        }
+        if (!strcmp(argv[i], "--dry-run")) {
+            dry_run = true;
+            ++i;
+            continue;
+        }
+        if (!strncmp(argv[i], "--from=", 7)) {
+            if (filter || !argv[i][7]) {
+                fprintf(stderr, "chmod: expected one nonempty --from mode\n");
+                return 1;
+            }
+            filter = argv[i++] + 7;
+            continue;
         }
         if (!strncmp(argv[i], "--reference=", 12)) {
             if (reference || !argv[i][12]) {
@@ -270,35 +384,38 @@ int main(int argc, char **argv) {
         ++i;
     }
     if (argc - i < (reference ? 1 : 2)) {
-        fprintf(stderr, "Usage: chmod [-R] [-H|-L|-P] [-v|-c|--changes] [--] MODE FILE...\n"
+        fprintf(stderr, "Usage: chmod [-R] [-H|-L|-P] [-v|-c|--changes] [--dry-run] [--from=MODE] [--] MODE FILE...\n"
                         "       chmod [options] --reference=FILE [--] FILE...\n"
+                        "--from matches exact permissions (symbolic modes start at 0000).\n"
                         "With -R: -H follows operand links only (default), -L all links, -P none.\n");
         return 1;
     }
-    if (reference) {
-        struct stat st;
-        int fd = open_verified(AT_FDCWD, reference, reference, 0, true, false, &st);
-        if (fd < 0) return 1;
-        numeric = st.st_mode & 07777;
-        if (close(fd) < 0) {
-            report(reference, errno);
-            return 1;
-        }
-    } else {
-        const char *text = argv[i++];
-        changes = calloc(strlen(text) + 1, sizeof(*changes));
-        if (!changes) {
-            report("mode", ENOMEM);
-            return 1;
-        }
-        if (!parse_mode(text)) {
-            fprintf(stderr, "chmod: invalid mode: '%s'\n", text);
-            free(changes);
-            return 1;
-        }
-        creation_mask = umask(0);
-        umask(creation_mask);
+    conditional = filter != NULL;
+    if (filter && !parse_mode(&from, filter)) {
+        fprintf(stderr, "chmod: invalid --from mode: '%s'\n", filter);
+        free(from.changes);
+        return 1;
     }
+    if (reference) {
+        Object ref = { .parent = AT_FDCWD, .name = reference, .path = reference };
+        if (!lookup(&ref, 0, true, false)) goto done;
+        struct stat st = ref.expected;
+        if (!dry_run) {
+            int fd = open_verified(&ref, &st);
+            if (fd < 0) goto done;
+            if (close(fd) < 0) {
+                report(reference, errno);
+                goto done;
+            }
+        }
+        target.numeric = st.st_mode & 07777;
+    } else if (!parse_mode(&target, argv[i++])) {
+        fprintf(stderr, "chmod: invalid mode: '%s'\n", argv[i - 1]);
+        ++errors;
+        goto done;
+    }
+    creation_mask = umask(0);
+    umask(creation_mask);
     for (; i < argc; ++i) {
         char *path = argv[i];
         size_t n = strlen(path);
@@ -309,6 +426,13 @@ int main(int argc, char **argv) {
             while (n > 1 && path[n - 1] == '/') path[--n] = '\0';
         visit(AT_FDCWD, path, path, 0, NULL, require_dir);
     }
-    free(changes);
-    return status;
+done:
+    if (dry_run)
+        printf("chmod: dry-run: would change=%lu unchanged=%lu skipped=%lu errors=%lu\n",
+               planned, unchanged, skipped, errors);
+    if ((dry_run || output != QUIET) && (fflush(stdout) == EOF || ferror(stdout)))
+        report("stdout", errno ? errno : EIO);
+    free(from.changes);
+    free(target.changes);
+    return errors != 0;
 }
