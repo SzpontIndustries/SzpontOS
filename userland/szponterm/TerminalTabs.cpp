@@ -203,6 +203,8 @@ struct DirectoryRepair {
     SessionDirectory target{};
     std::string error{};
     bool selected{};
+    bool equivalent{}, duplicate{};
+    std::string failure{};
 };
 
 struct RestorePlan {
@@ -210,6 +212,9 @@ struct RestorePlan {
     std::vector<DirectoryRepair> repairs;
     std::string prefix, base;
     bool approved{};
+    bool joining{};
+    TerminalProfile profile;
+    std::vector<size_t> launch_rows;
 
     void inspect(const Layouts &original) {
         windows = original;
@@ -217,10 +222,13 @@ struct RestorePlan {
             for (size_t t = 0; t < windows[w].dirs.size(); ++t) {
                 auto &dir = windows[w].dirs[t];
                 auto error = prepare_directory(dir);
-                if (error.empty()) continue;
+                if (error.empty()) {
+                    if (joining) repairs.push_back({w, t, "Available", dir, {}, true});
+                    continue;
+                }
                 dir = original[w].dirs[t];
                 dir.failed = true;
-                repairs.push_back({w, t, std::move(error)});
+                repairs.push_back({w, t, error, {}, joining ? error : std::string{}});
                 if (!clean_path(dir.path)) continue;
                 if (prefix.empty()) prefix = dir.path;
                 while (!under_prefix(dir.path, prefix))
@@ -232,6 +240,7 @@ struct RestorePlan {
     void preview(const SessionDirectory &root) {
         base = root.path;
         for (auto &row : repairs) {
+            if (joining && row.error.empty()) continue;
             const auto &path = windows[row.window].dirs[row.tab].path;
             row.selected = false;
             row.target = {};
@@ -643,6 +652,7 @@ uint64_t checksum(const std::string &bytes) {
 }
 
 #include "SessionTransfer.hpp"
+#include "SessionMerge.hpp"
 
 struct Intent {
     static constexpr size_t overhead = 5 + 6 + 3 * 32 + 8;
@@ -1569,7 +1579,8 @@ bool TerminalTabs::session_busy() const {
     return false;
 }
 
-void TerminalTabs::restore_session(const std::string &title, const std::string &set, bool startup) {
+void TerminalTabs::restore_session(const std::string &title, const std::string &set, bool startup,
+                                   const std::string &merge_payload) {
     if (workspace_.isolated || closing_window_ || dialog_->is_visible() || session_busy()) return;
     hide_sessions();
     auto job = std::make_shared<SessionWrite>();
@@ -1577,11 +1588,14 @@ void TerminalTabs::restore_session(const std::string &title, const std::string &
     job->title = title;
     job->key = set;
     job->startup = startup;
+    job->encoded = merge_payload;
+    job->restore.joining = !merge_payload.empty();
     run_session_job(job);
 }
 
 void TerminalTabs::review_directories(Job job, int selected) {
     bool importing = job->edit == SessionWrite::Edit::Preview;
+    bool joining = job->restore.joining;
     if (!repairs_) {
         repairs_ = std::make_shared<ListBox>();
         repairs_->set_wants_tab(true);
@@ -1591,7 +1605,7 @@ void TerminalTabs::review_directories(Job job, int selected) {
     if (!dialog_->is_visible()) {
         add_child(dialog_);
         dialog_->arrange({0, 0, width(), height()});
-        dialog_->present(importing ? "Import session set" : "Unavailable directories", "", "Cancel", {});
+        dialog_->present(joining ? "Merge into this window" : importing ? "Import session set" : "Unavailable directories", "", "Cancel", {});
     }
     repair_job_ = job;
     const auto &plan = job->restore;
@@ -1604,12 +1618,18 @@ void TerminalTabs::review_directories(Job job, int selected) {
         {"Cancel restore", plan.base.empty() ? "" : "Enter on a tab toggles its mapping", {}}
     };
     repair_rows_.clear();
-    if (importing) {
+    if (joining) {
+        entries = {
+            {"Add selected to this window", std::to_string(count) + " selected · " + job->key, {}},
+            {"Skip open tabs", "Enter on an open tab adds a copy", {}},
+            {"Cancel merge", plan.profile.shell + " · single pane", {}}
+        };
+    } else if (importing) {
         entries = {
             {"Rename…  " + job->key, job->catalog.sets.count(job->key) ? "Name conflict" : "", {}},
             {"Import selected tabs", std::to_string(count) + " selected, " +
                 std::to_string(plan.repairs.size() - count) + " skipped", {}},
-            {"Skip set", "Enter on a tab to select or map", {}}
+            {"Merge into this window…", "Review without saving a set · Esc cancels", {}}
         };
     }
     // Keep the distinguishing tail of deep paths visible, and make every
@@ -1630,16 +1650,19 @@ void TerminalTabs::review_directories(Job job, int selected) {
     };
     for (size_t i = 0; i < plan.repairs.size(); ++i) {
         const auto &row = plan.repairs[i];
-        const auto &window = (importing ? plan.windows : job->layouts)[row.window];
+        const auto &window = (importing || joining ? plan.windows : job->layouts)[row.window];
         const auto &dir = window.dirs[row.tab];
         auto slot = "Window " + std::to_string(row.window + 1) + " · Tab " + std::to_string(row.tab + 1);
         if (importing && window.active == row.tab) slot += " · Active";
         if (!dir.name.empty()) slot += " · " + dir.name;
-        bool mapped = importing || !plan.base.empty();
+        bool mapped = joining || importing || !plan.base.empty();
         if (mapped) slot.insert(0, row.selected ? "[x] " : importing || row.error.empty() ? "[ ] " : "Retry · ");
-        entries.push_back({slot, mapped && !row.error.empty() ? row.error : row.reason, {}});
+        auto status = mapped && !row.error.empty() ? row.error : row.reason;
+        if (joining && row.error.empty()) status = row.equivalent ? (row.duplicate ? "Add copy" : "Already open") : "Missing";
+        entries.push_back({slot, status, {}});
+        if (joining && !row.failure.empty()) entries.push_back({"Failed: " + row.failure, {}, {}});
         append_path("From: ", dir.path);
-        if (mapped) append_path("To: ", row.target.path);
+        if (mapped && (!joining || row.target.path != dir.path)) append_path("To: ", row.target.path);
         repair_rows_.resize(entries.size() - 3, i);
     }
     repairs_->arrange({0, 0, width(), height()});
@@ -1653,12 +1676,38 @@ void TerminalTabs::select_repair(int index) {
     auto job = repair_job_;
     if (!job || index < 0) return;
     auto &plan = job->restore;
+    if (plan.joining) {
+        if (index >= 3) {
+            if (size_t(index - 3) >= repair_rows_.size()) return;
+            auto &row = plan.repairs[repair_rows_[index - 3]];
+            if (!row.error.empty()) {
+                dialog_->dismiss();
+                if (job->edit != SessionWrite::Edit::Preview)
+                    return dialog_->present("Map unavailable folder", row.error, "This tab",
+                        [this, job, index] { edit_import(job, index); }, "Folder prefix",
+                        [this, job] { prompt_prefix(job, false); });
+                return edit_import(job, index);
+            }
+            row.selected = !row.selected;
+            row.duplicate = row.equivalent && row.selected;
+            return review_directories(job, index);
+        }
+        if (index == 1) {
+            for (auto &row : plan.repairs) if (row.equivalent) row.selected = row.duplicate = false;
+            return review_merge(job, false);
+        }
+        dialog_->dismiss();
+        if (index == 2) return;
+        plan.approved = true;
+        if (job->edit == SessionWrite::Edit::Preview) return apply_restore(job);
+        return run_session_job(job);
+    }
     if (job->edit == SessionWrite::Edit::Preview) {
         if (index >= 3 && size_t(index - 3) >= repair_rows_.size()) return;
         dialog_->dismiss();
         if (index == 1) return import_set(job);
-        if (index != 2) edit_import(job, index);
-        return;
+        if (index == 2) return review_merge(job, true);
+        return edit_import(job, index);
     }
     if (index >= 3) {
         if (plan.base.empty()) return;
@@ -1692,12 +1741,13 @@ void TerminalTabs::prompt_prefix(Job job, bool destination) {
         if (!clean_path(path)) return invalid("Use an absolute path without . or .. components.");
         if (!destination) {
             if (std::none_of(plan.repairs.begin(), plan.repairs.end(), [&](const auto &row) {
+                if (plan.joining && row.error.empty()) return false;
                 const auto &source = job->layouts[row.window].dirs[row.tab].path;
                 return clean_path(source) && under_prefix(source, path);
             })) return invalid("No unavailable tabs match this folder prefix.");
             plan.prefix = path;
             plan.base.clear();
-            for (auto &row : plan.repairs) row.selected = false;
+            if (!plan.joining) for (auto &row : plan.repairs) row.selected = false;
             return prompt_prefix(job, true);
         }
         SessionDirectory root{path};
@@ -1705,6 +1755,7 @@ void TerminalTabs::prompt_prefix(Job job, bool destination) {
         if (!error.empty()) return invalid(error);
         if (!clean_path(root.path)) return invalid("Invalid resolved folder name.");
         plan.preview(root);
+        if (plan.joining) return review_merge(job, false);
         review_directories(job);
     };
     dialog_->present(destination ? "New base directory" : "Old folder prefix", "",
@@ -1722,6 +1773,10 @@ void TerminalTabs::apply_restore(Job job) {
         return;
     }
     bool loaded = job->result == Publication::Saved;
+    if (job->restore.joining) {
+        if (!loaded) return session_notice("Cannot read the saved set.");
+        return review_merge(job, !job->restore.approved);
+    }
     if (loaded && !job->restore.approved && !job->restore.repairs.empty())
         return review_directories(job);
     // Manual opens are copies. Never rebind a running window or its
@@ -1772,6 +1827,99 @@ void TerminalTabs::apply_restore(Job job) {
     }
 }
 
+void TerminalTabs::review_merge(Job job, bool initial) {
+    auto &plan = job->restore;
+    plan.joining = true;
+    auto &profiles = TerminalProfiles::instance();
+    profiles.refresh();
+    bool changed = !(plan.profile == profiles.current());
+    plan.profile = profiles.current();
+    std::vector<MergeTab> live;
+    for (auto &[owner, window] : workspace_.windows) {
+        if (owner->closing_window_ || owner->set_ != set_) continue;
+        for (auto &tab : owner->tabs_) {
+            auto shell = owner->shell_dirs_.find(tab.get());
+            if (tab->closing() || tab->finished() || shell == owner->shell_dirs_.end() || shell->second.failed) continue;
+            auto dir = shell->second;
+            auto cwd = tab->working_directory();
+            if (cwd.empty() || dir.launch_shell.empty()) continue;
+            if (cwd != dir.path) {
+                dir.path = std::move(cwd);
+                dir.identity = {};
+            }
+            if (check_directory(dir) != Location::Ready) continue;
+            live.push_back({plan.profile, {dir.identity}});
+            live.back().profile.shell = dir.launch_shell;
+        }
+    }
+    if (compare_merge(plan, std::move(live), initial)) changed = true;
+    bool launch = plan.approved && !changed;
+    plan.approved = false;
+    if (!launch) return review_directories(job);
+    auto layouts = selected_layouts(plan, &plan.launch_rows);
+    if (layouts.empty()) return dialog_->present("No tabs selected", "Select a tab or map a folder first.",
+        "Review", [this, job] { review_directories(job); });
+    if (session_busy() || closing_window_) return session_notice("Session busy. Reopen the merge review.");
+    merging_ = job;
+    restore_index_ = 0;
+    for (auto &layout : layouts) for (auto &dir : layout.dirs)
+        restore_dirs_.push_back({std::move(dir), {}});
+    restore_next();
+}
+
+void TerminalTabs::merge_next() {
+    auto &plan = merging_->restore;
+    while (restore_index_ < restore_dirs_.size()) {
+        auto &row = plan.repairs[plan.launch_rows[restore_index_]];
+        auto &dir = restore_dirs_[restore_index_++].directory;
+        size_t total = 0;
+        for (const auto &[owner, window] : workspace_.windows)
+            if (!owner->closing_window_ && owner->set_ == set_)
+                total += owner->tabs_.size() + bool(owner->pending_);
+        if (!set_) for (const auto &layout : workspace_.closed) total += layout.dirs.size();
+        TerminalProfiles::instance().refresh();
+        if (total >= max_tabs) row.failure = "Session limit: 128 tabs";
+        else if (!(TerminalProfiles::instance().current() == plan.profile)) row.failure = "Terminal profile changed";
+        else row.failure = prepare_directory(dir);
+        if (row.failure.empty()) return start_tab({}, {}, std::move(dir));
+    }
+    restore_dirs_.clear();
+    std::vector<DirectoryRepair> failed;
+    size_t added = 0;
+    for (auto slot : plan.launch_rows) if (plan.repairs[slot].failure.empty()) ++added;
+    // A retry can cover only part of the report. Keep unresolved rows that
+    // still need a mapping or that the user deferred this time.
+    for (auto &row : plan.repairs)
+        if (!row.failure.empty()) failed.push_back(std::move(row));
+    plan.launch_rows.clear();
+    plan.repairs = std::move(failed);
+    merge_report_ = plan.repairs.empty() ? nullptr : merging_;
+    merging_.reset();
+    if (close_after_spawn_) {
+        close_after_spawn_ = false;
+        return close_window();
+    }
+    if (merge_report_) dialog_->present("Merge incomplete", std::to_string(added) + " added, " +
+        std::to_string(plan.repairs.size()) + " failed.\nReview Failed Merge is available in the tab menu.",
+        "Review failures", [this] { retry_merge(); });
+}
+
+void TerminalTabs::retry_merge() {
+    if (closing_window_ || dialog_->is_visible() || session_busy()) return;
+    if (!merge_report_) return session_notice("No failed tabs from the last merge.");
+    // Edit a copy: cancelling a repair keeps the previous failure report.
+    auto job = std::make_shared<SessionWrite>();
+    job->task = merge_report_->task;
+    job->edit = merge_report_->edit;
+    job->key = merge_report_->key;
+    job->encoded = merge_report_->encoded;
+    job->named_restore = merge_report_->named_restore;
+    job->result = Publication::Saved;
+    job->restore = merge_report_->restore;
+    job->layouts = job->restore.windows;
+    review_merge(job, true);
+}
+
 void TerminalTabs::restore_layout(WindowLayout layout, const std::string &title) {
     if (!window_id_) window_id_ = layout.id;
     for (auto &dir : layout.dirs) {
@@ -1803,6 +1951,7 @@ void TerminalTabs::open_directories(const std::vector<std::string> &paths,
 
 void TerminalTabs::restore_next() {
     if (closing_window_ || dialog_->is_visible() || pending_ || restore_dirs_.empty()) return;
+    if (merging_) return merge_next();
     if (restore_index_ < restore_dirs_.size()) {
         auto tab = std::make_shared<TerminalWidget>();
         auto &request = restore_dirs_[restore_index_++];
@@ -1904,6 +2053,8 @@ void TerminalTabs::launch_saved(Tab tab, std::string error) {
     if (!error.empty()) return complete(false);
     tab->set_start_notice("Starting terminal…");
     const auto &options = retry_options_.at(tab.get());
+    TerminalProfiles::instance().refresh();
+    saved.launch_shell = TerminalProfiles::instance().current().shell;
     tab->start_async(options.command, options.title, saved.path, complete, saved.identity);
 }
 
@@ -1930,7 +2081,7 @@ void TerminalTabs::show_sets(Job job) {
     std::vector<ListEntry> entries;
     if (!job->key.empty()) {
         entries = {{"Use at startup", job->key, {}}, {"Rename…", job->key, {}}, {"Delete…", job->key, {}},
-                   {"Export set…", job->key, {}}};
+                   {"Export set…", job->key, {}}, {"Merge into this window…", job->key, {}}};
     } else {
         entries.push_back({"Save these windows as…", {}, {}});
         entries.push_back({"Last session", job->catalog.startup.empty() ? "Startup" : "Automatic", {}});
@@ -1951,7 +2102,7 @@ void TerminalTabs::show_sets(Job job) {
 void TerminalTabs::select_set(int index) {
     auto job = std::move(menu_job_);
     hide_sessions();
-    if (index < 0 || index >= (job->key.empty() ? int(job->catalog.sets.size()) + 3 : 4) || session_busy()) return;
+    if (index < 0 || index >= (job->key.empty() ? int(job->catalog.sets.size()) + 3 : 5) || session_busy()) return;
     auto startup = [this, job] {
         job->edit = SessionWrite::Edit::Startup;
         run_session_job(job);
@@ -1960,6 +2111,7 @@ void TerminalTabs::select_set(int index) {
         if (!index) return startup();
         if (index == 1) return prompt_set(job, true);
         if (index == 3) return prompt_transfer(job, true);
+        if (index == 4) return restore_session({}, job->key, false, job->encoded);
         dialog_->present("Delete " + job->key + "?",
             job->catalog.startup == job->key ? "Startup will revert to Last session." : "Open tabs stay live. This cannot be undone.",
             "Delete", [this, job] {
@@ -1983,7 +2135,7 @@ void TerminalTabs::select_set(int index) {
     size_t count = 0;
     for (auto &layout : job->layouts) count += layout.dirs.size();
     dialog_->present(job->key, std::to_string(job->layouts.size()) + " new windows, " + std::to_string(count) +
-        " tabs.\nChanges are saved only on request.", "Open", [this, job] {
+        " tabs.\nChoose Manage to merge selected tabs.", "Open", [this, job] {
             // Recovery may have completed a rename or deletion during review.
             // Recheck the reviewed bytes before creating any windows or PTYs.
             job->edit = SessionWrite::Edit::Automatic;
@@ -2016,7 +2168,10 @@ void TerminalTabs::edit_import(Job job, int index) {
     name_input_->set_placeholder(row ? "Absolute destination folder" : "New set name");
     name_input_->set_text(!row ? job->key : row->error.empty() ? row->target.path : "");
     name_input_->set_visible(true);
-    auto back = [this, job, index] { review_directories(job, index); };
+    auto back = [this, job, index] {
+        if (job->restore.joining) return review_merge(job, false);
+        review_directories(job, index);
+    };
     submit_input_ = [this, job, row, back](std::string value) {
         std::string error;
         if (!row) {
@@ -2623,16 +2778,31 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
                              SessionDirectory directory, HistoryEntry reopening) {
     auto tab = std::make_shared<TerminalWidget>();
     TerminalProfiles::instance().refresh();
+    directory.launch_shell = TerminalProfiles::instance().current().shell;
     int top = tab_bar_visible(true) ? ui_px(36) : 0;
     tab->arrange({0, top, width(), std::max(0, height() - top)});
     pending_ = tab;
     std::optional<file_version_t> approved;
-    if (reopening) approved = directory.identity;
+    if (reopening || merging_) approved = directory.identity;
     tab->start_async(command, title, directory.path, [weak = weak_from_this(), shell = command.empty(),
                                                       reopening, directory](bool ok) mutable {
         auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
         if (!self || !self->pending_) return;
         auto tab = std::move(self->pending_);
+        if (self->merging_) {
+            auto &plan = self->merging_->restore;
+            auto &row = plan.repairs[plan.launch_rows[self->restore_index_ - 1]];
+            if (ok) {
+                row.failure.clear();
+                if (!directory.name.empty()) self->names_[tab.get()] = directory.name;
+                self->shell_dirs_[tab.get()] = std::move(directory);
+                self->attach_tab(std::move(tab), true, true);
+            } else row.failure = tab->start_error().empty() ? "Shell launch failed" : tab->start_error();
+            Application::instance()->set_timeout(0, [weak] {
+                if (auto owner = std::dynamic_pointer_cast<TerminalTabs>(weak.lock())) owner->restore_next();
+            });
+            return;
+        }
         if (!ok && reopening)
             return self->finish_reopen(reopening, tab->start_error().empty() ? "Shell launch failed" : tab->start_error());
         if (!ok) self->launch_error(tab->start_error());
@@ -2640,7 +2810,7 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
             if (reopening) {
                 // Other PTYs may have completed their close while this one started.
                 self->shell_dirs_[tab.get()] = std::move(directory);
-            }
+            } else if (shell) self->shell_dirs_[tab.get()].launch_shell = directory.launch_shell;
             self->attach_tab(std::move(tab), shell || self->workspace_.isolated);
             if (reopening) {
                 self->move_active(reopening->position);
@@ -2654,7 +2824,7 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
     }, approved);
 }
 
-void TerminalTabs::attach_tab(Tab tab, bool shell) {
+void TerminalTabs::attach_tab(Tab tab, bool shell, bool background) {
     // Install once. The widget owns both its PTY watchers and these actions;
     // look up the current parent at dispatch rather than retaining a window.
     auto owner = [view = tab.get()] { return dynamic_cast<TerminalTabs *>(view->parent()); };
@@ -2714,11 +2884,12 @@ void TerminalTabs::attach_tab(Tab tab, bool shell) {
     });
     if (!workspace_.isolated) {
         action("Session Sets  Ctrl+Shift+J", [](TerminalTabs &t) { t.manage_sets(); });
+        action("Review Failed Merge…", [](TerminalTabs &t) { t.retry_merge(); });
         action("Open Last Session", [](TerminalTabs &t) { t.restore_session(); });
         action("Clear Last Session…", [](TerminalTabs &t) { t.clear_session(); });
     }
     action("Preferences", [](TerminalTabs &t) { t.open_preferences(); });
-    adopt_tab(std::move(tab), shell);
+    adopt_tab(std::move(tab), shell, background);
 }
 
 void TerminalTabs::new_window(bool detach) {
@@ -2745,7 +2916,7 @@ void TerminalTabs::new_window(bool detach) {
     dest->adopt_tab(std::move(tab), shell);
 }
 
-void TerminalTabs::adopt_tab(Tab tab, bool shell) {
+void TerminalTabs::adopt_tab(Tab tab, bool shell, bool background) {
     if (shell) {
         auto &dir = shell_dirs_[tab.get()];
         if (!window_id_) window_id_ = ids().allocate_id();
@@ -2765,10 +2936,17 @@ void TerminalTabs::adopt_tab(Tab tab, bool shell) {
             }
         });
     }
+    if (background) tab->set_visible(false);
     add_child(tab);
     add_child(sessions_);
     add_child(dialog_); // Keep the modal panel above every terminal.
     tabs_.push_back(tab);
+    if (background) {
+        arrange(bounds());
+        if (sessions_->is_visible() && !menu_job_ && !closed_tabs_) refresh_sessions();
+        update();
+        return;
+    }
     switch_tab(static_cast<int>(tabs_.size()) - 1);
 }
 

@@ -113,12 +113,16 @@ bool preview_set(const std::string &path, std::string &name, RestorePlan &plan) 
     return true;
 }
 
-Layouts selected_layouts(const RestorePlan &plan) {
+Layouts selected_layouts(const RestorePlan &plan, std::vector<size_t> *slots = nullptr) {
     LayoutIds ids;
     Layouts result;
     size_t previous = max_tabs;
-    for (const auto &row : plan.repairs) {
+    if (slots) slots->clear();
+    for (size_t i = 0; i < plan.repairs.size(); ++i) {
+        const auto &row = plan.repairs[i];
         if (!row.selected || !row.error.empty()) continue;
+        if (plan.joining && row.equivalent && !row.duplicate) continue;
+        if (slots) slots->push_back(i);
         if (previous != row.window) {
             result.push_back({{}, 0, ids.allocate_id()});
             previous = row.window;
@@ -127,7 +131,7 @@ Layouts selected_layouts(const RestorePlan &plan) {
         const auto &source = plan.windows[row.window];
         // If the active tab was skipped, prefer its closest surviving predecessor.
         if (row.tab <= source.active) window.active = window.dirs.size();
-        window.dirs.push_back({row.target.path, row.target.identity, ids.allocate_id(), source.dirs[row.tab].name});
+        window.dirs.push_back({row.target.path, row.target.identity, plan.joining ? 0 : ids.allocate_id(), source.dirs[row.tab].name});
     }
     return result;
 }

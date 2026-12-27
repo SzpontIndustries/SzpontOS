@@ -17,6 +17,7 @@ struct SessionDirectory {
     uint64_t id{};
     std::string name{};
     bool failed{};
+    std::string launch_shell{}; // Runtime only; saved sets follow the account profile.
 };
 
 struct WindowLayout {
@@ -66,7 +67,8 @@ public:
     void add_tab(const std::vector<std::string> &command = {}, const std::string &title = {});
     void open_directories(const std::vector<std::string> &paths,
                           const std::vector<std::string> &command = {}, const std::string &title = {});
-    void restore_session(const std::string &title = {}, const std::string &set = {}, bool startup = false);
+    void restore_session(const std::string &title = {}, const std::string &set = {}, bool startup = false,
+                         const std::string &merge_payload = {});
     void finish_session_write();
     void launch_error(const std::string &message);
     void close_window();
@@ -113,6 +115,10 @@ private:
     void run_session_job(Job job);
     void session_result(Job job);
     void apply_restore(Job job);
+    void review_merge(Job job, bool initial);
+    void retry_merge();
+    void merge_next();
+    Job merging_, merge_report_;
     void review_directories(Job job, int selected = 0);
     void prompt_prefix(Job job, bool destination);
     void select_repair(int index);
@@ -145,7 +151,7 @@ private:
     bool session_busy() const;
     void restore_layout(WindowLayout layout, const std::string &title);
     void new_window(bool detach);
-    void adopt_tab(Tab tab, bool shell);
+    void adopt_tab(Tab tab, bool shell, bool background = false);
     void retire(int status);
     bool retired_{};
     struct LaunchOptions {
@@ -163,7 +169,7 @@ private:
     size_t failed_spawns_{};
     size_t restore_index_{}, restore_active_{};
     std::weak_ptr<SzpontTerminal::TerminalWidget> restored_active_;
-    void attach_tab(Tab tab, bool shell);
+    void attach_tab(Tab tab, bool shell, bool background = false);
     Tab pending_;
     void request_close(Tab target, const Review &approved = {}, bool committed = false,
                        std::optional<uint64_t> close_generation = {});
