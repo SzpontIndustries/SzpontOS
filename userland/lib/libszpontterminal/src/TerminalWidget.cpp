@@ -2,6 +2,7 @@
 #include "ExportHistory.hpp"
 #include "AppendDocument.hpp"
 #include "SearchBookmarkMerge.hpp"
+#include "SearchBookmarkTransfer.hpp"
 #include "TerminalDocumentOpen.hpp"
 #include "../../../szpontdesktop/include/DocumentLaunch.hpp"
 #include "../../../szpontdesktop/include/LegacyText.hpp"
@@ -210,6 +211,9 @@ struct TerminalWidget::BookmarkPanel {
     enum class Action { Browse, Add, Rename, Replace, Remove } action{Action::Browse};
     SearchBookmarks::Catalog entries;
     std::unique_ptr<SearchBookmarks::Merge> pending;
+    std::unique_ptr<SearchBookmarks::Transfer> transfer;
+    std::shared_ptr<FilePicker> picker;
+    bool unconfirmed{};
     size_t selected{}, offset{};
     std::string name, message;
     bool writable{};
@@ -239,6 +243,7 @@ struct TerminalWidget::ExportJob {
     bool encoded{};
     bool transcript{};
     bool positions{};
+    bool searches{};
     bool belongs_to(const TerminalWidget &widget) const {
         return transcript || session.lock() == widget.state_.session;
     }
@@ -250,6 +255,7 @@ struct TerminalWidget::ExportJob {
     using Kind = ExportJournal::Kind;
     Kind kind{};
     std::string label() const {
+        if (searches) return "search bookmarks";
         if (positions) return "xdg-open positions";
         // Generic journal records can contain raw bytes, including NULs.
         return kind == Kind::Legacy ? "Export" : format.label();
@@ -1330,6 +1336,27 @@ void TerminalWidget::show_search_controls(bool visible) {
     search_close_->set_visible(visible);
 }
 
+static bool read_search_set(const FilePicker::OpenFile &file, SearchBookmarks::Catalog &entries) {
+    auto slash = file.path.rfind('/');
+    if (slash == file.path.npos || file.path.front() != '/' || file.path.find('\0') != file.path.npos) return false;
+    auto folder = file.path.substr(0, slash ? slash : 1);
+    int dir = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dir < 0) return false;
+    FileGuard directory{dir};
+    file_version_t actual{};
+    auto matches = [&](const file_version_t &expected) {
+        return SzpontDesktop::DocumentLaunch::same_object(actual, expected) && actual.changes == expected.changes;
+    };
+    if (fversion(dir, &actual) || !matches(file.parent)) return false;
+    int fd = openat(dir, file.path.c_str() + slash + 1, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return false;
+    FileGuard input{fd};
+    return !fversion(fd, &actual) && matches(file.version) && SearchBookmarks::unpack(fd, entries) &&
+           !fversion(fd, &actual) && matches(file.version) &&
+           !szpont_lversion(file.path.c_str(), &actual) && matches(file.version) &&
+           !szpont_lversion(folder.c_str(), &actual) && matches(file.parent);
+}
+
 void TerminalWidget::open_bookmarks() {
     if (export_pending() || starting_ || state_.mouse_buttons) return;
     auto panel = std::make_unique<BookmarkPanel>();
@@ -1352,6 +1379,7 @@ void TerminalWidget::bookmark_key(KeyEvent &event) {
     using namespace SearchBookmarks;
     using Action = BookmarkPanel::Action;
     auto &panel = *bookmarks_;
+    if ((panel.picker && panel.picker->is_visible()) || export_pending()) return;
     auto &entries = panel.entries;
     auto &index = panel.selected;
     auto key = event.keysym();
@@ -1363,9 +1391,16 @@ void TerminalWidget::bookmark_key(KeyEvent &event) {
     };
     update();
     if (key == XK_Escape) {
+        if (panel.unconfirmed) return open_bookmarks();
         if (panel.pending) {
             if (panel.pending->step == Merge::Step::CopyName) panel.pending->step = Merge::Step::Conflict;
             else panel.pending.reset();
+            panel.message.clear();
+            return;
+        }
+        if (panel.transfer) {
+            if (panel.transfer->editing) panel.transfer->editing = false;
+            else panel.transfer.reset();
             panel.message.clear();
             return;
         }
@@ -1374,10 +1409,36 @@ void TerminalWidget::bookmark_key(KeyEvent &event) {
         panel.message.clear();
         return;
     }
-    if (key == XK_F5 && panel.action == Action::Browse) return open_bookmarks();
+    if (key == XK_F5 && panel.action == Action::Browse && !panel.transfer) return open_bookmarks();
     if (!panel.writable) return;
     auto message = [&](std::string text) { panel.message = std::move(text); };
-    if (panel.action == Action::Browse) {
+    if (panel.action == Action::Browse && !panel.transfer) {
+        if ((key == XK_e || key == XK_E) && !entries.empty()) {
+            panel.transfer = std::make_unique<Transfer>(entries, false, index);
+            return message({});
+        }
+        if (key == XK_i || key == XK_I) {
+            auto picker = std::make_shared<FilePicker>("Import search bookmarks", false, "", window(),
+                std::vector<FilePicker::Filter>{{"Search bookmarks", {".szb"}}});
+            panel.picker = picker;
+            picker->set_multiple(true); // Only on_paths supplies both approved versions.
+            picker->on_paths.connect([weak = weak_from_this(), origin = std::weak_ptr(picker)]
+                (const std::vector<FilePicker::OpenFile> &files) {
+                auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
+                if (!self || self->closing() || !self->bookmarks_ || self->bookmarks_->picker != origin.lock()) return;
+                auto &panel = *self->bookmarks_;
+                Catalog source;
+                if (files.size() != 1) panel.message = "Select one search bookmark file.";
+                else if (!read_search_set(files.front(), source)) panel.message = "Invalid, unreadable or changed bookmark file.";
+                else {
+                    panel.transfer = std::make_unique<Transfer>(std::move(source), true);
+                    panel.message.clear();
+                }
+                self->set_focus();
+                self->update();
+            });
+            return picker->show();
+        }
         if (enter && !entries.empty()) {
             const auto &entry = entries[index];
             search_case_->set_checked(entry.exact);
@@ -1418,7 +1479,49 @@ void TerminalWidget::bookmark_key(KeyEvent &event) {
         } else return;
         panel.message.clear();
     };
-    if (!panel.pending) {
+    if (panel.transfer && !panel.pending) {
+        auto &t = *panel.transfer;
+        const auto &entry = t.source[t.row];
+        auto &choice = t.choices[t.row];
+        auto existing = t.importing ? named(entries, entry.name) : nullptr;
+        if (t.editing) {
+            if (!enter) return edit_name(panel.name);
+            auto name = ProfileIO::trim(panel.name);
+            if (!t.available(entries, name)) return message("Enter a new, unused name.");
+            choice = {true, name};
+            t.editing = false;
+        } else if (key == XK_Up || key == XK_Down) {
+            t.row = (t.row + (key == XK_Down ? 1 : t.source.size() - 1)) % t.source.size();
+            t.offset = t.existing_offset = 0;
+        } else if (key == XK_Left || key == XK_Right) {
+            t.offset = Utf8::character_step(Merge::preview(entry), t.offset, key == XK_Left);
+            if (existing) t.existing_offset = Utf8::character_step(Merge::preview(*existing), t.existing_offset, key == XK_Left);
+        } else if (existing && (key == XK_k || key == XK_K)) choice = {};
+        else if (existing && (key == XK_r || key == XK_R)) choice = {true, {}};
+        else if (t.importing && (key == XK_n || key == XK_N)) {
+            panel.name = choice.rename.empty() ? entry.name : choice.rename;
+            t.editing = true;
+        } else if (key == XK_space) {
+            if (existing && !choice.selected) return message("R replace or N rename to import this entry.");
+            choice = {!choice.selected, {}};
+        } else if (enter) {
+            if (!t.count()) return message("Select at least one bookmark.");
+            auto draft = std::make_unique<Merge>();
+            if (t.importing) draft->base = draft->proposal = entries;
+            if (!t.collect(draft->proposal, draft->target)) return message("Cannot create bookmark ID. Retry.");
+            if (!t.importing) {
+                auto job = std::make_shared<ExportJob>();
+                job->session = state_.session;
+                job->searches = job->encoded = job->copy_only = true;
+                if (!pack(draft->proposal, job->text)) return message("Invalid bookmark selection.");
+                close_panel();
+                return pick_destination(job);
+            }
+            if (draft->proposal.size() > capacity) return message("Not enough slots. Select fewer entries (32 total).");
+            panel.pending = std::move(draft);
+        }
+        if (!panel.pending) return message({});
+    } else if (!panel.pending) {
         if (!enter) {
             if (panel.action == Action::Add || panel.action == Action::Rename) edit_name(panel.name);
             return;
@@ -1486,14 +1589,23 @@ void TerminalWidget::bookmark_key(KeyEvent &event) {
     for (int attempt = 0; attempt < 3; ++attempt) {
         if (m.proposal.size() <= capacity) {
             std::string error;
-            auto result = SearchBookmarks::save(m.base, m.proposal, error);
-            if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) {
+            auto result = panel.unconfirmed ? ProfileSave::Indeterminate : SearchBookmarks::save(m.base, m.proposal, error);
+            if (result == ProfileSave::Indeterminate || result == ProfileSave::PublishedUnsynced) {
+                panel.unconfirmed = true;
+                if (!confirm_publication(m.proposal)) return message("Unconfirmed. Enter: check again   Esc: reload disk");
+                m.base = m.proposal;
+                panel.unconfirmed = false;
+                result = ProfileSave::Saved;
+            }
+            if (result == ProfileSave::Saved) {
                 entries = std::move(m.base);
+                panel.offset = 0;
                 index = entries.empty() ? 0 : std::min(index, entries.size() - 1);
                 if (auto selected = identified(entries, m.target)) index = selected - entries.data();
                 panel.pending.reset();
+                panel.transfer.reset();
                 panel.action = Action::Browse;
-                return message(result == ProfileSave::Saved ? "Bookmarks saved" : "Applied, but disk sync failed.");
+                return message("Bookmarks saved");
             }
             if (result != ProfileSave::Conflict) return message(error);
         }
@@ -1541,8 +1653,8 @@ void TerminalWidget::paint_bookmarks(Painter &p) {
             }
         };
         if (m.step == Merge::Step::Publish) {
-            line(0, "Bookmark draft retained", theme.accent());
-            line(1, "Enter retry   Esc back to edit", theme.text_secondary());
+            line(0, panel.unconfirmed ? "Checking bookmark publication" : "Bookmark draft retained", theme.accent());
+            line(1, panel.unconfirmed ? "Enter verify and sync   Esc reload" : "Enter retry   Esc back to edit", theme.text_secondary());
         } else if (m.step == Merge::Step::Limit) {
             const auto &entry = m.merged[m.row];
             line(0, "Keep " + std::to_string(m.kept()) + "/32   ·   " + std::to_string(m.row + 1) +
@@ -1568,6 +1680,33 @@ void TerminalWidget::paint_bookmarks(Painter &p) {
         }
         return line(7, panel.message, theme.warning());
     }
+    if (panel.transfer) {
+        using namespace SearchBookmarks;
+        const auto &t = *panel.transfer;
+        const auto &entry = t.source[t.row];
+        const auto &choice = t.choices[t.row];
+        auto existing = t.importing ? named(entries, entry.name) : nullptr;
+        std::string decision = !choice.selected ? (existing ? "Keep existing" : "Skip") :
+            !choice.rename.empty() ? "As: " + choice.rename : existing ? "Replace" : "Selected";
+        line(0, std::string(t.importing ? "Import " : "Export ") + std::to_string(t.row + 1) + "/" +
+             std::to_string(t.source.size()) + "   ·   " + std::to_string(t.count()) + " selected   ·   " + decision,
+             existing && choice.selected && choice.rename.empty() ? theme.warning() : theme.accent());
+        auto preview = [&](int row, const std::string &label, const Entry &e, size_t offset) {
+            line(row, label + options(e.exact, e.words, e.regex), theme.text_secondary());
+            line(row + 1, (offset ? "…" : "") + Merge::preview(e).substr(offset), theme.text_primary());
+        };
+        preview(1, t.importing ? "File: " : "", entry, t.offset);
+        if (existing) preview(3, "Current: ", *existing, t.existing_offset);
+        if (t.editing) {
+            name_line(5, "Name: ", panel.name);
+            line(6, "Enter accept name   Esc back", theme.text_secondary());
+        } else {
+            line(5, existing ? "K keep   R replace   N rename" : t.importing ? "Space toggle   N rename" : "Space toggle", theme.accent());
+            line(6, t.importing ? "↑ ↓ move   ← → preview   Enter import   Esc cancel" :
+                                  "↑ ↓ move   ← → preview   Enter export   Esc cancel", theme.text_secondary());
+        }
+        return line(7, panel.message, theme.warning());
+    }
     line(0, "Search bookmarks   ·   " + std::to_string(entries.size()) + "/32" +
             (panel.action == Action::Browse ? "     F5 reload" : "") + "   Esc back", theme.accent());
     if (!entries.empty()) {
@@ -1579,6 +1718,7 @@ void TerminalWidget::paint_bookmarks(Painter &p) {
     if (panel.action == Action::Browse) {
         line(4, "↑ ↓ select   ← → preview   Enter run in this tab", theme.text_secondary());
         line(5, "N save new   R rename   U update   Del delete", theme.text_secondary());
+        line(6, "I import   E export selected searches", theme.accent());
     } else if (panel.action == Action::Remove) line(4, "Enter: delete this bookmark", theme.warning());
     else if (panel.action == Action::Rename) name_line(4, "Enter renames · Name: ", panel.name);
     else {
@@ -1997,13 +2137,15 @@ void TerminalWidget::pick_export(std::optional<TerminalSession::ExportRange> ran
 void TerminalWidget::pick_destination(std::shared_ptr<ExportJob> job) try {
     if (closing() || !job->belongs_to(*this) || exporting_) return;
     using Kind = ExportJob::Kind;
-    auto name = job->positions ? "diagnostics.positions0" : job->transcript ? "session.txt" : job->kind == Kind::Command ? "output.txt" : job->kind == Kind::Matches ? "matches.txt" :
+    auto name = job->searches ? "searches.szb" : job->positions ? "diagnostics.positions0" : job->transcript ? "session.txt" : job->kind == Kind::Command ? "output.txt" : job->kind == Kind::Matches ? "matches.txt" :
                 job->kind == Kind::Selection ? "selection.txt" : "history.txt";
-    FilePicker::Filter filter = job->positions ? FilePicker::Filter{"Document positions", {".positions0"}} :
+    FilePicker::Filter filter = job->searches ? FilePicker::Filter{"Search bookmarks", {".szb"}} :
+        job->positions ? FilePicker::Filter{"Document positions", {".positions0"}} :
         FilePicker::Filter{"Text", {".txt", ".md", ".log", ".csv"}};
-    export_picker_ = std::make_shared<FilePicker>(job->positions ? "Export diagnostic positions" : job->append ? "Append to one text document" :
+    export_picker_ = std::make_shared<FilePicker>(job->searches ? "Export search bookmarks" : job->positions ? "Export diagnostic positions" : job->append ? "Append to one text document" :
         job->copy_only ? "Save a new copy" : "Export text", !job->append, job->append ? "" : name, window(),
         std::vector<FilePicker::Filter>{std::move(filter)});
+    if (job->searches) export_picker_->set_save_extension(".szb");
     if (job->append) {
         export_picker_->set_multiple(true);
         export_picker_->on_paths.connect([weak = weak_from_this(), job](const std::vector<FilePicker::OpenFile> &files) {
@@ -2242,7 +2384,9 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
     if (rc) return show_notice("Cannot start export worker");
     job->running = true;
     exporting_ = std::move(job);
-    if (exporting_->positions && exporting_->action == ExportJob::Action::Save)
+    if (exporting_->searches && exporting_->action == ExportJob::Action::Save)
+        show_notice("Saving search bookmarks… Esc to cancel");
+    else if (exporting_->positions && exporting_->action == ExportJob::Action::Save)
         show_notice("Saving document positions… Esc to cancel");
     if (exporting_->transcript && exporting_->action == ExportJob::Action::Save)
         show_notice("Saving transcript… Esc to cancel");
@@ -2257,7 +2401,7 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
         auto job = std::move(self->exporting_);
         pthread_join(job->thread, nullptr);
         job->running = false;
-        if (job->transcript || job->positions) self->show_notice({});
+        if (job->transcript || job->positions || job->searches) self->show_notice({});
         using Action = ExportJob::Action;
         if (job->action == Action::Recent) return self->present_recent(std::move(job));
         if (job->action == Action::Discover) {
@@ -4239,7 +4383,7 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
         return search_review_key(event.keysym());
     }
     if (replace_dialog_->is_visible()) { event.accept(); return; }
-    if (event.keysym() == XK_Escape && exporting_ && (exporting_->transcript || exporting_->positions) && exporting_->running &&
+    if (event.keysym() == XK_Escape && exporting_ && (exporting_->transcript || exporting_->positions || exporting_->searches) && exporting_->running &&
         exporting_->action == ExportJob::Action::Save) {
         event.accept();
         exporting_->cancelled = true;
