@@ -7,6 +7,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <memory>
 #include <set>
 #include <signal.h>
 #include <sys/file.h>
@@ -247,8 +248,6 @@ static XdgApp parse_entry(const std::string &filepath, EntryMode mode) {
     XdgApp app;
     FILE *file = fopen(filepath.c_str(), "r");
     if (!file) return app;
-    size_t start = filepath.find_last_of('/') + 1;
-    app.id = filepath.substr(start, filepath.size() - start - 8);
     app.desktop_file = filepath;
 
     char line[2048];
@@ -370,7 +369,7 @@ static XdgApp parse_entry(const std::string &filepath, EntryMode mode) {
     // Menu restrictions do not invalidate an otherwise usable MIME handler.
     app.no_display = app.no_display || !desktop_visible;
     if (!application || app.hidden) { app.no_display = true; app.exec.clear(); }
-    if (!app.no_display && !app.exec.empty() && !app.terminal) {
+    if (!app.no_display && !app.exec.empty()) {
         for (const auto &id : order) {
             auto it = sections.find(id);
             if (it == sections.end() || it->second.invalid) continue;
@@ -383,10 +382,6 @@ static XdgApp parse_entry(const std::string &filepath, EntryMode mode) {
         }
     }
     return app;
-}
-
-XdgApp XdgRegistry::load_entry(const std::string &filepath) {
-    return parse_entry(filepath, EntryMode::Menu);
 }
 
 static std::vector<std::string> system_dirs(const char *key, const char *fallback) {
@@ -409,26 +404,71 @@ static std::vector<std::string> application_dirs() {
     return directories;
 }
 
-static std::vector<XdgApp> installed_apps(const std::vector<std::string> &directories, EntryMode mode) {
+static std::string desktop_id(const std::string &path, size_t start) {
+    auto id = path.substr(start);
+    if (id.size() >= 8 && id.compare(id.size() - 8, 8, ".desktop") == 0) id.resize(id.size() - 8);
+    std::replace(id.begin(), id.end(), '/', '-');
+    return id;
+}
+
+XdgApp XdgRegistry::load_entry(const std::string &filepath) {
+    auto app = parse_entry(filepath, EntryMode::Menu);
+    if (app.desktop_file.empty()) return app;
+    auto start = filepath.find_last_of('/') + 1;
+    for (const auto &root : application_dirs()) {
+        if (filepath.compare(0, root.size() + 1, root + "/") == 0) {
+            app.application_dir = root;
+            start = root.size() + 1;
+            break;
+        }
+    }
+    app.id = desktop_id(filepath, start);
+    return app;
+}
+
+static std::vector<XdgApp> installed_apps(const std::vector<std::string> &directories, EntryMode mode,
+                                          const XdgRegistry::DirectoryObserver &observe = {}) {
     const bool menu = mode == EntryMode::Menu;
     std::vector<XdgApp> apps;
     std::set<std::string> seen;
-    for (const auto &directory : directories) {
-        DIR *dir = opendir(directory.c_str());
-        if (!dir) continue;
-        while (auto *entry = readdir(dir)) {
-            std::string name(entry->d_name);
-            if (name.size() <= 8 || name.substr(name.size() - 8) != ".desktop") continue;
-            // Even a hidden or invalid user entry masks lower-priority files.
-            if (!seen.insert(name).second) continue;
-            auto app = parse_entry(directory + "/" + name, mode);
-            if (app.hidden || app.name.empty() || (!app.try_exec.empty() && !executable(app.try_exec))) continue;
-            if (menu && (app.no_display || app.terminal)) continue;
-            auto args = arguments(app, {}, mode == EntryMode::Mime);
-            if (!valid_command(args, mode)) continue;
-            apps.push_back(std::move(app));
+    for (const auto &root : directories) {
+        // Finish each layer before the next. Visit flat files first and break
+        // ID collisions between subdirectories in deterministic path order.
+        std::set<std::string> pending{root};
+        while (!pending.empty()) {
+            auto directory = *pending.begin();
+            pending.erase(pending.begin());
+            if (observe && !observe(directory)) return {};
+            std::unique_ptr<DIR, int (*)(DIR *)> dir(opendir(directory.c_str()), closedir);
+            if (!dir) continue;
+            while (auto *entry = readdir(dir.get())) {
+                std::string name(entry->d_name);
+                if (name == "." || name == "..") continue;
+                bool desktop = name.size() > 8 && name.compare(name.size() - 8, 8, ".desktop") == 0;
+                if (!desktop && mode == EntryMode::Autostart) continue;
+                auto path = directory + "/" + name;
+                struct stat st{};
+                if (lstat(path.c_str(), &st)) continue;
+                if (S_ISDIR(st.st_mode)) {
+                    if (mode != EntryMode::Autostart) pending.insert(std::move(path));
+                    continue;
+                }
+                if (!desktop) continue;
+                // Claim the ID before validation: Hidden and invalid overrides mask lower layers.
+                auto id = desktop_id(path, root.size() + 1);
+                if (!seen.insert(id).second) continue;
+                // Allow symlinked files, never descend through a symlink or open a FIFO.
+                if (S_ISLNK(st.st_mode) && stat(path.c_str(), &st)) continue;
+                if (!S_ISREG(st.st_mode)) continue;
+                auto app = parse_entry(path, mode);
+                if (app.hidden || app.name.empty() || (!app.try_exec.empty() && !executable(app.try_exec))) continue;
+                if (menu && app.no_display) continue;
+                if (!valid_command(arguments(app, {}, mode == EntryMode::Mime), mode)) continue;
+                app.id = std::move(id);
+                if (mode != EntryMode::Autostart) app.application_dir = root;
+                apps.push_back(std::move(app));
+            }
         }
-        closedir(dir);
     }
     std::sort(apps.begin(), apps.end(), [](const auto &a, const auto &b) {
         return a.name == b.name ? a.id < b.id : a.name < b.name;
@@ -553,7 +593,7 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
         // Lower data directories cannot change a higher-priority desktop entry.
         for (const auto &app : apps) {
             auto id = app.id + ".desktop";
-            if (app.desktop_file != dir + "/" + id || !decided.insert(id).second) continue;
+            if (app.application_dir != dir || !decided.insert(id).second) continue;
             const auto &types = app.mime_types;
             if (std::find(types.begin(), types.end(), mime) != types.end()) eligible.insert(id);
         }
@@ -574,8 +614,12 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
     return ordered;
 }
 
+std::vector<XdgApp> XdgRegistry::scan_menu(const DirectoryObserver &observe) {
+    return installed_apps(application_dirs(), EntryMode::Menu, observe);
+}
+
 std::vector<XdgApp> XdgRegistry::scan_applications(const std::string &mime) {
-    if (mime.empty()) return installed_apps(application_dirs(), EntryMode::Menu);
+    if (mime.empty()) return scan_menu({});
     return resolve(mime, nullptr, nullptr);
 }
 
@@ -763,10 +807,12 @@ bool XdgRegistry::reset_default(const std::string &mime) {
 }
 
 const XdgApp *XdgRegistry::find_by_id(const std::vector<XdgApp> &apps, const std::string &id) {
-    auto item = std::find_if(apps.begin(), apps.end(), [&](const auto &app) {
-        return app.id == id || (!app.startup_class.empty() && app.startup_class == id);
-    });
-    return item == apps.end() ? nullptr : &*item;
+    const XdgApp *alias = nullptr;
+    for (const auto &app : apps) {
+        if (app.id == id) return &app;
+        if (!alias && !id.empty() && app.startup_class == id) alias = &app;
+    }
+    return alias;
 }
 
 const XdgAction *XdgApp::find_action(const std::string &action_id) const {
@@ -774,24 +820,29 @@ const XdgAction *XdgApp::find_action(const std::string &action_id) const {
     return nullptr;
 }
 
-pid_t XdgApp::launch_action(const std::string &action_id) const {
-    auto *action = find_action(action_id);
-    if (!action || (!try_exec.empty() && !executable(try_exec))) { errno = ENOENT; return -1; }
-    return launch_command(arguments(*this, {}, false, action), path);
-}
-
-pid_t XdgApp::launch(const std::string &terminal_bin, const std::string &document,
-                     const std::string &directory) const {
-    auto args = arguments(*this, document);
+static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, const std::string &document,
+                          const std::string &directory, const XdgAction *action) {
+    auto args = arguments(app, document, false, action);
     if (args.empty()) { errno = EINVAL; return -1; }
-    if (!try_exec.empty() && !executable(try_exec)) { errno = ENOENT; return -1; }
-    if (terminal) {
+    if (!app.try_exec.empty() && !executable(app.try_exec)) { errno = ENOENT; return -1; }
+    if (app.terminal) {
         if (!executable(args.front())) { errno = ENOENT; return -1; }
         args.insert(args.begin(), "-e");
         args.insert(args.begin(), terminal_bin);
     }
     // A desktop entry's Path is authoritative; callers only provide a fallback.
-    return launch_command(std::move(args), path.empty() ? directory : path);
+    return XdgApp::launch_command(std::move(args), app.path.empty() ? directory : app.path);
+}
+
+pid_t XdgApp::launch_action(const std::string &action_id, const std::string &terminal_bin) const {
+    auto *action = find_action(action_id);
+    if (!action) { errno = ENOENT; return -1; }
+    return launch_entry(*this, terminal_bin, {}, {}, action);
+}
+
+pid_t XdgApp::launch(const std::string &terminal_bin, const std::string &document,
+                     const std::string &directory) const {
+    return launch_entry(*this, terminal_bin, document, directory, nullptr);
 }
 
 pid_t XdgApp::launch_command(std::vector<std::string> args, const std::string &directory) {

@@ -166,22 +166,42 @@ public:
     }
 };
 
-// Detached scans own only their result and wakeup fd, never the session or X11.
+// Each scan builds a fresh watch set alongside its snapshot, without touching X11.
 struct CatalogScan {
     int fd{eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
+    int notify{-1};
+    bool partial_watch{};
+    std::vector<std::string> missing;
     std::atomic<bool> cancelled{false}, done{false};
     AppCatalog result;
     bool include_autostart{};
     std::vector<XdgApp> autostart;
 
-    ~CatalogScan() { if (fd >= 0) close(fd); }
+    ~CatalogScan() {
+        if (fd >= 0) close(fd);
+        if (notify >= 0) close(notify);
+    }
+
+    bool observe(const std::string &path) {
+        if (cancelled) return false;
+        if (notify < 0) return true;
+        if (inotify_add_watch(notify, path.c_str(), IN_ONLYDIR | IN_CREATE | IN_DELETE | IN_MOVE |
+                IN_MODIFY | IN_CLOSE_WRITE | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF) < 0) {
+            // Missing data roots are common. Probe a bounded number instead of
+            // repeatedly walking the entire catalog while they don't exist.
+            if ((errno == ENOENT || errno == ENOTDIR) && missing.size() < 8) missing.push_back(path);
+            else partial_watch = true;
+        }
+        return true;
+    }
 
     static void *run(void *arg) {
         std::unique_ptr<std::shared_ptr<CatalogScan>> owner(static_cast<std::shared_ptr<CatalogScan> *>(arg));
         auto &job = **owner;
         try {
             if (!job.cancelled) {
-                auto apps = XdgRegistry::scan_applications();
+                job.notify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+                auto apps = XdgRegistry::scan_menu([&job](const auto &path) { return job.observe(path); });
                 if (job.include_autostart && !job.cancelled)
                     job.autostart = XdgRegistry::scan_autostart();
                 if (!job.cancelled) job.result = std::make_shared<const std::vector<XdgApp>>(std::move(apps));
@@ -343,18 +363,18 @@ public:
         panel_.show();
         refresh_panel();
         refresh_session();
-        const char *data = getenv("XDG_DATA_HOME"), *home = getenv("HOME");
-        if (data && *data == '/') directories_.push_back({std::string(data) + "/applications"});
-        else if (home && *home == '/') directories_.push_back({std::string(home) + "/.local/share/applications"});
-        arm_catalog_watch();
         if (!scan_timer_) start_scan();
         maintenance_ = app_.set_interval(1000, [this]() {
             // A withdrawn frame or a missed RandR notification must also abort the trial.
             if (trial_owner_ && !trial_valid()) end_trial(false);
-            // Retry absent directories, including a not-yet-created XDG_DATA_HOME.
-            if (arm_catalog_watch()) invalidate_catalog();
             if (scan_ && scan_->done) complete_scan();
-            if (!scan_ && !scan_timer_ && (retry_scan_ || poll_catalog_)) start_scan();
+            if (!scan_ && !scan_timer_) {
+                for (const auto &path : missing_roots_) {
+                    struct stat st{};
+                    if (!stat(path.c_str(), &st) && S_ISDIR(st.st_mode)) { retry_scan_ = true; break; }
+                }
+                if (retry_scan_ || (fallback_ticks_ && !--fallback_ticks_)) start_scan();
+            }
             if (refresh_pending_) refresh_session();
             panel_.update_time();
             reap();
@@ -396,28 +416,6 @@ private:
         app_.unwatch_fd(notify_fd_);
         close(notify_fd_);
         notify_fd_ = -1;
-        for (auto &dir : directories_) dir.wd = -1;
-    }
-
-    bool arm_catalog_watch() {
-        poll_catalog_ = false;
-        if (notify_fd_ < 0) {
-            notify_fd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-            if (notify_fd_ < 0) {
-                poll_catalog_ = true;
-                return false;
-            }
-            app_.watch_fd(notify_fd_, [this] { catalog_events(); });
-        }
-        bool added = false;
-        for (auto &dir : directories_) {
-            if (dir.wd >= 0) continue;
-            dir.wd = inotify_add_watch(notify_fd_, dir.path.c_str(), IN_ONLYDIR | IN_CREATE | IN_DELETE |
-                IN_MOVE | IN_MODIFY | IN_CLOSE_WRITE | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF);
-            if (dir.wd >= 0) added = true;
-            else if (errno != ENOENT && errno != ENOTDIR) poll_catalog_ = true;
-        }
-        return added;
     }
 
     void catalog_events() {
@@ -436,15 +434,11 @@ private:
                 IN_UNMOUNT | IN_DELETE_SELF | IN_MOVE_SELF))) { lost = true; break; }
             const char *name = buffer + pos;
             size_t len = strnlen(name, event.len);
-            if (!len || (len > 8 && !std::memcmp(name + len - 8, ".desktop", 8))) changed = true;
+            if (!len || (event.mask & IN_ISDIR) ||
+                (len > 8 && !std::memcmp(name + len - 8, ".desktop", 8))) changed = true;
             pos += event.len;
         }
-        if (lost) {
-            // Overflow may have swallowed IN_IGNORED. Replace the whole watch set
-            // before rescanning so the next edit cannot fall into a blind spot.
-            close_catalog_watch();
-            arm_catalog_watch();
-        }
+        if (lost) close_catalog_watch();
         if (lost || changed) invalidate_catalog();
     }
 
@@ -466,8 +460,18 @@ private:
     void complete_scan() {
         if (!scan_ || !scan_->done) return;
         if (refresh_pending_) refresh_session();
-        // A rearmed inotify fd may follow the completion fd in the poll batch.
-        if (notify_fd_ >= 0 && !scan_->cancelled) catalog_events();
+        if (scan_->result && !scan_->cancelled) {
+            close_catalog_watch();
+            notify_fd_ = scan_->notify;
+            scan_->notify = -1;
+            missing_roots_ = std::move(scan_->missing);
+            fallback_ticks_ = notify_fd_ < 0 || scan_->partial_watch ? 5 : 0;
+            if (notify_fd_ >= 0) {
+                app_.watch_fd(notify_fd_, [this] { catalog_events(); });
+                // Discard a snapshot invalidated while its tree was being read.
+                catalog_events();
+            }
+        }
         auto job = std::move(scan_);
         app_.unwatch_fd(job->fd);
         if (job->cancelled) return invalidate_catalog();
@@ -804,8 +808,9 @@ private:
             const auto *action = current.find_action(action_id);
             if (!action || action->exec != shown->exec || action->name != shown->name ||
                 action->icon != shown->icon || current.name != app.name || current.icon != app.icon ||
-                current.path != app.path || current.try_exec != app.try_exec || current.exec != app.exec) break;
-            return launch(current, true, action_id);
+                current.path != app.path || current.try_exec != app.try_exec || current.exec != app.exec ||
+                current.terminal != app.terminal) break;
+            return launch(app, true, action_id);
         }
         invalidate_catalog();
         panel_.report("Application action changed", "Akcja aplikacji uległa zmianie");
@@ -815,7 +820,7 @@ private:
         if (logout_ != Logout::Idle) return show_remaining(true);
         if (app.desktop_file == "/usr/share/applications/szpontinstall-gui.desktop" &&
             getenv("SZPONT_LIVE_INSTALLER")) return request_installer();
-        auto pid = action.empty() ? app.launch(config_.terminal) : app.launch_action(action);
+        auto pid = action.empty() ? app.launch(config_.terminal) : app.launch_action(action, config_.terminal);
         if (pid > 0) {
             children_.push_back(pid);
             if (interactive) wm_.expect_launch(app.id, app.startup_class);
@@ -947,11 +952,11 @@ private:
     ClipboardManager clipboard_;
     Size size_;
     DesktopConfig defaults_, config_;
-    struct DirectoryWatch { std::string path; int wd{-1}; };
-    std::vector<DirectoryWatch> directories_{{"/usr/local/share/applications"}, {"/usr/share/applications"}};
+    std::vector<std::string> missing_roots_;
+    unsigned fallback_ticks_{};
     int notify_fd_{-1};
     TimerId maintenance_{}, scan_timer_{};
-    bool retry_scan_{}, poll_catalog_{}, autostarted_{};
+    bool retry_scan_{}, autostarted_{};
     std::shared_ptr<CatalogScan> scan_;
     AppCatalog apps_{std::make_shared<const std::vector<XdgApp>>()};
     WindowManager wm_;

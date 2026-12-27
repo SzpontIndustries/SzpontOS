@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -12,8 +13,9 @@ struct XdgAction {
 };
 
 struct XdgApp {
-    std::string id;            // e.g. "szponterm"
+    std::string id;            // XDG desktop ID without .desktop (vendor-tools-editor)
     std::string desktop_file;  // absolute path
+    std::string application_dir; // owning applications root for MIME precedence
     std::string name;          // Display Name
     std::string generic_name;
     std::string comment;       // Description
@@ -30,7 +32,7 @@ struct XdgApp {
     std::vector<XdgAction> actions;
 
     const XdgAction *find_action(const std::string &action_id) const;
-    pid_t launch_action(const std::string &action_id) const;
+    pid_t launch_action(const std::string &action_id, const std::string &terminal_bin = "/usr/bin/szponterm") const;
     pid_t launch(const std::string &terminal_bin = "/usr/bin/szponterm",
                  const std::string &document = {}, const std::string &directory = {}) const;
     static pid_t launch_command(std::vector<std::string> args, const std::string &directory = {});
@@ -64,6 +66,9 @@ public:
     static const std::vector<std::string> &document_types();
     static std::string document_type(const std::string &name, const std::string &probe_path = {});
     static XdgApp load_entry(const std::string &path);
+    // Called before reading each directory so concurrent edits are observable.
+    using DirectoryObserver = std::function<bool(const std::string &)>; // false cancels the scan
+    static std::vector<XdgApp> scan_menu(const DirectoryObserver &observe);
     static std::vector<XdgApp> scan_applications(const std::string &mime_type = {});
     static std::vector<XdgApp> scan_autostart();
     static XdgApp default_application(const std::string &mime_type);
