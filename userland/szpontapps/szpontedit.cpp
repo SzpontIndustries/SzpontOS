@@ -382,10 +382,6 @@ struct TabSearch final : SearchTask {
     }
 };
 
-struct Position {
-    size_t line{0}, column{1}; // One-based; zero line means no startup request.
-};
-
 bool parse_position(std::string_view input, Position &position) {
     auto positive = [](std::string_view field, size_t &value) {
         const auto end = field.data() + field.size();
@@ -939,7 +935,8 @@ public:
     void open_recent(FileJob &checked);
     void reopen_last(unsigned long id = 0);
     const SessionTab *recent_view(const RecentEntry &item) const;
-    void open_selected(const std::vector<FilePicker::OpenFile> &files, Position position = {});
+    void open_selected(const std::vector<FilePicker::OpenFile> &files, Position position = {},
+                       std::vector<std::vector<Position>> positions = {});
     void open_comparison(const FilePicker::OpenFile &target, const FilePicker::OpenFile &source);
     void review_collection(FileList selection);
     bool collecting() const { return collection_->is_visible(); }
@@ -1054,6 +1051,7 @@ private:
     void dispatch();
     void accept_reopen(std::unique_ptr<FileJob> job);
     void accept(std::unique_ptr<FileJob> job);
+    bool route_positions(const FileJob &job);
     void close_all();
     EditorWindow &window_;
     std::vector<std::shared_ptr<Editor>> tabs_;
@@ -1063,7 +1061,14 @@ private:
     void finish_folder(FileJob &job);
     void show_repair(const std::string &from, bool live);
     std::deque<std::unique_ptr<FileJob>> arrivals_;
-    std::deque<std::unique_ptr<FileJob>> queued_opens_;
+    struct QueuedOpen {
+        std::unique_ptr<FileJob> job;
+        std::vector<Position> positions;
+    };
+    std::deque<QueuedOpen> queued_opens_;
+    // Only one picked read is in flight, including any encoding retry.
+    std::vector<Position> reading_positions_;
+    std::optional<FileList> pending_collection_;
     bool reading_selection_{};
     std::vector<ListEntry> failed_opens_;
     std::vector<std::shared_ptr<RecoveryStore>> offered_;
@@ -1211,9 +1216,9 @@ public:
         recents_->back->on_click.connect([this]() { hide_recent(); });
         recents_->open->on_click.connect([this]() {
             if (!recents_->collection) return recents_->list->activate_selection();
-            auto files = std::move(recents_->collection->files);
+            auto selection = std::move(*recents_->collection);
             hide_recent();
-            tabs_.open_selected(files);
+            tabs_.open_selected(selection.files, {}, std::move(selection.positions));
         });
         recents_->switch_list->on_click.connect([this]() {
             hide_recent();
@@ -1491,8 +1496,10 @@ public:
                 tabs_.checkpoint();
                 if (target.document_->unresolved) target.pending_notice();
                 else target.status(detached ? "Recovered copy. Use Save as to choose a destination." : "Recovered unsaved document — " + target.buffer_.format());
-                if (!detached && item->op == Operation::Open && item->start_line && !jump({item->start_line, item->start_column}))
-                    status(position_error, true);
+                if (!detached && item->op == Operation::Open && item->start_line) {
+                    if (separate) target.positions_ = positions_;
+                    target.start_position(*item);
+                }
                 // Install first: Escape, failed verification and undo must all
                 // retain the recovered text and its original session lease.
                 if (snapshot.disk) target.compare(std::move(snapshot.disk));
@@ -1748,7 +1755,8 @@ protected:
         }
         if (!notice_.empty()) painter.draw_text(notice_rect_, notice_, theme.caption_font(), theme.danger());
         const bool automatic = tabs_.preferences().idle_seconds() != 0;
-        painter.draw_text({status_rect_.x, status_rect_.y, std::max(0, status_rect_.width - ui_px(automatic ? 230 : 110)), status_rect_.height},
+        const int hint_width = positions_.empty() ? 0 : ui_px(152);
+        painter.draw_text({status_rect_.x, status_rect_.y, std::max(0, status_rect_.width - hint_width - ui_px(automatic ? 230 : 110)), status_rect_.height},
                           !go_error_.empty() ? go_error_ : invalid ? expression_->error() : status_, theme.caption_font(),
                           error_ || invalid || !go_error_.empty() ? theme.danger() : theme.text_secondary());
         std::string position = "Ln " + std::to_string(global_line() + 1) + ", Col " + std::to_string(global_column() + 1);
@@ -1758,6 +1766,9 @@ protected:
                                 !document_->can_autosave() ? "manual" : autosave_state_;
             position = std::string("Auto: ") + state + "  ·  " + position;
         }
+        if (!positions_.empty())
+            position = std::to_string(position_index_ + 1) + "/" + std::to_string(positions_.size()) +
+                       " · F4 / Shift+F4 · " + position;
         painter.draw_text(status_rect_, position, theme.caption_font(), theme.text_secondary(), TextAlignment::Right);
     }
 
@@ -3006,7 +3017,7 @@ private:
         status(reload ? "Reloaded — " + buffer_.format() : buffer_.format());
         if (document_->preview) {
             preview_status();
-            if (job.start_line) jump({job.start_line, job.start_column});
+            if (job.start_line) start_position(job);
             else if (view && !job.reviewed && (view->line || view->column)) jump({view->line+1, view->column+1});
             else if (!reload && (job.entry.line || job.entry.column)) jump({job.entry.line+1, job.entry.column+1});
         } else if (view && !job.reviewed && view->selection) {
@@ -3014,7 +3025,7 @@ private:
         } else if (job.reopen && view) {
             text_->set_cursor(view->line, view->column);
         } else if (!reload && job.start_line) {
-            if (!jump({job.start_line, job.start_column})) status(position_error, true);
+            start_position(job);
         } else if (!reload && !job.entry.path.empty()) {
             text_->set_cursor(job.entry.line, job.entry.column);
         }
@@ -3283,6 +3294,22 @@ private:
         return text_->set_cursor(target.line - 1, target.column - 1);
     }
 
+    void start_position(const FileJob &job) {
+        if (!positions_.empty()) return visit_position(0);
+        if (!jump({job.start_line, job.start_column})) status(position_error, true);
+    }
+
+    void visit_position(size_t index) {
+        position_index_ = index;
+        const auto target = positions_[index];
+        // Resolve against the current decoded buffer, including local edits.
+        // TextArea leaves the cursor and selection untouched on failure.
+        if (!jump(target))
+            status("Stale position " + std::to_string(target.line) + ":" + std::to_string(target.column), true);
+        else if (!document_->preview)
+            status(dirty() ? "Position in local edits" : "Collection position");
+    }
+
     void go_visible(bool showing) {
         destination_->set_visible(showing);
         go_->set_visible(showing);
@@ -3531,6 +3558,8 @@ private:
     file_version_t move_parent_{};
     TimerId poll_timer_{0}, batch_timer_{0};
     std::string status_, go_error_;
+    std::vector<Position> positions_;
+    size_t position_index_{};
     bool error_{false}, allow_close_{false};
     TimerId recovery_timer_{0};
     TimerId autosave_timer_{};
@@ -3919,6 +3948,10 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
                 preferences_ = job->preferences;
                 add();
                 window_.focus_ready();
+                if (pending_collection_) {
+                    review_collection(std::move(*pending_collection_));
+                    pending_collection_.reset();
+                }
                 if (!job->error.empty()) {
                     job->profile_job = true;
                     finish_profile(std::move(job));
@@ -3999,7 +4032,7 @@ void EditorTabs::finish_profile(std::unique_ptr<FileJob> job) {
                 open->path = it->view.path;
                 open->reopen = std::move(*it);
                 open->requested_at = job->requested_at;
-                queued_opens_.push_back(std::move(open));
+                queued_opens_.push_back({std::move(open), {}});
             }
         }
     } else if (!job->error.empty()) {
@@ -4115,6 +4148,11 @@ bool EditorTabs::shortcut(XKeyEvent key) {
         return true;
     }
     const bool ctrl = key.state & ControlMask;
+    if (!ctrl && !(key.state & Mod1Mask) && XLookupKeysym(&key, 0) == XK_F4 && !editor->positions_.empty()) {
+        const size_t count = editor->positions_.size();
+        editor->visit_position((editor->position_index_ + (key.state & ShiftMask ? count - 1 : 1)) % count);
+        return true;
+    }
     if (XLookupKeysym(&key, 0) == XK_F2) {
         if (ctrl && !(key.state & ShiftMask)) toggle_bookmark();
         else bookmarks(ctrl ? 0 : (key.state & ShiftMask) ? -1 : 1);
@@ -4605,6 +4643,11 @@ void EditorTabs::save_collection() {
 }
 
 void EditorTabs::review_collection(FileList selection) {
+    // Startup lists can arrive before LoadPreferences creates the first tab.
+    if (!window_.editor) {
+        pending_collection_ = std::move(selection);
+        return;
+    }
     auto &panel = *window_.editor->recents_;
     panel.collection = std::move(selection);
     panel.show_rows(std::move(panel.collection->problems), true);
@@ -4617,17 +4660,20 @@ void EditorTabs::open_comparison(const FilePicker::OpenFile &target, const FileP
     auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
     job->picked = target;
     job->compare_source = source;
-    queued_opens_.push_back(std::move(job));
+    queued_opens_.push_back({std::move(job), {}});
     dispatch();
 }
 
-void EditorTabs::open_selected(const std::vector<FilePicker::OpenFile> &files, Position position) {
-    for (const auto &file : files) {
+void EditorTabs::open_selected(const std::vector<FilePicker::OpenFile> &files, Position position,
+                               std::vector<std::vector<Position>> positions) {
+    for (size_t i = 0; i < files.size(); ++i) {
         auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
-        job->picked = file;
+        job->picked = files[i];
+        if (!positions.empty()) position = positions[i].front();
         job->start_line = position.line;
         job->start_column = position.column;
-        queued_opens_.push_back(std::move(job));
+        queued_opens_.push_back({std::move(job), {}});
+        if (!positions.empty()) queued_opens_.back().positions = std::move(positions[i]);
     }
     dispatch();
 }
@@ -4668,7 +4714,7 @@ void EditorTabs::accept_reopen(std::unique_ptr<FileJob> job) {
             next->reviewed = std::make_unique<Document>(std::move(pending->document));
             next->reopen = std::move(pending->reopen);
             next->requested_at = pending->requested_at;
-            queued_opens_.push_front(std::move(next));
+            queued_opens_.push_front({std::move(next), {}});
             dispatch();
         });
 }
@@ -4688,7 +4734,7 @@ void EditorTabs::open_recent(FileJob &checked) {
     job->inspection = checked.inspection;
     job->skip_position = checked.confirm;
     job->reviewed = std::make_unique<Document>(std::move(checked.document));
-    queued_opens_.push_back(std::move(job));
+    queued_opens_.push_back({std::move(job), {}});
     dispatch();
 }
 
@@ -5290,6 +5336,27 @@ void EditorTabs::advance_saves() {
     finish_saves();
 }
 
+// Check both before submitting a read and when it returns: a live tab may
+// have acquired this file while the worker was decoding it.
+bool EditorTabs::route_positions(const FileJob &job) {
+    if (!job.picked || reading_positions_.empty()) return false;
+    const auto &file = *job.picked;
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        auto &tab = *tabs_[i];
+        if (!SzpontDesktop::DocumentLaunch::same_object(file.version, tab.document_->version)) {
+            if (tab.document_->path != file.path && (job.path.empty() || tab.document_->path != job.path)) continue;
+            failed_opens_.push_back({"Document replaced. Local buffer kept.", display_path(file.path), ":file"});
+            return true;
+        }
+        activate(i);
+        auto first = tab.positions_.size();
+        tab.positions_.insert(tab.positions_.end(), reading_positions_.begin(), reading_positions_.end());
+        tab.visit_position(first);
+        return true;
+    }
+    return false;
+}
+
 void EditorTabs::dispatch() {
     advance_saves();
     if (reviewing_batch() || (restoring_ && batch_ != Batch::Idle)) return;
@@ -5314,8 +5381,10 @@ void EditorTabs::dispatch() {
                 failed_opens_.clear();
                 return;
             }
-            auto job = std::move(queued_opens_.front());
+            auto [job, positions] = std::move(queued_opens_.front());
             queued_opens_.pop_front();
+            reading_positions_ = std::move(positions);
+            if (route_positions(*job)) continue;
             job->store = std::make_shared<RecoveryStore>();
             reading_selection_ = true;
             io_.submit(std::move(job));
@@ -5333,6 +5402,10 @@ void EditorTabs::dispatch() {
             window_.set_focus_scope(batch_review_.get());
             batch_review_->refresh();
             return;
+        }
+        if (route_positions(*job)) {
+            reading_selection_ = false;
+            continue;
         }
         if (job->preview_encoding && job->error.empty()) {
             if (job->picked || job->reopen) reading_selection_ = false;
@@ -5532,6 +5605,7 @@ void EditorTabs::accept(std::unique_ptr<FileJob> job) {
         }
     }
     auto &tab = job->op == Operation::Claim ? *window_.editor : destination();
+    if (job->picked) tab.positions_ = std::move(reading_positions_);
     job->owner = tab.id_;
     if (job->op == Operation::Open) ++tab.generation_;
     job->generation = tab.generation_;
@@ -5683,7 +5757,7 @@ private:
         if (selection || path) tabs->restore(false, true);
         if (compare) tabs->open_comparison(selection->files[0], selection->files[1]);
         else if (selection && !selection->problems.empty()) tabs->review_collection(std::move(*selection));
-        else if (selection) tabs->open_selected(selection->files, position);
+        else if (selection) tabs->open_selected(selection->files, position, std::move(selection->positions));
         else if (path) tabs->open(*path, position);
         else tabs->restore(true);
         window->show();
@@ -5707,15 +5781,15 @@ int main(int argc, char **argv) {
     FileList selection;
     Position position;
     int file = approved ? 2 : 1;
-    constexpr std::string_view option = "--files0-from=";
     if (!approved && argc > 1) {
         std::string_view arg(argv[1]);
-        if (arg == "--files0-from" || arg.substr(0, option.size()) == option) {
-            if (argc != 2 || arg.size() <= option.size()) {
-                std::fprintf(stderr, "Usage: szpontedit --files0-from=FILE or szpontedit --files0-from=-\n");
+        const auto option = arg.substr(0, arg.find('='));
+        if (option == "--files0-from" || option == "--positions0-from") {
+            if (argc != 2 || arg.size() <= option.size() + 1) {
+                std::fprintf(stderr, "Usage: szpontedit --files0-from=FILE or --positions0-from=FILE (- for stdin)\n");
                 return 2;
             }
-            if (auto error = selection.read_from(argv[1] + option.size())) {
+            if (auto error = selection.read_from(argv[1] + option.size() + 1, option == "--positions0-from")) {
                 std::fprintf(stderr, "SzpontEdit: %s\n", error);
                 return 2;
             }
