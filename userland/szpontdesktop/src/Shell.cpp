@@ -2300,6 +2300,7 @@ class LauncherWindow::ExportPreview final : public SzpontUI::Window {
     std::shared_ptr<Job> job_;
     std::shared_ptr<ListBox> rows_ = std::make_shared<ListBox>();
     std::shared_ptr<Button> absolute_ = std::make_shared<Button>(), base_ = std::make_shared<Button>(),
+                            paths_ = std::make_shared<Button>(), positions_ = std::make_shared<Button>(),
                             cancel_ = std::make_shared<Button>(), save_ = std::make_shared<Button>();
     bool checking_{};
     std::string status_;
@@ -2324,17 +2325,21 @@ public:
         : Window({1, 1}, shell_text("Export document list", "Eksport listy dokumentów")), job_(job) {
         set_visible(false);
         add_child(rows_);
-        for (auto &button : {absolute_, base_, cancel_, save_}) add_child(button);
+        for (auto &button : {absolute_, base_, paths_, positions_, cancel_, save_}) add_child(button);
+        paths_->set_text(shell_text("Paths only (.files0)", "Same ścieżki (.files0)"));
+        positions_->set_text(shell_text("With positions (.positions0)", "Z pozycjami (.positions0)"));
+        paths_->on_click.connect([this] { inspect(job_->base, job_->base_version, false); });
+        positions_->on_click.connect([this] { inspect(job_->base, job_->base_version, true); });
         absolute_->set_text(shell_text("Absolute paths", "Ścieżki absolutne"));
         base_->set_text(shell_text("Relative to folder…", "Względem katalogu…"));
         cancel_->set_text(shell_text("Cancel", "Anuluj"));
         cancel_->on_click.connect([this] { hide(); });
-        absolute_->on_click.connect([this] { inspect({}, {}); });
+        absolute_->on_click.connect([this] { inspect({}, {}, job_->positions); });
         base_->on_click.connect([this, &owner] {
             auto picker = std::make_shared<FilePicker>(shell_text("Choose base folder", "Wybierz katalog bazowy"),
                                                        false, job_->base);
             picker->choose_directory().connect([this](const std::string &path, file_version_t version) {
-                if (!path.empty()) inspect(path, version);
+                if (!path.empty()) inspect(path, version, job_->positions);
             });
             owner.export_picker_ = picker;
             hide();
@@ -2342,9 +2347,10 @@ public:
         });
         save_->on_click.connect([this, &owner, job] {
             if (checking_ || job->result != Job::Result::Ready) return;
-            job->omit_outside = job->outside != 0;
-            auto picker = std::make_shared<FilePicker>(title(), true, "documents.files0");
-            picker->set_save_extension(".files0");
+            job->omit_excluded = job->outside || job->name_only;
+            std::string extension = job->positions ? ".positions0" : ".files0";
+            auto picker = std::make_shared<FilePicker>(title(), true, "documents" + extension);
+            picker->set_save_extension(extension);
             picker->on_save().connect([&owner, job](const FilePicker::SaveTarget &target) {
                 if (job->generation != owner.search_generation_ || owner.export_job_) return;
                 job->target = target;
@@ -2357,20 +2363,22 @@ public:
             hide();
             owner.show_export_dialog(*picker);
         });
-        inspect({}, {});
+        inspect({}, {}, std::all_of(job->files.begin(), job->files.end(),
+            [](const auto &file) { return file.line && file.column; }));
     }
 
     ~ExportPreview() override {
         if (checking_) pthread_join(job_->thread, nullptr);
     }
 
-    void inspect(const std::string &path, file_version_t version) {
+    void inspect(const std::string &path, file_version_t version, bool positions) {
         if (checking_) return;
+        job_->positions = positions;
         job_->base = path;
         job_->base_version = version;
         job_->done = false;
         rows_->set_entries({});
-        for (auto &button : {absolute_, base_, save_}) button->set_enabled(false);
+        for (auto &button : {absolute_, base_, paths_, positions_, save_}) button->set_enabled(false);
         save_->set_text(shell_text("Save…", "Zapisz…"));
         checking_ = !pthread_create(&job_->thread, nullptr, Job::run, job_.get());
         status_ = checking_ ? shell_text("Checking documents…", "Sprawdzanie dokumentów…") :
@@ -2382,29 +2390,37 @@ public:
         if (!checking_ || !job_->done) return;
         pthread_join(job_->thread, nullptr);
         checking_ = false;
+        paths_->set_enabled(job_->positions);
+        positions_->set_enabled(!job_->positions);
         absolute_->set_enabled(!job_->base.empty());
         base_->set_enabled(true);
         std::vector<ListEntry> rows;
         for (size_t i = 0; i < job_->entries.size(); ++i) {
             const auto &entry = job_->entries[i];
+            const auto &file = job_->files[i];
             std::string label;
             switch (entry.state) {
-            case Job::State::Included: label = display(entry.record); break;
+            case Job::State::Included: label = display(entry.record.substr(0, entry.record.find('\0'))); break;
+            case Job::State::NameOnly: label = shell_text("Skipped: no text position", "Pominięto: brak pozycji w tekście"); break;
             case Job::State::Outside: label = shell_text("Outside base folder", "Poza katalogiem bazowym"); break;
             case Job::State::Changed: label = shell_text("Changed or unavailable", "Zmieniony lub niedostępny"); break;
             case Job::State::Alias: label = shell_text("Duplicate file identity", "Ten sam plik pod kilkoma nazwami"); break;
             }
-            rows.push_back({label, display(job_->files[i].path), ":file"});
+            std::string location = file.line ? std::to_string(file.line) + ":" + std::to_string(file.column) :
+                                               shell_text("Name only", "Tylko nazwa");
+            rows.push_back({location + " · " + label, display(file.path), ":file"});
         }
         rows_->set_entries(std::move(rows));
         switch (job_->result) {
         case Job::Result::Ready: {
-            auto inside = job_->files.size() - job_->outside;
+            auto inside = job_->files.size() - job_->outside - job_->name_only;
             status_ = shell_text("To save: ", "Do zapisu: ") + std::to_string(inside);
-            if (job_->outside) {
+            if (job_->outside)
                 status_ += shell_text(" · outside: ", " · poza bazą: ") + std::to_string(job_->outside);
-                save_->set_text(shell_text("Skip outside and save…", "Pomiń spoza bazy i zapisz…"));
-            }
+            if (job_->name_only)
+                status_ += shell_text(" · without position: ", " · bez pozycji: ") + std::to_string(job_->name_only);
+            if (job_->outside || job_->name_only)
+                save_->set_text(shell_text("Skip excluded and save…", "Pomiń wykluczone i zapisz…"));
             save_->set_enabled(inside != 0);
             break;
         }
@@ -2422,9 +2438,11 @@ protected:
         Window::on_resize(event);
         int pad = ui_px(12), row = ThemeManager::instance().control_height();
         int half = (width() - 3 * pad) / 2, bottom = height() - pad - row;
-        absolute_->set_bounds({pad, pad, half, row});
-        base_->set_bounds({half + 2 * pad, pad, half, row});
-        int top = row + 2 * pad + ui_px(48);
+        paths_->set_bounds({pad, pad, half, row});
+        positions_->set_bounds({half + 2 * pad, pad, half, row});
+        absolute_->set_bounds({pad, row + 2 * pad, half, row});
+        base_->set_bounds({half + 2 * pad, row + 2 * pad, half, row});
+        int top = 2 * row + 3 * pad + ui_px(48);
         rows_->set_bounds({pad, top, width() - 2 * pad, std::max(0, bottom - pad - top)});
         cancel_->set_bounds({pad, bottom, half, row});
         save_->set_bounds({half + 2 * pad, bottom, half, row});
@@ -2434,8 +2452,9 @@ protected:
         painter.fill_rect({0, 0, width(), height()}, theme.surface());
         Rect line{ui_px(12), absolute_->bounds().bottom(), width() - ui_px(24), ui_px(24)};
         painter.push_clip(line);
-        painter.draw_text(line, job_->base.empty() ? shell_text("Absolute paths", "Ścieżki absolutne") :
-            shell_text("Base: ", "Baza: ") + display(job_->base), theme.default_font(), theme.text_primary());
+        std::string format = job_->positions ? "xdg-open --positions0-from · " : "xdg-open --files0-from · ";
+        painter.draw_text(line, format + (job_->base.empty() ? shell_text("Absolute paths", "Ścieżki absolutne") :
+            shell_text("Base: ", "Baza: ") + display(job_->base)), theme.default_font(), theme.text_primary());
         painter.pop_clip();
         line.y += line.height;
         painter.draw_text(line, status_, theme.caption_font(), theme.text_secondary());
@@ -2455,20 +2474,23 @@ bool LauncherWindow::can_export() const {
                [](const auto &match) { return match.kind != DocumentKind::Directory; });
 }
 
+std::vector<DocumentLaunch::File> LauncherWindow::export_snapshot() const {
+    if (!marked_.empty()) return marked_; // Includes off-page approvals in marking order.
+    std::vector<DocumentLaunch::File> files;
+    // Match::file() captures hit.line and hit.column alongside the approved version.
+    // Keep distinct names until we know which ones are inside the base.
+    for (const auto &match : documents_->results)
+        if (match.kind != DocumentKind::Directory) files.push_back(match.file());
+    return files;
+}
+
 void LauncherWindow::export_collection() {
     if (!is_visible() || !can_export()) return;
     if (marked_.size() > SearchCollectionExport::max_files) {
         export_status_ = shell_text("Select at most 512 files", "Zaznacz najwyżej 512 plików");
         return update();
     }
-    auto job = std::make_shared<SearchCollectionExport>();
-    job->generation = search_generation_;
-    job->files = marked_; // Includes off-page approvals in marking order.
-    if (job->files.empty()) {
-        // Keep distinct names until we know which ones are inside the base.
-        for (const auto &match : documents_->results)
-            if (match.kind != DocumentKind::Directory) job->files.push_back(match.file());
-    }
+    auto job = std::make_shared<SearchCollectionExport>(search_generation_, export_snapshot());
     export_status_ = nullptr;
     // The shell normally dismisses this popup on FocusOut. Suspend just that
     // notification for our own unmap so the picker can take focus without

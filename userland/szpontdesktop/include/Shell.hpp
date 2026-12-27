@@ -327,6 +327,7 @@ private:
     void toggle_document(int index);
     std::vector<DocumentLaunch::File> marked_;
     bool can_export() const;
+    std::vector<DocumentLaunch::File> export_snapshot() const;
     void export_collection();
     class ExportPreview;
     void show_export_dialog(SzpontUI::Window &dialog);

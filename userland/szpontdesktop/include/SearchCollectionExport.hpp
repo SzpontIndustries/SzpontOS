@@ -17,19 +17,23 @@ struct SearchCollectionExport {
     // SzpontEdit's tab limit and the Szponter/xdg-open stream limit.
     static constexpr size_t max_files = 512, max_bytes = 512 * 1024;
     enum class Result { Ready, Saved, Unsynced, Stale, BaseChanged, Alias, TooLarge, Conflict, Failed };
-    enum class State { Included, Outside, Changed, Alias };
+    enum class State { Included, Outside, NameOnly, Changed, Alias };
     struct Entry { State state; std::string record; };
-    uint64_t generation{};
-    std::vector<DocumentLaunch::File> files;
+    const uint64_t generation;
+    const std::vector<DocumentLaunch::File> files;
+    bool positions{};
     std::string base;
     file_version_t base_version{};
     std::vector<Entry> entries;
-    size_t outside{};
-    bool omit_outside{};
+    size_t outside{}, name_only{};
+    bool omit_excluded{};
     SzpontUI::FilePicker::SaveTarget target;
     pthread_t thread{};
     std::atomic<bool> done{};
     Result result{Result::Failed};
+
+    SearchCollectionExport(uint64_t revision, std::vector<DocumentLaunch::File> snapshot)
+        : generation(revision), files(std::move(snapshot)) {}
 
     static void *run(void *arg) {
         auto &job = *static_cast<SearchCollectionExport *>(arg);
@@ -58,8 +62,8 @@ private:
 
     Result inspect() {
         entries.clear();
-        outside = 0;
-        omit_outside = false;
+        outside = name_only = 0;
+        omit_excluded = false;
         if (!attached()) return Result::BaseChanged;
         if (files.empty() || files.size() > max_files) return Result::Failed;
         auto prefix = base.empty() || base == "/" ? base : base + '/';
@@ -77,10 +81,22 @@ private:
                 ++outside;
                 continue;
             }
+            if (positions && !file.line && !file.column) {
+                entries.push_back({State::NameOnly, {}});
+                ++name_only;
+                continue;
+            }
             Entry entry{State::Included, file.path.substr(prefix.size())};
+            if (positions) {
+                if (!file.line || !file.column || file.line > LONG_MAX || file.column > LONG_MAX)
+                    return Result::Failed;
+                // Keep the launcher's character coordinates, not UTF-8 byte offsets.
+                // save() adds the final NUL in either format.
+                entry.record += '\0' + std::to_string(file.line) + '\0' + std::to_string(file.column);
+            }
             bytes += entry.record.size() + 1;
             for (size_t i = 0; i < entries.size(); ++i) {
-                if (entries[i].state == State::Outside || entries[i].state == State::Changed) continue;
+                if (entries[i].state != State::Included && entries[i].state != State::Alias) continue;
                 if (file.path == files[i].path || DocumentLaunch::same_object(file.version, files[i].version)) {
                     entry.state = entries[i].state = State::Alias;
                     if (status == Result::Ready) status = Result::Alias;
@@ -152,7 +168,7 @@ private:
                 (DocumentLaunch::same_object(file.parent, target.parent) &&
                  std::string_view(file.path).substr(file.path.rfind('/') + 1) == leaf))
                 return Result::Conflict;
-            if (entry.state == State::Outside && omit_outside) continue;
+            if (omit_excluded && (entry.state == State::Outside || entry.state == State::NameOnly)) continue;
             if (entry.state != State::Included || entry.record.empty() || entry.record.size() >= max_bytes - bytes.size())
                 return Result::Failed;
             bytes.append(entry.record).push_back('\0');
