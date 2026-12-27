@@ -10,6 +10,7 @@ public:
     ~TerminalTabs() override;
     bool add_tab(const std::vector<std::string> &command = {}, const std::string &title = {});
     void close_window();
+    bool paste_paths(const std::vector<std::string> &paths);
     void arrange(SzpontUI::Rect bounds) override;
 
 private:

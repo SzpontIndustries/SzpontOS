@@ -43,6 +43,7 @@ public:
     void copy_selection();
     void export_text(TerminalSession::ExportRange range);
     void paste_clipboard();
+    bool paste_paths(const std::vector<std::string> &paths);
     void cancel_paste();
     void clear_active();
     void arrange(SzpontUI::Rect bounds) override;
@@ -87,6 +88,7 @@ private:
     std::shared_ptr<ExportJob> exporting_;
     SzpontUI::TimerId export_timer_{};
     void request_paste(SzpontUI::X11Backend::Channel channel);
+    bool prepare_paste(std::string text, uint64_t epoch, pid_t group);
     void confirm_paste();
     void paint_paste(SzpontUI::Painter &painter);
     void page_paste(bool forward);

@@ -66,6 +66,9 @@ int main(int argc, char *argv[]) {
                                            custom_title.empty() ? "SzponTerm" : custom_title);
     window->set_app_id("szponterm");
     auto terminal = std::make_shared<SzponTerm::TerminalTabs>(*window);
+    window->set_file_drop_handler([terminal](const std::vector<std::string> &paths) {
+        return terminal->paste_paths(paths);
+    });
     // Desktop logout also negotiates through WM_DELETE_WINDOW. Keep the
     // window registered until the last PTY has drained and been reaped.
     window->set_close_guard([terminal] {

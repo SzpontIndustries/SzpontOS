@@ -738,6 +738,54 @@ void TerminalWidget::paste_clipboard() {
     request_paste(X11Backend::Channel::Clipboard);
 }
 
+bool TerminalWidget::paste_paths(const std::vector<std::string> &paths) {
+    // XDND can leave X focus with the source. Require the terminal itself
+    // to own focus inside the target window, not a search field or dialog.
+    if (paths.empty() || mode_ == Mode::Preview || !window() || !is_visible() || !is_focused() ||
+        closing() || finished() || state_.review) return false;
+    auto session = state_.session;
+    cancel_paste();
+    auto group = session->foreground_group();
+    if (group <= 1) {
+        show_toast("Paste cancelled: no foreground process");
+        return false;
+    }
+    auto epoch = session->paste_epoch_;
+
+    // Bound the complete quoted drop to the bracketed paste limit, even
+    // when the current shell has bracketed paste disabled.
+    constexpr size_t limit = 1024 * 1024;
+    size_t size = 0;
+    for (const auto &path : paths) {
+        if (path.empty() || path.front() != '/' || path.find('\0') != std::string::npos) {
+            show_toast("Paste rejected: invalid local path");
+            return false;
+        }
+        // Each apostrophe expands from one byte to four: close, escape, reopen.
+        size += (size ? 3 : 2); // quotes and optional space
+        if (path.size() <= limit) size += path.size() + 3 * std::count(path.begin(), path.end(), '\'');
+        if (path.size() > limit || size > limit) {
+            if (session->on_input_error) session->on_input_error(EMSGSIZE);
+            return false;
+        }
+    }
+    std::string text;
+    text.reserve(size);
+    for (const auto &path : paths) {
+        if (!text.empty()) text += ' ';
+        text += '\'';
+        for (char ch : path) {
+            if (ch == '\'') text += "'\\''";
+            else text += ch;
+        }
+        text += '\'';
+    }
+    // A mode change or hangup may already be waiting behind the X event.
+    session->read_pty();
+    if (session->check_exited() || state_.session != session || !is_visible() || !is_focused()) return false;
+    return prepare_paste(std::move(text), epoch, group);
+}
+
 void TerminalWidget::cancel_paste() {
     if (state_.review) {
         state_.review.reset();
@@ -774,35 +822,43 @@ void TerminalWidget::request_paste(X11Backend::Channel channel) {
                 if (channel == X11Backend::Channel::Clipboard) self->show_toast("Paste failed (clipboard limit: 8 MiB)");
                 return;
             }
-            if (epoch != s->paste_epoch_ || group != s->foreground_group())
-                return self->show_toast("Paste cancelled: terminal changed");
-            if (text->empty() || !s->validate_paste(*text)) return;
-
-            // X11Backend validates UTF-8. Inspect scalars, never continuation bytes.
-            size_t breaks = 0;
-            bool controls = false;
-            for (size_t i = 0; i < text->size();) {
-                auto cp = StringUtils::decode_utf8(*text, i);
-                if (cp == '\r' || cp == '\n') {
-                    ++breaks;
-                    if (cp == '\r' && i < text->size() && (*text)[i] == '\n') ++i;
-                } else if (paste_control(cp)) controls = true;
-            }
-            if (!breaks && !controls) {
-                if (group == s->foreground_group()) s->paste(*text);
-                return;
-            }
-            if (self->search_open_) self->toggle_search();
-            self->menu_open_ = self->selecting_ = self->dragging_scrollbar_ = false;
-            auto &review = self->state_.review.emplace();
-            review.epoch = epoch;
-            review.foreground = group;
-            bool trailing = text->back() == '\r' || text->back() == '\n';
-            review.summary = "Lines: " + std::to_string(breaks + !trailing) +
-                "  ·  Final newline: " + (trailing ? "yes" : "no") + (controls ? "  ·  Control characters" : "");
-            review.text = std::move(*text);
-            self->update();
+            self->prepare_paste(std::move(*text), epoch, group);
         }, session.get(), channel);
+}
+
+bool TerminalWidget::prepare_paste(std::string text, uint64_t epoch, pid_t group) {
+    auto session = state_.session;
+    if (text.empty() || closing() || finished() || state_.review || !session->validate_paste(text)) return false;
+
+    // Inspect Unicode scalars, never UTF-8 continuation bytes.
+    size_t breaks = 0;
+    bool controls = false;
+    for (size_t i = 0; i < text.size();) {
+        auto cp = StringUtils::decode_utf8(text, i);
+        if (cp == '\r' || cp == '\n') {
+            ++breaks;
+            if (cp == '\r' && i < text.size() && text[i] == '\n') ++i;
+        } else if (paste_control(cp)) controls = true;
+    }
+    if (epoch != session->paste_epoch_ || group != session->foreground_group()) {
+        show_toast("Paste cancelled: terminal changed");
+        return false;
+    }
+    if (!breaks && !controls) {
+        session->paste(text);
+        return !session->write_failed_;
+    }
+    if (search_open_) toggle_search();
+    menu_open_ = selecting_ = dragging_scrollbar_ = false;
+    auto &review = state_.review.emplace();
+    review.epoch = epoch;
+    review.foreground = group;
+    bool trailing = text.back() == '\r' || text.back() == '\n';
+    review.summary = "Lines: " + std::to_string(breaks + !trailing) +
+        "  ·  Final newline: " + (trailing ? "yes" : "no") + (controls ? "  ·  Control characters" : "");
+    review.text = std::move(text);
+    update();
+    return true;
 }
 
 void TerminalWidget::confirm_paste() {

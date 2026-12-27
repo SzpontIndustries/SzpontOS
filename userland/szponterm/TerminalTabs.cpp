@@ -102,6 +102,12 @@ void TerminalTabs::close_window() {
     request_close(nullptr);
 }
 
+bool TerminalTabs::paste_paths(const std::vector<std::string> &paths) {
+    if (closing_window_ || tabs_.empty() || dialog_->is_visible()) return false;
+    auto tab = tabs_[active_tab_];
+    return tab->paste_paths(paths);
+}
+
 void TerminalTabs::request_close(Tab target, const Review &approved) {
     if (closing_window_ || dialog_->is_visible()) return;
     Review current;
