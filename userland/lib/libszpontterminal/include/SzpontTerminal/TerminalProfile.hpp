@@ -44,6 +44,10 @@ public:
     bool prepare(const TerminalProfile &profile, const TerminalProfile &base,
                  TerminalMerge &merge, std::string &error) const;
     using Stage = std::function<bool(const std::string &target, int staged_fd)>;
+    static bool prepare_disk(const TerminalProfile &draft, const TerminalProfile &base,
+                             TerminalMerge &merge, std::string &error);
+    static SzpontUI::ProfileSave publish(const TerminalProfile &draft, const TerminalProfile &base,
+                                        std::string &error, TerminalMerge &merge, Stage stage, TerminalProfile &published);
     SzpontUI::ProfileSave save(const TerminalProfile &profile, const TerminalProfile &base,
                               std::string &error, TerminalMerge &merge, Stage stage = {});
     SzpontUI::ProfileSave save(const TerminalProfile &profile, const TerminalProfile &expected,
@@ -52,8 +56,8 @@ public:
 
 private:
     TerminalProfiles();
-    bool merge_disk(const TerminalProfile &profile, const TerminalProfile &base,
-                    const TerminalProfile &disk, TerminalMerge &merge, std::string &error) const;
+    static bool merge_disk(const TerminalProfile &profile, const TerminalProfile &base,
+                           const TerminalProfile &disk, TerminalMerge &merge, std::string &error);
     TerminalProfile profile_;
 };
 

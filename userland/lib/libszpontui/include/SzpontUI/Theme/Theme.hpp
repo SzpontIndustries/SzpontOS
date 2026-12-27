@@ -112,6 +112,10 @@ public:
     void refresh_profile(bool check_file = false);
     Appearance read_appearance() const;
     Appearance read_appearance(ProfileRead *status) const;
+    // Disk-only operations for background transactions; no signals or theme selection.
+    static Appearance snapshot_appearance(ProfileRead &status);
+    static ProfileSave publish_appearance(const Appearance &draft, const Appearance &base, AppearanceMerge &merge,
+                                          std::string &error, const BeforePublish &before, Appearance &published);
     bool save_appearance(const Appearance &appearance, std::string &error);
     ProfileSave save_appearance(const Appearance &appearance, const Appearance &expected,
                                 std::string &error);

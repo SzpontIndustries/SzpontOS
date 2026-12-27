@@ -129,8 +129,14 @@ ProfileRead ProfileFile::open_locked(bool writing) {
                    (writing ? O_CREAT | O_RDWR : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
     if (lock_ < 0) return !writing && errno == ENOENT ? ProfileRead::Loaded : ProfileRead::Unreadable;
     struct stat st{};
-    if (fstat(lock_, &st) || !S_ISREG(st.st_mode) || flock(lock_, writing ? LOCK_EX : LOCK_SH))
-        return ProfileRead::Unreadable;
+    if (fstat(lock_, &st) || !S_ISREG(st.st_mode)) return ProfileRead::Unreadable;
+    // A watcher can run on the event loop while the publisher is still syncing.
+    // For atomic rename profiles, snapshot() verifies the open file and path
+    // versions even when a shared lock cannot be acquired.
+    if (name_ == "appearance" || name_ == "terminal") {
+        if (flock(lock_, (writing ? LOCK_EX : LOCK_SH) | LOCK_NB) &&
+            (writing || (errno != EAGAIN && errno != EWOULDBLOCK))) return ProfileRead::Unreadable;
+    } else if (flock(lock_, writing ? LOCK_EX : LOCK_SH)) return ProfileRead::Unreadable;
     return ProfileRead::Loaded;
 }
 
@@ -459,6 +465,10 @@ Appearance ThemeManager::read_appearance(ProfileRead *status) const {
     return read_profile("appearance", appearance_, load_appearance, status);
 }
 
+Appearance ThemeManager::snapshot_appearance(ProfileRead &status) {
+    return read_profile("appearance", Appearance{}, load_appearance, &status);
+}
+
 void ThemeManager::enable_profile() {
     if (profile_enabled_) return;
     profile_enabled_ = true;
@@ -608,9 +618,22 @@ static ProfileSave validate_appearance(const Appearance &appearance, std::string
 
 ProfileSave ThemeManager::save_appearance(const Appearance &draft, const Appearance &base,
                                           AppearanceMerge &merge, std::string &error, const BeforePublish &before) {
-    merge.conflict = {};
     Appearance published;
-    auto result = update_profile("appearance", published, load_appearance,
+    auto result = publish_appearance(draft, base, merge, error, before, published);
+    if (result == ProfileSave::Failed || result == ProfileSave::Conflict) return result;
+    const bool accent_changed = appearance_.accent != published.accent;
+    appearance_ = std::move(published);
+    if (active_id_ != appearance_.theme || scale_ != appearance_.scale || accent_changed)
+        select(appearance_.theme, appearance_.scale);
+    appearance_changed();
+    return result;
+}
+
+ProfileSave ThemeManager::publish_appearance(const Appearance &draft, const Appearance &base,
+                                             AppearanceMerge &merge, std::string &error,
+                                             const BeforePublish &before, Appearance &published) {
+    merge.conflict = {};
+    return update_profile("appearance", published, load_appearance,
         [&](const Appearance &current) {
             if (!merge.merge(base, draft, current, published)) {
                 error = "Conflicting appearance changes: " + merge.conflict.field;
@@ -637,14 +660,6 @@ ProfileSave ThemeManager::save_appearance(const Appearance &draft, const Appeara
                 ok = fprintf(file, "border_width=%d\n", appearance.border_width) >= 0;
             return ok;
         }, error, before);
-    if (result == ProfileSave::Failed || result == ProfileSave::Conflict) return result;
-
-    const bool accent_changed = appearance_.accent != published.accent;
-    appearance_ = std::move(published);
-    if (active_id_ != appearance_.theme || scale_ != appearance_.scale || accent_changed)
-        select(appearance_.theme, appearance_.scale);
-    appearance_changed();
-    return result;
 }
 
 } // namespace SzpontUI

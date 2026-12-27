@@ -106,8 +106,13 @@ void TerminalMerge::resolve(DialogPanel &dialog, std::function<void()> resume) {
 
 bool TerminalProfiles::prepare(const TerminalProfile &profile, const TerminalProfile &base,
                                TerminalMerge &m, std::string &error) const {
+    return prepare_disk(profile, base, m, error);
+}
+
+bool TerminalProfiles::prepare_disk(const TerminalProfile &profile, const TerminalProfile &base,
+                                    TerminalMerge &m, std::string &error) {
     ProfileRead state;
-    auto disk = read(&state);
+    auto disk = read_profile("terminal", TerminalProfile{}, load_terminal, &state);
     if (state == ProfileRead::Unreadable || state == ProfileRead::Conflict) {
         m.pending_ = 0;
         error = state == ProfileRead::Conflict ? "Terminal changed during loading." : "Cannot read terminal.conf.";
@@ -117,7 +122,7 @@ bool TerminalProfiles::prepare(const TerminalProfile &profile, const TerminalPro
 }
 
 bool TerminalProfiles::merge_disk(const TerminalProfile &profile, const TerminalProfile &base,
-                                  const TerminalProfile &disk, TerminalMerge &m, std::string &error) const {
+                                  const TerminalProfile &disk, TerminalMerge &m, std::string &error) {
     m.pending_ = 0;
     if (auto reason = terminal_error(profile)) {
         error = reason;
@@ -169,6 +174,17 @@ ProfileSave TerminalProfiles::save(const TerminalProfile &profile, const Termina
 
 ProfileSave TerminalProfiles::save(const TerminalProfile &draft, const TerminalProfile &base,
                                    std::string &error, TerminalMerge &merge, Stage stage) {
+    TerminalProfile published;
+    auto result = publish(draft, base, error, merge, stage, published);
+    if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) {
+        profile_ = std::move(published);
+        changed();
+    }
+    return result;
+}
+
+ProfileSave TerminalProfiles::publish(const TerminalProfile &draft, const TerminalProfile &base,
+                                      std::string &error, TerminalMerge &merge, Stage stage, TerminalProfile &published) {
     auto write = [&](FILE *file) {
         const auto &profile = merge.merged_;
         return fprintf(file,
@@ -186,10 +202,7 @@ ProfileSave TerminalProfiles::save(const TerminalProfile &draft, const TerminalP
             if (merge_disk(draft, base, current, merge, error)) return ProfileSave::Saved;
             return merge.conflicted() ? ProfileSave::Conflict : ProfileSave::Failed;
         }, write, error, stage);
-    if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) {
-        profile_ = merge.merged_;
-        changed();
-    }
+    if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) published = merge.merged_;
     return result;
 }
 

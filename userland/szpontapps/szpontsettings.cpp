@@ -32,6 +32,7 @@
 #include <unistd.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <map>
 #include <memory>
 #include <optional>
@@ -859,13 +860,8 @@ public:
         request(false);
     }
 
-    bool valid() {
-        if (!image_) return false;
-        if (source_.matches()) return true;
-        image_.reset();
-        update();
-        return false;
-    }
+    bool valid() const { return bool(image_); }
+    const WallpaperSource &source() const { return source_; }
 
     bool validating() const { return pending_ && !image_; }
 
@@ -1101,10 +1097,7 @@ public:
         // The desktop requests logout via the same WM_DELETE_WINDOW as close.
         window_.set_close_guard([this] {
             if (pending_mode_ && decision_ == Decision::Pending) {
-                preview_ = false;
-                decision_ = Decision::Cancel;
-                mode_dialog_->dismiss();
-                X11Backend::instance().decide_mode(window_.backend_handle(), serial_, false);
+                cancel_preview();
             }
             if (saving_ || pending_mode_ || mode_dialog_->is_visible()) return false;
             if (discard_ || !has_changes()) {
@@ -1120,6 +1113,7 @@ public:
     }
 
     ~SettingsCenter() override {
+        if (transaction_ && Application::instance()) Application::instance()->cancel_timer(save_timer_);
         ThemeManager::instance().appearance_changed.disconnect(appearance_connection_);
         TerminalProfiles::instance().changed.disconnect(terminal_connection_);
     }
@@ -1245,6 +1239,8 @@ protected:
 
 private:
     void mark_dirty(bool appearance = true) {
+        // A delayed widget callback (e.g. paste) can outlive the focus change.
+        if (transaction_) ++generation_;
         if (appearance) dirty_ = true;
         update(header_rect_);
     }
@@ -1556,13 +1552,16 @@ private:
         return label;
     }
 
+    static bool same_mode(const DisplayMode &m, const DisplayMode &requested) {
+        return m.key == requested.key && m.output == requested.output && m.crtc == requested.crtc &&
+               m.outputs == requested.outputs && m.origin == requested.origin && m.rotation == requested.rotation &&
+               m.framebuffer == requested.framebuffer;
+    }
+
     bool preview_matches() const {
         auto modes = X11Backend::instance().display_modes();
         return std::any_of(modes.begin(), modes.end(), [this](const auto &m) {
-            return m.current && m.key == requested_.key && m.output == requested_.output &&
-                   m.crtc == requested_.crtc && m.outputs == requested_.outputs &&
-                   m.origin == requested_.origin && m.rotation == requested_.rotation &&
-                   m.framebuffer == requested_.framebuffer;
+            return m.current && same_mode(m, requested_);
         });
     }
 
@@ -1582,26 +1581,43 @@ private:
         mode_apply_->set_enabled(!pending_mode_ && selected >= 0 && !mode_key_.empty());
     }
 
+    void cancel_preview() {
+        preview_ = false;
+        decision_ = Decision::Cancel;
+        mode_dialog_->dismiss();
+        window_.set_focus_scope(mode_wait_.get());
+        if (transaction_) transaction_->resume(Phase::Undoing);
+        X11Backend::instance().decide_mode(window_.backend_handle(), serial_, false);
+    }
+
+    bool trial_current() const {
+        return pending_mode_ && decision_ == Decision::Pending && preview_matches() &&
+               std::chrono::steady_clock::now() < preview_deadline_;
+    }
+
     void decide_display(bool keep) {
         if (!preview_) return;
         preview_ = false;
-        if (keep && !preview_matches()) keep = false;
-        // Do not commit the mode if another domain failed. The desktop owns
-        // the trial and restores the previous hardware state on rejection.
-        if (keep && batch_mode_) {
-            keep = save_domains();
-            if (!keep && save_error_.empty()) save_error_ = "Could not save settings.";
+        if (!keep || !trial_current()) return cancel_preview();
+        if (batch_mode_) {
+            if (!transaction_ || transaction_->phase != Phase::Preview || transaction_serial_ != serial_)
+                return cancel_preview();
+            set_status("Saving settings… Close to cancel.");
+            transaction_->resume(Phase::Writing);
+            return;
         }
-        decision_ = keep ? Decision::Keep : Decision::Cancel;
-        X11Backend::instance().decide_mode(window_.backend_handle(), serial_, keep);
+        decision_ = Decision::Keep;
+        X11Backend::instance().decide_mode(window_.backend_handle(), serial_, true);
     }
 
     void display_reply(unsigned serial, DisplayReply result) {
         if (!pending_mode_ || serial != serial_) return;
         if (result == DisplayReply::Preview) {
-            if (preview_ || decision_ != Decision::Pending) return;
+            if (preview_ || decision_ != Decision::Pending ||
+                (batch_mode_ && (!transaction_ || transaction_->phase != Phase::Preview))) return;
             Application::instance()->cancel_timer(mode_response_timer_);
             watch_mode(18000);
+            preview_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(15);
             preview_ = true;
             if (!preview_matches()) return decide_display(false);
             mode_dialog_->present("Keep this display mode?", mode_label(requested_) + "\nReverts automatically after 15 seconds.",
@@ -1611,15 +1627,15 @@ private:
         Application::instance()->cancel_timer(mode_response_timer_);
         pending_mode_ = preview_ = false;
         mode_dialog_->dismiss();
-        mode_wait_->set_visible(false);
-        window_.set_focus_scope(nullptr);
+        mode_wait_->set_visible(saving_);
+        window_.set_focus_scope(saving_ ? mode_wait_.get() : nullptr);
         bool kept = result == DisplayReply::Kept && decision_ == Decision::Keep && save_error_.empty();
         if (kept) mode_key_.clear();
-        else close_after_save_ = false;
         refresh_modes();
         update(header_rect_);
         if (kept) {
-            if (batch_mode_ && saving_) finish_save();
+            if (batch_mode_ && transaction_ && transaction_serial_ == serial && transaction_->phase == Phase::Published)
+                transaction_->resume(Phase::Committing);
             else set_status("Display saved.");
             return;
         }
@@ -1633,9 +1649,10 @@ private:
             case DisplayReply::RollbackFailed: message = "Cannot undo display profile. Check settings."; break;
             default: break;
         }
-        if (batch_mode_ && saving_) {
+        if (batch_mode_ && transaction_) {
             if (save_error_.empty() || result != DisplayReply::Reverted) save_error_ = message;
-            rollback_save();
+            transaction_->resume(Phase::Undoing);
+            set_status("Restoring settings…");
         } else set_status(message, result != DisplayReply::Reverted);
     }
 
@@ -1648,9 +1665,10 @@ private:
     }
 
     void start_preview(bool batch) {
-        if (pending_mode_ || saving_ || mode_dialog_->is_visible()) return;
+        if (pending_mode_ || (saving_ && !batch) || mode_dialog_->is_visible()) return;
         int i = mode_list_->selected();
-        if (i < 0 || size_t(i) >= modes_.size() || modes_[i].key != mode_key_) {
+        if (i < 0 || size_t(i) >= modes_.size() || modes_[i].key != mode_key_ ||
+            (batch && !same_mode(modes_[i], selected_mode_))) {
             set_status("Selected display mode unavailable. Select another or revert.", true);
             return;
         }
@@ -1670,6 +1688,7 @@ private:
         requested_ = modes_[i];
         if (!serial_ && getentropy(&serial_, sizeof(serial_))) serial_ = 0;
         if (!++serial_) ++serial_;
+        if (batch) transaction_serial_ = serial_;
         X11Backend::instance().request_mode(window_.backend_handle(), serial_, requested_);
         watch_mode(5000);
     }
@@ -1685,7 +1704,7 @@ private:
         backend.on_display_change = [this] { refresh_modes(); };
         backend.on_display_reply = [this](unsigned serial, DisplayReply result) { display_reply(serial, result); };
         mode_list_->on_selected.connect([this](int i) {
-            if (pending_mode_ || i < 0 || size_t(i) >= modes_.size()) return;
+            if (saving_ || pending_mode_ || i < 0 || size_t(i) >= modes_.size()) return;
             mode_key_ = modes_[i].current ? std::string{} : modes_[i].key;
             mode_apply_->set_enabled(!mode_key_.empty());
             mark_dirty(false);
@@ -1907,10 +1926,11 @@ private:
         startup_state_->set_text(state);
     }
 
-    void refresh_startup(bool reload) {
+    void refresh_startup(bool reload, std::vector<XdgRegistry::AutostartEntry> *loaded = nullptr) {
         auto current = selected_startup();
         std::string id = current ? current->app.id : "";
-        if (reload) startup_entries_ = XdgRegistry::autostart_entries();
+        if (loaded) startup_entries_ = std::move(*loaded);
+        else if (reload) startup_entries_ = XdgRegistry::autostart_entries();
         std::vector<ListEntry> rows;
         int selected = startup_entries_.empty() ? -1 : 0;
         for (const auto &entry : startup_entries_) {
@@ -1934,22 +1954,6 @@ private:
         else startup_drafts_[entry->app.id] = enabled;
         refresh_startup(false);
         mark_dirty(false);
-    }
-
-    bool save_startup() {
-        for (const auto &entry : startup_entries_) {
-            auto draft = startup_drafts_.find(entry.app.id);
-            if (draft == startup_drafts_.end()) continue;
-            std::function<bool()> undo;
-            int error = XdgRegistry::update_autostart(entry, draft->second, undo);
-            if (undo) undo_.push_back(std::move(undo));
-            if (error) {
-                save_error_ = error == EAGAIN ? "Startup changed. Reload Startup Apps: " + entry.app.id
-                                             : "Startup " + entry.app.id + ": " + strerror(error);
-                return false;
-            }
-        }
-        return true;
     }
 
     void build_apps_tab() {
@@ -1984,12 +1988,22 @@ private:
         return XdgRegistry::document_types()[mime_types_->selected()];
     }
 
-    void refresh_apps(bool live = false) {
-        const auto &mime = selected_mime();
-        auto apps = XdgRegistry::scan_applications(mime);
-        int error = 0;
+    struct AppList {
+        std::string mime;
+        std::vector<SzpontDesktop::XdgApp> apps;
+        int error{};
         XdgRegistry::Version version;
-        auto current = XdgRegistry::default_application(mime, apps, &error, &version);
+        SzpontDesktop::XdgApp current;
+
+        explicit AppList(const std::string &type) : mime(type), apps(XdgRegistry::scan_applications(type)),
+            current(XdgRegistry::default_application(type, apps, &error, &version)) {}
+    };
+
+    void refresh_apps(bool live = false) { show_apps(AppList(selected_mime()), live); }
+
+    void show_apps(AppList list, bool live = false) {
+        auto &[mime, apps, error, version, current] = list;
+        if (mime != selected_mime()) return;
         // Live refresh may update the current label, never a pending edit's baseline.
         if (!app_drafts_.count(mime)) app_base_[mime] = std::move(version);
         if (error) set_status(std::string("Read failed: ") + strerror(error), true);
@@ -2015,30 +2029,6 @@ private:
         app_list_->set_entries(std::move(entries));
         app_list_->set_selected(selected);
         if (draft != app_drafts_.end() && choice.empty()) current_app_->set_text("Pending: system default");
-    }
-
-    bool save_apps() {
-        if (app_drafts_.empty()) return true;
-        using UpdateStatus = XdgRegistry::UpdateStatus;
-        auto result = XdgRegistry::update_defaults(app_drafts_, app_base_);
-        if (result.status == UpdateStatus::Conflict) {
-            app_conflict_ = result.mime;
-            conflict_version_ = std::move(result.current);
-            save_error_ = app_conflict_ + " changed elsewhere.";
-            return false;
-        }
-        if (result.status == UpdateStatus::Failed) {
-            save_error_ = (result.mime.empty() ? "Default apps" : result.mime) + ": " + strerror(result.error);
-            return false;
-        }
-        if (result.status == UpdateStatus::Unchanged) return true;
-        bool synced = result.status == UpdateStatus::Published;
-        if (!synced) save_error_ = "Default apps published but sync failed. Rolled back.";
-        undo_.push_back([published = std::move(result)] {
-            auto undo = XdgRegistry::rollback_defaults(published);
-            return undo.status == UpdateStatus::Published || undo.status == UpdateStatus::Unchanged;
-        });
-        return synced;
     }
 
     void build_region_tab() {
@@ -2282,25 +2272,13 @@ private:
         set_status("Changes reverted.");
     }
 
-    // A batch may still be rejected by the WM after rename. Keep the lock
-    // until the last undo has run, but never while asking for a decision.
-    struct ProfileLock {
-        int fd{-1};
-        void release() {
-            if (fd >= 0) close(fd);
-            fd = -1;
-        }
-        ~ProfileLock() { release(); }
-    } session_lock_, system_lock_;
-
     using ConfigState = std::array<ConfigBase, FileCount>;
-    ConfigState config_base_, config_pending_;
+    ConfigState config_base_;
     struct ConfigChange {
         int file;
         FileSnapshot before;
         std::string content;
     };
-    std::vector<ConfigChange> config_changes_;
     struct ConfigConflict {
         int key;
         std::string local;
@@ -2346,101 +2324,394 @@ private:
         return failed.empty();
     }
 
-    bool merge_config(int file, std::map<int, std::string> draft, std::string &error) {
-        const auto &base = config_base_[file];
-        for (auto it = draft.begin(); it != draft.end();) {
-            auto &[key, value] = *it;
-            if (value == base.displayed(key)) { it = draft.erase(it); continue; }
-            if (value.find_first_of("\r\n") != std::string::npos || !valid_config_field(key, trim(value))) {
-                error = std::string("Invalid ") + field_names[key] + ".";
-                return false;
-            }
-            value = trim(value);
-            if (value == base.displayed(key)) it = draft.erase(it);
-            else ++it;
+    // A batch may still be rejected by the WM after rename. Keep the lock
+    // until the last undo has run, but never while asking for a decision.
+    struct ProfileLock {
+        int fd{-1};
+        void release() {
+            if (fd >= 0) close(fd);
+            fd = -1;
         }
-        FileSnapshot current;
-        if (!base.readable || !current.capture(config_paths[file])) {
-            if (draft.empty()) return true;
-            error = std::string("Cannot verify ") + config_paths[file] + ". Reload with Revert.";
-            return false;
-        }
-        ConfigDocument disk(file, current.data, current.base);
-        if (!disk.readable) {
-            if (draft.empty()) return true;
-            error = "Invalid content in " + current.path;
-            return false;
-        }
-        bool unchanged = session_same_object(&base.version, &disk.version) && base.version.changes == disk.version.changes;
-        std::map<int, std::string> edits;
-        for (const auto &[key, local] : draft) {
-            const auto &external = disk.values[key];
-            if (external == local || (!external && local.empty())) continue;
-            if (!unchanged && external != base.values[key]) {
-                auto choice = config_choices_.find(key);
-                if (choice == config_choices_.end() || choice->second.external != external || choice->second.local != local) {
-                    config_conflict_ = ConfigConflict{key, local, external};
-                    error = std::string(field_names[key]) + " changed elsewhere.";
+        ~ProfileLock() { release(); }
+    };
+
+    struct Transaction {
+        // Frozen on the X11 thread. No widgets, manager instances or UI callbacks.
+        struct Draft {
+            uint64_t generation;
+            std::string mode;
+            ConfigState config_base_;
+            std::array<std::map<int, std::string>, FileCount> fields;
+            std::map<int, ConfigConflict> config_choices_;
+            bool sys_dirty_, login_dirty_, session, terminal, appearance;
+            session_settings_t saved_region_, pending_region_;
+            TerminalProfile terminal_draft, saved_terminal_;
+            Appearance appearance_draft, saved_app_;
+            std::optional<WallpaperSource> wallpaper;
+            XdgRegistry::Choices apps;
+            XdgRegistry::Versions versions;
+            std::vector<XdgRegistry::AutostartEntry> startup;
+            std::map<std::string, bool> startup_drafts;
+            std::string visible_mime;
+            bool startup_visible;
+        };
+        const Draft draft;
+        explicit Transaction(Draft d) : draft(std::move(d)) {}
+        ProfileLock session_lock_, system_lock_;
+        ConfigState config_pending_;
+        std::optional<ConfigConflict> config_conflict_;
+        session_choices_t session_choices_{};
+        unsigned session_conflicts_{};
+        session_settings_t merged_region_{}, old_region_{};
+        std::optional<session_settings_t> external_region;
+        TerminalMerge terminal_merge_;
+        AppearanceMerge appearance_merge_;
+        TerminalProfile published_terminal;
+        Appearance published_app, effective_app;
+        std::string save_error_, app_conflict_;
+        XdgRegistry::Version conflict_version_;
+        std::optional<AppList> apps;
+        std::vector<XdgRegistry::AutostartEntry> startup;
+        std::vector<std::pair<std::string, file_version_t>> profiles;
+        std::vector<ConfigChange> config_changes_;
+        std::vector<std::function<bool()>> undo_;
+        bool save_startup() {
+            for (const auto &entry : draft.startup) {
+                if (cancelled) return false;
+                auto choice = draft.startup_drafts.find(entry.app.id);
+                if (choice == draft.startup_drafts.end()) continue;
+                std::function<bool()> undo;
+                int error = XdgRegistry::update_autostart(entry, choice->second, undo);
+                if (undo) undo_.push_back(std::move(undo));
+                if (error) {
+                    save_error_ = error == EAGAIN ? "Startup changed. Reload Startup Apps: " + entry.app.id
+                                                 : "Startup " + entry.app.id + ": " + strerror(error);
                     return false;
                 }
-                if (!choice->second.keep) continue;
             }
-            edits[key] = local;
+            return true;
         }
-        config_pending_[file] = disk;
-        if (edits.empty()) return true;
-        auto content = disk.render(file, current.data, edits);
-        if (content.size() > 4 * 1024 * 1024) { error = current.path + " is too large."; return false; }
-        config_pending_[file] = ConfigDocument(file, content, {});
-        config_changes_.push_back({file, std::move(current), std::move(content)});
-        return true;
-    }
 
-    bool save_network(std::string &error) {
-        return merge_config(HostFile, {{Host, hostname_box_->text()}}, error) &&
-               merge_config(ResolverFile, {{Primary, dns1_box_->text()}, {Secondary, dns2_box_->text()}}, error) &&
-               merge_config(ServicesFile, {{Network, svc_net_switch_->is_checked() ? "true" : "false"},
-                                           {Httpd, svc_httpd_switch_->is_checked() ? "true" : "false"},
-                                           {Sshd, svc_sshd_switch_->is_checked() ? "true" : "false"}}, error);
-    }
-
-    bool save_login(std::string &error) {
-        return merge_config(LoginFile, {{Title, login_title_box_->text()}, {Username, login_user_box_->text()},
-                                        {AllowRoot, login_root_switch_->is_checked() ? "true" : "false"}}, error);
-    }
-
-    bool save_system_configs(std::string &error, bool preview = false) {
-        config_conflict_.reset();
-        config_changes_.clear();
-        config_pending_ = config_base_;
-        if (!sys_dirty_ && !login_dirty_) return true;
-        if (geteuid() != 0) { error = "Root privileges required to update /etc system files."; return false; }
-        if (!preview) {
-            system_lock_.fd = open("/etc", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-            if (system_lock_.fd < 0 || flock(system_lock_.fd, LOCK_EX | LOCK_NB)) {
-                error = "Cannot lock /etc. Retry Apply.";
+        bool save_apps() {
+            if (draft.apps.empty()) return true;
+            using UpdateStatus = XdgRegistry::UpdateStatus;
+            auto result = XdgRegistry::update_defaults(draft.apps, draft.versions);
+            if (result.status == UpdateStatus::Conflict) {
+                app_conflict_ = result.mime;
+                conflict_version_ = std::move(result.current);
+                save_error_ = app_conflict_ + " changed elsewhere.";
                 return false;
             }
+            if (result.status == UpdateStatus::Failed) {
+                save_error_ = (result.mime.empty() ? "Default apps" : result.mime) + ": " + strerror(result.error);
+                return false;
+            }
+            if (result.status == UpdateStatus::Unchanged) return true;
+            bool synced = result.status == UpdateStatus::Published;
+            if (!synced) save_error_ = "Default apps sync failed.";
+            undo_.push_back([published = std::move(result)] {
+                auto undo = XdgRegistry::rollback_defaults(published);
+                return undo.status == UpdateStatus::Published || undo.status == UpdateStatus::Unchanged;
+            });
+            return synced;
         }
-        bool ready = (!sys_dirty_ || save_network(error)) && (!login_dirty_ || save_login(error));
-        if (!ready || preview) {
+
+        bool merge_config(int file, std::string &error) {
+            const auto &base = draft.config_base_[file];
+            const auto &choices = draft.config_choices_;
+            auto fields = draft.fields[file];
+            for (auto it = fields.begin(); it != fields.end();) {
+                auto &[key, value] = *it;
+                if (value == base.displayed(key)) { it = fields.erase(it); continue; }
+                if (value.find_first_of("\r\n") != std::string::npos || !valid_config_field(key, trim(value))) {
+                    error = std::string("Invalid ") + field_names[key] + ".";
+                    return false;
+                }
+                value = trim(value);
+                if (value == base.displayed(key)) it = fields.erase(it);
+                else ++it;
+            }
+            FileSnapshot current;
+            if (!base.readable || !current.capture(config_paths[file])) {
+                if (fields.empty()) return true;
+                error = std::string("Cannot verify ") + config_paths[file] + ". Reload with Revert.";
+                return false;
+            }
+            ConfigDocument disk(file, current.data, current.base);
+            if (!disk.readable) {
+                if (fields.empty()) return true;
+                error = "Invalid content in " + current.path;
+                return false;
+            }
+            bool unchanged = session_same_object(&base.version, &disk.version) && base.version.changes == disk.version.changes;
+            std::map<int, std::string> edits;
+            for (const auto &[key, local] : fields) {
+                const auto &external = disk.values[key];
+                if (external == local || (!external && local.empty())) continue;
+                if (!unchanged && external != base.values[key]) {
+                    auto choice = choices.find(key);
+                    if (choice == choices.end() || choice->second.external != external || choice->second.local != local) {
+                        config_conflict_ = ConfigConflict{key, local, external};
+                        error = std::string(field_names[key]) + " changed elsewhere.";
+                        return false;
+                    }
+                    if (!choice->second.keep) continue;
+                }
+                edits[key] = local;
+            }
+            config_pending_[file] = disk;
+            if (edits.empty()) return true;
+            auto content = disk.render(file, current.data, edits);
+            if (content.size() > 4 * 1024 * 1024) { error = current.path + " is too large."; return false; }
+            config_pending_[file] = ConfigDocument(file, content, {});
+            config_changes_.push_back({file, std::move(current), std::move(content)});
+            return true;
+        }
+
+        bool save_system_configs(std::string &error, bool preview = false) {
+            config_conflict_.reset();
             config_changes_.clear();
-            return ready;
+            config_pending_ = draft.config_base_;
+            if (!draft.sys_dirty_ && !draft.login_dirty_) return true;
+            if (geteuid() != 0) { error = "Root privileges required to update /etc system files."; return false; }
+            if (!preview) {
+                system_lock_.fd = open("/etc", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (system_lock_.fd < 0 || flock(system_lock_.fd, LOCK_EX | LOCK_NB)) {
+                    error = "Cannot lock /etc. Retry Apply.";
+                    return false;
+                }
+            }
+            bool ready = (!draft.sys_dirty_ || (merge_config(HostFile, error) && merge_config(ResolverFile, error) &&
+                                                merge_config(ServicesFile, error))) &&
+                         (!draft.login_dirty_ || merge_config(LoginFile, error));
+            if (!ready || preview) {
+                config_changes_.clear();
+                return ready;
+            }
+            for (auto &change : config_changes_) {
+                if (cancelled) return false;
+                auto &file = change.before;
+                if (!replace_text(file.path, change.content, file.base.filesystem ? file.original.st_mode & 0777 : 0644,
+                                  file.base, file.published)) {
+                    error = "Cannot publish " + file.path + ". Retry Apply.";
+                    return false;
+                }
+                config_pending_[change.file].version = file.published;
+                // The rename already took effect even if the directory sync fails.
+                undo_.push_back([&file] { return file.restore(); });
+                if (fsync(system_lock_.fd)) { error = "Cannot sync " + file.path; return false; }
+            }
+            return true;
         }
-        for (auto &change : config_changes_) {
-            auto &file = change.before;
-            if (!replace_text(file.path, change.content, file.base.filesystem ? file.original.st_mode & 0777 : 0644,
-                              file.base, file.published)) {
-                error = "Cannot publish " + file.path + ". Retry Apply.";
+
+        session_update_t session_update_{};
+
+        bool prepare_session() {
+            session_conflicts_ = 0;
+            if (!draft.session) return true;
+            const char *home = getenv("HOME");
+            session_lock_.fd = session_lock_profile(home, LOCK_EX);
+            if (session_lock_.fd < 0) {
+                save_error_ = std::string("Profile lock: ") + strerror(errno);
                 return false;
             }
-            config_pending_[change.file].version = file.published;
-            // The rename already took effect even if the directory sync fails.
-            undo_.push_back([&file] { return file.restore(); });
-            if (fsync(system_lock_.fd)) { error = "Cannot sync " + file.path; return false; }
+
+            auto profile = session_settings(0);
+            if (session_begin_profile(home, session_lock_.fd, &session_update_, &profile)) {
+                save_error_ = std::string("Cannot read profile: ") + strerror(errno);
+                session_lock_.release();
+                return false;
+            }
+            session_conflicts_ = session_merge_profile(&draft.saved_region_, &draft.pending_region_, &profile,
+                                                       &session_choices_, &merged_region_);
+            if (session_conflicts_) {
+                session_lock_.release();
+                save_error_ = "Session profile changed elsewhere. Draft not applied.";
+                return false;
+            }
+            return true;
         }
-        return true;
-    }
+
+        bool save_session() {
+            const auto &profile = merged_region_;
+            old_region_ = session_settings(1);
+            // Register before commit: directory fsync can fail after a successful rename.
+            undo_.push_back([this] {
+                auto &u = session_update_;
+                bool restored = !session_rollback_profile(&u);
+                if (!restored) {
+                    int error = errno;
+                    save_error_ += std::string(" Profile rollback: ") + strerror(error) + ".";
+                }
+                if (!session_matches(&u, &u.base)) {
+                    // A newer profile (or our own publication if undo failed) wins.
+                    auto current = session_settings(0);
+                    if (!session_read_profile(u.home, &current) || errno == ENOENT) {
+                        external_region = current;
+                    } else restored = false;
+                }
+                return restored;
+            });
+            if (session_commit_profile(&session_update_, &profile)) {
+                int error = errno;
+                save_error_ = std::string(session_update_.published.filesystem ? "Profile sync: " : "Profile save: ") +
+                              strerror(error);
+                return false;
+            }
+            return true;
+        }
+
+        bool save_ui_profile(bool terminal) {
+            FileSnapshot before;
+            auto capture = [&](const std::string &path, int staged) {
+                return before.capture(path) && !fversion(staged, &before.published) &&
+                       !cancelled && (terminal || !draft.wallpaper || draft.wallpaper->matches());
+            };
+            auto result = terminal
+                ? TerminalProfiles::publish(draft.terminal_draft, draft.saved_terminal_, save_error_, terminal_merge_,
+                                            capture, published_terminal)
+                : ThemeManager::publish_appearance(draft.appearance_draft, draft.saved_app_, appearance_merge_,
+                                                   save_error_, capture, published_app);
+            if (result != ProfileSave::Saved && result != ProfileSave::PublishedUnsynced) return false;
+            profiles.emplace_back(before.path, before.published);
+            // Use the directory of the snapshot, even if the environment changes.
+            auto lock = before.path.substr(0, before.path.rfind('/')) + (terminal ? "/.terminal.lock" : "/.appearance.lock");
+            undo_.push_back([file = std::move(before), lock] {
+                int fd = open(lock.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+                if (fd < 0) return false;
+                bool restored = !flock(fd, LOCK_EX | LOCK_NB) && file.restore();
+                close(fd);
+                return restored;
+            });
+            if (result == ProfileSave::PublishedUnsynced)
+                save_error_ = terminal ? "Cannot sync terminal settings." : "Cannot sync appearance settings.";
+            return result == ProfileSave::Saved;
+        }
+
+        bool verify() {
+            for (const auto &change : config_changes_) {
+                if (!change.before.matches(change.before.published)) {
+                    save_error_ = change.before.path + " changed during save.";
+                    return false;
+                }
+            }
+            for (const auto &[path, version] : profiles) {
+                FileSnapshot file;
+                file.path = path;
+                if (!file.matches(version)) {
+                    save_error_ = path + " changed during save.";
+                    return false;
+                }
+            }
+            if (draft.session && !session_matches(&session_update_, &session_update_.published)) {
+                save_error_ = "Session profile changed during save.";
+                return false;
+            }
+            return true;
+        }
+
+        bool prepare() {
+            if (draft.wallpaper && !draft.wallpaper->matches()) {
+                save_error_ = "Wallpaper changed. Select it again.";
+                return false;
+            }
+            if (draft.appearance) {
+                ProfileRead state;
+                auto disk = ThemeManager::snapshot_appearance(state);
+                if (state == ProfileRead::Conflict || state == ProfileRead::Unreadable) {
+                    save_error_ = "Cannot read appearance.conf.";
+                    return false;
+                }
+                Appearance preview;
+                if (!appearance_merge_.merge(draft.saved_app_, draft.appearance_draft, disk, preview)) {
+                    save_error_ = "Appearance changed elsewhere.";
+                    return false;
+                }
+            }
+            if (draft.terminal && !TerminalProfiles::prepare_disk(draft.terminal_draft, draft.saved_terminal_,
+                                                                  terminal_merge_, save_error_)) return false;
+            if (draft.mode.empty()) return true;
+            if (!prepare_session()) return false;
+            session_lock_.release();
+            return save_system_configs(save_error_, true);
+        }
+
+        bool publish() {
+            if (cancelled || !prepare_session() || cancelled || !save_system_configs(save_error_) ||
+                cancelled || !save_apps() || !save_startup()) return false;
+            if (cancelled || (draft.terminal && !save_ui_profile(true))) return false;
+            if (cancelled || (draft.appearance && !save_ui_profile(false))) return false;
+            if (draft.appearance) {
+                effective_app = published_app;
+                load_desktop_defaults(effective_app);
+            }
+            return !cancelled && (!draft.session || save_session()) && verify();
+        }
+
+        // Only the worker touches the journal. At each handoff it parks without
+        // holding the mailbox mutex, so a WM timeout can always cancel promptly.
+        enum class Phase { Checking, Preview, Writing, Published, Committing, Undoing, Done };
+        std::atomic<Phase> phase{Phase::Checking};
+        std::atomic<bool> cancelled{false};
+        bool committed{}, restored{true};
+        pthread_t worker{};
+        pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+        pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
+        bool started{};
+
+        bool handoff(Phase ready) {
+            pthread_mutex_lock(&mutex);
+            phase = ready;
+            while (!cancelled && phase == ready) pthread_cond_wait(&wake, &mutex);
+            pthread_mutex_unlock(&mutex);
+            return !cancelled;
+        }
+
+        void resume(Phase next) {
+            pthread_mutex_lock(&mutex);
+            if (next == Phase::Undoing) cancelled = true;
+            else if (!cancelled && ((phase == Phase::Preview && next == Phase::Writing) ||
+                                    (phase == Phase::Published && next == Phase::Committing))) phase = next;
+            pthread_cond_signal(&wake);
+            pthread_mutex_unlock(&mutex);
+        }
+
+        void run() {
+            if (prepare() && (draft.mode.empty() || handoff(Phase::Preview))) {
+                phase = Phase::Writing;
+                committed = publish() && handoff(Phase::Published) && verify();
+            }
+            if (!committed) {
+                phase = Phase::Undoing;
+                for (auto it = undo_.rbegin(); it != undo_.rend(); ++it)
+                    if (!(*it)()) restored = false;
+            }
+            undo_.clear();
+            system_lock_.release();
+            session_lock_.release();
+            if (committed && draft.startup_visible) startup = XdgRegistry::autostart_entries();
+            if (committed && !draft.visible_mime.empty()) apps.emplace(draft.visible_mime);
+            phase = Phase::Done;
+        }
+
+        bool start() {
+            started = !pthread_create(&worker, nullptr, [](void *p) -> void * {
+                static_cast<Transaction *>(p)->run();
+                return nullptr;
+            }, this);
+            return started;
+        }
+
+        ~Transaction() {
+            if (started) {
+                resume(Phase::Undoing);
+                pthread_join(worker, nullptr);
+            }
+            pthread_cond_destroy(&wake);
+            pthread_mutex_destroy(&mutex);
+        }
+
+    };
 
     void resolve_config(bool close_after) {
         auto conflict = *config_conflict_;
@@ -2455,34 +2726,6 @@ private:
             "\nExternal: " + conflict.external.value_or("(missing)"),
             "Keep mine", [decide]() mutable { decide(true); }, "Use external", [decide]() mutable { decide(false); });
     }
-    session_update_t session_update_{};
-
-    bool prepare_session() {
-        session_conflicts_ = 0;
-        if (!region_dirty_ && !display_input_changed()) return true;
-        const char *home = getenv("HOME");
-        session_lock_.fd = session_lock_profile(home, LOCK_EX);
-        if (session_lock_.fd < 0) {
-            save_error_ = std::string("Profile lock: ") + strerror(errno);
-            return false;
-        }
-
-        auto profile = session_settings(0);
-        if (session_begin_profile(home, session_lock_.fd, &session_update_, &profile)) {
-            save_error_ = std::string("Cannot read profile: ") + strerror(errno);
-            session_lock_.release();
-            return false;
-        }
-        session_conflicts_ = session_merge_profile(&saved_region_, &pending_region_, &profile,
-                                                   &session_choices_, &merged_region_);
-        if (session_conflicts_) {
-            session_lock_.release();
-            save_error_ = "Session profile changed elsewhere. Draft not applied.";
-            return false;
-        }
-        return true;
-    }
-
     void resolve_session(bool close_after) {
         unsigned field = session_conflicts_ & -session_conflicts_;
         const auto &local = pending_region_, &external = session_choices_.reviewed;
@@ -2521,91 +2764,6 @@ private:
                 input.delay_ms, session_repeat_interval(input)};
     }
 
-    bool save_session() {
-        auto &backend = X11Backend::instance();
-        const auto &profile = merged_region_;
-        const auto &input = profile.input;
-        X11Backend::InputControls before{};
-        auto layout = backend.keyboard_layout();
-        const char *next = session_layout(&profile);
-        bool change_layout = layout != next;
-        if (layout.empty() || !backend.input_controls(before)) {
-            save_error_ = "Cannot read current input settings.";
-            return false;
-        }
-        // Register before commit: directory fsync can fail after a successful rename.
-        undo_.push_back([this, layout, before, old = session_settings(1)] {
-            auto &u = session_update_;
-            bool restored = !session_rollback_profile(&u);
-            if (!restored) {
-                int error = errno;
-                save_error_ += std::string(" Profile rollback: ") + strerror(error) + ".";
-            }
-            bool external = !session_matches(&u, &u.base);
-            if (!external && !u.published.filesystem) return restored;
-
-            auto region = old;
-            auto controls = before;
-            auto keyboard = layout;
-            if (external) {
-                // A newer profile (or our own publication if undo failed) wins.
-                auto current = session_settings(0);
-                if (!session_read_profile(u.home, &current) || errno == ENOENT) {
-                    region = current;
-                    keyboard = session_layout(&region);
-                    controls = profile_controls(region.input);
-                } else restored = false;
-            }
-            auto &backend = X11Backend::instance();
-            bool mapped = backend.keyboard_layout() == keyboard || backend.set_keyboard_layout(keyboard);
-            // XKB map installation can reset repeat; always restore controls last.
-            bool applied = backend.set_input_controls(controls);
-            bool activated = !export_session_settings(&region) && !load_session_settings();
-            if (external) backend.notify_session_settings();
-            return restored && mapped && applied && activated;
-        });
-        if (session_commit_profile(&session_update_, &profile)) {
-            int error = errno;
-            save_error_ = std::string(session_update_.published.filesystem ? "Profile sync: " : "Profile save: ") +
-                          strerror(error);
-            return false;
-        }
-        if ((change_layout && !backend.set_keyboard_layout(next)) ||
-            !backend.set_input_controls(profile_controls(input))) {
-            save_error_ = "X11 rejected settings.";
-            return false;
-        }
-        if (export_session_settings(&profile) || load_session_settings()) {
-            save_error_ = "Cannot activate session settings.";
-            return false;
-        }
-        return true;
-    }
-
-    bool save_ui_profile(bool terminal) {
-        FileSnapshot before;
-        auto capture = [&](const std::string &path, int staged) {
-            return before.capture(path) && !fversion(staged, &before.published) &&
-                   (terminal || !wallpaper_edited_ || wall_preview_->valid());
-        };
-        auto result = terminal
-            ? TerminalProfiles::instance().save(terminal_.draft(), saved_terminal_, save_error_, terminal_merge_, capture)
-            : ThemeManager::instance().save_appearance(appearance_draft(), saved_app_, appearance_merge_, save_error_, capture);
-        if (result != ProfileSave::Saved && result != ProfileSave::PublishedUnsynced) return false;
-        // Use the directory of the snapshot, even if the environment changes.
-        auto lock = before.path.substr(0, before.path.rfind('/')) + (terminal ? "/.terminal.lock" : "/.appearance.lock");
-        undo_.push_back([file = std::move(before), lock] {
-            int fd = open(lock.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
-            if (fd < 0) return false;
-            bool restored = !flock(fd, LOCK_EX) && file.restore();
-            close(fd);
-            return restored;
-        });
-        if (result == ProfileSave::PublishedUnsynced)
-            save_error_ = terminal ? "Cannot sync terminal settings." : "Cannot sync appearance settings.";
-        return result == ProfileSave::Saved;
-    }
-
     void resolve_terminal(bool close_after) {
         terminal_merge_.resolve(*mode_dialog_, [this, close_after] { continue_apply(close_after); });
     }
@@ -2622,40 +2780,131 @@ private:
             });
     }
 
-    // Keep drafts and baselines intact until every writer (including the WM)
-    // has acknowledged success. Undo publications in reverse order on failure.
-    bool save_domains() {
-        saving_ = true;
-        save_error_.clear();
-        if (!prepare_session() || !save_system_configs(save_error_) || !save_apps() || !save_startup()) return false;
-        if (terminal_dirty() && !save_ui_profile(true)) return false;
-        if (dirty_ && !save_ui_profile(false)) return false;
-        return session_lock_.fd < 0 || save_session();
+    using Phase = Transaction::Phase;
+    std::unique_ptr<Transaction> transaction_;
+    uint64_t generation_{};
+    unsigned transaction_serial_{};
+    TimerId save_timer_{};
+    std::chrono::steady_clock::time_point preview_deadline_{};
+    std::string old_layout_;
+    X11Backend::InputControls old_controls_{};
+
+    bool activate_session(const session_settings_t &region, const std::string &layout,
+                          const X11Backend::InputControls &controls) {
+        auto &backend = X11Backend::instance();
+        bool mapped = backend.keyboard_layout() == layout || backend.set_keyboard_layout(layout);
+        // Changing the XKB map may reset repeat. Always apply controls last.
+        bool applied = backend.set_input_controls(controls);
+        bool activated = !export_session_settings(&region) && !load_session_settings();
+        return mapped && applied && activated;
     }
 
-    void rollback_save() {
-        bool restored = true;
-        for (auto it = undo_.rbegin(); it != undo_.rend(); ++it) restored = (*it)() && restored;
-        undo_.clear();
-        config_changes_.clear();
-        system_lock_.release();
-        session_lock_.release();
-        ThemeManager::instance().refresh_profile(true);
-        TerminalProfiles::instance().refresh();
+    void accept_publication(Transaction &tx) {
+        const bool trial = !tx.draft.mode.empty();
+        if (trial && (transaction_serial_ != serial_ || tx.draft.mode != requested_.key || !trial_current()))
+            return cancel_preview();
+        if (tx.draft.session) {
+            auto &backend = X11Backend::instance();
+            auto layout = backend.keyboard_layout();
+            if (layout.empty() || !backend.input_controls(old_controls_)) {
+                save_error_ = "Cannot read current input settings.";
+            } else {
+                old_layout_ = layout;
+                const auto &region = tx.merged_region_;
+                if (!activate_session(region, session_layout(&region), profile_controls(region.input)))
+                    save_error_ = "Cannot activate session settings.";
+            }
+        }
+        if (!save_error_.empty() || (trial && !trial_current())) {
+            if (trial) cancel_preview();
+            else tx.resume(Phase::Undoing);
+        } else if (trial) {
+            decision_ = Decision::Keep;
+            X11Backend::instance().decide_mode(window_.backend_handle(), serial_, true);
+        } else tx.resume(Phase::Committing);
+    }
+
+    // A transaction owns the form until both the WM and worker have finished.
+    // The release/acquire phase handoff exposes results only while parked or done.
+    void advance_save(uint64_t generation) {
+        if (!transaction_ || transaction_->draft.generation != generation) return;
+        auto &tx = *transaction_;
+        auto phase = tx.phase.load();
+        const bool stale = generation != generation_ || session_difference(&pending_region_, &tx.draft.pending_region_);
+        if (stale && !tx.cancelled && phase != Phase::Done && phase != Phase::Committing &&
+            !(pending_mode_ && decision_ == Decision::Keep)) {
+            if (pending_mode_) cancel_preview();
+            else tx.resume(Phase::Undoing);
+        }
+        if (pending_mode_ && decision_ == Decision::Pending &&
+            (phase == Phase::Undoing || phase == Phase::Done ||
+             (phase == Phase::Writing && std::chrono::steady_clock::now() >= preview_deadline_))) {
+            cancel_preview();
+            set_status("Restoring settings…");
+        }
+        if (phase == Phase::Preview && !tx.cancelled && !pending_mode_) {
+            if (mode_key_ == tx.draft.mode) start_preview(true);
+            if (!pending_mode_) {
+                save_error_ = "Selected display mode unavailable.";
+                tx.resume(Phase::Undoing);
+            }
+        } else if (phase == Phase::Published && !tx.cancelled && (!pending_mode_ || decision_ == Decision::Pending)) {
+            accept_publication(tx);
+        } else if (phase == Phase::Done && !pending_mode_) {
+            Application::instance()->cancel_timer(save_timer_);
+            auto finished = std::move(transaction_);
+            mode_wait_->set_visible(false);
+            window_.set_focus_scope(nullptr);
+            if (tx.committed && !stale) finish_save(tx);
+            else if (tx.committed) {
+                saving_ = close_after_save_ = false;
+                if (tx.draft.session) X11Backend::instance().notify_session_settings();
+                set_status("Previous settings saved. New edits are still pending.");
+            } else report_failure(tx, stale);
+        }
+    }
+
+    void report_failure(Transaction &tx, bool stale) {
+        const bool mode_saved = !tx.draft.mode.empty() && decision_ == Decision::Keep && mode_key_.empty();
+        bool restored = tx.restored && !mode_saved;
+        if (mode_saved) save_error_ = "Display already saved.";
+        if (tx.external_region) {
+            const auto &r = *tx.external_region;
+            restored = activate_session(r, session_layout(&r), profile_controls(r.input)) && restored;
+            X11Backend::instance().notify_session_settings();
+        } else if (!old_layout_.empty()) {
+            restored = activate_session(tx.old_region_, old_layout_, old_controls_) && restored;
+        }
+        if (!tx.save_error_.empty()) {
+            if (!save_error_.empty()) save_error_ += " ";
+            save_error_ += tx.save_error_;
+        }
+        if (save_error_.empty()) save_error_ = "Could not save settings.";
         bool close_after = close_after_save_;
         saving_ = close_after_save_ = false;
-        set_status(restored ? save_error_ : save_error_ + " Rollback incomplete.", true);
-        if (session_conflicts_) resolve_session(close_after);
-        else if (restored && config_conflict_) resolve_config(close_after);
-        else if (restored && terminal_merge_.conflicted()) resolve_terminal(close_after);
-        else if (restored && !appearance_merge_.conflict.field.empty()) resolve_appearance(close_after);
-        else if (!app_conflict_.empty()) {
-            auto mime = app_conflict_;
-            app_conflict_.clear();
+        if (stale) {
+            set_status(restored ? "Draft changed. Apply again." : "Rollback incomplete. " + save_error_, true);
+            return;
+        }
+        session_conflicts_ = tx.session_conflicts_;
+        session_choices_ = tx.session_choices_;
+        config_conflict_ = std::move(tx.config_conflict_);
+        terminal_merge_ = std::move(tx.terminal_merge_);
+        appearance_merge_ = std::move(tx.appearance_merge_);
+        set_status(restored ? save_error_ : "Rollback incomplete. " + save_error_, true);
+        if (!restored) {
+            mode_dialog_->present("Rollback incomplete", save_error_ + "\nCheck current settings before retrying.",
+                                  "Review", [this] { update(); });
+        } else if (session_conflicts_) resolve_session(close_after);
+        else if (config_conflict_) resolve_config(close_after);
+        else if (terminal_merge_.conflicted()) resolve_terminal(close_after);
+        else if (!appearance_merge_.conflict.field.empty()) resolve_appearance(close_after);
+        else if (!tx.app_conflict_.empty()) {
+            auto mime = tx.app_conflict_;
             mode_dialog_->present("Default changed: " + mime,
                 "Keep your draft to overwrite on the next Apply,\nor use the external choice for this type only.",
-                "Keep mine", [this, mime] {
-                    app_base_[mime] = conflict_version_;
+                "Keep mine", [this, mime, version = tx.conflict_version_] {
+                    app_base_[mime] = version;
                     set_status("Draft kept. Apply to overwrite " + mime + ".");
                 }, "Use external", [this, mime] {
                     app_drafts_.erase(mime);
@@ -2667,44 +2916,32 @@ private:
         update();
     }
 
-    void finish_save() {
-        for (const auto &change : config_changes_) {
-            if (!change.before.matches(change.before.published)) {
-                save_error_ = change.before.path + " changed during save.";
-                rollback_save();
-                return;
-            }
-        }
-        if (session_lock_.fd >= 0 && !session_matches(&session_update_, &session_update_.published)) {
-            save_error_ = "Session profile changed during save.";
-            rollback_save();
-            return;
-        }
-        undo_.clear();
-        config_changes_.clear();
-        system_lock_.release();
-        session_lock_.release();
+    void finish_save(Transaction &tx) {
         bool regional = region_dirty_;
-        if (regional || display_input_changed()) {
-            saved_region_ = pending_region_ = merged_region_;
+        if (tx.draft.session) {
+            saved_region_ = pending_region_ = tx.merged_region_;
             sync_display_input();
             sync_region();
             X11Backend::instance().notify_session_settings();
         }
-        if (dirty_) {
-            load_appearance(ThemeManager::instance().appearance());
+        if (tx.draft.appearance) {
+            load_appearance(tx.published_app, &tx.effective_app);
             sync_appearance();
         }
-        if (terminal_dirty()) reload_terminal();
+        if (tx.draft.terminal) {
+            saved_terminal_ = tx.published_terminal;
+            terminal_.load(saved_terminal_);
+            preview_terminal();
+        }
         if (sys_dirty_ || login_dirty_) {
-            config_base_ = std::move(config_pending_);
+            config_base_ = std::move(tx.config_pending_);
             sync_configs(HostFile, LoginFile);
             sys_dirty_ = login_dirty_ = false;
         }
         app_drafts_.clear();
         startup_drafts_.clear();
-        if (active_tab_ == startup_tab_) refresh_startup(true);
-        if (active_tab_ == apps_tab_) refresh_apps();
+        if (tx.draft.startup_visible) refresh_startup(true, &tx.startup);
+        if (tx.apps) show_apps(std::move(*tx.apps));
         saving_ = false;
         set_status(regional ? "Saved. Sign in again for open apps." : "Settings applied.");
         update();
@@ -2725,49 +2962,61 @@ private:
     }
 
     void continue_apply(bool close_after) {
+        if (saving_ || pending_mode_) return;
+        if (!mode_key_.empty()) {
+            int i = mode_list_->selected();
+            if (i < 0 || size_t(i) >= modes_.size() || modes_[i].key != mode_key_) {
+                set_status("Selected display mode unavailable. Select another or revert.", true);
+                return;
+            }
+            selected_mode_ = modes_[i];
+        }
         if (wallpaper_edited_ && !wall_preview_->valid()) {
             set_status(wall_preview_->validating() ? "Checking wallpaper. Please try again shortly."
                                                    : "Wallpaper invalid or changed. Select a readable PNG or JPEG.", true);
             return;
         }
-        Appearance preview;
-        if (dirty_ && !appearance_merge_.merge(saved_app_, appearance_draft(),
-                                               ThemeManager::instance().read_appearance(), preview)) {
-            resolve_appearance(close_after);
+        Transaction::Draft draft{++generation_, mode_key_, config_base_, {}, config_choices_,
+            sys_dirty_, login_dirty_, region_dirty_ || display_input_changed(), terminal_dirty(), dirty_,
+            saved_region_, pending_region_, terminal_.draft(), saved_terminal_, appearance_draft(), saved_app_,
+            {}, app_drafts_, app_base_, startup_entries_, startup_drafts_,
+            active_tab_ == apps_tab_ ? selected_mime() : std::string{}, active_tab_ == startup_tab_};
+        if (wallpaper_edited_) draft.wallpaper = wall_preview_->source();
+        draft.fields[HostFile] = {{Host, hostname_box_->text()}};
+        draft.fields[ResolverFile] = {{Primary, dns1_box_->text()}, {Secondary, dns2_box_->text()}};
+        draft.fields[ServicesFile] = {{Network, svc_net_switch_->is_checked() ? "true" : "false"},
+                                      {Httpd, svc_httpd_switch_->is_checked() ? "true" : "false"},
+                                      {Sshd, svc_sshd_switch_->is_checked() ? "true" : "false"}};
+        draft.fields[LoginFile] = {{Title, login_title_box_->text()}, {Username, login_user_box_->text()},
+                                   {AllowRoot, login_root_switch_->is_checked() ? "true" : "false"}};
+        transaction_ = std::make_unique<Transaction>(std::move(draft));
+        transaction_->session_choices_ = session_choices_;
+        transaction_->terminal_merge_ = terminal_merge_;
+        transaction_->appearance_merge_ = appearance_merge_;
+        if (!transaction_->start()) {
+            transaction_.reset();
+            set_status("Cannot start settings worker. Retry Apply.", true);
             return;
         }
-        if (terminal_dirty() && !TerminalProfiles::instance().prepare(
-                terminal_.draft(), saved_terminal_, terminal_merge_, save_error_)) {
-            set_status(save_error_, true);
-            if (terminal_merge_.conflicted()) resolve_terminal(close_after);
-            return;
-        }
-        // Resolve before starting a timed display trial. save_domains checks
-        // again after Keep, since another instance may save during the trial.
-        if (!mode_key_.empty()) {
-            if (!prepare_session()) {
-                set_status(save_error_, true);
-                if (session_conflicts_) resolve_session(close_after);
-                return;
-            }
-            session_lock_.release();
-            if (!save_system_configs(save_error_, true)) {
-                set_status(save_error_, true);
-                if (config_conflict_) resolve_config(close_after);
-                return;
-            }
-        }
+        transaction_serial_ = 0;
+        old_layout_.clear();
+        save_error_.clear();
+        saving_ = true;
         close_after_save_ = close_after;
-        if (!mode_key_.empty()) start_preview(true);
-        else if (save_domains()) finish_save();
-        else rollback_save();
+        mode_wait_->set_visible(true);
+        window_.set_focused_widget(nullptr);
+        window_.set_focus_scope(mode_wait_.get());
+        set_status("Saving settings…");
+        save_timer_ = Application::instance()->set_interval(30, [this, generation = generation_] {
+            advance_save(generation);
+        });
     }
 
-    void load_appearance(const Appearance &profile) {
+    void load_appearance(const Appearance &profile, const Appearance *effective = nullptr) {
         // Compare the raw profile on Apply, not the effective desktop defaults.
         saved_app_ = profile;
-        pending_app_ = profile;
-        load_desktop_defaults(pending_app_);
+        pending_app_ = effective ? *effective : profile;
+        if (!effective) load_desktop_defaults(pending_app_);
         if (pending_app_.wallpaper.empty()) pending_app_.wallpaper = "auto";
         if (pending_app_.panel_height < 34) pending_app_.panel_height = 48;
         if (pending_app_.window_radius < 0) pending_app_.window_radius = 8;
@@ -2787,7 +3036,7 @@ private:
         return draft;
     }
 
-    void load_desktop_defaults(Appearance &out) {
+    static void load_desktop_defaults(Appearance &out) {
         if (!out.has_pinned_apps) out.pinned_apps = join_csv(SzpontDesktop::DesktopConfig::load().pinned_apps);
         FILE *file = fopen("/etc/szpontdesktop.conf", "r");
         if (!file) return;
@@ -2812,7 +3061,7 @@ private:
 
     Window &window_;
     std::vector<DisplayMode> modes_;
-    DisplayMode requested_;
+    DisplayMode selected_mode_, requested_;
     std::shared_ptr<ListBox> mode_list_{std::make_shared<ListBox>()};
     std::shared_ptr<Button> mode_apply_{std::make_shared<Button>("Apply mode")};
     std::shared_ptr<DialogPanel> mode_dialog_{std::make_shared<DialogPanel>()};
@@ -2823,7 +3072,6 @@ private:
     bool pending_mode_{false}, preview_{false};
     bool batch_mode_{false}, close_after_save_{false}, discard_{false};
     std::string mode_key_, save_error_;
-    std::vector<std::function<bool()>> undo_;
     Appearance pending_app_, saved_app_, displayed_app_;
     AppearanceMerge appearance_merge_;
     ConnectionId appearance_connection_{};
@@ -2905,7 +3153,7 @@ private:
     int active_tab_{0};
     std::string status_;
     bool status_error_{false};
-    session_settings_t saved_region_{}, pending_region_{}, merged_region_{};
+    session_settings_t saved_region_{}, pending_region_{};
     session_choices_t session_choices_{};
     unsigned session_conflicts_{};
     std::shared_ptr<SegmentedControl> language_{std::make_shared<SegmentedControl>()};
@@ -2928,8 +3176,6 @@ private:
     std::string current_id_;
     XdgRegistry::Choices app_drafts_;
     XdgRegistry::Versions app_base_;
-    std::string app_conflict_;
-    XdgRegistry::Version conflict_version_;
     bool dirty_{false};
     bool sys_dirty_{false};
     bool login_dirty_{false};
