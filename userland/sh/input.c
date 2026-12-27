@@ -1034,6 +1034,8 @@ search_history(struct history_search *s, int repeat)
 }
 
 enum completion_kind { ARGUMENT, DIRECTORY, PROGRAM, PATH_PROGRAM };
+enum { KEY_DELETE = 256, KEY_WORD_BACK, KEY_WORD_FORWARD, KEY_KILL_WORD,
+    KEY_BACKTAB, KEY_YANK_POP, KEY_PAGE_UP, KEY_PAGE_DOWN };
 
 struct completion {
 	char *word;
@@ -1041,7 +1043,7 @@ struct completion {
 	enum completion_kind kind;
 	char **names;
 	size_t count, capacity, selected, prefix;
-	int start, inserted;
+	int start, inserted, widest;
 };
 
 /* Explicit breaks cancel delayed wrap after the entire graphic. */
@@ -1147,22 +1149,55 @@ move_cursor(int count, char direction)
 	}
 }
 
-/* Keep the selected name visible, reserving at least one row for input.
- * Clip each entry at a cell boundary before the terminal's wrap column. */
-static void
-list_candidates(struct layout *l, const struct completion *c, int rows)
+struct menu_grid {
+	size_t columns, page;
+	int stride, rows, footer;
+};
+
+/* Only the selection survives reflow. Navigation and drawing derive the
+ * same row-major page from the current window, leaving room for input. */
+static struct menu_grid
+completion_grid(const struct display *d)
 {
-	size_t first = c->selected > (size_t)rows / 2 ? c->selected - rows / 2 : 0;
-	if (first + rows > c->count)
-		first = c->count - rows;
+	const struct completion *c = &d->menu;
+	struct menu_grid g = { .columns = 1, .page = 1 };
+	if (!c->count || d->rows < 2)
+		return g;
+	g.stride = c->widest + 3; /* marker, space, name, gutter */
+	if (g.stride > d->cols)
+		g.stride = d->cols;
+	g.columns = d->cols / g.stride;
+	size_t needed = 1 + (c->count - 1) / g.columns;
+	g.rows = d->rows / 2;
+	if (needed <= (size_t)g.rows)
+		g.rows = needed;
+	else if (g.rows > 1 && d->cols >= 8) {
+		g.rows--;
+		g.footer = 1;
+	}
+	g.page = g.columns * g.rows;
+	return g;
+}
+
+static void
+list_candidates(struct layout *l, const struct completion *c, struct menu_grid g)
+{
+	size_t first = c->selected - c->selected % g.page;
 	if (l->row >= l->bottom)
 		l->row = l->bottom - 1;
-	l->bottom += rows;
-	for (size_t i = first; i < first + rows; i++) {
-		new_row(l);
-		layout_text(l, i == c->selected ? "> " : "  ", l->width > 2 ? 2 : 1, 0);
+	l->bottom += g.rows + g.footer;
+	for (size_t i = first; i < c->count && i < first + g.page; i++) {
+		int left = (i % g.columns) * g.stride;
+		if (!left)
+			new_row(l);
+		while (l->col < left)
+			layout_text(l, " ", 1, 0);
+		if (i == c->selected)
+			emit(l, "\033[7m", 4);
+		layout_text(l, i == c->selected ? "> " : "  ", g.stride > 4 ? 2 : 1, 0);
 		const char *name = c->names[i];
-		int len = strlen(name), end = 0, room = l->width - l->col - 1;
+		int len = strlen(name), end = 0, room = left + g.stride - l->col - 1;
+		/* Leave the wrap column untouched, even for a clipped wide cell. */
 		while (end < len) {
 			int bytes, width = cell_width(name + end, len - end, &bytes);
 			unsigned char ch = name[end];
@@ -1174,6 +1209,15 @@ list_candidates(struct layout *l, const struct completion *c, int rows)
 			end += bytes;
 		}
 		layout_text(l, name, end, 0);
+		if (i == c->selected)
+			emit(l, "\033[27m", 5);
+	}
+	if (g.footer) {
+		char status[96];
+		int n = snprintf(status, sizeof(status), "[%zu/%zu]  PgUp/PgDn  Enter: select  Esc: cancel",
+		    first / g.page + 1, (c->count - 1) / g.page + 1);
+		new_row(l);
+		layout_text(l, status, n < l->width ? n : l->width - 1, 0);
 	}
 }
 
@@ -1194,10 +1238,8 @@ redraw(struct display *d, const struct editbuf *b)
 	if (b->pos < b->len && l.col + cell_width(b->data + b->pos, b->len - b->pos, &bytes) > l.width)
 		new_row(&l);
 	int row = l.row, col = l.col;
-	int menu_rows = d->rows / 2;
-	if (menu_rows > 8) menu_rows = 8;
-	if ((size_t)menu_rows > d->menu.count) menu_rows = d->menu.count;
-	int input_rows = d->rows - menu_rows;
+	struct menu_grid grid = completion_grid(d);
+	int input_rows = d->rows - grid.rows - grid.footer;
 	l.top = row >= input_rows ? row - input_rows + 1 : 0;
 	l.bottom = l.top + input_rows;
 	l.row = l.col = 0;
@@ -1221,8 +1263,8 @@ redraw(struct display *d, const struct editbuf *b)
 		layout_text(&l, "': ", 3, 0);
 		layout_text(&l, preview, strlen(preview), 0);
 	}
-	if (menu_rows)
-		list_candidates(&l, &d->menu, menu_rows);
+	if (grid.rows)
+		list_candidates(&l, &d->menu, grid);
 	term_write(l.bytes, l.used);
 	term_literal("\r");
 	int last = l.row < l.bottom ? l.row : l.bottom - 1;
@@ -1450,6 +1492,11 @@ sort_candidates(struct completion *c)
 			continue;
 		}
 		c->names[distinct++] = c->names[i];
+		/* Measure once, using the same control and grapheme rules as redraw. */
+		struct layout measure = { .width = INT_MAX };
+		layout_text(&measure, c->names[i], strlen(c->names[i]), 0);
+		if (measure.col > c->widest)
+			c->widest = measure.col;
 	}
 	c->count = distinct;
 }
@@ -1569,7 +1616,7 @@ collect_candidates(struct completion *c, const struct editbuf *b)
 }
 
 static void
-sh_tab_complete(struct editbuf *b, struct display *d, int reverse)
+sh_tab_complete(struct editbuf *b, struct display *d, int key)
 {
 	struct completion *c = &d->menu;
 	if (!c->count) {
@@ -1577,13 +1624,33 @@ sh_tab_complete(struct editbuf *b, struct display *d, int reverse)
 			finish_completion(b, d, 0);
 			return;
 		}
-		c->selected = reverse ? c->count - 1 : 0;
+		c->selected = key == KEY_BACKTAB ? c->count - 1 : 0;
 	} else {
+		struct menu_grid g = completion_grid(d);
+		size_t next = c->selected, last = c->count - 1;
+		switch (key) {
+		case KEY_BACKTAB: case 2:
+			next = next ? next - 1 : last;
+			break;
+		case '\t': case 6:
+			next = next == last ? 0 : next + 1;
+			break;
+		case 16: case KEY_PAGE_UP: {
+			size_t step = key == 16 ? g.columns : g.page;
+			if (next >= step) next -= step;
+			break;
+		}
+		case 14: case KEY_PAGE_DOWN: {
+			size_t step = key == 14 ? g.columns : g.page;
+			if (next / step < last / step)
+				next = next + step > last ? last : next + step;
+			break;
+		}
+		}
+		if (next == c->selected)
+			return;
 		remove_preview(b, c);
-		if (reverse)
-			c->selected = c->selected ? c->selected - 1 : c->count - 1;
-		else
-			c->selected = (c->selected + 1) % c->count;
+		c->selected = next;
 	}
 	if (!insert_completion(b, c)) {
 		finish_completion(b, d, 0);
@@ -1778,9 +1845,6 @@ receive_paste(struct editbuf *b, struct editbuf *paste, struct display *d,
 	return 1;
 }
 
-enum { KEY_DELETE = 256, KEY_WORD_BACK, KEY_WORD_FORWARD, KEY_KILL_WORD,
-    KEY_BACKTAB, KEY_YANK_POP };
-
 static int
 meta_key(unsigned char c)
 {
@@ -1827,6 +1891,8 @@ edit_key(unsigned char c)
 	if (!strcmp(seq, "[F") || !strcmp(seq, "OF") || !strcmp(seq, "[4~") ||
 	    !strcmp(seq, "[8~")) return 5;
 	if (!strcmp(seq, "[3~")) return KEY_DELETE;
+	if (!strcmp(seq, "[5~")) return KEY_PAGE_UP;
+	if (!strcmp(seq, "[6~")) return KEY_PAGE_DOWN;
 	if (!strcmp(seq, "[1;3D") || !strcmp(seq, "[1;5D")) return KEY_WORD_BACK;
 	if (!strcmp(seq, "[1;3C") || !strcmp(seq, "[1;5C")) return KEY_WORD_FORWARD;
 	return 0;
@@ -1885,9 +1951,11 @@ interactive_readline(int fd)
 				decoder.used = 0;
 				if (d.menu.count)
 					finish_completion(&line, &d, 0);
-				search->step = 0;
-				last_kill = 0;
-				span.len = 0;
+				else {
+					search->step = 0;
+					last_kill = 0;
+					span.len = 0;
+				}
 			}
 			if (update_size(fd, &d) || (!ready && escape))
 				redraw(&d, &line);
@@ -1931,9 +1999,11 @@ interactive_readline(int fd)
 			decoder.used = 0;
 			if (d.menu.count)
 				finish_completion(&line, &d, 0);
-			search->step = 0;
-			last_kill = 0;
-			span.len = 0;
+			else {
+				search->step = 0;
+				last_kill = 0;
+				span.len = 0;
+			}
 			redraw(&d, &line);
 			b = &line;
 			oldlen = b->len;
@@ -1941,8 +2011,30 @@ interactive_readline(int fd)
 				continue;
 		}
 		int key = edit_key(c);
-		/* A partial escape sequence may still become Meta-Y. */
-		if (!decoder.used && key != KEY_YANK_POP)
+		/* Browsing is provisional: keep typing groups, kills and yank spans
+		 * intact until a selection is actually committed. */
+		if (decoder.used)
+			continue;
+		int page_key = key == KEY_PAGE_UP || key == KEY_PAGE_DOWN;
+		if (page_key && !d.menu.count)
+			continue;
+		if (!search->step && (key == '\t' || key == KEY_BACKTAB ||
+		    (d.menu.count && (page_key || key == 16 || key == 14 || key == 2 || key == 6)))) {
+			sh_tab_complete(&line, &d, key);
+			if (!d.menu.count) {
+				last_kill = 0;
+				span.len = 0;
+			}
+			redraw(&d, &line);
+			continue;
+		}
+		if (d.menu.count && (key == 7 || key == KEY_YANK_POP)) {
+			finish_completion(&line, &d, 0);
+			redraw(&d, &line);
+			if (key == 7)
+				continue;
+		}
+		if (key != KEY_YANK_POP)
 			span.len = 0;
 		if (key == KEY_YANK_POP && !span.len) {
 			last_kill = 0;
@@ -1950,15 +2042,14 @@ interactive_readline(int fd)
 		}
 		if (search->step && key == KEY_BACKTAB)
 			key = '\t';
-		/* Wait for the complete sequence: both BackTab and paste start
-		 * with ESC. Clear the menu before any direct echo or draft swap. */
-		if (d.menu.count && (decoder.pasting ||
-		    (key && key != '\t' && key != KEY_BACKTAB))) {
-			finish_completion(&line, &d, key != 7 && key != 16 && key != 14 && key != 18);
+		/* Clear the menu before any direct echo or draft swap. */
+		if (d.menu.count && (decoder.pasting || key)) {
+			finish_completion(&line, &d, key != 18);
+			last_kill = 0;
 			redraw(&d, &line);
 			oldlen = line.len;
-			if (key == '\r' || key == '\n' || key == 7)
-				continue; /* Accept without submitting, or cancel with Ctrl-G. */
+			if (key == '\r' || key == '\n')
+				continue; /* Accept without submitting. */
 		}
 		if (b->log && (key < 32 || key >= 256 || key == 127))
 			b->log->typing = 0;
@@ -2036,9 +2127,6 @@ interactive_readline(int fd)
 			break;
 		case '\b': case 127:
 			start = prev_cluster(b->data, start);
-			break;
-		case '\t': case KEY_BACKTAB:
-			sh_tab_complete(&line, &d, key == KEY_BACKTAB);
 			break;
 		default:
 			if (key < 32 || (!used && !utf8_size(c)))
