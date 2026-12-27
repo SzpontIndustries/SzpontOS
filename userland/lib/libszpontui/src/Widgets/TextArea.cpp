@@ -14,6 +14,16 @@ TextArea::TextArea() : Widget("TextArea") {
     set_indent_mode(IndentMode::Tabs);
 }
 
+TextArea::~TextArea() {
+    drag_timer_.stop();
+}
+
+void TextArea::cancel_drag() {
+    drag_timer_.stop();
+    dragging_ = false;
+    words_ = {};
+}
+
 void TextArea::set_indent_mode(IndentMode mode, size_t spaces, bool auto_indent) {
     indent_mode_ = mode;
     indent_spaces_ = std::clamp<size_t>(spaces, 1, 16);
@@ -24,8 +34,7 @@ void TextArea::set_indent_mode(IndentMode mode, size_t spaces, bool auto_indent)
 void TextArea::set_text(std::string contents) {
     if (contents.size() > max_bytes || !Utf8::valid(contents)) return;
     text_ = std::move(contents);
-    dragging_ = false;
-    words_ = {};
+    cancel_drag();
     ++edit_revision_;
     limited_ = false;
     undo_.clear();
@@ -54,6 +63,7 @@ static size_t advance_column(char c, size_t column) {
 
 void TextArea::set_word_wrap(bool enabled) {
     if (enabled == wrap_) return;
+    cancel_drag();
     first_row_ = row_at(lines_, rows()[first_row_]);
     wrap_ = enabled;
     wrapped_.clear();
@@ -213,14 +223,17 @@ void TextArea::reveal_cursor() {
     if (col > first_column_ + wrap_columns_) first_column_ = col - wrap_columns_;
 }
 
-void TextArea::move(size_t position, bool extend, bool upstream) {
+void TextArea::move(size_t position, bool extend, bool upstream, bool pointer) {
+    if (!pointer && dragging_) cancel_drag();
     cursor_ = std::min(text_.size(), position);
     upstream_ = upstream;
     preferred_column_ = std::string::npos;
     if (!extend) anchor_ = cursor_;
     else if (!dragging_) publish_primary();
     ensure_layout();
-    reveal_cursor();
+    // Word selection may extend far beyond the pointer's visual row.
+    // During capture only the drag timer should advance the viewport.
+    if (!dragging_) reveal_cursor();
     update();
     on_cursor();
 }
@@ -250,8 +263,7 @@ void TextArea::apply(Edit &edit, bool reverse) {
     const auto &contents = reverse ? edit.before : edit.after;
     const size_t from = edit.position, to = from + before.size();
     const Selection selection = reverse ? edit.original : edit.result;
-    dragging_ = false;
-    words_ = {};
+    cancel_drag();
     if (limited_) {
         // Save the inverse range even when deletion collapses its endpoints.
         // A newly chosen search scope must instead follow the current edit.
@@ -594,29 +606,73 @@ void TextArea::move_to_row(size_t row, size_t column, bool extend) {
     move(position, extend, position == end);
 }
 
-void TextArea::move_to_point(Point point, bool extend) {
-    ensure_layout();
-    size_t row = std::min(rows().size() - 1, first_row_ + std::max(0, point.y - ui_px(7)) / line_height());
-    int pitch = column_width();
-    size_t col = first_column_ + std::max(0, point.x - ui_px(9) + (words_.active ? 0 : pitch / 2)) / pitch;
-    if (!words_.active) {
-        move_to_row(row, col, extend);
-        return;
+// Signed cells per tick. Motion events change the speed, never the cadence.
+static int drag_step(int coordinate, int inset, int extent, int pitch) {
+    if (coordinate < inset) return -1 - std::min(11, (inset - 1 - coordinate) / pitch);
+    if (coordinate >= extent - inset) return 1 + std::min(11, (coordinate - (extent - inset)) / pitch);
+    return 0;
+}
+
+void TextArea::scroll_drag() {
+    // Window focus and ancestor visibility can change without a widget FocusOut.
+    auto *win = window();
+    if (!dragging_ || !is_focused() || !win || !win->is_focused()) return cancel_drag();
+    for (const Object *node = this; node; node = node->parent()) {
+        auto *widget = dynamic_cast<const Widget *>(node);
+        if (widget && (!widget->is_visible() || !widget->is_enabled())) return cancel_drag();
     }
+    move_to_point(drag_point_, true, true);
+}
+
+void TextArea::move_to_point(Point point, bool extend, bool scroll_tick) {
+    ensure_layout();
+    const int pitch = column_width(), height_per_row = line_height();
+    const int left = ui_px(9), top = ui_px(7);
+    const int dy = drag_step(point.y, top, height(), height_per_row);
+    const int dx = wrap_ ? 0 : drag_step(point.x, left, width(), pitch);
+    const size_t last_top = rows().size() > page_rows_ ? rows().size() - page_rows_ : 0;
+    if (scroll_tick)
+        first_row_ = std::clamp<long>(static_cast<long>(first_row_) + dy, 0, last_top);
+    size_t y = std::max(0, point.y - top) / height_per_row;
+    size_t row = std::min(rows().size() - 1, first_row_ + std::min(y, page_rows_ - 1));
+    if (dragging_) {
+        drag_point_ = point;
+        bool can_scroll = dy < 0 ? first_row_ > 0 : dy > 0 && first_row_ < last_top;
+        if (dx < 0) {
+            if (scroll_tick) first_column_ -= std::min(first_column_, static_cast<size_t>(-dx));
+            can_scroll |= first_column_ > 0;
+        } else if (dx > 0) {
+            // Probe only as far as the next right edge, even on very long lines.
+            const size_t next = first_column_ + (scroll_tick ? dx : 0);
+            const size_t base = rows()[row], end = row_end(row);
+            if (at_column(base, end, next + wrap_columns_) < end) {
+                first_column_ = next;
+                can_scroll = true;
+            } else {
+                const size_t length = col_from(base, end);
+                // Crossing a short row during a diagonal drag must not scroll left.
+                if (length > first_column_ + wrap_columns_) first_column_ = length - wrap_columns_;
+            }
+        }
+        if (!can_scroll) drag_timer_.stop();
+        else if (!drag_timer_.is_active()) drag_timer_.start();
+    }
+    size_t x = std::max(0, point.x - left + (words_.active ? 0 : pitch / 2)) / pitch;
+    size_t col = first_column_ + std::min(x, wrap_columns_);
     size_t end = row_end(row);
     size_t hit = at_column(rows()[row], end, col);
+    if (!words_.active) return move(hit, extend, hit == end, true);
     // The right margin belongs to this row, not the first glyph of the next.
     if (hit == end && hit > rows()[row]) hit = Utf8::previous_grapheme(text_, hit);
     size_t target;
     words_.select(text_, hit, anchor_, target);
-    move(target, true, target > anchor_);
+    move(target, true, target > anchor_, true);
 }
 
 void TextArea::on_mouse_down(MouseEvent &event) {
     if (!is_enabled()) return;
     if (event.button() == MouseButton::Middle) {
-        words_ = {};
-        dragging_ = false;
+        cancel_drag();
         move_to_point(event.pos(), false);
         request_paste(true);
         event.accept();
@@ -637,14 +693,14 @@ void TextArea::on_mouse_move(MouseEvent &event) {
 
 void TextArea::on_mouse_up(MouseEvent &event) {
     if (!dragging_ || event.button() != MouseButton::Left) return;
+    drag_timer_.stop();
     dragging_ = false;
     if (anchor_ != cursor_) words_ = {};
     publish_primary();
 }
 
 void TextArea::on_focus_out(Event &) {
-    words_ = {};
-    dragging_ = false;
+    cancel_drag();
     X11Backend::instance().cancel_pastes(this);
 }
 
@@ -654,7 +710,8 @@ void TextArea::on_mouse_wheel(MouseEvent &event) {
     long limit = static_cast<long>(rows().size()) - static_cast<long>(page_rows_);
     first_row_ = static_cast<size_t>(std::clamp(first, 0L, std::max(0L, limit)));
     event.accept();
-    update();
+    if (dragging_) move_to_point(drag_point_, true);
+    else update();
 }
 
 void TextArea::indent(bool remove) {

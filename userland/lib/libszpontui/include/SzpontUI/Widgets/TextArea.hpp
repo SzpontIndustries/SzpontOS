@@ -1,5 +1,6 @@
 #pragma once
 
+#include <SzpontUI/App/Timer.hpp>
 #include <SzpontUI/Core/TextLimits.hpp>
 #include <SzpontUI/Core/Utf8.hpp>
 #include <SzpontUI/Widgets/Widget.hpp>
@@ -12,6 +13,7 @@ public:
     static constexpr size_t max_bytes = max_text_bytes;
 
     TextArea();
+    ~TextArea() override;
     const std::string &text() const { return text_; }
     void set_text(std::string text);
     bool word_wrap() const { return wrap_; }
@@ -76,9 +78,11 @@ private:
     void index_matches();
     void publish_primary();
     void request_paste(bool primary);
-    void move(size_t position, bool extend, bool upstream = false);
+    void move(size_t position, bool extend, bool upstream = false, bool pointer = false);
     void move_to_row(size_t row, size_t column, bool extend);
-    void move_to_point(Point point, bool extend);
+    void move_to_point(Point point, bool extend, bool scroll_tick = false);
+    void scroll_drag();
+    void cancel_drag();
     void ensure_layout();
     size_t next_row(size_t start) const;
     void reflow_edit(size_t from, size_t to, size_t inserted);
@@ -104,6 +108,8 @@ private:
     std::vector<Edit> undo_, redo_;
     size_t cursor_{0}, anchor_{0}, first_row_{0}, first_column_{0};
     bool dragging_{false};
+    Point drag_point_{};
+    Timer drag_timer_{40, [this] { scroll_drag(); }};
     Utf8::WordSelection words_;
     uint64_t edit_revision_{0};
     std::string query_;
