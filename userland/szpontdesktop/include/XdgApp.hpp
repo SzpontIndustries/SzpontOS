@@ -96,6 +96,17 @@ struct XdgApp {
                                 LaunchMode mode = LaunchMode::Inherit, SzpontUI::X11Startup *startup = nullptr);
 };
 
+// Keep libc's process-wide collation fixed for the duration of one sort.
+class XdgNameOrder {
+public:
+    XdgNameOrder();
+    ~XdgNameOrder();
+    XdgNameOrder(const XdgNameOrder &) = delete;
+    XdgNameOrder &operator=(const XdgNameOrder &) = delete;
+    bool operator()(const XdgApp &a, const XdgApp &b) const;
+    const char *locale() const;
+};
+
 class XdgRegistry {
 public:
     // One version per MIME type, captured with the displayed application.
@@ -112,7 +123,7 @@ public:
         // remaining sources even when none of their IDs can currently run.
         std::string directory, filename, mime, lines;
         std::vector<Layer> inherited;
-        std::vector<std::string> handlers; // ordered desktop paths, including inherited choices
+        std::vector<std::string> handlers; // ranked choices, then discovered paths in byte order
     public:
         bool valid() const { return !directory.empty(); }
     };

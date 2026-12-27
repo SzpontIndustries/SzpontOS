@@ -8,7 +8,9 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <locale.h>
 #include <memory>
+#include <pthread.h>
 #include <set>
 #include <signal.h>
 #include <sys/file.h>
@@ -17,6 +19,34 @@
 #include <unistd.h>
 
 namespace SzpontDesktop {
+
+static pthread_mutex_t collation_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+XdgNameOrder::XdgNameOrder() {
+    pthread_mutex_lock(&collation_mutex);
+    // DesktopSession applies the profile between catalog scans. Avoid writing
+    // libc's locale table from the worker when it is already initialized.
+    // Standalone consumers may only have initialized LC_CTYPE for X11.
+    const char *requested = getenv("LC_ALL");
+    if (!requested || !*requested) requested = getenv("LC_COLLATE");
+    if (!requested || !*requested) requested = getenv("LANG");
+    if (!requested || !*requested || !strcmp(requested, "POSIX")) requested = "C";
+    if (strcmp(locale(), requested) && !setlocale(LC_COLLATE, requested))
+        setlocale(LC_COLLATE, "C");
+}
+
+XdgNameOrder::~XdgNameOrder() {
+    pthread_mutex_unlock(&collation_mutex);
+}
+
+const char *XdgNameOrder::locale() const {
+    return setlocale(LC_COLLATE, nullptr);
+}
+
+bool XdgNameOrder::operator()(const XdgApp &a, const XdgApp &b) const {
+    int order = strcoll(a.name.c_str(), b.name.c_str());
+    return order ? order < 0 : a.id < b.id;
+}
 
 static std::string trim(std::string text) {
     size_t start = text.find_first_not_of(" \t\r\n");
@@ -683,9 +713,8 @@ static std::vector<XdgApp> installed_apps(const std::vector<std::string> &direct
             }
         }
     }
-    std::sort(apps.begin(), apps.end(), [](const auto &a, const auto &b) {
-        return a.name == b.name ? a.id < b.id : a.name < b.name;
-    });
+    XdgNameOrder order;
+    std::sort(apps.begin(), apps.end(), std::cref(order));
     return apps;
 }
 
@@ -849,8 +878,9 @@ std::vector<XdgRegistry::AutostartEntry> XdgRegistry::autostart_entries() {
         entry.version = std::make_shared<AutostartVersion>(std::move(version));
         entries.push_back(std::move(entry));
     }
-    std::sort(entries.begin(), entries.end(), [](const auto &a, const auto &b) {
-        return a.app.name == b.app.name ? a.app.id < b.app.id : a.app.name < b.app.name;
+    XdgNameOrder order;
+    std::sort(entries.begin(), entries.end(), [&order](const auto &a, const auto &b) {
+        return order(a.app, b.app);
     });
     return entries;
 }
@@ -996,7 +1026,10 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
     // the same eligibility, override and removal rules as other handlers.
     if (mime == "inode/directory") append("szponter.desktop");
     for (const auto &id : added) append(id);
+    const auto ranked = ordered.size();
     for (const auto &app : apps) if (!app.id.empty()) append(app.id + ".desktop");
+    // A translated display name is not a change to the MIME configuration.
+    if (version) std::sort(version->handlers.begin() + ranked, version->handlers.end());
     return ordered;
 }
 

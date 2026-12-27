@@ -174,6 +174,8 @@ private:
     // Fields in descending match priority, parallel to the immutable catalog.
     using SearchFields = std::array<std::u32string, 5>;
     std::vector<SearchFields> search_index_;
+    std::vector<size_t> name_order_;
+    std::string index_collation_;
     void rebuild_index();
     void toggle_files();
     void toggle_recent();

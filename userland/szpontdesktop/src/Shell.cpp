@@ -17,12 +17,15 @@ namespace SzpontDesktop {
 using namespace SzpontUI;
 
 static bool polish_shell{};
+static std::string shell_collation;
 
 bool set_shell_language(const char *locale) {
     std::string_view name = locale ? locale : "";
     auto base = name.substr(0, name.find_first_of(".@"));
     bool polish = base == "pl_PL" || base == "pl";
-    if (polish == polish_shell) return false;
+    XdgNameOrder order;
+    if (polish == polish_shell && shell_collation == order.locale()) return false;
+    shell_collation = order.locale();
     polish_shell = polish;
     return true;
 }
@@ -978,7 +981,10 @@ void LauncherWindow::open_document(int index, bool folder) {
 void LauncherWindow::rebuild_index() {
     search_index_.clear();
     search_index_.reserve(apps_->size());
+    name_order_.clear();
+    name_order_.reserve(apps_->size());
     for (const auto &app : *apps_) {
+        name_order_.push_back(search_index_.size());
         std::u32string keywords;
         for (const auto &word : app.keywords) {
             if (!keywords.empty()) keywords += U' ';
@@ -987,6 +993,12 @@ void LauncherWindow::rebuild_index() {
         search_index_.push_back({search_key(app.name), search_key(app.generic_name), std::move(keywords),
                                  search_key(app.categories), search_key(app.id)});
     }
+    // A collation-only refresh can reuse an immutable catalog in the old order.
+    XdgNameOrder order;
+    index_collation_ = order.locale();
+    auto before = [&](size_t a, size_t b) { return order((*apps_)[a], (*apps_)[b]); };
+    if (!std::is_sorted(name_order_.begin(), name_order_.end(), before))
+        std::sort(name_order_.begin(), name_order_.end(), before);
 }
 
 void LauncherWindow::set_apps(AppCatalog apps) {
@@ -1023,7 +1035,7 @@ void LauncherWindow::filter(const std::string *restore_id) {
     }
 
     // Prefer whole-name matches, then count each term in its best field.
-    // Catalog order breaks ties independently of the order of query terms.
+    // Stable ranking keeps the localized name and desktop ID order on ties.
     struct Match {
         size_t index;
         std::array<size_t, 1 + std::tuple_size_v<SearchFields>> rank{};
@@ -1035,7 +1047,7 @@ void LauncherWindow::filter(const std::string *restore_id) {
             if (auto *app = catalog_entry(apps_, id))
                 matches.push_back({size_t(app - apps_->data())});
         }
-    } else for (size_t i = 0; i < search_index_.size(); ++i) {
+    } else for (size_t i : name_order_) {
         const auto &fields = search_index_[i];
         Match match{i};
         bool found = true;
@@ -1051,8 +1063,8 @@ void LauncherWindow::filter(const std::string *restore_id) {
         matches.push_back(match);
     }
     if (!terms.empty())
-        std::sort(matches.begin(), matches.end(), [](const Match &a, const Match &b) {
-            return a.rank == b.rank ? a.index < b.index : a.rank > b.rank;
+        std::stable_sort(matches.begin(), matches.end(), [](const Match &a, const Match &b) {
+            return a.rank > b.rank;
         });
     std::vector<ListEntry> entries;
     entries.reserve(matches.size());
@@ -1154,6 +1166,7 @@ void LauncherWindow::launch(int index) {
 }
 
 void LauncherWindow::open(Rect area, int anchor_center_x) {
+    if (index_collation_ != shell_collation) set_apps(apps_);
     const char *placeholder = shell_text("Search applications", "Szukaj aplikacji");
     set_title(recent_ ? shell_text("Recent applications", "Ostatnie aplikacje") :
               files_ ? shell_text("Files", "Pliki") : shell_text("Applications", "Aplikacje"));
