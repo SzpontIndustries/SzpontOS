@@ -46,6 +46,8 @@ struct FileItem {
     FileOperations::RestoreTarget restore{};
     dev_t target_device{};
     ino_t target_inode{};
+    size_t match_line{};
+    std::string excerpt{};
 };
 
 class SzponterWindow : public SzpontUI::Window {
@@ -95,6 +97,7 @@ private:
     SzpontUI::TimerId search_timer_{};
     unsigned long query_generation_{};
     bool recursive_{}, search_pending_{};
+    bool search_contents_{}, match_case_{};
     std::string search_status_;
     void toggle_search();
     void restart_search();
@@ -183,6 +186,8 @@ private:
     std::shared_ptr<SzpontUI::TextBox> path_{std::make_shared<SzpontUI::TextBox>()};
     std::shared_ptr<SzpontUI::TextBox> search_{std::make_shared<SzpontUI::TextBox>()};
     std::shared_ptr<SzpontUI::Button> recursive_btn_{std::make_shared<SzpontUI::Button>("Subfolders")};
+    std::shared_ptr<SzpontUI::Button> contents_btn_{std::make_shared<SzpontUI::Button>("Contents")};
+    std::shared_ptr<SzpontUI::Button> case_btn_{std::make_shared<SzpontUI::Button>("Match case")};
     std::shared_ptr<SzpontUI::Button> reveal_btn_{std::make_shared<SzpontUI::Button>("Show in folder")};
     std::shared_ptr<SzpontUI::TextBox> new_folder_name_{std::make_shared<SzpontUI::TextBox>()};
     std::shared_ptr<SzpontUI::Button> back_{std::make_shared<SzpontUI::Button>("Back")};

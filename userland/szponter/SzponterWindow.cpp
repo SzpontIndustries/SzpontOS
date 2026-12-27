@@ -1,6 +1,7 @@
 #include "SzponterWindow.hpp"
 #include "Config.hpp"
 #include "XdgApp.hpp"
+#include <SzpontUI/Core/String.hpp>
 #include <SzpontUI/Core/Utf8.hpp>
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <X11/keysym.h>
@@ -22,6 +23,7 @@
 #include <sys/inotify.h>
 #include <time.h>
 #include <unistd.h>
+#include <wctype.h>
 
 namespace Szponter {
 using namespace SzpontUI;
@@ -654,7 +656,7 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     documents_ = std::make_shared<DocumentConflict>();
     for (auto &widget : std::vector<std::shared_ptr<Widget>>{
              back_, forward_, up_, home_btn_, refresh_, new_folder_btn_, new_document_btn_, terminal_btn_,
-             hidden_btn_, mode_, rename_btn_, copy_btn_, cut_btn_, paste_btn_, path_, search_, recursive_btn_, reveal_btn_, new_folder_name_, create_folder_btn_,
+             hidden_btn_, mode_, rename_btn_, copy_btn_, cut_btn_, paste_btn_, path_, search_, recursive_btn_, contents_btn_, case_btn_, reveal_btn_, new_folder_name_, create_folder_btn_,
              cancel_folder_btn_, open_with_btn_, trash_btn_, restore_btn_, empty_btn_, pin_, unpin_, places_, list_, cancel_operation_, dialog_, chooser_, report_, documents_}) {
         add_child(widget);
     }
@@ -734,6 +736,18 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
         else update_filter();
     });
     recursive_btn_->on_click.connect([this] { toggle_search(); });
+    contents_btn_->on_click.connect([this] {
+        search_contents_ = !search_contents_;
+        contents_btn_->set_style(search_contents_ ? ButtonStyle::Primary : ButtonStyle::Default);
+        restart_search();
+        search_->set_focus();
+    });
+    case_btn_->on_click.connect([this] {
+        match_case_ = !match_case_;
+        case_btn_->set_style(match_case_ ? ButtonStyle::Primary : ButtonStyle::Default);
+        restart_search();
+        search_->set_focus();
+    });
     reveal_btn_->on_click.connect([this] { reveal_result(); });
 
     back_->on_click.connect([this]() { visit(-1); });
@@ -1102,10 +1116,13 @@ struct SzponterWindow::Scan {
     std::vector<FileItem> entries;
     file_version_t version{};
     int error{};
+    bool skipped{};
 
-    Scan(const std::string &path, std::string root, bool nofollow = false) : target(path), trash(std::move(root)) {
+    Scan(const std::string &path, std::string root, bool nofollow = false, int parent = AT_FDCWD)
+        : target(path), trash(std::move(root)) {
         if (nofollow) {
-            int fd = open(target.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            auto leaf = parent == AT_FDCWD ? target : target.substr(target.find_last_of('/') + 1);
+            int fd = openat(parent, leaf.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (fd < 0) { error = errno; return; }
             dir = fdopendir(fd);
             if (!dir) { error = errno; ::close(fd); return; }
@@ -1154,15 +1171,16 @@ struct SzponterWindow::Scan {
         struct stat lst {};
         int rc;
         do { rc = lstat(full.c_str(), &lst); } while (rc && errno == EINTR);
-        if (rc && (searching || errno == ENOENT)) return true;
+        if (rc && searching) { skipped = true; return true; }
+        if (rc && errno == ENOENT) return true;
         if (rc) { error = errno; return false; }
         if (searching && !S_ISDIR(lst.st_mode) && !S_ISREG(lst.st_mode)) return true;
 
         file_version_t id{};
         if (szpont_lversion(full.c_str(), &id)) {
+            if (searching && errno != ENOTSUP && errno != ENOSYS) { skipped = true; return true; }
             if (errno == ENOENT) return true;
             if (errno != ENOTSUP && errno != ENOSYS) {
-                if (searching) return true;
                 error = errno; return false;
             }
             id.inode = lst.st_ino;
@@ -1193,24 +1211,132 @@ struct SzponterWindow::Scan {
 // A single producer owns the traversal. Once published, a slot belongs to
 // the UI and is never touched again by the worker, even on cancellation.
 struct SzponterWindow::Search {
-    static constexpr size_t limit = 1024, max_depth = 32;
+    static constexpr size_t limit = 1024, max_depth = 32, max_query = 1024;
+    static constexpr size_t max_document = 64 * 1024 * 1024, context = 12, preview = 80;
     FileItem hits[limit];
     std::atomic<size_t> published{};
     std::atomic<bool> cancelled{}, done{};
     pthread_t thread{};
     unsigned long generation{};
-    std::string query, root, trash;
+    std::string root, trash;
+    std::vector<uint32_t> query;
+    std::vector<size_t> prefix;
     file_version_t identity{};
-    bool hidden{}, incomplete{}, started{};
+    bool hidden{}, incomplete{}, started{}, contents{}, exact{};
 
     ~Search() {
         cancelled = true;
         if (started) pthread_join(thread, nullptr);
     }
 
-    void walk(const std::string &path, const file_version_t &expected, size_t depth) {
+    uint32_t fold(uint32_t cp) const {
+        if (exact) return cp;
+        // Polish must also work in the single-byte C locale.
+        switch (cp) {
+            case U'Ą': case U'Ć': case U'Ę': case U'Ł': case U'Ń':
+            case U'Ś': case U'Ź': case U'Ż': return cp + 1;
+            case U'Ó': return U'ó';
+            default: return towlower(cp);
+        }
+    }
+
+    // KMP state is a code-point count, independent of read boundaries.
+    size_t advance(size_t matched, uint32_t cp) const {
+        cp = fold(cp);
+        while (matched && query[matched] != cp) matched = prefix[matched - 1];
+        return matched + (query[matched] == cp);
+    }
+
+    void prepare(const std::string &text) {
+        query = StringUtils::to_codepoints(text);
+        prefix.resize(query.size());
+        for (size_t i = 0; i < query.size(); ++i) {
+            query[i] = fold(query[i]);
+            if (i) prefix[i] = advance(prefix[i - 1], query[i]);
+        }
+    }
+
+    bool name_matches(const std::string &name) const {
+        size_t matched = 0;
+        for (size_t i = 0; i < name.size();) {
+            matched = advance(matched, StringUtils::decode_utf8(name, i));
+            if (matched == query.size()) return true;
+        }
+        return false;
+    }
+
+    bool read_text(int fd, FileItem &item) {
+        char buffer[16384 + 4];
+        uint32_t recent[max_query + context];
+        const size_t capacity = query.size() + context;
+        size_t carry = 0, remaining = item.size, line = 1, column = 0, matched = 0, shown = 0;
+        bool cr = false;
+        auto append = [&](uint32_t cp) {
+            item.excerpt += Utf8::encode(cp == '\t' || cp == '\f' ? ' ' : cp);
+            ++shown;
+        };
+        while (remaining && !cancelled) {
+            ssize_t n = read(fd, buffer + carry, std::min(remaining, sizeof(buffer) - carry));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { incomplete = true; return false; }
+            remaining -= n;
+            size_t bytes = carry + n;
+            // Keep the final scalar until the next read, even for short reads.
+            size_t end = remaining ? Utf8::previous({buffer, bytes}, bytes) : bytes;
+            std::string_view chunk(buffer, end);
+            if (bytes - end > 4 || !Utf8::valid(chunk)) return false;
+            for (size_t i = 0; i < end;) {
+                auto cp = StringUtils::decode_utf8(chunk, i);
+                if ((cp >= 0x7f && cp < 0xa0) ||
+                    (cp < 32 && cp != '\t' && cp != '\f' && cp != '\n' && cp != '\r')) return false;
+                if (cp == '\r' || cp == '\n') {
+                    if (!cr || cp != '\n') ++line;
+                    cr = cp == '\r';
+                    column = matched = 0;
+                    continue;
+                }
+                cr = false;
+                if (item.match_line) {
+                    // Continue validating to EOF: a binary tail invalidates a text hit.
+                    if (line == item.match_line && shown < preview) append(cp);
+                    continue;
+                }
+                recent[column++ % capacity] = cp;
+                matched = advance(matched, cp);
+                if (matched != query.size()) continue;
+                item.match_line = line;
+                size_t start = column - query.size();
+                size_t before = query.size() < preview ? std::min(context, preview - query.size()) : 0;
+                start -= std::min(start, before);
+                if (start) item.excerpt = "…";
+                for (; start < column && shown < preview; ++start) append(recent[start % capacity]);
+            }
+            carry = bytes - end;
+            memmove(buffer, buffer + end, carry);
+        }
+        return !cancelled && item.match_line;
+    }
+
+    bool content_matches(int parent, FileItem &item) {
+        if (!item.version.filesystem || item.size > max_document) { incomplete = true; return false; }
+        int fd = openat(parent, item.name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
+        if (fd < 0) { incomplete = true; return false; }
+        struct stat st{};
+        file_version_t version{};
+        auto unchanged = [&] { return !fversion(fd, &version) && same_version(version, item.version); };
+        bool valid = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0 &&
+                     static_cast<size_t>(st.st_size) == item.size && unchanged();
+        bool found = valid && read_text(fd, item);
+        if (!cancelled && valid) valid = unchanged() && !szpont_lversion(item.full_path.c_str(), &version) &&
+                                         same_version(version, item.version);
+        if (::close(fd) || !valid) { incomplete = true; return false; }
+        if (found) item.type = FileType::Text;
+        return found;
+    }
+
+    void walk(const std::string &path, const file_version_t &expected, size_t depth, int parent = AT_FDCWD) {
         if (depth >= max_depth) { incomplete = true; return; }
-        Scan scan(path, {}, true);
+        Scan scan(path, {}, true, parent);
         if (scan.error || !same_object(scan.version, expected)) { incomplete = true; return; }
         while (!cancelled && published < limit && scan.next(true, hidden)) {
             if (scan.entries.empty()) continue;
@@ -1220,9 +1346,9 @@ struct SzponterWindow::Search {
                 (!identity.filesystem && item.version.generation != identity.generation)) continue;
             if (item.type == FileType::Directory) {
                 if (item.full_path != trash && !FileOperations::reserved_trash_path(item.full_path))
-                    walk(item.full_path, item.version, depth + 1);
+                    walk(item.full_path, item.version, depth + 1, dirfd(scan.dir));
             } else if (item.type != FileType::Executable && item.type != FileType::DesktopApp &&
-                       lower(item.name).find(query) != std::string::npos) {
+                       (contents ? content_matches(dirfd(scan.dir), item) : name_matches(item.name))) {
                 if (item.type == FileType::Other) {
                     if (!still_present(item) || document_mime(item).empty()) continue;
                     item.type = FileType::Text;
@@ -1232,7 +1358,7 @@ struct SzponterWindow::Search {
                 published.store(index + 1);
             }
         }
-        if (scan.error) incomplete = true;
+        if (scan.error || scan.skipped) incomplete = true;
     }
 
     static void *run(void *data) {
@@ -1282,7 +1408,7 @@ void SzponterWindow::toggle_search() {
     }
     recursive_btn_->set_text(recursive_ ? "End search" : "Subfolders");
     recursive_btn_->set_style(recursive_ ? ButtonStyle::Primary : ButtonStyle::Default);
-    search_->set_placeholder(recursive_ ? "Search subfolders" : "Filter files");
+    if (!recursive_) search_->set_placeholder("Filter files");
     list_->set_grid(!recursive_ && grid_);
     layout_controls();
 }
@@ -1292,8 +1418,15 @@ void SzponterWindow::restart_search() {
     stop_search();
     files_.clear();
     error_.clear();
-    search_pending_ = recursive_ && !trim(search_->text()).empty();
-    search_status_ = search_pending_ ? "Searching…" : "Type a file name to search this folder and its subfolders";
+    if (recursive_) search_->set_placeholder(search_contents_ ? "Search document text" : "Search file names");
+    auto query = trim(search_->text());
+    search_pending_ = recursive_ && !query.empty();
+    search_status_ = search_pending_ ? "Searching…" : search_contents_ ? "Type text to find in documents" :
+                     "Type a file name to search this folder and its subfolders";
+    if (search_pending_ && (query.size() > Search::max_query || !Utf8::valid(query))) {
+        search_pending_ = false;
+        search_status_ = "Enter a valid UTF-8 query up to 1024 bytes";
+    }
     update_filter();
     if (job_ || search_pending_) {
         search_timer_ = Application::instance()->set_interval(60, [this, generation = query_generation_] {
@@ -1317,7 +1450,9 @@ void SzponterWindow::poll_search() {
         job_->identity = directory_;
         job_->trash = trash_root_;
         job_->hidden = show_hidden_;
-        job_->query = lower(trim(search_->text()));
+        job_->contents = search_contents_;
+        job_->exact = match_case_;
+        job_->prepare(trim(search_->text()));
         if (int rc = job_->start()) {
             job_.reset();
             paste_status(std::string("Cannot start search: ") + strerror(rc));
@@ -1331,7 +1466,7 @@ void SzponterWindow::poll_search() {
         if (end != start) update_filter({}, start != 0);
         if (!done || end != count) return;
         search_status_ = count == Search::limit ? "Result limit reached — refine search" :
-            job_->incomplete ? "Search finished — some folders skipped" : "Search finished";
+            job_->incomplete ? "Incomplete search — some files or folders skipped" : "Search finished";
         job_.reset();
         update(status_);
     }
@@ -1342,7 +1477,7 @@ void SzponterWindow::poll_search() {
 void SzponterWindow::reveal_result() {
     FileItem item;
     if (!selected_item(item)) return paste_status("Select one search result.");
-    if (!still_present(item)) return paste_status("The selected file was replaced.");
+    if (!OpenJob::present(item)) return paste_status("The selected file changed or is unreadable.");
     auto parent = normalize_path(item.full_path.substr(0, item.full_path.find_last_of('/')));
     load_directory(parent, Route::Open, -1, item.name);
     request_->reveal = std::make_unique<FileItem>(std::move(item));
@@ -1671,8 +1806,8 @@ void SzponterWindow::finish_navigation(Scan &scan) {
     bool same_dir = current_path_ == target;
     if (!scan.error && next->reveal) {
         auto &item = *next->reveal;
-        if (!still_present(item) || std::none_of(scan.entries.begin(), scan.entries.end(), [&](const auto &entry) {
-                return entry.full_path == item.full_path && same_object(entry.version, item.version);
+        if (!OpenJob::present(item) || std::none_of(scan.entries.begin(), scan.entries.end(), [&](const auto &entry) {
+                return entry.full_path == item.full_path && same_version(entry.version, item.version);
             })) scan.error = ENOENT;
     }
     if (scan.error) {
@@ -1794,6 +1929,7 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
         }
         if (trash) detail = entry.restore.original.empty() ? "Original location unavailable" : entry.restore.original;
         if (recursive_) detail = entry.full_path.substr(current_path_ == "/" ? 1 : current_path_.size() + 1);
+        if (entry.match_line) detail = "Line " + std::to_string(entry.match_line) + ": " + entry.excerpt + "  —  " + detail;
         rows.push_back({entry.name, detail, icon});
         visible_.push_back(i);
     }
@@ -2586,6 +2722,8 @@ void SzponterWindow::layout_controls() {
     mode_->set_visible(!recursive_);
     recursive_btn_->set_visible(!protected_path(current_path_));
     reveal_btn_->set_visible(recursive_);
+    contents_btn_->set_visible(recursive_);
+    case_btn_->set_visible(recursive_);
     hidden_btn_->set_visible(!trash);
     open_with_btn_->set_visible(!trash);
 
@@ -2613,6 +2751,8 @@ void SzponterWindow::layout_controls() {
         {empty_btn_, ui_px(112)},
         {open_with_btn_, ui_px(134)},
         {recursive_btn_, ui_px(108)},
+        {contents_btn_, ui_px(100)},
+        {case_btn_, ui_px(110)},
         {reveal_btn_, ui_px(136)},
     };
     for (const auto &tb : buttons) {
