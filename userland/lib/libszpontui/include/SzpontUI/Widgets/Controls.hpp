@@ -25,6 +25,14 @@ public:
         first_ = first;
     }
     int selected() const { return selected_; }
+    int first_visible() const { return first_ * columns(); }
+    void restore_view(int index) {
+        if (index < 0 || index >= item_count()) return;
+        int cols = columns();
+        int last = (item_count() + cols - 1) / cols - visible_rows();
+        first_ = last <= 0 ? 0 : (index / cols > last ? last : index / cols);
+        update();
+    }
     void move_selection(int offset);
     void activate_selection();
 

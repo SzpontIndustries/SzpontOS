@@ -48,6 +48,7 @@ struct FileItem {
     ino_t target_inode{};
     size_t match_line{};
     std::string excerpt{};
+    timespec modified{};
 };
 
 class SzponterWindow : public SzpontUI::Window {
@@ -89,18 +90,31 @@ private:
     void begin_navigation(int delay);
     void cancel_scan();
     void restore_location();
-    void update_filter(const std::string &select_name = {}, bool preserve_view = false);
+    void update_filter(const std::string &select_name = {}, bool preserve_view = false,
+                       const std::string &top = {});
     struct Scan;
+    enum class SortBy { Name, Size, Modified, Type };
+    struct SortOrder {
+        SortBy by{SortBy::Name};
+        bool descending{};
+        unsigned long generation{};
+    } order_;
+    void change_order(bool reverse);
+    struct SortJob;
+    std::unique_ptr<SortJob> retired_sort_;
+    bool sort_ready(Scan &scan);
+    std::string replace_entries(std::vector<FileItem> &entries, bool preserve);
     struct Search;
     std::unique_ptr<Search> job_;
     std::vector<FileItem> local_files_;
     SzpontUI::TimerId search_timer_{};
     unsigned long query_generation_{};
     bool recursive_{}, search_pending_{};
+    bool resort_results_{}, refresh_results_{};
     bool search_contents_{}, match_case_{};
     std::string search_status_;
     void toggle_search();
-    void restart_search();
+    void restart_search(bool preserve = false);
     void poll_search();
     void stop_search();
     void reveal_result();
@@ -202,6 +216,8 @@ private:
     std::shared_ptr<SzpontUI::Button> terminal_btn_{std::make_shared<SzpontUI::Button>("Terminal")};
     std::shared_ptr<SzpontUI::Button> hidden_btn_{std::make_shared<SzpontUI::Button>("Hidden")};
     std::shared_ptr<SzpontUI::Button> mode_{std::make_shared<SzpontUI::Button>("List view")};
+    std::shared_ptr<SzpontUI::Button> sort_btn_{std::make_shared<SzpontUI::Button>("Sort: Name")};
+    std::shared_ptr<SzpontUI::Button> direction_btn_{std::make_shared<SzpontUI::Button>("Ascending")};
     std::shared_ptr<SzpontUI::Button> rename_btn_{std::make_shared<SzpontUI::Button>("Rename")};
     std::shared_ptr<SzpontUI::Button> copy_btn_{std::make_shared<SzpontUI::Button>("Copy")};
     std::shared_ptr<SzpontUI::Button> cut_btn_{std::make_shared<SzpontUI::Button>("Cut")};
