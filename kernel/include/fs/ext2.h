@@ -132,6 +132,7 @@ typedef struct ext2_fs {
     size_t inode_size;
     ext2_group_desc_t *group_descs;
     bool readonly;
+    bool metadata_error;
     bool busy;
     wait_queue_t available;
     struct ext2_node_info *nodes[EXT2_INODE_BUCKETS];
