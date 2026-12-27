@@ -1,4 +1,5 @@
 #include "SzponterWindow.hpp"
+#include "Toolbar.hpp"
 #include "FileProperties.hpp"
 #include "DocumentSearch.hpp"
 #include "Config.hpp"
@@ -398,7 +399,7 @@ public:
             });
             add_child(bits[i]);
         }
-        for (auto &button : {open, inspect, stop, apply, done}) add_child(button);
+        for (auto &button : {stop, apply, done}) add_child(button);
         apply->set_style(ButtonStyle::Primary);
         set_visible(false);
     }
@@ -471,25 +472,17 @@ public:
         Widget::arrange(bounds);
         if (!is_visible()) return;
         int pad = ui_px(14), row = ThemeManager::instance().control_height();
-        int w = std::min(width() - 2 * pad, ui_px(menu ? 320 : 700));
-        int h = std::min(height() - 2 * pad, menu ? 3 * row + 6 * pad : ui_px(540));
+        int w = std::min(width() - 2 * pad, ui_px(700));
+        int h = std::min(height() - 2 * pad, ui_px(540));
         card = {(width() - w) / 2, (height() - h) / 2, w, h};
         int x = card.x + pad, y = card.bottom() - pad - row, inner = w - 2 * pad;
-        open->set_visible(menu);
-        inspect->set_visible(menu);
-        rows->set_visible(!menu);
-        stop->set_visible(!menu && scanning);
-        apply->set_visible(!menu && edit.eligible && !scanning);
+        stop->set_visible(scanning);
+        apply->set_visible(edit.eligible && !scanning);
         for (auto &bit : bits) {
-            bit->set_visible(!menu && edit.eligible);
+            bit->set_visible(edit.eligible);
             bit->set_enabled(!scanning);
         }
-        done->set_bounds({x, y, menu ? inner : ui_px(100), row});
-        if (menu) {
-            open->set_bounds({x, y - 2 * row - pad, inner, row});
-            inspect->set_bounds({x, y - row - pad / 2, inner, row});
-            return;
-        }
+        done->set_bounds({x, y, ui_px(100), row});
         update_apply();
         stop->set_bounds({x + ui_px(108), y, ui_px(134), row});
         apply->set_bounds({x + inner - ui_px(136), y, ui_px(136), row});
@@ -510,8 +503,7 @@ public:
         painter.fill_rect({0, 0, width(), height()}, Color(0, 0, 0, 112));
         painter.fill_rounded_rect(card, theme.corner_radius_card(), theme.surface());
         int x = card.x + ui_px(14), w = card.width - ui_px(28);
-        painter.draw_text({x, card.y + ui_px(6), w, ui_px(36)}, menu ? "Plik" : "Właściwości", theme.title_font(), theme.text_primary());
-        if (menu) return;
+        painter.draw_text({x, card.y + ui_px(6), w, ui_px(36)}, "Właściwości", theme.title_font(), theme.text_primary());
         painter.draw_text({x, card.y + ui_px(40), w, ui_px(26)}, progress, theme.default_font(),
                           issue.empty() ? theme.text_primary() : theme.danger());
         const char *labels[] = {"Właściciel", "Grupa", "Pozostali"};
@@ -524,13 +516,11 @@ public:
     Rect card;
     std::vector<PropertyEntry> entries;
     PermissionEdit edit;
-    bool menu{}, scanning{};
+    bool scanning{};
     std::string progress, issue, notice;
     std::vector<std::string> lines;
     std::shared_ptr<ListBox> rows{std::make_shared<ListBox>()};
     std::shared_ptr<Button> bits[9];
-    std::shared_ptr<Button> open{std::make_shared<Button>("Otwórz")};
-    std::shared_ptr<Button> inspect{std::make_shared<Button>("Właściwości   Alt+Enter")};
     std::shared_ptr<Button> stop{std::make_shared<Button>("Anuluj pomiar")};
     std::shared_ptr<Button> apply{std::make_shared<Button>("Zastosuj prawa")};
     std::shared_ptr<Button> done{std::make_shared<Button>("Zamknij")};
@@ -548,6 +538,16 @@ struct SzponterWindow::Navigation {
 
 void FileList::on_mouse_down(MouseEvent &event) {
     pending_click = {};
+    if (event.button() == MouseButton::Right && popup) {
+        // Reuse ListBox hit testing for scrolled lists and grids. Intercept
+        // both selection and activation so a right click never opens a file.
+        context = true;
+        MouseEvent probe(EventType::MouseDown, event.pos(), MouseButton::Left);
+        ListBox::on_mouse_down(probe);
+        popup(map_to_parent(event.pos()), !context);
+        context = false;
+        return;
+    }
     press_ = event.pos();
     modifiers = event.modifiers();
     pointer = true;
@@ -865,32 +865,61 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path, co
     report_ = std::make_shared<TrashReport>();
     properties_ = std::make_shared<PropertyPanel>();
     documents_ = std::make_shared<DocumentConflict>();
+    hint_ = std::make_shared<ToolHint>();
+    menu_ = std::make_shared<ActionMenu>();
+    auto tool = [this](const char *label, const auto &icon) {
+        return std::make_shared<ToolButton>(*hint_, label, icon);
+    };
+    back_ = tool("Back  Alt+Left", icons::back);
+    forward_ = tool("Forward  Alt+Right", icons::forward);
+    up_ = tool("Parent folder  Alt+Up", icons::up);
+    refresh_ = tool("Refresh  F5", icons::refresh);
+    recursive_btn_ = tool("Search subfolders  Ctrl+Shift+F", icons::search);
+    contents_btn_ = tool("Search document text", icons::contents);
+    case_btn_ = tool("Match case", icons::lettercase);
+    reveal_btn_ = tool("Show in folder", icons::reveal);
+    new_folder_btn_ = tool("New folder  Ctrl+Shift+N", icons::folder);
+    new_document_btn_ = tool("New document  Ctrl+N", icons::document);
+    copy_btn_ = tool("Copy  Ctrl+C", icons::copy);
+    cut_btn_ = tool("Cut  Ctrl+X", icons::cut);
+    paste_btn_ = tool("Paste  Ctrl+V", icons::paste);
+    rename_btn_ = tool("Rename  F2", icons::rename);
+    trash_btn_ = tool("Move to trash  Delete", icons::trash);
+    undo_btn_ = tool("Undo  Ctrl+Z", icons::undo);
+    restore_btn_ = tool("Restore selection", icons::restore);
+    empty_btn_ = tool("Empty trash", icons::empty);
+    mode_ = tool("List view", icons::list);
+    sort_btn_ = tool("Sort: Name", icons::sort);
+    direction_btn_ = tool("Ascending", icons::ascending);
+    more_ = tool("More  F10", icons::more);
+    pin_ = tool("Pin folder  Ctrl+Shift+D", icons::pin);
+    unpin_ = tool("Unpin bookmark  Delete", icons::unpin);
     for (auto &widget : std::vector<std::shared_ptr<Widget>>{
-             back_, forward_, up_, home_btn_, refresh_, new_window_, open_folders_, new_folder_btn_, new_document_btn_, terminal_btn_,
-             hidden_btn_, mode_, sort_btn_, direction_btn_, rename_btn_, copy_btn_, duplicate_btn_, cut_btn_, paste_btn_, path_, search_, recursive_btn_, contents_btn_, case_btn_, reveal_btn_, new_folder_name_, create_folder_btn_,
-             cancel_folder_btn_, open_with_btn_, trash_btn_, undo_btn_, restore_btn_, empty_btn_, pin_, unpin_, places_, list_, cancel_operation_, file_menu_, dialog_, chooser_, report_, documents_, properties_}) {
-        add_child(widget);
-    }
+             back_, forward_, up_, refresh_, path_, search_, recursive_btn_, new_folder_btn_, new_document_btn_,
+             contents_btn_, case_btn_, reveal_btn_, restore_btn_, empty_btn_, copy_btn_, cut_btn_, paste_btn_,
+             rename_btn_, trash_btn_, undo_btn_, mode_, sort_btn_, direction_btn_, more_, new_folder_name_,
+             create_folder_btn_, cancel_folder_btn_, pin_, unpin_, places_, list_, cancel_operation_, hint_, menu_,
+             dialog_, chooser_, report_, documents_, properties_}) add_child(widget);
 
-    file_menu_->on_click.connect([this] { show_properties(true); });
-    properties_->done->on_click.connect([this] { dismiss_properties(); });
-    properties_->inspect->on_click.connect([this] { show_properties(false); });
-    properties_->open->on_click.connect([this] {
-        FileItem selected;
-        if (properties_->entries.size() != 1) return;
-        const auto source = properties_->entries.front().item.source;
-        dismiss_properties();
-        if (!selected_item(selected) || selected.full_path != source.path || !same_object(selected.version, source.version))
-            return paste_status("Zaznaczony wpis zmienił się.");
-        open_selection(false);
+    more_->on_click.connect([this] {
+        auto r = more_->bounds();
+        show_actions({r.right() - ui_px(340), r.bottom() + ui_px(3)}, false);
     });
+    list_->popup = [this](Point at, bool item) { show_actions(at, true, item); };
+    open_action_.on_click.connect([this] {
+        FileItem item;
+        if (selected_item(item)) open_item(item);
+        else open_selection(false);
+    });
+    inspect_.on_click.connect([this] { show_properties(); });
+    properties_->done->on_click.connect([this] { dismiss_properties(); });
     properties_->stop->on_click.connect([this] {
         executor_.cancel();
         properties_->stop->set_enabled(false);
     });
     properties_->apply->on_click.connect([this] {
         auto &panel = *properties_;
-        if (!panel.edit.eligible || !panel.edit.mask || panel.scanning || panel.menu || !panel.is_visible()) return;
+        if (!panel.edit.eligible || !panel.edit.mask || panel.scanning || !panel.is_visible()) return;
         if (!current_directory()) {
             panel.notice = "Katalog zmienił się. Otwórz właściwości ponownie.";
             for (auto &entry : panel.entries) entry.editable = false;
@@ -954,6 +983,11 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path, co
     auto press = [this](int index, bool activate) {
         if (index < 0 || static_cast<size_t>(index) >= visible_.size()) return;
         auto item = files_[visible_[index]];
+        if (list_->context) {
+            list_->context = false;
+            if (!selected_.count(item.full_path)) select_row(index);
+            return;
+        }
         if (list_->modifiers.ctrl || list_->modifiers.shift) return select_row(index, false, activate);
         if (!list_->pointer) {
             if (activate && selected_.size() > 1) return open_selection(false);
@@ -1020,6 +1054,8 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path, co
     mode_->on_click.connect([this]() {
         grid_ = !grid_;
         list_->set_grid(grid_);
+        if (grid_) mode_->set_icon(icons::list);
+        else mode_->set_icon(icons::grid);
         mode_->set_text(grid_ ? "List view" : "Grid view");
     });
     rename_btn_->on_click.connect([this]() { begin_name_edit(NameEdit::Rename); });
@@ -1802,6 +1838,8 @@ void SzponterWindow::change_order(bool reverse) {
     else order_.by = static_cast<SortBy>((static_cast<size_t>(order_.by) + 1) % std::size(labels));
     sort_btn_->set_text(labels[static_cast<size_t>(order_.by)]);
     direction_btn_->set_text(order_.descending ? "Descending" : "Ascending");
+    if (order_.descending) direction_btn_->set_icon(icons::descending);
+    else direction_btn_->set_icon(icons::ascending);
     ++order_.generation;
     if (scan_ && scan_->sorting) scan_->sorting->cancelled = true;
     if (recursive_) {
@@ -1872,7 +1910,7 @@ void SzponterWindow::toggle_search() {
         update_filter();
         if (dirty_) schedule_scan();
     }
-    recursive_btn_->set_text(recursive_ ? "End search" : "Subfolders");
+    recursive_btn_->set_text(recursive_ ? "End search  Esc" : "Search subfolders  Ctrl+Shift+F");
     recursive_btn_->set_style(recursive_ ? ButtonStyle::Primary : ButtonStyle::Default);
     if (!recursive_) search_->set_placeholder("Filter files");
     list_->set_grid(!recursive_ && grid_);
@@ -2062,8 +2100,8 @@ void SzponterWindow::unavailable() {
         set_file_drop_handler({});
         waiting_ = false;
         X11Backend::instance().cancel_pastes(this);
-        for (auto &button : {paste_btn_, new_folder_btn_, new_document_btn_, terminal_btn_, rename_btn_, copy_btn_, duplicate_btn_, cut_btn_, open_with_btn_})
-            button->set_enabled(false);
+        paste_btn_->set_enabled(false);
+        terminal_btn_->set_enabled(false);
         if (editing_name()) end_name_edit();
         if (!conflict_dialog_ && dialog_->is_visible()) dialog_->dismiss();
         if (chooser_->is_visible()) chooser_->cancel->on_click();
@@ -2258,8 +2296,8 @@ void SzponterWindow::apply_scan(Scan &scan, bool preserve_view) {
     }
     checks_ = 0;
     if (unavailable_) {
-        for (auto &button : {paste_btn_, new_folder_btn_, new_document_btn_, terminal_btn_, rename_btn_, copy_btn_, duplicate_btn_, cut_btn_, open_with_btn_})
-            button->set_enabled(true);
+        paste_btn_->set_enabled(!executor_.active() && !waiting_);
+        terminal_btn_->set_enabled(true);
     }
     unavailable_ = false;
     bookmark_state();
@@ -2499,6 +2537,13 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
         kept[cursor_] = files_[visible_[target_sel]].version;
     }
     selected_.swap(kept);
+    // A periodic rescan may rebuild every row while the menu is open. Only
+    // close it if an action would address a different selection or version.
+    if (menu_->is_visible() && !std::equal(selected_.begin(), selected_.end(),
+            menu_selection_.begin(), menu_selection_.end(), [](const auto &a, const auto &b) {
+                return a.first == b.first && same_version(a.second, b.second);
+            })) menu_->dismiss();
+    selection_state();
     for (size_t i = 0; i < rows.size(); ++i)
         if (selected_.count(files_[visible_[i]].full_path)) rows[i].title = "[+] " + rows[i].title;
     list_->set_entries(std::move(rows), preserve_view);
@@ -2759,7 +2804,7 @@ static std::string measurement_text(const FileOperations::Progress &p) {
     return std::to_string(p.total_entries.load()) + " wpisów · dane plików: " + std::to_string(p.total_bytes.load()) + " B";
 }
 
-void SzponterWindow::show_properties(bool menu) {
+void SzponterWindow::show_properties() {
     if (closing_ || request_ || unavailable_ || waiting_ || editing_name() || executor_.active() ||
         opening_ || queued_open_ || pending_created_.filesystem || dialog_->is_visible() || chooser_->is_visible() || documents_->is_visible() ||
         report_->is_visible()) return;
@@ -2773,12 +2818,11 @@ void SzponterWindow::show_properties(bool menu) {
             panel.entries.emplace_back().item.source = {path, version};
         }
     }
-    panel.menu = menu;
     panel.edit = {};
     panel.progress.clear();
     panel.issue.clear();
     panel.notice.clear();
-    if (!menu) {
+    {
         for (auto &entry : panel.entries) entry.read(protected_path(entry.item.source.path));
         const auto &first = panel.entries.front().item;
         if (panel.entries.size() > 1 || S_ISDIR(first.metadata.st_mode)) {
@@ -2804,15 +2848,8 @@ void SzponterWindow::show_properties(bool menu) {
     }
     panel.set_visible(true);
     set_focus_scope(&panel);
-    if (menu) {
-        panel.open->set_enabled(panel.entries.size() == 1);
-        panel.open->set_text(in_trash() ? "Przywróć" : "Otwórz");
-        panel.arrange({0, 0, width(), height()});
-        panel.inspect->set_focus();
-    } else {
-        panel.refresh();
-        panel.rows->set_focus();
-    }
+    panel.refresh();
+    panel.rows->set_focus();
     update();
 }
 
@@ -3526,99 +3563,147 @@ void SzponterWindow::run_trash_action(FileOperations::Request request) {
     });
 }
 
-void SzponterWindow::layout_controls() {
-    int pad = ui_px(12);
-    int gap = ThemeManager::instance().spacing();
-    int row = ThemeManager::instance().control_height();
-    int x = pad;
-    int y = pad;
+void SzponterWindow::selection_state() {
+    bool ready = !unavailable_ && !current_path_.empty() && !editing_name();
+    bool selected = ready && !selected_.empty();
+    bool idle = !executor_.active();
+    for (auto &button : {rename_btn_, trash_btn_, restore_btn_}) button->set_enabled(selected && idle);
+    for (auto &button : {new_folder_btn_, new_document_btn_}) button->set_enabled(ready && idle);
+    empty_btn_->set_enabled(ready && idle && !files_.empty());
+    copy_btn_->set_enabled(selected);
+    cut_btn_->set_enabled(selected && idle);
+    reveal_btn_->set_enabled(selected && selected_.size() == 1);
+    duplicate_btn_->set_enabled(selected && idle);
+    open_with_btn_->set_enabled(selected);
+    open_folders_->set_enabled(selected);
+    open_action_.set_enabled(selected);
+    inspect_.set_enabled(selected && idle);
+    undo_btn_->set_enabled(!undo_history_.empty() && idle && !editing_name());
+}
 
-    bool trash = in_trash();
-    restore_btn_->set_visible(trash);
-    undo_btn_->set_enabled(!undo_history_.empty() && !executor_.active() && !editing_name());
-    empty_btn_->set_visible(trash);
-    duplicate_btn_->set_enabled(!unavailable_ && !executor_.active() && !editing_name());
-    for (auto &button : {new_folder_btn_, new_document_btn_, rename_btn_, duplicate_btn_, cut_btn_, paste_btn_, trash_btn_})
-        button->set_visible(!recursive_ && !protected_path(current_path_));
-    mode_->set_visible(!recursive_);
-    recursive_btn_->set_visible(!protected_path(current_path_));
-    reveal_btn_->set_visible(recursive_);
-    contents_btn_->set_visible(recursive_);
-    case_btn_->set_visible(recursive_);
-    hidden_btn_->set_visible(!trash);
-    open_with_btn_->set_visible(!trash);
-    open_folders_->set_visible(!trash);
-
-    struct ToolbarBtn {
-        std::shared_ptr<Button> btn;
-        int width;
+void SzponterWindow::show_actions(Point at, bool context, bool item) {
+    if (editing_name() || request_ || menu_->is_visible()) return;
+    hint_->hide();
+    selection_state();
+    bool trash = in_trash(), writable_view = !recursive_ && !protected_path(current_path_);
+    std::vector<Button *> actions;
+    auto add = [&](Button *button) {
+        if (std::find(actions.begin(), actions.end(), button) == actions.end()) actions.push_back(button);
     };
-    const ToolbarBtn buttons[] = {
-        {file_menu_, ui_px(70)},
-        {back_, ui_px(56)},
-        {forward_, ui_px(56)},
-        {up_, ui_px(48)},
-        {home_btn_, ui_px(62)},
-        {refresh_, ui_px(76)},
-        {new_window_, ui_px(160)},
-        {open_folders_, ui_px(282)},
-        {new_folder_btn_, ui_px(94)},
-        {new_document_btn_, ui_px(128)},
-        {terminal_btn_, ui_px(84)},
-        {hidden_btn_, ui_px(70)},
-        {mode_, ui_px(88)},
-        {sort_btn_, ui_px(130)},
-        {direction_btn_, ui_px(112)},
-        {rename_btn_, ui_px(72)},
-        {copy_btn_, ui_px(62)},
-        {duplicate_btn_, ui_px(138)},
-        {cut_btn_, ui_px(56)},
-        {paste_btn_, ui_px(68)},
-        {trash_btn_, ui_px(64)},
-        {undo_btn_, ui_px(120)},
-        {restore_btn_, ui_px(84)},
-        {empty_btn_, ui_px(112)},
-        {open_with_btn_, ui_px(134)},
-        {recursive_btn_, ui_px(108)},
-        {contents_btn_, ui_px(100)},
-        {case_btn_, ui_px(110)},
-        {reveal_btn_, ui_px(136)},
-    };
-    for (const auto &tb : buttons) {
-        if (!tb.btn->is_visible()) continue;
-        if (x + tb.width > width() - pad && x > pad) {
-            x = pad;
-            y += row + gap;
+    if (!context) for (auto *button : overflow_) add(button);
+    if (item) {
+        if (!trash) {
+            add(&open_action_);
+            add(open_with_btn_.get());
+        } else if (context) add(restore_btn_.get());
+        if (context) {
+            add(copy_btn_.get());
+            if (writable_view) {
+                add(cut_btn_.get());
+                add(rename_btn_.get());
+                add(trash_btn_.get());
+            }
+            if (recursive_) add(reveal_btn_.get());
         }
-        tb.btn->set_bounds({x, y, tb.width, row});
-        x += tb.width + gap;
+        if (writable_view) add(duplicate_btn_.get());
+        add(&inspect_);
+        if (!trash) add(open_folders_.get());
     }
+    if (context && writable_view) {
+        add(paste_btn_.get());
+        add(new_folder_btn_.get());
+        add(new_document_btn_.get());
+    }
+    if (context && trash) add(empty_btn_.get());
+    if (!trash) add(hidden_btn_.get());
+    add(terminal_btn_.get());
+    if (!context) {
+        add(new_window_.get());
+        add(home_btn_.get());
+    }
+    menu_selection_ = selected_;
+    menu_->present(at, context ? static_cast<Widget *>(list_.get()) : more_.get(), std::move(actions));
+}
 
-    y += row + gap;
-    int w = std::max(ui_px(200), width() - pad * 2);
-    int filter = std::min(ui_px(198), w / 3);
-    path_->set_bounds({pad, y, w - filter - gap, row});
-    search_->set_bounds({pad + w - filter, y, filter, row});
-    y += row + gap;
+void SzponterWindow::layout_controls() {
+    menu_->dismiss();
+    hint_->hide();
+    overflow_.clear();
+    dividers_.clear();
+    selection_state();
+    const int pad = ui_px(8), gap = ui_px(4), row = ui_px(32), step = row + gap;
+    const int w = std::max(1, width() - 2*pad), right = pad + w;
+    const bool trash = in_trash(), normal = !recursive_ && !protected_path(current_path_);
+    int x = pad, y = pad;
+    auto place = [&](const std::shared_ptr<ToolButton> &button, bool applicable, bool fits, int left) {
+        bool show = applicable && fits;
+        button->set_visible(show);
+        if (show) button->set_bounds({left, y, row, row});
+        else {
+            if (applicable) overflow_.push_back(button.get());
+            if (focused_widget() == button.get()) list_->set_focus();
+        }
+    };
+    // Reserve the fields first. Navigation moves to More on very narrow screens.
+    bool search_toggle = !protected_path(current_path_);
+    bool lens = search_toggle && w >= ui_px(184) + step;
+    int field_end = right - (lens ? step : 0);
+    for (auto &button : {back_, forward_, up_, refresh_}) {
+        place(button, true, field_end - x >= ui_px(184) + step, x);
+        if (button->is_visible()) x += step;
+    }
+    int available = std::max(2, field_end - x - gap);
+    int filter = std::min(ui_px(240), available * (recursive_ ? 45 : 35) / 100);
+    path_->set_bounds({x, y, available - filter, row});
+    search_->set_bounds({field_end - filter, y, filter, row});
+    place(recursive_btn_, search_toggle, lens, right-row);
 
+    y += step;
+    x = pad;
+    int end = right - step;
+    place(more_, !editing_name(), true, right-row);
+    auto divider = [&](int pos) { dividers_.push_back({pos, y+ui_px(6), 1, ui_px(20)}); };
+    // View controls stay right-aligned, leaving at least two primary actions.
+    for (auto &button : {direction_btn_, sort_btn_, mode_}) {
+        place(button, !editing_name() && (button != mode_ || !recursive_), end-x >= 3*step, end-row);
+        if (button->is_visible()) end -= step;
+    }
+    if (end != right-step) divider(right-step+gap/2);
+    auto group = [&](bool applicable, std::initializer_list<std::shared_ptr<ToolButton>> buttons) {
+        bool separate = x > pad;
+        for (auto &button : buttons) {
+            int left = x + (separate ? ui_px(12) : 0);
+            place(button, !editing_name() && applicable, left + row <= end, left);
+            if (!button->is_visible()) continue;
+            if (separate) divider(x+ui_px(4));
+            separate = false;
+            x = left + step;
+        }
+    };
+    group(normal, {new_folder_btn_, new_document_btn_});
+    group(trash, {restore_btn_, empty_btn_});
+    group(recursive_, {contents_btn_, case_btn_, reveal_btn_});
+    if (normal) group(true, {copy_btn_, cut_btn_, paste_btn_, rename_btn_, trash_btn_});
+    else group(true, {copy_btn_});
+    group(true, {undo_btn_});
     if (editing_name()) {
-        int btn_w = ui_px(76);
-        int name_w = std::max(ui_px(80), w - btn_w * 2 - gap * 2);
-        new_folder_name_->set_bounds({pad, y, name_w, row});
-        create_folder_btn_->set_bounds({pad + name_w + gap, y, btn_w, row});
-        cancel_folder_btn_->set_bounds({pad + name_w + gap * 2 + btn_w, y, btn_w, row});
-        y += row + gap;
+        int btn = std::min(ui_px(96), (w-2*gap)/3);
+        new_folder_name_->set_bounds({pad, y, w-2*(btn+gap), row});
+        create_folder_btn_->set_bounds({right-2*btn-gap, y, btn, row});
+        cancel_folder_btn_->set_bounds({right-btn, y, btn, row});
     }
-
-    int side = std::min(ui_px(168), w / 3);
-    int list_h = std::max(ui_px(60), height() - y - ui_px(34));
-    int pin_width = (side - gap) * 3 / 5;
-    places_->set_bounds({pad, y, side, std::max(1, list_h - row - gap)});
-    pin_->set_bounds({pad, y + list_h - row, pin_width, row});
-    unpin_->set_bounds({pad + pin_width + gap, y + list_h - row, side - gap - pin_width, row});
-    list_->set_bounds({pad + side + gap, y, w - side - gap, list_h});
-    status_ = {pad, height() - ui_px(28), w, ui_px(22)};
-    cancel_operation_->set_bounds({pad + w - ui_px(84), height() - ui_px(32), ui_px(84), ui_px(28)});
+    y += row + pad;
+    dividers_.push_back({pad, y-gap, w, 1});
+    int side = std::min(ui_px(184), w/3);
+    int list_h = std::max(1, height()-y-ui_px(36));
+    bool pins = side >= ui_px(126) && list_h >= 2*step;
+    place(pin_, true, pins, pad+side-row-step);
+    place(unpin_, true, pins, pad+side-row);
+    places_title_ = {pad+gap, y, side-gap-(pins ? 2*step : 0), row};
+    places_->set_bounds({pad, y+step, side, std::max(1, list_h-step)});
+    list_->set_bounds({pad+side+pad, y, std::max(1, w-side-pad), list_h});
+    status_ = {pad, height()-ui_px(32), w, ui_px(28)};
+    cancel_operation_->set_bounds({right-ui_px(84), status_.y, ui_px(84), status_.height});
     if (executor_.active()) status_.width -= ui_px(90);
     dialog_->arrange({0, 0, width(), height()});
     documents_->arrange({0, 0, width(), height()});
@@ -3635,6 +3720,8 @@ void SzponterWindow::on_resize(ResizeEvent &event) {
 void SzponterWindow::on_paint(Painter &painter) {
     Window::on_paint(painter);
     auto &theme = current_theme();
+    for (auto line : dividers_) painter.fill_rect(line, theme.control_border());
+    painter.draw_text(places_title_, "Places", theme.caption_font(), theme.text_secondary());
     std::string text;
     if (!progress_text_.empty()) {
         text = progress_text_;
@@ -3653,7 +3740,8 @@ void SzponterWindow::on_paint(Painter &painter) {
     } else if (recursive_) {
         text = search_status_ + "  |  " + std::to_string(files_.size()) + " results";
     } else {
-        text = std::to_string(visible_.size()) + (visible_.size() == 1 ? " item" : " items");
+        if (in_trash()) text = "Trash  ·  ";
+        text += std::to_string(visible_.size()) + (visible_.size() == 1 ? " item" : " items");
         if (hidden_count_ > 0 && !show_hidden_) {
             text += " (" + std::to_string(hidden_count_) + " hidden)";
         }
@@ -3672,7 +3760,15 @@ void SzponterWindow::on_paint(Painter &painter) {
             }
         }
     }
-    painter.draw_text(status_, text, theme.caption_font(), error_.empty() ? theme.text_secondary() : theme.danger());
+    Rect info = status_;
+    if (!executor_.active() && !request_ && error_.empty() && !editing_name() && info.width >= ui_px(580)) {
+        std::string order = sort_btn_->text() + (order_.descending ? " ↓" : " ↑");
+        painter.draw_text(info, order, theme.caption_font(), theme.text_secondary(), TextAlignment::Right);
+        info.width -= painter.measure_text(order, theme.caption_font()).width + ui_px(12);
+    }
+    painter.push_clip(info);
+    painter.draw_text(info, text, theme.caption_font(), error_.empty() ? theme.text_secondary() : theme.danger());
+    painter.pop_clip();
 }
 
 void SzponterWindow::on_key_down(KeyEvent &event) {
@@ -3682,12 +3778,11 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
     bool properties_key = mods.alt && !mods.ctrl && (key == XK_Return || key == XK_KP_Enter);
     if (properties_->is_visible()) {
         if (key == XK_Escape) dismiss_properties();
-        else if (properties_key && properties_->menu) show_properties(false);
         event.accept();
         return;
     }
     if (properties_key) {
-        show_properties(false);
+        show_properties();
         event.accept();
         return;
     }
@@ -3718,6 +3813,12 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
         return;
     }
 
+    if (!editing_name() && (key == XK_F10 || key == XK_Menu)) {
+        if (mods.shift || key == XK_Menu) show_actions(list_->pos(), true);
+        else more_->on_click();
+        event.accept();
+        return;
+    }
     if (key == XK_Escape) {
         if (queued_open_ || (opening_ && !opening_->cancelled && opening_->step != OpenJob::Step::Save) ||
             (pending_created_.filesystem && created_open_id_ && created_open_id_ == open_id_)) {

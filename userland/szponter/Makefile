@@ -11,6 +11,7 @@ SRCS := main.cpp SzponterWindow.cpp FileOperations.cpp XdgApp.cpp Config.cpp
 OBJS := $(patsubst %.cpp, $(BUILD_OBJ_DIR)/%.o, $(SRCS))
 
 CXXFLAGS_SZPONTER := $(filter-out -MMD,$(USER_CXXFLAGS)) \
+	-I$(BUILD_OBJ_DIR) \
 	-I$(ROOT_DIR)/userland/szpontdesktop/include \
 	-I$(SYSROOT_DIR)/usr/include \
 	-isystem $(SYSROOT_DIR)/usr/include/freetype2 \
@@ -23,6 +24,11 @@ all: $(TARGET_BIN) $(SYMLINK_BIN)
 
 $(BUILD_OBJ_DIR):
 	@mkdir -p $@
+
+$(BUILD_OBJ_DIR)/ToolbarIcons.inc: compile_icons.py $(sort $(wildcard icons/*.svg)) Makefile | $(BUILD_OBJ_DIR)
+	@python3 compile_icons.py icons > $@.tmp && mv $@.tmp $@
+
+$(BUILD_OBJ_DIR)/SzponterWindow.o: $(BUILD_OBJ_DIR)/ToolbarIcons.inc
 
 $(BUILD_OBJ_DIR)/%.o: %.cpp Makefile | $(SYSROOT_STAMP) $(BUILD_OBJ_DIR)
 	@mkdir -p $(BUILD_OBJ_DIR)

@@ -14,6 +14,9 @@
 namespace Szponter {
 
 class AppChooser;
+class ToolHint;
+class ToolButton;
+class ActionMenu;
 class DocumentConflict;
 class TrashReport;
 class PropertyPanel;
@@ -21,7 +24,8 @@ class PropertyPanel;
 class FileList : public SzpontUI::ListBox {
 public:
     SzpontUI::KeyModifiers modifiers{};
-    bool pointer{};
+    bool pointer{}, context{};
+    std::function<void(SzpontUI::Point, bool)> popup;
     std::function<void(bool drag)> pending_click;
 protected:
     void on_mouse_down(SzpontUI::MouseEvent &event) override;
@@ -190,7 +194,9 @@ private:
     void begin_name_edit(NameEdit mode, const std::string &initial = {});
     void finish_name_edit();
     bool selected_item(FileItem &item) const;
-    void show_properties(bool menu);
+    void show_properties();
+    void show_actions(SzpontUI::Point at, bool context, bool item = true);
+    void selection_state();
     void dismiss_properties();
     void layout_controls();
     void go_up();
@@ -214,44 +220,30 @@ private:
     size_t hidden_count_{0};
 
     std::shared_ptr<SzpontUI::ListBox> places_{std::make_shared<SzpontUI::ListBox>()};
-    std::shared_ptr<SzpontUI::Button> pin_{std::make_shared<SzpontUI::Button>("Pin  Ctrl+⇧D")};
-    std::shared_ptr<SzpontUI::Button> unpin_{std::make_shared<SzpontUI::Button>("Unpin")};
     std::shared_ptr<FileList> list_{std::make_shared<FileList>()};
     std::shared_ptr<SzpontUI::TextBox> path_{std::make_shared<SzpontUI::TextBox>()};
     std::shared_ptr<SzpontUI::TextBox> search_{std::make_shared<SzpontUI::TextBox>()};
-    std::shared_ptr<SzpontUI::Button> recursive_btn_{std::make_shared<SzpontUI::Button>("Subfolders")};
-    std::shared_ptr<SzpontUI::Button> contents_btn_{std::make_shared<SzpontUI::Button>("Contents")};
-    std::shared_ptr<SzpontUI::Button> case_btn_{std::make_shared<SzpontUI::Button>("Match case")};
-    std::shared_ptr<SzpontUI::Button> reveal_btn_{std::make_shared<SzpontUI::Button>("Show in folder")};
     std::shared_ptr<SzpontUI::TextBox> new_folder_name_{std::make_shared<SzpontUI::TextBox>()};
-    std::shared_ptr<SzpontUI::Button> back_{std::make_shared<SzpontUI::Button>("Back")};
-    std::shared_ptr<SzpontUI::Button> forward_{std::make_shared<SzpontUI::Button>("Next")};
-    std::shared_ptr<SzpontUI::Button> up_{std::make_shared<SzpontUI::Button>("Up")};
-    std::shared_ptr<SzpontUI::Button> home_btn_{std::make_shared<SzpontUI::Button>("Home")};
-    std::shared_ptr<SzpontUI::Button> refresh_{std::make_shared<SzpontUI::Button>("Refresh")};
+    std::shared_ptr<ToolHint> hint_;
+    std::shared_ptr<ActionMenu> menu_;
+    std::map<std::string, file_version_t> menu_selection_;
+    std::shared_ptr<ToolButton> back_, forward_, up_, refresh_, recursive_btn_, contents_btn_, case_btn_, reveal_btn_,
+        new_folder_btn_, new_document_btn_, rename_btn_, copy_btn_, cut_btn_, paste_btn_, trash_btn_, undo_btn_,
+        restore_btn_, empty_btn_, mode_, sort_btn_, direction_btn_, more_, pin_, unpin_;
+    std::vector<SzpontUI::Button *> overflow_;
+    std::vector<SzpontUI::Rect> dividers_;
+    SzpontUI::Rect places_title_;
+    SzpontUI::Button open_action_{"Open  Enter"}, inspect_{"Properties  Alt+Enter"};
+    std::shared_ptr<SzpontUI::Button> home_btn_{std::make_shared<SzpontUI::Button>("Home  Alt+Home")};
     std::shared_ptr<SzpontUI::Button> new_window_{std::make_shared<SzpontUI::Button>("New window  Ctrl+T")};
     std::shared_ptr<SzpontUI::Button> open_folders_{std::make_shared<SzpontUI::Button>("Open folders in windows  Ctrl+Shift+T")};
-    std::shared_ptr<SzpontUI::Button> new_folder_btn_{std::make_shared<SzpontUI::Button>("New folder")};
-    std::shared_ptr<SzpontUI::Button> new_document_btn_{std::make_shared<SzpontUI::Button>("New document")};
-    std::shared_ptr<SzpontUI::Button> terminal_btn_{std::make_shared<SzpontUI::Button>("Terminal")};
-    std::shared_ptr<SzpontUI::Button> hidden_btn_{std::make_shared<SzpontUI::Button>("Hidden")};
-    std::shared_ptr<SzpontUI::Button> mode_{std::make_shared<SzpontUI::Button>("List view")};
-    std::shared_ptr<SzpontUI::Button> sort_btn_{std::make_shared<SzpontUI::Button>("Sort: Name")};
-    std::shared_ptr<SzpontUI::Button> direction_btn_{std::make_shared<SzpontUI::Button>("Ascending")};
-    std::shared_ptr<SzpontUI::Button> rename_btn_{std::make_shared<SzpontUI::Button>("Rename")};
-    std::shared_ptr<SzpontUI::Button> copy_btn_{std::make_shared<SzpontUI::Button>("Copy")};
-    std::shared_ptr<SzpontUI::Button> duplicate_btn_{std::make_shared<SzpontUI::Button>("Duplikuj  Ctrl+D")};
-    std::shared_ptr<SzpontUI::Button> cut_btn_{std::make_shared<SzpontUI::Button>("Cut")};
-    std::shared_ptr<SzpontUI::Button> paste_btn_{std::make_shared<SzpontUI::Button>("Paste")};
-    std::shared_ptr<SzpontUI::Button> trash_btn_{std::make_shared<SzpontUI::Button>("Trash")};
-    std::shared_ptr<SzpontUI::Button> undo_btn_{std::make_shared<SzpontUI::Button>("Cofnij  Ctrl+Z")};
-    std::shared_ptr<SzpontUI::Button> restore_btn_{std::make_shared<SzpontUI::Button>("Restore")};
-    std::shared_ptr<SzpontUI::Button> empty_btn_{std::make_shared<SzpontUI::Button>("Empty Trash")};
+    std::shared_ptr<SzpontUI::Button> terminal_btn_{std::make_shared<SzpontUI::Button>("Terminal  F4")};
+    std::shared_ptr<SzpontUI::Button> hidden_btn_{std::make_shared<SzpontUI::Button>("Hidden files  Ctrl+H")};
+    std::shared_ptr<SzpontUI::Button> duplicate_btn_{std::make_shared<SzpontUI::Button>("Duplicate  Ctrl+D")};
     std::shared_ptr<SzpontUI::Button> open_with_btn_{std::make_shared<SzpontUI::Button>("Open with…  F3")};
     std::shared_ptr<AppChooser> chooser_;
     std::shared_ptr<DocumentConflict> documents_;
     std::shared_ptr<TrashReport> report_;
-    std::shared_ptr<SzpontUI::Button> file_menu_{std::make_shared<SzpontUI::Button>("Plik ▾")};
     std::shared_ptr<PropertyPanel> properties_;
     std::shared_ptr<SzpontUI::Button> create_folder_btn_{std::make_shared<SzpontUI::Button>("Create")};
     std::shared_ptr<SzpontUI::Button> cancel_folder_btn_{std::make_shared<SzpontUI::Button>("Cancel")};
