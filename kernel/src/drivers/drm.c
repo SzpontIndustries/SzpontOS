@@ -115,6 +115,16 @@ static uint64_t g_generation;
 static bool g_virtual;
 static bool g_shadow_view;
 static const uint32_t dpms_id = 4;
+static const uint32_t edid_id = 5;
+#define DRM_DRIVER_BLOB_BASE 0x80000000U
+
+/* The KMS-owned output snapshot is itself the immutable blob. Reserve a
+ * disjoint ID range and never alias an old handle after a monitor change. */
+static uint32_t edid_blob_id(void) {
+    if (!g_virtual || !g_output.edid_len || g_output.version >= DRM_DRIVER_BLOB_BASE) return 0;
+    return DRM_DRIVER_BLOB_BASE | (uint32_t)g_output.version;
+}
+
 static uint64_t g_dpms = DRM_MODE_DPMS_ON;
 static file_descriptor_t *g_master;
 static bool g_drm_initialized = false;
@@ -178,6 +188,39 @@ static void add_mode(uint32_t width, uint32_t height) {
     ++g_mode_count;
 }
 
+static void apply_monitor_info(void) {
+    const uint8_t *e = g_output.edid;
+    if (!g_output.edid_len || e[18] != 1) return;
+    /* EDID 1.4 can encode an aspect ratio with one dimension zero. */
+    if (e[21] && e[22]) {
+        g_connector.mm_width = e[21] * 10U;
+        g_connector.mm_height = e[22] * 10U;
+    }
+    const uint8_t *d = e + 54;
+    uint32_t clock = (d[0] | d[1] << 8) * 10000U;
+    if (!clock || !(e[24] & 2)) return;
+    uint32_t mm_w = d[12] | (d[14] & 0xf0) << 4;
+    uint32_t mm_h = d[13] | (d[14] & 0x0f) << 8;
+    if (mm_w && mm_h) {
+        g_connector.mm_width = mm_w;
+        g_connector.mm_height = mm_h;
+    }
+
+    /* Match the first preferred detailed timing to an existing progressive
+     * mode at the same rounded refresh. Keep the backend's exact timings. */
+    uint32_t w = d[2] | (d[4] & 0xf0) << 4, h = d[5] | (d[7] & 0xf0) << 4;
+    uint32_t hb = d[3] | (d[4] & 15) << 8, vb = d[6] | (d[7] & 15) << 8;
+    if (!hb || !vb || (d[17] & 0x80)) return;
+    uint32_t pixels = (w + hb) * (h + vb);
+    uint32_t refresh = (clock + pixels / 2) / pixels;
+    for (uint32_t i = 0; i < g_mode_count; ++i) {
+        if (g_modes[i].hdisplay != w || g_modes[i].vdisplay != h || g_modes[i].vrefresh != refresh) continue;
+        g_modes[0].type &= ~DRM_MODE_TYPE_PREFERRED;
+        g_modes[i].type |= DRM_MODE_TYPE_PREFERRED;
+        break;
+    }
+}
+
 /* Under KMS ownership. A probe never replaces the CRTC or its BO layout. */
 static void rebuild_virtual_modes(void) {
     g_mode_count = 0;
@@ -195,6 +238,7 @@ static void rebuild_virtual_modes(void) {
         add_mode(virtual_sizes[i][0], virtual_sizes[i][1]);
     g_connector.mm_width = g_modes[0].hdisplay * 254U / 960;
     g_connector.mm_height = g_modes[0].vdisplay * 254U / 960;
+    apply_monitor_info();
 }
 
 static const struct drm_mode_modeinfo *lookup_mode(const struct drm_mode_modeinfo *m) {
@@ -604,9 +648,11 @@ static int drm_ioctl_get_resources(struct drm_mode_card_res *user_res) {
 
 static int connector_properties(uint32_t *count, uintptr_t ids, uintptr_t values) {
     uint32_t capacity = *count;
-    *count = dpms_available();
-    if (*count && capacity && (!copy_to_user(ids, &dpms_id, sizeof(dpms_id)) ||
-                               !copy_to_user(values, &g_dpms, sizeof(g_dpms)))) return -14;
+    uint32_t props[] = {dpms_id, edid_id};
+    uint64_t data[] = {g_dpms, edid_blob_id()};
+    *count = g_virtual ? 2 : dpms_available();
+    if (*count && capacity >= *count && (!copy_to_user(ids, props, *count * sizeof(props[0])) ||
+                                        !copy_to_user(values, data, *count * sizeof(data[0])))) return -14;
     return 0;
 }
 
@@ -1769,6 +1815,7 @@ static int drm_ioctl_obj_get_properties(struct drm_mode_obj_get_properties *user
 }
 
 static int set_connector_property(file_descriptor_t *file, uint32_t connector, uint32_t id, uint64_t value) {
+    if (connector == g_connector.connector_id && g_virtual && id == edid_id) return -22;
     if (connector != g_connector.connector_id || id != dpms_id) return -2;
     if (!dpms_available()) return -95;
     if (value != DRM_MODE_DPMS_ON && value != DRM_MODE_DPMS_OFF) return -22;
@@ -1882,7 +1929,7 @@ static int drm_ioctl_create_blob(struct drm_mode_create_blob *user_blob) {
             break;
         }
     }
-    if (!slot) {
+    if (!slot || g_next_blob_id >= DRM_DRIVER_BLOB_BASE) {
         spinlock_release(&g_drm_lock);
         return -12; /* ENOMEM */
     }
@@ -1923,6 +1970,14 @@ static int drm_ioctl_get_prop_blob(struct drm_mode_get_blob *user_blob) {
     if (blob.blob_id == 0)
         return -22;
 
+    if (blob.blob_id >= DRM_DRIVER_BLOB_BASE) {
+        if (blob.blob_id != edid_blob_id()) return -2;
+        if (blob.length >= g_output.edid_len &&
+            !copy_to_user(blob.data, g_output.edid, g_output.edid_len)) return -14;
+        blob.length = g_output.edid_len;
+        return copy_to_user((uintptr_t)user_blob, &blob, sizeof(blob)) ? 0 : -14;
+    }
+
     spinlock_acquire(&g_drm_lock);
     drm_blob_t *found = NULL;
     for (size_t i = 0; i < DRM_MAX_BLOBS; i++) {
@@ -1958,6 +2013,7 @@ static int drm_ioctl_destroy_blob(struct drm_mode_destroy_blob *user_blob) {
     if (!copy_from_user(&blob, (uintptr_t)user_blob, sizeof(blob)))
         return -14;
 
+    if (blob.blob_id >= DRM_DRIVER_BLOB_BASE) return -13;
     if (blob.blob_id == 0)
         return -22;
 
@@ -1989,6 +2045,13 @@ static int drm_ioctl_get_property(struct drm_mode_get_property *user) {
     };
     struct drm_mode_get_property p;
     if (!copy_from_user(&p, (uintptr_t)user, sizeof(p))) return -14;
+    if (p.prop_id == edid_id && g_virtual) {
+        p.flags = DRM_MODE_PROP_IMMUTABLE | DRM_MODE_PROP_BLOB;
+        memset(p.name, 0, sizeof(p.name));
+        memcpy(p.name, "EDID", 4);
+        p.count_values = p.count_enum_blobs = 0;
+        return copy_to_user((uintptr_t)user, &p, sizeof(p)) ? 0 : -14;
+    }
     if (p.prop_id != dpms_id || !dpms_available()) return -2;
     if ((p.count_values >= 2 && !copy_to_user(p.values_ptr, values, sizeof(values))) ||
         (p.count_enum_blobs >= 2 && !copy_to_user(p.enum_blob_ptr, states, sizeof(states)))) return -14;
@@ -3452,6 +3515,7 @@ int drm_ioctl(file_descriptor_t *file, uint64_t request, void *argp) {
     case DRM_IOCTL_GET_CAP:
     case DRM_IOCTL_MODE_GETRESOURCES:
     case DRM_IOCTL_MODE_GETPROPERTY:
+    case DRM_IOCTL_MODE_GETPROPBLOB:
     case DRM_IOCTL_MODE_OBJ_GETPROPERTIES:
     case DRM_IOCTL_MODE_SETPROPERTY:
     case DRM_IOCTL_MODE_OBJ_SETPROPERTY:

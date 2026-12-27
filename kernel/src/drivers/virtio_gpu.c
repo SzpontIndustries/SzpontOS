@@ -159,7 +159,7 @@ static bool virtio_gpu_reset(void) {
 }
 
 static bool virtio_gpu_negotiate(uint64_t *accepted) {
-    uint64_t supported = VIRTIO_F_INDIRECT_DESC;
+    uint64_t supported = VIRTIO_F_INDIRECT_DESC | VIRTIO_GPU_F_EDID;
     if (g_transport.device_length >= 16) supported |= VIRTIO_GPU_F_VIRGL | VIRTIO_GPU_F_CONTEXT_INIT;
     if (virtio_pci_negotiate(&g_transport, supported, 0)) {
         klog_warn("VirtIO-GPU: Device rejected features or lacks VERSION_1");
@@ -237,6 +237,15 @@ static bool virtio_gpu_send_command(const void *cmd, size_t cmd_size,
     if (virtqueue_pop(&g_ctrl_queue, &used) != 1 || used.id != id) {
         virtio_gpu_fail_queue();
         return false;
+    }
+    /* An optional EDID error or short reply is not a broken queue. Some
+     * devices return only the populated prefix of the wire structure. */
+    if (((const virtio_gpu_ctrl_hdr_t *)cmd)->type == VIRTIO_GPU_CMD_GET_EDID) {
+        virtio_gpu_resp_edid_t *reply = resp;
+        size_t prefix = sizeof(*reply) - sizeof(reply->edid);
+        if (resp_size != sizeof(*reply) || used.len < prefix || used.len > resp_size) return false;
+        memcpy(reply, g_resp_buf, used.len);
+        return reply->hdr.type == VIRTIO_GPU_RESP_OK_EDID && reply->size <= used.len - prefix;
     }
     if (used.len < sizeof(virtio_gpu_ctrl_hdr_t)) {
         virtio_gpu_fail_queue();
@@ -705,6 +714,29 @@ out:
     return -6;
 }
 
+static void query_edid(virtio_gpu_output_t *next) {
+    static const uint8_t header[] = {0, 255, 255, 255, 255, 255, 255, 0};
+    if (!(g_transport.accepted_features & VIRTIO_GPU_F_EDID)) return;
+    virtio_gpu_get_edid_t cmd = { .hdr.type = VIRTIO_GPU_CMD_GET_EDID, .scanout_id = next->scanout_id };
+    virtio_gpu_resp_edid_t reply;
+    if (!virtio_gpu_send_command(&cmd, sizeof(cmd), NULL, 0, &reply, sizeof(reply)) ||
+        reply.size < 128 || reply.size % 128 || memcmp(reply.edid, header, sizeof(header))) return;
+
+    /* Hosts may report a zero-padded buffer. Never publish padding or
+     * accept an extension count that runs past the returned payload. */
+    uint32_t length = (1U + reply.edid[126]) * 128;
+    if (length > reply.size) return;
+    for (uint32_t i = length; i < reply.size; ++i)
+        if (reply.edid[i]) return;
+    for (uint32_t block = 0; block < length; block += 128) {
+        uint8_t sum = 0;
+        for (unsigned i = 0; i < 128; ++i) sum += reply.edid[block + i];
+        if (sum || (block && !reply.edid[block])) return;
+    }
+    memcpy(next->edid, reply.edid, length);
+    next->edid_len = length;
+}
+
 /* The host advertises preferred sizes. Only KMS can change the stride of
  * a live framebuffer; a display event replays the committed mode instead. */
 static bool query_output(virtio_gpu_output_t *next) {
@@ -730,7 +762,8 @@ static bool query_output(virtio_gpu_output_t *next) {
         next->width = r.width;
         next->height = r.height;
     }
-    return true;
+    query_edid(next);
+    return !g_ctrl_failed;
 }
 
 /* Queue ownership serializes writers. Readers only take the geometry lock
@@ -740,14 +773,15 @@ static void select_output(const virtio_gpu_output_t *next) {
     __atomic_store_n(&g_disconnected, !next->connected, __ATOMIC_RELEASE);
 }
 
-static void publish_output(virtio_gpu_output_t next, bool reset) {
-    bool rerouted = reset || next.connected != g_display.connected || next.scanout_id != g_display.scanout_id;
-    if (!rerouted && next.width == g_display.width && next.height == g_display.height) return;
-    next.version = g_display.version + 1;
-    next.epoch = g_display.epoch + rerouted;
+static void publish_output(virtio_gpu_output_t *next, bool reset) {
+    bool rerouted = reset || next->connected != g_display.connected || next->scanout_id != g_display.scanout_id;
+    if (!rerouted && next->width == g_display.width && next->height == g_display.height &&
+        next->edid_len == g_display.edid_len && !memcmp(next->edid, g_display.edid, next->edid_len)) return;
+    next->version = g_display.version + 1;
+    next->epoch = g_display.epoch + rerouted;
     uint64_t flags;
     spinlock_acquire_irqsave(&g_virtio_gpu_lock, &flags);
-    g_display = next;
+    g_display = *next;
     spinlock_release_irqrestore(&g_virtio_gpu_lock, flags);
 }
 
@@ -798,11 +832,14 @@ static void check_display_locked(bool probe) {
         return;
     }
     if (!(events & 1U) && next.connected == g_display.connected && next.scanout_id == g_display.scanout_id &&
-        next.width == g_display.width && next.height == g_display.height) return;
+        next.width == g_display.width && next.height == g_display.height) {
+        publish_output(&next, false);
+        return;
+    }
     cursor_hide();
     select_output(&next);
     if (g_disabled || g_disconnected) {
-        publish_output(next, false);
+        publish_output(&next, false);
         return;
     }
     if (!replay_surface_locked()) {
@@ -814,7 +851,7 @@ static void check_display_locked(bool probe) {
         surface_command(&off, sizeof(off), NULL);
     }
     cursor_replay();
-    if (!g_ctrl_failed) publish_output(next, false);
+    if (!g_ctrl_failed) publish_output(&next, false);
 }
 
 void virtio_gpu_probe_output(void) {
@@ -829,7 +866,7 @@ static bool restart_2d_locked(void) {
     g_spare.id = 0;
     retire_spare();
     g_ctrl_failed = false;
-    if (virtio_pci_negotiate(&g_transport, VIRTIO_F_INDIRECT_DESC, 0) ||
+    if (virtio_pci_negotiate(&g_transport, VIRTIO_F_INDIRECT_DESC | VIRTIO_GPU_F_EDID, 0) ||
         virtqueue_init(&g_ctrl_queue, g_ctrl_qsize, g_ctrl_queue.desc, g_ctrl_queue.desc_phys,
                        virtqueue_bytes(g_ctrl_qsize), g_ctrl_slots) ||
         virtio_pci_setup_queue(&g_transport, 0, &g_ctrl_queue, &g_ctrl_notify_addr)) return false;
@@ -840,7 +877,7 @@ static bool restart_2d_locked(void) {
     select_output(&next);
     gpu_surface_t front = { .width = g_screen_width, .height = g_screen_height, .phys = g_fb_phys };
     if (!map_surface(&front, g_scanout_id) || !replay_surface_locked()) return false;
-    publish_output(next, true);
+    publish_output(&next, true);
     return true;
 }
 
@@ -1515,7 +1552,7 @@ bool virtio_gpu_init(pci_device_t *pci_dev) {
         (!g_disconnected && !bind_surface(g_scanout_id, g_screen_width, g_screen_height))) goto fail;
     if (framebuffer_is_available()) g_fallback = fb_blit_from_buffer;
     g_vgpu_pci = pci_dev;
-    publish_output(preferred, true);
+    publish_output(&preferred, true);
     __atomic_store_n(&g_virtio_gpu_active, true, __ATOMIC_RELEASE);
     klog_info("VirtIO-GPU: Hardware %s driver successfully initialized! (%ux%u, %u bpp, Scanout %u)",
               g_has_virgl_3d ? "3D (Virgl)" : "2D", g_screen_width, g_screen_height, 32, g_output);

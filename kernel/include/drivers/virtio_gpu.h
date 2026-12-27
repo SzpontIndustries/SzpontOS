@@ -162,6 +162,18 @@ typedef struct __attribute__((packed)) {
     } pmodes[VIRTIO_GPU_MAX_SCANOUTS];
 } virtio_gpu_resp_display_info_t;
 
+#define VIRTIO_GPU_EDID_MAX 1024
+typedef struct __attribute__((packed)) {
+    virtio_gpu_ctrl_hdr_t hdr;
+    uint32_t scanout_id, padding;
+} virtio_gpu_get_edid_t;
+
+typedef struct __attribute__((packed)) {
+    virtio_gpu_ctrl_hdr_t hdr;
+    uint32_t size, padding;
+    uint8_t edid[VIRTIO_GPU_EDID_MAX];
+} virtio_gpu_resp_edid_t;
+
 /* 3D Box definition */
 typedef struct __attribute__((packed)) {
     uint32_t x;
@@ -258,6 +270,8 @@ typedef struct __attribute__((packed)) {
 typedef struct {
     uint64_t version, epoch; /* epoch changes only on routing changes or reset */
     uint32_t scanout_id, width, height; /* zero dimensions: no usable preference */
+    uint32_t edid_len; /* validated bytes belonging to this version, or zero */
+    uint8_t edid[VIRTIO_GPU_EDID_MAX];
     bool connected;
 } virtio_gpu_output_t;
 
