@@ -198,12 +198,19 @@ static bool enabled(const std::string &value) {
     return value == "true" || value == "1" || value == "yes";
 }
 
-static std::string decode_value(const std::string &value) {
+// Split list values while decoding: \; is literal, but \\; ends an item.
+static std::string decode_value(const std::string &value, std::vector<std::string> *items = nullptr) {
     std::string result;
     for (size_t i = 0; i < value.size(); ++i) {
         char c = value[i];
+        if (items && c == ';') {
+            if (!result.empty()) items->push_back(std::move(result));
+            result.clear();
+            continue;
+        }
         if (c == '\\' && i + 1 < value.size()) {
             switch (value[i + 1]) {
+                case ';': if (items) c = value[++i]; break;
                 case '\\': ++i; break;
                 case 's': c = ' '; ++i; break;
                 case 'n': c = '\n'; ++i; break;
@@ -214,6 +221,7 @@ static std::string decode_value(const std::string &value) {
         }
         result += c;
     }
+    if (items && !result.empty()) items->push_back(std::move(result));
     return result;
 }
 
@@ -430,11 +438,13 @@ static XdgApp parse_entry(const std::string &filepath, EntryMode mode, StartupFi
     ActionSection *section = nullptr;
     std::vector<std::string> order;
     bool listed = false;
+    std::string raw_keywords;
     struct Translation {
         const char *key;
         std::string &text;
         size_t rank = std::string::npos;
-    } translations[] = {{"Name", app.name}, {"GenericName", app.generic_name}, {"Comment", app.comment}};
+    } translations[] = {{"Name", app.name}, {"GenericName", app.generic_name}, {"Comment", app.comment},
+                        {"Keywords", raw_keywords}};
     size_t offset = 0;
     for (;;) {
         auto start = offset;
@@ -486,7 +496,9 @@ static XdgApp parse_entry(const std::string &filepath, EntryMode mode, StartupFi
             continue;
         }
         auto key = trim(text.substr(0, eq));
-        auto value = decode_value(trim(text.substr(eq + 1)));
+        auto value = trim(text.substr(eq + 1));
+        const bool keywords = key == "Keywords" || key.compare(0, 9, "Keywords[") == 0;
+        if (!keywords) value = decode_value(value);
         if (section) {
             if (!section->keys.insert(key).second) section->invalid = true;
             if (key == "Exec") section->action.exec = value;
@@ -517,7 +529,7 @@ static XdgApp parse_entry(const std::string &filepath, EntryMode mode, StartupFi
         }
         else if (key == "OnlyShowIn" && !desktop_matches(value)) desktop_visible = false;
         else if (key == "NotShowIn" && desktop_matches(value)) desktop_visible = false;
-        else if (!value.empty()) {
+        else if (!value.empty() || keywords) {
             auto bracket = key.find('[');
             size_t rank = locales.size(); // unlocalized fallback
             if (bracket != std::string::npos) {
@@ -542,6 +554,7 @@ static XdgApp parse_entry(const std::string &filepath, EntryMode mode, StartupFi
             }
         }
     }
+    decode_value(raw_keywords, &app.keywords);
     if (startup) {
         if (!application) startup->reason = "Not an Application";
         else if (!desktop_visible) startup->reason = "Excluded by OnlyShowIn / NotShowIn";

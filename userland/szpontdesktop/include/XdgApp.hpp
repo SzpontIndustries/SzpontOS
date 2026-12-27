@@ -31,6 +31,7 @@ struct XdgApp {
     bool no_display{false};
     bool hidden{false};
     std::vector<XdgAction> actions;
+    std::vector<std::string> keywords;
 
     const XdgAction *find_action(const std::string &action_id) const;
     static constexpr const char *default_terminal = "/usr/bin/szponterm";

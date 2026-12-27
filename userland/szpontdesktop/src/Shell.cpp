@@ -1,10 +1,13 @@
 #include "Shell.hpp"
+#include <SzpontUI/Core/String.hpp>
 #include <SzpontSession/session_clock.hpp>
 #include <SzpontUI/Font/TextShaper.hpp>
 #include "RoundedShape.hpp"
 #include "WindowManager.hpp"
 #include <X11/keysym.h>
-#include <cctype>
+#include <algorithm>
+#include <hb.h>
+#include <wctype.h>
 #include <ctime>
 #include <cstdio>
 
@@ -798,6 +801,7 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     : Window({480, 520}, shell_text("Applications", "Aplikacje")), apps_(std::move(apps)),
       actions_(std::make_shared<Button>()),
       search_(std::make_shared<TextBox>()), list_(std::make_shared<ListBox>()) {
+    rebuild_index();
     set_override_redirect(true);
     set_visible(false);
     add_child(search_);
@@ -810,39 +814,103 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     list_->on_activated.connect([this](int index) { launch(index); });
 }
 
-static std::string lower(std::string text) {
-    for (char &c : text) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-    return text;
+static std::u32string search_key(std::string_view text) {
+    std::u32string key;
+    auto *unicode = hb_unicode_funcs_get_default();
+    for (size_t i = 0; i < text.size();) {
+        hb_codepoint_t cp = towlower(StringUtils::decode_utf8(text, i));
+        if (iswspace(cp)) {
+            if (!key.empty() && key.back() != U' ') key += U' ';
+            continue;
+        }
+        // Compose after folding, e.g. Z + combining dot above and Ż both become ż.
+        hb_codepoint_t composed;
+        if (cp >= 128 && !key.empty() && hb_unicode_compose(unicode, key.back(), cp, &composed))
+            key.back() = composed;
+        else key += cp;
+    }
+    if (!key.empty() && key.back() == U' ') key.pop_back();
+    return key;
+}
+
+void LauncherWindow::rebuild_index() {
+    search_index_.clear();
+    search_index_.reserve(apps_->size());
+    for (const auto &app : *apps_) {
+        std::u32string keywords;
+        for (const auto &word : app.keywords) {
+            if (!keywords.empty()) keywords += U' ';
+            keywords += search_key(word);
+        }
+        search_index_.push_back({search_key(app.name), search_key(app.generic_name), std::move(keywords),
+                                 search_key(app.categories), search_key(app.id)});
+    }
 }
 
 void LauncherWindow::set_apps(AppCatalog apps) {
     int selected = list_->selected();
     std::string id;
+    if (selected >= 0) {
+        if (!action_app_.empty() && size_t(selected) < action_ids_.size()) id = action_ids_[selected];
+        else if (size_t(selected) < visible_apps_.size()) id = (*apps_)[visible_apps_[selected]].id;
+    }
+    apps_ = std::move(apps);
+    rebuild_index();
     if (!action_app_.empty()) {
-        if (selected >= 0 && size_t(selected) < action_ids_.size()) id = action_ids_[selected];
-        apps_ = std::move(apps);
         if (auto *app = catalog_entry(apps_, action_app_); app && !app->actions.empty())
             return show_actions(*app, &id);
         // Do not turn a pending Return into an ordinary launch.
         dismiss();
         return;
     }
-    if (selected >= 0 && static_cast<size_t>(selected) < visible_apps_.size())
-        id = (*apps_)[visible_apps_[selected]].id;
-    apps_ = std::move(apps);
     if (is_visible()) filter(&id);
     else visible_apps_.clear(); // open() rebuilds the list on demand.
 }
 
 void LauncherWindow::filter(const std::string *restore_id) {
-    auto query = lower(search_->text());
+    const auto query = search_key(search_->text());
+    std::vector<std::u32string_view> terms;
+    for (size_t start = 0; start < query.size();) {
+        auto end = query.find(U' ', start);
+        terms.push_back(std::u32string_view(query).substr(start, end - start));
+        if (end == std::u32string::npos) break;
+        start = end + 1;
+    }
+
+    // Prefer whole-name matches, then count each term in its best field.
+    // Catalog order breaks ties independently of the order of query terms.
+    struct Match {
+        size_t index;
+        std::array<size_t, 1 + std::tuple_size_v<SearchFields>> rank{};
+    };
+    std::vector<Match> matches;
+    matches.reserve(search_index_.size());
+    for (size_t i = 0; i < search_index_.size(); ++i) {
+        const auto &fields = search_index_[i];
+        Match match{i};
+        bool found = true;
+        for (auto term : terms) {
+            size_t field = 0;
+            while (field < fields.size() && fields[field].find(term) == std::u32string::npos) ++field;
+            if (field == fields.size()) { found = false; break; }
+            ++match.rank[1 + field];
+        }
+        if (!found) continue;
+        if (!query.empty() && fields[0].compare(0, query.size(), query) == 0)
+            match.rank[0] = fields[0] == query ? 2 : 1;
+        matches.push_back(match);
+    }
+    if (!terms.empty())
+        std::sort(matches.begin(), matches.end(), [](const Match &a, const Match &b) {
+            return a.rank == b.rank ? a.index < b.index : a.rank > b.rank;
+        });
     std::vector<ListEntry> entries;
+    entries.reserve(matches.size());
     visible_apps_.clear();
     int restored = -1;
-    for (size_t i = 0; i < apps_->size(); ++i) {
+    for (const auto &match : matches) {
+        size_t i = match.index;
         const auto &app = (*apps_)[i];
-        auto text = lower(app.name + " " + app.generic_name + " " + app.categories + " " + app.id);
-        if (!query.empty() && text.find(query) == std::string::npos) continue;
         if (restore_id && app.id == *restore_id) restored = static_cast<int>(entries.size());
         entries.push_back({app.name, app.generic_name, app.icon.empty() ? app.id : app.icon});
         visible_apps_.push_back(i);

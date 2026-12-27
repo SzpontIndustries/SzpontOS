@@ -1,6 +1,7 @@
 #pragma once
 
 #include <SzpontUI/SzpontUI.hpp>
+#include <array>
 #include <cstdint>
 #include "XdgApp.hpp"
 
@@ -159,6 +160,10 @@ protected:
     void on_key_down(SzpontUI::KeyEvent &event) override;
 
 private:
+    // Fields in descending match priority, parallel to the immutable catalog.
+    using SearchFields = std::array<std::u32string, 5>;
+    std::vector<SearchFields> search_index_;
+    void rebuild_index();
     void filter(const std::string *restore_id = nullptr);
     void toggle_actions();
     void show_actions(const XdgApp &app, const std::string *restore_id = nullptr);
