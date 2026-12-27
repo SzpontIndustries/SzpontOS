@@ -12,6 +12,7 @@
 #include "szpontsettings_locale.hpp"
 #include "settings_catalog.hpp"
 #include "settings_backup_journal.hpp"
+#include "settings_restore_points.hpp"
 #include "settings_pins_transfer.hpp"
 #include "Config.hpp"
 #include "DisplayProfile.hpp"
@@ -1530,7 +1531,7 @@ public:
              "xdg user-dirs documents downloads desktop pictures music videos folders directories "
              "dokumenty pobrane pulpit obrazy zdjęcia muzyka filmy katalogi foldery"},
             {Symbol::File, "Session presets", "Save drafts and compare selected sections before applying",
-             "presets profile restore compare session zestawy sesja profil przywróć porównaj backup export import kopia eksport"},
+             "presets profile restore history compare session historia punkty zestawy sesja profil przywróć porównaj backup export import kopia eksport"},
             {Symbol::Info, "Review changes", "Apply and Revert affect only checked sections here.",
              "changes review unsaved draft apply revert zmiany przegląd szkic zastosuj cofnij"}
         };
@@ -1860,6 +1861,7 @@ private:
         scroll_->set_content(pages_[idx]);
         if (idx == presets_tab_) {
             refresh_backup();
+            refresh_history();
             if (portable_) preview_preset();
             else reload_presets(selected_preset());
         }
@@ -2196,22 +2198,17 @@ private:
         if (!preview_) return;
         preview_ = false;
         if (!keep || !trial_current()) return cancel_preview();
-        if (batch_mode_) {
-            if (!transaction_ || transaction_->phase != Phase::Preview || transaction_serial_ != serial_)
-                return cancel_preview();
-            set_status(tr("Saving settings… Close to cancel."));
-            transaction_->resume(Phase::Writing);
-            return;
-        }
-        decision_ = Decision::Keep;
-        X11Backend::instance().decide_mode(window_.backend_handle(), serial_, true);
+        if (!transaction_ || transaction_->phase != Phase::Preview || transaction_serial_ != serial_)
+            return cancel_preview();
+        set_status(tr("Saving settings… Close to cancel."));
+        transaction_->resume(Phase::Writing);
     }
 
     void display_reply(unsigned serial, DisplayReply result) {
         if (!pending_mode_ || serial != serial_) return;
         if (result == DisplayReply::Preview) {
             if (preview_ || decision_ != Decision::Pending ||
-                (batch_mode_ && (!transaction_ || transaction_->phase != Phase::Preview))) return;
+                !transaction_ || transaction_->phase != Phase::Preview) return;
             Application::instance()->cancel_timer(mode_response_timer_);
             watch_mode(18000);
             preview_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(15);
@@ -2227,11 +2224,10 @@ private:
         mode_wait_->set_visible(saving_);
         window_.set_focus_scope(saving_ ? mode_wait_.get() : nullptr);
         bool kept = result == DisplayReply::Kept && decision_ == Decision::Keep && save_error_.empty();
-        if (kept && !batch_mode_) mode_key_.clear();
         refresh_modes();
         update(header_rect_);
         if (kept) {
-            if (batch_mode_ && transaction_ && transaction_serial_ == serial && transaction_->phase == Phase::Published) {
+            if (transaction_ && transaction_serial_ == serial && transaction_->phase == Phase::Published) {
                 transaction_->mode_kept = true;
                 transaction_->resume(Phase::Committing);
             } else set_status(tr("Display saved."));
@@ -2247,7 +2243,7 @@ private:
             case DisplayReply::RollbackFailed: message = "Cannot undo display profile. Check settings."; break;
             default: break;
         }
-        if (batch_mode_ && transaction_) {
+        if (transaction_) {
             if (save_error_.empty() || result != DisplayReply::Reverted) save_error_ = tr(message);
             transaction_->resume(Phase::Undoing);
             set_status(tr("Restoring settings…"));
@@ -2262,21 +2258,18 @@ private:
         });
     }
 
-    void start_preview(bool batch) {
-        if (pending_mode_ || (saving_ && !batch) || mode_dialog_->is_visible()) return;
-        if (batch && imported_screen_) {
-            refresh_modes();
-            if (std::none_of(modes_.begin(), modes_.end(), [this](const auto &mode) {
-                    return mode.current && same_mode(mode, previous_mode_);
-                })) return;
-        }
+    void start_preview() {
+        if (pending_mode_ || mode_dialog_->is_visible()) return;
+        refresh_modes();
+        if (std::none_of(modes_.begin(), modes_.end(), [this](const auto &mode) {
+                return mode.current && same_mode(mode, previous_mode_);
+            })) return;
         int i = mode_list_->selected();
         if (i < 0 || size_t(i) >= modes_.size() || modes_[i].key != mode_key_ ||
-            (batch && !same_mode(modes_[i], selected_mode_))) {
+            !same_mode(modes_[i], selected_mode_)) {
             set_status(tr("Selected display mode unavailable. Select another or revert."), true);
             return;
         }
-        batch_mode_ = batch;
         pending_mode_ = true;
         decision_ = Decision::Pending;
         save_error_.clear();
@@ -2292,7 +2285,7 @@ private:
         requested_ = modes_[i];
         if (!serial_ && getentropy(&serial_, sizeof(serial_))) serial_ = 0;
         if (!++serial_) ++serial_;
-        if (batch) transaction_serial_ = serial_;
+        transaction_serial_ = serial_;
         X11Backend::instance().request_mode(window_.backend_handle(), serial_, requested_);
         watch_mode(5000);
     }
@@ -2320,10 +2313,7 @@ private:
             mode_apply_->set_enabled(!mode_key_.empty());
             mark_dirty(false);
         });
-        mode_apply_->on_click.connect([this] {
-            if (imported_screen_) apply_sections(Screen, false);
-            else start_preview(false);
-        });
+        mode_apply_->on_click.connect([this] { apply_sections(Screen, false); });
         refresh_modes();
         disp_card->add_row("Graphics Driver", snapshot_.gpu_driver, nullptr);
         disp_card->add_row("MIT-SHM Presentation", backend.has_shm() ? "Active (Zero-Copy)" : "Standard XPutImage", nullptr);
@@ -2915,6 +2905,7 @@ private:
 
     void choose_emulator(int i) {
         if (saving_ || !emulator_ready_ || i < 0 || size_t(i) > emulators_.size()) return;
+        imported_emulator_.reset();
         editing_emulator_ = true;
         std::string choice = i ? emulators_[i - 1] : "";
         const auto &records = emulator_base_.records;
@@ -2926,6 +2917,7 @@ private:
 
     void discard_emulator() {
         if (saving_) return;
+        imported_emulator_.reset();
         emulator_draft_.reset();
         show_emulators();
         mark_dirty(false);
@@ -3136,7 +3128,22 @@ private:
         file_version_t version;
         FileSnapshot profile;
         std::optional<ShellTransfer::Program> shell{};
+        bool local_shell{};
+
+        bool shell_matches() const {
+            if (!shell) return true;
+            if (!local_shell) return shell->matches();
+            file_version_t now{};
+            return shell->probe(now) && session_same_version(&now, &shell->version);
+        }
     };
+    std::optional<ImportField> imported_emulator_;
+    std::optional<SettingsHistory::Local> history_local_;
+    FileSnapshot history_desktop_;
+    TerminalChoice history_emulator_;
+    std::shared_ptr<Switch> include_emulator_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<ListBox> history_list_{std::make_shared<ListBox>()};
+    std::vector<SettingsHistory::Entry> history_entries_;
     std::map<size_t, ImportField> imported_fields_;
     std::map<std::string, ImportField> imported_apps_;
     static constexpr auto folder_error = "Folder unavailable or replaced. Choose a writable folder again.";
@@ -3222,6 +3229,51 @@ public:
         FileSnapshot file;
         if (!file.capture(path, SettingsTransfer::limit) || !file.base.filesystem)
             return set_status(tr("Backup unreadable or too large."), true);
+        preview_backup(std::move(file), {});
+    }
+
+private:
+    void refresh_history() {
+        SettingsHistory::Store store;
+        bool ok = store.open_history();
+        history_entries_.clear();
+        if (ok) history_entries_ = std::move(store.entries);
+        std::vector<ListEntry> rows;
+        for (const auto &entry : history_entries_)
+            rows.push_back({entry.sequence ? entry.label() : tr(SettingsHistory::invalid), {}, {}});
+        if (rows.empty()) rows.push_back({tr(ok ? "No restore points yet." : SettingsHistory::unavailable), {}, {}});
+        history_list_->set_entries(std::move(rows));
+        history_list_->set_selected(history_entries_.empty() ? -1 : 0, false);
+    }
+
+    void history_action(bool remove) {
+        int index = history_list_->selected();
+        if (index < 0 || size_t(index) >= history_entries_.size() || saving_) return;
+        auto entry = history_entries_[index];
+        if (remove) {
+            mode_dialog_->present(tr("Delete restore point?"), entry.label(), tr("Delete"), [this, entry] {
+                bool deleted;
+                {
+                    SettingsHistory::Store store;
+                    deleted = store.open_history() && store.erase(entry);
+                }
+                if (deleted && history_local_ && session_same_version(&entry.version, &preset_file_.base)) reload_presets({});
+                refresh_history();
+                set_status(tr(deleted ? "Restore point deleted." : SettingsHistory::unavailable), !deleted);
+            });
+            return;
+        }
+        FileSnapshot file;
+        SettingsHistory::Local local;
+        {
+            SettingsHistory::Store store;
+            if (!store.open_history() || !store.read_point(entry, file, local))
+                return set_status(tr(SettingsHistory::invalid), true);
+        }
+        preview_backup(std::move(file), std::move(local));
+    }
+
+    void preview_backup(FileSnapshot file, std::optional<SettingsHistory::Local> local) {
         SettingsPresets::Draft check;
         XdgRegistry::Choices choices;
         SettingsTransfer::Mime::Preview preview;
@@ -3250,7 +3302,17 @@ public:
             check.look.wallpaper = "/-";
             file.data = SettingsTransfer::encode(check, {}, {}, {}, {}, {}, false);
         }
-        reset_shell_preview(std::move(shell));
+        FileSnapshot desktop;
+        TerminalChoice emulator;
+        if (local && (!desktop.capture(desktop_path_, TerminalChoice::limit) || !emulator.parse(desktop.data) ||
+            (desktop.base.filesystem && (desktop.original.st_uid != geteuid() || (desktop.original.st_mode & 0022)))))
+            return set_status(tr(profile_changed), true);
+        desktop.data.clear();
+        history_desktop_ = std::move(desktop);
+        history_emulator_ = std::move(emulator);
+        history_local_ = std::move(local);
+        include_emulator_->set_checked(false, false);
+        reset_shell_preview(history_local_ ? history_local_->shell : std::move(shell));
         include_wallpaper_->set_checked(!source.destination.empty(), false);
         backup_preview_->set_embedded(source);
         backup_profiles_ = std::move(profiles);
@@ -3283,7 +3345,7 @@ public:
         pin_preview_ = std::move(pins);
         local_pins_.reset();
         // Preserve the source's effective order when account defaults differ.
-        pin_mode_->set_selected(check.look.has_pinned_apps || check.look.pinned_apps != displayed_app_.pinned_apps
+        pin_mode_->set_selected(check.look.has_pinned_apps || (!history_local_ && check.look.pinned_apps != displayed_app_.pinned_apps)
                                 ? RestorePins : InheritPins);
         pin_comparison_->set_selected(-1, false);
         backup_startup_ = std::move(startup);
@@ -3441,10 +3503,13 @@ private:
         backup_shell_ = std::move(name);
         include_shell_->set_checked(false, false);
         local_shells_.clear();
-        if (!backup_shell_.empty()) local_shells_ = ShellTransfer::available();
+        if (history_local_) {
+            ShellTransfer::Program exact{backup_shell_};
+            if (exact.probe(exact.version)) local_shells_.push_back(exact);
+        } else if (!backup_shell_.empty()) local_shells_ = ShellTransfer::available();
         int selected = 0;
         for (size_t i = 0; i < local_shells_.size(); ++i)
-            if (ShellTransfer::id(local_shells_[i].path) == backup_shell_) selected = int(i + 1);
+            if (history_local_ || ShellTransfer::id(local_shells_[i].path) == backup_shell_) selected = int(i + 1);
         update_shell_preview(selected);
     }
 
@@ -3453,7 +3518,7 @@ private:
         bool found = false;
         for (const auto &program : local_shells_) {
             options.push_back(program.path);
-            if (ShellTransfer::id(program.path) == backup_shell_) found = true;
+            if (history_local_ || ShellTransfer::id(program.path) == backup_shell_) found = true;
         }
         shell_target_->set_options(std::move(options));
         shell_target_->set_selected(selected, false);
@@ -3475,9 +3540,11 @@ private:
         if (auto error = decode_preset(preset_file_.data, next, portable_)) return error;
         if (portable_ && !sections_[SettingsPresets::Terminal]->is_checked()) next.term = terminal_.draft();
         if (auto program = selected_shell()) {
-            if (!program->matches()) return shell_changed;
+            ImportField guard{{}, {}, {}, {}, *program, bool(history_local_)};
+            if (!guard.shell_matches()) return shell_changed;
             next.term.shell = program->path;
         }
+        if (history_local_ && !history_local_->wallpaper.empty()) next.look.wallpaper = history_local_->wallpaper;
         auto look = sections_[SettingsPresets::Look]->is_checked() ? next.look : pending_app_;
         const auto &source = backup_preview_->source();
         if (source.embedded && include_wallpaper_->is_checked() && sections_[SettingsPresets::Look]->is_checked())
@@ -3774,6 +3841,15 @@ private:
         include_wallpaper_->set_enabled(!backup_preview_->source().destination.empty() &&
                                         sections_[SettingsPresets::Look]->is_checked());
         std::vector<ListEntry> rows;
+        auto emulator = history_emulator_.records.empty() ? std::string{} : history_emulator_.records.back();
+        bool selectable = history_local_ && !emulator_draft_ && emulator != history_local_->emulator &&
+                          (history_local_->emulator.empty() || TerminalChoice::available(history_local_->emulator));
+        include_emulator_->set_enabled(selectable);
+        if (!selectable) include_emulator_->set_checked(false, false);
+        if (include_emulator_->is_checked()) {
+            auto label = [](const std::string &path) { return path.empty() ? tr("System default") : path; };
+            rows.push_back({tr("Default terminal"), label(emulator) + " → " + label(history_local_->emulator), {}});
+        }
         preview_associations(rows);
         preview_startup(rows);
         preview_screen(rows);
@@ -3831,6 +3907,7 @@ private:
 
     void select_preset(const SettingsPresets::Store *store) {
         portable_ = false;
+        history_local_.reset();
         reset_shell_preview({});
         pin_preview_ = {};
         local_pins_.reset();
@@ -3921,6 +3998,9 @@ private:
             for (const auto &profile : backup_profiles_)
                 if (!profile.matches(profile.base)) return set_status(tr(profile_changed), true);
             if (!validate_startup_preview()) return;
+            if (include_emulator_->is_checked() && (!history_local_ || emulator_draft_ ||
+                !history_desktop_.matches(history_desktop_.base) || (!history_local_->emulator.empty() &&
+                !TerminalChoice::available(history_local_->emulator)))) return set_status(tr(profile_changed), true);
             if (restoring_pins()) {
                 auto changed = pin_preview_.guard().changed();
                 if (!changed.empty()) {
@@ -3994,6 +4074,12 @@ private:
             row.selected = false;
             dirs_page_->update();
         }
+        if (include_emulator_->is_checked()) {
+            emulator_base_ = history_emulator_;
+            emulator_draft_ = history_local_->emulator;
+            imported_emulator_ = ImportField{*emulator_draft_, preset_file_.path, preset_file_.base, history_desktop_};
+            show_emulators();
+        }
         for (auto &row : mime_preview_.rows) {
             if (!row.selected) continue;
             app_base_[row.mime] = row.version;
@@ -4057,7 +4143,7 @@ private:
         // local executable even when the preview is closed before Apply.
         if (auto program = selected_shell(); program && next.term.shell != saved_terminal_.shell)
             imported_fields_[after.size() - 1] = {program->path, preset_file_.path, preset_file_.base,
-                                                  backup_profiles_[1], *program};
+                                                  backup_profiles_[1], *program, bool(history_local_)};
         mark_dirty(false);
         preview_preset();
         set_status(tr("Sections loaded. Click Apply to save all drafts."));
@@ -4066,6 +4152,14 @@ private:
     void build_presets_tab() {
         presets_tab_ = int(pages_.size());
         auto page = std::make_shared<TabPage>("SessionPresets");
+        auto history = std::make_shared<SectionCard>("Restore points", "Last five account configurations before Apply. Preview and choose sections below.");
+        history->add_full_widget(history_list_, 144);
+        auto preview = button("Preview point"), remove = button("Delete"), reload = button("Refresh");
+        preview->on_click.connect([this] { history_action(false); });
+        remove->on_click.connect([this] { history_action(true); });
+        reload->on_click.connect([this] { refresh_history(); });
+        history->add_full_widget(dir_actions({preview, remove, reload}), 38);
+        page->add_card(history);
         auto backup = std::make_shared<SectionCard>("Settings backup", "Export saved settings without custom wallpaper paths or shell commands.");
         backup->add_row("Export document associations", "Desktop IDs and inheritance only", export_mime_);
         backup->add_row("Export startup apps", "Application IDs and login preferences only", export_startup_);
@@ -4119,6 +4213,19 @@ private:
         });
         files->add_full_widget(dir_actions({create, rename_preset_, delete_preset_}), 38);
         auto compare = std::make_shared<SectionCard>("Sections to load", "Current draft → selection. Apply saves all pending changes.");
+        auto regional = button("Select only regional settings");
+        regional->on_click.connect([this] {
+            for (size_t i = 0; i < sections_.size(); ++i)
+                sections_[i]->set_checked(i == SettingsPresets::Language || i == SettingsPresets::Layout ||
+                                          i == SettingsPresets::Zone, false);
+            for (auto toggle : {desktop_section_, include_screen_, include_shell_, include_emulator_, include_wallpaper_})
+                toggle->set_checked(false, false);
+            for (auto &row : folder_rows_) row.selected = false;
+            for (auto &row : startup_rows_) row.selected = false;
+            for (auto &row : mime_preview_.rows) row.selected = false;
+            preview_preset();
+        });
+        compare->add_full_widget(regional, 38);
         for (size_t i = 0; i < sections_.size(); ++i) {
             sections_[i] = std::make_shared<Switch>("", true);
             sections_[i]->on_toggled.connect([this](bool) { preview_preset(); });
@@ -4129,6 +4236,8 @@ private:
         compare->add_row("Include shell preference", "Choose a local shell for new tabs", include_shell_);
         shell_target_->on_selected.connect([this](int) { preview_preset(); });
         compare->add_full_widget(shell_target_, 38);
+        include_emulator_->on_toggled.connect([this](bool) { preview_preset(); });
+        compare->add_row("Default terminal", "From restore point", include_emulator_);
         desktop_section_->on_toggled.connect([this](bool) { preview_preset(); });
         compare->add_row("Desktop", "Taskbar and pinned applications", desktop_section_);
         pin_mode_->on_selected.connect([this](int) { preview_preset(); });
@@ -4386,6 +4495,7 @@ private:
         if (active_tab_ == presets_tab_) {
             if (browse_index_ >= 0) select_tab(presets_tab_);
             refresh_backup();
+            refresh_history();
             if (portable_) return refresh_import_pins();
             return reload_presets(selected_preset());
         }
@@ -4636,7 +4746,7 @@ private:
         if (mask & (Apps | Repairs)) {
             for (const auto &mime : XdgRegistry::document_types())
                 if (mask & (repairs_.count(mime) ? Repairs : Apps)) discard_app(mime);
-            if (mask & Apps) emulator_draft_.reset();
+            if (mask & Apps) { emulator_draft_.reset(); imported_emulator_.reset(); }
             show_apps();
             show_emulators();
         }
@@ -4658,6 +4768,7 @@ private:
         if (active_tab_ == review_tab_) return revert_selected();
         if (active_tab_ == presets_tab_) {
             imported_fields_.clear();
+            if (imported_emulator_) { emulator_draft_.reset(); imported_emulator_.reset(); show_emulators(); }
             for (const auto &[i, item] : imported_dirs_)
                 if (dir_boxes_[i]->text() == item.target.value)
                     dir_boxes_[i]->set_text(config_base_[DirsFile].displayed(DocumentsDir + i));
@@ -4844,11 +4955,106 @@ private:
             std::vector<FolderImport> folders;
             StartupImports startup_imports;
             SettingsPins::Guard pins;
+            std::vector<DisplayMode> displays{};
         };
         const Draft draft;
         explicit Transaction(Draft d) : draft(std::move(d)) {}
         ProfileLock session_lock_, system_lock_;
         SettingsJournal journal;
+        SettingsHistory::Store history;
+        bool history_warning{};
+        std::map<std::string, file_version_t> history_versions;
+        SettingsPresets::Draft prior;
+
+        bool needs_history() const {
+            return draft.session || draft.appearance || draft.terminal || draft.emulator || !draft.mode.empty() ||
+                   !draft.apps.empty() || !draft.startup_drafts.empty();
+        }
+
+        // TerminalProfiles::read takes the shared coordinator lock. Read it
+        // before begin(), then validate the token under the exclusive lock.
+        bool read_terminal() {
+            if (!needs_history()) return true;
+            auto path = ProfileIO::profile_directory() + "/terminal.conf";
+            ProfileRead state;
+            if (!session_probe_name(path.c_str(), &history_versions[path])) {
+                prior.term = TerminalProfiles::instance().read(&state);
+                if (state == ProfileRead::Loaded || state == ProfileRead::Missing) return true;
+            }
+            save_error_ = tr(profile_changed);
+            return false;
+        }
+
+        bool stable_history() {
+            for (const auto &[path, version] : history_versions) {
+                if (!settings_matches(path.c_str(), &version)) {
+                    save_error_ = tr(profile_changed);
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool stage_history() {
+            if (!needs_history()) return true;
+            save_error_ = tr("Cannot create a verified restore point. Settings not saved.");
+            for (auto index : {0, 2, 3, int(SETTINGS_DESKTOP)}) {
+                const auto &path = journal.path(index);
+                if (session_probe_name(path.c_str(), &history_versions[path])) return false;
+            }
+            if (!stable_history()) return false;
+            prior.session = session_settings(1);
+            if (session_read_profile(getenv("HOME"), &prior.session) && errno != ENOENT) return false;
+            ProfileRead state;
+            prior.look = ThemeManager::snapshot_appearance(state);
+            if (state != ProfileRead::Missing && state != ProfileRead::Loaded) return false;
+            load_desktop_defaults(prior.look);
+            normalize_appearance(prior.look);
+            SettingsHistory::Local local;
+            local.shell = prior.term.shell;
+            std::string image;
+            if (!SettingsTransfer::artwork(prior.look.wallpaper)) {
+                // Managed imports are retired after a wallpaper change. Keep
+                // their bytes; ordinary user files retain their exact path.
+                if (prior.look.wallpaper.rfind(wallpaper_directory() + "/import-", 0) == 0) {
+                    WallpaperSource source;
+                    source.path = prior.look.wallpaper;
+                    if (!source.inspect() || !source.matches(&image, &cancelled)) return false;
+                } else local.wallpaper = prior.look.wallpaper;
+            }
+            FileSnapshot desktop;
+            TerminalChoice emulator;
+            if (!desktop.capture(journal.path(SETTINGS_DESKTOP), TerminalChoice::limit) ||
+                (desktop.base.filesystem && (desktop.original.st_uid != geteuid() || (desktop.original.st_mode & 0022))) ||
+                !emulator.parse(desktop.data)) return false;
+            if (!emulator.records.empty() && TerminalChoice::available(emulator.records.back()))
+                local.emulator = emulator.records.back();
+
+            XdgRegistry::Choices apps;
+            // Broken defaults must remain repairable. Never turn an invalid
+            // record into an instruction to delete the repaired association.
+            for (const auto &mime : XdgRegistry::document_types()) {
+                XdgRegistry::Version version;
+                std::string id;
+                if (cancelled || XdgRegistry::read_version(mime, version)) return false;
+                if (version.stored_default(id) && SettingsTransfer::Mime::parse_id(id)) apps.emplace(mime, id);
+            }
+            SettingsTransfer::Startup::Choices startup;
+            if (!SettingsTransfer::Startup::capture(startup)) return false;
+            std::optional<SettingsTransfer::Screen::Mode> screen;
+            for (const auto &mode : draft.displays) {
+                if (!mode.current) continue;
+                SettingsTransfer::Screen::Mode candidate{mode.name, mode.width, mode.height, mode.millihertz};
+                if (!candidate.encode().empty()) { screen = candidate; break; }
+            }
+            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false);
+            std::string().swap(image);
+            SettingsPresets::Draft checked;
+            if (cancelled || SettingsTransfer::decode(data, prior, checked) || !history.stage(local, data) ||
+                !stable_history()) return false;
+            save_error_.clear();
+            return true;
+        }
         ConfigState config_pending_;
         DirDefaults pending_defaults_;
         std::optional<ConfigConflict> config_conflict_;
@@ -4941,6 +5147,7 @@ private:
                 save_error_ = tr("Cannot read szpontdesktop.conf.");
                 return false;
             }
+            if (!reviewed_profile(file.path, file.base)) return false;
             if (!draft.emulator_base.update(file.data, *draft.emulator, content)) {
                 save_error_ = tr("Terminal unavailable or settings changed. Discard the terminal choice and retry.");
                 return false;
@@ -4966,7 +5173,7 @@ private:
             auto result = XdgRegistry::update_defaults(draft.apps, draft.versions,
                 [&](const std::string &path, const file_version_t &staged) {
                     before.published = staged;
-                    return !cancelled && before.capture(path) && journal.record(before) ? 0 : EIO;
+                    return !cancelled && before.capture(path) && reviewed_profile(path, before.base) && journal.record(before) ? 0 : EIO;
                 });
             if (result.status == UpdateStatus::Conflict) {
                 if (draft.repairs.count(result.mime)) {
@@ -5356,8 +5563,13 @@ private:
         // Compare again under the writer's lock, against the exact version
         // used for publication rather than a fresh lookup of the pathname.
         bool reviewed_profile(const std::string &path, const file_version_t &base) {
+            auto prior_version = history_versions.find(path);
+            if (prior_version != history_versions.end() && !session_same_version(&prior_version->second, &base)) {
+                save_error_ = tr(profile_changed);
+                return false;
+            }
             for (const auto &field : draft.imports) {
-                if (field.profile.path == path && field.shell && !field.shell->matches()) {
+                if (field.profile.path == path && !field.shell_matches()) {
                     save_error_ = tr(shell_changed);
                     return false;
                 }
@@ -5431,7 +5643,7 @@ private:
                 if (!guard.entries_match(published)) return conflict_startup(id);
             }
             for (const auto &field : draft.imports) {
-                if (field.shell && (!field.shell->matches() || (published && published_terminal.shell != field.shell->path))) {
+                if (field.shell && (!field.shell_matches() || (published && published_terminal.shell != field.shell->path))) {
                     save_error_ = tr(shell_changed);
                     return false;
                 }
@@ -5448,6 +5660,7 @@ private:
         }
 
         bool verify() {
+            if (!history.ready()) { save_error_ = tr(SettingsHistory::unavailable); return false; }
             if (!check_imports(true)) return false;
             if (draft.emulator && !draft.emulator->empty() && !TerminalChoice::available(*draft.emulator)) {
                 save_error_ = tr("Default terminal") + ": " + tr("Unavailable");
@@ -5548,7 +5761,7 @@ private:
         }
 
         bool publish() {
-            if (!check_imports(false)) return false;
+            if (!check_imports(false) || !stable_history()) return false;
             if (cancelled || !prepare_session() || cancelled || !save_configs(save_error_) ||
                 cancelled || !save_emulator() || !save_apps() || !save_startup(StartupPass::Write)) return false;
             if (cancelled || (draft.terminal && !save_ui_profile(true))) return false;
@@ -5593,8 +5806,8 @@ private:
         }
 
         void run() {
-            if (journal.begin(false, ProfileIO::profile_directory(), XdgRegistry::defaults_path()) &&
-                prepare() && (draft.mode.empty() || handoff(Phase::Preview))) {
+            if (read_terminal() && journal.begin(false, ProfileIO::profile_directory(), XdgRegistry::defaults_path()) &&
+                prepare() && stage_history() && (draft.mode.empty() || handoff(Phase::Preview))) {
                 phase = Phase::Writing;
                 committed = publish() && handoff(Phase::Published) && track_display() && verify() && !cancelled && journal.commit();
             }
@@ -5610,6 +5823,9 @@ private:
                     save_error_ += tr(journal.error);
                 }
             }
+            // The journal commit is irreversible. A failed history rename
+            // must never initiate rollback or expose an uncommitted stage.
+            history_warning = !history.finish(committed);
             finish_wallpaper();
             undo_.clear();
             system_lock_.release();
@@ -5810,7 +6026,7 @@ private:
             set_status(tr("Restoring settings…"));
         }
         if (phase == Phase::Preview && !tx.cancelled && !pending_mode_) {
-            if (mode_key_ == tx.draft.mode) start_preview(true);
+            if (mode_key_ == tx.draft.mode) start_preview();
             if (!pending_mode_) {
                 save_error_ = tr("Selected display mode unavailable.");
                 tx.resume(Phase::Undoing);
@@ -5830,6 +6046,7 @@ private:
                 set_status(tr("Previous settings saved. New edits are still pending."));
             } else report_failure(tx, stale);
             if (tx.committed && tx.journal.error) set_status(tr(tx.journal.error), true);
+            if (tx.committed && tx.history_warning) set_status(tr("Settings saved. Restore point publication could not be confirmed."), true);
             if (active_tab_ == system_tab_) refresh_live_stats();
             if (!mode_dialog_->is_visible()) refresh_catalog();
         }
@@ -5991,6 +6208,7 @@ private:
             sync_configs(DirsFile, DirsFile);
         }
         if (tx.draft.emulator) {
+            imported_emulator_.reset();
             emulator_base_.records.clear();
             if (!tx.draft.emulator->empty()) emulator_base_.records.push_back(*tx.draft.emulator);
             emulator_draft_.reset();
@@ -6022,10 +6240,13 @@ private:
         }
         saving_ = false;
         refresh_review();
-        if (active_tab_ == presets_tab_) preview_preset();
+        if (active_tab_ == presets_tab_) {
+            refresh_history();
+            preview_preset();
+        }
         set_status(regional ? tr("Saved. Sign in again for open apps.") : tr("Settings applied."));
         update();
-        if (tx.journal.error) close_after_save_ = false;
+        if (tx.journal.error || tx.history_warning) close_after_save_ = false;
         if (close_after_save_) {
             close_after_save_ = false;
             window_.close();
@@ -6116,7 +6337,11 @@ private:
                 if ((applying_ & field_section(fields[i])) && fields[i].value == field.value &&
                     fields[i].value != saved[i].value) draft.imports.push_back(field);
         }
-        if (applying_ & Apps) draft.emulator = emulator_draft_;
+        if (applying_ & Apps) {
+            draft.emulator = emulator_draft_;
+            if (draft.emulator && imported_emulator_ && *draft.emulator == imported_emulator_->value)
+                draft.imports.push_back(*imported_emulator_);
+        }
         for (const auto &[mime, id] : app_drafts_) {
             bool repair = repairs_.count(mime);
             if (!(applying_ & (repair ? Repairs : Apps))) continue;
@@ -6141,6 +6366,8 @@ private:
                 draft.appearance_draft.wallpaper = draft.wallpaper->destination;
             } else draft.wallpaper->destination.clear();
         }
+        if (draft.mode.empty()) draft.displays = X11Backend::instance().display_modes();
+        else draft.displays.push_back(previous_mode_);
         transaction_ = std::make_unique<Transaction>(std::move(draft));
         transaction_->session_choices_ = session_choices_;
         transaction_->terminal_merge_ = terminal_merge_;
@@ -6171,11 +6398,15 @@ private:
         saved_app_ = profile;
         pending_app_ = effective ? *effective : profile;
         if (!effective) load_desktop_defaults(pending_app_);
-        if (pending_app_.wallpaper.empty()) pending_app_.wallpaper = "auto";
-        if (pending_app_.panel_height < 34) pending_app_.panel_height = 48;
-        if (pending_app_.window_radius < 0) pending_app_.window_radius = 8;
-        if (pending_app_.border_width < 0) pending_app_.border_width = 1;
+        normalize_appearance(pending_app_);
         displayed_app_ = pending_app_;
+    }
+
+    static void normalize_appearance(Appearance &look) {
+        if (look.wallpaper.empty()) look.wallpaper = "auto";
+        if (look.panel_height < 34) look.panel_height = 48;
+        if (look.window_radius < 0) look.window_radius = 8;
+        if (look.border_width < 0) look.border_width = 1;
     }
 
     Appearance appearance_draft() const {
@@ -6233,7 +6464,7 @@ private:
     TimerId mode_response_timer_{};
     enum class Decision { Pending, Keep, Cancel } decision_{Decision::Pending};
     bool pending_mode_{false}, preview_{false};
-    bool batch_mode_{false}, close_after_save_{false}, discard_{false};
+    bool close_after_save_{false}, discard_{false};
     std::string mode_key_, save_error_;
     Appearance pending_app_, saved_app_, displayed_app_;
     AppearanceMerge appearance_merge_;
