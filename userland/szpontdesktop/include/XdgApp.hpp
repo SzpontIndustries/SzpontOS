@@ -121,7 +121,8 @@ public:
         };
         // Only the primary desktop in CONFIG_HOME is writable. Keep the
         // remaining sources even when none of their IDs can currently run.
-        std::string directory, filename, mime, lines;
+        // The parent override can change in the same atomic publication.
+        std::string directory, filename, mime, lines, parent_lines;
         std::vector<Layer> inherited;
         std::vector<std::string> handlers; // ranked choices, then discovered paths in byte order
     public:
@@ -145,6 +146,7 @@ public:
     static Result update_defaults(const Choices &choices, const Versions &base, const BeforeDefaults &before = {});
     static Result rollback_defaults(const Result &published);
     static const std::vector<std::string> &document_types();
+    static std::string_view document_parent(std::string_view mime);
     static std::string document_type(const std::string &name, const std::string &probe_path = {});
     // Empty with error == 0 means unsupported content, EAGAIN means a stale sample.
     static std::string document_type(const std::string &name, const std::string &probe_path, int &error);

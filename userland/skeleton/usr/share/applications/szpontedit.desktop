@@ -2,9 +2,9 @@
 Type=Application
 Name=Text Editor
 GenericName=Text Editor
-Comment=Open and edit plain text documents
+Comment=Open and edit text documents, structured data and source code
 Exec=/usr/bin/szpontedit -- %F
-MimeType=text/plain;
+MimeType=text/plain;text/markdown;text/csv;application/json;application/xml;application/yaml;application/toml;text/x-csrc;text/x-chdr;text/x-c++src;text/x-c++hdr;text/x-python;application/x-shellscript;text/x-asm;text/x-makefile;text/x-patch;
 Icon=text-editor
 Categories=Utility;TextEditor;
 StartupWMClass=szpontedit

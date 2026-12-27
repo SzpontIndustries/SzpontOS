@@ -56,7 +56,7 @@ static std::string trim(std::string text) {
 
 static bool is_known_text_name(const std::string &name) {
     static const char *const names[] = {
-        "README", "Makefile", "LICENSE", "passwd", "group", "hosts",
+        "README", "LICENSE", "passwd", "group", "hosts",
         "hostname", "os-release", "shrc", "profile", "environment",
         "sudoers", "issue", "fstab", "shells", "nsswitch.conf", "resolv.conf"
     };
@@ -219,8 +219,41 @@ static std::string probe_document(const std::string &path, bool desktop_entry, i
     return {};
 }
 
+// Only these formats inherit text/plain. A suffix refines a successful text
+// probe; it must never override an image signature or a rejected sample.
+static constexpr struct TextFormat {
+    const char *mime;
+    std::string_view extensions[5];
+    std::string_view filename;
+} text_formats[] = {
+    {"text/markdown", {".md", ".markdown", ".mdown", ".mkd"}, {}},
+    {"text/csv", {".csv"}, {}},
+    {"application/json", {".json"}, {}},
+    {"application/xml", {".xml"}, {}},
+    {"application/yaml", {".yaml", ".yml"}, {}},
+    {"application/toml", {".toml"}, {}},
+    {"text/x-csrc", {".c"}, {}},
+    {"text/x-chdr", {".h"}, {}},
+    {"text/x-c++src", {".cc", ".cpp", ".cxx"}, {}},
+    {"text/x-c++hdr", {".hpp", ".hh", ".hxx"}, {}},
+    {"text/x-python", {".py", ".pyw"}, {}},
+    {"application/x-shellscript", {".sh", ".zsh", ".bash"}, {}},
+    {"text/x-asm", {".asm", ".s"}, {}},
+    {"text/x-makefile", {".mk"}, "Makefile"},
+    {"text/x-patch", {".diff", ".patch"}, {}},
+};
+
+std::string_view XdgRegistry::document_parent(std::string_view mime) {
+    for (const auto &format : text_formats) if (mime == format.mime) return "text/plain";
+    return {};
+}
+
 const std::vector<std::string> &XdgRegistry::document_types() {
-    static const std::vector<std::string> types{"text/plain", "image/png", "image/jpeg", "image/bmp", "inode/directory"};
+    static const auto types = [] {
+        std::vector<std::string> result{"text/plain", "image/png", "image/jpeg", "image/bmp", "inode/directory"};
+        for (const auto &format : text_formats) result.emplace_back(format.mime);
+        return result;
+    }();
     return types;
 }
 
@@ -234,17 +267,21 @@ std::string XdgRegistry::document_type(const std::string &name, const std::strin
     auto dot = name.find_last_of('.');
     auto ext = dot == std::string::npos ? std::string{} : name.substr(dot);
     for (char &c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-    if (!probe_path.empty()) return probe_document(probe_path, ext == ".desktop", error);
-    if (ext == ".desktop") return {};
-    if (ext == ".png") return "image/png";
-    if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
-    if (ext == ".bmp") return "image/bmp";
-    if (ext == ".txt" || ext == ".c" || ext == ".h" || ext == ".cc" || ext == ".cpp" || ext == ".cxx" ||
-        ext == ".hpp" || ext == ".hh" || ext == ".py" || ext == ".sh" || ext == ".zsh" || ext == ".bash" ||
-        ext == ".md" || ext == ".log" || ext == ".ini" || ext == ".conf" || ext == ".cfg" || ext == ".rc" ||
-        ext == ".json" || ext == ".yaml" || ext == ".yml" || ext == ".toml" || ext == ".xml" ||
-        ext == ".csv" || ext == ".dirs" || ext == ".defaults" || ext == ".list" || ext == ".mk" ||
-        ext == ".asm" || ext == ".s" || ext == ".ld" || ext == ".diff" || ext == ".patch" ||
+    if (!probe_path.empty()) {
+        auto detected = probe_document(probe_path, ext == ".desktop", error);
+        if (detected != "text/plain") return detected;
+    } else {
+        if (ext == ".desktop") return {};
+        if (ext == ".png") return "image/png";
+        if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+        if (ext == ".bmp") return "image/bmp";
+    }
+    for (const auto &format : text_formats) {
+        if (!format.filename.empty() && format.filename == name) return format.mime;
+        for (auto suffix : format.extensions) if (!suffix.empty() && suffix == ext) return format.mime;
+    }
+    if (!probe_path.empty() || ext == ".txt" || ext == ".log" || ext == ".ini" || ext == ".conf" ||
+        ext == ".cfg" || ext == ".rc" || ext == ".dirs" || ext == ".defaults" || ext == ".list" || ext == ".ld" ||
         ext == ".profile" || ext == ".shrc" || ext == ".bashrc" || ext == ".zshrc" ||
         is_known_text_name(name)) {
         return "text/plain";
@@ -1009,8 +1046,14 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
         if (error) *error = failure ? failure : EINVAL;
         return {};
     }
-    std::vector<std::string> defaults, added;
-    std::set<std::string> decided, eligible, visited;
+    struct Matches {
+        std::string type;
+        std::vector<std::string> defaults, added;
+        std::set<std::string> decided, eligible, removed;
+    } exact, parent;
+    exact.type = mime;
+    parent.type = document_parent(mime);
+    std::set<std::string> visited;
     const auto profiles = mime_profiles();
     if (version) {
         version->directory = config;
@@ -1031,19 +1074,25 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
             }
         }
         const auto &data = staged ? *user_data : contents;
-        auto layer = lookup(data, mime, desktop);
-        if (version) {
-            if (primary) version->lines = layer.defaults.extract(data);
-            else version->inherited.push_back({std::move(path), layer.defaults.extract(data),
-                                               layer.added.extract(data), layer.removed.extract(data)});
-        }
-        // Defaults rank compatible handlers; they cannot revive a removed ID.
-        defaults.insert(defaults.end(), layer.defaults.ids.begin(), layer.defaults.ids.end());
-        decided.insert(layer.removed.ids.begin(), layer.removed.ids.end());
-        for (const auto &id : layer.added.ids) {
-            if (!decided.insert(id).second) continue;
-            eligible.insert(id);
-            added.push_back(id);
+        // Resolve both levels from the same read, including staged changes.
+        for (auto *match : {&exact, &parent}) {
+            if (match->type.empty()) continue;
+            auto layer = lookup(data, match->type, desktop);
+            if (version) {
+                if (primary) {
+                    auto &lines = match == &exact ? version->lines : version->parent_lines;
+                    lines = layer.defaults.extract(data);
+                } else version->inherited.push_back({path, layer.defaults.extract(data),
+                                                      layer.added.extract(data), layer.removed.extract(data)});
+            }
+            match->defaults.insert(match->defaults.end(), layer.defaults.ids.begin(), layer.defaults.ids.end());
+            for (const auto &id : layer.removed.ids)
+                if (match->decided.insert(id).second) match->removed.insert(id);
+            for (const auto &id : layer.added.ids) {
+                if (!match->decided.insert(id).second) continue;
+                match->eligible.insert(id);
+                match->added.push_back(id);
+            }
         }
     };
     auto apply = [&](const std::string &directory) {
@@ -1058,9 +1107,12 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
         // Lower data directories cannot change a higher-priority desktop entry.
         for (const auto &app : apps) {
             auto id = app.id + ".desktop";
-            if (app.application_dir != dir || !decided.insert(id).second) continue;
+            if (app.application_dir != dir) continue;
             const auto &types = app.mime_types;
-            if (std::find(types.begin(), types.end(), mime) != types.end()) eligible.insert(id);
+            for (auto *match : {&exact, &parent}) {
+                if (match->type.empty() || !match->decided.insert(id).second) continue;
+                if (std::find(types.begin(), types.end(), match->type) != types.end()) match->eligible.insert(id);
+            }
         }
     }
     if (failure) {
@@ -1072,21 +1124,33 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
     for (auto &app : apps) available.emplace(app.id + ".desktop", &app);
     std::vector<XdgApp> ordered;
     auto append = [&](const std::string &id) {
-        if (!eligible.erase(id)) return;
+        if (exact.removed.count(id)) return; // Never reintroduce a removed subtype via its parent.
         auto entry = available.find(id);
         if (entry == available.end() || !entry->second->document_batch_size()) return;
         if (version) version->handlers.push_back(entry->second->desktop_file);
         ordered.push_back(std::move(*entry->second));
+        available.erase(entry);
     };
-    for (const auto &id : defaults) append(id);
+    // A subtype override may explicitly select a plain-text-only editor.
+    for (const auto &id : exact.defaults)
+        if (exact.eligible.count(id) || parent.eligible.count(id)) append(id);
     // Prefer the bundled manager over alphabetical discovery, subject to
     // the same eligibility, override and removal rules as other handlers.
-    if (mime == "inode/directory") append("szponter.desktop");
-    for (const auto &id : added) append(id);
-    const auto ranked = ordered.size();
-    for (const auto &app : apps) if (!app.id.empty()) append(app.id + ".desktop");
-    // A translated display name is not a change to the MIME configuration.
-    if (version) std::sort(version->handlers.begin() + ranked, version->handlers.end());
+    if (mime == "inode/directory" && exact.eligible.count("szponter.desktop")) append("szponter.desktop");
+    for (const auto &id : exact.added) append(id);
+    // Inherit configured preferences before falling back to desktop discovery.
+    for (const auto &id : parent.defaults) if (parent.eligible.count(id)) append(id);
+    for (const auto &id : parent.added) append(id);
+    for (const auto *match : {&exact, &parent}) {
+        if (match->type.empty()) continue;
+        const auto ranked = ordered.size();
+        for (const auto &app : apps) {
+            auto id = app.id + ".desktop";
+            if (match->eligible.count(id)) append(id);
+        }
+        // A translated display name is not a change to the MIME configuration.
+        if (version) std::sort(version->handlers.begin() + ranked, version->handlers.end());
+    }
     return ordered;
 }
 
@@ -1337,7 +1401,8 @@ XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions
         if (error) return fail(error);
         const auto &expected = base.at(mime);
         if (current.directory != config || current.filename != filename || current.filename != expected.filename ||
-            current.inherited != expected.inherited || current.lines != expected.lines || current.handlers != expected.handlers) {
+            current.inherited != expected.inherited || current.lines != expected.lines ||
+            current.parent_lines != expected.parent_lines || current.handlers != expected.handlers) {
             result.mime = mime;
             result.current = std::move(current);
             if (restore) continue; // Undo only keys still owned by this publication.

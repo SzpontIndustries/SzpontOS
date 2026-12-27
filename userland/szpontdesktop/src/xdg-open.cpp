@@ -134,10 +134,9 @@ int registry_error(const std::string &mime, int error) {
 int resolve(const std::string &mime, std::vector<XdgApp> &apps, bool only_default,
             XdgRegistry::Version &version) {
     int error = 0;
-    if (only_default) {
-        auto app = XdgRegistry::default_application(mime, &error);
-        if (!app.id.empty()) apps.push_back(std::move(app));
-    } else apps = XdgRegistry::scan_applications(mime, version, error);
+    // Keep the concrete MIME key even when the first candidate is inherited.
+    // Query, launch and the chooser use the same ranked snapshot.
+    apps = XdgRegistry::scan_applications(mime, version, error);
     if (error) return registry_error(mime, error);
     // The bundled file manager accepts one directory but has no MIME entry.
     if (apps.empty() && mime == "inode/directory") {
@@ -146,9 +145,7 @@ int resolve(const std::string &mime, std::vector<XdgApp> &apps, bool only_defaul
         app.name = "Szponter";
         app.exec = "/usr/bin/szponter %f";
     }
-    apps.erase(std::remove_if(apps.begin(), apps.end(), [](const auto &app) {
-        return !app.document_batch_size();
-    }), apps.end());
+    if (only_default && apps.size() > 1) apps.resize(1);
     if (apps.empty()) {
         fprintf(stderr, "xdg-open: no usable application for %s\n", mime.c_str());
         return AssociationError;
