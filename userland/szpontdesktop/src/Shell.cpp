@@ -1553,7 +1553,8 @@ bool SessionMenu::back() {
 }
 
 void SessionMenu::refresh_history() {
-    if (!is_visible() || !browsing_) return;
+    if (!is_visible()) return;
+    if (!browsing_) return open(area_, right_x_);
     if (!clipboard_.available()) return dismiss();
     if (clipboard_.history().empty()) removing_ = false;
     open(area_, right_x_);
@@ -1599,11 +1600,27 @@ void SessionMenu::open(Rect area, int right_x) {
     const char *restart = shell_text("Restart…", "Uruchom ponownie…");
     const char *off = shell_text("Power off…", "Wyłącz…");
     const char *history = shell_text("Clipboard history", "Historia schowka");
+    const char *status = clipboard_.collecting() ? shell_text("Collecting", "Zbieranie włączone")
+                                                 : shell_text("Paused", "Zbieranie wstrzymane");
+    const char *detail = "";
+    switch (clipboard_.preference()) {
+    case ClipboardManager::Preference::Ready: break;
+    case ClipboardManager::Preference::Saving:
+        detail = shell_text("Saving preference…", "Zapisywanie ustawienia…");
+        break;
+    case ClipboardManager::Preference::ReadError:
+        detail = shell_text("Could not load preference", "Nie udało się odczytać ustawienia");
+        break;
+    case ClipboardManager::Preference::SaveError:
+        detail = shell_text("Could not confirm save", "Nie potwierdzono zapisu");
+        break;
+    }
     std::vector<ListEntry> rows;
     if (browsing_) {
         rows.push_back({shell_text("‹ Back", "‹ Wstecz"), {}, {}});
-        rows.push_back({clipboard_.collecting() ? shell_text("Pause collection", "Wstrzymaj zbieranie")
-                                                : shell_text("Resume collection", "Wznów zbieranie"), {}, {}});
+        std::string toggle = std::string(status) + (clipboard_.collecting() ? shell_text(" — Pause", " — Wstrzymaj")
+                                                                           : shell_text(" — Resume", " — Wznów"));
+        rows.push_back({toggle, detail, {}});
         rows.push_back({shell_text("Clear history", "Wyczyść historię"), {}, {}});
         const auto &entries = clipboard_.history();
         if (entries.empty()) rows.push_back({shell_text("History is empty", "Historia jest pusta"), {}, {}});
@@ -1615,7 +1632,7 @@ void SessionMenu::open(Rect area, int right_x) {
         }
     } else {
         rows = {{settings, {}, "szpontsettings"}, {logout, {}, {}}, {restart, {}, {}}, {off, {}, {}}};
-        if (clipboard_.available()) rows.push_back({history, {}, {}});
+        if (clipboard_.available()) rows.push_back({history, *detail ? detail : status, {}});
     }
     int count = std::min(12, static_cast<int>(rows.size()));
     choices_->set_entries(std::move(rows), is_visible());

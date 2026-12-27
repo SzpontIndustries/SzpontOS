@@ -1,12 +1,99 @@
 #include "ClipboardManager.hpp"
 #include <SzpontUI/Core/Utf8.hpp>
+#include <SzpontUI/Theme/ProfileIO.hpp>
 #include <X11/Xatom.h>
 #include <algorithm>
 #include <set>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace SzpontDesktop {
 
+static std::string clipboard_profile() {
+    return "clipboard-history-" + std::to_string(geteuid());
+}
+
+static bool read_collecting(int fd, bool &enabled) {
+    struct stat st{};
+    SzpontUI::ProfileIO::Entries entries;
+    if (fstat(fd, &st) || st.st_uid != geteuid() || st.st_nlink != 1 ||
+        !SzpontUI::ProfileIO::read_ini(fd, entries) || entries.size() != 1) return false;
+    const auto &value = entries["collecting"];
+    if (value != "0" && value != "1") return false;
+    enabled = value == "1";
+    return true;
+}
+
+void ClipboardManager::load_preference() {
+    using namespace SzpontUI;
+    profile_ = clipboard_profile();
+    directory_ = ProfileIO::profile_directory();
+    ProfileRead state;
+    bool enabled = ProfileIO::read_profile(profile_, false, read_collecting, &state);
+    // Only a new account defaults to collection. An unreadable opt-out must stay private.
+    collecting_ = state == ProfileRead::Missing || enabled;
+    preference_ = state == ProfileRead::Missing || state == ProfileRead::Loaded
+        ? Preference::Ready : Preference::ReadError;
+}
+
+bool ClipboardManager::save_preference(bool enabled) const try {
+    using namespace SzpontUI;
+    auto attached = [this] {
+        return profile_ == clipboard_profile() && directory_ == ProfileIO::profile_directory();
+    };
+    if (!attached()) return false;
+    bool published{};
+    std::string error;
+    auto result = ProfileIO::update_profile(profile_, published, read_collecting,
+        [](bool) { return ProfileSave::Saved; },
+        [enabled](FILE *out) { return fprintf(out, "collecting=%d\n", enabled) > 0; }, error,
+        [&](const std::string &path, int) { return attached() && path == directory_ + "/" + profile_ + ".conf"; });
+    return result == ProfileSave::Saved && published == enabled;
+} catch (const std::bad_alloc &) {
+    return false;
+}
+
+void ClipboardManager::poll_preference() {
+    // The worker owns a frozen bit, never the live history or X connection.
+    // While it runs, collecting_ alone represents the latest requested value.
+    if (writing_) {
+        if (!done_) return;
+        pthread_join(writer_, nullptr);
+        writing_ = false;
+        if (saving_value_ == collecting_) preference_ = saved_ ? Preference::Ready : Preference::SaveError;
+    }
+    if (preference_ == Preference::Saving) {
+        saving_value_ = collecting_;
+        done_ = false;
+        writing_ = !pthread_create(&writer_, nullptr, [](void *arg) -> void * {
+            auto &manager = *static_cast<ClipboardManager *>(arg);
+            manager.saved_ = manager.save_preference(manager.saving_value_);
+            manager.done_ = true;
+            return nullptr;
+        }, this);
+        if (writing_) return;
+        preference_ = Preference::SaveError;
+    }
+    app_.cancel_timer(save_timer_);
+    save_timer_ = 0;
+    if (on_history_changed) on_history_changed();
+}
+
+void ClipboardManager::finish_preference() {
+    if (save_timer_) app_.cancel_timer(save_timer_);
+    save_timer_ = 0;
+    if (writing_) {
+        pthread_join(writer_, nullptr);
+        writing_ = false;
+        if (saved_ && saving_value_ == collecting_) preference_ = Preference::Ready;
+    }
+    // The event loop may stop before the debounce timer or a follow-up write.
+    if (preference_ == Preference::Saving || preference_ == Preference::SaveError)
+        preference_ = save_preference(collecting_) ? Preference::Ready : Preference::SaveError;
+}
+
 void ClipboardManager::initialize() {
+    load_preference();
     manager_ = XInternAtom(display_, "CLIPBOARD_MANAGER", False);
     clipboard_ = XInternAtom(display_, "CLIPBOARD", False);
     save_ = XInternAtom(display_, "SAVE_TARGETS", False);
@@ -36,7 +123,7 @@ void ClipboardManager::initialize() {
                 read_generation();
             });
         }
-        read_generation();
+        if (collecting_) read_generation();
     }
     XFlush(display_);
 }
@@ -87,10 +174,12 @@ void ClipboardManager::remember(const std::string &text) {
 }
 
 void ClipboardManager::set_collecting(bool enabled) {
-    if (enabled == collecting_) return;
+    if (!window_ || enabled == collecting_) return;
     // Do not import the clipboard left behind while collection was paused.
     reset_history_watch();
     collecting_ = enabled;
+    preference_ = Preference::Saving;
+    if (!save_timer_) save_timer_ = app_.set_interval(100, [this] { poll_preference(); });
 }
 
 void ClipboardManager::clear_history() {
@@ -126,8 +215,9 @@ void ClipboardManager::shutdown() {
     // Destroying the owner releases only selections we still own.
     XDestroyWindow(display_, window_);
     window_ = None;
-    if (on_history_changed) on_history_changed();
     XFlush(display_);
+    finish_preference();
+    if (on_history_changed) on_history_changed();
 }
 
 bool ClipboardManager::handle_event(const XEvent &event) {

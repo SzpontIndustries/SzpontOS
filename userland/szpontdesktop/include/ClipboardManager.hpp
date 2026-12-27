@@ -3,6 +3,8 @@
 #include <SzpontUI/App/Application.hpp>
 #include <SzpontUI/Platform/X11Backend.hpp>
 #include <X11/Xlib.h>
+#include <atomic>
+#include <pthread.h>
 
 namespace SzpontDesktop {
 
@@ -16,6 +18,8 @@ public:
     void shutdown();
     bool available() const { return window_ != None; }
     bool collecting() const { return collecting_; }
+    enum class Preference { Ready, Saving, ReadError, SaveError };
+    Preference preference() const { return preference_; }
     void set_collecting(bool enabled);
     const std::vector<std::string> &history() const { return history_; }
     void clear_history();
@@ -31,6 +35,10 @@ private:
     void reset_history_watch();
     void cancel_history();
     void remember(const std::string &text);
+    void load_preference();
+    bool save_preference(bool enabled) const;
+    void poll_preference();
+    void finish_preference();
 
     SzpontUI::Application &app_;
     SzpontUI::X11Backend &backend_;
@@ -43,7 +51,13 @@ private:
     SzpontUI::X11Backend::ClipboardWatch watch_{};
     uint64_t reading_{};
     Window publisher_{};
-    bool collecting_{true};
+    bool collecting_{};
+    Preference preference_{Preference::Ready};
+    std::string profile_, directory_;
+    SzpontUI::TimerId save_timer_{};
+    pthread_t writer_{};
+    bool writing_{}, saving_value_{}, saved_{};
+    std::atomic<bool> done_{};
     std::vector<Atom> text_targets_;
     std::vector<std::string> history_;
 };
