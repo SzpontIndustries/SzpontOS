@@ -49,6 +49,7 @@ int (*const builtinfunc[])(int, char **) = {
 	unsetcmd,
 	waitcmd,
 	wordexpcmd,
+	regioncmd,
 };
 
 const unsigned char builtincmd[] = {
@@ -99,4 +100,5 @@ const unsigned char builtincmd[] = {
 	"\005\247unset"
 	"\004\050wait"
 	"\007\051wordexp"
+	"\006\052region"
 };

@@ -42,8 +42,10 @@
 
 #include <locale.h>
 #include <langinfo.h>
+#include <SzpontSession/settings_recovery.h>
 
 #include "shell.h"
+#include "main.h"
 #include "output.h"
 #include "expand.h"
 #include "nodes.h"	/* for other headers */
@@ -138,6 +140,7 @@ static const int locale_categories[7] = {
 static int varequal(const char *, const char *);
 static struct var *find_var(const char *, struct var ***, int *);
 static int localevar(const char *);
+static char region_home[201];
 static void setvareq_const(const char *s, int flags);
 
 extern char **environ;
@@ -305,10 +308,178 @@ change_env(const char *s, int set)
 		(void) setenv(ss, eqp + 1, 1);
 	else
 		(void) unsetenv(ss);
+	if (!strcmp(ss, "TZ"))
+		tzset();
 	ckfree(ss);
 	INTON;
 
 	return;
+}
+
+static int
+environment_var(const char *s)
+{
+	return localevar(s) || (*region_home &&
+	    (varequal(s, "TZ") || varequal(s, "XKB_DEFAULT_LAYOUT")));
+}
+
+static const char *const region_names[] = { "LANG", "TZ", "XKB_DEFAULT_LAYOUT" };
+static file_version_t region_version, region_parent;
+static const char *region_status = "disabled";
+static int region_cached;
+
+/* The quick probe is only a reason to skip work. Never apply values from
+ * outside the journal lock, or run login recovery from a live shell. */
+static const char *
+region_read(session_settings_t *settings, int force, int *unchanged)
+{
+	char dir[256], path[256];
+	file_version_t parent, version;
+	settings_journal_t journal = { .lock = -1 };
+	session_update_t source;
+	const char *failure = NULL;
+	int fd = -1;
+
+	snprintf(dir, sizeof(dir), "%s/.config/szpontos", region_home);
+	strcat(strcpy(path, dir), "/session.conf");
+	if (session_probe_name(dir, &parent) || session_probe_name(path, &version))
+		return "cannot inspect profile";
+	if (!force && region_cached && session_same_version(&parent, &region_parent) &&
+	    session_same_version(&version, &region_version)) {
+		*unchanged = 1;
+		return NULL;
+	}
+	if (!parent.filesystem || !version.filesystem)
+		return "no account profile";
+
+	switch (settings_open_profile(&journal, dir, region_home, 0)) {
+	case SETTINGS_OK:
+		fd = session_lock_profile(region_home, LOCK_SH);
+		if (fd < 0 || session_begin_profile(region_home, fd, &source, settings))
+			failure = errno == EINVAL ? "invalid profile" : "profile busy or unreadable";
+		else if (!source.base.filesystem)
+			failure = "no account profile";
+		else if (!session_same_object(&parent, &source.parent) ||
+		    session_check_profile(&source, &source.base))
+			failure = "profile changed during read";
+		else {
+			region_version = source.base;
+			region_parent = source.parent;
+		}
+		break;
+	case SETTINGS_BUSY:
+	case SETTINGS_PENDING:
+		failure = "settings transaction pending";
+		break;
+	default:
+		failure = "cannot verify settings transaction";
+	}
+	if (fd >= 0)
+		close(fd);
+	if (journal.lock >= 0)
+		close(journal.lock);
+	return failure;
+}
+
+enum region_mode { REGION_INIT, REGION_AUTO, REGION_RELOAD, REGION_RESET };
+
+static int
+region_update(enum region_mode mode)
+{
+	session_settings_t settings;
+	int unchanged = 0;
+	const char *failure = region_read(&settings, mode != REGION_AUTO, &unchanged);
+	if (unchanged)
+		return 0;
+	region_cached = 0;
+	if (failure) {
+		region_status = failure;
+		if (mode != REGION_INIT)
+			return 1;
+		/* Establish ownership before .profile/shrc, even before the first
+		 * account profile exists. Do not install defaults on read errors. */
+		settings = session_system_settings();
+	}
+	const char *entries[] = { settings.lang, settings.zone, settings.layout };
+	for (size_t i = 0; i < sizeof(region_names) / sizeof(region_names[0]); i++) {
+		const char *name = region_names[i];
+		struct var *v = find_var(name, NULL, NULL);
+		if (v && (v->flags & VREADONLY))
+			continue;
+		if (mode == REGION_INIT) {
+			if (!v)
+				setvar(name, NULL, VPROFILE);
+			else if (!strcmp(v->text, entries[i]))
+				v->flags |= VPROFILE;
+			v = find_var(name, NULL, NULL);
+		}
+		/* Ordinary assignments drop VPROFILE, including same-value writes.
+		 * Function locals save and restore it with the other variable flags. */
+		if (failure || (mode != REGION_RESET && (!v || !(v->flags & VPROFILE))))
+			continue;
+		if (!v || !(v->flags & VPROFILE) || strcmp(v->text, entries[i]))
+			setvar(name, strchr(entries[i], '=') + 1, VEXPORT | VPROFILE);
+	}
+	if (failure)
+		return 1;
+	region_status = "account profile loaded";
+	region_cached = 1;
+	return 0;
+}
+
+void
+region_init(void)
+{
+	const char *home = lookupvar("HOME");
+	if (session_system_only()) {
+		region_status = "system-only session";
+		return;
+	}
+	if (!home || *home != '/' || strlen(home) >= sizeof(region_home) ||
+	    getuid() != geteuid() || getgid() != getegid())
+		return;
+	strcpy(region_home, home);
+	region_update(REGION_INIT);
+}
+
+void
+region_refresh(void)
+{
+	if (*region_home && rootshell && !privileged) {
+		INTOFF;
+		region_update(REGION_AUTO);
+		INTON;
+	}
+}
+
+int
+regioncmd(int argc, char **argv)
+{
+	int rc = 0;
+	const char *action = argc == 1 ? "status" : argv[1];
+	if (argc > 2 || (strcmp(action, "status") && strcmp(action, "reload") &&
+	    strcmp(action, "reset"))) {
+		warning("usage: region [status|reload|reset]");
+		return 2;
+	}
+	if (strcmp(action, "status")) {
+		if (!*region_home || !iflag || !rootshell || privileged || in_function()) {
+			warning("requires an interactive account shell at top level");
+			return 1;
+		}
+		INTOFF;
+		rc = region_update(!strcmp(action, "reset") ? REGION_RESET : REGION_RELOAD);
+		INTON;
+	}
+	out1fmt("region: %s\n", region_status);
+	for (size_t i = 0; i < sizeof(region_names) / sizeof(region_names[0]); i++) {
+		const char *name = region_names[i], *value = lookupvar(name);
+		struct var *v = find_var(name, NULL, NULL);
+		out1fmt("%s=%s (%s)\n", name, value ? value : "<unset>",
+		    v && (v->flags & VREADONLY) ? "readonly" :
+		    v && (v->flags & VPROFILE) ? "profile" : "manual");
+	}
+	return rc;
 }
 
 
@@ -349,7 +520,7 @@ setvareq(char *s, int flags)
 		if ((vp->flags & (VTEXTFIXED|VSTACK)) == 0)
 			ckfree(vp->text);
 
-		vp->flags &= ~(VTEXTFIXED|VSTACK|VUNSET);
+		vp->flags &= ~(VTEXTFIXED|VSTACK|VUNSET|VPROFILE);
 		vp->flags |= flags;
 		vp->text = s;
 
@@ -364,7 +535,7 @@ setvareq(char *s, int flags)
 		if ((vp == &vmpath || (vp == &vmail && ! mpathset())) &&
 		    iflag == 1)
 			chkmail(1);
-		if ((vp->flags & VEXPORT) && localevar(s)) {
+		if ((vp->flags & VEXPORT) && environment_var(s)) {
 			change_env(s, 1);
 			(void) setlocale(LC_ALL, "");
 			updatecharset();
@@ -386,7 +557,7 @@ setvareq(char *s, int flags)
 	vp->next = *vpp;
 	vp->func = NULL;
 	*vpp = vp;
-	if ((vp->flags & VEXPORT) && localevar(s)) {
+	if ((vp->flags & VEXPORT) && environment_var(s)) {
 		change_env(s, 1);
 		(void) setlocale(LC_ALL, "");
 		updatecharset();
@@ -694,7 +865,7 @@ exportcmd(int argc __unused, char **argv)
 				vp = find_var(name, NULL, NULL);
 				if (vp != NULL) {
 					vp->flags |= flag;
-					if ((vp->flags & VEXPORT) && localevar(vp->text)) {
+					if ((vp->flags & VEXPORT) && environment_var(vp->text)) {
 						change_env(vp->text, 1);
 						(void) setlocale(LC_ALL, "");
 						updatecharset();
@@ -824,7 +995,7 @@ poplocalvars(void)
 			(void)unsetvar(vp->text);
 		} else {
 			islocalevar = (vp->flags | lvp->flags) & VEXPORT &&
-			    localevar(lvp->text);
+			    environment_var(lvp->text);
 			if ((vp->flags & VTEXTFIXED) == 0)
 				ckfree(vp->text);
 			vp->flags = lvp->flags;
@@ -909,7 +1080,7 @@ unsetvar(const char *s)
 		return (1);
 	if (vp->text[vp->name_len + 1] != '\0')
 		setvar(s, "", 0);
-	if ((vp->flags & VEXPORT) && localevar(vp->text)) {
+	if ((vp->flags & VEXPORT) && environment_var(vp->text)) {
 		change_env(s, 0);
 		setlocale(LC_ALL, "");
 		updatecharset();

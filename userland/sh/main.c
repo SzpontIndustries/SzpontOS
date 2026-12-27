@@ -96,7 +96,7 @@ main(int argc, char *argv[])
 	static struct stackmark smark, smark2;
 	volatile int state;
 	char *shinit;
-	int login;
+	volatile int login;
 
 	(void) setlocale(LC_ALL, "");
 	initcharset();
@@ -158,8 +158,16 @@ main(int argc, char *argv[])
 	if (login) {
 		state = 1;
 		read_profile("/etc/profile");
+	}
 state1:
-		state = 2;
+	state = 2;
+	/* /etc/profile re-exports LANG. Track overrides from user files only. */
+	if (iflag && !privileged && (sflag || minusc == NULL)) {
+		INTOFF;
+		region_init();
+		INTON;
+	}
+	if (login) {
 		if (privileged == 0)
 			read_profile("${HOME-}/.profile");
 		else
@@ -250,8 +258,11 @@ cmdloop(int top)
 		} else if (n != NULL && nflag == 0) {
 			job_warning = (job_warning == 2) ? 1 : 0;
 			numeof = 0;
-			if (inter)
+			if (inter) {
+				/* Settings may have changed while reading the prompt. */
+				region_refresh();
 				sh_command_begin();
+			}
 			evaltree(n, 0);
 		}
 		if (inter)

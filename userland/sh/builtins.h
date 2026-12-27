@@ -45,6 +45,7 @@
 #define UNSETCMD 39
 #define WAITCMD 40
 #define WORDEXPCMD 41
+#define REGIONCMD 42
 
 #define BUILTIN_SPECIAL 0x80
 
@@ -93,6 +94,7 @@ int unaliascmd(int, char **);
 int unsetcmd(int, char **);
 int waitcmd(int, char **);
 int wordexpcmd(int, char **);
+int regioncmd(int, char **);
 
 static inline int
 safe_builtin_always(int idx)

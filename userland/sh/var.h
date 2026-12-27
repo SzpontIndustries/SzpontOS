@@ -46,6 +46,7 @@
 #define VNOFUNC		0x40	/* don't call the callback function */
 #define VNOSET		0x80	/* do not set variable - just readonly test */
 #define VNOLOCAL	0x100	/* ignore forcelocal */
+#define VPROFILE	0x200	/* follows the account's regional settings */
 
 
 struct var {
@@ -121,6 +122,8 @@ char *bltinlookup(const char *, int);
 void bltinsetlocale(void);
 void bltinunsetlocale(void);
 void updatecharset(void);
+void region_init(void);
+void region_refresh(void);
 void initcharset(void);
 char **environment(void);
 int showvarscmd(int, char **);

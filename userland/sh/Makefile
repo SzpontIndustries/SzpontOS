@@ -41,12 +41,16 @@ SRCS := \
 OBJS := $(patsubst %.c, $(BUILD_SH)/%.o, $(SRCS))
 
 SH_CFLAGS := $(USER_CFLAGS) -DSHELL -DNO_HISTORY -I$(SH_DIR) -isystem $(abspath $(SYSROOT_DIR))/usr/include -I$(abspath $(SYSROOT_DIR))/usr/include
+SESSION_INCLUDE := $(ROOT_DIR)/userland/lib/libszpontsession/include
+SH_CFLAGS += -I$(SESSION_INCLUDE)
 
 .PHONY: all sh clean
 
 all: sh
 
 sh: $(TARGET)
+
+$(BUILD_SH)/var.o: $(wildcard $(SESSION_INCLUDE)/SzpontSession/*.h) $(SH_DIR)/var.h
 
 $(BUILD_SH)/%.o: $(SH_DIR)/%.c | $(BUILD_SH)
 	@echo "  [CC]  $<"
