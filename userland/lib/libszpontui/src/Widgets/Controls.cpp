@@ -474,59 +474,95 @@ struct PickerIdentity {
 };
 
 struct PickerViewProfile {
-    int sort{};
-    bool descending{};
-    bool hidden{};
-    bool recursive{};
-    int filter{};
+    using Fields = ProfileIO::Entries;
+    std::string directory = ProfileIO::profile_directory();
+    std::string name;
+    Fields base;
+    Fields dirty;
 
-    bool operator==(const PickerViewProfile &other) const {
-        return sort == other.sort && descending == other.descending && hidden == other.hidden &&
-               recursive == other.recursive && filter == other.filter;
+    explicit PickerViewProfile(bool save) : name(save ? "file-picker-save" : "file-picker-open") {}
+
+    bool attached() const {
+        return !directory.empty() && directory == ProfileIO::profile_directory();
     }
 };
 
-const char *picker_profile_name() { return "file-picker-view"; }
-
-PickerViewProfile load_picker_view_profile() {
-    PickerViewProfile fallback;
-    return ProfileIO::read_profile<PickerViewProfile>(picker_profile_name(), fallback,
-        [](const std::string &path, PickerViewProfile &profile) {
-            ProfileIO::Entries entries;
-            if (!ProfileIO::read_ini(path, entries)) return false;
-            int value;
-            if (ProfileIO::integer(entries["sort"], 0, 3, value)) profile.sort = value;
-            if (ProfileIO::integer(entries["filter"], 0, 1024, value)) profile.filter = value;
-            if (ProfileIO::integer(entries["descending"], 0, 1, value)) profile.descending = value;
-            if (ProfileIO::integer(entries["hidden"], 0, 1, value)) profile.hidden = value;
-            if (ProfileIO::integer(entries["recursive"], 0, 1, value)) profile.recursive = value;
-            return true;
-        });
+// Encode the normalized suffix sets, not translated labels or positions. Hex
+// keeps arbitrary extensions distinct from the INI and set delimiters.
+std::string picker_filter_id(const FilePicker::Filter &filter) {
+    auto extensions = filter.extensions;
+    std::sort(extensions.begin(), extensions.end());
+    extensions.erase(std::unique(extensions.begin(), extensions.end()), extensions.end());
+    std::string id = "set";
+    for (const auto &ext : extensions) {
+        if (ext.empty()) continue;
+        id += '.';
+        for (unsigned char c : ext) {
+            id += "0123456789abcdef"[c >> 4];
+            id += "0123456789abcdef"[c & 15];
+        }
+    }
+    return id;
 }
 
-void save_picker_view_profile(const PickerViewProfile &value) {
-    PickerViewProfile published;
-    std::string error;
-    ProfileIO::update_profile<PickerViewProfile>(picker_profile_name(), published,
-        [](const std::string &path, PickerViewProfile &profile) {
-            ProfileIO::Entries entries;
-            if (!ProfileIO::read_ini(path, entries)) return false;
-            int parsed;
-            if (ProfileIO::integer(entries["sort"], 0, 3, parsed)) profile.sort = parsed;
-            if (ProfileIO::integer(entries["filter"], 0, 1024, parsed)) profile.filter = parsed;
-            if (ProfileIO::integer(entries["descending"], 0, 1, parsed)) profile.descending = parsed;
-            if (ProfileIO::integer(entries["hidden"], 0, 1, parsed)) profile.hidden = parsed;
-            if (ProfileIO::integer(entries["recursive"], 0, 1, parsed)) profile.recursive = parsed;
-            return true;
-        },
-        [&](PickerViewProfile &current) {
-            current = value;
-            return ProfileSave::Saved;
-        },
-        [&value](FILE *stream) {
-            return fprintf(stream, "sort=%d\nfilter=%d\ndescending=%d\nhidden=%d\nrecursive=%d\n",
-                           value.sort, value.filter, value.descending, value.hidden, value.recursive) >= 0;
-        }, error);
+bool read_picker_fields(int fd, ProfileIO::Entries &fields) {
+    return ProfileIO::read_ini(fd, fields);
+}
+
+void load_picker_view_profile(PickerViewProfile &profile) {
+    if (!profile.attached()) return;
+    ProfileRead state;
+    profile.base = ProfileIO::read_profile<ProfileIO::Entries>(profile.name, {}, read_picker_fields, &state);
+    if (state != ProfileRead::Missing) return;
+
+    // A legacy filter index has no associated collection of extensions.
+    auto legacy = ProfileIO::read_profile<ProfileIO::Entries>("file-picker-view", {}, read_picker_fields);
+    auto inherit = [&](const char *key, int maximum) {
+        int value;
+        profile.base[key] = ProfileIO::integer(legacy[key], 0, maximum, value) ? std::to_string(value) : "0";
+    };
+    inherit("sort", 3);
+    inherit("descending", 1);
+    inherit("hidden", 1);
+    if (profile.name == "file-picker-open") inherit("recursive", 1);
+}
+
+void save_picker_view_profile(PickerViewProfile &profile, ProfileIO::Entries &changes) {
+    // The sparse keys are the change mask. Keep failed edits for the next
+    // submission, but drop coalesced edits that returned to our baseline.
+    for (auto &[key, value] : changes) {
+        auto old = profile.base.find(key);
+        if (old != profile.base.end() && old->second == value) profile.dirty.erase(key);
+        else profile.dirty[key] = std::move(value);
+    }
+    if (profile.dirty.empty()) return;
+    for (int attempt = 0; attempt < 4 && profile.attached(); ++attempt) {
+        ProfileIO::Entries merged;
+        std::string error;
+        auto result = ProfileIO::update_profile(profile.name, merged, read_picker_fields,
+            [&](ProfileIO::Entries &current) {
+                // Only seed a missing file; another picker may have migrated it first.
+                merged = current.empty() ? profile.base : std::move(current);
+                for (const auto &[key, value] : profile.dirty) merged[key] = value;
+                return ProfileSave::Saved;
+            }, [&](FILE *stream) {
+                size_t bytes = 0;
+                for (const auto &[key, value] : merged) {
+                    // Never publish a file outside read_ini's limits.
+                    size_t length = key.size() + value.size() + 2;
+                    bytes += length;
+                    if (length > 2047 || bytes > 32768 ||
+                        fprintf(stream, "%s=%s\n", key.c_str(), value.c_str()) < 0) return false;
+                }
+                return true;
+            }, error);
+        if (result == ProfileSave::Conflict) continue;
+        if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) {
+            profile.base = std::move(merged);
+            profile.dirty.clear();
+        }
+        return;
+    }
 }
 
 struct PickerSnapshot {
@@ -618,8 +654,12 @@ struct PickerIO {
     std::atomic<uint64_t> generation{0};
     std::unique_ptr<Job> pending, ready, retired;
     std::unique_ptr<BookmarkJob> bookmark_pending, bookmark_ready;
+    PickerViewProfile profile;
+    ProfileIO::Entries view_pending, view_ready;
     PickerSnapshot discarded;
     bool stopping{};
+
+    explicit PickerIO(bool save) : profile(save) {}
 
     ~PickerIO() {
         if (fd >= 0) ::close(fd);
@@ -676,12 +716,22 @@ struct PickerIO {
         pthread_mutex_unlock(&mutex);
     }
 
-    std::unique_ptr<Job> take(std::unique_ptr<BookmarkJob> &bookmarks) {
+    void change_view(const std::string &key, const std::string &value) {
+        ProfileIO::Entries edit{{key, value}};
+        pthread_mutex_lock(&mutex);
+        view_pending.erase(key);
+        view_pending.merge(edit);
+        pthread_cond_signal(&wake);
+        pthread_mutex_unlock(&mutex);
+    }
+
+    std::unique_ptr<Job> take(std::unique_ptr<BookmarkJob> &bookmarks, ProfileIO::Entries &view) {
         eventfd_t count;
         while (eventfd_read(fd, &count) < 0 && errno == EINTR) {}
         pthread_mutex_lock(&mutex);
         auto job = std::move(ready);
         bookmarks = std::move(bookmark_ready);
+        view.swap(view_ready);
         pthread_mutex_unlock(&mutex);
         return job;
     }
@@ -696,14 +746,31 @@ struct PickerIO {
     }
 
     void run() {
-        for (;;) {
+        // Deliver preferences before any listing. The worker owns the base
+        // snapshot and survives the widget until the final edits are drained.
+        try {
+            load_picker_view_profile(profile);
+            auto initial = profile.base;
             pthread_mutex_lock(&mutex);
-            while (!pending && !bookmark_pending && !retired && !stopping) pthread_cond_wait(&wake, &mutex);
+            view_ready.swap(initial);
+            pthread_mutex_unlock(&mutex);
+            while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
+        } catch (const std::bad_alloc &) { profile.base.clear(); }
+        for (;;) {
+            ProfileIO::Entries changes;
+            pthread_mutex_lock(&mutex);
+            while (!pending && !bookmark_pending && !retired && view_pending.empty() && !stopping)
+                pthread_cond_wait(&wake, &mutex);
             bool done = stopping;
+            changes.swap(view_pending);
             auto old = std::move(retired);
             auto bookmarks = std::move(bookmark_pending);
             auto job = std::move(pending);
             pthread_mutex_unlock(&mutex);
+            if (!changes.empty() || (done && !profile.dirty.empty())) {
+                try { save_picker_view_profile(profile, changes); }
+                catch (const std::bad_alloc &) { /* Preferences are best effort. */ }
+            }
             if (bookmarks && (!done || bookmarks->operation != BookmarkJob::Operation::Load)) {
                 try { bookmarks->execute(); }
                 catch (const std::bad_alloc &) { bookmarks->loaded = false; bookmarks->error = "Out of memory"; }
@@ -1129,7 +1196,9 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<SegmentedControl> order{std::make_shared<NavigationInput<SegmentedControl>>()};
     std::shared_ptr<Button> direction{std::make_shared<Button>("Ascending")};
     bool descending{};
-    PickerViewProfile view_profile;
+    std::vector<std::string> filter_ids;
+    std::string filter_key;
+    std::set<std::string> edited_fields;
     std::string directory;
     std::string status;
     std::shared_ptr<TextBox> path{std::make_shared<NavigationInput<TextBox>>()};
@@ -1187,18 +1256,24 @@ struct FilePicker::Content : Widget {
         add_child(path);
         add_child(search);
         order->set_options({"Name", "Modified", "Size", "Type"});
-        order->on_selected.connect([this](int) { save_view_profile(); reorder(); });
+        order->on_selected.connect([this](int index) {
+            change_view("sort", std::to_string(index));
+            reorder();
+        });
         direction->on_click.connect([this] {
             descending = !descending;
             direction->set_text(descending ? "Descending" : "Ascending");
-            save_view_profile();
+            change_view("descending", descending ? "1" : "0");
             reorder();
         });
         add_child(order);
         add_child(direction);
         if (!save) {
             add_child(recursive);
-            recursive->on_toggled.connect([this](bool) { save_view_profile(); schedule_filter(); });
+            recursive->on_toggled.connect([this](bool checked) {
+                change_view("recursive", checked ? "1" : "0");
+                schedule_filter();
+            });
         }
         search->set_placeholder("Search files (Ctrl+F)");
         search->on_text_changed.connect([this](const std::string &text) {
@@ -1214,10 +1289,21 @@ struct FilePicker::Content : Widget {
                     ext = picker_key(ext);
                     if (!ext.empty() && ext.front() != '.') ext.insert(ext.begin(), '.');
                 }
+                filter_ids.push_back(picker_filter_id(filter));
             }
+            filter_key = "filter";
+            for (const auto &id : std::set<std::string>(filter_ids.begin(), filter_ids.end()))
+                filter_key += ":" + id;
+            filter_ids.push_back("all");
+            // Keep oversized collections usable without blocking other profile edits.
+            for (const auto &id : filter_ids)
+                if (filter_key.size() + id.size() + 2 > 2047) filter_key.clear();
             labels.push_back("All files");
             types->set_options(std::move(labels));
-            types->on_selected.connect([this](int) { save_view_profile(); schedule_filter(); });
+            types->on_selected.connect([this](int index) {
+                if (!filter_key.empty()) change_view(filter_key, filter_ids[index]);
+                schedule_filter();
+            });
             add_child(types);
         }
         add_child(back);
@@ -1246,7 +1332,10 @@ struct FilePicker::Content : Widget {
         create->set_enabled(false);
         create->on_click.connect([this] { make_folder(); });
         folder_name->on_return_pressed.connect([this](const std::string &) { make_folder(); });
-        hidden->on_toggled.connect([this](bool) { save_view_profile(); schedule_filter(); });
+        hidden->on_toggled.connect([this](bool checked) {
+            change_view("hidden", checked ? "1" : "0");
+            schedule_filter();
+        });
         add_child(files);
         add_child(cancel);
         add_child(apply);
@@ -1292,13 +1381,29 @@ struct FilePicker::Content : Widget {
         anchor.reset();
     }
 
-    void save_view_profile() {
-        view_profile.sort = order->selected();
-        view_profile.descending = descending;
-        view_profile.hidden = hidden->is_checked();
-        view_profile.recursive = !save && recursive->is_checked();
-        view_profile.filter = filters.empty() ? 0 : types->selected();
-        save_picker_view_profile(view_profile);
+    void change_view(const std::string &key, const std::string &value) {
+        if (!io) return;
+        edited_fields.insert(key);
+        io->change_view(key, value);
+    }
+
+    void restore_view(ProfileIO::Entries &fields) {
+        // User input can precede the initial worker notification. History
+        // restoration uses silent setters and never enters the write mask.
+        for (const auto &key : edited_fields) fields.erase(key);
+        int value;
+        if (ProfileIO::integer(fields["sort"], 0, 3, value)) order->set_selected(value);
+        if (ProfileIO::integer(fields["descending"], 0, 1, value)) {
+            descending = value;
+            direction->set_text(descending ? "Descending" : "Ascending");
+        }
+        if (ProfileIO::integer(fields["hidden"], 0, 1, value)) hidden->set_checked(value);
+        if (!save && ProfileIO::integer(fields["recursive"], 0, 1, value)) recursive->set_checked(value);
+        auto choice = fields.find(filter_key);
+        if (choice != fields.end()) {
+            auto it = std::find(filter_ids.begin(), filter_ids.end(), choice->second);
+            if (it != filter_ids.end()) types->set_selected(static_cast<int>(it - filter_ids.begin()));
+        }
     }
 
     void remember_choices() {
@@ -1505,14 +1610,6 @@ struct FilePicker::Content : Widget {
     }
 
     void start(std::string start) {
-        view_profile = load_picker_view_profile();
-        order->set_selected(std::clamp(view_profile.sort, 0, 3));
-        descending = view_profile.descending;
-        direction->set_text(descending ? "Descending" : "Ascending");
-        hidden->set_checked(view_profile.hidden);
-        if (!save) recursive->set_checked(view_profile.recursive);
-        if (!filters.empty()) types->set_selected(std::clamp(view_profile.filter, 0,
-                                                              static_cast<int>(filters.size())));
         const char *value = getenv("HOME");
         home_path = value && *value == '/' ? value : "/";
         if (start.empty()) {
@@ -1521,7 +1618,7 @@ struct FilePicker::Content : Widget {
         }
         if (save) draft = start.substr(start.find_last_of('/') + 1);
         path->set_text(start);
-        io = std::make_shared<PickerIO>();
+        io = std::make_shared<PickerIO>(save);
         if (int error = PickerIO::start(io)) {
             io.reset();
             status = std::strerror(error);
@@ -1756,7 +1853,9 @@ struct FilePicker::Content : Widget {
     void receive() {
         if (!io) return;
         std::unique_ptr<BookmarkJob> marks;
-        auto job = io->take(marks);
+        ProfileIO::Entries view;
+        auto job = io->take(marks, view);
+        if (!view.empty()) restore_view(view);
         if (marks) receive_bookmarks(*marks);
         if (!job) return;
         if (job->generation != io->generation) {
