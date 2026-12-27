@@ -13,20 +13,41 @@ namespace SzpontDesktop {
 class WindowPlacementStore {
 public:
     static constexpr int slots = 16;
+    // One application-wide key independent of the per-window geometry slots.
+    static constexpr int workspace_slot = -1;
     struct Record {
         std::string app;
         int slot;
         Placement placement;
         SzpontUI::Rect floating, area;
+        std::optional<unsigned> workspace{}; // Empty on a rule means a journaled removal.
+        bool rule() const { return slot == workspace_slot; }
+        bool removed() const { return rule() && !workspace; }
         bool operator==(const Record &other) const {
             return app == other.app && slot == other.slot && placement == other.placement &&
-                   floating == other.floating && area == other.area;
+                   floating == other.floating && area == other.area && workspace == other.workspace;
         }
     };
 
     static bool valid_id(const std::string &id) {
         return !id.empty() && id.size() <= 255 &&
             std::none_of(id.begin(), id.end(), [](unsigned char c) { return c < 32 || c == 127; });
+    }
+
+    static bool valid_rule_id(const std::string &id) {
+        return valid_id(id) && id.find('/') == std::string::npos &&
+               id.front() != ' ' && id.back() != ' ' && id != "." && id != "..";
+    }
+
+    std::optional<unsigned> workspace_for(const std::string &app) const {
+        auto *row = find(app, workspace_slot);
+        return row ? row->workspace : std::nullopt;
+    }
+
+    void set_workspace(const std::string &app, std::optional<unsigned> target) {
+        if (!valid_rule_id(app) || (target && *target >= WindowManager::workspace_count) ||
+            workspace_for(app) == target) return;
+        remember({app, workspace_slot, Placement::Floating, {}, {}, target});
     }
 
     WindowPlacementStore() {
@@ -190,7 +211,12 @@ private:
             return row.slot == other.slot && row.app == other.app;
         });
         if (it != list.end()) list.erase(it);
-        else if (list.size() == limit) list.erase(list.begin());
+        else if (list.size() >= limit) {
+            // Geometry churn must never evict an explicit application rule.
+            auto same_kind = [&](const Record &other) { return other.rule() == row.rule(); };
+            if (std::count_if(list.begin(), list.end(), same_kind) >= int(limit))
+                list.erase(std::find_if(list.begin(), list.end(), same_kind));
+        }
         list.push_back(row);
     }
 
@@ -231,12 +257,12 @@ private:
 
     static bool load(int fd, List &rows) {
         std::string data;
-        if (!read_data(fd, data, 320 * limit)) return false;
+        if (!read_data(fd, data, 320 * limit * 2)) return false;
         decode(data, rows);
         return true;
     }
 
-    static void decode(const std::string &data, List &rows) {
+    static void decode(const std::string &data, List &rows, bool journal = false) {
         // Versioned rows: fixed numeric prefix, then the literal WM_CLASS
         // (including spaces). Ignore damaged rows without losing other apps.
         for (size_t pos = 0; pos < data.size();) {
@@ -244,7 +270,19 @@ private:
             if (end == std::string::npos) break;
             auto start = pos;
             pos = end + 1;
-            if (end - start > 319 || data.compare(start, 3, "v1 ")) continue;
+            if (end - start > 319) continue;
+            if (!data.compare(start, 3, "w1 ")) {
+                // Zero is a deletion in the log; desktop numbers on disk start at one.
+                auto sep = data.find(' ', start + 3);
+                int desktop;
+                if (sep >= end || !SzpontUI::ProfileIO::integer(data.substr(start + 3, sep - start - 3),
+                        journal ? 0 : 1, WindowManager::workspace_count, desktop)) continue;
+                Record rule{data.substr(sep + 1, end - sep - 1), workspace_slot, Placement::Floating, {}, {}};
+                if (desktop) rule.workspace = desktop - 1;
+                if (valid_rule_id(rule.app)) put(rows, rule);
+                continue;
+            }
+            if (data.compare(start, 3, "v1 ")) continue;
             start += 3;
             auto number = [&](int &out, int min = 0, int max = UINT16_MAX) {
                 auto sep = data.find(' ', start);
@@ -283,7 +321,7 @@ private:
         const auto *now = lookup(current, edit.app, edit.slot);
         const auto *base = lookup(journal.base, edit.app, edit.slot);
         const auto *previous = lookup(journal.attempted, edit.app, edit.slot);
-        if (!now) return !base;
+        if (!now) return !base || base->removed() || (previous && previous->removed());
         return *now == edit || (base && *now == *base) || (previous && *now == *previous);
     }
 
@@ -294,6 +332,10 @@ private:
     static std::string encode(const List &rows) {
         std::string data;
         for (const auto &row : rows) {
+            if (row.rule()) {
+                data += "w1 " + std::to_string(row.workspace ? *row.workspace + 1 : 0) + " " + row.app + '\n';
+                continue;
+            }
             const auto &r = row.floating, &a = row.area;
             char prefix[128];
             snprintf(prefix, sizeof(prefix), "v1 %d %d %d %d %d %d %d %d %d %d ", row.slot,
@@ -314,12 +356,12 @@ private:
 
     static bool load_journal(int fd, Journal &journal) {
         std::string data;
-        if (!read_data(fd, data, 3 * 320 * limit + 64)) return false;
+        if (!read_data(fd, data, 3 * 320 * limit * 2 + 64)) return false;
         auto split = data.find("\nattempted\n"), edits = data.find("\nedits\n");
         if (split == std::string::npos || edits == std::string::npos || split >= edits) return false;
-        decode(data.substr(0, split + 1), journal.base);
-        decode(data.substr(split + 1, edits - split), journal.attempted);
-        decode(data.substr(edits + 1), journal.edits);
+        decode(data.substr(0, split + 1), journal.base, true);
+        decode(data.substr(split + 1, edits - split), journal.attempted, true);
+        decode(data.substr(edits + 1), journal.edits, true);
         // Unlike a best-effort geometry profile, a truncated log must never
         // silently turn an unknown baseline into permission to create a slot.
         return encode(journal) == data;
@@ -387,7 +429,7 @@ private:
         const auto checkpoint = encode(journal);
         if (checkpoint != snapshot) {
             List decoded;
-            decode(encode(journal.edits), decoded);
+            decode(encode(journal.edits), decoded, true);
             if (decoded != journal.edits) return;
             if (!install(job, log, log_path, checkpoint)) {
                 // The rename may already be visible. A later local edit can
@@ -421,10 +463,11 @@ private:
                 continue;
             }
             const auto *now = lookup(current, edit.app, edit.slot);
-            if (now && *now == edit) continue;
+            if ((now && *now == edit) || (!now && edit.removed())) continue;
             if (now) put(next.base, *now);
             put(next.edits, edit);
-            put(merged, edit);
+            if (edit.removed()) set_base(merged, edit, nullptr);
+            else put(merged, edit);
         }
         if (!next.edits.empty()) {
             next.attempted = next.edits;

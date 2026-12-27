@@ -682,7 +682,12 @@ void WindowManager::read_identity(ClientWindow &window) {
     XClassHint hint{};
     window.app_id.clear();
     if (XGetClassHint(display_, window.client, &hint)) {
-        if (hint.res_class && *hint.res_class) window.app_id = hint.res_class;
+        if (hint.res_class && *hint.res_class) {
+            window.app_id = hint.res_class;
+            // Never derive a persistent rule from a title or instance name.
+            if (window.workspace_key.empty() && WindowPlacementStore::valid_rule_id(window.app_id))
+                window.workspace_key = window.app_id;
+        }
         else if (hint.res_name) window.app_id = hint.res_name;
         if (hint.res_name) XFree(hint.res_name);
         if (hint.res_class) XFree(hint.res_class);
@@ -1144,9 +1149,27 @@ ClientWindow *WindowManager::focus_target(ClientWindow *window, const std::vecto
     return modal;
 }
 
-static bool placement_candidate(const ClientWindow &window) {
+static bool main_window(const ClientWindow &window) {
     return window.kind == WindowKind::Normal && !window.owner && !window.transient_for_id &&
-           !window.orphaned && !window.modal && WindowPlacementStore::valid_id(window.app_id);
+           !window.orphaned && !window.modal;
+}
+
+bool WindowManager::can_set_workspace_rule(const ClientWindow &window) const {
+    return main_window(window) && !window.workspace_key.empty() && window.allows(CanChangeDesktop);
+}
+
+std::optional<unsigned> WindowManager::workspace_rule(const ClientWindow &window) const {
+    return placements_->workspace_for(window.workspace_key);
+}
+
+void WindowManager::set_workspace_rule(const ClientWindow &window, bool remember) {
+    if (!can_set_workspace_rule(window) || (remember && !window.workspace)) return;
+    placements_->set_workspace(window.workspace_key, remember ? window.workspace : std::nullopt);
+    if (!placement_review_) placements_->flush();
+}
+
+static bool placement_candidate(const ClientWindow &window) {
+    return main_window(window) && WindowPlacementStore::valid_id(window.app_id);
 }
 
 bool WindowManager::bind_placement(ClientWindow &window, bool restore) {
@@ -1209,9 +1232,11 @@ ClientWindow *WindowManager::manage(Window id) {
     entry->client = id;
     uint32_t requested_workspace = 0;
     entry->workspace = workspace_;
-    if (read_value(id, atom("_NET_WM_DESKTOP"), XA_CARDINAL, requested_workspace)) {
+    const bool client_desktop = read_value(id, atom("_NET_WM_DESKTOP"), XA_CARDINAL, requested_workspace) &&
+                                (requested_workspace == UINT32_MAX || requested_workspace < workspace_count);
+    if (client_desktop) {
         if (requested_workspace == UINT32_MAX) entry->workspace.reset();
-        else if (requested_workspace < workspace_count) entry->workspace = requested_workspace;
+        else entry->workspace = requested_workspace;
     }
     // Like the shell's override-redirect surfaces, desktop and dock windows
     // must never enter the application stack, focus history or switcher.
@@ -1223,6 +1248,18 @@ ClientWindow *WindowManager::manage(Window id) {
         return nullptr;
     }
     read_identity(*entry);
+    const auto initial_states = read_atoms(id, atom("_NET_WM_STATE"));
+    auto launch = main_window(*entry) ? match_launch(*entry) : launches_.end();
+    if (launch != launches_.end()) {
+        if (entry->workspace_key.empty() && WindowPlacementStore::valid_rule_id(launch->app))
+            entry->workspace_key = launch->app;
+        if (!client_desktop && launch->workspace < workspace_count) entry->workspace = launch->workspace;
+    }
+    // Resolve the destination before computing the frame and restoring geometry.
+    if (main_window(*entry) && !client_desktop && (launch == launches_.end() || !launch->explicit_workspace) &&
+        std::find(initial_states.begin(), initial_states.end(), atom("_NET_WM_STATE_MODAL")) == initial_states.end()) {
+        if (auto target = workspace_rule(*entry)) entry->workspace = target;
+    }
     entry->strut = read_strut(id);
     read_protocols(*entry);
     read_normal_hints(*entry);
@@ -1274,13 +1311,15 @@ ClientWindow *WindowManager::manage(Window id) {
         return nullptr;
     }
     auto *client = entry.get();
-    if (client->kind == WindowKind::Normal && !client->transient_for_id) match_launch(*client);
+    if (launch != launches_.end()) {
+        complete_launch(*launch);
+        launches_.erase(launch);
+    }
     clients_.push_back(std::move(entry));
     stacking_.push_back(client);
     client->geometry = geometry;
     client->extents = margins;
     save_floating(*client);
-    const auto initial_states = read_atoms(id, atom("_NET_WM_STATE"));
     refresh_relationships();
     publish_workspace(*client);
     if (client->owner) client->minimized = family_root(client)->minimized;
@@ -1880,7 +1919,7 @@ void WindowManager::register_launch(Launch launch) {
 
 void WindowManager::expect_launch(const SzpontUI::X11Startup &startup, int pid, const std::string &app) {
     register_launch({startup.id, startup.wm_class, app, pid, startup.desktop, startup.time,
-                     true, startup.interactive, {}});
+                     true, startup.interactive, startup.desktop != workspace_, {}});
 }
 
 static bool startup_number(const std::string &text, uint32_t &value) {
@@ -1956,6 +1995,7 @@ void WindowManager::startup_message(const XClientMessageEvent &message) {
     if (fields.count("DESKTOP")) {
         if (!startup_number(fields["DESKTOP"], n) || n >= workspace_count) return;
         launch.workspace = n;
+        launch.explicit_workspace = true;
     }
     if (fields.count("PID")) {
         if (!startup_number(fields["PID"], n) || !n || n > INT32_MAX) return;
@@ -1966,7 +2006,7 @@ void WindowManager::startup_message(const XClientMessageEvent &message) {
     else *it = std::move(launch);
 }
 
-void WindowManager::match_launch(ClientWindow &window) {
+std::vector<WindowManager::Launch>::iterator WindowManager::match_launch(ClientWindow &window) {
     expire_launches();
     std::string id;
     auto read_text = [&](Window w, Atom key, Atom expected, std::string &out) {
@@ -1988,31 +2028,30 @@ void WindowManager::match_launch(ClientWindow &window) {
     if (explicit_id) {
         // Unknown, malformed or already consumed tokens must not fall through to another instance.
         window.background_map = true;
-        if (id.empty()) return;
+        if (id.empty()) return launches_.end();
         match = std::find_if(launches_.begin(), launches_.end(), [&](const Launch &l) { return l.id == id; });
     } else if (!launches_.empty()) {
         uint32_t pid;
-        if (!read_value(window.client, atom("_NET_WM_PID"), XA_CARDINAL, pid) || !pid || pid > INT32_MAX) return;
+        if (!read_value(window.client, atom("_NET_WM_PID"), XA_CARDINAL, pid) || !pid || pid > INT32_MAX)
+            return launches_.end();
         std::string machine;
         char host[256]{};
         if (read_text(window.client, XA_WM_CLIENT_MACHINE, XA_STRING, machine) &&
-            (machine.empty() || gethostname(host, sizeof(host) - 1) || machine != host)) return;
+            (machine.empty() || gethostname(host, sizeof(host) - 1) || machine != host)) return launches_.end();
         for (auto it = launches_.begin(); it != launches_.end(); ++it) {
             if (it->pid != int(pid)) continue;
             if (!it->interactive) window.background_map = true;
             if (window.app_id.empty() || (strcasecmp(window.app_id.c_str(), it->wm_class.c_str()) &&
                                           strcasecmp(window.app_id.c_str(), it->app.c_str()))) continue;
-            if (match != launches_.end()) { window.background_map = true; return; }
+            if (match != launches_.end()) { window.background_map = true; return launches_.end(); }
             match = it;
         }
     }
-    if (match == launches_.end()) return;
-    // Still consume the startup token and apply its focus policy for pinned clients.
-    if (window.workspace && match->workspace < workspace_count) window.workspace = match->workspace;
-    window.startup_time = match->time;
-    window.background_map = !match->interactive || !match->time;
-    complete_launch(*match);
-    launches_.erase(match);
+    if (match != launches_.end()) {
+        window.startup_time = match->time;
+        window.background_map = !match->interactive || !match->time;
+    }
+    return match;
 }
 
 void WindowManager::set_attention(ClientWindow &window, bool attention) {

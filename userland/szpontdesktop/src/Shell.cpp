@@ -724,7 +724,8 @@ PanelWindow::GroupMenu::GroupMenu(PanelWindow &panel)
     : Window({1, 1}, shell_text("Application windows", "Okna aplikacji")), panel_(panel), list_(std::make_shared<ListBox>()),
       activate_(std::make_shared<Button>()), minimize_(std::make_shared<Button>()),
       close_(std::make_shared<Button>()), launch_(std::make_shared<Button>()),
-      all_desktops_(std::make_shared<Button>()) {
+      all_desktops_(std::make_shared<Button>()), remember_desktop_(std::make_shared<Button>()),
+      forget_desktop_(std::make_shared<Button>()) {
     for (unsigned i = 0; i < WindowManager::workspace_count; ++i) {
         auto button = std::make_shared<Button>();
         button->on_click.connect([this, i] { move_to(i); });
@@ -733,6 +734,10 @@ PanelWindow::GroupMenu::GroupMenu(PanelWindow &panel)
     }
     add_child(all_desktops_);
     all_desktops_->on_click.connect([this] { move_to(std::nullopt); });
+    add_child(remember_desktop_);
+    add_child(forget_desktop_);
+    remember_desktop_->on_click.connect([this] { edit_rule(true); });
+    forget_desktop_->on_click.connect([this] { edit_rule(false); });
     translate();
     set_override_redirect(true);
     set_visible(false);
@@ -754,6 +759,8 @@ void PanelWindow::GroupMenu::translate() {
     close_->set_text(shell_text("Close", "Zamknij"));
     launch_->set_text(shell_text("New window", "Nowe okno"));
     all_desktops_->set_text(shell_text("All desktops", "Wszystkie pulpity"));
+    remember_desktop_->set_text(shell_text("Remember app desktop", "Zapamiętaj pulpit aplikacji"));
+    forget_desktop_->set_text(shell_text("Forget desktop", "Usuń regułę pulpitu"));
 }
 
 void PanelWindow::GroupMenu::open(const Item &item, int anchor) {
@@ -842,7 +849,7 @@ void PanelWindow::GroupMenu::populate(const Item &item, bool opening) {
     int count = std::min(8, static_cast<int>(entries.size()));
     int actions = button_row_width(ui_px(10), {activate_, minimize_, close_, launch_});
     Size desired{std::min(area.width, std::max(ui_px(500), actions)),
-                 std::min(area.height, ui_px(82) + 3 * row + count * (row + ui_px(4)))};
+                 std::min(area.height, ui_px(92) + 4 * row + count * (row + ui_px(4)))};
     if (opening || size() != desired) {
         resize(desired);
         shape_popup_window(*this, current_theme().corner_radius_card());
@@ -867,6 +874,13 @@ void PanelWindow::GroupMenu::update_actions() {
     minimize_->set_enabled(root && root->allows(CanMinimize));
     bool movable = root && root->allows(CanChangeDesktop);
     all_desktops_->set_enabled(movable && root->workspace.has_value());
+    bool eligible = root && panel_.wm_.can_set_workspace_rule(*root);
+    auto rule = eligible ? panel_.wm_.workspace_rule(*root) : std::nullopt;
+    remember_desktop_->set_enabled(eligible && root->workspace && rule != root->workspace);
+    forget_desktop_->set_enabled(rule.has_value());
+    std::string forget = shell_text("Forget desktop", "Usuń regułę pulpitu");
+    if (rule) forget += " (" + std::to_string(*rule + 1) + ")";
+    forget_desktop_->set_text(forget);
     for (unsigned i = 0; i < desktops_.size(); ++i) {
         desktops_[i]->set_text(panel_.wm_.workspaces().names[i]);
         desktops_[i]->set_enabled(movable && root->workspace != i);
@@ -887,6 +901,15 @@ void PanelWindow::GroupMenu::activate() {
     if (pin) {
         if (panel_.on_pin && catalog_entry(panel_.apps_, id)) panel_.on_pin(id, desired);
     } else if (panel_.on_action) panel_.on_action(id, action);
+}
+
+void PanelWindow::GroupMenu::edit_rule(bool remember) {
+    auto &wm = panel_.wm_;
+    if (!is_visible() || wm.client_changes_pending()) return;
+    auto *root = panel_.action_target(selection());
+    if (!root) return;
+    wm.set_workspace_rule(*root, remember);
+    dismiss();
 }
 
 void PanelWindow::GroupMenu::move_to(std::optional<unsigned> desktop) {
@@ -964,11 +987,14 @@ void PanelWindow::GroupMenu::on_resize(ResizeEvent &event) {
     Window::on_resize(event);
     int pad = ui_px(10), row = ThemeManager::instance().control_height();
     int y = height() - pad - row;
-    int desktop_y = y - 2 * (pad + row);
+    int desktop_y = y - 3 * (pad + row);
     list_->set_bounds({pad, ui_px(42), width() - 2 * pad, desktop_y - pad - ui_px(42)});
     constexpr int count = WindowManager::workspace_count;
     int cell = (width() - pad) / count;
     all_desktops_->set_bounds({pad, desktop_y + pad + row, width() - 2 * pad, row});
+    int half = (width() - 3 * pad) / 2;
+    remember_desktop_->set_bounds({pad, y - pad - row, half, row});
+    forget_desktop_->set_bounds({2 * pad + half, y - pad - row, half, row});
     for (int i = 0; i < count; ++i)
         desktops_[i]->set_bounds({width() - cell * (count - i), desktop_y, cell - pad, row});
     int x = pad, w = (width() - 5 * pad) / 4;

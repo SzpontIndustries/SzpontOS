@@ -126,6 +126,7 @@ private:
         void dismiss();
         void perform(Action action);
         void move_to(std::optional<unsigned> desktop);
+        void edit_rule(bool remember);
         void activate();
         void launch();
         WindowId selection() const;
@@ -140,6 +141,7 @@ private:
         bool pinned_{};
         std::shared_ptr<SzpontUI::ListBox> list_;
         std::shared_ptr<SzpontUI::Button> activate_, minimize_, close_, launch_, all_desktops_;
+        std::shared_ptr<SzpontUI::Button> remember_desktop_, forget_desktop_;
         std::vector<std::shared_ptr<SzpontUI::Button>> desktops_;
     };
 

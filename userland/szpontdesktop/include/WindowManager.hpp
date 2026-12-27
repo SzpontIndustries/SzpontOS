@@ -83,6 +83,7 @@ struct ClientWindow {
     std::vector<unsigned long> pending_unmaps;
     std::string title;
     std::string app_id;
+    std::string workspace_key;
     int placement_slot{-1};
     bool placement_edited{};
     Window transient_for_id{None};
@@ -126,6 +127,9 @@ public:
     unsigned workspace() const { return workspace_; }
     void switch_workspace(unsigned index);
     void move_family(ClientWindow &window, std::optional<unsigned> destination);
+    bool can_set_workspace_rule(const ClientWindow &window) const;
+    std::optional<unsigned> workspace_rule(const ClientWindow &window) const;
+    void set_workspace_rule(const ClientWindow &window, bool remember);
 
     void minimize_window(ClientWindow *window);
     void activate_window(ClientWindow *window, Time time = CurrentTime);
@@ -303,7 +307,7 @@ private:
         int pid{};
         unsigned workspace{};
         uint32_t time{};
-        bool child{}, interactive{};
+        bool child{}, interactive{}, explicit_workspace{};
         Deadline deadline;
     };
     struct Fragment { std::string bytes; Deadline deadline; };
@@ -311,7 +315,7 @@ private:
     std::unordered_map<Window, Fragment> fragments_;
     void register_launch(Launch launch);
     void complete_launch(const Launch &launch);
-    void match_launch(ClientWindow &window);
+    std::vector<Launch>::iterator match_launch(ClientWindow &window);
     void startup_message(const XClientMessageEvent &message);
     struct Drag {
         ClientWindow *window{};
