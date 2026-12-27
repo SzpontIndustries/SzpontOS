@@ -10,5 +10,7 @@ typedef struct {
 } TransferPeak;
 
 int file_transfer(int argc, char **argv, bool move);
+typedef enum { MOVE_LIST, MOVE_RESUME, MOVE_ABORT } MoveRecovery;
+int move_recovery(MoveRecovery action, const char *id);
 
 #endif

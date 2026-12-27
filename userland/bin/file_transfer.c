@@ -177,6 +177,9 @@ static int snapshot(Entry *e, Version destination, Version parent) {
     return error ? error : verify(e->src, -1, e->original);
 }
 
+enum MetadataStep { SET_OWNER, SET_MODE, SET_TIMES };
+static int record_metadata(Entry *e, enum MetadataStep step);
+
 static int finalize(Entry *e, int fd) {
     struct stat st;
     int error = verify(NULL, fd, e->copy);
@@ -189,16 +192,19 @@ static int finalize(Entry *e, int fd) {
     mode_t mode = e->is_backup ? 0600 : e->st.st_mode & (preserve ? 07777 : (0777 & ~opt.mask));
     if (preserve && (st.st_uid != e->st.st_uid || st.st_gid != e->st.st_gid)) {
         if (!geteuid()) {
+            if ((error = record_metadata(e, SET_OWNER))) return error;
             if (RETRY(fchown(fd, e->st.st_uid, e->st.st_gid))) return errno;
             ++e->copy.changes;
         } else mode &= ~(S_ISUID | S_ISGID);
     }
     if ((st.st_mode & 07777) != mode) {
+        if ((error = record_metadata(e, SET_MODE))) return error;
         if (RETRY(fchmod(fd, mode))) return errno;
         ++e->copy.changes;
     }
     if (preserve) {
         struct timespec times[] = {e->st.st_atim, e->st.st_mtim};
+        if ((error = record_metadata(e, SET_TIMES))) return error;
         if (RETRY(futimens(fd, times))) return errno;
         ++e->copy.changes;
     }
@@ -272,6 +278,7 @@ static size_t sparse_probe(const Entry *e) {
 
 /* With no output descriptor, measure the union of destination blocks touched
  * by data runs. A zero probe may occupy only part of a filesystem block. */
+enum { MEASURE_BLOCKS = -1, REPLAY_PREFIX = -2 };
 static int copy_stream(Entry *e, int in, int out, bool *skipped, uint64_t unit, uint64_t *blocks) {
     char buffer[32768];
     off_t size = e->st.st_size, written = 0;
@@ -304,7 +311,16 @@ static int copy_stream(Entry *e, int in, int out, bool *skipped, uint64_t unit, 
                 continue;
             }
             off_t start = pos + (off_t)data;
-            if (out < 0) {
+            if (out == REPLAY_PREFIX) {
+                /* Reconstruct the write counter at an interrupted EOF. A
+                 * seek creates no bytes until the following write. */
+                if ((uint64_t)start >= unit) return EAGAIN;
+                ++*blocks;
+                written = pos + (off_t)i;
+                if ((uint64_t)written >= unit) return 0;
+                continue;
+            }
+            if (out == MEASURE_BLOCKS) {
                 uint64_t first = (uint64_t)start / unit;
                 uint64_t end = ((uint64_t)pos + i - 1) / unit + 1;
                 *blocks += end - (first > counted ? first : counted);
@@ -324,10 +340,17 @@ static int copy_stream(Entry *e, int in, int out, bool *skipped, uint64_t unit, 
     }
     ssize_t extra = RETRY(read(in, buffer, 1));
     if (extra) return extra < 0 ? errno : EAGAIN;
+    if (out == REPLAY_PREFIX) {
+        if (unit != (uint64_t)size) return EAGAIN;
+        if (written != size) ++*blocks; /* trailing ftruncate */
+        return 0;
+    }
     if (out < 0 || written == size) return 0;
     *skipped = true;
     return fill_gap(e, out, written, size, &sparse);
 }
+
+static int record_creation(Entry *e);
 
 static int copy_bytes(Entry *e) {
     int in = RETRY(open(e->src, O_RDONLY | O_NOFOLLOW));
@@ -343,6 +366,7 @@ static int copy_bytes(Entry *e) {
         error = EAGAIN;
     }
     bool skipped = false;
+    if (!error) error = record_creation(e);
     if (!error) error = copy_stream(e, in, out, &skipped, 0, NULL);
     if (!error && (skipped || opt.move || e->is_backup)) error = compare_bytes(in, out, e->st.st_size);
     if (!error) error = verify(NULL, in, e->original);
@@ -715,6 +739,12 @@ static int recheck(Entry *e) {
 }
 
 static int capacity(Operation *plan, int count, Entry *fallback);
+static int journal_move(Entry *root);
+
+static bool merging(const Entry *e) {
+    return e->dest.filesystem && S_ISDIR(e->st.st_mode) &&
+           (!opt.move || e->folder.filesystem != e->original.filesystem);
+}
 
 static int close_publication(Entry *e, Entry *last, int fd, int error) {
     error = finish(fd, error);
@@ -743,6 +773,10 @@ static int execute_entry(Entry *e) {
         error = snapshot(e, e->dest, parent);
         if (!error) error = capacity(NULL, 0, e);
     }
+    if (!error && opt.move) {
+        error = finish(fd, 0);
+        return error ? error : journal_move(e);
+    }
     if (!error && S_ISDIR(e->st.st_mode) && e->dest.filesystem) {
         error = finish(fd, merge(e, e->dest));
         if (!error) e->durability = DURABLE;
@@ -751,10 +785,6 @@ static int execute_entry(Entry *e) {
     Entry *last = NULL;
     if (!error) error = copy_tree(e, fd, &last);
     error = close_publication(e, last, fd, error);
-    if (!error && opt.move) {
-        error = erase(last, e, true);
-        if (!error) error = sync_publication(e, last);
-    }
     return error;
 }
 
@@ -894,7 +924,6 @@ static int prepare(Entry *e, Entry *tree, Binding **index) {
     if (!e->parent && directory) {
         if (opt.move && e->folder.filesystem == e->original.filesystem)
             return e->dest.filesystem ? 0 : check_ancestors(e);
-        if (opt.move && e->dest.filesystem) return 0;
         error = snapshot(e, e->dest, e->folder);
         if (error) return error;
     }
@@ -957,7 +986,7 @@ static int plan_backup(Entry *e, Operation *plan, int count) {
 
 static int approve(Entry *e, Operation *plan, int count) {
     opt.failed = e;
-    bool merge_dir = e->dest.filesystem && S_ISDIR(e->st.st_mode) && !opt.move;
+    bool merge_dir = merging(e);
     if (e->dest.filesystem && !merge_dir) {
         bool accept;
         int error = confirm(e->dst, &accept);
@@ -1084,7 +1113,7 @@ static int queue_space(Volume *v, Entry *e, Entry *root, Entry **links) {
 
 static int plan_space(Volume **list, Entry *e, Entry **links, bool fallback) {
     opt.failed = e;
-    bool merge_dir = !opt.move && e->dest.filesystem && S_ISDIR(e->st.st_mode);
+    bool merge_dir = merging(e);
     bool rename = opt.move && !fallback && e->folder.filesystem == e->original.filesystem;
     Path path;
     strcpy(path, e->dst);
@@ -1128,7 +1157,7 @@ static int measure_file(Volume *v, Entry *e, bool probe, uint64_t *minimum, uint
     if (fd < 0) return errno;
     uint64_t blocks = 0;
     int error = verify(NULL, fd, e->original);
-    if (!error) error = copy_stream(e, fd, -1, NULL, v->unit, &blocks);
+    if (!error) error = copy_stream(e, fd, MEASURE_BLOCKS, NULL, v->unit, &blocks);
     if (!error) error = verify(NULL, fd, e->original);
     *minimum = *estimate = bytes(blocks, v->unit);
     return finish(fd, error);
@@ -1219,6 +1248,8 @@ static const char *reason(int error) {
     default: return strerror(error);
     }
 }
+
+#include "transfer_recovery.h"
 
 static void report(const Entry *e) {
     if (e->backup && e->backup->started) {
@@ -1356,6 +1387,7 @@ done:
     free(plan);
     return error ? 1 : 0;
 usage:
+    if (move) fprintf(stderr, "usage: mv --list-pending | --resume ID | --abort ID\n");
     fprintf(stderr, "usage: %s [--dry-run] [-Rrp] [-i|-f|-n] [-b|--backup=numbered]%s [--] source ... destination\n"
                     "  --dry-run previews operations, conflicts and space without writing or prompting.\n"
                     "  -b saves replaced files as name~ or the first free name.~N~;\n"
