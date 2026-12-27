@@ -513,10 +513,12 @@ public:
             wm_.expect_launch(startup, pid, "szponter");
         };
         launcher_.on_pick_documents = [this] { pick_documents(); };
-        launcher_.on_document = [this](const DocumentLaunch::File &file, bool open_parent) {
+        launcher_.on_documents = [this](std::vector<DocumentLaunch::File> files, bool open_parent) {
             panel_.set_launcher_active(false);
-            if (logout_ != Logout::Idle) return;
-            documents_.push_back({{file}, open_parent});
+            if (logout_ != Logout::Idle || files.empty()) return;
+            // Keep one request across opener batches so partial stale results
+            // are reported once, including conflicts on earlier pages.
+            documents_.push_back({std::move(files), open_parent});
             open_next_document();
         };
         panel_.on_launch = [this](const XdgApp &app) { launch(app); };

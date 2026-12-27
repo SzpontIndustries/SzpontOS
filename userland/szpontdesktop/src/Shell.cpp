@@ -878,6 +878,40 @@ static bool load_scope(int fd, DocumentScope &scope) {
     return true;
 }
 
+// Keep the navigation cursor independent of marks, including the implicit
+// first row selected by ListBox when a page arrives.
+class LauncherWindow::ResultsList final : public ListBox {
+public:
+    explicit ResultsList(LauncherWindow &owner) : owner_(owner) {}
+
+private:
+    LauncherWindow &owner_;
+
+    void on_mouse_down(MouseEvent &event) override {
+        if (!owner_.files_ || owner_.choosing_location_ ||
+            event.button() != MouseButton::Left) return ListBox::on_mouse_down(event);
+        int index = first_visible() + event.y() / (ThemeManager::instance().control_height() + ui_px(4));
+        if (owner_.documents_ && !owner_.pending_search_ && index >= 0 &&
+            size_t(index) < owner_.documents_->results.size()) {
+            int box = ThemeManager::instance().spacing() + 2 + ui_px(28);
+            bool checkbox = owner_.documents_->results[index].kind != DocumentKind::Directory &&
+                            event.x() >= box && event.x() < box + ui_px(22);
+            if (!event.modifiers().ctrl && !checkbox)
+                return ListBox::on_mouse_down(event);
+            set_selected(index, true);
+            owner_.toggle_document(index);
+        }
+        event.accept();
+    }
+
+    void on_key_down(KeyEvent &event) override {
+        if (owner_.files_ && !owner_.choosing_location_ && event.keysym() == XK_space) {
+            owner_.toggle_document(selected());
+            event.accept();
+        } else ListBox::on_key_down(event);
+    }
+};
+
 LauncherWindow::LauncherWindow(AppCatalog apps)
     : Window({480, 520}, shell_text("Applications", "Aplikacje")), history_(std::make_shared<Button>()),
       remove_(std::make_shared<Button>()), remember_(std::make_shared<Button>()), pick_(std::make_shared<Button>()),
@@ -885,12 +919,13 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
       kind_button_(std::make_shared<Button>()), location_button_(std::make_shared<Button>()),
       clear_filters_(std::make_shared<Button>()),
       previous_page_(std::make_shared<Button>()), next_page_(std::make_shared<Button>()),
+      mark_(std::make_shared<Button>()),
       date_from_(std::make_shared<TextBox>()), date_to_(std::make_shared<TextBox>()),
       min_size_(std::make_shared<TextBox>()), max_size_(std::make_shared<TextBox>()),
       scope_(ProfileIO::read_profile<DocumentScope>(scope_profile(), DocumentScope::Both, load_scope)),
       apps_(std::move(apps)),
       actions_(std::make_shared<Button>()),
-      search_(std::make_shared<TextBox>()), list_(std::make_shared<ListBox>()) {
+      search_(std::make_shared<TextBox>()), list_(std::make_shared<ResultsList>(*this)) {
     rebuild_index();
     set_override_redirect(true);
     set_visible(false);
@@ -920,7 +955,12 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
         if (recent_ && on_history_enabled) on_history_enabled(!history_enabled_);
     });
     add_child(pick_);
-    pick_->on_click.connect([this] { if (on_pick_documents) on_pick_documents(); });
+    add_child(mark_);
+    mark_->on_click.connect([this] { toggle_document(list_->selected()); });
+    pick_->on_click.connect([this] {
+        if (!marked_.empty()) launch(list_->selected());
+        else if (on_pick_documents) on_pick_documents();
+    });
     history_->on_click.connect([this] { toggle_recent(); });
     remove_->on_click.connect([this] { remove_recent(false); });
     set_close_guard([this] { dismiss(); return false; });
@@ -1048,6 +1088,7 @@ void LauncherWindow::remove_recent(bool all) {
 }
 
 void LauncherWindow::cancel_search() {
+    marked_.clear();
     ++search_generation_;
     auto *app = Application::instance();
     if (debounce_ && app) app->cancel_timer(debounce_);
@@ -1181,13 +1222,39 @@ void LauncherWindow::finish_search() {
     // Only replace a displayed page with a usable successor. On errors keep
     // its cursor for retry; a vanished boundary range needs a fresh first page.
     if (job->failed || (documents_ && job->results.empty())) {
-        if (!job->failed && !job->partial) return filter();
+        if (!job->failed && !job->partial) {
+            // Restart the same query without discarding off-page approvals.
+            documents_.reset();
+            return find_documents(search_key(search_->text()));
+        }
         search_failed_ = true;
         update_button();
         update();
         return;
     }
     documents_ = std::move(job);
+    show_results(false);
+}
+
+static auto marked_file(std::vector<DocumentLaunch::File> &files, const DocumentSearch::Match &match) {
+    return std::find_if(files.begin(), files.end(), [&](const auto &file) {
+        return DocumentLaunch::same_object(file.version, match.version);
+    });
+}
+
+void LauncherWindow::toggle_document(int index) {
+    if (!is_visible() || !files_ || choosing_location_ || !documents_ || pending_search_ ||
+        index < 0 || size_t(index) >= documents_->results.size()) return;
+    const auto &match = documents_->results[index];
+    if (match.kind == DocumentKind::Directory) return;
+    auto existing = marked_file(marked_, match);
+    if (existing != marked_.end()) marked_.erase(existing);
+    else marked_.push_back({match.path(), match.version, match.parent});
+    show_results(true);
+    list_->set_focus();
+}
+
+void LauncherWindow::show_results(bool preserve_view) {
     std::vector<ListEntry> entries;
     int selected = 0;
     if (choosing_location_) {
@@ -1204,11 +1271,13 @@ void LauncherWindow::finish_search() {
             if (localtime_r(&match.modified, &local)) strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M", &local);
             std::string detail = stamp;
             if (!folder) detail += " · " + std::to_string(match.size) + " B";
-            entries.push_back({folder ? match.name + '/' : match.name, detail + " · " + match.directory,
+            auto title = folder ? match.name + '/' :
+                (marked_file(marked_, match) != marked_.end() ? "[x] " : "[ ] ") + match.name;
+            entries.push_back({std::move(title), detail + " · " + match.directory,
                                folder ? ":folder" : ":file"});
         }
     }
-    list_->set_entries(std::move(entries));
+    list_->set_entries(std::move(entries), preserve_view);
     if (choosing_location_) {
         list_->set_selected(selected);
         list_->set_visible(true);
@@ -1219,8 +1288,16 @@ void LauncherWindow::finish_search() {
 }
 
 void LauncherWindow::open_document(int index, bool open_parent) {
-    if (!is_visible() || !documents_ || pending_search_ ||
-        index < 0 || size_t(index) >= documents_->results.size()) return;
+    if (!is_visible() || pending_search_) return;
+    if (!open_parent && !marked_.empty()) {
+        // Send the original approvals, even for vanished hits. The opener
+        // revalidates each independently before grouping by application.
+        auto files = std::move(marked_);
+        dismiss();
+        if (on_documents) on_documents(std::move(files), false);
+        return;
+    }
+    if (!documents_ || index < 0 || size_t(index) >= documents_->results.size()) return;
     auto job = documents_;
     const auto &match = job->results[index];
     dismiss();
@@ -1228,8 +1305,10 @@ void LauncherWindow::open_document(int index, bool open_parent) {
         if (on_stale_document) on_stale_document();
         return;
     }
-    auto &launch = match.kind == DocumentSearch::Match::Kind::Directory ? on_directory : on_document;
-    if (launch) launch({match.path(), match.version, match.parent}, open_parent);
+    DocumentLaunch::File file{match.path(), match.version, match.parent};
+    if (match.kind == DocumentKind::Directory) {
+        if (on_directory) on_directory(file, open_parent);
+    } else if (on_documents) on_documents({file}, open_parent);
 }
 
 void LauncherWindow::rebuild_index() {
@@ -1356,6 +1435,12 @@ void LauncherWindow::update_button() {
     }
     previous_page_->set_visible(files_ && !choosing_location_);
     next_page_->set_visible(files_ && !choosing_location_);
+    mark_->set_visible(files_ && !choosing_location_);
+    pick_->set_enabled(marked_.empty() || !pending_search_);
+    if (!marked_.empty())
+        pick_->set_text(shell_text("Open selected: ", "Otwórz zaznaczone: ") + std::to_string(marked_.size()) + " (Enter)");
+    else if (files_) pick_->set_text(shell_text("Open document…", "Otwórz dokument…"));
+    else pick_->set_text(shell_text("Open document (Super+O)", "Otwórz dokument (Super+O)"));
     previous_page_->set_enabled(documents_ && !pending_search_ && documents_->has_previous);
     next_page_->set_enabled(documents_ && !pending_search_ && documents_->has_next);
     search_->set_enabled(!choosing_location_ && !showing);
@@ -1379,6 +1464,11 @@ void LauncherWindow::update_button() {
         return;
     }
     if (files_) {
+        const auto *hit = documents_ && !choosing_location_ && index >= 0 && size_t(index) < documents_->results.size()
+            ? &documents_->results[index] : nullptr;
+        mark_->set_enabled(hit && hit->kind != DocumentKind::Directory && !pending_search_);
+        mark_->set_text(hit && marked_file(marked_, *hit) != marked_.end()
+            ? shell_text("Unmark (F1)", "Odznacz (F1)") : shell_text("Mark (F1)", "Zaznacz (F1)"));
         previous_page_->set_text(shell_text("Previous (F2)", "Wstecz (F2)"));
         next_page_->set_text(shell_text("Next (F3)", "Dalej (F3)"));
         std::string label = scope_ == DocumentScope::Standard ? shell_text("Standard folders", "Katalogi standardowe") :
@@ -1473,7 +1563,6 @@ void LauncherWindow::launch(int index) {
 }
 
 void LauncherWindow::open(Rect area, int anchor_center_x) {
-    pick_->set_text(shell_text("Open document (Super+O)", "Otwórz dokument (Super+O)"));
     if (index_collation_ != shell_collation) set_apps(apps_);
     const char *placeholder = shell_text("Search applications", "Szukaj aplikacji");
     set_title(recent_ ? shell_text("Recent applications", "Ostatnie aplikacje") :
@@ -1555,7 +1644,10 @@ void LauncherWindow::layout_controls() {
         max_size_->set_bounds({x + field + gap, y, field, row});
         y += row + gap;
     }
-    pick_->set_bounds({pad, height() - pad - row, width() - 2 * pad, row});
+    int footer = height() - pad - row;
+    mark_->set_bounds({pad, footer, tab, row});
+    int pick_x = pad + (files_ ? tab + gap : 0);
+    pick_->set_bounds({pick_x, footer, width() - pad - pick_x, row});
     int bottom = pick_->bounds().y - gap;
     if (files_) {
         previous_page_->set_bounds({pad, bottom - row, tab, row});
@@ -1618,6 +1710,8 @@ void LauncherWindow::on_paint(Painter &painter) {
 void LauncherWindow::on_key_down(KeyEvent &event) {
     if (event.keysym() == XK_F6) toggle_files();
     else if (event.keysym() == XK_F7) toggle_recent();
+    else if (files_ && (event.keysym() == XK_F1 || (event.modifiers().ctrl && event.keysym() == XK_space)))
+        toggle_document(list_->selected());
     else if (files_ && event.keysym() == XK_F2) change_page(true);
     else if (files_ && event.keysym() == XK_F3) change_page(false);
     else if (files_ && event.keysym() == XK_F4) cycle_scope(true);
