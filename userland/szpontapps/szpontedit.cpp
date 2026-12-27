@@ -305,7 +305,7 @@ struct TabSearch final : SearchTask {
     std::vector<Row> rows;
     std::string query, replacement, error;
     unsigned long origin{};
-    bool regex{}, match_case{}, preview{}, applying{};
+    bool regex{}, match_case{}, preview{}, applying{}, bookmarks{};
     size_t count{};
 
     static std::string sample(std::string_view value) {
@@ -689,6 +689,8 @@ public:
     void add(std::optional<Buffer> fragment = {});
     void choose_source(Editor &target);
     void search_tabs(Editor &editor, bool preview);
+    void bookmarks(int direction);
+    void toggle_bookmark();
     Editor *source(unsigned long id) const;
     void invalidate_source(unsigned long id);
     const EditorPreferences &preferences() const { return preferences_; }
@@ -704,7 +706,8 @@ public:
               std::unique_ptr<Document> reviewed = {}, bool skip_position = false);
     void open_selected(const std::vector<FilePicker::OpenFile> &files, Position position = {});
     void scan();
-    void restore(bool startup = false);
+    void restore(bool startup = false, bool explicit_files = false);
+    void restore_marks(Editor &editor);
     void clear_session();
     void checkpoint(unsigned long selected = 0);
     int watch_parent(const std::string &path);
@@ -749,6 +752,9 @@ private:
     unsigned long restored_active_{}, window_active_{};
     std::vector<SessionTab> layout_;
     std::vector<std::pair<size_t, SessionTab>> skipped_views_;
+    std::deque<SessionTab> archived_marks_;
+    bool explicit_files_{}, marks_active_{};
+    void archive_marks(SessionTab view);
     size_t next_view_{};
     bool tracking_{}, restoring_{}, advance_{}, startup_{}, clearing_{};
     struct SaveItem {
@@ -813,7 +819,7 @@ public:
     Editor(EditorWindow &window, EditorTabs &tabs, unsigned long id)
         : Widget("Editor"), window_(window), tabs_(tabs), id_(id), io_(tabs.io_) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 new_, open_, pair_, versions_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, indent_, defaults_, default_wrap_, default_numbers_,
+                 new_, open_, pair_, versions_, reload_, save_, save_as_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, defaults_, default_wrap_, default_numbers_,
                  default_encoding_, default_ending_, autosave_, reset_defaults_, keep_, copy_, locate_, query_, previous_, next_,
                   case_, regex_, selection_, all_tabs_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
                  compare_, format_, utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, recent_, text_, alternate_, review_, recents_, dialog_}) add_child(item);
@@ -999,6 +1005,8 @@ public:
         save_as_->on_click.connect([this]() { save_document(true); });
         undo_->on_click.connect([this]() { if (document_->preview) page(true); else history(false); });
         redo_->on_click.connect([this]() { if (document_->preview) page(false); else history(true); });
+        mark_button_->on_click.connect([this]() { tabs_.toggle_bookmark(); });
+        marks_button_->on_click.connect([this]() { tabs_.bookmarks(0); });
         find_->on_click.connect([this]() { show_search(!query_->is_visible()); });
         wrap_->on_click.connect([this]() { toggle_wrap(); focus_editor(); });
         numbers_->on_click.connect([this]() { toggle_numbers(); focus_editor(); });
@@ -1056,9 +1064,11 @@ public:
                     return;
                 }
                 buffer_.edit(change);
+                bookmarks_.edit(change, buffer_.text);
                 if (!checkpoint_) return;
                 if (merge_undone_ && change.direction == TextArea::Direction::Commit) {
                     checkpoint_.reset();
+                    alternate_marks_ = {};
                     merge_undone_ = false;
                 } else {
                     merge_offset_ += change.direction == TextArea::Direction::Undo ? -1 : 1;
@@ -1120,9 +1130,10 @@ public:
                 // copy keeps its original on-disk identity until the first edit.
                 if (!detached) target.schedule_recovery();
                 if (item->view && !item->reviewed && !detached) {
+                    target.bookmarks_.restore(*item->view, *target.document_, target.buffer_.text);
                     target.apply_view(item->view->wrap, item->view->numbers);
                     target.text_->set_cursor(item->view->line, item->view->column);
-                }
+                } else if (!detached) tabs_.restore_marks(target);
                 tabs_.checkpoint();
                 target.status(detached ? "Recovered copy. Use Save as to choose a destination." : "Recovered unsaved document — " + target.buffer_.format());
                 if (!detached && item->op == Operation::Open && item->start_line && !jump({item->start_line, item->start_column}))
@@ -1262,8 +1273,8 @@ public:
         int pad = ui_px(12), gap = ThemeManager::instance().spacing();
         int row = ThemeManager::instance().control_height();
         int left = pad, top = pad;
-        for (auto &button : {new_, open_, recent_, pair_, versions_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, indent_, defaults_}) {
-            int w = button == recent_ || button == pair_ ? ui_px(142) :
+        for (auto &button : {new_, open_, recent_, pair_, versions_, reload_, save_, save_as_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, defaults_}) {
+            int w = button == recent_ || button == pair_ || button == mark_button_ || button == marks_button_ ? ui_px(142) :
                     button == defaults_ || button == versions_ ? ui_px(114) :
                     button == save_as_ || button == wrap_ || button == numbers_ || button == indent_ ? ui_px(90) : ui_px(62);
             if (left + w > width() - pad && left > pad) { left = pad; top += row + gap; }
@@ -1405,6 +1416,7 @@ private:
         // changes, repeated text or edits evicted from the bounded stack.
         if (!checkpoint_ || merge_offset_ != 0 || redo != merge_undone_)
             return redo ? text_->redo() : text_->undo();
+        bookmarks_.replace(buffer_.text, checkpoint_->text, alternate_marks_);
         std::swap(buffer_, *checkpoint_);
         merge_undone_ = !redo;
         swap_area();
@@ -1582,6 +1594,8 @@ private:
                     merge_offset_ = 0;
                     merge_undone_ = false;
                     buffer_ = std::move(item->versions[index].buffer);
+                    alternate_marks_ = {};
+                    bookmarks_.replace(checkpoint_->text, buffer_.text, alternate_marks_);
                     swap_area();
                     text_->set_text(buffer_.text);
                     check_disk();
@@ -1787,6 +1801,8 @@ private:
             checkpoint_ = std::make_unique<Buffer>(std::move(buffer_));
             merge_undone_ = false;
             buffer_ = std::move(job->buffer);
+            alternate_marks_ = {};
+            bookmarks_.replace(checkpoint_->text, buffer_.text, alternate_marks_);
             merge_offset_ = 0;
             swap_area();
             text_->set_text(buffer_.text);
@@ -2108,6 +2124,9 @@ private:
         remember_position();
         mark_.reset();
         checkpoint_.reset();
+        bookmarks_ = {};
+        marks_managed_ = false;
+        alternate_marks_ = {};
         merge_offset_ = 0;
         merge_undone_ = false;
         retire_session();
@@ -2373,8 +2392,16 @@ private:
             } else status(job.error, true);
             return;
         }
+        SessionTab prior;
+        if (reload && !document_->preview && document_->same_identity(job.document)) {
+            prior.path = document_->path;
+            prior.base = SessionBase::capture(*document_);
+            bookmarks_.save(prior, buffer_.text);
+        }
         install(std::move(job.document));
         const auto *view = job.reopen ? &job.reopen->view : job.view ? &*job.view : nullptr;
+        if (job.view || reload) bookmarks_.restore(view ? *view : prior, *document_, buffer_.text);
+        else tabs_.restore_marks(*this);
         if (view && !(job.view && job.reviewed)) apply_view(view->wrap, view->numbers);
         else if (!reload) apply_view(tabs_.preferences().wrap, tabs_.preferences().numbers);
         status(reload ? "Reloaded — " + buffer_.format() : buffer_.format());
@@ -2818,6 +2845,8 @@ private:
     std::shared_ptr<Button> save_as_{std::make_shared<Button>("Save as")};
     std::shared_ptr<Button> undo_{std::make_shared<Button>("Undo")};
     std::shared_ptr<Button> redo_{std::make_shared<Button>("Redo")};
+    std::shared_ptr<Button> mark_button_{std::make_shared<Button>("Mark (Ctrl+F2)")};
+    std::shared_ptr<Button> marks_button_{std::make_shared<Button>("Bookmarks…")};
     std::shared_ptr<Button> find_{std::make_shared<Button>("Find")};
     std::shared_ptr<Button> wrap_{std::make_shared<Button>("Wrap (F6)")};
     std::shared_ptr<Button> numbers_{std::make_shared<Button>("Lines (F8)")};
@@ -2848,6 +2877,8 @@ private:
     std::shared_ptr<TextArea> text_{std::make_shared<TextArea>()};
     std::shared_ptr<TextArea> alternate_{std::make_shared<TextArea>()};
     std::unique_ptr<Buffer> checkpoint_;
+    Bookmarks bookmarks_, alternate_marks_;
+    bool marks_managed_{};
     int64_t merge_offset_{0};
     bool merge_undone_{false};
     std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
@@ -2883,6 +2914,71 @@ private:
     std::optional<std::pair<unsigned long, Operation>> interactive_;
 };
 
+void EditorTabs::toggle_bookmark() {
+    if (blocked()) return;
+    auto &tab = *window_.editor;
+    if (tab.document_->preview) return tab.status("Bookmarks require an editable document.");
+    auto at = tab.text_->view_state().cursor;
+    if (!tab.bookmarks_.toggle(at)) return tab.status("Limit: 32 bookmarks per document.", true);
+    marks_active_ = tab.marks_managed_ = true;
+    auto positions = tab.bookmarks_.positions();
+    bool added = std::binary_search(positions.begin(), positions.end(), at);
+    if (results_ && results_->bookmarks) show_results(false);
+    checkpoint();
+    tab.focus_editor();
+    tab.status(std::string(added ? "Bookmark added" : "Bookmark removed") +
+               " · F2: next · Shift+F2: previous · Ctrl+Shift+F2: list");
+}
+
+void EditorTabs::bookmarks(int direction) {
+    if (blocked()) return;
+    auto &editor = *window_.editor;
+    if (searching_) return editor.status("Wait for the current search to finish.");
+    auto plan = std::make_shared<TabSearch>();
+    plan->bookmarks = true;
+    auto here = std::make_pair(active_, editor.text_->view_state().cursor);
+    size_t next = 0, previous = std::string::npos;
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        auto &tab = *tabs_[i];
+        auto positions = tab.bookmarks_.positions();
+        if (positions.empty()) continue;
+        auto g = plan->groups.size();
+        plan->groups.push_back({tab.id_, tab.generation_, tab.revision_, tab.watch_serial_, tab.document_, {}, {}, {}});
+        auto &group = plan->groups.back();
+        const auto &text = tab.buffer_.text;
+        auto name = tab.document_->path.empty() ? "Untitled " + std::to_string(tab.id_) : tab.document_->path;
+        size_t line = 1, last = 0;
+        for (auto at : positions) {
+            auto location = std::make_pair(i, at);
+            if (location < here) previous = plan->rows.size();
+            if (location <= here) next = plan->rows.size() + 1;
+            std::string title;
+            if (!direction) {
+                line += std::count(text.begin() + last, text.begin() + at, '\n');
+                last = at;
+                auto mark = Bookmark::capture(text, at);
+                mark.context.insert(mark.left, "│");
+                title = std::to_string(line) + ": " + TabSearch::sample(mark.context);
+            }
+            plan->rows.push_back({g, group.hits.size(), false, {title, name, ":file"}});
+            group.hits.push_back({uint32_t(at), uint32_t(at)});
+        }
+    }
+    if (plan->rows.empty()) return editor.status("No bookmarks. Ctrl+F2: mark the current position.");
+    results_ = std::move(plan);
+    if (direction) {
+        auto count = results_->rows.size();
+        visit_result(direction > 0 ? next % count : previous == std::string::npos ? count - 1 : previous);
+        show_results(false);
+        return;
+    }
+    show_results(true);
+    refresh_results();
+    matches_->set_selected(0);
+    matches_->set_focus();
+    editor.status("Bookmarks · F2: next · Shift+F2: previous · Ctrl+F2: toggle");
+}
+
 void EditorTabs::search_tabs(Editor &editor, bool preview) {
     if (blocked()) return;
     if (searching_) return editor.status("Wait for the current search to finish.");
@@ -2915,6 +3011,7 @@ void EditorTabs::submit_search(std::shared_ptr<TabSearch> plan) {
 }
 
 void EditorTabs::show_results(bool visible) {
+    visit_->set_text(visible && results_->bookmarks ? "Go to mark" : "Go to hit");
     matches_->set_visible(visible);
     visit_->set_visible(visible);
     dismiss_->set_visible(visible);
@@ -2974,7 +3071,7 @@ void EditorTabs::visit_result(int index) {
     const auto &doc = results_->groups[row.group];
     auto it = std::find_if(tabs_.begin(), tabs_.end(), [&](auto &tab) { return tab->id_ == doc.id; });
     if (it == tabs_.end() || (*it)->revision_ != doc.revision || (*it)->document_ != doc.base)
-        return window_.editor->status("Result out of date. Search again.", true);
+        return window_.editor->status(results_->bookmarks ? "Bookmarks changed. Ctrl+Shift+F2: refresh." : "Result out of date. Search again.", true);
     auto tab = *it;
     activate(it - tabs_.begin());
     if (blocked() || tab->revision_ != doc.revision || tab->document_ != doc.base) return;
@@ -3269,6 +3366,11 @@ bool EditorTabs::shortcut(XKeyEvent key) {
         return true;
     }
     const bool ctrl = key.state & ControlMask;
+    if (XLookupKeysym(&key, 0) == XK_F2) {
+        if (ctrl && !(key.state & ShiftMask)) toggle_bookmark();
+        else bookmarks(ctrl ? 0 : (key.state & ShiftMask) ? -1 : 1);
+        return true;
+    }
     const bool readonly = editor->document_->preview && window_.focused_widget() == editor->text_.get();
     if (!ctrl && !readonly) return false;
     auto sym = XLookupKeysym(&key, 0);
@@ -3602,18 +3704,69 @@ void EditorTabs::scan() {
     io_.submit(std::move(job));
 }
 
+void EditorTabs::archive_marks(SessionTab view) {
+    auto old = std::find_if(skipped_views_.begin(), skipped_views_.end(),
+                            [&](const auto &saved) { return saved.second.path == view.path; });
+    if (old != skipped_views_.end()) {
+        if (explicit_files_) {
+            view.active = old->second.active;
+            old->second = std::move(view);
+            return;
+        }
+        skipped_views_.erase(old);
+    }
+    if (view.bookmarks.empty()) return;
+    view.active = false;
+    view.bookmarks_only = true;
+    archived_marks_.push_back(std::move(view));
+    if (archived_marks_.size() > 64) archived_marks_.pop_front();
+}
+
+void EditorTabs::restore_marks(Editor &editor) {
+    const auto &doc = *editor.document_;
+    auto restore = [&](const SessionTab &view) {
+        editor.bookmarks_.restore(view, doc, editor.buffer_.text);
+        if (!editor.bookmarks_.positions().empty()) marks_active_ = editor.marks_managed_ = true;
+    };
+    auto it = std::find_if(archived_marks_.begin(), archived_marks_.end(),
+                           [&](const auto &view) { return view.path == doc.path; });
+    if (it != archived_marks_.end()) {
+        restore(*it);
+        if (!explicit_files_ || editor.marks_managed_) archived_marks_.erase(it);
+        return;
+    }
+    for (const auto &[index, view] : skipped_views_) {
+        if (view.path == doc.path) {
+            restore(view);
+            return;
+        }
+    }
+}
+
 void EditorTabs::checkpoint(unsigned long selected) {
     if (!tracking_ || restoring_ || committing_ || clearing_) return;
+    if (explicit_files_ && !marks_active_) return;
     if (!selected && window_.editor) selected = window_.editor->id_;
     auto job = std::make_unique<FileJob>(Operation::SaveSession, 0, 0);
     job->session = session_;
     for (auto &tab : tabs_) {
         const auto &path = tab->document_->path;
+        if (explicit_files_ && !tab->marks_managed_) continue;
         if (path.empty() || tab->document_->sync_pending) continue;
         auto &text = *tab->text_;
         job->layout.push_back({path, tab->global_line(), tab->global_column(), tab->id_ == selected,
                                text.word_wrap(), text.line_numbers(), {}, tab->document_});
         if (!tab->dirty() && !tab->document_->preview) job->layout.back().selection = text.view_state();
+        tab->bookmarks_.save(job->layout.back(), tab->buffer_.text);
+        if (explicit_files_) {
+            // A file-manager launch must not add tabs to the normal startup layout.
+            auto &view = job->layout.back();
+            auto old = std::find_if(skipped_views_.begin(), skipped_views_.end(),
+                                    [&](const auto &saved) { return saved.second.path == path; });
+            view.bookmarks_only = old == skipped_views_.end();
+            view.active = !view.bookmarks_only && old->second.active;
+            if (view.bookmarks_only && view.bookmarks.empty()) job->layout.pop_back();
+        }
     }
     // Keep offline and declined views in their original slots until a
     // successful open supersedes them or the workspace is explicitly cleared.
@@ -3626,16 +3779,22 @@ void EditorTabs::checkpoint(unsigned long selected) {
                                      [](const auto &item) { return item.active; })) copy.active = false;
         job->layout.insert(job->layout.begin() + std::min(index, job->layout.size()), std::move(copy));
     }
+    for (const auto &saved : archived_marks_) {
+        if (job->layout.size() >= session_limit) break;
+        if (std::none_of(job->layout.begin(), job->layout.end(), [&](const auto &view) { return view.path == saved.path; }))
+            job->layout.push_back(saved);
+    }
     // An untouched startup placeholder may mean the volume is offline.
     if (placeholder_ && !tabs_.empty() && job->layout.empty()) return;
     submit_profile(std::move(job));
 }
 
-void EditorTabs::restore(bool startup) {
+void EditorTabs::restore(bool startup, bool explicit_files) {
     if (restoring_ || clearing_ || committing_) return;
     if (!session_queue_.jobs.empty() && !session_queue_.jobs.front()->error.empty()) return review_profile();
     restoring_ = true;
     startup_ = startup;
+    explicit_files_ = explicit_files;
     restored_active_ = 0;
     auto job = std::make_unique<FileJob>(Operation::LoadSession, 0, 0);
     job->session = session_;
@@ -3647,6 +3806,7 @@ void EditorTabs::clear_session() {
     clearing_ = true;
     tracking_ = false;
     skipped_views_.clear();
+    archived_marks_.clear();
     auto job = std::make_unique<FileJob>(Operation::ClearSession, 0, 0);
     job->session = session_;
     submit_profile(std::move(job));
@@ -3657,7 +3817,17 @@ void EditorTabs::loaded(FileJob &job) {
     if (!tracking_) window_.editor->status(job.error, true);
     else {
         skipped_views_.clear();
-        layout_ = std::move(job.layout);
+        archived_marks_.clear();
+        layout_.clear();
+        for (auto &view : job.layout) {
+            if (view.bookmarks_only) archive_marks(std::move(view));
+            else if (explicit_files_) skipped_views_.emplace_back(skipped_views_.size(), std::move(view));
+            else layout_.push_back(std::move(view));
+        }
+        if (explicit_files_) {
+            restoring_ = false;
+            return;
+        }
         if (layout_.empty() && !startup_) window_.editor->status("No saved tabs. Remembering this window.");
     }
     next_view_ = 0;
@@ -4094,6 +4264,10 @@ void EditorTabs::closed(Editor &editor) {
         constexpr size_t limit = 16;
         if (closed_tabs_.size() == limit) closed_tabs_.pop_front();
         closed_tabs_.emplace_back(*editor.document_, *editor.text_, editor.dirty());
+        auto &view = closed_tabs_.back().view;
+        view.base = SessionBase::capture(*editor.document_);
+        editor.bookmarks_.save(view, editor.buffer_.text);
+        if (!explicit_files_ || editor.marks_managed_) archive_marks(view);
     }
     if (tabs_.size() == 1) stop_saves(true);
     else if (batch_ == Batch::Paused && saves_.front().owner == editor.id_) {
@@ -4199,6 +4373,7 @@ private:
                 }
             });
         });
+        if (selection || path) tabs->restore(false, true);
         if (selection) tabs->open_selected(*selection, position);
         else if (path) tabs->open(*path, position);
         else tabs->restore(true);

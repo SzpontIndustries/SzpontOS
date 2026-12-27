@@ -253,6 +253,32 @@ struct RecentEntry {
     bool matches(const Document &document) const;
 };
 
+struct Bookmark {
+    static constexpr size_t radius = 40;
+    size_t offset{}, left{};
+    std::string context;
+    static Bookmark capture(std::string_view text, size_t offset);
+    std::optional<size_t> locate(std::string_view text, bool exact) const;
+};
+
+struct SessionTab;
+class Bookmarks {
+public:
+    static constexpr size_t limit = 32;
+    bool toggle(size_t offset);
+    std::vector<size_t> positions() const;
+    void edit(const SzpontUI::TextArea::Change &change, std::string_view result);
+    void replace(std::string_view before, std::string_view after, Bookmarks &other);
+    void save(SessionTab &view, std::string_view text) const;
+    void restore(const SessionTab &view, const Document &doc, std::string_view text);
+private:
+    struct Anchor { size_t id, offset; };
+    using Snapshot = std::vector<Anchor>;
+    Snapshot anchors_;
+    std::deque<Snapshot> undo_, redo_;
+    size_t serial_{};
+};
+
 struct SessionTab {
     std::string path;
     size_t line{}, column{};
@@ -261,6 +287,9 @@ struct SessionTab {
     std::shared_ptr<const Document> pending{}; // Hash immutable saved bytes on the I/O thread.
     std::optional<SzpontUI::TextArea::ViewState> selection{};
     Encoding interpretation{Encoding::Utf8};
+    std::vector<Bookmark> bookmarks{};
+    unsigned long text_hash{};
+    bool bookmarks_only{};
 };
 
 struct ClosedTab {

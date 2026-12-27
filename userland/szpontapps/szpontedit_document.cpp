@@ -1722,6 +1722,15 @@ constexpr std::string_view tab_magic = "SZEDVIEW";
 struct ViewRecord { size_t length, line, column, flags; };
 struct SelectionRecord { size_t anchor, cursor, top, first_column; };
 constexpr size_t tab_header = tab_magic.size() + sizeof(ViewRecord) + sizeof(SessionBase) + sizeof(SelectionRecord);
+// Optional extensions follow the checked view. Older readers scan straight
+// through to SZEDVIEW; damage to an extension cannot invalidate its owner.
+constexpr std::string_view bookmark_magic = "SZEDMRK1";
+struct BookmarkRecord {
+    unsigned long owner, hash;
+    size_t offset, left, length;
+    char context[2 * Bookmark::radius];
+};
+constexpr size_t bookmark_size = bookmark_magic.size() + sizeof(BookmarkRecord) + sizeof(unsigned long);
 
 // VFS generation numbers restart at one. Share a nonce on the volatile
 // /tmp mount so a remount during this boot still requires confirmation.
@@ -1773,6 +1782,114 @@ DiskChange SessionBase::compare(const Document &doc) const {
         changed.tv_sec != id.st_ctim.tv_sec || changed.tv_nsec != id.st_ctim.tv_nsec ||
         (live && !same_version(version, doc.version))) return DiskChange::Contents;
     return DiskChange::Unchanged;
+}
+
+Bookmark Bookmark::capture(std::string_view text, size_t offset) {
+    size_t start = offset > radius ? offset - radius : 0;
+    size_t end = std::min(text.size(), offset + radius);
+    while (start < offset && SzpontUI::Utf8::continuation(text[start])) ++start;
+    while (end < text.size() && SzpontUI::Utf8::continuation(text[end])) --end;
+    return {offset, offset - start, std::string(text.substr(start, end - start))};
+}
+
+std::optional<size_t> Bookmark::locate(std::string_view text, bool exact) const {
+    size_t at = offset;
+    if (exact) {
+        if (at > text.size() || at < left || text.substr(at - left, context.size()) != context) return {};
+    } else {
+        if (context.empty()) return {};
+        auto start = text.find(context);
+        if (start == text.npos || text.find(context, start + 1) != text.npos) return {};
+        at = start + left;
+    }
+    if (!SzpontUI::Utf8::grapheme_boundary(text, at)) return {};
+    return at;
+}
+
+std::vector<size_t> Bookmarks::positions() const {
+    std::vector<size_t> result;
+    for (auto mark : anchors_) if (mark.offset != std::string::npos) result.push_back(mark.offset);
+    std::sort(result.begin(), result.end());
+    result.erase(std::unique(result.begin(), result.end()), result.end());
+    return result;
+}
+
+bool Bookmarks::toggle(size_t offset) {
+    auto end = std::remove_if(anchors_.begin(), anchors_.end(), [offset](auto mark) { return mark.offset == offset; });
+    if (end != anchors_.end()) anchors_.erase(end, anchors_.end());
+    else if (anchors_.size() == limit) return false;
+    else anchors_.push_back({++serial_, offset});
+    return true;
+}
+
+void Bookmarks::edit(const SzpontUI::TextArea::Change &change, std::string_view result) {
+    using Direction = SzpontUI::TextArea::Direction;
+    // Mirror TextArea's bounded history, including format-only entries. Match
+    // by ID so undo never resurrects a mark explicitly removed by the user.
+    Snapshot previous;
+    if (change.direction == Direction::Commit) redo_.clear();
+    else {
+        auto &from = change.direction == Direction::Undo ? undo_ : redo_;
+        if (!from.empty()) {
+            previous = std::move(from.back());
+            from.pop_back();
+        }
+    }
+    auto &to = change.direction == Direction::Undo ? redo_ : undo_;
+    if (to.size() == 120) to.pop_front();
+    to.push_back(anchors_);
+    if (change.metadata_only) return;
+    const size_t first = change.position, end = first + change.removed.size();
+    for (auto &[id, at] : anchors_) {
+        if (at == std::string::npos) continue;
+        auto known = std::find_if(previous.begin(), previous.end(), [id](auto a) { return a.id == id; });
+        if (known != previous.end()) at = known->offset;
+        else if (at >= end) at = at - change.removed.size() + change.inserted.size();
+        else if (at >= first) {
+            // Multi-line and batch operations can copy unchanged gaps inside
+            // a single splice. Otherwise collapse a deleted mark to its start.
+            auto context = Bookmark::capture(change.removed, at - first);
+            at = first + context.locate(change.inserted, false).value_or(0);
+        }
+        at = SzpontUI::Utf8::grapheme_ceil(result, at);
+    }
+}
+
+void Bookmarks::replace(std::string_view before, std::string_view after, Bookmarks &other) {
+    // The two TextAreas on either side of a merge have separate undo stacks.
+    Snapshot next;
+    for (auto mark : anchors_) {
+        auto it = std::find_if(other.anchors_.begin(), other.anchors_.end(), [&](auto a) { return a.id == mark.id; });
+        if (it != other.anchors_.end()) next.push_back(*it);
+        else {
+            // Keep an unmatched anchor dormant on the other side of the
+            // boundary. Undo can still recover its exact original position.
+            if (mark.offset == std::string::npos) continue;
+            auto at = Bookmark::capture(before, mark.offset).locate(after, before == after);
+            next.push_back({mark.id, at.value_or(std::string::npos)});
+        }
+    }
+    other.serial_ = serial_;
+    other.anchors_ = std::move(next);
+    std::swap(*this, other);
+}
+
+void Bookmarks::save(SessionTab &view, std::string_view text) const {
+    if (anchors_.empty()) return;
+    view.text_hash = fingerprint(text);
+    for (auto at : positions()) view.bookmarks.push_back(Bookmark::capture(text, at));
+}
+
+void Bookmarks::restore(const SessionTab &view, const Document &doc, std::string_view text) {
+    if (view.bookmarks.empty() || doc.preview || view.path != doc.path) return;
+    auto change = view.base.compare(doc);
+    if (change != DiskChange::Unchanged && change != DiskChange::Contents && change != DiskChange::Metadata) return;
+    bool exact = change == DiskChange::Unchanged && view.text_hash == fingerprint(text);
+    for (const auto &mark : view.bookmarks) {
+        auto at = mark.locate(text, exact);
+        if (at && anchors_.size() < limit && std::none_of(anchors_.begin(), anchors_.end(),
+            [&](auto a) { return a.offset == *at; })) anchors_.push_back({++serial_, *at});
+    }
 }
 
 bool SessionBase::matches_snapshot(const Document &doc) const {
@@ -1987,6 +2104,7 @@ static bool decode_session(std::string bytes, std::vector<SessionTab> &tabs) {
         ViewRecord r{};
         SessionBase base{};
         SelectionRecord selection{};
+        unsigned long sum{};
         if (legacy) {
             if (rest.size() < sizeof(r)) break;
             std::memcpy(&r, rest.data(), sizeof(r));
@@ -2001,7 +2119,6 @@ static bool decode_session(std::string bytes, std::vector<SessionTab> &tabs) {
             rest = record.substr(tab_magic.size());
             std::memcpy(&r, rest.data(), sizeof(r));
             if (r.length > 4096 || r.length > record.size() - header - sizeof(unsigned long)) continue;
-            unsigned long sum;
             std::memcpy(&sum, record.data() + header + r.length, sizeof(sum));
             if (sum != fingerprint(record.substr(0, header + r.length))) continue;
             std::memcpy(&base, rest.data() + sizeof(r), base_size);
@@ -2011,14 +2128,33 @@ static bool decode_session(std::string bytes, std::vector<SessionTab> &tabs) {
         auto path = rest.substr(0, r.length);
         rest.remove_prefix(r.length + (legacy ? 0 : sizeof(unsigned long)));
         if (r.length > 4096 || r.line == SIZE_MAX ||
-            r.column == SIZE_MAX || r.flags > (legacy || prior ? 7UL : 95UL) ||
+            r.column == SIZE_MAX || (legacy || prior ? r.flags > 7UL : (r.flags & ~128UL) > 95UL) ||
             bool(base.version.filesystem) != bool(base.parent.filesystem) || !valid_name(std::string(path))) continue;
         tabs.push_back({std::string(path), r.line, r.column, !active && bool(r.flags & 1),
                         bool(r.flags & 2), bool(r.flags & 4), base});
-        tabs.back().interpretation = interpretation_from_id(r.flags >> 5);
+        tabs.back().bookmarks_only = r.flags & 128UL;
+        tabs.back().interpretation = interpretation_from_id((r.flags & 127UL) >> 5);
         if (r.flags & 8) tabs.back().selection = SzpontUI::TextArea::ViewState{
             selection.anchor, selection.cursor, selection.top, selection.first_column, bool(r.flags & 16)};
         active |= tabs.back().active;
+        auto &tab = tabs.back();
+        for (size_t i = 0; !legacy && !prior && i < Bookmarks::limit && rest.size() >= bookmark_size &&
+             rest.substr(0, bookmark_magic.size()) == bookmark_magic; ++i) {
+            auto record = rest.substr(0, bookmark_size);
+            rest.remove_prefix(bookmark_size);
+            BookmarkRecord b;
+            unsigned long check;
+            std::memcpy(&b, record.data() + bookmark_magic.size(), sizeof(b));
+            std::memcpy(&check, record.data() + bookmark_size - sizeof(check), sizeof(check));
+            if (check != fingerprint(record.substr(0, bookmark_size - sizeof(check))) || b.owner != sum ||
+                b.offset > SzpontUI::max_text_bytes || b.length > sizeof(b.context) || b.left > b.offset ||
+                b.left > Bookmark::radius || b.left > b.length || b.length - b.left > Bookmark::radius ||
+                (!tab.bookmarks.empty() && b.hash != tab.text_hash)) continue;
+            std::string context(b.context, b.length);
+            if (!SzpontUI::Utf8::valid(context) || (b.left < b.length && SzpontUI::Utf8::continuation(context[b.left]))) continue;
+            tab.text_hash = b.hash;
+            tab.bookmarks.push_back({b.offset, b.left, std::move(context)});
+        }
     }
     return (empty && intact) || !tabs.empty();
 }
@@ -2044,7 +2180,7 @@ bool SessionStore::load(std::vector<SessionTab> &tabs) {
     std::string bytes;
     file_version_t observed{};
     bool ok = read_manifest(fd, observed, session_magic.size() + sizeof(unsigned long),
-                            session_limit * (tab_header + 4096 + sizeof(unsigned long)), bytes);
+                            session_limit * (tab_header + 4096 + sizeof(unsigned long) + Bookmarks::limit * bookmark_size), bytes);
     close(fd);
     if (!ok || !acquire() || !attached(directory_->path + "/" + name_, observed)) return false;
     if (!resolved) {
@@ -2072,6 +2208,7 @@ bool SessionStore::save(const std::vector<SessionTab> &tabs) {
         bytes += tab_magic;
         ViewRecord r{tab.path.size(), tab.line, tab.column, tab.active + 2UL * tab.wrap + 4UL * tab.numbers};
         r.flags |= interpretation_id(tab.pending ? tab.pending->baseline.encoding : tab.interpretation) << 5;
+        if (tab.bookmarks_only) r.flags |= 128UL;
         SelectionRecord selection{};
         if (tab.selection) {
             const auto &s = *tab.selection;
@@ -2084,6 +2221,17 @@ bool SessionStore::save(const std::vector<SessionTab> &tabs) {
         bytes += tab.path;
         auto sum = fingerprint(std::string_view(bytes).substr(start));
         bytes.append(reinterpret_cast<const char *>(&sum), sizeof(sum));
+        for (size_t i = 0; i < std::min(tab.bookmarks.size(), Bookmarks::limit); ++i) {
+            const auto &mark = tab.bookmarks[i];
+            BookmarkRecord b{sum, tab.text_hash, mark.offset, mark.left, mark.context.size(), {}};
+            if (b.length > sizeof(b.context)) continue;
+            std::memcpy(b.context, mark.context.data(), b.length);
+            start = bytes.size();
+            bytes += bookmark_magic;
+            bytes.append(reinterpret_cast<const char *>(&b), sizeof(b));
+            auto check = fingerprint(std::string_view(bytes).substr(start));
+            bytes.append(reinterpret_cast<const char *>(&check), sizeof(check));
+        }
     }
     if (!publish_profile(*directory_, name_, bytes, expected_, lease_, pending_)) return false;
     expected_ = pending_.published;
