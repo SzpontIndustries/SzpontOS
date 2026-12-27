@@ -21,7 +21,10 @@ using namespace SzpontDesktop::XdgCli;
 namespace {
 constexpr const char *usage =
     "Usage: xdg-open [--list | --query | --reset | --choose | --app ID] [--remember] [--] PATH|file:///PATH ...\n"
+    "       xdg-open [--list | --query | --reset | --choose | --app ID] [--remember] --files0-from=FILE\n"
     "       xdg-open [--choose | --app ID] [--remember] +LINE[:COLUMN] [--] PATH|file:///PATH\n"
+    "  --files0-from=FILE     Read NUL-terminated literal paths from FILE (- for stdin)\n"
+    "                         At most 4096 paths and 512 KiB including NULs\n"
     "  --line N [--column N]  Same as +LINE[:COLUMN] for one file in SzpontEdit or system nano (UTF-8)\n"
     "                         Lines and character columns start at 1; column defaults to 1\n"
     "  --list       List compatible applications per MIME type (* = default)\n"
@@ -58,7 +61,8 @@ struct Options {
     Position position;
     bool remember{};
     std::string id;
-    std::vector<const char *> operands;
+    const char *files0_from{};
+    std::vector<std::string> operands;
     std::vector<DocumentLaunch::File> approved;
     bool folder{};
 
@@ -80,6 +84,7 @@ struct Options {
             operands.assign(argv + first, argv + argc);
             return true;
         }
+        constexpr std::string_view files_prefix = "--files0-from=";
         bool options = true;
         for (int i = 1; i < argc; ++i) {
             std::string_view arg(argv[i]);
@@ -87,6 +92,14 @@ struct Options {
                 if (!position.parse(arg)) return invalid_position();
             } else if (!options || arg.empty() || arg.front() != '-') operands.push_back(argv[i]);
             else if (arg == "--") options = false;
+            else if (arg == "--files0-from" || arg.substr(0, files_prefix.size()) == files_prefix) {
+                if (files0_from) return false;
+                if (arg == "--files0-from") {
+                    if (++i == argc) return false;
+                    files0_from = argv[i];
+                } else files0_from = argv[i] + files_prefix.size();
+                if (!*files0_from) return false;
+            }
             else if (arg == "--line" || arg == "--column") {
                 auto &value = arg == "--line" ? position.line : position.column;
                 if (++i == argc || !Position::number(argv[i], value)) return invalid_position();
@@ -112,7 +125,59 @@ struct Options {
                 return false;
             }
         }
-        return !operands.empty() && (!remember || mode == Mode::Choose || mode == Mode::App);
+        if (files0_from && !operands.empty()) {
+            fputs("xdg-open: --files0-from cannot be combined with path arguments\n", stderr);
+            return false;
+        }
+        return (files0_from || !operands.empty()) && (!remember || mode == Mode::Choose || mode == Mode::App);
+    }
+
+    bool read_paths(int fd) {
+        constexpr size_t max_paths = 4096, max_bytes = 512 * 1024;
+        size_t total = 0;
+        char buffer[8192];
+        std::string path;
+        auto fail = [&](const char *reason) {
+            fprintf(stderr, "xdg-open: --files0-from=%s: record %zu: %s\n", files0_from, operands.size() + 1, reason);
+            return false;
+        };
+        for (;;) {
+            ssize_t n = read(fd, buffer, sizeof(buffer));
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) return fail(strerror(errno));
+            if (!n) return path.empty() || fail("missing final NUL");
+            for (ssize_t i = 0; i < n; ++i) {
+                if (++total > max_bytes) return fail("input exceeds 512 KiB");
+                if (operands.size() == max_paths) return fail("more than 4096 paths");
+                if (buffer[i]) {
+                    if (path.size() == PATH_MAX - 1) return fail("path too long");
+                    path += buffer[i];
+                    continue;
+                }
+                if (path.empty()) return fail("empty path");
+                // Keep a colon in the first component out of prepare()'s URI decoder.
+                if (path.find(':') < path.find('/')) path.insert(0, "./");
+                operands.push_back(std::move(path));
+                path.clear();
+            }
+        }
+    }
+
+    bool load_paths() {
+        if (!strcmp(files0_from, "-")) return read_paths(STDIN_FILENO);
+        int fd;
+        do fd = open(files0_from, O_RDONLY | O_CLOEXEC | O_NOCTTY);
+        while (fd < 0 && errno == EINTR);
+        if (fd < 0) {
+            fprintf(stderr, "xdg-open: %s: %s\n", files0_from, strerror(errno));
+            return false;
+        }
+        bool ok = read_paths(fd);
+        if (close(fd) < 0 && ok) {
+            fprintf(stderr, "xdg-open: %s: %s\n", files0_from, strerror(errno));
+            return false;
+        }
+        return ok;
     }
 
     static bool invalid_position() {
@@ -282,14 +347,19 @@ int main(int argc, char **argv) {
         fputs(usage, stderr);
         return Usage;
     }
+    if (options.files0_from) {
+        if (!options.load_paths()) return DocumentError;
+        if (options.operands.empty()) return 0;
+    }
     const auto mode = options.mode;
     const bool persist = options.remember || mode == Mode::Reset;
     std::vector<OpenDocument> documents;
+    documents.reserve(options.operands.size());
     std::map<std::string, Handler> handlers;
     std::vector<std::string> types;
     for (size_t i = 0; i < options.operands.size(); ++i) {
         auto &doc = documents.emplace_back(options.position);
-        const bool ready = options.approved.empty() ? doc.prepare(options.operands[i]) :
+        const bool ready = options.approved.empty() ? doc.prepare(options.operands[i].c_str()) :
                            doc.prepare_approved(options.approved[i], options.folder);
         if (!ready) return doc.invalid();
         if (doc.position.line && doc.mime != "text/plain" && XdgRegistry::document_parent(doc.mime) != "text/plain") {
@@ -397,7 +467,8 @@ int main(int argc, char **argv) {
             int error = batch.validate(start, count, mode, &files);
             // The first group's re-probe and any E2BIG retries may take time.
             // Recheck the whole approval before committing to the first exec.
-            if (!error && !launched && !options.approved.empty()) error = current_selection(batches);
+            if (!error && !launched && (options.files0_from || !options.approved.empty()))
+                error = current_selection(batches);
             if (!error) {
                 if (app.launch_documents(files, terminal, {}, XdgApp::LaunchMode::Detached) >= 0) {
                     start += count;
