@@ -41,6 +41,7 @@ public:
     void zoom(int delta);
     void reset_zoom();
     void copy_selection();
+    void export_text(TerminalSession::ExportRange range);
     void paste_clipboard();
     void cancel_paste();
     void clear_active();
@@ -76,6 +77,15 @@ private:
     Palette profile_palette() const;
     void sync_profile_defaults();
     void publish_selection(SzpontUI::X11Backend::Channel channel);
+    struct ExportJob;
+    void prepare_export(std::shared_ptr<ExportJob> job, const std::string &path);
+    void start_export(std::shared_ptr<ExportJob> job);
+    void confirm_export();
+    void export_notice(std::string message);
+    std::shared_ptr<SzpontUI::FilePicker> export_picker_;
+    std::shared_ptr<SzpontUI::DialogPanel> replace_dialog_;
+    std::shared_ptr<ExportJob> exporting_;
+    SzpontUI::TimerId export_timer_{};
     void request_paste(SzpontUI::X11Backend::Channel channel);
     void confirm_paste();
     void paint_paste(SzpontUI::Painter &painter);
@@ -94,6 +104,8 @@ private:
         bool requesting_paste{};
         bool search_pending{};
         std::string displayed_title;
+        std::string export_message;
+        SzpontUI::TimerId notice_timer{};
         std::vector<SearchMatch> matches;
         int active_match{-1};
         int mouse_buttons{};

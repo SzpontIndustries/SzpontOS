@@ -139,6 +139,9 @@ public:
     const std::vector<Cell> &visible_row(int screen_row) const;
 
     std::string extract_text(TermCoord a, TermCoord b) const;
+    enum class ExportRange { Selection, History };
+    // Capture on the PTY dispatch thread. Never return a truncated document.
+    std::optional<std::string> export_snapshot(ExportRange range) const;
     std::pair<TermCoord, TermCoord> word_bounds_at(int abs_line, int col) const;
     std::vector<SearchMatch> search(std::string_view query) const;
 
@@ -153,6 +156,7 @@ public:
 
 private:
     friend class TerminalWidget;
+    std::optional<std::string> extract_range(TermCoord a, TermCoord b, size_t limit) const;
     bool validate_paste(std::string_view text);
     pid_t foreground_group() const;
     // A reset (including spawn) or a mode round trip invalidates a review

@@ -1,6 +1,7 @@
 #include <SzpontTerminal/TerminalSession.hpp>
 #include <SzpontSession/session_settings.h>
 #include <SzpontUI/Core/Utf8.hpp>
+#include <SzpontUI/Core/TextLimits.hpp>
 #include <SzpontUI/App/Application.hpp>
 #include <wctype.h>
 #include <wchar.h>
@@ -1671,6 +1672,27 @@ void TerminalSession::put_byte(uint8_t byte) {
 }
 
 std::string TerminalSession::extract_text(TermCoord a, TermCoord b) const {
+    return *extract_range(a, b, SIZE_MAX);
+}
+
+std::optional<std::string> TerminalSession::export_snapshot(ExportRange range) const {
+    if (range == ExportRange::Selection) {
+        const auto &sel = screen_.selection;
+        if (!sel.active) return std::string{};
+        return extract_range(sel.anchor, sel.end, SzpontUI::max_text_bytes);
+    }
+    // Keep real line breaks up to the cursor but omit unused grid rows.
+    // line_at and scrollback_count both address only the active screen.
+    int last = total_lines() - 1;
+    while (last > scrollback_count() + screen_.cursor.y) {
+        const auto &cells = line_at(last).cells;
+        if (std::any_of(cells.begin(), cells.end(), [](const Cell &c) { return c.printed; })) break;
+        --last;
+    }
+    return extract_range({0, 0}, {last, cols_ - 1}, SzpontUI::max_text_bytes);
+}
+
+std::optional<std::string> TerminalSession::extract_range(TermCoord a, TermCoord b, size_t limit) const {
     if (b < a) std::swap(a, b);
     std::string out;
     for (int line = a.line; line <= b.line; ++line) {
@@ -1684,9 +1706,14 @@ std::string TerminalSession::extract_text(TermCoord a, TermCoord b) const {
         if (source.wrapped && source.padded) c1 = std::min(c1, cols_ - 2);
         if (!source.wrapped || line == b.line)
             while (c1 >= c0 && !(*row)[c1].printed) --c1;
-        for (int c = c0; c <= c1; ++c) out += (*row)[c].utf8();
-        if (source.wrapped) continue;
-        if (line < b.line) out += '\n';
+        for (int c = c0; c <= c1; ++c) {
+            const auto &cell = (*row)[c];
+            if (!cell.width) continue;
+            if (!cell.marks && cell.codepoint < 128) out += static_cast<char>(cell.codepoint);
+            else out += cell.utf8();
+        }
+        if (!source.wrapped && line < b.line) out += '\n';
+        if (out.size() > limit) return std::nullopt;
     }
     return out;
 }

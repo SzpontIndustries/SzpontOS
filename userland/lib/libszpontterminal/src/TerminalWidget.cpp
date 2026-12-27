@@ -5,10 +5,16 @@
 #include <SzpontUI/Font/TextShaper.hpp>
 #include <X11/keysym.h>
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
+#include <unistd.h>
 #include <utility>
 
 namespace SzpontTerminal {
@@ -84,6 +90,93 @@ std::string special_key(uint32_t sym, int modifier, const TerminalSession &sessi
 
 } // namespace
 
+struct TerminalWidget::ExportJob {
+    std::weak_ptr<TerminalSession> session;
+    std::string text, path, folder;
+    file_version_t parent{}, target{};
+    pthread_t thread{};
+    std::atomic<bool> done{};
+    bool running{}, published{};
+    int error{};
+
+    ~ExportJob() { if (running) pthread_join(thread, nullptr); }
+
+    bool same_folder(const file_version_t &id) const {
+        return parent.filesystem == id.filesystem && parent.inode == id.inode && parent.generation == id.generation;
+    }
+
+    int stage(int fd, file_version_t &version) const {
+        for (size_t pos = 0; pos < text.size();) {
+            ssize_t n = write(fd, text.data() + pos, std::min<size_t>(65536, text.size() - pos));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return n ? errno : EIO;
+            pos += n;
+        }
+        struct stat st{};
+        if (fversion(fd, &version) || fsync(fd) || fstat(fd, &st)) return errno;
+        if (st.st_nlink != 1 || st.st_size != static_cast<off_t>(text.size())) return EAGAIN;
+        char buffer[8192];
+        for (size_t pos = 0; pos < text.size();) {
+            ssize_t n = pread(fd, buffer, std::min(sizeof(buffer), text.size() - pos), pos);
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) return errno;
+            if (!n || std::memcmp(buffer, text.data() + pos, n)) return EIO;
+            pos += n;
+        }
+        return 0;
+    }
+
+    int save() {
+        std::string temp = folder + (folder == "/" ? "" : "/") + ".szponterm-XXXXXXXXXXXX";
+        if (temp.size() >= 256 || path.size() >= 256) return ENAMETOOLONG;
+        int directory = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (directory < 0) return errno;
+        struct DirectoryGuard {
+            int fd;
+            ~DirectoryGuard() { close(fd); }
+        } guard{directory};
+        file_version_t current{};
+        if (fversion(directory, &current) || !same_folder(current)) return EAGAIN;
+        int out = -1;
+        for (int attempt = 0; attempt < 16; ++attempt) {
+            unsigned char random[12];
+            if (getentropy(random, sizeof(random))) return errno;
+            for (size_t i = 0; i < sizeof(random); ++i)
+                temp[temp.size() - sizeof(random) + i] = "0123456789abcdef"[random[i] & 15];
+            if (temp == path) continue;
+            out = openat(directory, temp.c_str() + temp.rfind('/') + 1,
+                         O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_RDWR, 0600);
+            if (out >= 0) break;
+            if (errno != EEXIST) return errno;
+        }
+        if (out < 0) return EEXIST;
+        file_version_t staged{};
+        int result = stage(out, staged);
+        if (result && !staged.filesystem) fversion(out, &staged);
+        if (close(out) && !result) result = errno;
+
+        // Retry unrelated tree changes, never refresh the approved destination.
+        auto commit = [&](bool remove) {
+            for (int attempt = 0; attempt < 4; ++attempt) {
+                auto epoch = szpont_tree_epoch();
+                if (fversion(directory, &current) || !same_folder(current)) return EAGAIN;
+                if (!szpont_publish_sibling(temp.c_str(), remove ? nullptr : path.c_str(), &staged,
+                        !remove && target.filesystem ? &target : nullptr, &current, epoch)) return 0;
+                int cause = errno;
+                if (cause != EAGAIN || epoch == szpont_tree_epoch()) return cause;
+            }
+            return EAGAIN;
+        };
+        if (!result) result = commit(false);
+        if (result) {
+            if (staged.filesystem) commit(true);
+            return result;
+        }
+        published = true;
+        return fsync(directory) ? errno : 0;
+    }
+};
+
 TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode) {
     set_focusable(mode == Mode::Interactive);
     set_wants_tab(mode == Mode::Interactive);
@@ -107,6 +200,11 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
 
     auto &tm = ThemeManager::instance();
     if (mode_ == Mode::Interactive) {
+        add_menu_action("Export selection…  Ctrl+Shift+S", [this] { export_text(TerminalSession::ExportRange::Selection); });
+        add_menu_action("Export history…  Ctrl+Shift+H", [this] { export_text(TerminalSession::ExportRange::History); });
+        replace_dialog_ = std::make_shared<DialogPanel>();
+        add_child(replace_dialog_);
+        replace_dialog_->on_dismissed.connect([this] { if (is_visible()) restore_input_focus(); });
         auto &profiles = TerminalProfiles::instance();
         profile_ = profiles.current();
         term_conn_ = profiles.changed.connect([this] { apply_profile(TerminalProfiles::instance().current()); });
@@ -117,6 +215,7 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
 }
 
 TerminalWidget::~TerminalWidget() {
+    if (export_timer_ && Application::instance()) Application::instance()->cancel_timer(export_timer_);
     ThemeManager::instance().changed.disconnect(theme_conn_);
     if (term_conn_) TerminalProfiles::instance().changed.disconnect(term_conn_);
     stop_events();
@@ -321,6 +420,10 @@ void TerminalWidget::arrange(Rect bounds) {
         state_.review->next = 0;
     }
     Widget::arrange(bounds);
+    if (replace_dialog_) {
+        if (!is_visible() && replace_dialog_->is_visible()) replace_dialog_->dismiss();
+        replace_dialog_->arrange({0, 0, width(), height()});
+    }
     update_layout_metrics();
 }
 
@@ -529,6 +632,106 @@ void TerminalWidget::publish_selection(X11Backend::Channel channel) {
         bool copied = X11Backend::instance().copy_text(window()->backend_handle(), text, channel);
         if (channel == X11Backend::Channel::Clipboard) show_toast(copied ? "Copied" : "Copy failed");
     }
+}
+
+void TerminalWidget::export_notice(std::string message) {
+    if (state_.notice_timer) Application::instance()->cancel_timer(state_.notice_timer);
+    state_.notice_timer = 0;
+    state_.export_message = std::move(message);
+    update();
+}
+
+void TerminalWidget::export_text(TerminalSession::ExportRange range) try {
+    if (!window() || mode_ != Mode::Interactive || closing() || state_.review) return;
+    if (exporting_ || replace_dialog_->is_visible() || (export_picker_ && export_picker_->is_visible()))
+        return export_notice("Export already in progress");
+    menu_open_ = false;
+    if (state_.session->frame_) return export_notice("Screen updating; retry export");
+    auto text = state_.session->export_snapshot(range);
+    if (!text) return export_notice("Export exceeds SzpontEdit's 2 MiB limit; select less text");
+    if (text->empty()) return export_notice("No text to export");
+    auto job = std::make_shared<ExportJob>();
+    job->session = state_.session;
+    job->text = std::move(*text);
+    bool selection = range == TerminalSession::ExportRange::Selection;
+    export_picker_ = std::make_shared<FilePicker>(selection ? "Export selection" : "Export history", true,
+        selection ? "selection.txt" : "history.txt", window(), std::vector<FilePicker::Filter>{{"Text", {".txt"}}});
+    export_picker_->on_path.connect([weak = weak_from_this(), job](const std::string &path) {
+        auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
+        if (self && !self->closing() && self->state_.session == job->session.lock()) self->prepare_export(job, path);
+    });
+    // FilePicker emits on_path just after on_close. Release cancelled snapshots
+    // only after that dispatch has finished.
+    export_picker_->on_close.connect([weak = weak_from_this()] {
+        Application::instance()->set_timeout(0, [weak] {
+            auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
+            if (self && self->export_picker_ && !self->export_picker_->is_visible()) self->export_picker_.reset();
+        });
+    });
+    export_picker_->show();
+} catch (const std::bad_alloc &) {
+    export_notice("Not enough memory for export");
+}
+
+void TerminalWidget::prepare_export(std::shared_ptr<ExportJob> job, const std::string &path) try {
+    job->path = path;
+    auto slash = path.rfind('/');
+    job->folder = slash == std::string::npos ? "." : path.substr(0, slash ? slash : 1);
+    if (szpont_lversion(job->folder.c_str(), &job->parent) || !job->parent.filesystem)
+        return export_notice("Cannot verify export folder");
+    struct stat st{};
+    if (lstat(path.c_str(), &st)) {
+        if (errno != ENOENT) return export_notice("Cannot inspect export destination");
+        return start_export(std::move(job));
+    }
+    if (!S_ISREG(st.st_mode)) return export_notice("Choose a regular file, not a link or device");
+    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    bool valid = fd >= 0 && !fversion(fd, &job->target) && job->target.filesystem && !fstat(fd, &st) &&
+                 S_ISREG(st.st_mode) && st.st_nlink == 1 && !access(path.c_str(), W_OK);
+    if (fd >= 0) close(fd);
+    if (!valid) return export_notice("Choose a writable document without hard links");
+    exporting_ = std::move(job);
+    confirm_export();
+} catch (const std::bad_alloc &) {
+    export_notice("Not enough memory for export");
+}
+
+void TerminalWidget::confirm_export() {
+    if (!exporting_ || exporting_->running || !is_visible() || !window()) return;
+    auto job = std::move(exporting_);
+    if (closing() || job->session.lock() != state_.session) return;
+    cancel_paste();
+    replace_dialog_->present("Replace existing document?", job->path + "\nPrevious contents will be replaced.",
+        "Replace", [this, job] {
+            if (!closing() && job->session.lock() == state_.session) start_export(job);
+        });
+}
+
+void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
+    int rc = pthread_create(&job->thread, nullptr, [](void *data) -> void * {
+        auto &job = *static_cast<ExportJob *>(data);
+        try { job.error = job.save(); }
+        catch (const std::bad_alloc &) { job.error = ENOMEM; }
+        job.done.store(true);
+        return nullptr;
+    }, job.get());
+    if (rc) return export_notice("Cannot start export worker");
+    job->running = true;
+    exporting_ = std::move(job);
+    export_timer_ = Application::instance()->set_interval(80, [weak = weak_from_this()] {
+        auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
+        if (!self || !self->exporting_ || !self->exporting_->done.load()) return;
+        Application::instance()->cancel_timer(self->export_timer_);
+        self->export_timer_ = 0;
+        auto job = std::move(self->exporting_);
+        if (self->state_.session != job->session.lock()) return;
+        if (!job->error) self->export_notice("Exported UTF-8: " + job->path);
+        else if (job->published) self->export_notice("File saved, but folder sync failed");
+        else if (job->error == EAGAIN || job->error == EEXIST || job->error == ENOENT)
+            self->export_notice("Export conflict: destination changed; retry");
+        else if (job->error == ENOSPC) self->export_notice("Export failed: no space left");
+        else self->export_notice(std::string("Export failed: ") + std::strerror(job->error));
+    });
 }
 
 void TerminalWidget::paste_clipboard() {
@@ -767,6 +970,24 @@ void TerminalWidget::on_paint(Painter &painter) {
     paint_terminal(painter, pal);
     paint_scrollbar(painter, pal);
     if (profile_.status_bar) paint_status_bar(painter, pal);
+    if (!state_.export_message.empty()) {
+        const auto &theme = current_theme();
+        Rect bar{0, height() - ui_px(28), width(), ui_px(28)};
+        painter.fill_rect(bar, theme.surface());
+        painter.draw_text(bar, state_.export_message, theme.caption_font(), theme.text_primary(),
+                          TextAlignment::Center, VerticalAlignment::Center);
+        // Start the notice lifetime only when its own tab is painted.
+        if (!state_.notice_timer) {
+            state_.notice_timer = Application::instance()->set_timeout(5000, [weak = weak_from_this(), session = std::weak_ptr(state_.session)] {
+                auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
+                if (!self || self->state_.session != session.lock()) return;
+                self->state_.notice_timer = 0;
+                if (!self->is_visible()) return;
+                self->state_.export_message.clear();
+                self->update();
+            });
+        }
+    }
     if (menu_open_) paint_context_menu(painter, pal);
 }
 
@@ -1025,7 +1246,7 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
     }
 
     if (event.button() == MouseButton::Right) {
-        int mw = ui_px(124);
+        int mw = std::min(width(), ui_px(252));
         int mh = static_cast<int>(menu_items_.size()) * ui_px(28) + ui_px(8);
         int mx = std::min(event.x(), std::max(0, width() - mw - ui_px(4)));
         int my = std::min(event.y(), std::max(0, height() - mh - ui_px(4)));
@@ -1157,6 +1378,7 @@ void TerminalWidget::on_mouse_wheel(MouseEvent &event) {
 
 void TerminalWidget::on_key_down(KeyEvent &event) {
     if (mode_ == Mode::Preview || !window()) return;
+    if (replace_dialog_->is_visible()) { event.accept(); return; }
     reset_blink();
     const uint32_t sym = event.keysym();
     const bool ctrl = event.modifiers().ctrl;
@@ -1188,6 +1410,12 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     }
     // Terminal UI shortcuts
     if (ctrl && shift) {
+        if (!alt && (sym == XK_S || sym == XK_s || sym == XK_H || sym == XK_h)) {
+            event.accept();
+            export_text(sym == XK_S || sym == XK_s ? TerminalSession::ExportRange::Selection
+                                                    : TerminalSession::ExportRange::History);
+            return;
+        }
         if (finished() && (sym == XK_R || sym == XK_r)) { restart(); event.accept(); return; }
         if (sym == XK_C || sym == XK_c) { copy_selection(); event.accept(); return; }
         if (sym == XK_V || sym == XK_v) { paste_clipboard(); event.accept(); return; }
@@ -1252,6 +1480,8 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
 }
 
 void TerminalWidget::restore_input_focus() {
+    confirm_export();
+    if (replace_dialog_ && replace_dialog_->is_visible()) return;
     if (search_open_ && !is_focused()) search_box_->set_focus();
     else set_focus();
 }
