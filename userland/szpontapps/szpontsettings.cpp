@@ -1053,8 +1053,8 @@ public:
         pthread_mutex_unlock(&mutex_);
     }
 
-    // Called by the save worker, never by the event loop. Session publication
-    // can change process-wide environment strings used by an in-flight scan.
+    // Session publication can change process-wide environment strings used
+    // by an in-flight scan. Draft writers also drain before slot retirement.
     void wait_idle() {
         pthread_mutex_lock(&mutex_);
         while (running_ || pending_.id) pthread_cond_wait(&wake_, &mutex_);
@@ -1605,7 +1605,12 @@ public:
         });
         refresh_backup();
         draft_ready_ = true;
-        if (!draft_store_.open(interrupted_)) set_status(tr("Draft unreadable or unavailable."), true);
+        if (!draft_store_.open(interrupted_) || draft_store_.damaged_slot())
+            set_status(tr("Draft unreadable or unavailable."), true);
+        if (draft_worker_.fd() >= 0) Application::instance()->watch_fd(draft_worker_.fd(), [this] {
+            auto result = draft_worker_.take();
+            if (result.id && result.id == draft_revision_ && !result.ok) draft_failed();
+        });
         select_tab(recovering() ? review_tab_ : backup_log_.filesystem ? presets_tab_ : 0);
         if (recovery) set_status(tr(recovery), true);
         // The desktop requests logout via the same WM_DELETE_WINDOW as close.
@@ -1618,15 +1623,14 @@ public:
             }
             if (saving_ || pending_mode_ || mode_dialog_->is_visible()) return false;
             if (discard_ || !has_changes()) {
-                if (!recovering() && draft_saved_ && !draft_store_.save({})) {
+                drain_draft();
+                if (!recovering() && draft_ready_ && draft_store_.pending() && !draft_store_.save({})) {
                     discard_ = false;
                     mode_dialog_->present(tr("Cannot update recovery draft."), tr("The draft may reappear next time."),
-                        tr("Close anyway"), [this] { draft_saved_ = false; discard_ = true; window_.close(); });
+                        tr("Close anyway"), [this] { draft_ready_ = false; discard_ = true; window_.close(); });
                     return false;
                 }
                 draft_ready_ = false;
-                if (draft_timer_) Application::instance()->cancel_timer(draft_timer_);
-                draft_timer_ = 0;
                 if (picker_ && picker_->is_visible()) picker_->close();
                 shutdown_catalog();
                 wall_preview_->shutdown();
@@ -1642,6 +1646,7 @@ public:
     }
 
     ~SettingsCenter() override {
+        if (draft_worker_.fd() >= 0 && Application::instance()) Application::instance()->unwatch_fd(draft_worker_.fd());
         if (draft_timer_ && Application::instance()) Application::instance()->cancel_timer(draft_timer_);
         shutdown_catalog();
         if (dir_worker_.fd() >= 0 && Application::instance()) Application::instance()->unwatch_fd(dir_worker_.fd());
@@ -2195,7 +2200,9 @@ private:
         std::vector<ListEntry> entries;
         int selected = -1;
         for (auto &m : modes_) {
-            if (mode_key_.empty() ? (m.current && selected < 0) : m.key == mode_key_) selected = entries.size();
+            if (mode_key_.empty() ? (m.current && selected < 0) :
+                (m.key == mode_key_ && (!imported_screen_ || m.monitor_id == imported_screen_->target.monitor_id)))
+                selected = entries.size();
             auto label = mode_label(m);
             if (m.current) label += tr("   (current)");
             entries.push_back({label, {}, {}});
@@ -2334,8 +2341,13 @@ private:
         backend.on_display_reply = [this](unsigned serial, DisplayReply result) { display_reply(serial, result); };
         mode_list_->on_selected.connect([this](int i) {
             if (saving_ || pending_mode_ || i < 0 || size_t(i) >= modes_.size()) return;
-            imported_screen_.reset();
-            mode_key_ = modes_[i].current ? std::string{} : modes_[i].key;
+            auto selection = screen_selection(modes_[i]);
+            if (!modes_[i].current && !selection) {
+                refresh_modes();
+                return set_status(tr("Cannot save display profile."), true);
+            }
+            imported_screen_ = std::move(selection);
+            mode_key_ = imported_screen_ ? imported_screen_->target.key : std::string{};
             mode_apply_->set_enabled(!mode_key_.empty());
             mark_dirty(false);
         });
@@ -2697,7 +2709,29 @@ private:
     }
 
     using CatalogView = SettingsCatalog::View;
-    using CatalogWorker = LatestWorker<SettingsCatalog::Request>;
+    struct CatalogRequest : SettingsCatalog::Request {
+        std::vector<std::string> compare_defaults;
+        struct Result : SettingsCatalog::Request::Result {
+            XdgRegistry::Choices effective;
+        };
+        Result run() {
+            Result result{SettingsCatalog::Request::run(), {}};
+            // An absent local key can still mask a changed inherited handler.
+            // Resolve it against the same per-type version used for Apply.
+            for (const auto &mime : compare_defaults) {
+                if (result.error) break;
+                auto it = result.data.versions.find(mime);
+                std::string stored;
+                if (it == result.data.versions.end() || !it->second.stored_default(stored) || !stored.empty()) continue;
+                XdgRegistry::Version current;
+                auto app = XdgRegistry::read_only_default(mime, current, result.error);
+                if (!result.error && !current.same_association(it->second)) result.error = EAGAIN;
+                if (!result.error) result.effective[mime] = app.id;
+            }
+            return result;
+        }
+    };
+    using CatalogWorker = LatestWorker<CatalogRequest>;
     std::unique_ptr<CatalogWorker> catalog_worker_;
     uint64_t catalog_generation_{};
     CatalogView catalog_view_{};
@@ -2705,6 +2739,7 @@ private:
     bool startup_valid_{};
     std::string catalog_error_, catalog_environment_, displayed_mime_;
     XdgRegistry::Versions app_versions_;
+    XdgRegistry::Choices inherited_base_, interrupted_defaults_;
     std::vector<SzpontDesktop::XdgApp> handlers_;
 
     void invalidate_catalog() {
@@ -2783,8 +2818,12 @@ private:
         }
         catalog_pending_ = true;
         catalog_discard_ = discard;
-        SettingsCatalog::Request request{++catalog_generation_, generation_, view, mime, account, discard, false, {}, desktop_path_};
+        CatalogRequest request{{++catalog_generation_, generation_, view, mime, account, discard, false, {}, desktop_path_}, {}};
         if (view == CatalogView::Apps) {
+            if (recovering()) for (const auto &type : XdgRegistry::document_types()) {
+                auto it = interrupted_.find("mime:" + type);
+                if (it != interrupted_.end()) request.compare_defaults.push_back(type);
+            }
             request.overview = overview || discard || app_versions_.empty();
             if (discard) {
                 for (int i : mime_types_->selected_indices())
@@ -2800,20 +2839,23 @@ private:
         catalog_pending_ = catalog_discard_ = false;
         if (recovering()) {
             bool ok = !result.error && result.account == SettingsCatalog::environment();
+            if (!ok) {
+                catalog_failed(result.error ? result.error : EAGAIN);
+                return;
+            }
             if (result.view == CatalogView::Apps) {
                 draft_apps_read_ = true;
-                if (ok) {
-                    emulator_ready_ = result.data.emulator_readable;
-                    emulator_base_ = std::move(result.data.emulator);
-                    app_versions_ = std::move(result.data.versions);
-                    for (auto &issue : result.data.issues) issues_[issue.mime] = std::move(issue);
-                }
+                emulator_ready_ = result.data.emulator_readable;
+                emulator_base_ = std::move(result.data.emulator);
+                emulators_ = std::move(result.data.emulators);
+                inherited_emulator_ = std::move(result.data.inherited);
+                interrupted_defaults_ = std::move(result.effective);
+                app_versions_ = std::move(result.data.versions);
+                for (auto &issue : result.data.issues) issues_[issue.mime] = std::move(issue);
             } else {
                 draft_startup_read_ = true;
-                if (ok) {
-                    startup_valid_ = true;
-                    show_startup_list(&result.data.startup);
-                }
+                startup_valid_ = true;
+                show_startup_list(&result.data.startup);
             }
             return select_tab(review_tab_);
         }
@@ -3084,6 +3126,7 @@ private:
     }
 
     void discard_app(const std::string &mime) {
+        inherited_base_.erase(mime);
         repairs_.erase(mime);
         app_drafts_.erase(mime);
         app_base_.erase(mime);
@@ -3096,8 +3139,13 @@ private:
         if (!issues_.count(mime) && app_versions_.at(mime).stored_default(stored) &&
             stored == (id.empty() ? id : id + ".desktop")) return discard_app(mime);
         // Only an explicit conflict decision may rebase an existing draft.
-        if (app_base_.try_emplace(mime, app_versions_.at(mime)).second && issues_.count(mime))
-            repairs_.emplace(mime, issues_.at(mime));
+        if (app_base_.try_emplace(mime, app_versions_.at(mime)).second) {
+            if (issues_.count(mime)) repairs_.emplace(mime, issues_.at(mime));
+            else if (stored.empty()) {
+                if (recovering()) inherited_base_[mime] = interrupted_defaults_[mime];
+                else if (mime == displayed_mime_ && !handlers_.empty()) inherited_base_[mime] = handlers_.front().id;
+            }
+        }
         app_drafts_[mime] = id;
     }
 
@@ -3251,6 +3299,26 @@ private:
         DisplayMode current, target;
     };
     std::optional<ScreenImport> imported_screen_;
+    std::optional<ScreenImport> interrupted_screen_;
+
+    std::optional<ScreenImport> screen_selection(const DisplayMode &target) const {
+        const char *home = getenv("HOME");
+        if (!home || target.current) return {};
+        auto current = std::find_if(modes_.begin(), modes_.end(), [&](const auto &m) {
+            return m.current && m.output == target.output;
+        });
+        FileSnapshot profile;
+        profile.path = std::string(home) + "/.szpontos-display";
+        if (current == modes_.end() || session_probe_name(profile.path.c_str(), &profile.base)) return {};
+        return ScreenImport{{target.key, {}, {}, profile}, *current, target};
+    }
+
+    static std::string screen_context(const ScreenImport &screen) {
+        const auto &v = screen.field.profile.base;
+        return screen.target.monitor_id + '\n' + screen.target.topology_id + '\n' +
+               std::to_string(v.filesystem) + ':' + std::to_string(v.inode) + ':' +
+               std::to_string(v.generation) + ':' + std::to_string(v.changes);
+    }
     std::shared_ptr<Switch> export_screen_{std::make_shared<Switch>("", false)};
     std::shared_ptr<Switch> include_screen_{std::make_shared<Switch>("", false)};
     std::shared_ptr<ListBox> screen_comparison_{std::make_shared<ListBox>()};
@@ -4195,6 +4263,7 @@ private:
         for (auto &row : mime_preview_.rows) {
             if (!row.selected) continue;
             app_base_[row.mime] = row.version;
+            if (row.valid && row.current.empty()) inherited_base_[row.mime] = row.effective;
             app_drafts_[row.mime] = row.target;
             imported_apps_[row.mime] = {row.target, preset_file_.path, preset_file_.base, mime_preview_.profile};
             row.selected = false;
@@ -4731,6 +4800,7 @@ private:
         if (pending_mode_ || saving_) return;
         if (active_tab_ == review_tab_) {
             for (auto &[section, toggle] : review_switches_) toggle->set_checked(true, false);
+            for (auto &[key, row] : candidates_) row.include->set_checked(true, false);
             return;
         }
         if (active_tab_ == presets_tab_) {
@@ -4865,12 +4935,15 @@ private:
     }
 
     SettingsDraft::Store draft_store_;
+    LatestWorker<SettingsDraft::Write> draft_worker_;
+    uint64_t draft_revision_{};
     SettingsDraft::Edits interrupted_;
     TimerId draft_timer_{};
-    bool draft_ready_{}, draft_saved_{};
+    bool draft_ready_{};
     std::string deferred_backup_;
     struct Candidate {
         Section section;
+        std::shared_ptr<Switch> include;
         std::shared_ptr<SegmentedControl> conflict;
     };
     std::map<std::string, Candidate> candidates_;
@@ -4897,9 +4970,13 @@ private:
         return version.stored_default(stored) ? stored : "Multiple or invalid defaults";
     }
 
-    static std::string association_context(const AssociationIssues &issues, const std::string &mime) {
+    static std::string association_context(const AssociationIssues &issues, const XdgRegistry::Choices &inherited,
+                                           const std::string &mime) {
         auto it = issues.find(mime);
-        if (it == issues.end()) return {};
+        if (it == issues.end()) {
+            auto choice = inherited.find(mime);
+            return choice == inherited.end() ? std::string{} : "inherited:" + choice->second;
+        }
         const auto &issue = it->second;
         return std::to_string(int(issue.issue)) + ':' + issue.stored + ':' + issue.effective;
     }
@@ -4933,7 +5010,7 @@ private:
             edits["copy"] = {"0", "1", pending_app_.wallpaper};
         for (const auto &[mime, id] : app_drafts_)
             edits["mime:" + mime] = {association_base(app_base_.at(mime)), id.empty() ? id : id + ".desktop",
-                                     association_context(repairs_, mime)};
+                                     association_context(repairs_, inherited_base_, mime)};
         if (emulator_draft_) edits["emulator"] = {emulator_value(), *emulator_draft_, emulator_context()};
         for (const auto &[id, enabled] : startup_drafts_)
             if (auto entry = find_startup(startup_entries_, id))
@@ -4949,26 +5026,43 @@ private:
                     config_context(config_base_[file], key)};
             }
         }
-        // A RandR trial is not a durable preference. Only the idle timeout
-        // from the Screen section participates in crash recovery.
+        // Freeze the proposal, never the live state of a temporary RandR trial.
+        if (!mode_key_.empty() && imported_screen_)
+            edits["mode"] = {imported_screen_->current.key, mode_key_, screen_context(*imported_screen_)};
         return edits;
     }
 
-    void flush_draft() {
-        if (!draft_ready_ || recovering() || saving_) return;
+    // Establish a write barrier before Apply, explicit discard and close. A
+    // queued snapshot must never resurrect fields removed by that operation.
+    void drain_draft() {
+        ++draft_revision_;
         if (draft_timer_) Application::instance()->cancel_timer(draft_timer_);
         draft_timer_ = 0;
-        auto edits = draft_edits();
-        if (!draft_store_.save(edits)) set_status(tr("Cannot update recovery draft."), true);
-        draft_saved_ = draft_store_.pending();
+        draft_worker_.cancel_pending();
+        draft_worker_.wait_idle();
     }
 
-    void schedule_draft() {
+    void draft_failed() {
+        set_status(tr("Cannot update recovery draft."), true);
+        if (!draft_timer_) schedule_draft(5000);
+    }
+
+    bool flush_draft() {
+        if (!draft_ready_ || recovering() || saving_) return false;
+        drain_draft();
+        if (draft_store_.save(draft_edits())) return true;
+        draft_failed();
+        return false;
+    }
+
+    void schedule_draft(int delay = 450) {
         if (!draft_ready_ || recovering()) return;
         if (draft_timer_) Application::instance()->cancel_timer(draft_timer_);
-        draft_timer_ = Application::instance()->set_timeout(450, [this] {
+        draft_timer_ = Application::instance()->set_timeout(delay, [this] {
             draft_timer_ = 0;
             if (saving_) schedule_draft();
+            else if (draft_worker_.fd() >= 0)
+                draft_worker_.submit({++draft_revision_, &draft_store_, draft_edits()});
             else flush_draft();
         });
     }
@@ -4989,7 +5083,7 @@ private:
             page->add_card(std::make_shared<SectionCard>("Interrupted draft", dirs_loading_ ? "Loading folders…" : "Loading applications…"));
             return;
         }
-        auto intro = std::make_shared<SectionCard>("Interrupted draft", "Restore checked sections to review. Unchecked changes will be discarded.");
+        auto intro = std::make_shared<SectionCard>("Interrupted draft", "Restore checked fields to review. Unchecked changes will be discarded.");
         page->add_card(intro);
         std::map<Section, std::shared_ptr<SectionCard>> cards;
         size_t known = 0;
@@ -5010,8 +5104,16 @@ private:
             }
             auto &row = candidates_[key];
             row.section = section;
+            row.include = std::make_shared<Switch>("", true);
+            card->add_row("Include field", label, row.include);
             if (conflict) label = tr("Conflict: ") + label;
-            if (section == Viewer)
+            if (key == "mode")
+                add_difference(card, label, mode_label(interrupted_screen_->current), mode_label(interrupted_screen_->target));
+            else if (key.rfind("mime:", 0) == 0 && current.empty()) {
+                auto inherited = interrupted_defaults_.find(key.substr(5));
+                auto effective = inherited == interrupted_defaults_.end() ? std::string{} : inherited->second;
+                add_difference(card, label, tr("Inherited") + (effective.empty() ? "" : " · " + effective), edit.value);
+            } else if (section == Viewer)
                 add_difference(card, label, viewer_label(viewer_base_.values), viewer_label(*interrupted_viewer_));
             else if (section == Startup || key == "copy")
                 add_difference(card, label, tr(current == "1" ? "On" : "Off"), tr(edit.value == "1" ? "On" : "Off"));
@@ -5029,10 +5131,25 @@ private:
         };
         auto preset = current_preset().fields();
         for (const auto &field : preset) offer(field.label, field_section(field), tr(field.label), field.value);
+        interrupted_screen_.reset();
+        if (auto it = interrupted_.find("mode"); it != interrupted_.end()) {
+            refresh_modes();
+            for (const auto &target : modes_) {
+                if (target.key != it->second.value || it->second.context.rfind(target.monitor_id + '\n', 0)) continue;
+                if (target.current) ++known;
+                else if ((interrupted_screen_ = screen_selection(target)))
+                    offer("mode", Screen, tr("Resolution"), interrupted_screen_->current.key, screen_context(*interrupted_screen_));
+                break;
+            }
+        }
         if (auto it = interrupted_.find("copy"); it != interrupted_.end() && it->second.value == "1")
             offer("copy", Look, tr("Private wallpaper copy"), "0", interrupted_.count("Wallpaper") ?
                   interrupted_.at("Wallpaper").value : pending_app_.wallpaper);
-        if (emulator_ready_) offer("emulator", Apps, tr("Default terminal"), emulator_value(), emulator_context());
+        if (auto it = interrupted_.find("emulator"); emulator_ready_ && it != interrupted_.end()) {
+            const auto &choice = it->second.value;
+            if (choice.empty() || std::find(emulators_.begin(), emulators_.end(), choice) != emulators_.end())
+                offer("emulator", Apps, tr("Default terminal"), emulator_value(), emulator_context());
+        }
         for (const auto &[mime, version] : app_versions_) {
             auto key = "mime:" + mime;
             auto it = interrupted_.find(key);
@@ -5040,7 +5157,8 @@ private:
             const auto &id = it->second.value;
             if (!id.empty() && (id.size() <= 8 || id.substr(id.size() - 8) != ".desktop" ||
                 !XdgRegistry::valid_id(id.substr(0, id.size() - 8)))) continue;
-            offer(key, issues_.count(mime) ? Repairs : Apps, mime, association_base(version), association_context(issues_, mime));
+            offer(key, issues_.count(mime) ? Repairs : Apps, mime, association_base(version),
+                  association_context(issues_, interrupted_defaults_, mime));
         }
         for (const auto &entry : startup_entries_) {
             auto key = "start:" + entry.app.id;
@@ -5068,7 +5186,10 @@ private:
 
     void discard_interrupted() {
         mode_dialog_->present(tr("Discard interrupted draft?"), tr("This choice applies to all settings panels."),
-            tr("Discard"), [this] { finish_recovery(); });
+            tr("Discard"), [this] {
+                if (!draft_store_.save({})) return set_status(tr("Cannot update recovery draft."), true);
+                finish_recovery();
+            });
     }
 
     void finish_recovery() {
@@ -5082,17 +5203,23 @@ private:
 
     void restore_interrupted() {
         if (dirs_loading_ || catalog_pending_) return;
+        if (!catalog_error_.empty()) return select_tab(review_tab_);
+        if (!draft_store_.current()) return set_status(tr("Draft changed. Reopen Settings."), true);
         unsigned mask = selected_sections();
         if (!mask) return discard_interrupted();
         std::map<std::string, std::string> selected;
         for (const auto &[key, row] : candidates_) {
-            if (!(mask & row.section)) continue;
+            if (!(mask & row.section) || !row.include->is_checked()) continue;
             if (row.conflict) {
                 if (row.conflict->selected() == 2) continue;
                 if (row.conflict->selected() != 1) return set_status(tr("Choose a version for each conflict."), true);
             }
             selected[key] = interrupted_.at(key).value;
         }
+        if (selected.empty()) return discard_interrupted();
+        if (selected.count("copy") && !selected.count("Wallpaper") &&
+            interrupted_.at("copy").context != pending_app_.wallpaper)
+            return set_status(tr("Select the wallpaper to copy."), true);
         auto fields = current_preset().fields();
         unsigned changed = 0;
         for (auto &field : fields) if (selected.count(field.label)) {
@@ -5102,6 +5229,8 @@ private:
         SettingsPresets::Draft next;
         if (changed) {
             if (auto error = decode_preset(SettingsDraft::preset(fields), next)) return set_status(tr(error), true);
+            if (selected.count("Pinned applications") && !next.look.has_pinned_apps &&
+                !selected.count("Custom pins")) return set_status(tr("Select Custom pins to restore this list."), true);
             copy_sections(pending_region_, next.session, changed);
             sync_region();
             region_changed();
@@ -5113,6 +5242,11 @@ private:
         if (copy || selected.count("Wallpaper")) {
             select_wallpaper(pending_app_.wallpaper, true);
             wall_copy_->set_checked(copy, false);
+        }
+        if (selected.count("mode")) {
+            imported_screen_ = interrupted_screen_;
+            mode_key_ = imported_screen_->target.key;
+            refresh_modes();
         }
         if (selected.count("emulator")) emulator_draft_ = selected.at("emulator");
         for (const auto &[key, value] : selected) {
@@ -5491,6 +5625,7 @@ private:
             SettingsPins::Guard pins;
             std::vector<DisplayMode> displays{};
             std::optional<ViewerImport> viewer{};
+            std::optional<file_version_t> display_base{};
         };
         const Draft draft;
         explicit Transaction(Draft d) : draft(std::move(d)) {}
@@ -6331,6 +6466,10 @@ private:
                 save_error_ = tr("Cannot save display profile.");
                 return false;
             }
+            if (draft.display_base && !session_same_version(&display_before.base, &*draft.display_base)) {
+                save_error_ = tr("Conflict: display profile changed elsewhere.");
+                return false;
+            }
             if (!prepare_session()) return false;
             session_lock_.release();
             return save_configs(save_error_, true);
@@ -6615,6 +6754,7 @@ private:
             auto finished = std::move(transaction_);
             mode_wait_->set_visible(false);
             window_.set_focus_scope(nullptr);
+            if (tx.committed && (tx.journal.error || tx.history_warning)) draft_store_.preserve();
             if (tx.committed && tx.draft.session) apply_language(tx.merged_region_);
             if (tx.committed && !stale) finish_save(tx);
             else if (tx.committed) {
@@ -6661,6 +6801,7 @@ private:
         if (save_error_.empty()) save_error_ = tr("Could not save settings.");
         bool close_after = close_after_save_;
         saving_ = close_after_save_ = false;
+        if (!restored) draft_store_.preserve();
         if (stale) {
             set_status(restored ? tr("Draft changed. Apply again.") : tr("Rollback incomplete. ") + save_error_, true);
             return;
@@ -6702,6 +6843,7 @@ private:
                 tr("Keep your draft to overwrite on the next Apply,\nor use the external choice for this type only."),
                 tr("Keep mine"), [this, mime, version = tx.conflict_version_] {
                     app_base_[mime] = version;
+                    inherited_base_.erase(mime);
                     flush_draft();
                     refresh_review();
                     set_status(tr("Draft kept. Apply to overwrite ") + type_label(mime) + ".");
@@ -6828,7 +6970,7 @@ private:
             preview_preset();
         }
         set_status(regional ? tr("Saved. Sign in again for open apps.") : tr("Settings applied."));
-        flush_draft();
+        if (!flush_draft()) close_after_save_ = false;
         update();
         if (tx.journal.error || tx.history_warning) close_after_save_ = false;
         if (close_after_save_) {
@@ -6843,7 +6985,6 @@ private:
 
     void apply_sections(unsigned mask, bool close_after) {
         if (saving_ || recovering() || pending_mode_ || mode_dialog_->is_visible()) return;
-        flush_draft();
         applying_ = mask;
         if (!applying_) return set_status(tr("Select a changed section."), true);
         session_choices_ = {};
@@ -6857,6 +6998,7 @@ private:
 
     void continue_apply(bool close_after) {
         if (saving_ || pending_mode_) return;
+        if (!flush_draft()) return;
         if (catalog_pending_ && (catalog_discard_ || catalog_view_ == CatalogView::Defaults)) {
             set_status(tr("Loading applications. Retry Apply."), true);
             return;
@@ -6914,7 +7056,10 @@ private:
             draft.folders.push_back(item);
             draft.imports.push_back(item.field);
         }
-        if (!draft.mode.empty() && imported_screen_) draft.imports.push_back(imported_screen_->field);
+        if (!draft.mode.empty() && imported_screen_) {
+            draft.display_base = imported_screen_->field.profile.base;
+            if (!imported_screen_->field.source.empty()) draft.imports.push_back(imported_screen_->field);
+        }
         if (!imported_fields_.empty()) {
             auto fields = current_preset().fields();
             auto saved = SettingsPresets::Draft{saved_region_, displayed_app_, saved_terminal_}.fields();

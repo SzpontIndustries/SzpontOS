@@ -12,7 +12,11 @@ struct Message {
 
 inline constexpr Message messages[] = {
     {"Interrupted draft", "Przerwany szkic"}, {"Restore", "Przywróć"},
-    {"Restore checked sections to review. Unchecked changes will be discarded.", "Przywróć zaznaczone sekcje do przeglądu. Pozostałe zmiany zostaną odrzucone."},
+    {"Restore checked fields to review. Unchecked changes will be discarded.", "Przywróć zaznaczone pola do przeglądu. Pozostałe zmiany zostaną odrzucone."},
+    {"Include field", "Uwzględnij pole"},
+    {"Draft changed. Reopen Settings.", "Szkic się zmienił. Otwórz ustawienia ponownie."},
+    {"Select the wallpaper to copy.", "Zaznacz tapetę do skopiowania."},
+    {"Select Custom pins to restore this list.", "Aby przywrócić listę, zaznacz własne przypięcia."},
     {"Discard interrupted draft?", "Odrzucić przerwany szkic?"},
     {"Review the interrupted draft first.", "Najpierw sprawdź przerwany szkic."},
     {"Choose version", "Wybierz wersję"}, {"Current → Draft", "Bieżące → Szkic"},
