@@ -118,6 +118,8 @@ bool ImageViewerWindow::Snapshot::matches_choice(const FilePicker::OpenFile &fil
 }
 
 struct ImageViewerWindow::Export {
+    // Only the UI thread reads or changes the action awaiting publication.
+    std::function<void()> proceed;
     std::shared_ptr<const Document> document;
     bool clipboard{};
     std::string png;
@@ -298,14 +300,14 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     button("Fit", [this]() { zoom_fit(); });
     button("100%", [this]() { zoom_actual(); });
     button("Rotate", [this]() { rotate_90(); });
-    button("Save PNG copy", [this]() { choose_export(); });
+    button("Save PNG copy", [this]() { if (exporting_) cancel_export(); else choose_export(); });
     confirm_ = std::make_shared<DialogPanel>();
     add_child(confirm_);
     refresh_style();
     set_close_guard([this] {
-        if (confirm_->is_visible()) return false;
-        if (exporting_ && exporting_->clipboard && !exporting_->cancelled) {
-            close_after_copy_ = true;
+        if (confirm_->is_visible() || (picker_ && picker_->is_visible())) return false;
+        if (exporting_) {
+            if (!exporting_->cancelled) exporting_->proceed = [this] { close(); };
             return false;
         }
         if (!unsaved_) return true;
@@ -374,7 +376,7 @@ void ImageViewerWindow::choose_file() {
 
 void ImageViewerWindow::cancel_export() {
     if (!exporting_) return;
-    close_after_copy_ = false;
+    exporting_->proceed = {};
     // Serialize cancellation with just the atomic publication, never encoding or sync.
     pthread_mutex_lock(&worker_->mutex);
     if (!exporting_->published) exporting_->cancelled = true;
@@ -382,31 +384,33 @@ void ImageViewerWindow::cancel_export() {
     update();
 }
 
-void ImageViewerWindow::choose_export() try {
-    if (exporting_) { cancel_export(); return; }
+void ImageViewerWindow::choose_export(std::function<void()> proceed) try {
+    if (exporting_ || (picker_ && picker_->is_visible())) return;
     if (!current_ || loading_ || pasting_ || worker_->stopping || confirm_->is_visible()) return;
-    if (picker_ && picker_->is_visible()) picker_->close();
     std::string name = current_->clipboard_owner ? "Clipboard" : current_file_;
     auto dot = name.rfind('.');
     if (dot != std::string::npos && dot > name.rfind('/') + 1) name.resize(dot);
     picker_ = std::make_shared<FilePicker>("Save Copy as PNG", true, name + "-copy.png", this,
                                            std::vector<FilePicker::Filter>{{"PNG", {".png"}}});
     picker_->set_save_extension(".png");
-    picker_->on_save().connect([this, ticket = worker_->generation.load(), rotation = view_.rotation](const auto &target) {
-        prepare_export(target, ticket, rotation);
+    picker_->on_save().connect([this, ticket = worker_->generation.load(), rotation = view_.rotation,
+                                proceed = std::move(proceed)](const auto &target) mutable {
+        prepare_export(target, ticket, rotation, std::move(proceed));
     });
     picker_->show();
 } catch (const std::bad_alloc &) {
     fail(current_file_, "Not enough memory for PNG export");
 }
 
-void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uint64_t generation, int rotation) try {
+void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uint64_t generation, int rotation,
+                                       std::function<void()> proceed) try {
     if (worker_->stopping || exporting_) return;
     if (generation != worker_->generation || loading_ || view_.rotation != rotation) {
         fail(target.path, "Image changed; choose the destination again");
         return;
     }
     auto job = std::make_shared<Export>();
+    job->proceed = std::move(proceed);
     job->target = target;
     job->displayed = displayed_;
     job->generation = generation;
@@ -429,10 +433,11 @@ void ImageViewerWindow::submit_export(const std::shared_ptr<Export> &job) {
     update();
 }
 
-void ImageViewerWindow::copy_image() try {
+void ImageViewerWindow::copy_image(std::function<void()> proceed) try {
     if (!current_ || loading_ || exporting_ || pasting_ || worker_->stopping) return;
     auto job = std::make_shared<Export>();
     job->clipboard = true;
+    job->proceed = std::move(proceed);
     job->document = current_;
     job->generation = worker_->generation.load();
     job->rotation = view_.rotation;
@@ -470,8 +475,19 @@ void ImageViewerWindow::paste_image() try {
 }
 
 void ImageViewerWindow::confirm_discard(std::function<void()> proceed) {
+    auto save = [this, proceed]() mutable { choose_export(std::move(proceed)); };
     confirm_->present("Discard pasted image?", "This clipboard image has not been saved.",
-                      "Discard", std::move(proceed), "Save PNG", [this] { if (!exporting_) choose_export(); });
+                      "Discard", std::move(proceed), "Save PNG", std::move(save));
+}
+
+void ImageViewerWindow::export_failed(const Export &job, const std::string &reason) {
+    fail(job.clipboard ? "Clipboard" : job.target.path, reason);
+    confirm_->present(job.clipboard ? "Cannot copy PNG" : job.published ? "PNG not synchronized" : "PNG not saved",
+                      status_, job.clipboard ? "Retry" : "Save as…",
+                      [this, copy = job.clipboard, proceed = job.proceed]() mutable {
+                          if (copy) copy_image(std::move(proceed));
+                          else choose_export(std::move(proceed));
+                      });
 }
 
 int ImageViewerWindow::Worker::save(Export &job) {
@@ -994,9 +1010,8 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
     if (!worker_ || !worker_->started || worker_->stopping) return fail(input, "Image worker unavailable");
     if (!owner && mode != OpenMode::Selection && (input.empty() || input.find('\0') != std::string::npos))
         return fail(input, "Invalid path");
+    if (exporting_ || confirm_->is_visible()) return false;
     cancel_paste();
-    confirm_->dismiss();
-    cancel_export();
     notice_.clear();
     ++worker_->generation;
     ++worker_->index_generation;
@@ -1066,30 +1081,30 @@ void ImageViewerWindow::receive_render() try {
         controls_.back()->set_text("Save PNG copy");
         if (output->published) request_index();
         if (output->generation == worker.generation && current_ == output->document) {
+            bool succeeded = false;
             if (output->clipboard) {
-                const bool closing = close_after_copy_;
-                close_after_copy_ = false;
                 if (output->cancelled) notice_ = "Copy cancelled";
-                else if (output->error == EFBIG) fail("Clipboard", "PNG exceeds 8 MiB");
-                else if (output->error) fail("Clipboard", strerror(output->error));
+                else if (output->error == EFBIG) export_failed(*output, "PNG exceeds 8 MiB");
+                else if (output->error) export_failed(*output, strerror(output->error));
                 else {
                     std::map<std::string, std::string> formats;
                     formats.emplace(X11Backend::png_format, std::move(output->png));
                     if (!X11Backend::instance().copy_data(backend_handle(), formats))
-                        fail("Clipboard", "Cannot copy image");
+                        export_failed(*output, "Cannot copy image");
                     else {
                         notice_ = "Copied PNG to clipboard";
-                        if (closing) { close(); return; }
+                        succeeded = true;
                     }
                 }
             } else if (output->published) {
-                if (output->error) fail(output->target.path, "PNG saved but folder sync failed");
+                if (output->error) export_failed(*output, "PNG published but folder sync failed");
                 else {
                     if (unsaved_) {
                         unsaved_ = false;
                         set_title("SzpontView - Clipboard");
                     }
                     notice_ = "Saved PNG copy: " + filename_only(output->target.path);
+                    succeeded = true;
                 }
             } else if (output->cancelled) notice_ = "PNG export cancelled";
             else if (!output->error && output->target.version && !output->confirmed) {
@@ -1104,11 +1119,17 @@ void ImageViewerWindow::receive_render() try {
                     output->confirmed = true;
                     submit_export(output);
                 });
-            } else if (output->conflict) fail(output->target.path, output->conflict);
-            else if (output->error == EACCES) fail(output->target.path, "Choose a separate writable PNG file");
+            } else if (output->conflict) export_failed(*output, output->conflict);
+            else if (output->error == ENOSPC) export_failed(*output, "No space left on device");
+            else if (output->error == EACCES) export_failed(*output, "Choose a separate writable PNG file");
             else if (output->error == EAGAIN || output->error == EEXIST || output->error == ENOENT)
-                fail(output->target.path, "File or folder changed; copy not saved");
-            else fail(output->target.path, strerror(output->error));
+                export_failed(*output, "File or folder changed; copy not saved");
+            else export_failed(*output, strerror(output->error));
+
+            if (succeeded && output->proceed) {
+                output->proceed();
+                if (worker.stopping) return;
+            }
         }
         update();
         if (deferred_sync_ && !loading_) {
@@ -1130,7 +1151,7 @@ void ImageViewerWindow::receive_render() try {
             if (!index->renamed.empty() && index->renamed != current_file_ &&
                 displayed_.same_object(index->target)) {
                 Snapshot named;
-                if (loading_) deferred_sync_ = true;
+                if (loading_ || exporting_ || confirm_->is_visible()) deferred_sync_ = true;
                 else if (!named.lookup(current_file_) && errno == ENOENT &&
                     named.lookup(index->renamed) && named.same_object(displayed_)) {
                     current_file_ = index->renamed;
@@ -1242,6 +1263,7 @@ void ImageViewerWindow::receive_render() try {
 }
 
 void ImageViewerWindow::navigate(bool forward) try {
+    if (exporting_ || confirm_->is_visible()) return;
     if ((loading_ && loading_->clipboard_owner) || (!loading_ && current_ && current_->clipboard_owner)) return;
     // During selection the worker owns the provisional path and collection.
     // Queue input until both can be committed with the first good frame.
@@ -1352,7 +1374,7 @@ void ImageViewerWindow::synchronize(bool notified) try {
     }
     // The live watch still belongs to the last successfully displayed file.
     // Resolve its events after the pending open commits or fails.
-    if (loading_ || exporting_) { deferred_sync_ |= notified; return; }
+    if (loading_ || exporting_ || confirm_->is_visible()) { deferred_sync_ |= notified; return; }
     Snapshot folder;
     if (!folder.lookup(directory_, true)) {
         ++worker_->index_generation;
@@ -1435,7 +1457,7 @@ void ImageViewerWindow::zoom_actual() {
 }
 
 void ImageViewerWindow::rotate_90() {
-    cancel_export();
+    if (exporting_ || confirm_->is_visible()) return;
     view_.rotation = (view_.rotation + 90) % 360;
     request_render();
 }

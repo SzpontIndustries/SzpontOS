@@ -97,7 +97,7 @@ private:
     void paint_strip(SzpontUI::Painter &painter);
     void select_tile(size_t position);
     std::shared_ptr<Document> current_, loading_;
-    bool unsaved_{}, pasting_{}, close_after_copy_{};
+    bool unsaved_{}, pasting_{};
     size_t collection_cursor_{};
     bool deferred_sync_{false};
     bool index_pending_{false};
@@ -124,11 +124,13 @@ private:
     std::shared_ptr<SzpontUI::DialogPanel> confirm_;
     std::string notice_;
     std::string status_;
-    void choose_export();
-    void prepare_export(const SzpontUI::FilePicker::SaveTarget &target, uint64_t generation, int rotation);
+    void choose_export(std::function<void()> proceed = {});
+    void prepare_export(const SzpontUI::FilePicker::SaveTarget &target, uint64_t generation, int rotation,
+                        std::function<void()> proceed);
+    void export_failed(const Export &job, const std::string &reason);
     void cancel_export();
     void submit_export(const std::shared_ptr<Export> &job);
-    void copy_image();
+    void copy_image(std::function<void()> proceed = {});
     void paste_image();
     void cancel_paste();
     void confirm_discard(std::function<void()> proceed);
