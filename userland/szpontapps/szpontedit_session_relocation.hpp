@@ -16,6 +16,7 @@ public:
         to->set_placeholder("New base folder");
         to->on_text_changed.connect([this](const std::string &) { picked = {}; });
         use_folder->on_click.connect([this]() {
+            if (closed) return;
             int i = list->selected();
             if (i < 0 || size_t(i) >= items.size()) return;
             const auto &path = items[i].original.path;
@@ -53,7 +54,7 @@ public:
         list->set_enabled(!busy);
         from->set_enabled(!busy && !live);
         use_folder->set_enabled(!busy && !live);
-        if (busy) message = "Checking selected files and saving the session…";
+        if (busy) message = closed ? "Checking selected files and saving closed tabs…" : "Checking selected files and saving the session…";
         update();
     }
 
@@ -69,7 +70,7 @@ public:
         }
         list->set_entries(std::move(rows), true);
         toggle->set_enabled(std::any_of(items.begin(), items.end(), [](const auto &v) { return bool(v.preview); }));
-        apply->set_text((live ? "Update tabs (" : "Open selected (") + std::to_string(count) + ")");
+        apply->set_text((closed ? "Fix + open (" : live ? "Update tabs (" : "Open selected (") + std::to_string(count) + ")");
         apply->set_enabled(count != 0);
         update();
     }
@@ -93,7 +94,8 @@ public:
     }
 
     unsigned long serial{};
-    bool saving{}, live{};
+    bool saving{}, live{}, closed{};
+    unsigned long observed_at{};
     std::string message;
     file_version_t picked{};
     std::shared_ptr<SzpontUI::FilePicker> picker;
@@ -122,7 +124,8 @@ private:
             painter.draw_text({ui_px(8), y, width() - ui_px(16), from->height()}, text,
                               theme.default_font(), theme.text_primary());
         };
-        label(0, !message.empty() ? message.c_str() : live ? "Locate moved folder — only verified originals can update open tabs. Edits are kept." :
+        label(0, !message.empty() ? message.c_str() : closed ? "Closed tabs — pick one file or preview folders. Toggle to approve changes or replacements." :
+              live ? "Locate moved folder — only verified originals can update open tabs. Edits are kept." :
               "Repair session — only verified moves are preselected. Toggle to approve a replacement.");
         label(from->bounds().y, "Old folder");
         label(to->bounds().y, "New folder");

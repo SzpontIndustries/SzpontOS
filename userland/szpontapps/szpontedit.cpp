@@ -613,10 +613,12 @@ public:
         history->set_enabled(readable);
         history->set_text(!readable ? "History unavailable" : enabled ? "Disable history…" : "Enable history");
         closed_mode = job.closed_mode;
+        closed_tabs.clear();
         ids.clear();
         items.clear();
         if (readable && closed_mode) {
-            for (const auto &tab : job.closed) {
+            closed_tabs = std::move(job.closed);
+            for (const auto &tab : closed_tabs) {
                 const auto &v = tab.view;
                 items.push_back({v.path, v.base.version, v.base.parent, v.base.hash, v.line, v.column});
                 ids.push_back(tab.id);
@@ -649,7 +651,7 @@ public:
         switch_list->set_visible(history->is_visible());
         repair->set_visible(history->is_visible() || (report && !collection));
         switch_list->set_text(closed_mode ? "Recent documents" : "Closed tabs");
-        locate->set_visible(history->is_visible() && !closed_mode);
+        locate->set_visible(history->is_visible());
         for (auto &button : {open, forget, clear}) button->set_enabled(true);
         bool available = !versions || !rows.empty();
         open->set_visible(!report && available);
@@ -697,6 +699,7 @@ public:
     bool readable{}, enabled{};
     bool closed_mode{};
     std::vector<unsigned long> ids;
+    std::vector<ClosedTab> closed_tabs;
     std::shared_ptr<Button> switch_list{std::make_shared<Button>("Closed tabs")};
     unsigned long observed_at{};
     file_version_t version{};
@@ -726,7 +729,7 @@ protected:
             report ? "Skipped documents — select the current versions again to open them" :
             !readable ? "Recent documents — cannot read profile" :
             !enabled ? "Recent documents — history is off" :
-            closed_mode ? "Closed tabs — newest first · Enter: reopen · Shift+Del: clear" :
+            closed_mode ? "Closed tabs — Enter: reopen · F4: locate file or folder · Shift+Del: clear" :
                      "Recent documents — Enter: open · Shift+Del: clear", theme.default_font(), theme.text_primary());
     }
 };
@@ -1005,6 +1008,7 @@ public:
     void scan();
     void restore(bool startup = false, bool explicit_files = false);
     void repair_paths();
+    void repair_closed(const std::vector<ClosedTab> &tabs, int selected, unsigned long observed);
     void locate_folder(Editor &editor);
     bool repairing() const { return repair_->is_visible(); }
     void restore_marks(Editor &editor, const RecentEntry *source = nullptr, const SessionTab *closed = nullptr);
@@ -1335,9 +1339,12 @@ public:
                              "Clear session", [this]() { tabs_.clear_session(); });
         });
         recents_->locate->on_click.connect([this]() {
-            if (recents_->closed_mode) return;
             int i = recents_->list->selected();
             if (i < 0 || size_t(i) >= recents_->items.size()) return;
+            if (recents_->closed_mode) {
+                hide_recent();
+                return tabs_.repair_closed(recents_->closed_tabs, i, recents_->observed_at);
+            }
             auto item = recents_->items[i];
             hide_recent();
             locate_recent(item, recents_->observed_at);
@@ -2331,6 +2338,7 @@ private:
         case Operation::ClearSession:
         case Operation::RememberClosed:
         case Operation::ConsumeClosed:
+        case Operation::RepairClosed:
             break; // Window-owned jobs are dispatched by EditorTabs.
         case Operation::Remember:
         case Operation::RenameRecent:
@@ -3263,9 +3271,11 @@ private:
             text_->set_cursor(job.entry.line, job.entry.column);
         }
         // Restoring a workspace isn't a new MRU visit; respect cleared history.
-        if (job.reopen) {
+        // A repair keeps its newly published history entry across restarts.
+        if (job.reopen && job.relocations.empty()) {
             auto consume = std::make_unique<FileJob>(Operation::ConsumeClosed, 0, 0);
             consume->closed_id = job.reopen->id;
+            consume->reopen = job.reopen;
             tabs_.submit_profile(std::move(consume));
         }
         if (job.recent_source) {
@@ -4049,6 +4059,31 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
     if (!ready()) return;
     repair_->back->on_click.connect([this]() { finish_repair(false); });
     repair_->apply->on_click.connect([this]() { finish_repair(true); });
+    repair_->use_folder->on_click.connect([this]() {
+        if (!repair_->closed || repair_->saving || (repair_->picker && repair_->picker->is_visible())) return;
+        int i = repair_->list->selected();
+        if (i < 0 || size_t(i) >= repair_->items.size()) return;
+        const auto &row = repair_->items[i];
+        repair_->picker = std::make_shared<FilePicker>("Locate closed document", false, row.original.path, &window_);
+        repair_->picker->set_multiple(true);
+        repair_->picker->on_paths.connect([this, id = row.slot, serial = repair_->serial](const auto &files) {
+            if (!repairing() || repair_->saving || serial != repair_->serial) return;
+            if (files.size() != 1) {
+                repair_->message = "Select exactly one document.";
+                return repair_->update();
+            }
+            repair_->to->set_text("");
+            repair_->invalidate_preview();
+            repair_->message = "Single file preview — toggle approval to accept a changed or replaced file.";
+            auto job = std::make_unique<FileJob>(Operation::FollowRename, repair_->serial, 0);
+            job->closed_mode = true;
+            job->closed_id = id;
+            job->picked = files.front();
+            job->relocations = repair_->items;
+            io_.submit(std::move(job));
+        });
+        repair_->picker->show();
+    });
     repair_->browse->on_click.connect([this]() {
         if (repair_->picker && repair_->picker->is_visible()) return;
         repair_->picker = std::make_shared<FilePicker>("Choose moved project folder", false, "", &window_);
@@ -4297,7 +4332,32 @@ void EditorTabs::finish_profile(std::unique_ptr<FileJob> job) {
     auto &queue = profile_queue(*job);
     queue.active = false;
     auto *editor = window_.editor;
-    if (job->op == Operation::ListRecent && job->closed_mode) {
+    if (job->op == Operation::RepairClosed) {
+        repair_->publishing(false);
+        if (!job->error.empty() && !job->profile.published.filesystem) {
+            repair_->invalidate_preview();
+            repair_->message = job->error;
+            repair_->update();
+        } else {
+            for (auto &move : job->relocations) {
+                auto row = std::find_if(job->closed.begin(), job->closed.end(), [&](const auto &tab) { return tab.id == move.slot; });
+                if (row == job->closed.end()) continue;
+                auto open = std::make_unique<FileJob>(Operation::Open, 0, 0);
+                open->path = move.path;
+                open->reopen = std::move(*row);
+                open->requested_at = job->requested_at;
+                open->relocations.push_back(std::move(move));
+                queued_opens_.push_back({std::move(open), {}});
+            }
+            if (!job->error.empty()) {
+                // The rename committed. Retry only durability, never the open.
+                job->op = Operation::RefreshRecent;
+                editor->status(job->error + " F10: review pending change.", true);
+                queue.jobs.push_front(std::move(job));
+            }
+            finish_repair(false);
+        }
+    } else if (job->op == Operation::ListRecent && job->closed_mode) {
         auto it = std::find_if(job->closed.begin(), job->closed.end(), [&](const auto &tab) {
             return !job->closed_id || tab.id == job->closed_id;
         });
@@ -5128,6 +5188,7 @@ void EditorTabs::accept_reopen(std::unique_ptr<FileJob> job) {
             window_.editor->status("Disk version changed. Existing tab kept.", true);
         return;
     }
+    if (tabs_.size() >= session_limit && !placeholder_) return window_.editor->status("Tab limit reached. Closed tab kept.", true);
     if (!job->confirm) return accept(std::move(job));
 
     auto pending = std::shared_ptr<FileJob>(std::move(job));
@@ -5333,6 +5394,23 @@ void EditorTabs::loaded(FileJob &job) {
     advance_restore();
 }
 
+void EditorTabs::repair_closed(const std::vector<ClosedTab> &tabs, int selected, unsigned long observed) {
+    if (blocked() || restoring_ || clearing_ || batch_ != Batch::Idle || size_t(selected) >= tabs.size()) return;
+    if (history_blocked()) return review_profile();
+    repair_->closed = true;
+    repair_->observed_at = observed;
+    for (const auto &tab : tabs) {
+        Relocation item{};
+        item.slot = tab.id;
+        item.original = tab.view;
+        repair_->items.push_back(std::move(item));
+    }
+    const auto &path = tabs[selected].view.path;
+    auto end = path.rfind('/');
+    show_repair(path.substr(0, end ? end : 1), false);
+    repair_->list->set_selected(selected);
+}
+
 void EditorTabs::repair_paths() {
     if (blocked() || restoring_ || clearing_ || batch_ != Batch::Idle) return;
     if (explicit_files_) return window_.editor->status("Restore the saved session before repairing paths.");
@@ -5361,6 +5439,8 @@ void EditorTabs::locate_folder(Editor &editor) {
 
 void EditorTabs::show_repair(const std::string &from, bool live) {
     repair_->live = live;
+    repair_->use_folder->set_text(repair_->closed ? "Pick file…" : "Use row folder");
+    repair_->browse->set_text(repair_->closed ? "Pick folder…" : "Browse…");
     repair_->publishing(false);
     repair_->from->set_text(from);
     repair_->picked = {};
@@ -5376,6 +5456,27 @@ void EditorTabs::show_repair(const std::string &from, bool live) {
 void EditorTabs::finish_repair(bool apply) {
     if (!repairing() || repair_->saving) return;
     if (apply) {
+        if (repair_->closed) {
+            if (history_queue_.active || !history_queue_.jobs.empty()) {
+                repair_->message = "History write pending. Retry or choose Later and review with F10.";
+                return repair_->update();
+            }
+            auto job = std::make_unique<FileJob>(Operation::RepairClosed, repair_->serial, 0);
+            job->requested_at = repair_->observed_at;
+            for (const auto &item : repair_->items) {
+                if (!item.selected || !item.preview) continue;
+                for (const auto &prior : job->relocations) {
+                    if (item.preview->same_object(*prior.preview)) {
+                        repair_->message = "Select only one closed tab for each file.";
+                        return repair_->update();
+                    }
+                }
+                job->relocations.push_back(item);
+            }
+            if (job->relocations.empty()) return;
+            repair_->publishing(true);
+            return submit_profile(std::move(job));
+        }
         if (repair_->live) {
             auto job = std::make_unique<FileJob>(Operation::FollowRename, repair_->serial, 0);
             job->confirm = true;
@@ -5404,6 +5505,7 @@ void EditorTabs::finish_repair(bool apply) {
         return;
     }
     repair_->items.clear();
+    repair_->closed = false;
     repair_->live = false;
     window_.set_focus_scope(nullptr);
     repair_->set_visible(false);

@@ -1911,7 +1911,8 @@ bool recent_operation(FileJob &job) {
         auto &p = job.profile;
         // A resumed publication is bound to its exact predecessor by inspect_profile.
         bool resumed = p.folder.filesystem;
-        if (resumed && !resume_profile(dir, "recent", lease, p)) return false;
+        const auto *moves = job.op == Operation::RepairClosed ? &job.relocations : nullptr;
+        if (resumed && !resume_profile(dir, "recent", lease, p, moves)) return false;
         HistoryPolicy policy;
         ClosedHeader header;
         auto &closed = job.closed;
@@ -1949,6 +1950,24 @@ bool recent_operation(FileJob &job) {
             if (!policy.boot || !policy.changed_at) { errno = EIO; return false; }
             items.clear();
             closed.clear();
+        } else if (moves) {
+            // Merge unrelated closes under the profile lock. A row ID alone
+            // does not identify its image after another window repairs it.
+            if (!policy.enabled || stale || moves->empty()) {
+                job.error = "History changed. Reopen Closed tabs.";
+                return false;
+            }
+            for (const auto &move : *moves) {
+                auto row = std::find_if(closed.begin(), closed.end(), [&](const auto &tab) { return tab.id == move.slot; });
+                if (row == closed.end() || row->view.path != move.original.path ||
+                    !same_version(row->view.base.version, move.original.base.version) ||
+                    !same_generation(row->view.base.parent, move.original.base.parent) ||
+                    row->view.base.hash != move.original.base.hash || !move.current()) {
+                    job.error = "Closed tab or file changed. Reopen Closed tabs and preview again.";
+                    return false;
+                }
+                row->view = row->view.relocated(move.path, *move.preview, move.moved);
+            }
         } else if (!policy.enabled || stale) {
             return snapshot();
         } else if (job.op == Operation::RememberClosed) {
@@ -1964,6 +1983,8 @@ bool recent_operation(FileJob &job) {
         } else if (job.op == Operation::ConsumeClosed || (job.closed_mode && job.op == Operation::Forget)) {
             auto row = std::find_if(closed.begin(), closed.end(), [&](const auto &tab) { return tab.id == job.closed_id; });
             if (row == closed.end()) return snapshot();
+            if (job.reopen && (row->view.path != job.reopen->view.path ||
+                !same_version(row->view.base.version, job.reopen->view.base.version))) return snapshot();
             closed.erase(row);
         } else if (job.closed_mode && job.op == Operation::ClearRecent) {
             header.clear_boot = boot_token();
@@ -2053,7 +2074,15 @@ bool recent_operation(FileJob &job) {
             bytes.append(reinterpret_cast<const char *>(&r), sizeof(r));
             bytes += item.path;
         }
-        if (!publish_profile(dir, "recent", bytes, expected, lease, p)) return false;
+        if (!publish_profile(dir, "recent", bytes, expected, lease, p, moves)) {
+            if (moves && !p.published.filesystem) {
+                int cause = errno;
+                if (p.staged.filesystem) dir.publish(p.temporary, nullptr, p.staged);
+                p = {};
+                errno = cause;
+            }
+            return false;
+        }
         job.history_enabled = policy.enabled;
         job.recent_version = p.published;
         return snapshot();
@@ -2285,11 +2314,20 @@ void Relocation::inspect(const std::string &from, const std::string &to, const f
     root = to;
     root_id = directory;
     path = prefix(to) + original.path.substr(source.size());
+    inspect_candidate();
+}
+
+void Relocation::inspect_candidate(const SzpontUI::FilePicker::OpenFile *picked) {
+    if (picked) {
+        path = picked->path;
+        root = folder(path);
+        root_id = picked->parent;
+    }
     if (!root_id.filesystem) { status = "New folder unavailable or replaced"; return; }
     Document doc;
     doc.path = path;
-    if (!valid_name(path)) { status = "Path too long"; return; }
-    auto result = load_file(path, doc.saved, doc.identity, doc.version, doc.parent, nullptr, &doc.parent_info);
+    if (!session_path(path)) { status = "Invalid or oversized path"; return; }
+    auto result = load_file(path, doc.saved, doc.identity, doc.version, doc.parent, picked, &doc.parent_info);
     if ((result != FileResult::Ok && result != FileResult::TooLarge) ||
         doc.inspect().change != DiskChange::Unchanged) {
         status = "Missing, inaccessible or changing";
@@ -5168,6 +5206,7 @@ void FileJob::run() {
     case Operation::ListRecent:
     case Operation::RememberClosed:
     case Operation::ConsumeClosed:
+    case Operation::RepairClosed:
     case Operation::RefreshRecent:
     case Operation::SetHistory:
     case Operation::Forget:
@@ -5408,6 +5447,11 @@ void FileJob::run() {
         inspection = base->inspect();
         break;
     case Operation::FollowRename: {
+        if (closed_mode && picked) {
+            for (auto &item : relocations)
+                if (item.slot == closed_id) item.inspect_candidate(&*picked);
+            break;
+        }
         if (!relocations.empty()) {
             if (new_folder.size() > 1 && new_folder.back() == '/') new_folder.pop_back();
             for (auto &item : relocations) {

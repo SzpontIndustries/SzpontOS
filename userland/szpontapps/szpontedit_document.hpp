@@ -370,6 +370,7 @@ struct Relocation {
     std::shared_ptr<Document> rebound;
     void follow_folder(const std::string &from, const std::string &to, const file_version_t &picked);
     void inspect(const std::string &from, const std::string &to, const file_version_t &directory);
+    void inspect_candidate(const SzpontUI::FilePicker::OpenFile *picked = nullptr);
     bool current(Inspection *concurrent = nullptr) const;
     bool matches(const Document &doc) const;
 };
@@ -431,7 +432,7 @@ enum class Operation { PrepareBatch, LoadBatch, SelectBatch, SkipBatch, EndBatch
                        CompareDocument, ApplyDocument, InsertDocument,
                        LoadSession, PreviewRelocation, CommitRelocation, ResolveSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
                        ListRecent, RefreshRecent, SetHistory, Forget, ClearRecent, Remember, RenameRecent, UpdateVersion, UpdatePosition,
-                       RememberClosed, ConsumeClosed };
+                       RememberClosed, ConsumeClosed, RepairClosed };
 
 // Ownership passes GUI -> worker -> GUI. The live buffer and widgets never
 // cross the thread boundary. Only the worker operates on a session lease.
