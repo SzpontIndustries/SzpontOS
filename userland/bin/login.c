@@ -31,14 +31,17 @@ int main(void) {
             }
             close(lock);
             bool system_profile = false;
-            if (choose_console_profile(pw->pw_dir, &system_profile, true)) return 1;
+            session_update_t activated;
+            if (choose_console_profile_capture(pw->pw_dir, &system_profile, true, &activated)) return 1;
             if (system_profile && settings_system_session()) {
                 perror("login: cannot isolate system settings");
                 return 1;
             }
             char arg0[128];
             if (snprintf(arg0, sizeof(arg0), "-%s", strrchr(pw->pw_shell, '/') + 1) >= (int)sizeof(arg0)) return 1;
+            profile_exec_t watch = profile_watch_exec(&activated, -1);
             execl(pw->pw_shell, arg0, (char *)NULL);
+            profile_exec_failed(watch);
             perror("login: cannot execute shell");
             return 127;
         }

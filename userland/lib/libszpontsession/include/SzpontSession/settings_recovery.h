@@ -779,7 +779,8 @@ enum settings_login_mode { SETTINGS_BEST_EFFORT, SETTINGS_GRAPHICAL, SETTINGS_CO
 
 /* Positive results are recoverable profile failures, never login success.
  * Retry starts a new inspection under the same nonblocking writer lock. */
-static inline int settings_login(const char *home, int mode) {
+static inline int settings_login_capture(const char *home, int mode, session_update_t *activated) {
+    if (activated) memset(activated, 0, sizeof(*activated));
     char dir[256];
     const int optional = mode == SETTINGS_BEST_EFFORT;
     if (getuid() != geteuid() || getgid() != getegid()) { errno = EACCES; return -1; }
@@ -799,18 +800,36 @@ static inline int settings_login(const char *home, int mode) {
     free(plan);
     if (result == SETTINGS_ROLLED_BACK) result = SETTINGS_OK;
     session_settings_t region;
-    if (result == SETTINGS_OK && session_read_profile(home, &region)) {
-        if (errno == ENOENT || optional) region = session_system_settings();
-        else if (errno == EINVAL) result = SETTINGS_BAD_PROFILE;
-        else if (errno == EAGAIN || errno == EBUSY) result = SETTINGS_BUSY;
-        else result = errno == EACCES ? SETTINGS_OWNER : SETTINGS_IO;
+    session_update_t source;
+    memset(&source, 0, sizeof(source));
+    if (result == SETTINGS_OK) {
+        int fd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int error = fd < 0 || session_begin_profile(home, fd, &source, &region) ? errno :
+                    source.base.filesystem ? 0 : ENOENT;
+        if (fd >= 0) close(fd);
+        source.dir = -1;
+        if (error) {
+            memset(&source.base, 0, sizeof(source.base));
+            if (error == ENOENT || optional) region = session_system_settings();
+            else if (error == EINVAL) result = SETTINGS_BAD_PROFILE;
+            else if (error == EAGAIN || error == EBUSY) result = SETTINGS_BUSY;
+            else result = error == EACCES ? SETTINGS_OWNER : SETTINGS_IO;
+        }
     }
     if (result == SETTINGS_OK && settings_export_config(home, dir)) result = SETTINGS_IO;
     if (j.lock >= 0) close(j.lock);
-    if (result == SETTINGS_OK) return activate_session_settings(&region);
+    if (result == SETTINGS_OK) {
+        if (activate_session_settings(&region)) return -1;
+        if (activated && source.base.filesystem) *activated = source;
+        return 0;
+    }
     if (optional) return load_system_session_settings();
     errno = result == SETTINGS_BUSY ? EBUSY : result == SETTINGS_OWNER ? EACCES : EIO;
     return (int)result;
+}
+
+static inline int settings_login(const char *home, int mode) {
+    return settings_login_capture(home, mode, NULL);
 }
 
 #ifdef __cplusplus

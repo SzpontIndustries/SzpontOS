@@ -1099,12 +1099,13 @@ int main(int argc, char *argv[]) {
         perror("[startx] Cannot prepare account environment");
         return 1;
     }
+    session_update_t activated = {0};
     if (argc == 1) {
         if (load_system_session_settings()) {
             perror("[startx] Cannot load login manager settings");
             return 1;
         }
-    } else if (choose_console_profile(account->pw_dir, &system_profile, true)) return 1;
+    } else if (choose_console_profile_capture(account->pw_dir, &system_profile, true, &activated)) return 1;
     print_banner();
 
     const char *display = ":0";
@@ -1188,7 +1189,9 @@ int main(int argc, char *argv[]) {
         signal(SIGINT, SIG_DFL);
         signal(SIGQUIT, SIG_DFL);
         if (stopping) _exit(1);
+        profile_exec_t watch = profile_watch_exec(&activated, -1);
         execvp(client_bin, client_args);
+        profile_exec_failed(watch);
         perror("[startx] Failed to execute client");
         _exit(1);
     }

@@ -1,7 +1,7 @@
 #ifndef SZPONT_PROFILE_REPAIR_H
 #define SZPONT_PROFILE_REPAIR_H
 
-#include <SzpontSession/settings_recovery.h>
+#include <SzpontSession/profile_last_good.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -24,6 +24,9 @@ typedef struct {
     size_t length;
     char values[PROFILE_COUNT][52];
     int recovered[PROFILE_COUNT];
+    profile_last_good_t good;
+    char preview[PROFILE_COUNT][52];
+    int restore_good;
 } profile_repair_t;
 
 static inline int profile_parse(const profile_repair_t *r, session_settings_t *out) {
@@ -54,15 +57,19 @@ static inline int profile_select(profile_repair_t *r, int field, const char *val
     return 1;
 }
 
-static inline int profile_salvage(profile_repair_t *r) {
-    session_settings_t s = session_system_settings();
-    strcpy(r->values[PROFILE_LANGUAGE], s.lang + 5);
-    strcpy(r->values[PROFILE_LAYOUT], session_layout(&s));
-    strcpy(r->values[PROFILE_ZONE], s.zone + 3);
+static inline void profile_values(char values[PROFILE_COUNT][52], session_settings_t s) {
+    strcpy(values[PROFILE_LANGUAGE], s.lang + 5);
+    strcpy(values[PROFILE_LAYOUT], session_layout(&s));
+    strcpy(values[PROFILE_ZONE], s.zone + 3);
     const int numbers[] = {s.input.repeat, s.input.delay_ms, s.input.rate_hz,
                            s.input.acceleration, s.input.threshold, s.dpms_minutes};
     for (int i = PROFILE_REPEAT; i < PROFILE_COUNT; ++i)
-        snprintf(r->values[i], sizeof(r->values[i]), "%d", numbers[i - PROFILE_REPEAT]);
+        snprintf(values[i], sizeof(values[i]), "%d", numbers[i - PROFILE_REPEAT]);
+}
+
+static inline int profile_salvage(profile_repair_t *r) {
+    session_settings_t s = session_system_settings();
+    profile_values(r->values, s);
     if (!profile_parse(r, &s)) strcpy(r->values[PROFILE_ZONE], "UTC");
 
     /* Split by byte offset so a NUL invalidates only its own line. Keep the
@@ -95,10 +102,6 @@ static inline int profile_salvage(profile_repair_t *r) {
     return profile_parse(r, &s);
 }
 
-static inline int profile_safe_file(const struct stat *st) {
-    return S_ISREG(st->st_mode) && st->st_uid == geteuid() && !(st->st_mode & 0022) && st->st_nlink == 1;
-}
-
 static inline int profile_repair_load(profile_repair_t *r, const char *home) {
     memset(r, 0, sizeof(*r));
     char dir[256];
@@ -123,6 +126,8 @@ static inline int profile_repair_load(profile_repair_t *r, const char *home) {
         }
         free(snap.bytes);
     }
+    if (ok && profile_good_read(u, &r->good) && r->good.version.filesystem)
+        profile_values(r->preview, r->good.settings);
     close(lock);
     if (!ok) return 0;
     char check[sizeof(u->original)];
@@ -136,10 +141,7 @@ static inline int profile_repair_load(profile_repair_t *r, const char *home) {
 }
 
 static inline int profile_writer_current(const profile_repair_t *r) {
-    file_version_t held, missing;
-    memset(&missing, 0, sizeof(missing));
-    return !fversion(r->journal.lock, &held) && settings_matches(r->lock_path, &held) &&
-           settings_matches(r->journal.active, &missing) && settings_matches(r->journal.committed, &missing);
+    return profile_lock_current(&r->journal, r->lock_path);
 }
 
 static inline int profile_unchanged(const profile_repair_t *r) {
@@ -151,7 +153,8 @@ static inline int profile_unchanged(const profile_repair_t *r) {
 static inline int profile_before_publish(void *ctx, const file_version_t *staged) {
     (void)staged;
     profile_repair_t *r = (profile_repair_t *)ctx;
-    return profile_unchanged(r) && session_matches(&r->backup, &r->backup.published) ? 0 : EAGAIN;
+    return profile_unchanged(r) && session_matches(&r->backup, &r->backup.published) &&
+           (!r->restore_good || profile_good_current(&r->source, &r->good)) ? 0 : EAGAIN;
 }
 
 static inline int profile_needs_confirmation(const profile_repair_t *r) {
@@ -166,6 +169,7 @@ static inline int profile_publish(profile_repair_t *r, const session_settings_t 
     session_update_t *u = &r->source, *b = &r->backup;
     file_version_t parent;
     if (fversion(u->dir, &parent) || !session_same_object(&u->parent, &parent)) return SESSION_CONFLICT;
+    if (r->restore_good && !profile_good_current(u, &r->good)) return SESSION_CONFLICT;
     if (profile_needs_confirmation(r)) {
         if (!profile_writer_current(r) || !session_matches(b, &b->published)) return SESSION_CONFLICT;
         return session_confirm_profile(u);
@@ -187,7 +191,8 @@ static inline int profile_repair_save(profile_repair_t *r) {
     session_settings_t settings;
     char dir[256];
     session_update_t *u = &r->source;
-    if (!profile_parse(r, &settings)) return SESSION_NOT_PUBLISHED;
+    if (r->restore_good) settings = r->good.settings;
+    else if (!profile_parse(r, &settings)) return SESSION_NOT_PUBLISHED;
     if (session_profile_path(u->home, dir, 0) || session_attached(u)) return SESSION_CONFLICT;
     r->journal.lock = -1;
     int result = SESSION_CONFLICT;

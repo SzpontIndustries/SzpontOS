@@ -361,10 +361,15 @@ static inline int console_profile_repair(const char *home) {
         fputs("Cannot safely repair session.conf. Check size, ownership and permissions.\n", stderr);
         return 0;
     }
-    fputs("Proposed session.conf:\n", stderr);
+    if (repair.good.version.filesystem) {
+        int choice = settings_answer("Preview [l]ast successful login, [m]anual salvage or [c]ancel: ", "lmc");
+        if (choice != 'l' && choice != 'm') return 0;
+        repair.restore_good = choice == 'l';
+    }
+    fputs(repair.restore_good ? "Last successful login (complete profile):\n" : "Proposed session.conf:\n", stderr);
     for (int i = 0; i < PROFILE_COUNT; ++i)
-        fprintf(stderr, "  %s=%s (%s)\n", profile_keys[i], repair.values[i],
-                repair.recovered[i] ? "recovered" : "default");
+        fprintf(stderr, "  %s=%s (%s)\n", profile_keys[i], repair.restore_good ? repair.preview[i] : repair.values[i],
+                repair.restore_good ? "last good" : repair.recovered[i] ? "recovered" : "default");
     fprintf(stderr, "Private backup: ~/.config/szpontos/%s\n", repair.name);
     if (settings_answer("Back up and replace session.conf? [y]es or [c]ancel (default): ", "yc") != 'y') return 0;
     for (;;) {
@@ -392,9 +397,11 @@ static inline int console_profile_repair(const char *home) {
 
 /* All callers have established the account identity. startx creates its own
  * runtime later; su has no private runtime and passes NULL to forbid fallback. */
-static inline int choose_console_profile(const char *home, bool *system_profile, bool interactive) {
+static inline int choose_console_profile_capture(const char *home, bool *system_profile, bool interactive,
+                                                 session_update_t *activated) {
+    if (activated) memset(activated, 0, sizeof(*activated));
     while (!system_profile || !*system_profile) {
-        int result = settings_login(home, SETTINGS_CONSOLE);
+        int result = settings_login_capture(home, SETTINGS_CONSOLE, activated);
         const char *reason;
         switch (result) {
         case SETTINGS_OK: return 0;
@@ -430,6 +437,10 @@ static inline int choose_console_profile(const char *home, bool *system_profile,
         if (choice == 'p' && console_profile_repair(home)) return -1;
     }
     return 0;
+}
+
+static inline int choose_console_profile(const char *home, bool *system_profile, bool interactive) {
+    return choose_console_profile_capture(home, system_profile, interactive, NULL);
 }
 
 #ifdef __cplusplus

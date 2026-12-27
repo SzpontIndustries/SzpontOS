@@ -17,6 +17,7 @@ class RepairPanel final : public Widget {
     std::shared_ptr<Button> next = std::make_shared<Button>();
     std::shared_ptr<Button> back = std::make_shared<Button>();
     std::shared_ptr<Button> system = std::make_shared<Button>();
+    std::shared_ptr<Button> last_good = std::make_shared<Button>();
     std::shared_ptr<Button> cancel = std::make_shared<Button>();
     std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
     std::shared_ptr<TextBox> filter = std::make_shared<TextBox>();
@@ -116,6 +117,8 @@ class RepairPanel final : public Widget {
 
     void show_page(Page target) {
         page = target;
+        if (page == Edit) model.restore_good = 0;
+        last_good->set_visible(page == Edit && model.good.version.filesystem);
         error.clear();
         for (int i = 0; i < PROFILE_COUNT; ++i) {
             rows[i]->set_visible(page == Edit);
@@ -124,7 +127,8 @@ class RepairPanel final : public Widget {
         filter->set_visible(page == Pick);
         list->set_visible(page == Pick);
         next->set_enabled(true);
-        next->set_text(page == Pick ? tr("Choose", "Wybierz") : page == Review ? tr("Save", "Zapisz") :
+        next->set_text(page == Pick ? tr("Choose", "Wybierz") : page == Review && model.restore_good ? tr("Restore", "Przywróć") :
+                       page == Review ? tr("Save", "Zapisz") :
                        page == Edit ? tr("Review", "Podsumuj") : tr("Retry", "Ponów"));
         back->set_visible(page != Failure && page != ConfirmSync);
         back->set_text(page == Edit ? tr("Retry", "Ponów") : tr("Back", "Wstecz"));
@@ -145,7 +149,13 @@ public:
             rows[i]->on_click.connect([this, i] { pick(i); });
             add_child(rows[i]);
         }
-        for (auto button : {cancel, system, back, next}) add_child(button);
+        for (auto button : {cancel, system, back, next, last_good}) add_child(button);
+        last_good->set_text(tr("Preview last good", "Ostatni poprawny profil"));
+        last_good->on_click.connect([this] {
+            if (page != Edit || !model.good.version.filesystem) return;
+            model.restore_good = 1;
+            show_page(Review);
+        });
         add_child(filter);
         add_child(list);
         cancel->set_text(tr("Cancel", "Anuluj"));
@@ -177,6 +187,7 @@ public:
         int w = std::min(720, width() - 20);
         int h = page == Failure || page == ConfirmSync ? 180 : std::min(580, height() - 16);
         card = {(width() - w) / 2, (height() - h) / 2, w, h};
+        last_good->set_bounds({card.right() - 252, card.y + 6, 232, 36});
         step = (h - 145) / PROFILE_COUNT;
         for (int i = 0; i < PROFILE_COUNT; ++i)
             rows[i]->set_bounds({card.x + w * 2 / 5, card.y + 78 + step * i, w * 3 / 5 - 20, step - 4});
@@ -194,7 +205,9 @@ public:
         const auto &theme = current_theme();
         p.fill_rect({0, 0, width(), height()}, theme.background());
         p.fill_rounded_rect(card, 14, theme.surface());
-        auto title = page == Pick ? labels[field] : page == Review ? tr("Confirm repair", "Potwierdź naprawę") :
+        auto title = page == Pick ? labels[field] : page == Review && model.restore_good ?
+                     tr("Restore last successful login settings", "Przywróć ustawienia z ostatniego udanego logowania") :
+                     page == Review ? tr("Confirm repair", "Potwierdź naprawę") :
                      tr("Repair regional settings", "Napraw ustawienia regionalne");
         p.draw_text({card.x + 20, card.y + 8, card.width - 40, 32}, title, theme.title_font(), theme.text_primary());
         std::string hint = error;
@@ -208,7 +221,8 @@ public:
             auto r = rows[i]->bounds();
             auto label = std::string(labels[i]) + (page == Edit && !model.recovered[i] ? " *" : "");
             p.draw_text({card.x + 20, r.y, r.x - card.x - 24, r.height}, label, font, theme.text_primary());
-            if (page == Review) p.draw_text(r, display(i, model.values[i]), font, theme.text_primary());
+            if (page == Review) p.draw_text(r, display(i, model.restore_good ? model.preview[i] : model.values[i]),
+                                            font, theme.text_primary());
         }
     }
 };

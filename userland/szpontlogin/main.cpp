@@ -244,9 +244,9 @@ static int profile_choice(int argc, char **argv) {
     return choice;
 }
 
-static int recover_profile(const std::string &home) {
+static int recover_profile(const std::string &home, session_update_t &activated) {
     for (;;) {
-        int result = settings_login(home.c_str(), SETTINGS_GRAPHICAL);
+        int result = settings_login_capture(home.c_str(), SETTINGS_GRAPHICAL, &activated);
         if (result <= 0) return result;
         char reason[16];
         snprintf(reason, sizeof(reason), "%d", result);
@@ -678,7 +678,8 @@ private:
         // Pin the authenticated HOME across retries. Only profile reads repeat;
         // an explicit temporary login skips even the first journal inspection.
         const char *home = getenv("HOME");
-        if (!home || *home != '/' || (system_only ? settings_system_session() : recover_profile(home)))
+        session_update_t activated{};
+        if (!home || *home != '/' || (system_only ? settings_system_session() : recover_profile(home, activated)))
             fail(Reply::Failed);
 
         std::vector<std::string> arguments;
@@ -697,11 +698,13 @@ private:
         // Only the native session implements the desktop result protocol.
         const bool desktop = arguments.front() == "/usr/bin/szpontdesktop" || arguments.front() == "/bin/szpontdesktop";
         send_reply(reply, desktop ? Reply::ExecutingDesktop : Reply::Executing);
+        auto watch = profile_watch_exec(&activated, reply);
         execvp(argv.front(), argv.data());
         if (arguments.front() == "/usr/bin/szpontdesktop") {
             argv[0] = const_cast<char *>("/bin/szpontdesktop");
             execvp(argv.front(), argv.data());
         }
+        profile_exec_failed(watch);
         fail(Reply::ExecFailed);
         __builtin_unreachable();
     }
