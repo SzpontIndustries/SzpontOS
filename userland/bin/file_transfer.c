@@ -35,7 +35,7 @@ struct Entry {
     Entry *backup;
     Binding input, output;
     Entry *parent, *child, *next, *previous, *owner;
-    Entry *space_next, *link_next, *stage_root;
+    Entry *space_next, *link_next, *stage_root, *shared;
 };
 
 typedef struct {
@@ -46,7 +46,7 @@ typedef struct {
 
 static struct {
     const char *name;
-    bool move, recursive, preserve, backup, numbered, dry_run;
+    bool move, recursive, preserve, backup, numbered, dry_run, verify;
     enum { SPARSE_AUTO, SPARSE_ALWAYS, SPARSE_NEVER } sparse;
     const Entry *failed;
     char policy;
@@ -212,7 +212,7 @@ static int finalize(Entry *e, int fd) {
     return verify(NULL, fd, e->copy);
 }
 
-/* On EXDEV compare the staged data before giving up the original inode.
+/* Flush before reading back the entire logical file, including holes.
  * Reads on either volume may complete in different sized chunks. */
 static int compare_bytes(int in, int out, off_t size) {
     char a[16384], b[sizeof(a)];
@@ -368,11 +368,39 @@ static int copy_bytes(Entry *e) {
     bool skipped = false;
     if (!error) error = record_creation(e);
     if (!error) error = copy_stream(e, in, out, &skipped, 0, NULL);
-    if (!error && (skipped || opt.move || e->is_backup)) error = compare_bytes(in, out, e->st.st_size);
+    if (!error && (opt.verify || skipped || opt.move || e->is_backup)) {
+        error = compare_bytes(in, out, e->st.st_size);
+        if (error && opt.verify)
+            fprintf(stderr, "%s: data verification failed for '%s': %s\n", opt.name, e->dst,
+                    error == EIO ? "content mismatch or I/O error" : strerror(error));
+    }
     if (!error) error = verify(NULL, in, e->original);
     error = finish(in, error);
     if (!error) error = finalize(e, out);
     return finish(out, error);
+}
+
+/* A merge can publish the first name before staging another name for
+ * the same inode. Only reuse the exact version already compared. */
+static const char *owner_path(const Entry *owner) {
+    return owner->stage_root->publication == PUBLISHED ? owner->dst : owner->tmp;
+}
+
+static int stage_shared(Entry *e) {
+    Entry *owner = e->shared;
+    const char *path = owner_path(owner);
+    int error = verify(owner->src, -1, owner->original);
+    if (!error) error = verify(path, -1, owner->copy);
+    if (error) return error;
+    if (RETRY(link(path, e->tmp))) return errno;
+    e->owner = owner;
+    ++owner->copy.changes;
+    int fd = RETRY(open(e->tmp, O_RDONLY | O_NOFOLLOW));
+    if (fd < 0) return errno;
+    error = verify(NULL, fd, owner->copy);
+    if (!error && RETRY(fsync(fd))) error = errno;
+    if (!error) error = verify(path, -1, owner->copy);
+    return finish(fd, error);
 }
 
 static int create(Entry *e, Entry *previous) {
@@ -385,8 +413,19 @@ static int create(Entry *e, Entry *previous) {
         if (n >= (ssize_t)sizeof(linktext)) return ENAMETOOLONG;
         if (!n || n != e->st.st_size || epoch != szpont_tree_epoch()) return EAGAIN;
         linktext[n] = 0;
-        return RETRY(szpont_stage(e->tmp, linktext, &e->copy)) ? errno : 0;
+        if (RETRY(szpont_stage(e->tmp, linktext, &e->copy))) return errno;
+        if (opt.verify) {
+            Path actual;
+            ssize_t got = RETRY(readlink(e->tmp, actual, sizeof(actual)));
+            if (got < 0) return errno;
+            if (got != n || memcmp(actual, linktext, n)) {
+                fprintf(stderr, "%s: symbolic link target mismatch for '%s'\n", opt.name, e->dst);
+                return EIO;
+            }
+        }
+        return 0;
     }
+    if (e->shared) return stage_shared(e);
     if (e->st.st_nlink > 1) {
         for (Entry *p = previous; p; p = p->previous) {
             if (!identical(p->original, e->original)) continue;
@@ -402,6 +441,33 @@ static int create(Entry *e, Entry *previous) {
         }
     }
     return copy_bytes(e);
+}
+
+/* Each planned child is checked by name and version at publication.
+ * Matching cardinality rules out additional entries without a second index. */
+static int check_directory(Entry *e, const char *path, Version expected) {
+    int fd = RETRY(open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
+    if (fd < 0) return errno;
+    DIR *dir = fdopendir(fd);
+    if (!dir) return finish(fd, errno ? errno : ENOMEM);
+    int error = verify(NULL, fd, expected);
+    Entry *remaining = e->child;
+    while (!error) {
+        errno = 0;
+        struct dirent *d = readdir(dir);
+        if (!d) {
+            if (errno == EINTR) continue;
+            error = errno ? errno : remaining ? EIO : 0;
+            break;
+        }
+        if (!strcmp(d->d_name, ".") || !strcmp(d->d_name, "..")) continue;
+        if (!remaining) { error = EIO; break; }
+        remaining = remaining->next;
+    }
+    if (!error) error = verify(NULL, fd, expected);
+    if (closedir(dir) && !error) error = errno;
+    if (error) fprintf(stderr, "%s: directory verification failed for '%s'\n", opt.name, path);
+    return error;
 }
 
 /* Record only names actually created, including a partially written file.
@@ -427,6 +493,11 @@ static int stage(Entry *e, Entry **last) {
             return error;
         }
     }
+    if (opt.verify) {
+        error = check_directory(e, e->src, e->original);
+        if (!error) error = check_directory(e, e->tmp, e->copy);
+        if (error) return error;
+    }
     int fd = RETRY(open(e->tmp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
     if (fd < 0) return errno;
     return finish(fd, finalize(e, fd));
@@ -451,6 +522,10 @@ static int validate(Entry *last, bool published) {
     for (Entry *e = last; e; e = e->previous) {
         int error = e->removal >= REMOVED ? absent(e->src) : verify(e->src, -1, e->original);
         if (!error) error = verify(published ? e->dst : e->tmp, -1, e->owner->copy);
+        if (!error && e->shared && e->shared->stage_root != e->stage_root) {
+            error = verify(e->shared->src, -1, e->shared->original);
+            if (!error) error = verify(e->shared->dst, -1, e->shared->copy);
+        }
         if (error) return error;
     }
     return 0;
@@ -462,6 +537,10 @@ static int check_names(Entry *root, Entry *last, bool published) {
     Version now;
     int error = bound_parent(root->dst, root->folder, &now);
     if (!error) error = bound_parent(root->src, root->source_folder, &now);
+    if (opt.verify) {
+        for (Entry *p = root->parent; !error && p; p = p->parent)
+            error = verify(p->src, -1, p->original);
+    }
     if (!error && root->backup) error = verify(root->backup->dst, -1, root->backup->copy);
     if (!error && last) error = validate(last, published);
     if (!error && published) {
@@ -589,7 +668,7 @@ static int check_ancestors(const Entry *root) {
 
 static int publish(Entry *root, Entry *last, int fd) {
     const char *from = last ? root->tmp : root->src;
-    Version *source = last ? &root->copy : &root->original;
+    Version *source = last ? &root->owner->copy : &root->original;
     bool sibling = last || identical(root->source_folder, root->folder);
     if (!last) {
         root->copy = root->original;
@@ -639,6 +718,7 @@ static int copy_tree(Entry *root, int fd, Entry **last) {
         if (*last || (error != EEXIST && error != ELOOP)) break;
     }
     if (!error && RETRY(fsync(fd))) error = errno;
+    if (!error && opt.verify && root->backup) error = validate(*last, false);
     if (!error && root->backup) error = save_backup(root, fd);
     if (!error) error = publish(root, *last, fd);
     if (error) {
@@ -704,19 +784,41 @@ static int save_backup(Entry *e, int fd) {
 
 static int transfer(Entry *e);
 
+/* Merges allow unrelated destination names. Recheck the selected subset
+ * after later siblings (including hard links) have been published. */
+static int check_merged(Entry *e) {
+    if (e->skip) return 0;
+    int error = verify(e->src, -1, e->original);
+    if (!error) error = verify(e->dst, -1, e->owner ? e->owner->copy : e->copy);
+    if (!error && e->backup) error = verify(e->backup->dst, -1, e->backup->copy);
+    if (error) opt.failed = e;
+    for (Entry *c = e->child; !error && c; c = c->next) error = check_merged(c);
+    return error;
+}
+
 static int merge(Entry *e, Version dest) {
     int fd = RETRY(open(e->dst, O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
     if (fd < 0) return errno;
     int error = verify(NULL, fd, dest);
+    if (!error && opt.verify) error = check_directory(e, e->src, e->original);
     for (Entry *child = e->child; !error && child; child = child->next)
         error = transfer(child);
     if (!error) error = verify(e->src, -1, e->original);
-    if (!error && opt.preserve) {
+    if (!error && (opt.preserve || opt.verify)) {
         if (RETRY(fversion(fd, &e->copy))) error = errno;
         else if (!identical(e->copy, dest)) error = EAGAIN;
         else error = verify(e->dst, -1, e->copy);
-        if (!error) error = finalize(e, fd);
-    } else if (!error && RETRY(fsync(fd))) error = errno;
+    }
+    if (!error && opt.preserve) error = finalize(e, fd);
+    else if (!error && RETRY(fsync(fd))) error = errno;
+    if (!error && opt.verify && !e->parent) {
+        for (int pass = 0; pass < 8; ++pass) {
+            unsigned long epoch = szpont_tree_epoch();
+            error = check_merged(e);
+            if (error || epoch == szpont_tree_epoch()) break;
+            error = EAGAIN;
+        }
+    }
     return finish(fd, error);
 }
 
@@ -1085,15 +1187,26 @@ static int volume_for(Volume **list, Version folder, const char *path, Volume **
     return finish(fd, 0);
 }
 
-/* link() reuse is local to one stage() chain, never across merge children
- * or independent backups. A driver declining link may still need more. */
+/* Verified copies require shared inodes even across merge children. Keep
+ * backups independent and charge each shared inode only once. */
 static int queue_space(Volume *v, Entry *e, Entry *root, Entry **links) {
     if (S_ISREG(e->st.st_mode) && root) {
         if (e->st.st_size < 0) { opt.failed = e; return EIO; }
         if (e->st.st_nlink > 1) {
             Entry **head = &links[e->original.inode % BUCKETS];
-            for (Entry *p = *head; p; p = p->link_next)
-                if (p->stage_root == root && identical(p->original, e->original)) return 0;
+            for (Entry *p = *head; p; p = p->link_next) {
+                if (!identical(p->original, e->original)) continue;
+                if (opt.verify && !e->is_backup && !p->is_backup) {
+                    if (p->stage_root->folder.filesystem != root->folder.filesystem) {
+                        opt.failed = e;
+                        return EXDEV;
+                    }
+                    e->shared = p;
+                    e->stage_root = root;
+                    return 0;
+                }
+                if (p->stage_root == root) return 0;
+            }
             e->link_next = *head;
             *head = e;
         }
@@ -1128,6 +1241,13 @@ static int plan_space(Volume **list, Entry *e, Entry **links, bool fallback) {
                (unsigned long)v->folder.filesystem, !e->dest.filesystem || merge_dir ? "" :
                e->skip ? " [exists]" : opt.policy == 'i' ? " [overwrite if confirmed]" : " [replace]");
         if (e->backup) printf("  backup '%s' -> '%s'\n", e->dst, e->backup->dst);
+        if (opt.verify && !e->skip) {
+            const char *scope = merge_dir ? "selected merge entries" :
+                S_ISDIR(e->st.st_mode) ? "complete tree, all file bytes, symlink targets and hardlink identities" :
+                S_ISLNK(e->st.st_mode) ? "symlink target" : "all file bytes and hardlink identity";
+            printf("  verify %s%s; sync and recheck source and destination versions\n",
+                   scope, e->backup ? " and backup bytes" : "");
+        }
     }
     if (e->skip) return 0;
     if (merge_dir) {
@@ -1286,7 +1406,7 @@ static void report(const Entry *e) {
 int file_transfer(int argc, char **argv, bool move) {
     opt.policy = 0;
     opt.sparse = SPARSE_AUTO;
-    opt.backup = opt.numbered = opt.dry_run = false;
+    opt.backup = opt.numbered = opt.dry_run = opt.verify = false;
     opt.failed = NULL;
     opt.name = move ? "mv" : "cp";
     opt.move = opt.recursive = opt.preserve = move;
@@ -1294,6 +1414,7 @@ int file_transfer(int argc, char **argv, bool move) {
     for (; first < argc && argv[first][0] == '-' && argv[first][1]; ++first) {
         if (!strcmp(argv[first], "--")) { ++first; break; }
         if (!strcmp(argv[first], "--dry-run")) { opt.dry_run = true; continue; }
+        if (!move && !strcmp(argv[first], "--verify")) { opt.verify = true; continue; }
         if (!move && !strncmp(argv[first], "--sparse=", 9)) {
             const char *mode = argv[first] + 9;
             if (!strcmp(mode, "auto")) opt.sparse = SPARSE_AUTO;
@@ -1392,6 +1513,7 @@ usage:
                     "  --dry-run previews operations, conflicts and space without writing or prompting.\n"
                     "  -b saves replaced files as name~ or the first free name.~N~;\n"
                     "  --backup=numbered always uses name.~N~. Skipped files have no backup.\n",
-            opt.name, move ? "" : " [--sparse=auto|always|never]");
+            opt.name, move ? "" : " [--verify] [--sparse=auto|always|never]");
+    if (!move) fprintf(stderr, "  --verify syncs and compares staged data, directory entries and links before publication.\n");
     return 2;
 }
