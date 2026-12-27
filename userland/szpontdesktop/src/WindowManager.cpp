@@ -510,7 +510,7 @@ void WindowManager::refresh_actions(ClientWindow &window) {
 }
 
 void WindowManager::publish_workspace(const ClientWindow &window) {
-    const unsigned long index = window.workspace;
+    const unsigned long index = window.desktop_property();
     XChangeProperty(display_, window.client, atom("_NET_WM_DESKTOP"), XA_CARDINAL, 32,
                     PropModeReplace, reinterpret_cast<const unsigned char *>(&index), 1);
 }
@@ -534,7 +534,7 @@ bool WindowManager::can_reveal(const ClientWindow &window) const {
 
 void WindowManager::sync_visibility(const ClientWindow &window) {
     // Keep the client mapped inside its frame unless it is genuinely iconic.
-    if (window.workspace == workspace_ && !desktop_.showing && !window.minimized)
+    if (window.on_workspace(workspace_) && !desktop_.showing && !window.minimized)
         XMapWindow(display_, window.frame);
     else XUnmapWindow(display_, window.frame);
 }
@@ -559,16 +559,18 @@ void WindowManager::switch_workspace(unsigned index) {
     finish_drag(true);
     finish_switcher();
     release_focus();
-    if (desktop_.showing) {
+    const bool reveal = desktop_.showing;
+    if (reveal) {
         desktop_ = {};
         publish_showing_desktop();
     }
     const unsigned previous = workspace_;
     workspace_ = index;
+    // Leave shared frames mapped across switches, except when exiting Show Desktop.
     for (auto it = stacking_.rbegin(); it != stacking_.rend(); ++it)
-        if ((*it)->workspace == previous) sync_visibility(**it);
+        if ((*it)->on_workspace(previous) && !(*it)->on_workspace(index)) sync_visibility(**it);
     for (auto *entry : stacking_)
-        if (entry->workspace == workspace_) sync_visibility(*entry);
+        if (entry->on_workspace(index) && (reveal || !entry->on_workspace(previous))) sync_visibility(*entry);
     const unsigned long current = workspace_;
     XChangeProperty(display_, root_, atom("_NET_CURRENT_DESKTOP"), XA_CARDINAL, 32, PropModeReplace,
                     reinterpret_cast<const unsigned char *>(&current), 1);
@@ -576,22 +578,30 @@ void WindowManager::switch_workspace(unsigned index) {
     XFlush(display_);
 }
 
-void WindowManager::assign_workspace(ClientWindow &window, unsigned index) {
-    if (window.workspace == index) return;
+void WindowManager::forget_window(ClientWindow &window, std::optional<unsigned> keep) {
+    for (unsigned i = 0; i < workspace_count; ++i) {
+        if (keep == i) continue;
+        auto &history = recent_[i];
+        history.erase(std::remove(history.begin(), history.end(), &window), history.end());
+    }
+}
+
+void WindowManager::assign_workspace(ClientWindow &window, std::optional<unsigned> destination) {
+    if (window.workspace == destination) return;
     if (drag_.window == &window) finish_drag(true);
-    auto &history = recent_[window.workspace];
-    history.erase(std::remove(history.begin(), history.end(), &window), history.end());
-    window.workspace = index;
+    if (destination) forget_window(window, destination);
+    window.workspace = destination;
     publish_workspace(window);
     sync_visibility(window);
 }
 
-void WindowManager::move_family(ClientWindow &window, unsigned index) {
-    if (!window.allows(CanChangeDesktop) || index >= workspace_count || window.workspace == index) return;
+void WindowManager::move_family(ClientWindow &window, std::optional<unsigned> destination) {
+    if (!window.allows(CanChangeDesktop) || (destination && *destination >= workspace_count) ||
+        window.workspace == destination) return;
     finish_switcher();
     auto *root = family_root(&window);
     for (auto &entry : clients_)
-        if (family_root(entry.get()) == root) assign_workspace(*entry, index);
+        if (family_root(entry.get()) == root) assign_workspace(*entry, destination);
     sync_family(*root);
 }
 
@@ -678,8 +688,11 @@ ClientWindow *WindowManager::manage(Window id) {
     auto entry = std::make_unique<ClientWindow>();
     entry->client = id;
     uint32_t requested_workspace = 0;
-    entry->workspace = read_value(id, atom("_NET_WM_DESKTOP"), XA_CARDINAL, requested_workspace) &&
-                       requested_workspace < workspace_count ? requested_workspace : workspace_;
+    entry->workspace = workspace_;
+    if (read_value(id, atom("_NET_WM_DESKTOP"), XA_CARDINAL, requested_workspace)) {
+        if (requested_workspace == UINT32_MAX) entry->workspace.reset();
+        else if (requested_workspace < workspace_count) entry->workspace = requested_workspace;
+    }
     // Like the shell's override-redirect surfaces, desktop and dock windows
     // must never enter the application stack, focus history or switcher.
     XSelectInput(display_, id, PropertyChangeMask | FocusChangeMask);
@@ -1445,7 +1458,8 @@ void WindowManager::match_launch(ClientWindow &window) {
         }
     }
     if (match == launches_.end()) return;
-    window.workspace = match->workspace;
+    // Still consume the startup token and apply its focus policy for pinned clients.
+    if (window.workspace && match->workspace < workspace_count) window.workspace = match->workspace;
     window.startup_time = match->time;
     window.background_map = !match->interactive || !match->time;
     complete_launch(*match);
@@ -1465,7 +1479,7 @@ bool WindowManager::request_activation(ClientWindow &window, long source, uint32
     // EWMH: 2 is an explicit pager action; legacy (0) gets application policy.
     if (source < 0 || source > 2) return false;
     const bool pager = source == 2;
-    if (!pager && window.workspace != workspace_) return false;
+    if (!pager && !window.on_workspace(workspace_)) return false;
     uint32_t hint = 0;
     auto *target = focus_target(&window);
     if (!pager && user_time(window.client, hint)) {
@@ -1485,9 +1499,9 @@ bool WindowManager::request_activation(ClientWindow &window, long source, uint32
             (focused_ && user_time(focused_->client, active_time) && active_time &&
              !later(active_time, now) && later(active_time, time))) return false;
     }
-    if (window.workspace != workspace_) {
+    if (!window.on_workspace(workspace_)) {
         if (desktop_.showing && !can_reveal(*target)) return false;
-        switch_workspace(window.workspace);
+        switch_workspace(*window.workspace);
         time = server_time();
     }
     if (focus_client(target, time ? time : now)) return true;
@@ -1504,7 +1518,7 @@ void WindowManager::map_client(ClientWindow &window) {
     const bool background = window.background_map;
     window.startup_time = 0;
     window.background_map = false;
-    if (window.minimized || window.workspace != workspace_) {
+    if (window.minimized || !window.on_workspace(workspace_)) {
         sync_family(window);
         return;
     }
@@ -1529,7 +1543,7 @@ ClientWindow *WindowManager::family_target(ClientWindow *root) const {
     auto *target = active_target(root);
     if (target != root) return target;
     if (auto *attention = attention_target(root); attention && !attention->passive()) return attention;
-    for (auto *candidate : recent_[root->workspace])
+    for (auto *candidate : recent_[root->workspace.value_or(workspace_)])
         if (!candidate->passive() && family_root(candidate) == root) return candidate;
     return root;
 }
@@ -1549,7 +1563,7 @@ void WindowManager::cycle_switcher(bool reverse, Time time) {
         held = alt_held(display_, root_);
 
         auto append = [&](ClientWindow *window) {
-            if (window->workspace != workspace_) return;
+            if (!window->on_workspace(workspace_)) return;
             auto *family = family_root(window);
             if (!family->in_switcher()) return;
             if (std::find(s.roots.begin(), s.roots.end(), family->client) != s.roots.end()) return;
@@ -1588,7 +1602,7 @@ void WindowManager::prune_switcher() {
     // traversal direction. Never admit new maps to an in-flight snapshot.
     for (size_t i = s.roots.size(); i-- > 0;) {
         auto *root = find(s.roots[i]);
-        if (root && root->client == s.roots[i] && root->in_switcher() && root->workspace == workspace_) continue;
+        if (root && root->client == s.roots[i] && root->in_switcher() && root->on_workspace(workspace_)) continue;
         s.roots.erase(s.roots.begin() + i);
         if (s.roots.empty()) return finish_switcher();
         if (i < s.selected || (i == s.selected && s.reverse))
@@ -1650,8 +1664,8 @@ void WindowManager::paint_switcher() {
 void WindowManager::activate_window(ClientWindow *window, Time time) {
     finish_switcher();
     // Explicit shell actions (including logout review) may select a hidden family.
-    if (window && window->workspace != workspace_) {
-        switch_workspace(window->workspace);
+    if (window && !window->on_workspace(workspace_)) {
+        switch_workspace(*window->workspace);
         time = CurrentTime;
     }
     window = focus_target(window);
@@ -1696,7 +1710,7 @@ bool WindowManager::within_client(Window child, Window client) const {
 }
 
 bool WindowManager::focus_client(ClientWindow *window, uint32_t time, bool raise, Window child) {
-    if (!window || window->passive() || !time || window->workspace != workspace_) return false;
+    if (!window || window->passive() || !time || !window->on_workspace(workspace_)) return false;
     if (desktop_.showing && !can_reveal(*window)) return false;
     const auto [direct, protocol] = focus_policy(window->client);
     if (!direct && !protocol) return false;
@@ -1766,7 +1780,7 @@ void WindowManager::set_showing_desktop(bool show, bool restore_focus) {
         // Unmapping only the frame preserves stacking and ICCCM NormalState.
         // A subsequent client UnmapNotify still means a real withdrawal.
         for (auto *entry : stacking_) {
-            if (entry->workspace != workspace_ || entry->minimized) continue;
+            if (!entry->on_workspace(workspace_) || entry->minimized) continue;
             // IsViewable also requires every ancestor to be mapped.
             XWindowAttributes attrs{};
             if (!attached_to_frame(*entry) || !XGetWindowAttributes(display_, entry->client, &attrs) ||
@@ -1782,7 +1796,7 @@ void WindowManager::set_showing_desktop(bool show, bool restore_focus) {
         }
         release_focus();
         for (auto it = stacking_.rbegin(); it != stacking_.rend(); ++it)
-            if ((*it)->workspace == workspace_) sync_visibility(**it);
+            if ((*it)->on_workspace(workspace_)) sync_visibility(**it);
         publish_showing_desktop();
         refresh_properties();
         XFlush(display_);
@@ -1796,7 +1810,7 @@ void WindowManager::set_showing_desktop(bool show, bool restore_focus) {
     // empty frame while its child's withdrawal is still in the event queue.
     std::vector<ClientWindow *> live;
     for (auto *entry : stacking_) {
-        if (entry->workspace == workspace_ && !entry->minimized && can_reveal(*entry))
+        if (entry->on_workspace(workspace_) && !entry->minimized && can_reveal(*entry))
             live.push_back(entry);
     }
     // Mapping preserves server order. Repair only inversions, without raising
@@ -1850,7 +1864,7 @@ void WindowManager::set_showing_desktop(bool show, bool restore_focus) {
 void WindowManager::focus_previous() {
     auto time = server_time();
     auto restore = [&](ClientWindow *window, bool remembered) {
-        if (window->workspace != workspace_ || window->minimized) return false;
+        if (!window->on_workspace(workspace_) || window->minimized) return false;
         auto *target = focus_target(window);
         uint32_t hint = 0;
         if (!remembered && user_time(target->client, hint) && !hint) return false;
@@ -1886,7 +1900,7 @@ void WindowManager::sync_family(ClientWindow &window) {
     auto *root = family_root(&window);
     if (root->minimized) set_minimized(root, true);
     align_family(*root);
-    if (focused_ && (focused_->workspace != workspace_ || focused_->minimized || focused_->passive())) {
+    if (focused_ && (!focused_->on_workspace(workspace_) || focused_->minimized || focused_->passive())) {
         release_focus();
         focus_previous();
         return;
@@ -1960,7 +1974,7 @@ ClientWindow *WindowManager::expired_close(uint64_t serial) {
     ClientWindow *oldest = nullptr;
     for (auto &entry : clients_) {
         const auto &watch = entry->close_watch;
-        if (entry->workspace != workspace_) continue;
+        if (!entry->on_workspace(workspace_)) continue;
         if (!watch.serial || (serial && serial != watch.serial) || now < watch.deadline) continue;
         if (!oldest || watch.serial < oldest->close_watch.serial) oldest = entry.get();
     }
@@ -2088,8 +2102,7 @@ void WindowManager::remove(ClientWindow &window, bool destroyed) {
         if (entry->transient_for_id == window.client) entry->transient_for_id = None;
     const bool active = focused_ == &window;
     if (active) focused_ = nullptr;
-    auto &history = recent_[window.workspace];
-    history.erase(std::remove(history.begin(), history.end(), &window), history.end());
+    forget_window(window);
     stacking_.erase(std::remove(stacking_.begin(), stacking_.end(), &window), stacking_.end());
     if (!destroyed) {
         XSelectInput(display_, window.client, NoEventMask);
@@ -2518,8 +2531,9 @@ bool WindowManager::handle_event(const XEvent &event) {
             }
             if (!window || message.window != window->client || message.format != 32) break;
             if (message.message_type == atom("_NET_WM_DESKTOP")) {
-                if (message.window == window->client)
-                    move_family(*window, static_cast<uint32_t>(message.data.l[0]));
+                const auto desktop = static_cast<uint32_t>(message.data.l[0]);
+                if (desktop == UINT32_MAX) move_family(*window, std::nullopt);
+                else move_family(*window, desktop);
                 return true;
             }
             if (message.message_type == atom("_NET_MOVERESIZE_WINDOW")) {
@@ -2585,7 +2599,7 @@ bool WindowManager::handle_event(const XEvent &event) {
             auto *window = find(event.xbutton.window);
             if (!window && event.xbutton.window == root_) window = find(event.xbutton.subwindow);
             if (!window) break;
-            if (window->workspace != workspace_ || window->minimized || desktop_.showing) {
+            if (!window->on_workspace(workspace_) || window->minimized || desktop_.showing) {
                 XAllowEvents(display_, AsyncPointer, event.xbutton.time);
                 return true;
             }

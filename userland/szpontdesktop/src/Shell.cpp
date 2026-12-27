@@ -244,7 +244,7 @@ void PanelWindow::refresh(Size screen, const DesktopConfig &config, AppCatalog a
         if (app) items_.push_back({app->id, app->name, app->icon, true, {}});
     }
     for (const auto &entry : wm_.clients()) {
-        if (!entry->on_taskbar() || entry->workspace != workspace_) continue;
+        if (!entry->on_taskbar() || !entry->on_workspace(workspace_)) continue;
         auto *root = entry.get();
         const auto *app = XdgRegistry::find_by_id(*apps_, root->app_id);
         auto id = app ? app->id : root->app_id;
@@ -526,7 +526,7 @@ void PanelWindow::on_mouse_down(MouseEvent &event) {
 
     const auto &item = items_[index];
     const auto *app = catalog_entry(apps_, item.id);
-    if (event.button() == MouseButton::Right && app) {
+    if (event.button() == MouseButton::Right && (app || !item.windows.empty())) {
         const auto &cell = item_rects_[index - first_];
         group_.open(item, pos().x + cell.x + cell.width / 2);
         return;
@@ -547,7 +547,7 @@ void PanelWindow::on_mouse_down(MouseEvent &event) {
 ClientWindow *PanelWindow::resolve(WindowId id) const {
     // A client XID can be reused after withdrawal; its WM frame identifies this mapping.
     for (const auto &entry : wm_.clients()) {
-        if (entry->on_taskbar() && entry->workspace == wm_.workspace() &&
+        if (entry->on_taskbar() && entry->on_workspace(wm_.workspace()) &&
             entry->client == id.client && entry->frame == id.frame) return entry.get();
     }
     return nullptr;
@@ -569,7 +569,17 @@ ClientWindow *PanelWindow::action_target(WindowId id) const {
 PanelWindow::GroupMenu::GroupMenu(PanelWindow &panel)
     : Window({1, 1}, shell_text("Application windows", "Okna aplikacji")), panel_(panel), list_(std::make_shared<ListBox>()),
       activate_(std::make_shared<Button>()), minimize_(std::make_shared<Button>()),
-      close_(std::make_shared<Button>()), launch_(std::make_shared<Button>()) {
+      close_(std::make_shared<Button>()), launch_(std::make_shared<Button>()),
+      all_desktops_(std::make_shared<Button>()) {
+    for (unsigned i = 0; i < WindowManager::workspace_count; ++i) {
+        auto button = std::make_shared<Button>();
+        button->set_text(std::to_string(i + 1));
+        button->on_click.connect([this, i] { move_to(i); });
+        desktops_.push_back(button);
+        add_child(button);
+    }
+    add_child(all_desktops_);
+    all_desktops_->on_click.connect([this] { move_to(std::nullopt); });
     translate();
     set_override_redirect(true);
     set_visible(false);
@@ -590,6 +600,7 @@ void PanelWindow::GroupMenu::translate() {
     minimize_->set_text(shell_text("Minimize", "Minimalizuj"));
     close_->set_text(shell_text("Close", "Zamknij"));
     launch_->set_text(shell_text("New window", "Nowe okno"));
+    all_desktops_->set_text(shell_text("All desktops", "Wszystkie pulpity"));
 }
 
 void PanelWindow::GroupMenu::open(const Item &item, int anchor) {
@@ -654,10 +665,14 @@ void PanelWindow::GroupMenu::populate(const Item &item, bool opening) {
         if (!root) continue;
         if (opening ? root == active : id == previous) selected = static_cast<int>(rows_.size());
         rows_.push_back(id);
-        entries.push_back({root->title.empty() ? heading_ : root->title,
-                           wm.attention_target(root) ? shell_text("Needs attention", "Wymaga uwagi") :
-                           root->minimized ? shell_text("Minimized", "Zminimalizowane") :
-                           root == active ? shell_text("Active", "Aktywne") : "", item.icon});
+        std::string status = wm.attention_target(root) ? shell_text("Needs attention", "Wymaga uwagi") :
+                             root->minimized ? shell_text("Minimized", "Zminimalizowane") :
+                             root == active ? shell_text("Active", "Aktywne") : "";
+        if (!root->workspace) {
+            if (!status.empty()) status += " · ";
+            status += shell_text("All desktops", "Wszystkie pulpity");
+        }
+        entries.push_back({root->title.empty() ? heading_ : root->title, status, item.icon});
     }
     if (auto *app = catalog_entry(panel_.apps_, id_)) {
         int restored = append_actions(*app, entries, action_ids_, previous_action);
@@ -674,7 +689,7 @@ void PanelWindow::GroupMenu::populate(const Item &item, bool opening) {
     int count = std::min(8, static_cast<int>(entries.size()));
     int actions = button_row_width(ui_px(10), {activate_, minimize_, close_, launch_});
     Size desired{std::min(area.width, std::max(ui_px(500), actions)),
-                 std::min(area.height, ui_px(62) + row + count * (row + ui_px(4)))};
+                 std::min(area.height, ui_px(72) + 2 * row + count * (row + ui_px(4)))};
     if (opening || size() != desired) {
         resize(desired);
         shape_popup_window(*this, current_theme().corner_radius_card());
@@ -697,6 +712,10 @@ void PanelWindow::GroupMenu::update_actions() {
                         run ? shell_text("Run", "Uruchom") : shell_text("Show", "Pokaż"));
     activate_->set_enabled(root || pin || run);
     minimize_->set_enabled(root && root->allows(CanMinimize));
+    bool movable = root && root->allows(CanChangeDesktop);
+    all_desktops_->set_enabled(movable && root->workspace.has_value());
+    for (unsigned i = 0; i < desktops_.size(); ++i)
+        desktops_[i]->set_enabled(movable && root->workspace != i);
     close_->set_enabled(root && root->allows(CanClose));
     launch_->set_enabled(panel_.on_launch && catalog_entry(panel_.apps_, id_));
 }
@@ -713,6 +732,17 @@ void PanelWindow::GroupMenu::activate() {
     if (pin) {
         if (panel_.on_pin && catalog_entry(panel_.apps_, id)) panel_.on_pin(id, desired);
     } else if (panel_.on_action) panel_.on_action(id, action);
+}
+
+void PanelWindow::GroupMenu::move_to(std::optional<unsigned> desktop) {
+    auto &wm = panel_.wm_;
+    if (!is_visible() || wm.client_changes_pending()) return;
+    auto *root = panel_.action_target(selection());
+    if (!root || !root->allows(CanChangeDesktop)) return;
+    hide();
+    auto *previous = wm.focused_client();
+    wm.move_family(*root, desktop);
+    if (previous && previous == wm.focused_client()) wm.activate_window(previous);
 }
 
 void PanelWindow::GroupMenu::perform(Action action) {
@@ -779,7 +809,13 @@ void PanelWindow::GroupMenu::on_resize(ResizeEvent &event) {
     Window::on_resize(event);
     int pad = ui_px(10), row = ThemeManager::instance().control_height();
     int y = height() - pad - row;
-    list_->set_bounds({pad, ui_px(42), width() - 2 * pad, y - pad - ui_px(42)});
+    int desktop_y = y - pad - row;
+    list_->set_bounds({pad, ui_px(42), width() - 2 * pad, desktop_y - pad - ui_px(42)});
+    constexpr int count = WindowManager::workspace_count;
+    int cell = (width() / 2 - pad) / count;
+    all_desktops_->set_bounds({pad, desktop_y, width() - 2 * pad - cell * count, row});
+    for (int i = 0; i < count; ++i)
+        desktops_[i]->set_bounds({width() - cell * (count - i), desktop_y, cell - pad, row});
     int x = pad, w = (width() - 5 * pad) / 4;
     for (auto &button : {activate_, minimize_, close_, launch_}) {
         button->set_bounds({x, y, w, row});

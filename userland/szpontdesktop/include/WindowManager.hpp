@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -59,7 +60,10 @@ struct ClientWindow {
     WindowLayer layer{WindowLayer::Normal};
     bool fullscreen{false};
     bool minimized{false};
-    unsigned workspace{};
+    // No single desktop means membership on every desktop, even when iconic.
+    std::optional<unsigned> workspace{0};
+    bool on_workspace(unsigned index) const { return !workspace || *workspace == index; }
+    uint32_t desktop_property() const { return workspace.value_or(UINT32_MAX); }
     uint32_t startup_time{};
     bool background_map{};
     std::vector<unsigned long> pending_unmaps;
@@ -96,6 +100,7 @@ public:
     static constexpr unsigned workspace_count = 4;
     unsigned workspace() const { return workspace_; }
     void switch_workspace(unsigned index);
+    void move_family(ClientWindow &window, std::optional<unsigned> destination);
 
     void minimize_window(ClientWindow *window);
     void activate_window(ClientWindow *window, Time time = CurrentTime);
@@ -126,8 +131,8 @@ private:
     uint32_t server_time();
     bool read_value(Window id, Atom property, Atom type, uint32_t &value) const;
     void publish_workspace(const ClientWindow &window);
-    void assign_workspace(ClientWindow &window, unsigned index);
-    void move_family(ClientWindow &window, unsigned index);
+    void assign_workspace(ClientWindow &window, std::optional<unsigned> destination);
+    void forget_window(ClientWindow &window, std::optional<unsigned> keep = std::nullopt);
     void sync_visibility(const ClientWindow &window);
     bool attached_to_frame(const ClientWindow &window) const;
     bool can_reveal(const ClientWindow &window) const;

@@ -3,6 +3,7 @@
 #include <SzpontUI/SzpontUI.hpp>
 #include <array>
 #include <cstdint>
+#include <optional>
 #include "XdgApp.hpp"
 
 namespace SzpontDesktop {
@@ -99,6 +100,7 @@ private:
         void populate(const Item &item, bool opening);
         void dismiss();
         void perform(Action action);
+        void move_to(std::optional<unsigned> desktop);
         void activate();
         void launch();
         WindowId selection() const;
@@ -112,7 +114,8 @@ private:
         int pin_row_{-1};
         bool pinned_{};
         std::shared_ptr<SzpontUI::ListBox> list_;
-        std::shared_ptr<SzpontUI::Button> activate_, minimize_, close_, launch_;
+        std::shared_ptr<SzpontUI::Button> activate_, minimize_, close_, launch_, all_desktops_;
+        std::vector<std::shared_ptr<SzpontUI::Button>> desktops_;
     };
 
     ClientWindow *resolve(WindowId id) const;
