@@ -7,9 +7,11 @@
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
 #include <wchar.h>
@@ -20,6 +22,7 @@ static off_t match, match_end;
 static struct termios saved;
 static volatile sig_atomic_t exiting, suspend_job, resize;
 static bool quit, active;
+static const int signals[] = {SIGINT, SIGQUIT, SIGHUP, SIGTERM, SIGTSTP, SIGCONT, SIGWINCH, SIGPIPE};
 
 static void on_signal(int sig) {
     if (sig == SIGWINCH || sig == SIGCONT) resize = 1;
@@ -68,12 +71,18 @@ static int enter(void) {
     return write_all(seq, strlen(seq));
 }
 
-static void leave(void) {
-    if (!active) return;
-    while (tcsetattr(tty, TCSAFLUSH, &saved) < 0 && errno == EINTR) {}
+static int restore_mode(void) {
+    int rc;
+    do rc = tcsetattr(tty, TCSAFLUSH, &saved); while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
+static int leave(void) {
+    if (!active) return 0;
+    if (restore_mode()) return -1;
     const char *seq = "\033[0m\033[?25h\033[?1049l";
-    write_all(seq, strlen(seq));
     active = false;
+    return write_all(seq, strlen(seq));
 }
 
 /* Absolute byte offsets survive both reflow and wraparound of the pipe cache.
@@ -221,6 +230,19 @@ static bool decode(off_t pos, scalar_t *s) {
     return true;
 }
 
+/* Recover the previous scalar using the same malformed-byte policy as decode. */
+static off_t previous(off_t end) {
+    if (src.encoding != UTF8) {
+        off_t p = end - 2;
+        int u = unit_at(p);
+        return u >= 0xdc00 && u <= 0xdfff && p >= src.first + 2 ? p - 2 : p;
+    }
+    off_t p = end - 1;
+    while (p > src.first && end - p < 4 && (byte_at(p) & 0xc0) == 0x80) --p;
+    scalar_t s;
+    return p == end - 1 || (decode(p, &s) && s.next == end) ? p : end - 1;
+}
+
 static char output[BLOCK];
 static size_t used;
 
@@ -346,14 +368,157 @@ static int event(bool need_data, int timeout) {
     return -1;
 }
 
-static int page(int fd) {
+/* Wrapped rows and byte offsets are only valid for one version of a file. */
+typedef struct { off_t line, column; } position_t;
+
+static position_t position(off_t anchor) {
+    position_t pos = {0};
+    scalar_t s;
+    for (off_t p = src.first; p < anchor && decode(p, &s); p = s.next) {
+        if (s.wc == '\n') { ++pos.line; pos.column = 0; }
+        else ++pos.column;
+    }
+    return pos;
+}
+
+static off_t locate(position_t pos) {
+    off_t p = src.first, last = p;
+    scalar_t s;
+    while ((pos.line || pos.column) && decode(p, &s)) {
+        if (s.wc == '\n') {
+            if (!pos.line || s.next == src.end) break;
+            --pos.line;
+        } else if (!pos.line) --pos.column;
+        last = p;
+        p = s.next;
+    }
+    return p == src.end ? last : p;
+}
+
+static int foreground(pid_t group) {
+    int rc;
+    do rc = tcsetpgrp(tty, group); while (rc < 0 && errno == EINTR);
+    return rc;
+}
+
+static void exec_editor(const char *name, off_t line) {
+    /* Claim the tty before exec, so even an immediate read runs in foreground. */
+    if (setpgid(0, 0) || foreground(getpid())) _exit(126);
+    for (size_t i = 0; i < sizeof signals / sizeof *signals; ++i)
+        signal(signals[i], SIG_DFL);
+    signal(SIGTTOU, SIG_DFL);
+    signal(SIGTTIN, SIG_DFL);
+    if (dup2(tty, STDIN_FILENO) < 0) _exit(126);
+    if (tty > STDERR_FILENO) close(tty);
+    if (src.fd > STDERR_FILENO) close(src.fd);
+
+    const char *editor = getenv("VISUAL");
+    if (!editor || !*editor) editor = getenv("EDITOR");
+    if (!editor || !*editor) editor = access("/bin/nano", X_OK) == 0 ? "/bin/nano" : "nano";
+    const char *base = strrchr(editor, '/');
+    base = base ? base + 1 : editor;
+    char number[32];
+    char *args[5] = {(char *)editor};
+    int n = 1;
+    if (!strcmp(base, "nano") || !strcmp(base, "vi") || !strcmp(base, "vim")) {
+        snprintf(number, sizeof number, "+%lld", (long long)line + 1);
+        args[n++] = number;
+    }
+    if (*name == '-' || *name == '+') args[n++] = "--";
+    args[n] = (char *)name;
+    execvp(editor, args);
+    _exit(127);
+}
+
+static int run_editor(const char *name, off_t line, const char **message) {
+    if (leave()) return -1;
+    /* Both the child taking the tty and the parent reclaiming it may be
+     * background processes at the time of TIOCSPGRP. */
+    struct sigaction ignore = {0}, old;
+    ignore.sa_handler = SIG_IGN;
+    sigemptyset(&ignore.sa_mask);
+    if (sigaction(SIGTTOU, &ignore, &old)) return -1;
+    pid_t child = fork();
+    if (!child) exec_editor(name, line);
+    if (child < 0) *message = "Cannot start editor";
+    int rc = 0;
+    while (child > 0) {
+        int status;
+        if (exiting) kill(child, SIGKILL);
+        if (waitpid(child, &status, WUNTRACED) < 0) {
+            if (errno == EINTR) continue;
+            rc = -1;
+            break;
+        }
+        if (!WIFSTOPPED(status)) {
+            if (WIFSIGNALED(status)) *message = "Editor terminated by signal";
+            else if (WEXITSTATUS(status) == 127) *message = "Cannot execute editor";
+            else if (WEXITSTATUS(status)) *message = "Editor failed";
+            break;
+        }
+        /* Suspend the pager job with the editor, preserving both tty modes. */
+        struct termios mode;
+        if (foreground(getpgrp()) || tcgetattr(tty, &mode) || restore_mode() ||
+            kill(getpid(), SIGSTOP) || tcgetpgrp(tty) != getpgrp() ||
+            tcsetattr(tty, TCSANOW, &mode) || foreground(child) || kill(-child, SIGCONT))
+            kill(child, SIGKILL);
+    }
+    if (foreground(getpgrp())) rc = -1;
+    if (restore_mode()) rc = -1;
+    if (sigaction(SIGTTOU, &old, NULL)) rc = -1;
+    return rc;
+}
+
+static int reload(const char *name, off_t *top, const char **message) {
+    position_t pos = position(match >= *top ? match : *top);
+    if (src.error || exiting || suspend_job) return 0;
+    struct stat before, after;
+    if (fstat(src.fd, &before) || run_editor(name, pos.line, message)) return -1;
+    if (exiting) return 0;
+
+    /* A save can replace the inode, truncate it, or rewrite it at equal size.
+     * Never reuse cached bytes, even after an unsuccessful editor exit. */
+    int fd = open(name, O_RDONLY | O_NONBLOCK | O_NOCTTY);
+    if (fd < 0) return -1;
+    if (fstat(fd, &after)) goto fail;
+    if (!S_ISREG(after.st_mode) || after.st_size < 0) { errno = EINVAL; goto fail; }
+    if (!*message) {
+        if (before.st_dev != after.st_dev || before.st_ino != after.st_ino)
+            *message = "File replaced; marks cleared";
+        else if (after.st_size < src.end) *message = "File shortened; marks cleared";
+        else *message = "File reloaded; marks cleared";
+    }
+    if (dup2(fd, src.fd) < 0) goto fail;
+    close(fd);
+    src.first = src.count = 0;
+    src.block = -1;
+    src.end = after.st_size;
+    src.encoding = UNKNOWN;
+    src.pending = false;
+    match = -1;
+    if (enter()) return -1;
+    detect_encoding();
+    *top = locate(pos);
+    return 0;
+fail: {
+        int error = errno;
+        close(fd);
+        errno = error;
+        return -1;
+    }
+}
+
+static int page(int fd, const char *name) {
     memset(&src, 0, sizeof src);
     src.fd = fd;
     src.block = -1;
     struct stat st;
     if (!fstat(fd, &st) && S_ISREG(st.st_mode)) {
         off_t start = lseek(fd, 0, SEEK_CUR);
-        if (start >= 0 && st.st_size > start) {
+        /* Virtual files may report zero size despite yielding content. */
+        char probe;
+        bool empty = name && !start && !st.st_size && pread(fd, &probe, 1, 0) == 0;
+        if (start >= 0 && (st.st_size > start || empty)) {
             src.file = src.eof = true;
             src.first = start;
             src.end = st.st_size;
@@ -363,7 +528,11 @@ static int page(int fd) {
     off_t origins[QUERY];
     size_t cursor = 0;
     match = -1;
-    char query[QUERY] = "", prompt[QUERY + 1] = "/";
+    char query[QUERY] = "", pattern[QUERY], prompt[QUERY + 1] = "/";
+    bool backwards = false, reverse = false;
+    off_t marks[26] = {0};
+    bool marked[26] = {0};
+    int mark_command = 0;
     size_t typed = 1, matched = 0, prefix[QUERY] = {0};
     bool editing = false, searching = false, dirty = true, waiting = false;
     off_t next = top, bottom = top;
@@ -371,8 +540,7 @@ static int page(int fd) {
     while (!quit && !exiting && !src.error) {
         if (suspend_job) {
             suspend_job = 0;
-            leave();
-            if (kill(getpid(), SIGSTOP) || enter()) return -1;
+            if (leave() || kill(getpid(), SIGSTOP) || enter()) return -1;
         }
         if (src.encoding == UNKNOWN) detect_encoding();
         if (top < src.first) top = src.first;
@@ -387,30 +555,33 @@ static int page(int fd) {
              * offsets so a hit can be replayed at any terminal width. */
             src.pending = false;
             if (scan < src.first) scan = src.first;
-            for (int i = 0; i < BLOCK && scan < src.end; ++i) {
+            for (int i = 0; i < BLOCK && (reverse ? scan > src.first : scan < src.end); ++i) {
                 scalar_t s;
-                if (!decode(scan, &s)) break;
+                off_t at = reverse ? previous(scan) : scan;
+                if (!decode(at, &s)) break;
                 for (size_t j = 0; j < s.len; ++j) {
-                    origins[cursor++ % QUERY] = scan;
-                    while (matched && query[matched] != s.bytes[j]) matched = prefix[matched - 1];
-                    if (query[matched] == s.bytes[j]) ++matched;
-                    if (!query[matched]) {
-                        match = origins[(cursor - matched) % QUERY];
-                        match_end = s.next;
+                    char byte = s.bytes[reverse ? s.len - 1 - j : j];
+                    origins[cursor++ % QUERY] = reverse ? s.next : at;
+                    while (matched && pattern[matched] != byte) matched = prefix[matched - 1];
+                    if (pattern[matched] == byte) ++matched;
+                    if (!pattern[matched]) {
+                        off_t origin = origins[(cursor - matched) % QUERY];
+                        match = reverse ? at : origin;
+                        match_end = reverse ? origin : s.next;
                         top = rewind_rows(match, 0);
                         searching = false;
                         break;
                     }
                 }
-                scan = s.next;
+                scan = reverse ? at : s.next;
                 if (!searching) break;
             }
-            if (searching && scan >= src.end && src.eof) {
+            if (searching && (reverse ? scan <= src.first : scan >= src.end && src.eof)) {
                 searching = false;
                 message = "Not found";
             }
             if (searching) {
-                bool need_data = scan >= src.end || src.pending;
+                bool need_data = !src.file && (scan >= src.end || src.pending);
                 int key = event(need_data, need_data ? 150 : 0);
                 if (key == 'q') quit = true;
                 if (key == 27) searching = false;
@@ -431,8 +602,8 @@ static int page(int fd) {
             waiting = (bottom >= src.end || src.pending) && !src.eof;
             dirty = false;
             status(editing ? prompt : message ? message : waiting ? "Reading...  q quit" :
-                   bottom >= src.end ? "(END)  b back  / search  q quit" :
-                   "--More--  Space next  Enter line  b back  / search  n repeat  q quit");
+                   bottom >= src.end ? "(END)  b back  /? search  n/N repeat  m/' mark  v edit  q quit" :
+                   "--More--  Space next  b back  /? search  n/N repeat  m/' mark  v edit  q quit");
         }
         if (src.error || suspend_job || exiting || resize) continue;
         off_t old_end = src.end;
@@ -442,12 +613,41 @@ static int page(int fd) {
             continue;
         }
         message = NULL;
+        if (mark_command) {
+            int slot = key - 'a';
+            if (slot < 0 || slot >= 26) {
+                if (key != 27) message = "Use a mark from a to z";
+            } else if (mark_command == 'm') {
+                marks[slot] = top;
+                marked[slot] = true;
+                message = "Position marked";
+            } else if (!marked[slot]) message = "Mark not set";
+            else {
+                top = rewind_rows(marks[slot], 0);
+                match = -1;
+            }
+            mark_command = 0;
+            dirty = true;
+            continue;
+        }
+        off_t anchor = top;
         if (editing) {
             if (key == 27) { editing = false; dirty = true; continue; }
             if (key == '\r' || key == '\n') {
                 editing = false;
-                if (typed > 1) strcpy(query, prompt + 1);
-                match = -1;
+                if (typed > 1) {
+                    mbstate_t state = {0};
+                    const char *input = prompt + 1;
+                    if (mbsrtowcs(NULL, &input, 0, &state) == (size_t)-1) {
+                        message = "Invalid UTF-8 search";
+                        dirty = true;
+                        continue;
+                    }
+                    strcpy(query, prompt + 1);
+                    if (match >= top) anchor = match;
+                    match = -1;
+                }
+                backwards = prompt[0] == '?';
                 key = 'n';
             } else {
                 if ((key == 127 || key == 8) && typed > 1) {
@@ -481,20 +681,39 @@ static int page(int fd) {
             match = -1;
             break;
         case 'g': top = src.first; match = -1; break;
-        case '/':
+        case 'm': case '\'':
+            if (!src.file) { message = "Marks unavailable on streams"; break; }
+            mark_command = key;
+            message = key == 'm' ? "Set mark (a-z)" : "Go to mark (a-z)";
+            break;
+        case 'v':
+            if (!src.file || !name) { message = "Editing requires a named regular file"; break; }
+            if (reload(name, &top, &message)) return -1;
+            memset(marked, 0, sizeof marked);
+            break;
+        case '/': case '?':
+            if (key == '?' && !src.file) { message = "Backward search unavailable on streams"; break; }
             editing = true;
             typed = 1;
+            prompt[0] = (char)key;
             prompt[1] = 0;
             break;
-        case 'n':
+        case 'n': case 'N': {
             if (!*query) { message = "No previous search"; break; }
-            for (size_t i = 1, j = 0; query[i]; ++i) {
-                while (j && query[i] != query[j]) j = prefix[j - 1];
-                if (query[i] == query[j]) ++j;
+            reverse = backwards != (key == 'N');
+            if (reverse && !src.file) { message = "Backward search unavailable on streams"; break; }
+            size_t length = strlen(query);
+            for (size_t i = 0; i < length; ++i)
+                pattern[i] = query[reverse ? length - 1 - i : i];
+            pattern[length] = 0;
+            for (size_t i = 1, j = 0; pattern[i]; ++i) {
+                while (j && pattern[i] != pattern[j]) j = prefix[j - 1];
+                if (pattern[i] == pattern[j]) ++j;
                 prefix[i] = j;
             }
-            scan = top;
-            if (match >= top) {
+            scan = anchor;
+            if (reverse && match >= top) scan = previous(match_end);
+            else if (match >= top) {
                 scalar_t first_char;
                 if (!decode(match, &first_char)) break;
                 scan = first_char.next; /* Allow overlapping matches. */
@@ -503,6 +722,7 @@ static int page(int fd) {
             searching = true;
             status("Searching...  Esc cancel");
             break;
+        }
         default: dirty = false; break;
         }
     }
@@ -520,7 +740,6 @@ int main(int argc, char **argv) {
         struct sigaction sa = {0};
         sa.sa_handler = on_signal;
         sigemptyset(&sa.sa_mask);
-        int signals[] = {SIGINT, SIGQUIT, SIGHUP, SIGTERM, SIGTSTP, SIGCONT, SIGWINCH, SIGPIPE};
         for (size_t i = 0; i < sizeof signals / sizeof *signals; ++i)
             if (sigaction(signals[i], &sa, NULL)) { perror("more: sigaction"); return 1; }
     }
@@ -536,7 +755,7 @@ int main(int argc, char **argv) {
         } else {
             src.problem = NULL;
             int rc = interactive ? enter() : 0;
-            if (!rc) rc = interactive ? page(fd) : copy_input(fd);
+            if (!rc) rc = interactive ? page(fd, standard ? NULL : name) : copy_input(fd);
             int error = errno;
             leave();
             if (rc) {
