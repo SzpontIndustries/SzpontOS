@@ -189,7 +189,16 @@ private:
                             SzpontUI::Color color);
     TermCoord hit_cell(SzpontUI::Point pos) const;
     Link link_at(SzpontUI::Point pos) const;
-    void open_link(const Hyperlink &link, bool containing_folder = false, bool exact_name = false);
+    using OpenResult = std::function<void(const char *)>;
+    void open_link(const Hyperlink &link, bool containing_folder = false, bool exact_name = false,
+                   OpenResult complete = {});
+    struct DocumentReview;
+    std::shared_ptr<DocumentReview> links_;
+    void review_documents();
+    void scan_documents();
+    void paint_documents(SzpontUI::Painter &p);
+    void document_key(uint32_t key);
+    void open_next_document();
     SzpontUI::Point pointer_{-1, -1};
     Link pressed_link_, menu_link_;
     int link_rows() const { return !menu_link_ ? 0 : menu_link_->path.empty() ? 1 : 3; }

@@ -294,6 +294,16 @@ private:
     std::string observed_directory_;
     std::vector<std::weak_ptr<const std::string>> directories_;
     Link infer_path(TermCoord point) const;
+    struct DocumentScan {
+        Selection range;
+        int next{}, stop{};
+        uint64_t dropped{}, epoch{};
+        std::string text;
+        std::vector<TermCoord> positions;
+        Link explicit_link;
+        bool truncated{};
+    };
+    std::vector<Hyperlink> scan_documents(DocumentScan &scan, int budget) const;
     Link path_at(TermCoord point);
     TermCoord path_point_{-1, 0};
     uint64_t path_revision_{};

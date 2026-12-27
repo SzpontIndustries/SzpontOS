@@ -2598,9 +2598,146 @@ bool diagnostic_position(std::string_view &name, size_t &line, size_t &column) {
     }
     return true;
 }
+
+Link snapshot_document(std::shared_ptr<Hyperlink> match) {
+    if (!match) return {};
+    char canonical[PATH_MAX];
+    struct stat st{};
+    if (!realpath(match->path.c_str(), canonical) || stat(canonical, &st) || !S_ISREG(st.st_mode)) return {};
+    std::string parent(canonical);
+    parent.resize(std::max<size_t>(1, parent.rfind('/')));
+    if (szpont_lversion(parent.c_str(), &match->parent) || szpont_lversion(canonical, &match->version) ||
+        !match->version.filesystem || !match->parent.filesystem) return {};
+    return match;
+}
 } // namespace
 
+// A diagnostic is anchored at the start of a logical line. In particular,
+// grep's match after the separator is not another part of the filename.
+// Keep offsets in bytes until mapping them back to terminal graphics.
+std::vector<Hyperlink> TerminalSession::scan_documents(DocumentScan &s, int budget) const {
+    std::vector<Hyperlink> result;
+    const int removed = int(dropped_rows_ - s.dropped);
+    auto parse = [&] {
+        std::string_view text(s.text);
+        size_t begin = text.find_first_not_of(' ');
+        if (begin == text.npos || s.truncated) return;
+        size_t end = text.find_last_not_of(' ') + 1;
+        for (std::string_view prefix : {"In file included from ", "from ", "--> "}) {
+            if (text.substr(begin, prefix.size()) == prefix) {
+                begin += prefix.size();
+                break;
+            }
+        }
+        if (begin >= end) return;
+        if ((text[begin] == '"' || text[begin] == '\'') && text[end - 1] == text[begin] &&
+            text.find(':', begin) < end - 1 && text.find(text[begin], begin + 1) == end - 1) {
+            ++begin;
+            --end;
+        }
+        size_t line = 0, column = 0;
+        auto colon = text.find(':', begin);
+        auto name = text.substr(begin, end - begin);
+        if (colon < end) {
+            auto digits = [&](size_t start) {
+                return std::min(end, text.find_first_not_of("0123456789", start));
+            };
+            size_t stop = digits(colon + 1);
+            if (stop == colon + 1) return;
+            if (stop < end && text[stop] == ':') {
+                auto next = digits(stop + 1);
+                if (next > stop + 1 && (next == end || text[next] == ':' || text[next] == ' ')) stop = next;
+            }
+            if (stop < end && text[stop] != ':' && text[stop] != ' ' && text[stop] != ',') return;
+            name = text.substr(begin, stop - begin);
+            if (!diagnostic_position(name, line, column)) return;
+            end = stop;
+        }
+        if (name.empty()) return;
+        if (name.front() == '"' || name.front() == '\'') {
+            if (name.size() <= 2 || name.back() != name.front()) return;
+            name = name.substr(1, name.size() - 2);
+        } else if (!line && name.front() != '/' && name.substr(0, 2) != "./" &&
+                   name.substr(0, 3) != "../" && (name.find('.') == name.npos ||
+                   (!s.range.active && name.find(' ') < name.find('/')))) return;
+        auto first = s.positions[begin], last = s.positions[end - 1];
+        if (first.line < removed || name.find("�") != name.npos) return;
+        Directory base;
+        for (size_t i = begin; i < end; ++i) {
+            auto p = s.positions[i];
+            const auto &cell = line_at(p.line - removed).cells[p.col];
+            if (cell.link || !cell.printed) return;
+            if (i == begin) base = cell.directory;
+            else if (cell.directory != base) base.reset();
+        }
+        // An empty path denotes a validated relative name awaiting an
+        // explicit base. Never use the current cwd to fill this gap.
+        auto path = absolute_path(name, base, true);
+        if (path.empty() && (base || name.front() == '/' ||
+            absolute_path(name, std::make_shared<const std::string>("/"), true).empty())) return;
+        result.push_back({std::string(name), {}, std::move(path), first, last, line, column});
+    };
+    if (s.next < removed) {
+        s.next = removed;
+        s.truncated = true;
+    }
+    while (s.next < s.stop && s.next - removed < total_lines() && budget > 0) {
+        const auto &row = line_at(s.next - removed);
+        auto [left, right] = s.range.columns(s.next, row.cells);
+        right = std::min(right, row.extent());
+        budget -= cols_;
+        for (int col = left; col < right; ++col) {
+            const auto &cell = row.cells[col];
+            if (!cell.width) continue;
+            TermCoord point{s.next, col};
+            if (cell.link && cell.link != s.explicit_link && !cell.link->path.empty()) {
+                auto &link = result.emplace_back(*cell.link);
+                link.first = link.last = point;
+            }
+            s.explicit_link = cell.link;
+            if (s.text.size() >= 4096) continue; // Only the diagnostic prefix is relevant.
+            if (!cell.suffix && cell.codepoint < 128) s.text += char(cell.codepoint);
+            else s.text += cell.utf8();
+            s.positions.resize(s.text.size(), point);
+        }
+        ++s.next;
+        if (!row.wrapped || s.range.rectangular || s.next == s.stop) {
+            if (s.text.size() < 4096 || s.text.find(':') != s.text.npos) parse();
+            s.text.clear();
+            s.positions.clear();
+            s.explicit_link.reset();
+            s.truncated = false;
+        }
+    }
+    return result;
+}
+
 Link TerminalSession::infer_path(TermCoord point) const {
+    // The traditional token probe needs whitespace after a location. Use
+    // the same anchored parser as the review for grep's file:line:match and
+    // quoted compiler paths. Bound the walk even on an endless soft wrap.
+    int first = point.line;
+    while (first && line_at(first - 1).wrapped && (point.line - first)*cols_ < 4096) --first;
+    if (!first || !line_at(first - 1).wrapped) {
+        int last = first;
+        while (last + 1 < total_lines() && line_at(last).wrapped && (last - first)*cols_ < 4096) ++last;
+        DocumentScan scan;
+        scan.range = {{first, 0}, {last, cols_ - 1}};
+        scan.next = first;
+        scan.stop = last + 1;
+        scan.dropped = dropped_rows_;
+        for (auto &link : scan_documents(scan, INT_MAX)) {
+            if (!link.line || point < link.first || link.last < point) continue;
+            if (link.path.empty()) return {};
+            auto suffix = extract_range({link.first, link.last}, 4096);
+            if (!suffix) return {};
+            struct stat st{};
+            auto literal = absolute_path(*suffix, line_at(link.first.line).cells[link.first.col].directory, true);
+            if (!literal.empty() && (!lstat(literal.c_str(), &st) || errno != ENOENT)) break;
+            link.address = link.path + suffix->substr(suffix->find(':'));
+            return snapshot_document(std::make_shared<Hyperlink>(std::move(link)));
+        }
+    }
     auto cell = [&](TermCoord p) -> const Cell & { return line_at(p.line).cells[p.col]; };
     const auto &base = cell(point).directory;
     auto eligible = [&](TermCoord p) {
@@ -2676,15 +2813,7 @@ Link TerminalSession::infer_path(TermCoord point) const {
                                                          positions[a], positions[b - 1], line, column});
         }
     }
-    if (match) {
-        char canonical[PATH_MAX];
-        if (!realpath(match->path.c_str(), canonical)) return {};
-        std::string parent(canonical);
-        parent.resize(std::max<size_t>(1, parent.rfind('/')));
-        if (szpont_lversion(parent.c_str(), &match->parent) || szpont_lversion(canonical, &match->version) ||
-            !match->version.filesystem || !match->parent.filesystem) return {};
-    }
-    return match;
+    return snapshot_document(std::move(match));
 }
 
 std::pair<TermCoord, TermCoord> TerminalSession::logical_bounds(int line) const {

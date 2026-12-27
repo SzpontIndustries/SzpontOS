@@ -21,6 +21,7 @@
 #include <pthread.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <tuple>
 #include <unistd.h>
 #include <utility>
 
@@ -724,6 +725,7 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
         add_menu_action("Paste document…  Ctrl+Shift+I", [this] { pick_document(DocumentPaste::Contents); });
         add_menu_action("Insert paths…  Ctrl+Shift+B", [this] { pick_document(DocumentPaste::Paths); });
         add_menu_action("Browse history  Ctrl+Shift+M", [this] { toggle_history(); });
+        add_menu_action("Document links  Ctrl+Shift+L", [this] { review_documents(); });
         add_menu_action("Export selection…  Ctrl+Shift+S", [this] { export_text(TerminalSession::ExportRange::Selection); });
         add_menu_action("Export history…  Ctrl+Shift+H", [this] { export_text(TerminalSession::ExportRange::History); });
         add_menu_action("Export command output…", [this] { begin_export(std::nullopt); });
@@ -1066,6 +1068,7 @@ bool TerminalWidget::commit_start(int code, const std::vector<std::string> &exec
     cancel_paste();
     stop_drag();
     cancel_export();
+    links_.reset();
     state_ = ViewState(session);
     command_ = exec_args;
     custom_title_ = custom_title;
@@ -1195,6 +1198,7 @@ void TerminalWidget::show_search_controls(bool visible) {
 }
 
 void TerminalWidget::toggle_search() {
+    if (links_) return;
     if (search_review_) return search_review_key(XK_Escape);
     if (state_.browse) toggle_history();
     if (state_.review) cancel_paste();
@@ -1374,6 +1378,7 @@ void TerminalWidget::export_text(TerminalSession::ExportRange range) {
 
 // Command output uses shell markers rather than a screen range.
 void TerminalWidget::begin_export(std::optional<TerminalSession::ExportRange> range) try {
+    if (links_) return;
     if (!window() || mode_ != Mode::Interactive || closing() || starting_ || state_.review) return;
     if (unresolved_export_) return review_export();
     if (export_pending())
@@ -1914,7 +1919,7 @@ void TerminalWidget::request_paste(X11Backend::Channel channel) {
 bool TerminalWidget::prepare_paste(std::string text, uint64_t epoch, pid_t group,
                                    std::shared_ptr<DocumentJob> document) {
     auto session = state_.session;
-    if (text.empty() || closing() || finished() || state_.review || search_review_ || !session->validate_paste(text)) return false;
+    if (text.empty() || closing() || finished() || links_ || state_.review || search_review_ || !session->validate_paste(text)) return false;
 
     // Inspect Unicode scalars, never UTF-8 continuation bytes.
     size_t breaks = document ? document->breaks : 0;
@@ -2143,6 +2148,7 @@ TerminalWidget::Palette TerminalWidget::current_palette() const {
 }
 
 void TerminalWidget::on_paint(Painter &painter) {
+    if (links_) return paint_documents(painter);
     if (search_review_) return paint_search_review(painter);
     if (state_.review) return paint_paste(painter);
     auto pal = current_palette();
@@ -2472,7 +2478,7 @@ TermCoord TerminalWidget::hit_cell(Point pos) const {
 }
 
 Link TerminalWidget::link_at(Point pos) const {
-    if (!grid_rect_.contains(pos) || state_.review || state_.browse) return {};
+    if (!grid_rect_.contains(pos) || links_ || state_.review || state_.browse) return {};
     auto &sess = *state_.session;
     int x = (pos.x - grid_rect_.x) / std::max(1, cell_w_);
     int y = (pos.y - grid_rect_.y) / std::max(1, cell_h_);
@@ -2573,12 +2579,17 @@ struct LinkJob {
 };
 } // namespace
 
-void TerminalWidget::open_link(const Hyperlink &link, bool containing_folder, bool exact_name) try {
+void TerminalWidget::open_link(const Hyperlink &link, bool containing_folder, bool exact_name,
+                               OpenResult complete) try {
+    auto fail = [&](const char *message) {
+        if (complete) complete(message);
+        else show_notice(message);
+    };
     auto *app = Application::instance();
-    if (!app || closing()) return;
+    if (!app || closing()) return fail("Terminal unavailable");
     if (link.path.empty() || link.path.front() != '/' || link.path.find('\0') != std::string::npos)
-        return show_notice("Only local documents can be opened");
-    if (state_.opening_link) return show_notice("Already opening a document");
+        return fail("Only local documents can be opened");
+    if (state_.opening_link) return fail("Already opening a document");
     auto job = std::make_shared<LinkJob>();
     job->target = {link.path, link.version, link.parent, link.line, link.column};
     // Inferred links may intentionally follow symlinks. An export approves
@@ -2591,10 +2602,10 @@ void TerminalWidget::open_link(const Hyperlink &link, bool containing_folder, bo
         catch (const std::bad_alloc &) { job.error = "Not enough memory to open document"; }
         job.ready.store(true);
         return nullptr;
-    }, job.get())) return show_notice("Cannot start document check");
+    }, job.get())) return fail("Cannot start document check");
     job->running = true;
     // The application owns cleanup even after the originating tab disappears.
-    job->timer = app->set_interval(50, [app, job, weak = weak_from_this(), session = std::weak_ptr(state_.session)] {
+    job->timer = app->set_interval(50, [app, job, complete, weak = weak_from_this(), session = std::weak_ptr(state_.session)] {
         if (!job->ready.load()) return;
         auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
         bool active = self && !self->closing() && self->state_.session == session.lock();
@@ -2607,12 +2618,289 @@ void TerminalWidget::open_link(const Hyperlink &link, bool containing_folder, bo
         app->cancel_timer(job->timer);
         if (active) {
             self->state_.opening_link = false;
-            if (job->error) self->show_notice(std::string(job->error) + ": " + job->target.path);
+            if (complete) complete(job->error);
+            else if (job->error) self->show_notice(std::string(job->error) + ": " + job->target.path);
         }
     });
     state_.opening_link = true;
 } catch (const std::bad_alloc &) {
-    show_notice("Not enough memory to open document");
+    if (complete) complete("Not enough memory to open document");
+    else show_notice("Not enough memory to open document");
+}
+
+struct TerminalWidget::DocumentReview {
+    struct Entry {
+        Hyperlink link;
+        size_t hits{};
+        bool selected{}, opened{};
+        const char *error{};
+    };
+    TerminalSession::DocumentScan scan;
+    using Key = std::tuple<std::string, size_t, size_t>;
+    std::map<Key, Entry> index;
+    std::vector<Entry *> rows;
+    std::vector<std::pair<Rect, uint32_t>> buttons;
+    std::shared_ptr<FilePicker> picker;
+    std::string base, message;
+    file_version_t base_version{};
+    size_t current{}, top{}, page{1}, next{}, path_offset{};
+    bool scanning{true}, opening{}, source{}, limited{};
+
+    static const std::string &name(const Hyperlink &link) {
+        return link.path.empty() ? link.address : link.path;
+    }
+};
+
+void TerminalWidget::review_documents() try {
+    auto &sess = *state_.session;
+    if (links_ || closing() || starting_ || export_pending() || state_.review || state_.mouse_buttons) return;
+    if (sess.frame_ || sess.alt_screen()) return show_notice("Return to normal terminal history first");
+    if (state_.browse && !history_selection_valid()) return;
+    if (search_open_) toggle_search();
+    cancel_paste();
+    stop_drag();
+    state_.browse.reset();
+    menu_open_ = dragging_scrollbar_ = false;
+    set_focus();
+    links_ = std::make_shared<DocumentReview>();
+    auto &scan = links_->scan;
+    scan.range = sess.selection();
+    if (!scan.range.active) scan.range = {{0, 0}, {sess.last_history_line(), sess.cols() - 1}};
+    scan.next = std::min(scan.range.anchor.line, scan.range.end.line);
+    scan.stop = std::max(scan.range.anchor.line, scan.range.end.line) + 1;
+    scan.epoch = sess.history_epoch_;
+    scan.dropped = sess.dropped_rows_;
+    scan_documents();
+} catch (const std::bad_alloc &) {
+    links_.reset();
+    show_notice("Not enough memory to review documents");
+}
+
+void TerminalWidget::scan_documents() try {
+    auto &r = *links_;
+    auto &sess = *state_.session;
+    if (sess.history_epoch_ != r.scan.epoch || sess.dropped_rows_ - r.scan.dropped > uint64_t(r.scan.next)) {
+        links_.reset();
+        return show_notice("History changed during scan; retry document review");
+    }
+    for (auto &link : sess.scan_documents(r.scan, 8192)) {
+        auto &entry = r.index[{DocumentReview::name(link), link.line, link.column}];
+        ++entry.hits;
+        entry.link = std::move(link); // Prefer the most recent surviving occurrence.
+        if (r.index.size() >= 4096) { r.limited = true; break; }
+    }
+    if (!r.limited && r.scan.next < r.scan.stop) {
+        Application::instance()->set_timeout(1, [weak = weak_from_this(), review = std::weak_ptr(links_)] {
+            auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
+            if (self && self->links_ && self->links_ == review.lock()) self->scan_documents();
+        });
+    } else {
+        r.scanning = false;
+        for (auto &[key, entry] : r.index) r.rows.push_back(&entry);
+        if (r.rows.empty()) r.message = "No document links found";
+    }
+    update();
+} catch (const std::bad_alloc &) {
+    links_.reset();
+    show_notice("Not enough memory to scan history");
+}
+
+void TerminalWidget::open_next_document() {
+    auto &r = *links_;
+    while (r.next < r.rows.size()) {
+        auto *entry = r.rows[r.next++];
+        if (!entry->selected) continue;
+        Hyperlink target = entry->link;
+        if (target.path.empty()) {
+            file_version_t current{};
+            if (r.base.empty()) { entry->error = "Choose a base folder first"; continue; }
+            if (szpont_lversion(r.base.c_str(), &current) || !Launch::same_object(current, r.base_version)) {
+                entry->error = "Base folder changed; choose it again";
+                continue;
+            }
+            target.path = r.base + (r.base == "/" ? "" : "/") + target.address;
+        }
+        entry->error = nullptr;
+        entry->opened = false;
+        r.current = r.next - 1;
+        update();
+        return open_link(target, false, false, [this, review = std::weak_ptr(links_), entry](const char *error) {
+            if (!links_ || links_ != review.lock()) return;
+            entry->error = error;
+            entry->opened = !error;
+            entry->selected = bool(error);
+            // Also yield after synchronous setup errors; do not recurse through a batch.
+            Application::instance()->set_timeout(0, [weak = weak_from_this(), review] {
+                auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
+                if (self && self->links_ && self->links_ == review.lock() && self->links_->opening)
+                    self->open_next_document();
+            });
+        });
+    }
+    r.opening = false;
+    for (size_t i = 0; i < r.rows.size(); ++i)
+        if (r.rows[i]->error) { r.current = i; break; }
+    update();
+}
+
+void TerminalWidget::document_key(uint32_t key) {
+    auto &r = *links_;
+    if (r.picker && r.picker->is_visible()) return;
+    if (r.source) { r.source = false; return update(); }
+    if (key == XK_Escape) {
+        links_.reset(); // Discard pending launches, leaving any active child to be reaped.
+        return update();
+    }
+    if (r.scanning || r.rows.empty() || r.opening) return;
+    auto &entry = *r.rows[r.current];
+    auto &link = entry.link;
+    r.message.clear();
+    if (key != XK_Right && key != XK_Left) r.path_offset = 0;
+    switch (key) {
+    case XK_Right: r.path_offset += 8; break;
+    case XK_Left: r.path_offset -= std::min<size_t>(8, r.path_offset); break;
+    case XK_Up: if (r.current) --r.current; break;
+    case XK_Down: if (r.current + 1 < r.rows.size()) ++r.current; break;
+    case XK_Page_Up: r.current -= std::min(r.current, r.page); break;
+    case XK_Page_Down: r.current = std::min(r.rows.size() - 1, r.current + r.page); break;
+    case XK_Home: r.current = 0; break;
+    case XK_End: r.current = r.rows.size() - 1; break;
+    case XK_space: entry.selected = !entry.selected; break;
+    case XK_a: case XK_n: case XK_f:
+        for (auto *item : r.rows) {
+            if (key == XK_f && DocumentReview::name(item->link) != DocumentReview::name(link)) continue;
+            item->selected = key != XK_n && !item->opened;
+        }
+        break;
+    case XK_b: {
+        r.picker = std::make_shared<FilePicker>("Base for unresolved relative paths", false, r.base, window());
+        r.picker->choose_directory().connect([weak = weak_from_this(), review = std::weak_ptr(links_)]
+            (const std::string &path, file_version_t version) {
+            auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
+            auto r = review.lock();
+            if (!self || !r || self->links_ != r) return;
+            r->base = path;
+            r->base_version = version;
+            for (auto *item : r->rows) if (item->link.path.empty() && !item->opened) item->error = nullptr;
+            self->update();
+        });
+        r.picker->show();
+        break;
+    }
+    case XK_g: {
+        auto &sess = *state_.session;
+        auto removed = sess.dropped_rows_ - r.scan.dropped;
+        r.message = "Source changed or expired";
+        if (sess.frame_ || sess.history_epoch_ != r.scan.epoch || removed > uint64_t(link.first.line) ||
+            link.last.line - int(removed) >= sess.total_lines()) break;
+        TerminalSession::DocumentScan check;
+        check.range = {link.first, link.last, true};
+        check.dropped = r.scan.dropped;
+        check.next = link.first.line;
+        check.stop = link.last.line + 1;
+        for (const auto &candidate : sess.scan_documents(check, INT_MAX)) {
+            if (candidate.path != link.path || candidate.address != link.address ||
+                candidate.line != link.line || candidate.column != link.column) continue;
+            auto first = link.first, last = link.last;
+            first.line -= int(removed);
+            last.line -= int(removed);
+            sess.selection() = {first, last, true};
+            sess.scroll_to(sess.scrollback_count() - first.line + sess.rows() / 3);
+            r.message.clear();
+            r.source = true;
+            break;
+        }
+        break;
+    }
+    case XK_r: case XK_Return: case XK_KP_Enter:
+        if (state_.opening_link) { r.message = "Already opening a document"; break; }
+        if (key == XK_r) for (auto *item : r.rows) item->selected = bool(item->error);
+        if (std::none_of(r.rows.begin(), r.rows.end(), [](auto *item) { return item->selected; })) {
+            if (key == XK_r) break;
+            entry.selected = true;
+        }
+        r.opening = true;
+        r.next = 0;
+        return open_next_document();
+    }
+    update();
+}
+
+void TerminalWidget::paint_documents(Painter &p) {
+    auto &r = *links_;
+    auto &theme = current_theme();
+    const int h = ui_px(25), pad = ui_px(6), w = width() - 2 * pad;
+    r.buttons.clear();
+    p.fill_rect({0, 0, width(), height()}, theme.surface());
+    auto label = [&](int y, const std::string &text, bool active = false) {
+        Rect box{pad, y, w, h};
+        if (active) p.fill_rect(box, theme.accent());
+        p.draw_text(box, text, theme.caption_font(), active ? theme.accent_text() : theme.text_primary(),
+                    TextAlignment::Left, VerticalAlignment::Center);
+    };
+    if (r.source) {
+        auto pal = current_palette();
+        p.fill_rect({0, 0, width(), height()}, pal.bg);
+        paint_terminal(p, pal);
+        const auto &sess = *state_.session;
+        int row = state_.session->selection().anchor.line - sess.visible_first_line();
+        label(row >= sess.rows()/2 ? 0 : height() - h, "Source · press any key or click to return", true);
+        return;
+    }
+    if (w < ui_px(360) || height() < 7*h) return label(0, "Enlarge or Esc to close");
+    auto button = [&](int row, int slot, uint32_t key, const char *text) {
+        Rect box{pad + slot*w/5, height() - row*h + 1, w/5 - 2, h - 2};
+        r.buttons.emplace_back(box, key);
+        p.fill_rounded_rect(box, ui_px(4), theme.background());
+        p.draw_text(box, text, theme.caption_font(), theme.text_primary(),
+                    TextAlignment::Center, VerticalAlignment::Center);
+    };
+    button(1, 4, XK_Escape, r.opening ? "Stop" : "Esc Close");
+    if (r.scanning) return label(0, "Scanning document links… " + std::to_string(r.index.size()));
+    if (r.rows.empty()) return label(0, r.message);
+    size_t selected = 0, failed = 0, opened = 0;
+    for (auto *item : r.rows) {
+        selected += item->selected;
+        failed += item->error != nullptr;
+        opened += item->opened;
+    }
+    label(0, std::string(r.scan.range.active ? "Selection " : "History ") + std::to_string(r.current + 1) +
+          "/" + std::to_string(r.rows.size()) + (r.limited ? " (limit)" : "") + " · Selected " +
+          std::to_string(selected) + " · Opened " + std::to_string(opened) + " · Failed " + std::to_string(failed));
+    r.page = height()/h - 5;
+    r.top = std::min(r.current, std::max(r.top, r.current + 1 > r.page ? r.current + 1 - r.page : 0));
+    for (size_t i = r.top; i < std::min(r.rows.size(), r.top + r.page); ++i) {
+        auto &item = *r.rows[i];
+        const auto &link = item.link;
+        std::string row = item.selected ? "[x] " : "[ ] ";
+        if (item.error) row += "! ";
+        else if (item.opened) row += "OK ";
+        if (link.line) row += std::to_string(link.line) + ":" + std::to_string(link.column) + "  ";
+        if (item.hits > 1) row += "×" + std::to_string(item.hits) + "  ";
+        if (i > r.top && DocumentReview::name(r.rows[i-1]->link) == DocumentReview::name(link)) row += "↳";
+        else row += (link.path.empty() ? "? " : "") + DocumentReview::name(link);
+        int y = int(i - r.top + 1)*h;
+        label(y, row, i == r.current);
+        r.buttons.emplace_back(Rect{pad, y, w, h}, 0x10000u + uint32_t(i));
+    }
+    auto &entry = *r.rows[r.current];
+    const auto &link = entry.link;
+    auto path = link.path.empty() ? (r.base.empty() ? "[choose base] " : r.base + "/") + link.address : link.path;
+    r.path_offset = std::min(r.path_offset, path.size() - 1);
+    while (r.path_offset && (path[r.path_offset] & 0xc0) == 0x80) --r.path_offset;
+    label(height() - 4*h, r.path_offset ? "…" + path.substr(r.path_offset) : path);
+    label(height() - 3*h, r.opening ? "Opening…" : !r.message.empty() ? r.message : entry.error ? entry.error :
+          "↑ ↓ Move · ← → Path · Space Select · Enter Open selected or current");
+    if (r.opening) return;
+    button(2, 0, XK_Page_Up, "PgUp");
+    button(2, 1, XK_Page_Down, "PgDn");
+    button(2, 2, XK_f, "F File");
+    button(2, 3, XK_a, "A All");
+    button(2, 4, XK_n, "N None");
+    button(1, 0, XK_b, "B Base…");
+    button(1, 1, XK_g, "G Source");
+    button(1, 2, XK_Return, "Open");
+    button(1, 3, XK_r, "R Retry");
 }
 
 void TerminalWidget::report_mouse(MouseEvent &event, int code, bool release, size_t repeat) {
@@ -2668,6 +2956,23 @@ void TerminalWidget::extend_drag() {
 
 void TerminalWidget::on_mouse_down(MouseEvent &event) {
     if (mode_ == Mode::Preview || !window()) return;
+    if (links_) {
+        event.accept();
+        set_focus();
+        if (links_->source) return document_key(XK_Escape);
+        if (event.button() == MouseButton::Left) {
+            for (auto [box, key] : links_->buttons) {
+                if (!box.contains(event.pos())) continue;
+                if (key >= 0x10000u) {
+                    if (links_->opening) return;
+                    links_->current = key - 0x10000u;
+                    key = XK_space;
+                }
+                return document_key(key);
+            }
+        }
+        return;
+    }
     if (search_review_) {
         event.accept();
         set_focus();
@@ -2818,7 +3123,7 @@ void TerminalWidget::on_mouse_leave(MouseEvent &) {
 }
 
 void TerminalWidget::on_mouse_move(MouseEvent &event) {
-    if (state_.review || search_review_ || state_.browse) { event.accept(); return; }
+    if (links_ || state_.review || search_review_ || state_.browse) { event.accept(); return; }
     if (mode_ == Mode::Preview || !window()) return;
     if (menu_open_) {
         int next = -1;
@@ -2862,7 +3167,7 @@ void TerminalWidget::on_mouse_move(MouseEvent &event) {
 }
 
 void TerminalWidget::on_mouse_up(MouseEvent &event) {
-    if (state_.review || search_review_) { event.accept(); return; }
+    if (links_ || state_.review || search_review_) { event.accept(); return; }
     if (mode_ == Mode::Preview || !window()) return;
     int button = mouse_button(event.button());
     if (state_.mouse_buttons & (1 << button)) {
@@ -2891,6 +3196,10 @@ void TerminalWidget::on_mouse_up(MouseEvent &event) {
 }
 
 void TerminalWidget::on_mouse_wheel(MouseEvent &event) {
+    if (links_) {
+        event.accept();
+        return document_key(event.wheel() > 0 ? XK_Down : XK_Up);
+    }
     if (!event.wheel()) return;
     if (search_review_) {
         event.accept();
@@ -3096,6 +3405,10 @@ bool TerminalWidget::send_special_key(uint32_t sym, KeyModifiers mods, std::stri
 
 void TerminalWidget::on_key_down(KeyEvent &event) {
     if (mode_ == Mode::Preview || !window()) return;
+    if (links_) {
+        event.accept();
+        return document_key(event.keysym());
+    }
     if (search_review_) {
         event.accept();
         return search_review_key(event.keysym());
@@ -3127,6 +3440,10 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     }
 
     auto &sess = *state_.session;
+    if (ctrl && shift && !alt && (sym == XK_l || sym == XK_L)) {
+        event.accept();
+        return review_documents();
+    }
     bool history = ctrl && shift && !alt && (sym == XK_m || sym == XK_M);
     if (state_.browse || (history && !sess.alt_screen() && !state_.review)) {
         event.accept();
