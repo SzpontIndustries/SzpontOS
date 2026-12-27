@@ -492,10 +492,11 @@ Result read_block(Progress &p, int fd, char *buffer, size_t size) {
     return ok();
 }
 
-Result compare_file(Progress &p, const Entry &e, const std::string &src, const std::string &copy) {
+Result compare_file(Progress &p, const Entry &e, const std::string &src, const std::string &copy,
+                    bool *different = nullptr, int left_parent = AT_FDCWD, int right_parent = AT_FDCWD) {
     int input = -1, output = -1;
-    auto open_checked = [&](const std::string &path, const file_version_t &version, int &fd) {
-        fd = retry([&] { return open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK); });
+    auto open_checked = [&](int parent, const std::string &path, const file_version_t &version, int &fd) {
+        fd = retry([&] { return openat(parent, path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK); });
         if (fd < 0) return fail(errno, "open for verification");
         auto r = check(path, version, fd);
         if (!r.ok) return r;
@@ -504,18 +505,23 @@ Result compare_file(Progress &p, const Entry &e, const std::string &src, const s
         if (!S_ISREG(st.st_mode) || st.st_size != e.st.st_size) return fail(EIO, "file type or length mismatch");
         return ok();
     };
-    auto r = open_checked(src, e.source, input);
-    if (r.ok) r = open_checked(copy, e.staged, output);
+    auto r = open_checked(left_parent, src, e.source, input);
+    if (r.ok) r = open_checked(right_parent, copy, e.staged, output);
     char a[16384], b[16384];
     for (size_t left = payload(e); r.ok && left;) {
         size_t n = std::min(left, sizeof(a));
         r = read_block(p, input, a, n);
         if (r.ok) r = read_block(p, output, b, n);
-        if (r.ok && memcmp(a, b, n)) r = fail(EIO, "file contents differ");
-        if (r.ok) p.verified_bytes += n;
+        if (r.ok && different) p.total_bytes += n;
+        if (r.ok && memcmp(a, b, n)) {
+            if (different) { *different = true; break; }
+            r = fail(EIO, "file contents differ");
+        }
+        if (r.ok && !different) p.verified_bytes += n;
         left -= n;
     }
     for (int fd : {input, output}) {
+        if (different && *different) break;
         while (r.ok) {
             if (p.cancelled()) { r = cancelled(); break; }
             auto n = read(fd, a, 1);
@@ -1109,7 +1115,7 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
     Tree tree;
     auto r = ok();
     Source from;
-    if (expected.moving) {
+    if (expected.moving || expected.source_parent.filesystem) {
         r = pin_parent(src, from, undo ? undo->parent : expected.source_parent);
         if (!r.ok) return r;
     }
@@ -1236,7 +1242,7 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
             if (retry([&] { return fversion(fd, &directory); })) { r = fail(errno, "identify destination"); break; }
             Source current;
             r = pin_parent(dst, current, expected.directory);
-            if (r.ok && (document || expected.moving)) r = pin_parent(src, current, from.version);
+            if (r.ok && from.version.filesystem) r = pin_parent(src, current, from.version);
             if (!r.ok) break;
             if (merge) {
                 r = merge->verify();
@@ -2419,6 +2425,7 @@ Result resolve_target(Progress &p, const Request &request, const Source &source,
     const auto &destination = target;
     if (!fits(destination)) return fail(ENAMETOOLONG, "destination path");
     const bool duplicate = request.operation == Operation::Duplicate;
+    const bool compared = request.compared_parent.filesystem;
     while (!p.stop) {
         p.gate = Gate::Open;
         if (p.stop) break;
@@ -2434,6 +2441,8 @@ Result resolve_target(Progress &p, const Request &request, const Source &source,
         struct stat existing{}, incoming{};
         bool exists = !retry([&] { return lstat(destination.c_str(), &existing); });
         if (!exists && errno != ENOENT) return fail(errno, "inspect destination");
+        if (compared && (changed || exists != bool(request.target_version.filesystem)))
+            return fail(EAGAIN, "comparison destination changed");
         if (duplicate) {
             // The initial target is the source itself. Only KeepBoth is valid.
             if (!exists) return fail(EAGAIN, "source disappeared");
@@ -2454,6 +2463,8 @@ Result resolve_target(Progress &p, const Request &request, const Source &source,
                     return fail(errno, "identify destination");
                 }
                 // Bracket the displayed metadata with the exact version used for publication.
+                if (compared && !same(version, request.target_version))
+                    return fail(EAGAIN, "comparison destination changed");
                 if (retry([&] { return lstat(destination.c_str(), &existing); })) {
                     if (errno == ENOENT) continue;
                     return fail(errno, "inspect document");
@@ -2471,6 +2482,8 @@ Result resolve_target(Progress &p, const Request &request, const Source &source,
                 }
             }
             // Single non-document conflicts use the existing custom-name editor.
+            if (compared && !conflict.existing.file.version.filesystem)
+                return fail(EAGAIN, "comparison destination changed");
             if (!p.count && request.resume.empty() && !merge && !conflict.existing.file.version.filesystem)
                 return fail(EEXIST, "name conflict");
             auto choice = ask_conflict(p, conflict);
@@ -2519,6 +2532,7 @@ Result resolve_target(Progress &p, const Request &request, const Source &source,
         step.reclaim_sectors = accepted.filesystem ? existing.st_blocks : 0;
         step.target_links = accepted.filesystem ? existing.st_nlink : 0;
         step.naming = accepted.filesystem ? Naming::Fixed : exists ? Naming::Alternate : Naming::Ask;
+        if (compared && !exists) step.naming = Naming::Fixed;
         return ok();
     }
     return cancelled();
@@ -2526,6 +2540,8 @@ Result resolve_target(Progress &p, const Request &request, const Source &source,
 
 Result prepare_transfer(Progress &p, const Request &request, const Source &source, const std::string &target,
                         bool protect_target, TransferPlan &plan) {
+    if (request.compared_parent.filesystem && !same_object(request.compared_parent, plan.source_parent.version))
+        return fail(EAGAIN, "comparison source parent changed");
     TransferPlan::Step first{};
     auto result = resolve_target(p, request, source, target, protect_target, first);
     if (!result.ok || result.skipped) return result;
@@ -3637,6 +3653,7 @@ Result execute(Progress &progress, Request &request) {
 
 #include "UndoJournal.inc"
 #include "RenameJournal.inc"
+#include "DirectoryComparison.inc"
 } // namespace
 
 int open_directory_tree(const Request &request) {
@@ -3662,7 +3679,9 @@ int open_directory_tree(const Request &request) {
 
 void *Executor::run(void *self) {
     auto &job = *static_cast<Executor *>(self);
-    job.result_ = job.request_.operation == Operation::History ? journaled(job.progress_, job.request_)
+    job.result_ = job.request_.operation == Operation::Compare ? compare_directories(job.progress_, job.request_)
+                : job.request_.operation == Operation::Synchronize ? synchronize(job.progress_, job.request_)
+                : job.request_.operation == Operation::History ? journaled(job.progress_, job.request_)
                                                              : dispatch_journal(job.progress_, job.request_);
     job.progress_.phase = Phase::Finished;
     return nullptr;

@@ -235,6 +235,9 @@ private:
     SzpontUI::Button find_copies_{"Znajdź duplikaty w katalogu"};
     SzpontUI::Button find_selected_{"Duplikaty w zaznaczeniu"};
     void find_duplicates(bool selection);
+    SzpontUI::Button compare_{"Porównaj katalogi…"};
+    void choose_directory();
+    void run_comparison(FileOperations::Request request);
     void confirm_duplicates();
     bool prepare_drag_selection(std::vector<FileOperations::Source> &sources, std::string &error) const;
     bool receive_drop(const std::vector<std::string> &paths);

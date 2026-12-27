@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <memory>
 #include <atomic>
+#include <map>
 #include <pthread.h>
 #include <sys/stat.h>
 
@@ -27,6 +28,22 @@ struct DuplicateFile {
     size_t size{};
 };
 using DuplicateGroup = std::vector<DuplicateFile>;
+
+struct Comparison {
+    struct Side {
+        file_version_t version{};
+        mode_t mode{};
+        off_t size{};
+    };
+    struct Row {
+        Side sides[2];
+        std::string status;
+        bool selectable{}, selected{};
+    };
+    Source roots[2];
+    std::map<std::string, Row> rows;
+    unsigned from{};
+};
 
 struct Properties {
     Source source;
@@ -141,6 +158,7 @@ struct Result {
     std::vector<PropertyEntry> properties{};
     std::vector<DocumentTemplate> templates{};
     std::vector<DuplicateGroup> duplicates{};
+    std::shared_ptr<Comparison> comparison{};
     std::vector<DirectoryLevel> levels{};
 };
 
@@ -155,7 +173,7 @@ using RemovePlan = std::shared_ptr<Removal>;
 
 Result inspect(Source source, Properties &out);
 
-enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, DirectoryTree, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates, FindDuplicates, ResumeTrash, StopTrash };
+enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, DirectoryTree, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates, FindDuplicates, ResumeTrash, StopTrash, Compare, Synchronize };
 std::string encode_path(const std::string &path);
 bool decode_path(const std::string &encoded, std::string &path);
 std::string trash_volume(const std::string &root);
@@ -222,6 +240,9 @@ struct Request {
     // Ordered with sources on admission. Recovery uses the journal's pinned parents.
     std::vector<file_version_t> source_parents{};
     std::vector<DirectoryLevel> levels{}; // DirectoryTree: empty for preview, frozen plan for execution.
+    std::shared_ptr<Comparison> comparison{};
+    file_version_t compared_parent{}; // Source parent for comparison-bound copies.
+    file_version_t target_version{}; // Zero means absent at comparison time.
     bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::DirectoryTree ||
                                   operation == Operation::CreateDocument || operation == Operation::CreateLink; }
 };

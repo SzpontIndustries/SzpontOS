@@ -2522,6 +2522,7 @@ struct FilePicker::Content : Widget {
     FilePicker &picker;
     bool save;
     Signal<const SaveTarget &> on_save;
+    Signal<const std::string &, file_version_t> on_directory;
     std::string save_extension;
     std::vector<Filter> filters;
     std::string query;
@@ -2985,7 +2986,24 @@ struct FilePicker::Content : Widget {
         });
         add_child(apply);
         apply->set_style(ButtonStyle::Primary);
-        apply->on_click.connect([this]() { submit(); });
+        apply->on_click.connect([this]() {
+            if (on_directory.is_empty()) return submit();
+            if (busy || showing_recent || renaming || closing->phase != Phase::Browsing) return;
+            auto folder = directory;
+            auto identity = files->snapshot.folder;
+            if (selection) {
+                identity = selection->identity;
+                folder = selection->location ? selection->location->path : join_path(directory, selection->entry.title);
+            } else if (!path->text().empty() && path->text() != folder && path->text() != join_path(folder, "")) {
+                return submit();
+            }
+            if (folder.empty() || !S_ISDIR(identity.type) || !identity.object.filesystem || identity.link.inode) {
+                status = "Select a folder, not a file or link.";
+                return update();
+            }
+            deliver = [this, folder, version = identity.object] { on_directory(folder, version); };
+            picker.close();
+        });
         cancel->on_click.connect([this]() { picker.close(); });
         path->on_return_pressed.connect([this](const std::string &text) {
             if (relocation && !collected->is_visible() && !text.empty()) request(Action::Browse, text);
@@ -3446,7 +3464,7 @@ struct FilePicker::Content : Widget {
         delete_set->set_enabled(named);
         update_set->set_enabled(named && !collection.empty() && can_update(set_list->item_at(set_list->selected()).title));
         save_set->set_enabled(writable);
-        if (!save && !repair_source) apply->set_text(collection.empty() ? "Open" : "Open list");
+        if (!save && !repair_source) apply->set_text(!on_directory.is_empty() ? "Use folder" : collection.empty() ? "Open" : "Open list");
         collect->set_enabled(io && (idle || (relocation && !showing_recent && !checking_collection())));
         earlier->set_enabled(selected && index > 0);
         later->set_enabled(selected && index + 1 < int(collection.size()));
@@ -4347,6 +4365,10 @@ struct FilePicker::Content : Widget {
         if (conflict || ((filter_pending || (searching && !files->item_count())) &&
                          (selection || !choices.empty()))) return;
         if (selection) {
+            if (!on_directory.is_empty() && !S_ISDIR(selection->identity.type)) {
+                status = "Select a folder.";
+                return update();
+            }
             auto action = selection->entry.icon == ":folder" ? Action::Browse : save ? Action::Save : Action::Open;
             request(action, selection->location ? selection->location->path :
                     join_path(directory, selection->entry.title), -1, true);
@@ -4355,7 +4377,7 @@ struct FilePicker::Content : Widget {
         auto value = path->text();
         if (value.empty()) return;
         if (value.front() != '/' && !directory.empty()) value = join_path(directory, value);
-        request(save ? Action::Save : Action::Open, std::move(value));
+        request(!on_directory.is_empty() ? Action::Browse : save ? Action::Save : Action::Open, std::move(value));
     }
 
     static bool notified(int fd) {
@@ -4821,7 +4843,7 @@ struct FilePicker::Content : Widget {
             files->snapshot.rows.swap(job->snapshot.rows);
             if (!refreshing && job->action != Action::Initial && !io->profile.location_key.empty())
                 io->remember_position(active_filter, {directory, files->snapshot.folder, {}, {}});
-            recent->set_enabled(repair_source ? replacement.has_value() : !io->temporary);
+            recent->set_enabled(on_directory.is_empty() && (repair_source ? replacement.has_value() : !io->temporary));
             if (refreshing && tree_search() && !filter_pending) project_current(true);
             else if (refreshing && !job->recursive && job->revision == revision) publish_filter(*job);
             else project_current();
@@ -5047,6 +5069,13 @@ FilePicker::FilePicker(std::string title, bool save, const std::string &initial,
 FilePicker::~FilePicker() { content_->stop(); }
 
 Signal<const FilePicker::SaveTarget &> &FilePicker::on_save() { return content_->on_save; }
+
+Signal<const std::string &, file_version_t> &FilePicker::choose_directory() {
+    set_multiple(false);
+    content_->apply->set_text("Use folder");
+    content_->recent->set_enabled(false);
+    return content_->on_directory;
+}
 
 void FilePicker::set_save_extension(std::string extension) {
     if (content_->closing->phase != Content::Phase::Browsing) return;

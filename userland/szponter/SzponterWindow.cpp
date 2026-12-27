@@ -327,6 +327,25 @@ public:
         add_child(discard);
         add_child(folder);
         add_child(redirect);
+        add_child(direction);
+        add_child(rescan);
+        add_child(earlier);
+        add_child(later);
+        earlier->set_visible(false);
+        later->set_visible(false);
+        earlier->on_click.connect([this] { if (page) comparison_page(page - 1); });
+        later->on_click.connect([this] { comparison_page(page + 1); });
+        direction->set_visible(false);
+        rescan->set_visible(false);
+        direction->on_click.connect([this] {
+            if (!pending.comparison) return;
+            pending.comparison->from ^= 1;
+            for (auto &entry : pending.comparison->rows) entry.second.selected = false;
+            preview_comparison();
+            arrange(bounds());
+            update();
+        });
+        rows->on_activated.connect([this](int) { if (pending.comparison) toggle_change(); });
         folder->set_placeholder("New destination folder (absolute path)");
         retry->set_style(ButtonStyle::Primary);
         set_visible(false);
@@ -339,7 +358,11 @@ public:
         card = {(width() - w) / 2, (height() - h) / 2, w, h};
         int pad = ui_px(16), row = ThemeManager::instance().control_height();
         int y = card.bottom() - pad - row;
-        int extra = redirect->is_visible() ? row + ui_px(8) : 0;
+        int extra = redirect->is_visible() || pending.comparison ? row + ui_px(8) : 0;
+        direction->set_bounds({card.x + pad, y - extra, ui_px(184), row});
+        rescan->set_bounds({card.right() - pad - ui_px(180), y - extra, ui_px(180), row});
+        earlier->set_bounds({card.x + w / 2 - ui_px(50), y - extra, ui_px(46), row});
+        later->set_bounds({card.x + w / 2 + ui_px(4), y - extra, ui_px(46), row});
         rows->set_bounds({card.x + pad, card.y + ui_px(52), w - 2 * pad, h - row - ui_px(84) - extra});
         folder->set_bounds({card.x + pad, y - extra, w - 2 * pad - ui_px(188), row});
         redirect->set_bounds({card.right() - pad - ui_px(180), y - extra, ui_px(180), row});
@@ -350,7 +373,7 @@ public:
             std::vector<ListEntry> entries;
             for (auto &line : lines) entries.push_back({line, {}, {}});
             rows->set_entries(std::move(entries), true);
-        } else if (!groups.empty()) {
+        } else if (!groups.empty() || pending.comparison) {
             int selected = rows->selected();
             auto line = selected >= 0 && size_t(selected) < line_numbers.size() ? line_numbers[selected] : size_t(-1);
             rows->set_entries(wrapped_rows(lines, w - 4 * pad, &line_numbers), true);
@@ -359,6 +382,58 @@ public:
                 rows->set_selected(int(first - line_numbers.begin()));
             }
         } else rows->set_entries(wrapped_rows(lines, w - 4 * pad));
+    }
+
+    void comparison_page(size_t number) {
+        if (!pending.comparison) return;
+        page = number;
+        rows->set_entries({});
+        preview_comparison();
+        arrange(bounds());
+        rows->set_selected(0);
+        rows->set_focus();
+        update();
+    }
+
+    void preview_comparison() {
+        auto &data = *pending.comparison;
+        auto display = [](const std::string &name) {
+            return Utf8::valid(name) && name.find_first_of("\r\n\t%") == name.npos ? name : FileOperations::encode_path(name);
+        };
+        lines = {"A: " + display(data.roots[0].path), "B: " + display(data.roots[1].path),
+                 "[ ] Zaznacz pliki. Zmiana kierunku czyści wybór. Brakujące katalogi nadrzędne zostaną utworzone."};
+        changes.assign(lines.size(), nullptr);
+        size_t count = 0, index = 0;
+        constexpr size_t page_size = 128;
+        for (auto &[name, row] : data.rows) {
+            if (row.status.empty()) continue;
+            if (row.selected) ++count;
+            if (index++ / page_size != page) continue;
+            bool enabled = row.selectable && row.sides[data.from].mode;
+            lines.push_back((enabled ? row.selected ? "[x] " : "[ ] " : "· ") + row.status + " · " + display(name));
+            changes.push_back(enabled ? &row : nullptr);
+        }
+        earlier->set_visible(index > page_size);
+        later->set_visible(index > page_size);
+        earlier->set_enabled(page > 0);
+        later->set_enabled((page + 1) * page_size < index);
+        if (index > page_size) lines[2] = "Strona " + std::to_string(page + 1) + "/" +
+            std::to_string((index + page_size - 1) / page_size) + " · " + lines[2];
+        direction->set_text(data.from ? "Kierunek: B → A" : "Kierunek: A → B");
+        discard->set_text("Kopiuj: " + std::to_string(count));
+        discard->set_enabled(count != 0);
+    }
+
+    void toggle_change() {
+        auto index = size_t(rows->selected());
+        if (index >= line_numbers.size()) return;
+        auto row = changes.at(line_numbers[index]);
+        if (!row) return;
+        row->selected = !row->selected;
+        preview_comparison();
+        arrange(bounds());
+        rows->set_focus();
+        update();
     }
 
     void preview_duplicates() {
@@ -407,6 +482,12 @@ public:
     std::vector<std::string> lines;
     std::vector<FileOperations::DuplicateGroup> groups;
     std::vector<size_t> keepers, line_numbers;
+    std::vector<FileOperations::Comparison::Row *> changes;
+    size_t page{};
+    std::shared_ptr<Button> earlier{std::make_shared<Button>("‹")};
+    std::shared_ptr<Button> later{std::make_shared<Button>("›")};
+    std::shared_ptr<Button> direction{std::make_shared<Button>()};
+    std::shared_ptr<Button> rescan{std::make_shared<Button>("Porównaj ponownie")};
     std::vector<std::pair<size_t, size_t>> documents;
     FileOperations::Request pending{};
     bool recheck{};
@@ -1117,6 +1198,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         report_->pending = {};
         report_->lines.clear();
         report_->groups.clear();
+        report_->changes.clear();
         report_->line_numbers.clear();
         report_->discard->set_enabled(true);
         report_->rows->set_entries({});
@@ -1127,6 +1209,13 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         if (pending.operation == Operation::DirectoryTree && current_path_ == pending.destination &&
             same_object(directory_, pending.directory)) begin_name_edit(NameEdit::DirectoryTree, pending.name);
         update();
+    });
+    report_->rescan->on_click.connect([this] {
+        if (executor_.active() || waiting_ || closing_) return;
+        auto scan = std::move(report_->pending);
+        scan.comparison.reset();
+        report_->done->on_click();
+        run_comparison(std::move(scan));
     });
     report_->redirect->on_click.connect([this] {
         if (report_->pending.operation == Operation::ResumeRename) return recover_operation(Operation::RollbackRename);
@@ -1141,6 +1230,8 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
             report_->done->on_click();
             return accept_collection(std::move(job));
         }
+        if (report_->pending.comparison) return report_->toggle_change();
+        if (report_->pending.operation == Operation::Compare) return report_->rescan->on_click();
         if (!report_->groups.empty()) return report_->choose_keeper();
         if (report_->pending.operation == Operation::ResumeTrash || report_->pending.operation == Operation::Resume || report_->pending.operation == Operation::ResumeRename) {
             if (!report_->recheck) return recover_operation(report_->pending.operation);
@@ -1166,6 +1257,13 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         } else if (!request.items.empty()) run_trash_action(std::move(request));
     });
     report_->discard->on_click.connect([this] {
+        if (report_->pending.comparison) {
+            if (executor_.active() || waiting_ || closing_ || !report_->discard->is_enabled()) return;
+            auto job = std::move(report_->pending);
+            report_->done->on_click();
+            job.operation = Operation::Synchronize;
+            return run_comparison(std::move(job));
+        }
         if (!report_->groups.empty()) return confirm_duplicates();
         if (report_->pending.operation == Operation::ResumeTrash) return recover_operation(Operation::StopTrash);
         if (report_->pending.operation == Operation::Resume) return recover_operation(Operation::Discard);
@@ -1290,6 +1388,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     copy_btn_->on_click.connect([this]() { copy_selected(false); });
     duplicate_btn_->on_click.connect([this] { duplicate_selected(); });
     find_copies_.on_click.connect([this] { find_duplicates(false); });
+    compare_.on_click.connect([this] { choose_directory(); });
     find_selected_.on_click.connect([this] { find_duplicates(true); });
     import_list_.on_click.connect([this] { pick_manifest(false, false); });
     collect_files_.on_click.connect([this] { pick_manifest(false, true); });
@@ -3843,6 +3942,8 @@ void SzponterWindow::launch_operation(FileOperations::Request request, Completio
                        operation == Operation::Permissions ? "Zmiana praw" :
                        operation == Operation::Duplicate ? "Duplikuj" :
                        operation == Operation::FindDuplicates ? "Duplikaty" :
+                       operation == Operation::Compare ? "Porównanie" :
+                       operation == Operation::Synchronize ? "Synchronizacja" :
                        operation == Operation::CreateDirectory ? "New folder" :
                        operation == Operation::DirectoryTree ? "Hierarchia katalogów" :
                        operation == Operation::ScanTemplates ? "Szablony" :
@@ -4273,6 +4374,36 @@ void SzponterWindow::prompt_delete_selected() {
     confirm_trash_selection(false);
 }
 
+void SzponterWindow::choose_directory() {
+    if (request_ || closing_ || waiting_ || executor_.active() || editing_name() || recursive_ || manifest_ ||
+        (manifest_picker_ && manifest_picker_->is_visible()) || protected_path(current_path_) || !current_directory()) return;
+    manifest_picker_ = std::make_shared<FilePicker>("Porównaj z katalogiem…", false, current_path_, this);
+    manifest_picker_->choose_directory().connect([this, base = current_path_, version = directory_]
+                                                 (const std::string &path, file_version_t other) {
+        if (closing_ || waiting_ || executor_.active() || report_->is_visible() || base != current_path_ ||
+            !same_object(version, directory_)) return;
+        if (protected_path(path)) return paste_status("Nie można porównywać Kosza.");
+        run_comparison({Operation::Compare, base, path, version, other});
+    });
+    manifest_picker_->show();
+}
+
+void SzponterWindow::run_comparison(FileOperations::Request request) {
+    request.trash_root = trash_root_;
+    bool copying = request.operation == Operation::Synchronize;
+    FileOperations::Request scan{Operation::Compare, request.source, request.destination, request.version, request.directory};
+    start_operation(std::move(request), [this, copying, scan = std::move(scan)](auto result, auto, bool current) mutable {
+        if (copying && current) refresh_operation(result.detail);
+        if (result.remaining || result.recovery.id) return show_report(std::move(result));
+        if (!copying && !result.comparison) {
+            if (result.error == ECANCELED) return paste_status(result.detail);
+            result.report.push_back(result.detail);
+        }
+        scan.comparison = std::move(result.comparison);
+        show_report(std::move(result), std::move(scan));
+    });
+}
+
 void SzponterWindow::find_duplicates(bool selection) {
     if (request_ || closing_ || waiting_ || executor_.active() || editing_name() || recursive_ ||
         report_->is_visible() || dialog_->is_visible() || protected_path(current_path_) || !current_directory()) return;
@@ -4435,6 +4566,20 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     report_->folder->set_visible(transfer && report_->pending.can_redirect);
     report_->redirect->set_text(result.rename_recovery ? "Przywróć nazwy" : recovery ? "Undo confirmed" : "Change destination");
     report_->redirect->set_visible((recovery && !result.trash_recovery && result.ok && result.recovery.count) || (transfer && report_->pending.can_redirect));
+    bool comparing = bool(report_->pending.comparison);
+    report_->page = 0;
+    report_->earlier->set_visible(false);
+    report_->later->set_visible(false);
+    report_->direction->set_visible(comparing);
+    report_->rescan->set_visible(comparing);
+    if (report_->pending.operation == Operation::Compare) {
+        report_->retry->set_visible(true);
+        report_->retry->set_text(comparing ? "Zaznacz / odznacz" : "Porównaj ponownie");
+        if (comparing) {
+            report_->discard->set_visible(true);
+            report_->preview_comparison();
+        }
+    }
     if (!report_->groups.empty()) {
         report_->keepers.assign(report_->groups.size(), size_t(-1));
         report_->preview_duplicates();
@@ -4624,6 +4769,8 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
     if (context && trash) add(empty_btn_.get());
     if (writable_view) {
         find_copies_.set_enabled(!executor_.active() && !waiting_ && !unavailable_);
+        compare_.set_enabled(find_copies_.is_enabled() && !manifest_);
+        add(&compare_);
         find_selected_.set_enabled(find_copies_.is_enabled() && !selected_.empty());
         add(&find_copies_);
         if (item && !selected_.empty()) add(&find_selected_);

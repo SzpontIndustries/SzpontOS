@@ -115,6 +115,9 @@ public:
     // Open mode: Add to list stages a batch; Open validates the ordered list.
     static constexpr size_t collection_limit = 128;
     void set_multiple(bool enabled);
+    // Open mode: approve the selected folder or the displayed directory.
+    // Consumers must revalidate the listing identity before use.
+    Signal<const std::string &, file_version_t> &choose_directory();
     // In collection order. Consumers can check identity again after queued reads.
     struct OpenFile {
         std::string path;
