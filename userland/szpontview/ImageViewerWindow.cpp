@@ -172,12 +172,15 @@ static constexpr uint32_t watch_mask = IN_ONLYDIR | IN_CREATE | IN_DELETE | IN_M
 // One immutable selection per sweep. Keep directory streams across slices so
 // recovery without move cookies never monopolizes the render thread.
 struct ImageViewerWindow::Audit {
+    static constexpr size_t max_watches = 64, max_slots = 4096, max_dirty = 256;
     using Identity = std::tuple<unsigned long, unsigned long, unsigned long>;
     static Identity key(file_version_t v) { return {v.filesystem, v.inode, v.generation}; }
     std::shared_ptr<const Files> files;
     uint64_t generation{};
     int fd{-1};
     size_t cursor{};
+    Slots slots;
+    std::vector<size_t> targets; // Empty for periodic and recovery sweeps.
     std::set<std::string> directories, paths;
     std::map<int, std::string> watches;
     std::map<std::string, std::string> hints;
@@ -213,20 +216,24 @@ struct ImageViewerWindow::Audit {
 
     bool batch() {
         for (int budget = 24; budget; --budget) {
-            if (cursor < files->size()) {
-                size_t pos = cursor++;
+            if (cursor < (targets.empty() ? files->size() : targets.size())) {
+                size_t pos = targets.empty() ? cursor : targets[cursor];
+                ++cursor;
                 const auto &entry = (*files)[pos];
-                auto dir = parent_path(entry.path);
-                if (directories.insert(dir).second && fd >= 0) {
-                    int wd = inotify_add_watch(fd, dir.c_str(), watch_mask);
-                    if (wd >= 0) watches.emplace(wd, dir);
+                if (targets.empty() && (fd >= 0 || search_missing)) {
+                    auto dir = parent_path(entry.path);
+                    if (directories.insert(dir).second && fd >= 0 && directories.size() <= max_watches) {
+                        int wd = inotify_add_watch(fd, dir.c_str(), watch_mask);
+                        if (wd >= 0) watches.emplace(wd, dir);
+                    }
+                    if (fd >= 0 && slots.size() < max_slots) slots.emplace(entry.path, pos);
+                    if (search_missing) paths.insert(entry.path);
                 }
-                paths.insert(entry.path);
                 Snapshot named;
                 if (named.lookup(entry.path)) {
                     if (!S_ISREG(named.info.st_mode) || !entry.accepts(named)) problems.insert(pos);
                 } else {
-                    if (errno == ENOENT && entry.version.filesystem) {
+                    if (search_missing && errno == ENOENT && entry.version.filesystem) {
                         auto item = missing.emplace(key(entry.version), pos);
                         if (!item.second) item.first->second = files->size();
                     }
@@ -1170,8 +1177,8 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
     // to the next readable image. resolve_conflict checks identity before reload.
     const bool approved = doc.collection && has_choice((*doc.collection)[doc.position]);
     struct stat st{};
-    if (stat(path.c_str(), &st)) return fail("Cannot read image");
-    if (!S_ISREG(st.st_mode)) return fail("Not a regular file");
+    if (stat(path.c_str(), &st)) return approved && doc.require_version ? changed() : fail("Cannot read image");
+    if (!S_ISREG(st.st_mode)) return approved ? changed() : fail("Not a regular file");
     File file(path);
     Snapshot before, after, named;
     if (!before.capture(file.fd)) return fail("Cannot read image");
@@ -1279,7 +1286,8 @@ bool ImageViewerWindow::Worker::decode_pixels(Job &job, std::string &encoded) {
 void ImageViewerWindow::Worker::render(Job &job) {
     if (job.thumbnail) { decode(job); return; }
     if (!job.document->original.rgba &&
-        !(job.document->mode == OpenMode::Exact ? decode(job) : decode_collection(job))) return;
+        !((job.document->mode == OpenMode::Exact || job.document->mode == OpenMode::Reapprove)
+          ? decode(job) : decode_collection(job))) return;
     if (stale(job)) return;
     const auto &original = job.document->original;
     if (job.resize.size.valid() && !job.resized && !(job.resize.size == original.oriented_size())) {
@@ -1641,7 +1649,10 @@ void ImageViewerWindow::receive_render() try {
             auto slash = doc.path.rfind('/');
             std::string directory = slash ? doc.path.substr(0, slash) : "/";
             auto title = doc.clipboard_owner ? "SzpontView - Clipboard (unsaved)" : "SzpontView - " + filename_only(doc.path);
-            changed_dir = !current_ || doc.collection != current_->collection ||
+            // A conflict reload copies the selection to approve just one slot.
+            // Keep the other thumbnails and their watch bindings intact.
+            const bool reapproved = doc.mode == OpenMode::Reapprove;
+            changed_dir = !current_ || (doc.collection != current_->collection && !reapproved) ||
                           (!doc.collection && directory != directory_);
             if (doc.skipped) notice_ = "Skipped unavailable images: " + std::to_string(doc.skipped);
             current_file_ = doc.path;
@@ -1649,6 +1660,10 @@ void ImageViewerWindow::receive_render() try {
                 stop_monitor();
                 folder_order_.clear();
                 worker.retire(folder_images_);
+            } else if (reapproved) {
+                problems_.erase(doc.position);
+                invalidate_tile(doc.position);
+                full_audit_ = deferred_sync_ = true;
             }
             directory_ = std::move(directory);
             current_ = std::move(loading_);
@@ -1673,9 +1688,10 @@ void ImageViewerWindow::receive_render() try {
         rendered_surface_ = std::move(job->surface);
         if (edited) update_title();
         if (opened) {
-            for (auto &tile : strip_) {
+            for (size_t i = 0; i < strip_.size(); ++i) {
+                auto &tile = strip_[i];
                 if (tile.path == current_file_ && tile.ready && !tile.version.matches(displayed_)) {
-                    invalidate_strip();
+                    invalidate_tile(first_tile_ + i);
                     break;
                 }
             }
@@ -1706,7 +1722,8 @@ void ImageViewerWindow::receive_render() try {
 
 void ImageViewerWindow::resolve_conflict(const Document &doc) {
     if (exporting_ || confirm_->is_visible() || worker_->stopping) return;
-    const auto files = doc.collection;
+    // A second conflict during reload must still refer to the committed list.
+    const auto files = doc.mode == OpenMode::Reapprove ? current_->collection : doc.collection;
     const auto position = doc.position;
     Snapshot latest, parent;
     if (!latest.lookup(doc.path) || !S_ISREG(latest.info.st_mode) ||
@@ -1730,7 +1747,7 @@ void ImageViewerWindow::resolve_conflict(const Document &doc) {
             const bool active = files && current_ && files == current_->collection;
             if (active) collection_cursor_ = position;
             const bool initial = files && !active && remaining > 1;
-            start_open(path, approved, position, initial ? OpenMode::Next : OpenMode::Exact,
+            start_open(path, approved, position, active ? OpenMode::Reapprove : initial ? OpenMode::Next : OpenMode::Exact,
                        initial ? remaining : 0, 0, {}, &latest);
         } catch (const std::bad_alloc &) {
             fail(path, "Not enough memory to reload image");
@@ -1805,8 +1822,14 @@ void ImageViewerWindow::prev_image() { navigate(false); }
 
 void ImageViewerWindow::drop_watch() {
     ++worker_->audit_generation;
+    pthread_mutex_lock(&worker_->mutex);
+    auto pending = std::move(worker_->pending_audit);
+    auto ready = std::move(worker_->ready_audit);
+    pthread_mutex_unlock(&worker_->mutex);
     recovery_tick_ = 0;
-    auditing_ = audit_again_ = false;
+    auditing_ = audit_again_ = full_audit_ = false;
+    watched_slots_.clear();
+    dirty_slots_.clear();
     completed_.reset();
     departures_.clear();
     moves_.clear();
@@ -1835,6 +1858,7 @@ void ImageViewerWindow::stop_monitor() {
 void ImageViewerWindow::drain_events() try {
     char buffer[4096];
     bool lost = false;
+    bool relevant = !current_->collection;
     // Bound each callback so a busy directory cannot starve the X11 connection.
     for (int batch = 0; batch < 8 && !lost; ++batch) {
         ssize_t n = read(watch_fd_, buffer, sizeof(buffer));
@@ -1851,18 +1875,29 @@ void ImageViewerWindow::drain_events() try {
                 lost = true;
                 break;
             }
-            if (event.cookie && (event.mask & IN_MOVE) && !(event.mask & IN_ISDIR) && event.len) {
+            if (current_->collection && !(event.mask & IN_ISDIR)) {
                 auto dir = watches_.find(event.wd);
                 const char *name = buffer + n - left;
-                if (!memchr(name, 0, event.len)) { lost = true; break; }
-                if (dir != watches_.end()) {
+                if (event.len && !memchr(name, 0, event.len)) { lost = true; break; }
+                if (dir == watches_.end() || !event.len) {
+                    // A new watch can fire before the worker publishes its index.
+                    relevant = full_audit_ = true;
+                } else {
                     auto path = dir->second + (dir->second == "/" ? "" : "/") + name;
-                    if (event.mask & IN_MOVED_FROM) {
+                    auto range = watched_slots_.equal_range(path);
+                    const bool selected = range.first != range.second;
+                    relevant |= selected;
+                    for (auto it = range.first; !full_audit_ && it != range.second; ++it) {
+                        dirty_slots_.insert(it->second);
+                        if (dirty_slots_.size() >= Audit::max_dirty) full_audit_ = true;
+                    }
+                    if (selected && event.cookie && (event.mask & IN_MOVED_FROM)) {
                         if (departures_.size() >= 512) departures_.clear();
                         departures_[event.cookie] = path;
-                    } else {
+                    } else if (event.cookie && (event.mask & IN_MOVED_TO)) {
                         auto from = departures_.find(event.cookie);
                         if (from != departures_.end()) {
+                            relevant = full_audit_ = true;
                             if (moves_.size() >= 512) moves_.clear();
                             moves_[from->second] = path;
                             departures_.erase(from);
@@ -1875,6 +1910,7 @@ void ImageViewerWindow::drain_events() try {
         if (left) lost = true;
     }
     if (lost) drop_watch();
+    else if (!relevant) return;
     if (!current_->collection) invalidate_strip();
     if (!refresh_timer_) {
         refresh_timer_ = Application::instance()->set_timeout(140, [this] {
@@ -1887,6 +1923,7 @@ void ImageViewerWindow::drain_events() try {
 }
 
 void ImageViewerWindow::check_collection(bool notified) {
+    full_audit_ |= !notified;
     if (completed_) apply_audit();
     if (auditing_ || completed_) { audit_again_ |= notified; return; }
     if (watch_fd_ < 0) {
@@ -1896,13 +1933,19 @@ void ImageViewerWindow::check_collection(bool notified) {
     auto audit = std::make_unique<Audit>();
     audit->files = current_->collection;
     audit->generation = ++worker_->audit_generation;
-    // Always probe every slot. For a persistent deletion, avoid walking all
-    // sibling directories every two seconds in the absence of new events.
-    audit->search_missing = notified || problems_.empty() || recovery_tick_ == 0;
-    recovery_tick_ = (recovery_tick_ + 1) % 5;
-    // The worker must never use a descriptor number recycled by a later open.
-    if (watch_fd_ >= 0) audit->fd = fcntl(watch_fd_, F_DUPFD_CLOEXEC, 0);
-    audit->hints.swap(moves_);
+    if (!full_audit_ && !dirty_slots_.empty() && moves_.empty()) {
+        audit->targets.assign(dirty_slots_.begin(), dirty_slots_.end());
+    } else {
+        // Poll even unwatched slots. Limit expensive rename recovery for
+        // persistent deletions to every fifth sweep unless a move was seen.
+        audit->search_missing = !moves_.empty() || problems_.empty() || recovery_tick_ == 0;
+        recovery_tick_ = (recovery_tick_ + 1) % 5;
+        // A recycled UI descriptor must never retarget an in-flight audit.
+        if (watch_fd_ >= 0) audit->fd = fcntl(watch_fd_, F_DUPFD_CLOEXEC, 0);
+        audit->hints.swap(moves_);
+    }
+    full_audit_ = false;
+    dirty_slots_.clear();
     auditing_ = true;
     audit_again_ = false;
     pthread_mutex_lock(&worker_->mutex);
@@ -1911,20 +1954,46 @@ void ImageViewerWindow::check_collection(bool notified) {
     pthread_mutex_unlock(&worker_->mutex);
 }
 
+bool ImageViewerWindow::refresh_blocked() const {
+    return loading_ || exporting_ || pasting_ || confirm_->is_visible() || transforming() ||
+           (resize_options_ && resize_options_->is_visible()) || (picker_ && picker_->is_visible());
+}
+
 void ImageViewerWindow::apply_audit() {
-    if (loading_ || exporting_ || pasting_ || confirm_->is_visible() || transforming() ||
-        (resize_options_ && resize_options_->is_visible()) || (picker_ && picker_->is_visible())) {
+    if (refresh_blocked()) {
         deferred_sync_ = true;
         return;
     }
     auto audit = std::move(completed_);
-    if (audit->failed || !current_ || current_->collection != audit->files) return;
+    if (audit->failed || !current_ || !current_->collection) return;
+    if (current_->collection != audit->files) {
+        check_collection(false);
+        return;
+    }
+    if (!audit->targets.empty()) {
+        bool repaint = false;
+        for (size_t pos : audit->targets) {
+            bool changed = audit->problems.count(pos);
+            if (changed == bool(problems_.count(pos))) continue;
+            if (changed) problems_.insert(pos);
+            else problems_.erase(pos);
+            invalidate_tile(pos);
+            repaint = true;
+        }
+        if (repaint) {
+            request_tile();
+            update();
+        }
+        if (audit_again_ || full_audit_) check_collection(true);
+        return;
+    }
     // An old directory may still exist after its last slot moved elsewhere.
     // Recreate the instance if a watch disappeared from the live set.
     bool obsolete_watch = std::any_of(watches_.begin(), watches_.end(), [&](const auto &watch) {
         return !audit->watches.count(watch.first);
     });
     watches_.swap(audit->watches);
+    watched_slots_.swap(audit->slots);
     std::shared_ptr<Files> updated;
     for (const auto &[pos, entry] : audit->relocated) {
         const auto &old = (*audit->files)[pos];
@@ -1949,32 +2018,38 @@ void ImageViewerWindow::apply_audit() {
         layout_strip(false);
     }
     if (problems_ != audit->problems) {
-        if (!audit->search_missing) audit_again_ = true;
         problems_.swap(audit->problems);
-        for (auto &tile : strip_) tile.checked = false;
+        for (size_t i = 0; i < strip_.size(); ++i) {
+            size_t pos = first_tile_ + i;
+            if (problems_.count(pos) != audit->problems.count(pos)) invalidate_tile(pos);
+        }
         request_tile();
         update();
     }
     if (obsolete_watch) drop_watch();
+    if (updated) full_audit_ = true;
     if (obsolete_watch || audit_again_ || updated) check_collection(true);
 }
 
 void ImageViewerWindow::synchronize(bool notified) try {
     if (directory_.empty() || worker_->stopping || !current_ || current_->clipboard_owner) return;
-    // Explicit selections may span directories outside the active watch.
-    // Revalidate the visible versions on the existing fallback tick.
+    if (refresh_blocked()) { deferred_sync_ |= notified; return; }
+    notified |= deferred_sync_;
+    deferred_sync_ = false;
+    if (current_->collection) {
+        // The audit already validates pinned versions. Retry failed decodes
+        // without checking healthy thumbnails twice.
+        if (!notified) {
+            for (auto &tile : strip_) if (!tile.surface.pixman_image()) tile.checked = false;
+            request_tile();
+        }
+        check_collection(notified);
+        return;
+    }
     if (!notified) {
         for (auto &tile : strip_) tile.checked = false;
         request_tile();
     }
-    if (current_->collection) {
-        check_collection(notified);
-        return;
-    }
-    // The live watch still belongs to the last successfully displayed file.
-    // Resolve its events after the pending open commits or fails.
-    if (loading_ || exporting_ || confirm_->is_visible() || transforming() ||
-        (resize_options_ && resize_options_->is_visible())) { deferred_sync_ |= notified; return; }
     Snapshot folder;
     if (!folder.lookup(directory_, true)) {
         ++worker_->index_generation;
@@ -2136,6 +2211,19 @@ const std::string &ImageViewerWindow::image_path(size_t position) const {
     return current_->collection ? (*current_->collection)[position].path : *folder_order_[position];
 }
 
+void ImageViewerWindow::invalidate_tile(size_t position) {
+    size_t slot = position - first_tile_;
+    if (slot >= strip_.size()) return;
+    if (tile_pending_ && pending_tile_ == position) {
+        ++thumbnails_->generation;
+        tile_pending_ = false;
+    }
+    auto &tile = strip_[slot];
+    tile.surface = {};
+    tile.version = {};
+    tile.ready = tile.checked = false;
+}
+
 void ImageViewerWindow::invalidate_strip() {
     if (thumbnails_) ++thumbnails_->generation;
     tile_pending_ = false;
@@ -2189,9 +2277,15 @@ void ImageViewerWindow::layout_strip(bool reveal) try {
 void ImageViewerWindow::request_tile() try {
     if (tile_pending_ || !thumbnails_ || !thumbnails_->started || thumbnails_->stopping) return;
     // A single replaceable job: fill empty slots before probing cached versions.
-    auto it = std::find_if(strip_.begin(), strip_.end(), [](const auto &t) { return !t.ready; });
-    if (it == strip_.end())
-        it = std::find_if(strip_.begin(), strip_.end(), [](const auto &t) { return !t.checked; });
+    auto it = strip_.end();
+    for (auto tile = strip_.begin(); tile != strip_.end(); ++tile) {
+        if (problems_.count(first_tile_ + (tile - strip_.begin()))) {
+            tile->ready = tile->checked = true;
+            continue;
+        }
+        if (!tile->ready) { it = tile; break; }
+        if (!tile->checked && it == strip_.end()) it = tile;
+    }
     if (it == strip_.end()) return;
     auto &worker = *thumbnails_;
     auto job = std::make_unique<Worker::Job>();
@@ -2200,6 +2294,7 @@ void ImageViewerWindow::request_tile() try {
     job->canvas = {0, 0, std::min(192, tile_width_ - ui_px(12)), std::min(128, ui_px(60))};
     job->document = std::make_shared<Document>();
     job->tile_position = first_tile_ + (it - strip_.begin());
+    pending_tile_ = job->tile_position;
     if (current_->single_choice && it->path == current_file_) {
         job->document->collection = current_->single_choice;
     } else {

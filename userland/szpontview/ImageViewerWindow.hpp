@@ -63,18 +63,22 @@ private:
     struct Audit;
     std::unique_ptr<Audit> completed_;
     std::map<int, std::string> watches_;
+    using Slots = std::multimap<std::string, size_t>;
+    Slots watched_slots_;
+    std::set<size_t> dirty_slots_;
     std::map<uint32_t, std::string> departures_;
     std::map<std::string, std::string> moves_;
     std::set<size_t> problems_;
-    bool auditing_{}, audit_again_{};
+    bool auditing_{}, audit_again_{}, full_audit_{};
     unsigned recovery_tick_{};
     void check_collection(bool notified);
     void apply_audit();
+    bool refresh_blocked() const;
     int watch_fd_{-1};
     SzpontUI::TimerId poll_timer_{}, refresh_timer_{};
     bool missing_{false};
 
-    enum class OpenMode { Exact, Paths, Selection, Next, Previous };
+    enum class OpenMode { Exact, Reapprove, Paths, Selection, Next, Previous };
     struct Resize {
         PngSize size; // EXIF-normalized axes; manual transforms are applied afterwards.
         bool nearest{};
@@ -134,6 +138,8 @@ private:
     size_t first_tile_{}, active_tile_{};
     int tile_width_{};
     bool tile_pending_{};
+    size_t pending_tile_{};
+    void invalidate_tile(size_t position);
     size_t image_count() const;
     const std::string &image_path(size_t position) const;
     void layout_strip(bool reveal);
