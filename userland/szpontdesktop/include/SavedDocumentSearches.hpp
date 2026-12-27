@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DocumentSearch.hpp"
+#include "SearchProfileJournal.hpp"
 #include <SzpontUI/Core/Utf8.hpp>
 #include <charconv>
 
@@ -48,19 +49,17 @@ public:
     const List &entries() const { return entries_; }
     bool temporary() const { return temporary_; }
 
-    bool refresh() {
-        if (temporary_) return true;
-        entries_.clear();
-        if (!attached()) return false;
-        SzpontUI::ProfileRead status;
-        entries_ = SzpontUI::ProfileIO::read_profile<List>(profile_, {}, load, &status);
-        return status == SzpontUI::ProfileRead::Loaded || status == SzpontUI::ProfileRead::Missing;
+    bool pending() const { return unresolved_; }
+    bool can_discard() const { return intent_.has_value(); }
+    Save refresh(bool discard = false) {
+        if (temporary_) return Save::Saved;
+        return transact(discard, {});
     }
 
     Save edit(Edit action, int index, Entry value) {
         if ((action == Edit::Rename || action == Edit::Remove) &&
             (index < 0 || size_t(index) >= entries_.size())) return Save::Conflict;
-        List next;
+        unsigned long revision{};
         auto prepare = [&](List &current) {
             // Replay just this operation against the locked snapshot. A fresh
             // token also distinguishes a deleted and recreated name.
@@ -72,6 +71,7 @@ public:
                     return e.name == base.name && e.revision == base.revision;
                 });
                 if (found == current.end()) return Save::Conflict;
+                revision = found->revision;
                 if (action == Edit::Rename) {
                     auto name = std::move(value.name);
                     value = *found;
@@ -84,38 +84,43 @@ public:
                 if (action != Edit::Rename && !value.location_current()) return Save::Failed;
                 if (duplicate(current, value.name)) return Save::Conflict;
                 if (getentropy(&value.revision, sizeof(value.revision)) || !value.revision) return Save::Failed;
+                revision = value.revision;
                 current.push_back(std::move(value));
             }
-            next = std::move(current);
             return Save::Saved;
         };
         if (temporary_) {
             auto copy = entries_;
             auto result = prepare(copy);
-            if (result == Save::Saved) entries_ = std::move(next);
+            if (result == Save::Saved) entries_ = std::move(copy);
             return result;
         }
-        if (!attached()) return Save::Failed;
-        std::string error;
-        return SzpontUI::ProfileIO::update_profile(profile_, entries_, load, prepare, [&](FILE *out) {
-            if (fprintf(out, "v1\n") < 0) return false;
-            for (const auto &e : next) {
-                if (fprintf(out, "%lu\t%u\t%u\t%lu\t%lu\t%lu\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-                            e.revision, unsigned(e.scope), unsigned(e.kind), e.directory.filesystem,
-                            e.directory.inode, e.directory.generation, e.name.c_str(), e.query.c_str(),
-                            e.location.c_str(), e.minimum.c_str(), e.maximum.c_str(), e.from.c_str(),
-                            e.to.c_str()) < 0) return false;
-            }
-            return true;
-        }, error, [&](const std::string &path, int) {
-            return attached() && path == directory_ + '/' + profile_ + ".conf" &&
-                   ((action != Edit::Update && action != Edit::Create) || next.back().location_current());
-        });
+        auto plan = [&](List &next, SearchProfileJournal::Intent &intent) {
+            auto result = prepare(next);
+            if (result != Save::Saved) return result;
+            intent.action = uint64_t(action);
+            intent.revision = revision;
+            intent.data = encode(next);
+            return Save::Saved;
+        };
+        auto result = transact(false, plan);
+        // Lock/read failures can precede creation of the sidecar. Retain the
+        // click against the last verified snapshot, never a future refresh.
+        if (unresolved_ && !intent_ && loaded_parent_.filesystem) {
+            List next = entries_;
+            Journal::Intent fallback{loaded_parent_, loaded_version_, 0, 0, {}};
+            if (plan(next, fallback) == Save::Saved) intent_ = std::move(fallback);
+        }
+        return result;
     }
 
 private:
     static constexpr size_t limit = 32;
     List entries_;
+    using Journal = SearchProfileJournal;
+    std::optional<Journal::Intent> intent_;
+    file_version_t loaded_parent_{}, loaded_version_{};
+    bool unresolved_{}, recorded_{};
     const uid_t uid_ = geteuid();
     const std::string profile_ = "launcher-searches-" + std::to_string(uid_);
     const std::string directory_ = SzpontUI::ProfileIO::profile_directory();
@@ -143,17 +148,28 @@ private:
         return std::any_of(list.begin(), list.end(), [&](const Entry &e) { return search_key(e.name) == key; });
     }
 
-    static bool load(int fd, List &list) {
+    static std::string encode(const List &entries) {
+        std::string data = "v1\n";
+        for (const auto &e : entries) {
+            for (auto n : {e.revision, static_cast<unsigned long>(e.scope), static_cast<unsigned long>(e.kind),
+                           e.directory.filesystem, e.directory.inode, e.directory.generation})
+                data += std::to_string(n) + '\t';
+            for (const auto *s : {&e.name, &e.query, &e.location, &e.minimum, &e.maximum, &e.from})
+                data += *s + '\t';
+            data += e.to + '\n';
+        }
+        return data;
+    }
+
+    static bool load(int fd, std::string &data) {
         struct stat st{};
         if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
             (st.st_mode & 0077) || st.st_size < 3 || st.st_size > 40960) return false;
-        std::string data(st.st_size, '\0');
-        for (size_t pos = 0; pos < data.size();) {
-            auto n = read(fd, data.data() + pos, data.size() - pos);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) return false;
-            pos += n;
-        }
+        data.resize(st.st_size);
+        return Journal::read_bytes(fd, data.data(), data.size());
+    }
+
+    static bool decode(const std::string &data, List &list) {
         if (data.compare(0, 3, "v1\n")) return false;
         std::string_view rest(data.data() + 3, data.size() - 3);
         while (!rest.empty()) {
@@ -185,6 +201,107 @@ private:
             list.push_back(std::move(e));
         }
         return true;
+    }
+
+    Save transact(bool discard, const std::function<Save(List &, Journal::Intent &)> &edit) {
+        using namespace SzpontUI;
+        const bool retry = unresolved_;
+        unresolved_ = true;
+        ProfileIO::ProfileFile file(profile_);
+        file_version_t parent{}, current{};
+        if (!attached() || file.open_locked(true) != ProfileRead::Loaded || !attached() ||
+            szpont_lversion(directory_.c_str(), &parent) || !parent.filesystem) return Save::Indeterminate;
+        const std::string path = directory_ + '/' + profile_ + ".conf";
+        auto stable = [&] {
+            file_version_t now{};
+            return attached() && !szpont_lversion(directory_.c_str(), &now) && DocumentLaunch::same_object(parent, now);
+        };
+        Journal journal(directory_, profile_);
+        Journal::Intent disk;
+        auto state = journal.load(disk);
+        if ((state != ProfileRead::Loaded && state != ProfileRead::Missing) || !stable()) return Save::Indeterminate;
+        bool present = state == ProfileRead::Loaded;
+        std::string data;
+        List snapshot;
+        auto read = file.snapshot([&](int fd, const std::string &name) {
+            return name == path && !fversion(fd, &current) && load(fd, data) && decode(data, snapshot);
+        });
+        if (read != ProfileRead::Loaded && read != ProfileRead::Missing) return Save::Indeterminate;
+        // Keep the selection's old revision until prepare() has compared it
+        // with the locked snapshot. Never apply a new click to a prior intent.
+        if (present) {
+            bool matches = intent_ && Journal::same(intent_->parent, disk.parent) &&
+                Journal::same(intent_->base, disk.base) && intent_->revision == disk.revision &&
+                intent_->action == disk.action && intent_->data == disk.data;
+            if (!matches && intent_ && !recorded_) {
+                // A different writer acquired the journal while our draft
+                // was only in memory. Discard must not remove their record.
+                if (discard) intent_.reset();
+                return Save::Conflict;
+            }
+            if (discard && !matches) return Save::Conflict;
+            intent_ = std::move(disk);
+            recorded_ = true;
+        } else if (recorded_) {
+            // Another session retired it, or our unlink succeeded but fsync failed.
+            intent_.reset();
+            recorded_ = false;
+        }
+        bool fresh = edit && !intent_ && !retry;
+        if (fresh && loaded_parent_.filesystem && !DocumentLaunch::same_object(loaded_parent_, parent))
+            return Save::Conflict;
+        loaded_parent_ = parent;
+        loaded_version_ = current;
+        if (fresh) {
+            List next = snapshot;
+            Journal::Intent prepared{parent, current, 0, 0, {}};
+            auto result = edit(next, prepared);
+            if (result != Save::Saved) {
+                entries_ = std::move(snapshot);
+                unresolved_ = false;
+                return result;
+            }
+            intent_ = std::move(prepared);
+        }
+        entries_ = std::move(snapshot);
+        if (intent_ && !DocumentLaunch::same_object(intent_->parent, parent) && (!discard || present))
+            return Save::Conflict;
+        if (!stable()) return Save::Indeterminate;
+        if (intent_ && !discard && data != intent_->data) {
+            const auto &plan = *intent_;
+            if (!Journal::same(current, plan.base)) return Save::Conflict;
+            List next;
+            if (!decode(plan.data, next) || (plan.action != uint64_t(Edit::Remove) &&
+                (next.empty() || next.back().revision != plan.revision))) return Save::Indeterminate;
+            if (!present) {
+                auto result = journal.prepare(plan);
+                if (result != Save::Saved) return result == Save::PublishedUnsynced ? Save::Indeterminate : result;
+                recorded_ = present = true;
+            } else if (!sync_parent_directory(path)) return Save::Indeterminate;
+            std::string error;
+            auto result = file.publish([&](FILE *out) {
+                return fwrite(plan.data.data(), plan.data.size(), 1, out) == 1;
+            }, [&](const std::string &name, int) {
+                return name == path && stable() && journal.present() &&
+                    (plan.action > uint64_t(Edit::Update) || next.back().location_current());
+            }, error, [&](int fd, const std::string &) {
+                std::string actual;
+                return load(fd, actual) && actual == plan.data && !fversion(fd, &current);
+            });
+            if (result == Save::Saved || result == Save::PublishedUnsynced) {
+                entries_ = std::move(next);
+                loaded_version_ = current;
+            }
+            if (result != Save::Saved) return result;
+        } else if ((present || retry) && !sync_parent_directory(path)) return Save::PublishedUnsynced;
+        if (present && !discard) {
+            file_version_t now{};
+            if (szpont_lversion(path.c_str(), &now) || !Journal::same(current, now)) return Save::Conflict;
+        }
+        if (!stable() || (present && !journal.retire())) return Save::Indeterminate;
+        intent_.reset();
+        recorded_ = unresolved_ = false;
+        return edit && !fresh ? Save::Conflict : Save::Saved;
     }
 };
 

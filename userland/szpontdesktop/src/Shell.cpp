@@ -16,7 +16,7 @@
 namespace SzpontDesktop {
 using namespace SzpontUI;
 
-static bool polish_shell{};
+static std::atomic<bool> polish_shell{};
 static std::string shell_collation;
 
 bool set_shell_language(const char *locale) {
@@ -939,9 +939,15 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     using Edit = SavedDocumentSearches::Edit;
     saved_button_->on_click.connect([this] { toggle_saved(); });
     update_button_->on_click.connect([this] { update_saved(); });
-    save_button_->on_click.connect([this] { edit_saved(Edit::Create); });
+    save_button_->on_click.connect([this] {
+        if (searches_pending()) recover_searches();
+        else edit_saved(Edit::Create);
+    });
     rename_button_->on_click.connect([this] { edit_saved(Edit::Rename); });
-    delete_button_->on_click.connect([this] { edit_saved(Edit::Remove); });
+    delete_button_->on_click.connect([this] {
+        if (searches_pending()) recover_searches(true);
+        else edit_saved(Edit::Remove);
+    });
     saved_name_->on_return_pressed.connect([this](const std::string &) { edit_saved(Edit::Create); });
     for (auto &box : {date_from_, date_to_, min_size_, max_size_}) {
         add_child(box);
@@ -1016,7 +1022,10 @@ std::u32string search_key(std::string_view text) {
     return key;
 }
 
-LauncherWindow::~LauncherWindow() { cancel_search(); }
+LauncherWindow::~LauncherWindow() {
+    if (saved_timer_ && Application::instance()) Application::instance()->cancel_timer(saved_timer_);
+    cancel_search();
+}
 
 void LauncherWindow::toggle_files() {
     if (!action_app_.empty()) return;
@@ -1096,7 +1105,7 @@ void LauncherWindow::cycle_scope(bool reset) {
                         scope_ == DocumentScope::Bookmarks ? "bookmarks" : "both";
     std::string error;
     auto published = scope_;
-    auto status = saved_.temporary() ? ProfileSave::Saved : ProfileIO::update_profile(scope_profile(), published, load_scope,
+    auto status = saved_->temporary() ? ProfileSave::Saved : ProfileIO::update_profile(scope_profile(), published, load_scope,
         [](DocumentScope) { return ProfileSave::Saved; },
         [value](FILE *out) { return fprintf(out, "scope=%s\n", value) >= 0; }, error);
     scope_unsaved_ = status != ProfileSave::Saved;
@@ -1245,8 +1254,97 @@ SavedDocumentSearches::Entry LauncherWindow::criteria() const {
     return value;
 }
 
+// The worker owns a private snapshot, never the popup or its callbacks. A
+// dismissed popup can therefore finish saving while logout waits for it.
+struct LauncherWindow::SavedJob {
+    std::shared_ptr<SavedDocumentSearches> profile;
+    std::function<Save(SavedDocumentSearches &)> work;
+    Save result{Save::Failed};
+    std::atomic<bool> done{};
+
+    static void *run(void *arg) {
+        std::unique_ptr<std::shared_ptr<SavedJob>> owner(static_cast<std::shared_ptr<SavedJob> *>(arg));
+        auto &job = **owner;
+        job.result = job.work(*job.profile);
+        job.done = true;
+        return nullptr;
+    }
+};
+
+const char *LauncherWindow::search_status() const {
+    if (saved_job_) return shell_text("Checking searches…", "Sprawdzanie wyszukiwań…");
+    if (saved_result_ == Save::Conflict) return shell_text("Profile changed. Retry or discard edit", "Profil zmieniony. Ponów lub odrzuć zmianę");
+    if (saved_result_ == Save::PublishedUnsynced) return shell_text("Disk sync pending", "Nie potwierdzono zapisu na dysk");
+    if (saved_result_ == Save::Indeterminate) return shell_text("Search save unverified", "Nie zweryfikowano zapisu wyszukiwań");
+    return shell_text("Cannot save or recover searches", "Błąd zapisu lub odzyskiwania wyszukiwań");
+}
+
+void LauncherWindow::run_saved(std::function<Save(SavedDocumentSearches &)> work, std::function<void(Save)> finish) {
+    if (saved_job_) return;
+    auto job = std::make_shared<SavedJob>();
+    job->profile = std::make_shared<SavedDocumentSearches>(*saved_);
+    job->work = std::move(work);
+    pthread_attr_t attr;
+    pthread_t thread;
+    int error = pthread_attr_init(&attr);
+    if (!error) {
+        auto owner = new std::shared_ptr<SavedJob>(job);
+        error = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (!error) error = pthread_create(&thread, &attr, SavedJob::run, owner);
+        pthread_attr_destroy(&attr);
+        if (error) delete owner;
+    }
+    if (error) {
+        if (!saved_->temporary()) deferred_save_ = std::move(job->work);
+        saved_result_ = Save::Failed;
+        if (finish) finish(Save::Failed);
+        else if (browsing_saved_) show_saved(search_status());
+        return;
+    }
+    saved_job_ = job;
+    saved_finish_ = std::move(finish);
+    job_view_ = saved_view_;
+    saved_timer_ = Application::instance()->set_interval(25, [this] { poll_saved(); });
+    if (browsing_saved_) saved_status_ = search_status();
+    else if (editing_) edit_status_ = search_status();
+    if (files_) { update_button(); update(); }
+}
+
+void LauncherWindow::poll_saved() {
+    if (!saved_job_ || !saved_job_->done) return;
+    Application::instance()->cancel_timer(saved_timer_);
+    saved_timer_ = 0;
+    saved_ = std::move(saved_job_->profile);
+    saved_result_ = saved_job_->result;
+    saved_job_.reset();
+    auto finish = std::move(saved_finish_);
+    if (finish && job_view_ == saved_view_ && files_) finish(saved_result_);
+    else if (browsing_saved_) show_saved(searches_pending() ? search_status() : nullptr);
+    else if (files_) { update_button(); update(); }
+    if (on_search_status) on_search_status();
+}
+
+void LauncherWindow::recover_searches(bool discard) {
+    if (saved_job_) {
+        if (browsing_saved_) { update_button(); update(); }
+        return;
+    }
+    if (saved_->temporary()) {
+        if (browsing_saved_) show_saved();
+        return;
+    }
+    if (deferred_save_ && !discard) {
+        auto work = std::move(deferred_save_);
+        deferred_save_ = {};
+        return run_saved(std::move(work));
+    }
+    deferred_save_ = {};
+    run_saved([discard](auto &profile) { return profile.refresh(discard); });
+}
+
 void LauncherWindow::toggle_saved() {
     if (!files_) return;
+    ++saved_view_;
     copy_draft_.reset();
     if (choosing_location_ && candidate_ >= 0 && candidate_ == list_->selected()) copy_draft_ = criteria();
     clear_location_choice();
@@ -1255,7 +1353,9 @@ void LauncherWindow::toggle_saved() {
     if (browsing_saved_) {
         cancel_search();
         saved_name_->set_text({});
-        show_saved(saved_.refresh() ? nullptr : shell_text("Cannot read searches", "Nie można odczytać wyszukiwań"));
+        list_->set_entries({});
+        saved_status_ = shell_text("Loading…", "Wczytywanie…");
+        recover_searches();
     } else {
         filter();
         search_->set_focus();
@@ -1266,7 +1366,7 @@ void LauncherWindow::toggle_saved() {
 void LauncherWindow::show_saved(const char *message) {
     saved_status_ = message;
     std::vector<ListEntry> rows;
-    for (const auto &e : saved_.entries()) {
+    for (const auto &e : saved_->entries()) {
         auto detail = e.query;
         if (e.kind == DocumentKind::Content) detail = shell_text("Content: ", "Treść: ") + detail;
         for (auto *part : {&e.location, &e.minimum, &e.maximum, &e.from, &e.to})
@@ -1274,15 +1374,15 @@ void LauncherWindow::show_saved(const char *message) {
         rows.push_back({e.name, detail, ":folder"});
     }
     list_->set_entries(std::move(rows));
-    list_->set_visible(!saved_.entries().empty());
+    list_->set_visible(!saved_->entries().empty());
     update_button();
-    if (saved_.entries().empty()) saved_name_->set_focus();
+    if (saved_->entries().empty()) saved_name_->set_focus();
     else list_->set_focus();
     update();
 }
 
 void LauncherWindow::edit_saved(SavedDocumentSearches::Edit edit) {
-    if (!browsing_saved_) return;
+    if (!browsing_saved_ || searches_pending()) return;
     using Edit = SavedDocumentSearches::Edit;
     auto value = criteria();
     if (edit == Edit::Create && copy_draft_) {
@@ -1290,7 +1390,7 @@ void LauncherWindow::edit_saved(SavedDocumentSearches::Edit edit) {
         value.name = saved_name_->text();
     }
     int index = list_->selected();
-    if (edit != Edit::Create && (index < 0 || size_t(index) >= saved_.entries().size())) return;
+    if (edit != Edit::Create && (index < 0 || size_t(index) >= saved_->entries().size())) return;
     if (edit != Edit::Remove && search_key(value.name).empty()) {
         saved_status_ = shell_text("Enter a new name first", "Najpierw wpisz nową nazwę");
         saved_name_->set_focus();
@@ -1301,36 +1401,38 @@ void LauncherWindow::edit_saved(SavedDocumentSearches::Edit edit) {
         return update();
     }
     bool editing_target = editing_ && edit != Edit::Create &&
-                          saved_.entries()[index].revision == editing_->revision;
-    auto status = saved_.edit(edit, index, std::move(value));
-    if (status == ProfileSave::Saved || status == ProfileSave::PublishedUnsynced) {
+                          saved_->entries()[index].revision == editing_->revision;
+    run_saved([edit, index, value](auto &profile) { return profile.edit(edit, index, value); },
+              [this, edit, editing_target](Save status) {
+        if (searches_pending()) return show_saved(search_status());
+        if (status == Save::Conflict) return show_saved(shell_text("Name taken or search changed", "Nazwa zajęta lub wyszukiwanie zmienione"));
+        if (status != Save::Saved) return show_saved(shell_text("Save failed (limit: 32)", "Zapis nieudany (limit: 32)"));
         if (edit == Edit::Create && copy_draft_) {
             copy_draft_.reset();
-            return restore_saved(int(saved_.entries().size()) - 1);
+            return apply_saved(saved_->entries().back());
         }
         if (editing_target) {
-            if (edit == Edit::Rename) editing_ = saved_.entries().back();
+            if (edit == Edit::Rename) editing_ = saved_->entries().back();
             else editing_.reset();
         }
         saved_name_->set_text({});
-        show_saved(status == ProfileSave::Saved ? nullptr : shell_text("Disk sync pending", "Nie potwierdzono zapisu na dysk"));
-        if (edit != Edit::Remove) list_->set_selected(int(saved_.entries().size()) - 1);
-    } else if (status == ProfileSave::Conflict || status == ProfileSave::Indeterminate) {
-        saved_.refresh();
-        show_saved(status == ProfileSave::Conflict ? shell_text("Name taken or search changed", "Nazwa zajęta lub wyszukiwanie zmienione") :
-                   shell_text("Check the save result", "Sprawdź wynik zapisu"));
-    } else {
-        saved_status_ = shell_text("Save failed (limit: 32)", "Zapis nieudany (limit: 32)");
-        update();
-    }
+        show_saved();
+        if (edit != Edit::Remove) list_->set_selected(int(saved_->entries().size()) - 1);
+    });
 }
 
 void LauncherWindow::restore_saved(int index) {
-    if (index < 0 || size_t(index) >= saved_.entries().size()) return;
-    auto e = saved_.entries()[index];
-    if (!saved_.refresh() || std::none_of(saved_.entries().begin(), saved_.entries().end(), [&](const auto &now) {
-        return now.name == e.name && now.revision == e.revision;
-    })) return show_saved(shell_text("Search changed or unavailable", "Wyszukiwanie zmienione lub niedostępne"));
+    if (searches_pending() || index < 0 || size_t(index) >= saved_->entries().size()) return;
+    auto e = saved_->entries()[index];
+    run_saved([](auto &profile) { return profile.refresh(); }, [this, e](Save status) {
+        if (status != Save::Saved) return show_saved(search_status());
+        for (const auto &now : saved_->entries())
+            if (now.name == e.name && now.revision == e.revision) return apply_saved(now);
+        show_saved(shell_text("Search changed or unavailable", "Wyszukiwanie zmienione lub niedostępne"));
+    });
+}
+
+void LauncherWindow::apply_saved(const SavedDocumentSearches::Entry &e) {
     editing_ = e;
     scope_ = e.scope;
     kind_ = e.kind;
@@ -1357,33 +1459,35 @@ void LauncherWindow::update_saved() {
         update();
     };
     if (!value.valid()) return report(shell_text("Check query and filters", "Sprawdź zapytanie i filtry"));
-    if (!value.location_current()) return report(shell_text("Folder changed. Reopen F5", "Katalog zmieniony. Otwórz F5 ponownie"));
-    auto status = saved_.edit(SavedDocumentSearches::Edit::Update, -1, value);
-    if (status == ProfileSave::Conflict || status == ProfileSave::Indeterminate) {
-        retry_revision_ = 0;
-        if (!saved_.refresh()) return report(shell_text("Read failed. Retry", "Błąd odczytu. Ponów zapis"));
-        for (const auto &now : saved_.entries()) {
-            if (now.name != value.name) continue;
-            if (now.revision == editing_->revision)
-                return report(shell_text("Conflict. Retry save", "Konflikt. Ponów zapis"));
-            // Only an explicit second action may replace this exact revision.
-            retry_revision_ = now.revision;
-            return report(shell_text("Changed. Overwrite or F11: copy", "Zmieniono. Nadpisz lub F11: kopia"));
+    if (searches_pending()) return report(shell_text("Resolve save in F11", "Rozstrzygnij zapis w F11"));
+    run_saved([value](auto &profile) { return profile.edit(SavedDocumentSearches::Edit::Update, -1, value); },
+              [this, value, report](Save status) {
+        if (!editing_) return;
+        if (searches_pending()) return report(shell_text("Resolve save in F11", "Rozstrzygnij zapis w F11"));
+        if (status == Save::Conflict) {
+            retry_revision_ = 0;
+            for (const auto &now : saved_->entries()) {
+                if (now.name != value.name) continue;
+                if (now.revision == editing_->revision)
+                    return report(shell_text("Conflict. Retry save", "Konflikt. Ponów zapis"));
+                // Only an explicit second action may replace this exact revision.
+                retry_revision_ = now.revision;
+                return report(shell_text("Changed. Overwrite or F11: copy", "Zmieniono. Nadpisz lub F11: kopia"));
+            }
+            return report(shell_text("Entry gone. F11: save copy", "Brak wpisu. F11: zapisz kopię"));
         }
-        return report(shell_text("Entry gone. F11: save copy", "Brak wpisu. F11: zapisz kopię"));
-    }
-    if (status != ProfileSave::Saved && status != ProfileSave::PublishedUnsynced)
-        return report(shell_text("Save failed. Retry", "Błąd zapisu. Spróbuj ponownie"));
-    editing_ = saved_.entries().back();
-    scope_ = editing_->scope;
-    location_ = editing_->location;
-    location_version_ = editing_->directory;
-    choosing_location_ = false;
-    clear_location_choice();
-    filter();
-    report(status == ProfileSave::PublishedUnsynced ? shell_text("Disk sync pending", "Nie potwierdzono zapisu na dysk") :
-           saved_.temporary() ? shell_text("Updated for session", "Zmieniono w tej sesji") : shell_text("Updated", "Zaktualizowano"));
-    search_->set_focus();
+        if (status != Save::Saved)
+            return report(shell_text("Save failed. Check folder (F5)", "Błąd zapisu. Sprawdź katalog (F5)"));
+        editing_ = saved_->entries().back();
+        scope_ = editing_->scope;
+        location_ = editing_->location;
+        location_version_ = editing_->directory;
+        choosing_location_ = false;
+        clear_location_choice();
+        filter();
+        report(saved_->temporary() ? shell_text("Updated for session", "Zmieniono w tej sesji") : shell_text("Updated", "Zaktualizowano"));
+        search_->set_focus();
+    });
 }
 
 bool LauncherWindow::check_location() {
@@ -1629,6 +1733,7 @@ void LauncherWindow::set_apps(AppCatalog apps) {
 
 void LauncherWindow::filter(const std::string *restore_id) {
     if (browsing_saved_) return;
+    ++saved_view_;
     if (files_) {
         retry_revision_ = 0;
         edit_status_ = nullptr;
@@ -1707,7 +1812,7 @@ void LauncherWindow::update_button() {
     for (auto &b : {save_button_, rename_button_, delete_button_}) b->set_visible(browsing_saved_);
     bool editing = files_ && !browsing_saved_ && editing_ && marked_.empty();
     update_button_->set_visible(editing);
-    update_button_->set_enabled(editing && (!choosing_location_ || candidate_ >= 0));
+    update_button_->set_enabled(editing && !saved_job_ && (!choosing_location_ || candidate_ >= 0));
     update_button_->set_text(retry_revision_ ? shell_text("Overwrite", "Nadpisz") :
                              choosing_location_ ? shell_text("Confirm", "Zatwierdź") : shell_text("Update", "Aktualizuj"));
     pick_->set_visible(!browsing_saved_ && !editing);
@@ -1750,6 +1855,15 @@ void LauncherWindow::update_button() {
         delete_button_->set_text(shell_text("Delete", "Usuń"));
         actions_->set_text(shell_text("Run (F10)", "Uruchom (F10)"));
         for (auto &b : {rename_button_, delete_button_, actions_}) b->set_enabled(index >= 0);
+        save_button_->set_enabled(!saved_job_);
+        saved_name_->set_enabled(!searches_pending());
+        if (searches_pending()) {
+            save_button_->set_text(shell_text("Retry", "Ponów"));
+            rename_button_->set_enabled(false);
+            actions_->set_enabled(false);
+            delete_button_->set_enabled(!saved_job_ && saved_->can_discard());
+            delete_button_->set_text(shell_text("Discard edit", "Odrzuć zmianę"));
+        }
         return;
     }
     if (recent_) {
@@ -1919,6 +2033,7 @@ void LauncherWindow::open(Rect area, int anchor_center_x) {
 }
 
 void LauncherWindow::dismiss() {
+    ++saved_view_;
     cancel_search();
     clear_location_choice();
     editing_.reset();
@@ -2022,7 +2137,7 @@ void LauncherWindow::on_paint(Painter &painter) {
     painter.draw_text({ui_px(14), ui_px(14), std::max(0, history_->bounds().x - ui_px(20)), mode_->height()}, heading,
                       theme.title_font(), theme.text_primary());
     if (browsing_saved_) {
-        const char *status = saved_status_ ? saved_status_ : saved_.temporary() ?
+        const char *status = saved_status_ ? saved_status_ : saved_->temporary() ?
             shell_text("This session only", "Tylko w tej sesji") : shell_text("Saved searches", "Zapisane wyszukiwania");
         painter.draw_text({ui_px(14), saved_button_->bounds().y, saved_button_->bounds().x - ui_px(20), saved_button_->height()},
                           status, theme.caption_font(), theme.text_secondary());

@@ -165,6 +165,11 @@ public:
     std::function<void(std::string)> on_remove_recent, on_launch_recent;
     enum class HistoryStatus { Loading, Ready, Saving, Retrying, Unavailable };
     void set_recent(const std::vector<std::string> &ids, bool enabled, HistoryStatus status);
+    void recover_searches(bool discard = false);
+    bool searches_pending() const { return saved_job_ || saved_->pending() || deferred_save_; }
+    bool searches_busy() const { return bool(saved_job_); }
+    const char *search_status() const;
+    std::function<void()> on_search_status;
     void set_apps(AppCatalog apps);
     void open(SzpontUI::Rect area, int anchor_center_x = -1);
     void dismiss();
@@ -197,7 +202,18 @@ private:
     void clear_location_choice();
     SavedDocumentSearches::Entry criteria() const;
     bool check_location();
-    SavedDocumentSearches saved_;
+    struct SavedJob;
+    using Save = SzpontUI::ProfileSave;
+    void run_saved(std::function<Save(SavedDocumentSearches &)> work, std::function<void(Save)> finish = {});
+    void poll_saved();
+    void apply_saved(const SavedDocumentSearches::Entry &entry);
+    std::shared_ptr<SavedDocumentSearches> saved_{std::make_shared<SavedDocumentSearches>()};
+    std::shared_ptr<SavedJob> saved_job_;
+    std::function<void(Save)> saved_finish_;
+    SzpontUI::TimerId saved_timer_{};
+    uint64_t saved_view_{}, job_view_{};
+    Save saved_result_{Save::Saved};
+    std::function<Save(SavedDocumentSearches &)> deferred_save_;
     std::optional<SavedDocumentSearches::Entry> editing_;
     std::optional<SavedDocumentSearches::Entry> copy_draft_;
     std::vector<file_version_t> location_choices_;

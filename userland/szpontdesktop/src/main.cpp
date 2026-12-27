@@ -484,6 +484,17 @@ public:
         };
         if (history_.fd >= 0) app_.watch_fd(history_.fd, [this] { history_.poll(); });
         history_.refresh();
+        launcher_.on_search_status = [this] {
+            if (logout_ == Logout::SearchDecision) {
+                if (launcher_.searches_pending()) return show_save_dialog(false);
+                pin_prompt_->hide();
+                logout_ = Logout::Saving;
+                schedule_review();
+            } else if (logout_ == Logout::Idle && launcher_.searches_pending()) {
+                panel_.report("Check saved searches in Files (F11)", "Sprawdź zapisane wyszukiwania w Plikach (F11)");
+            }
+        };
+        if (!system_only_) launcher_.recover_searches();
         launcher_.on_history_enabled = [this](bool enabled) { history_.set_enabled(enabled); };
         launcher_.on_recent = [this] {
             history_.refresh();
@@ -1401,7 +1412,7 @@ private:
         if (launcher_.is_visible()) launcher_.open(workarea_, panel_.launcher_anchor_x());
         if (session_.is_visible()) session_.open(workarea_, panel_.panel_right_x());
         if (remaining_.is_visible()) remaining_.present(workarea_, false);
-        if (logout_ == Logout::PinDecision || logout_ == Logout::HistoryDecision) show_save_dialog(false);
+        if (save_decision()) show_save_dialog(false);
         if (logout_ == Logout::PlacementDecision) show_placement_dialog(false);
     }
 
@@ -1725,8 +1736,13 @@ private:
     }
 
     enum class Logout { Idle, Waiting, Decision, SavingPins, PinDecision, PinCancel,
+                        SavingSearches, SearchDecision, SearchCancel,
                         SavingHistory, HistoryDecision, HistoryCancel,
                         Saving, PlacementDecision, LeaveUnconfirmed };
+
+    bool save_decision() const {
+        return logout_ == Logout::PinDecision || logout_ == Logout::HistoryDecision || logout_ == Logout::SearchDecision;
+    }
 
     void logout(SessionMenu::Action action = SessionMenu::Action::Logout) {
         end_trial(false);
@@ -1776,6 +1792,7 @@ private:
 
     void show_save_dialog(bool focus) {
         const bool history = logout_ == Logout::HistoryDecision;
+        const bool searches = logout_ == Logout::SearchDecision;
         Size size{std::min(workarea_.width, ui_px(484)), std::min(workarea_.height, ui_px(204))};
         if (!pin_prompt_) {
             pin_prompt_ = std::make_unique<SzpontUI::Window>(size, "Taskbar pins");
@@ -1784,19 +1801,21 @@ private:
             pin_dialog_ = std::make_shared<DialogPanel>();
             pin_prompt_->set_root_widget(pin_dialog_);
             pin_prompt_->set_close_guard([this] {
-                if (logout_ == Logout::PinDecision || logout_ == Logout::HistoryDecision) cancel_logout();
+                if (save_decision()) cancel_logout();
                 return false;
             });
             // DialogPanel dismisses before invoking either action. If neither
             // runs (Cancel or Escape), the deferred review returns to desktop.
             pin_dialog_->on_dismissed.connect([this] {
-                if (logout_ != Logout::PinDecision && logout_ != Logout::HistoryDecision) return;
+                if (!save_decision()) return;
                 pin_prompt_->hide();
-                logout_ = logout_ == Logout::HistoryDecision ? Logout::HistoryCancel : Logout::PinCancel;
+                logout_ = logout_ == Logout::SearchDecision ? Logout::SearchCancel :
+                          logout_ == Logout::HistoryDecision ? Logout::HistoryCancel : Logout::PinCancel;
                 schedule_review();
             });
         }
-        auto title = history ? shell_text("Launch history not confirmed", "Nie potwierdzono historii uruchomień") :
+        auto title = searches ? shell_text("Saved searches not confirmed", "Nie potwierdzono zapisu wyszukiwań") :
+            history ? shell_text("Launch history not confirmed", "Nie potwierdzono historii uruchomień") :
             shell_text("Taskbar pins not confirmed", "Nie potwierdzono przypięć");
         pin_prompt_->set_title(title);
         if (pin_prompt_->size() != size) pin_prompt_->resize(size);
@@ -1806,7 +1825,12 @@ private:
             logout_action_ == SessionMenu::Action::Restart ? shell_text("Restart", "Restart") :
             logout_action_ == SessionMenu::Action::PowerOff ? shell_text("Power off", "Wyłącz") :
             shell_text("Sign out", "Wyloguj");
-        auto retry = [this, history] {
+        auto retry = [this, history, searches] {
+            if (searches && logout_ == Logout::SearchCancel) {
+                search_deadline_.reset();
+                logout_ = Logout::SavingSearches;
+                return;
+            }
             if (history && logout_ == Logout::HistoryCancel) {
                 history_deadline_.reset();
                 logout_ = Logout::SavingHistory;
@@ -1816,7 +1840,12 @@ private:
             pin_deadline_.reset();
             logout_ = Logout::SavingPins;
         };
-        auto proceed = [this, history] {
+        auto proceed = [this, history, searches] {
+            if (searches && logout_ == Logout::SearchCancel) {
+                leave_searches_ = true;
+                logout_ = Logout::Saving;
+                return;
+            }
             if (history && logout_ == Logout::HistoryCancel) {
                 leave_history_ = true;
                 logout_ = Logout::Saving;
@@ -1826,11 +1855,12 @@ private:
             leave_pins_ = true;
             logout_ = Logout::Saving;
         };
-        auto message = std::string(history ? history_status() : pin_status()) + "\n" +
-            (history ? shell_text("History may remain enabled if you leave.", "Po wyjściu historia może pozostać włączona.") :
+        auto message = std::string(searches ? launcher_.search_status() : history ? history_status() : pin_status()) + "\n" +
+            (searches ? shell_text("Edits may be lost or recovered next login.", "Zmiany mogą przepaść lub wrócić po logowaniu.") :
+             history ? shell_text("History may remain enabled if you leave.", "Po wyjściu historia może pozostać włączona.") :
              shell_text("Leaving may lose changes to pinned apps.", "Zakończenie grozi utratą zmian przypięć."));
         // Keep Leave in the same slot if a late conflict removes Retry.
-        if (history || pins_pending_)
+        if (searches || history || pins_pending_)
             pin_dialog_->present(title, message, leave, proceed, shell_text("Retry", "Ponów"), retry);
         else
             pin_dialog_->present(title, message, leave, proceed);
@@ -1884,18 +1914,19 @@ private:
         review_timer_ = app_.set_timeout(delay, [this] {
             review_timer_ = 0;
             if (logout_ == Logout::Idle) return;
-            if (logout_ == Logout::PinCancel || logout_ == Logout::HistoryCancel) return cancel_logout();
+            if (logout_ == Logout::PinCancel || logout_ == Logout::HistoryCancel || logout_ == Logout::SearchCancel) return cancel_logout();
             reap();
             if (wm_.clients().empty()) XSync(backend_.display(), False);
             if (wm_.client_changes_pending()) return schedule_review();
             if ((logout_ == Logout::PinDecision || logout_ == Logout::SavingPins || leave_pins_ ||
                  history_deadline_ || logout_ == Logout::SavingHistory ||
+                 search_deadline_ || logout_ == Logout::SavingSearches ||
                  logout_ == Logout::PlacementDecision || logout_ == Logout::LeaveUnconfirmed) &&
                 (decision_revision_ != wm_.client_revision() || !wm_.clients().empty())) {
                 if (pin_prompt_) pin_prompt_->hide();
                 leave_pins_ = false;
                 pin_deadline_.reset();
-                reset_history_review();
+                reset_profile_review();
                 if (placement_prompt_) placement_prompt_->hide();
                 wm_.resume_placements();
                 placement_deadline_.reset();
@@ -1903,8 +1934,7 @@ private:
                 if (install_after_logout_) return cancel_logout();
             }
             if (wm_.clients().empty()) {
-                if (logout_ == Logout::PinDecision || logout_ == Logout::HistoryDecision ||
-                    logout_ == Logout::PlacementDecision) return;
+                if (save_decision() || logout_ == Logout::PlacementDecision) return;
                 app_.cancel_timer(deadline_);
                 if (remaining_.is_visible()) remaining_.hide();
                 const auto now = std::chrono::steady_clock::now();
@@ -1938,6 +1968,19 @@ private:
                     }
                     history_.pause();
                     logout_ = Logout::HistoryDecision;
+                    return show_save_dialog(true);
+                }
+                if (!leave_searches_ && launcher_.searches_pending()) {
+                    decision_revision_ = wm_.client_revision();
+                    if (!search_deadline_) {
+                        search_deadline_ = now + std::chrono::seconds(2);
+                        if (!launcher_.searches_busy()) launcher_.recover_searches();
+                    }
+                    if (launcher_.searches_busy() && now < *search_deadline_) {
+                        logout_ = Logout::SavingSearches;
+                        return schedule_review(25);
+                    }
+                    logout_ = Logout::SearchDecision;
                     return show_save_dialog(true);
                 }
                 if (!placement_deadline_) placement_deadline_ = now + std::chrono::seconds(2);
@@ -1974,7 +2017,8 @@ private:
     }
 
     void show_remaining(bool focus) {
-        if (logout_ == Logout::PinDecision || logout_ == Logout::HistoryDecision) return show_save_dialog(focus);
+        if (save_decision()) return show_save_dialog(focus);
+        if (logout_ == Logout::SavingSearches || logout_ == Logout::SearchCancel) return;
         if (logout_ == Logout::SavingHistory || logout_ == Logout::HistoryCancel) return;
         if (logout_ == Logout::SavingPins || logout_ == Logout::PinCancel) return;
         if (logout_ == Logout::PlacementDecision) return show_placement_dialog(focus);
@@ -1985,7 +2029,9 @@ private:
         remaining_.present(workarea_, focus);
     }
 
-    void reset_history_review() {
+    void reset_profile_review() {
+        search_deadline_.reset();
+        leave_searches_ = false;
         history_deadline_.reset();
         leave_history_ = false;
         history_.resume();
@@ -1997,7 +2043,7 @@ private:
         review_timer_ = 0;
         pin_deadline_.reset();
         leave_pins_ = false;
-        reset_history_review();
+        reset_profile_review();
         if (pin_prompt_ && pin_prompt_->is_visible()) pin_prompt_->hide();
         placement_deadline_.reset();
         if (placement_prompt_ && placement_prompt_->is_visible()) placement_prompt_->hide();
@@ -2125,6 +2171,8 @@ private:
     LaunchHistory history_;
     std::optional<std::chrono::steady_clock::time_point> history_deadline_;
     bool leave_history_{};
+    std::optional<std::chrono::steady_clock::time_point> search_deadline_;
+    bool leave_searches_{};
     std::shared_ptr<PinJob> pin_job_;
     std::vector<PinIntent> pin_edits_;
     std::optional<PinIntent> last_pin_;
