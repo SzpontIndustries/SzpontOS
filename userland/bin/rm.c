@@ -15,7 +15,7 @@
 
 /* VFS resolution and tree_op have narrower limits than libc PATH_MAX. */
 enum { PATH_CAP = 256, NAME_CAP = 128, MAX_DEPTH = 64 };
-static bool recursive, force, interactive, verbose, directories;
+static bool recursive, force, interactive, verbose, directories, durable;
 
 typedef struct entry {
     struct entry *parent, *next;
@@ -27,7 +27,7 @@ typedef struct entry {
 static int report(const char *action, const char *path, int error) {
     const char *reason;
     switch (error) {
-    case EAGAIN: reason = "entry or parent changed"; break;
+    case EAGAIN: reason = "conflict: entry or parent changed"; break;
     case ENAMETOOLONG: reason = "path or component exceeds VFS limits"; break;
     case ELOOP: reason = "refusing to traverse a symbolic link"; break;
     case EOPNOTSUPP: reason = "filesystem does not support guarded removal"; break;
@@ -156,30 +156,111 @@ static int read_children(entry_t *e, entry_t **pending) {
     return error ? report("read directory", e->path, error) : 0;
 }
 
-/* Fence the whole ancestry check with an epoch. The guarded tree operation
- * performs rmdir (including emptiness check) or unlink under the filesystem
- * lock. Never fall back to a path-only removal after a failed comparison. */
-static int erase(entry_t *e) {
+static int verify_chain(const entry_t *p) {
+    for (; p; p = p->parent) {
+        int error = p->parent ? 0 : check_prefixes(p->path);
+        if (!error) error = verify(p);
+        if (error) return error;
+    }
+    return 0;
+}
+
+/* Only retry an epoch mismatch, with the original snapshot and descriptor.
+ * A transport or storage error may have happened after the unlink. */
+static int guarded_remove(entry_t *e, int fd, bool *uncertain) {
     for (int attempt = 0; attempt < 8; ++attempt) {
         unsigned long epoch = szpont_tree_epoch();
         if (!epoch) return EOPNOTSUPP;
-        for (entry_t *p = e; p; p = p->parent) {
-            int error = p->parent ? 0 : check_prefixes(p->path);
-            if (!error) error = verify(p);
-            if (error) return error;
+        int error = verify_chain(e);
+        if (error) return error;
+        if (fd >= 0) {
+            file_version_t opened;
+            if (fversion(fd, &opened)) return errno;
+            if (!same(&opened, &e->parent->version)) return EAGAIN;
         }
-        if (!szpont_publish_tree(e->path, NULL, &e->version, &e->parent->version, epoch)) {
-            ++e->parent->version.changes;
-            /* Unlink also advances the inode shared by remaining hard links. */
-            if (e->linked)
-                for (entry_t *p = e->next; p; p = p->next)
-                    if (same(&p->version, &e->version)) ++p->version.changes;
-            return 0;
-        }
-        int error = errno;
+        if (!szpont_publish_tree(e->path, NULL, &e->version, &e->parent->version, epoch)) return 0;
+        error = errno;
+        if (error == ENOENT) return EAGAIN;
+        *uncertain = error == EIO || error == EINTR || error == ENOTRECOVERABLE;
         if (error != EAGAIN || epoch == szpont_tree_epoch()) return error;
     }
     return EAGAIN;
+}
+
+/* ENOENT alone could mean a missing ancestor. Require the named parent and
+ * the pinned directory to agree on exactly one change in a stable view. */
+static int reconcile(const entry_t *e, int fd, bool *removed) {
+    const entry_t *parent = e->parent;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        unsigned long epoch = szpont_tree_epoch();
+        if (!epoch) return EOPNOTSUPP;
+        file_version_t leaf, named, opened, expected = parent->version;
+        int error = parent->parent ? verify_chain(parent->parent) : check_prefixes(parent->path);
+        if (!error && szpont_lversion(parent->path, &named)) error = errno;
+        if (!error && fd >= 0 && fversion(fd, &opened)) error = errno;
+        if (!error && fd >= 0 && !same(&named, &opened)) error = EAGAIN;
+        bool absent = false;
+        if (!error) {
+            if (szpont_lversion(e->path, &leaf)) {
+                if (errno != ENOENT) error = errno;
+                else {
+                    absent = true;
+                    ++expected.changes;
+                }
+            } else if (!same(&leaf, &e->version)) error = EAGAIN;
+            if (!error && !same(&named, &expected)) error = EAGAIN;
+        }
+        if (epoch != szpont_tree_epoch()) continue;
+        if ((error == EINTR || error == EIO) && attempt < 7) continue;
+        if (error) return error == ENOENT ? EAGAIN : error;
+        *removed = absent;
+        return 0;
+    }
+    return EAGAIN;
+}
+
+static int erase(entry_t *e) {
+    int fd = -1;
+    if (durable) {
+        fd = open(e->parent->path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        if (fd < 0) {
+            int error = errno;
+            if (error == ENOENT || error == ENOTDIR || error == ELOOP) error = EAGAIN;
+            return report("open parent of", e->path, error);
+        }
+    }
+
+    bool uncertain = false;
+    int error = guarded_remove(e, fd, &uncertain);
+    bool removed = !error;
+    int check = uncertain ? reconcile(e, fd, &removed) : 0;
+    int sync_error = 0;
+    if (fd >= 0) {
+        /* Flush even if inspection failed after a possible mutation. Never
+         * reopen by name: a replacement must not receive this barrier. */
+        if (removed || check) {
+            if (fsync(fd)) sync_error = errno;
+            else if (!check) {
+                bool absent = false;
+                check = reconcile(e, fd, &absent);
+                if (!check && !absent) check = EAGAIN;
+            }
+        }
+        if (close(fd) && !sync_error) sync_error = errno;
+    }
+    if (removed) {
+        ++e->parent->version.changes;
+        /* Unlink also advances the inode shared by remaining hard links. */
+        if (e->linked)
+            for (entry_t *p = e->next; p; p = p->next)
+                if (same(&p->version, &e->version)) ++p->version.changes;
+        if (sync_error)
+            fprintf(stderr, "rm: removed '%s', but durability unconfirmed (fsync parent '%s'): %s\n",
+                    e->path, e->parent->path, strerror(sync_error));
+    }
+    if (check) return report("confirm removal of", e->path, check);
+    if (!removed) return report(e->directory ? "remove directory" : "remove", e->path, error);
+    return sync_error ? -1 : 0;
 }
 
 static int remove_tree(entry_t *root) {
@@ -208,9 +289,8 @@ static int remove_tree(entry_t *root) {
                 e->keep = true;
                 if (answer < 0) status = -1;
             } else {
-                int error = erase(e);
-                if (error) {
-                    status = report(e->directory ? "remove directory" : "remove", e->path, error);
+                if (erase(e)) {
+                    status = -1;
                     e->keep = true;
                 } else if (verbose && printf("removed %s'%s'\n", e->directory ? "directory " : "", e->path) < 0)
                     status = report("write result for", e->path, EIO);
@@ -240,6 +320,9 @@ static int remove_operand(const char *arg) {
         return -1;
     }
     memcpy(parent.path, root.path, slash == root.path ? 1 : (size_t)(slash - root.path));
+    /* A trailing slash would force traversal before O_NOFOLLOW applies. */
+    size_t len = strlen(parent.path);
+    while (len > 1 && parent.path[len - 1] == '/') parent.path[--len] = '\0';
     int error = check_prefixes(parent.path);
     if (!error && szpont_lversion(parent.path, &parent.version)) error = errno;
     if (!error) error = inspect(&root, 0);
@@ -264,6 +347,10 @@ int main(int argc, char **argv) {
             options = false;
             continue;
         }
+        if (!strcmp(arg, "--fsync")) {
+            durable = true;
+            continue;
+        }
         const char *flags = arg + 1;
         if (!strcmp(arg, "--recursive")) flags = "r";
         else if (!strcmp(arg, "--force")) flags = "f";
@@ -278,7 +365,7 @@ int main(int argc, char **argv) {
             case 'f': force = true; interactive = false; break;
             case 'i': interactive = true; force = false; break;
             default:
-                fprintf(stderr, "rm: invalid option '%s'\nUsage: rm [-fiRrdv] [--] file...\n", arg);
+                fprintf(stderr, "rm: invalid option '%s'\nUsage: rm [-fiRrdv] [--fsync] [--] file...\n", arg);
                 return 1;
             }
         }
