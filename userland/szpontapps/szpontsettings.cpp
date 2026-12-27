@@ -1658,7 +1658,7 @@ public:
                        transaction_->phase < Phase::Committing) {
                 transaction_->resume(Phase::Undoing);
             }
-            if (saving_ || migration_busy_ || pending_mode_ || mode_dialog_->is_visible()) return false;
+            if (saving_ || migration_busy_ || migration_reload_ || pending_mode_ || mode_dialog_->is_visible()) return false;
             if (wallpaper_only_ || discard_ || !has_changes()) {
                 drain_draft();
                 if (!recovering() && draft_ready_ && draft_store_.pending() && !draft_store_.save({})) {
@@ -1821,6 +1821,7 @@ protected:
 
 private:
     void mark_dirty(bool appearance = true) {
+        if (migration_.state == "preview" && dirs_dirty()) discard_move_preview();
         schedule_draft();
         if (appearance && catalog_pending_ && catalog_view_ == CatalogView::Defaults) invalidate_catalog();
         // A delayed widget callback (e.g. paste) can outlive the focus change.
@@ -2607,24 +2608,50 @@ private:
     std::shared_ptr<ListBox> move_changes_{std::make_shared<ListBox>()};
     std::shared_ptr<Button> move_confirm_, move_undo_, move_check_;
 
+    std::string move_assignment(const SettingsFolders::Change &change) const {
+        std::string title = change.key;
+        for (int i = 0; i < DirCount; ++i) if (change.key == dir_names[i])
+            title = tr(field_names[DocumentsDir + i]) + " (" + change.key + ")";
+        if (auto primary = migration_.primary(); primary && change.key != primary->key)
+            title += " • " + tr(change.from == primary->from ? "Alias" : "Nested folder");
+        return title;
+    }
+
+    const char *move_phase() const {
+        return migration_.state == "preview" ? "Review folder move" : migration_.state == "prepared" ? "Move prepared" :
+               migration_.state == "moved" ? "Files moved; profile pending" : "Profile saved; finish cleanup";
+    }
+
     void show_migration() {
         auto &phase = migration_.state;
-        bool undo = phase == "prepared" || phase == "moved";
         bool preview = phase == "preview";
+        bool ready = !migration_busy_ && !dirs_loading_ && config_base_[DirsFile].readable && !dirs_dirty();
+        for (auto &box : dir_boxes_) box->set_enabled(!dirs_loading_ && config_base_[DirsFile].readable && !migration_.pending());
         move_confirm_->set_text(tr(preview ? "Move folder" : "Resume move"));
-        move_confirm_->set_enabled(!migration_busy_ && (preview || undo || phase == "committed"));
-        move_undo_->set_enabled(!migration_busy_ && undo);
-        move_check_->set_enabled(!migration_busy_);
+        move_confirm_->set_enabled(ready && (preview || migration_.pending()));
+        move_undo_->set_text(tr(preview ? "Cancel preview" : "Undo move"));
+        move_undo_->set_enabled(!migration_busy_ && (preview || (ready && migration_.can_rollback())));
+        move_check_->set_enabled(!migration_busy_ && !migration_reload_);
         std::vector<ListEntry> rows;
         if (migration_message_) rows.push_back({tr(migration_message_), {}, {}});
-        if (!migration_busy_) {
-            if (phase != "idle" && !phase.empty()) rows.push_back({tr(preview ? "Review folder move" :
-                phase == "prepared" ? "Move prepared" : phase == "moved" ? "Files moved; profile pending" :
-                "Profile saved; finish cleanup"), migration_.key, {}});
+        if (!migration_busy_ && (preview || migration_.pending())) {
+            rows.push_back({tr(move_phase()), migration_.key + " • " + std::to_string(migration_.changes.size()), {}});
             for (const auto &change : migration_.changes) {
-                auto title = change.key;
-                for (int i = 0; i < DirCount; ++i) if (change.key == dir_names[i]) title = tr(field_names[DocumentsDir + i]);
-                rows.push_back({title + ": " + change.from, "→ " + change.to, {}});
+                if (change.from.size() <= 36 && change.to.size() <= 36) {
+                    rows.push_back({move_assignment(change), change.from, {}});
+                    rows.push_back({"→ " + change.to, {}, {}});
+                    continue;
+                }
+                rows.push_back({move_assignment(change), {}, {}});
+                for (const auto *path : {&change.from, &change.to}) {
+                    for (size_t pos = 0; pos < path->size();) {
+                        auto end = std::min(pos + 36, path->size());
+                        while (end < path->size() && ((*path)[end] & 0xc0) == 0x80 && end > pos) --end;
+                        if (end == pos) ++end;
+                        rows.push_back({(pos ? "    " : path == &change.from ? "− " : "→ ") + path->substr(pos, end - pos), {}, {}});
+                        pos = end;
+                    }
+                }
             }
         }
         move_changes_->set_entries(std::move(rows));
@@ -2648,12 +2675,13 @@ private:
         if (action != MoveAction::Status) {
             if (dirs_loading_ || !config_base_[DirsFile].readable) return set_status(tr("Cannot read folder settings"), true);
             if (dirs_dirty()) return set_status(tr("Apply or revert folder edits first."), true);
-            if (recovering() || !flush_draft()) return;
+            if (recovering()) {
+                if (!migration_.pending() || (action != MoveAction::Resume && action != MoveAction::Rollback)) return;
+            } else if (!flush_draft()) return;
             // Reserve the folder form until the worker hands it back. Other
             // panels remain editable while the helper checks or moves files.
             migration_reserved_ = true;
             dirs_loading_ = true;
-            for (auto &box : dir_boxes_) box->set_enabled(false);
         }
         migration_busy_ = true;
         migration_message_ = action == MoveAction::Status || action == MoveAction::Preview ?
@@ -2661,7 +2689,7 @@ private:
         show_migration();
         migration_worker_.submit({++migration_id_, action, std::move(name), std::move(target), migration_.raw,
             dirs_path_, selector_path_, selector_base_, ProfileIO::profile_directory(), XdgRegistry::defaults_path(),
-            config_base_[DirsFile].version});
+            config_base_[DirsFile].version, migration_.identity});
     }
 
     void migration_ready() {
@@ -2671,32 +2699,37 @@ private:
         migration_ = std::move(result.report);
         migration_message_ = result.error ? result.error : result.completed ? "Folder operation complete." :
             migration_.state == "idle" ? "No unfinished folder move." : nullptr;
-        show_migration();
         if (result.error) set_status(tr(result.error), true);
         else if (result.id == 1 && migration_.state != "idle") {
             if (!recovering() && active_tab_ == 0 && !mode_dialog_->is_visible()) select_tab(dirs_tab_);
             set_status(tr("Unfinished move. Open User Folders."), true);
         }
-        if (result.completed || (migration_reserved_ && migration_.state == "committed" && result.error)) {
+        if (result.reload || (migration_reserved_ && migration_.state == "committed" && result.error)) {
             migration_reload_ = true;
             dirs_loading_ = false;
             reload_dirs();
         } else if (migration_reserved_) {
             dirs_loading_ = false;
-            for (auto &box : dir_boxes_) box->set_enabled(config_base_[DirsFile].readable);
         }
         migration_reserved_ = false;
+        show_migration();
+        if (recovering() && !dirs_loading_ && !catalog_pending_) select_tab(review_tab_);
     }
 
     void confirm_migration(bool undo) {
         if (migration_busy_ || saving_ || dirs_loading_ || mode_dialog_->is_visible()) return;
         bool preview = migration_.state == "preview";
         auto action = undo ? MoveAction::Rollback : preview ? MoveAction::Move : MoveAction::Resume;
-        for (const auto &change : migration_.changes) if (change.key == migration_.key) {
+        if (undo ? !migration_.can_rollback() : !preview && !migration_.pending()) return;
+        if (auto primary = migration_.primary()) {
+            auto change = *primary;
             auto label = tr(undo ? "Undo move" : preview ? "Move folder" : "Resume move");
-            mode_dialog_->present(label + " • " + change.key, undo ? change.from : change.to, label,
-                [this, action, change] { run_migration(action, change.key, change.to); });
-            return;
+            auto summary = tr("Affected assignments: ") + std::to_string(migration_.changes.size());
+            mode_dialog_->present(label + " • " + change.key, summary + "\n" + (undo ? change.from : change.to), label,
+                [this, action, change, plan = migration_.raw] {
+                    if (plan != migration_.raw) return set_status(tr(SettingsFolders::conflict), true);
+                    run_migration(action, change.key, change.to);
+                });
         }
     }
 
@@ -2716,7 +2749,7 @@ private:
             return;
         }
         dirs_loading_ = true;
-        for (auto &box : dir_boxes_) box->set_enabled(false);
+        show_migration();
         dir_worker_.submit({++dir_request_, dirs_path_, selector_path_});
     }
 
@@ -2726,7 +2759,11 @@ private:
         if (dirs_loading_) {
             dirs_loading_ = false;
             bool reverting = config_base_[DirsFile].readable;
-            if (result.ok) {
+            // A deferred paste may arrive after the form was reserved. Keep
+            // its original merge base so Apply can detect concurrent edits.
+            if (migration_reload_ && dirs_dirty()) {
+                set_status(tr(SettingsFolders::conflict), true);
+            } else if (result.ok) {
                 discard_move_preview();
                 dir_defaults_ = std::move(result.defaults);
                 config_base_[DirsFile] = std::move(result.profile);
@@ -2734,14 +2771,14 @@ private:
                 sync_configs(DirsFile, DirsFile);
                 if (portable_ && backup_dirs_) preview_preset();
                 if (migration_reload_) {
-                    refresh_review();
+                    if (!recovering()) refresh_review();
                     set_status(tr(migration_message_), migration_.state != "idle");
                 } else if (reverting) set_status(tr("Changes reverted."));
                 update(header_rect_);
             } else set_status(tr("Cannot load ") + dirs_path_ + tr(". Retry Revert."), true);
-            if (migration_reload_ && !result.ok) config_base_[DirsFile].readable = false;
+            if (migration_reload_ && !result.ok && !dirs_dirty()) config_base_[DirsFile].readable = false;
             migration_reload_ = false;
-            for (auto &box : dir_boxes_) box->set_enabled(config_base_[DirsFile].readable);
+            show_migration();
             if (recovering()) select_tab(review_tab_);
             else if (reverting && result.ok) flush_draft();
             return;
@@ -2776,6 +2813,7 @@ private:
 
     void browse_folder(int i, bool moving = false) {
         if (saving_ || dirs_loading_ || !config_base_[DirsFile].readable || dir_worker_.fd() < 0) return;
+        if (migration_.pending()) return set_status(tr("Check folder move status first."), true);
         if (moving && dirs_dirty()) return set_status(tr("Apply or revert folder edits first."), true);
         if (moving && (migration_busy_ || (migration_.state != "idle" && migration_.state != "preview")))
             return set_status(tr("Check folder move status first."), true);
@@ -2862,9 +2900,12 @@ private:
         move_undo_ = button("Undo move");
         move_check_ = button("Check status");
         move_confirm_->on_click.connect([this] { confirm_migration(false); });
-        move_undo_->on_click.connect([this] { confirm_migration(true); });
+        move_undo_->on_click.connect([this] {
+            if (migration_.state == "preview") discard_move_preview();
+            else confirm_migration(true);
+        });
         move_check_->on_click.connect([this] { run_migration(MoveAction::Status); });
-        moves->add_full_widget(move_changes_, 150);
+        moves->add_full_widget(move_changes_, 190);
         moves->add_full_widget(dir_actions({move_check_, move_undo_, move_confirm_}), 36);
         dirs_page_->add_card(moves);
         auto card = std::make_shared<SectionCard>("User Folders", "Changing a location does not move existing files.");
@@ -2886,7 +2927,7 @@ private:
             browse->on_click.connect([this, i] { browse_folder(i); });
             move->on_click.connect([this, i] { browse_folder(i, true); });
             auto set = [this, i](const std::string &path) {
-                if (saving_ || dirs_loading_ || !config_base_[DirsFile].readable) return;
+                if (saving_ || dirs_loading_ || migration_.pending() || !config_base_[DirsFile].readable) return;
                 dir_boxes_[i]->set_text(path);
                 dirs_page_->update();
                 mark_dirty(false);
@@ -2901,7 +2942,7 @@ private:
         reload_dirs();
         if (migration_worker_.fd() >= 0)
             Application::instance()->watch_fd(migration_worker_.fd(), [this] { migration_ready(); });
-        run_migration(MoveAction::Status);
+        if (!wallpaper_only_) run_migration(MoveAction::Status);
     }
 
     using CatalogView = SettingsCatalog::View;
@@ -4197,7 +4238,7 @@ private:
     }
 
     bool folder_editable(int i) const {
-        return backup_dirs_ && i >= 0 && i < DirCount && !dirs_loading_ && config_base_[DirsFile].readable &&
+        return backup_dirs_ && i >= 0 && i < DirCount && !dirs_loading_ && !migration_.pending() && config_base_[DirsFile].readable &&
                !folder_profile_.path.empty() && session_same_version(&folder_profile_.base, &config_base_[DirsFile].version) &&
                folder_selector_.data == selector_base_ && dir_boxes_[i]->text() == config_base_[DirsFile].displayed(DocumentsDir + i);
     }
@@ -5204,7 +5245,7 @@ private:
             return reload_presets(selected_preset());
         }
         if (active_tab_ == dirs_tab_) {
-            if (dirs_loading_ || !config_base_[DirsFile].readable) return;
+            if (dirs_loading_ || migration_.pending() || !config_base_[DirsFile].readable) return;
             if (browse_index_ >= 0) select_tab(dirs_tab_);
             for (int i = 0; i < DirCount; ++i) dir_boxes_[i]->set_text(dir_defaults_[i]);
             dirs_page_->update();
@@ -5483,8 +5524,30 @@ private:
         auto page = pages_[review_tab_] = std::make_shared<TabPage>("DraftRecovery");
         review_switches_.clear();
         candidates_.clear();
-        if (dirs_loading_ || catalog_pending_) {
-            page->add_card(std::make_shared<SectionCard>("Interrupted draft", dirs_loading_ ? "Loading folders…" : "Loading applications…"));
+        if (dirs_loading_ || migration_busy_ || catalog_pending_) {
+            page->add_card(std::make_shared<SectionCard>("Interrupted draft", migration_busy_ ? "Checking folder move…" :
+                dirs_loading_ ? "Loading folders…" : "Loading applications…"));
+            return;
+        }
+        // Resolve the filesystem journal before comparing the draft with disk.
+        // The saved draft stays untouched until the refreshed profile is ready.
+        if (migration_.pending()) {
+            auto card = std::make_shared<SectionCard>(move_phase(), "Finish the move first. Your draft is saved.");
+            auto resume = std::make_shared<Button>(tr("Resume move"));
+            auto check = std::make_shared<Button>(tr("Check status"));
+            check->on_click.connect([this] {
+                reload_dirs();
+                run_migration(MoveAction::Status);
+            });
+            resume->on_click.connect([this] { confirm_migration(false); });
+            if (migration_.can_rollback()) {
+                auto undo = std::make_shared<Button>(tr("Undo move"));
+                undo->on_click.connect([this] { confirm_migration(true); });
+                card->add_full_widget(dir_actions({check, undo, resume}), 36);
+            } else card->add_full_widget(dir_actions({check, resume}), 36);
+            for (const auto &change : migration_.changes)
+                add_difference(card, move_assignment(change), change.from, change.to);
+            page->add_card(card);
             return;
         }
         auto intro = std::make_shared<SectionCard>("Interrupted draft", "Restore checked fields to review. Unchecked changes will be discarded.");
@@ -5621,7 +5684,8 @@ private:
     }
 
     void restore_interrupted() {
-        if (dirs_loading_ || catalog_pending_) return;
+        if (dirs_loading_ || migration_busy_ || catalog_pending_) return;
+        if (migration_.pending()) return set_status(tr("Finish the move first. Your draft is saved."), true);
         if (!catalog_error_.empty()) return select_tab(review_tab_);
         if (!draft_store_.current()) return set_status(tr("Draft changed. Reopen Settings."), true);
         unsigned mask = selected_sections();
