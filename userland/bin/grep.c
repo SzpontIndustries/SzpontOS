@@ -19,9 +19,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <wctype.h>
+#include "grep_encoding.h"
 
 static struct {
     bool ignore_case, invert, number, count, list, quiet, whole, word;
+    Encoding encoding;
     enum { BINARY_REPORT, BINARY_TEXT, BINARY_SKIP } binary;
     bool recursive, follow, color, multiple, only, context;
     size_t before, after, limit;
@@ -41,7 +43,10 @@ static size_t npatterns, capacity;
 
 static void usage(void) {
     fprintf(stderr, "Usage: grep [-ivnclqxwHhoaI] [-rR] [-EF] [-A N] [-B N] [-C N] [-m N]\n"
-                    "            [-e pattern] [-f file] [pattern] [file ...]\n"
+                    "            [--encoding=NAME] [-e pattern] [-f file] [pattern] [file ...]\n"
+                    "  --encoding=NAME  Input: auto (default; detect UTF BOM), UTF-8, UTF-16LE,\n"
+                    "                   UTF-16BE, Windows-1250 (cp1250), ISO-8859-2 (latin2)\n"
+                    "                   Patterns and decoded output use UTF-8\n"
                     "  -A  Print N lines after each selected line\n"
                     "  -B  Print N lines before each selected line\n"
                     "  -C  Print N lines on both sides\n"
@@ -81,32 +86,131 @@ static bool stopped(void) {
 typedef struct {
     int fd;
     size_t pos, end;
-    bool binary;
+    bool binary, has_nul, skip_lf;
+    Encoding encoding;
     char data[32768];
 } Input;
 
 /* Keep unread bytes across repeated '-' operands, including after -m. */
 static Input standard_input = {.fd = STDIN_FILENO};
 
-static int read_line(Input *in, bool detect, char **line, size_t *size, size_t *len) {
+/* Retain partial BOMs, code units and surrogate pairs across short reads. */
+static int available(Input *in, size_t need) {
+    if (in->end - in->pos >= need) return 1;
+    in->end -= in->pos;
+    memmove(in->data, in->data + in->pos, in->end);
+    in->pos = 0;
+    while (in->end < need) {
+        ssize_t n;
+        do n = read(in->fd, in->data + in->end, sizeof(in->data) - in->end);
+        while (n < 0 && errno == EINTR);
+        if (n <= 0) return n;
+        in->end += n;
+    }
+    return 1;
+}
+
+static int invalid_encoding(void) {
+    errno = EILSEQ;
+    return -1;
+}
+
+static int start_input(Input *in) {
+    /* Only wait for more pipe data while the prefix can still be a BOM. */
+    static const struct { Encoding encoding; const char *bytes; } marks[] = {
+        {UTF16LE, "\xff\xfe"}, {UTF16BE, "\xfe\xff"}, {UTF8, "\xef\xbb\xbf"}
+    };
+    in->encoding = opt.encoding == AUTO ? RAW : opt.encoding;
+    if (opt.encoding == WINDOWS1250 || opt.encoding == ISO88592) return 0;
+    for (size_t i = 0; i < sizeof(marks) / sizeof(marks[0]); ++i) {
+        if (marks[i].encoding == UTF8 && opt.encoding != AUTO && opt.encoding != UTF8) continue;
+        size_t n = 0;
+        while (marks[i].bytes[n]) {
+            int rc = available(in, n + 1);
+            if (rc < 0) return -1;
+            if (!rc || in->data[n] != marks[i].bytes[n]) break;
+            ++n;
+        }
+        if (marks[i].bytes[n]) continue;
+        if (opt.encoding != AUTO && opt.encoding != marks[i].encoding) return invalid_encoding();
+        in->encoding = marks[i].encoding;
+        in->pos = n;
+        break;
+    }
+    return 0;
+}
+
+static unsigned unit16(const Input *in, size_t offset) {
+    const unsigned char *p = (const unsigned char *)in->data + in->pos + offset;
+    return in->encoding == UTF16LE ? p[0] | (p[1] << 8) : (p[0] << 8) | p[1];
+}
+
+static int next_scalar(Input *in) {
+    if (in->encoding == WINDOWS1250 || in->encoding == ISO88592) {
+        int c = legacy_scalar(in->encoding, (unsigned char)in->data[in->pos++]);
+        return c ? c : invalid_encoding();
+    }
+    int rc = available(in, 2);
+    if (rc <= 0) return rc < 0 ? -1 : invalid_encoding();
+    unsigned c = unit16(in, 0);
+    if (c >= 0xdc00 && c <= 0xdfff) return invalid_encoding();
+    if (c >= 0xd800 && c <= 0xdbff) {
+        rc = available(in, 4);
+        if (rc <= 0) return rc < 0 ? -1 : invalid_encoding();
+        unsigned low = unit16(in, 2);
+        if (low < 0xdc00 || low > 0xdfff) return invalid_encoding();
+        c = 0x10000 + ((c - 0xd800) << 10) + low - 0xdc00;
+        in->pos += 2;
+    }
+    in->pos += 2;
+    return c;
+}
+
+static size_t char_width(const char *line, size_t len);
+
+static int read_line(Input *in, bool document, char **line, size_t *size, size_t *len) {
     *len = 0;
     for (;;) {
         if (in->pos == in->end) {
-            ssize_t n;
-            do n = read(in->fd, in->data, sizeof(in->data)); while (n < 0 && errno == EINTR);
-            if (n < 0) return -1;
-            if (!n) return *len != 0;
-            in->pos = 0;
-            in->end = n;
-            /* Inspect the same block we consume, without seeking or waiting
-             * for a pipe to fill a fixed-size probe. */
-            if (detect && memchr(in->data, 0, n)) in->binary = true;
+            int rc = available(in, 1);
+            if (rc < 0) return -1;
+            if (!rc) {
+                if (!*len) return 0;
+                break;
+            }
+            if (document && in->encoding == AUTO && start_input(in) < 0) return -1;
+            if (in->pos == in->end) continue;
+            if (in->encoding == RAW && memchr(in->data, 0, in->end)) {
+                in->has_nul = true;
+                in->binary = opt.binary != BINARY_TEXT;
+            }
         }
         if (in->binary && opt.binary == BINARY_SKIP) return 0;
+        char utf8[4];
         const char *src = in->data + in->pos;
-        size_t n = in->end - in->pos;
-        const char *newline = memchr(src, '\n', n);
-        if (newline) n = newline - src;
+        size_t n;
+        int newline = 0;
+        if (!document || in->encoding == RAW || in->encoding == UTF8) {
+            size_t remaining = in->end - in->pos;
+            bool split_cr = document && !in->has_nul;
+            for (n = 0; n < remaining; ++n) {
+                if (src[n] == '\n' || (split_cr && src[n] == '\r')) {
+                    newline = src[n];
+                    break;
+                }
+            }
+            in->pos += n + (newline != 0);
+        } else {
+            int c = next_scalar(in);
+            if (c < 0) return -1;
+            if (c == '\r' || c == '\n') newline = c;
+            src = utf8;
+            n = newline ? 0 : encode_utf8(utf8, c);
+        }
+        if (in->skip_lf) {
+            in->skip_lf = false;
+            if (!n && newline == '\n') continue;
+        }
         if (*len + n >= *size) {
             size_t next = *size ? *size : 256;
             while (next <= *len + n) {
@@ -123,9 +227,20 @@ static int read_line(Input *in, bool detect, char **line, size_t *size, size_t *
         }
         memcpy(*line + *len, src, n);
         *len += n;
-        in->pos += n + (newline != NULL);
-        if (newline) return 1;
+        if (newline) {
+            in->skip_lf = newline == '\r';
+            break;
+        }
     }
+    /* Validate assembled lines so a block split cannot truncate a character. */
+    if (in->encoding == UTF8) {
+        for (size_t i = 0; i < *len;) {
+            size_t width = char_width(*line + i, *len - i);
+            if (width == 1 && (unsigned char)(*line)[i] >= 128) return invalid_encoding();
+            i += width;
+        }
+    }
+    return 1;
 }
 
 static void add_pattern(const char *text, size_t len) {
@@ -387,9 +502,12 @@ static void grep_file(Input *file, const char *name, bool nested) {
     char *line = NULL;
     size_t size = 0, number = 0, count = 0, len;
     while (count < opt.limit || trailing) {
-        int status = read_line(file, opt.binary != BINARY_TEXT, &line, &size, &len);
+        int status = read_line(file, true, &line, &size, &len);
         if (status < 0) {
-            report(name);
+            if (errno == EILSEQ) {
+                fprintf(stderr, "grep: %s:%zu: invalid input encoding\n", name, number + 1);
+                failed = true;
+            } else report(name);
             goto done;
         }
         if (!status) break;
@@ -510,7 +628,8 @@ static void search(int parent, const char *name, size_t depth) {
         static Input file;
         file.fd = fd;
         file.pos = file.end = 0;
-        file.binary = false;
+        file.binary = file.has_nul = file.skip_lf = false;
+        file.encoding = AUTO;
         grep_file(&file, path, depth != 0);
         if (close(fd) < 0) report(path);
         return;
@@ -580,6 +699,14 @@ int main(int argc, char **argv) {
         if (!strcmp(arg, "--help")) {
             usage();
             return 0;
+        }
+        if (!strncmp(arg, "--encoding=", 11) || !strcmp(arg, "--encoding")) {
+            const char *name = arg[10] ? arg + 11 : i < argc ? argv[i++] : "";
+            if (!parse_encoding(name, &opt.encoding)) {
+                fprintf(stderr, "grep: invalid --encoding: %s\n", name);
+                return 2;
+            }
+            continue;
         }
         if (!strncmp(arg, "--binary-files=", 15) || !strcmp(arg, "--binary-files")) {
             const char *mode = arg[14] ? arg + 15 : i < argc ? argv[i++] : "";
