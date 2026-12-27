@@ -9,21 +9,6 @@
 
 namespace SzponTerm {
 
-inline constexpr size_t max_tabs = 128;
-
-// Root-to-leaf pairs: L/R (columns) or T/B (rows), then first-child percent.
-struct PaneSlot {
-    std::string path{};
-    bool focused{true};
-    bool first() const {
-        for (size_t i = 0; i < path.size(); i += 2)
-            if (path[i] == 'R' || path[i] == 'B') return false;
-        return true;
-    }
-    bool operator==(const PaneSlot &other) const { return path == other.path && focused == other.focused; }
-    bool operator!=(const PaneSlot &other) const { return !(*this == other); }
-};
-
 struct SessionDirectory {
     std::string path;
     file_version_t identity{};
@@ -104,9 +89,11 @@ private:
     std::map<uint64_t, ClosedTab> marked_;
     std::map<uint64_t, std::string> availability_;
     std::vector<ClosedTab> reopening_;
+    std::vector<std::pair<Tab, SessionDirectory>> staged_panes_;
+    void reopen_pane(HistoryEntry entry);
     std::shared_ptr<SzpontUI::FilePicker> history_picker_;
     bool reviewing_history_{}, reopen_failed_{};
-    void review_closed(HistoryEntry entry, const std::string &problem);
+    void review_closed(HistoryEntry entry, const std::string &problem, size_t index);
     void reopen_next();
     void finish_reopen(HistoryEntry entry, std::string failure);
     void finish_retire();
