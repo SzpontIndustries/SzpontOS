@@ -10,6 +10,7 @@
 #include <SzpontTerminal/TerminalWidget.hpp>
 #include <SzpontSession/session_settings.h>
 #include "szpontsettings_locale.hpp"
+#include "settings_catalog.hpp"
 #include "Config.hpp"
 #include "XdgApp.hpp"
 #include <cerrno>
@@ -817,6 +818,20 @@ public:
 
     int fd() const { return fd_; }
 
+    void cancel_pending() {
+        pthread_mutex_lock(&mutex_);
+        pending_ = {};
+        pthread_mutex_unlock(&mutex_);
+    }
+
+    // Called by the save worker, never by the event loop. Session publication
+    // can change process-wide environment strings used by an in-flight scan.
+    void wait_idle() {
+        pthread_mutex_lock(&mutex_);
+        while (running_ || pending_.id) pthread_cond_wait(&wake_, &mutex_);
+        pthread_mutex_unlock(&mutex_);
+    }
+
     void stop() {
         pthread_mutex_lock(&mutex_);
         stopping_ = true;
@@ -849,11 +864,14 @@ private:
             if (stopping_) break;
             Request job = std::move(pending_);
             pending_ = {};
+            running_ = true;
             pthread_mutex_unlock(&mutex_);
 
             Result result = job.run();
 
             pthread_mutex_lock(&mutex_);
+            running_ = false;
+            pthread_cond_broadcast(&wake_);
             if (stopping_ || pending_.id) continue;
             ready_ = std::move(result);
             pthread_mutex_unlock(&mutex_);
@@ -868,7 +886,7 @@ private:
     pthread_t thread_{};
     pthread_mutex_t mutex_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t wake_ = PTHREAD_COND_INITIALIZER;
-    bool stopping_{};
+    bool stopping_{}, running_{};
     Request pending_;
     Result ready_;
 };
@@ -1236,6 +1254,7 @@ public:
             if (saving_ || pending_mode_ || mode_dialog_->is_visible()) return false;
             if (discard_ || !has_changes()) {
                 if (picker_ && picker_->is_visible()) picker_->close();
+                shutdown_catalog();
                 wall_preview_->shutdown();
                 return true;
             }
@@ -1247,6 +1266,7 @@ public:
     }
 
     ~SettingsCenter() override {
+        shutdown_catalog();
         if (dir_worker_.fd() >= 0 && Application::instance()) Application::instance()->unwatch_fd(dir_worker_.fd());
         if (transaction_ && Application::instance()) Application::instance()->cancel_timer(save_timer_);
         ThemeManager::instance().appearance_changed.disconnect(appearance_connection_);
@@ -1255,7 +1275,10 @@ public:
 
     void refresh_live_stats() {
         if (saving_ || pending_mode_ || mode_dialog_->is_visible()) return;
-        if (active_tab_ == apps_tab_) refresh_apps(true);
+        if (active_tab_ == apps_tab_ || active_tab_ == startup_tab_) {
+            if (!catalog_pending_) refresh_catalog();
+            return;
+        }
         snapshot_ = collect_snapshot();
         if (mem_bar_ && snapshot_.mem_total_kb > 0) {
             mem_bar_->set_value(static_cast<float>(snapshot_.mem_used_kb) /
@@ -1374,6 +1397,7 @@ protected:
 
 private:
     void mark_dirty(bool appearance = true) {
+        if (appearance && catalog_pending_ && catalog_view_ == CatalogView::Defaults) invalidate_catalog();
         // A delayed widget callback (e.g. paste) can outlive the focus change.
         if (transaction_) ++generation_;
         if (appearance) dirty_ = true;
@@ -1455,12 +1479,12 @@ private:
             browse_index_ = -1;
             pages_[dirs_tab_] = dirs_page_;
         }
+        invalidate_catalog();
+        clear_catalog_error();
         if (active_tab_ == apps_tab_ || idx == apps_tab_) set_status({});
         active_tab_ = idx;
         update_actions(idx);
-        if (idx == startup_tab_ && startup_drafts_.empty()) refresh_startup(true);
-        if (idx == apps_tab_) refresh_apps();
-        if (idx == desktop_tab_) reload_catalog();
+        refresh_catalog();
         for (size_t i = 0; i < tab_buttons_.size(); ++i) {
             tab_buttons_[i]->set_active(static_cast<int>(i) == idx);
         }
@@ -1515,7 +1539,7 @@ private:
         int available = available_list_->selected();
         refresh_pins(pinned_list_->selected());
         available_list_->set_selected(available, false);
-        refresh_startup(false);
+        show_startup_list();
         update();
     }
 
@@ -1579,11 +1603,6 @@ private:
         page->add_card(wall_card);
 
         pages_.push_back(page);
-    }
-
-    void reload_catalog() {
-        catalog_ = XdgRegistry::scan_applications();
-        refresh_pins(pinned_list_->selected());
     }
 
     void filter_catalog() {
@@ -1705,7 +1724,7 @@ private:
         pin_search_->on_text_changed.connect([this](const std::string &) { filter_catalog(); });
         pin_btn_->on_click.connect([this] { pin_selected(); });
         auto refresh = button("Refresh");
-        refresh->on_click.connect([this] { reload_catalog(); });
+        refresh->on_click.connect([this] { refresh_catalog(); });
         catalog->add_full_widget(pin_search_, 36);
         catalog->add_full_widget(available_list_, 180);
         catalog->add_full_widget(pin_btn_, 36);
@@ -2238,6 +2257,136 @@ private:
         reload_dirs();
     }
 
+    using CatalogView = SettingsCatalog::View;
+    using CatalogWorker = LatestWorker<SettingsCatalog::Request>;
+    std::unique_ptr<CatalogWorker> catalog_worker_;
+    uint64_t catalog_generation_{};
+    CatalogView catalog_view_{};
+    bool catalog_pending_{}, catalog_closed_{}, catalog_discard_{};
+    bool startup_valid_{};
+    std::string catalog_error_, catalog_environment_, displayed_mime_;
+    std::map<std::string, SettingsCatalog::Snapshot> app_cache_;
+
+    void invalidate_catalog() {
+        ++catalog_generation_;
+        catalog_pending_ = catalog_discard_ = false;
+        if (catalog_worker_) catalog_worker_->cancel_pending();
+    }
+
+    void shutdown_catalog() {
+        if (catalog_closed_) return;
+        catalog_closed_ = true;
+        invalidate_catalog();
+        if (!catalog_worker_) return;
+        if (auto app = Application::instance()) app->unwatch_fd(catalog_worker_->fd());
+        catalog_worker_->stop();
+    }
+
+    void clear_catalog_error() {
+        if (!catalog_error_.empty() && status_ == catalog_error_) set_status({});
+        catalog_error_.clear();
+    }
+
+    void catalog_failed(int error) {
+        catalog_error_ = tr("Read failed: ") + tr(strerror(error)) + tr(". Try again.");
+        if (catalog_view_ == CatalogView::Apps && !app_cache_.count(displayed_mime_))
+            current_app_->set_text(catalog_error_);
+        if (catalog_view_ == CatalogView::Startup && startup_entries_.empty())
+            startup_source_->set_text(catalog_error_);
+        set_status(catalog_error_, true);
+    }
+
+    void refresh_catalog(bool discard = false, bool defaults = false) {
+        if (catalog_closed_ || saving_ || transaction_) return;
+        CatalogView view;
+        if (defaults) view = CatalogView::Defaults;
+        else if (active_tab_ == apps_tab_) view = CatalogView::Apps;
+        else if (active_tab_ == startup_tab_) view = CatalogView::Startup;
+        else if (active_tab_ == desktop_tab_) view = CatalogView::Menu;
+        else return;
+        auto account = SettingsCatalog::environment();
+        auto mime = view == CatalogView::Apps ? selected_mime() : std::string{};
+        if (account != catalog_environment_) {
+            invalidate_catalog();
+            catalog_environment_ = account;
+            app_cache_.clear();
+            displayed_mime_.clear();
+            startup_valid_ = false;
+            startup_switch_->set_enabled(false);
+        }
+        if (view == CatalogView::Apps && displayed_mime_ != mime) {
+            invalidate_catalog();
+            displayed_mime_ = mime;
+            if (auto it = app_cache_.find(mime); it != app_cache_.end()) show_apps(it->second);
+            else {
+                current_id_.clear();
+                app_ids_.clear();
+                app_list_->set_entries({});
+                current_app_->set_text(tr("Loading applications…"));
+            }
+        }
+        if (catalog_pending_ && view == catalog_view_ && discard == catalog_discard_) return;
+        catalog_view_ = view;
+        if (view == CatalogView::Startup && !startup_valid_ && startup_entries_.empty())
+            startup_source_->set_text(tr("Loading applications…"));
+        if (!catalog_worker_) {
+            catalog_worker_ = std::make_unique<CatalogWorker>();
+            if (catalog_worker_->fd() < 0) {
+                catalog_worker_.reset();
+                return catalog_failed(EAGAIN);
+            }
+            Application::instance()->watch_fd(catalog_worker_->fd(), [this] { catalog_ready(); });
+        }
+        catalog_pending_ = true;
+        catalog_discard_ = discard;
+        catalog_worker_->submit({++catalog_generation_, generation_, view, mime, account, discard});
+    }
+
+    void catalog_ready() {
+        auto result = catalog_worker_->take();
+        if (catalog_closed_ || !result.id || result.id != catalog_generation_) return;
+        catalog_pending_ = catalog_discard_ = false;
+        if (saving_ || transaction_ || result.transaction != generation_ || pending_mode_ || mode_dialog_->is_visible()) return;
+        if (result.account != SettingsCatalog::environment()) return refresh_catalog();
+        if (result.error) return catalog_failed(result.error);
+        clear_catalog_error();
+        if (result.view == CatalogView::Apps) {
+            if (active_tab_ != apps_tab_ || result.mime != selected_mime()) return;
+            if (result.discard) app_drafts_.erase(result.mime);
+            auto &snapshot = app_cache_[result.mime];
+            snapshot = std::move(result.data);
+            show_apps(snapshot);
+        } else if (result.view == CatalogView::Startup) {
+            if (active_tab_ != startup_tab_) return;
+            if (result.discard) {
+                startup_drafts_.clear();
+                set_status(tr("Startup apps reloaded."));
+            }
+            auto &entries = result.data.startup;
+            // Retain the opaque CAS token and program of every edited row,
+            // including a row removed externally since the edit.
+            for (const auto &base : startup_entries_) {
+                if (!startup_drafts_.count(base.app.id)) continue;
+                auto it = std::find_if(entries.begin(), entries.end(), [&](const auto &e) { return e.app.id == base.app.id; });
+                if (it == entries.end()) entries.push_back(base);
+                else *it = base;
+            }
+            startup_valid_ = true;
+            show_startup_list(&entries);
+        } else {
+            catalog_ = std::move(result.data.apps);
+            if (result.view == CatalogView::Defaults) apply_appearance_defaults();
+            else refresh_pins(pinned_list_->selected());
+        }
+        if (result.discard) mark_dirty(false);
+    }
+
+    void add_catalog_refresh(const std::shared_ptr<SectionCard> &card) {
+        auto refresh = button("Refresh");
+        refresh->on_click.connect([this] { refresh_catalog(); });
+        card->add_full_widget(refresh, 36);
+    }
+
     void build_startup_tab() {
         startup_tab_ = static_cast<int>(pages_.size());
         auto page = std::make_shared<TabPage>("StartupPage");
@@ -2249,6 +2398,7 @@ private:
         card->add_full_widget(startup_source_, 26);
         card->add_full_widget(startup_state_, 26);
         card->add_row("Start at login", "Apply saves changes for this account", startup_switch_);
+        add_catalog_refresh(card);
         page->add_card(card);
         pages_.push_back(page);
     }
@@ -2260,7 +2410,7 @@ private:
 
     void show_startup() {
         auto entry = selected_startup();
-        startup_switch_->set_enabled(entry && entry->editable);
+        startup_switch_->set_enabled(startup_valid_ && entry && entry->editable);
         startup_source_->set_font(current_theme().caption_font());
         startup_source_->set_color(current_theme().text_secondary());
         startup_state_->set_color(current_theme().text_primary());
@@ -2279,11 +2429,10 @@ private:
         startup_state_->set_text(state);
     }
 
-    void refresh_startup(bool reload, std::vector<XdgRegistry::AutostartEntry> *loaded = nullptr) {
+    void show_startup_list(SettingsCatalog::Startup *loaded = nullptr) {
         auto current = selected_startup();
         std::string id = current ? current->app.id : "";
         if (loaded) startup_entries_ = std::move(*loaded);
-        else if (reload) startup_entries_ = XdgRegistry::autostart_entries();
         std::vector<ListEntry> rows;
         int selected = startup_entries_.empty() ? -1 : 0;
         for (const auto &entry : startup_entries_) {
@@ -2295,17 +2444,18 @@ private:
             if (startup_drafts_.count(entry.app.id)) detail += entry.active() ? tr(" → Disable") : tr(" → Enable");
             rows.push_back({app.name.empty() ? entry.app.id : app.name, detail + "  •  " + entry.app.id, app.icon});
         }
-        startup_list_->set_entries(std::move(rows), !reload);
-        startup_list_->set_selected(selected);
+        startup_list_->set_entries(std::move(rows), true);
+        startup_list_->set_selected(selected, false);
         show_startup();
     }
 
     void draft_startup(bool enabled) {
         auto entry = selected_startup();
-        if (!entry || !entry->editable || saving_ || pending_mode_) { show_startup(); return; }
+        if (!startup_valid_ || !entry || !entry->editable || saving_ || pending_mode_) { show_startup(); return; }
         if (enabled == entry->active()) startup_drafts_.erase(entry->app.id);
         else startup_drafts_[entry->app.id] = enabled;
-        refresh_startup(false);
+        if (catalog_discard_) invalidate_catalog();
+        show_startup_list();
         mark_dirty(false);
     }
 
@@ -2314,24 +2464,25 @@ private:
         auto page = std::make_shared<TabPage>("DefaultAppsPage");
         auto card = std::make_shared<SectionCard>("Files and folders",
             "Apply saves all choices. Reset selects the system default for this type.");
-        mime_types_->on_selected.connect([this](int) { set_status({}); refresh_apps(); });
+        mime_types_->on_selected.connect([this](int) { set_status({}); refresh_catalog(); });
         app_list_->on_selected.connect([this](int i) {
             if (i < 0 || size_t(i) >= app_ids_.size()) return;
-            if (!app_base_[selected_mime()].valid()) { refresh_apps(); return; }
-            auto prior = app_drafts_.find(selected_mime());
-            bool was_reset = prior != app_drafts_.end() && prior->second.empty();
+            if (saving_ || active_tab_ != apps_tab_ || displayed_mime_ != selected_mime()) return;
+            if (!app_cache_.count(selected_mime()) || !app_cache_.at(selected_mime()).version.valid())
+                return refresh_catalog();
+            if (catalog_discard_) invalidate_catalog();
             if (app_ids_[i] == current_id_) {
                 app_drafts_.erase(selected_mime());
-                refresh_apps();
             } else {
                 app_drafts_[selected_mime()] = app_ids_[i];
-                if (was_reset) refresh_apps();
             }
+            show_apps(app_cache_.at(selected_mime()));
             mark_dirty(false);
         });
         card->add_full_widget(mime_types_, 36);
         card->add_full_widget(current_app_, 28);
         card->add_full_widget(app_list_, 174);
+        add_catalog_refresh(card);
         page->add_card(card);
         pages_.push_back(page);
     }
@@ -2340,33 +2491,13 @@ private:
         return XdgRegistry::document_types()[mime_types_->selected()];
     }
 
-    struct AppList {
-        std::string mime;
-        std::vector<SzpontDesktop::XdgApp> apps;
-        int error{};
-        XdgRegistry::Version version;
-
-        explicit AppList(const std::string &type) : mime(type) {
-            // Keep the effective default and the conflict baseline from one scan.
-            apps = XdgRegistry::scan_applications(type, version, error);
-            if (error) version = {};
-        }
-    };
-
-    void refresh_apps(bool live = false) { show_apps(AppList(selected_mime()), live); }
-
-    void show_apps(AppList list, bool live = false) {
-        auto &[mime, apps, error, version] = list;
-        if (mime != selected_mime()) return;
+    void show_apps(const SettingsCatalog::Snapshot &list) {
+        const auto &mime = selected_mime();
+        const auto &apps = list.apps;
         const SzpontDesktop::XdgApp missing;
         const auto &current = apps.empty() ? missing : apps.front();
         // Live refresh may update the current label, never a pending edit's baseline.
-        if (!app_drafts_.count(mime)) app_base_[mime] = std::move(version);
-        if (error) set_status(tr("Read failed: ") + tr(strerror(error)), true);
-        // Preserve a pending selection while the effective association is unchanged.
-        if (live && current.id == current_id_ && apps.size() == app_ids_.size() &&
-            std::equal(apps.begin(), apps.end(), app_ids_.begin(),
-                       [](const auto &app, const auto &id) { return app.id == id; })) return;
+        if (!app_drafts_.count(mime) && list.version.valid()) app_base_[mime] = list.version;
         current_id_ = current.id;
         auto draft = app_drafts_.find(mime);
         const auto &choice = draft == app_drafts_.end() ? current.id : draft->second;
@@ -2382,9 +2513,11 @@ private:
             entries.push_back({app.name, app.id, app.icon});
             app_ids_.push_back(app.id);
         }
-        app_list_->set_entries(std::move(entries));
-        app_list_->set_selected(selected);
+        app_list_->set_entries(std::move(entries), true);
+        app_list_->set_enabled(list.version.valid());
+        app_list_->set_selected(selected, false);
         if (draft != app_drafts_.end() && choice.empty()) current_app_->set_text(tr("Pending: system default"));
+        else if (draft != app_drafts_.end() && selected < 0) current_app_->set_text(choice + " — " + tr("Unavailable"));
     }
 
     void build_region_tab() {
@@ -2547,9 +2680,11 @@ private:
             return;
         }
         if (active_tab_ == apps_tab_) {
-            if (!app_base_[selected_mime()].valid()) { refresh_apps(); return; }
+            if (!app_cache_.count(selected_mime()) || !app_cache_.at(selected_mime()).version.valid())
+                return refresh_catalog();
+            if (catalog_discard_) invalidate_catalog();
             app_drafts_[selected_mime()] = {};
-            refresh_apps();
+            show_apps(app_cache_.at(selected_mime()));
             mark_dirty(false);
             return;
         }
@@ -2568,13 +2703,16 @@ private:
             set_status(tr("System defaults loaded. Click Apply to save."));
             return;
         }
+        refresh_catalog(false, true);
+    }
+
+    void apply_appearance_defaults() {
         pending_app_ = Appearance{};
         pending_app_.theme = "dark";
         pending_app_.scale = 100;
         pending_app_.wallpaper = "auto";
         pending_app_.taskbar_align = "center";
         auto defaults = SzpontDesktop::DesktopConfig{}.pinned_apps;
-        catalog_ = XdgRegistry::scan_applications();
         for (const auto &id : pin_ids_) {
             const auto *app = XdgRegistry::find_by_id(catalog_, id);
             if ((!app || app->id != id) && std::find(defaults.begin(), defaults.end(), id) == defaults.end())
@@ -2594,20 +2732,8 @@ private:
 
     void revert_changes() {
         if (pending_mode_ || saving_) return;
-        if (active_tab_ == startup_tab_) {
-            startup_drafts_.clear();
-            refresh_startup(true);
-            mark_dirty(false);
-            set_status(tr("Startup apps reloaded."));
-            return;
-        }
-        if (active_tab_ == apps_tab_) {
-            app_drafts_.erase(selected_mime());
-            set_status({});
-            refresh_apps();
-            mark_dirty(false);
-            return;
-        }
+        if (active_tab_ == startup_tab_ || active_tab_ == apps_tab_) return refresh_catalog(true);
+        if (catalog_pending_ && catalog_view_ == CatalogView::Defaults) invalidate_catalog();
         if (active_tab_ == terminal_tab_) {
             reload_terminal();
             set_status(tr("Terminal settings reloaded."));
@@ -2759,8 +2885,6 @@ private:
             std::vector<XdgRegistry::AutostartEntry> startup;
             std::map<std::string, bool> startup_drafts;
             StartupChoices startup_choices;
-            std::string visible_mime;
-            bool startup_visible;
             std::string dirs_path, selector_base;
         };
         const Draft draft;
@@ -2780,8 +2904,6 @@ private:
         Appearance published_app, effective_app;
         std::string save_error_, app_conflict_;
         XdgRegistry::Version conflict_version_;
-        std::optional<AppList> apps;
-        std::vector<XdgRegistry::AutostartEntry> startup;
         std::vector<std::pair<std::string, file_version_t>> profiles;
         std::vector<ConfigChange> config_changes_;
         std::vector<std::function<bool()>> undo_;
@@ -2799,7 +2921,11 @@ private:
             // passes. XDG resolves localized names again on every scan.
             bool translated = phase == Phase::Committing && draft.session &&
                               (session_difference(&draft.saved_region_, &merged_region_) & SESSION_LANG);
-            auto entries = XdgRegistry::autostart_entries();
+            SettingsCatalog::Startup entries;
+            if (int error = SettingsCatalog::read_startup(entries)) {
+                save_error_ = tr("Read failed: ") + tr(strerror(error));
+                return false;
+            }
             for (const auto &[id, local] : draft.startup_drafts) {
                 if (cancelled) return false;
                 auto current = find_startup(entries, id);
@@ -3203,17 +3329,22 @@ private:
             journal.release();
             // Never present a transient definition from our own rolled-back write.
             if (restored && startup_conflict) {
-                auto entries = XdgRegistry::autostart_entries();
-                if (auto current = find_startup(entries, startup_conflict->id)) startup_conflict->external = *current;
+                SettingsCatalog::Startup entries;
+                if (int error = SettingsCatalog::read_startup(entries)) {
+                    startup_conflict.reset();
+                    save_error_ = tr("Read failed: ") + tr(strerror(error));
+                } else if (auto current = find_startup(entries, startup_conflict->id)) startup_conflict->external = *current;
             }
-            if (committed && draft.startup_visible) startup = XdgRegistry::autostart_entries();
-            if (committed && !draft.visible_mime.empty()) apps.emplace(draft.visible_mime);
             phase = Phase::Done;
         }
 
-        bool start() {
+        CatalogWorker *catalog_worker{};
+        bool start(CatalogWorker *worker_to_drain) {
+            catalog_worker = worker_to_drain;
             started = !pthread_create(&worker, nullptr, [](void *p) -> void * {
-                static_cast<Transaction *>(p)->run();
+                auto &tx = *static_cast<Transaction *>(p);
+                if (tx.catalog_worker) tx.catalog_worker->wait_idle();
+                tx.run();
                 return nullptr;
             }, this);
             return started;
@@ -3411,6 +3542,7 @@ private:
                 set_status(tr("Previous settings saved. New edits are still pending."));
             } else report_failure(tx, stale);
             if (tx.committed && tx.journal.error) set_status(tr(tx.journal.error), true);
+            if (!mode_dialog_->is_visible()) refresh_catalog();
         }
     }
 
@@ -3465,7 +3597,8 @@ private:
                     set_status(tr("Draft kept. Apply to overwrite ") + type_label(mime) + ".");
                 }, tr("Use external"), [this, mime] {
                     app_drafts_.erase(mime);
-                    if (active_tab_ == apps_tab_) refresh_apps();
+                    if (displayed_mime_ == mime) displayed_mime_.clear();
+                    if (active_tab_ == apps_tab_) refresh_catalog();
                     mark_dirty(false);
                     set_status(tr("Using external choice for ") + type_label(mime) + ".");
                 });
@@ -3504,8 +3637,15 @@ private:
         app_drafts_.clear();
         startup_drafts_.clear();
         startup_choices_.clear();
-        if (tx.draft.startup_visible) refresh_startup(true, &tx.startup);
-        if (tx.apps) show_apps(std::move(*tx.apps));
+        // Keep the last complete rows on screen until the post-save read
+        // succeeds, but never start a new edit against a pre-save token.
+        if (!tx.draft.apps.empty()) {
+            app_base_.clear();
+            for (auto &[mime, snapshot] : app_cache_) snapshot.version = {};
+            if (auto it = app_cache_.find(displayed_mime_); it != app_cache_.end()) show_apps(it->second);
+        }
+        if (!tx.draft.startup_drafts.empty()) startup_valid_ = false;
+        show_startup_list();
         saving_ = false;
         set_status(regional ? tr("Saved. Sign in again for open apps.") : tr("Settings applied."));
         update();
@@ -3529,6 +3669,10 @@ private:
 
     void continue_apply(bool close_after) {
         if (saving_ || pending_mode_) return;
+        if (catalog_pending_ && (catalog_discard_ || catalog_view_ == CatalogView::Defaults)) {
+            set_status(tr("Loading applications. Retry Apply."), true);
+            return;
+        }
         if (dirs_loading_) {
             set_status(tr("Loading folders…"));
             return;
@@ -3547,11 +3691,11 @@ private:
                                                    : tr("Wallpaper invalid or changed. Select a readable PNG or JPEG."), true);
             return;
         }
+        invalidate_catalog();
         Transaction::Draft draft{++generation_, mode_key_, config_base_, {}, config_choices_,
             sys_dirty_, login_dirty_, region_dirty_ || display_input_changed(), terminal_dirty(), dirty_,
             saved_region_, pending_region_, terminal_.draft(), saved_terminal_, appearance_draft(), saved_app_,
             {}, app_drafts_, app_base_, startup_entries_, startup_drafts_, startup_choices_,
-            active_tab_ == apps_tab_ ? selected_mime() : std::string{}, active_tab_ == startup_tab_,
             dirs_dirty() ? dirs_path_ : std::string{}, selector_base_};
         for (int key = DocumentsDir; key < FieldCount; ++key)
             draft.fields[DirsFile][key] = dir_boxes_[key - DocumentsDir]->text();
@@ -3567,7 +3711,7 @@ private:
         transaction_->session_choices_ = session_choices_;
         transaction_->terminal_merge_ = terminal_merge_;
         transaction_->appearance_merge_ = appearance_merge_;
-        if (!transaction_->start()) {
+        if (!transaction_->start(catalog_worker_.get())) {
             transaction_.reset();
             set_status(tr("Cannot start settings worker. Retry Apply."), true);
             return;

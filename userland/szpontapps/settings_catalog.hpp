@@ -1,0 +1,122 @@
+#pragma once
+
+#include "XdgApp.hpp"
+#include <cerrno>
+#include <cstdint>
+#include <cstdlib>
+#include <dirent.h>
+#include <unistd.h>
+
+namespace SettingsCatalog {
+using SzpontDesktop::XdgRegistry;
+using Startup = std::vector<XdgRegistry::AutostartEntry>;
+
+inline std::string environment() {
+    std::string key = std::to_string(geteuid());
+    for (auto name : {"HOME", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "XDG_DATA_HOME", "XDG_DATA_DIRS",
+                      "XDG_CURRENT_DESKTOP", "PATH", "LANG", "LANGUAGE", "LC_ALL", "LC_MESSAGES", "LC_COLLATE"}) {
+        key += '\0';
+        if (auto value = getenv(name)) key += value;
+    }
+    return key;
+}
+
+// autostart_entries() is best effort. Verify both the effective path and
+// the masked system path before accepting a potentially shorter snapshot.
+inline int read_startup(Startup &entries) {
+    entries = XdgRegistry::autostart_entries();
+    using Paths = std::pair<std::string, std::string>;
+    std::map<std::string, Paths> expected;
+    auto inspect = [&](const std::string &root, bool user) -> int {
+        if (root.empty() || root.front() != '/') return 0;
+        auto path = root + "/autostart";
+        DIR *dir = opendir(path.c_str());
+        if (!dir) return errno == ENOENT ? 0 : errno;
+        int error = 0;
+        for (;;) {
+            errno = 0;
+            auto item = readdir(dir);
+            if (!item) {
+                if (errno == EINTR) continue;
+                error = errno;
+                break;
+            }
+            std::string name(item->d_name);
+            if (name.size() <= 8 || name.compare(name.size() - 8, 8, ".desktop")) continue;
+            auto &paths = expected[name.substr(0, name.size() - 8)];
+            auto &source = user ? paths.first : paths.second;
+            if (source.empty()) source = path + "/" + name;
+        }
+        if (closedir(dir) && !error) error = errno;
+        return error;
+    };
+    auto config = getenv("XDG_CONFIG_HOME"), home = getenv("HOME");
+    if (config && *config == '/') {
+        if (int error = inspect(config, true)) return error;
+    } else if (home && *home == '/') {
+        if (int error = inspect(std::string(home) + "/.config", true)) return error;
+    }
+    auto value = getenv("XDG_CONFIG_DIRS");
+    std::string dirs = value && *value ? value : "/etc/xdg";
+    for (size_t pos = 0; pos < dirs.size();) {
+        auto end = dirs.find(':', pos);
+        auto root = dirs.substr(pos, end - pos);
+        auto first = root.find_first_not_of(" \t\r\n");
+        if (first != std::string::npos) {
+            root = root.substr(first, root.find_last_not_of(" \t\r\n") - first + 1);
+            if (int error = inspect(root, false)) return error;
+        }
+        if (end == std::string::npos) break;
+        pos = end + 1;
+    }
+    for (const auto &entry : entries) {
+        if (entry.skip_reason == "Unreadable or invalid file") return EIO;
+        auto it = expected.find(entry.app.id);
+        if (it == expected.end()) return EAGAIN;
+        const auto &[local, system] = it->second;
+        if (entry.user != !local.empty() || entry.app.desktop_file != (entry.user ? local : system) ||
+            (entry.user && entry.system.desktop_file != system)) return EAGAIN;
+        expected.erase(it);
+    }
+    return expected.empty() ? 0 : EAGAIN;
+}
+
+enum class View { Apps, Startup, Menu, Defaults };
+struct Snapshot {
+    std::vector<SzpontDesktop::XdgApp> apps;
+    XdgRegistry::Version version;
+    Startup startup;
+};
+
+struct Request {
+    uint64_t id{}, transaction{};
+    View view{};
+    std::string mime, account;
+    bool discard{};
+    struct Result;
+    Result run();
+};
+
+struct Request::Result : Request {
+    Snapshot data;
+    int error{};
+};
+
+inline Request::Result Request::run() {
+    Result result{*this, {}, 0};
+    auto &data = result.data;
+    if (account != environment()) result.error = EAGAIN;
+    else if (view == View::Apps) {
+        data.apps = XdgRegistry::scan_applications(mime, data.version, result.error);
+        if (!result.error && !data.version.valid()) result.error = EIO;
+    } else if (view == View::Startup) {
+        result.error = read_startup(data.startup);
+    } else {
+        // scan_menu also returns an empty vector on traversal failure.
+        data.apps = XdgRegistry::scan_menu({});
+        if (data.apps.empty()) result.error = EIO;
+    }
+    if (account != environment()) result.error = EAGAIN;
+    return result;
+}
+} // namespace SettingsCatalog
