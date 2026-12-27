@@ -11,7 +11,7 @@
 #include <SzpontSession/session_settings.h>
 #include "szpontsettings_locale.hpp"
 #include "settings_catalog.hpp"
-#include "settings_transfer.hpp"
+#include "settings_backup_journal.hpp"
 #include "Config.hpp"
 #include "XdgApp.hpp"
 #include <cerrno>
@@ -1492,7 +1492,8 @@ public:
             load_appearance(latest);
             sync_appearance();
         });
-        select_tab(0);
+        refresh_backup();
+        select_tab(backup_log_.filesystem ? presets_tab_ : 0);
         if (recovery) set_status(tr(recovery), true);
         // The desktop requests logout via the same WM_DELETE_WINDOW as close.
         window_.set_close_guard([this] {
@@ -1753,6 +1754,7 @@ private:
         if (idx == review_tab_) build_review();
         scroll_->set_content(pages_[idx]);
         if (idx == presets_tab_) {
+            refresh_backup();
             if (portable_) preview_preset();
             else reload_presets(selected_preset());
         }
@@ -1775,6 +1777,7 @@ private:
         search_->set_placeholder(tr("Search settings…"));
         pin_search_->set_placeholder(tr("Search by name or desktop ID…"));
         for (auto &[button, key] : buttons_) button->set_text(tr(key));
+        if (backup_state_) backup_state_->set_text(tr(backup_message_));
         update_actions(active_tab_);
         accent_seg_->set_options({"Auto", tr("Turq"), tr("Emerald"), tr("Cyan"), tr("Teal")});
         wall_preset_seg_->set_options({tr("Theme Auto"), tr("Szpont Dark"), tr("Szpont Light"), tr("Classic")});
@@ -2960,6 +2963,64 @@ public:
     }
 
 private:
+    using BackupState = SettingsBackup::State;
+    file_version_t backup_log_{};
+    std::shared_ptr<Button> export_backup_, finish_backup_, discard_backup_;
+    std::shared_ptr<Label> backup_state_, backup_path_;
+    const char *backup_message_ = "No pending export.";
+
+    static const char *backup_message(BackupState state) {
+        switch (state) {
+        case BackupState::Empty: return "No pending export.";
+        case BackupState::Pending: return "Backup not published. Finish or discard the export.";
+        case BackupState::Unsynced: return "Backup published. Finish to confirm synchronization.";
+        case BackupState::Conflict: return "File or folder changed. Export blocked to prevent overwrite.";
+        case BackupState::Unavailable: return "Cannot check export. Refresh to retry.";
+        case BackupState::Invalid: return "Invalid export record. Recovery blocked.";
+        case BackupState::Complete: return "Backup exported.";
+        case BackupState::Discarded: return "Export discarded. Destination left untouched.";
+        default: return "Cannot export backup. Check destination and retry.";
+        }
+    }
+
+    void refresh_backup() {
+        SettingsBackup::Journal journal;
+        auto state = journal.load();
+        backup_log_ = journal.version;
+        backup_message_ = backup_message(state);
+        backup_state_->set_text(tr(backup_message_));
+        backup_path_->set_text(backup_log_.filesystem ? journal.path : "");
+        export_backup_->set_enabled(state == BackupState::Empty);
+        finish_backup_->set_enabled(state == BackupState::Pending || state == BackupState::Unsynced);
+        discard_backup_->set_enabled(backup_log_.filesystem != 0);
+    }
+
+    void resolve_backup(bool discard, const FilePicker::SaveTarget *target = nullptr) {
+        const char *validation_error = nullptr;
+        auto result = [&] {
+            SettingsBackup::Journal journal;
+            auto state = journal.load(target != nullptr);
+            if (target) {
+                if (state != BackupState::Empty) return state;
+            } else {
+                if (!backup_log_.filesystem || !session_same_version(&backup_log_, &journal.version))
+                    return BackupState::Unavailable;
+                if (discard) return journal.discard();
+                if (state != BackupState::Pending && state != BackupState::Unsynced) return state;
+            }
+            // Replay only the approved portable payload, never today's panel values.
+            auto bytes = target ? SettingsTransfer::encode(current_preset()) : journal.bytes;
+            SettingsPresets::Draft check;
+            validation_error = decode_preset(bytes, check, true);
+            if (validation_error) return BackupState::Invalid;
+            if (!target) return journal.finish();
+            return journal.begin(target->path, bytes, target->version.value_or(file_version_t{}), target->parent);
+        }();
+        refresh_backup();
+        if (validation_error) return set_status(tr(validation_error), true);
+        set_status(tr(backup_message(result)), result != BackupState::Complete && result != BackupState::Discarded);
+    }
+
     void pick_backup(bool save) {
         const char *home = getenv("HOME");
         std::string initial = home && *home == '/' ? home : "/";
@@ -2969,16 +3030,7 @@ private:
         if (save) {
             picker_->set_save_extension(".szsettings");
             picker_->on_save().connect([this](const FilePicker::SaveTarget &target) {
-                auto bytes = SettingsTransfer::encode(current_preset());
-                SettingsPresets::Draft check;
-                if (auto error = decode_preset(bytes, check, true)) return set_status(tr(error), true);
-                auto expected = target.version.value_or(file_version_t{});
-                file_version_t published{};
-                if (!settings_replace_in(target.path.c_str(), bytes.data(), bytes.size(), 0600, &expected,
-                                         &published, nullptr, nullptr, &target.parent))
-                    return set_status(tr("Cannot export backup. Check destination and retry."), true);
-                if (!settings_sync(target.path.c_str())) return set_status(tr("Backup written, but sync failed."), true);
-                set_status(tr("Backup exported."));
+                resolve_backup(false, &target);
             });
         } else {
             picker_->on_path.connect([this](const std::string &path) { open_backup(path); });
@@ -3168,13 +3220,25 @@ private:
         presets_tab_ = int(pages_.size());
         auto page = std::make_shared<TabPage>("SessionPresets");
         auto backup = std::make_shared<SectionCard>("Settings backup", "Export the draft without custom wallpaper paths or shell commands.");
-        auto save = button("Export backup"), open = button("Import backup");
+        export_backup_ = button("Export backup");
+        auto open = button("Import backup");
         cancel_import_ = button("Close preview");
         cancel_import_->set_enabled(false);
-        save->on_click.connect([this] { pick_backup(true); });
+        export_backup_->on_click.connect([this] { pick_backup(true); });
         open->on_click.connect([this] { pick_backup(false); });
         cancel_import_->on_click.connect([this] { set_status({}); reload_presets({}); });
-        backup->add_full_widget(dir_actions({save, open, cancel_import_}), 38);
+        backup->add_full_widget(dir_actions({export_backup_, open, cancel_import_}), 38);
+        backup_state_ = std::make_shared<Label>();
+        backup_path_ = std::make_shared<Label>();
+        backup->add_full_widget(backup_state_, 24);
+        backup->add_full_widget(backup_path_, 24);
+        finish_backup_ = button("Finish export");
+        discard_backup_ = button("Discard export");
+        auto refresh = button("Refresh");
+        finish_backup_->on_click.connect([this] { resolve_backup(false); });
+        discard_backup_->on_click.connect([this] { resolve_backup(true); });
+        refresh->on_click.connect([this] { refresh_backup(); set_status({}); });
+        backup->add_full_widget(dir_actions({finish_backup_, discard_backup_, refresh}), 38);
         page->add_card(backup);
         auto files = std::make_shared<SectionCard>("Session presets", "Save the current draft under a new name.");
         files->add_full_widget(preset_list_, 132);
@@ -3399,7 +3463,10 @@ private:
             for (auto &[section, toggle] : review_switches_) toggle->set_checked(true, false);
             return;
         }
-        if (active_tab_ == presets_tab_) return reload_presets(selected_preset());
+        if (active_tab_ == presets_tab_) {
+            refresh_backup();
+            return reload_presets(selected_preset());
+        }
         if (active_tab_ == dirs_tab_) {
             if (dirs_loading_ || !config_base_[DirsFile].readable) return;
             if (browse_index_ >= 0) select_tab(dirs_tab_);
