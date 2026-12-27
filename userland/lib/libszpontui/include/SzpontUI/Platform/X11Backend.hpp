@@ -65,6 +65,8 @@ struct X11WindowData {
     struct Composition {
         unsigned long starter{};
         std::u32string prefix;
+        bool unicode{};
+        unsigned value{}, digits{}, invalid_tail{};
     } compose;
     std::bitset<256> local_keys;
     std::function<bool(const std::vector<std::string> &)> file_drop;

@@ -434,12 +434,16 @@ void *X11Backend::create_window(Window *win, Size size, const std::string &title
     return data;
 }
 
-static void reset_composition(X11WindowData &data) {
-    data.compose = {};
-    data.local_keys.reset();
+static void reset_input_context(X11WindowData &data) {
     if (auto ic = static_cast<XIC>(data.input_context)) {
         if (auto pending = Xutf8ResetIC(ic)) XFree(pending);
     }
+}
+
+static void reset_composition(X11WindowData &data) {
+    data.compose = {};
+    data.local_keys.reset();
+    reset_input_context(data);
 }
 
 void X11Backend::destroy_window(void *handle) {
@@ -2233,7 +2237,54 @@ static std::string compose_text(X11WindowData::Composition &state, KeySym symbol
     return text;
 }
 
-enum class KeyRoute { Normal, Local, Consumed };
+static int hex_digit(KeySym symbol) {
+    if (symbol >= XK_0 && symbol <= XK_9) return symbol - XK_0;
+    if (symbol >= XK_KP_0 && symbol <= XK_KP_9) return symbol - XK_KP_0;
+    if (symbol >= XK_a && symbol <= XK_f) return symbol - XK_a + 10;
+    if (symbol >= XK_A && symbol <= XK_F) return symbol - XK_A + 10;
+    return -1;
+}
+
+static std::string unicode_text(X11WindowData::Composition &state, XKeyEvent &event, KeySym symbol) {
+    if (symbol == XK_Escape) {
+        state = {};
+    } else if (symbol == XK_BackSpace) {
+        if (state.invalid_tail) --state.invalid_tail;
+        else if (state.digits) {
+            state.value >>= 4;
+            --state.digits;
+        }
+    } else if (symbol == XK_Return || symbol == XK_KP_Enter || symbol == XK_space || symbol == XK_KP_Space) {
+        const auto cp = state.value;
+        const bool complete = state.digits && !state.invalid_tail;
+        state = {};
+        // Reject invalid scalars before encode() substitutes U+FFFD, and
+        // never inject terminal controls such as CR or ESC as text.
+        if (complete && cp >= 0x20 && !(cp >= 0x7f && cp <= 0x9f) &&
+            !(cp >= 0xd800 && cp <= 0xdfff) && cp <= 0x10ffff)
+            return Utf8::encode(cp);
+    } else {
+        int digit = hex_digit(symbol);
+        if (digit < 0 && (event.state & ShiftMask)) {
+            // The user may still be holding Ctrl+Shift on the number row.
+            auto plain = event;
+            plain.state &= ~(ShiftMask | ControlMask);
+            KeySym base = NoSymbol;
+            lookup_key(plain, base);
+            digit = hex_digit(base);
+        }
+        // Keep consuming malformed input through the terminator. Backspace
+        // can repair it without ever committing a truncated prefix.
+        if (state.invalid_tail || digit < 0 || state.digits == 6) ++state.invalid_tail;
+        else {
+            state.value = (state.value << 4) | digit;
+            ++state.digits;
+        }
+    }
+    return {};
+}
+
+enum class KeyRoute { Normal, Local, Unicode, Consumed };
 
 // Reserve supported sequences before XIM can consume the starter or discard
 // a failed prefix. Synthetic XIM commits (keycode 0) always go through Xlib.
@@ -2248,6 +2299,18 @@ static KeyRoute route_key(XKeyEvent &event, X11WindowData &data) {
     auto mods = lookup_key(event, symbol);
     auto &state = data.compose;
     if (IsModifierKey(symbol)) return KeyRoute::Normal;
+    if (mods.ctrl && mods.shift && !mods.alt && !mods.meta && !(event.state & Mod5Mask) &&
+        (symbol == XK_u || symbol == XK_U)) {
+        reset_input_context(data);
+        state = {};
+        state.unicode = true;
+        data.local_keys.set(code);
+        return KeyRoute::Consumed;
+    }
+    if (state.unicode) {
+        data.local_keys.set(code);
+        return KeyRoute::Unicode;
+    }
     if (state.starter && (symbol == XK_Escape || symbol == XK_BackSpace)) {
         state = {};
         data.local_keys.set(code);
@@ -2274,8 +2337,9 @@ static KeyRoute route_key(XKeyEvent &event, X11WindowData &data) {
 }
 
 static std::string key_text(XKeyEvent &event, X11WindowData &data, KeySym &symbol, KeyRoute route) {
-    if (route == KeyRoute::Local) {
-        auto text = compose_text(data.compose, symbol);
+    if (route == KeyRoute::Local || route == KeyRoute::Unicode) {
+        auto text = route == KeyRoute::Unicode ? unicode_text(data.compose, event, symbol)
+                                               : compose_text(data.compose, symbol);
         symbol = NoSymbol; // A text commit, never an application accelerator.
         return text;
     }
@@ -2428,7 +2492,7 @@ void X11Backend::pump_events() {
                 auto contents = key_text(xev.xkey, *data, symbol, route);
                 if (symbol == NoSymbol && contents.empty()) break;
                 if (symbol == NoSymbol) mods = {};
-                KeyEvent ke(EventType::KeyDown, xev.xkey.keycode, static_cast<uint32_t>(symbol),
+                KeyEvent ke(EventType::KeyDown, route == KeyRoute::Unicode ? 0 : xev.xkey.keycode, static_cast<uint32_t>(symbol),
                             std::move(contents), mods);
                 ui_win->handle_backend_event(ke);
                 break;
