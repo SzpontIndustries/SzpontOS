@@ -156,6 +156,17 @@ struct drm_mode_destroy_dumb {
     uint32_t handle;
 };
 
+#define DRM_MODE_OBJECT_CRTC      0xccccccccU
+#define DRM_MODE_OBJECT_CONNECTOR 0xc0c0c0c0U
+#define DRM_MODE_OBJECT_PLANE     0xeeeeeeeeU
+#define DRM_MODE_DPMS_ON  0
+#define DRM_MODE_DPMS_OFF 3
+
+struct drm_mode_property_enum {
+    uint64_t value;
+    char name[32];
+};
+
 struct drm_mode_get_property {
     uint64_t values_ptr;
     uint64_t enum_blob_ptr;

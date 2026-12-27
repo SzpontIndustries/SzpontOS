@@ -118,6 +118,8 @@ static struct drm_mode_modeinfo g_modes[1 + sizeof(virtual_sizes) / sizeof(virtu
 static uint32_t g_mode_count;
 static uint64_t g_generation;
 static bool g_virtual;
+static const uint32_t dpms_id = 4;
+static uint64_t g_dpms = DRM_MODE_DPMS_ON;
 static file_descriptor_t *g_master;
 static bool g_drm_initialized = false;
 static uint32_t g_next_bo_handle = 1;
@@ -245,6 +247,7 @@ static void refresh_backend(void) {
     if (!(g_virtual && !virtio_gpu_is_active()) && !(g_intel && !i915_is_active())) return;
     g_virtual = false;
     g_intel = false;
+    g_dpms = DRM_MODE_DPMS_ON;
     g_generation = 0;
     g_mode_count = 0;
     if (framebuffer_is_available()) {
@@ -549,6 +552,14 @@ static int drm_ioctl_get_resources(struct drm_mode_card_res *user_res) {
     return 0;
 }
 
+static int connector_properties(uint32_t *count, uintptr_t ids, uintptr_t values) {
+    uint32_t capacity = *count;
+    *count = g_virtual || g_intel;
+    if (*count && capacity && (!copy_to_user(ids, &dpms_id, sizeof(dpms_id)) ||
+                               !copy_to_user(values, &g_dpms, sizeof(g_dpms)))) return -14;
+    return 0;
+}
+
 static int drm_ioctl_get_connector(struct drm_mode_get_connector *user_conn) {
     if (!user_conn)
         return -22;
@@ -570,7 +581,8 @@ static int drm_ioctl_get_connector(struct drm_mode_get_connector *user_conn) {
 
     conn.count_encoders = 1;
     conn.count_modes = g_mode_count;
-    conn.count_props = 0;
+    int ret = connector_properties(&conn.count_props, conn.props_ptr, conn.prop_values_ptr);
+    if (ret) return ret;
     conn.encoder_id = g_crtc.mode_valid ? g_connector.encoder_id : 0;
 
     if (!copy_to_user((uintptr_t)user_conn, &conn, sizeof(conn)))
@@ -631,8 +643,9 @@ static void clear_crtc(void) {
 }
 
 static int disable_crtc(void) {
-    if (g_intel && i915_console_restore()) return -5;
-    if (g_virtual && virtio_gpu_is_active() && virtio_gpu_disable()) return -5;
+    if (g_intel && i915_blank()) return -5;
+    if (g_virtual && virtio_gpu_disable(0)) return -5;
+    g_dpms = DRM_MODE_DPMS_OFF;
     spinlock_acquire(&g_drm_lock);
     clear_crtc();
     spinlock_release(&g_drm_lock);
@@ -704,6 +717,7 @@ static int commit_crtc(file_descriptor_t *file, const drm_crtc_state_t *state, b
     spinlock_acquire(&g_drm_lock);
     if (!ret) {
         g_crtc = *state;
+        g_dpms = DRM_MODE_DPMS_ON;
         g_generation = generation;
         g_master = file;
     }
@@ -1135,7 +1149,8 @@ static int drm_ioctl_dirty_fb(file_descriptor_t *file, struct drm_mode_fb_dirty_
     }
     /* Xorg probes DIRTYFB before its first modeset. Non-visible buffers
      * already contain the updated pixels and need no scanout damage. */
-    if (!g_crtc.mode_valid || d.fb_id != g_crtc.fb_id) return 0;
+    /* Resume snapshots the whole BO, including writes made while blanked. */
+    if (!g_crtc.mode_valid || d.fb_id != g_crtc.fb_id || g_dpms == DRM_MODE_DPMS_OFF) return 0;
     left = MAX(left, g_crtc.x);
     top = MAX(top, g_crtc.y);
     right = MIN(right, g_crtc.x + g_crtc.mode.hdisplay);
@@ -1382,7 +1397,7 @@ static int drm_ioctl_page_flip(file_descriptor_t *file, void *user) {
         (flip.flags & ~DRM_MODE_PAGE_FLIP_FLAGS) || (!target && flip.sequence) ||
         target == DRM_MODE_PAGE_FLIP_TARGET ||
         (target && (!g_clock.period_ns || (flip.flags & DRM_MODE_PAGE_FLIP_ASYNC)))) return -22;
-    if (g_intel && g_flip_target) return -16;
+    if (g_dpms == DRM_MODE_DPMS_OFF || (g_intel && g_flip_target)) return -16;
     bool event = flip.flags & DRM_MODE_PAGE_FLIP_EVENT;
     /* IVB commits already waited for the actual surface and frame edge. */
     bool sync = !g_intel && !(flip.flags & DRM_MODE_PAGE_FLIP_ASYNC);
@@ -1603,6 +1618,7 @@ static int drm_ioctl_set_plane(file_descriptor_t *file, struct drm_mode_set_plan
     if (!copy_from_user(&plane, (uintptr_t)user, sizeof(plane))) return -14;
     if (plane.plane_id != 1) return -22;
     if (!plane.fb_id) return disable_crtc();
+    if (g_dpms == DRM_MODE_DPMS_OFF) return -16;
     if (!g_crtc.mode_valid || plane.crtc_id != g_crtc.crtc_id || plane.crtc_x || plane.crtc_y ||
         plane.crtc_w != g_crtc.mode.hdisplay || plane.crtc_h != g_crtc.mode.vdisplay ||
         plane.src_w != plane.crtc_w << 16 || plane.src_h != plane.crtc_h << 16 ||
@@ -1622,16 +1638,52 @@ static int drm_ioctl_obj_get_properties(struct drm_mode_obj_get_properties *user
     struct drm_mode_obj_get_properties p;
     if (!copy_from_user(&p, (uintptr_t)user_p, sizeof(p)))
         return -14;
-    p.count_props = 0;
+    if (p.obj_type == DRM_MODE_OBJECT_CONNECTOR && p.obj_id == g_connector.connector_id) {
+        int ret = connector_properties(&p.count_props, p.props_ptr, p.prop_values_ptr);
+        if (ret) return ret;
+    } else if ((p.obj_type == DRM_MODE_OBJECT_CRTC && p.obj_id == g_crtc.crtc_id) ||
+               (p.obj_type == DRM_MODE_OBJECT_PLANE && p.obj_id == 1)) {
+        p.count_props = 0;
+    } else return -2;
     if (!copy_to_user((uintptr_t)user_p, &p, sizeof(p)))
         return -14;
     return 0;
 }
 
-static int drm_ioctl_obj_set_property(struct drm_mode_obj_set_property *p) {
-    if (!p)
-        return -22;
-    return 0;
+static int set_connector_property(file_descriptor_t *file, uint32_t connector, uint32_t id, uint64_t value) {
+    if (connector != g_connector.connector_id || id != dpms_id) return -2;
+    if (!g_virtual && !g_intel) return -95;
+    if (value != DRM_MODE_DPMS_ON && value != DRM_MODE_DPMS_OFF) return -22;
+    if (value == g_dpms) return 0;
+    if (!g_crtc.mode_valid || !g_crtc.fb_id) return -22;
+    if (value == DRM_MODE_DPMS_ON) {
+        /* Reuse the pinned full-frame path (including Virgl readback),
+         * preserving the vblank epoch and pending sequence requests. */
+        drm_crtc_state_t state = g_crtc;
+        return commit_crtc(file, &state, true, NULL);
+    }
+
+    /* Both queued targets and retiring pins are at most one edge away.
+     * Service them here since the worker also needs KMS ownership. */
+    if (g_flip_target) {
+        uint64_t delay = service_timeline();
+        if (g_flip_target && delay && delay <= 100) {
+            thread_sleep(delay);
+            service_timeline();
+        }
+        if (g_flip_target) return -16;
+        if (!g_virtual && !g_intel) return -5;
+    }
+    int ret = g_virtual ? virtio_gpu_disable(g_generation) : i915_blank();
+    if (!ret) g_dpms = DRM_MODE_DPMS_OFF;
+    return ret;
+}
+
+static int drm_ioctl_obj_set_property(file_descriptor_t *file, void *user) {
+    struct drm_mode_obj_set_property p;
+    if (!copy_from_user(&p, (uintptr_t)user, sizeof(p))) return -14;
+    if (p.obj_type != DRM_MODE_OBJECT_CONNECTOR) return -22;
+    return set_connector_property(file, p.obj_id, p.prop_id, p.value);
 }
 
 static int drm_ioctl_cursor(struct drm_mode_cursor *c) {
@@ -1775,19 +1827,30 @@ static int drm_ioctl_destroy_blob(struct drm_mode_destroy_blob *user_blob) {
 static int drm_ioctl_set_gamma(struct drm_mode_crtc_lut *lut) {
     if (!lut)
         return -22;
-    return 0;
+    return -95;
 }
 
-static int drm_ioctl_get_property(struct drm_mode_get_property *p) {
-    if (!p)
-        return -22;
-    return -22;
+static int drm_ioctl_get_property(struct drm_mode_get_property *user) {
+    static const uint64_t values[] = {DRM_MODE_DPMS_ON, DRM_MODE_DPMS_OFF};
+    static const struct drm_mode_property_enum states[] = {
+        {DRM_MODE_DPMS_ON, "On"}, {DRM_MODE_DPMS_OFF, "Off"}
+    };
+    struct drm_mode_get_property p;
+    if (!copy_from_user(&p, (uintptr_t)user, sizeof(p))) return -14;
+    if (p.prop_id != dpms_id || (!g_virtual && !g_intel)) return -2;
+    if ((p.count_values >= 2 && !copy_to_user(p.values_ptr, values, sizeof(values))) ||
+        (p.count_enum_blobs >= 2 && !copy_to_user(p.enum_blob_ptr, states, sizeof(states)))) return -14;
+    p.flags = DRM_MODE_PROP_ENUM;
+    memset(p.name, 0, sizeof(p.name));
+    memcpy(p.name, "DPMS", 4);
+    p.count_values = p.count_enum_blobs = 2;
+    return copy_to_user((uintptr_t)user, &p, sizeof(p)) ? 0 : -14;
 }
 
-static int drm_ioctl_set_property(struct drm_mode_connector_set_property *p) {
-    if (!p)
-        return -22;
-    return 0;
+static int drm_ioctl_set_property(file_descriptor_t *file, void *user) {
+    struct drm_mode_connector_set_property p;
+    if (!copy_from_user(&p, (uintptr_t)user, sizeof(p))) return -14;
+    return set_connector_property(file, p.connector_id, p.prop_id, p.value);
 }
 
 static int drm_ioctl_create_lease(struct drm_mode_create_lease *lease) {
@@ -2725,14 +2788,16 @@ static int drm_ioctl_virtgpu_context_init(drm_client_t *c, uintptr_t user) {
 
 static void release_display(file_descriptor_t *file) {
     if (g_master != file) return;
-    if (g_intel && i915_console_restore()) refresh_backend();
     g_master = NULL;
     spinlock_acquire(&g_drm_lock);
     clear_crtc();
     spinlock_release(&g_drm_lock);
     reset_timeline();
-    if (g_virtual && virtio_gpu_is_active()) virtio_gpu_resume_console();
+    /* Populate the console before re-enabling a blanked plane. */
     fb_set_graphics_mode(false);
+    if (g_intel && i915_console_restore()) refresh_backend();
+    if (g_virtual && virtio_gpu_is_active()) virtio_gpu_resume_console();
+    g_dpms = DRM_MODE_DPMS_ON;
 }
 
 static int drm_dispatch(file_descriptor_t *file, uint64_t request, void *argp) {
@@ -2760,6 +2825,7 @@ static int drm_dispatch(file_descriptor_t *file, uint64_t request, void *argp) {
         return 0;
 
     case DRM_IOCTL_DROP_MASTER:
+        if (g_master != file) return -13;
         release_display(file);
         return 0;
 
@@ -2854,7 +2920,7 @@ static int drm_dispatch(file_descriptor_t *file, uint64_t request, void *argp) {
         return drm_ioctl_obj_get_properties((struct drm_mode_obj_get_properties *)argp);
 
     case DRM_IOCTL_MODE_OBJ_SETPROPERTY:
-        return drm_ioctl_obj_set_property((struct drm_mode_obj_set_property *)argp);
+        return drm_ioctl_obj_set_property(file, argp);
 
     case DRM_IOCTL_MODE_CURSOR:
         return drm_ioctl_cursor((struct drm_mode_cursor *)argp);
@@ -2878,7 +2944,7 @@ static int drm_dispatch(file_descriptor_t *file, uint64_t request, void *argp) {
         return drm_ioctl_get_property((struct drm_mode_get_property *)argp);
 
     case DRM_IOCTL_MODE_SETPROPERTY:
-        return drm_ioctl_set_property((struct drm_mode_connector_set_property *)argp);
+        return drm_ioctl_set_property(file, argp);
 
     case DRM_IOCTL_MODE_SETGAMMA:
         return drm_ioctl_set_gamma((struct drm_mode_crtc_lut *)argp);
@@ -2967,6 +3033,10 @@ int drm_ioctl(file_descriptor_t *file, uint64_t request, void *argp) {
     }
     case DRM_IOCTL_GET_CAP:
     case DRM_IOCTL_MODE_GETRESOURCES:
+    case DRM_IOCTL_MODE_GETPROPERTY:
+    case DRM_IOCTL_MODE_OBJ_GETPROPERTIES:
+    case DRM_IOCTL_MODE_SETPROPERTY:
+    case DRM_IOCTL_MODE_OBJ_SETPROPERTY:
     case DRM_IOCTL_MODE_GETCONNECTOR:
     case DRM_IOCTL_MODE_GETENCODER:
     case DRM_IOCTL_MODE_GETCRTC:
@@ -2991,7 +3061,8 @@ int drm_ioctl(file_descriptor_t *file, uint64_t request, void *argp) {
     refresh_backend();
     bool display = request == DRM_IOCTL_MODE_SETCRTC || request == DRM_IOCTL_MODE_SETPLANE ||
                    request == DRM_IOCTL_MODE_PAGE_FLIP;
-    int ret = display && g_master && g_master != file ? -13 : drm_dispatch(file, request, argp);
+    bool property = request == DRM_IOCTL_MODE_SETPROPERTY || request == DRM_IOCTL_MODE_OBJ_SETPROPERTY;
+    int ret = (property || (display && g_master)) && g_master != file ? -13 : drm_dispatch(file, request, argp);
     if (display && !ret && !g_master) g_master = file;
     kms_unlock();
     return ret;
@@ -3000,6 +3071,8 @@ int drm_ioctl(file_descriptor_t *file, uint64_t request, void *argp) {
 int drm_render_ioctl(file_descriptor_t *file, uint64_t request, void *argp) {
     switch (request) {
     /* Render nodes explicitly forbid mode setting and master ioctls */
+    case DRM_IOCTL_MODE_SETPROPERTY:
+    case DRM_IOCTL_MODE_OBJ_SETPROPERTY:
     case DRM_IOCTL_CRTC_GET_SEQUENCE:
     case DRM_IOCTL_CRTC_QUEUE_SEQUENCE:
     case DRM_IOCTL_SET_MASTER:

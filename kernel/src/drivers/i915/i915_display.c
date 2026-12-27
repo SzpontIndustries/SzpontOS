@@ -112,6 +112,7 @@ static bool latch(i915_device_t *dev, plane_t state, i915_latch_t *completion) {
     dev->live = state.surface;
     dev->live_pitch = state.stride;
     dev->uncertain = false;
+    dev->blanked = false;
     return true;
 }
 
@@ -219,8 +220,33 @@ static int retire_display(i915_device_t *dev) {
 
 static bool scanout_ready(i915_device_t *dev) {
     i915_buffer_t *buf = front(dev);
-    return buf && valid_buffer(dev, buf) && dev->live_pitch == dev->pitch && !dev->uncertain &&
+    return !dev->blanked && buf && valid_buffer(dev, buf) && dev->live_pitch == dev->pitch && !dev->uncertain &&
            running(dev) && (i915_read32(PIPE_REG(SURFLIVE)) & ADDRESS) == dev->live;
+}
+
+/* Keep the firmware link and pipe timing alive. DSPASURF arms the plane
+ * control change; SURFLIVE is not meaningful while the plane is off. */
+int i915_blank(void) {
+    i915_device_t *dev = i915_get_device();
+    if (!dev || !i915_is_active()) return -19;
+    if (dev->blanked) return 0;
+    if (!scanout_ready(dev)) return -5;
+    i915_write32(PIPE_REG(DSPACNTR), dev->control & ~DISPPLANE_ENABLE);
+    i915_write32(PIPE_REG(DSPASURF), dev->live);
+    i915_posting_read(PIPE_REG(DSPASURF));
+    uint32_t frame = i915_read32(PIPE_REG(FRAMECOUNT));
+    uint64_t start = rtc_get_monotonic_ns();
+    while (running(dev) && rtc_get_monotonic_ns() - start < 100000000) {
+        if (i915_read32(PIPE_REG(FRAMECOUNT)) != frame &&
+            !(i915_read32(PIPE_REG(DSPACNTR)) & DISPPLANE_ENABLE)) {
+            dev->blanked = true;
+            return 0;
+        }
+        thread_sleep(1);
+    }
+    if (!latch(dev, (plane_t){dev->control, dev->pitch, 0, 0, dev->live}, NULL))
+        return retire_display(dev);
+    return -5;
 }
 
 bool i915_target_supported(void) {
@@ -239,6 +265,12 @@ int i915_present(uint32_t offset, uint32_t pitch, i915_latch_t *completion) {
     if (!dev || !i915_is_active()) return -19;
     const uint32_t *src = source(dev, offset, pitch);
     if (!src) return -22;
+    if (dev->blanked) {
+        if (completion || !running(dev) || !valid_buffer(dev, &dev->console)) return -5;
+        copy_rect(dev, &dev->console, src, pitch, 0, 0, dev->mode.hdisplay, dev->mode.vdisplay);
+        if (latch(dev, (plane_t){dev->control, dev->pitch, 0, 0, dev->console.offset}, NULL)) return 0;
+        return retire_display(dev);
+    }
     if (!scanout_ready(dev)) return retire_display(dev);
     if (completion && !i915_target_supported()) return -5;
     unsigned w = dev->mode.hdisplay, h = dev->mode.vdisplay;
@@ -273,7 +305,7 @@ int i915_present(uint32_t offset, uint32_t pitch, i915_latch_t *completion) {
 int i915_console_restore(void) {
     i915_device_t *dev = i915_get_device();
     if (!dev || !i915_is_active()) return -19;
-    if (scanout_ready(dev) && valid_buffer(dev, &dev->console) && (front(dev) == &dev->console ||
+    if (valid_buffer(dev, &dev->console) && ((scanout_ready(dev) && front(dev) == &dev->console) ||
         latch(dev, (plane_t){dev->control, dev->pitch, 0, 0, dev->console.offset}, NULL))) return 0;
     return retire_display(dev);
 }

@@ -615,18 +615,33 @@ static void restore_surface(void) {
         virtio_gpu_fail_queue();
 }
 
-int virtio_gpu_disable(void) {
+/* A DPMS detach keeps the current surface and damage token valid. Only
+ * tearing down the CRTC invalidates the generation. */
+int virtio_gpu_disable(uint64_t preserve_generation) {
     virtio_gpu_lock();
-    bool ok = virtio_gpu_is_active() && (g_disabled || g_disconnected || bind_surface(0, 0, 0));
+    if (!virtio_gpu_is_active() || (preserve_generation &&
+        preserve_generation != scanout_generation(&g_scanout))) {
+        virtio_gpu_unlock();
+        return -5;
+    }
+    bool ok = g_disabled || g_disconnected || bind_surface(0, 0, 0);
     if (ok) {
         __atomic_store_n(&g_disabled, true, __ATOMIC_RELEASE);
-        scanout_invalidate(&g_scanout);
+        if (!preserve_generation) scanout_invalidate(&g_scanout);
     } else restore_surface();
     virtio_gpu_unlock();
     return ok ? 0 : -5;
 }
 
 void virtio_gpu_resume_console(void) {
+    /* The desktop mode can be smaller or larger than the boot console.
+     * Replace it with a complete console snapshot before retiring the spare.
+     * If allocation fails, keep the current dimensions and replay damage. */
+    uint64_t generation;
+    virtio_gpu_rect_t view = {0, 0, fb_get_width(), fb_get_height()};
+    const uint32_t *pixels = fb_get_backbuffer_ptr();
+    if (pixels && virtio_gpu_present(pixels, fb_get_pitch() / 4, view, 0, 0, 0, &generation))
+        klog_warn("VirtIO-GPU: retaining current surface for console");
     virtio_gpu_lock();
     if (g_disabled && virtio_gpu_is_active()) {
         restore_surface();
@@ -647,8 +662,9 @@ int virtio_gpu_present(const uint32_t *src, size_t pitch, virtio_gpu_rect_t view
     if ((uintptr_t)src > UINT64_MAX - (offset + (h - 1) * pitch + w) * 4) return -22;
     virtio_gpu_lock();
     int ret = -5;
+    /* KMS also uses a generation-checked full upload to resume DPMS. */
     if (!virtio_gpu_is_active() || (expected_generation &&
-        (g_disabled || expected_generation != scanout_generation(&g_scanout)))) goto out;
+        expected_generation != scanout_generation(&g_scanout))) goto out;
     check_display_locked();
     if (g_ctrl_failed || g_disconnected) goto out;
     /* A Virgl-rendered front buffer lives on the host. Read it back under

@@ -251,7 +251,7 @@ bool virtio_gpu_has_virgl(void);
 int virtio_gpu_present(const uint32_t *src, size_t pitch, virtio_gpu_rect_t view,
                        uint32_t ctx_id, uint32_t host_resource, uint64_t expected_generation, uint64_t *generation);
 bool virtio_gpu_unref_resource(uint32_t id);
-int virtio_gpu_disable(void);
+int virtio_gpu_disable(uint64_t preserve_generation);
 void virtio_gpu_resume_console(void);
 pci_device_t *virtio_gpu_get_pci_dev(void);
 void virtio_gpu_get_resolution(uint32_t *w, uint32_t *h);

@@ -90,6 +90,7 @@ typedef struct i915_device {
     uint32_t pipe, control, pitch, live, live_pitch;
     i915_buffer_t console, shadow;
     bool uncertain;
+    bool blanked;
 } i915_device_t;
 
 /* =========================================================================
@@ -162,6 +163,7 @@ bool i915_target_supported(void);
 bool i915_present_valid(uint32_t offset, uint32_t pitch);
 int i915_present(uint32_t offset, uint32_t pitch, i915_latch_t *completion);
 int i915_damage(uint32_t offset, uint32_t pitch, unsigned x, unsigned y, unsigned w, unsigned h);
+int i915_blank(void);
 int i915_console_restore(void);
 
 /* =========================================================================
