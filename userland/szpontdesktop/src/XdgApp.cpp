@@ -733,6 +733,8 @@ static bool valid_command(const std::vector<std::string> &args, const std::strin
 }
 
 struct StartupFile {
+    StartupSchedule schedule;
+    bool scheduled{}, invalid_schedule{};
     std::string path, data, reason;
     file_version_t version{};
     bool writable{};
@@ -805,6 +807,11 @@ static XdgApp parse_entry(const std::string &filepath, EntryMode mode, const std
         }
         auto key = trim(text.substr(0, eq));
         auto value = trim(text.substr(eq + 1));
+        if (startup && key == "X-Szpont-Startup") {
+            if (startup->scheduled || !startup->schedule.parse(value)) startup->invalid_schedule = true;
+            startup->scheduled = true;
+            continue;
+        }
         const bool keywords = key == "Keywords" || key.compare(0, 9, "Keywords[") == 0;
         if (!keywords) value = decode_value(value);
         if (section) {
@@ -866,6 +873,7 @@ static XdgApp parse_entry(const std::string &filepath, EntryMode mode, const std
     if (startup) {
         if (!application) startup->reason = "Not an Application";
         else if (!desktop_visible) startup->reason = "Excluded by OnlyShowIn / NotShowIn";
+        else if (startup->invalid_schedule) startup->reason = "Invalid startup schedule";
         else if (app.name.empty()) startup->reason = "Missing Name";
         else if (!app.try_exec.empty() && !executable(app.try_exec)) startup->reason = "TryExec unavailable";
         else if (!valid_command(arguments(app), app.path)) startup->reason = "Invalid or unavailable Exec";
@@ -1239,6 +1247,8 @@ std::vector<XdgRegistry::AutostartEntry> XdgRegistry::autostart_entries(int &err
         const auto &effective = entry.user ? own : system;
         entry.skip_reason = entry.app.hidden ? "Disabled (Hidden)" : effective.reason;
         bool managed = entry.user && own.data == startup_mask;
+        entry.default_schedule = system.schedule;
+        entry.schedule = managed ? system.schedule : effective.schedule;
         entry.editable = !local.empty() && (!entry.user || own.writable) &&
                          (managed ? entry.default_enabled : effective.reason.empty());
         if (!managed && entry.user && entry.app.hidden && entry.app.exec.empty() && own.writable &&
@@ -1248,6 +1258,7 @@ std::vector<XdgRegistry::AutostartEntry> XdgRegistry::autostart_entries(int &err
             preview.path = own.path;
             preview.data = startup_hidden(own, false, version.inherited_keys);
             auto enabled = startup_app(preview, id);
+            entry.schedule = preview.schedule;
             entry.editable = preview.reason.empty() && !enabled.hidden;
         }
         if (system.path.empty()) entry.default_enabled = true;
@@ -1969,14 +1980,37 @@ static bool startup_matches(const XdgRegistry::AutostartVersion &base, int dir) 
     return same_startup_file(system, base.system);
 }
 
-int XdgRegistry::update_autostart(const AutostartEntry &entry, bool enable, const BeforeAutostart &before) {
-    if (!entry.version || !entry.editable || !before) return EINVAL;
-    if (entry.active() == enable) return 0;
+int XdgRegistry::update_autostart(const AutostartEntry &entry, StartupPreference preference, const BeforeAutostart &before) {
+    if (!entry.version || !entry.editable || !before || !preference.schedule.valid()) return EINVAL;
+    if (entry.preference() == preference) return 0;
+    bool enable = preference.enabled;
     auto base = entry.version;
     const auto &local = base->local;
-    bool remove = enable && local.data == startup_mask;
-    auto data = !entry.user && !enable ? startup_mask :
-                startup_hidden(entry.user ? local : base->system, !enable, base->inherited_keys);
+    bool managed = local.data == startup_mask;
+    bool defaults = preference.schedule == entry.default_schedule;
+    bool remove = enable && managed && defaults;
+    const auto &source = entry.user && !managed ? local : base->system;
+    auto data = !entry.user && !enable && defaults ? startup_mask :
+                startup_hidden(source, !enable, base->inherited_keys);
+    if (!(preference.schedule == entry.schedule)) {
+        // Work on the completed entry: Hidden and inherited keys may have
+        // shifted offsets. Never rewrite action groups or unrelated keys.
+        auto line = "X-Szpont-Startup=" + preference.schedule.encode();
+        size_t pos = source.section;
+        while (pos < data.size()) {
+            auto end = data.find('\n', pos);
+            auto text = trim(data.substr(pos, end - pos));
+            if (!text.empty() && text.front() == '[') break;
+            if (trim(text.substr(0, text.find('='))) == "X-Szpont-Startup") {
+                data.replace(pos, end - pos, line);
+                line.clear();
+                break;
+            }
+            if (end == std::string::npos) break;
+            pos = end + 1;
+        }
+        if (!line.empty()) data.insert(source.section, line + '\n');
+    }
     if (data.size() > 4 * 1024 * 1024) return EFBIG;
     DirectoryLock dir{base->parent.filesystem
         ? open(base->directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)

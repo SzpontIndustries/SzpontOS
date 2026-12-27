@@ -709,6 +709,7 @@ public:
             // A withdrawn frame or a missed RandR notification must also abort the trial.
             if (trial_owner_ || recovery_.pending || settling_ || ++display_ticks_ >= 5) display_changed();
             if (scan_ && scan_->done) complete_scan();
+            if (pending_startup_ && pending_startup_->startup_changed()) invalidate_catalog();
             if (!scan_ && !scan_timer_) {
                 for (const auto &path : missing_roots_) {
                     struct stat st{};
@@ -963,9 +964,10 @@ private:
         startup_timer_ = 0;
         if (!pending_startup_ || logout_ != Logout::Idle || refresh_pending_) return stop_startup();
         auto &job = *pending_startup_;
-        if (job.startup_changed()) return retry_startup(EAGAIN);
+        if (job.startup_changed()) return invalidate_catalog();
         while (startup_index_ < job.autostart.size()) {
-            const auto &entry = job.autostart[startup_index_++];
+            const auto &entry = job.autostart[startup_index_];
+            ++startup_index_;
             const auto &app = entry.app;
             if (started_ids_.count(app.id) || skipped_ids_.count(app.id)) continue;
             if (attempted_ids_.count(app.id)) continue;
@@ -975,15 +977,26 @@ private:
             }
             if (!requested_ids_.empty() && !requested_ids_.count(app.id) &&
                 !(discover_pending_ && requested_ids_.count("") && !startup_failures_.count(app.id))) continue;
-            attempted_ids_.insert(app.id);
             if (!entry.active()) {
+                attempted_ids_.insert(app.id);
                 bool missing = entry.skip_reason == "TryExec unavailable" ||
                                (entry.skip_reason == "Invalid or unavailable Exec" && !app.exec.empty());
                 startup_failures_[app.id] = {missing ? StartupFailure::Missing : StartupFailure::Invalid, app.name};
                 continue;
             }
+            // Delays are minimum offsets, not cumulative sleeps. Keep the
+            // original epoch across directory rescans and F8 retries.
+            auto due = startup_epoch_ + std::chrono::seconds(entry.schedule.delay);
+            auto now = std::chrono::steady_clock::now();
+            if (now < due) {
+                --startup_index_;
+                auto wait = std::chrono::ceil<std::chrono::milliseconds>(due - now);
+                startup_timer_ = app_.set_timeout(int(wait.count()), [this] { next_startup(); });
+                return;
+            }
+            attempted_ids_.insert(app.id);
             launch(app, false);
-            startup_timer_ = app_.set_timeout(10, [this] { next_startup(); });
+            startup_timer_ = app_.set_timeout(1, [this] { next_startup(); });
             return;
         }
         retry_startup(job.startup_error);
@@ -1051,8 +1064,15 @@ private:
             early_shortcuts_.clear();
         }
         if (job->include_autostart) {
+            if (startup_epoch_ == std::chrono::steady_clock::time_point{})
+                startup_epoch_ = std::chrono::steady_clock::now();
+            std::set<std::string> xdg_ids;
+            for (const auto &entry : job->autostart) xdg_ids.insert(entry.app.id);
             std::vector<XdgRegistry::AutostartEntry> commands;
-            for (const auto &command : config_.autostart) commands.emplace_back().app = resolve_command(command);
+            for (const auto &command : config_.autostart) {
+                auto app = resolve_command(command);
+                if (!xdg_ids.count(app.id)) commands.emplace_back().app = std::move(app);
+            }
             job->autostart.insert(job->autostart.begin(), std::make_move_iterator(commands.begin()),
                                  std::make_move_iterator(commands.end()));
             if (!job->startup_error) {
@@ -1063,6 +1083,11 @@ private:
                     else ++it;
                 }
             }
+            // Retain config order and catalog collation for ties.
+            std::stable_sort(job->autostart.begin(), job->autostart.end(), [](const auto &a, const auto &b) {
+                if (a.schedule.order != b.schedule.order) return a.schedule.order < b.schedule.order;
+                return a.schedule.delay < b.schedule.delay;
+            });
             pending_startup_ = std::move(job);
             startup_index_ = 0;
             next_startup();
@@ -2455,7 +2480,7 @@ private:
     size_t startup_index_{};
     TimerId startup_timer_{};
     unsigned startup_retries_{};
-    std::chrono::steady_clock::time_point startup_retry_{};
+    std::chrono::steady_clock::time_point startup_retry_{}, startup_epoch_{};
     std::shared_ptr<CatalogScan> scan_;
     AppCatalog apps_{std::make_shared<const std::vector<XdgApp>>()};
     WindowManager wm_;

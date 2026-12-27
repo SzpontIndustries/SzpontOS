@@ -54,6 +54,8 @@
 using namespace SzpontUI;
 using namespace SzpontTerminal;
 using SzpontDesktop::XdgRegistry;
+using SzpontDesktop::StartupPreference;
+using SzpontDesktop::StartupSchedule;
 using SzpontDesktop::TerminalChoice;
 using SzpontSession::FileSnapshot;
 using SzpontSession::SettingsJournal;
@@ -3049,6 +3051,8 @@ private:
             displayed_mime_.clear();
             startup_valid_ = false;
             startup_switch_->set_enabled(false);
+            startup_order_->set_enabled(false);
+            startup_delay_->set_enabled(false);
         }
         if (view == CatalogView::Apps && displayed_mime_ != mime) {
             invalidate_catalog();
@@ -3171,11 +3175,16 @@ private:
         auto card = std::make_shared<SectionCard>("At next sign-in",
             "Reset restores the selected default. Reload discards all startup edits.");
         startup_list_->on_selected.connect([this](int) { show_startup(); });
-        startup_switch_->on_toggled.connect([this](bool enabled) { draft_startup(enabled); });
+        startup_card_ = card;
+        startup_switch_->on_toggled.connect([this](bool) { edit_startup(); });
+        startup_order_->on_value_changed.connect([this](float) { edit_startup(); });
+        startup_delay_->on_value_changed.connect([this](float) { edit_startup(); });
         card->add_full_widget(startup_list_, 214);
         card->add_full_widget(startup_source_, 26);
         card->add_full_widget(startup_state_, 26);
         card->add_row("Start at login", "Apply saves changes for this account", startup_switch_);
+        card->add_row("Startup order", "", startup_order_);
+        card->add_row("Minimum delay", "", startup_delay_);
         add_catalog_refresh(card);
         page->add_card(card);
         pages_.push_back(page);
@@ -3186,9 +3195,29 @@ private:
         return i >= 0 && size_t(i) < startup_entries_.size() ? &startup_entries_[i] : nullptr;
     }
 
+    static std::string startup_label(StartupPreference value) {
+        return tr(value.enabled ? "On" : "Off") + " · #" + std::to_string(value.schedule.order) +
+               " · " + std::to_string(value.schedule.delay) + " s";
+    }
+
+    StartupPreference startup_value(const XdgRegistry::AutostartEntry &entry) const {
+        auto it = startup_drafts_.find(entry.app.id);
+        return it == startup_drafts_.end() ? entry.preference() : it->second;
+    }
+
     void show_startup() {
         auto entry = selected_startup();
-        startup_switch_->set_enabled(startup_valid_ && entry && entry->editable);
+        bool editable = startup_valid_ && entry && entry->editable;
+        startup_switch_->set_enabled(editable);
+        startup_order_->set_enabled(editable);
+        startup_delay_->set_enabled(editable);
+        auto value = entry ? startup_value(*entry) : StartupPreference{};
+        syncing_startup_ = true;
+        startup_order_->set_value(value.schedule.order);
+        startup_delay_->set_value(value.schedule.delay);
+        syncing_startup_ = false;
+        startup_card_->set_detail(startup_order_.get(), std::to_string(value.schedule.order) + tr(" · Lower numbers run first"));
+        startup_card_->set_detail(startup_delay_.get(), std::to_string(value.schedule.delay) + tr(" s · From start of login queue"));
         startup_source_->set_font(current_theme().caption_font());
         startup_source_->set_color(current_theme().text_secondary());
         startup_state_->set_color(current_theme().text_primary());
@@ -3198,8 +3227,7 @@ private:
             startup_switch_->set_checked(false, false);
             return;
         }
-        bool pending = startup_drafts_.count(entry->app.id);
-        startup_switch_->set_checked(entry->active() != pending, false);
+        startup_switch_->set_checked(value.enabled, false);
         startup_source_->set_text(entry->app.desktop_file);
         std::string state = entry->active() ? tr("Active") : tr(entry->skip_reason);
         if (!entry->editable) state += tr(" (read only)");
@@ -3219,7 +3247,10 @@ private:
             std::string detail = entry.user ? tr("User") : "System";
             if (!entry.system.desktop_file.empty()) detail += tr(" override");
             detail += "  •  " + (entry.active() ? tr("Active") : tr(entry.skip_reason));
-            if (startup_drafts_.count(entry.app.id)) detail += entry.active() ? tr(" → Disable") : tr(" → Enable");
+            auto value = startup_value(entry);
+            if (entry.active() != value.enabled) detail += entry.active() ? tr(" → Disable") : tr(" → Enable");
+            detail = (entry.preference() != value ? "* #" : "#") + std::to_string(value.schedule.order) +
+                     " · " + std::to_string(value.schedule.delay) + " s · " + detail;
             rows.push_back({app.name.empty() ? entry.app.id : app.name, detail + "  •  " + entry.app.id, app.icon});
         }
         startup_list_->set_entries(std::move(rows), true);
@@ -3227,12 +3258,19 @@ private:
         show_startup();
     }
 
-    void draft_startup(bool enabled) {
+    void edit_startup() {
+        if (syncing_startup_) return;
+        draft_startup({startup_switch_->is_checked(), {int(startup_order_->value() + .5f), int(startup_delay_->value() + .5f)}});
+    }
+
+    void draft_startup(StartupPreference value) {
         auto entry = selected_startup();
-        if (!startup_valid_ || !entry || !entry->editable || saving_ || pending_mode_) { show_startup(); return; }
+        if (!startup_valid_ || !entry || !entry->editable || saving_ || pending_mode_ || !value.schedule.valid()) { show_startup(); return; }
+        if (value == startup_value(*entry)) return;
         imported_startup_.erase(entry->app.id);
-        if (enabled == entry->active()) startup_drafts_.erase(entry->app.id);
-        else startup_drafts_[entry->app.id] = enabled;
+        startup_choices_.erase(entry->app.id);
+        if (value == entry->preference()) startup_drafts_.erase(entry->app.id);
+        else startup_drafts_[entry->app.id] = value;
         if (catalog_discard_) invalidate_catalog();
         show_startup_list();
         mark_dirty(false);
@@ -4423,13 +4461,13 @@ private:
         for (auto &row : startup_rows_) {
             auto pending = startup_drafts_.find(row.id);
             auto title = row.id;
-            auto from = row.base ? state(row.base->active()) : tr("(missing)");
+            auto from = row.base ? startup_label(row.base->preference()) : tr("(missing)");
             auto to = row.intent == Intent::Default ? tr("Default") : state(row.intent == Intent::Enable);
-            if (row.intent == Intent::Default && row.base) to += " (" + state(row.enabled()) + ")";
+            if (row.base) to = (row.intent == Intent::Default ? tr("Default") + " · " : "") + startup_label(row.preference());
             if (pending != startup_drafts_.end()) {
-                bool agrees = !row.conflict && row.base && pending->second == row.enabled();
+                bool agrees = !row.conflict && row.base && pending->second == row.preference();
                 title = tr(agrees ? "Pending: " : "Conflict: ") + title;
-                if (!agrees) from = tr("Pending: ") + state(pending->second);
+                if (!agrees) from = tr("Pending: ") + startup_label(pending->second);
                 row.selected = false;
             } else if (row.conflict) title = tr("Conflict: ") + title;
             else if (!row.base || !row.base->editable) title = tr("Unavailable") + " • " + title;
@@ -5004,7 +5042,7 @@ private:
                                    [&](const auto &entry) { return entry.app.id == row.id; });
             if (it == startup_entries_.end()) startup_entries_.push_back(*row.base);
             else *it = *row.base;
-            startup_drafts_[row.id] = row.enabled();
+            startup_drafts_[row.id] = row.preference();
             imported_startup_[row.id] = row.guard;
             row.selected = false;
         }
@@ -5617,7 +5655,7 @@ private:
             return;
         }
         if (active_tab_ == startup_tab_) {
-            if (auto entry = selected_startup()) draft_startup(entry->default_enabled);
+            if (auto entry = selected_startup()) draft_startup({entry->default_enabled, entry->default_schedule});
             return;
         }
         if (active_tab_ == terminal_tab_) {
@@ -5756,6 +5794,16 @@ private:
         return it != interrupted_.end() && it->first.rfind(prefix, 0) == 0;
     }
 
+    static std::string encode_startup(StartupPreference value) {
+        return std::to_string(value.enabled) + ':' + value.schedule.encode();
+    }
+
+    static std::optional<StartupPreference> decode_startup(std::string_view text, StartupSchedule fallback = {}) {
+        if (text.empty() || (text[0] != '0' && text[0] != '1')) return {};
+        if (text.size() > 1 && (text[1] != ':' || !fallback.parse(text.substr(2)))) return {};
+        return StartupPreference{text[0] == '1', fallback};
+    }
+
     static std::string startup_context(const XdgRegistry::AutostartEntry &entry) {
         // Detect a replacement command behind an unchanged on/off switch.
         const auto &app = startup_program(entry);
@@ -5811,9 +5859,9 @@ private:
             edits["mime:" + mime] = {association_base(app_base_.at(mime)), id.empty() ? id : id + ".desktop",
                                      association_context(repairs_, inherited_base_, mime)};
         if (emulator_draft_) edits["emulator"] = {emulator_value(), *emulator_draft_, emulator_context()};
-        for (const auto &[id, enabled] : startup_drafts_)
+        for (const auto &[id, value] : startup_drafts_)
             if (auto entry = find_startup(startup_entries_, id))
-                edits["start:" + id] = {std::to_string(entry->active()), std::to_string(enabled), startup_context(*entry)};
+                edits["start:" + id] = {encode_startup(entry->preference()), encode_startup(value), startup_context(*entry)};
         if (editor_draft_) edits["editor"] = {editor_draft_->base.values, editor_draft_->desired, {}};
         if (viewer_draft_) edits["viewer"] = {ViewerTransfer::bytes(viewer_draft_->base.values),
                                              ViewerTransfer::bytes(viewer_draft_->desired), {}};
@@ -5953,6 +6001,8 @@ private:
                 add_difference(card, label, viewer_label(viewer_base_.values), viewer_label(*interrupted_viewer_));
             else if (section == Editor)
                 add_difference(card, label, editor_label(current), editor_label(edit.value));
+            else if (section == Startup && edit.value.size() > 1)
+                add_difference(card, label, startup_label(*decode_startup(current)), startup_label(*decode_startup(edit.value)));
             else if (section == Startup || key == "copy")
                 add_difference(card, label, tr(current == "1" ? "On" : "Off"), tr(edit.value == "1" ? "On" : "Off"));
             else {
@@ -6001,9 +6051,9 @@ private:
         for (const auto &entry : startup_entries_) {
             auto key = "start:" + entry.app.id;
             auto it = interrupted_.find(key);
-            if (!entry.editable || it == interrupted_.end() || (it->second.value != "0" && it->second.value != "1")) continue;
+            if (!entry.editable || it == interrupted_.end() || !decode_startup(it->second.value)) continue;
             offer(key, Startup, entry.app.id + " · " + startup_program(entry).exec,
-                  std::to_string(entry.active()), startup_context(entry));
+                  it->second.value.size() == 1 ? std::to_string(entry.active()) : encode_startup(entry.preference()), startup_context(entry));
         }
         if (has_prefix("@") && PlacementStore::read_rules(interrupted_rules_)) {
             auto valid = [](const std::string &s) { return s.size() == 1 && s[0] >= '0' && s[0] <= '0' + int(Rules::count); };
@@ -6119,7 +6169,11 @@ private:
         if (selected.count("emulator")) emulator_draft_ = selected.at("emulator");
         for (const auto &[key, value] : selected) {
             if (key.rfind("mime:", 0) == 0) stage_app(key.substr(5), value.empty() ? value : value.substr(0, value.size() - 8));
-            if (key.rfind("start:", 0) == 0) startup_drafts_[key.substr(6)] = value == "1";
+            if (key.rfind("start:", 0) == 0) {
+                auto id = key.substr(6);
+                if (auto entry = find_startup(startup_entries_, id))
+                    if (auto pref = decode_startup(value, entry->schedule)) startup_drafts_[id] = *pref;
+            }
             if (key.front() == '@') rule_edit_.set(interrupted_rules_, key.substr(1), value[0] - '0');
         }
         if (selected.count("editor")) editor_draft_ = EditorImport{interrupted_editor_, selected.at("editor"), {}};
@@ -6201,9 +6255,9 @@ private:
             }
             add(Screen, tr("Resolution"), current, next);
         }
-        for (auto &[id, enabled] : startup_drafts_) {
+        for (auto &[id, value] : startup_drafts_) {
             auto base = find_startup(startup_entries_, id);
-            add(Startup, id, base ? tr(base->active() ? "On" : "Off") : tr("(missing)"), tr(enabled ? "On" : "Off"));
+            add(Startup, id, base ? startup_label(base->preference()) : tr("(missing)"), startup_label(value));
         }
         for (auto &[mime, id] : app_drafts_) {
             if (auto it = repairs_.find(mime); it != repairs_.end()) {
@@ -6411,7 +6465,7 @@ private:
     using StartupEntry = XdgRegistry::AutostartEntry;
     struct StartupConflict {
         std::string id;
-        bool local;
+        StartupPreference local;
         std::optional<StartupEntry> external;
         bool keep{};
     };
@@ -6430,7 +6484,8 @@ private:
     }
 
     static bool same_startup(const StartupEntry &a, const StartupEntry &b, bool translated = false) {
-        return a.user == b.user && a.editable == b.editable && a.default_enabled == b.default_enabled &&
+        return a.preference() == b.preference() && a.default_schedule == b.default_schedule &&
+               a.user == b.user && a.editable == b.editable && a.default_enabled == b.default_enabled &&
                a.skip_reason == b.skip_reason && a.app.desktop_file == b.app.desktop_file &&
                a.system.desktop_file == b.system.desktop_file && a.system.hidden == b.system.hidden &&
                same_program(a.app, b.app, translated) && same_program(a.system, b.system, translated);
@@ -6516,7 +6571,7 @@ private:
             TerminalChoice emulator_base;
             std::optional<std::string> emulator;
             std::vector<XdgRegistry::AutostartEntry> startup;
-            std::map<std::string, bool> startup_drafts;
+            std::map<std::string, StartupPreference> startup_drafts;
             StartupChoices startup_choices;
             std::string dirs_path, selector_base;
             std::vector<ImportField> imports;
@@ -6728,7 +6783,7 @@ private:
                 if (!base || !current || !current->editable) return conflict_startup(id);
                 // Two windows may already agree. Adding/removing a mask changes
                 // the source path, so compare the program that would actually run.
-                if (current->active() == local) {
+                if (current->preference() == local) {
                     if (!same_program(startup_program(*base), startup_program(*current), translated))
                         return conflict_startup(id);
                     continue;
@@ -7633,7 +7688,6 @@ private:
             startup_choices_[conflict.id] = {conflict.id, conflict.local, conflict.external, keep};
             continue_apply(close_after);
         };
-        auto state = [](bool active) { return active ? tr("On") : tr("Off"); };
         std::string definition = tr("Startup entry removed");
         std::string external = tr("(missing)");
         if (current) {
@@ -7641,12 +7695,12 @@ private:
             definition = app.exec.empty() ? current->app.desktop_file : app.exec;
             if (app.terminal) definition = tr("Terminal") + ": " + definition;
             if (!app.path.empty()) definition += "  •  " + app.path;
-            external = current->editable ? state(current->active()) :
+            external = current->editable ? startup_label(current->preference()) :
                 current->active() ? tr("On") + tr(" (read only)") : tr("Unavailable");
         }
         auto title = tr("Conflict: ") + conflict.id;
         if (current && !startup_program(*current).name.empty()) title += "  •  " + startup_program(*current).name;
-        auto message = definition + "\n" + tr("Local: ") + state(conflict.local) + tr("  •  Current: ") + external;
+        auto message = definition + "\n" + tr("Local: ") + startup_label(conflict.local) + tr("  •  Current: ") + external;
         auto accept = [decide] { decide(false); };
         if (!current || !current->editable)
             mode_dialog_->present(title, message, tr("Use external"), accept);
@@ -8388,7 +8442,11 @@ private:
     int apps_tab_{-1};
     int startup_tab_{-1};
     std::vector<XdgRegistry::AutostartEntry> startup_entries_;
-    std::map<std::string, bool> startup_drafts_;
+    std::map<std::string, StartupPreference> startup_drafts_;
+    bool syncing_startup_{};
+    std::shared_ptr<SectionCard> startup_card_;
+    std::shared_ptr<Slider> startup_order_{std::make_shared<Slider>(0, StartupSchedule::max_order, 50)};
+    std::shared_ptr<Slider> startup_delay_{std::make_shared<Slider>(0, StartupSchedule::max_delay, 0)};
     std::shared_ptr<ListBox> startup_list_{std::make_shared<ListBox>()};
     std::shared_ptr<Switch> startup_switch_{std::make_shared<Switch>("", false)};
     std::shared_ptr<Label> startup_source_{std::make_shared<Label>()}, startup_state_{std::make_shared<Label>()};

@@ -7,23 +7,32 @@
 namespace SettingsTransfer::Startup {
 using Entry = SzpontDesktop::XdgRegistry::AutostartEntry;
 enum class Intent { Default, Enable, Disable };
-using Choices = std::map<std::string, Intent>;
-inline constexpr std::string_view header = "SzpontStartup/1\n";
+struct Choice {
+    Intent intent;
+    std::optional<SzpontDesktop::StartupSchedule> schedule;
+};
+using Choices = std::map<std::string, Choice>;
+inline constexpr std::string_view header = "SzpontStartup/2\n", legacy = "SzpontStartup/1\n";
 inline constexpr size_t limit = 256 * 1024;
 inline constexpr size_t max_entries = 1024;
 
 inline std::string encode(const Choices &choices) {
     if (choices.empty() || choices.size() > max_entries) return {};
     std::string data(header);
-    for (const auto &[id, intent] : choices) {
+    for (const auto &[id, choice] : choices) {
         if (!Mime::portable_id(id)) return {};
         data += id;
-        switch (intent) {
-        case Intent::Default: data += "=default\n"; break;
-        case Intent::Enable: data += "=enable\n"; break;
-        case Intent::Disable: data += "=disable\n"; break;
+        switch (choice.intent) {
+        case Intent::Default: data += "=default"; break;
+        case Intent::Enable: data += "=enable"; break;
+        case Intent::Disable: data += "=disable"; break;
         default: return {};
         }
+        if (choice.schedule) {
+            if (!choice.schedule->valid()) return {};
+            data += ':' + choice.schedule->encode();
+        }
+        data += '\n';
         if (data.size() > limit) return {};
     }
     data += std::to_string(settings_hash(data.data(), data.size())) + '\n';
@@ -32,7 +41,8 @@ inline std::string encode(const Choices &choices) {
 
 inline bool consume(std::string_view &tail, Choices &choices) {
     choices.clear();
-    if (tail.substr(0, header.size()) != header) return true;
+    bool old = tail.substr(0, legacy.size()) == legacy;
+    if (!old && tail.substr(0, header.size()) != header) return true;
     auto data = tail.substr(0, limit);
     size_t pos = header.size();
     for (;;) {
@@ -46,13 +56,19 @@ inline bool consume(std::string_view &tail, Choices &choices) {
             return true;
         }
         auto id = line.substr(0, eq), action = line.substr(eq + 1);
+        std::optional<SzpontDesktop::StartupSchedule> schedule;
+        auto sep = action.find(':');
+        if (sep != action.npos) {
+            if (old || !schedule.emplace().parse(action.substr(sep + 1))) return false;
+            action = action.substr(0, sep);
+        }
         Intent intent;
         if (action == "default") intent = Intent::Default;
         else if (action == "enable") intent = Intent::Enable;
         else if (action == "disable") intent = Intent::Disable;
         else return false;
         if (choices.size() >= max_entries || !Mime::portable_id(id) ||
-            !choices.emplace(std::string(id), intent).second) return false;
+            !choices.emplace(std::string(id), Choice{intent, schedule}).second) return false;
         pos = end + 1;
     }
 }
@@ -65,8 +81,8 @@ inline bool capture(Choices &choices) {
         if (!entry.editable || !Mime::portable_id(entry.app.id)) continue;
         // A system entry follows the destination's default, even if that
         // default is different. A user entry expresses an explicit choice.
-        choices.emplace(entry.app.id, !entry.user ? Intent::Default :
-                        entry.active() ? Intent::Enable : Intent::Disable);
+        choices.emplace(entry.app.id, Choice{!entry.user ? Intent::Default :
+                        entry.active() ? Intent::Enable : Intent::Disable, entry.schedule});
     }
     return true;
 }
@@ -83,20 +99,22 @@ struct Guard {
 struct Row {
     std::string id;
     Intent intent;
+    std::optional<SzpontDesktop::StartupSchedule> schedule;
     std::optional<Entry> base;
     Guard guard;
     bool selected{}, conflict{};
 
     bool enabled() const { return intent == Intent::Default ? base->default_enabled : intent == Intent::Enable; }
-    bool selectable() const { return base && base->editable && !conflict && enabled() != base->active(); }
+    SzpontDesktop::StartupPreference preference() const { return {enabled(), schedule.value_or(base->schedule)}; }
+    bool selectable() const { return base && base->editable && !conflict && preference() != base->preference(); }
 };
 
 inline std::vector<Row> compare(const Choices &choices, const SettingsCatalog::Startup &entries,
                                 const SzpontSession::FileSnapshot &source) {
     std::vector<Row> rows;
     rows.reserve(choices.size());
-    for (const auto &[id, intent] : choices) {
-        Row row{id, intent, {}, {}};
+    for (const auto &[id, choice] : choices) {
+        Row row{id, choice.intent, choice.schedule, {}, {}};
         for (const auto &entry : entries) if (entry.app.id == id) {
             row.base = entry; // retain the registry's opaque local and system CAS tokens
             row.guard.source.path = source.path;

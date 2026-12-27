@@ -1,5 +1,6 @@
 #pragma once
 #include "DocumentLaunch.hpp"
+#include "StartupSchedule.hpp"
 
 #include <functional>
 #include <cstdio>
@@ -195,6 +196,8 @@ public:
         XdgApp app, system; // effective entry and first masked system entry, if any
         std::string skip_reason;
         bool user{}, editable{}, default_enabled{};
+        StartupSchedule schedule, default_schedule;
+        StartupPreference preference() const { return {active(), schedule}; }
         bool active() const { return skip_reason.empty(); }
     private:
         friend class XdgRegistry;
@@ -209,7 +212,10 @@ public:
         file_version_t parent, previous, staged; // absent staged = move mask to sibling
     };
     using BeforeAutostart = std::function<int(const AutostartChange &, const std::string *replacement)>;
-    static int update_autostart(const AutostartEntry &entry, bool enable, const BeforeAutostart &before);
+    static int update_autostart(const AutostartEntry &entry, StartupPreference preference, const BeforeAutostart &before);
+    static int update_autostart(const AutostartEntry &entry, bool enable, const BeforeAutostart &before) {
+        return update_autostart(entry, {enable, entry.schedule}, before);
+    }
     static std::vector<XdgApp> scan_autostart();
     static std::vector<XdgApp> scan_autostart(int &error, const DirectoryObserver &observe = {});
     static XdgApp default_application(const std::string &mime_type, int *read_error = nullptr);
