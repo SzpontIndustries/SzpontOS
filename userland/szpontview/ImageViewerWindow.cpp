@@ -1147,6 +1147,8 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     });
     recovery_button_ = controls_.back();
     button("Wallpaper…", [this] { choose_wallpaper(); });
+    button("Copy PNG", [this] { copy_image(); });
+    button("Copy files…", [this] { choose_file_copy(); });
     button("Open with…", [this] { choose_transfer(false); });
     button("Show in folder", [this] { choose_transfer(true); });
     compare_button_ = controls_.size();
@@ -3496,17 +3498,11 @@ int ImageViewerWindow::ListExport::inspect(const std::atomic<uint64_t> &generati
     return 0;
 }
 
-void ImageViewerWindow::choose_list_export(Base base) try {
-    stop_slides();
-    if (refresh_blocked() || !worker_available()) return;
-    if (!current_ || current_->detached()) return (void)fail("Export NUL", "Open a disk image first");
-    auto job = std::make_shared<ListExport>();
-    job->base = std::move(base);
-    job->ticket = worker_ticket();
+size_t ImageViewerWindow::collect_originals(Files &files) {
     auto active = image_cursor();
     if (current_->collection) {
-        job->files = *current_->collection;
-        job->files[active].pinned = displayed_;
+        files = *current_->collection;
+        files[active].pinned = displayed_;
     } else {
         // Keep a missing displayed file visible for review even after a folder rescan.
         for (size_t i = 0; i < image_count(); ++i) {
@@ -3515,12 +3511,151 @@ void ImageViewerWindow::choose_list_export(Base base) try {
             size_t tile = i - first_tile_;
             if (tile < strip_.size() && strip_[tile].path == entry.path && strip_[tile].surface.pixman_image())
                 entry.pinned = strip_[tile].version;
-            job->files.push_back(std::move(entry));
+            files.push_back(std::move(entry));
         }
-        if (active == job->files.size() || job->files[active].path != current_file_)
-            job->files.insert(job->files.begin() + active, Entry{});
-        job->files[active] = {{current_file_, displayed_.token(), current_->source_parent}, displayed_};
+        if (active == files.size() || files[active].path != current_file_)
+            files.insert(files.begin() + active, Entry{});
+        files[active] = {{current_file_, displayed_.token(), current_->source_parent}, displayed_};
     }
+    return active;
+}
+
+void ImageViewerWindow::choose_file_copy() try {
+    stop_slides();
+    if (refresh_blocked() || !worker_available()) return;
+    if (!current_) return (void)fail("Copy files", "Open an image first");
+    auto options = std::make_shared<TransferWindow>("Copy files · Ctrl+Shift+C", "Copy originals",
+                                                    std::vector<ListEntry>{}, -1, true);
+    auto ui = options.get();
+    auto job = std::make_shared<ListExport>();
+    job->ticket = worker_ticket();
+    auto ready = [this, job, edit = edit_generation_] {
+        return session_current(job->ticket) && edit == edit_generation_ && current_ && !closing_ &&
+               !loading_ && !pasting_ && !exporting_ && !transforming() && !cropping_ && !comparison_ &&
+               !confirm_->is_visible() && !(picker_ && picker_->is_visible());
+    };
+    ui->secondary->set_text("Copy current PNG with edits");
+    ui->secondary->set_enabled(true);
+    ui->secondary->on_click.connect([this, ui, ready] {
+        if (!ready()) return ui->hint->set_text("Image changed or busy. Reopen Copy files.");
+        ui->close();
+        copy_image();
+    });
+    ui->on_close.connect([job] { job->cancel(); });
+    if (current_->detached()) {
+        ui->hint->set_text("No original file. Copy the rendered PNG or save a PNG copy first.");
+        ui->list->set_entries({{current_->clipboard_owner ? "[No file] Clipboard image" : "[No file] Recovered image", {}, {}}});
+        transfer_window_ = options;
+        return options->show();
+    }
+
+    auto active = collect_originals(job->files);
+    auto select = [this, job, ui, ready, weak = std::weak_ptr<TransferWindow>(options)] {
+        if (!ready()) return ui->hint->set_text("Image changed or busy. Reopen Copy files.");
+        auto selected = ui->list->selected_indices();
+        if (selected.empty()) return ui->hint->set_text("Select at least one original file.");
+        for (auto i : selected) {
+            if (size_t(i) >= job->files.size() || job->states[i] != Entry::Valid || !job->files[i].version.filesystem)
+                return ui->hint->set_text("Deselect missing, changed or unversioned files first.");
+        }
+        struct Result {
+            X11Backend::FileFormats formats;
+            std::string problem;
+        };
+        auto result = std::make_shared<Result>();
+        static unsigned long sequence{};
+        const auto transaction = (static_cast<unsigned long>(getpid()) << 32) | ++sequence;
+        dispatch([job, selected, result, transaction, engine = worker_.get()] {
+            X11Backend::FileOffer offer;
+            offer.transaction = transaction;
+            offer.cut = false;
+            std::set<std::tuple<unsigned long, unsigned long, unsigned long>> objects;
+            // ListBox supplies sorted indices, independent of Ctrl-click order.
+            for (auto i : selected) {
+                if (job->phase == ListExport::Cancelled || engine->generation != job->ticket) return ECANCELED;
+                const auto &entry = job->files[i];
+                const auto &v = entry.version;
+                if (!objects.emplace(v.filesystem, v.inode, v.generation).second) {
+                    result->problem = "Duplicate original — select only one: " + entry.path;
+                    return EEXIST;
+                }
+                offer.files.push_back({entry.path, v});
+            }
+            result->formats = X11Backend::encode_files(offer);
+            if (result->formats.empty()) {
+                result->problem = "Unsupported path or clipboard limit exceeded. Select fewer files.";
+                return EINVAL;
+            }
+            // Recheck the pinned versions after encoding, just before publishing.
+            for (auto i : selected) {
+                if (job->phase == ListExport::Cancelled || engine->generation != job->ticket) return ECANCELED;
+                const auto &entry = job->files[i];
+                Snapshot named;
+                auto state = entry.audit(named);
+                if (state != Entry::Valid) {
+                    result->problem = (state == Entry::Missing ? "Missing: " : "Changed: ") + entry.path;
+                    return EAGAIN;
+                }
+            }
+            return 0;
+        }, [this, weak, ready, result, count = selected.size()](int error) {
+            auto window = weak.lock();
+            if (!window || !window->is_visible()) return;
+            window->list->set_enabled(true);
+            window->action->set_enabled(true);
+            window->secondary->set_enabled(true);
+            if (!ready()) return window->hint->set_text("Image changed or busy. Reopen Copy files.");
+            if (error) return window->hint->set_text(result->problem.empty() ? strerror(error) : result->problem);
+            auto message = "Copied originals: " + std::to_string(count) + " · Paste in Szponter";
+            if (!X11Backend::instance().copy_data(backend_handle(), result->formats, [this, message] {
+                    if (notice_ != message || closing_) return;
+                    notice_ = "Clipboard changed · originals no longer offered";
+                    update();
+                })) return window->hint->set_text("Cannot take ownership of the X11 clipboard.");
+            window->close();
+            status_.clear();
+            notice_ = std::move(message);
+            update();
+        });
+        ui->list->set_enabled(false);
+        ui->action->set_enabled(false);
+        ui->secondary->set_enabled(false);
+        ui->hint->set_text("Checking selected originals…");
+    };
+    ui->action->on_click.connect([ui, select] {
+        try { select(); }
+        catch (const std::bad_alloc &) { ui->hint->set_text("Not enough memory to copy files."); }
+    });
+    dispatch([job, engine = worker_.get()] { return job->inspect(engine->generation); },
+        [job, options, active](int error) {
+            if (!options->is_visible()) return;
+            if (error) return options->hint->set_text(strerror(error));
+            std::vector<ListEntry> rows;
+            for (size_t i = 0; i < job->files.size(); ++i) {
+                const auto &entry = job->files[i];
+                std::string tag = job->states[i] == Entry::Missing ? "[Missing] " :
+                                  job->states[i] == Entry::Changed ? "[Changed] " :
+                                  !entry.version.filesystem ? "[Unversioned] " : "";
+                if (i == active) tag += "[Current] ";
+                rows.push_back({tag + entry.path, {}, {}});
+            }
+            options->list->set_entries(std::move(rows));
+            options->list->set_selected(active);
+            options->hint->set_text("Ctrl/Shift: select originals in list order. Only PNG includes edits.");
+            options->action->set_enabled(true);
+        });
+    transfer_window_ = options;
+    options->show();
+} catch (const std::bad_alloc &) { fail("Copy files", "Not enough memory for image list"); }
+
+void ImageViewerWindow::choose_list_export(Base base) try {
+    stop_slides();
+    if (refresh_blocked() || !worker_available()) return;
+    if (!current_ || current_->detached()) return (void)fail("Export NUL", "Open a disk image first");
+    auto job = std::make_shared<ListExport>();
+    job->base = std::move(base);
+    job->ticket = worker_ticket();
+    auto active = collect_originals(job->files);
     auto options = std::make_shared<TransferWindow>("Export NUL path list", "Export selected…",
                                                     std::vector<ListEntry>{}, -1, true);
     options->secondary->set_text("Export all in order…");
@@ -8037,7 +8172,11 @@ void ImageViewerWindow::on_key_down(KeyEvent &event) {
     }
     if (event.modifiers().ctrl && (sym == XK_y || sym == XK_Y)) { edit_orientation(Edit::Redo); return; }
     if (event.modifiers().ctrl && (sym == XK_r || sym == XK_R)) { choose_resize(); return; }
-    if (event.modifiers().ctrl && (sym == XK_c || sym == XK_C)) { copy_image(); return; }
+    if (event.modifiers().ctrl && (sym == XK_c || sym == XK_C)) {
+        if (event.modifiers().shift) choose_file_copy();
+        else copy_image();
+        return;
+    }
     if (event.modifiers().ctrl && (sym == XK_v || sym == XK_V)) {
         if (loading_ || exporting_ || transforming() || (resize_options_ && resize_options_->is_visible())) return;
         cancel_paste();

@@ -97,6 +97,8 @@ private:
     using Base = std::shared_ptr<PortableCollection>;
     void choose_list_mode(const std::string &initial, std::function<void(Base)> proceed);
     void choose_list_import();
+    size_t collect_originals(Files &files);
+    void choose_file_copy();
     void choose_list_export(Base base);
     void write_list(const std::shared_ptr<ListExport> &job);
     struct Import;
