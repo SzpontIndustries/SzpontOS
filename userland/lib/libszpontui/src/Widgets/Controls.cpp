@@ -1108,6 +1108,7 @@ struct PickerIO {
     enum class Publication { Unpublished, Uncertain, Published, SyncFailed };
     using Tree = PickerDirectoryTree;
     enum class Sort { Name, Modified, Size, Type };
+    enum class SaveChoice { Inspect, Replace, KeepBoth, Recheck };
     struct Job {
         Action action;
         Sort sort{Sort::Name};
@@ -1153,7 +1154,7 @@ struct PickerIO {
         std::optional<RecentDocument> repaired;
         bool review_only{};
         bool open_after_collect{};
-        bool replacing{};
+        SaveChoice save_choice{SaveChoice::Inspect};
         DocumentPreview preview;
         DocumentPreview::Encoding encoding{DocumentPreview::Encoding::Auto};
 
@@ -2258,6 +2259,51 @@ struct PickerIO {
         return 0;
     }
 
+    int find_copy(Job &job) {
+        const auto folder = parent_dir(job.target);
+        const auto prefix = job.target.rfind('/') + 1;
+        const auto name = job.target.substr(prefix);
+        if (!Utf8::valid(name)) return EINVAL;
+        // VFS capacities include the terminating NUL. Keep a leading dot
+        // with the stem, and preserve the original casing of the extension.
+        if (prefix >= 255) return ENAMETOOLONG;
+        const size_t limit = std::min<size_t>(127, 255 - prefix);
+        auto dot = name.rfind('.');
+        if (!dot || dot == name.size() - 1) dot = std::string::npos;
+        const auto stem = name.substr(0, dot);
+        const auto extension = name.substr(stem.size());
+        size_t end = stem.size();
+
+        int fd = open(folder.c_str(), O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return errno;
+        struct DirectoryGuard {
+            int fd;
+            ~DirectoryGuard() { ::close(fd); }
+        } guard{fd};
+        PickerIdentity pinned;
+        if (int error = pinned.read(folder, fd, false)) return error;
+        if (!(pinned == job.parent)) return EAGAIN;
+        for (unsigned number = 1; number <= 999999; ++number) {
+            if (generation != job.generation) return ECANCELED;
+            auto suffix = " (" + std::to_string(number) + ")" + extension;
+            while (end && end + suffix.size() > limit) end = Utf8::previous_grapheme(stem, end);
+            if (!end) return ENAMETOOLONG;
+            auto candidate = stem.substr(0, end) + suffix;
+            struct stat st{};
+            int rc;
+            do { rc = fstatat(fd, candidate.c_str(), &st, AT_SYMLINK_NOFOLLOW); }
+            while (rc && errno == EINTR && generation == job.generation);
+            if (!rc) continue; // Includes directories and dangling links.
+            if (errno != ENOENT) return errno;
+            if (int error = validate(job)) return error;
+            job.target.replace(prefix, name.size(), candidate);
+            // Absence, never the original file's replacement authority.
+            job.checked.reset();
+            return 0;
+        }
+        return EEXIST;
+    }
+
     int execute(Job &job) {
         if (job.action == Action::Rename) return rename_entry(job);
         if (job.action == Action::Preview) return job.review_only ? validate(job) : read_preview(job);
@@ -2344,8 +2390,12 @@ struct PickerIO {
             target += job.save_extension;
             job.expected.reset();
         }
-        if (job.replacing) {
+        if (job.save_choice != SaveChoice::Inspect) {
             if (int error = validate(job)) return error;
+            if (job.save_choice == SaveChoice::KeepBoth) {
+                if (access(parent_dir(target).c_str(), W_OK | X_OK)) return errno;
+                if (int error = find_copy(job)) return error;
+            }
         } else if (job.expected) {
             job.checked = job.expected->identity;
             if (int error = validate(job)) return error;
@@ -2379,7 +2429,9 @@ struct PickerIO {
         }
         bool save = job.action == Action::Save;
         if (save && access(parent_dir(target).c_str(), W_OK | X_OK)) return errno;
-        if (job.checked && access(target.c_str(), save ? W_OK : R_OK)) return errno;
+        // A read-only original can still be saved under a new sibling name.
+        if (job.checked && (!save || job.save_choice != SaveChoice::Inspect) &&
+            access(target.c_str(), save ? W_OK : R_OK)) return errno;
         if (int error = validate(job)) return error;
         job.accepted = true;
         return 0;
@@ -2525,11 +2577,16 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<Switch> content_search{std::make_shared<Switch>("Content")};
     std::shared_ptr<Switch> match_case{std::make_shared<Switch>("Match case")};
     std::shared_ptr<Button> cancel{std::make_shared<Button>("Cancel")};
+    std::shared_ptr<Button> edit_name{std::make_shared<Button>("Edit name")};
+    std::shared_ptr<Button> keep_both{std::make_shared<Button>("Keep both")};
     std::shared_ptr<Button> apply;
     using Action = PickerIO::Action;
+    using SaveChoice = PickerIO::SaveChoice;
     using Operation = BookmarkJob::Operation;
     std::shared_ptr<PickerIO> io;
     std::unique_ptr<PickerIO::Job> retry;
+    std::unique_ptr<PickerIO::Job> save_check;
+    uint64_t checking_save{};
     using Tree = PickerDirectoryTree;
     std::optional<Tree> folder_plan;
     enum class FolderStep { Review, Confirm, Retry } folder_step{FolderStep::Review};
@@ -2622,7 +2679,11 @@ struct FilePicker::Content : Widget {
         if (repair_source) {
             recent->set_enabled(false);
             apply->set_enabled(true);
-        } else apply->set_text("Save");
+        } else {
+            edit_name->set_visible(false);
+            keep_both->set_visible(false);
+            apply->set_text("Save");
+        }
         status.clear();
         clear_preview();
     }
@@ -2940,9 +3001,21 @@ struct FilePicker::Content : Widget {
             arrange(bounds());
             update();
         });
+        add_child(edit_name);
+        add_child(keep_both);
+        edit_name->set_visible(false);
+        keep_both->set_visible(false);
+        edit_name->on_click.connect([this] {
+            if (!save || !replacement) return;
+            if (busy && active == Action::Save) invalidate_request();
+            cancel_replacement();
+            path->set_focus();
+        });
+        keep_both->on_click.connect([this] { confirm_save(SaveChoice::KeepBoth); });
         add_child(apply);
         apply->set_style(ButtonStyle::Primary);
         apply->on_click.connect([this]() {
+            if (save && replacement) return confirm_save(SaveChoice::Replace);
             if (on_directory.is_empty()) return submit();
             if (busy || showing_recent || renaming || closing->phase != Phase::Browsing) return;
             auto folder = directory;
@@ -3922,6 +3995,7 @@ struct FilePicker::Content : Widget {
     }
 
     void update_buttons() {
+        keep_both->set_enabled(!busy || active == Action::Refresh);
         back->set_enabled(position() > 0);
         forward->set_enabled(position() + 1 < static_cast<int>(history.size()));
         auto mark = std::find(bookmarks.begin(), bookmarks.end(), directory);
@@ -4106,11 +4180,17 @@ struct FilePicker::Content : Widget {
 
     void stay_open() {
         if (!io || closing->phase != Phase::Review) return;
+        resume_browsing();
+    }
+
+    void resume_browsing() {
         if (auto owner = repair_owner.lock()) owner->close_after_locator = false;
         if (submitted_open) io->withdraw_selection();
         submitted_open = false;
         approved.reset();
         deliver = {};
+        save_check.reset();
+        checking_save = 0;
         closing->phase = Phase::Browsing;
         picker.set_root_widget(picker.content_);
         retry.reset();
@@ -4142,6 +4222,13 @@ struct FilePicker::Content : Widget {
                 io->finish(false, false, std::exchange(approved, std::nullopt));
                 return;
             }
+        }
+        // Settings writes and their retry dialog can outlive the original
+        // check. Revalidate the exact token (including absence) on the worker.
+        if (save_check) {
+            io->request(std::move(save_check));
+            checking_save = io->generation;
+            return;
         }
         auto keep_alive = picker.weak_from_this().lock();
         auto result = std::move(deliver);
@@ -4187,7 +4274,7 @@ struct FilePicker::Content : Widget {
 
     void request(Action action, std::string target, int destination = -1, bool from_list = false,
                  bool open_after_collect = false, std::optional<file_version_t> bookmark = {},
-                 Tree::Operation operation = Tree::Operation::Review) {
+                 Tree::Operation operation = Tree::Operation::Review, SaveChoice choice = SaveChoice::Inspect) {
         if (!io || closing->phase != Phase::Browsing || (busy && active == Action::Create)) return;
         cancel_rename();
         if (action == Action::Browse || action == Action::Create) {
@@ -4238,8 +4325,9 @@ struct FilePicker::Content : Widget {
             else job->tree = *folder_plan;
         }
         if (action == Action::Save) {
-            if (replacement) {
-                job->replacing = true;
+            if (choice != SaveChoice::Inspect) {
+                job->save_choice = choice;
+                if (choice == SaveChoice::KeepBoth) status = "Finding copy…";
                 job->target = replacement->path;
                 job->checked = replacement->approved.file;
                 job->parent = replacement->approved.parent;
@@ -4320,11 +4408,17 @@ struct FilePicker::Content : Widget {
         update();
     }
 
+    void confirm_save(SaveChoice choice) {
+        if (!save || !replacement || conflict || (busy && active != Action::Refresh)) return;
+        if (choice == SaveChoice::Replace && preview_toggle->is_checked() && preview.format.empty()) return;
+        request(Action::Save, replacement->path, -1, false, false, {}, Tree::Operation::Review, choice);
+    }
+
     void submit() {
-        if (repair_source && replacement) return;
+        // Enter in the path field or a repeated row activation is not consent.
+        if (replacement) return;
         if (renaming || (busy && active == Action::Rename)) return;
         if (busy && active == Action::Save) return;
-        if (replacement && preview_toggle->is_checked() && preview.format.empty()) return;
         if (files->multiple_) {
             if (!collection.empty()) verify_collection(false);
             else if (!collected->is_visible()) collect_selection(true);
@@ -4389,6 +4483,14 @@ struct FilePicker::Content : Widget {
         else {
             SaveTarget target{job.target, job.parent.object, std::nullopt};
             if (job.checked) target.version = job.checked->object;
+            if (job.action == Action::Save) {
+                save_check = std::make_unique<PickerIO::Job>();
+                save_check->action = Action::Save;
+                save_check->save_choice = SaveChoice::Recheck;
+                save_check->target = job.target;
+                save_check->parent = job.parent;
+                save_check->checked = job.checked;
+            }
             deliver = [this, target = std::move(target), saving = job.action == Action::Save] {
                 if (saving && !on_save.is_empty()) on_save(target);
                 picker.on_path(target.path);
@@ -4556,6 +4658,19 @@ struct FilePicker::Content : Widget {
         if (!view.empty()) restore_view(view);
         if (marks) receive_bookmarks(*marks);
         if (closing->phase != Phase::Browsing) {
+            if (checking_save) {
+                if (!job || job->generation != checking_save) return;
+                checking_save = 0;
+                if (job->error) {
+                    resume_browsing();
+                    cancel_replacement();
+                    status = job->error == EEXIST ? "Name taken. Choose another name." :
+                             job->error == EACCES || job->error == EPERM ? "Permission denied." :
+                             "Destination changed. Check the name and folder.";
+                    update();
+                } else finish_close();
+                return;
+            }
             if (job) io->retire(std::move(job));
             if (finished || closing->phase == Phase::Leaving) finish_close();
             return;
@@ -4791,7 +4906,7 @@ struct FilePicker::Content : Widget {
                 update();
                 return;
             }
-            if (job->action == Action::Save && job->checked && !job->replacing) {
+            if (job->action == Action::Save && job->checked && job->save_choice == SaveChoice::Inspect) {
                 // Pin the resolved name too: a typed path or automatic suffix
                 // may refer to a different file than the highlighted row.
                 replacement = CollectedDocument{job->target, {*job->checked, job->parent}};
@@ -4799,7 +4914,10 @@ struct FilePicker::Content : Widget {
                 files->set_selected(-1);
                 path->set_text(job->target);
                 apply->set_text("Replace");
-                status = "Replace the existing file?";
+                edit_name->set_visible(true);
+                keep_both->set_visible(true);
+                keep_both->set_focus();
+                status = "File exists.";
                 sync_preview();
                 update();
                 return;
@@ -4932,6 +5050,8 @@ struct FilePicker::Content : Widget {
                                       sidebar - ui_px(12), ui_px(26)});
         files->set_bounds({sidebar + gap * 2, top, width() - sidebar - gap * 3, list_height});
         collected->set_bounds(files->bounds());
+        edit_name->set_bounds({width() - (button + gap) * 4, height() - row - gap, button, row});
+        keep_both->set_bounds({width() - (button + gap) * 3, height() - row - gap, button, row});
         cancel->set_bounds({width() - button * 2 - gap * 2, height() - row - gap, button, row});
         apply->set_bounds({width() - button - gap, height() - row - gap, button, row});
     }
@@ -5012,7 +5132,8 @@ struct FilePicker::Content : Widget {
             }
             painter.pop_clip();
         }
-        Rect message{ui_px(148), height() - ui_px(44), width() - ui_px(356), ui_px(36)};
+        int right = edit_name->is_visible() ? edit_name->bounds().x : cancel->bounds().x;
+        Rect message{ui_px(148), height() - ui_px(44), std::max(0, right - ui_px(148)), ui_px(36)};
         painter.push_clip(message);
         if (!recent_error.empty() || !view_error.empty()) {
             message.height /= 2;
