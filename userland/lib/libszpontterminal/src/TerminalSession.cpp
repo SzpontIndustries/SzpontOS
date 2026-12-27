@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <sys/../regex.h> // Select libc's POSIX API ahead of libstdc++'s bits/regex.h.
 #include <pty.h>
 #include <pthread.h>
 #include <signal.h>
@@ -2391,7 +2392,7 @@ std::optional<std::string> TerminalSession::export_snapshot(ExportRange range) c
     return extract_range({{0, 0}, {last, cols_ - 1}}, SzpontUI::max_text_bytes);
 }
 
-std::optional<std::string> TerminalSession::extract_range(const Selection &range, size_t limit) const {
+std::optional<std::string> TerminalSession::extract_range(const Selection &range, size_t limit, bool trim) const {
     auto [first, last] = std::minmax(range.anchor.line, range.end.line);
     std::string out;
     for (int line = first; line <= last; ++line) {
@@ -2402,7 +2403,7 @@ std::optional<std::string> TerminalSession::extract_range(const Selection &range
         // A rectangle retains blank columns, including the soft-wrap gap.
         if (!range.rectangular) {
             if (source.wrapped && source.padded) stop = std::min(stop, cols_ - 1);
-            if (!source.wrapped || line == last)
+            if (trim && (!source.wrapped || line == last))
                 while (stop > start && !(*row)[stop - 1].printed) --stop;
         }
         for (int c = start; c < stop; ++c) {
@@ -2572,9 +2573,86 @@ static void search_units(uint32_t cp, bool exact, Emit emit) {
     }
 }
 
-TerminalSession::SearchIndex::SearchIndex(std::string_view query, bool exact, bool words)
+// Keep a Polish letter a single regex atom (including in ranges and before
+// quantifiers), even when the input method supplied a combining accent.
+static uint32_t compose_polish(uint32_t base, uint32_t mark) {
+    if (mark == 0x341) mark = 0x301;
+    constexpr std::u32string_view bases = U"acenoszz";
+    constexpr std::u32string_view letters = U"ąćęńóśźż";
+    constexpr std::u32string_view marks = U"\u0328\u0301\u0328\u0301\u0301\u0301\u0301\u0307";
+    for (size_t i = 0; i < letters.size(); ++i)
+        if (mark == marks[i] && towlower(base) == bases[i])
+            return base == bases[i] ? letters[i] : towupper(letters[i]);
+    return 0;
+}
+
+struct TerminalSession::SearchIndex::Regex {
+    regex_t program{};
+    ~Regex() { regfree(&program); }
+    std::string message(int code) const {
+        char buf[128];
+        regerror(code, &program, buf, sizeof(buf));
+        return buf;
+    }
+
+    struct Graphic { size_t byte; TermCoord pos; };
+    std::vector<Graphic> graphics;
+    std::string text;
+    std::deque<int> wraps;
+    uint64_t revision{};
+    int next_line{};
+    size_t offset{};
+    bool ready{};
+    bool mutable_tail{};
+
+    void clear_line() {
+        graphics.clear();
+        text.clear();
+        offset = 0;
+        ready = false;
+    }
+    void append(const Cell &cell, TermCoord pos) {
+        graphics.push_back({text.size(), pos});
+        uint32_t cp = cell.codepoint;
+        size_t i = 0;
+        if (cell.suffix && !cell.suffix->empty()) {
+            if (auto composed = compose_polish(cp, cell.suffix->front())) {
+                cp = composed;
+                ++i;
+            }
+        }
+        if (cp < 128) text += char(cp);
+        else text += SzpontUI::Utf8::encode(cp);
+        if (cell.suffix)
+            for (; i < cell.suffix->size(); ++i) text += SzpontUI::Utf8::encode((*cell.suffix)[i]);
+    }
+};
+
+TerminalSession::SearchIndex::SearchIndex(std::string_view query, bool exact, bool words, bool use_regex)
     : case_sensitive(exact), whole_words(words) {
     if (query.empty() || !SzpontUI::Utf8::valid(query)) return;
+    if (use_regex) {
+        if (query.find('\0') != std::string_view::npos) {
+            error = "NUL in regular expression";
+            return;
+        }
+        std::string expression;
+        for (size_t i = 0; i < query.size();) {
+            auto cp = SzpontUI::StringUtils::decode_utf8(query, i);
+            if (i < query.size() && (unsigned char)query[i] >= 128) {
+                size_t next = i;
+                if (auto composed = compose_polish(cp, SzpontUI::StringUtils::decode_utf8(query, next))) {
+                    cp = composed;
+                    i = next;
+                }
+            }
+            expression += SzpontUI::Utf8::encode(cp);
+        }
+        regex = std::make_shared<Regex>();
+        int rc = regcomp(&regex->program, expression.c_str(), REG_EXTENDED | (exact ? 0 : REG_ICASE));
+        if (rc) error = regex->message(rc);
+        return;
+    }
     for (size_t i = 0; i < query.size();)
         search_units(SzpontUI::StringUtils::decode_utf8(query, i), case_sensitive,
                      [&](char32_t cp, bool, bool) { pattern += cp; });
@@ -2588,6 +2666,8 @@ TerminalSession::SearchIndex::SearchIndex(std::string_view query, bool exact, bo
 }
 
 bool TerminalSession::scan(SearchIndex &idx, int budget) const {
+    if (!idx.error.empty()) return true;
+    if (idx.regex) return scan_regex(idx, budget);
     const auto &pattern = idx.pattern;
     if (pattern.empty()) return true;
     // Keep coordinates relative to the original history head so eviction
@@ -2696,10 +2776,111 @@ bool TerminalSession::scan(SearchIndex &idx, int budget) const {
     return true;
 }
 
+bool TerminalSession::scan_regex(SearchIndex &idx, int budget) const {
+    auto &r = *idx.regex;
+    // Only complete logical lines in immutable history are checkpoints. A
+    // change to the grid can affect even the first hit of a greedy expression.
+    const auto removed = dropped_rows_ - idx.dropped;
+    if (idx.epoch != history_epoch_ || removed > uint64_t(idx.scanned) ||
+        removed > uint64_t(scrollback_limit_) ||
+        (removed && std::binary_search(r.wraps.begin(), r.wraps.end(), int(removed) - 1))) {
+        // Evicting part of a logical line changes ^ and word boundaries.
+        idx.epoch = history_epoch_;
+        idx.dropped = dropped_rows_;
+        idx.scanned = idx.origin = r.next_line = 0;
+        idx.history_matches = 0;
+        idx.matches.clear();
+        r.wraps.clear();
+        r.clear_line();
+        r.mutable_tail = false;
+    } else {
+        if (r.revision != text_revision_ && r.mutable_tail) {
+            idx.matches.resize(idx.history_matches);
+            while (!r.wraps.empty() && r.wraps.back() >= idx.scanned) r.wraps.pop_back();
+            r.next_line = idx.scanned;
+            r.clear_line();
+            r.mutable_tail = false;
+        }
+        idx.origin = int(removed);
+        while (!r.wraps.empty() && r.wraps.front() < idx.origin) r.wraps.pop_front();
+        while (!idx.matches.empty() && idx.matches.front().first.line < idx.origin) {
+            idx.matches.pop_front();
+            --idx.history_matches;
+        }
+    }
+    r.revision = text_revision_;
+    const int stable = idx.origin + std::max(0, scrollback_count() - 1);
+    const int end = idx.origin + total_lines();
+    auto cell_at = [&](TermCoord p) -> const Cell & { return line_at(p.line - idx.origin).cells[p.col]; };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
+    bool ran = false;
+    auto &g = r.graphics;
+    while (r.ready || r.next_line < end) {
+        if (budget-- <= 0) return false;
+        if (!r.ready) {
+            const int line = r.next_line++;
+            const auto &row = line_at(line - idx.origin);
+            if (line >= stable) r.mutable_tail = true;
+            int stop = row.extent();
+            if (!row.wrapped)
+                while (stop && !row.cells[stop - 1].printed && row.cells[stop - 1].codepoint == ' ') --stop;
+            for (int x = 0; x < stop; ++x)
+                if (row.cells[x].width) r.append(row.cells[x], {line, x});
+            if (row.wrapped && r.next_line < end) {
+                if (!r.mutable_tail) r.wraps.push_back(line);
+                continue;
+            }
+            r.ready = true;
+        }
+        // REG_STARTEND preserves context for anchors and word assertions.
+        // Resume dense lines between calls, including runs of empty matches.
+        while (r.offset < r.text.size()) {
+            if (ran && std::chrono::steady_clock::now() >= deadline) return false;
+            ran = true;
+            regmatch_t m{regoff_t(r.offset), regoff_t(r.text.size())};
+            int rc = regexec(&r.program, r.text.c_str(), 1, &m, REG_STARTEND | (r.offset ? REG_NOTBOL : 0));
+            if (rc == REG_NOMATCH) break;
+            if (rc) {
+                idx.error = r.message(rc);
+                idx.matches.clear();
+                return true;
+            }
+            auto boundary = [&](size_t byte) {
+                return std::lower_bound(g.begin(), g.end(), byte,
+                    [](const auto &graphic, size_t n) { return graphic.byte < n; });
+            };
+            auto first = boundary(m.rm_so);
+            if (first == g.end()) break;
+            auto after = boundary(m.rm_eo);
+            // Never split a graphic. Rejected matches advance just one
+            // graphic so a later, overlapping whole word remains reachable.
+            if (first->byte != size_t(m.rm_so) || m.rm_so == m.rm_eo ||
+                (after != g.end() && after->byte != size_t(m.rm_eo)) ||
+                (idx.whole_words && ((first != g.begin() && is_word_char(cell_at(first[-1].pos).codepoint)) ||
+                                     (after != g.end() && is_word_char(cell_at(after->pos).codepoint))))) {
+                if (first->byte == size_t(m.rm_so)) ++first;
+                if (first == g.end()) break;
+                r.offset = first->byte;
+                continue;
+            }
+            auto last = after[-1].pos;
+            last.col += cell_at(last).width - 1;
+            idx.matches.push_back({first->pos, last});
+            r.offset = m.rm_eo;
+        }
+        r.clear_line();
+        if (!r.mutable_tail) {
+            idx.scanned = r.next_line;
+            idx.history_matches = idx.matches.size();
+        }
+    }
+    return true;
+}
+
 std::vector<SearchMatch> TerminalSession::search(std::string_view query, bool case_sensitive,
-                                                bool whole_words) const {
-    SearchIndex index(query, case_sensitive, whole_words);
-    scan(index, total_lines());
+                                                bool whole_words, bool regex) const {
+    SearchIndex index(query, case_sensitive, whole_words, regex);
+    while (!scan(index, total_lines())) {}
     return {index.matches.begin(), index.matches.end()};
 }
 

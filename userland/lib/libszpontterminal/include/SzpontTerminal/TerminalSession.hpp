@@ -175,7 +175,7 @@ public:
     std::optional<std::string> export_snapshot(ExportRange range) const;
     std::pair<TermCoord, TermCoord> word_bounds_at(int abs_line, int col) const;
     std::vector<SearchMatch> search(std::string_view query, bool case_sensitive = false,
-                                    bool whole_words = false) const;
+                                    bool whole_words = false, bool regex = false) const;
 
     std::function<void()> on_dirty;
     std::function<void(const std::string &)> on_title_changed;
@@ -190,6 +190,9 @@ private:
     friend class TerminalWidget;
     struct SearchIndex {
         bool case_sensitive, whole_words;
+        struct Regex;
+        std::shared_ptr<Regex> regex;
+        std::string error;
         std::u32string pattern;
         std::vector<size_t> failure;
         struct Cursor {
@@ -200,9 +203,10 @@ private:
         size_t history_matches{};
         int scanned{}, origin{};
         uint64_t epoch{}, dropped{};
-        SearchIndex(std::string_view query, bool case_sensitive, bool whole_words);
+        SearchIndex(std::string_view query, bool case_sensitive, bool whole_words, bool regex);
     };
     bool scan(SearchIndex &index, int budget) const;
+    bool scan_regex(SearchIndex &index, int budget) const;
     uint64_t text_revision_{}, history_epoch_{}, dropped_rows_{};
     bool begin_spawn(int cols, int rows, const std::string &shell_path,
                      const std::vector<std::string> &args, const std::string &title,
@@ -220,7 +224,7 @@ private:
     bool attempted_{};
     std::optional<int> early_exit_;
     const char *spawn_stage() const;
-    std::optional<std::string> extract_range(const Selection &range, size_t limit) const;
+    std::optional<std::string> extract_range(const Selection &range, size_t limit, bool trim = true) const;
     bool validate_paste(std::string_view text);
     pid_t foreground_group() const;
     // A reset (including spawn) or a mode round trip invalidates a review
