@@ -11,7 +11,9 @@
 typedef struct { uint32_t x, y, width, height; } scanout_rect_t;
 typedef struct {
     uint64_t sequence, timestamp_ns, period_ns;
+    uint64_t probe_ns, candidate_ns;
     uint32_t counter;
+    unsigned observations;
     bool hardware;
 } scanout_clock_t;
 

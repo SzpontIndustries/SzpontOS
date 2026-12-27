@@ -1300,10 +1300,10 @@ static void reset_timeline(void) {
         unlink_pending(&g_pending);
         notify_cancelled(c);
     }
-    uint32_t frame;
-    bool hw = g_crtc.mode_valid && g_intel && i915_display_frame(&frame);
     const struct drm_mode_modeinfo *m = &g_crtc.mode;
     bool running = g_crtc.mode_valid && g_connector.connection == DRM_MODE_CONNECTED;
+    uint32_t frame;
+    bool hw = running && g_intel && g_dpms == DRM_MODE_DPMS_ON && i915_display_frame(&frame);
     scanout_clock_start(&g_clock, rtc_get_monotonic_ns(), running ? m->clock : 0,
                         m->htotal, m->vtotal, hw ? &frame : NULL);
     wait_queue_wake_all(&g_modeset);
@@ -1348,10 +1348,17 @@ static void complete_events(drm_client_t *c, const drm_pending_t *events, size_t
     }
 }
 
+static bool intel_clock_active(void) {
+    return g_intel && g_crtc.mode_valid && g_clock.period_ns && g_dpms == DRM_MODE_DPMS_ON &&
+           g_connector.connection == DRM_MODE_CONNECTED && i915_is_active();
+}
+
 static uint64_t sample_timeline(void) {
+    uint64_t now = rtc_get_monotonic_ns();
     uint32_t frame;
-    bool hw = g_clock.hardware && i915_display_frame(&frame);
-    return scanout_clock_sample(&g_clock, rtc_get_monotonic_ns(), hw ? &frame : NULL);
+    bool hw = intel_clock_active() && (g_clock.hardware || now >= g_clock.probe_ns) &&
+              i915_display_frame(&frame);
+    return scanout_clock_sample(&g_clock, hw ? rtc_get_monotonic_ns() : now, hw ? &frame : NULL);
 }
 
 /* Only one flip may be outstanding. Resolve its reservation after the fence,
@@ -1370,6 +1377,9 @@ static uint64_t present_queued_fb(void) {
          * or the requested MSC. A discontinuity cannot prove completion. */
         delay = scanout_clock_sample(&g_clock, latch.timestamp_ns, &latch.frame);
         if (!g_clock.hardware || g_clock.sequence < g_flip_target) ret = -5;
+    } else if (g_intel && g_clock.hardware) {
+        /* A failed latch is not a new counter baseline. */
+        delay = scanout_clock_sample(&g_clock, rtc_get_monotonic_ns(), NULL);
     } else {
         delay = sample_timeline();
     }
@@ -1394,17 +1404,7 @@ static uint64_t present_queued_fb(void) {
     return delay;
 }
 
-static uint64_t service_timeline(void) {
-    uint64_t delay = sample_timeline();
-    /* IVB must prepare and arm the back buffer BEFORE the requested edge.
-     * The driver waits for the latch; VirtIO still submits at the deadline. */
-    if (g_flip_target && ((g_intel && g_queued_fb) || g_clock.sequence >= g_flip_target)) {
-        if (g_queued_fb) delay = present_queued_fb();
-        retire_flip();
-        /* A latch timeout can retire the pipe while the worker sleeps.
-         * Cancel the old epoch before servicing any more of its events. */
-        refresh_backend();
-    }
+static void publish_due_events(void) {
     for (drm_client_t **link = &g_pending; *link;) {
         drm_client_t *c = *link;
         size_t n = 0;
@@ -1418,7 +1418,23 @@ static uint64_t service_timeline(void) {
             unlink_pending(link);
         }
     }
+}
+
+static uint64_t service_timeline(void) {
+    uint64_t delay = sample_timeline();
+    /* IVB must prepare and arm the back buffer BEFORE the requested edge.
+     * The driver waits for the latch; VirtIO still submits at the deadline. */
+    if (g_flip_target && ((g_intel && g_queued_fb) || g_clock.sequence >= g_flip_target)) {
+        if (g_queued_fb) delay = present_queued_fb();
+        retire_flip();
+        refresh_backend();
+    }
+    publish_due_events();
     return (delay + 999999) / 1000000;
+}
+
+static bool recovering_clock(void) {
+    return g_master && intel_clock_active() && !g_clock.hardware;
 }
 
 static void presentation_worker(void) {
@@ -1427,7 +1443,7 @@ static void presentation_worker(void) {
         kms_lock();
         refresh_backend();
         uint64_t delay = service_timeline();
-        bool active = g_pending || g_flip_target;
+        bool active = g_pending || g_flip_target || recovering_clock();
         wait_queue_prepare(&g_work, &waiter, NULL);
         kms_unlock();
         wait_queue_commit_timeout(&g_work, &waiter, delay, active);
@@ -1436,6 +1452,11 @@ static void presentation_worker(void) {
 
 /* KMS serializes all producers through submission, including the device
  * fence. A failed transaction therefore consumes no slot or buffer pin. */
+static bool ensure_presentation_worker(void) {
+    if (!g_worker) g_worker = thread_create(process_get_by_pid(0), presentation_worker, false);
+    return g_worker != NULL;
+}
+
 static int prepare_submission(drm_client_t *c, bool event, bool deferred) {
     if (event) {
         spinlock_acquire(&g_drm_lock);
@@ -1443,17 +1464,15 @@ static int prepare_submission(drm_client_t *c, bool event, bool deferred) {
         spinlock_release(&g_drm_lock);
         if (full) return -16;
     }
-    if (deferred && !g_worker) {
-        g_worker = thread_create(process_get_by_pid(0), presentation_worker, false);
-        if (!g_worker) return -12;
-    }
+    if (deferred && !ensure_presentation_worker()) return -12;
     return 0;
 }
 
 static void schedule_event(file_descriptor_t *file, drm_pending_t event) {
     drm_client_t *c = client(file);
     if (event.target <= g_clock.sequence) {
-        uint64_t ns = event.type == DRM_EVENT_FLIP_COMPLETE ? rtc_get_monotonic_ns() : g_clock.timestamp_ns;
+        uint64_t ns = event.type == DRM_EVENT_FLIP_COMPLETE && !g_intel ?
+                      rtc_get_monotonic_ns() : g_clock.timestamp_ns;
         complete_events(c, &event, 1, ns, false);
         return;
     }
@@ -1486,6 +1505,7 @@ static int drm_ioctl_page_flip(file_descriptor_t *file, void *user) {
     service_timeline();
     if (!g_clock.period_ns) return -5;
     if (g_flip_target) return -16;
+    if (g_intel && !g_clock.hardware) return -11;
     if (target) {
         if (!g_virtual && !(g_intel && g_clock.hardware && i915_target_supported())) return -22;
         /* Subtract on the wire before extending: ffffffff -> 0 is +1. */
@@ -1515,7 +1535,22 @@ static int drm_ioctl_page_flip(file_descriptor_t *file, void *user) {
         else wait_queue_wake_one(&g_work);
         return 0;
     }
-    ret = commit_crtc(file, &state, true, NULL);
+    uint64_t before = g_clock.sequence;
+    i915_latch_t latch;
+    bool double_buffered = g_intel && i915_target_supported();
+    ret = commit_crtc(file, &state, true, double_buffered ? &latch : NULL);
+    if (g_intel) {
+        /* Legacy swaps are synchronous too. A single-buffer copy waits
+         * for an edge before writing, so sample it only after the copy. */
+        if (ret == -5) scanout_clock_sample(&g_clock, rtc_get_monotonic_ns(), NULL);
+        else if (!ret && double_buffered) scanout_clock_sample(&g_clock, latch.timestamp_ns, &latch.frame);
+        else sample_timeline();
+        publish_due_events();
+        if (ret) return ret;
+        if (!g_clock.hardware || g_clock.sequence <= before) return -5;
+        if (event) schedule_event(file, (drm_pending_t){g_clock.sequence, flip.user_data, DRM_EVENT_FLIP_COMPLETE});
+        return 0;
+    }
     if (ret) return ret;
     /* SET_SCANOUT + FLUSH fences (or the GOP copy) have completed. Keep the
      * previous FB pinned across RMFB until the first subsequent frame. */
@@ -1758,7 +1793,15 @@ static int set_connector_property(file_descriptor_t *file, uint32_t connector, u
         if (!g_virtual && !g_intel) return -5;
     }
     int ret = g_virtual ? virtio_gpu_disable(g_generation) : i915_blank();
-    if (!ret) g_dpms = DRM_MODE_DPMS_OFF;
+    if (!ret) {
+        g_dpms = DRM_MODE_DPMS_OFF;
+        if (g_intel) {
+            /* Preserve software vblanks but never qualify across blanking. */
+            g_clock.observations = 0;
+            g_clock.probe_ns = 0;
+            service_timeline();
+        }
+    }
     return ret;
 }
 
@@ -3442,8 +3485,14 @@ int drm_ioctl(file_descriptor_t *file, uint64_t request, void *argp) {
     bool display = request == DRM_IOCTL_MODE_SETCRTC || request == DRM_IOCTL_MODE_SETPLANE ||
                    request == DRM_IOCTL_MODE_PAGE_FLIP;
     bool property = request == DRM_IOCTL_MODE_SETPROPERTY || request == DRM_IOCTL_MODE_OBJ_SETPROPERTY;
+    bool recovering = recovering_clock();
     int ret = (property || (display && g_master)) && g_master != file ? -13 : drm_dispatch(file, request, argp);
     if (display && !ret && !g_master) g_master = file;
+    /* Keep probing even if the last pending vblank just completed and
+     * userspace stopped submitting flips. Allocation failure still leaves
+     * demand-driven sampling available to subsequent ioctls. */
+    if (recovering_clock() && (!recovering || !g_worker) && ensure_presentation_worker())
+        wait_queue_wake_one(&g_work);
     if (g_virtual) refresh_backend();
     kms_unlock();
     return ret;

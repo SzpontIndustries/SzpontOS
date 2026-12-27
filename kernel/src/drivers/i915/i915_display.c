@@ -25,13 +25,6 @@ static bool running(i915_device_t *dev) {
     return (conf & (PIPE_RUNNING | (7u << 21))) == PIPE_RUNNING;
 }
 
-bool i915_display_frame(uint32_t *frame) {
-    i915_device_t *dev = i915_get_device();
-    if (!dev || !i915_is_active() || !running(dev)) return false;
-    *frame = i915_read32(PIPE_REG(FRAMECOUNT));
-    return true;
-}
-
 static bool next_frame(i915_device_t *dev, uint32_t frame, uint32_t surface, i915_latch_t *completion) {
     uint64_t start = rtc_get_monotonic_ns();
     do {
@@ -41,7 +34,8 @@ static bool next_frame(i915_device_t *dev, uint32_t frame, uint32_t surface, i91
             if (!completion) return true;
             /* Bracket the live address and its observation time with the same MSC. */
             uint64_t now = rtc_get_monotonic_ns();
-            if (current == i915_read32(PIPE_REG(FRAMECOUNT)) && running(dev)) {
+            if (current == i915_read32(PIPE_REG(FRAMECOUNT)) && running(dev) &&
+                (i915_read32(PIPE_REG(DSPACNTR)) & DISPPLANE_ENABLE)) {
                 *completion = (i915_latch_t){current, now};
                 return true;
             }
@@ -221,7 +215,15 @@ static int retire_display(i915_device_t *dev) {
 static bool scanout_ready(i915_device_t *dev) {
     i915_buffer_t *buf = front(dev);
     return !dev->blanked && buf && valid_buffer(dev, buf) && dev->live_pitch == dev->pitch && !dev->uncertain &&
-           running(dev) && (i915_read32(PIPE_REG(SURFLIVE)) & ADDRESS) == dev->live;
+           running(dev) && (i915_read32(PIPE_REG(DSPACNTR)) & DISPPLANE_ENABLE) &&
+           (i915_read32(PIPE_REG(SURFLIVE)) & ADDRESS) == dev->live;
+}
+
+bool i915_display_frame(uint32_t *frame) {
+    i915_device_t *dev = i915_get_device();
+    if (!dev || !i915_is_active() || !scanout_ready(dev)) return false;
+    *frame = i915_read32(PIPE_REG(FRAMECOUNT));
+    return true;
 }
 
 /* Keep the firmware link and pipe timing alive. DSPASURF arms the plane
@@ -244,8 +246,10 @@ int i915_blank(void) {
         }
         thread_sleep(1);
     }
-    if (!latch(dev, (plane_t){dev->control, dev->pitch, 0, 0, dev->live}, NULL))
-        return retire_display(dev);
+    /* Cancel an unconfirmed disable even if the counter is still stuck. */
+    i915_write32(PIPE_REG(DSPACNTR), dev->control);
+    i915_write32(PIPE_REG(DSPASURF), dev->live);
+    i915_posting_read(PIPE_REG(DSPASURF));
     return -5;
 }
 
@@ -269,9 +273,13 @@ int i915_present(uint32_t offset, uint32_t pitch, i915_latch_t *completion) {
         if (completion || !running(dev) || !valid_buffer(dev, &dev->console)) return -5;
         copy_rect(dev, &dev->console, src, pitch, 0, 0, dev->mode.hdisplay, dev->mode.vdisplay);
         if (latch(dev, (plane_t){dev->control, dev->pitch, 0, 0, dev->console.offset}, NULL)) return 0;
-        return retire_display(dev);
+        /* Keep DPMS off and permit a later resume attempt. */
+        i915_write32(PIPE_REG(DSPACNTR), dev->control & ~DISPPLANE_ENABLE);
+        i915_write32(PIPE_REG(DSPASURF), dev->live);
+        i915_posting_read(PIPE_REG(DSPASURF));
+        return -5;
     }
-    if (!scanout_ready(dev)) return retire_display(dev);
+    if (!scanout_ready(dev)) return -5;
     if (completion && !i915_target_supported()) return -5;
     unsigned w = dev->mode.hdisplay, h = dev->mode.vdisplay;
     i915_buffer_t *dst = &dev->console;
@@ -296,10 +304,17 @@ int i915_present(uint32_t offset, uint32_t pitch, i915_latch_t *completion) {
     /* With a single safe buffer, finish every fallible step before writing. */
     if (completion && (dst == front(dev) || dev->bcs.wedged)) return -5;
     if (dst == front(dev) && !next_frame(dev, i915_read32(PIPE_REG(FRAMECOUNT)), dst->offset, NULL))
-        return retire_display(dev);
+        return -5;
     if (!copied) copy_rect(dev, dst, src, pitch, 0, 0, w, h);
     if (dst == front(dev) || latch(dev, (plane_t){dev->control, dev->pitch, 0, 0, dst->offset}, completion)) return 0;
-    return retire_display(dev);
+    /* A timeout doesn't tell us which permanent buffer is visible. Undo
+     * even a late latch: mirror the committed pixels, then re-arm the old
+     * address. No further swap is allowed until SURFLIVE agrees again. */
+    copy_rect(dev, dst, front(dev)->cpu, dev->pitch, 0, 0, w, h);
+    __asm__ volatile("mfence" ::: "memory");
+    i915_write32(PIPE_REG(DSPASURF), dev->live);
+    i915_posting_read(PIPE_REG(DSPASURF));
+    return -5;
 }
 
 int i915_console_restore(void) {
@@ -317,7 +332,7 @@ int i915_damage(uint32_t offset, uint32_t pitch, unsigned x, unsigned y, unsigne
         w > dev->mode.hdisplay - x || h > dev->mode.vdisplay - y) return -22;
     const uint32_t *src = source(dev, offset, pitch);
     if (!src) return -22;
-    if (!scanout_ready(dev)) return retire_display(dev);
+    if (!scanout_ready(dev)) return -5;
     copy_rect(dev, front(dev), src, pitch, x, y, w, h);
     return 0;
 }

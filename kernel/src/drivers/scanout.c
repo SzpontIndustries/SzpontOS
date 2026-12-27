@@ -8,7 +8,9 @@
 /* Keep the extended MSC across modesets. Only the wire ABI wraps at 32 bits. */
 void scanout_clock_start(scanout_clock_t *clock, uint64_t now, uint32_t khz,
                          uint32_t htotal, uint32_t vtotal, const uint32_t *counter) {
-    clock->timestamp_ns = now;
+    clock->timestamp_ns = MAX(now, clock->timestamp_ns);
+    clock->probe_ns = clock->candidate_ns = 0;
+    clock->observations = 0;
     clock->period_ns = khz ? ((uint64_t)htotal * vtotal * 1000000 + khz / 2) / khz : 0;
     clock->hardware = counter != NULL;
     clock->counter = counter ? *counter : 0;
@@ -23,7 +25,11 @@ uint64_t scanout_clock_sample(scanout_clock_t *clock, uint64_t now, const uint32
     uint64_t elapsed = now - clock->timestamp_ns;
     if (clock->hardware && counter) {
         uint32_t delta = *counter - clock->counter;
-        if (delta && delta <= 2 + elapsed / 1000000) {
+        uint64_t expected = elapsed / period;
+        /* The inherited dot clock is measured, not programmed. Allow for
+         * drift over long idle intervals as well as observation jitter. */
+        uint64_t tolerance = 2 + expected / 8;
+        if (delta && delta <= expected + tolerance && expected <= (uint64_t)delta + tolerance) {
             clock->sequence += delta;
             clock->counter = *counter;
             clock->timestamp_ns = now;
@@ -31,11 +37,40 @@ uint64_t scanout_clock_sample(scanout_clock_t *clock, uint64_t now, const uint32
         }
         if (!delta && elapsed < 3 * period) return 1000000;
     }
-    clock->hardware = false;
     uint64_t frames = elapsed / period;
     clock->sequence += frames;
     clock->timestamp_ns += frames * period;
-    return period - elapsed % period;
+    uint64_t delay = period - elapsed % period;
+
+    /* Calls before probe_ns only advance software time. A failed probe or
+     * loss of lock discards the entire candidate, never the extended MSC. */
+    if (clock->hardware || now >= clock->probe_ns) {
+        bool lost = clock->hardware;
+        clock->hardware = false;
+        clock->probe_ns = now + period;
+        if (lost || !counter) {
+            clock->observations = 0;
+        } else {
+            uint64_t span = now - clock->candidate_ns;
+            uint32_t delta = *counter - clock->counter;
+            if (!clock->observations || span >= 3 * period || delta > 1 + span / period) {
+                clock->observations = 1;
+            } else if (!delta) {
+                /* Repeated reads aren't edges and don't extend the deadline. */
+                return MIN(delay, clock->probe_ns - now);
+            } else if (++clock->observations == 3) {
+                /* The qualifying edges are already covered by software time.
+                 * Only the NEXT hardware delta can advance the MSC. */
+                clock->hardware = true;
+                clock->timestamp_ns = now;
+                clock->counter = *counter;
+                return 1000000;
+            }
+            clock->candidate_ns = now;
+            clock->counter = *counter;
+        }
+    }
+    return clock->observations ? MIN(delay, clock->probe_ns - now) : delay;
 }
 
 int scanout_init(scanout_t *s, uint32_t *staging, uint32_t *dma, uint32_t width, uint32_t height) {
