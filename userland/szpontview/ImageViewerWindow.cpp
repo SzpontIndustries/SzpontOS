@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cctype>
 #include <atomic>
+#include <tuple>
 #include <pthread.h>
 #include <sys/eventfd.h>
 #include <X11/keysym.h>
@@ -149,6 +150,7 @@ struct ImageViewerWindow::Worker {
     bool obsolete(const Job &job) const { return generation.load() != job.generation; }
     bool stale(const Job &job) const { return obsolete(job) || revision.load() != job.revision; }
     bool decode(Job &job);
+    bool decode_drop(Job &job);
     void render(Job &job);
     int save(Export &job);
     bool read_batch(Index &index);
@@ -277,8 +279,18 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         if (picker_ && picker_->is_visible()) picker_->close();
     });
     worker_ = std::make_unique<Worker>();
-    if (worker_->started)
+    if (worker_->started) {
         Application::instance()->watch_fd(worker_->fd, [this] { receive_render(); });
+        set_file_drop_handler([this](const Collection &paths) {
+            if (paths.empty() || worker_->stopping || confirm_->is_visible() ||
+                (picker_ && picker_->is_visible())) return false;
+            try {
+                return start_open(paths.front(), std::make_shared<Collection>(paths), 0, true);
+            } catch (const std::bad_alloc &) {
+                return fail(paths.front(), "Not enough memory for image collection");
+            }
+        });
+    }
 }
 
 ImageViewerWindow::~ImageViewerWindow() {
@@ -288,6 +300,7 @@ ImageViewerWindow::~ImageViewerWindow() {
 
 void ImageViewerWindow::stop_worker() {
     if (!worker_ || worker_->stopping) return;
+    set_file_drop_handler({});
     cancel_export();
     if (worker_->started) Application::instance()->unwatch_fd(worker_->fd);
     // Let close return immediately; destruction joins after the UI loop exits.
@@ -494,7 +507,8 @@ bool ImageViewerWindow::Worker::read_batch(Index &index) {
 }
 
 void ImageViewerWindow::request_index() {
-    if (!worker_ || worker_->stopping || directory_.empty()) return;
+    if (!worker_ || worker_->stopping || directory_.empty() || (current_ && current_->collection)) return;
+    if (loading_) { restart_index_ = true; return; }
     try {
         auto index = std::make_unique<Worker::Index>();
         index->directory = directory_;
@@ -550,14 +564,59 @@ static bool complete_payload(const unsigned char *p, size_t size, int w, int h) 
     return bits && ((w * bits + 31) / 32) * 4 * h <= size - offset;
 }
 
+// Probe only signatures for later entries. Full validation and pixel allocation
+// happen on demand, so a large drop never retains a gallery of decoded images.
+bool ImageViewerWindow::Worker::decode_drop(Job &job) {
+    auto &doc = *job.document;
+    auto images = std::make_shared<Collection>();
+    std::set<std::string> paths;
+    std::set<std::tuple<uint64_t, uint64_t, uint64_t>> objects;
+    for (const auto &path : *doc.collection) {
+        if (obsolete(job)) return false;
+        if (path.empty() || path.front() != '/' || path.find('\0') != std::string::npos ||
+            !paths.insert(path).second) continue;
+        struct stat st{};
+        if (stat(path.c_str(), &st) || !S_ISREG(st.st_mode)) continue;
+        File file(path);
+        Snapshot snap;
+        if (!snap.capture(file.fd) || !S_ISREG(snap.info.st_mode) ||
+            snap.info.st_size < 8 || snap.info.st_size > (32 << 20)) continue;
+        unsigned char header[8];
+        ssize_t n;
+        do { n = read(file.fd, header, sizeof(header)); } while (n < 0 && errno == EINTR);
+        if (n != sizeof(header) || (memcmp(header, "\x89PNG\r\n\x1a\n", 8) &&
+            memcmp(header, "\xff\xd8\xff", 3) && memcmp(header, "BM", 2))) continue;
+        const auto &v = snap.version;
+        if (v.filesystem && !objects.emplace(v.filesystem, v.inode, v.generation).second) continue;
+        if (!v.filesystem && snap.info.st_ino &&
+            !objects.emplace(snap.info.st_dev, snap.info.st_ino, 0).second) continue;
+        images->push_back(path);
+    }
+    for (auto it = images->begin(); it != images->end(); ++it) {
+        if (obsolete(job)) return false;
+        doc.path = *it;
+        job.error = nullptr;
+        if (!decode(job)) continue;
+        images->erase(images->begin(), it);
+        doc.collection = std::move(images);
+        return true;
+    }
+    if (!job.error) job.error = "No readable PNG, JPEG or BMP in drop";
+    return false;
+}
+
 bool ImageViewerWindow::Worker::decode(Job &job) {
     auto &doc = *job.document;
     const auto &path = doc.path;
     auto fail = [&](const char *error) { job.error = error; return false; };
+    struct stat st{};
+    if (stat(path.c_str(), &st)) return fail("Cannot read image");
+    if (!S_ISREG(st.st_mode)) return fail("Not a regular file");
     File file(path);
     Snapshot before, after, named;
     if (!before.capture(file.fd)) return fail("Cannot read image");
-    if (!before.matches(doc.expected)) return fail("File changed before reading");
+    if (st.st_dev != before.info.st_dev || st.st_ino != before.info.st_ino)
+        return fail("File changed before reading");
     if (!S_ISREG(before.info.st_mode)) return fail("Not a regular file");
     if (before.info.st_size <= 0) return fail("Empty image");
     if (before.info.st_size > (32 << 20)) return fail("File exceeds 32 MiB");
@@ -596,12 +655,13 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
     }
     data.reset();
     if (!stable()) return fail("File changed during decoding");
+    doc.expected = before;
     doc.original = std::move(original);
     return true;
 }
 
 void ImageViewerWindow::Worker::render(Job &job) {
-    if (!job.document->original.rgba && !decode(job)) return;
+    if (!job.document->original.rgba && !(job.document->dropped ? decode_drop(job) : decode(job))) return;
     if (stale(job)) return;
     const auto &source = job.document->original;
     auto canvas = job.canvas;
@@ -666,12 +726,20 @@ void ImageViewerWindow::Worker::render(Job &job) {
     }
 }
 
-bool ImageViewerWindow::open_image(const std::string &input) try {
+bool ImageViewerWindow::open_image(const std::string &input) {
+    return start_open(input, nullptr, 0);
+}
+
+bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<const Collection> collection,
+                                   size_t position, bool dropped) try {
     if (!worker_ || !worker_->started || worker_->stopping) return fail(input, "Image worker unavailable");
     confirm_->dismiss();
     cancel_export();
     notice_.clear();
     ++worker_->generation;
+    ++worker_->index_generation;
+    restart_index_ |= index_pending_;
+    index_pending_ = false;
     navigation_pending_ = false;
     loading_.reset();
     view_ = painted_;
@@ -679,11 +747,10 @@ bool ImageViewerWindow::open_image(const std::string &input) try {
     if (input.empty() || input.find('\0') != std::string::npos) return fail(input, "Invalid path");
     auto doc = std::make_shared<Document>();
     doc->path = input.find('/') == std::string::npos ? "./" + input : input;
-    struct stat st{};
-    if (stat(doc->path.c_str(), &st)) return fail(input, strerror(errno));
-    if (!S_ISREG(st.st_mode)) return fail(input, "Not a regular file");
-    if (!doc->expected.lookup(doc->path)) return fail(input, strerror(errno));
-    if (doc->path != current_file_) view_ = {};
+    doc->collection = std::move(collection);
+    doc->position = position;
+    doc->dropped = dropped;
+    if (dropped || doc->path != current_file_) view_ = {};
     loading_ = std::move(doc);
     status_.clear();
     update();
@@ -741,7 +808,8 @@ void ImageViewerWindow::receive_render() try {
         }
         update();
     }
-    if (index && index->generation == worker.index_generation.load() && index->directory == directory_) {
+    if (index && index->generation == worker.index_generation.load() && index->directory == directory_ &&
+        current_ && !current_->collection) {
         index_pending_ = false;
         if (index->failed) {
             drop_watch();
@@ -793,7 +861,7 @@ void ImageViewerWindow::receive_render() try {
             auto slash = doc.path.rfind('/');
             std::string directory = slash ? doc.path.substr(0, slash) : "/";
             auto title = "SzpontView - " + filename_only(doc.path);
-            changed_dir = directory != directory_;
+            changed_dir = directory != directory_ || !current_ || doc.collection != current_->collection;
             current_file_ = doc.path;
             if (changed_dir) {
                 stop_monitor();
@@ -801,6 +869,7 @@ void ImageViewerWindow::receive_render() try {
                 worker.retire(folder_images_);
             }
             current_ = std::move(loading_);
+            collection_cursor_ = doc.position;
             displayed_ = observed_ = doc.expected;
             missing_ = false;
             navigation_cursor_.clear();
@@ -821,6 +890,10 @@ void ImageViewerWindow::receive_render() try {
         deferred_sync_ = false;
         synchronize(true);
     }
+    if (restart_index_ && !loading_) {
+        restart_index_ = false;
+        if (!index_pending_) request_index();
+    }
     resume_navigation();
 } catch (const std::bad_alloc &) {
     loading_.reset();
@@ -829,6 +902,20 @@ void ImageViewerWindow::receive_render() try {
 }
 
 void ImageViewerWindow::navigate(bool forward) try {
+    // During a drop the worker owns the provisional path and collection.
+    // Queue input until both can be committed with the first good frame.
+    if (loading_ && (loading_->dropped || !current_ || loading_->collection != current_->collection)) {
+        navigation_pending_ = true;
+        navigation_forward_ = forward;
+        return;
+    }
+    if (current_ && current_->collection) {
+        const auto &images = *current_->collection;
+        if (images.size() == 1) return;
+        collection_cursor_ = (collection_cursor_ + (forward ? 1 : images.size() - 1)) % images.size();
+        start_open(images[collection_cursor_], current_->collection, collection_cursor_);
+        return;
+    }
     // Navigation can precede the very first frame. Do not replace the live
     // directory watch until a document in the new folder actually succeeds.
     const auto &cursor = loading_ ? loading_->path :
@@ -866,6 +953,7 @@ void ImageViewerWindow::drop_watch() {
 void ImageViewerWindow::stop_monitor() {
     ++worker_->index_generation;
     index_pending_ = false;
+    restart_index_ = false;
     drop_watch();
     auto *app = Application::instance();
     if (poll_timer_) app->cancel_timer(poll_timer_);
@@ -953,7 +1041,7 @@ void ImageViewerWindow::synchronize(bool notified) try {
     // Remember even a failed revision to avoid decoding a corrupt file every tick.
     observed_ = now;
     missing_ = false;
-    open_image(current_file_);
+    start_open(current_file_, current_->collection, current_->position);
 } catch (const std::bad_alloc &) {
     drop_watch();
     fail(directory_, "Not enough memory to refresh folder");
@@ -1017,17 +1105,21 @@ void ImageViewerWindow::on_paint(Painter &painter) {
     painter.fill_rect({0, toolbar_rect_.bottom() - 1, width(), 1}, theme.surface_border());
     painter.fill_rect(canvas_rect_, theme.background());
 
-    std::string caption = loading_ ? "Loading " + filename_only(loading_->path) : status_;
+    std::string caption = loading_ ? (loading_->dropped ? "Loading dropped images…" :
+                                     "Loading " + filename_only(loading_->path)) : status_;
     if (caption.empty() && exporting_) caption = exporting_->cancelled ? "Cancelling…" : "Saving PNG copy… (Esc to cancel)";
     if (caption.empty()) caption = notice_;
     if (caption.empty() && current_) {
         caption = filename_only(current_file_) + "   ·   " + std::to_string(current_->original.width) + " × " +
                   std::to_string(current_->original.height) + "   ·   " + std::to_string(static_cast<int>(painted_.zoom * 100)) + "%";
     }
+    if (current_ && current_->collection)
+        caption = std::to_string(current_->position + 1) + "/" + std::to_string(current_->collection->size()) +
+                  "   ·   " + caption;
     painter.draw_text({ui_px(10), toolbar_rect_.bottom() - ui_px(25), width() - ui_px(20), ui_px(22)},
                       caption, theme.caption_font(), status_.empty() ? theme.text_secondary() : theme.danger());
     if (!current_) {
-        painter.draw_text(canvas_rect_, loading_ ? "Loading…" : "Open an image to view it here", theme.default_font(),
+        painter.draw_text(canvas_rect_, loading_ ? "Loading…" : "Open or drop images here", theme.default_font(),
                           theme.text_secondary(), TextAlignment::Center);
         return;
     }

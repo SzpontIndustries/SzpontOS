@@ -50,8 +50,12 @@ private:
     SzpontUI::TimerId poll_timer_{}, refresh_timer_{};
     bool missing_{false};
 
+    using Collection = std::vector<std::string>;
     struct Document {
         std::string path;
+        std::shared_ptr<const Collection> collection;
+        size_t position{};
+        bool dropped{};
         Snapshot expected;
         ImagePixels original;
     };
@@ -65,8 +69,10 @@ private:
     std::shared_ptr<Export> exporting_;
     std::unique_ptr<Worker> worker_;
     std::shared_ptr<Document> current_, loading_;
+    size_t collection_cursor_{};
     bool deferred_sync_{false};
     bool index_pending_{false};
+    bool restart_index_{false};
     bool navigation_pending_{false};
     bool navigation_forward_{true};
 
@@ -93,6 +99,8 @@ private:
     void prepare_export(std::string path, uint64_t generation, int rotation);
     void cancel_export();
     void choose_file();
+    bool start_open(const std::string &path, std::shared_ptr<const Collection> collection,
+                    size_t position, bool dropped = false);
     void navigate(bool forward);
     void request_index();
     void stop_monitor();
