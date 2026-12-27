@@ -77,6 +77,7 @@ static int check_snapshot(int src, int dst, file_version_t srcdir, file_version_
 enum publication { UNKNOWN, UNPUBLISHED, PUBLISHED };
 
 #include "rename_recovery.h"
+#include "rename_batch.h"
 
 static int durable_rename(struct journal *j, int resume) {
     struct intent *op = &j->op;
@@ -343,6 +344,7 @@ static int recovery(const char *action, const char *id, const char *old, const c
         rc = durable_rename(&j, 0);
     } else if (!id) rc = journal_list(&j);
     else if (journal_load(&j, id)) perror("rename: read recovery record");
+    else if (j.op.version == 2) rc = batch_run(&j, !strcmp(action, "--abort"));
     else if (!strcmp(action, "--abort")) {
         /* Forget only this exact intent, never undo a namespace change. */
         if (journal_remove(&j)) perror("rename: abort recovery");
@@ -353,22 +355,30 @@ static int recovery(const char *action, const char *id, const char *old, const c
 }
 
 int main(int argc, char **argv) {
-    int durable = 0, noreplace = 0, i = 1;
+    int durable = 0, noreplace = 0, dry = 0, i = 1;
+    const char *pairs = NULL;
     for (; i < argc; ++i) {
         if (!strcmp(argv[i], "--list-pending") || !strcmp(argv[i], "--resume") || !strcmp(argv[i], "--abort")) {
             int list = !strcmp(argv[i], "--list-pending");
-            if (noreplace || argc - i != (list ? 1 : 2)) goto usage;
+            if (pairs || dry || noreplace || argc - i != (list ? 1 : 2)) goto usage;
             return recovery(argv[i], list ? NULL : argv[i + 1], NULL, NULL, 0);
         }
         if (!strcmp(argv[i], "--fsync")) durable = 1;
+        else if (!strcmp(argv[i], "--dry-run")) dry = 1;
+        else if (!strncmp(argv[i], "--pairs0-from=", 14)) {
+            if (pairs || !argv[i][14]) goto usage;
+            pairs = argv[i] + 14;
+        }
         else if (!strcmp(argv[i], "--no-replace") || !strcmp(argv[i], "--noreplace") || !strcmp(argv[i], "-n"))
             noreplace = 1;
         else if (!strcmp(argv[i], "--")) { ++i; break; }
         else break;
     }
-    if (argc - i != 2) {
+    if (pairs && argc == i) return batch_start(pairs, dry);
+    if (pairs || dry || argc - i != 2) {
 usage:
         fprintf(stderr, "usage: rename [--fsync] [-n|--no-replace] [--] OLD NEW\n"
+                        "       rename [--dry-run] --pairs0-from=FILE  (OLD NUL NEW NUL, '-' for stdin)\n"
                         "       rename --list-pending | --resume ID | --abort ID\n");
         return 2;
     }
