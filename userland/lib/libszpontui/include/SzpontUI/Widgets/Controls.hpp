@@ -4,6 +4,8 @@
 #include <SzpontUI/Widgets/Button.hpp>
 #include <SzpontUI/Widgets/TextBox.hpp>
 #include <string_view>
+#include <set>
+#include <stdio.h>
 
 namespace SzpontUI {
 
@@ -17,6 +19,8 @@ class ListBox : public Widget {
 public:
     ListBox();
     void set_grid(bool grid);
+    void set_multiple(bool enabled);
+    const std::set<int> &selected_indices() const { return marks_; }
     void set_entries(std::vector<ListEntry> entries, bool preserve_view = false);
     void set_selected(int index, bool notify = false);
     void restore_selection(int index) {
@@ -50,6 +54,12 @@ private:
     // A picker can project a snapshot without copying filenames on every edit.
     virtual int item_count() const { return static_cast<int>(entries_.size()); }
     virtual const ListEntry &item_at(int index) const { return entries_[index]; }
+    virtual bool can_mark(int) const { return true; }
+    void choose(int index, bool toggle, bool extend);
+    void focus_row(int index);
+    bool multiple_{};
+    int anchor_{-1};
+    std::set<int> marks_;
     int row_height() const;
     int visible_rows() const;
     int columns() const;
@@ -97,6 +107,13 @@ public:
     FilePicker(std::string title, bool save, const std::string &initial, Window *parent,
                std::vector<Filter> filters);
     ~FilePicker() override;
+    void set_multiple(bool enabled);
+    // In display order. Consumers can check identity again after queued reads.
+    struct OpenFile {
+        std::string path;
+        file_version_t version, parent;
+    };
+    Signal<const std::vector<OpenFile> &> on_paths;
     Signal<const std::string &> on_path;
 
 protected:

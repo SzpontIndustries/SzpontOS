@@ -271,7 +271,8 @@ public:
     void add();
     bool shortcut(XKeyEvent key);
     void open(const std::string &path, Position position = {},
-              std::unique_ptr<Document> reviewed = {}, bool skip_position = false);
+              std::unique_ptr<Document> reviewed = {}, bool skip_position = false, bool picked = false);
+    void open_selected(const std::vector<FilePicker::OpenFile> &files);
     void scan();
     void restore(bool startup = false);
     void clear_session();
@@ -323,6 +324,10 @@ private:
     EditorWindow &window_;
     std::vector<std::shared_ptr<Editor>> tabs_;
     std::deque<std::unique_ptr<FileJob>> arrivals_;
+    std::deque<FilePicker::OpenFile> selected_files_;
+    const FileJob *reading_selection_{};
+    size_t failed_opens_{};
+    std::string first_failure_;
     std::vector<std::shared_ptr<RecoveryStore>> offered_;
     std::shared_ptr<Button> previous_{std::make_shared<Button>("<")};
     std::shared_ptr<Button> next_{std::make_shared<Button>(">")};
@@ -1287,12 +1292,16 @@ private:
         const bool save = mode != PickerMode::Open, copy = mode == PickerMode::Copy;
         const char *caption = copy ? "Save Copy As" : save ? "Save Document" : "Open Document";
         picker_ = std::make_shared<FilePicker>(caption, save, copy ? document_->path + ".copy" : document_->path, &window_);
-        picker_->on_path.connect([this, save, after, copy, revision = revision_, generation = generation_](const std::string &selected) {
-            if (revision != revision_ || generation != generation_)
-                return status("Document changed. Choose the file again.", true);
-            if (save) save_to(selected, after, copy);
-            else tabs_.open(selected);
-        });
+        if (!save) {
+            picker_->set_multiple(true);
+            picker_->on_paths.connect([this](const auto &files) { tabs_.open_selected(files); });
+        } else {
+            picker_->on_path.connect([this, after, copy, revision = revision_, generation = generation_](const std::string &selected) {
+                if (revision != revision_ || generation != generation_)
+                    return status("Document changed. Choose the file again.", true);
+                save_to(selected, after, copy);
+            });
+        }
         picker_->show();
     }
 
@@ -1722,8 +1731,13 @@ void EditorTabs::arrange(Rect bounds) {
     tabs_[active_]->arrange({0, row + gap, width(), std::max(0, height() - row - gap)});
 }
 
+void EditorTabs::open_selected(const std::vector<FilePicker::OpenFile> &files) {
+    selected_files_.insert(selected_files_.end(), files.begin(), files.end());
+    dispatch();
+}
+
 void EditorTabs::open(const std::string &path, Position position,
-                      std::unique_ptr<Document> reviewed, bool skip_position) {
+                      std::unique_ptr<Document> reviewed, bool skip_position, bool picked) {
     if (path.empty()) return window_.editor->status("No file selected.", true);
     auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
     job->path = path;
@@ -1737,6 +1751,7 @@ void EditorTabs::open(const std::string &path, Position position,
     job->reviewed = std::move(reviewed);
     job->skip_position = skip_position;
     job->store = std::make_shared<RecoveryStore>();
+    if (picked) reading_selection_ = job.get();
     io_.submit(std::move(job));
 }
 
@@ -2007,7 +2022,7 @@ void EditorTabs::dispatch() {
     advance_saves();
     // A recovery prompt owns the window focus scope. Keep subsequent results
     // in submission order until the prompt (or a picker) releases it.
-    while ((advance_ || !arrivals_.empty()) && !tabs_.empty()) {
+    while ((advance_ || !arrivals_.empty() || (!reading_selection_ && !selected_files_.empty())) && !tabs_.empty()) {
         if (blocked() || window_.editor->saving_) {
             retry_dispatch();
             return;
@@ -2017,8 +2032,34 @@ void EditorTabs::dispatch() {
             advance_restore();
             continue;
         }
+        // Decode at most one picked document ahead of a recovery prompt.
+        if (arrivals_.empty()) {
+            open(selected_files_.front().path, {}, {}, false, true);
+            return;
+        }
         auto job = std::move(arrivals_.front());
         arrivals_.pop_front();
+        if (job.get() == reading_selection_) {
+            reading_selection_ = nullptr;
+            const auto &file = selected_files_.front();
+            auto same = [](const file_version_t &a, const file_version_t &b) {
+                return a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
+            };
+            if (job->error.empty() && (!same(file.version, job->document.version) || !same(file.parent, job->document.parent))) {
+                job->error = "File or folder replaced since selection.";
+                job->snapshot.reset(); // Recovery belongs to the replacement.
+            }
+            if (!job->error.empty()) {
+                if (++failed_opens_ == 1) first_failure_ = job->error + " " + file.path;
+            }
+            selected_files_.pop_front();
+            accept(std::move(job));
+            if (selected_files_.empty() && failed_opens_) {
+                window_.editor->status("Skipped " + std::to_string(failed_opens_) + ": " + first_failure_, true);
+                failed_opens_ = 0;
+            }
+            continue;
+        }
         if (job->op == Operation::LoadSession) {
             loaded(*job);
             continue;
