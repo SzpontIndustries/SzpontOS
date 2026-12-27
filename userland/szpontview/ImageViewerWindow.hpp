@@ -3,6 +3,7 @@
 #include <SzpontUI/SzpontUI.hpp>
 #include "PngExport.hpp"
 #include <array>
+#include <atomic>
 #include <string>
 #include <set>
 #include <map>
@@ -22,6 +23,7 @@ public:
     bool open_files(const std::vector<std::string> &paths);
     using Collection = std::vector<SzpontUI::FilePicker::OpenFile>;
     bool open_approved(const Collection &files);
+    void resume_collection(bool startup = false);
     void next_image();
     void prev_image();
     void zoom_in();
@@ -51,6 +53,7 @@ private:
         bool capture(int fd);
         bool lookup(const std::string &path, bool directory = false);
         bool same_object(const Snapshot &other) const;
+        bool matches_token(const file_version_t &token) const;
         bool matches_identity(const SzpontUI::FilePicker::OpenFile &file) const;
         bool matches_choice(const SzpontUI::FilePicker::OpenFile &file) const;
         bool matches(const Snapshot &other) const;
@@ -79,7 +82,32 @@ private:
     SzpontUI::TimerId poll_timer_{}, refresh_timer_{};
     bool missing_{false};
 
-    enum class OpenMode { Exact, Reapprove, Paths, Selection, Next, Previous };
+    enum class OpenMode { Exact, Reapprove, Paths, Selection, Next, Previous, Inspect, Resume };
+    struct Presentation {
+        bool fit{true};
+        float zoom{1};
+        double pan_x{}, pan_y{};
+    };
+    struct Session {
+        Presentation view;
+        Files files;
+        size_t active{}, skipped{}, cursor{};
+        std::string first_skipped;
+        std::vector<std::pair<size_t, bool>> changes;
+        uint64_t ticket{};
+        bool inspected{};
+        bool encode(std::string &data) const;
+        bool decode(const std::string &data);
+        void inspect(const std::atomic<uint64_t> &generation);
+        void skip(size_t index);
+        std::string report() const;
+    };
+    std::string profile_base_;
+    bool profile_known_{};
+    bool read_profile();
+    void save_collection(bool clear);
+    void review_collection(const std::shared_ptr<Session> &session);
+    bool session_current(uint64_t ticket) const;
     struct Resize {
         PngSize size; // EXIF-normalized axes; manual transforms are applied afterwards.
         bool nearest{};
@@ -104,6 +132,8 @@ private:
         OpenMode mode{OpenMode::Exact};
         size_t remaining{};
         size_t skipped{};
+        std::shared_ptr<Session> inspection;
+        std::string report;
         Snapshot expected;
         bool require_version{};
         bool matches_path() const;
@@ -124,10 +154,7 @@ private:
             return cursor != other.cursor || last != other.last || states != other.states;
         }
     };
-    struct View {
-        bool fit{true};
-        float zoom{1};
-        double pan_x{}, pan_y{};
+    struct View : Presentation {
         History history;
         Frame frame() const { return history.states[history.cursor]; }
         Orientation transform() const { return frame().transform; }
@@ -221,7 +248,7 @@ private:
     bool start_open(const std::string &path, std::shared_ptr<const Files> collection,
                     size_t position, OpenMode mode = OpenMode::Exact, size_t remaining = 0,
                     unsigned long owner = 0, std::string png = {}, const Snapshot *required = nullptr,
-                    bool approved = false);
+                    bool approved = false, std::shared_ptr<Session> session = {});
     void navigate(bool forward);
     void resolve_conflict(const Document &doc);
     void request_index();

@@ -6,7 +6,7 @@ TARGET_BIN := $(ROOTFS_DIR)/usr/bin/szpontview
 SYMLINK_BIN := $(ROOTFS_DIR)/bin/szpontview
 BUILD_OBJ_DIR := $(BUILD_DIR)/userland/szpontview
 
-SRCS := main.cpp ImageViewerWindow.cpp PngExport.cpp
+SRCS := main.cpp ImageViewerWindow.cpp Collection.cpp PngExport.cpp
 OBJS := $(patsubst %.cpp, $(BUILD_OBJ_DIR)/%.o, $(SRCS))
 
 CXXFLAGS_VIEW := $(filter-out -MMD,$(USER_CXXFLAGS)) \

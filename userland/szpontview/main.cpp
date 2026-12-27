@@ -22,6 +22,7 @@ int main(int argc, char *argv[]) {
         for (int i = 1; i < argc; ++i)
             if (argv[i] && *argv[i]) documents.emplace_back(argv[i]);
         if (!documents.empty()) window->open_files(documents);
+        else window->resume_collection(true);
     }
 
     return app.exec();

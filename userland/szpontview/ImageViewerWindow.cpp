@@ -120,19 +120,16 @@ bool ImageViewerWindow::Entry::accepts(const Snapshot &named) const {
     return (!pinned.info.st_mode || pinned.matches(named)) && named.matches_choice(*this);
 }
 
+bool ImageViewerWindow::Snapshot::matches_token(const file_version_t &token) const {
+    if (!token.filesystem) return token.inode == info.st_ino && token.generation == info.st_dev;
+    return token.filesystem == version.filesystem && token.inode == version.inode &&
+           token.generation == version.generation;
+}
+
 bool ImageViewerWindow::Snapshot::matches_identity(const FilePicker::OpenFile &file) const {
     if (!has_choice(file)) return true; // CLI and XDND paths
-    auto matches_token = [](const Snapshot &snapshot, const file_version_t &token) {
-        if (!token.filesystem)
-            return token.inode == snapshot.info.st_ino && token.generation == snapshot.info.st_dev;
-        return token.filesystem == snapshot.version.filesystem && token.inode == snapshot.version.inode &&
-               token.generation == snapshot.version.generation;
-    };
     Snapshot parent;
-    auto slash = file.path.rfind('/');
-    return matches_token(*this, file.version) &&
-           parent.lookup(slash == std::string::npos ? "." : file.path.substr(0, slash ? slash : 1), true) &&
-           matches_token(parent, file.parent);
+    return matches_token(file.version) && parent.lookup(parent_path(file.path), true) && parent.matches_token(file.parent);
 }
 
 bool ImageViewerWindow::Snapshot::matches_choice(const FilePicker::OpenFile &file) const {
@@ -448,6 +445,10 @@ struct ImageViewerWindow::Worker {
     }
 };
 
+bool ImageViewerWindow::session_current(uint64_t ticket) const {
+    return worker_ && !worker_->stopping && worker_->generation == ticket;
+}
+
 ImageViewerWindow::ImageViewerWindow(int width, int height)
     : Window(Size{ui_px(width), ui_px(height)}, "Image Viewer") {
     set_app_id("szpontview");
@@ -473,6 +474,13 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     button("Redo", [this] { edit_orientation(Edit::Redo); });
     button("Resize", [this]() { choose_resize(); });
     button("Crop", [this] { toggle_crop(); });
+    button("Save list", [this] { save_collection(false); });
+    button("Resume", [this] { resume_collection(); });
+    button("Clear list", [this] {
+        if (!refresh_blocked())
+            confirm_->present("Clear saved collection?", "Forget the saved list and view. Images stay on disk.",
+                              "Clear", [this] { save_collection(true); });
+    });
     button("Save PNG copy", [this]() { if (exporting_) cancel_export(); else choose_export(); });
     confirm_ = std::make_shared<DialogPanel>();
     add_child(confirm_);
@@ -506,6 +514,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         if (picker_ && picker_->is_visible()) picker_->close();
     });
     worker_ = std::make_unique<Worker>();
+    read_profile();
     if (worker_->started) {
         thumbnails_ = std::make_unique<Worker>();
         if (thumbnails_->started)
@@ -1355,6 +1364,10 @@ bool ImageViewerWindow::Worker::decode_pixels(Job &job, std::string &encoded) {
 
 void ImageViewerWindow::Worker::render(Job &job) {
     if (job.thumbnail) { decode(job); return; }
+    if (job.document->inspection) {
+        job.document->inspection->inspect(generation);
+        return;
+    }
     if (!job.document->original.rgba &&
         !((job.document->mode == OpenMode::Exact || job.document->mode == OpenMode::Reapprove)
           ? decode(job) : decode_collection(job))) return;
@@ -1398,6 +1411,8 @@ void ImageViewerWindow::Worker::render(Job &job) {
         // swapped aspect ratio changes the fit scale.
         job.view.pan_x *= double(fit_scale) / zoom;
         job.view.pan_y *= double(fit_scale) / zoom;
+        job.view.pan_x = std::clamp(job.view.pan_x, -1000000.0, 1000000.0);
+        job.view.pan_y = std::clamp(job.view.pan_y, -1000000.0, 1000000.0);
         zoom = fit_scale;
         target_w = (int)(eff_orig_w * fit_scale);
         target_h = (int)(eff_orig_h * fit_scale);
@@ -1488,7 +1503,8 @@ bool ImageViewerWindow::open_image(const std::string &input) {
 
 bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<const Files> collection,
                                    size_t position, OpenMode mode, size_t remaining,
-                                   unsigned long owner, std::string png, const Snapshot *required, bool approved) try {
+                                   unsigned long owner, std::string png, const Snapshot *required, bool approved,
+                                   std::shared_ptr<Session> session) try {
     if (!worker_ || !worker_->started || worker_->stopping) return fail(input, "Image worker unavailable");
     if (!owner && mode != OpenMode::Paths && (input.empty() || input.find('\0') != std::string::npos))
         return fail(input, "Invalid path");
@@ -1497,10 +1513,10 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
     // All file opens (arrows, thumbnails, reloads, drops and picker) pass here.
     // Keep the dirty state until a replacement actually reaches the canvas.
     if (needs_resolution() && !owner && !approved && !loading_) {
-        confirm_discard([this, input, collection, position, mode, remaining, pinned = required != nullptr,
+        confirm_discard([this, input, collection, position, mode, remaining, session, pinned = required != nullptr,
                          snapshot = required ? *required : Snapshot{}, ticket = worker_->generation.load()] {
             if (ticket == worker_->generation)
-                start_open(input, collection, position, mode, remaining, 0, {}, pinned ? &snapshot : nullptr, true);
+                start_open(input, collection, position, mode, remaining, 0, {}, pinned ? &snapshot : nullptr, true, session);
         });
         return true;
     }
@@ -1530,6 +1546,13 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
     if (owner || mode == OpenMode::Paths || mode == OpenMode::Selection || doc->path != current_file_) view_ = {};
     view_.history = {};
     view_.pan_x = view_.pan_y = 0;
+    if (mode == OpenMode::Inspect) {
+        session->ticket = worker_->generation.load();
+        doc->inspection = std::move(session);
+    } else if (mode == OpenMode::Resume) {
+        static_cast<Presentation &>(view_) = session->view;
+        doc->report = session->report();
+    }
     loading_ = std::move(doc);
     status_.clear();
     update();
@@ -1704,6 +1727,14 @@ void ImageViewerWindow::receive_render() try {
         return;
     }
     const auto &doc = *job->document;
+    if (doc.inspection && !job->error) {
+        loading_.reset();
+        view_ = painted_;
+        navigation_pending_ = false;
+        update();
+        review_collection(doc.inspection);
+        return;
+    }
     // A queued result may have outlived a rename or an atomic replacement.
     // A view-only request, however, can always use the last good original.
     if (loading_ && doc.clipboard_owner && !job->error &&
@@ -1741,7 +1772,11 @@ void ImageViewerWindow::receive_render() try {
             const bool reapproved = doc.mode == OpenMode::Reapprove;
             changed_dir = !current_ || (doc.collection != current_->collection && !reapproved) ||
                           (!doc.collection && directory != directory_);
-            if (doc.skipped) notice_ = "Skipped unavailable images: " + std::to_string(doc.skipped);
+            if (!doc.report.empty()) notice_ = doc.report;
+            if (doc.skipped) {
+                if (!notice_.empty()) notice_ += " · ";
+                notice_ += "Unreadable images: " + std::to_string(doc.skipped);
+            }
             current_file_ = doc.path;
             if (changed_dir) {
                 stop_monitor();
@@ -1877,6 +1912,7 @@ void ImageViewerWindow::navigate(bool forward) try {
     // During selection the worker owns the provisional path and collection.
     // Queue input until both can be committed with the first good frame.
     if (loading_ && (loading_->mode == OpenMode::Paths || loading_->mode == OpenMode::Selection ||
+                     loading_->mode == OpenMode::Inspect || loading_->mode == OpenMode::Resume ||
                      !current_ || loading_->collection != current_->collection)) {
         navigation_pending_ = true;
         navigation_forward_ = forward;
@@ -2550,7 +2586,7 @@ void ImageViewerWindow::on_resize(ResizeEvent &event) {
     int pad = ui_px(8), x = pad, y = pad;
     int row = ThemeManager::instance().control_height();
     for (size_t i = 0; i < controls_.size(); ++i) {
-        int w = ui_px(i == 3 || i == 4 ? 34 : i + 1 == controls_.size() ? 138 : 62);
+        int w = ui_px(i == 3 || i == 4 ? 34 : i + 1 == controls_.size() ? 138 : i >= 16 ? 94 : 62);
         if (x + w > width() - pad && x > pad) { x = pad; y += row + pad; }
         controls_[i]->set_bounds({x, y, w, row});
         x += w + pad;
@@ -2570,6 +2606,7 @@ void ImageViewerWindow::on_paint(Painter &painter) {
     paint_strip(painter);
 
     std::string caption = pasting_ ? "Receiving PNG…" : loading_ ? (loading_->clipboard_owner ? "Decoding PNG…" :
+                                     loading_->inspection ? "Checking saved collection…" :
                                      loading_->mode != OpenMode::Exact ? "Loading images…" :
                                      "Loading " + filename_only(loading_->path)) : status_;
     const auto *preview = worker_ ? worker_->preview.get() : nullptr;
