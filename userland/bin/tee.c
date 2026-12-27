@@ -1,6 +1,8 @@
 /* (C) Copyright by Szpont Industries. All rights reserved. */
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <stddef.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -15,10 +17,11 @@
 typedef struct {
     const char *path, *leaf;
     int fd, dir;
-    bool failed;
+    bool failed, ready;
     struct stat file, parent;
-    char *temp;
-    file_version_t target, draft;
+    char *temp, *record, *pending;
+    unsigned long nonce;
+    file_version_t directory, target, draft, journal;
 } Output;
 
 static volatile sig_atomic_t interrupted;
@@ -43,19 +46,27 @@ static bool same_regular(const struct stat *a, const struct stat *b) {
 }
 
 /* Bind both the destination snapshot and exclusive creation to this directory. */
-static int snapshot(Output *out, mode_t mode) {
+static int open_parent(Output *out) {
     const char *slash = strrchr(out->path, '/');
     out->leaf = slash ? slash + 1 : out->path;
     if (!*out->leaf || !strcmp(out->leaf, ".") || !strcmp(out->leaf, "..")) return EINVAL;
+    if (strlen(out->leaf) > NAME_MAX) return ENAMETOOLONG;
+    if (!strncmp(out->leaf, ".tee-ready-", 11) || !strncmp(out->leaf, ".tee-log-", 9)) return EINVAL;
     size_t prefix = out->leaf - out->path;
-    out->temp = malloc(prefix + 32);
+    out->temp = malloc(3 * (prefix + 32));
     if (!out->temp) return ENOMEM;
+    out->record = out->temp + prefix + 32;
+    out->pending = out->record + prefix + 32;
+    memcpy(out->record, out->path, prefix);
+    memcpy(out->pending, out->path, prefix);
     memcpy(out->temp, out->path, prefix);
     out->temp[prefix] = 0;
     out->dir = RETRY(open(prefix ? out->temp : ".", O_RDONLY | O_DIRECTORY));
-    file_version_t parent;
-    if (out->dir < 0 || RETRY(fstat(out->dir, &out->parent)) || RETRY(fversion(out->dir, &parent))) return errno;
+    if (out->dir < 0 || RETRY(fstat(out->dir, &out->parent)) || RETRY(fversion(out->dir, &out->directory))) return errno;
+    return 0;
+}
 
+static int snapshot(Output *out, mode_t mode) {
     if (RETRY(fstatat(out->dir, out->leaf, &out->file, AT_SYMLINK_NOFOLLOW))) {
         if (errno != ENOENT) return errno;
         out->file.st_mode = mode;
@@ -74,9 +85,8 @@ static int snapshot(Output *out, mode_t mode) {
 static int stage(Output *out, Output *files, int count) {
     char *name = out->temp + (out->leaf - out->path);
     for (int attempt = 0; attempt < 16; ++attempt) {
-        unsigned long nonce;
-        if (RETRY(getentropy(&nonce, sizeof(nonce)))) return errno;
-        snprintf(name, 32, ".tee-%016lx", nonce);
+        if (RETRY(getentropy(&out->nonce, sizeof(out->nonce)))) return errno;
+        snprintf(name, 32, ".tee-%016lx", out->nonce);
         int i = 0;
         while (i < count && (!files[i].leaf || strcmp(name, files[i].leaf))) ++i;
         if (i != count) continue;
@@ -91,38 +101,9 @@ static bool identity(file_version_t a, file_version_t b) {
     return a.filesystem && a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
 }
 
-/* Refresh only the parent: other outputs may have published in it. Never
- * refresh the expected target, or repeat an ambiguous rename. */
-static bool publish(Output *out) {
-    const file_version_t *expected = out->target.filesystem ? &out->target : NULL;
-    for (int tries = 0; tries < 8; ++tries) {
-        unsigned long epoch = szpont_tree_epoch();
-        file_version_t parent;
-        if (RETRY(fversion(out->dir, &parent))) {
-            fail(out, "not published", errno);
-            return false;
-        }
-        if (interrupted) break;
-        if (!szpont_publish_sibling(out->temp, out->path, &out->draft, expected, &parent, epoch)) return true;
-        int error = errno;
-        file_version_t now;
-        if (!RETRY(szpont_lversion(out->temp, &now)) && identity(now, out->draft)) {
-            if (error == EAGAIN && epoch != szpont_tree_epoch()) continue;
-            fail(out, "not published", error);
-            return false;
-        }
-        if (!RETRY(szpont_lversion(out->path, &now)) && identity(now, out->draft)) {
-            fail(out, "published; durability not confirmed", error);
-            return true;
-        }
-        fail(out, "publication unconfirmed", error);
-        return false;
-    }
-    fail(out, "not published", interrupted ? EINTR : EAGAIN);
-    return false;
-}
+#include "tee_recovery.h"
 
-static void finish(Output *out, bool complete) {
+static void prepare(Output *out, bool complete) {
     if (out->fd >= 0) {
         if (out->dir >= 0) {
             if (complete && !out->failed && RETRY(fchmod(out->fd, out->file.st_mode & 0777)))
@@ -133,13 +114,13 @@ static void finish(Output *out, bool complete) {
         }
         if (close(out->fd)) fail(out, out->dir >= 0 ? "not published" : "close", errno);
         if (out->draft.filesystem) {
-            if (complete && !out->failed && publish(out)) {
-                if (RETRY(fsync(out->dir))) fail(out, "published; durability not confirmed", errno);
-            } else if (szpont_publish_file(out->temp, NULL, 0, &out->draft, NULL) && errno != ENOENT) {
-                fail(out, "cannot safely remove staging file", errno);
-            }
+            if (complete && !out->failed) register_stage(out);
+            else discard(out, out->temp, &out->draft);
         }
     }
+}
+
+static void release(Output *out) {
     if (out->dir >= 0 && close(out->dir)) fail(out, "close directory", errno);
     free(out->temp);
 }
@@ -158,24 +139,28 @@ static void send_bytes(Output *out, const char *buf, size_t size) {
 }
 
 static int usage(void) {
-    fprintf(stderr, "Usage: tee [-ai] [--] [FILE ...]\n       tee --atomic [-i] [--] FILE ...\n");
+    fprintf(stderr, "Usage: tee [-ai] [--] [FILE ...]\n       tee --atomic [-i] [--inspect | --resume] [--] FILE ...\n");
     return 2;
 }
 
 int main(int argc, char **argv) {
     bool append = false, ignore = false, atomic = false, options = true;
+    bool inspect = false, resume = false;
     int count = 0;
     for (int i = 1; i < argc; ++i) {
         char *arg = argv[i];
         if (!options || arg[0] != '-' || !arg[1]) argv[count++] = arg;
         else if (!strcmp(arg, "--")) options = false;
         else if (!strcmp(arg, "--atomic")) atomic = true;
+        else if (!strcmp(arg, "--inspect")) inspect = true;
+        else if (!strcmp(arg, "--resume")) resume = true;
         else for (char *p = arg + 1; *p; ++p) {
             if (*p == 'a') append = true;
             else if (*p == 'i') ignore = true;
             else return usage();
         }
     }
+    if ((inspect || resume) && (!atomic || (inspect && resume))) return usage();
     if (atomic && (append || !count)) return usage();
     struct sigaction action = {.sa_handler = interrupt};
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR || signal(SIGXFSZ, SIG_IGN) == SIG_ERR ||
@@ -184,6 +169,17 @@ int main(int argc, char **argv) {
                     sigaction(SIGHUP, &action, NULL)))) {
         perror("tee: signal");
         return 1;
+    }
+
+    if (inspect || resume) {
+        for (int i = 0; i < count && !interrupted; ++i) {
+            Output out = {.path = argv[i], .fd = -1, .dir = -1};
+            int error = recovery_path(&out);
+            if (error) fail(&out, "cannot open parent", error);
+            else recover(&out, resume);
+            release(&out);
+        }
+        return interrupted ? 128 + interrupted : status;
     }
 
     Output stream = {.path = "stdout", .fd = STDOUT_FILENO, .dir = -1};
@@ -214,7 +210,17 @@ int main(int argc, char **argv) {
         out->path = argv[i];
         out->fd = out->dir = -1;
         int error = 0;
-        if (atomic) error = snapshot(out, 0666 & ~mask);
+        if (atomic) {
+            error = recovery_path(out);
+            if (!error) {
+                struct stat st;
+                if (!RETRY(fstatat(out->dir, out->record + (out->leaf - out->path), &st, AT_SYMLINK_NOFOLLOW))) {
+                    fail(out, "recovery record exists; use --atomic --inspect", EEXIST);
+                    continue;
+                }
+                error = errno == ENOENT ? snapshot(out, 0666 & ~mask) : errno;
+            }
+        }
         else {
             out->fd = RETRY(open(out->path, O_WRONLY | O_CREAT | (append ? O_APPEND : 0), 0666));
             if (out->fd < 0 || RETRY(fstat(out->fd, &out->file))) error = errno;
@@ -257,7 +263,7 @@ int main(int argc, char **argv) {
             break;
         }
         if (!n) {
-            complete = true;
+            complete = !interrupted;
             break;
         }
         send_bytes(&stream, buf, n);
@@ -268,8 +274,16 @@ int main(int argc, char **argv) {
         }
         if (!active) break;
     }
-    finish(&stream, complete);
-    for (int i = 0; i < count; ++i) finish(&files[i], complete && !interrupted);
+    prepare(&stream, complete);
+    /* Make every successful output recoverable before publishing the first. */
+    for (int i = 0; i < count; ++i) prepare(&files[i], complete);
+    for (int i = 0; i < count; ++i) {
+        if (files[i].ready) {
+            if (interrupted) fail(&files[i], "publication pending; use --atomic --resume", EINTR);
+            else reconcile(&files[i], true, false);
+        }
+        release(&files[i]);
+    }
     free(files);
     return interrupted ? 128 + interrupted : status;
 }
