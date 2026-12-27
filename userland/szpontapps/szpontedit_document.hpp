@@ -141,8 +141,17 @@ struct Recovery {
     void detach();
 };
 
+struct SavedVersion {
+    std::string date;
+    size_t bytes{};
+    Buffer buffer;
+};
+
+struct FileJob;
 class RecoveryStore {
 public:
+    static bool stage_version(const Destination &target, const Document &successor);
+    static bool versions(FileJob &job);
     RecoveryStore() = default;
     RecoveryStore(const RecoveryStore &) = delete;
     RecoveryStore &operator=(const RecoveryStore &) = delete;
@@ -216,6 +225,7 @@ private:
 };
 
 enum class Operation { LoadPreferences, SavePreferences, ResetPreferences,
+                       ListVersions, ClearVersions,
                        CompareDocument, ApplyDocument,
                        LoadSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
                        ListRecent, Forget, ClearRecent, Remember, RenameRecent, UpdateVersion, UpdatePosition };
@@ -251,6 +261,9 @@ struct FileJob {
     std::string recovery_error;
     RecentEntry entry;
     std::vector<RecentEntry> recent;
+    std::vector<SavedVersion> versions;
+    file_version_t archive{};
+    bool damaged_archive{}, version_preview{};
     EditorPreferences previous_preferences, preferences;
     std::shared_ptr<SessionStore> session;
     std::vector<SessionTab> layout;

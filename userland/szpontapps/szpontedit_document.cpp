@@ -20,6 +20,7 @@
 #include <sys/statfs.h>
 #include <sys/eventfd.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace SzpontEdit {
@@ -453,6 +454,22 @@ StoreResult store_file(const Directory &dir, const Destination &target, const st
     }
     if (!ok && !conflict) fversion(fd, &staged);
     if (close(fd) != 0 && ok) ok = report_save_error(errno, "File close failed", error);
+    // Only a real replacement has a predecessor. Inspection and directory
+    // sync retries never return here. Pin the edge to the verified stage,
+    // not to a guess about whether the subsequent rename will succeed.
+    if (ok && exists && !path.empty() && path.front() == '/') {
+        Document next;
+        next.path = path;
+        next.saved = contents;
+        next.identity = written;
+        next.version = staged;
+        next.parent = target.parent;
+        next.parent_info.capture(dir.fd);
+        if (!RecoveryStore::stage_version(target, next)) {
+            error = "Cannot preserve previous version. Check space or Versions (F9), or Save as a new file.";
+            ok = false;
+        }
+    }
     if (ok && !dir.publish(temporary, path.c_str(), staged, exists ? &target.version : nullptr)) {
         const int cause = errno;
         // A guarded conflict is a definite rejection only while the exact
@@ -1355,6 +1372,141 @@ bool SessionBase::matches_snapshot(const Document &doc) const {
            hash == fingerprint(doc.saved);
 }
 
+namespace {
+constexpr std::string_view archive_magic = "SZEDVER1";
+constexpr size_t archive_limit = 12 * 1024 * 1024, archive_count = 96, document_count = 16;
+
+// Newest first. Each saved predecessor is reachable only through the exact
+// successor published over it. A failed rename leaves an unreachable edge;
+// a crash after rename needs no second commit or deduplication pass.
+struct VersionHeader {
+    SessionBase before, after;
+    time_t archived;
+    size_t length, size;
+};
+
+bool follows(const SessionBase &next, const SessionBase &head) {
+    // Rename can change ctime. Compare the data timestamp and contents,
+    // and use mount-local generation counters only within the same boot.
+    if (next.boot == head.boot) {
+        if (!same_generation(next.parent, head.parent) || !same_version(next.version, head.version) ||
+            next.device != head.device) return false;
+    } else if (!next.boot || !head.boot || !next.type || next.type == 0x01021994) return false;
+    return next.type == head.type && next.volume == head.volume && next.folder_inode == head.folder_inode &&
+           next.inode == head.inode && next.uid == head.uid && next.gid == head.gid && next.hash == head.hash &&
+           next.modified.tv_sec == head.modified.tv_sec && next.modified.tv_nsec == head.modified.tv_nsec;
+}
+
+struct VersionArchive {
+    struct Entry {
+        VersionHeader header;
+        std::string_view path, data;
+    };
+    std::string storage;
+    std::vector<Entry> entries;
+    file_version_t expected{};
+
+    bool load(const Directory &dir) {
+        int fd = openat(dir.fd, "versions", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) return errno == ENOENT;
+        bool ok = read_checked(fd, expected, archive_magic, archive_limit, storage);
+        close(fd);
+        if (!ok) return false;
+        std::string_view rest(storage);
+        rest.remove_prefix(archive_magic.size());
+        while (!rest.empty()) {
+            VersionHeader h{};
+            if (entries.size() >= archive_count || rest.size() < sizeof(h)) return false;
+            std::memcpy(&h, rest.data(), sizeof(h));
+            rest.remove_prefix(sizeof(h));
+            if (h.length > 4096 || h.length > rest.size() || h.size > SzpontUI::max_text_bytes ||
+                h.size > rest.size() - h.length || !h.before.version.filesystem || !h.after.version.filesystem ||
+                !same_generation(h.before.parent, h.after.parent)) return false;
+            auto path = rest.substr(0, h.length), data = rest.substr(h.length, h.size);
+            if (!valid_name(std::string(path)) || fingerprint(data) != h.before.hash) return false;
+            entries.push_back({h, path, data});
+            rest.remove_prefix(h.length + h.size);
+        }
+        return true;
+    }
+
+    bool write(const Directory &dir, const file_version_t &lease) {
+        std::string bytes(archive_magic);
+        size_t count = 0;
+        for (const auto &e : entries) {
+            if (++count > archive_count || bytes.size() + sizeof(e.header) + e.path.size() + e.data.size() > archive_limit)
+                break;
+            bytes.append(reinterpret_cast<const char *>(&e.header), sizeof(e.header));
+            bytes += e.path;
+            bytes += e.data;
+        }
+        return write_checked(dir, "versions", bytes, expected, lease);
+    }
+};
+}
+
+bool RecoveryStore::stage_version(const Destination &target, const Document &successor) {
+    if (!valid_name(target.path) || target.before.size() > SzpontUI::max_text_bytes) return false;
+    return with_profile_lock("versions", [&](const Directory &dir, const file_version_t &lease) {
+        VersionArchive archive;
+        if (!archive.load(dir)) return false;
+        Document prior;
+        prior.identity = target.expected;
+        prior.parent = target.parent;
+        prior.parent_info = successor.parent_info;
+        prior.version = target.version;
+        prior.saved = target.before;
+        VersionHeader h{SessionBase::capture(prior), SessionBase::capture(successor), time(nullptr),
+                        target.path.size(), target.before.size()};
+        size_t count = 1;
+        auto &items = archive.entries;
+        items.erase(std::remove_if(items.begin(), items.end(), [&](const auto &e) {
+            return e.path == target.path && ++count > document_count;
+        }), items.end());
+        items.insert(items.begin(), VersionArchive::Entry{h, target.path, target.before});
+        return archive.write(dir, lease);
+    });
+}
+
+bool RecoveryStore::versions(FileJob &job) {
+    if (!job.base || !valid_name(job.base->path)) return false;
+    return with_profile_lock("versions", [&](const Directory &dir, const file_version_t &lease) {
+        VersionArchive archive;
+        bool valid = archive.load(dir);
+        if (job.op == Operation::ClearVersions) {
+            if (!job.archive.filesystem || !same_version(archive.expected, job.archive) || valid == job.damaged_archive)
+                return false;
+            auto &items = archive.entries;
+            if (!valid) items.clear();
+            else items.erase(std::remove_if(items.begin(), items.end(), [&](const auto &e) {
+                return e.path == job.base->path;
+            }), items.end());
+            return archive.write(dir, lease);
+        }
+        job.archive = archive.expected;
+        if (!valid) {
+            job.damaged_archive = archive.expected.filesystem != 0;
+            return false;
+        }
+        auto head = SessionBase::capture(*job.base);
+        for (const auto &e : archive.entries) {
+            if (e.path != job.base->path || !follows(e.header.after, head)) continue;
+            head = e.header.before;
+            if (head.hash == e.header.after.hash) continue;
+            SavedVersion item;
+            if (!item.buffer.decode(e.data)) continue; // A replaced non-text Save As destination.
+            item.bytes = e.data.size();
+            struct tm local{};
+            char date[48];
+            if (localtime_r(&e.header.archived, &local) && strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &local))
+                item.date = date;
+            else item.date = std::to_string(e.header.archived);
+            job.versions.push_back(std::move(item));
+        }
+        return true;
+    });
+}
+
 bool SessionStore::load(std::vector<SessionTab> &tabs) {
     if (!acquire()) return false;
     int fd = openat(directory_->fd, name_.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
@@ -1786,15 +1938,16 @@ bool compare_text(FileJob &job) {
                 base.endings.find_first_not_of(base.preferred) != std::string::npos ||
                 other.endings.find_first_not_of(other.preferred) != std::string::npos));
     };
-    if (!pair && (format_changed(*sources[1]) || format_changed(*sources[2]))) {
+    if (job.version_preview || (!pair && (format_changed(*sources[1]) || format_changed(*sources[2])))) {
         auto &fragment = job.fragments.emplace_back();
         fragment.title = "Encoding and line endings";
-        if (sources[1]->encoding != sources[0]->encoding && sources[2]->encoding != sources[0]->encoding &&
+        if (!pair && sources[1]->encoding != sources[0]->encoding && sources[2]->encoding != sources[0]->encoding &&
             sources[1]->encoding != sources[2]->encoding) {
             fragment.title = "Encoding conflict: choose Local or Disk";
             fragment.resolution = Resolution::Pending;
         }
-        for (size_t side = 0; side < 3; ++side) {
+        const size_t first = pair ? 1 : 0;
+        for (size_t side = first; side < 3; ++side) {
             auto &source = *sources[side];
             fragment.rows.push_back(std::string(labels[side]) + " @ " + source.format());
             std::string row = "  ";
@@ -1802,8 +1955,8 @@ bool compare_text(FileJob &job) {
                 row += std::string(ending_name(tag)) + ": " +
                        std::to_string(std::count(source.endings.begin(), source.endings.end(), tag)) + "  ";
             fragment.rows.push_back(std::move(row));
-            if (side && source.endings != sources[0]->endings) {
-                auto &base = sources[0]->endings;
+            if (side != first && source.endings != sources[first]->endings) {
+                auto &base = sources[first]->endings;
                 size_t n = 0;
                 while (n < std::min(base.size(), source.endings.size()) && base[n] == source.endings[n]) ++n;
                 fragment.rows.push_back("  First difference at line " + std::to_string(n + 1) + ": " +
@@ -1814,11 +1967,15 @@ bool compare_text(FileJob &job) {
     }
     std::vector<Edit> edits;
     if (pair) {
-        // Compare logical breaks (including final newline), not their disk encoding.
-        Lines target = lines[1], source = lines[2];
-        for (auto *side : {&target, &source})
-            for (auto &line : *side) if (line.ending) line.ending = Buffer::lf;
-        if (!changes(target, source, 2, edits)) return false;
+        // Transfers adapt to target separators; version previews show exact breaks.
+        if (job.version_preview) {
+            if (!changes(lines[1], lines[2], 2, edits)) return false;
+        } else {
+            Lines target = lines[1], source = lines[2];
+            for (auto *side : {&target, &source})
+                for (auto &line : *side) if (line.ending) line.ending = Buffer::lf;
+            if (!changes(target, source, 2, edits)) return false;
+        }
     } else if (!changes(lines[0], lines[1], 1, edits) || !changes(lines[0], lines[2], 2, edits)) return false;
     std::sort(edits.begin(), edits.end(), [](const Edit &a, const Edit &b) {
         return std::tie(a.start, a.end) < std::tie(b.start, b.end);
@@ -2040,6 +2197,10 @@ Inspection Document::follow_move(const Document &source, const file_version_t &d
 
 void FileJob::run() {
     switch (op) {
+    case Operation::ListVersions:
+    case Operation::ClearVersions:
+        if (!RecoveryStore::versions(*this)) error = "Version history changed or unavailable. Check your private folder.";
+        break;
     case Operation::ApplyDocument:
         if (!transfer(*this) && error.empty()) error = "Cannot apply the selected changes.";
         break;
@@ -2084,7 +2245,7 @@ void FileJob::run() {
         }
         [[fallthrough]];
     case Operation::CompareDocument:
-        if (op == Operation::CompareDocument && source_tab) {
+        if (op == Operation::CompareDocument && (source_tab || version_preview)) {
             if (!compare_text(*this)) error = "Comparison exceeds line or complexity limits.";
             break;
         }

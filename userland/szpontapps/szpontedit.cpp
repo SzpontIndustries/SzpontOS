@@ -265,7 +265,7 @@ public:
         job_ = std::move(job);
         bool pair = job_->op == Operation::CompareDocument;
         for (auto &button : {copy, reload, overwrite, local_, disk_, both_, merge}) button->set_visible(!pair);
-        for (auto &button : {mark_, apply, group}) button->set_visible(pair);
+        for (auto &button : {mark_, apply, group}) button->set_visible(pair && !job_->version_preview);
         arrange(bounds());
         index_ = first_ = offset_ = 0;
         reload->set_enabled(true);
@@ -451,12 +451,20 @@ public:
         show_rows(std::move(rows), false);
     }
 
-    void show_rows(std::vector<ListEntry> rows, bool skipped, bool comparing = false) {
+    void show_rows(std::vector<ListEntry> rows, bool skipped, bool comparing = false,
+                   std::shared_ptr<FileJob> history = {}) {
+        versions = std::move(history);
         report = skipped;
         choosing = comparing;
-        open->set_visible(!report);
-        open->set_text(choosing ? "Compare" : "Open");
-        for (auto &button : {forget, clear, restore, reset}) button->set_visible(!report && !choosing);
+        bool available = !versions || !rows.empty();
+        open->set_visible(!report && available);
+        open->set_text(versions ? "Preview" : choosing ? "Compare" : "Open");
+        forget->set_text(versions ? "Open copy" : "Remove (Del)");
+        restore->set_text(versions ? "Restore to buffer…" : "Restore session");
+        clear->set_text(versions ? (versions->damaged_archive ? "Reset archive" : "Clear versions") : "Clear all");
+        for (auto &button : {forget, restore}) button->set_visible(!report && !choosing && available);
+        clear->set_visible(!report && !choosing);
+        reset->set_visible(!report && !choosing && !versions);
         list->set_entries(std::move(rows));
         set_visible(true);
         window()->set_focus_scope(this);
@@ -480,6 +488,7 @@ public:
 
     bool report{};
     bool choosing{};
+    std::shared_ptr<FileJob> versions;
     std::vector<unsigned long> sources;
     std::vector<RecentEntry> items;
     std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
@@ -494,6 +503,8 @@ protected:
         auto &theme = current_theme();
         painter.fill_rect({0, 0, width(), height()}, theme.surface());
         painter.draw_text({ui_px(10), 0, width() - ui_px(20), list->bounds().y},
+            versions ? (versions->damaged_archive ? "Cannot read version archive — reset affects all documents" :
+                         "Previous versions — newest first · Enter: compare with current buffer") :
             choosing ? "Compare active document with — choose a source (Enter)" :
             report ? "Skipped documents — select the current versions again to open them" :
                      "Recent documents — Enter: open    Shift+Del: clear history", theme.default_font(), theme.text_primary());
@@ -617,7 +628,7 @@ public:
     Editor(EditorWindow &window, EditorTabs &tabs, unsigned long id)
         : Widget("Editor"), window_(window), tabs_(tabs), id_(id), io_(tabs.io_) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 new_, open_, pair_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, indent_, defaults_, default_wrap_, default_numbers_,
+                 new_, open_, pair_, versions_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, indent_, defaults_, default_wrap_, default_numbers_,
                  default_encoding_, default_ending_, reset_defaults_, keep_, copy_, locate_, query_, previous_, next_,
                  case_, regex_, selection_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
                  compare_, format_, utf8_, bom_, le_, be_, lf_, crlf_, cr_, recent_, text_, alternate_, review_, recents_, dialog_}) add_child(item);
@@ -715,8 +726,13 @@ public:
         new_->on_click.connect([this]() { tabs_.add(); });
         open_->on_click.connect([this]() { choose_file(PickerMode::Open); });
         recent_->on_click.connect([this]() { show_recent(); });
+        versions_->on_click.connect([this]() { show_versions(); });
         recents_->back->on_click.connect([this]() { hide_recent(); });
-        recents_->restore->on_click.connect([this]() { hide_recent(); tabs_.restore(); });
+        recents_->restore->on_click.connect([this]() {
+            if (recents_->versions) return use_version(recents_->list->selected(), VersionAction::Restore);
+            hide_recent();
+            tabs_.restore();
+        });
         recents_->reset->on_click.connect([this]() {
             hide_recent();
             dialog_->present("Clear saved session?", "Stop remembering tabs in this window. Files and recovery copies are kept.",
@@ -724,6 +740,7 @@ public:
         });
         recents_->list->on_activated.connect([this](int i) {
             if (recents_->report) return;
+            if (recents_->versions) return use_version(i, VersionAction::Preview);
             if (recents_->choosing) {
                 if (i < 0 || size_t(i) >= recents_->sources.size()) return;
                 auto id = recents_->sources[i];
@@ -743,12 +760,26 @@ public:
         recents_->forget->on_click.connect([this]() {
             int index = recents_->list->selected();
             if (index < 0) return;
+            if (recents_->versions) return use_version(index, VersionAction::Copy);
             auto job = request(Operation::Forget);
             job->entry = recents_->items[index];
             hide_recent();
             io_.submit(std::move(job));
         });
         recents_->clear->on_click.connect([this]() {
+            if (auto item = recents_->versions) {
+                hide_recent();
+                dialog_->present(item->damaged_archive ? "Reset the entire version archive?" : "Clear previous versions?",
+                    item->damaged_archive ? "Delete saved versions of ALL documents? Files and recovery copies are kept." :
+                    "Delete all versions for this path? The current file and buffer are kept.", "Delete versions", [this, item]() {
+                        if (!current(*item) || saving_ || closing_) return status("Document changed. History kept.", true);
+                        auto job = request(Operation::ClearVersions);
+                        job->archive = item->archive;
+                        job->damaged_archive = item->damaged_archive;
+                        io_.submit(std::move(job));
+                    });
+                return;
+            }
             hide_recent();
             dialog_->present("Clear recent documents?", "This removes all saved positions. Files will be kept.",
                 "Clear history", [this]() { io_.submit(request(Operation::ClearRecent)); });
@@ -923,7 +954,7 @@ public:
         const auto key = event.keysym();
         if (recents_->is_visible()) {
             if (key == XK_Escape) hide_recent();
-            else if (!recents_->report && !recents_->choosing && key == XK_Delete) (event.modifiers().shift ? recents_->clear : recents_->forget)->on_click();
+            else if (!recents_->versions && !recents_->report && !recents_->choosing && key == XK_Delete) (event.modifiers().shift ? recents_->clear : recents_->forget)->on_click();
             else return;
             event.accept();
             return;
@@ -942,6 +973,7 @@ public:
             event.accept(); return;
         }
         if (key == XK_F8) { toggle_numbers(); event.accept(); return; }
+        if (key == XK_F9) { show_versions(); event.accept(); return; }
         if (key == XK_F6) {
             toggle_wrap();
             event.accept();
@@ -982,9 +1014,9 @@ public:
         int pad = ui_px(12), gap = ThemeManager::instance().spacing();
         int row = ThemeManager::instance().control_height();
         int left = pad, top = pad;
-        for (auto &button : {new_, open_, recent_, pair_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, indent_, defaults_}) {
+        for (auto &button : {new_, open_, recent_, pair_, versions_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, indent_, defaults_}) {
             int w = button == recent_ || button == pair_ ? ui_px(142) :
-                    button == defaults_ ? ui_px(114) :
+                    button == defaults_ || button == versions_ ? ui_px(114) :
                     button == save_as_ || button == wrap_ || button == numbers_ || button == indent_ ? ui_px(90) : ui_px(62);
             if (left + w > width() - pad && left > pad) { left = pad; top += row + gap; }
             button->set_bounds({left, top, w, row});
@@ -1118,7 +1150,7 @@ private:
         merge_undone_ = !redo;
         swap_area();
         changed();
-        status(redo ? "Merge restored." : "Merge undone. Local buffer restored.");
+        status(redo ? "Buffer change reapplied." : "Previous buffer restored.");
     }
 
     void reconcile_format() {
@@ -1231,6 +1263,60 @@ private:
         return recents_->is_visible() || review_->is_visible() || dialog_->is_visible() || (picker_ && picker_->is_visible());
     }
 
+    void show_versions() {
+        if (modal() || closing_ || saving_) return;
+        if (document_->path.empty()) return status("Save this document first.");
+        if (document_->unresolved) return status("Retry Save to inspect the pending publication first.", true);
+        ++generation_;
+        status("Reading previous versions…");
+        io_.submit(request(Operation::ListVersions));
+    }
+
+    enum class VersionAction { Preview, Restore, Copy };
+    void use_version(int index, VersionAction action) {
+        auto item = recents_->versions;
+        if (!item || index < 0 || size_t(index) >= item->versions.size()) return;
+        hide_recent();
+        if (!current(*item) || saving_ || closing_) return status("Document changed. Open Versions again.", true);
+        auto &version = item->versions[index];
+        if (action == VersionAction::Preview) {
+            auto job = request(Operation::CompareDocument);
+            job->version_preview = true;
+            job->path = version.date;
+            job->buffer = buffer_;
+            job->document.baseline = std::move(version.buffer);
+            status("Comparing previous version…");
+            io_.submit(std::move(job));
+        } else if (action == VersionAction::Copy) {
+            tabs_.add();
+            auto *tab = window_.editor;
+            if (!tab || tab == this) return status("Cannot open copy.", true);
+            auto blank = std::make_shared<Document>();
+            blank->recovered = true; // Even an empty copy needs a Save As decision.
+            tab->document_ = std::move(blank);
+            tab->buffer_ = std::move(version.buffer);
+            tab->text_->set_text(tab->buffer_.text);
+            tab->status("Unsaved copy of version " + version.date);
+        } else {
+            dialog_->present("Restore version " + version.date + "?",
+                dirty() ? "Replace unsaved edits in this tab? Ctrl+Z restores them. Disk stays unchanged." :
+                          "Replace this buffer? Save separately to update the file.",
+                "Restore", [this, item, index]() {
+                    if (!current(*item) || saving_ || closing_ || window_.editor != this)
+                        return status("Document changed. Buffer kept.", true);
+                    ++generation_;
+                    checkpoint_ = std::make_unique<Buffer>(std::move(buffer_));
+                    merge_offset_ = 0;
+                    merge_undone_ = false;
+                    buffer_ = std::move(item->versions[index].buffer);
+                    swap_area();
+                    text_->set_text(buffer_.text);
+                    check_disk();
+                    status("Version restored to buffer. Ctrl+Z to undo, Ctrl+S to save.");
+                });
+        }
+    }
+
     void show_recent() {
         if (modal() || closing_ || saving_) return;
         ++generation_;
@@ -1241,6 +1327,7 @@ private:
     void hide_recent() {
         window_.set_focus_scope(nullptr);
         recents_->set_visible(false);
+        recents_->versions.reset();
         focus_editor();
         update();
     }
@@ -1275,13 +1362,29 @@ private:
         // A background result must never install a focus scope over another tab.
         if (!is_visible() && current(*job) &&
             (job->op == Operation::Compare || job->op == Operation::CompareDocument ||
-             job->op == Operation::ApplyDocument || job->op == Operation::ListRecent ||
+             job->op == Operation::ApplyDocument || job->op == Operation::ListRecent || job->op == Operation::ListVersions ||
              job->op == Operation::Forget || job->op == Operation::ClearRecent ||
              (job->op == Operation::Reload && job->generation == selected_check_))) {
             deferred_ = std::move(job);
             return;
         }
         switch (job->op) {
+        case Operation::ClearVersions:
+            if (job->base == document_ && !closing_)
+                status(job->error.empty() ? "Version history cleared." : job->error, !job->error.empty());
+            break;
+        case Operation::ListVersions: {
+            if (modal() || closing_ || saving_) break;
+            if (!current(*job)) return status("Buffer changed. Open Versions again.");
+            if (!job->error.empty() && !job->damaged_archive) return status(job->error, true);
+            if (job->versions.empty() && !job->damaged_archive) return status("No earlier versions for this document.");
+            std::vector<ListEntry> rows;
+            for (const auto &v : job->versions)
+                rows.push_back({v.date, v.buffer.format() + " · " + std::to_string(v.bytes) + " bytes", ":file"});
+            status("Versions — F9");
+            recents_->show_rows(std::move(rows), false, false, std::move(job));
+            break;
+        }
         case Operation::LoadPreferences:
         case Operation::SavePreferences:
         case Operation::ResetPreferences:
@@ -1647,7 +1750,7 @@ private:
 
     bool current_pair(const FileJob &job) const {
         if (!current(job) || window_.editor != this) return false;
-        if (!job.source_tab) return job.picked.has_value();
+        if (!job.source_tab) return job.version_preview || job.picked.has_value();
         auto *other = tabs_.source(job.source_tab);
         return other && other != this && other->revision_ == job.source_revision && other->document_ == job.source_base;
     }
@@ -1716,7 +1819,8 @@ private:
 
     std::shared_ptr<FileJob> end_review() {
         auto job = review_->dismiss();
-        status(job->op == Operation::CompareDocument ? "Buffer kept. Shift+F7 to compare again." : "Buffer kept. F7 to compare again.");
+        status(job->version_preview ? "Buffer kept. F9 for versions." :
+               job->op == Operation::CompareDocument ? "Buffer kept. Shift+F7 to compare again." : "Buffer kept. F7 to compare again.");
         focus_editor();
         update();
         return job;
@@ -2083,6 +2187,7 @@ private:
     std::shared_ptr<Button> locate_{std::make_shared<Button>("Locate…")};
     std::shared_ptr<Button> compare_{std::make_shared<Button>("Review (F7)")};
     std::shared_ptr<Button> pair_{std::make_shared<Button>("Compare (Shift+F7)")};
+    std::shared_ptr<Button> versions_{std::make_shared<Button>("Versions (F9)")};
     std::shared_ptr<ReviewPanel> review_{std::make_shared<ReviewPanel>()};
     std::shared_ptr<Button> copy_{std::make_shared<Button>("Save copy")};
     std::shared_ptr<Button> save_{std::make_shared<Button>("Save")};
