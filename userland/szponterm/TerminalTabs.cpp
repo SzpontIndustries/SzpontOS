@@ -85,19 +85,23 @@ bool read_session(file_version_t &version, std::vector<std::string> &dirs, size_
     return pos == data.size();
 }
 
-bool publish_session(const file_version_t &base, const std::vector<std::string> &dirs, size_t active) {
+enum class Publication { Failed, Conflict, Unsynced, Saved };
+
+Publication publish_session(file_version_t &base, const std::vector<std::string> &dirs, size_t active) {
     auto path = session_path();
-    if (path.empty() || dirs.size() > max_tabs || (dirs.empty() ? active != 0 : active >= dirs.size())) return false;
+    if (path.empty() || dirs.size() > max_tabs || (dirs.empty() ? active != 0 : active >= dirs.size()))
+        return Publication::Failed;
     std::string data = "SZT1";
     data.push_back(static_cast<char>(dirs.size()));
     data.push_back(static_cast<char>(active));
     for (const auto &dir : dirs) {
-        if (dir.empty() || dir.front() != '/' || dir.size() > max_directory || dir.find('\0') != std::string::npos) return false;
+        if (dir.empty() || dir.front() != '/' || dir.size() > max_directory || dir.find('\0') != std::string::npos)
+            return Publication::Failed;
         data.append(dir).push_back('\0');
     }
     std::string temp = path + ".XXXXXX";
     int fd = mkstemp(temp.data());
-    if (fd < 0) return false;
+    if (fd < 0) return Publication::Failed;
     size_t offset = 0;
     while (offset < data.size()) {
         auto n = write(fd, data.data() + offset, data.size() - offset);
@@ -109,53 +113,100 @@ bool publish_session(const file_version_t &base, const std::vector<std::string> 
     bool known = !fversion(fd, &staged);
     bool ok = known && offset == data.size() && !fsync(fd);
     if (close(fd)) ok = false;
-    // Compare against the version observed at restore, never a fresh stat
-    // at shutdown. The kernel checks both versions under the rename lock.
+    // Only a restore or an explicit replacement decision supplies the base.
+    // The kernel checks both versions under the rename lock.
     if (!ok || szpont_publish_file(temp.c_str(), path.c_str(), base.filesystem ? 0 : RENAME_NOREPLACE,
                                    &staged, base.filesystem ? &base : nullptr)) {
+        bool conflict = ok && (errno == EAGAIN || errno == EEXIST);
         if (known) szpont_publish_file(temp.c_str(), nullptr, 0, &staged, nullptr);
-        return false;
+        return conflict ? Publication::Conflict : Publication::Failed;
     }
-    if (!sync_parent_directory(path)) std::fprintf(stderr, "szponterm: session sync failed\n");
-    return true;
+    base = staged;
+    return sync_parent_directory(path) ? Publication::Saved : Publication::Unsynced;
 }
 } // namespace
 
 // The worker owns only a snapshot, never a widget or a live PTY.
 struct TerminalTabs::SessionWrite {
-    file_version_t version;
+    enum class Task { Restore, InspectClear, Publish, Sync } task{Task::Publish};
+    file_version_t version{}, observed{};
     std::vector<std::string> dirs;
-    size_t active;
+    size_t active{};
+    Review approved;
+    std::string title;
     pthread_t thread{};
-    bool saved{};
+    Publication result{Publication::Failed};
+    bool cleared{};
     std::atomic<bool> done{false};
+
+    void execute() {
+        if (task == Task::Restore || task == Task::InspectClear) {
+            if (read_session(version, dirs, active) || (task == Task::InspectClear && version.filesystem))
+                result = Publication::Saved;
+            if (task == Task::Restore && result == Publication::Saved) {
+                for (auto &dir : dirs) {
+                    if (usable_directory(dir)) continue;
+                    dir = home_directory();
+                    if (!usable_directory(dir)) dir = "/";
+                }
+            }
+            return;
+        }
+        if (task == Task::Sync) {
+            // Publication already succeeded. Never rename again on a sync retry.
+            auto path = session_path();
+            if (path.empty() || !sync_parent_directory(path)) {
+                result = Publication::Unsynced;
+                return;
+            }
+            file_version_t current{};
+            if (!szpont_lversion(path.c_str(), &current) && !std::memcmp(&current, &version, sizeof(version))) {
+                result = Publication::Saved;
+                return;
+            }
+            result = Publication::Conflict;
+        } else result = publish_session(version, dirs, active);
+        if (result != Publication::Conflict) return;
+
+        // Inspect the competing generation without advancing the original base.
+        std::vector<std::string> disk;
+        size_t selected{};
+        observed = {};
+        if (!read_session(observed, disk, selected)) result = Publication::Failed;
+        else cleared = disk.empty();
+    }
 
     static void *run(void *arg) {
         auto &job = *static_cast<SessionWrite *>(arg);
-        job.saved = publish_session(job.version, job.dirs, job.active);
+        job.execute();
         job.done = true;
         return nullptr;
     }
 };
 
-void TerminalTabs::write_session(file_version_t version, std::vector<std::string> dirs, size_t active) {
-    bool clearing = dirs.empty();
-    write_.reset(new SessionWrite{version, std::move(dirs), active});
-    if (pthread_create(&write_->thread, nullptr, SessionWrite::run, write_.get())) {
+void TerminalTabs::run_session_job(Job job) {
+    job->done = false;
+    job->result = job->task == SessionWrite::Task::Sync ? Publication::Unsynced : Publication::Failed;
+    stay_open_ = false;
+    write_ = job;
+    if (pthread_create(&job->thread, nullptr, SessionWrite::run, job.get())) {
         write_.reset();
-        std::fprintf(stderr, "szponterm: could not start session writer\n");
-        if (clearing) session_notice("Could not clear the saved session.");
-        return;
+        return session_result(job);
     }
-    // Exit writes drain after app.exec(); only a clear needs live UI feedback.
-    if (clearing) write_timer_ = Application::instance()->set_interval(25, [weak = weak_from_this()] {
+    if (!tabs_.empty()) {
+        if (auto *focus = window_.focused_widget()) previous_focus_ = focus->weak_from_this();
+        bool saving = job->task == SessionWrite::Task::Publish || job->task == SessionWrite::Task::Sync;
+        if (saving)
+            dialog_->present("Saving terminal session…", "The write will finish in the background.\nCancel keeps this window open.", "Stay Open", {});
+        else dialog_->present("Reading terminal session…", "Cancel returns to your tabs.", "Back", {});
+    }
+    write_timer_ = Application::instance()->set_interval(25, [weak = weak_from_this()] {
         auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
         if (!self || !self->write_ || !self->write_->done) return;
-        bool saved = self->write_->saved;
+        auto job = self->write_;
         self->finish_session_write();
-        if (saved) self->save_on_close_ = false;
-        else if (!self->closing_window_ && !self->dialog_->is_visible())
-            self->session_notice("Session changed or could not be cleared. Try again.");
+        if (!self->stay_open_) self->dialog_->dismiss();
+        self->session_result(job);
     });
 }
 
@@ -164,9 +215,62 @@ void TerminalTabs::finish_session_write() {
     if (write_timer_ && Application::instance()) Application::instance()->cancel_timer(write_timer_);
     write_timer_ = 0;
     pthread_join(write_->thread, nullptr);
-    if (!write_->saved)
-        std::fprintf(stderr, "szponterm: session changed or could not be saved; keeping disk state\n");
     write_.reset();
+}
+
+void TerminalTabs::session_result(Job job) {
+    using Task = SessionWrite::Task;
+    if (job->task == Task::Restore) {
+        if (!stay_open_) apply_restore(job);
+        return;
+    }
+    if (job->task == Task::InspectClear) {
+        if (stay_open_) return;
+        if (job->result != Publication::Saved) return session_notice("Cannot access the saved session.");
+        dialog_->present("Clear saved session?", "Tabs stay open. This window will not save on exit.",
+            "Clear", [this, job] {
+                // Publish a tombstone even when the file was absent at startup.
+                job->dirs.clear();
+                job->active = 0;
+                job->task = Task::Publish;
+                run_session_job(job);
+            });
+        return;
+    }
+
+    bool clearing = job->dirs.empty();
+    if (job->result == Publication::Saved || job->result == Publication::Unsynced) {
+        session_version_ = job->version;
+        if (clearing) save_on_close_ = false;
+    }
+    if (stay_open_) return;
+    auto proceed = [this, job] {
+        if (!job->dirs.empty()) request_close(nullptr, job->approved, true);
+    };
+    auto retry = [this, job] { run_session_job(job); };
+    switch (job->result) {
+    case Publication::Saved:
+        return proceed();
+    case Publication::Conflict:
+        dialog_->present(job->cleared ? "Saved session was cleared" : "Saved session changed",
+            clearing ? "Clear the newer layout instead?" : "Keep Disk closes without saving.\nReplace saves these tabs. Cancel stays open.",
+            "Keep Disk", proceed, clearing ? "Clear" : "Replace", [this, job] {
+                job->version = job->observed;
+                job->task = Task::Publish;
+                run_session_job(job);
+            });
+        break;
+    case Publication::Unsynced:
+        job->task = Task::Sync;
+        dialog_->present("Directory sync failed", "Layout published, but may not survive a crash.\nRetry sync or accept the risk.",
+                         "Retry", retry, clearing ? "Accept" : "Close", proceed);
+        break;
+    case Publication::Failed:
+        dialog_->present(clearing ? "Cannot clear session" : "Cannot save session",
+            "Check free space and permissions.\nCancel returns to your tabs.", "Retry", retry,
+            clearing ? "Keep Disk" : "Skip Save", proceed);
+        break;
+    }
 }
 
 std::string TerminalTabs::tab_title(const TerminalWidget &tab) const {
@@ -215,6 +319,7 @@ TerminalTabs::TerminalTabs(Window &window) : Widget("TerminalTabs"), window_(win
         apply_name(tab, name);
     });
     dialog_->on_dismissed.connect([this] {
+        if (write_) stay_open_ = true;
         name_input_->set_visible(false);
         editing_.reset();
         if (tabs_.empty()) {
@@ -372,24 +477,29 @@ void TerminalTabs::session_notice(const std::string &message) {
 void TerminalTabs::restore_session(const std::string &title) {
     if (closing_window_ || write_ || dialog_->is_visible() || pending_ || !restore_dirs_.empty()) return;
     hide_sessions();
-    file_version_t version{};
-    std::vector<std::string> dirs;
-    size_t active = 0;
-    bool loaded = read_session(version, dirs, active);
-    if (tabs_.empty() || (loaded && !dirs.empty())) {
-        session_version_ = version;
-        save_on_close_ = loaded;
+    auto job = std::make_shared<SessionWrite>();
+    job->task = SessionWrite::Task::Restore;
+    job->title = title;
+    run_session_job(job);
+}
+
+void TerminalTabs::apply_restore(Job job) {
+    bool loaded = job->result == Publication::Saved;
+    if (tabs_.empty() || (loaded && !job->dirs.empty())) {
+        // An unreadable profile is never an approved replacement target.
+        session_version_ = loaded ? job->version : file_version_t{};
+        save_on_close_ = true;
     }
-    if (!loaded || dirs.empty()) {
-        if (tabs_.empty()) add_tab({}, title);
+    if (!loaded || job->dirs.empty()) {
+        if (tabs_.empty()) add_tab({}, job->title);
         else session_notice(loaded ? "No saved tabs." : "Cannot read the saved session.");
         return;
     }
-    restore_dirs_ = std::move(dirs);
+    restore_dirs_ = std::move(job->dirs);
     restore_index_ = 0;
-    restore_active_ = active;
+    restore_active_ = job->active;
     restored_active_.reset();
-    restore_title_ = title;
+    restore_title_ = job->title;
     restore_next();
 }
 
@@ -397,10 +507,6 @@ void TerminalTabs::restore_next() {
     if (closing_window_ || dialog_->is_visible() || pending_ || restore_dirs_.empty()) return;
     if (restore_index_ < restore_dirs_.size()) {
         auto &dir = restore_dirs_[restore_index_++];
-        if (!usable_directory(dir)) {
-            dir = home_directory();
-            if (!usable_directory(dir)) dir = "/";
-        }
         start_tab({}, restore_title_, dir);
         return;
     }
@@ -411,23 +517,18 @@ void TerminalTabs::restore_next() {
     else if (tabs_.empty()) add_tab({}, restore_title_);
     else if (!selected) session_notice("No saved directory could be opened.");
     restore_title_.clear();
+    if (close_after_spawn_ && !pending_) {
+        close_after_spawn_ = false;
+        close_window();
+    }
 }
 
 void TerminalTabs::clear_session() {
     if (closing_window_ || write_ || dialog_->is_visible() || pending_ || !restore_dirs_.empty()) return;
     hide_sessions();
-    file_version_t version{};
-    std::vector<std::string> dirs;
-    size_t active = 0;
-    // An invalid but private file can still be cleared by its exact version.
-    if (!read_session(version, dirs, active) && !version.filesystem)
-        return session_notice("Cannot access the saved session.");
-    dialog_->present("Clear saved session?", "Open tabs will stay open. This window will not save on exit.",
-        "Clear", [this, version] {
-            // Publish an empty generation so even windows opened before the
-            // first save cannot resurrect the session after a clear.
-            write_session(version, {}, 0);
-        });
+    auto job = std::make_shared<SessionWrite>();
+    job->task = SessionWrite::Task::InspectClear;
+    run_session_job(job);
 }
 
 void TerminalTabs::remember_directory(const Tab &tab) {
@@ -437,8 +538,8 @@ void TerminalTabs::remember_directory(const Tab &tab) {
     if (!dir.empty()) it->second = std::move(dir);
 }
 
-void TerminalTabs::save_session() {
-    if (!save_on_close_ || write_ || !restore_dirs_.empty()) return;
+bool TerminalTabs::begin_session_commit(Review approved) {
+    if (!save_on_close_) return false;
     std::vector<std::string> dirs;
     size_t active = 0;
     for (size_t i = 0; i < tabs_.size(); ++i) {
@@ -448,7 +549,7 @@ void TerminalTabs::save_session() {
         if (static_cast<int>(i) <= active_tab_) active = dirs.size();
         dirs.push_back(shell->second.empty() ? home_directory() : shell->second);
     }
-    if (dirs.empty()) return;
+    if (dirs.empty()) return false;
     // Keep a contiguous range containing the selection even for oversized windows.
     if (dirs.size() > max_tabs) {
         size_t first = active >= max_tabs ? active + 1 - max_tabs : 0;
@@ -456,7 +557,13 @@ void TerminalTabs::save_session() {
         dirs.resize(max_tabs);
         active -= first;
     }
-    write_session(session_version_, std::move(dirs), active);
+    auto job = std::make_shared<SessionWrite>();
+    job->version = session_version_;
+    job->dirs = std::move(dirs);
+    job->active = active;
+    job->approved = std::move(approved);
+    run_session_job(job);
+    return true;
 }
 
 void TerminalTabs::add_tab(const std::vector<std::string> &command, const std::string &title) {
@@ -480,6 +587,10 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
         if (self->restore_dirs_.empty()) {
             if (!ok) self->launch_error(tab->start_error());
             else self->attach_tab(std::move(tab), shell);
+            if (self->close_after_spawn_) {
+                self->close_after_spawn_ = false;
+                self->close_window();
+            }
             return;
         }
         if (ok) {
@@ -559,8 +670,16 @@ bool TerminalTabs::paste_paths(const std::vector<std::string> &paths) {
     return tab->paste_paths(paths);
 }
 
-void TerminalTabs::request_close(Tab target, const Review &approved) {
-    if (closing_window_ || dialog_->is_visible()) return;
+void TerminalTabs::request_close(Tab target, const Review &approved, bool committed) {
+    if (closing_window_ || dialog_->is_visible() || write_) return;
+    bool whole_window = !target || std::all_of(tabs_.begin(), tabs_.end(), [&](const Tab &t) {
+        return t == target || t->closing();
+    });
+    if (whole_window && (pending_ || !restore_dirs_.empty())) {
+        if (!target) close_after_spawn_ = true;
+        // Do not remove the last live tab while its replacement is starting.
+        return;
+    }
     cancel_drag();
     hide_sessions();
     Review current;
@@ -581,17 +700,18 @@ void TerminalTabs::request_close(Tab target, const Review &approved) {
         auto title = target ? "Close this tab?" : "Close all terminal tabs?";
         dialog_->present(title, "Commands may still be running.\nClosing can lose unsaved work.",
             target ? "Close Tab" : "Close All",
-            [this, single = bool(target), weak = reviewed_tab_, review = std::move(current)] {
+            [this, single = bool(target), weak = reviewed_tab_, review = std::move(current), committed] {
                 auto tab = weak.lock();
                 if (single && (!tab || tab->parent() != this)) return;
-                request_close(tab, review);
+                request_close(tab, review, committed);
             });
         return;
     }
     // Commit only after every live session has passed the same review.
-    if (!target || (sessions.size() == 1 && !pending_ && restore_dirs_.empty() &&
-        std::all_of(tabs_.begin(), tabs_.end(), [&](const Tab &t) { return t == target || t->closing(); }))) {
-        save_session();
+    if (whole_window && !sessions.empty()) {
+        // Re-enter this review after publication: foreground jobs may have
+        // changed while the worker or a conflict dialog held the snapshot.
+        if (!committed && begin_session_commit(current)) return;
         closing_window_ = true;
         set_window_attention(false);
         pending_.reset();

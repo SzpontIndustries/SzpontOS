@@ -26,10 +26,15 @@ private:
                    const std::string &directory);
     void restore_next();
     void clear_session();
-    void save_session();
+    using Review = std::vector<SzpontTerminal::TerminalSession::Activity>;
+    bool begin_session_commit(Review approved);
     struct SessionWrite;
-    void write_session(file_version_t version, std::vector<std::string> dirs, size_t active);
-    std::unique_ptr<SessionWrite> write_;
+    using Job = std::shared_ptr<SessionWrite>;
+    void run_session_job(Job job);
+    void session_result(Job job);
+    void apply_restore(Job job);
+    Job write_;
+    bool stay_open_{}, close_after_spawn_{};
     SzpontUI::TimerId write_timer_{}, directory_timer_{};
     std::map<const SzpontTerminal::TerminalWidget *, std::string> shell_dirs_;
     void remember_directory(const Tab &tab);
@@ -42,8 +47,7 @@ private:
     std::string restore_title_;
     void attach_tab(Tab tab, bool shell);
     Tab pending_;
-    using Review = std::vector<SzpontTerminal::TerminalSession::Activity>;
-    void request_close(Tab target, const Review &approved = {});
+    void request_close(Tab target, const Review &approved = {}, bool committed = false);
     void remove_tab(SzpontTerminal::TerminalWidget *view);
     void switch_tab(int index);
     void move_active(int destination);
