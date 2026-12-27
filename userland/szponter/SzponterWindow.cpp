@@ -917,14 +917,119 @@ struct SzponterWindow::BookmarkEdit : DirectoryBookmarks::Job {
     }
 };
 
+// Separate from file-operation dialogs: monitor refreshes can dismiss those.
+class SessionPanel final : public Widget {
+public:
+    SessionPanel() : Widget("SessionPanel") {
+        for (auto &button : {resume, retry, leave}) add_child(button);
+        set_visible(false);
+    }
+
+    void arrange(Rect bounds) override {
+        Widget::arrange(bounds);
+        int w = std::min(width() - ui_px(16), ui_px(560));
+        int h = std::min(height(), ui_px(164));
+        card = {(width() - w) / 2, (height() - h) / 2, w, h};
+        int row = ThemeManager::instance().control_height();
+        int step = (w - ui_px(24)) / 3, x = card.x + ui_px(16);
+        for (auto &button : {resume, retry, leave}) {
+            button->set_bounds({x, card.bottom() - row - ui_px(16), step - ui_px(8), row});
+            x += step;
+        }
+    }
+
+    void on_paint(Painter &p) override {
+        auto &theme = current_theme();
+        p.fill_rect({0, 0, width(), height()}, Color(0, 0, 0, 112));
+        p.fill_rounded_rect(card, theme.corner_radius_card(), theme.surface());
+        int x = card.x + ui_px(16), w = card.width - ui_px(32);
+        p.draw_text({x, card.y + ui_px(12), w, ui_px(32)}, title, theme.title_font(), theme.text_primary());
+        p.draw_text({x, card.y + ui_px(46), w, ui_px(26)}, detail, theme.default_font(), theme.text_secondary());
+        if (leave->is_visible())
+            p.draw_text({x, card.y + ui_px(72), w, ui_px(26)}, "Exiting now may lose session changes.",
+                        theme.default_font(), theme.text_secondary());
+    }
+
+    Rect card;
+    std::string title, detail;
+    std::shared_ptr<Button> resume{std::make_shared<Button>("Return to work")};
+    std::shared_ptr<Button> retry{std::make_shared<Button>("Retry")};
+    std::shared_ptr<Button> leave{std::make_shared<Button>("Exit anyway")};
+};
+
+void SzponterWindow::show_close_state(std::optional<ProfileSave> failure, bool revision) {
+    auto &panel = *session_panel_;
+    panel.retry->set_visible(failure.has_value());
+    panel.leave->set_visible(failure.has_value());
+    panel.retry->set_text(revision ? "Retry & replace" : "Retry");
+    if (!failure) {
+        panel.title = "Closing Szponter…";
+        panel.detail = "Finishing file operations and saving the session…";
+    } else if (failure == ProfileSave::Conflict) {
+        panel.title = "Session conflict";
+        panel.detail = revision ? "Another session changed the layout. Replace that revision?" :
+                                  "Check the profile directory and recovery journal before retrying.";
+    } else if (failure == ProfileSave::PublishedUnsynced || failure == ProfileSave::Indeterminate) {
+        panel.title = "Session synchronization unconfirmed";
+        panel.detail = "Retry to verify the recovery journal and finish syncing.";
+    } else {
+        panel.title = "Could not save the session";
+        panel.detail = "Check free space and profile permissions, then retry.";
+    }
+    panel.set_visible(true);
+    panel.arrange({0, 0, width(), height()});
+    set_focus_scope(&panel);
+    panel.resume->set_focus();
+    panel.update();
+}
+
+void SzponterWindow::resume_work() {
+    closing_ = false;
+    session_panel_->set_visible(false);
+    set_focus_scope(report_->is_visible() ? report_.get() : nullptr);
+    if (report_->is_visible()) report_->rows->set_focus();
+    else if (editing_name()) new_folder_name_->set_focus();
+    else list_->set_focus();
+    if (!current_path_.empty()) {
+        start_monitor(watch_directory(current_path_));
+        schedule_scan();
+    }
+    if (request_) begin_navigation(1);
+    else if (recursive_) restart_search(true);
+    paste_btn_->set_enabled(!executor_.active() && !unavailable_);
+    selection_state();
+    update();
+}
+
+void SzponterWindow::finish_close() {
+    approved_ = true;
+    close();
+}
+
 SzponterWindow::SzponterWindow(const Session::Profile &profile)
     : Window({ui_px(880), ui_px(560)}, "Szponter"), profile_(profile) {
     set_app_id("szponter");
+    session_panel_ = std::make_shared<SessionPanel>();
+    session_panel_->resume->on_click.connect([this] { session_close(CloseAction::Resume); });
+    session_panel_->retry->on_click.connect([this] { session_close(CloseAction::Retry); });
+    session_panel_->leave->on_click.connect([this] { session_close(CloseAction::Leave); });
     set_close_guard([this] {
-        cancel_open();
-        if (!executor_.active()) return true;
+        if (approved_) return true;
+        if (closing_ || !session_close) return false;
         closing_ = true;
-        executor_.cancel();
+        cancel_open();
+        // Keep the navigation request and visible history intact for Resume.
+        stop_search();
+        stop_watch();
+        waiting_ = false;
+        X11Backend::instance().cancel_pastes(this);
+        if (menu_->is_visible()) menu_->dismiss();
+        if (properties_->is_visible()) dismiss_properties();
+        if (documents_->is_visible()) documents_->buttons[0]->on_click();
+        dialog_->dismiss();
+        if (executor_.active()) executor_.cancel();
+        show_close_state();
+        session_close(CloseAction::Request);
         return false;
     });
     on_close.connect([this] {
@@ -974,7 +1079,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
              contents_btn_, case_btn_, reveal_btn_, restore_btn_, empty_btn_, copy_btn_, cut_btn_, paste_btn_,
              rename_btn_, trash_btn_, undo_btn_, mode_, sort_btn_, direction_btn_, more_, new_folder_name_,
              create_folder_btn_, cancel_folder_btn_, folder_mode_, link_mode_, link_preview_, template_list_, pin_, unpin_, places_, list_, cancel_operation_, hint_, menu_,
-             dialog_, chooser_, report_, documents_, properties_}) add_child(widget);
+             dialog_, chooser_, report_, documents_, properties_, session_panel_}) add_child(widget);
 
     more_->on_click.connect([this] {
         auto r = more_->bounds();
@@ -1164,7 +1269,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     template_list_->on_activated.connect([this](int) { new_folder_name_->set_focus(); });
     terminal_btn_->on_click.connect([this]() { open_terminal(); });
     hidden_btn_->on_click.connect([this]() { toggle_hidden(); });
-    restore_windows_.on_click.connect([this] { toggle_restore(); });
+    restore_windows_.on_click.connect([this] { if (!closing_) toggle_restore(); });
     sort_btn_->on_click.connect([this] { change_order(false); });
     direction_btn_->on_click.connect([this] { change_order(true); });
     mode_->on_click.connect([this]() {
@@ -2055,6 +2160,11 @@ bool SzponterWindow::sort_ready(Scan &scan) {
     }
     job->started = true;
     return false;
+}
+
+bool SzponterWindow::drained() const {
+    return !executor_.active() && !opening_ && !bookmark_edit_ &&
+           (!job_ || job_->done) && (!retired_sort_ || retired_sort_->done);
 }
 
 void SzponterWindow::stop_search() {
@@ -3483,6 +3593,7 @@ void SzponterWindow::release_cut(const FileOperations::Result &result) {
 }
 
 void SzponterWindow::start_operation(FileOperations::Request request, Completion completion) {
+    if (closing_) return;
     // Retry is authorized by the journal alone. Only reacquire the clipboard
     // if it still carries the remainder of this exact move, even across windows.
     if (request.operation != Operation::Resume && (request.operation != Operation::Move || request.resume.empty()))
@@ -3624,8 +3735,11 @@ void SzponterWindow::poll_operation() {
     update(status_);
     bool property_job = active_operation_ == Operation::Measure || active_operation_ == Operation::Inspect ||
                         active_operation_ == Operation::Permissions;
-    if (closing_ && (property_job || result.ok || (result.error == ECANCELED && !result.published && !result.cleanup_failed)))
-        return close();
+    if (closing_) {
+        if (property_job || result.ok || (result.error == ECANCELED && !result.published && !result.cleanup_failed))
+            return;
+        session_close(CloseAction::Resume);
+    }
     if (property_job) return completion(std::move(result), {}, false);
     closing_ = false;
     bool current = !request_ && operation_request_ == request_serial_ &&
@@ -4428,6 +4542,7 @@ void SzponterWindow::layout_controls() {
     chooser_->arrange({0, 0, width(), height()});
     report_->arrange({0, 0, width(), height()});
     properties_->arrange({0, 0, width(), height()});
+    session_panel_->arrange({0, 0, width(), height()});
 }
 
 void SzponterWindow::on_resize(ResizeEvent &event) {
@@ -4499,6 +4614,11 @@ void SzponterWindow::on_paint(Painter &painter) {
 
 void SzponterWindow::on_key_down(KeyEvent &event) {
     auto key = event.keysym();
+    if (closing_) {
+        if (key == XK_Escape && !approved_) session_close(CloseAction::Resume);
+        event.accept();
+        return;
+    }
     auto mods = event.modifiers();
 
     bool properties_key = mods.alt && !mods.ctrl && (key == XK_Return || key == XK_KP_Enter);

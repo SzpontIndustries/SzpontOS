@@ -20,6 +20,10 @@ inline bool same(const file_version_t &a, const file_version_t &b) {
 struct Publication {
     file_version_t parent{}, pending{}, seen{};
     bool observed{}, outstanding{};
+    // A retry may replace only the exact revision shown to the user. Keep
+    // our own staged identity separate: recovery can encounter another intent.
+    file_version_t local{}, conflicting{};
+    bool revision_conflict{}, replace{};
     bool active() const { return outstanding; }
 };
 
@@ -157,9 +161,13 @@ public:
         : cursor(state), target(dir + "/" + name + ".conf"), journal(target + ".pending") {}
     ~SessionJournal() { if (directory >= 0) close(directory); }
 
-    bool detached() const {
+    ProfileSave check_parent() const {
+        if (!cursor.parent.filesystem) return ProfileSave::Saved;
         file_version_t now{};
-        return cursor.parent.filesystem && !attached(now);
+        if (szpont_lversion(dir.c_str(), &now))
+            return errno == ENOENT || errno == ENOTDIR ? ProfileSave::Conflict : ProfileSave::Failed;
+        now.changes = 0;
+        return same(now, cursor.parent) ? ProfileSave::Saved : ProfileSave::Conflict;
     }
 
     bool pin() {
@@ -234,12 +242,19 @@ public:
             return ProfileSave::Failed;
         }
         auto temp = dir + "/" + leaf;
-        if (!change(temp, journal.c_str(), record, &base) && !matches(journal, record)) {
-            if (change(temp, nullptr, record)) change(dir + "/" + intent.leaf, nullptr, intent.staged);
-            return ProfileSave::Conflict;
+        errno = 0; // A failed version guard need not set errno.
+        if (!change(temp, journal.c_str(), record, &base)) {
+            int error = errno;
+            if (!matches(journal, record)) {
+                if (change(temp, nullptr, record)) change(dir + "/" + intent.leaf, nullptr, intent.staged);
+                if (error == ENOSPC || error == EACCES || error == EROFS || error == EIO)
+                    return ProfileSave::Failed;
+                return ProfileSave::Conflict;
+            }
         }
         cursor.outstanding = true;
         cursor.pending = intent.staged;
+        cursor.local = intent.staged;
         return ProfileSave::Saved;
     }
 };

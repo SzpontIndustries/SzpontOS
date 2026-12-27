@@ -4,6 +4,7 @@
 #include "SzponterSession.hpp"
 #include <functional>
 #include <map>
+#include <optional>
 #include <SzpontUI/SzpontUI.hpp>
 #include <SzpontUI/DirectoryBookmarks.hpp>
 #include <SzpontUI/Platform/X11Backend.hpp>
@@ -24,6 +25,7 @@ class ActionMenu;
 class DocumentConflict;
 class TrashReport;
 class PropertyPanel;
+class SessionPanel;
 
 class FileList : public SzpontUI::ListBox {
 public:
@@ -68,6 +70,12 @@ public:
     explicit SzponterWindow(const Session::Profile &profile);
     void start(const std::string &path, const file_version_t *expected, const Session::Location *saved);
     Session::Location location() const;
+    enum class CloseAction { Request, Retry, Resume, Leave };
+    std::function<void(CloseAction)> session_close;
+    bool drained() const;
+    void show_close_state(std::optional<SzpontUI::ProfileSave> failure = {}, bool revision = false);
+    void resume_work();
+    void finish_close();
     std::function<void()> navigated, activated, toggle_restore;
     std::function<void(const Session::Directory &, Session::View)> view_changed;
     ~SzponterWindow() override;
@@ -327,6 +335,8 @@ private:
     unsigned long operation_navigation_{}, operation_request_{}, request_serial_{}, cut_owner_{};
     std::string operation_label_, progress_text_;
     bool closing_{};
+    bool approved_{};
+    std::shared_ptr<SessionPanel> session_panel_;
     std::shared_ptr<SzpontUI::Button> cancel_operation_{std::make_shared<SzpontUI::Button>("Cancel")};
     unsigned long navigation_{};
     bool waiting_{};

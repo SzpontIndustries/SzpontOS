@@ -237,8 +237,11 @@ struct Changes {
 };
 
 inline ProfileSave Changes::save(Publication &cursor, Profile &published) {
+    const bool replace = cursor.replace;
+    cursor.replace = cursor.revision_conflict = false;
     SessionJournal journal(cursor, name());
-    if (journal.detached()) return ProfileSave::Conflict;
+    auto parent = journal.check_parent();
+    if (parent != ProfileSave::Saved) return parent;
     SzpontUI::ProfileIO::ProfileFile file(name());
     auto state = file.open_locked(true);
     if (state != ProfileRead::Loaded)
@@ -267,22 +270,37 @@ inline ProfileSave Changes::save(Publication &cursor, Profile &published) {
     };
     auto result = recover_and_read(published);
     if (!empty() && result == ProfileSave::Saved) {
-        auto draft = std::move(published);
+        // Recovery may have completed our previous rename. Reapply dirty
+        // fields idempotently, without replaying an old layout over a peer.
+        bool own = cursor.local.filesystem && same(current, cursor.local);
+        bool stale = cursor.observed && !same(current, cursor.seen) && !own;
+        if (stale && published.restore && !workspace.windows.empty() && !(toggle && !restore) &&
+            !(replace && same(current, cursor.conflicting))) {
+            cursor.conflicting = current;
+            cursor.revision_conflict = true;
+            return ProfileSave::Conflict;
+        }
+        auto draft = published;
         for (auto &[key, view] : views)
             if (confirm(key)) remember(draft.views, key, view);
         // An enable request based on an older snapshot cannot undo another
         // process's durable opt-out. Disabling always clears the layout.
-        if (toggle && (!restore || draft.restore || (cursor.observed && same(cursor.seen, current))))
+        if (toggle && (!restore || draft.restore || own || (cursor.observed && same(cursor.seen, current))))
             draft.restore = restore;
         if (!draft.restore) draft.workspace = {};
         else if (!workspace.windows.empty()) draft.workspace = workspace;
         auto data = encode(draft);
         if (!validate(data)) return ProfileSave::Failed;
-        result = journal.prepare(current, data);
-        if (result != ProfileSave::Saved) return result;
-        // From here on the journal owns this batch, even on a late I/O error.
+        if (data != encode(published)) {
+            result = journal.prepare(current, data);
+            if (result != ProfileSave::Saved) return result;
+            result = recover_and_read(published);
+            // Keep the dirty masks until the journal confirms this batch.
+            if (result != ProfileSave::Saved) return result;
+            if (!same(current, cursor.local)) return ProfileSave::Conflict;
+        }
         *this = {};
-        result = recover_and_read(published);
+        cursor.local = {};
     }
     if (empty() && (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced)) {
         cursor.seen = current;
@@ -313,7 +331,7 @@ struct Job {
     }
     void start() {
         started = !pthread_create(&thread, nullptr, run, this);
-        if (!started) run(this);
+        if (!started) done = true;
     }
     void join() {
         if (started) pthread_join(thread, nullptr);

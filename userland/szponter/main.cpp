@@ -74,15 +74,14 @@ public:
                     if (i != space.active) show({}, nullptr, &space.windows[i]);
                 show({}, nullptr, &space.windows[space.active]);
             } else show();
-            timer_ = app_.set_interval(300, [this] { flush(false); });
+            timer_ = app_.set_interval(300, [this] {
+                if (closing_.empty()) flush(false);
+            });
         });
         int result = app_.exec();
         app_.cancel_timer(timer_);
         if (close_timer_) app_.cancel_timer(close_timer_);
-        if (flush(true) != ProfileSave::Saved) {
-            fprintf(stderr, "szponter: could not confirm session save before exit\n");
-            if (!result) result = 1;
-        }
+        if (grace_) app_.cancel_timer(grace_);
         return result;
     }
 
@@ -116,8 +115,9 @@ public:
         auto id = ++next_id_;
         active_ = id;
         windows_.emplace(id, window);
-        ++open_windows_;
         if (saved) locations_[id] = *saved;
+        else if (expected && Session::valid(path) && Session::usable(*expected))
+            locations_[id].history.push_back({path, *expected});
         window->activated = [this, id] {
             if (active_ == id) return;
             active_ = id;
@@ -130,6 +130,7 @@ public:
         window->view_changed = [this](const Session::Directory &key, Session::View view) {
             Session::remember(profile_.views, key, view);
             Session::remember(pending_.views, key, view);
+            changed_ = true;
         };
         window->toggle_restore = [this] {
             retry_ = 0;
@@ -141,36 +142,87 @@ public:
         window->open_window = [this](const std::string &target, const file_version_t *identity) {
             return open(target, identity);
         };
-        window->on_close.connect([this, id] {
-            // Coalesce WM_DELETE_WINDOW bursts during logout. If exec exits
-            // first, persist the workspace as it was before the first close.
-            if (!close_timer_) before_close_ = active_;
-            else app_.cancel_timer(close_timer_);
-            closing_.push_back(id);
-            if (--open_windows_ == 0) {
-                // X11 teardown can outlast the grace period. Freeze this
-                // burst now, before any of its locations can be erased.
-                close_timer_ = 0;
-                active_ = before_close_;
-                capture(true);
-            } else {
-                close_timer_ = app_.set_timeout(500, [this] {
-                    close_timer_ = 0;
-                    for (auto closed : closing_) locations_.erase(closed);
-                    closing_.clear();
-                    changed_ = true;
-                });
-            }
-            // Window::close still has to save the selection and unregister.
-            // For the last window exec() drains X11 before controller teardown.
-            app_.set_timeout(0, [this, id] { windows_.erase(id); });
-        });
+        window->session_close = [this, id](auto action) { handle_close(id, action); };
         window->start(path, expected, saved);
         window->show();
         window->focus_files();
     }
 
 private:
+    using CloseAction = SzponterWindow::CloseAction;
+
+    void handle_close(unsigned long id, CloseAction action) {
+        if (action == CloseAction::Request) {
+            if (closing_.empty()) {
+                before_close_ = active_;
+                close_timer_ = app_.set_interval(40, [this] { advance_close(); });
+            }
+            closing_.push_back(id);
+            if (grace_) app_.cancel_timer(grace_);
+            grace_ = 0;
+            if (closing_.size() == windows_.size()) {
+                // Freeze at request time, before slow cancellation or focus
+                // transfers can change the layout selected for logout.
+                changed_ = true;
+                capture(true);
+                retry_ = 0;
+            } else {
+                grace_ = app_.set_timeout(500, [this] { grace_ = 0; });
+            }
+            return;
+        }
+        if (closing_.empty()) return;
+        if (action == CloseAction::Resume) {
+            if (grace_) app_.cancel_timer(grace_);
+            grace_ = 0;
+            app_.cancel_timer(close_timer_);
+            close_timer_ = 0;
+            for (auto key : closing_) windows_.at(key)->resume_work();
+            closing_.clear();
+            deciding_ = leave_ = false;
+            changed_ = true;
+            return;
+        }
+        if (!deciding_) return;
+        deciding_ = false;
+        if (action == CloseAction::Leave) {
+            // Defer destruction until the button's event has unwound.
+            leave_ = true;
+            return;
+        }
+        publication_.replace = publication_.revision_conflict;
+        retry_ = 0;
+        for (auto key : closing_) windows_.at(key)->show_close_state();
+        start_save();
+    }
+
+    void advance_close() {
+        if (grace_ || deciding_) return;
+        for (auto id : closing_) if (!windows_.at(id)->drained()) return;
+        if (closing_.size() == windows_.size() && !leave_) {
+            flush(true);
+            if (job_) return;
+            if (last_ != ProfileSave::Saved) {
+                deciding_ = true;
+                for (auto id : closing_)
+                    windows_.at(id)->show_close_state(last_, publication_.revision_conflict);
+                return;
+            }
+        }
+        app_.cancel_timer(close_timer_);
+        close_timer_ = 0;
+        for (auto id : closing_) {
+            windows_.at(id)->finish_close();
+            windows_.erase(id);
+            locations_.erase(id);
+        }
+        closing_.clear();
+        if (!windows_.empty()) {
+            if (!windows_.count(active_)) active_ = windows_.begin()->first;
+            changed_ = true;
+        }
+    }
+
     void report_conflict() {
         fprintf(stderr, "szponter: session recovery conflict: invalid journal, changed profile or replaced directory; automatic saves stopped\n");
     }
@@ -184,28 +236,27 @@ private:
     }
 
     void capture(bool exiting) {
-        if (exiting && close_timer_) active_ = before_close_;
-        if (!changed_ || (close_timer_ && !exiting)) return;
+        if (!changed_) return;
         changed_ = false;
         if (!owns_session_ || !profile_.restore) return;
         Session::Workspace space;
+        auto active = exiting ? before_close_ : active_;
         for (auto &[id, location] : locations_) {
             if (location.history.empty()) continue;
             if (space.windows.size() == Session::max_windows) {
-                if (id != active_) continue;
+                if (id != active) continue;
                 space.windows.pop_back();
             }
-            if (id == active_) space.active = space.windows.size();
+            if (id == active) space.active = space.windows.size();
             space.windows.push_back(location);
         }
         if (!space.windows.empty()) pending_.workspace = std::move(space);
     }
 
-    ProfileSave flush(bool exiting) {
-        if (last_ == ProfileSave::Conflict) return last_;
-        capture(exiting);
+    void flush(bool exiting) {
+        if (!exiting) capture(false);
         if (job_) {
-            if (!job_->done && !exiting) return ProfileSave::Indeterminate;
+            if (!job_->done) return;
             job_->join();
             last_ = job_->result;
             publication_ = std::move(job_->publication);
@@ -217,42 +268,31 @@ private:
                 pending_ = std::move(job_->changes);
             }
             job_.reset();
-            if (last_ == ProfileSave::Conflict) {
-                report_conflict();
-                return last_;
-            }
+            if (last_ == ProfileSave::Conflict) report_conflict();
+            if (exiting && last_ != ProfileSave::Saved && !disabling_restore()) return;
         }
-        if (pending_.empty() && !publication_.active()) return last_;
-        if (exiting) {
-            // Bypass timer backoff. A rename with an unconfirmed barrier is
-            // still outstanding, even when there are no more UI edits.
-            for (int attempt = 0; attempt < 3; ++attempt) {
-                Session::Profile published;
-                last_ = pending_.save(publication_, published);
-                if (last_ == ProfileSave::Saved) {
-                    committed(published);
-                    break;
-                }
-                if (last_ == ProfileSave::Conflict) {
-                    report_conflict();
-                    break;
-                }
-                if (pending_.empty() && !publication_.active()) break;
-            }
-            return last_;
-        }
-        if (retry_) { --retry_; return last_; }
+        if (last_ == ProfileSave::Conflict && !disabling_restore()) return;
+        if (pending_.empty() && !publication_.active()) return;
+        if (!exiting && retry_) { --retry_; return; }
+        start_save();
+    }
+
+    bool disabling_restore() const {
+        // Opting out discards the conflicting layout rather than replacing it.
+        return publication_.revision_conflict && pending_.toggle && !pending_.restore;
+    }
+
+    void start_save() {
         job_ = std::make_unique<Session::Job>();
         job_->changes = std::move(pending_);
         job_->publication = std::move(publication_);
         pending_ = {};
         publication_ = {};
         job_->start();
-        return ProfileSave::Indeterminate;
     }
 
     Application &app_;
-    TimerId timer_{}, close_timer_{};
+    TimerId timer_{}, close_timer_{}, grace_{};
     Session::Profile profile_;
     Session::Changes pending_;
     Session::Publication publication_;
@@ -260,7 +300,7 @@ private:
     std::unique_ptr<Session::Job> job_;
     bool changed_{}, owns_session_{};
     unsigned retry_{};
-    size_t open_windows_{};
+    bool deciding_{}, leave_{};
     unsigned long next_id_{}, active_{}, before_close_{};
     std::vector<unsigned long> closing_;
     std::shared_ptr<SzponterWindow> first_;
