@@ -8,6 +8,7 @@
 #include <SzpontTerminal/TerminalControls.hpp>
 #include <SzpontTerminal/TerminalWidget.hpp>
 #include <SzpontSession/session_settings.h>
+#include "szpontsettings_locale.hpp"
 #include "Config.hpp"
 #include "XdgApp.hpp"
 #include <cerrno>
@@ -44,6 +45,17 @@ using namespace SzpontTerminal;
 using SzpontDesktop::XdgRegistry;
 
 namespace {
+
+// Changed only before starting a save worker or after its Done handoff.
+bool polish_ui = false;
+
+std::string tr(std::string_view key) {
+    return std::string(SettingsLocale::translate(key, polish_ui));
+}
+
+bool uses_polish(const session_settings_t &region) {
+    return !strcmp(region.lang, "LANG=pl_PL.UTF-8");
+}
 
 std::string trim(const std::string &text) {
     auto first = text.find_first_not_of(" \t\r\n");
@@ -501,6 +513,7 @@ public:
         std::string detail;
         std::shared_ptr<Widget> control;
         int custom_height{0};
+        std::function<std::pair<std::string, std::string>()> render{};
     };
 
     void add_row(std::string label, std::string detail, std::shared_ptr<Widget> control, int custom_height = 0) {
@@ -520,6 +533,12 @@ public:
             update();
             return;
         }
+    }
+
+    void add_dynamic_row(std::function<std::pair<std::string, std::string>()> render) {
+        auto [label, detail] = render();
+        add_row(std::move(label), std::move(detail), nullptr);
+        rows_.back().render = std::move(render);
     }
 
     void set_status_badge(int row_idx, std::string badge, bool ok) {
@@ -584,10 +603,10 @@ protected:
         painter.draw_rounded_rect(frame, theme.corner_radius_card(), theme.surface_border(), 1);
 
         int pad = ui_px(16);
-        painter.draw_text({pad, pad, width() - 2 * pad, ui_px(22)}, title_,
+        painter.draw_text({pad, pad, width() - 2 * pad, ui_px(22)}, tr(title_),
                           theme.default_font().with_weight(FontWeight::Bold), theme.text_primary());
         if (!subtitle_.empty()) {
-            painter.draw_text({pad, pad + ui_px(22), width() - 2 * pad, ui_px(18)}, subtitle_,
+            painter.draw_text({pad, pad + ui_px(22), width() - 2 * pad, ui_px(18)}, tr(subtitle_),
                               theme.caption_font(), theme.text_secondary());
         }
 
@@ -600,14 +619,15 @@ protected:
             if (r.label.empty()) continue;
 
             int text_w = r.control ? std::max(40, r.control->pos().x - rr.x - ui_px(12)) : rr.width;
-            if (r.detail.empty()) {
-                painter.draw_text({rr.x, rr.y, text_w, rr.height}, r.label,
+            auto [label, detail] = r.render ? r.render() : std::make_pair(tr(r.label), tr(r.detail));
+            if (detail.empty()) {
+                painter.draw_text({rr.x, rr.y, text_w, rr.height}, label,
                                   theme.default_font(), theme.text_primary(),
                                   TextAlignment::Left, VerticalAlignment::Center);
             } else {
-                painter.draw_text({rr.x, rr.y + ui_px(2), text_w, ui_px(20)}, r.label,
+                painter.draw_text({rr.x, rr.y + ui_px(2), text_w, ui_px(20)}, label,
                                   theme.default_font(), theme.text_primary());
-                painter.draw_text({rr.x, rr.y + ui_px(22), text_w, ui_px(18)}, r.detail,
+                painter.draw_text({rr.x, rr.y + ui_px(22), text_w, ui_px(18)}, detail,
                                   theme.caption_font(), theme.text_secondary());
             }
 
@@ -620,7 +640,7 @@ protected:
                 Color col = b.second ? theme.success() : theme.text_muted();
                 painter.fill_rounded_rect(br, bh / 2, col.with_opacity(0.18f));
                 painter.draw_rounded_rect(br, bh / 2, col.with_opacity(0.65f), 1);
-                painter.draw_text(br, b.first, theme.caption_font(), col, TextAlignment::Center, VerticalAlignment::Center);
+                painter.draw_text(br, tr(b.first), theme.caption_font(), col, TextAlignment::Center, VerticalAlignment::Center);
             }
         }
     }
@@ -688,7 +708,7 @@ protected:
             Color lum = (swatches[i].second.r * 299 + swatches[i].second.g * 587 + swatches[i].second.b * 114) > 128000
                             ? Color::from_hex("#0A1114")
                             : Color::from_hex("#ECF7F5");
-            painter.draw_text(r, swatches[i].first, theme.caption_font(), lum,
+            painter.draw_text(r, tr(swatches[i].first), theme.caption_font(), lum,
                               TextAlignment::Center, VerticalAlignment::Center);
         }
     }
@@ -889,10 +909,10 @@ protected:
         int tw = std::max(10, width() - tx - ui_px(10));
         std::string base = resolved.substr(resolved.find_last_of('/') + 1);
         painter.draw_text({tx, ui_px(14), tw, ui_px(22)},
-                          (path_.empty() || path_ == "auto") ? "Theme Default (" + base + ")" : base,
+                          (path_.empty() || path_ == "auto") ? tr("Theme Default (") + base + ")" : base,
                           theme.default_font(), theme.text_primary());
         painter.draw_text({tx, ui_px(38), tw, ui_px(18)},
-                          pending_ ? "Loading wallpaper…" : image_ ? resolved : "Invalid or changed image",
+                          pending_ ? tr("Loading wallpaper…") : image_ ? resolved : tr("Invalid or changed image"),
                           theme.caption_font(), pending_ || image_ ? theme.text_secondary() : theme.danger());
         painter.draw_rounded_rect(frame, theme.corner_radius_input(), theme.surface_border(), 1);
     }
@@ -935,7 +955,8 @@ private:
 class SidebarNavButton final : public Widget {
 public:
     SidebarNavButton(Symbol icon, std::string title, std::string keywords)
-        : Widget("SidebarNavButton"), icon_(icon), title_(std::move(title)), keywords_(lower_str(std::move(keywords))) {
+        : Widget("SidebarNavButton"), icon_(icon), title_(std::move(title)), keywords_(SettingsLocale::search_key(
+              title_ + " " + std::string(SettingsLocale::translate(title_, true)) + " " + keywords)) {
         set_focusable(true);
     }
 
@@ -947,8 +968,7 @@ public:
 
     bool matches(const std::string &query) const {
         if (query.empty()) return true;
-        auto q = lower_str(query);
-        return lower_str(title_).find(q) != std::string::npos || keywords_.find(q) != std::string::npos;
+        return keywords_.find(SettingsLocale::search_key(trim(query))) != std::string::npos;
     }
 
     const std::string &title() const { return title_; }
@@ -974,7 +994,7 @@ protected:
         draw_symbol(painter, icon_, {ix, (height() - icon_sz) / 2, icon_sz, icon_sz}, icon_col);
 
         int tx = ix + icon_sz + ui_px(10);
-        painter.draw_text({tx, 0, std::max(0, width() - tx - ui_px(8)), height()}, title_,
+        painter.draw_text({tx, 0, std::max(0, width() - tx - ui_px(8)), height()}, tr(title_),
                           theme.default_font(), active_ ? theme.text_primary() : theme.text_secondary(),
                           TextAlignment::Left, VerticalAlignment::Center);
     }
@@ -1005,14 +1025,15 @@ public:
     explicit SettingsCenter(Window &win) : Widget("SettingsCenter"), window_(win) {
         // Load profiles & desktop defaults
         load_appearance(ThemeManager::instance().read_appearance());
-        saved_region_ = session_settings(0);
-        if (session_read_profile(getenv("HOME"), &saved_region_) && errno != ENOENT)
-            set_status("Cannot read profile. Showing system defaults.", true);
+        saved_region_ = session_settings(1);
+        int profile_error = session_read_profile(getenv("HOME"), &saved_region_) ? errno : 0;
+        polish_ui = uses_polish(saved_region_);
+        if (profile_error && profile_error != ENOENT)
+            set_status(tr("Cannot read profile. Showing system defaults."), true);
         pending_region_ = saved_region_;
 
         snapshot_ = collect_snapshot();
 
-        search_->set_placeholder("Search settings…");
         search_->on_text_changed.connect([this](const std::string &q) { filter_tabs(q); });
         add_child(search_);
 
@@ -1023,23 +1044,32 @@ public:
             const char *keywords;
         } tab_defs[] = {
             {Symbol::Palette,  "Appearance",       "Themes, emerald-turquoise accents, UI scaling, and wallpapers",
-             "theme dark light accent turquoise emerald cyan scale wallpaper"},
+             "theme dark light accent turquoise emerald cyan scale wallpaper"
+             " motyw ciemny jasny akcent kolor skala tapeta tło"},
             {Symbol::Desktop,  "Taskbar & Windows","Floating bottom taskbar layout, pinned apps, and window borders",
-             "taskbar panel bottom floating align pinned window border radius corners"},
+             "taskbar panel bottom floating align pinned window border radius corners"
+             " panel przypięte aplikacje ramki rogi wyrównanie pasek zadań"},
             {Symbol::Display,  "Display & Input",  "Graphics driver, display mode, keyboard repeat, pointer, and login",
-             "display resolution gpu drm mouse pointer keyboard repeat delay rate login dpms idle sleep screen power"},
+             "display resolution gpu drm mouse pointer keyboard repeat delay rate login dpms idle sleep screen power"
+             " ekran rozdzielczość grafika mysz wskaźnik klawiatura powtarzanie opóźnienie logowanie wygaszanie zasilanie"},
             {Symbol::Network,  "Network",          "Active interfaces, hostname, DNS resolvers, and system daemons",
-             "network ip interface eth0 hostname dns resolv sshd httpd services"},
+             "network ip interface eth0 hostname dns resolv sshd httpd services"
+             " sieć interfejs nazwa hosta usługi serwery"},
             {Symbol::Info,     "System & About",   "Hardware summary, memory usage, storage mounts, and OS version",
-             "system about cpu ram memory uptime storage disk kernel version"},
+             "system about cpu ram memory uptime storage disk kernel version"
+             " procesor pamięć dysk jądro wersja czas pracy monitor systemu"},
             {Symbol::Desktop, "Region & Language", "Regional settings for this account",
-             "region language locale lang time zone timezone tz keyboard layout xkb polish warsaw"},
+             "region language locale lang time zone timezone tz keyboard layout xkb polish warsaw"
+             " język strefa czasowa czas zegar warszawa klawiatura układ klawiatury polski"},
             {Symbol::File, "Default Apps", "Choose how this account opens documents",
-             "default applications open with mime text editor nano images png jpeg bmp"},
+             "default applications open with mime text editor nano images png jpeg bmp"
+             " aplikacje domyślne otwórz za pomocą dokumenty edytor tekstu obrazy"},
             {Symbol::Terminal, "Terminal", "Szponterm preferences for this account",
-             "szponterm terminal font size palette color cursor blink history scrollback tabs status bar padding spacing shell"},
+             "szponterm terminal font size palette color cursor blink history scrollback tabs status bar padding spacing shell"
+             " czcionka rozmiar paleta kolory kursor historia karty pasek stanu powłoka odstępy"},
             {Symbol::Desktop, "Startup Apps", "Choose what runs when you sign in to this account",
-             "xdg autostart startup apps applications login session hidden"}
+             "xdg autostart startup apps applications login session hidden"
+             " aplikacje startowe uruchamianie logowanie sesja"}
         };
 
         for (size_t i = 0; i < std::size(tab_defs); ++i) {
@@ -1073,6 +1103,10 @@ public:
         mode_wait_->set_visible(false);
         add_child(mode_wait_);
         add_child(mode_dialog_);
+        for (const auto &child : mode_dialog_->children()) {
+            auto cancel = std::dynamic_pointer_cast<Button>(child);
+            if (cancel && cancel->text() == "Cancel") buttons_.emplace_back(cancel, "Cancel");
+        }
         mode_dialog_->on_dismissed.connect([this] {
             // DialogPanel dismisses before invoking the Keep callback.
             if (!preview_) return;
@@ -1082,12 +1116,13 @@ public:
             });
         });
 
+        refresh_language();
         sync_controls_from_state();
         appearance_connection_ = ThemeManager::instance().appearance_changed.connect([this] {
             const auto &latest = ThemeManager::instance().appearance();
             if (saving_ || latest == saved_app_) return;
             if (dirty_) {
-                set_status("External changes will be merged on Apply.");
+                set_status(tr("External changes will be merged on Apply."));
                 return;
             }
             load_appearance(latest);
@@ -1105,9 +1140,9 @@ public:
                 wall_preview_->shutdown();
                 return true;
             }
-            mode_dialog_->present("Save changes before closing?",
-                "This choice applies to all settings panels.", "Save all", [this] { apply_all(true); },
-                "Discard all", [this] { discard_ = true; window_.close(); });
+            mode_dialog_->present(tr("Save changes before closing?"),
+                tr("This choice applies to all settings panels."), tr("Save all"), [this] { apply_all(true); },
+                tr("Discard all"), [this] { discard_ = true; window_.close(); });
             return false;
         });
     }
@@ -1129,9 +1164,9 @@ public:
         if (mem_label_) {
             mem_label_->set_font(current_theme().caption_font());
             mem_label_->set_color(current_theme().text_secondary());
-            mem_label_->set_text(format_kb(snapshot_.mem_used_kb) + " used of " +
+            mem_label_->set_text(format_kb(snapshot_.mem_used_kb) + tr(" used of ") +
                                  format_kb(snapshot_.mem_total_kb) + "  (" +
-                                 format_kb(snapshot_.mem_free_kb) + " free)");
+                                 format_kb(snapshot_.mem_free_kb) + tr(" free)"));
         }
         if (uptime_label_) {
             uptime_label_->set_font(current_theme().default_font());
@@ -1201,12 +1236,12 @@ protected:
         int logo = ui_px(26);
         painter.draw_bitmap({pad, ui_px(18)}, app_icon("szpont", "szpont", logo));
         painter.draw_text({pad + logo + ui_px(10), ui_px(14), sidebar_rect_.width - pad * 2 - logo - ui_px(10), ui_px(22)},
-                          "System Settings", theme.title_font().with_size(ui_px(16)), theme.text_primary());
+                          tr("System Settings"), theme.title_font().with_size(ui_px(16)), theme.text_primary());
         painter.draw_text({pad + logo + ui_px(10), ui_px(36), sidebar_rect_.width - pad * 2 - logo - ui_px(10), ui_px(16)},
-                          "SzpontOS Control Center", theme.caption_font(), theme.text_secondary());
+                          tr("SzpontOS Control Center"), theme.caption_font(), theme.text_secondary());
 
         // Sidebar user badge
-        std::string user_info = std::string(geteuid() == 0 ? "root (Admin)" : (getenv("USER") ? getenv("USER") : "szpont")) +
+        std::string user_info = std::string(geteuid() == 0 ? tr("root (Admin)") : (getenv("USER") ? getenv("USER") : "szpont")) +
                                 "  ·  " + snapshot_.os_name;
         painter.draw_text({pad, height() - ui_px(32), sidebar_rect_.width - 2 * pad, ui_px(20)},
                           user_info, theme.caption_font(), theme.text_muted());
@@ -1216,16 +1251,16 @@ protected:
         painter.fill_rect({header_rect_.x, header_rect_.bottom() - 1, header_rect_.width, 1}, theme.surface_border());
         if (active_tab_ >= 0 && static_cast<size_t>(active_tab_) < tab_titles_.size()) {
             painter.draw_text({header_rect_.x + ui_px(16), ui_px(10), header_rect_.width - ui_px(150), ui_px(24)},
-                              tab_titles_[active_tab_], theme.title_font(), theme.text_primary());
+                              tr(tab_titles_[active_tab_]), theme.title_font(), theme.text_primary());
             painter.draw_text({header_rect_.x + ui_px(16), ui_px(36), header_rect_.width - ui_px(150), ui_px(18)},
-                              tab_subtitles_[active_tab_], theme.caption_font(), theme.text_secondary());
+                              tr(tab_subtitles_[active_tab_]), theme.caption_font(), theme.text_secondary());
         }
         if (has_changes()) {
-            int pw = ui_px(116), ph = ui_px(24);
+            int pw = ui_px(136), ph = ui_px(24);
             Rect pill{header_rect_.right() - pw - ui_px(16), (header_rect_.height - ph) / 2, pw, ph};
             painter.fill_rounded_rect(pill, ph / 2, theme.warning().with_opacity(0.18f));
             painter.draw_rounded_rect(pill, ph / 2, theme.warning().with_opacity(0.75f), 1);
-            painter.draw_text(pill, "Unsaved changes", theme.caption_font(), theme.warning(),
+            painter.draw_text(pill, tr("Unsaved changes"), theme.caption_font(), theme.warning(),
                               TextAlignment::Center, VerticalAlignment::Center);
         }
 
@@ -1253,6 +1288,7 @@ private:
     }
 
     void preview_terminal() {
+        for (auto &[model, view] : terminal_choices_) view->set_selected(model->selected(), false);
         terminal_preview_->set_preview(terminal_.draft(),
             "\033[1;32mszpont\033[0m:\033[36m~\033[0m $ echo UTF-8\r\n"
             "Zażółć gęślą jaźń\r\n\033[1;32mszpont\033[0m:\033[36m~\033[0m $ ");
@@ -1270,7 +1306,16 @@ private:
         auto page = std::make_shared<TabPage>("TerminalPage");
         auto card = std::make_shared<SectionCard>("Szponterm", "Appearance and history apply to all open tabs.");
         card->add_full_widget(terminal_preview_, 180);
-        for (const auto &row : terminal_.rows()) card->add_row(row.label, {}, row.control);
+        // TerminalControls serializes its option strings. Keep those canonical
+        // and forward only indices from the localized controls.
+        for (const auto &row : terminal_.rows()) {
+            if (auto model = std::dynamic_pointer_cast<SegmentedControl>(row.control)) {
+                auto view = std::make_shared<SegmentedControl>();
+                terminal_choices_.emplace_back(model, view);
+                view->on_selected.connect([model](int i) { model->set_selected(i, true); });
+                card->add_row(row.label, {}, view);
+            } else card->add_row(row.label, {}, row.control);
+        }
         page->add_card(card);
         pages_.push_back(page);
         reload_terminal();
@@ -1279,7 +1324,7 @@ private:
             if (saving_) return;
             if (!terminal_dirty()) reload_terminal();
             else if (!(terminal_.draft() == TerminalProfiles::instance().current()))
-                set_status("Terminal changed elsewhere. Apply to merge changes.");
+                set_status(tr("Terminal changed elsewhere. Apply to merge changes."));
         });
     }
 
@@ -1307,8 +1352,7 @@ private:
         if (idx < 0 || static_cast<size_t>(idx) >= pages_.size()) return;
         if (active_tab_ == apps_tab_ || idx == apps_tab_) set_status({});
         active_tab_ = idx;
-        defaults_btn_->set_text(idx == apps_tab_ || idx == startup_tab_ ? "Reset" : "Defaults");
-        revert_btn_->set_text(idx == apps_tab_ || idx == terminal_tab_ || idx == startup_tab_ ? "Reload" : "Revert");
+        update_actions(idx);
         if (idx == startup_tab_ && startup_drafts_.empty()) refresh_startup(true);
         if (idx == apps_tab_) refresh_apps();
         if (idx == desktop_tab_) reload_catalog();
@@ -1321,14 +1365,55 @@ private:
         update();
     }
 
+    void update_actions(int idx) {
+        defaults_btn_->set_text(idx == apps_tab_ || idx == startup_tab_ ? tr("Reset") : tr("Defaults"));
+        revert_btn_->set_text(idx == apps_tab_ || idx == terminal_tab_ || idx == startup_tab_ ? tr("Reload") : tr("Revert"));
+    }
+
+    void refresh_language() {
+        window_.set_title(tr("System Settings"));
+        search_->set_placeholder(tr("Search settings…"));
+        pin_search_->set_placeholder(tr("Search by name or desktop ID…"));
+        for (auto &[button, key] : buttons_) button->set_text(tr(key));
+        update_actions(active_tab_);
+        accent_seg_->set_options({"Auto", tr("Turq"), tr("Emerald"), tr("Cyan"), tr("Teal")});
+        wall_preset_seg_->set_options({tr("Theme Auto"), tr("Szpont Dark"), tr("Szpont Light"), tr("Classic")});
+        taskbar_align_seg_->set_options({tr("Center"), tr("Left")});
+        language_->set_options({"C", tr("English"), "Polski"});
+        timezone_->set_options({"System", "UTC", tr("Warsaw")});
+        std::vector<std::string> times;
+        for (int minutes : session_dpms_minutes) times.push_back(power_label(minutes));
+        power_timeout_->set_options(std::move(times));
+        input_card_->set_detail(delay_slider_.get(), delay_label(pending_region_.input));
+        input_card_->set_detail(rate_slider_.get(), rate_label(pending_region_.input));
+        for (auto &[model, view] : terminal_choices_) {
+            std::vector<std::string> labels;
+            for (const auto &key : model->options()) labels.push_back(tr(key));
+            view->set_options(std::move(labels));
+            view->set_selected(model->selected(), false);
+        }
+        std::vector<ListEntry> entries;
+        for (const auto &t : themes_list_)
+            entries.push_back({tr(t.name), tr(t.id == "dark" ? "Emerald obsidian dark" : "Crisp mint-teal light"), {}});
+        theme_listbox_->set_entries(std::move(entries), true);
+    }
+
+    void apply_language(const session_settings_t &region) {
+        if (polish_ui == uses_polish(region)) return;
+        polish_ui = uses_polish(region);
+        refresh_language();
+        refresh_modes();
+        int available = available_list_->selected();
+        refresh_pins(pinned_list_->selected());
+        available_list_->set_selected(available, false);
+        refresh_startup(false);
+        update();
+    }
+
     void build_appearance_tab() {
         auto page = std::make_shared<TabPage>("AppearancePage");
-
         auto theme_card = std::make_shared<SectionCard>("Theme & Colors", "Select base theme, emerald-turquoise accent tint, and UI scaling");
         themes_list_ = ThemeManager::instance().themes();
-        std::vector<ListEntry> entries;
-        for (const auto &t : themes_list_) entries.push_back({t.name, t.id == "dark" ? "Emerald obsidian dark" : "Crisp mint-teal light", {}});
-        theme_listbox_->set_entries(std::move(entries));
         theme_listbox_->on_selected.connect([this](int index) {
             if (index >= 0 && static_cast<size_t>(index) < themes_list_.size()) {
                 pending_app_.theme = themes_list_[index].id;
@@ -1341,7 +1426,6 @@ private:
         swatches_ = std::make_shared<ThemeSwatchesWidget>();
         theme_card->add_full_widget(swatches_, 30);
 
-        accent_seg_->set_options({"Auto", "Turq", "Emerald", "Cyan", "Teal"});
         accent_seg_->on_selected.connect([this](int idx) {
             static constexpr const char *accents[] = {"auto", "turquoise", "emerald", "cyan", "teal"};
             pending_app_.accent = accents[std::clamp(idx, 0, 4)];
@@ -1362,7 +1446,6 @@ private:
         wall_preview_ = std::make_shared<WallpaperPreviewWidget>();
         wall_card->add_full_widget(wall_preview_, 96);
 
-        wall_preset_seg_->set_options({"Theme Auto", "Szpont Dark", "Szpont Light", "Classic"});
         wall_preset_seg_->on_selected.connect([this](int idx) {
             static constexpr const char *paths[] = {
                 "auto",
@@ -1376,7 +1459,7 @@ private:
 
         browse_wall_btn_->on_click.connect([this]() {
             picker_ = std::make_shared<FilePicker>(
-                "Choose wallpaper", false,
+                tr("Choose wallpaper"), false,
                 pending_app_.wallpaper == "auto" ? "/usr/share/artwork" : pending_app_.wallpaper, &window_);
             picker_->on_path.connect([this](const std::string &path) {
                 select_wallpaper(path);
@@ -1405,7 +1488,7 @@ private:
             available_ids_.push_back(app.id);
             rows.push_back({app.name, app.id + ".desktop", app.icon});
         }
-        if (rows.empty()) rows.push_back({"No matching unpinned applications", {}, {}});
+        if (rows.empty()) rows.push_back({tr("No matching unpinned applications"), {}, {}});
         available_list_->set_entries(std::move(rows));
         pin_btn_->set_enabled(!available_ids_.empty());
     }
@@ -1423,9 +1506,9 @@ private:
         for (const auto &id : pin_ids_) {
             const auto *app = XdgRegistry::find_by_id(catalog_, id);
             if (app && app->id == id) rows.push_back({app->name, id + ".desktop", app->icon});
-            else rows.push_back({id, "Unavailable", {}});
+            else rows.push_back({id, tr("Unavailable"), {}});
         }
-        if (rows.empty()) rows.push_back({"No pinned applications", {}, {}});
+        if (rows.empty()) rows.push_back({tr("No pinned applications"), {}, {}});
         pinned_list_->set_entries(std::move(rows), true);
         pinned_list_->set_selected(std::max(0, selected));
         update_pin_actions(pinned_list_->selected());
@@ -1453,7 +1536,7 @@ private:
         parsed.pinned_apps.clear();
         parsed.apply(candidate);
         if (parsed.pinned_apps != ids || candidate.pinned_apps.size() > 1024) {
-            set_status("Cannot pin: invalid desktop ID or taskbar list too long.", true);
+            set_status(tr("Cannot pin: invalid desktop ID or taskbar list too long."), true);
             return;
         }
         edit_pins(ids, static_cast<int>(ids.size()) - 1);
@@ -1474,7 +1557,6 @@ private:
         auto page = std::make_shared<TabPage>("DesktopPage");
 
         auto panel_card = std::make_shared<SectionCard>("Floating Bottom Taskbar", "Configure taskbar alignment and panel height");
-        taskbar_align_seg_->set_options({"Center", "Left"});
         taskbar_align_seg_->on_selected.connect([this](int idx) {
             pending_app_.taskbar_align = idx == 1 ? "left" : "center";
             mark_dirty();
@@ -1511,10 +1593,9 @@ private:
         page->add_card(pins_card);
 
         auto catalog = std::make_shared<SectionCard>("Available Applications");
-        pin_search_->set_placeholder("Search by name or desktop ID…");
         pin_search_->on_text_changed.connect([this](const std::string &) { filter_catalog(); });
         pin_btn_->on_click.connect([this] { pin_selected(); });
-        auto refresh = std::make_shared<Button>("Refresh");
+        auto refresh = button("Refresh");
         refresh->on_click.connect([this] { reload_catalog(); });
         catalog->add_full_widget(pin_search_, 36);
         catalog->add_full_widget(available_list_, 180);
@@ -1572,10 +1653,10 @@ private:
         for (auto &m : modes_) {
             if (mode_key_.empty() ? (m.current && selected < 0) : m.key == mode_key_) selected = entries.size();
             auto label = mode_label(m);
-            if (m.current) label += "   (current)";
+            if (m.current) label += tr("   (current)");
             entries.push_back({label, {}, {}});
         }
-        if (entries.empty()) entries.push_back({"No active RandR modes available", {}, {}});
+        if (entries.empty()) entries.push_back({tr("No active RandR modes available"), {}, {}});
         mode_list_->set_entries(std::move(entries));
         mode_list_->set_selected(selected);
         mode_apply_->set_enabled(!pending_mode_ && selected >= 0 && !mode_key_.empty());
@@ -1602,7 +1683,7 @@ private:
         if (batch_mode_) {
             if (!transaction_ || transaction_->phase != Phase::Preview || transaction_serial_ != serial_)
                 return cancel_preview();
-            set_status("Saving settings… Close to cancel.");
+            set_status(tr("Saving settings… Close to cancel."));
             transaction_->resume(Phase::Writing);
             return;
         }
@@ -1620,8 +1701,8 @@ private:
             preview_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(15);
             preview_ = true;
             if (!preview_matches()) return decide_display(false);
-            mode_dialog_->present("Keep this display mode?", mode_label(requested_) + "\nReverts automatically after 15 seconds.",
-                                  "Keep changes", [this] { decide_display(true); });
+            mode_dialog_->present(tr("Keep this display mode?"), mode_label(requested_) + tr("\nReverts automatically after 15 seconds."),
+                                  tr("Keep changes"), [this] { decide_display(true); });
             return;
         }
         Application::instance()->cancel_timer(mode_response_timer_);
@@ -1636,7 +1717,7 @@ private:
         if (kept) {
             if (batch_mode_ && transaction_ && transaction_serial_ == serial && transaction_->phase == Phase::Published)
                 transaction_->resume(Phase::Committing);
-            else set_status("Display saved.");
+            else set_status(tr("Display saved."));
             return;
         }
         const char *message = "Mode unavailable or preview expired.";
@@ -1650,10 +1731,10 @@ private:
             default: break;
         }
         if (batch_mode_ && transaction_) {
-            if (save_error_.empty() || result != DisplayReply::Reverted) save_error_ = message;
+            if (save_error_.empty() || result != DisplayReply::Reverted) save_error_ = tr(message);
             transaction_->resume(Phase::Undoing);
-            set_status("Restoring settings…");
-        } else set_status(message, result != DisplayReply::Reverted);
+            set_status(tr("Restoring settings…"));
+        } else set_status(tr(message), result != DisplayReply::Reverted);
     }
 
     void watch_mode(int milliseconds) {
@@ -1669,7 +1750,7 @@ private:
         int i = mode_list_->selected();
         if (i < 0 || size_t(i) >= modes_.size() || modes_[i].key != mode_key_ ||
             (batch && !same_mode(modes_[i], selected_mode_))) {
-            set_status("Selected display mode unavailable. Select another or revert.", true);
+            set_status(tr("Selected display mode unavailable. Select another or revert."), true);
             return;
         }
         batch_mode_ = batch;
@@ -1681,7 +1762,7 @@ private:
         mode_wait_->set_visible(true);
         window_.set_focused_widget(nullptr);
         window_.set_focus_scope(mode_wait_.get());
-        set_status("Waiting for display confirmation…");
+        set_status(tr("Waiting for display confirmation…"));
         mode_apply_->set_enabled(false);
         // The mode list is replaced on RandR events. Bind the decision to the
         // original selection, even if the server reassigns mode IDs on resize.
@@ -1721,9 +1802,6 @@ private:
 
         auto power_card = std::make_shared<SectionCard>("Turn off screen when idle",
             "Apply to save for this account. Move the mouse or press a key to wake the screen.");
-        std::vector<std::string> times;
-        for (int minutes : session_dpms_minutes) times.push_back(power_label(minutes));
-        power_timeout_->set_options(std::move(times));
         power_timeout_->on_selected.connect([this](int i) {
             if (i < 0 || size_t(i) >= std::size(session_dpms_minutes)) return;
             pending_region_.dpms_minutes = session_dpms_minutes[i];
@@ -1755,7 +1833,7 @@ private:
             int value = static_cast<int>(v + 0.5f);
             if (value == pending_region_.input.acceleration) return;
             pending_region_.input.acceleration = value;
-            set_status("Pointer acceleration: " + std::to_string(value) + "x. Click Apply to save.");
+            set_status(tr("Pointer acceleration: ") + std::to_string(value) + tr("x. Click Apply to save."));
             update(header_rect_);
         });
         input_card->add_row("Pointer Speed", "Mouse acceleration multiplier (1x – 8x)", ptr_accel_slider_);
@@ -1764,7 +1842,7 @@ private:
             int value = static_cast<int>(v + 0.5f);
             if (value == pending_region_.input.threshold) return;
             pending_region_.input.threshold = value;
-            set_status("Pointer threshold: " + std::to_string(value) + " px. Click Apply to save.");
+            set_status(tr("Pointer threshold: ") + std::to_string(value) + tr(" px. Click Apply to save."));
             update(header_rect_);
         });
         input_card->add_row("Acceleration Threshold", "Movement distance before acceleration kicks in", ptr_thresh_slider_);
@@ -1799,8 +1877,10 @@ private:
         } else {
             for (size_t i = 0; i < snapshot_.interfaces.size(); ++i) {
                 const auto &iface = snapshot_.interfaces[i];
-                if_card->add_row(iface.name + (iface.loopback ? " (Loopback)" : " (Ethernet)"),
-                                 "IP " + iface.ip + "  ·  Mask " + iface.netmask, nullptr);
+                if_card->add_dynamic_row([iface] {
+                    return std::make_pair(iface.name + (iface.loopback ? tr(" (Loopback)") : " (Ethernet)"),
+                                          "IP " + iface.ip + tr("  ·  Mask ") + iface.netmask);
+                });
                 if_card->set_status_badge(static_cast<int>(i), iface.up ? "UP" : "DOWN", iface.up);
             }
         }
@@ -1831,13 +1911,13 @@ private:
         svc_sshd_switch_->set_enabled(is_root);
         svc_sshd_switch_->on_toggled.connect([this](bool) { sys_dirty_ = true; mark_dirty(false); });
         svc_card->add_row("OpenSSH Server (sshd_enable)",
-                          std::string("Current state: ") + (snapshot_.sshd_running ? "Running" : "Stopped"),
+                          snapshot_.sshd_running ? "Current state: Running" : "Current state: Stopped",
                           svc_sshd_switch_);
 
         svc_httpd_switch_->set_enabled(is_root);
         svc_httpd_switch_->on_toggled.connect([this](bool) { sys_dirty_ = true; mark_dirty(false); });
         svc_card->add_row("HTTP Daemon (httpd_enable)",
-                          std::string("Current state: ") + (snapshot_.httpd_running ? "Running" : "Stopped"),
+                          snapshot_.httpd_running ? "Current state: Running" : "Current state: Stopped",
                           svc_httpd_switch_);
         page->add_card(svc_card);
 
@@ -1849,8 +1929,10 @@ private:
 
         auto about_card = std::make_shared<SectionCard>("SzpontOS Operating System",
                                                         "(C) Copyright by Szpont Industries. All rights reserved.");
-        about_card->add_row("Edition", snapshot_.os_name + "  ·  v" + snapshot_.os_version +
-                                       (snapshot_.build_id.empty() ? "" : " (Build " + snapshot_.build_id + ")"), nullptr);
+        about_card->add_dynamic_row([this] {
+            return std::make_pair(tr("Edition"), snapshot_.os_name + "  ·  v" + snapshot_.os_version +
+                (snapshot_.build_id.empty() ? "" : tr(" (Build ") + snapshot_.build_id + ")"));
+        });
         about_card->add_row("Kernel & Arch", snapshot_.kernel, nullptr);
         about_card->add_row("Processor", snapshot_.cpu_model + " (" + std::to_string(snapshot_.cpu_cores) + " vCPU)", nullptr);
 
@@ -1867,8 +1949,8 @@ private:
                 : 0.0f);
         mem_card->add_full_widget(mem_bar_, 14);
         mem_label_ = std::make_shared<Label>(
-            format_kb(snapshot_.mem_used_kb) + " used of " + format_kb(snapshot_.mem_total_kb) +
-            "  (" + format_kb(snapshot_.mem_free_kb) + " free)",
+            format_kb(snapshot_.mem_used_kb) + tr(" used of ") + format_kb(snapshot_.mem_total_kb) +
+            "  (" + format_kb(snapshot_.mem_free_kb) + tr(" free)"),
             current_theme().caption_font(), current_theme().text_secondary());
         mem_card->add_full_widget(mem_label_, 22);
         for (const auto &m : snapshot_.mounts) {
@@ -1877,7 +1959,7 @@ private:
         page->add_card(mem_card);
 
         auto tools_card = std::make_shared<SectionCard>("System Tools", "Launch companion diagnostics and utilities");
-        auto mon_btn = std::make_shared<Button>("Open Monitor");
+        auto mon_btn = button("Open Monitor");
         mon_btn->on_click.connect([]() { spawn_detached("/usr/bin/szpontmon"); });
         tools_card->add_row("System Monitor", "Inspect live CPU load and running processes", mon_btn);
         page->add_card(tools_card);
@@ -1912,7 +1994,7 @@ private:
         startup_source_->set_color(current_theme().text_secondary());
         startup_state_->set_color(current_theme().text_primary());
         if (!entry) {
-            startup_source_->set_text(startup_entries_.empty() ? "No startup applications found" : "Select an application");
+            startup_source_->set_text(startup_entries_.empty() ? tr("No startup applications found") : tr("Select an application"));
             startup_state_->set_text({});
             startup_switch_->set_checked(false, false);
             return;
@@ -1920,9 +2002,9 @@ private:
         bool pending = startup_drafts_.count(entry->app.id);
         startup_switch_->set_checked(entry->active() != pending, false);
         startup_source_->set_text(entry->app.desktop_file);
-        std::string state = entry->active() ? "Active" : entry->skip_reason;
-        if (!entry->editable) state += " (read only)";
-        if (!entry->system.desktop_file.empty()) state += "  •  Overrides " + entry->system.desktop_file;
+        std::string state = entry->active() ? tr("Active") : tr(entry->skip_reason);
+        if (!entry->editable) state += tr(" (read only)");
+        if (!entry->system.desktop_file.empty()) state += tr("  •  Overrides ") + entry->system.desktop_file;
         startup_state_->set_text(state);
     }
 
@@ -1936,10 +2018,10 @@ private:
         for (const auto &entry : startup_entries_) {
             if (entry.app.id == id) selected = static_cast<int>(rows.size());
             const auto &app = entry.app.name.empty() ? entry.system : entry.app;
-            std::string detail = entry.user ? "User" : "System";
-            if (!entry.system.desktop_file.empty()) detail += " override";
-            detail += "  •  " + (entry.active() ? std::string("Active") : entry.skip_reason);
-            if (startup_drafts_.count(entry.app.id)) detail += entry.active() ? " → Disable" : " → Enable";
+            std::string detail = entry.user ? tr("User") : "System";
+            if (!entry.system.desktop_file.empty()) detail += tr(" override");
+            detail += "  •  " + (entry.active() ? tr("Active") : tr(entry.skip_reason));
+            if (startup_drafts_.count(entry.app.id)) detail += entry.active() ? tr(" → Disable") : tr(" → Enable");
             rows.push_back({app.name.empty() ? entry.app.id : app.name, detail + "  •  " + entry.app.id, app.icon});
         }
         startup_list_->set_entries(std::move(rows), !reload);
@@ -2006,7 +2088,7 @@ private:
         if (mime != selected_mime()) return;
         // Live refresh may update the current label, never a pending edit's baseline.
         if (!app_drafts_.count(mime)) app_base_[mime] = std::move(version);
-        if (error) set_status(std::string("Read failed: ") + strerror(error), true);
+        if (error) set_status(tr("Read failed: ") + tr(strerror(error)), true);
         // Preserve a pending selection while the effective association is unchanged.
         if (live && current.id == current_id_ && apps.size() == app_ids_.size() &&
             std::equal(apps.begin(), apps.end(), app_ids_.begin(),
@@ -2016,8 +2098,8 @@ private:
         const auto &choice = draft == app_drafts_.end() ? current.id : draft->second;
         current_app_->set_color(current_theme().text_primary());
         current_app_->set_font(current_theme().default_font());
-        current_app_->set_text(current.id.empty() ? "No compatible application installed" :
-                               "Current: " + current.name + " (" + current.id + ")");
+        current_app_->set_text(current.id.empty() ? tr("No compatible application installed") :
+                               tr("Current: ") + current.name + " (" + current.id + ")");
         std::vector<ListEntry> entries;
         app_ids_.clear();
         int selected = -1;
@@ -2028,7 +2110,7 @@ private:
         }
         app_list_->set_entries(std::move(entries));
         app_list_->set_selected(selected);
-        if (draft != app_drafts_.end() && choice.empty()) current_app_->set_text("Pending: system default");
+        if (draft != app_drafts_.end() && choice.empty()) current_app_->set_text(tr("Pending: system default"));
     }
 
     void build_region_tab() {
@@ -2036,13 +2118,11 @@ private:
         auto page = std::make_shared<TabPage>("RegionPage");
         auto card = std::make_shared<SectionCard>("Language, time and keyboard",
             "Keyboard and clock change now. Sign in again for existing shells and apps.");
-        language_->set_options({"C", "English", "Polski"});
         language_->on_selected.connect([this](int i) {
             session_setting(&pending_region_, "LANG", i == 2 ? "pl_PL.UTF-8" : i == 1 ? "en_US.UTF-8" : "C.UTF-8");
             region_changed();
         });
         card->add_row("Language (UTF-8)", "C, en_US or pl_PL", language_);
-        timezone_->set_options({"System", "UTC", "Warsaw"});
         timezone_->on_selected.connect([this](int i) {
             session_setting(&pending_region_, "TZ", i == 2 ? "Europe/Warsaw" : i == 1 ? "UTC" : ":/etc/localtime");
             region_changed();
@@ -2064,15 +2144,15 @@ private:
     }
 
     static std::string power_label(int minutes) {
-        return minutes ? std::to_string(minutes) + " min" : "Never";
+        return minutes ? std::to_string(minutes) + " min" : tr("Never");
     }
 
     static std::string delay_label(session_input_t input) {
-        return std::to_string(input.delay_ms) + " ms before first repeat";
+        return std::to_string(input.delay_ms) + tr(" ms before first repeat");
     }
 
     static std::string rate_label(session_input_t input) {
-        return std::to_string(input.rate_hz) + " repeats per second";
+        return std::to_string(input.rate_hz) + tr(" repeats per second");
     }
 
     bool display_input_changed() const {
@@ -2180,7 +2260,7 @@ private:
             terminal_.load(TerminalProfile{});
             preview_terminal();
             mark_dirty(false);
-            set_status("Terminal defaults loaded. Click Apply to save.");
+            set_status(tr("Terminal defaults loaded. Click Apply to save."));
             return;
         }
         if (active_tab_ == apps_tab_) {
@@ -2194,7 +2274,7 @@ private:
             pending_region_.input = session_input_defaults();
             pending_region_.dpms_minutes = SESSION_DPMS_DEFAULT;
             sync_display_input();
-            set_status("Screen power and input defaults loaded. Click Apply to save.");
+            set_status(tr("Screen power and input defaults loaded. Click Apply to save."));
             update();
             return;
         }
@@ -2202,7 +2282,7 @@ private:
             reset_region(session_settings(0));
             sync_region();
             region_changed();
-            set_status("System defaults loaded. Click Apply to save.");
+            set_status(tr("System defaults loaded. Click Apply to save."));
             return;
         }
         pending_app_ = Appearance{};
@@ -2226,7 +2306,7 @@ private:
         sync_appearance();
         wallpaper_edited_ = true;
         mark_dirty();
-        set_status("Defaults loaded. Click Apply to save.");
+        set_status(tr("Defaults loaded. Click Apply to save."));
     }
 
     void revert_changes() {
@@ -2235,7 +2315,7 @@ private:
             startup_drafts_.clear();
             refresh_startup(true);
             mark_dirty(false);
-            set_status("Startup apps reloaded.");
+            set_status(tr("Startup apps reloaded."));
             return;
         }
         if (active_tab_ == apps_tab_) {
@@ -2247,7 +2327,7 @@ private:
         }
         if (active_tab_ == terminal_tab_) {
             reload_terminal();
-            set_status("Terminal settings reloaded.");
+            set_status(tr("Terminal settings reloaded."));
             return;
         }
         if (active_tab_ == region_tab_) {
@@ -2269,7 +2349,7 @@ private:
             sync_appearance();
         }
         update(header_rect_);
-        set_status("Changes reverted.");
+        set_status(tr("Changes reverted."));
     }
 
     using ConfigState = std::array<ConfigBase, FileCount>;
@@ -2316,7 +2396,7 @@ private:
             if (!loaded[file].readable) failed = config_paths[file];
         }
         if (!failed.empty()) {
-            set_status("Cannot load " + failed + ". Retry Revert.", true);
+            set_status(tr("Cannot load ") + failed + tr(". Retry Revert."), true);
             if (sys_dirty_ || login_dirty_) return false;
         }
         config_base_ = std::move(loaded);
@@ -2384,8 +2464,8 @@ private:
                 int error = XdgRegistry::update_autostart(entry, choice->second, undo);
                 if (undo) undo_.push_back(std::move(undo));
                 if (error) {
-                    save_error_ = error == EAGAIN ? "Startup changed. Reload Startup Apps: " + entry.app.id
-                                                 : "Startup " + entry.app.id + ": " + strerror(error);
+                    save_error_ = error == EAGAIN ? tr("Startup changed. Reload Startup Apps: ") + entry.app.id
+                                                 : tr("Startup ") + entry.app.id + ": " + tr(strerror(error));
                     return false;
                 }
             }
@@ -2399,16 +2479,16 @@ private:
             if (result.status == UpdateStatus::Conflict) {
                 app_conflict_ = result.mime;
                 conflict_version_ = std::move(result.current);
-                save_error_ = app_conflict_ + " changed elsewhere.";
+                save_error_ = app_conflict_ + tr(" changed elsewhere.");
                 return false;
             }
             if (result.status == UpdateStatus::Failed) {
-                save_error_ = (result.mime.empty() ? "Default apps" : result.mime) + ": " + strerror(result.error);
+                save_error_ = (result.mime.empty() ? tr("Default apps") : result.mime) + ": " + tr(strerror(result.error));
                 return false;
             }
             if (result.status == UpdateStatus::Unchanged) return true;
             bool synced = result.status == UpdateStatus::Published;
-            if (!synced) save_error_ = "Default apps sync failed.";
+            if (!synced) save_error_ = tr("Default apps sync failed.");
             undo_.push_back([published = std::move(result)] {
                 auto undo = XdgRegistry::rollback_defaults(published);
                 return undo.status == UpdateStatus::Published || undo.status == UpdateStatus::Unchanged;
@@ -2424,7 +2504,7 @@ private:
                 auto &[key, value] = *it;
                 if (value == base.displayed(key)) { it = fields.erase(it); continue; }
                 if (value.find_first_of("\r\n") != std::string::npos || !valid_config_field(key, trim(value))) {
-                    error = std::string("Invalid ") + field_names[key] + ".";
+                    error = tr("Invalid ") + tr(field_names[key]) + ".";
                     return false;
                 }
                 value = trim(value);
@@ -2434,13 +2514,13 @@ private:
             FileSnapshot current;
             if (!base.readable || !current.capture(config_paths[file])) {
                 if (fields.empty()) return true;
-                error = std::string("Cannot verify ") + config_paths[file] + ". Reload with Revert.";
+                error = tr("Cannot verify ") + config_paths[file] + tr(". Reload with Revert.");
                 return false;
             }
             ConfigDocument disk(file, current.data, current.base);
             if (!disk.readable) {
                 if (fields.empty()) return true;
-                error = "Invalid content in " + current.path;
+                error = tr("Invalid content in ") + current.path;
                 return false;
             }
             bool unchanged = session_same_object(&base.version, &disk.version) && base.version.changes == disk.version.changes;
@@ -2452,7 +2532,7 @@ private:
                     auto choice = choices.find(key);
                     if (choice == choices.end() || choice->second.external != external || choice->second.local != local) {
                         config_conflict_ = ConfigConflict{key, local, external};
-                        error = std::string(field_names[key]) + " changed elsewhere.";
+                        error = tr(field_names[key]) + tr(" changed elsewhere.");
                         return false;
                     }
                     if (!choice->second.keep) continue;
@@ -2462,7 +2542,7 @@ private:
             config_pending_[file] = disk;
             if (edits.empty()) return true;
             auto content = disk.render(file, current.data, edits);
-            if (content.size() > 4 * 1024 * 1024) { error = current.path + " is too large."; return false; }
+            if (content.size() > 4 * 1024 * 1024) { error = current.path + tr(" is too large."); return false; }
             config_pending_[file] = ConfigDocument(file, content, {});
             config_changes_.push_back({file, std::move(current), std::move(content)});
             return true;
@@ -2473,11 +2553,11 @@ private:
             config_changes_.clear();
             config_pending_ = draft.config_base_;
             if (!draft.sys_dirty_ && !draft.login_dirty_) return true;
-            if (geteuid() != 0) { error = "Root privileges required to update /etc system files."; return false; }
+            if (geteuid() != 0) { error = tr("Root privileges required to update /etc system files."); return false; }
             if (!preview) {
                 system_lock_.fd = open("/etc", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
                 if (system_lock_.fd < 0 || flock(system_lock_.fd, LOCK_EX | LOCK_NB)) {
-                    error = "Cannot lock /etc. Retry Apply.";
+                    error = tr("Cannot lock /etc. Retry Apply.");
                     return false;
                 }
             }
@@ -2493,13 +2573,13 @@ private:
                 auto &file = change.before;
                 if (!replace_text(file.path, change.content, file.base.filesystem ? file.original.st_mode & 0777 : 0644,
                                   file.base, file.published)) {
-                    error = "Cannot publish " + file.path + ". Retry Apply.";
+                    error = tr("Cannot publish ") + file.path + tr(". Retry Apply.");
                     return false;
                 }
                 config_pending_[change.file].version = file.published;
                 // The rename already took effect even if the directory sync fails.
                 undo_.push_back([&file] { return file.restore(); });
-                if (fsync(system_lock_.fd)) { error = "Cannot sync " + file.path; return false; }
+                if (fsync(system_lock_.fd)) { error = tr("Cannot sync ") + file.path; return false; }
             }
             return true;
         }
@@ -2512,21 +2592,22 @@ private:
             const char *home = getenv("HOME");
             session_lock_.fd = session_lock_profile(home, LOCK_EX);
             if (session_lock_.fd < 0) {
-                save_error_ = std::string("Profile lock: ") + strerror(errno);
+                save_error_ = tr("Profile lock: ") + tr(strerror(errno));
                 return false;
             }
 
             auto profile = session_settings(0);
             if (session_begin_profile(home, session_lock_.fd, &session_update_, &profile)) {
-                save_error_ = std::string("Cannot read profile: ") + strerror(errno);
+                save_error_ = tr("Cannot read profile: ") + tr(strerror(errno));
                 session_lock_.release();
                 return false;
             }
+            if (!session_update_.base.filesystem) profile = session_settings(1);
             session_conflicts_ = session_merge_profile(&draft.saved_region_, &draft.pending_region_, &profile,
                                                        &session_choices_, &merged_region_);
             if (session_conflicts_) {
                 session_lock_.release();
-                save_error_ = "Session profile changed elsewhere. Draft not applied.";
+                save_error_ = tr("Session profile changed elsewhere. Draft not applied.");
                 return false;
             }
             return true;
@@ -2541,11 +2622,11 @@ private:
                 bool restored = !session_rollback_profile(&u);
                 if (!restored) {
                     int error = errno;
-                    save_error_ += std::string(" Profile rollback: ") + strerror(error) + ".";
+                    save_error_ += tr(" Profile rollback: ") + tr(strerror(error)) + ".";
                 }
                 if (!session_matches(&u, &u.base)) {
                     // A newer profile (or our own publication if undo failed) wins.
-                    auto current = session_settings(0);
+                    auto current = old_region_;
                     if (!session_read_profile(u.home, &current) || errno == ENOENT) {
                         external_region = current;
                     } else restored = false;
@@ -2554,8 +2635,8 @@ private:
             });
             if (session_commit_profile(&session_update_, &profile)) {
                 int error = errno;
-                save_error_ = std::string(session_update_.published.filesystem ? "Profile sync: " : "Profile save: ") +
-                              strerror(error);
+                save_error_ = std::string(session_update_.published.filesystem ? tr("Profile sync: ") : tr("Profile save: ")) +
+                              tr(strerror(error));
                 return false;
             }
             return true;
@@ -2584,14 +2665,14 @@ private:
                 return restored;
             });
             if (result == ProfileSave::PublishedUnsynced)
-                save_error_ = terminal ? "Cannot sync terminal settings." : "Cannot sync appearance settings.";
+                save_error_ = terminal ? tr("Cannot sync terminal settings.") : tr("Cannot sync appearance settings.");
             return result == ProfileSave::Saved;
         }
 
         bool verify() {
             for (const auto &change : config_changes_) {
                 if (!change.before.matches(change.before.published)) {
-                    save_error_ = change.before.path + " changed during save.";
+                    save_error_ = change.before.path + tr(" changed during save.");
                     return false;
                 }
             }
@@ -2599,12 +2680,12 @@ private:
                 FileSnapshot file;
                 file.path = path;
                 if (!file.matches(version)) {
-                    save_error_ = path + " changed during save.";
+                    save_error_ = path + tr(" changed during save.");
                     return false;
                 }
             }
             if (draft.session && !session_matches(&session_update_, &session_update_.published)) {
-                save_error_ = "Session profile changed during save.";
+                save_error_ = tr("Session profile changed during save.");
                 return false;
             }
             return true;
@@ -2612,19 +2693,19 @@ private:
 
         bool prepare() {
             if (draft.wallpaper && !draft.wallpaper->matches()) {
-                save_error_ = "Wallpaper changed. Select it again.";
+                save_error_ = tr("Wallpaper changed. Select it again.");
                 return false;
             }
             if (draft.appearance) {
                 ProfileRead state;
                 auto disk = ThemeManager::snapshot_appearance(state);
                 if (state == ProfileRead::Conflict || state == ProfileRead::Unreadable) {
-                    save_error_ = "Cannot read appearance.conf.";
+                    save_error_ = tr("Cannot read appearance.conf.");
                     return false;
                 }
                 Appearance preview;
                 if (!appearance_merge_.merge(draft.saved_app_, draft.appearance_draft, disk, preview)) {
-                    save_error_ = "Appearance changed elsewhere.";
+                    save_error_ = tr("Appearance changed elsewhere.");
                     return false;
                 }
             }
@@ -2721,40 +2802,40 @@ private:
             config_choices_[conflict.key] = conflict;
             continue_apply(close_after);
         };
-        mode_dialog_->present(std::string("Conflict: ") + field_names[conflict.key],
-            "Local: " + (conflict.local.empty() ? "(remove)" : conflict.local) +
-            "\nExternal: " + conflict.external.value_or("(missing)"),
-            "Keep mine", [decide]() mutable { decide(true); }, "Use external", [decide]() mutable { decide(false); });
+        mode_dialog_->present(tr("Conflict: ") + tr(field_names[conflict.key]),
+            tr("Local: ") + (conflict.local.empty() ? tr("(remove)") : conflict.local) +
+            tr("\nExternal: ") + conflict.external.value_or(tr("(missing)")),
+            tr("Keep mine"), [decide]() mutable { decide(true); }, tr("Use external"), [decide]() mutable { decide(false); });
     }
     void resolve_session(bool close_after) {
         unsigned field = session_conflicts_ & -session_conflicts_;
         const auto &local = pending_region_, &external = session_choices_.reviewed;
         auto ask = [this, field, close_after](std::string name, std::string mine, std::string theirs) {
-            mode_dialog_->present("Conflict: " + name,
-                "Local: " + mine + "\nExternal: " + theirs,
-                "Keep mine", [this, field, close_after] {
+            mode_dialog_->present(tr("Conflict: ") + name,
+                tr("Local: ") + mine + tr("\nExternal: ") + theirs,
+                tr("Keep mine"), [this, field, close_after] {
                     session_choices_.local |= field;
                     continue_apply(close_after);
-                }, "Use external", [this, field, close_after] {
+                }, tr("Use external"), [this, field, close_after] {
                     session_choices_.external |= field;
                     continue_apply(close_after);
                 });
         };
         switch (field) {
-            case SESSION_LANG: return ask("Language", local.lang + sizeof("LANG=") - 1,
+            case SESSION_LANG: return ask(tr("Language"), local.lang + sizeof("LANG=") - 1,
                                           external.lang + sizeof("LANG=") - 1);
-            case SESSION_ZONE: return ask("Time zone", local.zone + sizeof("TZ=") - 1,
+            case SESSION_ZONE: return ask(tr("Time zone"), local.zone + sizeof("TZ=") - 1,
                                           external.zone + sizeof("TZ=") - 1);
-            case SESSION_LAYOUT: return ask("Keyboard layout", session_layout(&local), session_layout(&external));
-            case SESSION_REPEAT: return ask("Key repeat", local.input.repeat ? "On" : "Off",
-                                            external.input.repeat ? "On" : "Off");
-            case SESSION_DELAY: return ask("Repeat delay", delay_label(local.input), delay_label(external.input));
-            case SESSION_RATE: return ask("Repeat rate", rate_label(local.input), rate_label(external.input));
-            case SESSION_ACCEL: return ask("Pointer speed", std::to_string(local.input.acceleration) + "x",
+            case SESSION_LAYOUT: return ask(tr("Keyboard layout"), session_layout(&local), session_layout(&external));
+            case SESSION_REPEAT: return ask(tr("Key repeat"), local.input.repeat ? tr("On") : tr("Off"),
+                                            external.input.repeat ? tr("On") : tr("Off"));
+            case SESSION_DELAY: return ask(tr("Repeat delay"), delay_label(local.input), delay_label(external.input));
+            case SESSION_RATE: return ask(tr("Repeat rate"), rate_label(local.input), rate_label(external.input));
+            case SESSION_ACCEL: return ask(tr("Pointer speed"), std::to_string(local.input.acceleration) + "x",
                                            std::to_string(external.input.acceleration) + "x");
-            case SESSION_THRESHOLD: return ask("Pointer threshold", std::to_string(local.input.threshold) + " px",
+            case SESSION_THRESHOLD: return ask(tr("Pointer threshold"), std::to_string(local.input.threshold) + " px",
                                                std::to_string(external.input.threshold) + " px");
-            case SESSION_DPMS: return ask("Screen power", power_label(local.dpms_minutes),
+            case SESSION_DPMS: return ask(tr("Screen power"), power_label(local.dpms_minutes),
                                           power_label(external.dpms_minutes));
         }
     }
@@ -2766,15 +2847,18 @@ private:
 
     void resolve_terminal(bool close_after) {
         terminal_merge_.resolve(*mode_dialog_, [this, close_after] { continue_apply(close_after); });
+        for (const auto &child : mode_dialog_->children()) {
+            if (auto action = std::dynamic_pointer_cast<Button>(child)) action->set_text(tr(action->text()));
+        }
     }
 
     void resolve_appearance(bool close_after) {
         const auto &c = appearance_merge_.conflict;
-        mode_dialog_->present("Conflict: " + c.field, "Local: " + c.local + "\nExternal: " + c.external,
-            "Keep mine", [this, close_after] {
+        mode_dialog_->present(tr("Conflict: ") + tr(c.field), tr("Local: ") + tr(c.local) + tr("\nExternal: ") + tr(c.external),
+            tr("Keep mine"), [this, close_after] {
                 appearance_merge_.resolve(true);
                 continue_apply(close_after);
-            }, "Use external", [this, close_after] {
+            }, tr("Use external"), [this, close_after] {
                 appearance_merge_.resolve(false);
                 continue_apply(close_after);
             });
@@ -2807,12 +2891,12 @@ private:
             auto &backend = X11Backend::instance();
             auto layout = backend.keyboard_layout();
             if (layout.empty() || !backend.input_controls(old_controls_)) {
-                save_error_ = "Cannot read current input settings.";
+                save_error_ = tr("Cannot read current input settings.");
             } else {
                 old_layout_ = layout;
                 const auto &region = tx.merged_region_;
                 if (!activate_session(region, session_layout(&region), profile_controls(region.input)))
-                    save_error_ = "Cannot activate session settings.";
+                    save_error_ = tr("Cannot activate session settings.");
             }
         }
         if (!save_error_.empty() || (trial && !trial_current())) {
@@ -2840,12 +2924,12 @@ private:
             (phase == Phase::Undoing || phase == Phase::Done ||
              (phase == Phase::Writing && std::chrono::steady_clock::now() >= preview_deadline_))) {
             cancel_preview();
-            set_status("Restoring settings…");
+            set_status(tr("Restoring settings…"));
         }
         if (phase == Phase::Preview && !tx.cancelled && !pending_mode_) {
             if (mode_key_ == tx.draft.mode) start_preview(true);
             if (!pending_mode_) {
-                save_error_ = "Selected display mode unavailable.";
+                save_error_ = tr("Selected display mode unavailable.");
                 tx.resume(Phase::Undoing);
             }
         } else if (phase == Phase::Published && !tx.cancelled && (!pending_mode_ || decision_ == Decision::Pending)) {
@@ -2855,11 +2939,12 @@ private:
             auto finished = std::move(transaction_);
             mode_wait_->set_visible(false);
             window_.set_focus_scope(nullptr);
+            if (tx.committed && tx.draft.session) apply_language(tx.merged_region_);
             if (tx.committed && !stale) finish_save(tx);
             else if (tx.committed) {
                 saving_ = close_after_save_ = false;
                 if (tx.draft.session) X11Backend::instance().notify_session_settings();
-                set_status("Previous settings saved. New edits are still pending.");
+                set_status(tr("Previous settings saved. New edits are still pending."));
             } else report_failure(tx, stale);
         }
     }
@@ -2867,23 +2952,29 @@ private:
     void report_failure(Transaction &tx, bool stale) {
         const bool mode_saved = !tx.draft.mode.empty() && decision_ == Decision::Keep && mode_key_.empty();
         bool restored = tx.restored && !mode_saved;
-        if (mode_saved) save_error_ = "Display already saved.";
+        if (mode_saved) save_error_ = tr("Display already saved.");
         if (tx.external_region) {
             const auto &r = *tx.external_region;
+            apply_language(r);
             restored = activate_session(r, session_layout(&r), profile_controls(r.input)) && restored;
             X11Backend::instance().notify_session_settings();
         } else if (!old_layout_.empty()) {
             restored = activate_session(tx.old_region_, old_layout_, old_controls_) && restored;
         }
+        if (tx.terminal_merge_.conflicted() || !tx.appearance_merge_.conflict.field.empty()) {
+            auto separator = tx.save_error_.find(": ");
+            if (separator != std::string::npos && polish_ui)
+                tx.save_error_ = tr("Conflict: ") + tr(tx.save_error_.substr(separator + 2));
+        }
         if (!tx.save_error_.empty()) {
             if (!save_error_.empty()) save_error_ += " ";
-            save_error_ += tx.save_error_;
+            save_error_ += tr(tx.save_error_);
         }
-        if (save_error_.empty()) save_error_ = "Could not save settings.";
+        if (save_error_.empty()) save_error_ = tr("Could not save settings.");
         bool close_after = close_after_save_;
         saving_ = close_after_save_ = false;
         if (stale) {
-            set_status(restored ? "Draft changed. Apply again." : "Rollback incomplete. " + save_error_, true);
+            set_status(restored ? tr("Draft changed. Apply again.") : tr("Rollback incomplete. ") + save_error_, true);
             return;
         }
         session_conflicts_ = tx.session_conflicts_;
@@ -2891,26 +2982,26 @@ private:
         config_conflict_ = std::move(tx.config_conflict_);
         terminal_merge_ = std::move(tx.terminal_merge_);
         appearance_merge_ = std::move(tx.appearance_merge_);
-        set_status(restored ? save_error_ : "Rollback incomplete. " + save_error_, true);
+        set_status(restored ? save_error_ : tr("Rollback incomplete. ") + save_error_, true);
         if (!restored) {
-            mode_dialog_->present("Rollback incomplete", save_error_ + "\nCheck current settings before retrying.",
-                                  "Review", [this] { update(); });
+            mode_dialog_->present(tr("Rollback incomplete"), save_error_ + tr("\nCheck current settings before retrying."),
+                                  tr("Review"), [this] { update(); });
         } else if (session_conflicts_) resolve_session(close_after);
         else if (config_conflict_) resolve_config(close_after);
         else if (terminal_merge_.conflicted()) resolve_terminal(close_after);
         else if (!appearance_merge_.conflict.field.empty()) resolve_appearance(close_after);
         else if (!tx.app_conflict_.empty()) {
             auto mime = tx.app_conflict_;
-            mode_dialog_->present("Default changed: " + mime,
-                "Keep your draft to overwrite on the next Apply,\nor use the external choice for this type only.",
-                "Keep mine", [this, mime, version = tx.conflict_version_] {
+            mode_dialog_->present(tr("Default changed: ") + mime,
+                tr("Keep your draft to overwrite on the next Apply,\nor use the external choice for this type only."),
+                tr("Keep mine"), [this, mime, version = tx.conflict_version_] {
                     app_base_[mime] = version;
-                    set_status("Draft kept. Apply to overwrite " + mime + ".");
-                }, "Use external", [this, mime] {
+                    set_status(tr("Draft kept. Apply to overwrite ") + mime + ".");
+                }, tr("Use external"), [this, mime] {
                     app_drafts_.erase(mime);
                     if (active_tab_ == apps_tab_) refresh_apps();
                     mark_dirty(false);
-                    set_status("Using external choice for " + mime + ".");
+                    set_status(tr("Using external choice for ") + mime + ".");
                 });
         }
         update();
@@ -2943,7 +3034,7 @@ private:
         if (tx.draft.startup_visible) refresh_startup(true, &tx.startup);
         if (tx.apps) show_apps(std::move(*tx.apps));
         saving_ = false;
-        set_status(regional ? "Saved. Sign in again for open apps." : "Settings applied.");
+        set_status(regional ? tr("Saved. Sign in again for open apps.") : tr("Settings applied."));
         update();
         if (close_after_save_) {
             close_after_save_ = false;
@@ -2966,14 +3057,14 @@ private:
         if (!mode_key_.empty()) {
             int i = mode_list_->selected();
             if (i < 0 || size_t(i) >= modes_.size() || modes_[i].key != mode_key_) {
-                set_status("Selected display mode unavailable. Select another or revert.", true);
+                set_status(tr("Selected display mode unavailable. Select another or revert."), true);
                 return;
             }
             selected_mode_ = modes_[i];
         }
         if (wallpaper_edited_ && !wall_preview_->valid()) {
-            set_status(wall_preview_->validating() ? "Checking wallpaper. Please try again shortly."
-                                                   : "Wallpaper invalid or changed. Select a readable PNG or JPEG.", true);
+            set_status(wall_preview_->validating() ? tr("Checking wallpaper. Please try again shortly.")
+                                                   : tr("Wallpaper invalid or changed. Select a readable PNG or JPEG."), true);
             return;
         }
         Transaction::Draft draft{++generation_, mode_key_, config_base_, {}, config_choices_,
@@ -2995,7 +3086,7 @@ private:
         transaction_->appearance_merge_ = appearance_merge_;
         if (!transaction_->start()) {
             transaction_.reset();
-            set_status("Cannot start settings worker. Retry Apply.", true);
+            set_status(tr("Cannot start settings worker. Retry Apply."), true);
             return;
         }
         transaction_serial_ = 0;
@@ -3006,7 +3097,7 @@ private:
         mode_wait_->set_visible(true);
         window_.set_focused_widget(nullptr);
         window_.set_focus_scope(mode_wait_.get());
-        set_status("Saving settings…");
+        set_status(tr("Saving settings…"));
         save_timer_ = Application::instance()->set_interval(30, [this, generation = generation_] {
             advance_save(generation);
         });
@@ -3063,7 +3154,16 @@ private:
     std::vector<DisplayMode> modes_;
     DisplayMode selected_mode_, requested_;
     std::shared_ptr<ListBox> mode_list_{std::make_shared<ListBox>()};
-    std::shared_ptr<Button> mode_apply_{std::make_shared<Button>("Apply mode")};
+    std::vector<std::pair<std::shared_ptr<SegmentedControl>, std::shared_ptr<SegmentedControl>>> terminal_choices_;
+    std::vector<std::pair<std::shared_ptr<Button>, std::string>> buttons_;
+
+    std::shared_ptr<Button> button(const char *key) {
+        auto control = std::make_shared<Button>(key);
+        buttons_.emplace_back(control, key);
+        return control;
+    }
+
+    std::shared_ptr<Button> mode_apply_{button("Apply mode")};
     std::shared_ptr<DialogPanel> mode_dialog_{std::make_shared<DialogPanel>()};
     std::shared_ptr<Widget> mode_wait_{std::make_shared<Widget>("DisplayWait")};
     unsigned serial_{};
@@ -3091,9 +3191,9 @@ private:
     std::vector<std::shared_ptr<TabPage>> pages_;
     std::shared_ptr<ScrollView> scroll_{std::make_shared<ScrollView>()};
 
-    std::shared_ptr<Button> defaults_btn_{std::make_shared<Button>("Defaults")};
-    std::shared_ptr<Button> revert_btn_{std::make_shared<Button>("Revert")};
-    std::shared_ptr<Button> apply_btn_{std::make_shared<Button>("Apply")};
+    std::shared_ptr<Button> defaults_btn_{button("Defaults")};
+    std::shared_ptr<Button> revert_btn_{button("Revert")};
+    std::shared_ptr<Button> apply_btn_{button("Apply")};
 
     // Appearance controls
     std::vector<ThemeInfo> themes_list_;
@@ -3104,7 +3204,7 @@ private:
     std::shared_ptr<WallpaperPreviewWidget> wall_preview_;
     bool wallpaper_edited_{};
     std::shared_ptr<SegmentedControl> wall_preset_seg_{std::make_shared<SegmentedControl>()};
-    std::shared_ptr<Button> browse_wall_btn_{std::make_shared<Button>("Browse…")};
+    std::shared_ptr<Button> browse_wall_btn_{button("Browse…")};
     std::shared_ptr<FilePicker> picker_;
 
     // Taskbar & Windows controls
@@ -3116,10 +3216,10 @@ private:
     std::shared_ptr<TextBox> pin_search_{std::make_shared<TextBox>()};
     std::shared_ptr<ListBox> pinned_list_{std::make_shared<ListBox>()};
     std::shared_ptr<ListBox> available_list_{std::make_shared<ListBox>()};
-    std::shared_ptr<Button> pin_btn_{std::make_shared<Button>("Pin to taskbar")};
-    std::shared_ptr<Button> unpin_btn_{std::make_shared<Button>("Unpin")};
-    std::shared_ptr<Button> up_btn_{std::make_shared<Button>("Move up")};
-    std::shared_ptr<Button> down_btn_{std::make_shared<Button>("Move down")};
+    std::shared_ptr<Button> pin_btn_{button("Pin to taskbar")};
+    std::shared_ptr<Button> unpin_btn_{button("Unpin")};
+    std::shared_ptr<Button> up_btn_{button("Move up")};
+    std::shared_ptr<Button> down_btn_{button("Move down")};
     std::shared_ptr<SegmentedControl> radius_seg_{std::make_shared<SegmentedControl>()};
     std::shared_ptr<SegmentedControl> border_seg_{std::make_shared<SegmentedControl>()};
 
