@@ -255,6 +255,14 @@ typedef struct __attribute__((packed)) {
 } virtio_gpu_get_capset_t;
 
 /* Public API */
+typedef struct {
+    uint64_t version, epoch; /* epoch changes only on routing changes or reset */
+    uint32_t scanout_id, width, height; /* zero dimensions: no usable preference */
+    bool connected;
+} virtio_gpu_output_t;
+
+bool virtio_gpu_get_output(virtio_gpu_output_t *out);
+void virtio_gpu_probe_output(void); /* sleepable */
 bool virtio_gpu_init(pci_device_t *pci_dev);
 bool virtio_gpu_is_active(void);
 bool virtio_gpu_has_cursor(void);
@@ -262,8 +270,9 @@ int virtio_gpu_cursor(bool update, const uint32_t *pixels, uint32_t hot_x, uint3
                       bool move, int32_t x, int32_t y);
 void virtio_gpu_cursor_release(void);
 bool virtio_gpu_has_virgl(void);
-int virtio_gpu_present(const uint32_t *src, size_t pitch, virtio_gpu_rect_t view,
-                       uint32_t ctx_id, uint32_t host_resource, uint64_t expected_generation, uint64_t *generation);
+int virtio_gpu_present(const uint32_t *src, size_t pitch, size_t bo_bytes, virtio_gpu_rect_t view,
+                       uint32_t ctx_id, uint32_t host_resource, const virtio_gpu_output_t *output,
+                       uint64_t expected_generation, uint64_t *generation);
 /* Pitch in pixels; damage is relative to the active viewport. */
 int virtio_gpu_present_damage(const uint32_t *src, size_t pitch, size_t bo_bytes,
                               virtio_gpu_rect_t view, virtio_gpu_rect_t damage,

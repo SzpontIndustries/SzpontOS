@@ -32,7 +32,7 @@ static void virtio_gpu_lock(void) {
 }
 
 static void virtio_gpu_unlock(void);
-static void check_display_locked(void);
+static void check_display_locked(bool probe);
 
 static pci_device_t *g_vgpu_pci = NULL;
 static virtio_pci_t g_transport;
@@ -127,6 +127,7 @@ static uintptr_t g_indirect_phys;
 static uint32_t g_scanout_id = 1;
 /* Output index and host resource IDs are separate namespaces. */
 static uint32_t g_output;
+static virtio_gpu_output_t g_display;
 static bool g_disconnected;
 static bool g_disabled;
 static uint32_t g_screen_width = 1280;
@@ -396,13 +397,14 @@ static bool virtio_gpu_present_pending(void) {
 }
 
 static void virtio_gpu_present_worker(void) {
+    uint64_t notified = 0;
     for (;;) {
         wait_node_t waiter;
         wait_queue_prepare(&g_present_wq, &waiter, NULL);
         if (!virtio_gpu_is_active()) {
             wait_queue_cancel(&g_present_wq, &waiter);
             /* Never take KMS ownership under the control queue lock. */
-            drm_backend_lost();
+            drm_backend_changed();
             thread_exit(0);
             return;
         }
@@ -413,9 +415,14 @@ static void virtio_gpu_present_worker(void) {
             wait_queue_commit_timeout(&g_present_wq, &waiter, 250, true);
         else wait_queue_cancel(&g_present_wq, &waiter);
         virtio_gpu_lock();
-        if (virtio_gpu_is_active()) check_display_locked();
+        if (virtio_gpu_is_active()) check_display_locked(false);
         if (!g_disabled) virtio_gpu_present_pending();
         virtio_gpu_unlock();
+        virtio_gpu_output_t output;
+        if (virtio_gpu_get_output(&output) && output.version != notified) {
+            notified = output.version;
+            drm_backend_changed();
+        }
     }
 }
 
@@ -457,9 +464,9 @@ bool virtio_gpu_blit_generation(const uint32_t *src, size_t pitch_pixels, size_t
 
     /* Early boot or no scheduler worker: console callbacks cannot sleep. */
     if (__atomic_test_and_set(&g_queue_owned, __ATOMIC_ACQUIRE)) return false;
-    bool ok = !g_disabled && !g_disconnected &&
+    bool ok = !g_disabled &&
               scanout_blit_generation(&g_scanout, src, pitch_pixels, dst_x, dst_y, w, h, generation) &&
-              virtio_gpu_present_pending();
+              (g_disconnected || virtio_gpu_present_pending());
     virtio_gpu_unlock();
     return ok;
 }
@@ -700,12 +707,13 @@ out:
 
 /* The host advertises preferred sizes. Only KMS can change the stride of
  * a live framebuffer; a display event replays the committed mode instead. */
-static bool query_output(virtio_gpu_rect_t *preferred) {
+static bool query_output(virtio_gpu_output_t *next) {
     uint32_t count = VIRTIO_GPU_MAX_SCANOUTS;
     if (g_transport.device_length >= 12 &&
         virtio_pci_read_device(&g_transport, 8, &count, sizeof(count))) return false;
     count = MIN(count, VIRTIO_GPU_MAX_SCANOUTS);
-    if (!count) return false;
+    *next = (virtio_gpu_output_t){ .scanout_id = UINT32_MAX };
+    if (!count) return true;
     virtio_gpu_ctrl_hdr_t cmd = { .type = VIRTIO_GPU_CMD_GET_DISPLAY_INFO };
     virtio_gpu_resp_display_info_t info;
     if (!virtio_gpu_send_command(&cmd, sizeof(cmd), NULL, 0, &info, sizeof(info)) ||
@@ -714,10 +722,43 @@ static bool query_output(virtio_gpu_rect_t *preferred) {
     if (output >= count || !info.pmodes[output].enabled) {
         for (output = 0; output < count && !info.pmodes[output].enabled; ++output) {}
     }
-    __atomic_store_n(&g_disconnected, output == count, __ATOMIC_RELEASE);
-    if (!g_disconnected) g_output = output;
-    if (preferred) *preferred = g_disconnected ? (virtio_gpu_rect_t){0} : info.pmodes[output].r;
+    if (output == count) return true;
+    next->connected = true;
+    next->scanout_id = output;
+    virtio_gpu_rect_t r = info.pmodes[output].r;
+    if (r.width >= 320 && r.width <= 3840 && r.height >= 200 && r.height <= 2160) {
+        next->width = r.width;
+        next->height = r.height;
+    }
     return true;
+}
+
+/* Queue ownership serializes writers. Readers only take the geometry lock
+ * and see the new route after the committed surface has been restored. */
+static void select_output(const virtio_gpu_output_t *next) {
+    if (next->connected) g_output = next->scanout_id;
+    __atomic_store_n(&g_disconnected, !next->connected, __ATOMIC_RELEASE);
+}
+
+static void publish_output(virtio_gpu_output_t next, bool reset) {
+    bool rerouted = reset || next.connected != g_display.connected || next.scanout_id != g_display.scanout_id;
+    if (!rerouted && next.width == g_display.width && next.height == g_display.height) return;
+    next.version = g_display.version + 1;
+    next.epoch = g_display.epoch + rerouted;
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_virtio_gpu_lock, &flags);
+    g_display = next;
+    spinlock_release_irqrestore(&g_virtio_gpu_lock, flags);
+}
+
+bool virtio_gpu_get_output(virtio_gpu_output_t *out) {
+    if (!out) return false;
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_virtio_gpu_lock, &flags);
+    bool active = virtio_gpu_is_active();
+    *out = active ? g_display : (virtio_gpu_output_t){0};
+    spinlock_release_irqrestore(&g_virtio_gpu_lock, flags);
+    return active;
 }
 
 /* Queue ownership fixes the generation. A reset or reconnect loses host
@@ -737,7 +778,7 @@ static bool replay_surface_locked(void) {
     return ok;
 }
 
-static void check_display_locked(void) {
+static void check_display_locked(bool probe) {
     uint8_t status = mmio_read8(&g_transport.common->device_status);
     if (!(status & VIRTIO_STATUS_DRIVER_OK) ||
         (status & (VIRTIO_STATUS_FAILED | VIRTIO_STATUS_DEVICE_NEEDS_RESET))) {
@@ -749,14 +790,21 @@ static void check_display_locked(void) {
         virtio_pci_read_device(&g_transport, 0, &events, sizeof(events))) return;
     /* Clear DISPLAY before querying so a second change remains pending. */
     if (events & 1U) mmio_write32(g_transport.device + 4, 1U);
-    else if (!g_disconnected) return;
+    else if (!probe && !g_disconnected) return;
     uint32_t old = g_output;
-    cursor_hide();
-    if (!query_output(NULL)) {
+    virtio_gpu_output_t next;
+    if (!query_output(&next)) {
         virtio_gpu_fail_queue();
         return;
     }
-    if (g_disabled || g_disconnected) return;
+    if (!(events & 1U) && next.connected == g_display.connected && next.scanout_id == g_display.scanout_id &&
+        next.width == g_display.width && next.height == g_display.height) return;
+    cursor_hide();
+    select_output(&next);
+    if (g_disabled || g_disconnected) {
+        publish_output(next, false);
+        return;
+    }
     if (!replay_surface_locked()) {
         virtio_gpu_fail_queue();
         return;
@@ -766,6 +814,13 @@ static void check_display_locked(void) {
         surface_command(&off, sizeof(off), NULL);
     }
     cursor_replay();
+    if (!g_ctrl_failed) publish_output(next, false);
+}
+
+void virtio_gpu_probe_output(void) {
+    virtio_gpu_lock();
+    if (virtio_gpu_is_active()) check_display_locked(true);
+    virtio_gpu_unlock();
 }
 
 /* Called only after reset acknowledgement and after the failing transaction
@@ -780,9 +835,13 @@ static bool restart_2d_locked(void) {
         virtio_pci_setup_queue(&g_transport, 0, &g_ctrl_queue, &g_ctrl_notify_addr)) return false;
     /* A lost MSI-X notification may have caused the timeout. Use timed polling. */
     if (virtio_pci_start(&g_transport)) return false;
-    if (!query_output(NULL)) return false;
+    virtio_gpu_output_t next;
+    if (!query_output(&next)) return false;
+    select_output(&next);
     gpu_surface_t front = { .width = g_screen_width, .height = g_screen_height, .phys = g_fb_phys };
-    return map_surface(&front, g_scanout_id) && replay_surface_locked();
+    if (!map_surface(&front, g_scanout_id) || !replay_surface_locked()) return false;
+    publish_output(next, true);
+    return true;
 }
 
 static void virtio_gpu_unlock(void) {
@@ -855,7 +914,8 @@ void virtio_gpu_resume_console(void) {
     uint64_t generation;
     virtio_gpu_rect_t view = {0, 0, fb_get_width(), fb_get_height()};
     const uint32_t *pixels = fb_get_backbuffer_ptr();
-    if (pixels && virtio_gpu_present(pixels, fb_get_pitch() / 4, view, 0, 0, 0, &generation))
+    if (pixels && virtio_gpu_present(pixels, fb_get_pitch() / 4, fb_get_pitch() * view.height,
+                                     view, 0, 0, NULL, 0, &generation))
         klog_warn("VirtIO-GPU: retaining current surface for console");
     virtio_gpu_lock();
     if (g_disabled && virtio_gpu_is_active()) {
@@ -898,8 +958,8 @@ int virtio_gpu_present_damage(const uint32_t *src, size_t pitch, size_t bo_bytes
     int ret = -5;
     if (!virtio_gpu_has_virgl() || g_disabled || generation != scanout_generation(&g_scanout) ||
         view.width != g_screen_width || view.height != g_screen_height) goto out;
-    check_display_locked();
-    if (g_ctrl_failed || g_disconnected) goto out;
+    check_display_locked(false);
+    if (g_ctrl_failed) goto out;
     virtio_gpu_rect_t box = {view.x + damage.x, view.y + damage.y, damage.width, damage.height};
     if (!readback_locked(ctx_id, host_resource, pitch, box)) goto out;
 
@@ -907,15 +967,16 @@ int virtio_gpu_present_damage(const uint32_t *src, size_t pitch, size_t bo_bytes
      * than returning before the worker has confirmed transfer and flush. */
     if (scanout_blit_generation(&g_scanout, src + view.y * pitch + view.x, pitch,
                                 damage.x, damage.y, damage.width, damage.height, generation) &&
-        virtio_gpu_present_pending()) ret = 0;
+        (g_disconnected || virtio_gpu_present_pending())) ret = 0;
 out:
     virtio_gpu_unlock();
     return ret;
 }
 
-int virtio_gpu_present(const uint32_t *src, size_t pitch, virtio_gpu_rect_t view,
-                       uint32_t ctx_id, uint32_t host_resource, uint64_t expected_generation, uint64_t *generation) {
-    if (!generation || !valid_view(src, pitch, UINT64_MAX, view)) return -22;
+int virtio_gpu_present(const uint32_t *src, size_t pitch, size_t bo_bytes, virtio_gpu_rect_t view,
+                       uint32_t ctx_id, uint32_t host_resource, const virtio_gpu_output_t *output,
+                       uint64_t expected_generation, uint64_t *generation) {
+    if (!generation || !valid_view(src, pitch, bo_bytes, view)) return -22;
     uint32_t w = view.width, h = view.height;
     size_t offset = view.y * pitch + view.x;
     virtio_gpu_lock();
@@ -923,8 +984,16 @@ int virtio_gpu_present(const uint32_t *src, size_t pitch, virtio_gpu_rect_t view
     /* KMS also uses a generation-checked full upload to resume DPMS. */
     if (!virtio_gpu_is_active() || (expected_generation &&
         expected_generation != scanout_generation(&g_scanout))) goto out;
-    check_display_locked();
-    if (g_ctrl_failed || g_disconnected) goto out;
+    check_display_locked(false);
+    if (g_ctrl_failed || (output && g_disconnected)) goto out;
+    /* A display event may have overtaken KMS validation. Flips depend only
+     * on the route; modesets also depend on the enumerated timings. The
+     * console can stage a replacement even with no monitor attached. */
+    if (output && (output->epoch != g_display.epoch ||
+                   (!expected_generation && output->version != g_display.version))) {
+        ret = -11;
+        goto out;
+    }
     if (host_resource && !readback_locked(ctx_id, host_resource, pitch, view)) goto out;
     ret = prepare_spare(w, h);
     if (ret) goto out;
@@ -946,7 +1015,7 @@ int virtio_gpu_present(const uint32_t *src, size_t pitch, virtio_gpu_rect_t view
             goto out;
         }
     }
-    if (!bind_surface(next.id, w, h)) {
+    if (!g_disconnected && !bind_surface(next.id, w, h)) {
         g_spare.ready = false;
         if (!g_disabled) restore_surface();
         else if (!g_ctrl_failed && !bind_surface(0, 0, 0)) virtio_gpu_fail_queue();
@@ -1335,18 +1404,15 @@ bool virtio_gpu_init(pci_device_t *pci_dev) {
     /* 5. Set DRIVER_OK status */
     if (virtio_pci_start(&g_transport)) goto fail;
 
-    virtio_gpu_rect_t preferred;
-    if (!query_output(&preferred) || g_disconnected) {
-        klog_warn("VirtIO-GPU: No enabled host scanout, using boot framebuffer");
-        goto fail;
-    }
+    virtio_gpu_output_t preferred;
+    if (!query_output(&preferred)) goto fail;
+    select_output(&preferred);
     klog_info("VirtIO-GPU: Display query: host %ux%u (scanout=%u), bootloader %lux%lu",
               preferred.width, preferred.height, g_output,
               fb_get_width(), fb_get_height());
 
     /* GET_DISPLAY_INFO describes the preferred size, not a fixed panel. */
-    if (preferred.width >= 320 && preferred.height >= 200 &&
-        preferred.width <= 3840 && preferred.height <= 2160) {
+    if (preferred.width) {
         g_screen_width = preferred.width;
         g_screen_height = preferred.height;
     } else if (framebuffer_is_available() && fb_get_width() >= 320 && fb_get_height() >= 200 &&
@@ -1444,9 +1510,10 @@ bool virtio_gpu_init(pci_device_t *pci_dev) {
     g_staging = alloc_staging(g_fb_size);
     if (!g_staging || scanout_init(&g_scanout, g_staging, g_fb_virt, g_screen_width, g_screen_height) ||
         !upload_frame(g_scanout_id, g_screen_width, g_screen_height) ||
-        !bind_surface(g_scanout_id, g_screen_width, g_screen_height)) goto fail;
+        (!g_disconnected && !bind_surface(g_scanout_id, g_screen_width, g_screen_height))) goto fail;
     if (framebuffer_is_available()) g_fallback = fb_blit_from_buffer;
     g_vgpu_pci = pci_dev;
+    publish_output(preferred, true);
     __atomic_store_n(&g_virtio_gpu_active, true, __ATOMIC_RELEASE);
     klog_info("VirtIO-GPU: Hardware %s driver successfully initialized! (%ux%u, %u bpp, Scanout %u)",
               g_has_virgl_3d ? "3D (Virgl)" : "2D", g_screen_width, g_screen_height, 32, g_output);

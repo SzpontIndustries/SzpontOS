@@ -106,7 +106,9 @@ static const uint16_t virtual_sizes[][2] = {
     {1366,768}, {1440,900}, {1600,900}, {1680,1050}, {1920,1080}, {1920,1200},
     {2560,1440}, {3840,2160}
 };
-static struct drm_mode_modeinfo g_modes[1 + sizeof(virtual_sizes) / sizeof(virtual_sizes[0])];
+/* Host preference and committed mode can both be non-standard. */
+static struct drm_mode_modeinfo g_modes[2 + sizeof(virtual_sizes) / sizeof(virtual_sizes[0])];
+static virtio_gpu_output_t g_output;
 static uint32_t g_mode_count;
 static uint64_t g_generation;
 static bool g_virtual;
@@ -158,6 +160,7 @@ static int ensure_context(drm_client_t *c, uint32_t capset) {
 }
 
 static void add_mode(uint32_t width, uint32_t height) {
+    if (!width || !height || g_mode_count >= sizeof(g_modes) / sizeof(g_modes[0])) return;
     for (uint32_t i = 0; i < g_mode_count; ++i)
         if (g_modes[i].hdisplay == width && g_modes[i].vdisplay == height) return;
     /* Progressive virtual timings, 160 pixels horizontal blanking and at
@@ -172,6 +175,25 @@ static void add_mode(uint32_t width, uint32_t height) {
     };
     ksnprintf(m->name, sizeof(m->name), "%ux%u", width, height);
     ++g_mode_count;
+}
+
+/* Under KMS ownership. A probe never replaces the CRTC or its BO layout. */
+static void rebuild_virtual_modes(void) {
+    g_mode_count = 0;
+    g_connector.connection = g_output.connected ? DRM_MODE_CONNECTED : DRM_MODE_DISCONNECTED;
+    g_connector.mm_width = g_connector.mm_height = 0;
+    if (!g_output.connected) return;
+    add_mode(g_output.width, g_output.height);
+    if (g_crtc.mode_valid) add_mode(g_crtc.mode.hdisplay, g_crtc.mode.vdisplay);
+    if (!g_mode_count) {
+        uint32_t width, height;
+        virtio_gpu_get_resolution(&width, &height);
+        add_mode(width, height);
+    }
+    for (size_t i = 0; i < sizeof(virtual_sizes) / sizeof(virtual_sizes[0]); ++i)
+        add_mode(virtual_sizes[i][0], virtual_sizes[i][1]);
+    g_connector.mm_width = g_modes[0].hdisplay * 254U / 960;
+    g_connector.mm_height = g_modes[0].vdisplay * 254U / 960;
 }
 
 static const struct drm_mode_modeinfo *lookup_mode(const struct drm_mode_modeinfo *m) {
@@ -224,10 +246,6 @@ static void drm_setup_default_mode(void) {
     g_virtual = !i915_is_active() && virtio_gpu_is_active();
     if (i915_is_active()) g_modes[g_mode_count++] = i915_get_device()->mode;
     else add_mode(width, height);
-    if (g_virtual) {
-        for (size_t i = 0; i < sizeof(virtual_sizes) / sizeof(virtual_sizes[0]); ++i)
-            add_mode(virtual_sizes[i][0], virtual_sizes[i][1]);
-    }
 
     g_connector.connector_id = 1;
     g_connector.connector_type = DRM_MODE_CONNECTOR_VIRTUAL;
@@ -247,12 +265,24 @@ static void drm_setup_default_mode(void) {
     g_crtc.y = 0;
     g_crtc.mode_valid = true;
     memcpy(&g_crtc.mode, &g_modes[0], sizeof(struct drm_mode_modeinfo));
+    if (g_virtual && virtio_gpu_get_output(&g_output)) rebuild_virtual_modes();
 }
 
 /* A failed ring is permanently retired. Keep the last committed FB for
  * ShadowFB damage, but future probes and commits must use the fixed panel. */
 static void refresh_backend(void) {
-    if (!(g_virtual && !virtio_gpu_is_active()) && !(g_intel && !i915_is_active())) return;
+    virtio_gpu_output_t output;
+    if (g_virtual && virtio_gpu_get_output(&output)) {
+        if (g_output.version == output.version) return;
+        bool interrupted = g_output.epoch != output.epoch;
+        g_output = output;
+        rebuild_virtual_modes();
+        /* Even a disconnect/reconnect between two samples invalidates
+         * outstanding targets. A size hint alone does not interrupt MSC. */
+        if (interrupted) reset_timeline();
+        return;
+    }
+    if (!g_virtual && !(g_intel && !i915_is_active())) return;
     /* Keep the committed source viewport until the next modeset. The fixed
      * panel clips the copy; its size need not fit inside the old BO. */
     g_shadow_view = g_virtual && g_crtc.mode_valid && g_crtc.fb_id && framebuffer_is_available();
@@ -262,18 +292,20 @@ static void refresh_backend(void) {
     g_generation = 0;
     g_mode_count = 0;
     if (framebuffer_is_available()) {
+        g_connector.connection = DRM_MODE_CONNECTED;
         add_mode(fb_get_width(), fb_get_height());
         g_connector.mm_width = fb_get_width() * 254 / 960;
         g_connector.mm_height = fb_get_height() * 254 / 960;
     } else {
         g_connector.connection = DRM_MODE_DISCONNECTED;
+        g_connector.mm_width = g_connector.mm_height = 0;
     }
     if (!g_mode_count) g_crtc.mode_valid = false;
     else if (g_crtc.mode_valid && !g_shadow_view) g_crtc.mode = g_modes[0];
     reset_timeline();
 }
 
-void drm_backend_lost(void) {
+void drm_backend_changed(void) {
     kms_lock();
     if (g_drm_initialized) refresh_backend();
     kms_unlock();
@@ -546,9 +578,9 @@ static int drm_ioctl_get_resources(struct drm_mode_card_res *user_res) {
         return -14;
 
     res.min_width = 320;
-    res.max_width = g_virtual ? 3840 : g_modes[0].hdisplay;
+    res.max_width = g_virtual ? 3840 : (g_mode_count ? g_modes[0].hdisplay : 0);
     res.min_height = 200;
-    res.max_height = g_virtual ? 2160 : g_modes[0].vdisplay;
+    res.max_height = g_virtual ? 2160 : (g_mode_count ? g_modes[0].vdisplay : 0);
 
     uint32_t ids[DRM_MAX_FBS], count = 0;
     spinlock_acquire(&g_drm_lock);
@@ -599,7 +631,7 @@ static int drm_ioctl_get_connector(struct drm_mode_get_connector *user_conn) {
     conn.count_modes = g_mode_count;
     int ret = connector_properties(&conn.count_props, conn.props_ptr, conn.prop_values_ptr);
     if (ret) return ret;
-    conn.encoder_id = g_crtc.mode_valid ? g_connector.encoder_id : 0;
+    conn.encoder_id = g_crtc.mode_valid && conn.connection == DRM_MODE_CONNECTED ? g_connector.encoder_id : 0;
 
     if (!copy_to_user((uintptr_t)user_conn, &conn, sizeof(conn)))
         return -14;
@@ -617,7 +649,7 @@ static int drm_ioctl_get_encoder(struct drm_mode_get_encoder *user_enc) {
 
     if (enc.encoder_id != g_encoder.encoder_id) return -22;
     enc.encoder_type = g_encoder.encoder_type;
-    enc.crtc_id = g_crtc.mode_valid ? g_encoder.crtc_id : 0;
+    enc.crtc_id = g_crtc.mode_valid && g_connector.connection == DRM_MODE_CONNECTED ? g_encoder.crtc_id : 0;
     enc.possible_crtcs = g_encoder.possible_crtcs;
     enc.possible_clones = 0;
 
@@ -666,6 +698,7 @@ static int disable_crtc(void) {
     spinlock_acquire(&g_drm_lock);
     clear_crtc();
     spinlock_release(&g_drm_lock);
+    if (g_virtual) rebuild_virtual_modes();
     reset_timeline();
     return 0;
 }
@@ -702,8 +735,8 @@ static int present_virgl(drm_client_t *c, drm_dumb_bo_t *bo, size_t stride, virt
             ret = virtio_gpu_present_damage(bo->kernel_virt, stride, bo->size, view, *damage,
                                             c->ctx_id, bo->hw_res_handle, expected);
         else
-            ret = virtio_gpu_present(bo->kernel_virt, stride, view, c->ctx_id, bo->hw_res_handle,
-                                     expected, generation);
+            ret = virtio_gpu_present(bo->kernel_virt, stride, bo->size, view, c->ctx_id, bo->hw_res_handle,
+                                     &g_output, expected, generation);
         if (temporary) {
             int detached = virtio_gpu_context_resource(c->ctx_id, bo->hw_res_handle, false);
             /* A completed surface swap must still publish its new generation. */
@@ -729,7 +762,8 @@ static int commit_crtc(file_descriptor_t *file, const drm_crtc_state_t *state, b
         virtio_gpu_rect_t view = {state->x, state->y, w, h};
         uint64_t expected = flip ? g_generation : 0;
         ret = bo->is_3d ? present_virgl(client(file), bo, stride, view, NULL, expected, &generation)
-                        : virtio_gpu_present(bo->kernel_virt, stride, view, 0, 0, expected, &generation);
+                        : virtio_gpu_present(bo->kernel_virt, stride, bo->size, view, 0, 0,
+                                             &g_output, expected, &generation);
     } else if (g_intel) {
         i915_device_t *dev = i915_get_device();
         bool was_wedged = dev->bcs.wedged;
@@ -754,7 +788,10 @@ static int commit_crtc(file_descriptor_t *file, const drm_crtc_state_t *state, b
     }
     if (!dma_pending) drm_bo_unref_locked(bo);
     spinlock_release(&g_drm_lock);
-    if (!ret && !flip) reset_timeline();
+    if (!ret && !flip) {
+        if (g_virtual) rebuild_virtual_modes();
+        reset_timeline();
+    }
     if (!ret) fb_set_graphics_mode(true);
     return ret;
 }
@@ -1246,7 +1283,8 @@ static void reset_timeline(void) {
     uint32_t frame;
     bool hw = g_crtc.mode_valid && g_intel && i915_display_frame(&frame);
     const struct drm_mode_modeinfo *m = &g_crtc.mode;
-    scanout_clock_start(&g_clock, rtc_get_monotonic_ns(), g_crtc.mode_valid ? m->clock : 0,
+    bool running = g_crtc.mode_valid && g_connector.connection == DRM_MODE_CONNECTED;
+    scanout_clock_start(&g_clock, rtc_get_monotonic_ns(), running ? m->clock : 0,
                         m->htotal, m->vtotal, hw ? &frame : NULL);
     wait_queue_wake_all(&g_modeset);
 }
@@ -1426,6 +1464,7 @@ static int drm_ioctl_page_flip(file_descriptor_t *file, void *user) {
     /* IVB commits already waited for the actual surface and frame edge. */
     bool sync = !g_intel && !(flip.flags & DRM_MODE_PAGE_FLIP_ASYNC);
     service_timeline();
+    if (!g_clock.period_ns) return -5;
     if (g_flip_target) return -16;
     if (target) {
         if (!g_virtual && !(g_intel && g_clock.hardware && i915_target_supported())) return -22;
@@ -1500,9 +1539,8 @@ static int drm_ioctl_crtc_queue_sequence(file_descriptor_t *file, struct drm_crt
     if (!copy_from_user(&req, (uintptr_t)user, sizeof(req))) return -14;
     if (req.flags & ~(DRM_CRTC_SEQUENCE_RELATIVE | DRM_CRTC_SEQUENCE_NEXT_ON_MISS)) return -22;
     if (req.crtc_id != g_crtc.crtc_id) return -2;
-    if (!g_crtc.mode_valid || !g_clock.period_ns) return -22;
-
     service_timeline();
+    if (!g_crtc.mode_valid || !g_clock.period_ns) return -22;
     uint64_t current = g_clock.sequence;
     if (req.flags & DRM_CRTC_SEQUENCE_RELATIVE) {
         if (req.sequence > UINT64_MAX - current) return -22;
@@ -1534,8 +1572,8 @@ static int drm_ioctl_wait_vblank(file_descriptor_t *file, union drm_wait_vblank 
 
     if (vbl.request.type & ~(_DRM_VBLANK_RELATIVE | _DRM_VBLANK_EVENT | _DRM_VBLANK_NEXTONMISS))
         return -22; /* only CRTC index zero exists */
-    if (!g_clock.period_ns) return -22;
     uint64_t delay = service_timeline();
+    if (!g_clock.period_ns) return -22;
     uint64_t target = g_clock.sequence;
     if (vbl.request.type & _DRM_VBLANK_RELATIVE) target += vbl.request.sequence;
     else {
@@ -1571,6 +1609,7 @@ static int drm_ioctl_wait_vblank(file_descriptor_t *file, union drm_wait_vblank 
             refresh_backend();
             if (epoch != g_epoch) return -5;
             delay = service_timeline();
+            if (epoch != g_epoch) return -5;
         }
     }
     uint64_t now_ns = g_clock.timestamp_ns;
@@ -2848,6 +2887,7 @@ static void release_display(file_descriptor_t *file) {
     fb_set_graphics_mode(false);
     if (g_intel && i915_console_restore()) refresh_backend();
     if (g_virtual && virtio_gpu_is_active()) virtio_gpu_resume_console();
+    if (g_virtual) rebuild_virtual_modes();
     g_dpms = DRM_MODE_DPMS_ON;
 }
 
@@ -3109,13 +3149,16 @@ int drm_ioctl(file_descriptor_t *file, uint64_t request, void *argp) {
         return drm_dispatch(file, request, argp);
     }
     kms_lock();
+    if (g_virtual && (request == DRM_IOCTL_MODE_GETCONNECTOR || request == DRM_IOCTL_MODE_GETRESOURCES ||
+                      request == DRM_IOCTL_MODE_SETCRTC))
+        virtio_gpu_probe_output();
     refresh_backend();
     bool display = request == DRM_IOCTL_MODE_SETCRTC || request == DRM_IOCTL_MODE_SETPLANE ||
                    request == DRM_IOCTL_MODE_PAGE_FLIP;
     bool property = request == DRM_IOCTL_MODE_SETPROPERTY || request == DRM_IOCTL_MODE_OBJ_SETPROPERTY;
     int ret = (property || (display && g_master)) && g_master != file ? -13 : drm_dispatch(file, request, argp);
     if (display && !ret && !g_master) g_master = file;
-    if (g_virtual && !virtio_gpu_is_active()) refresh_backend();
+    if (g_virtual) refresh_backend();
     kms_unlock();
     return ret;
 }
