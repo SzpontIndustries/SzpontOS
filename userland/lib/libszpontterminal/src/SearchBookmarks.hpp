@@ -22,6 +22,11 @@ struct Entry {
 };
 using Catalog = std::vector<Entry>;
 
+inline const Entry *named(const Catalog &entries, const std::string &name) {
+    for (const auto &e : entries) if (e.name == name) return &e;
+    return nullptr;
+}
+
 inline bool valid(const std::string &text, size_t limit) {
     if (text.empty() || text.size() > limit || !SzpontUI::Utf8::valid(text)) return false;
     for (unsigned char c : text) if (c < 32 || c == 127) return false;
@@ -56,7 +61,7 @@ inline bool load(int fd, Catalog &out) {
         Entry e;
         if (flags > 7 || !field(e.name, name_limit) || !field(e.query, query_limit) ||
             SzpontUI::ProfileIO::trim(e.name) != e.name) return false;
-        for (const auto &old : out) if (old.name == e.name) return false;
+        if (named(out, e.name)) return false;
         e.exact = flags & 1;
         e.words = flags & 2;
         e.regex = flags & 4;
@@ -66,6 +71,10 @@ inline bool load(int fd, Catalog &out) {
 }
 
 inline SzpontUI::ProfileSave save(Catalog &base, const Catalog &next, std::string &error) {
+    if (next.size() > capacity) {
+        error = "Choose at most 32 bookmarks.";
+        return SzpontUI::ProfileSave::Failed;
+    }
     std::string data = "SZS1";
     data += char(next.size());
     for (const auto &e : next) {
@@ -77,7 +86,7 @@ inline SzpontUI::ProfileSave save(Catalog &base, const Catalog &next, std::strin
     }
     return SzpontUI::ProfileIO::publish_profile(profile, base, base, load, [&](FILE *file) {
         return fwrite(data.data(), 1, data.size(), file) == data.size();
-    }, error, "Bookmarks changed in another window. F5: reload before editing.");
+    }, error, "Bookmarks changed in another window.");
 }
 
 } // namespace SzpontTerminal::SearchBookmarks

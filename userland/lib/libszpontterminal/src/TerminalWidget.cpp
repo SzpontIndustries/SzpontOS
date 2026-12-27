@@ -1,7 +1,7 @@
 #include <SzpontTerminal/TerminalWidget.hpp>
 #include "ExportHistory.hpp"
 #include "AppendDocument.hpp"
-#include "SearchBookmarks.hpp"
+#include "SearchBookmarkMerge.hpp"
 #include "TerminalDocumentOpen.hpp"
 #include "../../../szpontdesktop/include/DocumentLaunch.hpp"
 #include "../../../szpontdesktop/include/LegacyText.hpp"
@@ -209,6 +209,7 @@ struct FileGuard {
 struct TerminalWidget::BookmarkPanel {
     enum class Action { Browse, Add, Replace, Remove } action{Action::Browse};
     SearchBookmarks::Catalog entries;
+    std::unique_ptr<SearchBookmarks::Merge> pending;
     size_t selected{}, offset{};
     std::string name, message;
     bool writable{};
@@ -1362,12 +1363,18 @@ void TerminalWidget::bookmark_key(KeyEvent &event) {
     };
     update();
     if (key == XK_Escape) {
+        if (panel.pending) {
+            if (panel.pending->step == Merge::Step::CopyName) panel.pending->step = Merge::Step::Conflict;
+            else panel.pending.reset();
+            panel.message.clear();
+            return;
+        }
         if (panel.action == Action::Browse) return close_panel();
         panel.action = Action::Browse;
         panel.message.clear();
         return;
     }
-    if (key == XK_F5) return open_bookmarks();
+    if (key == XK_F5 && panel.action == Action::Browse) return open_bookmarks();
     if (!panel.writable) return;
     auto message = [&](std::string text) { panel.message = std::move(text); };
     if (panel.action == Action::Browse) {
@@ -1391,7 +1398,6 @@ void TerminalWidget::bookmark_key(KeyEvent &event) {
             if (!valid(search_box_->text(), query_limit)) return message("Enter a query of 1–4096 UTF-8 bytes first.");
             if (state_.search && !state_.search->error.empty()) return message(state_.search->error);
             if (key == XK_n || key == XK_N) {
-                if (entries.size() == capacity) return message("All 32 slots used. Delete a bookmark first.");
                 panel.name.clear();
                 panel.action = Action::Add;
             } else panel.action = Action::Replace;
@@ -1400,47 +1406,93 @@ void TerminalWidget::bookmark_key(KeyEvent &event) {
         panel.message.clear();
         return;
     }
-    if (!enter) {
-        if (panel.action != Action::Add) return;
-        if (key == XK_BackSpace) panel.name.resize(Utf8::character_step(panel.name, panel.name.size(), true));
+    auto edit_name = [&](std::string &text) {
+        if (key == XK_BackSpace) text.resize(Utf8::character_step(text, text.size(), true));
         else if (!event.text().empty() && !event.modifiers().ctrl && !event.modifiers().meta) {
-            auto name = panel.name + std::string(event.text());
+            auto name = text + std::string(event.text());
             if (!valid(name, name_limit)) return message("Name must fit in 80 UTF-8 bytes.");
-            panel.name = std::move(name);
+            text = std::move(name);
         } else return;
         panel.message.clear();
-        return;
-    }
-    Catalog next = entries;
-    size_t target = index;
-    if (panel.action == Action::Remove) next.erase(next.begin() + index);
-    else {
-        if (panel.action == Action::Add) {
-            auto name = ProfileIO::trim(panel.name);
-            if (name.empty()) return message("Enter a name.");
-            for (const auto &e : entries) if (e.name == name) return message("Name already used. Choose another.");
-            target = next.size();
-            next.emplace_back().name = std::move(name);
+    };
+    if (!panel.pending) {
+        if (!enter) {
+            if (panel.action == Action::Add) edit_name(panel.name);
+            return;
         }
-        auto &entry = next[target];
-        entry.query = search_box_->text();
-        entry.exact = search_case_->is_checked();
-        entry.words = search_words_->is_checked();
-        entry.regex = search_regex_->is_checked();
+        auto draft = std::make_unique<Merge>();
+        draft->base = draft->proposal = entries;
+        auto &next = draft->proposal;
+        draft->target = panel.action == Action::Add ? ProfileIO::trim(panel.name) : entries[index].name;
+        if (panel.action == Action::Remove) next.erase(next.begin() + index);
+        else {
+            if (panel.action == Action::Add) {
+                if (draft->target.empty()) return message("Enter a name.");
+                if (named(entries, draft->target)) return message("Name already used. Choose another.");
+                next.emplace_back().name = draft->target;
+            }
+            auto &entry = panel.action == Action::Add ? next.back() : next[index];
+            entry.query = search_box_->text();
+            entry.exact = search_case_->is_checked();
+            entry.words = search_words_->is_checked();
+            entry.regex = search_regex_->is_checked();
+        }
+        panel.pending = std::move(draft);
+    } else {
+        auto &m = *panel.pending;
+        if (m.step == Merge::Step::CopyName) {
+            if (!enter) return edit_name(m.copy_name);
+            if (!m.resolve(Merge::Choice::Both)) return message("Enter a new, unused name.");
+        } else if (m.step == Merge::Step::Conflict) {
+            auto local = named(m.proposal, m.key()), disk = named(m.base, m.key());
+            if (key == XK_Left || key == XK_Right) {
+                if (local) m.local_offset = Utf8::character_step(local->query, m.local_offset, key == XK_Left);
+                if (disk) m.disk_offset = Utf8::character_step(disk->query, m.disk_offset, key == XK_Left);
+                return;
+            }
+            if (key == XK_l || key == XK_L) m.resolve(Merge::Choice::Local);
+            else if (key == XK_d || key == XK_D) m.resolve(Merge::Choice::Disk);
+            else if ((key == XK_b || key == XK_B) && local && disk) m.step = Merge::Step::CopyName;
+            else return;
+        } else if (m.step == Merge::Step::Limit) {
+            if (key == XK_Up || key == XK_Down) {
+                m.row = (m.row + (key == XK_Down ? 1 : m.merged.size() - 1)) % m.merged.size();
+                m.local_offset = 0;
+            } else if (key == XK_Left || key == XK_Right)
+                m.local_offset = Utf8::character_step(m.merged[m.row].query, m.local_offset, key == XK_Left);
+            else if (key == XK_space) m.omitted[m.row] = !m.omitted[m.row];
+            else if (enter) {
+                if (m.kept() > capacity) return message("Omit more entries to fit 32 slots.");
+                m.accept_limit();
+            } else return;
+        } else if (!enter && key != XK_F5) return;
     }
-    std::string error;
-    auto result = SearchBookmarks::save(entries, next, error);
-    if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) {
-        index = entries.empty() ? 0 : std::min(target, entries.size() - 1);
-        panel.action = Action::Browse;
-        return message(result == ProfileSave::Saved ? "Bookmarks saved" : "Applied, but disk sync failed.");
+    panel.message.clear();
+    auto &m = *panel.pending;
+    if (m.step != Merge::Step::Publish) return;
+    // Bound retries on a busy profile; keep the rebased draft for a manual retry.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (m.proposal.size() <= capacity) {
+            std::string error;
+            auto result = SearchBookmarks::save(m.base, m.proposal, error);
+            if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) {
+                entries = std::move(m.base);
+                index = entries.empty() ? 0 : std::min(index, entries.size() - 1);
+                if (auto selected = named(entries, m.target)) index = selected - entries.data();
+                panel.pending.reset();
+                panel.action = Action::Browse;
+                return message(result == ProfileSave::Saved ? "Bookmarks saved" : "Applied, but disk sync failed.");
+            }
+            if (result != ProfileSave::Conflict) return message(error);
+        }
+        ProfileRead status;
+        auto latest = ProfileIO::read_profile(profile, Catalog{}, SearchBookmarks::load, &status);
+        if (status != ProfileRead::Loaded && status != ProfileRead::Missing)
+            return message("Cannot read the latest bookmarks.");
+        m.rebase(std::move(latest));
+        if (m.step != Merge::Step::Publish) return;
     }
-    if (result == ProfileSave::Conflict || result == ProfileSave::Indeterminate) {
-        panel.writable = false;
-        panel.action = Action::Browse;
-        return message("Bookmarks changed or save uncertain. F5: reload");
-    }
-    message(error);
+    message("Bookmarks keep changing. Draft retained.");
 }
 
 void TerminalWidget::paint_bookmarks(Painter &p) {
@@ -1459,7 +1511,42 @@ void TerminalWidget::paint_bookmarks(Painter &p) {
         return std::string(regex ? "Regex" : "Literal") + (words ? " · Whole words" : " · Substrings") +
                (exact ? " · Match case" : " · Ignore case");
     };
-    line(0, "Search bookmarks   ·   " + std::to_string(entries.size()) + "/32     F5 reload   Esc back", theme.accent());
+    if (panel.pending) {
+        using namespace SearchBookmarks;
+        const auto &m = *panel.pending;
+        auto variant = [&](int row, const std::string &label, const Entry *e, size_t offset) {
+            line(row, label + (e ? options(e->exact, e->words, e->regex) : "Deleted"), theme.text_secondary());
+            if (e) line(row + 1, (offset ? "…" : "") + e->query.substr(offset), theme.text_primary());
+        };
+        if (m.step == Merge::Step::Publish) {
+            line(0, "Bookmark draft retained", theme.accent());
+            line(1, "Enter retry   Esc back to edit", theme.text_secondary());
+        } else if (m.step == Merge::Step::Limit) {
+            const auto &entry = m.merged[m.row];
+            line(0, "Keep " + std::to_string(m.kept()) + "/32   ·   " + std::to_string(m.row + 1) +
+                    " of " + std::to_string(m.merged.size()), theme.accent());
+            line(1, (m.omitted[m.row] ? "[Omit] " : "[Keep] ") + entry.name,
+                 m.omitted[m.row] ? theme.warning() : theme.text_primary());
+            variant(2, "", &entry, m.local_offset);
+            line(4, "↑ ↓ select   ← → preview   Space toggle", theme.text_secondary());
+            line(5, "Enter save kept entries   Esc back", theme.text_secondary());
+        } else {
+            auto local = named(m.proposal, m.key()), disk = named(m.base, m.key());
+            line(0, "Conflict: " + m.key(), theme.warning());
+            variant(1, "Local: ", local, m.local_offset);
+            variant(3, "Disk: ", disk, m.disk_offset);
+            if (m.step == Merge::Step::CopyName) {
+                line(5, "Local copy: " + m.copy_name + "|", theme.accent());
+                line(6, "Enter keep both   Esc back", theme.text_secondary());
+            } else {
+                line(5, local && disk ? "L local   D disk   B keep both" : "L local   D disk", theme.accent());
+                line(6, "← → preview   Esc back to edit", theme.text_secondary());
+            }
+        }
+        return line(7, panel.message, theme.warning());
+    }
+    line(0, "Search bookmarks   ·   " + std::to_string(entries.size()) + "/32" +
+            (panel.action == Action::Browse ? "     F5 reload" : "") + "   Esc back", theme.accent());
     if (!entries.empty()) {
         const auto &entry = entries[panel.selected];
         line(1, std::to_string(panel.selected + 1) + ".  " + entry.name, theme.text_primary());
