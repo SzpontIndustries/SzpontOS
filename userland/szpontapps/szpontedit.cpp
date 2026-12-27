@@ -271,9 +271,29 @@ public:
     Editor &destination();
     void approve(Editor &editor);
     void closed(Editor &editor);
+    void closing_tab(unsigned long owner);
     void arrange(Rect bounds) override;
     DocumentIO io_;
 private:
+    struct SaveItem {
+        unsigned long owner, generation, revision;
+        std::weak_ptr<const Document> base;
+    };
+    enum class Batch { Idle, Ready, Running, Attention, Paused };
+    void save_all();
+    void advance_saves();
+    void resume_saves(bool skip);
+    void stop_saves(bool closing = false);
+    void finish_saves();
+    void save_controls();
+    void retry_dispatch();
+    std::deque<SaveItem> saves_;
+    Batch batch_{Batch::Idle};
+    size_t saved_{}, skipped_{}, newer_{}, resolved_{};
+    bool stopping_{};
+    std::shared_ptr<Button> save_all_{std::make_shared<Button>("Save All (Ctrl+Alt+S)")};
+    std::shared_ptr<Button> skip_{std::make_shared<Button>("Skip")};
+    std::shared_ptr<Button> stop_{std::make_shared<Button>("Stop")};
     void activate(size_t index, bool resume = true);
     void cycle(bool backwards);
     bool blocked() const;
@@ -295,7 +315,7 @@ private:
 
 class Editor final : public Widget {
     friend class EditorTabs;
-    enum class Transition { Idle, Close, Window };
+    enum class Transition { Idle, Close, Window, Batch };
     enum class PickerMode { Open, Save, Copy };
     struct PendingTransition {
         Transition action{Transition::Idle};
@@ -1148,6 +1168,7 @@ private:
 
     void transition(Transition action) {
         if (closing_ || modal()) return;
+        if (action == Transition::Close) tabs_.closing_tab(id_);
         if (saving_) {
             pending_ = {action, revision_};
             return status("Waiting for save…");
@@ -1228,8 +1249,9 @@ private:
         const bool save = mode != PickerMode::Open, copy = mode == PickerMode::Copy;
         const char *caption = copy ? "Save Copy As" : save ? "Save Document" : "Open Document";
         picker_ = std::make_shared<FilePicker>(caption, save, copy ? document_->path + ".copy" : document_->path, &window_);
-        picker_->on_path.connect([this, save, after, copy, revision = revision_](const std::string &selected) {
-            if (revision != revision_) return status("Document changed. Choose the file again.", true);
+        picker_->on_path.connect([this, save, after, copy, revision = revision_, generation = generation_](const std::string &selected) {
+            if (revision != revision_ || generation != generation_)
+                return status("Document changed. Choose the file again.", true);
             if (save) save_to(selected, after, copy);
             else tabs_.open(selected);
         });
@@ -1260,7 +1282,7 @@ private:
     void save_document(bool choose, Transition after = Transition::Idle) {
         if (closing_ || modal()) return;
         if (saving_) {
-            if (!choose) {
+            if (!choose && pending_.action != Transition::Batch) {
                 repeat_save_ = request(Operation::Save);
                 repeat_save_->buffer = buffer_;
             }
@@ -1290,7 +1312,7 @@ private:
         // Only this save chain owns the continuation. Cancellation, conflict
         // or a failed directory sync must never arm a later unrelated save.
         auto pending = std::exchange(pending_, PendingTransition{});
-        if (pending.revision != revision_) pending = {};
+        if (pending.revision != revision_ || (pending.action == Transition::Batch && !job->confirm)) pending = {};
         auto again = std::move(repeat_save_);
         if (job->generation != generation_ || job->base != document_) return;
         if (job->confirm) {
@@ -1500,7 +1522,12 @@ private:
 
 EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(window) {
     if (!ready()) return;
-    for (auto button : {previous_, next_, close_}) add_child(button);
+    for (auto button : {previous_, next_, close_, save_all_, skip_, stop_}) add_child(button);
+    skip_->set_visible(false);
+    stop_->set_visible(false);
+    save_all_->on_click.connect([this]() { save_all(); });
+    skip_->on_click.connect([this]() { resume_saves(true); });
+    stop_->on_click.connect([this]() { stop_saves(); });
     previous_->on_click.connect([this]() { cycle(true); });
     next_->on_click.connect([this]() { cycle(false); });
     close_->on_click.connect([this]() {
@@ -1510,6 +1537,7 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
     window_.set_close_guard([this]() {
         if (tabs_.empty()) return true;
         if (!committing_ && !window_.editor->modal() && !window_.editor->closing_) {
+            stop_saves(true);
             ++negotiation_;
             close_all();
         }
@@ -1525,7 +1553,20 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
             if (found == tabs_.end()) continue;
             auto tab = *found; // The completion may remove its own tab.
             bool closing = tab->closing_;
+            const bool batch_save = batch_ == Batch::Running && saves_.front().owner == job->owner &&
+                job->op == Operation::Save && tab->pending_.action == Editor::Transition::Batch;
+            const bool committed = batch_save && !job->confirm && job->result == StoreResult::Saved &&
+                job->generation == tab->generation_ && job->base == tab->document_ &&
+                job->revision == saves_.front().revision && job->base == saves_.front().base.lock();
             tab->complete(std::move(job));
+            if (batch_save && !tab->modal()) {
+                if (committed) {
+                    ++saved_;
+                    if (tab->dirty()) ++newer_;
+                    saves_.pop_front();
+                    batch_ = Batch::Ready;
+                } else batch_ = Batch::Attention;
+            }
             if (closing && !tab->closing_ && !tab->allow_close_) committing_ = false;
         }
         dispatch();
@@ -1536,7 +1577,8 @@ bool EditorTabs::shortcut(XKeyEvent key) {
     auto *editor = window_.editor;
     if (!editor || editor->modal()) return false;
     auto sym = XLookupKeysym(&key, 0);
-    if (sym == XK_Tab || sym == XK_ISO_Left_Tab) cycle(key.state & ShiftMask);
+    if (sym == XK_s && (key.state & Mod1Mask) && !(key.state & ShiftMask)) save_all();
+    else if (sym == XK_Tab || sym == XK_ISO_Left_Tab) cycle(key.state & ShiftMask);
     else if (sym == XK_t) add();
     else if (sym == XK_w) editor->transition(Editor::Transition::Close);
     else if ((sym == XK_z || sym == XK_y) && editor->checkpoint_ && window_.focused_widget() == editor->text_.get())
@@ -1558,7 +1600,8 @@ void EditorTabs::shutdown() {
 bool EditorTabs::blocked() const {
     auto *tab = window_.editor;
     return committing_ || !tab || tab->closing_ || tab->modal() ||
-           (tab->saving_ && (tab->may_confirm_ || tab->pending_.action != Editor::Transition::Idle));
+           (tab->saving_ && (tab->may_confirm_ || tab->pending_.action == Editor::Transition::Close ||
+                             tab->pending_.action == Editor::Transition::Window));
 }
 
 void EditorTabs::add() {
@@ -1601,12 +1644,23 @@ void EditorTabs::arrange(Rect bounds) {
     Widget::arrange(bounds);
     if (tabs_.empty()) return;
     const int row = ThemeManager::instance().control_height(), gap = ui_px(4);
-    const int space = std::max(1, width() - 2 * row - ui_px(68) - 4 * gap);
+    const int action = ui_px(batch_ == Batch::Idle ? 178 : 96);
+    const int extra = ui_px(58) + gap;
+    const int controls = action + gap + (skip_->is_visible() ? extra : 0) + (stop_->is_visible() ? extra : 0);
+    const int space = std::max(1, width() - 2 * row - ui_px(68) - 4 * gap - controls);
     const size_t count = std::min(tabs_.size(), size_t(std::max(1, space / ui_px(128))));
     const size_t first = std::min(active_ > count / 2 ? active_ - count / 2 : 0, tabs_.size() - count);
     previous_->set_bounds({gap, gap, row, row});
     next_->set_bounds({row + 2 * gap + space, gap, row, row});
-    close_->set_bounds({2 * row + 3 * gap + space, gap, ui_px(68), row});
+    int x = 2 * row + 3 * gap + space;
+    save_all_->set_bounds({x, gap, action, row});
+    x += action + gap;
+    for (auto button : {skip_, stop_}) {
+        if (!button->is_visible()) continue;
+        button->set_bounds({x, gap, extra - gap, row});
+        x += extra;
+    }
+    close_->set_bounds({x, gap, ui_px(68), row});
     for (size_t i = 0; i < tabs_.size(); ++i) {
         auto &button = tabs_[i]->tab_;
         bool visible = i >= first && i < first + count;
@@ -1643,12 +1697,142 @@ void EditorTabs::scan() {
     io_.submit(std::move(job));
 }
 
+void EditorTabs::save_controls() {
+    skip_->set_visible(batch_ == Batch::Paused);
+    stop_->set_visible(batch_ != Batch::Idle && !stopping_);
+    save_all_->set_text(batch_ == Batch::Idle ? "Save All (Ctrl+Alt+S)" :
+                        stopping_ ? "Stopping…" : batch_ == Batch::Paused ? "Resume" : "Saving…");
+    arrange(bounds());
+    update();
+}
+
+void EditorTabs::save_all() {
+    if (batch_ == Batch::Paused) return resume_saves(false);
+    if (batch_ != Batch::Idle || blocked()) return;
+    saved_ = skipped_ = newer_ = resolved_ = 0;
+    // Save named documents first, without moving focus. Do not retain a
+    // potentially large disk snapshot after its tab has been replaced.
+    for (bool untitled : {false, true}) {
+        for (auto &tab : tabs_) {
+            if (tab->document_->path.empty() == untitled && tab->dirty())
+                saves_.push_back({tab->id_, tab->generation_, tab->revision_, tab->document_});
+        }
+    }
+    if (saves_.empty()) return window_.editor->status("All documents are up to date.");
+    batch_ = Batch::Ready;
+    save_controls();
+    advance_saves();
+}
+
+void EditorTabs::closing_tab(unsigned long owner) {
+    // Other tabs can close independently. A queued ID which disappears is
+    // skipped; a close prompt which is cancelled invalidates its generation.
+    if (batch_ == Batch::Running && saves_.front().owner == owner) stop_saves(true);
+}
+
+void EditorTabs::stop_saves(bool closing) {
+    if (batch_ == Batch::Idle) return;
+    if (!closing && window_.editor->modal()) return;
+    // Never cancel a publication halfway through. A close negotiation takes
+    // over the normal per-editor continuation, including its revision check.
+    stopping_ = true;
+    if (!closing && batch_ == Batch::Running) {
+        save_controls();
+        return;
+    }
+    finish_saves();
+}
+
+void EditorTabs::finish_saves() {
+    auto summary = std::string(stopping_ ? "Stopped: " : "Save All: ") + std::to_string(saved_) + " saved";
+    if (newer_) summary += ", " + std::to_string(newer_) + " edited again";
+    if (resolved_) summary += ", " + std::to_string(resolved_) + " resolved";
+    if (skipped_) summary += ", " + std::to_string(skipped_) + " skipped";
+    if (!saves_.empty()) summary += ", " + std::to_string(saves_.size()) + " pending";
+    window_.editor->status(summary, skipped_ || newer_ || !saves_.empty());
+    saves_.clear();
+    batch_ = Batch::Idle;
+    stopping_ = false;
+    save_controls();
+}
+
+void EditorTabs::resume_saves(bool skip) {
+    if (batch_ != Batch::Paused || blocked()) return;
+    auto &item = saves_.front();
+    if (!skip) {
+        for (size_t i = 0; i < tabs_.size(); ++i) {
+            auto &tab = *tabs_[i];
+            if (tab.id_ != item.owner) continue;
+            if (i != active_) return activate(i);
+            if (tab.saving_) return tab.status("Wait for the save before resuming.");
+            // Only explicit Resume on the affected tab may adopt a merged
+            // revision or a new destination selected during resolution.
+            item = {tab.id_, tab.generation_, tab.revision_, tab.document_};
+            break;
+        }
+    } else {
+        ++skipped_;
+        saves_.pop_front();
+    }
+    batch_ = Batch::Ready;
+    save_controls();
+    advance_saves();
+}
+
+void EditorTabs::retry_dispatch() {
+    if (!retry_) retry_ = Application::instance()->set_timeout(100, [this]() { retry_ = 0; dispatch(); });
+}
+
+void EditorTabs::advance_saves() {
+    if (batch_ == Batch::Idle || batch_ == Batch::Paused || tabs_.empty()) return;
+    while (!saves_.empty()) {
+        auto &item = saves_.front();
+        auto found = std::find_if(tabs_.begin(), tabs_.end(), [&](auto &tab) { return tab->id_ == item.owner; });
+        if (found == tabs_.end()) {
+            ++skipped_;
+            saves_.pop_front();
+            batch_ = Batch::Ready;
+            continue;
+        }
+        auto &tab = **found;
+        if (tab.saving_) return; // The worker completion calls dispatch().
+        if (stopping_) return finish_saves();
+        if (blocked() || window_.editor->saving_) return retry_dispatch();
+        // Both picker.close() and DialogPanel::dismiss() precede their
+        // affirmative callbacks. Observe cancellation on a later UI turn.
+        if (batch_ == Batch::Running) {
+            tab.status("Save cancelled. Resume or skip this document.");
+            batch_ = Batch::Attention;
+        }
+        if (batch_ == Batch::Attention) {
+            if (&tab != window_.editor) activate(found - tabs_.begin(), false);
+            batch_ = Batch::Paused;
+            save_controls();
+            return;
+        }
+        if (!tab.dirty()) ++resolved_;
+        else if (item.generation != tab.generation_ || item.revision != tab.revision_ || item.base.lock() != tab.document_) {
+            ++skipped_;
+            tab.status("Changed since Save All. New edits kept.");
+        } else {
+            if (tab.document_->path.empty() && &tab != window_.editor) activate(found - tabs_.begin(), false);
+            batch_ = Batch::Running;
+            tab.save_document(false, Editor::Transition::Batch);
+            if (!tab.saving_) retry_dispatch();
+            return;
+        }
+        saves_.pop_front();
+    }
+    finish_saves();
+}
+
 void EditorTabs::dispatch() {
+    advance_saves();
     // A recovery prompt owns the window focus scope. Keep subsequent results
     // in submission order until the prompt (or a picker) releases it.
     while (!arrivals_.empty() && !tabs_.empty()) {
         if (blocked() || window_.editor->saving_) {
-            if (!retry_) retry_ = Application::instance()->set_timeout(100, [this]() { retry_ = 0; dispatch(); });
+            retry_dispatch();
             return;
         }
         auto job = std::move(arrivals_.front());
@@ -1725,6 +1909,11 @@ void EditorTabs::approve(Editor &editor) {
 }
 
 void EditorTabs::closed(Editor &editor) {
+    if (tabs_.size() == 1) stop_saves(true);
+    else if (batch_ == Batch::Paused && saves_.front().owner == editor.id_) {
+        batch_ = Batch::Ready;
+        save_controls();
+    }
     editor.shutdown();
     remove_child(editor.tab_);
     remove_child(tabs_[active_]);
