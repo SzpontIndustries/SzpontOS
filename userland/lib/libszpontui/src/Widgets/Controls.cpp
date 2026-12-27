@@ -473,6 +473,62 @@ struct PickerIdentity {
     }
 };
 
+struct PickerViewProfile {
+    int sort{};
+    bool descending{};
+    bool hidden{};
+    bool recursive{};
+    int filter{};
+
+    bool operator==(const PickerViewProfile &other) const {
+        return sort == other.sort && descending == other.descending && hidden == other.hidden &&
+               recursive == other.recursive && filter == other.filter;
+    }
+};
+
+const char *picker_profile_name() { return "file-picker-view"; }
+
+PickerViewProfile load_picker_view_profile() {
+    PickerViewProfile fallback;
+    return ProfileIO::read_profile<PickerViewProfile>(picker_profile_name(), fallback,
+        [](const std::string &path, PickerViewProfile &profile) {
+            ProfileIO::Entries entries;
+            if (!ProfileIO::read_ini(path, entries)) return false;
+            int value;
+            if (ProfileIO::integer(entries["sort"], 0, 3, value)) profile.sort = value;
+            if (ProfileIO::integer(entries["filter"], 0, 1024, value)) profile.filter = value;
+            if (ProfileIO::integer(entries["descending"], 0, 1, value)) profile.descending = value;
+            if (ProfileIO::integer(entries["hidden"], 0, 1, value)) profile.hidden = value;
+            if (ProfileIO::integer(entries["recursive"], 0, 1, value)) profile.recursive = value;
+            return true;
+        });
+}
+
+void save_picker_view_profile(const PickerViewProfile &value) {
+    PickerViewProfile published;
+    std::string error;
+    ProfileIO::update_profile<PickerViewProfile>(picker_profile_name(), published,
+        [](const std::string &path, PickerViewProfile &profile) {
+            ProfileIO::Entries entries;
+            if (!ProfileIO::read_ini(path, entries)) return false;
+            int parsed;
+            if (ProfileIO::integer(entries["sort"], 0, 3, parsed)) profile.sort = parsed;
+            if (ProfileIO::integer(entries["filter"], 0, 1024, parsed)) profile.filter = parsed;
+            if (ProfileIO::integer(entries["descending"], 0, 1, parsed)) profile.descending = parsed;
+            if (ProfileIO::integer(entries["hidden"], 0, 1, parsed)) profile.hidden = parsed;
+            if (ProfileIO::integer(entries["recursive"], 0, 1, parsed)) profile.recursive = parsed;
+            return true;
+        },
+        [&](PickerViewProfile &current) {
+            current = value;
+            return ProfileSave::Saved;
+        },
+        [&value](FILE *stream) {
+            return fprintf(stream, "sort=%d\nfilter=%d\ndescending=%d\nhidden=%d\nrecursive=%d\n",
+                           value.sort, value.filter, value.descending, value.hidden, value.recursive) >= 0;
+        }, error);
+}
+
 struct PickerSnapshot {
     struct Location {
         std::string path;
@@ -497,7 +553,7 @@ struct PickerSnapshot {
 
 struct PickerIO {
     enum class Action { Initial, Browse, Open, Save, Refresh, Create, Filter, Search };
-    enum class Sort { Name, Modified, Size };
+    enum class Sort { Name, Modified, Size, Type };
     struct Job {
         Action action;
         Sort sort{Sort::Name};
@@ -540,8 +596,13 @@ struct PickerIO {
                 if (left.modified.tv_nsec != right.modified.tv_nsec)
                     return left.modified.tv_nsec < right.modified.tv_nsec;
             }
+            if (sort == Sort::Type && left.identity.type != right.identity.type)
+                return left.identity.type < right.identity.type;
             if (left.entry.title != right.entry.title) return left.entry.title < right.entry.title;
-            return left.entry.detail < right.entry.detail;
+            if (left.entry.detail != right.entry.detail) return left.entry.detail < right.entry.detail;
+            if (left.identity.object.filesystem != right.identity.object.filesystem)
+                return left.identity.object.filesystem < right.identity.object.filesystem;
+            return left.identity.object.inode < right.identity.object.inode;
         }
 
         void sort_results() {
@@ -1068,6 +1129,7 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<SegmentedControl> order{std::make_shared<NavigationInput<SegmentedControl>>()};
     std::shared_ptr<Button> direction{std::make_shared<Button>("Ascending")};
     bool descending{};
+    PickerViewProfile view_profile;
     std::string directory;
     std::string status;
     std::shared_ptr<TextBox> path{std::make_shared<NavigationInput<TextBox>>()};
@@ -1124,18 +1186,19 @@ struct FilePicker::Content : Widget {
           apply(std::make_shared<Button>(save ? "Save" : "Open")) {
         add_child(path);
         add_child(search);
-        order->set_options({"Name", "Modified", "Size"});
-        order->on_selected.connect([this](int) { reorder(); });
+        order->set_options({"Name", "Modified", "Size", "Type"});
+        order->on_selected.connect([this](int) { save_view_profile(); reorder(); });
         direction->on_click.connect([this] {
             descending = !descending;
             direction->set_text(descending ? "Descending" : "Ascending");
+            save_view_profile();
             reorder();
         });
         add_child(order);
         add_child(direction);
         if (!save) {
             add_child(recursive);
-            recursive->on_toggled.connect([this](bool) { schedule_filter(); });
+            recursive->on_toggled.connect([this](bool) { save_view_profile(); schedule_filter(); });
         }
         search->set_placeholder("Search files (Ctrl+F)");
         search->on_text_changed.connect([this](const std::string &text) {
@@ -1154,7 +1217,7 @@ struct FilePicker::Content : Widget {
             }
             labels.push_back("All files");
             types->set_options(std::move(labels));
-            types->on_selected.connect([this](int) { schedule_filter(); });
+            types->on_selected.connect([this](int) { save_view_profile(); schedule_filter(); });
             add_child(types);
         }
         add_child(back);
@@ -1183,7 +1246,7 @@ struct FilePicker::Content : Widget {
         create->set_enabled(false);
         create->on_click.connect([this] { make_folder(); });
         folder_name->on_return_pressed.connect([this](const std::string &) { make_folder(); });
-        hidden->on_toggled.connect([this](bool) { schedule_filter(); });
+        hidden->on_toggled.connect([this](bool) { save_view_profile(); schedule_filter(); });
         add_child(files);
         add_child(cancel);
         add_child(apply);
@@ -1227,6 +1290,15 @@ struct FilePicker::Content : Widget {
         choices.clear();
         focus.reset();
         anchor.reset();
+    }
+
+    void save_view_profile() {
+        view_profile.sort = order->selected();
+        view_profile.descending = descending;
+        view_profile.hidden = hidden->is_checked();
+        view_profile.recursive = !save && recursive->is_checked();
+        view_profile.filter = filters.empty() ? 0 : types->selected();
+        save_picker_view_profile(view_profile);
     }
 
     void remember_choices() {
@@ -1382,7 +1454,7 @@ struct FilePicker::Content : Widget {
     void reorder() {
         if (!files->snapshot.rows) return;
         if (!choices.empty() && files->selected_ >= 0) focus = files->choice(files->selected_);
-        pending_first = 0;
+        pending_first = files->first_;
         project_current();
     }
 
@@ -1433,6 +1505,14 @@ struct FilePicker::Content : Widget {
     }
 
     void start(std::string start) {
+        view_profile = load_picker_view_profile();
+        order->set_selected(std::clamp(view_profile.sort, 0, 3));
+        descending = view_profile.descending;
+        direction->set_text(descending ? "Descending" : "Ascending");
+        hidden->set_checked(view_profile.hidden);
+        if (!save) recursive->set_checked(view_profile.recursive);
+        if (!filters.empty()) types->set_selected(std::clamp(view_profile.filter, 0,
+                                                              static_cast<int>(filters.size())));
         const char *value = getenv("HOME");
         home_path = value && *value == '/' ? value : "/";
         if (start.empty()) {
