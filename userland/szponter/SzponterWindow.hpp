@@ -86,6 +86,7 @@ private:
     void finish_navigation(Scan &scan);
     std::unique_ptr<Scan> scan_;
     std::string pending_select_;
+    file_version_t pending_created_{};
     void apply_scan(Scan &scan, bool preserve_view);
     void stop_monitor();
     void stop_watch();
@@ -106,8 +107,9 @@ private:
     void open_with();
     void open_terminal();
     void toggle_hidden();
-    void toggle_new_folder(bool show);
-    void create_folder();
+    enum class NameEdit { Inactive, Folder, Document, Rename, Paste };
+    bool editing_name() const { return name_edit_ != NameEdit::Inactive; }
+    void end_name_edit();
     void prompt_delete_selected();
     void confirm_trash_selection(bool restore);
     void prompt_trash_action(bool empty);
@@ -118,7 +120,7 @@ private:
     bool protected_path(const std::string &path) const;
     void copy_selected(bool cut);
     void paste_clipboard(const std::string &name = {});
-    void begin_name_edit(const FileItem *item = nullptr, bool paste = false);
+    void begin_name_edit(NameEdit mode, const std::string &initial = {});
     void finish_name_edit();
     bool selected_item(FileItem &item) const;
     void layout_controls();
@@ -155,6 +157,7 @@ private:
     std::shared_ptr<SzpontUI::Button> home_btn_{std::make_shared<SzpontUI::Button>("Home")};
     std::shared_ptr<SzpontUI::Button> refresh_{std::make_shared<SzpontUI::Button>("Refresh")};
     std::shared_ptr<SzpontUI::Button> new_folder_btn_{std::make_shared<SzpontUI::Button>("New folder")};
+    std::shared_ptr<SzpontUI::Button> new_document_btn_{std::make_shared<SzpontUI::Button>("New document")};
     std::shared_ptr<SzpontUI::Button> terminal_btn_{std::make_shared<SzpontUI::Button>("Terminal")};
     std::shared_ptr<SzpontUI::Button> hidden_btn_{std::make_shared<SzpontUI::Button>("Hidden")};
     std::shared_ptr<SzpontUI::Button> mode_{std::make_shared<SzpontUI::Button>("List view")};
@@ -174,14 +177,12 @@ private:
     SzpontUI::Rect status_;
     bool grid_{true};
     bool show_hidden_{false};
-    bool creating_folder_{false};
-    bool name_edit_is_rename_{false};
-    bool name_edit_is_paste_{false};
+    NameEdit name_edit_{NameEdit::Inactive};
     struct Selection {
         std::string path;
         unsigned long navigation{};
         file_version_t source{}, directory{};
-    } rename_target_;
+    } edit_target_;
     bool capture_selection(const FileItem &item, Selection &target);
     void refresh_operation(std::string message, const std::string &select = {});
     struct Paste {

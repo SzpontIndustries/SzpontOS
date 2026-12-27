@@ -328,7 +328,7 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     chooser_ = std::make_shared<AppChooser>();
     report_ = std::make_shared<TrashReport>();
     for (auto &widget : std::vector<std::shared_ptr<Widget>>{
-             back_, forward_, up_, home_btn_, refresh_, new_folder_btn_, terminal_btn_,
+             back_, forward_, up_, home_btn_, refresh_, new_folder_btn_, new_document_btn_, terminal_btn_,
              hidden_btn_, mode_, rename_btn_, copy_btn_, cut_btn_, paste_btn_, path_, search_, recursive_btn_, reveal_btn_, new_folder_name_, create_folder_btn_,
              cancel_folder_btn_, open_with_btn_, trash_btn_, restore_btn_, empty_btn_, places_, list_, cancel_operation_, dialog_, chooser_, report_}) {
         add_child(widget);
@@ -398,7 +398,8 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     up_->on_click.connect([this]() { go_up(); });
     home_btn_->on_click.connect([this]() { navigate_to(home_dir_); });
     refresh_->on_click.connect([this]() { load_directory(current_path_, Route::Refresh); });
-    new_folder_btn_->on_click.connect([this]() { toggle_new_folder(!creating_folder_); });
+    new_folder_btn_->on_click.connect([this]() { begin_name_edit(NameEdit::Folder); });
+    new_document_btn_->on_click.connect([this]() { begin_name_edit(NameEdit::Document); });
     terminal_btn_->on_click.connect([this]() { open_terminal(); });
     hidden_btn_->on_click.connect([this]() { toggle_hidden(); });
     mode_->on_click.connect([this]() {
@@ -406,7 +407,7 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
         list_->set_grid(grid_);
         mode_->set_text(grid_ ? "List view" : "Grid view");
     });
-    rename_btn_->on_click.connect([this]() { FileItem item; if (selected_item(item)) begin_name_edit(&item); });
+    rename_btn_->on_click.connect([this]() { begin_name_edit(NameEdit::Rename); });
     copy_btn_->on_click.connect([this]() { copy_selected(false); });
     cut_btn_->on_click.connect([this]() { copy_selected(true); });
     paste_btn_->on_click.connect([this]() { paste_clipboard(); });
@@ -427,8 +428,10 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
         if (index < 0 || static_cast<size_t>(index) >= choice.apps.size()) return;
         const auto &app = choice.apps[index];
         choice.cancel->on_click();
-        if (!still_present(choice.item)) return paste_status("The selected file was replaced.");
-        if (app.launch(SzpontDesktop::DesktopConfig::load().terminal, choice.item.full_path, current_path_) < 0)
+        auto terminal = SzpontDesktop::DesktopConfig::load().terminal;
+        if (request_ || !current_directory() || !still_present(choice.item))
+            return paste_status("The selected file was replaced.");
+        if (app.launch(terminal, choice.item.full_path, current_path_) < 0)
             error_ = "Could not start " + app.name + ": " + strerror(errno);
         else if (choice.remember->is_checked() && !SzpontDesktop::XdgRegistry::set_default(choice.mime, app.id))
             error_ = std::string("Could not save default: ") + strerror(errno);
@@ -436,8 +439,8 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     });
 
     new_folder_name_->on_return_pressed.connect([this](const std::string &) { finish_name_edit(); });
-    create_folder_btn_->on_click.connect([this]() { create_folder(); });
-    cancel_folder_btn_->on_click.connect([this]() { toggle_new_folder(false); });
+    create_folder_btn_->on_click.connect([this]() { finish_name_edit(); });
+    cancel_folder_btn_->on_click.connect([this]() { end_name_edit(); });
     dialog_->on_dismissed.connect([this]() { list_->set_focus(); });
 
     signal(SIGCHLD, SIG_IGN);
@@ -816,7 +819,7 @@ void SzponterWindow::stop_search() {
 void SzponterWindow::toggle_search() {
     if (!recursive_) {
         if (request_ || unavailable_ || current_path_.empty() || protected_path(current_path_) ||
-            executor_.active() || waiting_ || creating_folder_) return;
+            executor_.active() || pending_created_.filesystem || waiting_ || editing_name()) return;
         if (scan_ || batch_timer_) dirty_ = true;
         cancel_scan();
         local_files_.swap(files_);
@@ -904,6 +907,7 @@ void SzponterWindow::stop_monitor() {
     request_.reset();
     stop_watch();
     pending_select_.clear();
+    pending_created_ = {};
     dirty_ = false;
 }
 
@@ -966,13 +970,14 @@ void SzponterWindow::unavailable() {
     auto next = std::move(request_);
     stop_monitor();
     if (!unavailable_) {
+        if (executor_.creating()) executor_.cancel();
         ++navigation_;
         unavailable_ = true;
         waiting_ = false;
         X11Backend::instance().cancel_pastes(this);
-        for (auto &button : {paste_btn_, new_folder_btn_, terminal_btn_, rename_btn_, copy_btn_, cut_btn_, open_with_btn_})
+        for (auto &button : {paste_btn_, new_folder_btn_, new_document_btn_, terminal_btn_, rename_btn_, copy_btn_, cut_btn_, open_with_btn_})
             button->set_enabled(false);
-        if (creating_folder_) toggle_new_folder(false);
+        if (editing_name()) end_name_edit();
         if (!conflict_dialog_ && dialog_->is_visible()) dialog_->dismiss();
         if (chooser_->is_visible()) chooser_->cancel->on_click();
         files_.clear();
@@ -1071,6 +1076,7 @@ void SzponterWindow::scan_slice() {
         else if (completed->error == EAGAIN) dirty_ = true;
         else {
             pending_select_.clear();
+            pending_created_ = {};
             checks_ = 8;
         }
         if (dirty_) {
@@ -1130,13 +1136,26 @@ void SzponterWindow::apply_scan(Scan &scan, bool preserve_view) {
     directory_ = scan.version;
     checks_ = 0;
     if (unavailable_) {
-        for (auto &button : {paste_btn_, new_folder_btn_, terminal_btn_, rename_btn_, copy_btn_, cut_btn_, open_with_btn_})
+        for (auto &button : {paste_btn_, new_folder_btn_, new_document_btn_, terminal_btn_, rename_btn_, copy_btn_, cut_btn_, open_with_btn_})
             button->set_enabled(true);
     }
     unavailable_ = false;
     if (!pending_select_.empty()) {
         restore = std::move(pending_select_);
         pending_select_.clear();
+        if (pending_created_.filesystem) {
+            auto found = std::find_if(files_.begin(), files_.end(), [&](const auto &entry) {
+                return entry.name == restore && same_object(entry.version, pending_created_);
+            });
+            pending_created_ = {};
+            if (found == files_.end() || !still_present(*found)) {
+                selected_.clear();
+                cursor_.clear();
+                anchor_.clear();
+                if (error_.empty()) error_ = "Created item was moved or replaced.";
+                return update_filter({}, true);
+            }
+        }
         preserve_view = false; // Scroll to the requested entry, even outside the old viewport.
     }
     update_filter(restore, preserve_view);
@@ -1144,6 +1163,8 @@ void SzponterWindow::apply_scan(Scan &scan, bool preserve_view) {
 
 void SzponterWindow::load_directory(const std::string &path, Route route, int index, const std::string &select) {
     if (path.empty()) return;
+    if (executor_.creating()) executor_.cancel();
+    if (editing_name()) end_name_edit();
     if (recursive_ && route == Route::Refresh) return restart_search();
     if (recursive_) toggle_search();
     auto next = std::make_unique<Navigation>();
@@ -1226,7 +1247,7 @@ void SzponterWindow::finish_navigation(Scan &scan) {
         ++navigation_;
         waiting_ = false;
         X11Backend::instance().cancel_pastes(this);
-        if (creating_folder_) toggle_new_folder(false);
+        if (editing_name()) end_name_edit();
         if (!conflict_dialog_ && dialog_->is_visible()) dialog_->dismiss();
         if (chooser_->is_visible()) chooser_->cancel->on_click();
     }
@@ -1337,8 +1358,9 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
 }
 
 void SzponterWindow::open_item(const FileItem &item) {
+    if (request_ || executor_.creating() || pending_created_.filesystem) return;
     if (in_trash()) return prompt_trash_action(false);
-    if (!still_present(item)) return paste_status("The selected item was replaced.");
+    if (!current_directory() || !still_present(item)) return paste_status("The selected item was replaced.");
     error_.clear();
     if (item.broken_symlink) {
         error_ = "Broken symbolic link: " + item.name;
@@ -1347,6 +1369,10 @@ void SzponterWindow::open_item(const FileItem &item) {
     }
     if (item.type == FileType::Directory) {
         navigate_to(item.full_path);
+        if (request_ && !item.is_symlink) {
+            request_->identity = item.version;
+            request_->opened = true;
+        }
         return;
     }
     using namespace SzpontDesktop;
@@ -1360,10 +1386,11 @@ void SzponterWindow::open_item(const FileItem &item) {
     } else {
         auto mime = document_mime(item);
         auto app = XdgRegistry::default_application(mime);
-        if (!still_present(item)) return paste_status("The selected file was replaced.");
+        auto terminal = DesktopConfig::load().terminal;
+        if (!current_directory() || !still_present(item)) return paste_status("The selected file was replaced.");
         if (app.exec.empty()) {
             error_ = "No application is available for \"" + item.name + "\".";
-        } else if (app.launch(DesktopConfig::load().terminal, item.full_path, current_path_) < 0) {
+        } else if (app.launch(terminal, item.full_path, current_path_) < 0) {
             error_ = "Could not start " + app.name + ": " + strerror(errno);
         }
     }
@@ -1371,6 +1398,7 @@ void SzponterWindow::open_item(const FileItem &item) {
 }
 
 void SzponterWindow::open_with() {
+    if (request_ || executor_.creating() || pending_created_.filesystem) return;
     if (in_trash()) return prompt_trash_action(false);
     using SzpontDesktop::XdgRegistry;
     auto &choice = *chooser_;
@@ -1427,67 +1455,6 @@ void SzponterWindow::toggle_hidden() {
     update_filter();
 }
 
-void SzponterWindow::toggle_new_folder(bool show) {
-    if (recursive_) return;
-    if (show && protected_path(current_path_)) return;
-    if (show && (current_path_.empty() || unavailable_ || executor_.active())) return;
-    creating_folder_ = show;
-    new_folder_name_->set_visible(show);
-    create_folder_btn_->set_visible(show);
-    cancel_folder_btn_->set_visible(show);
-    if (show) {
-        new_folder_name_->set_text({});
-        name_edit_is_rename_ = false;
-        name_edit_is_paste_ = false;
-        create_folder_btn_->set_text("Create");
-        layout_controls();
-        new_folder_name_->set_focus();
-    } else {
-        layout_controls();
-        list_->set_focus();
-    }
-    update();
-}
-
-void SzponterWindow::create_folder() {
-    if (!creating_folder_) return;
-    if (!current_directory()) return unavailable();
-    std::string name = trim(new_folder_name_->text());
-    if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos) {
-        error_ = "Invalid folder name.";
-        update(status_);
-        return;
-    }
-    if (name_edit_is_rename_) {
-        toggle_new_folder(false);
-        if (rename_target_.navigation != navigation_)
-            return refresh_operation("Rename cancelled: active folder changed.");
-        std::string full = current_path_ == "/" ? "/" + name : current_path_ + "/" + name;
-        return start_operation({Operation::Rename, rename_target_.path, full, rename_target_.source, rename_target_.directory},
-            [this, name](auto result, auto, bool current) {
-                std::string message;
-                if (result.published && !result.ok) message = "Renamed; durability uncertain: " + result.detail;
-                else if (!result.ok) message = (result.conflict ? "Rename conflict: " : "Rename failed: ") + result.detail;
-                if (current) refresh_operation(message, result.published ? name : "");
-                else paste_status(message.empty() ? "Renamed to " + name : message);
-            });
-    }
-    if (name_edit_is_paste_) {
-        toggle_new_folder(false);
-        paste_clipboard(name);
-        return;
-    }
-    std::string full = current_path_ == "/" ? "/" + name : current_path_ + "/" + name;
-    if (mkdir(full.c_str(), 0755) != 0) {
-        error_ = "Could not create \"" + name + "\": " + strerror(errno);
-        update(status_);
-        return;
-    }
-    toggle_new_folder(false);
-    load_directory(current_path_, Route::Refresh, -1, name);
-    list_->set_focus();
-}
-
 bool SzponterWindow::selected_item(FileItem &item) const {
     if (selected_.size() != 1) return false;
     const auto &[path, version] = *selected_.begin();
@@ -1504,6 +1471,7 @@ bool SzponterWindow::selected_item(FileItem &item) const {
 void SzponterWindow::refresh_operation(std::string message, const std::string &select) {
     if (request_) { dirty_ = true; return; }
     pending_select_ = select;
+    pending_created_ = {};
     if (!select.empty()) {
         if (select.front() == '.' && !show_hidden_) toggle_hidden();
         if (lower(select).find(lower(trim(search_->text()))) == std::string::npos) search_->set_text({});
@@ -1514,7 +1482,7 @@ void SzponterWindow::refresh_operation(std::string message, const std::string &s
 }
 
 bool SzponterWindow::capture_selection(const FileItem &item, Selection &target) {
-    if (creating_folder_) toggle_new_folder(false);
+    if (editing_name()) end_name_edit();
     target = {item.full_path, navigation_};
     if (!directory_version(current_path_, target.directory) ||
         szpont_lversion(item.full_path.c_str(), &target.source)) {
@@ -1532,21 +1500,26 @@ bool SzponterWindow::capture_selection(const FileItem &item, Selection &target) 
     return true;
 }
 
-void SzponterWindow::begin_name_edit(const FileItem *item, bool paste) {
-    if (recursive_) return;
-    if (protected_path(current_path_) || (item && protected_path(item->full_path))) return;
-    if (dialog_->is_visible() || executor_.active() || waiting_) return;
-    if (item && !capture_selection(*item, rename_target_)) return;
-    name_edit_is_rename_ = item != nullptr;
-    name_edit_is_paste_ = paste;
-    if (item) {
-        new_folder_name_->set_text(item->name);
-        create_folder_btn_->set_text("Rename");
+void SzponterWindow::begin_name_edit(NameEdit mode, const std::string &initial) {
+    if (recursive_ || request_ || unavailable_ || pending_created_.filesystem || current_path_.empty() || protected_path(current_path_) ||
+        dialog_->is_visible() || chooser_->is_visible() || executor_.active() || waiting_) return;
+    if (mode == name_edit_) { new_folder_name_->set_focus(); return; }
+    std::string text = initial;
+    if (mode == NameEdit::Rename) {
+        FileItem item;
+        if (!selected_item(item) || protected_path(item.full_path) || !capture_selection(item, edit_target_)) return;
+        text = item.name;
     } else {
-        new_folder_name_->set_text(conflict_.path.substr(conflict_.path.find_last_of('/') + 1));
-        create_folder_btn_->set_text("Paste");
+        if (!directory_.filesystem) return paste_status("Cannot verify this folder on this filesystem.");
+        edit_target_ = {current_path_, navigation_, {}, directory_};
+        if (mode == NameEdit::Paste) text = conflict_.path.substr(conflict_.path.find_last_of('/') + 1);
     }
-    creating_folder_ = true;
+    name_edit_ = mode;
+    error_.clear();
+    new_folder_name_->set_placeholder(mode == NameEdit::Document ? "Text document name (e.g. Notes.txt)" :
+                                      mode == NameEdit::Folder ? "New folder name" : "New name");
+    new_folder_name_->set_text(text);
+    create_folder_btn_->set_text(mode == NameEdit::Rename ? "Rename" : mode == NameEdit::Paste ? "Paste" : "Create");
     new_folder_name_->set_visible(true);
     create_folder_btn_->set_visible(true);
     cancel_folder_btn_->set_visible(true);
@@ -1555,8 +1528,63 @@ void SzponterWindow::begin_name_edit(const FileItem *item, bool paste) {
     update();
 }
 
+void SzponterWindow::end_name_edit() {
+    name_edit_ = NameEdit::Inactive;
+    new_folder_name_->set_visible(false);
+    create_folder_btn_->set_visible(false);
+    cancel_folder_btn_->set_visible(false);
+    layout_controls();
+    list_->set_focus();
+    update();
+}
+
 void SzponterWindow::finish_name_edit() {
-    if (creating_folder_) create_folder();
+    if (!editing_name() || request_ || executor_.active() || waiting_ || recursive_ || unavailable_ ||
+        protected_path(current_path_)) return;
+    if (edit_target_.navigation != navigation_ || !same_object(edit_target_.directory, directory_)) {
+        end_name_edit();
+        return paste_status("Operation cancelled: active folder changed.");
+    }
+    std::string name = trim(new_folder_name_->text());
+    if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos ||
+        name.find('\0') != std::string::npos) return paste_status("Invalid name.");
+    auto full = current_path_ == "/" ? "/" + name : current_path_ + "/" + name;
+    if (protected_path(full)) return paste_status("This name is reserved for Trash.");
+    if (name_edit_ == NameEdit::Rename) {
+        end_name_edit();
+        return start_operation({Operation::Rename, edit_target_.path, full, edit_target_.source, edit_target_.directory},
+            [this, name](auto result, auto, bool current) {
+                std::string message;
+                if (result.published && !result.ok) message = "Renamed; durability uncertain: " + result.detail;
+                else if (!result.ok) message = (result.conflict ? "Rename conflict: " : "Rename failed: ") + result.detail;
+                if (current) refresh_operation(message, result.published ? name : "");
+                else paste_status(message.empty() ? "Renamed to " + name : message);
+            });
+    }
+    if (name_edit_ == NameEdit::Paste) {
+        end_name_edit();
+        return paste_clipboard(name);
+    }
+    auto mode = name_edit_;
+    if (mode == NameEdit::Document) {
+        auto type = file_type(name, S_IFREG);
+        if (type == FileType::DesktopApp || type == FileType::Image)
+            return paste_status("Choose a text document name, for example Notes.txt.");
+    }
+    auto operation = mode == NameEdit::Folder ? Operation::CreateFolder : Operation::CreateDocument;
+    FileOperations::Request request{operation, {}, edit_target_.path, {}, edit_target_.directory};
+    request.name = name;
+    start_operation(std::move(request), [this, mode, name](auto result, auto, bool current) {
+        if (!result.published) {
+            if (current && result.error != ECANCELED) begin_name_edit(mode, name);
+            return paste_status(result.error == EEXIST ? "Name already exists. Choose another name." : result.detail);
+        }
+        auto message = result.ok ? std::string{} : "Created; " + result.detail;
+        if (!current) return paste_status(message);
+        refresh_operation(message, result.created.filesystem ? name : "");
+        pending_created_ = result.created;
+    });
+    if (executor_.active()) end_name_edit();
 }
 
 SzponterWindow::~SzponterWindow() {
@@ -1603,6 +1631,8 @@ void SzponterWindow::start_operation(FileOperations::Request request, Completion
     operation_request_ = request_serial_;
     completion_ = std::move(completion);
     operation_label_ = operation == Operation::Copy ? "Copy" : operation == Operation::Move ? "Move" :
+                       operation == Operation::CreateFolder ? "New folder" :
+                       operation == Operation::CreateDocument ? "New document" :
                        operation == Operation::Rename ? "Rename" :
                        operation == Operation::Restore ? "Restore" :
                        operation == Operation::PrepareEmpty || operation == Operation::Empty ? "Empty Trash" : "Trash";
@@ -1706,7 +1736,7 @@ void SzponterWindow::copy_selected(bool cut) {
 void SzponterWindow::paste_clipboard(const std::string &requested_name) {
     if (recursive_) return;
     if (protected_path(current_path_)) return paste_status("Use Trash to move items here.");
-    if (unavailable_ || waiting_ || executor_.active() || creating_folder_ || dialog_->is_visible() || chooser_->is_visible()) return;
+    if (unavailable_ || waiting_ || executor_.active() || editing_name() || dialog_->is_visible() || chooser_->is_visible()) return;
     Paste request;
     if (!requested_name.empty()) request = conflict_;
     else {
@@ -1730,7 +1760,7 @@ void SzponterWindow::paste_clipboard(const std::string &requested_name) {
 
 void SzponterWindow::receive_paste(Paste request, const std::string &requested_name,
                                    const X11Backend::SelectionData &data) {
-    if (request.navigation != navigation_ || creating_folder_ || dialog_->is_visible() || chooser_->is_visible())
+    if (request.navigation != navigation_ || editing_name() || dialog_->is_visible() || chooser_->is_visible())
         return paste_status("Paste cancelled: the active folder or dialog changed.");
     X11Backend::FileOffer group;
     if (!X11Backend::decode_files(data.format, data.bytes, group))
@@ -1803,7 +1833,7 @@ void SzponterWindow::show_conflict(const Paste &offer, const std::string &name) 
     conflict_ = offer;
     schedule_scan();
     dialog_->present("Name conflict", "Choose a new name for " + name, "Choose name", [this] {
-        if (conflict_.navigation == navigation_) begin_name_edit(nullptr, true);
+        if (conflict_.navigation == navigation_) begin_name_edit(NameEdit::Paste);
     });
 }
 
@@ -1816,7 +1846,7 @@ void SzponterWindow::prompt_delete_selected() {
 
 void SzponterWindow::confirm_trash_selection(bool restore) {
     if (selected_.empty()) return paste_status("Select files or folders first.");
-    if (creating_folder_) toggle_new_folder(false);
+    if (editing_name()) end_name_edit();
     FileOperations::Request batch{restore ? Operation::Restore : Operation::Trash, {},
                                   restore ? trash_for(current_path_) : trash_root_, {}, directory_};
     for (auto index : visible_) {
@@ -1906,7 +1936,7 @@ void SzponterWindow::layout_controls() {
     bool trash = in_trash();
     restore_btn_->set_visible(trash);
     empty_btn_->set_visible(trash);
-    for (auto &button : {new_folder_btn_, rename_btn_, cut_btn_, paste_btn_, trash_btn_})
+    for (auto &button : {new_folder_btn_, new_document_btn_, rename_btn_, cut_btn_, paste_btn_, trash_btn_})
         button->set_visible(!recursive_ && !protected_path(current_path_));
     copy_btn_->set_visible(!recursive_);
     mode_->set_visible(!recursive_);
@@ -1926,6 +1956,7 @@ void SzponterWindow::layout_controls() {
         {home_btn_, ui_px(62)},
         {refresh_, ui_px(76)},
         {new_folder_btn_, ui_px(94)},
+        {new_document_btn_, ui_px(128)},
         {terminal_btn_, ui_px(84)},
         {hidden_btn_, ui_px(70)},
         {mode_, ui_px(88)},
@@ -1957,7 +1988,7 @@ void SzponterWindow::layout_controls() {
     search_->set_bounds({pad + w - filter, y, filter, row});
     y += row + gap;
 
-    if (creating_folder_) {
+    if (editing_name()) {
         int btn_w = ui_px(76);
         int name_w = std::max(ui_px(80), w - btn_w * 2 - gap * 2);
         new_folder_name_->set_bounds({pad, y, name_w, row});
@@ -2066,8 +2097,8 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
             event.accept();
             return;
         }
-        if (creating_folder_) {
-            toggle_new_folder(false);
+        if (editing_name()) {
+            end_name_edit();
             event.accept();
             return;
         }
@@ -2089,7 +2120,7 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
     }
 
     if (mods.ctrl) {
-        if ((key == XK_a || key == XK_A) && !creating_folder_ && focused_widget() != path_.get() && focused_widget() != search_.get()) {
+        if ((key == XK_a || key == XK_A) && !editing_name() && focused_widget() != path_.get() && focused_widget() != search_.get()) {
             list_->set_focus();
             select_row(list_->selected(), true);
             event.accept();
@@ -2101,7 +2132,10 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
             search_->set_focus(); event.accept(); return;
         }
         if (key == XK_h || key == XK_H) { toggle_hidden(); event.accept(); return; }
-        if (mods.shift && (key == XK_n || key == XK_N)) { toggle_new_folder(true); event.accept(); return; }
+        if (!mods.alt && (key == XK_n || key == XK_N)) {
+            begin_name_edit(mods.shift ? NameEdit::Folder : NameEdit::Document);
+            event.accept(); return;
+        }
         if (key == XK_r || key == XK_R) { load_directory(current_path_, Route::Refresh); event.accept(); return; }
         if (key == XK_c || key == XK_C) { copy_selected(false); event.accept(); return; }
         if (key == XK_x || key == XK_X) { copy_selected(true); event.accept(); return; }
@@ -2113,7 +2147,7 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
         if (key == XK_Home) { navigate_to(home_dir_); event.accept(); return; }
     } else {
         if (key == XK_F2 && focused_widget() == list_.get()) {
-            FileItem item; if (selected_item(item)) begin_name_edit(&item);
+            begin_name_edit(NameEdit::Rename);
             event.accept(); return;
         }
         if (key == XK_BackSpace && focused_widget() != path_.get() && focused_widget() != search_.get() &&

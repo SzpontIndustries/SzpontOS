@@ -37,6 +37,7 @@ struct Result {
     std::vector<std::string> published_paths{};
     std::vector<TrashItem> retry_items{};
     std::vector<std::string> report{};
+    file_version_t created{};
 };
 
 struct Transfer {
@@ -46,7 +47,7 @@ struct Transfer {
 struct Removal;
 using RemovePlan = std::shared_ptr<Removal>;
 
-enum class Operation { Copy, Move, Rename, OpenTrash, Trash, Restore, PrepareEmpty, Empty };
+enum class Operation { Copy, Move, Rename, CreateFolder, CreateDocument, OpenTrash, Trash, Restore, PrepareEmpty, Empty };
 std::string encode_path(const std::string &path);
 bool decode_path(const std::string &encoded, std::string &path);
 std::string trash_volume(const std::string &root);
@@ -81,6 +82,8 @@ struct Request {
     RemovePlan plan{};
     std::vector<Source> sources{};
     std::vector<TrashItem> items{};
+    std::string name{}; // Single component relative to destination for creation.
+    bool creating() const { return operation == Operation::CreateFolder || operation == Operation::CreateDocument; }
 };
 
 // One joinable job per window. Only the atomic counters and gate are shared
@@ -93,6 +96,7 @@ public:
     Executor &operator=(const Executor &) = delete;
     int start(Request request);
     bool active() const { return active_; }
+    bool creating() const { return active_ && request_.creating(); }
     const Progress &progress() const { return progress_; }
     void cancel();
     void resolve(Decision decision) { progress_.decision = decision; }

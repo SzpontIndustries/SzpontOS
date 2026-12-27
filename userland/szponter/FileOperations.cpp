@@ -67,6 +67,9 @@ namespace {
 
 Result fail(int error, const char *where) {
     const char *reason = error == EAGAIN ? "file or folder changed" :
+                         error == EACCES ? "permission denied" :
+                         error == EROFS ? "read-only filesystem" :
+                         error == ENOSPC ? "no space left on device" :
                          error == ELOOP ? "unexpected symbolic link" : strerror(error);
     return {false, error, std::string(where) + ": " + reason,
             error == EAGAIN || error == EEXIST || error == ENOTEMPTY || error == ELOOP ||
@@ -121,6 +124,67 @@ bool fits(const std::string &path) {
     if (path.empty() || path.size() >= 256 || std::count(path.begin(), path.end(), '/') > 64) return false;
     auto leaf = path.substr(path.find_last_of('/') + 1);
     return !leaf.empty() && leaf.size() < 128 && leaf != "." && leaf != "..";
+}
+
+Result create_entry(Progress &progress, const Request &request) {
+    const auto &parent = request.destination;
+    const auto &name = request.name;
+    if (parent.empty() || parent.front() != '/' || parent.find('\0') != std::string::npos ||
+        name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos ||
+        name.find('\0') != std::string::npos) return fail(EINVAL, "invalid name");
+    auto path = (parent == "/" ? "" : parent) + "/" + name;
+    if (!fits(path)) return fail(ENAMETOOLONG, "destination");
+    if (reserved_trash_path(path)) return fail(EACCES, "reserved Trash location");
+
+    progress.phase = Phase::Verifying;
+    constexpr int directory_flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    int dir = retry([&] { return open(parent.c_str(), directory_flags); });
+    if (dir < 0) return fail(errno, "open parent folder");
+    file_version_t actual{};
+    const auto &expected = request.directory;
+    Result result = ok();
+    // Unrelated entries can change while the user types. Only pin the parent
+    // identity; the exclusive syscall arbitrates conflicts on the leaf.
+    if (retry([&] { return fversion(dir, &actual); })) result = fail(errno, "identify parent folder");
+    else if (!expected.filesystem || actual.filesystem != expected.filesystem ||
+             actual.inode != expected.inode || actual.generation != expected.generation)
+        result = fail(EAGAIN, "parent folder replaced");
+    else if (!progress.commit()) result = cancelled();
+    if (!result.ok) { finish(dir, result); return result; }
+
+    progress.phase = Phase::Publishing;
+    const bool folder = request.operation == Operation::CreateFolder;
+    int fd = folder ? retry([&] { return mkdirat(dir, name.c_str(), 0755); }) :
+        retry([&] { return openat(dir, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666); });
+    if (fd < 0) {
+        result = fail(errno, folder ? "create folder" : "create document");
+        finish(dir, result);
+        return result;
+    }
+
+    // Publication is irreversible. Attempt both syncs even when identification
+    // or the first sync fails, and retain the identity across close errors.
+    if (folder) fd = retry([&] { return openat(dir, name.c_str(), directory_flags); });
+    file_version_t created{};
+    if (fd < 0 || retry([&] { return fversion(fd, &created); })) {
+        result = fail(errno, "identify created item");
+        created = {};
+    }
+    Result sync = ok();
+    if (fd >= 0) {
+        flush(fd, sync);
+        finish(fd, sync);
+    }
+    Result parent_sync = ok();
+    flush(dir, parent_sync);
+    finish(dir, parent_sync);
+    if (!sync.ok || !parent_sync.ok) {
+        result = sync.ok ? parent_sync : sync;
+        result.detail = "durability uncertain: " + result.detail;
+    }
+    result.published = true;
+    result.created = created;
+    return result;
 }
 
 // Preorder: parent indices survive vector growth. Reverse order is safe for
@@ -1332,7 +1396,8 @@ void *Executor::run(void *self) {
     auto &job = *static_cast<Executor *>(self);
     auto &request = job.request_;
     auto &progress = job.progress_;
-    if (!request.items.empty()) job.result_ = trash_group(progress, request);
+    if (request.creating()) job.result_ = create_entry(progress, request);
+    else if (!request.items.empty()) job.result_ = trash_group(progress, request);
     else if (!request.sources.empty()) job.result_ = transfer_group(progress, request);
     else if (request.operation == Operation::Copy || request.operation == Operation::Move || request.operation == Operation::Rename)
         job.result_ = transfer(progress, request.source, request.destination,
