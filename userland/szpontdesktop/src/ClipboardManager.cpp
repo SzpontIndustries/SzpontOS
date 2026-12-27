@@ -31,15 +31,7 @@ bool ClipboardManager::Transaction::matches(const Transaction &other) const {
            version.changes == other.version.changes;
 }
 
-ClipboardManager::Transaction ClipboardManager::load_preference() const {
-    return resolve_preference(std::nullopt);
-}
-
-ClipboardManager::Transaction ClipboardManager::save_preference(bool enabled) const {
-    return resolve_preference(enabled);
-}
-
-ClipboardManager::Transaction ClipboardManager::resolve_preference(std::optional<bool> edit) const try {
+ClipboardManager::Transaction ClipboardManager::PreferenceJob::resolve_preference(std::optional<bool> edit) try {
     using namespace SzpontUI;
     const auto expected = directory_ + "/" + profile_ + ".conf";
     auto attached = [this] {
@@ -95,16 +87,22 @@ ClipboardManager::Transaction ClipboardManager::resolve_preference(std::optional
         edit = false;
     } else {
         if (!edit) return current;
+        // The journal may already have been unlinked when its final sync failed.
+        if (current.enabled == *edit) {
+            Transaction checked;
+            if (!sync_parent_directory(expected) || !snapshot(checked) || !checked.matches(current))
+                return uncertain;
+            return checked;
+        }
         if (!current.matches(transaction_)) {
             current.superseded = true;
             return current;
         }
-        if (current.enabled == *edit) return current;
         if (!journal.prepare(current.version, *edit)) return uncertain;
     }
 
     const bool enabled = *edit;
-    Transaction staged{Preference::Ready, enabled, {}, recovering};
+    staged = {Preference::Ready, enabled, {}, recovering};
     std::string error;
     auto result = file.publish(
         [enabled](FILE *out) { return fprintf(out, "collecting=%d\n", enabled) > 0; },
@@ -122,90 +120,110 @@ ClipboardManager::Transaction ClipboardManager::resolve_preference(std::optional
     return {};
 }
 
-bool ClipboardManager::start_preference(std::optional<bool> save) {
-    // Only the event thread changes transaction_, and only after joining.
-    saving_value_ = save;
-    done_ = false;
-    running_ = !pthread_create(&worker_, nullptr, [](void *arg) -> void * {
-        auto &manager = *static_cast<ClipboardManager *>(arg);
-        manager.worker_result_ = manager.saving_value_ ? manager.save_preference(*manager.saving_value_)
-                                                      : manager.load_preference();
-        manager.done_ = true;
+bool ClipboardManager::start_preference(std::optional<bool> save) try {
+    // A timed-out worker may outlive the desktop. Give it only profile metadata.
+    auto job = std::make_shared<PreferenceJob>();
+    job->profile_ = profile_;
+    job->directory_ = directory_;
+    job->transaction_ = transaction_;
+    job->save = save;
+    auto *owner = new std::shared_ptr<PreferenceJob>(job);
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr)) {
+        delete owner;
+        return false;
+    }
+    pthread_t thread;
+    int error = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (!error) error = pthread_create(&thread, &attr, [](void *arg) -> void * {
+        std::unique_ptr<std::shared_ptr<PreferenceJob>> hold(static_cast<std::shared_ptr<PreferenceJob> *>(arg));
+        auto &work = **hold;
+        work.result = work.resolve_preference(work.save);
+        work.done = true;
         return nullptr;
-    }, this);
-    return running_;
+    }, owner);
+    pthread_attr_destroy(&attr);
+    if (error) {
+        delete owner;
+        return false;
+    }
+    job_ = std::move(job);
+    return true;
+} catch (const std::bad_alloc &) {
+    return false;
 }
 
-void ClipboardManager::join_preference() {
-    pthread_join(worker_, nullptr);
-    running_ = false;
-    recovering_ = false;
-    const auto &result = worker_result_;
+void ClipboardManager::accept_preference() {
+    auto job = std::move(job_);
+    const auto &result = job->result;
     readable_ = result.state == Preference::Ready;
     if (!readable_) {
-        preference_ = result.state;
-        // Keep a pending opt-out tied to its original version across transient failures.
-        if (decision_.value_or(false)) decision_.reset();
+        if (job->staged.version.filesystem) candidate_ = job->staged;
+        preference_ = decision_ && result.state == Preference::ReadError ? Preference::SaveError : result.state;
         return;
     }
-
-    const bool external = result.superseded || (!saving_value_ && !result.matches(transaction_));
-    // A pause queued while enabling must survive recovery of that opt-in.
-    const bool queued_pause = decision_ && !*decision_ && !transaction_.enabled && result.enabled;
-    if (!queued_pause && (external || saving_value_ == decision_))
-        decision_.reset();
-    if (!saving_value_ && !external && decision_) {
-        // An unchanged periodic read cannot acknowledge a queued edit or fsync.
+    if (decision_ && (!job->save || result.enabled != *decision_)) {
+        // Only advance a queued toggle across our own verified publication.
+        // A periodic read alone cannot acknowledge an edit or directory sync.
+        const bool own_publication = job->staged.version.filesystem && !result.superseded && result.matches(job->staged);
+        const bool verified_candidate = candidate_.version.filesystem && result.matches(candidate_);
+        if (result.enabled != *decision_ && !result.matches(transaction_) && !own_publication && !verified_candidate) {
+            readable_ = false;
+            conflict_ = true;
+            preference_ = Preference::SaveError;
+            return;
+        }
+        transaction_ = result;
+        candidate_ = {};
         preference_ = Preference::Saving;
         return;
     }
     transaction_ = result;
-    preference_ = decision_ ? Preference::Saving : result.state;
+    candidate_ = {};
+    conflict_ = false;
+    decision_.reset();
+    preference_ = result.state;
 }
 
 void ClipboardManager::poll_preference() {
     const bool was_enabled = collecting();
     const auto previous = preference_;
     const auto base = transaction_;
-    if (running_) {
-        if (recovering_ && readable_) {
+    if (job_) {
+        if (job_->recovering_ && readable_) {
             readable_ = false;
             clear_history();
             if (on_history_changed) on_history_changed();
         }
-        if (!done_) return;
-        join_preference();
+        if (!job_->done) return;
+        accept_preference();
+    } else if (preference_ != Preference::Saving && (decision_ || draining_ || !window_)) {
+        return;
     } else if (preference_ != Preference::Saving && poll_ticks_ && --poll_ticks_) {
         return;
     }
-    if (preference_ == Preference::Saving || !poll_ticks_) {
+    if (preference_ == Preference::Saving || (!poll_ticks_ && !decision_ && !draining_ && window_)) {
         poll_ticks_ = 10;
         if (!start_preference(preference_ == Preference::Saving ? decision_ : std::nullopt)) {
             readable_ = false;
-            preference_ = Preference::ReadError;
+            preference_ = decision_ ? Preference::SaveError : Preference::ReadError;
         } else if (initial_) return;
     }
 
     // A replacement with the same bit may hide an intervening opt-out.
     const bool changed = !transaction_.matches(base);
-    if (initial_ && collecting()) read_generation();
+    if (initial_ && window_ && collecting()) read_generation();
     else if (changed || was_enabled != collecting()) clear_history();
     initial_ = false;
     if ((changed || was_enabled != collecting() || previous != preference_) && on_history_changed)
         on_history_changed();
 }
 
-void ClipboardManager::finish_preference() {
-    if (save_timer_) app_.cancel_timer(save_timer_);
-    save_timer_ = 0;
-    if (running_) join_preference();
-    // Flush a queued edit or durability retry using the same version guard.
-    // Recovery can first confirm an in-flight opt-in with a newer pause queued.
-    for (int attempt = 0; attempt < 2 && decision_ && transaction_.state != Preference::ReadError; ++attempt) {
-        if (!start_preference(decision_)) break;
-        join_preference();
-        if (preference_ != Preference::Saving) break;
-    }
+void ClipboardManager::drain_preference(bool retry) {
+    draining_ = true;
+    // Signing out is not renewed consent to retry a failed opt-in.
+    if (decision_ && !job_ && (retry || !*decision_)) preference_ = Preference::Saving;
+    poll_preference();
 }
 
 void ClipboardManager::initialize() {
@@ -297,21 +315,20 @@ void ClipboardManager::remember(const std::string &text) {
 }
 
 void ClipboardManager::set_collecting(bool enabled) {
-    if (!window_ || !readable_ || enabled == collecting()) return;
+    if (!window_ || draining_ || !readable_ || enabled == collecting()) return;
     decision_ = enabled;
     // Do not import the clipboard left behind while collection was paused.
     clear_history();
     preference_ = Preference::Saving;
     // Start journaling immediately rather than waiting for the next poll.
-    if (!running_ && !start_preference(decision_)) {
+    if (!job_ && !start_preference(decision_)) {
         readable_ = false;
-        preference_ = Preference::ReadError;
-        if (enabled) decision_.reset();
+        preference_ = Preference::SaveError;
     }
 }
 
 void ClipboardManager::retry_preference() {
-    if (!window_ || preference_ == Preference::Ready || preference_ == Preference::Saving) return;
+    if (!window_ || draining_ || preference_ == Preference::Ready || preference_ == Preference::Saving) return;
     // The read-error action explicitly requests a pause. Without a trusted
     // baseline, first reload rather than overwriting a repaired profile.
     if (preference_ == Preference::ReadError && transaction_.state != Preference::ReadError)
@@ -342,6 +359,12 @@ void ClipboardManager::cancel() {
 }
 
 void ClipboardManager::shutdown() {
+    if (save_timer_) app_.cancel_timer(save_timer_);
+    save_timer_ = 0;
+    release_selection();
+}
+
+void ClipboardManager::release_selection() {
     if (!window_) return;
     if (monitor_) app_.cancel_timer(monitor_);
     cancel_history();
@@ -353,7 +376,6 @@ void ClipboardManager::shutdown() {
     XDestroyWindow(display_, window_);
     window_ = None;
     XFlush(display_);
-    finish_preference();
     if (on_history_changed) on_history_changed();
 }
 
@@ -374,7 +396,8 @@ bool ClipboardManager::handle_event(const XEvent &event) {
     }
     if (event.type == SelectionClear && event.xselectionclear.window == window_ &&
         event.xselectionclear.selection == manager_) {
-        shutdown();
+        // Losing X11 ownership must not cancel a queued preference change.
+        release_selection();
         return true;
     }
     if (event.type == DestroyNotify && source_ &&

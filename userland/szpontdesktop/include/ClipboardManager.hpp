@@ -5,6 +5,7 @@
 #include <X11/Xlib.h>
 #include <atomic>
 #include <cstdio>
+#include <memory>
 #include <optional>
 #include <pthread.h>
 
@@ -24,6 +25,12 @@ public:
     Preference preference() const { return preference_; }
     void set_collecting(bool enabled);
     void retry_preference();
+    bool preference_pending() const { return decision_.has_value(); }
+    bool enabling_history() const { return decision_.value_or(false); }
+    bool preference_busy() const { return job_ || preference_ == Preference::Saving; }
+    bool preference_conflict() const { return conflict_; }
+    void drain_preference(bool retry);
+    void resume_preference() { draining_ = false; }
     const std::vector<std::string> &history() const { return history_; }
     void clear_history();
     void remove(size_t index);
@@ -45,14 +52,18 @@ private:
         bool superseded{};
         bool matches(const Transaction &other) const;
     };
-    Transaction load_preference() const;
-    Transaction save_preference(bool enabled) const;
-    Transaction resolve_preference(std::optional<bool> edit) const;
+    struct PreferenceJob {
+        std::string profile_, directory_;
+        Transaction transaction_, result, staged;
+        std::optional<bool> save;
+        std::atomic<bool> done{}, recovering_{};
+        Transaction resolve_preference(std::optional<bool> edit);
+    };
     bool start_preference(std::optional<bool> save);
-    bool can_record() const { return collecting() && transaction_.enabled && !recovering_; }
-    void join_preference();
+    bool can_record() const { return collecting() && transaction_.enabled && (!job_ || !job_->recovering_); }
+    void accept_preference();
     void poll_preference();
-    void finish_preference();
+    void release_selection();
 
     SzpontUI::Application &app_;
     SzpontUI::X11Backend &backend_;
@@ -65,16 +76,14 @@ private:
     SzpontUI::X11Backend::ClipboardWatch watch_{};
     uint64_t reading_{};
     Window publisher_{};
-    std::optional<bool> decision_, saving_value_;
-    Transaction transaction_, worker_result_;
+    std::optional<bool> decision_;
+    Transaction transaction_, candidate_;
     Preference preference_{Preference::Saving};
     std::string profile_, directory_;
     SzpontUI::TimerId save_timer_{};
-    pthread_t worker_{};
+    std::shared_ptr<PreferenceJob> job_;
     unsigned poll_ticks_{};
-    bool running_{}, readable_{}, initial_{true};
-    std::atomic<bool> done_{};
-    mutable std::atomic<bool> recovering_{};
+    bool readable_{}, initial_{true}, draining_{}, conflict_{};
     std::vector<Atom> text_targets_;
     std::vector<std::string> history_;
 };
