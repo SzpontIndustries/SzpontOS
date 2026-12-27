@@ -105,6 +105,7 @@ class Monitor {
     pthread_t thread_{};
     pthread_mutex_t mutex_ = PTHREAD_MUTEX_INITIALIZER;
     Places latest_;
+    std::string templates_;
     bool running_{};
     file_version_t pending_sync_{};
 
@@ -167,7 +168,7 @@ class Monitor {
         return true;
     }
 
-    bool refresh(int dir, bool initial, Places &out) {
+    bool refresh(int dir, bool initial, Places &out, std::string &templates) {
         file_version_t parent{};
         struct stat st{};
         if (fstat(dir, &st) || st.st_uid != geteuid() || (st.st_mode & 0022) ||
@@ -187,14 +188,14 @@ class Monitor {
             if (!publish(dir, parent, paths, expected)) return false;
             created = true;
         }
-        std::set<std::string> seen{home_, "/"};
+        std::set<std::string> disabled{home_, "/"}, seen;
         if (char *base = realpath(home_.c_str(), nullptr)) {
-            seen.insert(base);
+            disabled.insert(base);
             free(base);
         }
         for (size_t i = 0; i < paths.size(); ++i) {
             const auto &path = paths[i];
-            if (path.empty() || seen.count(path)) continue;
+            if (path.empty() || disabled.count(path)) continue;
             // Only the winning initializer provisions folders, never a reload.
             if (created && path.rfind(home_ + "/", 0) == 0 && attached(parent) && settings_matches(path_.c_str(), &expected))
                 settings_config_root(home_.c_str(), path.c_str(), SETTINGS_CREATE);
@@ -202,9 +203,11 @@ class Monitor {
             if (!resolved) continue;
             std::string target(resolved);
             free(resolved);
-            if (target.size() < 256 && seen.insert(target).second && !stat(target.c_str(), &st) &&
-                S_ISDIR(st.st_mode) && !access(target.c_str(), R_OK | X_OK))
-                out.emplace_back(specs[i].label, std::move(target));
+            if (target.size() >= 256 || disabled.count(target) || stat(target.c_str(), &st) ||
+                !S_ISDIR(st.st_mode) || access(target.c_str(), R_OK | X_OK)) continue;
+            // Multiple XDG roles may share a single sidebar shortcut.
+            if (!strcmp(specs[i].key, "TEMPLATES")) templates = target;
+            if (seen.insert(target).second) out.emplace_back(specs[i].label, std::move(target));
         }
         return settings_matches(path_.c_str(), &expected) && attached(parent);
     }
@@ -221,13 +224,16 @@ class Monitor {
                 watch = -1;
             }
             Places next;
+            std::string templates;
             int dir = open(dir_.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-            bool valid = dir < 0 ? errno == ENOENT : refresh(dir, initial, next);
+            bool valid = dir < 0 ? errno == ENOENT : refresh(dir, initial, next, templates);
             if (dir >= 0 && close(dir)) valid = false;
             initial = false;
-            if (valid && next != latest_) {
+            if (!valid) templates.clear();
+            if ((valid && next != latest_) || templates != templates_) {
                 pthread_mutex_lock(&mutex_);
-                latest_ = std::move(next);
+                if (valid) latest_ = std::move(next);
+                templates_ = std::move(templates);
                 pthread_mutex_unlock(&mutex_);
                 signal(ready_);
             }
@@ -269,11 +275,12 @@ public:
         pthread_mutex_destroy(&mutex_);
     }
     int fd() const { return running_ ? ready_ : -1; }
-    Places snapshot() {
+    Places snapshot(std::string &templates) {
         uint64_t count;
         while (read(ready_, &count, sizeof(count)) < 0 && errno == EINTR) {}
         pthread_mutex_lock(&mutex_);
         auto result = latest_;
+        templates = templates_;
         pthread_mutex_unlock(&mutex_);
         return result;
     }

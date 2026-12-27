@@ -835,7 +835,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
              back_, forward_, up_, refresh_, path_, search_, recursive_btn_, new_folder_btn_, new_document_btn_,
              contents_btn_, case_btn_, reveal_btn_, restore_btn_, empty_btn_, copy_btn_, cut_btn_, paste_btn_,
              rename_btn_, trash_btn_, undo_btn_, mode_, sort_btn_, direction_btn_, more_, new_folder_name_,
-             create_folder_btn_, cancel_folder_btn_, link_mode_, link_preview_, pin_, unpin_, places_, list_, cancel_operation_, hint_, menu_,
+             create_folder_btn_, cancel_folder_btn_, link_mode_, link_preview_, template_list_, pin_, unpin_, places_, list_, cancel_operation_, hint_, menu_,
              dialog_, chooser_, report_, documents_, properties_}) add_child(widget);
 
     more_->on_click.connect([this] {
@@ -993,7 +993,20 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     new_window_->on_click.connect([this] { open_windows(false); });
     open_folders_->on_click.connect([this] { open_windows(true); });
     new_folder_btn_->on_click.connect([this]() { begin_name_edit(NameEdit::Folder); });
-    new_document_btn_->on_click.connect([this]() { begin_name_edit(NameEdit::Document); });
+    new_document_btn_->on_click.connect([this]() { begin_document(); });
+    template_list_->set_visible(false);
+    template_list_->on_selected.connect([this](int index) {
+        if (name_edit_ != NameEdit::Document || index < 0 || size_t(index) > templates_.size()) return;
+        std::string name;
+        if (index) {
+            const auto &path = templates_[index - 1].file.path;
+            name = path.substr(path.find_last_of('/') + 1);
+        }
+        new_folder_name_->set_text(name);
+        error_.clear();
+        update(status_);
+    });
+    template_list_->on_activated.connect([this](int) { new_folder_name_->set_focus(); });
     terminal_btn_->on_click.connect([this]() { open_terminal(); });
     hidden_btn_->on_click.connect([this]() { toggle_hidden(); });
     restore_windows_.on_click.connect([this] { toggle_restore(); });
@@ -1133,7 +1146,7 @@ void SzponterWindow::setup_xdg_places() {
     refresh_trashes(true);
     user_dirs_ = std::make_unique<UserDirectories::Monitor>(home_dir_, config_dir);
     if (user_dirs_->fd() >= 0) Application::instance()->watch_fd(user_dirs_->fd(), [this] {
-        auto next = user_dirs_->snapshot();
+        auto next = user_dirs_->snapshot(templates_path_);
         if (closing_ || next == user_places_) return;
         auto selected = selected_bookmark();
         user_places_ = std::move(next);
@@ -3012,6 +3025,38 @@ void SzponterWindow::update_link_preview() {
     link_preview_->restore_selection(0);
 }
 
+void SzponterWindow::begin_document() {
+    if (name_edit_ == NameEdit::Document) return template_list_->set_focus();
+    if (recursive_ || request_ || unavailable_ || pending_created_.filesystem || current_path_.empty() ||
+        protected_path(current_path_) || dialog_->is_visible() || chooser_->is_visible() || executor_.active() || waiting_) return;
+    if (editing_name()) end_name_edit();
+    if (templates_path_.empty() || protected_path(templates_path_)) return show_templates({});
+    FileOperations::Request scan{Operation::ScanTemplates, templates_path_, current_path_, {}, directory_};
+    start_operation(std::move(scan), [this, path = templates_path_, destination = directory_](auto result, auto, bool current) {
+        if (!current || result.error == ECANCELED || !same_object(destination, directory_)) return;
+        if (path != templates_path_) return paste_status("Katalog szablonów zmienił się. Ponów Ctrl+N.");
+        show_templates(std::move(result));
+    });
+}
+
+void SzponterWindow::show_templates(FileOperations::Result result) {
+    templates_.clear();
+    std::vector<ListEntry> rows{{"Pusty dokument", "text/plain · 0 B", ":file"}};
+    if (!result.ok) result.templates.clear();
+    for (auto &doc : result.templates) {
+        const auto &path = doc.file.path;
+        auto name = path.substr(path.find_last_of('/') + 1);
+        if (name.size() >= 8 && lower(name.substr(name.size() - 8)) == ".desktop") continue;
+        auto mime = SzpontDesktop::XdgRegistry::document_type(name);
+        if (mime.empty()) mime = "application/octet-stream";
+        rows.push_back({name, mime + " · " + file_size(doc.size), ":file"});
+        templates_.push_back(std::move(doc));
+    }
+    template_list_->set_entries(std::move(rows));
+    begin_name_edit(NameEdit::Document);
+    if (result.error) paste_status(result.detail);
+}
+
 void SzponterWindow::begin_name_edit(NameEdit mode, const std::string &initial) {
     if (recursive_ || request_ || unavailable_ || pending_created_.filesystem || current_path_.empty() || protected_path(current_path_) ||
         dialog_->is_visible() || chooser_->is_visible() || executor_.active() || waiting_) return;
@@ -3047,7 +3092,7 @@ void SzponterWindow::begin_name_edit(NameEdit mode, const std::string &initial) 
     }
     name_edit_ = mode;
     error_.clear();
-    new_folder_name_->set_placeholder(mode == NameEdit::Document ? "Text document name (e.g. Notes.txt)" :
+    new_folder_name_->set_placeholder(mode == NameEdit::Document ? "Nazwa dokumentu, np. Notatki.txt" :
                                       mode == NameEdit::Folder ? "New folder name" : "New name");
     new_folder_name_->set_text(text);
     create_folder_btn_->set_text(mode == NameEdit::BatchRename ? "Podgląd" : mode == NameEdit::Rename ? "Rename" :
@@ -3105,15 +3150,24 @@ void SzponterWindow::finish_name_edit() {
         return paste_clipboard(name);
     }
     auto mode = name_edit_;
+    FileOperations::DocumentTemplate doc;
     if (mode == NameEdit::Document) {
+        auto index = template_list_->selected();
+        if (index < 0 || size_t(index) > templates_.size()) return paste_status("Wybierz dokument lub szablon.");
+        if (index) {
+            doc = templates_[index - 1];
+            if (doc.file.path.substr(0, doc.file.path.find_last_of('/')) != templates_path_)
+                return paste_status("Katalog szablonów zmienił się. Anuluj i ponów Ctrl+N.");
+        }
         auto type = file_type(name, S_IFREG);
-        if (type == FileType::DesktopApp || type == FileType::Image)
-            return paste_status("Choose a text document name, for example Notes.txt.");
+        if (type == FileType::DesktopApp || (!index && type == FileType::Image))
+            return paste_status("Wybierz nazwę dokumentu, np. Notatki.txt.");
     }
     auto operation = mode == NameEdit::Link ? Operation::CreateLink :
                      mode == NameEdit::Folder ? Operation::CreateDirectory : Operation::CreateDocument;
     cancel_open();
     FileOperations::Request request{operation, {}, current_path_, {}, edit_target_.directory};
+    request.document_template = std::move(doc);
     if (mode == NameEdit::Link) {
         request.source = edit_target_.path;
         request.version = edit_target_.source;
@@ -3130,7 +3184,7 @@ void SzponterWindow::finish_name_edit() {
                 return paste_status(result.detail);
             }
             if (current && result.error != ECANCELED) begin_name_edit(mode, name);
-            return paste_status(result.error == EEXIST ? "Name already exists. Choose another name." : result.detail);
+            return paste_status(result.error == EEXIST && !result.cleanup_failed ? "Name already exists. Choose another name." : result.detail);
         }
         std::string message;
         if (result.sync_failed) message = "Created; durability uncertain: " + result.detail;
@@ -3212,6 +3266,7 @@ void SzponterWindow::start_operation(FileOperations::Request request, Completion
                        operation == Operation::Permissions ? "Zmiana praw" :
                        operation == Operation::Duplicate ? "Duplikuj" :
                        operation == Operation::CreateDirectory ? "New folder" :
+                       operation == Operation::ScanTemplates ? "Szablony" :
                        operation == Operation::CreateDocument ? "New document" :
                        operation == Operation::CreateLink ? "Create link" :
                        operation == Operation::LocateLink ? "Locate target" :
@@ -3286,7 +3341,8 @@ void SzponterWindow::poll_operation() {
         if (!space.empty()) progress_text_ += " · " + space;
         if (p.nodes_known) progress_text_ += " · inodes " + std::to_string(p.nodes.load()) + "/" +
                                              std::to_string(p.free_nodes.load());
-        if (!executor_.creating() && (!p.count || p.total_entries)) progress_text_ += " · " + entries + " items · " + bytes;
+        if ((!executor_.creating() || active_operation_ == Operation::CreateDocument) && (!p.count || p.total_entries))
+            progress_text_ += " · " + entries + " items · " + bytes;
         update(status_);
         return;
     }
@@ -3970,11 +4026,18 @@ void SzponterWindow::layout_controls() {
     bool linking = name_edit_ == NameEdit::Link;
     link_mode_->set_visible(linking);
     link_preview_->set_visible(linking);
+    template_list_->set_visible(name_edit_ == NameEdit::Document);
     if (editing_name()) {
         int btn = std::min(ui_px(96), (w-2*gap)/3);
         new_folder_name_->set_bounds({pad, y, w-2*(btn+gap), row});
         create_folder_btn_->set_bounds({right-2*btn-gap, y, btn, row});
         cancel_folder_btn_->set_bounds({right-btn, y, btn, row});
+        if (name_edit_ == NameEdit::Document) {
+            int lines = std::min<int>(templates_.size() + 1, height() - y >= 7 * step ? 4 : 2);
+            int h = lines * (ThemeManager::instance().control_height() + ui_px(4));
+            template_list_->set_bounds({pad, y + step, w, h});
+            y += h + gap;
+        }
         if (linking) {
             y += step;
             link_mode_->set_bounds({pad, y, btn, row});
@@ -4026,6 +4089,9 @@ void SzponterWindow::on_paint(Painter &painter) {
                "Looking up applications…  Esc to cancel";
     } else if (!error_.empty()) {
         text = error_;
+    } else if (name_edit_ == NameEdit::Document) {
+        text = templates_.empty() ? "Brak dostępnych szablonów · Wpisz nazwę pustego dokumentu" :
+            "Wybierz szablon lub pusty dokument · Ctrl+N: lista · Enter: edytuj nazwę";
     } else if (name_edit_ == NameEdit::Link) {
         text = absolute_link_ ? "Absolute path · Click Absolute to switch to relative" :
                                 "Relative path · Click Relative to switch to absolute";
@@ -4213,7 +4279,8 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
             event.accept(); return;
         }
         if (!mods.alt && (key == XK_n || key == XK_N)) {
-            begin_name_edit(mods.shift ? NameEdit::Folder : NameEdit::Document);
+            if (mods.shift) begin_name_edit(NameEdit::Folder);
+            else begin_document();
             event.accept(); return;
         }
         if (key == XK_r || key == XK_R) { load_directory(current_path_, Route::Refresh); event.accept(); return; }

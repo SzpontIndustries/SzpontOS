@@ -139,6 +139,8 @@ bool fits(const std::string &path) {
     return !leaf.empty() && leaf.size() <= component_limit && leaf != "." && leaf != "..";
 }
 
+Result create_from_template(Progress &, const Request &, const std::string &);
+
 Result create_entry(Progress &progress, const Request &request, mode_t folder_mode = 0755) {
     if (progress.cancelled()) return cancelled();
     const auto &parent = request.destination;
@@ -149,6 +151,8 @@ Result create_entry(Progress &progress, const Request &request, mode_t folder_mo
     auto path = (parent == "/" ? "" : parent) + "/" + name;
     if (!fits(path)) return fail(ENAMETOOLONG, "destination");
     if (reserved_trash_path(path)) return fail(EACCES, "reserved Trash location");
+    if (request.operation == Operation::CreateDocument && !request.document_template.file.path.empty())
+        return create_from_template(progress, request, path);
 
     progress.phase = Phase::Verifying;
     constexpr int directory_flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
@@ -430,13 +434,17 @@ Result copy_stream(Progress &p, Entry &e, int in, int out) {
     return r.ok ? gap(payload(e)) : r;
 }
 
-Result copy_file(Progress &progress, Entry &e, const std::string &src, const std::string &dst) {
-    int in = retry([&] { return open(src.c_str(), O_RDONLY | O_NOFOLLOW); });
+Result copy_file(Progress &progress, Entry &e, const std::string &src, const std::string &dst,
+                 int document_dir = -1) {
+    int in = retry([&] { return open(src.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC); });
     if (in < 0) return fail(errno, "open source");
     Result r = check(src, e.source, in);
     int out = -1;
     if (r.ok) {
-        out = retry([&] { return open(dst.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600); });
+        auto leaf = dst.substr(dst.find_last_of('/') + 1);
+        constexpr int flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC;
+        out = retry([&] { return document_dir < 0 ? open(dst.c_str(), flags, 0600) :
+                                                  openat(document_dir, leaf.c_str(), flags, 0600); });
         if (out < 0) r = fail(errno, "create file");
     }
     if (r.ok && retry([&] { return fversion(out, &e.staged); })) r = fail(errno, "identify file");
@@ -450,7 +458,11 @@ Result copy_file(Progress &progress, Entry &e, const std::string &src, const std
     if (r.ok) r = check(src, e.source, in);
     finish(in, r);
     if (out >= 0) {
-        if (r.ok) r = finalize(e, dst, out, initial.st_mode);
+        // New documents keep their own timestamps and private creation mode.
+        if (r.ok && document_dir >= 0) {
+            flush(out, r);
+            if (r.ok) r = check(dst, e.staged, out);
+        } else if (r.ok) r = finalize(e, dst, out, initial.st_mode);
         finish(out, r);
     }
     return r;
@@ -1091,7 +1103,7 @@ struct Publication {
 
 Result publish_copy(Progress &progress, const std::string &src, Publication &target, const Transfer &expected,
                     MergeCursor *merge = nullptr, Receipt *undo = nullptr, const std::string &link_text = {},
-                    const Tree *planned = nullptr) {
+                    const Tree *planned = nullptr, const DocumentTemplate *document = nullptr) {
     const auto &dst = target.path;
     Tree tree;
     auto r = ok();
@@ -1100,7 +1112,20 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
         r = pin_parent(src, from, undo ? undo->parent : file_version_t{});
         if (!r.ok) return r;
     }
-    if (!link_text.empty()) {
+    if (document) {
+        r = pin_parent(src, from, document->directory);
+        if (!r.ok) return r;
+        Entry entry{};
+        entry.source = document->file.version;
+        if (lstat(src.c_str(), &entry.st)) return fail(errno, "inspect template");
+        if (!S_ISREG(entry.st.st_mode) || entry.st.st_uid != geteuid() || (entry.st.st_mode & 0022) ||
+            entry.st.st_size < 0 || size_t(entry.st.st_size) != document->size) return fail(EAGAIN, "template changed");
+        r = check(src, entry.source);
+        if (!r.ok) return r;
+        tree.push_back(std::move(entry));
+        progress.total_entries = 1;
+        progress.total_bytes = document->size;
+    } else if (!link_text.empty()) {
         // Validate the selected inode up to publication, but stage and journal
         // just one link, even when the selection is a large directory.
         Entry entry{{}, link_text, 0, 0, 0};
@@ -1181,13 +1206,17 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
             break;
         }
         if (tmp == dst) { r = fail(EEXIST, "temporary name"); continue; }
-        r = stage(progress, tree, src, tmp, 0);
+        if (document) {
+            progress.phase = Phase::Copying;
+            r = copy_file(progress, tree.front(), src, tmp, fd);
+            if (r.ok) ++progress.entries;
+        } else r = stage(progress, tree, src, tmp, 0);
         if (r.ok || tree.front().staged.filesystem || (r.error != EEXIST && r.error != ELOOP)) break;
     }
     flush(fd, r);
-    if (r.ok && (expected.moving || progress.staged_holes)) {
+    if (r.ok && (document || expected.moving || progress.staged_holes)) {
         Source current;
-        if (expected.moving) r = pin_parent(src, current, from.version);
+        if (document || expected.moving) r = pin_parent(src, current, from.version);
         if (r.ok) r = pin_parent(tmp, current, expected.directory);
         if (r.ok) r = compare_tree(progress, tree, src, tmp, Phase::ComparingStage);
     }
@@ -1206,7 +1235,7 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
             if (retry([&] { return fversion(fd, &directory); })) { r = fail(errno, "identify destination"); break; }
             Source current;
             r = pin_parent(dst, current, expected.directory);
-            if (r.ok && expected.moving) r = pin_parent(src, current, from.version);
+            if (r.ok && (document || expected.moving)) r = pin_parent(src, current, from.version);
             if (!r.ok) break;
             if (merge) {
                 r = merge->verify();
@@ -1511,6 +1540,73 @@ Result directories(const std::string &path, GuardedPath &last, const std::string
 Result pin_parent(const std::string &path, Source &parent, const file_version_t &expected) {
     auto r = directories(parent_of(path), parent);
     if (r.ok && expected.filesystem && !same_object(expected, parent.version)) return fail(EAGAIN, "parent replaced");
+    return r;
+}
+
+Result scan_templates(Progress &p, const std::string &path) {
+    if (path == "/" || reserved_trash_path(path)) return fail(EACCES, "template folder");
+    Source folder;
+    auto result = directories(path, folder);
+    if (!result.ok) return result;
+    int fd = retry([&] { return open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); });
+    if (fd < 0) return fail(errno, "open template folder");
+    DIR *dir = fdopendir(fd);
+    if (!dir) {
+        result = fail(errno, "read template folder");
+        finish(fd, result);
+        return result;
+    }
+    result = check(path, folder.version, fd);
+    struct stat st{};
+    if (result.ok && fstat(fd, &st)) result = fail(errno, "inspect template folder");
+    if (result.ok && (st.st_uid != geteuid() || (st.st_mode & 0022)))
+        result = fail(EACCES, "unsafe template folder");
+    while (result.ok && !p.cancelled()) {
+        errno = 0;
+        auto *entry = readdir(dir);
+        if (!entry) {
+            if (errno == EINTR) continue;
+            if (errno) result = fail(errno, "read templates");
+            break;
+        }
+        std::string name(entry->d_name);
+        if (name.empty() || name.front() == '.' || name.find('/') != name.npos ||
+            std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; })) continue;
+        Source file{path + "/" + name};
+        if (!fits(file.path) || szpont_lversion(file.path.c_str(), &file.version) ||
+            lstat(file.path.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+            st.st_uid != geteuid() || (st.st_mode & 0022) || !check(file.path, file.version).ok) continue;
+        result.templates.push_back({std::move(file), folder.version, size_t(st.st_size)});
+        ++p.total_entries;
+    }
+    if (closedir(dir) && result.ok) result = fail(errno, "close template folder");
+    if (p.cancelled()) return cancelled();
+    if (!result.ok) return result;
+    auto verified = check(path, folder.version);
+    if (!verified.ok) return verified;
+    std::sort(result.templates.begin(), result.templates.end(), [](const auto &a, const auto &b) {
+        return a.file.path < b.file.path;
+    });
+    return result;
+}
+
+Result create_from_template(Progress &p, const Request &req, const std::string &dst) {
+    const auto &doc = req.document_template;
+    const auto &src = doc.file.path;
+    if (!fits(src) || src.front() != '/' || src.find('\0') != src.npos || reserved_trash_path(src) ||
+        !doc.directory.filesystem || !doc.file.version.filesystem || !req.directory.filesystem)
+        return fail(EINVAL, "invalid template");
+    Source parent;
+    auto r = pin_parent(dst, parent, req.directory);
+    if (!r.ok) return r;
+    struct stat st{};
+    if (!lstat(dst.c_str(), &st)) return fail(EEXIST, "document name");
+    if (errno != ENOENT) return fail(errno, "inspect document name");
+    // Fixed never chooses an alternate name or replaces a late arrival.
+    Publication target(dst, Naming::Fixed);
+    r = publish_copy(p, src, target, {doc.file.version, parent.version, false}, nullptr, nullptr, {}, nullptr, &doc);
+    if (!r.published && !r.cleanup_failed && r.error == EAGAIN && !lstat(dst.c_str(), &st))
+        return fail(EEXIST, "document name");
     return r;
 }
 
@@ -3532,7 +3628,8 @@ int Executor::start(Request request) {
 }
 
 void Executor::cancel() {
-    if (!creating()) progress_.stop = true;
+    // A failed conditional publish reopens the gate for another epoch pass.
+    if (!creating() || !request_.document_template.file.path.empty()) progress_.stop = true;
     Gate expected = Gate::Open;
     progress_.gate.compare_exchange_strong(expected, Gate::Cancelled);
 }
@@ -3541,7 +3638,8 @@ namespace {
 Result execute(Progress &progress, Request &request) {
     Result result;
     progress.journal.clear();
-    if (request.operation == Operation::Measure) result = measure(progress, request);
+    if (request.operation == Operation::ScanTemplates) result = scan_templates(progress, request.source);
+    else if (request.operation == Operation::Measure) result = measure(progress, request);
     else if (request.operation == Operation::Inspect || request.operation == Operation::Permissions)
         result = property_batch(progress, request);
     else if (request.operation == Operation::PreviewRename)

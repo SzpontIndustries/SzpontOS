@@ -89,6 +89,10 @@ private:
 
     void setup_xdg_places();
     std::unique_ptr<UserDirectories::Monitor> user_dirs_;
+    std::string templates_path_;
+    std::vector<FileOperations::DocumentTemplate> templates_;
+    void begin_document();
+    void show_templates(FileOperations::Result result);
     std::vector<std::pair<std::string, std::string>> user_places_;
     enum class Route { Open, Bookmark, History, Refresh, Parent, Initial, Restore };
     struct BookmarkEdit;
@@ -262,6 +266,7 @@ private:
     SzpontUI::Button create_link_{"Create symbolic link…"}, locate_target_{"Show link target in folder"};
     std::shared_ptr<SzpontUI::Button> link_mode_{std::make_shared<SzpontUI::Button>("Relative")};
     std::shared_ptr<SzpontUI::ListBox> link_preview_{std::make_shared<SzpontUI::ListBox>()};
+    std::shared_ptr<SzpontUI::ListBox> template_list_{std::make_shared<SzpontUI::ListBox>()};
     bool absolute_link_{};
     std::string link_text_;
     std::shared_ptr<SzpontUI::Button> home_btn_{std::make_shared<SzpontUI::Button>("Home  Alt+Home")};

@@ -36,6 +36,12 @@ struct Document {
     long modified{};
 };
 
+struct DocumentTemplate {
+    Source file;
+    file_version_t directory{};
+    size_t size{};
+};
+
 struct Conflict {
     Document incoming, existing;
     bool changed{};
@@ -118,6 +124,7 @@ struct Result {
     bool rename_recovery{};
     bool recovery_review{}; // Resume requires a fresh destination decision.
     std::vector<PropertyEntry> properties{};
+    std::vector<DocumentTemplate> templates{};
 };
 
 struct Transfer {
@@ -130,7 +137,7 @@ using RemovePlan = std::shared_ptr<Removal>;
 
 Result inspect(Source source, Properties &out);
 
-enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename };
+enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates };
 std::string encode_path(const std::string &path);
 bool decode_path(const std::string &encoded, std::string &path);
 std::string trash_volume(const std::string &root);
@@ -192,6 +199,7 @@ struct Request {
     HistoryEntry history_entry{};
     std::vector<PropertyEntry> properties{};
     mode_t permission_mask{}, permission_values{};
+    DocumentTemplate document_template{}; // Empty path selects a blank document.
     bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::CreateDocument || operation == Operation::CreateLink; }
 };
 
