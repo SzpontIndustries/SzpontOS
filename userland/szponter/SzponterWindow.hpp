@@ -217,7 +217,8 @@ private:
         file_version_t source{}, directory{};
     } edit_target_;
     bool capture_selection(const FileItem &item, Selection &target);
-    void refresh_operation(std::string message, const std::string &select = {});
+    void refresh_operation(std::string message, const std::string &select = {}, file_version_t created = {});
+    void reveal_name(const std::string &name);
     struct Paste {
         unsigned long navigation{}, owner{}, transaction{};
         file_version_t directory{}, source{};

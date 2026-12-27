@@ -132,6 +132,7 @@ bool fits(const std::string &path) {
 }
 
 Result create_entry(Progress &progress, const Request &request) {
+    if (progress.cancelled()) return cancelled();
     const auto &parent = request.destination;
     const auto &name = request.name;
     if (parent.empty() || parent.front() != '/' || parent.find('\0') != std::string::npos ||
@@ -151,17 +152,16 @@ Result create_entry(Progress &progress, const Request &request) {
     // Unrelated entries can change while the user types. Only pin the parent
     // identity; the exclusive syscall arbitrates conflicts on the leaf.
     if (retry([&] { return fversion(dir, &actual); })) result = fail(errno, "identify parent folder");
-    else if (!expected.filesystem || actual.filesystem != expected.filesystem ||
-             actual.inode != expected.inode || actual.generation != expected.generation)
+    else if (!same_object(expected, actual))
         result = fail(EAGAIN, "parent folder replaced");
     else if (!progress.commit()) result = cancelled();
     if (!result.ok) { finish(dir, result); return result; }
 
     progress.phase = Phase::Publishing;
-    const bool folder = request.operation == Operation::CreateFolder;
-    int fd = folder ? retry([&] { return mkdirat(dir, name.c_str(), 0755); }) :
+    const bool folder = request.operation == Operation::CreateDirectory;
+    int published = folder ? retry([&] { return mkdirat(dir, name.c_str(), 0755); }) :
         retry([&] { return openat(dir, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0666); });
-    if (fd < 0) {
+    if (published < 0) {
         result = fail(errno, folder ? "create folder" : "create document");
         finish(dir, result);
         return result;
@@ -169,13 +169,21 @@ Result create_entry(Progress &progress, const Request &request) {
 
     // Publication is irreversible. Attempt both syncs even when identification
     // or the first sync fails, and retain the identity across close errors.
-    if (folder) fd = retry([&] { return openat(dir, name.c_str(), directory_flags); });
+    progress.phase = Phase::Syncing;
+    int fd = folder ? retry([&] { return openat(dir, name.c_str(), directory_flags); }) : published;
     file_version_t created{};
     if (fd < 0 || retry([&] { return fversion(fd, &created); })) {
         result = fail(errno, "identify created item");
-        created = {};
+    } else if (folder) {
+        // mkdirat returns no handle. Ext2 and tmpfs increment the parent once
+        // per insertion. Another mutation before openat makes attribution unsafe.
+        ++actual.changes;
+        result = check(parent, actual, dir);
+        if (result.ok && created.filesystem != actual.filesystem)
+            result = fail(EAGAIN, "created folder replaced");
     }
-    Result sync = ok();
+    if (!result.ok) created = {};
+    Result sync = fd < 0 ? result : ok();
     if (fd >= 0) {
         flush(fd, sync);
         finish(fd, sync);
@@ -185,9 +193,10 @@ Result create_entry(Progress &progress, const Request &request) {
     finish(dir, parent_sync);
     if (!sync.ok || !parent_sync.ok) {
         result = sync.ok ? parent_sync : sync;
-        result.detail = "durability uncertain: " + result.detail;
+        result.sync_failed = true;
     }
     result.published = true;
+    result.published_name = name;
     result.created = created;
     return result;
 }
@@ -1486,7 +1495,7 @@ int Executor::start(Request request) {
 }
 
 void Executor::cancel() {
-    progress_.stop = true;
+    if (!creating()) progress_.stop = true;
     Gate expected = Gate::Open;
     progress_.gate.compare_exchange_strong(expected, Gate::Cancelled);
 }

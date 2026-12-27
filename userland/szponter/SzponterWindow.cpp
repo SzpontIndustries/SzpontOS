@@ -1513,6 +1513,8 @@ void SzponterWindow::apply_scan(Scan &scan, bool preserve_view) {
                 if (error_.empty()) error_ = "Created item was moved or replaced.";
                 return update_filter({}, true);
             }
+            // Filters may have changed while the worker or the scan was running.
+            reveal_name(restore);
             if (created_open_id_ && created_open_id_ == open_id_ && S_ISREG(found->mode))
                 begin_open(*found, false);
         }
@@ -1624,11 +1626,7 @@ void SzponterWindow::finish_navigation(Scan &scan) {
     next->candidate = -1;
     if ((preserve || next->reveal) && !next->select.empty()) {
         pending_select_ = std::move(next->select);
-        if (pending_select_.front() == '.' && !show_hidden_) {
-            show_hidden_ = true;
-            hidden_btn_->set_style(ButtonStyle::Primary);
-        }
-        if (lower(pending_select_).find(lower(trim(search_->text()))) == std::string::npos) search_->set_text({});
+        reveal_name(pending_select_);
     } else if (!same_dir && search_->text() == next->search) search_->set_text({});
     if (path_->text() == next->input) path_->set_text(current_path_);
     restore_location();
@@ -1921,14 +1919,19 @@ bool SzponterWindow::selected_item(FileItem &item) const {
     return false;
 }
 
-void SzponterWindow::refresh_operation(std::string message, const std::string &select) {
+void SzponterWindow::reveal_name(const std::string &name) {
+    if (name.front() == '.' && !show_hidden_) {
+        show_hidden_ = true;
+        hidden_btn_->set_style(ButtonStyle::Primary);
+    }
+    if (lower(name).find(lower(trim(search_->text()))) == std::string::npos) search_->set_text({});
+}
+
+void SzponterWindow::refresh_operation(std::string message, const std::string &select, file_version_t created) {
     if (request_) { dirty_ = true; return; }
     pending_select_ = select;
-    pending_created_ = {};
-    if (!select.empty()) {
-        if (select.front() == '.' && !show_hidden_) toggle_hidden();
-        if (lower(select).find(lower(trim(search_->text()))) == std::string::npos) search_->set_text({});
-    }
+    pending_created_ = created;
+    if (!select.empty() && !created.filesystem) reveal_name(select);
     schedule_scan();
     error_ = std::move(message);
     update(status_);
@@ -2024,19 +2027,26 @@ void SzponterWindow::finish_name_edit() {
         if (type == FileType::DesktopApp || type == FileType::Image)
             return paste_status("Choose a text document name, for example Notes.txt.");
     }
-    auto operation = mode == NameEdit::Folder ? Operation::CreateFolder : Operation::CreateDocument;
+    auto operation = mode == NameEdit::Folder ? Operation::CreateDirectory : Operation::CreateDocument;
     cancel_open();
     FileOperations::Request request{operation, {}, edit_target_.path, {}, edit_target_.directory};
     request.name = name;
-    start_operation(std::move(request), [this, mode, name, id = open_id_](auto result, auto, bool current) {
+    start_operation(std::move(request), [this, mode, name, target = edit_target_, id = open_id_](auto result, auto, bool current) {
+        const bool same_view = !request_ && target.navigation == navigation_ && target.path == current_path_ &&
+                               same_object(target.directory, directory_);
         if (!result.published) {
+            if (!same_view || operation_request_ != request_serial_) return;
             if (current && result.error != ECANCELED) begin_name_edit(mode, name);
             return paste_status(result.error == EEXIST ? "Name already exists. Choose another name." : result.detail);
         }
-        auto message = result.ok ? std::string{} : "Created; " + result.detail;
-        if (!current) return paste_status(message);
-        refresh_operation(message, result.created.filesystem ? name : "");
-        pending_created_ = result.created;
+        std::string message;
+        if (result.sync_failed) message = "Created; durability uncertain: " + result.detail;
+        else if (!result.ok) message = "Created; cannot verify new item: " + result.detail;
+        if (!current || !same_view) {
+            if (!message.empty()) paste_status(message + " (" + target.path + ")");
+            return;
+        }
+        refresh_operation(message, result.created.filesystem ? result.published_name : "", result.created);
         if (mode == NameEdit::Document && result.ok && id == open_id_) created_open_id_ = id;
     });
     if (executor_.active()) end_name_edit();
@@ -2097,7 +2107,7 @@ void SzponterWindow::start_operation(FileOperations::Request request, Completion
     operation_request_ = request_serial_;
     completion_ = std::move(completion);
     operation_label_ = operation == Operation::Copy ? "Copy" : operation == Operation::Move ? "Move" :
-                       operation == Operation::CreateFolder ? "New folder" :
+                       operation == Operation::CreateDirectory ? "New folder" :
                        operation == Operation::CreateDocument ? "New document" :
                        operation == Operation::Rename ? "Rename" :
                        operation == Operation::Restore ? "Restore" :
@@ -2139,7 +2149,8 @@ void SzponterWindow::poll_operation() {
         cancel_operation_->set_enabled(!p.stop && (p.count || (p.gate == FileOperations::Gate::Open && phase != Phase::Cleanup)));
         const char *action = phase == Phase::Cleanup ? "cleaning up" : p.cancelled() ? "cancelling" :
             phase == Phase::Scanning ? "scanning" : phase == Phase::Copying ? "copying" :
-            phase == Phase::Verifying ? "verifying" : phase == Phase::Publishing ? "publishing" : "removing";
+            phase == Phase::Verifying ? "verifying" : phase == Phase::Publishing ? "publishing" :
+            phase == Phase::Syncing ? "syncing" : "removing";
         auto entries = std::to_string(p.total_entries.load());
         auto bytes = file_size(p.total_bytes.load());
         if (phase == Phase::Copying || phase == Phase::Removing) {
@@ -2148,7 +2159,7 @@ void SzponterWindow::poll_operation() {
         }
         auto group = p.count ? " " + std::to_string(p.item.load()) + "/" + std::to_string(p.count) : "";
         progress_text_ = operation_label_ + group + ": " + (p.stop ? "cancelling" : action);
-        if (!p.count || p.total_entries) progress_text_ += " · " + entries + " items · " + bytes;
+        if (!executor_.creating() && (!p.count || p.total_entries)) progress_text_ += " · " + entries + " items · " + bytes;
         update(status_);
         return;
     }

@@ -62,7 +62,7 @@ struct Transfer {
 struct Removal;
 using RemovePlan = std::shared_ptr<Removal>;
 
-enum class Operation { Copy, Move, Rename, CreateFolder, CreateDocument, OpenTrash, Trash, Restore, PrepareEmpty, Empty };
+enum class Operation { Copy, Move, Rename, CreateDirectory, CreateDocument, OpenTrash, Trash, Restore, PrepareEmpty, Empty };
 std::string encode_path(const std::string &path);
 bool decode_path(const std::string &encoded, std::string &path);
 std::string trash_volume(const std::string &root);
@@ -70,7 +70,7 @@ std::vector<std::string> volume_trashes();
 bool reserved_trash_path(const std::string &path);
 Result validate_trash(const std::string &root, const file_version_t &files);
 RestoreTarget restore_target(const std::string &root, const std::string &name, unsigned long filesystem);
-enum class Phase { Scanning, Copying, Verifying, Publishing, Removing, Cleanup, Finished };
+enum class Phase { Scanning, Copying, Verifying, Publishing, Syncing, Removing, Cleanup, Finished };
 enum class Gate { Open, Cancelled, Committed };
 enum class Decision { Waiting, Skip, KeepBoth, Replace };
 
@@ -101,7 +101,7 @@ struct Request {
     std::vector<TrashItem> items{};
     std::string name{}; // Single component relative to destination for creation.
     bool snapshot_sources{}; // URI-only copies: pin all versions before the first transfer.
-    bool creating() const { return operation == Operation::CreateFolder || operation == Operation::CreateDocument; }
+    bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::CreateDocument; }
 };
 
 // One joinable job per window. Request data and results change hands at start/join.
