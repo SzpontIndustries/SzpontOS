@@ -28,6 +28,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sys/eventfd.h>
+#include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -940,6 +941,7 @@ struct CollectionIssue {
 };
 
 #include "PickerCollections.hpp"
+#include "PickerDraftRecovery.hpp"
 #include "PickerCollectionMerge.hpp"
 #include "CollectionRelocation.hpp"
 #include "RecentRelocation.hpp"
@@ -1220,6 +1222,8 @@ struct PickerIO {
     std::unique_ptr<BookmarkJob> bookmark_pending, bookmark_ready;
     std::unique_ptr<CollectionEdit> sets_pending, sets_ready;
     PickerViewProfile profile;
+    PickerDraftStore drafts;
+    std::unique_ptr<PickerDraft> draft_pending, draft_ready;
     const uid_t account = profile.account;
     const bool temporary = profile.directory.empty();
     const std::string home;
@@ -1236,8 +1240,8 @@ struct PickerIO {
     bool stopping{};
     bool finish_pending{}, finish_ready{}, abandon{}, withdraw_open{};
 
-    PickerIO(bool save, const std::string &app, const std::string &home_path)
-        : profile(save, app), home(home_path) {}
+    PickerIO(bool save, const std::string &app, const std::string &home_path, const std::string &purpose)
+        : profile(save, app), drafts(app, purpose), home(home_path) {}
 
     ~PickerIO() {
         if (fd >= 0) ::close(fd);
@@ -1348,6 +1352,15 @@ struct PickerIO {
         pthread_mutex_unlock(&mutex);
     }
 
+    void queue_draft(std::unique_ptr<PickerDraft> next) {
+        pthread_mutex_lock(&mutex);
+        // Coalesce rapid reorders without dropping the first recovery lease.
+        if (draft_pending && !next->lease && !next->scan) next->lease = std::move(draft_pending->lease);
+        draft_pending.swap(next);
+        pthread_cond_signal(&wake);
+        pthread_mutex_unlock(&mutex);
+    }
+
     void edit_sets(std::unique_ptr<CollectionEdit> edit) {
         pthread_mutex_lock(&mutex);
         sets_pending = std::move(edit);
@@ -1396,7 +1409,7 @@ struct PickerIO {
     }
 
     std::unique_ptr<Job> take(std::unique_ptr<BookmarkJob> &bookmarks, std::unique_ptr<CollectionEdit> &sets,
-                               ProfileIO::Entries &view, bool &finished,
+                              std::unique_ptr<PickerDraft> &draft, ProfileIO::Entries &view, bool &finished,
                               std::optional<PickerSaveResult> &result, std::optional<PickerSaveResult> &history) {
         eventfd_t count;
         while (eventfd_read(fd, &count) < 0 && errno == EINTR) {}
@@ -1404,6 +1417,7 @@ struct PickerIO {
         auto job = std::move(ready);
         bookmarks = std::move(bookmark_ready);
         sets = std::move(sets_ready);
+        draft = std::move(draft_ready);
         view.swap(view_ready);
         result.swap(view_result);
         history.swap(recent_result);
@@ -1496,7 +1510,7 @@ struct PickerIO {
         for (;;) {
             ProfileIO::Entries changes;
             pthread_mutex_lock(&mutex);
-            while (!pending && !bookmark_pending && !sets_pending && recent_pending.empty() && !retired && view_pending.empty() &&
+            while (!pending && !bookmark_pending && !sets_pending && !draft_pending && recent_pending.empty() && !retired && view_pending.empty() &&
                    positions.empty() && !view_retry && !recent_retry && !finish_pending && !withdraw_open && !stopping)
                 pthread_cond_wait(&wake, &mutex);
             bool done = stopping;
@@ -1512,6 +1526,7 @@ struct PickerIO {
             auto old = std::move(retired);
             auto bookmarks = std::move(bookmark_pending);
             auto sets = std::move(sets_pending);
+            auto draft = std::move(draft_pending);
             bool retry_history = recent_retry;
             bool process_recent = retry_history || done || !recent_pending.empty();
             recent_retry = false;
@@ -1520,6 +1535,26 @@ struct PickerIO {
             auto job = std::move(pending);
             pthread_mutex_unlock(&mutex);
             if (resolved) return;
+            if (draft) {
+                try {
+                    draft->error = drafts.execute(profile, *draft);
+                    if (draft->scan && draft->lease) {
+                        for (size_t i = 0; i < draft->documents.size(); ++i) {
+                            auto &doc = draft->documents[i];
+                            DocumentVersion now;
+                            int error = read_document(doc.path, now);
+                            draft->notes.emplace_back(error ? document_error(error) :
+                                !doc.approved.same_parent(now) ? "Folder replaced" :
+                                !doc.approved.file.same_revision(now.file) ? "File changed" :
+                                draft->pending[i] ? "Review again" : "Current");
+                        }
+                    }
+                } catch (const std::bad_alloc &) { draft->error = ENOMEM; }
+                pthread_mutex_lock(&mutex);
+                draft_ready.swap(draft);
+                pthread_mutex_unlock(&mutex);
+                while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
+            }
             if (withdraw && !edits.empty() && !edits.back().handed_off &&
                 edits.back().kind == RecentEdit::Add && !edits.back().original && !edits.back().batch) {
                 edits.pop_back();
@@ -2745,6 +2780,11 @@ struct FilePicker::Content : Widget {
         CollectionIssue issue;
     };
     std::vector<CollectedEntry> collection;
+    std::shared_ptr<Button> recover_draft{std::make_shared<Button>("Review draft…")};
+    std::shared_ptr<PickerDraftReview> draft_review{std::make_shared<PickerDraftReview>()};
+    std::shared_ptr<PickerDraft::Lease> adopting;
+    std::string draft_error, resume_folder;
+    bool draft_active{}, retiring_draft{};
     std::optional<CollectionRelocation> relocation;
     std::shared_ptr<TextBox> old_base{std::make_shared<NavigationInput<TextBox>>()};
     std::shared_ptr<Button> relocate{std::make_shared<Button>("Relocate…")};
@@ -2885,6 +2925,10 @@ struct FilePicker::Content : Widget {
         closing->leave->on_click.connect([this] {
             if (closing->phase != Phase::Review || !io) return;
             closing->display(Phase::Leaving);
+            if (draft_active) {
+                retire_draft();
+                return;
+            }
             // Complete outside button dispatch: on_close may drop the last owner.
             while (eventfd_write(io->fd, 1) < 0 && errno == EINTR) {}
         });
@@ -2999,6 +3043,7 @@ struct FilePicker::Content : Widget {
             types->on_selected.connect([this](int index) {
                 remember_position();
                 active_filter = filter_ids[index];
+                if (!collection.empty()) save_draft();
                 if (!filter_key.empty()) change_view(filter_key, filter_ids[index]);
                 schedule_filter();
             });
@@ -3069,6 +3114,17 @@ struct FilePicker::Content : Widget {
             button->set_visible(false);
         }
         add_child(collected);
+        add_child(recover_draft);
+        recover_draft->set_visible(false);
+        recover_draft->on_click.connect([this] {
+            if (!io || !collection.empty() || !draft_review->offer || sets_busy ||
+                (busy && active != Action::Refresh)) return;
+            draft_review->included.assign(draft_review->offer->documents.size(), true);
+            draft_review->set_visible(true);
+            picker.set_focus_scope(draft_review.get());
+            draft_review->refresh(draft_review->offer->focus);
+            draft_review->list->set_focus();
+        });
         collected->set_visible(false);
         add_child(set_list);
         add_child(set_name);
@@ -3092,6 +3148,8 @@ struct FilePicker::Content : Widget {
         });
         basket->on_click.connect([this] {
             if (relocation) cancel_move();
+            else if (collected->is_visible() && !resume_folder.empty())
+                request(Action::Browse, std::exchange(resume_folder, {}));
             else show_collection(!collected->is_visible());
         });
         collect->on_click.connect([this] { collect_selection(); });
@@ -3125,7 +3183,10 @@ struct FilePicker::Content : Widget {
             refresh_collection(index);
         });
         recheck->on_click.connect([this] { verify_collection(true); });
-        collected->on_selected.connect([this](int) { update_collection_buttons(); });
+        collected->on_selected.connect([this](int) {
+            update_collection_buttons();
+            if (!collection.empty()) save_draft();
+        });
         collected->on_activated.connect([this](int index) { toggle_move(index); });
         add_child(cancel);
         add_child(preview_toggle);
@@ -3248,6 +3309,21 @@ struct FilePicker::Content : Widget {
             } else submit();
         });
         add_child(set_review);
+        add_child(draft_review);
+        draft_review->later->on_click.connect([this] { dismiss_draft(); });
+        draft_review->next->on_click.connect([this] {
+            auto after = draft_review->offer->lease->path;
+            dismiss_draft();
+            scan_drafts(std::move(after));
+        });
+        draft_review->discard->on_click.connect([this] {
+            if (!std::exchange(draft_review->confirming, true)) {
+                draft_review->discard->set_text("Confirm delete");
+                return;
+            }
+            use_draft(false);
+        });
+        draft_review->recover->on_click.connect([this] { use_draft(true); });
         set_review->cancel->on_click.connect([this] { dismiss_set_review(); });
         set_review->accept->on_click.connect([this] { resolve_set(CollectionEdit::Read); });
         set_review->copy->on_click.connect([this] { resolve_set(CollectionEdit::Create); });
@@ -3544,6 +3620,77 @@ struct FilePicker::Content : Widget {
         refresh_collection(index);
     }
 
+    void scan_drafts(std::string after = {}) {
+        if (!io || !files->multiple_ || !collection.empty() || draft_active) return;
+        draft_review->offer.reset();
+        recover_draft->set_visible(false);
+        auto job = std::make_unique<PickerDraft>();
+        job->scan = true;
+        job->after = std::move(after);
+        io->queue_draft(std::move(job));
+    }
+
+    void dismiss_draft() {
+        if (!draft_review->is_visible()) return;
+        picker.set_focus_scope(nullptr);
+        picker.set_focused_widget(nullptr);
+        draft_review->set_visible(false);
+        files->set_focus();
+        update();
+    }
+
+    void use_draft(bool restore) {
+        if (!io || !collection.empty() || !draft_review->offer || (busy && active != Action::Refresh)) return;
+        dismiss_draft();
+        auto offer = std::move(draft_review->offer);
+        adopting = std::move(offer->lease);
+        draft_active = true;
+        recover_draft->set_visible(false);
+        if (!restore) {
+            save_draft();
+            return;
+        }
+        auto it = std::find(filter_ids.begin(), filter_ids.end(), offer->filter);
+        if (it != filter_ids.end()) {
+            if (!filters.empty()) types->set_selected(int(it - filter_ids.begin()));
+            active_filter = *it;
+        }
+        resume_folder = offer->folder;
+        restored_name.clear();
+        restored_base.clear();
+        clear_choices();
+        selection.reset();
+        files->set_selected(-1);
+        path->set_text({});
+        int focus = 0;
+        for (size_t i = 0; i < offer->documents.size(); ++i) {
+            if (!draft_review->included[i]) continue;
+            if (i <= offer->focus) focus = int(collection.size());
+            collection.push_back({std::move(offer->documents[i]), {"Not checked", {}}});
+        }
+        refresh_collection(focus);
+        show_collection(true);
+        verify_collection(true);
+    }
+
+    void save_draft() {
+        if (!io || closing->phase != Phase::Browsing || (!draft_active && collection.empty())) return;
+        draft_active = true;
+        draft_review->offer.reset();
+        recover_draft->set_visible(false);
+        auto job = std::make_unique<PickerDraft>();
+        job->lease = std::move(adopting);
+        job->filter = active_filter;
+        job->folder = !resume_folder.empty() ? resume_folder : directory.empty() ? "/" : directory;
+        int index = collected->selected();
+        if (index >= 0 && size_t(index) < collection.size()) job->focus = index;
+        for (const auto &entry : collection) {
+            job->documents.push_back(entry.document);
+            job->pending.push_back(entry.issue.reason != nullptr);
+        }
+        io->queue_draft(std::move(job));
+    }
+
     void restore_set() {
         int index = set_list->selected();
         if (!io || relocation || !sets_loaded || sets_busy || index < 0 || !collected->is_visible() ||
@@ -3552,6 +3699,7 @@ struct FilePicker::Content : Widget {
         if (!collection.empty() && !confirmed(load_set.get(), "Replace current list with " + name + "?")) return;
         reset_confirmation();
         restored_name = name;
+        resume_folder.clear();
         restored_base = saved_sets.sets.at(name);
         collection.clear();
         for (const auto &doc : saved_sets.sets.at(name))
@@ -3773,6 +3921,9 @@ struct FilePicker::Content : Widget {
     }
 
     void update_collection_buttons() {
+        recover_draft->set_visible(files->multiple_ && !collected->is_visible() && !relocation &&
+                                   collection.empty() && bool(draft_review->offer));
+        recover_draft->set_enabled(io && !sets_busy && (!busy || active == Action::Refresh));
         int index = collected->selected();
         bool idle = !checking_collection(), selected = idle && index >= 0;
         basket->set_text(relocation ? "Cancel" : collected->is_visible() ? "Browse" : collection.empty() ? "Saved sets" :
@@ -3830,6 +3981,7 @@ struct FilePicker::Content : Widget {
         }
         collected->set_entries(std::move(entries), true);
         collected->set_selected(index);
+        save_draft();
         update_collection_buttons();
         update();
     }
@@ -4255,7 +4407,9 @@ struct FilePicker::Content : Widget {
         home_path = value && *value == '/' ? value : "/";
         if (save) draft = start.substr(start.find_last_of('/') + 1);
         path->set_text(start);
-        io = std::make_shared<PickerIO>(save, application, home_path);
+        const auto &title = picker.title();
+        io = std::make_shared<PickerIO>(save, application, home_path,
+            std::to_string(title.size()) + ":" + title + ":" + filter_key);
         if (filter_ids.empty()) filter_ids.push_back("all");
         active_filter = filter_ids.front();
         if (!filter_key.empty()) {
@@ -4365,6 +4519,12 @@ struct FilePicker::Content : Widget {
         }
         query = picker_key(search->text());
         directory = job.target;
+        if (!collection.empty()) {
+            resume_folder.clear();
+            int index = types->selected();
+            if (index >= 0 && size_t(index) < filter_ids.size()) active_filter = filter_ids[index];
+            save_draft();
+        }
         bool initial = job.action == Action::Initial;
         if (initial && !edited && save) draft = job.initial_name;
         if (initial && !edited && job.checked)
@@ -4554,6 +4714,7 @@ struct FilePicker::Content : Widget {
 
     void refresh() {
         if (!io || closing->phase != Phase::Browsing) return;
+        if (draft_review->is_visible()) return;
         if (bookmark_review->is_visible() || (locator && locator->is_visible() && locator->content_->locating_bookmark)) return;
         if (!bookmark_busy && ++bookmark_ticks >= 12) change_bookmarks(Operation::Load);
         if (showing_recent) {
@@ -4592,6 +4753,10 @@ struct FilePicker::Content : Widget {
     }
 
     bool request_close() {
+        if (draft_review->is_visible()) {
+            dismiss_draft();
+            return false;
+        }
         if (set_review->is_visible()) {
             dismiss_set_review();
             return false;
@@ -4623,7 +4788,17 @@ struct FilePicker::Content : Widget {
     void retry_close() {
         if (!io || closing->phase != Phase::Review) return;
         closing->display(Phase::Writing);
+        if (retiring_draft) {
+            retire_draft();
+            return;
+        }
         io->finish(!view_error.empty(), !recent_error.empty());
+    }
+
+    void retire_draft() {
+        retiring_draft = true;
+        io->queue_draft(std::make_unique<PickerDraft>());
+        io->finish();
     }
 
     void stay_open() {
@@ -4640,6 +4815,10 @@ struct FilePicker::Content : Widget {
         save_check.reset();
         checking_save = 0;
         closing->phase = Phase::Browsing;
+        if (retiring_draft) {
+            retiring_draft = false;
+            save_draft();
+        }
         picker.set_root_widget(picker.content_);
         retry.reset();
         busy = searching = filter_pending = false;
@@ -4657,8 +4836,8 @@ struct FilePicker::Content : Widget {
 
     void finish_close() {
         if (closing->phase == Phase::Writing) {
-            if (!view_error.empty() || !recent_error.empty()) {
-                closing->settings = view_error;
+            if (!view_error.empty() || !recent_error.empty() || (retiring_draft && !draft_error.empty())) {
+                closing->settings = retiring_draft ? draft_error : view_error;
                 closing->history = recent_error;
                 closing->display(Phase::Review);
                 return;
@@ -4668,6 +4847,12 @@ struct FilePicker::Content : Widget {
             if (approved) {
                 submitted_open = true;
                 io->finish(false, false, std::exchange(approved, std::nullopt));
+                return;
+            }
+            // Only a completed open or deliberate close consumes this window's
+            // draft. Staying after a settings/history failure must keep it.
+            if (draft_active && !retiring_draft) {
+                retire_draft();
                 return;
             }
         }
@@ -4691,6 +4876,7 @@ struct FilePicker::Content : Widget {
 
     void stop() {
         if (!io) return;
+        draft_review->offer.reset();
         if (locator && locator->is_visible()) locator->close();
         if (closing->phase == Phase::Browsing) remember_position();
         drop_location_watch();
@@ -5081,7 +5267,29 @@ struct FilePicker::Content : Widget {
         std::optional<PickerSaveResult> result, recent_save;
         std::unique_ptr<CollectionEdit> sets;
         bool finished = false;
-        auto job = io->take(marks, sets, view, finished, result, recent_save);
+        std::unique_ptr<PickerDraft> snapshot;
+        auto job = io->take(marks, sets, snapshot, view, finished, result, recent_save);
+        if (snapshot) {
+            draft_error.clear();
+            if (snapshot->error) {
+                draft_error = retiring_draft ? "Draft cleanup failed" : snapshot->scan ? "Drafts unavailable" :
+                              snapshot->documents.empty() ? "Draft not removed" : "Draft not saved";
+                draft_error += snapshot->error == ENOSPC ? ": disk full" :
+                               snapshot->error == EACCES ? ": profile unavailable" :
+                               std::string(": ") + std::strerror(snapshot->error);
+                draft_error += " · F5 retry";
+            } else if (snapshot->scan) {
+                if (files->multiple_ && !draft_active && snapshot->lease) {
+                    draft_review->offer = std::move(snapshot);
+                    update_collection_buttons();
+                }
+            } else if (snapshot->documents.empty() && collection.empty() && closing->phase == Phase::Browsing) {
+                draft_active = false;
+                resume_folder.clear();
+                scan_drafts();
+            }
+            update();
+        }
         if (sets) receive_sets(*sets);
         if (recent_save) {
             switch (recent_save->state) {
@@ -5136,7 +5344,7 @@ struct FilePicker::Content : Widget {
                 return;
             }
             if (job) io->retire(std::move(job));
-            if (finished || closing->phase == Phase::Leaving) finish_close();
+            if (finished || (closing->phase == Phase::Leaving && !retiring_draft)) finish_close();
             return;
         }
         if (!job) return;
@@ -5478,6 +5686,7 @@ struct FilePicker::Content : Widget {
         Widget::arrange(bounds);
         bookmark_review->arrange({0, 0, width(), height()});
         set_review->arrange({0, 0, width(), height()});
+        draft_review->arrange({0, 0, width(), height()});
         int gap = ui_px(12);
         int button = ui_px(92);
         int row = ThemeManager::instance().control_height();
@@ -5542,6 +5751,7 @@ struct FilePicker::Content : Widget {
             } else {
                 basket->set_bounds({width() - gap - action, y, action, row});
                 collect->set_bounds({width() - 2 * (gap + action), y, action, row});
+                recover_draft->set_bounds({gap, y, std::min(ui_px(164), collect->bounds().x - 2 * gap), row});
                 int label = ui_px(76);
                 old_base->set_bounds({gap + label, y, collect->bounds().x - 2 * gap - label, row});
             }
@@ -5650,9 +5860,9 @@ struct FilePicker::Content : Widget {
         int right = edit_name->is_visible() ? edit_name->bounds().x : cancel->bounds().x;
         Rect message{ui_px(148), height() - ui_px(44), std::max(0, right - ui_px(148)), ui_px(36)};
         painter.push_clip(message);
-        if (!recent_error.empty() || !view_error.empty()) {
+        if (!recent_error.empty() || !view_error.empty() || !draft_error.empty()) {
             message.height /= 2;
-            painter.draw_text(message, recent_error.empty() ? view_error : recent_error,
+            painter.draw_text(message, !draft_error.empty() ? draft_error : recent_error.empty() ? view_error : recent_error,
                               theme.caption_font(), theme.danger());
             message.y += message.height;
         }
@@ -5740,7 +5950,10 @@ void FilePicker::set_multiple(bool enabled) {
         content_->path->set_text({});
     }
     content_->files->set_multiple(enabled);
+    if (enabled) content_->scan_drafts();
     if (!enabled) {
+        content_->dismiss_draft();
+        content_->draft_review->offer.reset();
         content_->dismiss_set_review();
         content_->relocation.reset();
         content_->restored_name.clear();
@@ -5786,6 +5999,11 @@ bool FilePicker::begin_rename() {
 }
 
 void FilePicker::on_key_down(KeyEvent &event) {
+    if (content_->draft_review->is_visible()) {
+        if (event.keysym() == XK_Escape) content_->dismiss_draft();
+        event.accept();
+        return;
+    }
     if (content_->set_review->is_visible()) {
         if (event.keysym() == XK_Escape) content_->dismiss_set_review();
         event.accept();
@@ -5804,6 +6022,12 @@ void FilePicker::on_key_down(KeyEvent &event) {
     }
     if (event.keysym() == XK_F3 && !event.modifiers().ctrl && !event.modifiers().alt &&
         content_->move_match(event.modifiers().shift)) {
+        event.accept();
+        return;
+    }
+    if (event.keysym() == XK_F5 && content_->io && !content_->draft_error.empty()) {
+        if (content_->draft_active) content_->save_draft();
+        else content_->scan_drafts();
         event.accept();
         return;
     }
