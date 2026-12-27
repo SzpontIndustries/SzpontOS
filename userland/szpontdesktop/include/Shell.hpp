@@ -8,6 +8,7 @@
 #include "XdgApp.hpp"
 #include "SearchTransfer.hpp"
 #include "PinnedDocuments.hpp"
+#include "SearchFailureJournal.hpp"
 
 namespace SzpontDesktop {
 
@@ -190,7 +191,7 @@ public:
     void set_recent(const std::vector<std::string> &ids, bool enabled, HistoryStatus status);
     void recover_searches(bool discard = false);
     bool searches_pending() const { return searches_busy() || saved_->pending() || deferred_save_; }
-    bool searches_busy() const { return saved_job_ || export_job_ || pin_job_; }
+    bool searches_busy() const { return saved_job_ || export_job_ || pin_job_ || failure_job_; }
     const char *search_status() const;
     std::function<void()> on_search_status;
     void set_apps(AppCatalog apps);
@@ -260,12 +261,22 @@ private:
     void poll_saved();
     void apply_saved(const SavedDocumentSearches::Entry &entry);
     void load_criteria(const SearchCriteria &entry);
-    struct HitFailure {
-        DocumentLaunch::File file;
-        bool stale;
-        std::shared_ptr<const SearchCriteria> search;
-    };
-    std::vector<HitFailure> failures_;
+    using Journal = SearchFailureJournal;
+    using ReviewAction = Journal::Action;
+    struct FailureJob;
+    Journal failures_;
+    std::shared_ptr<FailureJob> failure_job_;
+    std::deque<std::shared_ptr<FailureJob>> queued_hits_;
+    SzpontUI::TimerId failure_timer_{};
+    uint64_t failure_generation_{};
+    const char *failure_status_{};
+    int duplicate_row_{-1};
+    std::shared_ptr<SzpontUI::Button> forget_, relocate_, duplicate_;
+    std::shared_ptr<SzpontUI::TextBox> new_path_;
+    void run_review(ReviewAction action, Journal::List incoming = {});
+    void start_review(std::shared_ptr<FailureJob> job);
+    void poll_review();
+    void dispatch_hits(DocumentSearch::Selection selection);
     std::shared_ptr<SzpontUI::Button> review_button_;
     bool reviewing_{};
     void toggle_review();

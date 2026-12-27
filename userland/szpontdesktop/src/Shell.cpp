@@ -1147,16 +1147,24 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     review_button_ = std::make_shared<Button>();
     add_child(review_button_);
     review_button_->on_click.connect([this] { toggle_review(); });
+    new_path_ = std::make_shared<TextBox>();
+    add_child(new_path_);
+    for (auto *button : {&forget_, &relocate_, &duplicate_}) {
+        *button = std::make_shared<Button>();
+        add_child(*button);
+    }
+    forget_->on_click.connect([this] { run_review(ReviewAction::Remove); });
+    relocate_->on_click.connect([this] { run_review(ReviewAction::Move); });
+    duplicate_->on_click.connect([this] {
+        if (duplicate_row_ >= 0 && duplicate_row_ == list_->selected()) run_review(ReviewAction::Retry);
+    });
     add_child(mark_);
     export_button_ = std::make_shared<Button>();
     add_child(export_button_);
     export_button_->on_click.connect([this] { export_collection(); });
     mark_->on_click.connect([this] { toggle_document(list_->selected()); });
     pick_->on_click.connect([this] {
-        if (reviewing_) {
-            failures_.clear();
-            return toggle_review();
-        }
+        if (reviewing_) return run_review(ReviewAction::Clear);
         if (!marked_.empty()) launch(list_->selected());
         else if (on_pick_documents) on_pick_documents();
     });
@@ -1170,6 +1178,10 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     search_->on_text_changed.connect([this](const std::string &) { if (!reviewing_ && action_app_.empty()) filter(); });
     search_->on_return_pressed.connect([this](const std::string &) { launch(list_->selected()); });
     list_->on_selected.connect([this](int index) {
+        if (reviewing_) {
+            duplicate_row_ = -1;
+            new_path_->set_text({});
+        }
         if (browsing_pins_) return select_pin(index);
         if (transfer_) saved_name_->set_text({});
         if (choosing_location_ && candidate_ >= 0 && candidate_ != index) {
@@ -1181,6 +1193,7 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
         update();
     });
     list_->on_activated.connect([this](int index) { launch(index); });
+    run_review(ReviewAction::Load);
 }
 
 std::u32string search_key(std::string_view text) {
@@ -1338,9 +1351,9 @@ void LauncherWindow::check_pin(bool open) {
         pin_status_ += " · " + std::to_string(old.file.version.inode) + " → " + std::to_string(now->file.version.inode);
         pin_preview_ = std::move(now);
     } else if (open) {
+        if (!now->folder) return dispatch_hits({{now->file}, {}});
         dismiss();
-        if (now->folder) { if (on_directory) on_directory(now->file, false); }
-        else if (on_documents) on_documents({{now->file}, {}}, false, std::nullopt);
+        if (on_directory) on_directory(now->file, false);
         return;
     } else pin_status_ = old.folder ? shell_text("Folder · Szponter", "Katalog · Szponter") :
                                       shell_text("Document · default application", "Dokument · domyślna aplikacja");
@@ -1373,7 +1386,32 @@ void LauncherWindow::edit_pin(PinEdit edit) {
     run_pins(index, std::move(next));
 }
 
+struct LauncherWindow::FailureJob {
+    Journal journal;
+    Journal::List incoming;
+    ReviewAction action{};
+    size_t index{};
+    std::string path;
+    file_version_t scope{};
+    uint64_t generation{};
+    pthread_t thread{};
+    Save result{Save::Failed};
+    std::atomic<bool> done{}, stop{};
+
+    static void *run(void *arg) {
+        auto &job = *static_cast<FailureJob *>(arg);
+        job.result = job.journal.run(job.action, job.index, std::move(job.incoming), job.path, job.scope, job.stop);
+        job.done = true;
+        return nullptr;
+    }
+};
+
 LauncherWindow::~LauncherWindow() {
+    if (failure_timer_ && Application::instance()) Application::instance()->cancel_timer(failure_timer_);
+    if (failure_job_) {
+        failure_job_->stop = true;
+        pthread_join(failure_job_->thread, nullptr);
+    }
     if (pin_job_) pthread_join(pin_job_->thread, nullptr);
     if (pin_timer_ && Application::instance()) Application::instance()->cancel_timer(pin_timer_);
     if (saved_timer_ && Application::instance()) Application::instance()->cancel_timer(saved_timer_);
@@ -1631,6 +1669,7 @@ struct LauncherWindow::SavedJob {
 };
 
 const char *LauncherWindow::search_status() const {
+    if (failure_job_) return shell_text("Checking documents…", "Sprawdzanie dokumentów…");
     if (pin_job_) return shell_text("Updating pins…", "Aktualizacja przypięć…");
     if (export_job_) return shell_text("Saving document list…", "Zapisywanie listy dokumentów…");
     if (saved_job_) return shell_text("Checking searches…", "Sprawdzanie wyszukiwań…");
@@ -2076,9 +2115,7 @@ void LauncherWindow::finish_search() {
         return update();
     }
     if (!job->opening.files.empty() && !job->failed) {
-        auto search = criteria();
-        dismiss();
-        if (on_documents) on_documents(std::move(job->opening), false, std::move(search));
+        dispatch_hits(std::move(job->opening));
         return;
     }
     // Only replace a displayed page with a usable successor. On errors keep
@@ -2422,18 +2459,18 @@ void LauncherWindow::open_document(int index, bool open_parent) {
         ++search_generation_;
         return watch_search(documents_->verify(std::move(files)));
     }
-    if (!check_location()) return;
     if (!open_parent && !marked_.empty()) {
-        // Send the original approvals, even for vanished hits. The opener
-        // revalidates each independently before grouping by application.
         auto files = std::move(marked_);
-        dismiss();
-        if (on_documents) on_documents({std::move(files), {}}, false, std::nullopt);
+        dispatch_hits({std::move(files), {}});
         return;
     }
     if (!documents_ || index < 0 || size_t(index) >= documents_->results.size()) return;
     auto job = documents_;
     const auto &match = job->results[index];
+    if (!open_parent && match.kind != DocumentKind::Directory) {
+        return dispatch_hits({{match.file()}, {}});
+    }
+    if (!check_location()) return;
     dismiss();
     if (!match.current(open_parent)) {
         if (on_stale_document) on_stale_document();
@@ -2445,22 +2482,101 @@ void LauncherWindow::open_document(int index, bool open_parent) {
     } else if (on_documents) on_documents({{file}, {}}, open_parent, std::nullopt);
 }
 
-void LauncherWindow::report_hits(DocumentSearch::Selection selection, SearchCriteria search) {
-    auto snapshot = std::make_shared<const SearchCriteria>(std::move(search));
+void LauncherWindow::dispatch_hits(DocumentSearch::Selection selection) {
+    Journal::List incoming;
     for (size_t i = 0; i < selection.files.size(); ++i) {
+        if (i < selection.states.size() && selection.states[i] == DocumentSearch::HitState::Opened) continue;
+        bool stale = i < selection.states.size() && selection.states[i] == DocumentSearch::HitState::Stale;
+        incoming.push_back({std::move(selection.files[i]), stale ? Journal::State::Stale : Journal::State::Pending, {}, {}});
+    }
+    if (!incoming.empty()) run_review(ReviewAction::Open, std::move(incoming));
+    dismiss();
+    // Notify the panel of dismissal without queuing a second, aggregate launch.
+    if (on_documents) on_documents({}, false, std::nullopt);
+}
+
+void LauncherWindow::report_hits(DocumentSearch::Selection selection, SearchCriteria) {
+    Journal::List incoming;
+    for (size_t i = 0; i < std::min(selection.files.size(), selection.states.size()); ++i) {
         auto state = selection.states[i];
         if (state == DocumentSearch::HitState::Stale || state == DocumentSearch::HitState::Unopened)
-            failures_.push_back({std::move(selection.files[i]), state == DocumentSearch::HitState::Stale, snapshot});
+            incoming.push_back({std::move(selection.files[i]), state == DocumentSearch::HitState::Stale ?
+                                Journal::State::Stale : Journal::State::Failed, {}, {}});
     }
-    if (!is_visible() || files_ || recent_) return;
-    if (reviewing_) filter();
+    if (!incoming.empty()) run_review(ReviewAction::Record, std::move(incoming));
+}
+
+void LauncherWindow::run_review(ReviewAction action, Journal::List incoming) {
+    if (failure_job_ && incoming.empty()) return;
+    int index = list_->selected();
+    if (incoming.empty() && action != ReviewAction::Load && (!reviewing_ ||
+        (action != ReviewAction::Clear && (index < 0 || size_t(index) >= failures_.entries.size())))) return;
+    auto job = std::make_shared<FailureJob>();
+    job->action = action;
+    job->index = index;
+    job->incoming = std::move(incoming);
+    if (action == ReviewAction::Open && files_) {
+        job->path = location_;
+        job->scope = location_version_;
+    }
+    if (action == ReviewAction::Move) job->path = new_path_->text();
+    if (failure_job_) return queued_hits_.push_back(std::move(job));
+    start_review(std::move(job));
+}
+
+void LauncherWindow::start_review(std::shared_ptr<FailureJob> job) {
+    job->journal = failures_;
+    job->generation = ++failure_generation_;
+    duplicate_row_ = -1;
+    if (pthread_create(&job->thread, nullptr, FailureJob::run, job.get())) {
+        failure_status_ = shell_text("Cannot start document worker", "Błąd uruchomienia obsługi dokumentów");
+    } else {
+        failure_job_ = job;
+        failure_timer_ = Application::instance()->set_interval(30, [this] { poll_review(); });
+    }
+    if (is_visible()) { update_button(); layout_controls(); update(); }
+}
+
+void LauncherWindow::poll_review() {
+    if (!failure_job_ || !failure_job_->done) return;
+    Application::instance()->cancel_timer(failure_timer_);
+    failure_timer_ = 0;
+    auto job = std::move(failure_job_);
+    pthread_join(job->thread, nullptr);
+    if (job->generation != failure_generation_ || !job->journal.current_account()) {
+        failures_ = {};
+        queued_hits_.clear();
+        failure_status_ = nullptr;
+        if (reviewing_) toggle_review();
+        return run_review(ReviewAction::Load);
+    }
+    failures_ = std::move(job->journal);
+    failure_status_ = failures_.damaged ? shell_text("Damaged history. Clear to reset", "Uszkodzona historia. Wyczyść listę") :
+        failures_.invalid_move ? shell_text("Expected the same unchanged file", "Wskaż ten sam, niezmieniony plik") :
+        failures_.full ? shell_text("History full. Remove entries", "Historia pełna. Usuń wpisy") :
+        job->result == Save::Conflict ? shell_text("History changed. Check again", "Historia zmieniona. Sprawdź ponownie") :
+        job->result != Save::Saved ? shell_text("Cannot verify history on disk", "Błąd odczytu lub zapisu historii") : nullptr;
+    if (!queued_hits_.empty()) {
+        auto next = std::move(queued_hits_.front());
+        queued_hits_.pop_front();
+        start_review(std::move(next));
+    }
+    if (reviewing_) {
+        duplicate_row_ = -1;
+        new_path_->set_text({});
+        if (failures_.entries.empty() && !failure_status_ && !failure_job_) toggle_review();
+        else filter();
+    }
     update_button();
     layout_controls();
     update();
+    if (!failure_job_ && on_search_status) on_search_status();
 }
 
 void LauncherWindow::toggle_review() {
-    if (files_ || recent_ || !action_app_.empty() || (!reviewing_ && failures_.empty())) return;
+    if (files_ || recent_ || !action_app_.empty() || (!reviewing_ && failures_.entries.empty() && !failure_status_)) return;
+    duplicate_row_ = -1;
+    new_path_->set_text({});
     reviewing_ = !reviewing_;
     if (reviewing_) list_->set_entries({});
     filter();
@@ -2470,13 +2586,13 @@ void LauncherWindow::toggle_review() {
 }
 
 void LauncherWindow::retry_search(int index) {
-    if (index < 0 || size_t(index) >= failures_.size()) return;
-    // Restore the query, never the approvals. A fresh scan must supply both
-    // the new position and the version before a replacement can be opened.
-    auto search = failures_[index].search;
-    load_criteria(*search);
-    reviewing_ = false;
-    toggle_files();
+    if (failure_job_ || index < 0 || index != list_->selected() || size_t(index) >= failures_.entries.size()) return;
+    if (failures_.entries[index].state == Journal::State::Unknown) {
+        duplicate_row_ = index;
+        update_button();
+        return update();
+    }
+    run_review(ReviewAction::Retry);
 }
 
 void LauncherWindow::rebuild_index() {
@@ -2528,13 +2644,24 @@ void LauncherWindow::filter(const std::string *restore_id) {
     if (reviewing_) {
         visible_apps_.clear();
         std::vector<ListEntry> rows;
-        for (const auto &failure : failures_) {
+        for (const auto &failure : failures_.entries) {
             const auto &file = failure.file;
-            std::string title = failure.stale ? shell_text("Stale: ", "Nieaktualne: ") :
-                                               shell_text("Not opened: ", "Nie otwarto: ");
-            title += file.path.substr(file.path.rfind('/') + 1) + " · " + std::to_string(file.line) +
-                     ":" + std::to_string(file.column) + " · " + failure.search->query;
-            rows.push_back({std::move(title), file.path, ":file"});
+            std::string title;
+            using State = Journal::State;
+            switch (failure.state) {
+            case State::Pending: title = shell_text("Waiting", "Oczekuje"); break;
+            case State::Unknown: title = shell_text("Outcome unknown", "Wynik nieznany"); break;
+            case State::Stale: title = shell_text("Changed or unreadable", "Zmieniony lub niedostępny"); break;
+            case State::NoHandler: title = shell_text("No application", "Brak aplikacji"); break;
+            case State::Incompatible: title = shell_text("Incompatible application", "Niezgodna aplikacja"); break;
+            case State::Failed: title = shell_text("Launch failed", "Błąd uruchomienia"); break;
+            }
+            title += " · " + file.path.substr(file.path.rfind('/') + 1);
+            if (file.line) title += " · " + std::to_string(file.line) + ":" + std::to_string(file.column);
+            std::string detail = file.path;
+            if (!failure.mime.empty()) detail += " · " + failure.mime;
+            if (!failure.app.empty()) detail += " · " + failure.app;
+            rows.push_back({std::move(title), std::move(detail), ":file"});
         }
         list_->set_entries(std::move(rows), list_->selected() >= 0);
         list_->set_visible(true);
@@ -2609,6 +2736,10 @@ void LauncherWindow::filter(const std::string *restore_id) {
 
 void LauncherWindow::update_button() {
     int index = list_->selected();
+    forget_->set_visible(reviewing_);
+    relocate_->set_visible(reviewing_);
+    new_path_->set_visible(reviewing_);
+    duplicate_->set_visible(reviewing_ && duplicate_row_ >= 0);
     bool showing = reviewing_ || !action_app_.empty();
     bool pinnable = files_ && !browsing_saved_ && !choosing_location_ && documents_ &&
                     index >= 0 && size_t(index) < documents_->results.size();
@@ -2642,10 +2773,10 @@ void LauncherWindow::update_button() {
         pin_open_->set_text(shell_text("Open", "Otwórz"));
         return;
     }
-    review_button_->set_visible(!files_ && !recent_ && !failures_.empty());
+    review_button_->set_visible(!files_ && !recent_ && (reviewing_ || !failures_.entries.empty() || failure_status_));
     review_button_->set_enabled(action_app_.empty());
     review_button_->set_text(reviewing_ ? shell_text("Back (Esc)", "Wstecz (Esc)") :
-                             shell_text("Unopened (", "Nieotwarte (") + std::to_string(failures_.size()) + ")");
+                             shell_text("Unopened (", "Nieotwarte (") + std::to_string(failures_.entries.size()) + ")");
     history_->set_enabled(!showing);
     history_->set_text(recent_ ? shell_text("Apps (F7)", "Aplikacje (F7)") : shell_text("Recent (F7)", "Ostatnie (F7)"));
     search_->set_visible(!recent_ && !browsing_saved_ && !reviewing_);
@@ -2798,8 +2929,20 @@ void LauncherWindow::update_button() {
         return;
     }
     if (reviewing_) {
-        actions_->set_text(shell_text("Search again (F10)", "Szukaj ponownie (F10)"));
-        actions_->set_enabled(index >= 0);
+        bool selected = !failure_job_ && index >= 0 && size_t(index) < failures_.entries.size();
+        mode_->set_visible(false);
+        history_->set_visible(false);
+        actions_->set_text(shell_text("Retry (F10)", "Ponów (F10)"));
+        actions_->set_enabled(selected && duplicate_row_ < 0);
+        duplicate_->set_text(shell_text("Retry anyway", "Ponów mimo to"));
+        duplicate_->set_enabled(selected && duplicate_row_ == index);
+        new_path_->set_placeholder(shell_text("New absolute path", "Nowa pełna ścieżka"));
+        new_path_->set_enabled(selected);
+        relocate_->set_text(shell_text("Relocate", "Przenieś wpis"));
+        relocate_->set_enabled(selected);
+        forget_->set_text(shell_text("Remove", "Usuń wpis"));
+        forget_->set_enabled(selected);
+        pick_->set_enabled(!failure_job_ && duplicate_row_ < 0);
         pick_->set_text(shell_text("Clear list", "Wyczyść listę"));
         return;
     }
@@ -2898,6 +3041,15 @@ void LauncherWindow::launch(int index) {
 }
 
 void LauncherWindow::open(Rect area, int anchor_center_x) {
+    if (!failures_.current_account()) {
+        ++failure_generation_;
+        if (failure_job_) failure_job_->stop = true;
+        queued_hits_.clear();
+        failures_ = {};
+        failure_status_ = nullptr;
+        if (reviewing_) toggle_review();
+        if (!failure_job_) run_review(ReviewAction::Load);
+    }
     if (export_picker_) {
         if (export_picker_->is_visible()) focus_popup(*export_picker_);
         return;
@@ -3002,7 +3154,15 @@ void LauncherWindow::layout_controls() {
     search_->set_bounds({pad, y, width() - 3 * pad - button, row});
     remove_->set_bounds(search_->bounds());
     actions_->set_bounds({width() - pad - button, y, button, row});
-    if (reviewing_) actions_->set_bounds({pad, y, width() - 2 * pad, row});
+    if (reviewing_) {
+        int left = width() - 3 * pad - tab;
+        actions_->set_bounds({pad, y, left, row});
+        duplicate_->set_bounds({width() - pad - tab, pad, tab, row});
+        forget_->set_bounds({width() - pad - tab, y, tab, row});
+        y += row + gap;
+        new_path_->set_bounds({pad, y, left, row});
+        relocate_->set_bounds({width() - pad - tab, y, tab, row});
+    }
     y += row + gap;
     int footer = height() - pad - row;
     if (browsing_saved_) {
@@ -3093,9 +3253,16 @@ void LauncherWindow::on_paint(Painter &painter) {
         return;
     }
     const bool ready = documents_ != nullptr;
+    if (reviewing_) {
+        auto message = failure_job_ ? search_status() : failure_status_;
+        if (duplicate_row_ >= 0) message = shell_text("May open a duplicate", "Możliwy duplikat");
+        int end = duplicate_row_ >= 0 ? duplicate_->bounds().x : width();
+        painter.draw_text({ui_px(14), ui_px(14), end - ui_px(28), mode_->height()},
+                          message ? message : shell_text("Unopened", "Nieotwarte"), theme.title_font(), theme.text_primary());
+        return;
+    }
     const char *heading = files_ ? shell_text("Files", "Pliki") : shell_text("Applications", "Aplikacje");
     if (recent_) heading = shell_text("Recent", "Ostatnie");
-    if (reviewing_) heading = shell_text("Unopened", "Nieotwarte");
     if (browsing_saved_) heading = shell_text("Saved", "Zapisane");
     if (search_failed_) heading = shell_text("Scan failed", "Błąd skanu");
     else if (ready && documents_->partial) heading = shell_text("Scan incomplete", "Niepełny skan");
