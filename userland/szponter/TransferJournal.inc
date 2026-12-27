@@ -34,13 +34,16 @@ void index_copies(TransferLog &log, LogItem &item, const LogStep &s) {
 }
 
 bool archive_transfer(Archive &a, TransferLog &log) {
-    size_t count = log.items.size(), batch = log.batch;
+    // Tag 2 is a single exclusive project copy. Older readers reject it
+    // rather than offering merge or replacement on recovery.
+    size_t count = log.items.size(), batch = log.project ? 2 : log.batch;
     unsigned op = static_cast<unsigned>(log.operation);
     if (!a.number(log.id) || !log.id || !a.number(log.revision) || !log.revision || !a.number(op) ||
-        op > static_cast<unsigned>(Operation::Move) || !a.number(batch) || batch > 1 ||
-        !a.number(count) || !count || count > 32768 || (!batch && count != 1)) return false;
+        op > static_cast<unsigned>(Operation::Move) || !a.number(batch) || batch > 2 ||
+        !a.number(count) || !count || count > 32768 || (batch != 1 && count != 1)) return false;
     log.operation = static_cast<Operation>(op);
-    log.batch = batch;
+    log.batch = batch == 1;
+    log.project = batch == 2;
     std::set<std::string> sources;
     for (size_t n = 0; n < count; ++n) {
         if (a.reading) log.items.emplace_back();
@@ -138,6 +141,14 @@ bool archive_transfer(Archive &a, TransferLog &log) {
             next = s.folder.filesystem ? next + 1 : s.end;
         }
         if (steps && next != p.tree.size()) return false;
+        if (log.project && (log.operation != Operation::Copy || steps != 1 || flags ||
+            p.steps.front().naming != Naming::Fixed || p.steps.front().replace.filesystem ||
+            p.steps.front().folder.filesystem || p.steps.front().skipped || branch_path(item, p.steps.front()) != item.target ||
+            !S_ISDIR(p.tree.front().st.st_mode) || inside(item.target, item.source.path) ||
+            item.source.version.filesystem != p.source_parent.version.filesystem ||
+            std::any_of(p.tree.begin(), p.tree.end(), [](const Entry &e) {
+                return S_ISLNK(e.st.st_mode) || (S_ISREG(e.st.st_mode) && e.st.st_nlink != 1) || (e.st.st_mode & 0022);
+            }))) return false;
         if (item.removing && (log.operation != Operation::Move || !steps || item.skipped ||
             std::any_of(p.steps.begin(), p.steps.end(), [](const auto &s) {
                 return s.skipped || (!s.folder.filesystem && !s.done);
@@ -294,6 +305,8 @@ Result begin_transfer(Progress &p, Request &request, TransferLog &log) {
         return fail(EIO, "transfer identifier");
     log.operation = request.operation;
     log.batch = !request.sources.empty();
+    log.project = bool(request.document_template.project);
+    if (log.project && (log.operation != Operation::Copy || log.batch)) return fail(EINVAL, "invalid project transfer");
     if (!request.source_parents.empty() && (log.operation != Operation::Move ||
         request.source_parents.size() != request.sources.size())) return fail(EINVAL, "invalid move selection");
     if (log.batch) {
@@ -313,6 +326,11 @@ Result begin_transfer(Progress &p, Request &request, TransferLog &log) {
         if (log.batch) item.target += (item.target == "/" ? "" : "/") +
             item.source.path.substr(item.source.path.find_last_of('/') + 1);
         auto &plan = *item.plan;
+        if (log.project) {
+            auto r = plan_project(p, request, plan);
+            if (!r.ok) { r.capacity = p.capacity; return r; }
+            continue;
+        }
         const auto parent = request.source_parents.empty() ? file_version_t{} : request.source_parents[n];
         if (!request.source_parents.empty() && (!parent.filesystem || reserved_trash_path(item.source.path) ||
             reserved_trash_path(item.target) || (!request.trash_root.empty() &&
@@ -488,7 +506,9 @@ Result reconcile(Progress &p, TransferLog &log, LogItem &item) {
     auto &plan = *item.plan;
     Source parent;
     auto r = pin_parent(item.target, parent, plan.destination_parent.version);
-    if (r.ok) r = pin_parent(item.source.path, parent, plan.source_parent.version);
+    // A project never mutates the source. Validate it in run_transfer_item
+    // on resume, so rollback can still remove verified staging without it.
+    if (r.ok && !log.project) r = pin_parent(item.source.path, parent, plan.source_parent.version);
     if (!r.ok) return r;
     for (auto &step : plan.steps) {
         if (p.stop) return cancelled();
@@ -526,7 +546,8 @@ Result reconcile(Progress &p, TransferLog &log, LogItem &item) {
             if (rename) item.removing = true;
         } else {
             if (step.done || step.sync_failed) return fail(EAGAIN, "published destination changed");
-            step.review_target |= step.replace.filesystem ? !same(v, step.replace) :
+            if (log.project) step.review_target = exists;
+            else step.review_target |= step.replace.filesystem ? !same(v, step.replace) :
                 exists && (step.naming != Naming::Alternate || !step.published_name.empty());
             step.published_name.clear();
             if (!step.ready) step.temporary.clear();
@@ -534,7 +555,7 @@ Result reconcile(Progress &p, TransferLog &log, LogItem &item) {
             if (!r.ok) return r;
         }
     }
-    if (pending_item(log, item) || item.removing) {
+    if (!log.project && (pending_item(log, item) || item.removing)) {
         Tree rest;
         r = remaining_source(p, item, rest);
         if (r.ok && item.removing) r = sync_folder(plan.source_parent.path, plan.source_parent.version);
@@ -639,7 +660,8 @@ Result promote(TransferLog &log, bool discard) {
 }
 
 Result recovery_report(TransferLog &log, Result r) {
-    r.recovery = {log.id, log.revision, 0, log.operation == Operation::Move ? "Move" : "Copy"};
+    r.project_recovery = log.project;
+    r.recovery = {log.id, log.revision, 0, log.project ? "Project" : log.operation == Operation::Move ? "Move" : "Copy"};
     if (!r.ok) r.report.insert(r.report.begin(), (r.conflict ? "Conflict: " : "") + r.detail);
     r.detail = "Interrupted transfer · " + r.recovery.label;
     for (const auto &item : log.items) {
@@ -650,8 +672,9 @@ Result recovery_report(TransferLog &log, Result r) {
         for (auto &s : plan.steps) {
             if (s.folder.filesystem) continue;
             if (s.review_target) {
-                r.recovery_review = true;
-                r.report.push_back("Destination changed; review before continuing: " + item.target + plan.tree[s.index].suffix);
+                r.recovery_review = !log.project;
+                r.report.push_back((log.project ? "Free the project name before resuming: " :
+                    "Destination changed; review before continuing: ") + item.target + plan.tree[s.index].suffix);
             }
             if (s.done && !s.replace.filesystem) ++r.recovery.count;
             auto state = publication_state(s);
@@ -699,6 +722,7 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
     };
     auto r = ok();
     if (recovering) {
+        if (log.project && request.redirected) return fail(EINVAL, "cannot redirect a project");
         r = guard_boot(log, false);
         if (r.ok) r = reconcile_links(log);
         if (!r.ok) return recovery_report(log, std::move(r));
@@ -798,7 +822,8 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
     // Failed writes (including late fsync errors) leave the last on-disk
     // envelope authoritative. Never follow them with a speculative save.
     if (log.error || r.sync_failed || r.cleanup_failed || (r.error && (r.published || r.error != EEXIST)) || pending()) {
-        if (!recovering && !log.batch && !r.published && r.error == EEXIST && !r.cleanup_failed && !log.error) {
+        if (!recovering && !log.batch && !r.published && r.error == EEXIST && !r.cleanup_failed && !log.error &&
+            (!log.project || !log.items.front().plan->steps.front().ready)) {
             auto saved = promote(log, true);
             if (!saved.ok) return saved;
             return r;

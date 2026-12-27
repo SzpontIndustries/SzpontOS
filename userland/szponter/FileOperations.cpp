@@ -329,7 +329,7 @@ Result inspect_entry(Progress &progress, Tree &tree, const std::string &root, co
     return ok();
 }
 
-Result snapshot(Progress &progress, Tree &tree, const std::string &root) {
+Result snapshot(Progress &progress, Tree &tree, const std::string &root, bool project = false) {
     std::vector<PendingEntry> pending{{{}, 0}};
     while (!pending.empty()) {
         auto item = std::move(pending.back());
@@ -341,6 +341,14 @@ Result snapshot(Progress &progress, Tree &tree, const std::string &root) {
         }
         auto r = inspect_entry(progress, tree, root, item, pending);
         if (!r.ok) return r;
+        if (project) {
+            const auto &e = tree.back();
+            if (tree.size() + pending.size() > 65536) return fail(E2BIG, "project template");
+            if (e.st.st_uid != geteuid() || (e.st.st_mode & 0022) || S_ISLNK(e.st.st_mode) ||
+                (S_ISREG(e.st.st_mode) && e.st.st_nlink != 1) ||
+                std::any_of(e.suffix.begin(), e.suffix.end(), [](unsigned char c) { return c < 32 || c == 127; }))
+                return fail(EACCES, "unsafe project template");
+        }
     }
     return ok();
 }
@@ -785,6 +793,8 @@ Result stage_file(Progress &progress, Tree &tree, size_t i, const std::string &s
 Result stage(Progress &progress, Tree &tree, const std::string &src, const std::string &tmp, size_t ready,
              size_t finalized = 0) {
     progress.phase = Phase::Copying;
+    // Even an empty project has a recoverable root and metadata intent.
+    const bool journal_tree = progress.log && S_ISDIR(tree.front().st.st_mode);
     for (size_t i = 0; i < tree.size(); ++i) {
         if (progress.cancelled()) return cancelled();
         auto &e = tree[i];
@@ -809,7 +819,7 @@ Result stage(Progress &progress, Tree &tree, const std::string &src, const std::
         if (!r.ok) return r;
         ++progress.entries;
         progress.bytes += e.link.size();
-        if (progress.log && (tree.size() > 1 || (S_ISREG(e.st.st_mode) && e.st.st_nlink > 1))) {
+        if (journal_tree || (progress.log && S_ISREG(e.st.st_mode) && e.st.st_nlink > 1)) {
             r = staged_prefix(*progress.log, tree, tmp, i + 1);
             if (!r.ok) return r;
         }
@@ -822,11 +832,11 @@ Result stage(Progress &progress, Tree &tree, const std::string &src, const std::
         if (fd < 0) return fail(errno, "open staged directory");
         struct stat initial{};
         auto r = retry([&] { return fstat(fd, &initial); }) ? fail(errno, "inspect staged directory") : ok();
-        if (r.ok && progress.log && (tree.size() > 1 || ready))
+        if (r.ok && journal_tree)
             r = stage_mutation(*progress.log, &*it - tree.data(), initial.st_mode, 0);
         if (r.ok) r = finalize(*it, path, fd, initial.st_mode);
         finish(fd, r);
-        if (progress.log && (tree.size() > 1 || ready)) {
+        if (journal_tree) {
             // A failed fsync can follow successful mode and timestamp changes.
             // Persist the predicted counters, but retry this directory's sync.
             auto saved = staged_prefix(*progress.log, tree, tmp, tree.size(), it - tree.rbegin() + r.ok);
@@ -902,7 +912,7 @@ struct TransferLog {
     unsigned long id{}, revision{};
     unsigned long boot_cookie{};
     Operation operation{};
-    bool batch{};
+    bool batch{}, project{};
     std::vector<Item> items;
     Item *current{};
     TransferPlan::Step *step{};
@@ -1401,7 +1411,7 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
         if (r.ok || tree.front().staged.filesystem || (r.error != EEXIST && r.error != ELOOP)) break;
     }
     flush(fd, r);
-    if (r.ok && (document || expected.moving || progress.staged_holes)) {
+    if (r.ok && (document || expected.moving || progress.staged_holes || (progress.log && progress.log->project))) {
         Source current;
         if (document || expected.moving) r = pin_parent(src, current, from.version);
         if (r.ok) r = pin_parent(tmp, current, expected.directory);
@@ -1743,6 +1753,8 @@ Result pin_parent(const std::string &path, Source &parent, const file_version_t 
     return r;
 }
 
+#include "DirectoryTemplates.inc"
+
 Result scan_templates(Progress &p, const std::string &path) {
     if (path == "/" || reserved_trash_path(path)) return fail(EACCES, "template folder");
     Source folder;
@@ -1774,10 +1786,16 @@ Result scan_templates(Progress &p, const std::string &path) {
             std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; })) continue;
         Source file{path + "/" + name};
         if (!fits(file.path) || szpont_lversion(file.path.c_str(), &file.version) ||
-            lstat(file.path.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+            lstat(file.path.c_str(), &st) || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) || st.st_size < 0 ||
             st.st_uid != geteuid() || (st.st_mode & 0022) || !check(file.path, file.version).ok) continue;
-        result.templates.push_back({std::move(file), folder.version, size_t(st.st_size)});
-        ++p.total_entries;
+        DocumentTemplate doc{std::move(file), folder.version};
+        if (S_ISDIR(st.st_mode)) {
+            if (!scan_project(p, doc)) continue;
+        } else {
+            doc.size = st.st_size;
+            ++p.total_entries;
+        }
+        result.templates.push_back(std::move(doc));
     }
     if (closedir(dir) && result.ok) result = fail(errno, "close template folder");
     if (p.cancelled()) return cancelled();
@@ -3052,6 +3070,10 @@ Result run_transfer_item(Progress &p, const Request &request, const Source &sour
         const bool redirected = !same_object(request.directory, plan->destination_parent.version);
         if (redirected && (!request.redirected || plan->has_publications())) return fail(EAGAIN, "destination replaced");
         if (r.ok && !redirected) r = pin_parent(target, current, plan->destination_parent.version);
+        if (r.ok && p.log && p.log->project) {
+            r = project_target(source.path, target, *plan);
+            if (r.ok) plan->steps.front().review_target = false;
+        }
         if (r.ok) r = validate(p, plan->tree, source.path, false);
         if (!r.ok) return r;
         p.total_entries = plan->tree.size();
@@ -3889,6 +3911,7 @@ Result execute(Progress &progress, Request &request) {
     if (request.operation == Operation::FindDuplicates)
         result = DuplicateSearch::Scan(progress, request.trash_root).run(request.sources);
     else if (request.operation == Operation::ScanTemplates) result = scan_templates(progress, request.source);
+    else if (request.operation == Operation::PreviewProject) result = preview_project(progress, request);
     else if (request.operation == Operation::Measure) result = measure(progress, request);
     else if (request.operation == Operation::Inspect || request.operation == Operation::Permissions)
         result = property_batch(progress, request);
@@ -3906,7 +3929,7 @@ Result execute(Progress &progress, Request &request) {
         if (!request.resume.empty()) item.pending = request.resume.front();
         result = transfer_item(progress, request, item);
         result.transfers.push_back(std::move(item));
-        prepare_retry(request, result);
+        if (!progress.log || !progress.log->project) prepare_retry(request, result);
     }
     else if (request.operation == Operation::Rename)
         result = transfer(progress, request.source, request.destination,

@@ -120,6 +120,7 @@ private:
     std::vector<FileOperations::DocumentTemplate> templates_;
     void begin_document();
     void show_templates(FileOperations::Result result);
+    void run_project(FileOperations::Request request);
     std::vector<std::pair<std::string, std::string>> user_places_;
     enum class Route { Open, Bookmark, History, Refresh, Parent, Initial, Restore };
     struct BookmarkEdit;

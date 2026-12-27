@@ -73,10 +73,13 @@ struct Document {
     long modified{};
 };
 
+struct TransferPlan;
 struct DocumentTemplate {
     Source file;
     file_version_t directory{};
     size_t size{};
+    std::shared_ptr<const TransferPlan> project{};
+    size_t files{};
 };
 
 enum class Content { Unknown, Identical, Different, Representation };
@@ -110,7 +113,6 @@ struct TrashItem {
 struct Receipt;
 using Receipts = std::vector<std::shared_ptr<Receipt>>;
 struct Request;
-struct TransferPlan;
 struct TransferLog;
 
 enum class TransferState { Unprocessed, FailedBeforePublication, Skipped, Published, PartialMerge };
@@ -169,6 +171,7 @@ struct Result {
     HistoryEntry recovery{};
     bool rename_recovery{}, trash_recovery{};
     bool recovery_review{}; // Resume requires a fresh destination decision.
+    bool project_recovery{};
     std::vector<PropertyEntry> properties{};
     std::vector<DocumentTemplate> templates{};
     std::vector<DuplicateGroup> duplicates{};
@@ -188,7 +191,7 @@ using RemovePlan = std::shared_ptr<Removal>;
 
 Result inspect(Source source, Properties &out);
 
-enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, DirectoryTree, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates, FindDuplicates, ResumeTrash, StopTrash, Compare, Synchronize, Recompare, DiscardComparison, EstimateSync, RepairLink, FindLinks, SplitLink, ClipboardDocument };
+enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, DirectoryTree, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates, FindDuplicates, ResumeTrash, StopTrash, Compare, Synchronize, Recompare, DiscardComparison, EstimateSync, RepairLink, FindLinks, SplitLink, ClipboardDocument, PreviewProject };
 
 std::string relative_link(const std::string &link, const std::string &target);
 std::string encode_path(const std::string &path);
