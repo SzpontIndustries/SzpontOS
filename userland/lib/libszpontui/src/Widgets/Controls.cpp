@@ -830,7 +830,15 @@ struct FilePicker::Content : Widget {
     using Operation = BookmarkJob::Operation;
     std::shared_ptr<PickerIO> io;
     std::unique_ptr<PickerIO::Job> retry;
-    std::vector<std::string> history;
+    struct Visit {
+        std::string path;
+        PickerIdentity folder;
+        std::optional<PickerSnapshot::Row> selection;
+        std::string search;
+        int type, first;
+        bool hidden;
+    };
+    std::vector<Visit> history;
     int cursor{-1}, pending_cursor{-1};
     std::string home_path, bookmark_error;
     Bookmarks bookmarks;
@@ -844,7 +852,9 @@ struct FilePicker::Content : Widget {
     bool busy{}, edited{}, dirty{}, refresh_error{}, selected_request{};
     std::optional<PickerSnapshot::Row> selection;
     bool filter_pending{}, conflict{};
-    int previous_first{};
+    // Painting an empty list during projection clamps first_ to zero. Keep
+    // the requested offset until a current projection actually reaches it.
+    std::optional<int> pending_first;
 
     Content(FilePicker &parent, bool save_mode, std::vector<Filter> choices)
         : Widget("FilePicker"), picker(parent), save(save_mode), filters(std::move(choices)),
@@ -913,7 +923,7 @@ struct FilePicker::Content : Widget {
             if (save) draft = text.substr(text.find_last_of('/') + 1);
             files->set_selected(-1);
             if (!busy || active != Action::Initial) invalidate_request();
-            if (filter_pending && !busy) schedule_filter();
+            if (filter_pending && !busy) project_current();
         });
         up->on_click.connect([this] { go_up(); });
         files->on_selected.connect([this](int index) {
@@ -922,9 +932,8 @@ struct FilePicker::Content : Widget {
             const auto &row = files->item_at(index);
             selection = (*files->snapshot.rows)[files->snapshot.visible[index]];
             conflict = false;
-            if (save && row.icon == ":folder") return;
-            if (save) draft = row.title;
-            path->set_text(join_path(directory, row.title));
+            // A selected document is identity-bound, never a typed Save name.
+            path->set_text(join_path(directory, save && row.icon == ":folder" ? draft : row.title));
         });
         files->on_activated.connect([this](int) { submit(); });
     }
@@ -932,6 +941,7 @@ struct FilePicker::Content : Widget {
     void selection_conflict() {
         ++revision;
         conflict = true;
+        if (selection) path->set_text(join_path(directory, draft));
         selection.reset();
         files->set_selected(-1);
         status = "Selection changed. Choose the item again.";
@@ -948,22 +958,22 @@ struct FilePicker::Content : Widget {
             // a rename. Never turn a hidden selection into an unguarded draft.
             selection = (*files->snapshot.rows)[job.matched];
             if (!save || selection->entry.icon != ":folder") {
-                if (save) draft = selection->entry.title;
                 auto value = join_path(directory, selection->entry.title);
                 if (value != path->text()) path->set_text(std::move(value));
             }
         } else if (selection) {
             selection.reset();
-            if (!save) path->set_text(join_path(directory, {}));
+            path->set_text(join_path(directory, draft));
         }
         int max_first = std::max(0, files->item_count() - files->visible_rows());
         if (job.preserve_view) {
-            files->first_ = std::min(previous_first, max_first);
+            files->first_ = std::min(pending_first.value_or(files->first_), max_first);
             files->restore_selection(job.selected);
         } else {
             files->first_ = query.empty() ? 0 : std::min(job.folders, max_first);
             files->set_selected(job.selected);
         }
+        pending_first.reset();
     }
 
     void projection(PickerIO::Job &job, bool preserve_view) {
@@ -976,7 +986,12 @@ struct FilePicker::Content : Widget {
         if (type < filters.size()) job.filter = filters[type];
     }
 
-    void schedule_filter(bool preserve_view = false) {
+    void schedule_filter() {
+        pending_first.reset();
+        project_current();
+    }
+
+    void project_current() {
         if (!io || !files->snapshot.rows) return;
         ++revision;
         // An outstanding confirmation belongs to the old projection too.
@@ -991,7 +1006,7 @@ struct FilePicker::Content : Widget {
         auto job = std::make_unique<PickerIO::Job>();
         job->action = Action::Filter;
         job->snapshot.rows = files->snapshot.rows;
-        projection(*job, preserve_view);
+        projection(*job, pending_first.has_value());
         io->request(std::move(job));
     }
 
@@ -1028,7 +1043,10 @@ struct FilePicker::Content : Widget {
         if (base.empty()) base = path->text();
         while (base.size() > 1 && base.back() == '/') base.pop_back();
         pending_parent = parent_dir(base);
-        request(Action::Browse, pending_parent);
+        int previous = position() - 1;
+        if (previous >= 0 && history[previous].path == pending_parent)
+            request(Action::Browse, pending_parent, previous);
+        else request(Action::Browse, pending_parent);
     }
 
     void update_buttons() {
@@ -1042,7 +1060,49 @@ struct FilePicker::Content : Widget {
     void travel(int delta) {
         int next = position() + delta;
         if (next >= 0 && next < static_cast<int>(history.size()))
-            request(Action::Browse, history[next], next);
+            request(Action::Browse, history[next].path, next);
+    }
+
+    // Commit only after generation, directory version and watch checks. The
+    // outgoing view stays live during a scan, including scrolling and edits.
+    void enter_directory(const PickerIO::Job &job, int destination) {
+        if (cursor >= 0) {
+            history[cursor] = {directory, files->snapshot.folder, selection, search->text(),
+                               types->selected(), pending_first.value_or(files->first_), hidden->is_checked()};
+        }
+        bool new_visit = destination < 0 && directory != job.target;
+        if (destination >= 0) cursor = destination;
+        else if (new_visit) {
+            history.resize(cursor + 1);
+            if (history.size() == 128) history.erase(history.begin());
+            history.push_back({job.target, job.snapshot.folder, {}, {}, types->selected(), 0, hidden->is_checked()});
+            cursor = static_cast<int>(history.size()) - 1;
+        }
+
+        const auto &visit = history[cursor];
+        bool replaced = !(visit.folder == job.snapshot.folder);
+        selection.reset();
+        pending_first.reset();
+        conflict = false;
+        if (!new_visit && !replaced) {
+            selection = visit.selection;
+            pending_first = visit.first;
+            search->set_text(visit.search);
+            if (!filters.empty()) types->set_selected(visit.type);
+            hidden->set_checked(visit.hidden);
+        } else if (job.action != Action::Initial) {
+            search->set_text({});
+        }
+        query = picker_key(search->text());
+        directory = job.target;
+        bool initial = job.action == Action::Initial;
+        if (initial && !edited && save) draft = job.initial_name;
+        if (initial && !edited && job.checked)
+            selection = PickerSnapshot::Row{{job.initial_name, {}, ":file"}, {}, *job.checked};
+        // A directory typed directly into the Save field isn't a filename.
+        if (job.action == Action::Save) draft.clear();
+        if (!initial || !edited) path->set_text(join_path(directory, initial ? job.initial_name : draft));
+        if (replaced && visit.selection) selection_conflict();
     }
 
     void change_bookmarks(Operation operation, std::string target = {}) {
@@ -1226,14 +1286,15 @@ struct FilePicker::Content : Widget {
                 drop_watch();
                 if (job->error == EAGAIN && !job->conflict) {
                     dirty = true;
-                    if (filter_pending) schedule_filter();
+                    if (filter_pending) project_current();
                     io->retire(std::move(job));
                     return;
                 }
-                if (job->conflict && selection) selection_conflict();
+                if (selection && (job->conflict || job->error == ENOENT || job->error == ENOTDIR))
+                    selection_conflict();
             }
             if (refreshing && !status.empty() && !refresh_error) {
-                if (filter_pending) schedule_filter();
+                if (filter_pending) project_current();
                 io->retire(std::move(job));
                 return;
             }
@@ -1255,7 +1316,7 @@ struct FilePicker::Content : Widget {
                 selection_conflict();
                 dirty = true;
             }
-            if (filter_pending) schedule_filter();
+            if (filter_pending) project_current();
         } else if (job->accepted) {
             auto keep_alive = picker.weak_from_this().lock();
             picker.close();
@@ -1276,40 +1337,23 @@ struct FilePicker::Content : Widget {
             // A notification on the previous watch may have arrived while
             // this refresh was running. Leave one trailing refresh queued.
             if (!refreshing) dirty = false;
-            previous_first = files->first_;
-            files->snapshot.folder = job->snapshot.folder;
-            files->snapshot.rows.swap(job->snapshot.rows);
+            if (!refreshing || refresh_error) status.clear();
+            refresh_error = false;
             if (!refreshing) {
-                selection.reset();
-                conflict = false;
-                bool initial = job->action == Action::Initial;
-                if (initial && !edited && save) draft = job->initial_name;
-                if (initial && !edited && job->checked)
-                    selection = PickerSnapshot::Row{{job->initial_name, {}, ":file"}, {}, *job->checked};
-                // A directory typed directly into the Save field isn't a filename.
-                if (job->action == Action::Save) draft.clear();
-                // Only the winning, successful scan may move the cursor or
-                // discard a forward branch. Refreshes never enter history.
-                if (destination >= 0) cursor = destination;
-                else if (directory != job->target) {
-                    history.resize(cursor + 1);
-                    if (history.size() == 128) history.erase(history.begin());
-                    history.push_back(job->target);
-                    cursor = static_cast<int>(history.size()) - 1;
-                }
-                directory = std::move(job->target);
+                enter_directory(*job, destination);
                 auto place = std::find(bookmarks.begin(), bookmarks.end(), directory);
                 places->set_selected(place == bookmarks.end() ? -1 : static_cast<int>(place - bookmarks.begin()));
                 update_buttons();
                 create->set_enabled(true);
                 folder_name->set_text({});
                 if (job->created) path->set_focus();
-                if (!initial || !edited) path->set_text(join_path(directory, initial ? job->initial_name : draft));
+            } else if (!filter_pending && !pending_first) {
+                pending_first = files->first_;
             }
-            if (!refreshing || refresh_error) status.clear();
-            refresh_error = false;
+            files->snapshot.folder = job->snapshot.folder;
+            files->snapshot.rows.swap(job->snapshot.rows);
             if (refreshing && job->revision == revision) publish_filter(*job);
-            else schedule_filter(refreshing && !filter_pending);
+            else project_current();
         }
         io->retire(std::move(job));
         update();
