@@ -48,7 +48,7 @@ typedef struct {
 
 static struct {
     const char *name;
-    bool move, recursive, preserve, backup, numbered, dry_run, verify, update, parents;
+    bool move, recursive, preserve, backup, numbered, dry_run, verify, update, parents, guarded;
     Path base_path;
     Version base;
     enum { SPARSE_AUTO, SPARSE_ALWAYS, SPARSE_NEVER } sparse;
@@ -65,7 +65,7 @@ static int finish(int fd, int error) {
 }
 
 static int directory_version(const char *path, Version *v) {
-    int fd = RETRY(open(path, O_RDONLY | O_DIRECTORY | (opt.parents ? O_NOFOLLOW : 0)));
+    int fd = RETRY(open(path, O_RDONLY | O_DIRECTORY | (opt.guarded ? O_NOFOLLOW : 0)));
     if (fd < 0) return errno;
     return finish(fd, RETRY(fversion(fd, v)) ? errno : 0);
 }
@@ -150,7 +150,7 @@ static int plain_directories(const char *path) {
 /* Existing merge directories may change counters as siblings are installed,
  * but never identity. Publication repeats this walk inside the epoch guard. */
 static int check_route(const Entry *e) {
-    if (!opt.parents) return 0;
+    if (!opt.guarded) return 0;
     int error = plain_directories(opt.base_path);
     Version now;
     if (error) return error;
@@ -413,7 +413,7 @@ static int copy_bytes(Entry *e) {
     if (error) return finish(in, error);
     int flags = O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW;
     int out;
-    if (opt.parents) {
+    if (opt.guarded) {
         Path path;
         strcpy(path, e->tmp);
         parent_path(path);
@@ -545,7 +545,7 @@ static int stage(Entry *e, Entry **last) {
     e->owner = e;
     int error = check_source(e);
     if (!error) error = check_route(e);
-    if (opt.parents) {
+    if (opt.guarded) {
         for (Entry *p = e->parent; !error && p && !p->dest.filesystem; p = p->parent)
             error = verify(p->tmp, -1, p->copy);
     }
@@ -612,7 +612,7 @@ static int check_names(Entry *root, Entry *last, bool published) {
     int error = check_route(root);
     if (!error) error = bound_parent(root->dst, root->folder, &now);
     if (!error) error = bound_parent(root->src, root->source_folder, &now);
-    if (opt.verify || opt.update || opt.parents) {
+    if (opt.verify || opt.update || opt.guarded) {
         for (Entry *p = root->parent; !error && p; p = p->parent)
             error = check_source(p);
     }
@@ -884,7 +884,7 @@ static int merge(Entry *e, Version dest) {
         error = transfer(child);
     if (!error) error = check_source(e);
     if (!error) error = check_route(e);
-    if (!error && (opt.preserve || opt.verify || opt.parents)) {
+    if (!error && (opt.preserve || opt.verify || opt.guarded)) {
         if (RETRY(fversion(fd, &e->copy))) error = errno;
         else if (!identical(e->copy, dest)) error = EAGAIN;
         else error = verify(e->dst, -1, e->copy);
@@ -1011,7 +1011,7 @@ static int operand(Operation *op, const char *arg, const char *target, bool into
     int error = absolute(root->src, arg);
     if (error) return error;
     if (!strcmp(root->src, "/")) return EINVAL;
-    if (opt.parents) {
+    if (opt.guarded) {
         Path folder;
         strcpy(folder, root->src);
         parent_path(folder);
@@ -1196,8 +1196,8 @@ static int prepare(Entry *e, Entry *tree, Binding **index) {
         } else {
             struct stat st;
             if (RETRY(lstat(e->dst, &st))) return errno;
-            if ((opt.update || opt.parents) && st.st_ino != e->dest.inode) return EAGAIN;
-            if (opt.parents && directory && S_ISLNK(st.st_mode)) return ELOOP;
+            if ((opt.update || opt.guarded) && st.st_ino != e->dest.inode) return EAGAIN;
+            if (opt.guarded && directory && S_ISLNK(st.st_mode)) return ELOOP;
             e->dest_mode = st.st_mode;
             if (S_ISREG(st.st_mode) && st.st_nlink == 1 && e->dest.filesystem == e->folder.filesystem) {
                 e->reclaim_inode = true;
@@ -1249,7 +1249,7 @@ static int plan_backup(Entry *e, Operation *plan, int count) {
     if (!b) return ENOMEM;
     e->backup = b;
     b->is_backup = true;
-    if (opt.parents) b->parent = e->parent;
+    if (opt.guarded) b->parent = e->parent;
     b->source_folder = b->folder = e->folder;
     b->original = e->dest;
     strcpy(b->src, e->dst);
@@ -1607,7 +1607,63 @@ static void report(const Entry *e) {
     fprintf(stderr, "%s: '%s' -> '%s': %s\n", opt.name, e->src, e->dst, state);
 }
 
-int file_transfer(int argc, char **argv, bool move) {
+/* A list names entries below the working directory, never the working
+ * directory itself. Allow find's leading ./ but reject a final dot, which
+ * otherwise has special merge-into-destination semantics in operand(). */
+static int list_path(const char *path) {
+    if (*path == '/') return EINVAL;
+    Path normalized = "/";
+    int error = components(normalized, path, true);
+    if (error) return error;
+    size_t n = strlen(path);
+    while (n && path[n - 1] == '/') --n;
+    if (!n || (path[n - 1] == '.' && (n == 1 || path[n - 2] == '/'))) return EINVAL;
+    return 0;
+}
+
+static int read_list(CopyList *list, const char *file, int *count) {
+    bool stream = !strcmp(file, "-");
+    if (strlen(file) >= sizeof(Path)) {
+        fprintf(stderr, "cp: file list path too long; nothing changed\n");
+        return 1;
+    }
+    int fd = stream ? STDIN_FILENO : RETRY(open(file, O_RDONLY));
+    int error = fd < 0 ? errno : 0;
+    const char *problem = NULL;
+    size_t start = 0, used = 0;
+    *count = 0;
+    while (!error && !problem) {
+        char buf[4096];
+        ssize_t n = RETRY(read(fd, buf, sizeof(buf)));
+        if (n < 0) { error = errno; break; }
+        if (!n) {
+            if (used != start) problem = "missing terminating NUL";
+            break;
+        }
+        for (ssize_t i = 0; i < n; ++i) {
+            if (*count == COPY_LIST_RECORDS) { problem = "record limit exceeded"; break; }
+            if (used == sizeof(list->data)) { problem = "byte limit exceeded"; break; }
+            if (used - start >= sizeof(Path) - 1 && buf[i]) { error = ENAMETOOLONG; break; }
+            list->data[used++] = buf[i];
+            if (buf[i]) continue;
+            char *path = list->data + start;
+            if (!*path) { problem = "empty path"; break; }
+            error = list_path(path);
+            if (error == EINVAL) problem = "expected a relative entry without '..' or a final '.'";
+            if (error) break;
+            list->paths[(*count)++] = path;
+            start = used;
+        }
+    }
+    if (!stream && fd >= 0) error = finish(fd, error);
+    if (!problem && !error) return 0;
+    fprintf(stderr, "cp: file list '%s', record %d: %s; nothing changed\n",
+            file, *count + 1, problem ? problem : reason(error));
+    return 1;
+}
+
+static int run_transfer(int argc, char **argv, bool move, CopyList *list) {
+    const char *list_file = NULL;
     opt.policy = 0;
     opt.sparse = SPARSE_AUTO;
     opt.backup = opt.numbered = opt.dry_run = opt.verify = opt.update = opt.parents = false;
@@ -1617,6 +1673,11 @@ int file_transfer(int argc, char **argv, bool move) {
     int first = 1;
     for (; first < argc && argv[first][0] == '-' && argv[first][1]; ++first) {
         if (!strcmp(argv[first], "--")) { ++first; break; }
+        if (list && !strncmp(argv[first], "--files0-from=", 14)) {
+            if (list_file || !argv[first][14]) goto usage;
+            list_file = argv[first] + 14;
+            continue;
+        }
         if (!strcmp(argv[first], "--dry-run")) { opt.dry_run = true; continue; }
         if (!move && !strcmp(argv[first], "--verify")) { opt.verify = true; continue; }
         if (!move && !strcmp(argv[first], "--parents")) { opt.parents = true; continue; }
@@ -1647,7 +1708,12 @@ int file_transfer(int argc, char **argv, bool move) {
             }
         }
     }
-    if (argc - first < 2) goto usage;
+    if (list_file ? argc - first != 1 : argc - first < 2) goto usage;
+    if (list_file && !strcmp(list_file, "-") && opt.policy == 'i' && !opt.dry_run) {
+        fprintf(stderr, "cp: -i and --files0-from=- cannot share standard input; nothing changed\n");
+        return 2;
+    }
+    opt.guarded = opt.parents || list_file;
     opt.mask = umask(0);
     umask(opt.mask);
     const char *target = argv[argc - 1];
@@ -1655,19 +1721,25 @@ int file_transfer(int argc, char **argv, bool move) {
     int error = absolute(dst, target);
     struct stat st;
     bool into = false;
-    if (!error && opt.parents) error = plain_directories(dst);
+    if (!error && opt.guarded) error = plain_directories(dst);
     if (!error) {
         if (!RETRY(stat(dst, &st))) into = S_ISDIR(st.st_mode);
         else if (errno != ENOENT) error = errno;
-        if (!error && !into && (opt.parents || argc - first > 2 || target[strlen(target) - 1] == '/')) error = ENOTDIR;
+        if (!error && !into && (opt.guarded || argc - first > 2 || target[strlen(target) - 1] == '/')) error = ENOTDIR;
     }
     Version base = {0};
     if (!error && into) error = directory_version(dst, &base);
-    if (!error && opt.parents) {
+    if (!error && opt.guarded) {
         strcpy(opt.base_path, dst);
         opt.base = base;
     }
     int count = argc - first - 1;
+    char **sources = argv + first;
+    if (!error && list_file) {
+        if (read_list(list, list_file, &count)) return 1;
+        if (!count) return 0;
+        sources = list->paths;
+    }
     Operation *plan = error ? NULL : calloc(count, sizeof(*plan));
     if (!plan) {
         fprintf(stderr, "%s: planning '%s': %s; nothing changed\n", opt.name, target, reason(error ? error : ENOMEM));
@@ -1684,7 +1756,7 @@ int file_transfer(int argc, char **argv, bool move) {
             opt.failed = NULL;
             switch (phase) {
             case PATHS:
-                error = operand(&plan[i], argv[first + i], dst, into, base);
+                error = operand(&plan[i], sources[i], dst, into, base);
                 if (!error) error = check_paths(plan, i);
                 break;
             case PREPARE: error = prepare(e, e, index); break;
@@ -1693,7 +1765,7 @@ int file_transfer(int argc, char **argv, bool move) {
             }
             if (!error) continue;
             fprintf(stderr, "%s: planning '%s' -> '%s': %s; nothing changed\n", opt.name,
-                    opt.failed ? opt.failed->src : phase == PATHS ? argv[first + i] : e->src,
+                    opt.failed ? opt.failed->src : phase == PATHS ? sources[i] : e->src,
                     opt.failed ? opt.failed->dst : e->dst[0] ? e->dst : target, reason(error));
             if (!opt.dry_run) goto done;
             conflicts = plan[i].invalid = true;
@@ -1732,6 +1804,10 @@ done:
     return error ? 1 : 0;
 usage:
     if (move) fprintf(stderr, "usage: mv --list-pending | --resume ID | --abort ID\n");
+    if (list) fprintf(stderr, "usage: cp [options] --files0-from=FILE [--] existing-directory\n"
+                              "  Read up to %d NUL-terminated relative paths (%d bytes total); no '..' or symlink ancestors.\n"
+                              "  FILE=- reads standard input and cannot prompt with -i.\n",
+                      COPY_LIST_RECORDS, COPY_LIST_BYTES);
     fprintf(stderr, "usage: %s [--dry-run] [-Rrp] [-i|-f|-n] [-b|--backup=numbered]%s [--] source ... destination\n"
                     "  --dry-run previews operations, conflicts and space without writing or prompting.\n"
                     "  -b saves replaced files as name~ or the first free name.~N~;\n"
@@ -1741,4 +1817,12 @@ usage:
                                "  -u, --update copies missing files and replaces regular files only if the source is newer.\n"
                                "  --verify syncs and compares staged data, directory entries and links before publication.\n");
     return 2;
+}
+
+int copy_transfer(int argc, char **argv, CopyList *list) {
+    return run_transfer(argc, argv, false, list);
+}
+
+int file_transfer(int argc, char **argv, bool move) {
+    return run_transfer(argc, argv, move, NULL);
 }

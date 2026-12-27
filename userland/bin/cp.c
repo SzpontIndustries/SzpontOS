@@ -1,5 +1,6 @@
 #include "file_transfer.h"
 
 int main(int argc, char **argv) {
-    return file_transfer(argc, argv, false);
+    static CopyList list;
+    return copy_transfer(argc, argv, &list);
 }
