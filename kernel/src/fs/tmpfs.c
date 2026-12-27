@@ -646,8 +646,10 @@ static int tmpfs_dir_publish(vfs_node_t *old_parent, const char *old_name, vfs_n
         if (guard) result = -11;
         goto out;
     }
-    if (guard && ((!guard->tree && src->node.flags != VFS_TYPE_FILE) ||
-                  (dest && dest->node.flags != VFS_TYPE_FILE))) {
+    if (guard && ((!guard->tree && src->node.flags != VFS_TYPE_FILE &&
+                   !(guard->link_entry && src->node.flags == VFS_TYPE_SYMLINK)) ||
+                  (dest && dest->node.flags != VFS_TYPE_FILE &&
+                   !(guard->link_entry && dest->node.flags == VFS_TYPE_SYMLINK)))) {
         result = -11;
         goto out;
     }
@@ -678,7 +680,8 @@ static int tmpfs_dir_publish(vfs_node_t *old_parent, const char *old_name, vfs_n
     spinlock_acquire(&inode1->lock);
     if (inode2) spinlock_acquire(&inode2->lock);
     if (guard) {
-        if (!vfs_version_matches(&src->version, &guard->source) || (!guard->tree && src->node.nlink != 1) ||
+        if (!vfs_version_matches(&src->version, &guard->source) ||
+            (!guard->tree && !guard->link_entry && src->node.nlink != 1) ||
             (guard->parent.filesystem && !vfs_version_matches(&new_p->version, &guard->parent)) ||
             (guard->epoch && guard->epoch != vfs_epoch()) ||
             (new_name && !(flags & RENAME_NOREPLACE) &&

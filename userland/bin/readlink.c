@@ -1,33 +1,32 @@
 /* (C) Copyright by Szpont Industries. All rights reserved. */
-#include <limits.h>
 #include <stdio.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include "link_paths.h"
 
 int main(int argc, char **argv) {
-    if (argc != 2) {
-        fprintf(stderr, "usage: readlink PATH\n");
-        return 2;
+    enum path_mode mode = RAW;
+    int i = 1, failed = 0;
+    for (; i < argc && argv[i][0] == '-' && argv[i][1]; ++i) {
+        if (!strcmp(argv[i], "--")) { ++i; break; }
+        for (const char *p = argv[i] + 1; *p; ++p) {
+            if (*p == 'f') mode = LAST_MISSING;
+            else if (*p == 'e') mode = EXISTING;
+            else if (*p == 'm') mode = MISSING;
+            else goto usage;
+        }
     }
-    struct stat st;
-    char target[PATH_MAX + 1];
-    if (lstat(argv[1], &st) != 0) {
-        perror(argv[1]);
-        return 1;
+    if (i == argc) goto usage;
+    for (; i < argc; ++i) {
+        char result[PATH_MAX];
+        if (resolve_path(argv[i], mode, result)) {
+            fprintf(stderr, "readlink: %s: %s\n", argv[i], strerror(errno));
+            failed = 1;
+        } else if (puts(result) < 0 || fflush(stdout) || ferror(stdout)) {
+            fprintf(stderr, "readlink: %s: output error\n", argv[i]);
+            return 1;
+        }
     }
-    if (!S_ISLNK(st.st_mode)) {
-        fprintf(stderr, "readlink: %s: not a symbolic link\n", argv[1]);
-        return 1;
-    }
-    ssize_t n = readlink(argv[1], target, sizeof(target) - 1);
-    if (n < 0) {
-        perror(argv[1]);
-        return 1;
-    }
-    if (n < st.st_size) {
-        fprintf(stderr, "readlink: %s: incomplete target\n", argv[1]);
-        return 1;
-    }
-    target[n] = '\0';
-    return puts(target) < 0;
+    return failed;
+usage:
+    fprintf(stderr, "usage: readlink [-f|-e|-m] [--] PATH...\n");
+    return 2;
 }

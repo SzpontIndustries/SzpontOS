@@ -35,6 +35,7 @@ typedef struct publish_guard {
     file_version_t source, destination, parent;
     uint64_t epoch;
     bool tree;
+    bool link_entry; /* sibling guard for symlinks and multiply linked files */
 } publish_guard_t;
 
 uint64_t vfs_unique_id(void);

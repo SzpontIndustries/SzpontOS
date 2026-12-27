@@ -144,6 +144,9 @@ int szpont_publish_file(const char *oldpath, const char *newpath, unsigned flags
  * requires an absent target; NULL newpath removes the matching source. */
 int szpont_publish_sibling(const char *oldpath, const char *newpath, const file_version_t *source,
                            const file_version_t *destination, const file_version_t *parent, unsigned long epoch);
+/* Same guards, accepting symbolic links and regular files with multiple names. */
+int szpont_publish_link(const char *oldpath, const char *newpath, const file_version_t *source,
+                        const file_version_t *destination, const file_version_t *parent, unsigned long epoch);
 int remove(const char *pathname);
 
 #define setlinebuf(stream) setvbuf((stream), NULL, _IOLBF, 0)

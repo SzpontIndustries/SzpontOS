@@ -1554,7 +1554,12 @@ static int ext2_dir_publish(vfs_node_t *old_parent, const char *old_name,
         if (guard->parent.filesystem && (rc = ext2_matches(fs, newp->ino, &guard->parent))) return rc;
         if (guard->epoch && guard->epoch != vfs_epoch()) return -11;
     }
-    if (guard && !guard->tree && ((source.i_mode & EXT2_S_IFMT) != EXT2_S_IFREG || source.i_links_count != 1)) return -11;
+    if (guard && !guard->tree) {
+        unsigned kind = source.i_mode & EXT2_S_IFMT;
+        if (guard->link_entry) {
+            if (kind != EXT2_S_IFREG && kind != EXT2_S_IFLNK) return -11;
+        } else if (kind != EXT2_S_IFREG || source.i_links_count != 1) return -11;
+    }
     bool directory = (source.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR;
     if (guard && !new_name) return ext2_unlink_locked(oldp, from, ino, source, directory);
     size_t len = new_name ? strlen(new_name) : 0;
@@ -1575,6 +1580,8 @@ static int ext2_dir_publish(vfs_node_t *old_parent, const char *old_name,
     if (!rc && target == ino) return 0;
     if (!rc) {
         if ((rc = ext2_read_inode(fs, target, &target_inode))) return rc;
+        if (guard && guard->link_entry && (target_inode.i_mode & EXT2_S_IFMT) != EXT2_S_IFREG &&
+            (target_inode.i_mode & EXT2_S_IFMT) != EXT2_S_IFLNK) return -11;
         bool target_dir = (target_inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR;
         if (directory != target_dir) return directory ? ENOTDIR_ERR : EISDIR_ERR;
         rc = ext2_prepare_unlink(newp, target, &target_inode, directory);

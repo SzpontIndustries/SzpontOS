@@ -1251,12 +1251,12 @@ static int64_t sys_tree_op(unsigned op, uintptr_t path, uintptr_t to, uintptr_t 
     int rc = copy_path(name, path);
     if (!rc && to) rc = copy_path(target, to);
     if (rc) return rc;
-    if (op == 4) {
+    if (op == 4 || op == 5) {
         file_version_t versions[3];
         if (!copy_from_user(versions, data, sizeof(versions))) return -14;
         if (!epoch || !versions[2].filesystem || (!to && versions[1].filesystem)) return -22;
         publish_guard_t guard = {.source = versions[0], .destination = versions[1],
-                                 .parent = versions[2], .epoch = epoch};
+                                 .parent = versions[2], .epoch = epoch, .link_entry = op == 5};
         return vfs_publish(name, to ? target : NULL,
                            to && !guard.destination.filesystem ? RENAME_NOREPLACE : 0, &guard);
     }
