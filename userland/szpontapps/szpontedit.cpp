@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <string_view>
 #include <sys/inotify.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -794,6 +795,7 @@ private:
     void complete(std::unique_ptr<FileJob> job) {
         switch (job->op) {
         case Operation::Remember:
+        case Operation::RenameRecent:
         case Operation::UpdateVersion:
         case Operation::UpdatePosition:
             if (!job->error.empty() && job->base == document_ && !error_ && !closing_ && !saving_)
@@ -869,6 +871,29 @@ private:
         case Operation::Inspect:
             if (job->base == document_ && !saving_ && !closing_) inspected(job->inspection);
             break;
+        case Operation::FollowRename: {
+            if (job->base != document_ || job->watch_serial != watch_serial_) break;
+            // Consume any invalidation queued while the worker read the file.
+            bool drained = drain_events();
+            if (job->watch_serial != watch_serial_) break;
+            reset_move();
+            if (!drained || job->generation != generation_ || saving_ || closing_ || modal() || !job->error.empty()) {
+                check_disk();
+                break;
+            }
+            // Local edits do not invalidate a disk-only change. Leave both
+            // text areas, their undo stacks and the live buffer untouched.
+            document_ = std::make_shared<Document>(std::move(job->document));
+            monitor_document(true);
+            title();
+            cancel_recovery();
+            if (dirty()) publish();
+            auto recent = request(Operation::RenameRecent);
+            recent->entry.path = job->base->path;
+            recent->entry.version = job->base->version;
+            io_.submit(std::move(recent));
+            break;
+        }
         case Operation::Save:
             saved(std::move(job));
             break;
@@ -959,7 +984,14 @@ private:
         update();
     }
 
+    void reset_move() {
+        ++watch_serial_;
+        move_cookie_ = 0;
+        move_name_.clear();
+    }
+
     void detach_watch() {
+        reset_move();
         if (watch_fd_ < 0) return;
         Application::instance()->unwatch_fd(watch_fd_);
         close(watch_fd_);
@@ -974,30 +1006,66 @@ private:
         poll_timer_ = batch_timer_ = 0;
     }
 
-    void drain_events() {
+    bool observe_entry(const inotify_event &event, std::string_view name) {
+        if (name == filename_) {
+            // An incoming move alone is a replacement, including our own
+            // atomic saves. Only an outgoing move can start a correlation.
+            bool start = !move_cookie_ && event.mask == IN_MOVED_FROM && event.cookie &&
+                         !saving_ && !closing_ && !modal();
+            reset_move();
+            if (start) {
+                move_cookie_ = event.cookie;
+                if (batch_timer_) Application::instance()->cancel_timer(batch_timer_);
+                batch_timer_ = 0;
+            }
+            return true;
+        }
+        if (!move_cookie_) return false;
+        if (event.cookie != move_cookie_) {
+            if (name != move_name_) return false;
+            reset_move(); // Destination changed while verification was pending.
+        } else if (event.mask == IN_MOVED_TO && move_name_.empty() && !saving_ && !closing_ && !modal()) {
+            move_name_ = name;
+            auto job = request(Operation::FollowRename);
+            job->watch_serial = watch_serial_;
+            job->path = document_->path.substr(0, document_->path.size() - filename_.size()) + move_name_;
+            io_.submit(std::move(job));
+        } else reset_move();
+        return true;
+    }
+
+    bool drain_events() {
         alignas(inotify_event) char bytes[4096];
-        bool relevant = false;
+        bool relevant = false, drained = false;
         // Bound work per dispatch even under continuous directory activity.
         for (int batch = 0; batch < 8; ++batch) {
             ssize_t n = read(watch_fd_, bytes, sizeof(bytes));
             if (n < 0 && errno == EINTR) continue;
-            if (n < 0 && errno == EAGAIN) break;
+            if (n < 0 && errno == EAGAIN) { drained = true; break; }
             if (n <= 0) { detach_watch(); relevant = true; break; }
             size_t remaining = static_cast<size_t>(n);
-            while (remaining >= sizeof(inotify_event)) {
+            while (remaining) {
+                if (remaining < sizeof(inotify_event)) { detach_watch(); relevant = true; break; }
                 inotify_event event;
                 const char *start = bytes + n - remaining;
                 std::memcpy(&event, start, sizeof(event));
-                if (event.len > remaining - sizeof(event)) { relevant = true; break; }
-                const char *name = start + sizeof(event);
-                if (!event.len || (event.mask & IN_Q_OVERFLOW) ||
-                    (event.len > filename_.size() && std::memcmp(name, filename_.c_str(), filename_.size() + 1) == 0))
-                    relevant = true;
-                if (event.mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT)) {
+                if (event.len > remaining - sizeof(event) || event.wd != watch_id_ ||
+                    (event.mask & (IN_Q_OVERFLOW | IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT))) {
                     detach_watch();
                     relevant = true;
                     break;
                 }
+                const char *name = start + sizeof(event);
+                const auto length = strnlen(name, event.len);
+                std::string_view leaf(name, length);
+                if (!event.len) {
+                    reset_move();
+                    relevant = true;
+                } else if (!length || length == event.len || leaf == "." || leaf == ".." || leaf.find('/') != leaf.npos) {
+                    detach_watch();
+                    relevant = true;
+                    break;
+                } else if (observe_entry(event, leaf)) relevant = true;
                 remaining -= sizeof(event) + event.len;
             }
             if (watch_fd_ < 0) break;
@@ -1005,9 +1073,12 @@ private:
         if (relevant && !batch_timer_) {
             batch_timer_ = Application::instance()->set_timeout(120, [this]() {
                 batch_timer_ = 0;
+                if (!move_name_.empty()) return; // Worker will finish the check.
+                reset_move(); // Expire unmatched cookies, including moves out of the directory.
                 check_disk();
             });
         }
+        return drained;
     }
 
     void watch_parent() {
@@ -1015,14 +1086,15 @@ private:
         if (watch_fd_ < 0) return;
         const uint32_t mask = IN_ONLYDIR | IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_CREATE |
                               IN_DELETE | IN_MOVE | IN_DELETE_SELF | IN_MOVE_SELF;
-        if (inotify_add_watch(watch_fd_, parent_.c_str(), mask) < 0) {
+        watch_id_ = inotify_add_watch(watch_fd_, parent_.c_str(), mask);
+        if (watch_id_ < 0) {
             detach_watch();
             return;
         }
         Application::instance()->watch_fd(watch_fd_, [this]() { drain_events(); });
     }
 
-    void monitor_document() {
+    void monitor_document(bool renamed = false) {
         observed_ = {};
         if (!notice_.empty()) notice({});
         const auto &path = document_->path;
@@ -1035,7 +1107,9 @@ private:
         auto slash = path.find_last_of('/');
         auto parent = slash == std::string::npos ? "." : path.substr(0, slash == 0 ? 1 : slash);
         auto filename = path.substr(slash + 1);
-        if (parent != parent_ || filename != filename_) {
+        if (renamed && parent == parent_) {
+            filename_ = std::move(filename);
+        } else {
             stop_monitor();
             parent_ = std::move(parent);
             filename_ = std::move(filename);
@@ -1451,7 +1525,10 @@ private:
     std::shared_ptr<RecoveryStore> recovery_{std::make_shared<RecoveryStore>()};
     Inspection observed_;
     std::string notice_, parent_, filename_;
-    int watch_fd_{-1};
+    int watch_fd_{-1}, watch_id_{-1};
+    unsigned long watch_serial_{};
+    uint32_t move_cookie_{};
+    std::string move_name_;
     TimerId poll_timer_{0}, batch_timer_{0};
     std::string status_, go_error_;
     bool error_{false}, allow_close_{false};

@@ -774,7 +774,23 @@ bool recent_operation(FileJob &job) {
         if (job.op == Operation::ListRecent) return true;
         auto &entry = job.entry;
         auto it = std::find_if(items.begin(), items.end(), [&](const auto &item) { return item.path == entry.path; });
-        if (job.op == Operation::ClearRecent) items.clear();
+        if (job.op == Operation::RenameRecent) {
+            // Migrate only the exact old entry, preserving its saved cursor
+            // even if the live buffer now has additional lines.
+            if (it == items.end() || !same_version(it->version, entry.version) ||
+                !same_generation(it->parent, job.base->parent) || it->fingerprint != fingerprint(job.base->saved) ||
+                job.base->inspect().change != DiskChange::Unchanged) return true;
+            it->path = job.base->path;
+            it->version = job.base->version;
+            it->parent = job.base->parent;
+            // The destination may itself have been a recent document.
+            auto moved = std::move(*it);
+            items.erase(it);
+            items.erase(std::remove_if(items.begin(), items.end(), [&](const auto &item) {
+                return item.path == moved.path;
+            }), items.end());
+            items.insert(items.begin(), std::move(moved));
+        } else if (job.op == Operation::ClearRecent) items.clear();
         else if (job.op == Operation::Forget) {
             if (it == items.end()) return true;
             items.erase(it);
@@ -1238,6 +1254,7 @@ void FileJob::run() {
     case Operation::Forget:
     case Operation::ClearRecent:
     case Operation::Remember:
+    case Operation::RenameRecent:
     case Operation::UpdateVersion:
     case Operation::UpdatePosition:
         if (!recent_operation(*this)) error = "Recent documents unavailable. Check your private folder.";
@@ -1313,6 +1330,26 @@ void FileJob::run() {
     case Operation::Inspect:
         inspection = base->inspect();
         break;
+    case Operation::FollowRename: {
+        // A cookie identifies a directory operation, not the open inode.
+        // Rename may advance the change counter; only adopt that counter
+        // after comparing a stable sibling snapshot to the original bytes.
+        Destination sibling(path);
+        if (sibling.state != FileResult::Ok || !valid_name(path) || folder(path) != folder(base->path) ||
+            !same_generation(base->parent, sibling.parent) || !same_generation(base->version, sibling.version) ||
+            !same_file(base->identity, sibling.expected) || !same_metadata(base->identity, sibling.expected) ||
+            sibling.before != base->saved || base->inspect().change != DiskChange::Deleted) {
+            error = "Rename could not be verified.";
+            break;
+        }
+        document = *base;
+        document.path = path;
+        document.identity = sibling.expected;
+        document.parent = sibling.parent;
+        document.version = sibling.version;
+        if (document.inspect().change != DiskChange::Unchanged) error = "File changed during rename.";
+        break;
+    }
     case Operation::Save:
         // Keep the exact pre-prompt destination across the round trip.
         if (!target) {

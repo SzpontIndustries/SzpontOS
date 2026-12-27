@@ -111,8 +111,8 @@ struct RecentEntry {
     bool matches(const Document &document) const;
 };
 
-enum class Operation { Open, Reload, Inspect, Compare, Merge, Save, Publish, Claim, Remove,
-                       ListRecent, Forget, ClearRecent, Remember, UpdateVersion, UpdatePosition };
+enum class Operation { Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
+                       ListRecent, Forget, ClearRecent, Remember, RenameRecent, UpdateVersion, UpdatePosition };
 
 // Ownership passes GUI -> worker -> GUI. The live buffer and widgets never
 // cross the thread boundary. Only the worker operates on a session lease.
@@ -121,6 +121,7 @@ struct FileJob {
         : op(op), generation(generation), revision(revision) {}
     Operation op;
     unsigned long generation, revision;
+    unsigned long watch_serial{};
     std::shared_ptr<const Document> base;
     std::shared_ptr<RecoveryStore> store;
     std::string path, error;
