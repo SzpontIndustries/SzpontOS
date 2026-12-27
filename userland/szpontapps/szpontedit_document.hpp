@@ -27,8 +27,14 @@ struct Inspection {
 bool same_file(const struct stat &a, const struct stat &b);
 bool same_ownership(const struct stat &a, const struct stat &b);
 struct Directory;
+struct ParentInfo {
+    struct stat identity{};
+    unsigned long type{}, volume{};
+    void capture(int fd);
+};
 FileResult load_file(const std::string &path, std::string &data, struct stat &status, file_version_t &version,
-                     file_version_t &parent, const SzpontUI::FilePicker::OpenFile *picked = nullptr);
+                     file_version_t &parent, const SzpontUI::FilePicker::OpenFile *picked = nullptr,
+                     ParentInfo *parent_info = nullptr);
 
 // Snapshot taken before asking the user to confirm replacement.
 struct Destination {
@@ -70,6 +76,7 @@ struct Document {
     std::string path, saved;
     Buffer baseline;
     struct stat identity {};
+    ParentInfo parent_info{};
     file_version_t parent {};
     file_version_t version {};
     bool sync_pending{false};
@@ -84,9 +91,14 @@ struct Document {
 struct SessionBase {
     file_version_t version{}, parent{};
     unsigned long device{}, inode{}, mode{}, uid{}, gid{}, links{}, hash{};
+    // Everything before boot is the SZEDTAB2 record prefix.
+    unsigned long boot{}, folder_inode{}, folder_mode{}, folder_uid{}, folder_gid{};
+    timespec modified{}, changed{};
+    unsigned long type{}, volume{};
 
     static SessionBase capture(const Document &document);
     DiskChange compare(const Document &document) const;
+    bool matches_snapshot(const Document &document) const;
 };
 
 struct Recovery {
@@ -146,6 +158,7 @@ struct SessionTab {
     bool active{}, wrap{}, numbers{};
     SessionBase base{}; // Zero filesystem denotes an unverified legacy view.
     std::shared_ptr<const Document> pending{}; // Hash immutable saved bytes on the I/O thread.
+    std::optional<SzpontUI::TextArea::ViewState> selection{};
 };
 
 struct ClosedTab {

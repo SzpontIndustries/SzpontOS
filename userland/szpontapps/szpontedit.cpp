@@ -853,7 +853,7 @@ public:
                 auto &target = separate ? tabs_.destination() : *this;
                 ++target.generation_;
                 target.install(std::move(snapshot.document), &snapshot.buffer, item->store);
-                if (item->view && !detached) {
+                if (item->view && !item->reviewed && !detached) {
                     target.apply_view(item->view->wrap, item->view->numbers);
                     target.text_->set_cursor(item->view->line, item->view->column);
                 }
@@ -1802,7 +1802,9 @@ private:
         if (view && !(job.view && job.reviewed)) apply_view(view->wrap, view->numbers);
         else if (!reload) apply_view(tabs_.preferences().wrap, tabs_.preferences().numbers);
         status(reload ? "Reloaded — " + buffer_.format() : buffer_.format());
-        if (job.reopen && job.reopen->selection) {
+        if (job.view && !job.reviewed && job.view->selection) {
+            if (!text_->restore_view(*view->selection)) text_->set_cursor(view->line, view->column);
+        } else if (job.reopen && job.reopen->selection) {
             if (!text_->restore_view(*job.reopen->selection)) text_->set_cursor(view->line, view->column);
         } else if (!reload && job.start_line) {
             if (!jump({job.start_line, job.start_column})) status(position_error, true);
@@ -2423,6 +2425,7 @@ void EditorTabs::checkpoint(unsigned long selected) {
         auto &text = *tab->text_;
         job->layout.push_back({path, text.line(), text.column(), tab->id_ == selected,
                                text.word_wrap(), text.line_numbers(), {}, tab->document_});
+        if (!tab->dirty()) job->layout.back().selection = text.view_state();
     }
     // Keep offline and declined views in their original slots until a
     // successful open supersedes them or the workspace is explicitly cleared.
@@ -2729,34 +2732,15 @@ void EditorTabs::dispatch() {
         }
         if (job->view) {
             advance_ = true;
-            if (job->snapshot && !job->reviewed) offered_.push_back(job->store);
+            if (job->snapshot && std::find(offered_.begin(), offered_.end(), job->store) == offered_.end())
+                offered_.push_back(job->store);
             if (job->error.empty() && job->document.inspect().change != DiskChange::Unchanged)
                 job->error = "File or folder changed during restore.";
-            if (!job->error.empty()) {
-                window_.editor->status("Skipped: " + job->path + " — " + job->error, true);
-                if (job->snapshot) {
-                    if (!job->snapshot->document.path.empty()) job->snapshot->detach();
-                    job->op = Operation::Claim;
-                    // The workspace iterator owns continuation, not the startup scan.
-                    auto &tab = *window_.editor;
-                    job->generation = tab.generation_;
-                    job->revision = tab.revision_;
-                    job->base = tab.document_;
-                    tab.recovered(std::move(job));
-                }
-                continue;
-            }
             auto existing = std::find_if(tabs_.begin(), tabs_.end(), [&](const auto &tab) {
                 return tab->document_->path == job->path || tab->document_->same_identity(job->document);
             });
-            if (existing != tabs_.end()) {
-                if ((*existing)->document_->same_identity(job->document) && !job->confirm) {
-                    if (job->view->active) restored_active_ = (*existing)->id_;
-                    skipped_views_.pop_back();
-                } else window_.editor->status("Disk version changed. Existing tab kept.", true);
-                continue;
-            }
-            if (job->confirm) {
+            const bool unavailable = !job->error.empty();
+            if (job->confirm || unavailable || (existing != tabs_.end() && job->snapshot && !job->reviewed)) {
                 const char *reason = "Older session — file identity unknown";
                 switch (job->inspection.change) {
                 case DiskChange::Folder: reason = "Parent folder replaced"; break;
@@ -2765,18 +2749,47 @@ void EditorTabs::dispatch() {
                 case DiskChange::Metadata: reason = "Document permissions or ownership changed"; break;
                 default: break;
                 }
+                if (unavailable) reason = "Cannot restore document";
+                else if (job->reviewed) reason = "File or folder changed again";
+                else if (existing != tabs_.end()) reason = "Document already open";
                 auto pending = std::shared_ptr<FileJob>(std::move(job));
-                window_.editor->dialog_->present(reason, pending->path + "\nOpen the current disk version?",
-                    "Open current", [this, pending]() {
+                std::function<void()> copy;
+                if (pending->snapshot) {
+                    if (!pending->snapshot->document.path.empty()) pending->snapshot->detach();
+                    copy = [this, pending]() {
+                        auto &target = destination();
+                        ++target.generation_;
+                        auto &snapshot = *pending->snapshot;
+                        target.install(std::move(snapshot.document), &snapshot.buffer, pending->store);
+                        if (pending->view->active) restored_active_ = target.id_;
+                        target.status("Recovered copy. Use Save as to choose a destination.");
+                    };
+                }
+                auto message = pending->path + "\n" + (unavailable ? pending->error :
+                    existing != tabs_.end() ? "Keep the open tab?" : "Open the current disk version?");
+                message += "\nCancel skips this tab and keeps recovery data.";
+                window_.editor->dialog_->present(reason, message,
+                    unavailable ? "Retry" : existing != tabs_.end() ? "Keep tab" : "Open current",
+                    [this, pending, unavailable]() {
                         advance_ = false;
                         pending->confirm = false;
-                        pending->reviewed = std::make_unique<Document>(std::move(pending->document));
+                        pending->entry = {};
+                        pending->error.clear();
+                        if (unavailable) pending->reviewed.reset();
+                        else pending->reviewed = std::make_unique<Document>(std::move(pending->document));
                         pending->document = {};
                         io_.submit(std::make_unique<FileJob>(std::move(*pending)));
-                    });
+                    }, "Restore copy", std::move(copy));
                 continue;
             }
             skipped_views_.pop_back();
+            // Only now has the approved image survived both checks. Leave
+            // the snapshot on disk and its lease in offered_ until scan ends.
+            if (job->reviewed) job->snapshot.reset();
+            if (existing != tabs_.end()) {
+                if (job->view->active) restored_active_ = (*existing)->id_;
+                continue;
+            }
         }
         bool select = job->view && job->view->active;
         accept(std::move(job));
@@ -2800,6 +2813,10 @@ void EditorTabs::accept(std::unique_ptr<FileJob> job) {
         }
         // Keep even skipped sessions locked until this scan is exhausted.
         offered_.push_back(job->store);
+        if (!job->snapshot->document.path.empty() &&
+            std::any_of(skipped_views_.begin(), skipped_views_.end(), [&](const auto &skipped) {
+                return skipped.second.path == job->snapshot->document.path;
+            })) job->snapshot->detach();
         for (auto &tab : tabs_) {
             if (tab->document_->same_identity(job->snapshot->document)) {
                 job->snapshot->detach();

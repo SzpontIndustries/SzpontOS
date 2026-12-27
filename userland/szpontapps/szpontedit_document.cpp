@@ -17,6 +17,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/statfs.h>
 #include <sys/eventfd.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -131,7 +132,8 @@ static FileResult open_snapshot(const std::string &path, int &fd, struct stat &s
 
 Inspection Document::inspect() const {
     if (path.empty()) return {};
-    if (!attached(folder(path), parent)) return {DiskChange::Folder};
+    const auto directory = folder(path);
+    if (!attached(directory, parent)) return {DiskChange::Folder};
     int fd;
     struct stat current {};
     file_version_t observed {};
@@ -139,6 +141,15 @@ Inspection Document::inspect() const {
     if (state == FileResult::Missing) return {DiskChange::Deleted};
     if (state != FileResult::Ok) return {DiskChange::Unavailable};
     close(fd);
+    const auto &expected = parent_info.identity;
+    struct stat folder_now{};
+    if (S_ISDIR(expected.st_mode) && (lstat(directory.c_str(), &folder_now) ||
+        !same_file(expected, folder_now) || folder_now.st_mode != expected.st_mode ||
+        !same_ownership(expected, folder_now))) return {DiskChange::Folder};
+    file_version_t latest{};
+    if (!attached(directory, parent)) return {DiskChange::Folder};
+    if (szpont_lversion(path.c_str(), &latest) || !same_version(observed, latest))
+        return {DiskChange::Unavailable};
     if (!same_file(identity, current) || !same_generation(version, observed))
         return {DiskChange::Replaced, observed};
     if (current.st_size != identity.st_size) return {DiskChange::Contents, observed};
@@ -147,11 +158,22 @@ Inspection Document::inspect() const {
     return {};
 }
 
+void ParentInfo::capture(int fd) {
+    *this = {};
+    if (fstat(fd, &identity)) return;
+    struct statfs fs{};
+    if (!fstatfs(fd, &fs)) {
+        type = fs.f_type;
+        volume = (uint64_t(fs.f_fsid[1]) << 32) | fs.f_fsid[0];
+    }
+}
+
 FileResult load_file(const std::string &path, std::string &data, struct stat &status, file_version_t &version,
-                     file_version_t &parent, const SzpontUI::FilePicker::OpenFile *picked) {
+                     file_version_t &parent, const SzpontUI::FilePicker::OpenFile *picked, ParentInfo *parent_info) {
     Directory dir(folder(path));
     if (picked && !same_generation(picked->parent, dir.id)) return FileResult::Changed;
     if (!dir.valid()) return FileResult::Unavailable;
+    if (parent_info) parent_info->capture(dir.fd);
     parent = dir.id;
     int fd;
     auto result = open_snapshot(path, fd, status, version);
@@ -643,6 +665,7 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
     if (result == StoreResult::Saved || result == StoreResult::SyncPending) {
         path = target.path;
         parent = target.parent;
+        parent_info.capture(dir.fd);
         saved = std::move(text);
         baseline = buffer;
         recovered = false;
@@ -1066,28 +1089,72 @@ bool SessionStore::acquire() {
 }
 
 namespace {
-constexpr std::string_view legacy_magic = "SZEDTAB1", session_magic = "SZEDTAB2", tab_magic = "SZEDVIEW";
+constexpr std::string_view legacy_magic = "SZEDTAB1", prior_magic = "SZEDTAB2", session_magic = "SZEDTAB3";
+constexpr std::string_view tab_magic = "SZEDVIEW";
 constexpr size_t session_limit = 512;
 struct ViewRecord { size_t length, line, column, flags; };
-constexpr size_t tab_header = tab_magic.size() + sizeof(ViewRecord) + sizeof(SessionBase);
+struct SelectionRecord { size_t anchor, cursor, top, first_column; };
+constexpr size_t tab_header = tab_magic.size() + sizeof(ViewRecord) + sizeof(SessionBase) + sizeof(SelectionRecord);
+
+// VFS generation numbers restart at one. Share a nonce on the volatile
+// /tmp mount so a remount during this boot still requires confirmation.
+unsigned long boot_token() {
+    static const unsigned long token = [] {
+        auto name = "/tmp/.szpontedit-boot-" + std::to_string(geteuid());
+        int flags = O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+        int fd = open(name.c_str(), flags | O_CREAT | O_EXCL, 0600);
+        bool created = fd >= 0;
+        if (!created && errno == EEXIST) fd = open(name.c_str(), flags);
+        if (fd < 0) return 0UL;
+        unsigned long value{};
+        bool ok = private_file(fd) && (created
+            ? !getentropy(&value, sizeof(value)) && write(fd, &value, sizeof(value)) == sizeof(value)
+            : read_exact(fd, reinterpret_cast<char *>(&value), sizeof(value)));
+        close(fd);
+        return ok ? value : 0UL;
+    }();
+    return token;
+}
 }
 
 SessionBase SessionBase::capture(const Document &doc) {
     const auto &id = doc.identity;
+    const auto &dir = doc.parent_info.identity;
     return {doc.version, doc.parent, id.st_dev, id.st_ino, id.st_mode, id.st_uid, id.st_gid,
-            id.st_nlink, fingerprint(doc.saved)};
+            id.st_nlink, fingerprint(doc.saved), boot_token(), dir.st_ino, dir.st_mode, dir.st_uid,
+            dir.st_gid, id.st_mtim, id.st_ctim, doc.parent_info.type, doc.parent_info.volume};
 }
 
 DiskChange SessionBase::compare(const Document &doc) const {
-    if (!version.filesystem || !parent.filesystem) return DiskChange::Unavailable;
-    if (!same_generation(parent, doc.parent)) return DiskChange::Folder;
+    if (!version.filesystem || !parent.filesystem || !boot || !boot_token() || !S_ISDIR(folder_mode))
+        return DiskChange::Unavailable;
+    const bool live = boot == boot_token();
+    // A newly populated tmpfs can reuse every inode number after reboot.
+    if (!live && (!type || type == 0x01021994)) return DiskChange::Unavailable;
+    const auto &dir = doc.parent_info.identity;
+    if (type != doc.parent_info.type || volume != doc.parent_info.volume ||
+        (live && !same_generation(parent, doc.parent)) || folder_inode != dir.st_ino ||
+        folder_mode != dir.st_mode || folder_uid != dir.st_uid || folder_gid != dir.st_gid)
+        return DiskChange::Folder;
     const auto &id = doc.identity;
-    if (!same_generation(version, doc.version) || device != id.st_dev || inode != id.st_ino)
+    if (inode != id.st_ino || (live && (!same_generation(version, doc.version) || device != id.st_dev)))
         return DiskChange::Replaced;
     if (hash != fingerprint(doc.saved)) return DiskChange::Contents;
     if (mode != id.st_mode || uid != id.st_uid || gid != id.st_gid || links != id.st_nlink)
         return DiskChange::Metadata;
-    return same_version(version, doc.version) ? DiskChange::Unchanged : DiskChange::Contents;
+    if (modified.tv_sec != id.st_mtim.tv_sec || modified.tv_nsec != id.st_mtim.tv_nsec ||
+        changed.tv_sec != id.st_ctim.tv_sec || changed.tv_nsec != id.st_ctim.tv_nsec ||
+        (live && !same_version(version, doc.version))) return DiskChange::Contents;
+    return DiskChange::Unchanged;
+}
+
+bool SessionBase::matches_snapshot(const Document &doc) const {
+    // Both records refer to the old mount, not today's disk image.
+    const auto &id = doc.identity;
+    return version.filesystem && parent.filesystem && same_generation(parent, doc.parent) &&
+           same_version(version, doc.version) && device == id.st_dev && inode == id.st_ino &&
+           mode == id.st_mode && uid == id.st_uid && gid == id.st_gid && links == id.st_nlink &&
+           hash == fingerprint(doc.saved);
 }
 
 bool SessionStore::load(std::vector<SessionTab> &tabs) {
@@ -1100,8 +1167,11 @@ bool SessionStore::load(std::vector<SessionTab> &tabs) {
     close(fd);
     if (!ok) return false;
     const bool legacy = bytes.compare(0, legacy_magic.size(), legacy_magic) == 0;
-    if (!legacy && bytes.compare(0, session_magic.size(), session_magic)) return false;
-    const bool intact = verify_manifest(bytes, legacy ? legacy_magic : session_magic);
+    const bool prior = bytes.compare(0, prior_magic.size(), prior_magic) == 0;
+    if (!legacy && !prior && bytes.compare(0, session_magic.size(), session_magic)) return false;
+    const bool intact = verify_manifest(bytes, legacy ? legacy_magic : prior ? prior_magic : session_magic);
+    const size_t base_size = prior ? offsetof(SessionBase, boot) : sizeof(SessionBase);
+    const size_t header = prior ? tab_magic.size() + sizeof(ViewRecord) + base_size : tab_header;
     if (legacy && !intact) return false;
     std::string_view rest(bytes);
     rest.remove_prefix(session_magic.size());
@@ -1110,6 +1180,7 @@ bool SessionStore::load(std::vector<SessionTab> &tabs) {
     while (!rest.empty() && tabs.size() < session_limit) {
         ViewRecord r{};
         SessionBase base{};
+        SelectionRecord selection{};
         if (legacy) {
             if (rest.size() < sizeof(r)) break;
             std::memcpy(&r, rest.data(), sizeof(r));
@@ -1120,23 +1191,26 @@ bool SessionStore::load(std::vector<SessionTab> &tabs) {
             auto pos = rest.find(tab_magic);
             if (pos == rest.npos) break;
             auto record = rest.substr(pos);
-            if (record.size() < tab_header + sizeof(unsigned long)) break;
+            if (record.size() < header + sizeof(unsigned long)) break;
             rest = record.substr(tab_magic.size());
             std::memcpy(&r, rest.data(), sizeof(r));
-            if (r.length > 4096 || r.length > record.size() - tab_header - sizeof(unsigned long)) continue;
+            if (r.length > 4096 || r.length > record.size() - header - sizeof(unsigned long)) continue;
             unsigned long sum;
-            std::memcpy(&sum, record.data() + tab_header + r.length, sizeof(sum));
-            if (sum != fingerprint(record.substr(0, tab_header + r.length))) continue;
-            std::memcpy(&base, rest.data() + sizeof(r), sizeof(base));
-            rest = record.substr(tab_header);
+            std::memcpy(&sum, record.data() + header + r.length, sizeof(sum));
+            if (sum != fingerprint(record.substr(0, header + r.length))) continue;
+            std::memcpy(&base, rest.data() + sizeof(r), base_size);
+            if (!prior) std::memcpy(&selection, rest.data() + sizeof(r) + base_size, sizeof(selection));
+            rest = record.substr(header);
         }
         auto path = rest.substr(0, r.length);
         rest.remove_prefix(r.length + (legacy ? 0 : sizeof(unsigned long)));
         if (r.length > 4096 || r.line > SzpontUI::max_text_bytes ||
-            r.column > 4 * SzpontUI::max_text_bytes || r.flags > 7 ||
+            r.column > 4 * SzpontUI::max_text_bytes || r.flags > (legacy || prior ? 7UL : 31UL) ||
             bool(base.version.filesystem) != bool(base.parent.filesystem) || !valid_name(std::string(path))) continue;
         tabs.push_back({std::string(path), r.line, r.column, !active && bool(r.flags & 1),
                         bool(r.flags & 2), bool(r.flags & 4), base});
+        if (r.flags & 8) tabs.back().selection = SzpontUI::TextArea::ViewState{
+            selection.anchor, selection.cursor, selection.top, selection.first_column, bool(r.flags & 16)};
         active |= tabs.back().active;
     }
     return (empty && intact) || !tabs.empty();
@@ -1153,8 +1227,15 @@ bool SessionStore::save(const std::vector<SessionTab> &tabs) {
         auto start = bytes.size();
         bytes += tab_magic;
         ViewRecord r{tab.path.size(), tab.line, tab.column, tab.active + 2UL * tab.wrap + 4UL * tab.numbers};
+        SelectionRecord selection{};
+        if (tab.selection) {
+            const auto &s = *tab.selection;
+            selection = {s.anchor, s.cursor, s.top, s.first_column};
+            r.flags |= 8UL | (s.upstream ? 16UL : 0UL);
+        }
         bytes.append(reinterpret_cast<const char *>(&r), sizeof(r));
         bytes.append(reinterpret_cast<const char *>(&base), sizeof(base));
+        bytes.append(reinterpret_cast<const char *>(&selection), sizeof(selection));
         bytes += tab.path;
         auto sum = fingerprint(std::string_view(bytes).substr(start));
         bytes.append(reinterpret_cast<const char *>(&sum), sizeof(sum));
@@ -1261,7 +1342,7 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
         int match = requested ? match_base(latest.document, *requested) : 0;
         // Prefer the workspace's original base over a newer snapshot of a
         // replacement that now happens to occupy the same path.
-        if (session && session->compare(latest.document) == DiskChange::Unchanged) match += 3;
+        if (session && session->matches_snapshot(latest.document)) match += 3;
         if (require_identity && !match) {
             close(lease);
             continue;
@@ -1296,8 +1377,18 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
         return recovery_error(error, "session check", EAGAIN);
     }
     if (item.document.path.empty()) return true;
-    if (session && session->compare(item.document) != DiskChange::Unchanged) {
-        item.detach();
+    if (session) {
+        if (!requested || !requested->version.filesystem || !session->matches_snapshot(item.document) ||
+            session->compare(*requested) != DiskChange::Unchanged || item.document.saved != requested->saved ||
+            requested->inspect().change != DiskChange::Unchanged) {
+            item.detach();
+        } else {
+            // Only an exact baseline may inherit live mount tokens after reboot.
+            item.document.identity = requested->identity;
+            item.document.parent_info = requested->parent_info;
+            item.document.version = requested->version;
+            item.document.parent = requested->parent;
+        }
         return true;
     }
 
@@ -1306,7 +1397,8 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
     Document loaded;
     if (!requested) {
         loaded.path = item.document.path;
-        if (load_file(loaded.path, loaded.saved, loaded.identity, loaded.version, loaded.parent) != FileResult::Ok ||
+        if (load_file(loaded.path, loaded.saved, loaded.identity, loaded.version, loaded.parent,
+                      nullptr, &loaded.parent_info) != FileResult::Ok ||
             !loaded.baseline.decode(loaded.saved)) {
             item.detach();
             return true;
@@ -1315,8 +1407,12 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
     const auto &disk = requested ? *requested : loaded;
     int match = match_base(item.document, disk);
     if (!match || disk.inspect().change != DiskChange::Unchanged) item.detach();
-    else if (match == 1) item.disk = requested ? std::make_unique<Document>(disk)
-                                               : std::make_unique<Document>(std::move(loaded));
+    else {
+        item.document.parent_info = disk.parent_info;
+        if (match == 2) item.document.identity = disk.identity;
+        else item.disk = requested ? std::make_unique<Document>(disk)
+                                   : std::make_unique<Document>(std::move(loaded));
+    }
     return true;
 }
 
@@ -1760,13 +1856,13 @@ void FileJob::run() {
         }
         document.path = path;
         auto state = load_file(path, document.saved, document.identity, document.version, document.parent,
-                               picked ? &*picked : nullptr);
+                               picked ? &*picked : nullptr, &document.parent_info);
         if (state == FileResult::TooLarge) error = "The file exceeds the 2 MiB editor limit.";
         else if (state == FileResult::Missing) error = "The file no longer exists.";
         else if (state == FileResult::Unavailable) error = "File unavailable or access denied.";
         else if (state == FileResult::Changed || document.inspect().change != DiskChange::Unchanged)
             error = picked ? "File or folder changed. Select it again." : "File changed while reading. Try again.";
-        else if (reviewed && match_base(*reviewed, document) != 2)
+        else if (reviewed && !view && match_base(*reviewed, document) != 2)
             error = reopen ? "File or folder changed again. Open it again to review the new version."
                            : "Disk changed again. Review again (F7).";
         else if (op == Operation::Merge) {
@@ -1824,7 +1920,13 @@ void FileJob::run() {
                     break;
                 }
             } else if (view) {
-                if (reviewed) break; // Re-read the approved image; keep the original recovery lease.
+                if (reviewed) {
+                    // Approval is for one image only. Return a fresh decision
+                    // instead of dropping this queue slot on a second change.
+                    confirm = error.empty() && match_base(*reviewed, document) != 2;
+                    if (confirm) inspection.change = DiskChange::Contents;
+                    break;
+                }
                 if (error.empty()) {
                     inspection.change = view->base.compare(document);
                     confirm = inspection.change != DiskChange::Unchanged;
@@ -1847,9 +1949,11 @@ void FileJob::run() {
                 }
             }
             if (!error.empty()) document.version = {};
-            snapshot = std::make_unique<Recovery>();
-            if (!store->claim(*snapshot, recovery_error, &document, picked || reopen,
-                              view ? &view->base : nullptr)) snapshot.reset();
+            if (!snapshot) {
+                snapshot = std::make_unique<Recovery>();
+                if (!store->claim(*snapshot, recovery_error, &document, picked || reopen,
+                                  view ? &view->base : nullptr)) snapshot.reset();
+            }
             if (error.empty() && document.inspect().change != DiskChange::Unchanged) {
                 error = "File changed while opening. Try again.";
                 if (picked) snapshot.reset();
