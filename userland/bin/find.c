@@ -6,7 +6,9 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <locale.h>
+#include <pwd.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -114,12 +116,16 @@ static int metadata(const char *path, bool logical, struct stat *st) {
 }
 
 enum op { ALWAYS, NAME, INAME, LNAME, ILNAME, PATH, TYPE, SAMEFILE, INUM, LINKS,
-          SIZE, MTIME, MMIN, NEWER, EMPTY,
+          UID, GID, NOUSER, NOGROUP, PERM, SIZE, MTIME, MMIN, NEWER, EMPTY,
           PRINT, PRINT0, PRUNE, NOT, AND, OR };
 typedef struct expr {
     enum op op;
     union {
         const char *arg;
+        struct {
+            mode_t mask;
+            char match;
+        } perm;
         struct timespec reference;
         struct {
             dev_t dev;
@@ -184,6 +190,39 @@ static uint64_t parse_number(Expr *e, const char *arg) {
     return value;
 }
 
+static uint32_t parse_owner(Expr *e, const char *arg, bool named) {
+    bool user = e->op == UID;
+    if (named) {
+        /* Prefer an actual account name, even when it consists of digits. */
+        errno = 0;
+        if (user) {
+            struct passwd *pw = getpwnam(arg);
+            if (pw) return pw->pw_uid;
+        } else {
+            struct group *gr = getgrnam(arg);
+            if (gr) return gr->gr_gid;
+        }
+        if (errno) fatal(arg, strerror(errno));
+        if (!*arg || arg[strspn(arg, "0123456789")])
+            fatal(user ? "unknown user" : "unknown group", arg);
+    }
+    uint64_t id = parse_number(e, arg);
+    if (id > UINT32_MAX) fatal(user ? "UID too large" : "GID too large", arg);
+    return (uint32_t)id;
+}
+
+static void parse_perm(Expr *e, const char *arg) {
+    const char *p = arg;
+    if (*p == '-' || *p == '/') e->perm.match = *p++;
+    if (!*p) fatal("missing permission mask", arg);
+    mode_t mask = 0;
+    for (; *p; ++p) {
+        if (*p < '0' || *p > '7' || mask > 0777) fatal("invalid permission mask", arg);
+        mask = mask * 8 + (*p - '0');
+    }
+    e->perm.mask = mask;
+}
+
 static Expr *parse_or(unsigned nesting);
 
 static Expr *primary(unsigned nesting) {
@@ -197,6 +236,8 @@ static Expr *primary(unsigned nesting) {
     }
     if (take("-prune")) return node(PRUNE, NULL, NULL);
     if (take("-empty")) return node(EMPTY, NULL, NULL);
+    if (take("-nouser")) return node(NOUSER, NULL, NULL);
+    if (take("-nogroup")) return node(NOGROUP, NULL, NULL);
     const char *word = *tokens;
     if (take("-print") || take("-print0")) {
         implicit_print = false;
@@ -210,6 +251,9 @@ static Expr *primary(unsigned nesting) {
     else if (take("-samefile")) op = SAMEFILE;
     else if (take("-inum")) op = INUM;
     else if (take("-links")) op = LINKS;
+    else if (take("-user") || take("-uid")) op = UID;
+    else if (take("-group") || take("-gid")) op = GID;
+    else if (take("-perm")) op = PERM;
     else if (take("-path")) op = PATH;
     else if (take("-type")) op = TYPE;
     else if (take("-size")) op = SIZE;
@@ -229,6 +273,10 @@ static Expr *primary(unsigned nesting) {
             e->identity.dev = ref.st_dev;
             e->identity.ino = ref.st_ino;
         }
+    } else if (op == UID || op == GID) {
+        e->number.count = parse_owner(e, arg, !strcmp(word, "-user") || !strcmp(word, "-group"));
+    } else if (op == PERM) {
+        parse_perm(e, arg);
     } else if (op == ALWAYS || op == SIZE || op == MTIME || op == MMIN || op == INUM || op == LINKS) {
         e->number.count = parse_number(e, arg);
         if (!strcmp(word, "-mindepth")) min_depth = e->number.count;
@@ -341,6 +389,24 @@ static bool link_matches(const Expr *e, Entry *entry) {
     return entry->target[0] && matches(e->arg, entry->target, e->op == ILNAME);
 }
 
+/* Native lookups scan the database from the start. Reuse consecutive IDs,
+ * but never let a read failure become a match (even under negation). */
+static bool missing_owner(bool user, uint32_t id) {
+    static struct {
+        uint32_t id;
+        bool valid, missing;
+    } cache[2];
+    if (!cache[user].valid || cache[user].id != id) {
+        errno = 0;
+        bool missing = user ? getpwuid(id) == NULL : getgrgid(id) == NULL;
+        if (missing && errno) fatal(user ? "user lookup" : "group lookup", strerror(errno));
+        cache[user].id = id;
+        cache[user].missing = missing;
+        cache[user].valid = true;
+    }
+    return cache[user].missing;
+}
+
 static bool evaluate(const Expr *e, Entry *entry) {
     switch (e->op) {
     case AND: return evaluate(e->left, entry) && evaluate(e->right, entry);
@@ -352,6 +418,16 @@ static bool evaluate(const Expr *e, Entry *entry) {
         return entry->st.st_dev == e->identity.dev && entry->st.st_ino == e->identity.ino;
     case INUM: return compare(e, entry->st.st_ino);
     case LINKS: return compare(e, entry->st.st_nlink);
+    case UID: return compare(e, entry->st.st_uid);
+    case GID: return compare(e, entry->st.st_gid);
+    case NOUSER: return missing_owner(true, entry->st.st_uid);
+    case NOGROUP: return missing_owner(false, entry->st.st_gid);
+    case PERM: {
+        mode_t bits = entry->st.st_mode & 07777, mask = e->perm.mask;
+        if (e->perm.match == '-') return (bits & mask) == mask;
+        if (e->perm.match == '/') return !mask || (bits & mask) != 0;
+        return bits == mask;
+    }
     case PATH: return matches(e->arg, entry->path, false);
     case TYPE: return entry->type == *e->arg;
     case SIZE: {
