@@ -1,0 +1,264 @@
+#pragma once
+#include "AssociationJournal.hpp"
+#include "XdgApp.hpp"
+#include <algorithm>
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace SzpontDesktop {
+
+// Empty IDs mean inheritance, including when the inherited opener happens to
+// be the same application. Never turn an unrepresentable list into inheritance.
+class MimeUndoJournal {
+public:
+    enum State : unsigned long { Active, Undone, Adding, Removing, Uncertain };
+    struct Row {
+        std::string before, after;
+        bool malformed{};
+        State state{Adding};
+    };
+    struct Operation {
+        unsigned long id;
+        std::string action;
+        std::map<std::string, Row> rows;
+    };
+    std::vector<Operation> operations;
+
+private:
+    static constexpr size_t limit = 4 * 1024 * 1024, depth = 128;
+    const std::string profile = XdgRegistry::defaults_path();
+    const std::string directory = profile.substr(0, profile.rfind('/'));
+    const std::string name = profile.substr(profile.rfind('/') + 1);
+    const std::string path = directory + "/.xdg-mime-history-" + std::to_string(AssociationJournal::checksum(name));
+    file_version_t revision{}, original{}, staged{}, parent{};
+    unsigned long sequence{};
+    struct Handle {
+        int fd;
+        ~Handle() { if (fd >= 0) close(fd); }
+    };
+
+    static bool same(const file_version_t &a, const file_version_t &b) {
+        return !memcmp(&a, &b, sizeof(a));
+    }
+
+    int check_directory(int fd) {
+        struct stat st{};
+        file_version_t held{};
+        if (fstat(fd, &st) || fversion(fd, &held)) return errno;
+        if (st.st_uid != geteuid() || (st.st_mode & 0022)) return EACCES;
+        if (parent.filesystem && (parent.filesystem != held.filesystem || parent.inode != held.inode ||
+                                  parent.generation != held.generation)) return EAGAIN;
+        parent = held;
+        return 0;
+    }
+
+    // Fixed LP64 words and length-prefixed strings: desktop IDs can contain
+    // spaces, quotes and '='. Verify the whole envelope before using any row.
+    std::string encode() const {
+        std::string data = "SZPMIME1";
+        auto put = [&](unsigned long n) { data.append(reinterpret_cast<const char *>(&n), sizeof(n)); };
+        auto text = [&](const std::string &s) { put(s.size()); data += s; };
+        text(name);
+        for (auto v : {original, staged}) { put(v.filesystem); put(v.inode); put(v.generation); put(v.changes); }
+        put(sequence);
+        put(operations.size());
+        for (const auto &op : operations) {
+            put(op.id); text(op.action); put(op.rows.size());
+            for (const auto &[mime, row] : op.rows) {
+                text(mime); text(row.before); text(row.after); put(row.malformed); put(row.state);
+            }
+        }
+        put(AssociationJournal::checksum(data));
+        return data;
+    }
+
+    bool decode(std::string_view bytes) {
+        if (bytes.size() < 16 || bytes.substr(0, 8) != "SZPMIME1") return false;
+        unsigned long sum;
+        memcpy(&sum, bytes.data() + bytes.size() - 8, 8);
+        bytes.remove_suffix(8);
+        if (AssociationJournal::checksum(bytes) != sum) return false;
+        bytes.remove_prefix(8);
+        bool valid = true, pending = false;
+        auto get = [&]() -> unsigned long {
+            if (bytes.size() < 8) { valid = false; return 0; }
+            unsigned long word;
+            memcpy(&word, bytes.data(), 8);
+            bytes.remove_prefix(8);
+            return word;
+        };
+        auto text = [&]() {
+            auto n = get();
+            if (n > bytes.size()) { valid = false; return std::string{}; }
+            std::string s(bytes.substr(0, n));
+            bytes.remove_prefix(n);
+            return s;
+        };
+        if (text() != name) return false;
+        for (auto v : {&original, &staged}) *v = {get(), get(), get(), get()};
+        sequence = get();
+        auto count = get();
+        if (count > depth + 1) return false;
+        const auto &types = XdgRegistry::document_types();
+        while (count--) {
+            Operation op{get(), text(), {}};
+            if (!op.id || op.id > sequence || (!operations.empty() && op.id <= operations.back().id) ||
+                (op.action != "default" && op.action != "reset" && op.action != "repair" && op.action != "import"))
+                return false;
+            auto rows = get();
+            if (!rows || rows > types.size()) return false;
+            while (rows--) {
+                auto mime = text(), before = text(), after = text();
+                auto malformed = get(), state = get();
+                if (!valid || malformed > 1 || state > Uncertain ||
+                    std::find(types.begin(), types.end(), mime) == types.end() ||
+                    (!malformed && (before == after || (!before.empty() && !XdgRegistry::valid_id(before)))) ||
+                    (!after.empty() && !XdgRegistry::valid_id(after)) ||
+                    !op.rows.emplace(mime, Row{before, after, bool(malformed), State(state)}).second) return false;
+                pending |= state == Adding || state == Removing;
+            }
+            operations.push_back(std::move(op));
+        }
+        return valid && bytes.empty() && pending == bool(staged.filesystem);
+    }
+
+    enum class Outcome { Published, Aborted, Unknown };
+
+    void settle(Outcome result) {
+        if (result == Outcome::Aborted && operations.back().rows.begin()->second.state == Adding)
+            operations.pop_back();
+        for (auto &op : operations) {
+            for (auto &[mime, row] : op.rows) {
+                if (row.state != Adding && row.state != Removing) continue;
+                if (result == Outcome::Unknown) row.state = Uncertain;
+                else if (row.state == Removing && result == Outcome::Published) row.state = Undone;
+                else row.state = Active;
+            }
+        }
+        if (operations.size() > depth) operations.erase(operations.begin());
+        original = staged = {};
+    }
+
+    int load() {
+        if (directory.empty()) return EINVAL;
+        Handle dir{open(directory.c_str(), O_RDONLY | O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC)};
+        if (dir.fd < 0) return errno == ENOENT ? 0 : errno;
+        // Do not resolve an intent while its publisher still holds LOCK_EX.
+        if (flock(dir.fd, LOCK_SH)) return errno;
+        if (int error = check_directory(dir.fd)) return error;
+        Handle file{open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY)};
+        if (file.fd < 0) return errno == ENOENT ? 0 : errno;
+        struct stat st{};
+        if (fstat(file.fd, &st) || fversion(file.fd, &revision)) return errno;
+        if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 || (st.st_mode & 0077)) return EACCES;
+        if (st.st_size <= 0 || st.st_size > (off_t)limit) return ENOTRECOVERABLE;
+        std::string data(st.st_size, '\0');
+        for (size_t pos = 0; pos < data.size();) {
+            ssize_t n = read(file.fd, data.data() + pos, data.size() - pos);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return n ? errno : EIO;
+            pos += n;
+        }
+        file_version_t current{};
+        if (szpont_lversion(path.c_str(), &current) || !same(current, revision)) return EAGAIN;
+        if (!decode(data)) return ENOTRECOVERABLE;
+        if (staged.filesystem) {
+            current = {};
+            if (szpont_lversion(profile.c_str(), &current) && errno != ENOENT) return errno;
+            if (same(current, original)) settle(Outcome::Aborted);
+            else if (same(current, staged)) settle(Outcome::Published);
+            else {
+                fputs("xdg-mime: interrupted update; profile changed, uncertain rows cannot be undone\n", stderr);
+                settle(Outcome::Unknown);
+            }
+        }
+        return 0;
+    }
+
+    int save() {
+        Handle dir{open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+        if (dir.fd < 0) return errno;
+        if (int error = check_directory(dir.fd)) return error;
+        auto data = encode();
+        while (data.size() > limit && operations.size() > 1 && operations.back().rows.begin()->second.state == Adding) {
+            operations.erase(operations.begin());
+            data = encode();
+        }
+        if (data.size() > limit) return EFBIG;
+        auto temp = directory + "/.mime-undo-XXXXXX";
+        int fd = mkstemp(temp.data());
+        if (fd < 0) return errno;
+        int error = 0;
+        for (size_t pos = 0; pos < data.size();) {
+            ssize_t n = write(fd, data.data() + pos, data.size() - pos);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { error = n ? errno : ENOSPC; break; }
+            pos += n;
+        }
+        file_version_t token{};
+        if (!error && fsync(fd)) error = errno;
+        if (fversion(fd, &token) && !error) error = errno;
+        if (close(fd) && !error) error = errno;
+        for (int i = 0; !error && i < 3; ++i) {
+            auto epoch = szpont_tree_epoch();
+            if (fversion(dir.fd, &parent)) { error = errno; break; }
+            if (!szpont_publish_sibling(temp.c_str(), path.c_str(), &token,
+                                        revision.filesystem ? &revision : nullptr, &parent, epoch)) {
+                revision = token;
+                return fsync(dir.fd) ? errno : 0;
+            }
+            if (errno != EAGAIN || i == 2) error = errno;
+        }
+        auto epoch = szpont_tree_epoch();
+        if (token.filesystem && !fversion(dir.fd, &parent))
+            szpont_publish_sibling(temp.c_str(), nullptr, &token, nullptr, &parent, epoch);
+        return error;
+    }
+
+    int failure(int error) const {
+        fprintf(stderr, "xdg-mime: history %s: %s\n", path.c_str(), error == ENOTRECOVERABLE ?
+                "damaged journal; restore a valid copy or move it aside before retrying" : strerror(error));
+        return error == EAGAIN ? XdgCli::Conflict : XdgCli::AssociationError;
+    }
+
+public:
+    int read_history() {
+        int error = load();
+        return error ? failure(error) : 0;
+    }
+
+    Operation &append(const char *action) {
+        operations.push_back({++sequence, action, {}});
+        return operations.back();
+    }
+
+    int publish(const XdgRegistry::Choices &choices, const XdgRegistry::Versions &versions,
+                const std::function<int()> &check) {
+        int journal_error = 0;
+        auto prepare = [&](const std::string &target, const file_version_t &token) -> int {
+            if (target != profile || check()) return EAGAIN;
+            if (szpont_lversion(target.c_str(), &original) && errno != ENOENT) return errno;
+            staged = token;
+            journal_error = save();
+            return journal_error ? journal_error : check();
+        };
+        auto result = XdgRegistry::update_defaults(choices, versions, prepare);
+        if (journal_error) return failure(journal_error);
+        using Status = XdgRegistry::UpdateStatus;
+        if (result.status == Status::Published || result.status == Status::PublishedUnsynced) {
+            settle(Outcome::Published);
+            if (int error = save()) {
+                failure(error);
+                fputs("xdg-mime: defaults published; check history before retrying\n", stderr);
+                return XdgCli::PublishedUnsynced;
+            }
+        }
+        return XdgCli::report_update("xdg-mime", result);
+    }
+};
+} // namespace SzpontDesktop

@@ -1,4 +1,5 @@
 #include "XdgApp.hpp"
+#include "MimeUndoJournal.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -21,6 +22,11 @@ constexpr const char *usage =
     "       xdg-mime query origin MIME     (local or inherited)\n"
     "       xdg-mime default APPLICATION.desktop MIME...\n"
     "       xdg-mime reset MIME...         (remove local overrides)\n"
+    "       xdg-mime history [ID] [MIME... | --files0-from=FILE]\n"
+    "       xdg-mime undo [--dry-run] [ID] [MIME... | --files0-from=FILE]\n"
+    "History shows up to 128 operations, newest first. ID may also be --id=NUMBER.\n"
+    "Without ID, undo selects the latest outstanding operation or the latest\n"
+    "change per requested type. Conflicts and unavailable apps are skipped.\n"
     "       xdg-mime audit [MIME... | --files0-from=FILE]\n"
     "       xdg-mime repair [--dry-run] (--inherit | --replace APPLICATION.desktop)\n"
     "                       (--all | MIME... | --files0-from=FILE)\n"
@@ -72,6 +78,11 @@ int query(Query mode, const std::string &mime) {
     return 0;
 }
 
+struct Collection;
+int record_changes(const char *action, const XdgRegistry::Choices &choices,
+                   const XdgRegistry::Versions &versions, const Collection *collection = nullptr,
+                   const XdgRegistry::Audit *audit = nullptr);
+
 int change_defaults(const char *application, int count, char **types) {
     std::string id;
     if (application) {
@@ -98,7 +109,7 @@ int change_defaults(const char *application, int count, char **types) {
         if (int error = resolve(tool, mime, apps, false, versions[mime])) return error;
         if (!select_app(tool, mime, apps, id)) return AssociationError;
     }
-    return report_update(tool, XdgRegistry::update_defaults(choices, versions));
+    return record_changes(application ? "default" : "reset", choices, versions);
 }
 
 constexpr size_t max_bytes = 64 * 1024;
@@ -118,6 +129,12 @@ bool local_choice(const XdgRegistry::Version &version, std::string &id) {
 
 std::string display(const std::string &id) {
     return id.empty() ? "inherit" : id + ".desktop";
+}
+
+std::string current_choice(const XdgRegistry::Version &version) {
+    std::string id;
+    if (!local_choice(version, id)) return "[multiple or malformed]";
+    return display(id) + (!id.empty() && !version.has_local_default() ? " (unavailable)" : "");
 }
 
 const char *reason(XdgRegistry::DefaultIssue issue) {
@@ -238,6 +255,153 @@ struct Collection {
     }
 };
 
+int record_changes(const char *action, const XdgRegistry::Choices &choices,
+                   const XdgRegistry::Versions &versions, const Collection *collection,
+                   const XdgRegistry::Audit *audit) {
+    MimeUndoJournal journal;
+    if (int status = journal.read_history()) return status;
+    auto &op = journal.append(action);
+    XdgRegistry::Choices changed;
+    for (const auto &[mime, id] : choices) {
+        std::string old;
+        bool malformed = !local_choice(versions.at(mime), old);
+        if (audit) {
+            auto issue = std::find_if(audit->begin(), audit->end(), [&](const auto &row) { return row.mime == mime; });
+            if (issue != audit->end() && (issue->issue == XdgRegistry::DefaultIssue::InvalidValue ||
+                                          issue->issue == XdgRegistry::DefaultIssue::Ambiguous)) {
+                malformed = true;
+                old = issue->stored;
+            }
+        }
+        if (!malformed && old == id) continue;
+        op.rows.emplace(mime, MimeUndoJournal::Row{old, id, malformed});
+        changed.emplace(mime, id);
+    }
+    auto check = [&] { return collection ? collection->recheck() : 0; };
+    if (changed.empty()) return check() ? Conflict : 0;
+    return journal.publish(changed, versions, check);
+}
+
+int review_history(bool undo, int count, char **args) {
+    using Journal = MimeUndoJournal;
+    bool preview = false;
+    unsigned long id = 0;
+    std::string file;
+    std::map<std::string, size_t> filter;
+    auto invalid = [] { fputs(usage, stderr); return Usage; };
+    for (int i = 0; i < count; ++i) {
+        std::string arg = args[i];
+        if (undo && !preview && arg == "--dry-run") preview = true;
+        else if (filter.empty() && file.empty() && !arg.compare(0, files_prefix.size(), files_prefix)) {
+            file = arg.substr(files_prefix.size());
+            if (file.empty()) return invalid();
+        } else if (!arg.compare(0, 5, "--id=") || arg == "--id" ||
+                   (!arg.empty() && arg.find_first_not_of("0123456789") == arg.npos)) {
+            if (id) return invalid();
+            if (arg == "--id") {
+                if (++i == count) return invalid();
+                arg = args[i];
+            } else if (arg.front() == '-') arg.erase(0, 5);
+            if (arg.empty() || arg.find_first_not_of("0123456789") != arg.npos) return invalid();
+            errno = 0;
+            id = strtoul(arg.c_str(), nullptr, 10);
+            if (errno || !id) return invalid();
+        } else {
+            if (!file.empty() || arg.empty() || arg.front() == '-' || !filter.emplace(arg, 0).second) return invalid();
+            if (!supported(arg)) return AssociationError;
+        }
+    }
+
+    Journal journal;
+    if (int status = journal.read_history()) return status;
+    XdgRegistry::Version base;
+    Collection collection;
+    if (!file.empty()) {
+        int error = 0;
+        const auto &first = XdgRegistry::document_types().front();
+        XdgRegistry::read_only_default(first, base, error);
+        if (error) return registry_error(tool, first, error);
+        if (int status = collection.load(file)) return status;
+        filter = collection.counts;
+    }
+    std::string report;
+    XdgRegistry::Versions versions;
+    XdgRegistry::Choices changes;
+    std::map<std::string, unsigned long> latest;
+    bool found = false, conflict = false, unavailable = false;
+    for (auto it = journal.operations.rbegin(); it != journal.operations.rend(); ++it) {
+        auto &op = *it;
+        bool selected = !id || op.id == id;
+        if (selected) found = true;
+        bool picked = false;
+        for (auto &[mime, row] : op.rows) {
+            if (!filter.empty() && !filter.count(mime)) continue;
+            if (row.state != Journal::Undone) latest.emplace(mime, op.id);
+            if (!selected) continue;
+            if (undo && !id && (row.state == Journal::Undone || latest.at(mime) != op.id)) continue;
+            picked = true;
+            report += "id=" + std::to_string(op.id) + " " + op.action + " " + mime + ": ";
+            if (!file.empty()) report += "documents=" + std::to_string(filter.at(mime)) + " ";
+            auto before = row.malformed ? "[multiple or malformed] " + quoted_id(row.before) : display(row.before);
+            report += before + " -> " + display(row.after);
+            if (row.state == Journal::Undone) { report += " (undone)\n"; continue; }
+            if (row.state == Journal::Uncertain) {
+                report += " (uncertain publication; skipped)\n";
+                conflict = undo;
+                continue;
+            }
+            if (!undo) { report += '\n'; continue; }
+            if (latest.at(mime) != op.id) {
+                report += " conflict: later operation " + std::to_string(latest.at(mime)) + "\n";
+                conflict = true;
+                continue;
+            }
+            int error = 0;
+            auto &version = versions[mime];
+            XdgRegistry::read_only_default(mime, version, error);
+            if (error) return registry_error(tool, mime, error);
+            if (!base.valid()) base = version;
+            if (!version.require_profile(base)) return registry_error(tool, mime, EAGAIN);
+            std::string current;
+            if (!local_choice(version, current) || current != row.after) {
+                report += " conflict: current=" + current_choice(version) + "\n";
+                conflict = true;
+                continue;
+            }
+            if (row.malformed) {
+                report += " skipped: previous value cannot be restored as a single desktop ID\n";
+                unavailable = true;
+                continue;
+            }
+            if (!row.before.empty()) {
+                XdgRegistry::Version checked;
+                auto apps = XdgRegistry::scan_applications(mime, checked, error);
+                if (error || !checked.require_profile(base) || !checked.same_association(version))
+                    return registry_error(tool, mime, error ? error : EAGAIN);
+                if (std::none_of(apps.begin(), apps.end(), [&](const auto &app) { return app.id == row.before; })) {
+                    report += " skipped: previous handler unavailable; reinstall and retry\n";
+                    unavailable = true;
+                    continue;
+                }
+            }
+            changes.emplace(mime, row.before);
+            row.state = Journal::Removing;
+            report += std::string(preview ? " would-restore=" : " restored=") + before + "\n";
+        }
+        if (undo && !id && filter.empty() && picked) break;
+    }
+    if (id && !found) {
+        fprintf(stderr, "xdg-mime: unknown operation %lu\n", id);
+        return Usage;
+    }
+    if (collection.recheck()) return Conflict;
+    if (!preview && !changes.empty()) {
+        if (int status = journal.publish(changes, versions, [&] { return collection.recheck(); })) return status;
+    }
+    if (int status = output(report.empty() ? "No matching changes.\n" : report)) return status;
+    return conflict ? Conflict : unavailable ? AssociationError : 0;
+}
+
 int inspect(bool repair, int count, char **args) {
     bool preview = false, action = false, all = false;
     std::string replacement, file;
@@ -286,9 +450,11 @@ int inspect(bool repair, int count, char **args) {
     }
     if (types.empty()) types = XdgRegistry::document_types();
     XdgRegistry::Audit issues;
-    // Collection repairs use the registry's preview as the plan, then publish
-    // only those broken rows with the original snapshots and a document guard.
-    auto result = repair ? XdgRegistry::repair_defaults(types, replacement, preview || !file.empty(), issues)
+    // Pin the profile across planning and publication even without a collection.
+    if (repair && !preview && file.empty()) {
+        if (int error = XdgRegistry::read_version(types.front(), base)) return registry_error(tool, types.front(), error);
+    }
+    auto result = repair ? XdgRegistry::repair_defaults(types, replacement, true, issues)
                          : XdgRegistry::audit_defaults(types, issues);
     if (result.status == XdgRegistry::UpdateStatus::Failed) {
         if (result.error == ENOENT && !replacement.empty()) {
@@ -323,15 +489,24 @@ int inspect(bool repair, int count, char **args) {
             report += '\n';
         }
         if (!preview && !changes.empty()) {
-            auto saved = XdgRegistry::update_checked_defaults(changes, versions, [&] { return collection.recheck(); });
-            if (int status = report_update(tool, saved)) return status;
+            if (int status = record_changes("repair", changes, versions, &collection, &issues)) return status;
         } else if (collection.recheck()) return Conflict;
         return output(report);
     }
+    XdgRegistry::Choices changes;
     for (const auto &row : issues) {
+        if (repair && !preview) {
+            auto &version = versions[row.mime];
+            if (int error = XdgRegistry::read_version(row.mime, version)) return registry_error(tool, row.mime, error);
+            if (!version.require_profile(base)) return registry_error(tool, row.mime, EAGAIN);
+            changes.emplace(row.mime, replacement);
+        }
         report += row.mime + ":";
         append_issue(row);
         report += '\n';
+    }
+    if (!changes.empty()) {
+        if (int status = record_changes("repair", changes, versions, nullptr, &issues)) return status;
     }
     return output(report.empty() ? "No broken local defaults.\n" : report);
 }
@@ -422,12 +597,6 @@ int read_choices(const Types &types, XdgRegistry::Choices &choices) {
         choices.swap(selected);
     }
     return 0;
-}
-
-std::string current_choice(const XdgRegistry::Version &version) {
-    std::string id;
-    if (!local_choice(version, id)) return "[multiple or malformed]";
-    return display(id) + (!id.empty() && !version.has_local_default() ? " (unavailable)" : "");
 }
 
 int prompt(int tty, const std::string &question, const char *allowed, char &answer) {
@@ -552,7 +721,9 @@ int import_defaults(const Types &types, bool preview, bool review, const Collect
         const auto &version = versions.at(mime);
         if (review || filtered) {
             XdgRegistry::Version current;
-            if (int error = XdgRegistry::read_version(mime, current)) return registry_error(tool, mime, error);
+            int error = 0;
+            XdgRegistry::read_only_default(mime, current, error);
+            if (error) return registry_error(tool, mime, error);
             if (!current.require_profile(base) || !current.same_association(version))
                 return registry_error(tool, mime, EAGAIN);
         }
@@ -573,8 +744,7 @@ int import_defaults(const Types &types, bool preview, bool review, const Collect
     if (!changes.empty() && output(changes)) return AssociationError;
     if (unavailable) return AssociationError;
     if (preview || choices.empty()) return 0;
-    return report_update(tool, XdgRegistry::update_checked_defaults(choices, versions,
-                                                                    [&] { return collection.recheck(); }));
+    return record_changes("import", choices, versions, &collection);
 }
 
 int transfer(bool importing, int count, char **args) {
@@ -604,7 +774,10 @@ int transfer(bool importing, int count, char **args) {
     XdgRegistry::Version base;
     if (importing || !file.empty()) {
         const auto &first = XdgRegistry::document_types().front();
-        if (int error = XdgRegistry::read_version(first, base)) return registry_error(tool, first, error);
+        int error = 0;
+        if (preview) XdgRegistry::read_only_default(first, base, error);
+        else error = XdgRegistry::read_version(first, base);
+        if (error) return registry_error(tool, first, error);
     }
     Collection collection;
     if (!file.empty()) {
@@ -623,6 +796,8 @@ int main(int argc, char **argv) {
     }
     if (argc >= 2 && !strcmp(argv[1], "export")) return transfer(false, argc - 2, argv + 2);
     if (argc >= 2 && !strcmp(argv[1], "import")) return transfer(true, argc - 2, argv + 2);
+    if (argc >= 2 && !strcmp(argv[1], "history")) return review_history(false, argc - 2, argv + 2);
+    if (argc >= 2 && !strcmp(argv[1], "undo")) return review_history(true, argc - 2, argv + 2);
     if (argc >= 2 && !strcmp(argv[1], "audit")) return inspect(false, argc - 2, argv + 2);
     if (argc >= 2 && !strcmp(argv[1], "repair")) return inspect(true, argc - 2, argv + 2);
     if (argc >= 4 && !strcmp(argv[1], "query")) {
