@@ -2,6 +2,7 @@
 
 #include <SzpontUI/SzpontUI.hpp>
 #include "PngExport.hpp"
+#include <array>
 #include <string>
 #include <set>
 #include <vector>
@@ -58,7 +59,7 @@ private:
 
     enum class OpenMode { Exact, Paths, Selection, Next, Previous };
     struct Resize {
-        PngSize size; // EXIF-normalized axes; manual rotation is applied afterwards.
+        PngSize size; // EXIF-normalized axes; manual transforms are applied afterwards.
         bool nearest{};
         bool operator==(const Resize &other) const { return size == other.size && nearest == other.nearest; }
     };
@@ -78,14 +79,27 @@ private:
         bool matches_path() const;
         ImagePixels original;
         Resize applied, saved;
-        int saved_rotation{};
+        Orientation saved_transform;
         std::shared_ptr<const ImagePixels> resized;
         const ImagePixels &pixels() const { return resized ? *resized : original; }
+    };
+    enum class Edit { Left, Right, Horizontal, Vertical, Reset, Undo, Redo };
+    void edit_orientation(Edit edit);
+    // Snapshot the cursor and redo branch together with every render. Only
+    // the winning revision commits them; cancelling restores painted_ intact.
+    struct History {
+        std::array<Orientation, 129> states{};
+        size_t cursor{}, last{};
+        bool operator!=(const History &other) const {
+            return cursor != other.cursor || last != other.last || states != other.states;
+        }
     };
     struct View {
         bool fit{true};
         float zoom{1};
-        int rotation{}, pan_x{}, pan_y{};
+        double pan_x{}, pan_y{};
+        History history;
+        Orientation transform() const { return history.states[history.cursor]; }
     } view_, painted_;
     struct Worker;
     struct Export;
@@ -123,8 +137,8 @@ private:
     // Drag state
     bool is_dragging_{false};
     SzpontUI::Point drag_start_mouse_;
-    int drag_start_pan_x_{0};
-    int drag_start_pan_y_{0};
+    double drag_start_pan_x_{0};
+    double drag_start_pan_y_{0};
 
     // Cached scaled surface for current view
     SzpontUI::BitmapSurface rendered_surface_;
@@ -148,7 +162,7 @@ private:
     std::string status_;
     void choose_export(std::function<void()> proceed = {});
     void choose_destination(PngSize size, std::function<void()> proceed);
-    void prepare_export(const SzpontUI::FilePicker::SaveTarget &target, uint64_t generation, int rotation,
+    void prepare_export(const SzpontUI::FilePicker::SaveTarget &target, uint64_t generation, Orientation transform,
                         PngSize size, std::function<void()> proceed);
     void export_failed(const Export &job, const std::string &reason);
     void cancel_export();

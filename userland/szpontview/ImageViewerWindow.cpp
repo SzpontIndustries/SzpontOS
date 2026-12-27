@@ -142,7 +142,11 @@ struct ImageViewerWindow::Export {
     const char *conflict{};
     bool confirmed{}, detached{};
     uint64_t generation{};
-    int rotation{}, error{};
+    Orientation transform;
+    Resize resize;
+    std::shared_ptr<const ImagePixels> resized;
+    const ImagePixels &pixels() const { return resized ? *resized : document->original; }
+    int error{};
     PngSize size;
     std::atomic<bool> cancelled{false};
     bool published{};
@@ -320,7 +324,13 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     button("+", [this]() { zoom_in(); });
     button("Fit", [this]() { zoom_fit(); });
     button("100%", [this]() { zoom_actual(); });
-    button("Rotate", [this]() { rotate_90(); });
+    button("−90°", [this] { edit_orientation(Edit::Left); });
+    button("+90°", [this] { rotate_90(); });
+    button("Flip H", [this] { edit_orientation(Edit::Horizontal); });
+    button("Flip V", [this] { edit_orientation(Edit::Vertical); });
+    button("Reset", [this] { edit_orientation(Edit::Reset); });
+    button("Undo", [this] { edit_orientation(Edit::Undo); });
+    button("Redo", [this] { edit_orientation(Edit::Redo); });
     button("Resize", [this]() { choose_resize(); });
     button("Save PNG copy", [this]() { if (exporting_) cancel_export(); else choose_export(); });
     confirm_ = std::make_shared<DialogPanel>();
@@ -529,18 +539,19 @@ void ImageViewerWindow::choose_resize() try {
     if (exporting_ || (picker_ && picker_->is_visible())) return;
     if (!current_ || loading_ || pasting_ || worker_->stopping || confirm_->is_visible()) return;
     const auto initial = requested_;
+    if (view_.history != painted_.history) return;
     if (transforming()) cancel_transform();
-    resize_options_ = std::make_shared<ResizeOptions>(current_->original.oriented_size(view_.rotation),
-        initial.size.oriented(view_.rotation), initial.nearest,
-        [this, ticket = worker_->generation.load(), rotation = view_.rotation](PngSize size, bool nearest, bool apply) {
+    resize_options_ = std::make_shared<ResizeOptions>(current_->original.oriented_size(view_.transform()),
+        initial.size.oriented(view_.transform()), initial.nearest,
+        [this, ticket = worker_->generation.load(), transform = view_.transform()](PngSize size, bool nearest, bool apply) {
             if (worker_->stopping || exporting_ || confirm_->is_visible() || (picker_ && picker_->is_visible())) return;
-            if (ticket != worker_->generation || loading_ || pasting_ || rotation != view_.rotation) {
+            if (ticket != worker_->generation || loading_ || pasting_ || transform != view_.transform()) {
                 fail(current_file_, "Image changed; choose the size again");
                 return;
             }
             previewing_ = !apply && size.valid();
-            requested_ = size.valid() ? Resize{size.oriented(rotation), nearest} : current_->applied;
-            if (requested_.size == current_->original.oriented_size(0)) requested_.nearest = false;
+            requested_ = size.valid() ? Resize{size.oriented(transform), nearest} : current_->applied;
+            if (requested_.size == current_->original.oriented_size()) requested_.nearest = false;
             notice_.clear();
             status_.clear();
             if (apply) view_.pan_x = view_.pan_y = 0;
@@ -565,7 +576,7 @@ void ImageViewerWindow::choose_export(std::function<void()> proceed) {
     if (!current_ || loading_ || pasting_ || exporting_ || transforming() || worker_->stopping ||
         confirm_->is_visible() || (picker_ && picker_->is_visible()) ||
         (resize_options_ && resize_options_->is_visible())) return;
-    choose_destination(current_->pixels().oriented_size(painted_.rotation), std::move(proceed));
+    choose_destination(current_->pixels().oriented_size(painted_.transform()), std::move(proceed));
 }
 
 void ImageViewerWindow::choose_destination(PngSize size, std::function<void()> proceed) try {
@@ -575,20 +586,20 @@ void ImageViewerWindow::choose_destination(PngSize size, std::function<void()> p
     picker_ = std::make_shared<FilePicker>("Save Copy as PNG", true, name + "-copy.png", this,
                                            std::vector<FilePicker::Filter>{{"PNG", {".png"}}});
     picker_->set_save_extension(".png");
-    picker_->on_save().connect([this, size, ticket = worker_->generation.load(), rotation = view_.rotation,
+    picker_->on_save().connect([this, size, ticket = worker_->generation.load(), transform = painted_.transform(),
                                 proceed = std::move(proceed)](const auto &target) mutable {
-        prepare_export(target, ticket, rotation, size, std::move(proceed));
+        prepare_export(target, ticket, transform, size, std::move(proceed));
     });
     picker_->show();
 } catch (const std::bad_alloc &) {
     fail(current_file_, "Not enough memory for PNG export");
 }
 
-void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uint64_t generation, int rotation,
+void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uint64_t generation, Orientation transform,
                                        PngSize size, std::function<void()> proceed) try {
     if (worker_->stopping || exporting_) return;
-    if (generation != worker_->generation || loading_ || transforming() || view_.rotation != rotation ||
-        !(size == current_->pixels().oriented_size(rotation))) {
+    if (generation != worker_->generation || loading_ || transforming() || painted_.transform() != transform ||
+        !(size == current_->pixels().oriented_size(transform))) {
         fail(target.path, "Image changed; choose the destination again");
         return;
     }
@@ -598,7 +609,9 @@ void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uin
     job->size = size;
     job->displayed = displayed_;
     job->generation = generation;
-    job->rotation = rotation;
+    job->transform = transform;
+    job->resize = current_->applied;
+    job->resized = current_->resized;
     job->document = current_;
     if (!current_->clipboard_owner && !current_->matches_path()) {
         // Recovery is create-only. Never allow a replacement of the new source
@@ -640,7 +653,9 @@ void ImageViewerWindow::copy_image(std::function<void()> proceed) try {
     job->proceed = std::move(proceed);
     job->document = current_;
     job->generation = worker_->generation.load();
-    job->rotation = view_.rotation;
+    job->transform = painted_.transform();
+    job->resize = current_->applied;
+    job->resized = current_->resized;
     submit_export(job);
 } catch (const std::bad_alloc &) {
     fail("Clipboard", "Not enough memory to copy image");
@@ -694,7 +709,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
     auto cancelled = [&] { return job.cancelled.load() || job.generation != generation.load(); };
     if (cancelled()) return ECANCELED;
     if (job.clipboard)
-        return encode_png(job.png, X11Backend::clipboard_limit, job.document->pixels(), job.rotation, job.cancelled);
+        return encode_png(job.png, X11Backend::clipboard_limit, job.pixels(), job.transform, job.cancelled);
     if (!job.size.valid()) return EINVAL;
     const auto &path = job.target.path;
     auto slash = path.rfind('/');
@@ -733,7 +748,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
     }
     if (out < 0) return errno;
     file_version_t staged{};
-    int error = encode_png(out, job.document->pixels(), job.rotation, job.size, job.cancelled, staged);
+    int error = encode_png(out, job.pixels(), job.transform, job.size, job.cancelled, staged);
     if (error) fversion(out, &staged);
     if (::close(out) && !error) error = errno;
 
@@ -1081,45 +1096,41 @@ bool ImageViewerWindow::Worker::decode_pixels(Job &job, std::string &encoded) {
     std::string().swap(encoded);
     if (obsolete(job)) return false;
     // Normalize once during the decoder-to-document copy. View geometry and
-    // PNG export then only need to account for the user's manual rotation.
-    const bool transpose = orientation >= 5;
-    const bool flip_x = orientation == 2 || orientation == 3 || orientation == 6 || orientation == 7;
-    const bool flip_y = orientation == 3 || orientation == 4 || orientation == 7 || orientation == 8;
+    // PNG export then only need to account for the user's manual transform.
+    const Orientation exif{
+        orientation >= 5,
+        orientation == 2 || orientation == 3 || orientation == 6 || orientation == 7,
+        orientation == 3 || orientation == 4 || orientation == 7 || orientation == 8
+    };
+    const auto [sw, sh] = PngSize{w, h}.oriented(exif);
     if (job.thumbnail) {
         // Sample directly from stb's buffer, without a second full-size RGBA copy.
-        const int sw = transpose ? h : w, sh = transpose ? w : h;
         const float scale = std::min({1.f, float(job.canvas.width) / sw, float(job.canvas.height) / sh});
         const int tw = std::max(1, int(sw * scale)), th = std::max(1, int(sh * scale));
         job.surface.resize(tw, th);
         if (!job.surface.pixman_image()) return fail("Cannot allocate thumbnail");
         for (int y = 0; y < th; ++y) {
             if (obsolete(job)) return false;
-            int v = (2 * y + 1) * sh / (2 * th);
-            if (flip_y) v = sh - 1 - v;
+            const int v = (2 * y + 1) * sh / (2 * th);
             for (int x = 0; x < tw; ++x) {
-                int u = (2 * x + 1) * sw / (2 * tw);
-                if (flip_x) u = sw - 1 - u;
-                const auto *p = data.get() + 4 * (transpose ? u * w + v : v * w + u);
+                const int u = (2 * x + 1) * sw / (2 * tw);
+                const auto *p = data.get() + 4 * exif.index(u, v, w, h);
                 int a = p[3];
                 job.surface.scanline(y)[x] = Color(p[0] * a / 255, p[1] * a / 255, p[2] * a / 255, a).to_argb();
             }
         }
         return true;
     }
-    ImagePixels original{transpose ? h : w, transpose ? w : h,
-                         std::unique_ptr<unsigned char[]>(new unsigned char[w * h * 4])};
+    ImagePixels original{sw, sh, std::unique_ptr<unsigned char[]>(new unsigned char[w * h * 4])};
     for (int y = 0; y < original.height; ++y) {
         if (obsolete(job)) return false;
         auto *row = original.rgba.get() + y * original.width * 4;
-        const int v = flip_y ? original.height - 1 - y : y;
-        if (!transpose && !flip_x) {
-            memcpy(row, data.get() + v * w * 4, w * 4);
+        if (!exif.transpose && !exif.flip_x) {
+            memcpy(row, data.get() + exif.index(0, y, w, h) * 4, w * 4);
             continue;
         }
         for (int x = 0; x < original.width; ++x) {
-            const int u = flip_x ? original.width - 1 - x : x;
-            const int index = transpose ? u * w + v : v * w + u;
-            memcpy(row + x * 4, data.get() + index * 4, 4);
+            memcpy(row + x * 4, data.get() + exif.index(x, y, w, h) * 4, 4);
         }
     }
     job.document->original = std::move(original);
@@ -1132,7 +1143,7 @@ void ImageViewerWindow::Worker::render(Job &job) {
         !(job.document->mode == OpenMode::Exact ? decode(job) : decode_collection(job))) return;
     if (stale(job)) return;
     const auto &original = job.document->original;
-    if (job.resize.size.valid() && !job.resized && !(job.resize.size == original.oriented_size(0))) {
+    if (job.resize.size.valid() && !job.resized && !(job.resize.size == original.oriented_size())) {
         auto pixels = std::make_shared<ImagePixels>();
         int error = resample(original, job.resize.size, job.resize.nearest, *pixels, revision, job.revision);
         if (error) {
@@ -1144,12 +1155,9 @@ void ImageViewerWindow::Worker::render(Job &job) {
     const auto &source = job.resized ? *job.resized : original;
     auto canvas = job.canvas;
     auto &zoom = job.view.zoom;
-    const int rotation = job.view.rotation;
+    const auto transform = job.view.transform();
     const bool fit = job.view.fit;
-    const int w = source.width, h = source.height;
-
-    int eff_orig_w = (rotation == 90 || rotation == 270) ? h : w;
-    int eff_orig_h = (rotation == 90 || rotation == 270) ? w : h;
+    const auto [eff_orig_w, eff_orig_h] = source.oriented_size(transform);
 
     int avail_w = canvas.width - job.margin;
     int avail_h = canvas.height - job.margin;
@@ -1164,6 +1172,10 @@ void ImageViewerWindow::Worker::render(Job &job) {
         float scale_h = (float)avail_h / (float)eff_orig_h;
         float fit_scale = std::min(scale_w, scale_h);
         if (fit_scale > 1.0f) fit_scale = 1.0f; // don't upscale beyond 100% on fit
+        // Keep the same image point under the viewport centre when the
+        // swapped aspect ratio changes the fit scale.
+        job.view.pan_x *= double(fit_scale) / zoom;
+        job.view.pan_y *= double(fit_scale) / zoom;
         zoom = fit_scale;
         target_w = (int)(eff_orig_w * fit_scale);
         target_h = (int)(eff_orig_h * fit_scale);
@@ -1177,8 +1189,9 @@ void ImageViewerWindow::Worker::render(Job &job) {
     // Clip in destination coordinates before allocating. Keep the full target
     // dimensions for inverse mapping so panning never changes the zoom.
     int cw = std::max(1, canvas.width), ch = std::max(1, canvas.height);
-    int x = (cw - target_w) / 2 + job.view.pan_x;
-    int y = (ch - target_h) / 2 + job.view.pan_y;
+    auto rounded = [](double v) { return int(v + (v < 0 ? -0.5 : 0.5)); };
+    int x = (cw - target_w) / 2 + rounded(job.view.pan_x);
+    int y = (ch - target_h) / 2 + rounded(job.view.pan_y);
     job.offset = {std::max(0, x), std::max(0, y)};
     int width = std::min(cw, x + target_w) - job.offset.x;
     int height = std::min(ch, y + target_h) - job.offset.y;
@@ -1197,7 +1210,7 @@ void ImageViewerWindow::Worker::render(Job &job) {
         int sy = int64_t(dy + job.offset.y - y) * eff_orig_h / target_h;
         for (int dx = 0; dx < width; ++dx) {
             int sx = int64_t(dx + job.offset.x - x) * eff_orig_w / target_w;
-            const auto *p = source.pixel(sx, sy, rotation);
+            const auto *p = source.pixel(sx, sy, transform);
             int a = p[3];
             job.surface.scanline(dy)[dx] = Color(p[0] * a / 255, p[1] * a / 255, p[2] * a / 255, a).to_argb();
         }
@@ -1288,7 +1301,8 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
     doc->mode = mode;
     doc->remaining = remaining;
     if (owner || mode == OpenMode::Paths || mode == OpenMode::Selection || doc->path != current_file_) view_ = {};
-    view_.rotation = 0;
+    view_.history = {};
+    view_.pan_x = view_.pan_y = 0;
     loading_ = std::move(doc);
     status_.clear();
     update();
@@ -1361,9 +1375,9 @@ void ImageViewerWindow::receive_render() try {
             } else if (output->published) {
                 if (output->error) export_failed(*output, "PNG published but folder sync failed");
                 else {
-                    current_->saved = current_->applied;
-                    current_->saved_rotation = output->rotation;
-                    unsaved_ = false;
+                    current_->saved = output->resize;
+                    current_->saved_transform = output->transform;
+                    unsaved_ = !(current_->applied == current_->saved) || painted_.transform() != current_->saved_transform;
                     update_title();
                     notice_ = "Saved PNG copy: " + filename_only(output->target.path);
                     succeeded = true;
@@ -1374,7 +1388,8 @@ void ImageViewerWindow::receive_render() try {
                                   "\nThe previous contents will be replaced.", "Replace", [this, output] {
                     if (worker_->stopping || exporting_) return;
                     if (output->generation != worker_->generation || output->document != current_ ||
-                        output->rotation != view_.rotation || loading_) {
+                        output->transform != painted_.transform() || !(output->resize == current_->applied) ||
+                        loading_ || transforming()) {
                         fail(output->target.path, "Image changed; export cancelled");
                         return;
                     }
@@ -1485,7 +1500,7 @@ void ImageViewerWindow::receive_render() try {
                 worker.retire(folder_images_);
             }
             current_ = std::move(loading_);
-            requested_ = current_->applied = {doc.original.oriented_size(0), false};
+            requested_ = current_->applied = {doc.original.oriented_size(), false};
             if (!doc.clipboard_owner) current_->saved = requested_;
             collection_cursor_ = doc.position;
             unsaved_ = doc.clipboard_owner != 0;
@@ -1499,7 +1514,7 @@ void ImageViewerWindow::receive_render() try {
         } else if (edited) {
             current_->applied = job->resize;
             current_->resized = std::move(job->resized);
-            unsaved_ = !(current_->applied == current_->saved) || job->view.rotation != current_->saved_rotation;
+            unsaved_ = !(current_->applied == current_->saved) || job->view.transform() != current_->saved_transform;
         }
         painted_ = view_ = job->view;
         rendered_offset_ = job->offset;
@@ -1782,7 +1797,7 @@ void ImageViewerWindow::zoom_actual() {
 }
 
 bool ImageViewerWindow::transforming() const {
-    return current_ && !loading_ && (!(requested_ == current_->applied) || view_.rotation != painted_.rotation);
+    return current_ && !loading_ && (!(requested_ == current_->applied) || view_.history != painted_.history);
 }
 
 void ImageViewerWindow::cancel_transform() {
@@ -1800,12 +1815,51 @@ void ImageViewerWindow::update_title() {
 }
 
 void ImageViewerWindow::rotate_90() {
-    if (!current_ || loading_ || pasting_ || exporting_ || confirm_->is_visible() ||
+    edit_orientation(Edit::Right);
+}
+
+void ImageViewerWindow::edit_orientation(Edit edit) {
+    if (!current_ || loading_ || pasting_ || exporting_ || worker_->stopping || confirm_->is_visible() ||
+        !(requested_ == current_->applied) ||
         (resize_options_ && resize_options_->is_visible()) || (picker_ && picker_->is_visible())) return;
+    auto &history = view_.history;
+    const auto before = view_.transform();
+    auto after = before;
+    switch (edit) {
+    case Edit::Undo:
+        if (!history.cursor) return;
+        after = history.states[--history.cursor];
+        break;
+    case Edit::Redo:
+        if (history.cursor == history.last) return;
+        after = history.states[++history.cursor];
+        break;
+    case Edit::Left: after = before.counterclockwise(); break;
+    case Edit::Right: after = before.clockwise(); break;
+    case Edit::Horizontal: after.flip_x = !after.flip_x; break;
+    case Edit::Vertical: after.flip_y = !after.flip_y; break;
+    case Edit::Reset: after = {}; break;
+    }
+    if (after == before) return;
+    if (edit != Edit::Undo && edit != Edit::Redo) {
+        auto &states = history.states;
+        if (history.cursor + 1 == states.size()) {
+            std::move(states.begin() + 1, states.end(), states.begin());
+            --history.cursor;
+        }
+        states[++history.cursor] = after;
+        history.last = history.cursor;
+    }
+
+    // Unmap the centre-relative displacement, then map it into the new axes.
+    double x = before.flip_x ? -view_.pan_x : view_.pan_x;
+    double y = before.flip_y ? -view_.pan_y : view_.pan_y;
+    if (before.transpose != after.transpose) std::swap(x, y);
+    view_.pan_x = after.flip_x ? -x : x;
+    view_.pan_y = after.flip_y ? -y : y;
+    is_dragging_ = false;
     notice_.clear();
     status_.clear();
-    view_.rotation = (view_.rotation + 90) % 360;
-    view_.pan_x = view_.pan_y = 0;
     request_render();
     update();
 }
@@ -1996,14 +2050,14 @@ void ImageViewerWindow::on_paint(Painter &painter) {
                                      "Loading " + filename_only(loading_->path)) : status_;
     const auto *preview = worker_ ? worker_->preview.get() : nullptr;
     if (preview) {
-        const auto size = preview->resize.size.oriented(preview->view.rotation);
+        const auto size = preview->resize.size.oriented(preview->view.transform());
         caption = "Preview: " + std::to_string(size.width) + " × " + std::to_string(size.height) + " px";
     } else if (transforming()) caption = "Transforming image… (Esc to cancel)";
     if (caption.empty() && exporting_) caption = exporting_->cancelled ? "Cancelling…" :
         exporting_->clipboard ? "Copying PNG… (Esc to cancel)" : "Saving PNG copy… (Esc to cancel)";
     if (caption.empty()) caption = notice_;
     if (caption.empty() && current_) {
-        const auto size = current_->pixels().oriented_size(painted_.rotation);
+        const auto size = current_->pixels().oriented_size(painted_.transform());
         caption = (current_->clipboard_owner ? "Clipboard" : filename_only(current_file_)) + "   ·   " +
                   std::to_string(size.width) + " × " + std::to_string(size.height) + " px   ·   Zoom " +
                   std::to_string(static_cast<int>(painted_.zoom * 100)) + "%";
@@ -2077,6 +2131,11 @@ void ImageViewerWindow::on_key_down(KeyEvent &event) {
     if (sym == XK_Escape && loading_) { cancel_open(); return; }
     if (sym == XK_Escape && exporting_) { cancel_export(); return; }
     if (sym == XK_Escape && transforming()) { cancel_transform(); return; }
+    if (event.modifiers().ctrl && (sym == XK_z || sym == XK_Z)) {
+        edit_orientation(event.modifiers().shift ? Edit::Redo : Edit::Undo);
+        return;
+    }
+    if (event.modifiers().ctrl && (sym == XK_y || sym == XK_Y)) { edit_orientation(Edit::Redo); return; }
     if (event.modifiers().ctrl && (sym == XK_r || sym == XK_R)) { choose_resize(); return; }
     if (event.modifiers().ctrl && (sym == XK_c || sym == XK_C)) { copy_image(); return; }
     if (event.modifiers().ctrl && (sym == XK_v || sym == XK_V)) {
@@ -2124,9 +2183,13 @@ void ImageViewerWindow::on_key_down(KeyEvent &event) {
         zoom_actual();
         return;
     }
-    if (sym == XK_r || sym == XK_R) {
-        rotate_90();
-        return;
+    if (!event.modifiers().ctrl && !event.modifiers().alt) {
+        switch (sym) {
+        case XK_r: case XK_R: edit_orientation(event.modifiers().shift ? Edit::Left : Edit::Right); return;
+        case XK_h: case XK_H: edit_orientation(Edit::Horizontal); return;
+        case XK_v: case XK_V: edit_orientation(Edit::Vertical); return;
+        case XK_2: edit_orientation(Edit::Reset); return;
+        }
     }
     if (sym == XK_q || sym == XK_Q || sym == XK_Escape) {
         close();

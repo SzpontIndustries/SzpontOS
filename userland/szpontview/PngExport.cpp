@@ -85,13 +85,13 @@ struct Axis {
     }
 };
 
-void interpolate(unsigned char *out, const ImagePixels &image, int rotation, const Axis &x, const Axis &y) {
+void interpolate(unsigned char *out, const ImagePixels &image, const Axis &x, const Axis &y) {
     // Accumulate premultiplied colors before dividing out alpha. Even at
     // maximum dimensions the weighted channel sums fit in 46 bits.
     uint64_t alpha = 0, rgb[3]{};
     auto add = [&](int sx, int sy, uint64_t weight) {
         if (!weight) return;
-        const auto *p = image.pixel(sx, sy, rotation);
+        const auto *p = image.pixel(sx, sy);
         weight *= p[3];
         alpha += weight;
         for (int c = 0; c < 3; ++c) rgb[c] += weight * p[c];
@@ -109,7 +109,7 @@ void interpolate(unsigned char *out, const ImagePixels &image, int rotation, con
 
 int resample(const ImagePixels &source, PngSize size, bool nearest, ImagePixels &result,
              const std::atomic<uint64_t> &revision, uint64_t ticket) {
-    if (!source.rgba || !source.oriented_size(0).valid() || !size.valid()) return EINVAL;
+    if (!source.rgba || !source.oriented_size().valid() || !size.valid()) return EINVAL;
     if (revision.load() != ticket) return ECANCELED;
     // valid() bounds the entire destination to 64 MiB. No intermediate bitmap.
     const int w = size.width, h = size.height;
@@ -122,12 +122,12 @@ int resample(const ImagePixels &source, PngSize size, bool nearest, ImagePixels 
             int sy = (2LL * y + 1) * source.height / (2 * h);
             for (int x = 0; x < w; ++x) {
                 int sx = (2LL * x + 1) * source.width / (2 * w);
-                memcpy(row + 4 * x, source.pixel(sx, sy, 0), 4);
+                memcpy(row + 4 * x, source.pixel(sx, sy), 4);
             }
         } else {
             const Axis vertical(y, source.height, h);
             for (int x = 0; x < w; ++x)
-                interpolate(row + 4 * x, source, 0, Axis(x, source.width, w), vertical);
+                interpolate(row + 4 * x, source, Axis(x, source.width, w), vertical);
         }
     }
     result = {w, h, std::move(pixels)};
@@ -135,9 +135,9 @@ int resample(const ImagePixels &source, PngSize size, bool nearest, ImagePixels 
 }
 
 namespace {
-int write_png(Writer &writer, const ImagePixels &image, int rotation, PngSize size) {
-    const auto source = image.oriented_size(rotation);
-    if (!image.rgba || !source.valid() || !size.valid() || rotation < 0 || rotation > 270 || rotation % 90)
+int write_png(Writer &writer, const ImagePixels &image, Orientation transform, PngSize size) {
+    const auto source = image.oriented_size(transform);
+    if (!image.rgba || !source.valid() || !size.valid())
         return EINVAL;
     if (writer.cancelled.load()) return ECANCELED;
     const int w = size.width, h = size.height;
@@ -162,7 +162,7 @@ int write_png(Writer &writer, const ImagePixels &image, int rotation, PngSize si
     for (int y = 0; y < h; ++y) {
         if (writer.cancelled.load()) return ECANCELED;
         row[0] = 0; // no PNG filter
-        for (int x = 0; x < w; ++x) memcpy(row.get() + 1 + 4 * x, image.pixel(x, y, rotation), 4);
+        for (int x = 0; x < w; ++x) memcpy(row.get() + 1 + 4 * x, image.pixel(x, y, transform), 4);
         stream.next_in = row.get();
         stream.avail_in = 1 + 4 * w;
         const bool last = y == h - 1;
@@ -182,20 +182,20 @@ int write_png(Writer &writer, const ImagePixels &image, int rotation, PngSize si
 
 } // namespace
 
-int encode_png(int fd, const ImagePixels &image, int rotation, PngSize size, const std::atomic<bool> &cancelled,
+int encode_png(int fd, const ImagePixels &image, Orientation transform, PngSize size, const std::atomic<bool> &cancelled,
                file_version_t &staged) {
     Writer writer{fd, cancelled};
-    if (int error = write_png(writer, image, rotation, size)) return error;
+    if (int error = write_png(writer, image, transform, size)) return error;
     return writer.verify(staged);
 }
 
-int encode_png(std::string &bytes, size_t limit, const ImagePixels &image, int rotation,
+int encode_png(std::string &bytes, size_t limit, const ImagePixels &image, Orientation transform,
                const std::atomic<bool> &cancelled) try {
     std::string result;
     if (limit > result.max_size()) return EFBIG;
     result.reserve(limit);
     Writer writer{-1, cancelled, &result, limit};
-    if (int error = write_png(writer, image, rotation, image.oriented_size(rotation))) return error;
+    if (int error = write_png(writer, image, transform, image.oriented_size(transform))) return error;
     bytes.swap(result);
     return 0;
 } catch (const std::bad_alloc &) {
