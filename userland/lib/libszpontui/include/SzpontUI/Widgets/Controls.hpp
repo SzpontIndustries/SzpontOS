@@ -97,6 +97,8 @@ private:
 
 class FilePicker : public Window {
 public:
+    // Shared by open dialogs for the current account, in approval order.
+    static constexpr size_t recent_limit = 32;
     struct Filter {
         std::string label;
         std::vector<std::string> extensions; // Case insensitive, optional leading dot.
