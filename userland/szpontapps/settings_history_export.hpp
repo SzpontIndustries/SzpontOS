@@ -1,0 +1,79 @@
+#pragma once
+
+#include "settings_restore_points.hpp"
+
+namespace SettingsHistory {
+// Only the selection and version cross the file picker. Re-read that exact
+// point on Save rather than keeping an image or private paths in UI state.
+struct Export {
+    enum Part { Associations, StartupApps, ShellId, ViewerDefaults, Desktops, Display, Folders, Background, Count };
+    static constexpr const char *labels[] = {
+        "Export document associations", "Export startup apps", "Export shell preference",
+        "Export SzpontView defaults", "Export workspaces", "Export display mode", "Export user folders", "Wallpaper"
+    };
+    Entry point;
+    std::array<bool, Count> available{}, selected{};
+    std::vector<std::string> missing_types;
+    bool local_wallpaper{}, private_names{};
+
+    const char *omission(size_t part) const {
+        if (part == ShellId || (part == Desktops && private_names)) return "Skipped: local only";
+        if (part == Background && local_wallpaper) return "Skipped: image not stored";
+        return "Skipped: not in point";
+    }
+
+    const char *read(std::string *output = nullptr) {
+        using namespace SettingsTransfer;
+        FileSnapshot file;
+        Local local;
+        {
+            Store store;
+            if (!store.open_history()) return unavailable;
+            if (!store.read_point(point, file, local)) return SettingsHistory::invalid;
+        }
+        // Import substitutes the recipient's wallpaper and shell. Unpack the
+        // wire fields directly instead, preserving absence and embedded art.
+        Draft core;
+        std::string payload;
+        Mime::Registry::Choices apps;
+        std::optional<Screen::Mode> screen;
+        std::optional<Directories::Locations> dirs;
+        std::string_view image;
+        Startup::Choices startup;
+        Viewer::Section viewer;
+        Workspaces::Section workspaces;
+        if (!unpack(file.data, payload, apps, &screen, &dirs, &image, &startup, nullptr, &viewer, &workspaces))
+            return SettingsHistory::invalid;
+        if (auto error = core.decode(payload)) return error;
+        local_wallpaper = !local.wallpaper.empty();
+        if (local_wallpaper && core.look.wallpaper != "/-") return SettingsHistory::invalid;
+        private_names = false;
+        if (workspaces) for (const auto &name : workspaces->names)
+            if (name.find('/') != name.npos) private_names = true;
+        available = {!apps.empty(), !startup.empty(), !Shell::id(local.shell).empty(), bool(viewer),
+                     workspaces && !private_names, bool(screen), bool(dirs), !image.empty() || artwork(core.look.wallpaper)};
+        if (!output) {
+            selected = available;
+            missing_types.clear();
+            for (const auto &type : Mime::Registry::document_types())
+                if (!apps.empty() && !apps.count(type)) missing_types.push_back(type);
+            return nullptr;
+        }
+        for (size_t i = 0; i < Count; ++i)
+            if (selected[i] && !available[i]) return SettingsHistory::invalid;
+        if (!selected[Associations]) apps.clear();
+        if (!selected[StartupApps]) startup.clear();
+        if (!selected[ViewerDefaults]) viewer.reset();
+        if (!selected[Desktops]) workspaces.reset();
+        if (!selected[Display]) screen.reset();
+        if (!selected[Folders]) dirs.reset();
+        if (!selected[Background]) {
+            core.look.wallpaper = "/-";
+            image = {};
+        }
+        if (selected[ShellId]) core.term.shell = local.shell;
+        *output = SettingsTransfer::encode(core, apps, screen, dirs, image, startup, selected[ShellId], viewer, workspaces);
+        return output->empty() ? SettingsHistory::invalid : nullptr;
+    }
+};
+} // namespace SettingsHistory

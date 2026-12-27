@@ -1,9 +1,9 @@
 #pragma once
 
-#include "settings_transfer.hpp"
+#include "settings_restore_points.hpp"
 
 namespace SettingsBackup {
-enum class State { Empty, Pending, Unsynced, Conflict, Unavailable, Invalid, Complete, Discarded, Failed };
+enum class State { Empty, Pending, Unsynced, Conflict, PointChanged, Unavailable, Invalid, Complete, Discarded, Failed };
 
 // One outstanding export per account. The picker and the recovery buttons
 // never hold this lock across user interaction; buttons carry the log version.
@@ -12,6 +12,8 @@ class Journal {
     int lock = -1, dir = -1;
     std::string root, log, parent, sibling;
     file_version_t owner{}, directory{}, expected{}, staged{};
+    file_version_t source{};
+    size_t slot{};
     bool ready = false, valid_record = false;
 
     bool valid_payload() const {
@@ -35,12 +37,16 @@ class Journal {
     }
 
     std::string encode() const {
-        std::string data = "SZBAK001";
+        std::string data = source.filesystem ? "SZBAK002" : "SZBAK001";
         auto put = [&](uint64_t n) { data.append(reinterpret_cast<const char *>(&n), sizeof(n)); };
         put(geteuid());
         put(ready);
         for (auto v : {directory, expected, staged}) {
             put(v.filesystem); put(v.inode); put(v.generation); put(v.changes);
+        }
+        if (source.filesystem) {
+            put(slot);
+            put(source.filesystem); put(source.inode); put(source.generation); put(source.changes);
         }
         data += path + '\n' + bytes;
         put(settings_hash(data.data(), data.size()));
@@ -48,7 +54,8 @@ class Journal {
     }
 
     bool decode(const std::string &data) {
-        constexpr size_t header = 8 + 14 * sizeof(uint64_t);
+        bool point = !data.compare(0, 8, "SZBAK002");
+        size_t header = 8 + (point ? 19 : 14) * sizeof(uint64_t);
         auto end = data.find('\n', header);
         if (end == std::string::npos || end + 9 >= data.size()) return false;
         size_t offset = 16;
@@ -60,6 +67,11 @@ class Journal {
         };
         ready = get();
         for (auto v : {&directory, &expected, &staged}) *v = {get(), get(), get(), get()};
+        if (point) {
+            slot = get();
+            source = {get(), get(), get(), get()};
+            if (!source.filesystem || slot >= SettingsHistory::capacity) return false;
+        }
         path = data.substr(header, end - header);
         bytes = data.substr(end + 1, data.size() - end - 9);
         return paths() && valid_payload() && (!ready || staged.filesystem) &&
@@ -113,10 +125,11 @@ class Journal {
         return state;
     }
 
-    bool move_stage(bool publish) const {
+    bool move_stage(bool publish, const SettingsHistory::Store *history = nullptr) const {
         auto epoch = szpont_tree_epoch();
         file_version_t now{};
         return attached() && !fversion(dir, &now) && session_same_object(&directory, &now) &&
+               (!publish || !source.filesystem || (history && history->current(slot, source))) &&
                !szpont_publish_sibling(sibling.c_str(), publish ? path.c_str() : nullptr, &staged,
                                        publish && expected.filesystem ? &expected : nullptr, &now, epoch);
     }
@@ -178,10 +191,22 @@ public:
             path.clear();
             return State::Invalid;
         }
-        return inspect();
+        auto state = inspect();
+        if (state == State::Pending && source.filesystem) {
+            SettingsHistory::Store history;
+            if (!history.open_history()) return State::Unavailable;
+            if (!history.current(slot, source)) return State::PointChanged;
+        }
+        return state;
     }
 
-    State begin(const std::string &name, const std::string &data, file_version_t base, file_version_t folder) {
+    State begin(const std::string &name, const std::string &data, file_version_t base, file_version_t folder,
+                const SettingsHistory::Entry *point = nullptr) {
+        if (point) {
+            if (!point->version.filesystem || point->slot >= SettingsHistory::capacity) return State::PointChanged;
+            source = point->version;
+            slot = point->slot;
+        }
         path = name;
         bytes = data;
         expected = base;
@@ -216,7 +241,12 @@ public:
             state = inspect();
         }
         if (state == State::Pending) {
-            move_stage(true);
+            // Pin the history directory through publication, including retries.
+            // Already published files only need sync, even after point rotation.
+            SettingsHistory::Store history;
+            if (source.filesystem && !history.open_history()) return State::Unavailable;
+            if (!move_stage(true, &history) && source.filesystem && !history.current(slot, source))
+                return State::PointChanged;
             state = inspect();
         }
         if (state != State::Unsynced || fsync(dir)) return state;

@@ -12,7 +12,7 @@
 #include "szpontsettings_locale.hpp"
 #include "settings_catalog.hpp"
 #include "settings_backup_journal.hpp"
-#include "settings_restore_points.hpp"
+#include "settings_history_export.hpp"
 #include "settings_draft_recovery.hpp"
 #include "settings_regional_recovery.hpp"
 #include "settings_pins_transfer.hpp"
@@ -1921,6 +1921,7 @@ private:
         replace_pin_->set_text(polish_ui ? "Zastąp" : "Replace");
         skip_pin_->set_text(polish_ui ? "Pomiń" : "Skip");
         if (backup_state_) backup_state_->set_text(tr(backup_message_));
+        if (point_export_) show_point_parts(point_parts_->selected());
         update_actions(active_tab_);
         accent_seg_->set_options({"Auto", tr("Turq"), tr("Emerald"), tr("Cyan"), tr("Teal")});
         wall_preset_seg_->set_options({tr("Theme Auto"), tr("Szpont Dark"), tr("Szpont Light"), tr("Classic")});
@@ -3299,6 +3300,11 @@ private:
     std::shared_ptr<Switch> include_emulator_{std::make_shared<Switch>("", false)};
     std::shared_ptr<ListBox> history_list_{std::make_shared<ListBox>()};
     std::vector<SettingsHistory::Entry> history_entries_;
+    using PointExport = SettingsHistory::Export;
+    std::optional<PointExport> point_export_;
+    std::shared_ptr<ListBox> point_parts_{std::make_shared<ListBox>()};
+    std::shared_ptr<Switch> point_include_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<Button> save_point_;
     std::map<size_t, ImportField> imported_fields_;
     std::map<std::string, ImportField> imported_apps_;
     static constexpr auto folder_error = "Folder unavailable or replaced. Choose a writable folder again.";
@@ -3410,7 +3416,47 @@ public:
     }
 
 private:
+    void select_point_part(int i) {
+        bool valid = point_export_ && i >= 0 && i < PointExport::Count && point_export_->available[i];
+        point_include_->set_enabled(valid);
+        point_include_->set_checked(valid && point_export_->selected[i], false);
+    }
+
+    void show_point_parts(int selected) {
+        std::vector<ListEntry> rows;
+        if (point_export_) {
+            const auto &plan = *point_export_;
+            for (size_t i = 0; i < PointExport::Count; ++i) {
+                auto status = !plan.available[i] ? plan.omission(i) : plan.selected[i] ? "Included" : "Excluded";
+                rows.push_back({tr(PointExport::labels[i]), tr(status), {}});
+            }
+            rows.push_back({tr("Default terminal"), tr("Skipped: local only"), {}});
+            for (const auto &type : plan.missing_types) rows.push_back({type, tr("Skipped: not in point"), {}});
+            save_point_->set_text(tr("Save backup") + " #" + std::to_string(plan.point.sequence));
+        } else {
+            rows.push_back({tr("Choose Export point to review available sections."), {}, {}});
+            save_point_->set_text(tr("Save backup"));
+        }
+        point_parts_->set_entries(std::move(rows));
+        point_parts_->set_selected(selected, false);
+        select_point_part(selected);
+        save_point_->set_enabled(point_export_ && export_backup_->is_enabled());
+    }
+
+    void prepare_point_export() {
+        int i = history_list_->selected();
+        if (saving_ || i < 0 || size_t(i) >= history_entries_.size()) return;
+        PointExport plan;
+        plan.point = history_entries_[i];
+        if (auto error = plan.read()) return set_status(tr(error), true);
+        point_export_ = std::move(plan);
+        show_point_parts(0);
+        set_status(tr("From restore point") + " " + point_export_->point.label());
+    }
+
     void refresh_history() {
+        point_export_.reset();
+        show_point_parts(-1);
         SettingsHistory::Store store;
         bool ok = store.open_history();
         history_entries_.clear();
@@ -3562,6 +3608,7 @@ private:
         case BackupState::Pending: return "Backup not published. Finish or discard the export.";
         case BackupState::Unsynced: return "Backup published. Finish to confirm synchronization.";
         case BackupState::Conflict: return "File or folder changed. Export blocked to prevent overwrite.";
+        case BackupState::PointChanged: return "Restore point changed or deleted. Export blocked.";
         case BackupState::Unavailable: return "Cannot check export. Refresh to retry.";
         case BackupState::Invalid: return "Invalid export record. Recovery blocked.";
         case BackupState::Complete: return "Backup exported.";
@@ -3578,31 +3625,46 @@ private:
         backup_state_->set_text(tr(backup_message_));
         backup_path_->set_text(backup_log_.filesystem ? journal.path : "");
         export_backup_->set_enabled(state == BackupState::Empty);
+        save_point_->set_enabled(point_export_ && state == BackupState::Empty);
         finish_backup_->set_enabled(state == BackupState::Pending || state == BackupState::Unsynced);
         discard_backup_->set_enabled(backup_log_.filesystem != 0);
     }
 
-    void resolve_backup(bool discard, const FilePicker::SaveTarget *target = nullptr) {
+    void resolve_backup(bool discard, const FilePicker::SaveTarget *target = nullptr, PointExport *point = nullptr) {
         const char *validation_error = nullptr;
         auto result = [&] {
             SettingsBackup::Journal journal;
             auto state = journal.load(target != nullptr);
+            auto publish = [&](const std::string &bytes) {
+                SettingsPresets::Draft check;
+                validation_error = decode_preset(bytes, check, true);
+                if (validation_error) return BackupState::Invalid;
+                if (!target) return journal.finish();
+                return journal.begin(target->path, bytes, target->version.value_or(file_version_t{}), target->parent,
+                                     point ? &point->point : nullptr);
+            };
             if (target) {
                 if (state != BackupState::Empty) return state;
+                if (point) {
+                    std::string bytes;
+                    validation_error = point->read(&bytes);
+                    return validation_error ? BackupState::Invalid : publish(bytes);
+                }
             } else {
                 if (!backup_log_.filesystem || !session_same_version(&backup_log_, &journal.version))
                     return BackupState::Unavailable;
                 if (discard) return journal.discard();
                 if (state != BackupState::Pending && state != BackupState::Unsynced) return state;
+                return publish(journal.bytes);
             }
-            // Replay only the approved portable payload, never today's panel values.
+            // Only a new export of saved settings may capture live resources.
             XdgRegistry::Choices choices;
-            if (target && export_mime_->is_checked() && !SettingsTransfer::Mime::capture(choices)) {
+            if (export_mime_->is_checked() && !SettingsTransfer::Mime::capture(choices)) {
                 validation_error = "Cannot read saved associations. Check Default apps or exclude them from export.";
                 return BackupState::Failed;
             }
             std::optional<SettingsTransfer::Screen::Mode> screen;
-            if (target && export_screen_->is_checked()) {
+            if (export_screen_->is_checked()) {
                 SzpontDesktop::DisplayProfile profile;
                 auto modes = X11Backend::instance().display_modes();
                 if (profile.capture() == DisplayReply::Kept) {
@@ -3620,7 +3682,7 @@ private:
                 }
             }
             std::optional<FoldersTransfer::Locations> dirs;
-            if (target && export_dirs_->is_checked()) {
+            if (export_dirs_->is_checked()) {
                 auto &base = config_base_[DirsFile];
                 FileSnapshot selector;
                 if (dirs_loading_ || !base.readable || !selector.capture(selector_path_, 220) ||
@@ -3635,7 +3697,7 @@ private:
                 }
             }
             std::string image;
-            if (target && export_wallpaper_->is_checked() && !SettingsTransfer::artwork(displayed_app_.wallpaper)) {
+            if (export_wallpaper_->is_checked() && !SettingsTransfer::artwork(displayed_app_.wallpaper)) {
                 WallpaperSource source;
                 source.path = displayed_app_.wallpaper;
                 if (!source.inspect() || !source.matches(&image)) {
@@ -3644,7 +3706,7 @@ private:
                 }
             }
             SettingsTransfer::Startup::Choices startup;
-            if (target && export_startup_->is_checked()) {
+            if (export_startup_->is_checked()) {
                 SettingsJournal lock;
                 if (!lock.begin(false, ProfileIO::profile_directory(), XdgRegistry::defaults_path()) ||
                     !SettingsTransfer::Startup::capture(startup)) {
@@ -3653,40 +3715,38 @@ private:
                 }
             }
             ViewerTransfer::Section viewer;
-            if (target && export_viewer_->is_checked() && !SettingsBackup::Journal::capture_viewer(viewer)) {
+            if (export_viewer_->is_checked() && !SettingsBackup::Journal::capture_viewer(viewer)) {
                 validation_error = viewer_error;
                 return BackupState::Failed;
             }
             Desks::Section workspaces;
-            if (target && export_workspaces_->is_checked() && !SettingsBackup::Journal::capture_workspaces(workspaces)) {
+            if (export_workspaces_->is_checked() && !SettingsBackup::Journal::capture_workspaces(workspaces)) {
                 validation_error = workspace_error;
                 return BackupState::Failed;
             }
-            std::string bytes;
-            if (target) bytes = SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_},
-                                                         choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces);
+            auto bytes = SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_},
+                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces);
             std::string().swap(image);
-            SettingsPresets::Draft check;
-            validation_error = decode_preset(target ? bytes : journal.bytes, check, true);
-            if (validation_error) return BackupState::Invalid;
-            if (!target) return journal.finish();
-            return journal.begin(target->path, bytes, target->version.value_or(file_version_t{}), target->parent);
+            return publish(bytes);
         }();
         refresh_backup();
         if (validation_error) return set_status(tr(validation_error), true);
         set_status(tr(backup_message(result)), result != BackupState::Complete && result != BackupState::Discarded);
     }
 
-    void pick_backup(bool save) {
+    void pick_backup(bool save, std::optional<PointExport> point = {}) {
         const char *home = getenv("HOME");
         std::string initial = home && *home == '/' ? home : "/";
-        if (save) initial += initial == "/" ? "settings.szsettings" : "/settings.szsettings";
+        if (save) {
+            if (initial != "/") initial += '/';
+            initial += point ? "settings-" + std::to_string(point->point.sequence) + ".szsettings" : "settings.szsettings";
+        }
         picker_ = std::make_shared<FilePicker>(tr(save ? "Export backup" : "Import backup"), save, initial, &window_,
             std::vector<FilePicker::Filter>{{tr("Settings backup"), {"szsettings"}}});
         if (save) {
             picker_->set_save_extension(".szsettings");
-            picker_->on_save().connect([this](const FilePicker::SaveTarget &target) {
-                resolve_backup(false, &target);
+            picker_->on_save().connect([this, point = std::move(point)](const FilePicker::SaveTarget &target) mutable {
+                resolve_backup(false, &target, point ? &*point : nullptr);
             });
         } else {
             picker_->on_path.connect([this](const std::string &path) { open_backup(path); });
@@ -4397,7 +4457,27 @@ private:
         preview->on_click.connect([this] { history_action(false); });
         remove->on_click.connect([this] { history_action(true); });
         reload->on_click.connect([this] { refresh_history(); });
-        history->add_full_widget(dir_actions({preview, remove, reload}), 38);
+        auto export_point = button("Export point");
+        export_point->on_click.connect([this] { prepare_point_export(); });
+        history_list_->on_selected.connect([this](int) {
+            point_export_.reset();
+            show_point_parts(-1);
+        });
+        history->add_full_widget(dir_actions({preview, export_point, remove, reload}), 38);
+        history->add_full_widget(point_parts_, 156);
+        point_parts_->on_selected.connect([this](int i) { select_point_part(i); });
+        point_include_->on_toggled.connect([this](bool checked) {
+            int i = point_parts_->selected();
+            if (!point_export_ || i < 0 || i >= PointExport::Count || !point_export_->available[i]) return;
+            point_export_->selected[i] = checked;
+            show_point_parts(i);
+        });
+        history->add_row("Include selected section", "Always included: region, input, appearance, desktop and terminal", point_include_);
+        save_point_ = button("Save backup");
+        save_point_->set_enabled(false);
+        point_include_->set_enabled(false);
+        save_point_->on_click.connect([this] { if (point_export_) pick_backup(true, point_export_); });
+        history->add_full_widget(save_point_, 38);
         page->add_card(history);
         auto backup = std::make_shared<SectionCard>("Settings backup", "Export saved settings without custom wallpaper paths or shell commands.");
         backup->add_row("Export document associations", "Desktop IDs and inheritance only", export_mime_);

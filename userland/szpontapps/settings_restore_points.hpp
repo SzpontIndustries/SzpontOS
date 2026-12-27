@@ -29,6 +29,7 @@ struct Entry {
     file_version_t version{};
     uint64_t sequence{};
     time_t when{};
+    size_t slot{};
 
     std::string label() const {
         if (!sequence) return {};
@@ -99,6 +100,7 @@ public:
         if (fd_ < 0 || flock(fd_, LOCK_EX | LOCK_NB) || fversion(fd_, &directory_) || !attached()) return false;
         for (size_t i = 0; i < capacity; ++i) {
             Entry item{root_ + "/point-" + std::to_string(i)};
+            item.slot = i;
             int file = open(item.path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
             if (file < 0) {
                 if (errno != ENOENT) return false;
@@ -126,6 +128,14 @@ public:
     }
 
     bool erase(const Entry &entry) { return contains(entry) && move(entry, nullptr); }
+
+    // A journal identifies a fixed slot, never a caller-supplied pathname.
+    bool current(size_t slot, const file_version_t &version) const {
+        for (const auto &entry : entries)
+            if (entry.slot == slot && entry.sequence && session_same_version(&entry.version, &version))
+                return attached() && settings_matches(entry.path.c_str(), &version);
+        return false;
+    }
 
     bool read_point(const Entry &entry, FileSnapshot &file, Local &local) const {
         if (!contains(entry) || !attached() || !file.capture(entry.path, limit) || !owned(file.original) ||
