@@ -325,6 +325,22 @@ void TextArea::apply(Edit &edit, Direction direction, std::string_view input,
         } else if (edit.line_indent) {
             scope_start_ = indent_offset(start, from, before, contents, true);
             scope_end_ = indent_offset(end, from, before, contents, false);
+        } else if (edit.swap_split) {
+            // Follow a scope contained in either block, including a selected
+            // trailing break. A scope spanning both stays a contiguous range.
+            const size_t split = reverse ? before.size() + 1 - edit.swap_split : edit.swap_split;
+            const size_t middle = from + split;
+            if (start >= middle && end <= to + 1) {
+                scope_start_ -= split;
+                scope_end_ -= split;
+            } else if (start >= from && start < middle && end <= middle) {
+                const size_t shift = to + 1 - middle;
+                scope_start_ += shift;
+                scope_end_ = std::min(text_.size(), end + shift);
+            } else {
+                if (start > from && start < to) scope_start_ = from;
+                if (end > from && end < to) scope_end_ = to;
+            }
         } else {
             if (from < start)
                 scope_start_ = to <= start ? start - (to - from) + contents.size() : from;
@@ -905,6 +921,65 @@ void TextArea::on_mouse_wheel(MouseEvent &event) {
     else update();
 }
 
+void TextArea::edit_lines(LineAction action) {
+    const size_t low = std::min(anchor_, cursor_), high = std::max(anchor_, cursor_);
+    const size_t first = row_at(lines_, low);
+    const size_t last = row_at(lines_, low == high ? high : high - 1);
+    const size_t start = lines_[first], end = line_end(last);
+    const bool terminated = last + 1 < lines_.size();
+    const Selection original{anchor_, cursor_, upstream_};
+    auto translated = [&](size_t destination, size_t size) {
+        auto offset = [&](size_t pos) { return std::min(size, destination + (pos - start)); };
+        return Selection{offset(anchor_), offset(cursor_), upstream_};
+    };
+
+    if (action == LineAction::Delete) {
+        // At EOF take the preceding separator instead of leaving a blank line.
+        const size_t from = !terminated && start ? start - 1 : start;
+        const size_t to = end + terminated;
+        if (from == to) return;
+        size_t caret = 0;
+        if (terminated) {
+            caret = start + (at_column(to, line_end(last + 1), column()) - to);
+        } else if (first) {
+            caret = at_column(lines_[first - 1], from, column());
+        }
+        record({from, text_.substr(from, to - from), {}, original, {caret, caret, false}, false});
+        return;
+    }
+
+    if (action == LineAction::Duplicate) {
+        const size_t length = end - start + 1;
+        if (length > max_bytes - text_.size()) return;
+        const size_t at = end + terminated;
+        std::string copy = terminated ? text_.substr(start, length) : "\n" + text_.substr(start);
+        record({at, {}, copy, original, translated(end + 1, text_.size() + length), false}, copy);
+        return;
+    }
+
+    const bool up = action == LineAction::MoveUp;
+    if (up ? first == 0 : !terminated) return;
+    const size_t top = up ? first - 1 : first, bottom = up ? last : last + 1;
+    const size_t from = lines_[top], middle = up ? start : end + 1, to = line_end(bottom);
+    std::string swapped;
+    swapped.reserve(to - from);
+    swapped.append(text_, middle, to - middle);
+    swapped += '\n';
+    swapped.append(text_, from, middle - from - 1);
+    const size_t destination = up ? from : from + (to - middle) + 1;
+    Edit edit{from, text_.substr(from, to - from), std::move(swapped), original,
+              translated(destination, text_.size()), false};
+    edit.swap_split = middle - from;
+
+    // Report the replaced line bodies as disjoint ranges. The gaps are
+    // unchanged separators, so clients retain their individual CR/LF tags.
+    std::vector<Match> bodies;
+    bodies.reserve(bottom - top + 1);
+    for (size_t row = top; row <= bottom; ++row)
+        bodies.push_back({static_cast<uint32_t>(lines_[row]), static_cast<uint32_t>(line_end(row))});
+    record(std::move(edit), {}, bodies.data(), bodies.size());
+}
+
 void TextArea::indent(bool remove) {
     const bool spaces = indent_mode_ == IndentMode::Spaces;
     if (!remove && anchor_ == cursor_) {
@@ -959,7 +1034,14 @@ void TextArea::on_key_down(KeyEvent &event) {
     if (!is_enabled()) return;
     const auto key = event.keysym();
     const bool ctrl = event.modifiers().ctrl, shift = event.modifiers().shift;
-    if (key == XK_Tab || key == XK_ISO_Left_Tab || key == XK_KP_Tab) {
+    const bool alt = event.modifiers().alt, meta = event.modifiers().meta;
+    if (alt && !meta && !ctrl && !shift && (key == XK_Up || key == XK_Down)) {
+        edit_lines(key == XK_Up ? LineAction::MoveUp : LineAction::MoveDown);
+    } else if (ctrl && !alt && !meta && !shift && (key == XK_d || key == XK_D)) {
+        edit_lines(LineAction::Duplicate);
+    } else if (ctrl && !alt && !meta && shift && (key == XK_k || key == XK_K)) {
+        edit_lines(LineAction::Delete);
+    } else if (key == XK_Tab || key == XK_ISO_Left_Tab || key == XK_KP_Tab) {
         if (event.modifiers().alt || event.modifiers().meta) return;
         const bool reverse = shift || key == XK_ISO_Left_Tab;
         if (ctrl || indent_mode_ == IndentMode::Disabled) {

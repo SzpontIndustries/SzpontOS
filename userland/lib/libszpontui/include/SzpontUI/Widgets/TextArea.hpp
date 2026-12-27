@@ -35,6 +35,9 @@ public:
     size_t replace_matches(std::string_view replacement, bool all);
     void undo();
     void redo();
+    // Alt+Up/Down, Ctrl+D and Ctrl+Shift+K operate on logical lines.
+    enum class LineAction { MoveUp, MoveDown, Duplicate, Delete };
+    void edit_lines(LineAction action);
     bool copy();
     void cut();
     void paste();
@@ -106,6 +109,7 @@ private:
         bool metadata_only{false};
         uint64_t scope_revision{0};
         size_t scope_start{0}, scope_end{0};
+        size_t swap_split{0}; // Relative start of the second block before a move.
     };
     void record(Edit edit, std::string_view input = {}, const Match *matches = nullptr, size_t count = 0);
     void apply(Edit &edit, Direction direction, std::string_view input = {},
