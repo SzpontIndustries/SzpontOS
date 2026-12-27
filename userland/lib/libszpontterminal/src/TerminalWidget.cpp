@@ -262,12 +262,14 @@ void TerminalWidget::request_close(TerminalSession::Activity reviewed) {
     auto session = state_.session;
     if (reviewed.leader <= 1 || session->closing() || reviewed.leader != session->child_pid()) return;
     close_requested_ = true;
+    stop_drag();
     session->begin_close(std::move(reviewed));
     cancel_paste();
     if (auto *app = Application::instance()) app->watch_writable(session->master_fd(), false);
 }
 
 void TerminalWidget::stop_events() {
+    stop_drag();
     state_.requesting_paste = false;
     state_.review.reset();
     auto &session = *state_.session;
@@ -543,11 +545,12 @@ bool TerminalWidget::commit_start(int code, const std::vector<std::string> &exec
     auto *app = Application::instance();
     start_error_.clear();
     cancel_paste();
+    stop_drag();
     state_ = ViewState(session);
     command_ = exec_args;
     custom_title_ = custom_title;
     close_requested_ = false;
-    selecting_ = dragging_scrollbar_ = menu_open_ = false;
+    dragging_scrollbar_ = menu_open_ = false;
     click_streak_ = 0;
     toast_text_.clear();
     cursor_blink_on_ = true;
@@ -565,6 +568,7 @@ bool TerminalWidget::commit_start(int code, const std::vector<std::string> &exec
             show_toast("Paste cancelled: terminal mode changed");
         }
         auto &frame = session->frame_;
+        if (frame || (drag_timer_ && !session->selection().origin)) stop_drag();
         bool alternate = frame ? frame->alternate : session->alt_screen();
         if (!session->mouse_tracking() || state_.alternate != alternate) {
             state_.mouse_buttons = 0;
@@ -573,7 +577,8 @@ bool TerminalWidget::commit_start(int code, const std::vector<std::string> &exec
         if (state_.alternate != alternate) {
             state_.alternate = alternate;
             reset_blink();
-            selecting_ = dragging_scrollbar_ = false;
+            stop_drag();
+            dragging_scrollbar_ = false;
             session->screen_.search_anchor = {-1, 0};
             state_.active_match = -1;
             state_.select_latest = true;
@@ -988,7 +993,8 @@ bool TerminalWidget::prepare_paste(std::string text, uint64_t epoch, pid_t group
         return !session->write_failed_;
     }
     if (search_open_) toggle_search();
-    menu_open_ = selecting_ = dragging_scrollbar_ = false;
+    stop_drag();
+    menu_open_ = dragging_scrollbar_ = false;
     auto &review = state_.review.emplace();
     review.epoch = epoch;
     review.foreground = group;
@@ -1430,6 +1436,39 @@ void TerminalWidget::report_mouse(MouseEvent &event, int code, bool release) {
     event.accept();
 }
 
+void TerminalWidget::stop_drag() {
+    state_.session->selection().origin.reset();
+    if (drag_timer_ && Application::instance()) Application::instance()->cancel_timer(drag_timer_);
+    drag_timer_ = 0;
+}
+
+void TerminalWidget::extend_drag() {
+    auto &sess = *state_.session;
+    auto &sel = sess.selection();
+    if (!sel.origin || sess.frame_ || !window() || !is_visible()) return stop_drag();
+    auto target = sess.unit_at(hit_cell(drag_pos_), click_streak_);
+    sel.extend(*sel.origin, target);
+    sel.active = click_streak_ != 1 || target != *sel.origin;
+    update();
+
+    bool outside = drag_pos_.y < grid_rect_.y || drag_pos_.y >= grid_rect_.bottom();
+    auto *app = Application::instance();
+    if (!outside || sess.alt_screen()) {
+        if (drag_timer_ && app) app->cancel_timer(drag_timer_);
+        drag_timer_ = 0;
+    } else if (!drag_timer_ && app) {
+        drag_timer_ = app->set_interval(50, [weak = weak_from_this()] {
+            auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
+            if (!self || !self->drag_timer_) return;
+            auto session = self->state_.session;
+            if (!session->selection().origin || session->frame_ || !self->window() || !self->is_visible())
+                return self->stop_drag();
+            session->scroll_by(self->drag_pos_.y < self->grid_rect_.y ? 1 : -1);
+            self->extend_drag();
+        });
+    }
+}
+
 void TerminalWidget::on_mouse_down(MouseEvent &event) {
     if (mode_ == Mode::Preview || !window()) return;
     if (state_.review) {
@@ -1441,6 +1480,7 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
     }
     set_focus();
     reset_blink();
+    stop_drag();
 
     // Context menu click handling
     if (menu_open_) {
@@ -1505,6 +1545,7 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
     }
 
     // Selection (single / double / triple click)
+    if (!grid_rect_.contains(event.pos()) || closing()) return;
     auto now = std::chrono::steady_clock::now();
     auto dt = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_click_time_).count();
     if (dt < 380 && std::abs(event.x() - last_click_pos_.x) < 6 &&
@@ -1516,19 +1557,10 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
     last_click_time_ = now;
     last_click_pos_ = event.pos();
 
-    TermCoord coord = hit_cell(event.pos());
-    if (click_streak_ == 2) {
-        auto bounds = sess.word_bounds_at(coord.line, coord.col);
-        sess.selection() = {bounds.first, bounds.second, true};
-        selecting_ = false;
-    } else if (click_streak_ == 3) {
-        sess.selection() = {{coord.line, 0}, {coord.line, sess.cols() - 1}, true};
-        selecting_ = false;
-    } else {
-        sess.selection() = {coord, coord, false};
-        selecting_ = true;
-    }
-    if (!selecting_) publish_selection(X11Backend::Channel::Primary);
+    drag_pos_ = event.pos();
+    auto bounds = sess.unit_at(hit_cell(drag_pos_), click_streak_);
+    sess.selection() = {bounds.first, bounds.second, click_streak_ != 1, bounds};
+    event.accept();
     update();
 }
 
@@ -1546,7 +1578,7 @@ void TerminalWidget::on_mouse_move(MouseEvent &event) {
     }
     auto &sess = *state_.session;
 
-    if (sess.frame_ && (dragging_scrollbar_ || selecting_)) return;
+    if (sess.frame_ && (dragging_scrollbar_ || sess.selection().origin)) return;
     if (dragging_scrollbar_) {
         int track_h = std::max(1, scrollbar_rect_.height - ui_px(8));
         int dy = event.y() - sb_drag_y_;
@@ -1556,13 +1588,10 @@ void TerminalWidget::on_mouse_move(MouseEvent &event) {
         return;
     }
 
-    if (selecting_) {
-        if (event.y() < grid_rect_.y) sess.scroll_by(1);
-        else if (event.y() > grid_rect_.bottom()) sess.scroll_by(-1);
-        auto &sel = sess.selection();
-        sel.end = hit_cell(event.pos());
-        sel.active = sel.anchor != sel.end;
-        update();
+    if (sess.selection().origin) {
+        drag_pos_ = event.pos();
+        extend_drag();
+        event.accept();
         return;
     }
     if (event.modifiers().shift || (!state_.mouse_buttons && !grid_rect_.contains(event.pos()))) return;
@@ -1584,9 +1613,15 @@ void TerminalWidget::on_mouse_up(MouseEvent &event) {
     }
     if (event.button() != MouseButton::Left) return;
     dragging_scrollbar_ = false;
-    if (selecting_) {
-        selecting_ = false;
+    if (state_.session->selection().origin) {
+        // Output may have scrolled under a stationary pointer since the last hit.
+        if (drag_pos_.x != event.x() || drag_pos_.y != event.y()) {
+            drag_pos_ = event.pos();
+            extend_drag();
+        }
+        stop_drag();
         publish_selection(X11Backend::Channel::Primary);
+        event.accept();
     }
 }
 
@@ -1598,8 +1633,38 @@ void TerminalWidget::on_mouse_wheel(MouseEvent &event) {
         report_mouse(event, event.wheel() < 0 ? 64 : 65);
     } else {
         sess.scroll_by(event.wheel() < 0 ? 3 : -3);
+        if (sess.selection().origin) extend_drag();
     }
     event.accept();
+}
+
+bool TerminalWidget::extend_keyboard(uint32_t sym) {
+    auto &sess = *state_.session;
+    auto &sel = sess.selection();
+    if (sess.frame_ || sess.alt_screen() || sel.origin || (!sel.active && !sess.scroll_offset())) return false;
+    int first = sess.visible_first_line();
+    auto p = sess.graphic_at(sel.active ? sel.end : TermCoord{first + sess.cursor_y(), sess.cursor_x()});
+    auto base = sess.unit_at(sel.active ? sel.anchor : p, 1);
+    switch (sym) {
+    case XK_Left:  p = sess.step_graphic(p, -1, true); break;
+    case XK_Right: p = sess.step_graphic(p, 1, true); break;
+    case XK_Up:    --p.line; break;
+    case XK_Down:  ++p.line; break;
+    case XK_Page_Up: case XK_Page_Down: case XK_Home: case XK_End:
+        if (!sel.active) return false; // Preserve Shift+Page/Home/End history navigation.
+        if (sym == XK_Home) p = sess.unit_at(p, 3).first;
+        else if (sym == XK_End) p = sess.unit_at(p, 3).second;
+        else p.line += sym == XK_Page_Up ? -sess.rows() : sess.rows();
+        break;
+    default: return false;
+    }
+    p = sess.graphic_at(p);
+    sel.extend(base, sess.unit_at(p, 1));
+    if (p.line < first) sess.scroll_by(first - p.line);
+    else if (p.line >= first + sess.rows()) sess.scroll_by(first + sess.rows() - 1 - p.line);
+    publish_selection(X11Backend::Channel::Primary);
+    update();
+    return true;
 }
 
 void TerminalWidget::on_key_down(KeyEvent &event) {
@@ -1675,6 +1740,7 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     }
 
     if (!application && !alt) {
+        if (shift && !ctrl && extend_keyboard(sym)) { event.accept(); return; }
         if (sym == XK_Insert && ctrl && !shift) { copy_selection(); event.accept(); return; }
         if (sym == XK_Insert && shift && !ctrl) { paste_clipboard(); event.accept(); return; }
         if (shift && !ctrl && sess.scrollback_count()) {
@@ -1689,6 +1755,7 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     int modifier = 1 + shift + 2 * alt + 4 * ctrl;
     auto seq = special_key(sym, modifier, sess);
     if (!seq.empty()) {
+        stop_drag();
         sess.selection() = {};
         sess.write_input(seq);
         event.accept();
@@ -1712,6 +1779,7 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     }
 
     if (!seq.empty()) {
+        stop_drag();
         sess.selection() = {};
         if (seq == "\003" || seq == "\r" || seq == "\004")
             cancel_paste();
@@ -1731,7 +1799,10 @@ void TerminalWidget::restore_input_focus() {
 void TerminalWidget::sync_input_focus() {
     auto *win = window();
     bool focused = is_visible() && is_focused() && win && win->is_focused();
-    if (!focused) cancel_paste();
+    if (!focused) {
+        stop_drag();
+        cancel_paste();
+    }
     state_.session->set_input_focus(focused);
     sync_blink();
     update();
@@ -1743,7 +1814,7 @@ void TerminalWidget::on_focus_in(Event &) {
 
 void TerminalWidget::on_focus_out(Event &) {
     sync_input_focus();
-    selecting_ = false;
+    stop_drag();
 }
 
 } // namespace SzpontTerminal

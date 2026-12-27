@@ -195,7 +195,11 @@ private:
     std::vector<std::function<void()>> menu_actions_;
 
     // Interaction state
-    bool selecting_{false};
+    void stop_drag();
+    void extend_drag();
+    bool extend_keyboard(uint32_t sym);
+    SzpontUI::TimerId drag_timer_{};
+    SzpontUI::Point drag_pos_{};
     bool dragging_scrollbar_{false};
     int sb_drag_y_{0};
     int sb_drag_offset_{0};

@@ -970,6 +970,7 @@ void TerminalSession::fit_screen(int cols, int rows) {
     int old_rows = static_cast<int>(s.grid.size());
     int old_cols = static_cast<int>(s.grid.front().cells.size());
     if (old_rows == rows && old_cols == cols) return;
+    s.selection.origin.reset();
     if (s.at_margin && cols != old_cols) s.cluster = ClusterState::Closed;
     s.bottom = s.bottom == old_rows - 1 ? rows - 1 : std::min(s.bottom, rows - 1);
     if (s.top >= s.bottom) {
@@ -996,11 +997,7 @@ void TerminalSession::fit_screen(int cols, int rows) {
         if (cols != old_cols) line.wrapped = false;
     }
     s.grid.back().wrapped = false;
-    auto &sel = s.selection;
-    for (auto *p : {&sel.anchor, &sel.end}) {
-        p->line -= shift;
-        if (p->line < 0 || p->line >= rows || p->col >= cols) sel = {};
-    }
+    s.selection = {};
     for (Cursor *c : {&s.cursor, &s.saved}) {
         if (c->wrap_pending && cols != old_cols) {
             if (cols > old_cols) ++c->x;
@@ -1142,6 +1139,7 @@ void TerminalSession::reflow(int cols, int rows) {
         s.offset = std::max(0, scrollback_count() - s.view_anchor.line);
     }
     s.selection.drop_front(dropped);
+    if (s.selection.anchor.col >= cols || s.selection.end.col >= cols) s.selection = {};
     drop_command_rows(dropped);
     if (s.search_anchor.line >= 0) s.search_anchor.line -= dropped;
 }
@@ -1173,11 +1171,29 @@ void TerminalSession::set_scrollback_limit(int limit) {
     }
 }
 
+void Selection::extend(std::pair<TermCoord, TermCoord> base, std::pair<TermCoord, TermCoord> target) {
+    bool backward = target.first < base.first;
+    anchor = backward ? base.second : base.first;
+    end = backward ? target.first : target.second;
+    active = true;
+}
+
+void Selection::invalidate(TermCoord first, TermCoord last) {
+    if ((active || origin) && !(last < std::min(anchor, end)) && !(std::max(anchor, end) < first))
+        *this = {};
+}
+
 void Selection::drop_front(int count) {
-    if (anchor.line < count && end.line < count) active = false;
-    for (auto *p : {&anchor, &end}) {
-        p->line -= count;
-        if (p->line < 0) *p = {};
+    if (!count || (!active && !origin)) return;
+    if (anchor.line < count || end.line < count) {
+        *this = {};
+        return;
+    }
+    anchor.line -= count;
+    end.line -= count;
+    if (origin) {
+        origin->first.line -= count;
+        origin->second.line -= count;
     }
 }
 
@@ -1251,6 +1267,8 @@ void TerminalSession::clear_line(int row, int start_col, int end_col, bool defau
     auto &cells = screen_.grid[row].cells;
     if (!cells[start_col].width) --start_col;
     if (end_col < cols_ && !cells[end_col].width) ++end_col;
+    int line = scrollback_count() + row;
+    screen_.selection.invalidate({line, start_col}, {line, end_col - 1});
     if (end_col == cols_) {
         screen_.grid[row].wrapped = false;
         if (!start_col) break_before(row);
@@ -1279,6 +1297,10 @@ void TerminalSession::shift_anchors(int top, int delta, bool columns) {
     const int history = scrollback_count();
     if (!columns) top += history;
     const int bottom = columns ? cols_ - 1 : history + screen_.bottom;
+    if (columns) {
+        int line = history + screen_.cursor.y;
+        screen_.selection.invalidate({line, top}, {line, bottom});
+    } else screen_.selection.invalidate({top, 0}, {bottom, cols_ - 1});
     auto shift = [&](TermCoord &anchor, int origin) {
         if (columns && anchor.line != origin + history + screen_.cursor.y) return true;
         int &position = columns ? anchor.col : anchor.line;
@@ -1398,6 +1420,7 @@ void TerminalSession::restore_cursor() {
 
 void TerminalSession::set_alt_screen(int mode, bool enable) {
     if (alt_screen_ == enable) return;
+    screen_.selection = {};
     ++history_epoch_;
     // Swapping the entire screen already saves the live cursor for 1049;
     // keep the shell's independent DECSC slot intact as well.
@@ -1758,17 +1781,10 @@ void TerminalSession::put_graphic(Cell graphic, bool widening) {
     bool pad = !c.wrap_pending && c.x + graphic.width > cols_;
     if (pad && !c.auto_wrap) return;
     if (c.wrap_pending || pad) {
-        auto &sel = screen_.selection;
-        TermCoord old{scrollback_count() + c.y, c.x};
-        bool move_anchor = widening && sel.active && sel.anchor == old;
-        bool move_end = widening && sel.active && sel.end == old;
         if (pad) clear_line(c.y, c.x, cols_, false);
         c.x = 0;
         bool advances = c.y == screen_.bottom || c.y < rows_ - 1;
         index_line();
-        TermCoord start{scrollback_count() + c.y, 0};
-        if (move_anchor) sel.anchor = start;
-        if (move_end) sel.end = start;
         if (advances && c.y > 0) {
             auto &prev = screen_.grid[c.y - 1];
             prev.wrapped = true;
@@ -1785,6 +1801,9 @@ void TerminalSession::put_graphic(Cell graphic, bool widening) {
     }
     auto &line = screen_.grid[c.y];
     auto &cells = line.cells;
+    int absolute = scrollback_count() + c.y;
+    screen_.selection.invalidate({absolute, c.x - int(!cells[c.x].width)},
+                                 {absolute, c.x + graphic.width - 1});
     Cell blank{' ', c.fg, c.bg};
     split_at(cells, c.x, blank);
     split_at(cells, c.x + graphic.width, blank);
@@ -2166,18 +2185,53 @@ std::optional<std::string> TerminalSession::extract_range(TermCoord a, TermCoord
     return out;
 }
 
+TermCoord TerminalSession::graphic_at(TermCoord p) const {
+    p.line = std::clamp(p.line, 0, total_lines() - 1);
+    const auto &row = line_at(p.line);
+    p.col = std::clamp(p.col, 0, cols_ - 1 - int(row.wrapped && row.padded));
+    if (p.col && !row.cells[p.col].width) --p.col;
+    return p;
+}
+
+TermCoord TerminalSession::step_graphic(TermCoord p, int direction, bool cross_break) const {
+    const auto &row = line_at(p.line);
+    if (direction < 0) {
+        if (p.col) return graphic_at({p.line, p.col - 1});
+        if (p.line && (cross_break || line_at(p.line - 1).wrapped))
+            return graphic_at({p.line - 1, cols_ - 1});
+    } else {
+        int next = p.col + row.cells[p.col].width;
+        if (next < cols_ - int(row.wrapped && row.padded)) return {p.line, next};
+        if (p.line + 1 < total_lines() && (cross_break || row.wrapped)) return {p.line + 1, 0};
+    }
+    return p;
+}
+
+std::pair<TermCoord, TermCoord> TerminalSession::unit_at(TermCoord p, int clicks) const {
+    p = graphic_at(p);
+    if (clicks == 2) return word_bounds_at(p.line, p.col);
+    if (clicks == 3) {
+        int first = p.line, last = p.line;
+        while (first && line_at(first - 1).wrapped) --first;
+        while (last + 1 < total_lines() && line_at(last).wrapped) ++last;
+        return {{first, 0}, {last, cols_ - 1}};
+    }
+    return {p, {p.line, p.col + line_at(p.line).cells[p.col].width - 1}};
+}
+
 std::pair<TermCoord, TermCoord> TerminalSession::word_bounds_at(int abs_line, int col) const {
-    const auto *row = row_at(abs_line);
-    if (!row || row->empty()) return {{abs_line, col}, {abs_line, col}};
-    col = std::clamp(col, 0, static_cast<int>(row->size()) - 1);
-    auto word = [&](int x) { return is_word_char((*row)[x - !(*row)[x].width].codepoint); };
-    bool target = word(col);
-    int left = col;
-    int right = col;
-    while (left > 0 && word(left - 1) == target) --left;
-    while (right + 1 < static_cast<int>(row->size()) &&
-           word(right + 1) == target) ++right;
-    return {{abs_line, left}, {abs_line, right}};
+    auto start = graphic_at({abs_line, col});
+    auto word = [&](TermCoord p) { return is_word_char(line_at(p.line).cells[p.col].codepoint); };
+    bool target = word(start);
+    auto edge = [&](int direction) {
+        auto p = start;
+        for (;;) {
+            auto next = step_graphic(p, direction, false);
+            if (next == p || word(next) != target) return p;
+            p = next;
+        }
+    };
+    return {edge(-1), unit_at(edge(1), 1).second};
 }
 
 std::pair<int, int> SearchMatch::columns(int line, int extent) const {

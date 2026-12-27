@@ -70,6 +70,10 @@ struct SearchMatch {
 struct Selection {
     TermCoord anchor, end;
     bool active{};
+    // Keep both edges of the initial unit when a drag reverses direction.
+    std::optional<std::pair<TermCoord, TermCoord>> origin{};
+    void extend(std::pair<TermCoord, TermCoord> base, std::pair<TermCoord, TermCoord> target);
+    void invalidate(TermCoord first, TermCoord last);
     void drop_front(int count);
 };
 
@@ -223,6 +227,9 @@ private:
         int extent() const;
     };
     const Row &line_at(int line) const;
+    TermCoord graphic_at(TermCoord p) const;
+    TermCoord step_graphic(TermCoord p, int direction, bool cross_break) const;
+    std::pair<TermCoord, TermCoord> unit_at(TermCoord p, int clicks) const;
     void break_before(int row);
     void trim_history(int limit);
     void push_scrollback(const Row &row);
