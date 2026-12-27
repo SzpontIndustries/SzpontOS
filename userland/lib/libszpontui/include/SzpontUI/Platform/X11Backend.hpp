@@ -286,6 +286,7 @@ private:
     std::map<Window_X11, Incoming> incoming_;
     Clock::time_point owner_check_{};
     void finish_paste(Window_X11 id, PasteResult result = std::nullopt);
+    void retry_text(Window_X11 id);
     void cancel_window_pastes(XID window, bool text_only = false);
     void receive_property(Window_X11 id);
     void stop_send(TransferKey key);

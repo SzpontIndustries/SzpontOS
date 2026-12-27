@@ -1177,7 +1177,10 @@ bool X11Backend::copy_text(void *handle, const std::string &text, Channel channe
     auto *data = static_cast<X11WindowData *>(handle);
     if (!dpy_ || !data || text.size() > clipboard_limit || !publish(
             channel == Channel::Primary ? XA_PRIMARY : clipboard_, data->x_win, text_formats(text))) return false;
-    if (channel == Channel::Clipboard) save_targets_ = {utf8_};
+    if (channel == Channel::Clipboard) {
+        save_targets_ = {utf8_};
+        if (clipboard_offer_.formats.count(compound_text_)) save_targets_.push_back(compound_text_);
+    }
     return true;
 }
 
@@ -1189,12 +1192,115 @@ void X11Backend::discard_snapshot(XID manager) {
     if (manager && clipboard_offer_.publisher == manager) release_selection(clipboard_);
 }
 
+namespace {
+// The minimal rootfs installs only the C XLC_LOCALE. Keep the default
+// ASCII/Latin-1 and Polish Latin-2 designations usable even when Xlib
+// cannot open the user's UTF-8 locale. GL stays ASCII across GR changes.
+constexpr std::u32string_view latin2 =
+    U"\u00a0Ą˘Ł¤ĽŚ§¨ŠŞŤŹ\u00adŽŻ°ą˛ł´ľśˇ¸šşťź˝žż"
+    U"ŔÁÂĂÄĹĆÇČÉĘËĚÍÎĎĐŃŇÓÔŐÖ×ŘŮÚŰÜÝŢß"
+    U"ŕáâăäĺćçčéęëěíîďđńňóôőö÷řůúűüýţ˙";
+static_assert(latin2.size() == 96);
+
+bool compound_control(unsigned char c) {
+    return (c < 0x20 && c != '\t' && c != '\n') || (c >= 0x7f && c < 0xa0);
+}
+
+// Check framing before handing other registered sets to Xlib: some
+// converters silently skip unknown designations or incomplete characters.
+enum class CompoundResult { Invalid, Decoded, UseXlib };
+CompoundResult read_compound(std::string_view wire, std::string &out) {
+    bool polish = false, xlib = false, wide_gl = false, wide_gr = false;
+    constexpr auto limit = X11Backend::clipboard_limit;
+    while (!wire.empty()) {
+        unsigned char c = wire.front();
+        wire.remove_prefix(1);
+        if (c == 0x1b) {
+            if (wire.size() < 2) return CompoundResult::Invalid;
+            auto code = wire.substr(0, 2);
+            wire.remove_prefix(2);
+            if (code == "(B") wide_gl = false;
+            else if (code == "-A" || code == "-B") {
+                polish = code == "-B";
+                wide_gr = false;
+            } else if (code == "%G") {
+                auto end = wire.find('\033');
+                if (end == wire.npos || wire.substr(end, 3) != "\033%@" || end > limit - out.size())
+                    return CompoundResult::Invalid;
+                auto run = wire.substr(0, end);
+                if (!Utf8::valid(run)) return CompoundResult::Invalid;
+                if (!xlib) out.append(run);
+                wire.remove_prefix(end + 3);
+            } else if (code == "$(" || code == "$)") {
+                if (wire.empty() || wire.front() < 'A' || wire.front() > 'M' || wire.front() == 'F')
+                    return CompoundResult::Invalid;
+                (code == "$(" ? wide_gl : wide_gr) = true;
+                wire.remove_prefix(1);
+                xlib = true;
+            } else if (code == "(J") {
+                wide_gl = false;
+                xlib = true;
+            } else if (code == ")I" || (code[0] == '-' && std::strchr("CDLGFHMVTY_bf", code[1]))) {
+                wide_gr = false;
+                xlib = true;
+            } else return CompoundResult::Invalid;
+            continue;
+        }
+        if (compound_control(c)) return CompoundResult::Invalid;
+        if (c > 0x20 && (c < 128 ? wide_gl : wide_gr)) {
+            if (wire.empty()) return CompoundResult::Invalid;
+            unsigned char second = wire.front();
+            if ((c ^ second) & 0x80 || (c & 127) < 33 || (c & 127) > 126 ||
+                (second & 127) < 33 || (second & 127) > 126) return CompoundResult::Invalid;
+            wire.remove_prefix(1);
+        }
+        if (xlib) continue;
+        if (out.size() + (c < 128 ? 1 : 2) > limit) return CompoundResult::Invalid;
+        if (c < 128) out += static_cast<char>(c);
+        else out += Utf8::encode(polish ? latin2[c - 0xa0] : c);
+    }
+    return xlib ? CompoundResult::UseXlib : CompoundResult::Decoded;
+}
+
+// Input was checked by text_formats. Use ISO-8859-2 for legacy readers
+// rather than requiring support for the newer ESC % G UTF-8 extension.
+std::optional<std::string> latin_compound(std::string_view text) {
+    std::string wire;
+    bool polish = false;
+    for (size_t i = 0; i < text.size();) {
+        unsigned char lead = text[i++];
+        if (lead < 128) {
+            if (compound_control(lead) || wire.size() == X11Backend::clipboard_limit) return std::nullopt;
+            wire += static_cast<char>(lead);
+            continue;
+        }
+        if (lead >= 0xe0) return std::nullopt;
+        unsigned cp = ((lead & 31) << 6) | (text[i++] & 63);
+        if (cp < 0xa0) return std::nullopt;
+        auto index = latin2.find(cp);
+        if (cp > 255 && index == latin2.npos) return std::nullopt;
+        bool next = cp > 255 || (polish && index != latin2.npos);
+        if (wire.size() + (next == polish ? 1 : 4) > X11Backend::clipboard_limit) return std::nullopt;
+        if (next != polish) wire += next ? "\033-B" : "\033-A";
+        polish = next;
+        wire += static_cast<char>(polish ? 0xa0 + index : cp);
+    }
+    return wire;
+}
+} // namespace
+
 X11Backend::PasteResult X11Backend::decode_text(XID type, std::string bytes) const try {
     if (bytes.size() > clipboard_limit) return std::nullopt;
     if (type == compound_text_) {
         // A clipboard selection is one string, not a NUL-separated Xlib list.
         if (bytes.empty()) return bytes;
         if (bytes.find('\0') != bytes.npos) return std::nullopt;
+        std::string latin;
+        switch (read_compound(bytes, latin)) {
+        case CompoundResult::Invalid: return std::nullopt;
+        case CompoundResult::Decoded: return latin;
+        case CompoundResult::UseXlib: break;
+        }
         XTextProperty property{reinterpret_cast<unsigned char *>(bytes.data()), type, 8, bytes.size()};
         char **list = nullptr;
         int count = 0;
@@ -1224,6 +1330,11 @@ X11Backend::PasteResult X11Backend::decode_text(XID type, std::string bytes) con
 
 X11Backend::Snapshot X11Backend::compound_format(const Snapshot &text) const try {
     if (!compound_text_) return {};
+    if (auto wire = latin_compound(*text)) {
+        if (*wire == *text) return text;
+        auto decoded = decode_text(compound_text_, *wire);
+        if (decoded && *decoded == *text) return std::make_shared<const std::string>(std::move(*wire));
+    }
     char *input = const_cast<char *>(text->c_str()); // Xlib's list parameter predates const.
     XTextProperty property{};
     int status = Xutf8TextListToTextProperty(dpy_, &input, 1, XCompoundTextStyle, &property);
@@ -1328,6 +1439,8 @@ bool X11Backend::copy_data(void *handle, const std::map<std::string, std::string
         if (clipboard_offer_.formats.count(szponter_files_)) save_targets_.push_back(szponter_files_);
     } else if (clipboard_offer_.formats.size() == 1 && clipboard_offer_.formats.count(png_)) {
         save_targets_ = {png_};
+    } else if (clipboard_offer_.formats.size() == 1 && clipboard_offer_.formats.count(compound_text_)) {
+        save_targets_ = {compound_text_};
     }
     return true;
 }
@@ -1991,6 +2104,23 @@ int X11Backend::clipboard_timeout() {
     return wait < 0 ? 25 : std::min(wait, 25);
 }
 
+void X11Backend::retry_text(Window_X11 id) {
+    auto &in = incoming_.at(id);
+    // A manager must see TARGETS before deciding whether this is a file
+    // offer. Only retry after a refusal or the last chunk, never mid-INCR.
+    if (!in.text || (in.saving && in.target == targets_) || Clock::now() >= in.deadline ||
+        XGetSelectionOwner(dpy_, in.selection) != in.owner) return finish_paste(id);
+    if (in.target != targets_) in.preferences.erase(in.preferences.begin());
+    if (in.preferences.empty()) return finish_paste(id);
+    in.target = in.preferences.front().first;
+    in.type = None;
+    in.incremental = false;
+    in.minimum = 0;
+    in.bytes.clear();
+    XConvertSelection(dpy_, in.selection, in.target, clipboard_data_, id, CurrentTime);
+    XFlush(dpy_);
+}
+
 void X11Backend::receive_property(Window_X11 id) {
     auto &in = incoming_.at(id);
     Property p;
@@ -2044,11 +2174,14 @@ void X11Backend::receive_property(Window_X11 id) {
         in.incremental = true;
         return;
     }
-    const bool compatible = in.target == text_atom_ ? (p.type == utf8_ || p.type == compound_text_ || p.type == XA_STRING) :
-                            p.type == in.target;
-    if (!compatible || (in.type && in.type != p.type) || p.format != 8 ||
-        p.count > chunk_size(dpy_) ||
-        p.count > in.remaining - in.bytes.size()) return finish_paste(id);
+    const bool compatible = in.target == text_atom_ ?
+        (p.type == utf8_ || p.type == mime_utf8_ || p.type == plain_ || p.type == compound_text_ || p.type == XA_STRING) :
+        p.type == in.target;
+    if (!compatible || (in.type && in.type != p.type) || p.format != 8) {
+        if (!in.incremental && p.type != incr_) return retry_text(id);
+        return finish_paste(id);
+    }
+    if (p.count > in.remaining - in.bytes.size()) return finish_paste(id);
     in.type = p.type;
     if (p.count) {
         try {
@@ -2067,8 +2200,12 @@ void X11Backend::receive_property(Window_X11 id) {
         if (take_line(action) != "copy") return finish_paste(id);
     }
     // INCR can split a character or a COMPOUND_TEXT charset designation.
-    if (in.text || in.target == text_atom_)
-        return finish_paste(id, decode_text(in.type, std::move(in.bytes)));
+    if (in.text || in.target == text_atom_) {
+        auto decoded = decode_text(in.type, std::move(in.bytes));
+        if (!decoded) return retry_text(id);
+        if (XGetSelectionOwner(dpy_, in.selection) != in.owner) return finish_paste(id);
+        return finish_paste(id, std::move(decoded));
+    }
     finish_paste(id, std::move(in.bytes));
 }
 
@@ -2120,18 +2257,8 @@ bool X11Backend::clipboard_event(const XEvent &event) {
         auto &in = it->second;
         if (in.incremental || s.selection != in.selection || s.target != in.target ||
             XGetSelectionOwner(dpy_, in.selection) != in.owner) finish_paste(s.requestor);
-        else if (!s.property && in.text && !in.saving) {
-            // Older owners may omit TARGETS. Try each candidate at most once,
-            // under the same deadline, even if an advertised conversion fails.
-            if (in.target != targets_) in.preferences.erase(in.preferences.begin());
-            if (in.preferences.empty() || Clock::now() >= in.deadline) {
-                finish_paste(s.requestor);
-                return true;
-            }
-            in.target = in.preferences.front().first;
-            XConvertSelection(dpy_, in.selection, in.target, clipboard_data_, s.requestor, CurrentTime);
-            XFlush(dpy_);
-        } else if (s.property == clipboard_data_) receive_property(s.requestor);
+        else if (!s.property) retry_text(s.requestor);
+        else if (s.property == clipboard_data_) receive_property(s.requestor);
         else finish_paste(s.requestor);
         return true;
     }
