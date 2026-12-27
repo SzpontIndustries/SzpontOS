@@ -1,0 +1,107 @@
+/* Ordered worksheet I/O for SzpontCalc.
+ * (C) Copyright by Szpont Industries. All rights reserved.
+ */
+#pragma once
+
+#include "szpontcalc_recovery.hpp"
+#include <deque>
+#include <functional>
+#include <pthread.h>
+#include <sys/eventfd.h>
+
+namespace CalcDocument {
+
+// Only the worker touches the active lease. Completions run on the UI thread,
+// outside the queue lock, and may enqueue another operation.
+class Executor {
+public:
+    using Completion = std::function<void()>;
+    using Work = std::function<Completion(Draft &)>;
+
+    Executor() {
+        if (fd_ >= 0 && pthread_create(&thread_, nullptr, [](void *arg) -> void * {
+                static_cast<Executor *>(arg)->run();
+                return nullptr;
+            }, this)) {
+            close(fd_);
+            fd_ = -1;
+        }
+    }
+    Executor(const Executor &) = delete;
+    Executor &operator=(const Executor &) = delete;
+    ~Executor() {
+        if (fd_ >= 0) {
+            pthread_mutex_lock(&mutex_);
+            stopping_ = true;
+            pthread_cond_signal(&ready_);
+            pthread_mutex_unlock(&mutex_);
+            pthread_join(thread_, nullptr);
+            close(fd_);
+        }
+        pthread_cond_destroy(&ready_);
+        pthread_mutex_destroy(&mutex_);
+    }
+
+    int fd() const { return fd_; }
+    void submit(Work work) { enqueue({std::move(work), false}); }
+
+    void checkpoint(uint64_t generation, Snapshot snapshot, bool keep,
+                    std::function<void(uint64_t, bool)> done) {
+        enqueue({[generation, snapshot = std::move(snapshot), keep, done = std::move(done)](Draft &draft) {
+            bool ok = keep ? draft.store(snapshot) : draft.discard();
+            return [generation, ok, done] { done(generation, ok); };
+        }, true});
+    }
+
+    void dispatch() {
+        eventfd_t count;
+        while (eventfd_read(fd_, &count) && errno == EINTR) {}
+        std::deque<Completion> batch;
+        pthread_mutex_lock(&mutex_);
+        batch.swap(done_);
+        pthread_mutex_unlock(&mutex_);
+        for (auto &finish : batch) finish();
+    }
+
+private:
+    struct Job { Work work; bool checkpoint; };
+    void enqueue(Job job) {
+        pthread_mutex_lock(&mutex_);
+        // A save, switch or close is a barrier: never merge across it.
+        if (job.checkpoint && !queue_.empty() && queue_.back().checkpoint)
+            std::swap(queue_.back(), job);
+        else queue_.push_back(std::move(job));
+        pthread_cond_signal(&ready_);
+        pthread_mutex_unlock(&mutex_);
+    }
+
+    void run() {
+        Draft draft;
+        for (;;) {
+            pthread_mutex_lock(&mutex_);
+            while (queue_.empty() && !stopping_) pthread_cond_wait(&ready_, &mutex_);
+            if (queue_.empty()) {
+                pthread_mutex_unlock(&mutex_);
+                return;
+            }
+            auto job = std::move(queue_.front());
+            queue_.pop_front();
+            pthread_mutex_unlock(&mutex_);
+
+            auto finish = job.work(draft);
+            pthread_mutex_lock(&mutex_);
+            done_.push_back(std::move(finish));
+            pthread_mutex_unlock(&mutex_);
+            while (eventfd_write(fd_, 1) && errno == EINTR) {}
+        }
+    }
+
+    int fd_{eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
+    pthread_t thread_{};
+    pthread_mutex_t mutex_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t ready_ = PTHREAD_COND_INITIALIZER;
+    bool stopping_{};
+    std::deque<Job> queue_;
+    std::deque<Completion> done_;
+};
+} // namespace CalcDocument

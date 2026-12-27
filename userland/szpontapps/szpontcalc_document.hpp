@@ -21,6 +21,11 @@ struct Descriptor {
     explicit Descriptor(int value) : fd(value) {}
     Descriptor(const Descriptor &) = delete;
     Descriptor &operator=(const Descriptor &) = delete;
+    Descriptor(Descriptor &&other) noexcept : fd(other.fd) { other.fd = -1; }
+    Descriptor &operator=(Descriptor &&other) noexcept {
+        std::swap(fd, other.fd);
+        return *this;
+    }
     ~Descriptor() { if (fd >= 0) close(fd); }
 };
 

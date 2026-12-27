@@ -97,6 +97,15 @@ struct Snapshot {
 class Draft {
     Target file_{};
     Descriptor lease_{-1};
+    Descriptor pending_removal_{-1};
+    std::string unsynced_;
+
+    bool finish_removal() {
+        if (pending_removal_.fd < 0) return true;
+        if (fsync(pending_removal_.fd)) return false;
+        pending_removal_ = Descriptor(-1);
+        return true;
+    }
 
     static bool directory(std::string &path, file_version_t &id) {
         auto home = std::getenv("HOME");
@@ -131,6 +140,7 @@ public:
     }
 
     bool acquire(const Target &file, Snapshot &snapshot) {
+        if (!file.version) return false;
         Descriptor lock(open(file.path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
         struct stat st{};
         file_version_t id{};
@@ -146,6 +156,7 @@ public:
     }
 
     bool store(const Snapshot &snapshot) {
+        if (!finish_removal()) return false;
         std::string path;
         file_version_t id{};
         if (!directory(path, id)) return false;
@@ -155,12 +166,23 @@ public:
             file_ = {path + "/draft-" + std::to_string(nonce), id, std::nullopt};
         } else if (!same(id, file_.parent)) return false;
         auto bytes = snapshot.encode();
+        if (bytes.empty()) return false;
+        // A failed directory sync still published the locked inode. Retry that
+        // sync without needing space for a second copy of the same snapshot.
+        if (bytes == unsynced_) {
+            if (!confirm_sync(file_).empty()) return false;
+            unsynced_.clear();
+            return true;
+        }
         bool published;
-        return !bytes.empty() && save_sheet(file_, bytes, published, &lease_).empty();
+        bool ok = save_sheet(file_, bytes, published, &lease_).empty();
+        if (ok) unsynced_.clear();
+        else if (published) unsynced_ = std::move(bytes);
+        return ok;
     }
 
     bool discard() {
-        if (!file_.version) return true;
+        if (!file_.version) return finish_removal();
         Descriptor dir(open(folder(file_.path).c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
         for (int attempt = 0; attempt < 4; ++attempt) {
             auto epoch = szpont_tree_epoch();
@@ -168,9 +190,10 @@ public:
             if (dir.fd < 0 || fversion(dir.fd, &id) || !same(id, file_.parent)) return false;
             if (!szpont_publish_sibling(file_.path.c_str(), nullptr, &*file_.version, nullptr, &id, epoch)) {
                 file_ = {};
-                close(lease_.fd);
-                lease_.fd = -1;
-                return !fsync(dir.fd);
+                unsynced_.clear();
+                lease_ = Descriptor(-1);
+                pending_removal_ = std::move(dir);
+                return finish_removal();
             }
             if (errno != EAGAIN) break;
         }
