@@ -1842,10 +1842,12 @@ XSERVER_MESON_OPTS := \
 # XLibre rejects softpipe unconditionally in the xf86 frontend, even for
 # explicit AccelMethod=glamor. Enable its existing force_glamor setting on
 # the staged sources only. The ShadowFB profile never requests glamor.
-$(XSERVER_SOURCE_DIR)/.prepared: mk/patches/xserver-glamor-softpipe.patch third_party/xserver/meson.build third_party/xserver/hw/xfree86/glamor_egl/glamor_xf86_egl.c
+$(XSERVER_SOURCE_DIR)/.prepared: mk/patches/xserver-glamor-softpipe.patch third_party/xserver/meson.build \
+		third_party/xserver/hw/xfree86/glamor_egl/glamor_xf86_egl.c \
+		$(addprefix third_party/xserver/hw/xfree86/drivers/video/modesetting/,driver.c drmmode_display.h drmmode_display.c)
 	@mkdir -p $(XSERVER_SOURCE_DIR)
 	@cp -R third_party/xserver/* $(XSERVER_SOURCE_DIR)/
-	@patch -s -d $(XSERVER_SOURCE_DIR) -p1 < $<
+	@patch -s -F 0 -d $(XSERVER_SOURCE_DIR) -p1 < $<
 	@touch $@
 
 $(XSERVER_BUILD_DIR)/build.ninja: $(BUILD_DIR)/xserver_cross.ini $(XSERVER_SOURCE_DIR)/.prepared | $(ROOTFS_DIR)/usr/lib/libdrm.so $(ROOTFS_DIR)/usr/lib/libgbm.so $(ROOTFS_DIR)/usr/lib/libpixman-1.so $(ROOTFS_DIR)/usr/lib/libxkbfile.so $(ROOTFS_DIR)/usr/lib/libXfont2.so $(ROOTFS_DIR)/usr/lib/libfontenc.so $(ROOTFS_DIR)/usr/lib/libpciaccess.so $(ROOTFS_DIR)/usr/lib/libGL.so $(ROOTFS_DIR)/usr/lib/libepoxy.so $(SYSROOT_STAMP) $(SYSROOT_DIR)$(LDSO_PATH)
