@@ -10,6 +10,7 @@ struct SingleExportJournal {
     using Profile = SzpontUI::ProfileIO::ProfileFile;
     // Independent quotas, with a single cursor for the PNG log.
     static constexpr unsigned first_sheet = 32, first_undo = 64, slots = 96;
+    static constexpr size_t comparison_limit = 2048 + 2 * 4096;
     unsigned slot{slots};
     file_version_t version{};
 
@@ -26,7 +27,7 @@ struct SingleExportJournal {
     }
     bool read_record(int fd, file_version_t &v, std::string &bytes) const {
         struct stat st{};
-        const off_t limit = slot >= first_sheet && slot < first_undo ? (24 << 20) : 2048;
+        const off_t limit = slot >= first_sheet && slot < first_undo ? (24 << 20) : comparison_limit;
         if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
             st.st_nlink != 1 || (st.st_mode & 0077) || st.st_size < 8 || st.st_size > limit ||
             fversion(fd, &v) || !v.filesystem) return false;

@@ -233,11 +233,47 @@ int resample(const ImagePixels &source, PngSize size, bool nearest, ImagePixels 
     return 0;
 }
 
+PngSize PngComparison::dimensions(PngSize a, PngSize b) const {
+    if (!a.valid() || !b.valid() || split < 0 || split > unit) return {};
+    // Both operands are bounded by max_side before addition.
+    return {mode == Beside ? a.width + b.width : std::max(a.width, b.width), std::max(a.height, b.height)};
+}
+
+void PngComparison::pixel(unsigned char *out, int x, int y, PngSize canvas, const ImagePixels &a,
+                          Orientation transform, PngRegion region, const ImagePixels &b) const {
+    const auto [w, h] = region.size;
+    int ax = x - (mode == Beside ? 0 : (canvas.width - w) / 2), ay = y - (canvas.height - h) / 2;
+    int bx = x - (mode == Beside ? w : (canvas.width - b.width) / 2), by = y - (canvas.height - b.height) / 2;
+    static constexpr unsigned char empty[4]{};
+    auto left = ax >= 0 && ax < w && ay >= 0 && ay < h ? a.pixel(region.x + ax, region.y + ay, transform) : empty;
+    auto right = bx >= 0 && bx < b.width && by >= 0 && by < b.height ? b.pixel(bx, by) : empty;
+    if (mode == Difference) {
+        // Compare visible colour, ignoring hidden RGB. Include alpha changes
+        // even for two black pixels, where premultiplied RGB alone is zero.
+        int alpha = std::abs(left[3] - right[3]);
+        for (int c = 0; c < 3; ++c) {
+            int delta = std::abs(left[c] * left[3] - right[c] * right[3]);
+            out[c] = std::max(alpha, (delta + 127) / 255);
+        }
+        out[3] = 255;
+        return;
+    }
+    auto p = x < (mode == Beside ? w : divider(canvas.width)) ? left : right;
+    if (background == PngSheet::Transparent) return (void)memcpy(out, p, 4);
+    int matte = background == PngSheet::White ? 255 : 0;
+    for (int c = 0; c < 3; ++c) out[c] = (p[c] * p[3] + matte * (255 - p[3]) + 127) / 255;
+    out[3] = 255;
+}
+
 namespace {
-int write_png(Writer &writer, const ImagePixels &image, Orientation transform, PngRegion region) {
+int write_png(Writer &writer, const ImagePixels &image, Orientation transform, PngRegion region,
+              const PngComparison *layout = nullptr, const ImagePixels *reference = nullptr) {
     if (!image.rgba || !region.fits(image.oriented_size(transform))) return EINVAL;
     if (writer.cancelled.load()) return ECANCELED;
-    const auto [w, h] = region.size;
+    if (layout && (!reference || !reference->rgba)) return EINVAL;
+    auto size = layout ? layout->dimensions(region.size, reference->oriented_size()) : region.size;
+    if (!size.valid()) return EFBIG;
+    const auto [w, h] = size;
     // One scanline and one IDAT block in addition to zlib's fixed workspace.
     std::unique_ptr<unsigned char[]> row(new (std::nothrow) unsigned char[1 + w * 4]);
     if (!row) return ENOMEM;
@@ -258,8 +294,11 @@ int write_png(Writer &writer, const ImagePixels &image, Orientation transform, P
     for (int y = 0; y < h; ++y) {
         if (writer.cancelled.load()) return ECANCELED;
         row[0] = 0; // no PNG filter
-        for (int x = 0; x < w; ++x)
-            memcpy(row.get() + 1 + 4 * x, image.pixel(region.x + x, region.y + y, transform), 4);
+        for (int x = 0; x < w; ++x) {
+            auto dest = row.get() + 1 + 4 * x;
+            if (layout) layout->pixel(dest, x, y, size, image, transform, region, *reference);
+            else memcpy(dest, image.pixel(region.x + x, region.y + y, transform), 4);
+        }
         stream.next_in = row.get();
         stream.avail_in = 1 + 4 * w;
         const bool last = y == h - 1;
@@ -341,12 +380,13 @@ int PngProof::copy(int input, int output, const std::atomic<bool> &cancelled, fi
 }
 
 int encode_png(int fd, const ImagePixels &image, Orientation transform, PngRegion region, const std::atomic<bool> &cancelled,
-               file_version_t &staged, PngProof *proof) {
+               file_version_t &staged, PngProof *proof, const PngComparison *layout, const ImagePixels *reference) {
     Writer writer{fd, cancelled};
-    if (int error = write_png(writer, image, transform, region)) return error;
+    if (int error = write_png(writer, image, transform, region, layout, reference)) return error;
     if (fversion(fd, &staged) || fsync(fd)) return errno;
     PngProof encoded{writer.length, uint32_t(writer.checksum)};
-    if (int error = encoded.verify_png(fd, cancelled, region.size)) return error;
+    auto size = layout ? layout->dimensions(region.size, reference->oriented_size()) : region.size;
+    if (int error = encoded.verify_png(fd, cancelled, size)) return error;
     if (proof) *proof = encoded;
     return 0;
 }

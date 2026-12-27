@@ -95,6 +95,19 @@ struct PngSheet {
               PngRegion region, const std::atomic<bool> &cancelled) const;
 };
 
+// Native-size, centred layers. A fixed-point split preserves individual
+// source columns even at max_side, independently of viewport zoom and pan.
+struct PngComparison {
+    enum Mode { Beside, Wipe, Difference } mode{};
+    PngSheet::Background background{};
+    static constexpr int unit = 1 << 16;
+    int split{unit / 2};
+    PngSize dimensions(PngSize a, PngSize b) const;
+    int divider(int width) const { return int((int64_t(width) * split + unit / 2) / unit); }
+    void pixel(unsigned char *out, int x, int y, PngSize canvas, const ImagePixels &a,
+               Orientation transform, PngRegion region, const ImagePixels &b) const;
+};
+
 // Half-open edges in EXIF-normalized source pixels (32 fractional bits).
 // Even a full-width edge times twice the maximum output width fits int64_t.
 struct SourceWindow {
@@ -126,7 +139,8 @@ struct PngProof {
 
 // Returns zero or an errno value. The caller owns the private staging fd.
 int encode_png(int fd, const ImagePixels &image, Orientation transform, PngRegion region, const std::atomic<bool> &cancelled,
-               file_version_t &staged, PngProof *proof = nullptr);
+               file_version_t &staged, PngProof *proof = nullptr,
+               const PngComparison *layout = nullptr, const ImagePixels *reference = nullptr);
 int encode_png(std::string &bytes, size_t limit, const ImagePixels &image, Orientation transform,
                PngRegion region, const std::atomic<bool> &cancelled);
 

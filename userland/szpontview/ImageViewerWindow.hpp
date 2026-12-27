@@ -370,6 +370,8 @@ private:
     void begin_comparison(bool disk, const SzpontUI::FilePicker::OpenFile *choice = nullptr);
     void end_comparison(bool redraw = true);
     void switch_comparison(bool split);
+    void compose_comparison(PngComparison::Mode mode);
+    void move_divider(int x);
     void check_reference();
     void paint_comparison(SzpontUI::Painter &painter);
     void zoom_comparison(double factor);
@@ -464,7 +466,8 @@ private:
     std::string status_;
     void choose_export(std::function<void()> proceed = {}, std::shared_ptr<Transfer> transfer = {});
     void prepare_export(const SzpontUI::FilePicker::SaveTarget &target, uint64_t generation, Frame frame,
-                        std::function<void()> proceed, std::shared_ptr<Transfer> transfer);
+                        std::function<void()> proceed, std::shared_ptr<Transfer> transfer,
+                        std::optional<PngComparison> layout);
     void export_failed(Export &job, const std::string &reason);
     void resolve_sync(std::function<void()> proceed);
     void retry_sync(std::function<void()> proceed);
