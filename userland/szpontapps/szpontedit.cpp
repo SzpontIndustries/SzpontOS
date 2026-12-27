@@ -7,6 +7,7 @@
 #include <SzpontUI/Widgets/TextArea.hpp>
 #include <SzpontUI/Core/String.hpp>
 #include "szpontedit_document.hpp"
+#include "szpontedit_file_list.hpp"
 #include "../szpontdesktop/include/DocumentLaunch.hpp"
 #ifdef __szpontos__
 // The C++ toolchain also exposes bits/regex.h on its include path.
@@ -592,7 +593,6 @@ public:
     RecentPanel() : Widget("RecentPanel") {
         add_child(list);
         for (auto &button : {open, locate, forget, clear, back, restore, reset, history, switch_list}) add_child(button);
-        open->on_click.connect([this]() { list->activate_selection(); });
         set_visible(false);
     }
 
@@ -686,6 +686,7 @@ public:
         list->set_bounds({gap, gap + row, width() - 2 * gap, std::max(1, session_y - 2 * gap - row)});
     }
 
+    std::optional<FileList> collection;
     bool report{};
     bool choosing{};
     bool readable{}, enabled{};
@@ -715,6 +716,7 @@ protected:
                          versions->op == Operation::ListArchive ? "Account archive — grouped by path and generation · Enter: preview" :
                          "Previous versions — newest first · Enter: compare with current buffer") :
             choosing ? "Compare active document with — choose a source (Enter)" :
+            collection ? "File list — skipped entries below · Esc cancels opening" :
             report ? "Skipped documents — select the current versions again to open them" :
             !readable ? "Recent documents — cannot read profile" :
             !enabled ? "Recent documents — history is off" :
@@ -868,6 +870,7 @@ public:
     void reopen_last(unsigned long id = 0);
     const SessionTab *recent_view(const RecentEntry &item) const;
     void open_selected(const std::vector<FilePicker::OpenFile> &files, Position position = {});
+    void review_collection(FileList selection);
     void scan();
     void restore(bool startup = false, bool explicit_files = false);
     void restore_marks(Editor &editor, const RecentEntry *source = nullptr, const SessionTab *closed = nullptr);
@@ -1096,6 +1099,12 @@ public:
         recent_->on_click.connect([this]() { show_recent(); });
         versions_->on_click.connect([this]() { show_versions(); });
         recents_->back->on_click.connect([this]() { hide_recent(); });
+        recents_->open->on_click.connect([this]() {
+            if (!recents_->collection) return recents_->list->activate_selection();
+            auto files = std::move(recents_->collection->files);
+            hide_recent();
+            tabs_.open_selected(files);
+        });
         recents_->switch_list->on_click.connect([this]() {
             hide_recent();
             show_recent(!recents_->closed_mode);
@@ -1331,9 +1340,9 @@ public:
         const bool detached = !item->snapshot->detached_path.empty();
         const bool divergent = bool(item->snapshot->disk);
         const auto &intent = item->snapshot->document.unresolved;
-        auto label = item->path.empty() ? "Untitled" : item->path;
+        auto label = item->path.empty() ? "Untitled" : display_path(item->path);
         if (intent) {
-            label = intent->target.path;
+            label = display_path(intent->target.path);
             label += item->snapshot->publication == StoreResult::SyncPending ? "\nSave retries folder sync only." :
                      item->snapshot->publication == StoreResult::NotPublished ? "\nSave finishes the prepared revision." :
                      "\nOutcome unknown. Save checks both files again.";
@@ -1868,6 +1877,7 @@ private:
         if (recent_timer_) Application::instance()->cancel_timer(std::exchange(recent_timer_, 0));
         window_.set_focus_scope(nullptr);
         recents_->set_visible(false);
+        recents_->collection.reset();
         recents_->versions.reset();
         focus_editor();
         update();
@@ -1926,7 +1936,7 @@ private:
         auto message = "Windows-1250: " + sample(job->windows_preview) + "\nISO-8859-2: " + sample(job->iso_preview);
         auto windows = [choose]() { choose(Encoding::Windows1250); };
         auto iso = [choose]() { choose(Encoding::Iso88592); };
-        auto title = "Read as…  " + job->path.substr(job->path.rfind('/') + 1);
+        auto title = "Read as…  " + display_path(job->path.substr(job->path.rfind('/') + 1));
         status("Choose how to read the file, or cancel to keep the current buffer.");
         if (job->windows_preview.empty()) dialog_->present(title, message, "ISO-8859-2", iso);
         else if (job->iso_preview.empty()) dialog_->present(title, message, "Windows-1250", windows);
@@ -2433,7 +2443,7 @@ private:
 
     void title() {
         const auto &path = document_->path;
-        std::string name = path.empty() ? "Untitled " + std::to_string(id_) : path.substr(path.find_last_of('/') + 1);
+        std::string name = path.empty() ? "Untitled " + std::to_string(id_) : display_path(path.substr(path.find_last_of('/') + 1));
         if (document_->preview) name = "[Preview] " + name;
         if (observed_.change != DiskChange::Unchanged) name += " [Disk change]";
         const bool modified = dirty();
@@ -4036,6 +4046,15 @@ void EditorTabs::arrange(Rect bounds) {
     tabs_[active_]->arrange({0, row + gap, width(), std::max(0, bottom - row - gap)});
 }
 
+void EditorTabs::review_collection(FileList selection) {
+    auto &panel = *window_.editor->recents_;
+    panel.collection = std::move(selection);
+    panel.show_rows(std::move(panel.collection->problems), true);
+    auto count = panel.collection->files.size();
+    panel.open->set_text("Open valid (" + std::to_string(count) + ")");
+    panel.open->set_visible(count != 0);
+}
+
 void EditorTabs::open_selected(const std::vector<FilePicker::OpenFile> &files, Position position) {
     for (const auto &file : files) {
         auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
@@ -4541,9 +4560,12 @@ void EditorTabs::dispatch() {
             reading_selection_ = false;
             if (job->error.empty() && job->document.inspect().change != DiskChange::Unchanged)
                 job->error = "File or folder changed. Select it again.";
+            if (job->error.empty() && tabs_.size() >= session_limit &&
+                std::none_of(tabs_.begin(), tabs_.end(), [&](const auto &tab) {
+                    return tab->document_->same_identity(job->document);
+                })) job->error = "Tab limit reached.";
             if (!job->error.empty()) {
-                auto path = job->picked->path;
-                for (char &c : path) if (static_cast<unsigned char>(c) < 32) c = ' ';
+                auto path = display_path(job->picked->path);
                 failed_opens_.push_back({path.substr(path.rfind('/') + 1) + " — " + job->error, path, ":file"});
                 continue;
             }
@@ -4788,8 +4810,8 @@ public:
     }
 
     bool start(const std::vector<std::string> &paths, Position position,
-               const std::vector<FilePicker::OpenFile> &selection = {}) {
-        if (!selection.empty()) return create(nullptr, position, &selection);
+               FileList selection = {}) {
+        if (!selection.files.empty() || !selection.problems.empty()) return create(nullptr, position, &selection);
         if (paths.empty()) return create(nullptr, {});
         bool opened = false;
         for (const auto &path : paths) {
@@ -4800,7 +4822,7 @@ public:
 
 private:
     bool create(const std::string *path, Position position,
-                const std::vector<FilePicker::OpenFile> *selection = nullptr) {
+                FileList *selection = nullptr) {
         auto window = std::make_shared<EditorWindow>();
         auto tabs = std::make_shared<EditorTabs>(*window);
         if (!window->backend_handle() || !tabs->ready()) {
@@ -4829,7 +4851,8 @@ private:
             });
         });
         if (selection || path) tabs->restore(false, true);
-        if (selection) tabs->open_selected(*selection, position);
+        if (selection && !selection->problems.empty()) tabs->review_collection(std::move(*selection));
+        else if (selection) tabs->open_selected(selection->files, position);
         else if (path) tabs->open(*path, position);
         else tabs->restore(true);
         window->show();
@@ -4850,15 +4873,30 @@ private:
 int main(int argc, char **argv) {
     namespace Launch = SzpontDesktop::DocumentLaunch;
     const bool approved = Launch::present(argc, argv);
-    std::vector<SzpontUI::FilePicker::OpenFile> selection;
+    FileList selection;
     Position position;
     int file = approved ? 2 : 1;
+    constexpr std::string_view option = "--files0-from=";
+    if (!approved && argc > 1) {
+        std::string_view arg(argv[1]);
+        if (arg == "--files0-from" || arg.substr(0, option.size()) == option) {
+            if (argc != 2 || arg.size() <= option.size()) {
+                std::fprintf(stderr, "Usage: szpontedit --files0-from=FILE or szpontedit --files0-from=-\n");
+                return 2;
+            }
+            if (auto error = selection.read_from(argv[1] + option.size())) {
+                std::fprintf(stderr, "SzpontEdit: %s\n", error);
+                return 2;
+            }
+            file = argc;
+        }
+    }
     const bool positioned = file < argc && argv[file][0] == '+';
     const int location = file;
     if (positioned) ++file;
     const bool separator = file < argc && std::strcmp(argv[file], "--") == 0;
     if (separator) ++file;
-    if (approved && (!separator || !Launch::decode(argc, argv, file, "/usr/bin/szpontedit", selection))) {
+    if (approved && (!separator || !Launch::decode(argc, argv, file, "/usr/bin/szpontedit", selection.files))) {
         std::fprintf(stderr, "SzpontEdit: invalid document launch metadata\n");
         return 2;
     }
@@ -4869,6 +4907,6 @@ int main(int argc, char **argv) {
     Application app(argc, argv);
     if (!X11Backend::instance().display()) return 1;
     EditorSession session(app);
-    if (!session.start(std::vector<std::string>(argv + file, argv + argc), position, selection)) return 1;
+    if (!session.start(std::vector<std::string>(argv + file, argv + argc), position, std::move(selection))) return 1;
     return app.exec();
 }
