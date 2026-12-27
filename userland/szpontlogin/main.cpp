@@ -187,7 +187,9 @@ static bool authenticate_user(const std::string &username, const std::string &pa
     return true;
 }
 
-enum { RetryProfile = 10, SystemProfile = 11 };
+enum { RetryProfile = 10, SystemProfile = 11, RepairedProfile = 12 };
+
+#include "ProfileRepair.hpp"
 
 // The privileged greeter stays hidden after Xauthority handoff. Start a fresh
 // X client with the account's credentials and no inherited UI/profile state.
@@ -197,11 +199,10 @@ static int profile_choice(int argc, char **argv) {
     const char *reason;
     const char *message = tr("Retry recovery or use system settings\nfor this session only, without saving changes.",
                              "Ponów odzyskiwanie lub użyj ustawień\nsystemowych tylko na czas tej sesji.");
-    switch (atoi(argv[2])) {
+    const int failure = atoi(argv[2]);
+    switch (failure) {
     case SETTINGS_BAD_PROFILE:
         reason = tr("Invalid regional settings", "Błędne ustawienia regionalne");
-        message = tr("Fix session.conf and retry, or use system\nsettings this time without changing the file.",
-                     "Popraw session.conf i ponów odczyt lub użyj\ntymczasowo ustawień systemowych.");
         break;
     case SETTINGS_BUSY: reason = tr("Settings save in progress", "Trwa zapis ustawień"); break;
     case SETTINGS_CONFLICT: reason = tr("Conflicting profile changes", "Konflikt zmian profilu"); break;
@@ -213,21 +214,26 @@ static int profile_choice(int argc, char **argv) {
     Application app(argc, argv, false);
     auto &backend = X11Backend::instance();
     if (!backend.display()) return 1;
-    auto window = std::make_shared<SzpontUI::Window>(backend.screen_size(), reason);
+    int choice = 0;
+    std::shared_ptr<SzpontUI::Window> window;
+    if (failure == SETTINGS_BAD_PROFILE) {
+        window = std::make_shared<ProfileRepairWindow>(backend.screen_size(), reason, tr, choice);
+    } else {
+        window = std::make_shared<SzpontUI::Window>(backend.screen_size(), reason);
+        auto dialog = std::make_shared<DialogPanel>();
+        window->set_root_widget(dialog);
+        for (const auto &child : dialog->children()) {
+            auto *button = dynamic_cast<Button *>(child.get());
+            if (button && button->text() == "Cancel") button->set_text(tr("Cancel", "Anuluj"));
+        }
+        dialog->on_dismissed.connect([&] { app.quit(); });
+        dialog->present(reason, message,
+                        tr("Retry", "Ponów"), [&] { choice = RetryProfile; },
+                        tr("System only", "Systemowe"), [&] { choice = SystemProfile; });
+    }
     window->set_app_id("szpontlogin");
     window->set_override_redirect(true);
     window->set_position({0, 0});
-    auto dialog = std::make_shared<DialogPanel>();
-    window->set_root_widget(dialog);
-    for (const auto &child : dialog->children()) {
-        auto *button = dynamic_cast<Button *>(child.get());
-        if (button && button->text() == "Cancel") button->set_text(tr("Cancel", "Anuluj"));
-    }
-    int choice = 0;
-    dialog->on_dismissed.connect([&] { app.quit(); });
-    dialog->present(reason, message,
-                    tr("Retry", "Ponów"), [&] { choice = RetryProfile; },
-                    tr("System only", "Systemowe"), [&] { choice = SystemProfile; });
     window->show();
     auto *handle = static_cast<X11WindowData *>(window->backend_handle());
     if (!handle) return 1;
@@ -254,6 +260,7 @@ static int recover_profile(const std::string &home) {
         while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) return -1;
         if (!WIFEXITED(status)) return -1;
         if (WEXITSTATUS(status) == SystemProfile) return settings_system_session();
+        if (result == SETTINGS_BAD_PROFILE && WEXITSTATUS(status) == RepairedProfile) continue;
         if (WEXITSTATUS(status) != RetryProfile) return -1;
     }
 }
