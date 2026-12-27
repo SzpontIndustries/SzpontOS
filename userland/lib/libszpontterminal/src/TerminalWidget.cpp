@@ -541,13 +541,14 @@ bool TerminalWidget::commit_start(int code, const std::vector<std::string> &exec
             state_.alternate = alternate;
             reset_blink();
             selecting_ = dragging_scrollbar_ = false;
-            state_.matches.clear();
+            session->screen_.search_anchor = {-1, 0};
             state_.active_match = -1;
         }
         // A single PTY dispatch can end one frame and begin another.
         if (frame && !std::exchange(frame->needs_paint, false)) return;
         sync_blink();
-        if (!frame && std::exchange(state_.search_pending, false) && search_open_) run_search();
+        if (search_open_ && state_.search && (state_.search_pending ||
+            state_.search_revision != session->text_revision_)) refresh_search();
         update();
         if (state_.displayed_title != session->title()) {
             state_.displayed_title = session->title();
@@ -615,7 +616,9 @@ void TerminalWidget::toggle_search() {
         search_box_->set_focus();
         run_search(false, 1);
     } else {
-        state_.matches.clear();
+        state_.search.reset();
+        state_.search_pending = false;
+        state_.session->screen_.search_anchor = {-1, 0};
         state_.active_match = -1;
         set_focus();
     }
@@ -623,35 +626,75 @@ void TerminalWidget::toggle_search() {
 }
 
 void TerminalWidget::run_search(bool advance, int dir) {
-    if (state_.session->frame_) {
+    if (!search_open_) return;
+    const auto &q = search_box_->text();
+    if (!advance || !state_.search) {
+        state_.search.reset();
+        state_.session->screen_.search_anchor = {-1, 0};
+        state_.active_match = -1;
+        state_.search_steps = 0;
+        state_.search_pending = !q.empty();
+        if (!q.empty()) state_.search.emplace(q);
+    } else {
+        state_.search_steps += dir;
+    }
+    state_.reveal_match = true;
+    refresh_search();
+    update();
+}
+
+void TerminalWidget::refresh_search() {
+    if (!state_.search) return;
+    auto &sess = *state_.session;
+    auto &index = *state_.search;
+    if (sess.frame_) {
         state_.search_pending = true;
         return;
     }
-    const auto &q = search_box_->text();
-    if (q.empty()) {
-        state_.matches.clear();
+    if (state_.search_timer) return;
+    if (state_.search_pending || state_.search_revision != sess.text_revision_) {
+        if (index.epoch != sess.history_epoch_ && sess.screen_.search_anchor.line >= 0)
+            state_.reveal_match = true;
+        auto *app = Application::instance();
+        if (!sess.scan(index, app ? 256 : sess.total_lines())) {
+            state_.search_pending = true;
+            state_.search_timer = app->set_timeout(1, [weak = weak_from_this(), session = std::weak_ptr(state_.session)] {
+                auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
+                if (!self || self->state_.session != session.lock()) return;
+                self->state_.search_timer = 0;
+                self->refresh_search();
+                self->update();
+            });
+            return;
+        }
+        state_.search_revision = sess.text_revision_;
+        state_.search_pending = false;
+    }
+    auto &anchor = sess.screen_.search_anchor;
+    const auto &hits = index.matches;
+    const int count = int(hits.size() - index.begin);
+    const int steps = std::exchange(state_.search_steps, 0);
+    const bool reveal = std::exchange(state_.reveal_match, false);
+    if (!count) {
+        anchor = {-1, 0};
         state_.active_match = -1;
-        update();
         return;
     }
-    if (!advance || state_.matches.empty()) {
-        state_.matches = state_.session->search(q);
-        state_.active_match = state_.matches.empty() ? -1 : static_cast<int>(state_.matches.size()) - 1;
-    } else if (!state_.matches.empty()) {
-        int n = static_cast<int>(state_.matches.size());
-        state_.active_match = ((state_.active_match + dir) % n + n) % n;
+    auto begin = hits.begin() + index.begin;
+    auto it = anchor.line < 0 ? hits.end() : std::lower_bound(begin, hits.end(),
+        TermCoord{anchor.line + index.origin, anchor.col},
+        [](const SearchMatch &hit, TermCoord pos) { return hit.first < pos; });
+    int current = it == hits.end() ? count - 1 : int(it - begin);
+    state_.active_match = int(index.begin) + ((current + steps) % count + count) % count;
+    const auto &hit = hits[state_.active_match];
+    anchor = {hit.first.line - index.origin, hit.first.col};
+    if (!reveal) return; // Background output must not pull the viewport back.
+    const int top = sess.visible_first_line();
+    const int bottom = hit.last.line - index.origin;
+    if (anchor.line < top || bottom >= top + sess.rows()) {
+        const int spare = std::max(0, sess.rows() - (bottom - anchor.line + 1));
+        sess.scroll_to(sess.scrollback_count() - anchor.line + spare / 2);
     }
-    if (state_.active_match >= 0 && static_cast<size_t>(state_.active_match) < state_.matches.size()) {
-        const auto &m = state_.matches[state_.active_match];
-        int first = state_.session->visible_first_line();
-        int last = first + state_.session->rows() - 1;
-        if (m.line < first || m.line > last) {
-            int target_first = std::max(0, m.line - state_.session->rows() / 2);
-            int target_offset = std::max(0, state_.session->scrollback_count() - target_first);
-            state_.session->scroll_to(target_offset);
-        }
-    }
-    update();
 }
 
 void TerminalWidget::zoom(int delta) {
@@ -1111,6 +1154,14 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
     TermCoord sel_a = sel.anchor, sel_b = sel.end;
     if (sel_b < sel_a) std::swap(sel_a, sel_b);
     const int first_abs = sess.visible_first_line();
+    const auto *index = search_open_ && state_.search && !state_.search_pending && !sess.frame_
+        ? &*state_.search : nullptr;
+    size_t mi = 0;
+    if (index) {
+        const auto &hits = index->matches;
+        mi = std::lower_bound(hits.begin() + index->begin, hits.end(), first_abs + index->origin,
+            [](const SearchMatch &hit, int line) { return hit.last.line < line; }) - hits.begin();
+    }
 
     auto draw_cell = [&](const Cell &cell, Rect cr, Color fg) {
         if (cell.suffix || cell.width == 2) {
@@ -1162,15 +1213,14 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
                 }
             }
 
-            if (search_open_ && !state_.matches.empty()) {
-                for (size_t mi = 0; mi < state_.matches.size(); ++mi) {
-                    const auto &m = state_.matches[mi];
-                    if (m.line == abs_line && c >= m.start_col && c < m.start_col + m.length) {
-                        bool is_cur = static_cast<int>(mi) == state_.active_match;
-                        painter.fill_rect(cr, is_cur ? pal.accent.with_opacity(0.55f)
-                                                     : current_theme().warning().with_opacity(0.28f));
-                        break;
-                    }
+            if (index && mi < index->matches.size()) {
+                const TermCoord here{abs_line + index->origin, c};
+                while (mi < index->matches.size() && index->matches[mi].last < here) ++mi;
+                if (mi < index->matches.size() && !(here < index->matches[mi].first) &&
+                    (c != sess.cols() - 1 || cell.printed || !sess.line_at(abs_line).padded)) {
+                    bool is_cur = static_cast<int>(mi) == state_.active_match;
+                    painter.fill_rect(cr, is_cur ? pal.accent.with_opacity(0.55f)
+                                                 : current_theme().warning().with_opacity(0.28f));
                 }
             }
 
@@ -1257,9 +1307,12 @@ void TerminalWidget::paint_status_bar(Painter &painter, const Palette &pal) {
     }
     if (!toast_text_.empty() && std::chrono::steady_clock::now() < toast_until_) {
         left_msg += "  ·  " + toast_text_;
-    } else if (search_open_ && !state_.matches.empty()) {
-        left_msg += "  ·  Match " + std::to_string(state_.active_match + 1) +
-                    "/" + std::to_string(state_.matches.size());
+    } else if (search_open_ && state_.search) {
+        const auto &index = *state_.search;
+        if (state_.search_pending) left_msg += "  ·  Searching…";
+        else left_msg += "  ·  Match " + std::to_string(state_.active_match < 0 ? 0 :
+                         state_.active_match + 1 - int(index.begin)) + "/" +
+                         std::to_string(index.matches.size() - index.begin);
     }
     painter.draw_text({ui_px(24), status_rect_.y, std::max(40, width() / 2), status_rect_.height},
                       left_msg, theme.caption_font(), theme.text_secondary(),

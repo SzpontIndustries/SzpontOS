@@ -1,6 +1,7 @@
 #include <SzpontTerminal/TerminalSession.hpp>
 #include <SzpontSession/session_settings.h>
 #include <SzpontUI/Core/Utf8.hpp>
+#include <SzpontUI/Core/String.hpp>
 #include <SzpontUI/Core/TextLimits.hpp>
 #include <SzpontUI/App/Application.hpp>
 #include <wctype.h>
@@ -215,6 +216,7 @@ void TerminalSession::reset_attributes() {
 }
 
 void TerminalSession::reset_terminal() {
+    ++history_epoch_;
     end_update();
     ++paste_epoch_;
     for (int i = 0; i < 256; ++i) palette_[i] = color_256(i);
@@ -696,6 +698,7 @@ void TerminalSession::expire_update() {
 void TerminalSession::feed(std::string_view bytes) {
     expire_update();
     for (unsigned char byte : bytes) put_byte(byte);
+    if (!bytes.empty()) ++text_revision_;
     if (on_dirty) on_dirty();
 }
 
@@ -733,6 +736,7 @@ bool TerminalSession::read_pty() {
         end_update();
         read_any = true;
     }
+    if (read_any) ++text_revision_;
     if (read_any && on_dirty) on_dirty();
     if (eof_or_err && alive_ && !hung_up_) {
         cancel_resize();
@@ -954,6 +958,7 @@ void TerminalSession::apply_resize() {
     fit_screen(requested_.ws_col, requested_.ws_row);
     cols_ = requested_.ws_col;
     rows_ = requested_.ws_row;
+    ++text_revision_;
     if (on_dirty) on_dirty();
 }
 
@@ -1012,12 +1017,14 @@ int TerminalSession::Row::extent() const {
 }
 
 void TerminalSession::reflow(int cols, int rows) {
+    ++history_epoch_;
     auto &s = screen_;
     const int history = scrollback_count();
     // On return from the alternate screen cols_/rows_ describe the editor.
     int stop = history + static_cast<int>(s.grid.size());
     const auto selection = s.selection;
     const TermCoord view = s.view_anchor;
+    const TermCoord search = s.search_anchor;
     const Cursor cursor = s.cursor, saved = s.saved;
     int required = std::max(history + 1, history + std::max(cursor.y + cursor.reflow_delta,
                                                           saved.y + saved.reflow_delta) + 1);
@@ -1086,6 +1093,7 @@ void TerminalSession::reflow(int cols, int rows) {
             return positions[std::clamp(from.col, 0, std::max(0, length - 1))];
         };
         if (view.line == line) s.view_anchor = map(view);
+        if (search.line == line) s.search_anchor = map(search);
         if (selection.anchor.line == line)
             s.selection.anchor = map(selection.anchor, selection.anchor < selection.end);
         if (selection.end.line == line)
@@ -1110,10 +1118,14 @@ void TerminalSession::reflow(int cols, int rows) {
         s.offset = std::max(0, scrollback_count() - s.view_anchor.line);
     }
     s.selection.drop_front(dropped);
+    if (s.search_anchor.line >= 0) s.search_anchor.line -= dropped;
 }
 
 void TerminalSession::clear_scrollback_and_screen() {
     end_update();
+    ++text_revision_;
+    ++history_epoch_;
+    screen_.search_anchor = {-1, 0};
     if (!alt_screen_) scrollback_.clear();
     screen_.offset = 0;
     screen_.view_anchor = {-1, 0};
@@ -1126,7 +1138,12 @@ void TerminalSession::clear_scrollback_and_screen() {
 
 void TerminalSession::set_scrollback_limit(int limit) {
     scrollback_limit_ = std::clamp(limit, 500, 20000);
+    const auto previous = scrollback_.size();
     trim_history(scrollback_limit_);
+    if (previous != scrollback_.size() && !alt_screen_) {
+        ++text_revision_;
+        if (on_dirty) on_dirty();
+    }
 }
 
 void Selection::drop_front(int count) {
@@ -1140,8 +1157,10 @@ void Selection::drop_front(int count) {
 void TerminalSession::trim_history(int limit) {
     int excess = static_cast<int>(scrollback_.size()) - limit;
     if (excess <= 0) return;
+    dropped_rows_ += excess;
     scrollback_.erase(scrollback_.begin(), scrollback_.begin() + excess);
     auto &main = alt_screen_ ? inactive_ : screen_;
+    if (main.search_anchor.line >= 0) main.search_anchor.line -= excess;
     main.selection.drop_front(excess);
     if (main.view_anchor.line >= 0) {
         main.view_anchor.line -= excess;
@@ -1312,6 +1331,7 @@ void TerminalSession::restore_cursor() {
 
 void TerminalSession::set_alt_screen(int mode, bool enable) {
     if (alt_screen_ == enable) return;
+    ++history_epoch_;
     // Swapping the entire screen already saves the live cursor for 1049;
     // keep the shell's independent DECSC slot intact as well.
     if (!enable && mode == 1047) clear_all(true);
@@ -1945,45 +1965,117 @@ std::pair<TermCoord, TermCoord> TerminalSession::word_bounds_at(int abs_line, in
     return {{abs_line, left}, {abs_line, right}};
 }
 
-std::vector<SearchMatch> TerminalSession::search(std::string_view query) const {
-    std::vector<SearchMatch> matches;
-    if (query.empty() || !SzpontUI::Utf8::valid(query)) return matches;
-    std::u32string q_lower;
-    for (size_t i = 0; i < query.size();) {
-        auto lead = static_cast<unsigned char>(query[i++]);
-        unsigned cp = lead < 128 ? lead : lead & (lead < 224 ? 31 : lead < 240 ? 15 : 7);
-        while (i < query.size() && SzpontUI::Utf8::continuation(query[i]))
-            cp = (cp << 6) | (query[i++] & 63);
-        q_lower += static_cast<char32_t>(towlower(cp));
+// Compare Polish letters in decomposed form on both sides. The boundaries
+// passed to emit still belong to the original terminal graphic.
+template<class Emit>
+static void search_units(uint32_t cp, Emit emit) {
+    if (cp < 128) {
+        emit(cp >= 'A' && cp <= 'Z' ? cp + 32 : cp, true, true);
+        return;
+    }
+    switch (cp) {
+    case U'Ą': case U'ą': emit('a', true, false); emit(0x328, false, true); break;
+    case U'Ć': case U'ć': emit('c', true, false); emit(0x301, false, true); break;
+    case U'Ę': case U'ę': emit('e', true, false); emit(0x328, false, true); break;
+    case U'Ł': case U'ł': emit(U'ł', true, true); break;
+    case U'Ń': case U'ń': emit('n', true, false); emit(0x301, false, true); break;
+    case U'Ó': case U'ó': emit('o', true, false); emit(0x301, false, true); break;
+    case U'Ś': case U'ś': emit('s', true, false); emit(0x301, false, true); break;
+    case U'Ź': case U'ź': emit('z', true, false); emit(0x301, false, true); break;
+    case U'Ż': case U'ż': emit('z', true, false); emit(0x307, false, true); break;
+    default: emit(cp == 0x341 ? 0x301 : towlower(cp), true, true); break;
+    }
+}
+
+TerminalSession::SearchIndex::SearchIndex(std::string_view query) {
+    if (query.empty() || !SzpontUI::Utf8::valid(query)) return;
+    for (size_t i = 0; i < query.size();)
+        search_units(SzpontUI::StringUtils::decode_utf8(query, i),
+                     [&](char32_t cp, bool, bool) { pattern += cp; });
+    history.starts.resize(pattern.size());
+    failure.resize(pattern.size());
+    for (size_t i = 1, j = 0; i < pattern.size(); ++i) {
+        while (j && pattern[i] != pattern[j]) j = failure[j - 1];
+        if (pattern[i] == pattern[j]) ++j;
+        failure[i] = j;
+    }
+}
+
+bool TerminalSession::scan(SearchIndex &idx, int budget) const {
+    const auto &pattern = idx.pattern;
+    if (pattern.empty()) return true;
+    // Keep coordinates relative to the original history head. Dropping rows
+    // normally only advances the first visible result, without rewriting hits.
+    const int stable = std::max(0, scrollback_count() - 1); // break_before can edit the last row
+    const auto removed = dropped_rows_ - idx.dropped;
+    idx.matches.resize(idx.history_matches);
+    if (removed <= uint64_t(idx.scanned) && int(removed) != idx.origin) {
+        idx.origin = int(removed);
+        idx.begin = std::lower_bound(idx.matches.begin(), idx.matches.end(), idx.origin,
+            [](const SearchMatch &m, int line) { return m.first.line < line; }) - idx.matches.begin();
+        // Discard only the part of the pending prefix that was evicted.
+        auto &cursor = idx.history;
+        while (cursor.matched && cursor.starts[(cursor.next + pattern.size() - cursor.matched) %
+                                               pattern.size()].line < idx.origin)
+            cursor.matched = idx.failure[cursor.matched - 1];
+    }
+    // A cut through a completed, self-overlapping hit can move subsequent hits.
+    const bool realign = idx.begin && idx.matches[idx.begin - 1].last.line >= idx.origin && idx.failure.back();
+    if (idx.epoch != history_epoch_ || removed > uint64_t(idx.scanned) || realign ||
+        idx.origin > scrollback_limit_) {
+        idx.epoch = history_epoch_;
+        idx.dropped = dropped_rows_;
+        idx.scanned = idx.origin = 0;
+        idx.history.matched = idx.history.next = 0;
+        idx.begin = idx.history_matches = 0;
+        idx.matches.clear();
     }
 
-    const int n = total_lines();
-    for (int line = 0; line < n; ++line) {
-        const auto *row = row_at(line);
-        if (!row) continue;
-        std::u32string line_lower;
-        line_lower.reserve(row->size());
-        std::vector<int> columns;
-        columns.reserve(row->size());
-        const auto &source = line_at(line);
-        for (int x = 0; x < cols_ - int(source.wrapped && source.padded); ++x) {
-            const auto &cell = (*row)[x];
+    // Streaming KMP: carry only the query-sized ring across soft wraps. A
+    // suffix unit cannot start a match, nor may a hit end inside a cluster.
+    auto consume = [&](SearchIndex::Cursor &cursor, int line) {
+        const auto &row = line_at(line - idx.origin);
+        int end = row.extent();
+        if (!row.wrapped)
+            while (end && !row.cells[end - 1].printed && row.cells[end - 1].codepoint == ' ') --end;
+        for (int x = 0; x < end; ++x) {
+            const Cell &cell = row.cells[x];
             if (!cell.width) continue;
-            auto append = [&](uint32_t cp) {
-                line_lower += static_cast<char32_t>(towlower(cp));
-                columns.push_back(x);
-            };
-            append(cell.codepoint);
-            if (cell.suffix) for (auto cp : *cell.suffix) append(cp);
+            const size_t count = cell.suffix ? cell.suffix->size() : 0;
+            for (size_t i = 0; i <= count; ++i) {
+                search_units(i ? (*cell.suffix)[i - 1] : cell.codepoint,
+                             [&](char32_t cp, bool first, bool last) {
+                    cursor.starts[cursor.next] = {line, !i && first ? x : -1};
+                    if (++cursor.next == pattern.size()) cursor.next = 0;
+                    auto &n = cursor.matched;
+                    while (n && cp != pattern[n]) n = idx.failure[n - 1];
+                    if (cp == pattern[n]) ++n;
+                    if (n != pattern.size()) return;
+                    const auto start = cursor.starts[cursor.next];
+                    if (start.col >= 0 && last && i == count) {
+                        idx.matches.push_back({start, {line, x + cell.width - 1}});
+                        n = 0;
+                    } else n = idx.failure[n - 1];
+                });
+            }
         }
-        size_t pos = 0;
-        while ((pos = line_lower.find(q_lower, pos)) != std::string::npos) {
-            int first = columns[pos], last = columns[pos + q_lower.size() - 1];
-            matches.push_back({line, first, last + (*row)[last].width - first});
-            pos += std::max<size_t>(1, q_lower.size());
-        }
-    }
-    return matches;
+        if (!row.wrapped) cursor.matched = 0;
+    };
+    const int stop = std::min(idx.origin + stable, idx.scanned + budget);
+    while (idx.scanned < stop) consume(idx.history, idx.scanned++);
+    idx.history_matches = idx.matches.size();
+    if (idx.scanned < idx.origin + stable) return false;
+    // Revisit the mutable tail on each PTY dispatch, preserving the prefix
+    // state even when a graphic spans the history/grid boundary.
+    auto tail = idx.history;
+    for (int line = idx.scanned; line < idx.origin + total_lines(); ++line) consume(tail, line);
+    return true;
+}
+
+std::vector<SearchMatch> TerminalSession::search(std::string_view query) const {
+    SearchIndex index(query);
+    scan(index, total_lines());
+    return std::move(index.matches);
 }
 
 } // namespace SzpontTerminal

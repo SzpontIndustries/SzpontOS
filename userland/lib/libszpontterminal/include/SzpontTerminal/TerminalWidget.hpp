@@ -114,11 +114,14 @@ private:
         std::shared_ptr<TerminalSession> session;
         std::optional<PasteReview> review;
         bool requesting_paste{};
-        bool search_pending{};
+        uint64_t search_revision{};
+        SzpontUI::TimerId search_timer{};
+        bool search_pending{}, reveal_match{};
+        int search_steps{};
         std::string displayed_title;
         std::string export_message;
         SzpontUI::TimerId notice_timer{};
-        std::vector<SearchMatch> matches;
+        std::optional<TerminalSession::SearchIndex> search;
         int active_match{-1};
         int mouse_buttons{};
         TermCoord last_mouse{-1, -1};
@@ -139,6 +142,7 @@ private:
     void update_font_metrics();
     void update_layout_metrics();
     void run_search(bool advance = false, int dir = 1);
+    void refresh_search();
     std::shared_ptr<SzpontUI::GlyphBitmap> resolve_glyph(uint32_t codepoint);
     bool draw_special_glyph(SzpontUI::Painter &painter, uint32_t cp, SzpontUI::Rect cell,
                             SzpontUI::Color color);

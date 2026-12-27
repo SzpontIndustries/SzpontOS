@@ -56,9 +56,7 @@ struct TermCoord {
 };
 
 struct SearchMatch {
-    int line{0};
-    int start_col{0};
-    int length{0};
+    TermCoord first, last; // Inclusive, including the final graphic's full width.
 };
 
 struct Selection {
@@ -159,6 +157,21 @@ public:
 
 private:
     friend class TerminalWidget;
+    struct SearchIndex {
+        std::u32string pattern;
+        std::vector<size_t> failure;
+        struct Cursor {
+            std::vector<TermCoord> starts;
+            size_t next{}, matched{};
+        } history;
+        std::vector<SearchMatch> matches;
+        size_t begin{}, history_matches{};
+        int scanned{}, origin{};
+        uint64_t epoch{}, dropped{};
+        explicit SearchIndex(std::string_view query);
+    };
+    bool scan(SearchIndex &index, int budget) const;
+    uint64_t text_revision_{}, history_epoch_{}, dropped_rows_{};
     bool begin_spawn(int cols, int rows, const std::string &shell_path,
                      const std::vector<std::string> &args, const std::string &title,
                      int cell_width, int cell_height, const std::string &directory);
@@ -303,6 +316,7 @@ private:
         int top{}, bottom{};
         int offset{};
         TermCoord view_anchor{-1, 0};
+        TermCoord search_anchor{-1, 0};
         Cell last_graphic{};
         ClusterState cluster{};
         bool at_margin{}; // Last print reached the edge with DECAWM disabled.
