@@ -4,6 +4,7 @@
 #include "ViewerPreferencesJournal.hpp"
 #include "ExportUndoJournal.hpp"
 #include "ExportCapacity.hpp"
+#include "SheetPages.hpp"
 #include <cstdio>
 #include <cerrno>
 #include <sys/inotify.h>
@@ -242,9 +243,8 @@ bool ImageViewerWindow::Export::transfer_sheet(BatchExportJournal::Codec &io) {
     for (size_t i = 0; i < count; ++i) {
         Entry entry{};
         if (!io.reading) entry = (*sheet)[i];
-        if (!io.path(entry.path, 4095) || entry.path.empty() || entry.path == target.path ||
-            entry.path == temporary || !io.token(entry.parent) || !entry.parent.filesystem ||
-            !io.token(entry.version) || !entry.version.filesystem) return false;
+        if (!SingleExportJournal::sheet_input(io, entry.path, entry.parent, entry.version) ||
+            entry.path == target.path || entry.path == temporary) return false;
         if (io.reading) (*entries)[i] = std::move(entry);
     }
     if (io.reading) sheet = std::move(entries);
@@ -324,10 +324,8 @@ bool ImageViewerWindow::Export::transfer(std::string &bytes, bool reading) {
         folder = parent_path(target.path);
     }
     if (recipe) return frame.valid(original);
-    auto leaf = temporary.substr(temporary.rfind('/') + 1);
     return frame.valid(original) && target.path != temporary && parent_path(temporary) == folder &&
-           leaf.size() == 24 && !leaf.compare(0, 12, ".szpontview-") &&
-           leaf.find_first_not_of("0123456789abcdef", 12) == std::string::npos;
+           SingleExportJournal::stage_name(temporary);
 }
 
 int ImageViewerWindow::Export::prepare_sheet(std::unique_ptr<SingleExportJournal::Profile> &lock) {
@@ -1457,6 +1455,30 @@ std::string ImageViewerWindow::Preset::description() const {
 // window can navigate or edit without changing the frozen selection or pixels.
 struct ImageViewerWindow::BatchWindow final : Window {
     using Failure = BatchExportJournal::Failure;
+    struct PagePlan : SheetPages {
+        size_t edited = SIZE_MAX;
+        Frame frame;
+        PngSize original;
+
+        bool transfer(BatchExportJournal::Codec &io, std::shared_ptr<Files> &files, size_t pages) {
+            uint32_t images = files ? files->size() : 0;
+            uint8_t background = layout.background;
+            if (!io.scalar(images) || !io.scalar(rows) || !io.scalar(layout.columns) ||
+                !io.scalar(layout.cell) || !io.scalar(layout.gap) || !io.scalar(background) ||
+                background > PngSheet::Black || count(images) != pages ||
+                !io.text(pattern, 255) || !valid_pattern() || !io.scalar(edited)) return false;
+            layout.background = static_cast<PngSheet::Background>(background);
+            if (edited != SIZE_MAX && (edited >= images || !io.scalar(original.width) ||
+                !io.scalar(original.height) || !frame.transfer(io) || !frame.valid(original))) return false;
+            if (io.reading) files = std::make_shared<Files>(images);
+            for (auto &entry : *files)
+                if (!SingleExportJournal::sheet_input(io, entry.path, entry.parent, entry.version) ||
+                    io.bytes.size() > BatchExportJournal::maximum) return false;
+            return true;
+        }
+    };
+    const std::optional<PagePlan> requested_pages;
+    std::optional<PagePlan> pages;
     // SPB3 stores the reference grid and its exact fixed-point edges, before
     // manual orientation. A resize in the viewer never forces a batch size.
     struct Recipe {
@@ -1514,6 +1536,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         return frame;
     }
     PngSize output_size(PngSize image) const {
+        if (pages) return image;
         auto frame = output_frame(image);
         return frame.valid(image) ? frame.region().size : PngSize{};
     }
@@ -1525,7 +1548,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         std::optional<file_version_t> previous;
         PngProof proof;
         PngSize source;
-        bool ready{}, conflict{};
+        bool ready{}, conflict{}, skipped{};
     };
     const bool originals;
     BatchExportJournal journal;
@@ -1580,9 +1603,10 @@ struct ImageViewerWindow::BatchWindow final : Window {
     std::unique_ptr<Worker> worker = std::make_unique<Worker>();
 
     BatchWindow(ImageViewerWindow &viewer, Files files, const std::string &initial, int selected,
-                std::optional<Preset> chosen, bool copy_originals)
-        : Window({ui_px(704), ui_px(566)}, copy_originals ? "Copy originals" : "Batch PNG"), requested(chosen), preset(chosen),
-          originals(copy_originals), journal(originals),
+                std::optional<Preset> chosen, bool copy_originals, std::optional<PagePlan> plan = {})
+        : Window({ui_px(704), ui_px(566)}, plan ? "Contact sheet pages" : copy_originals ? "Copy originals" : "Batch PNG"),
+          requested_pages(plan), pages(plan), requested(chosen), preset(chosen),
+          originals(copy_originals), journal(originals, bool(pages)),
           owner(viewer), initial_selection(selected), choices(std::move(files)) {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int w, int h = 32) {
@@ -1603,7 +1627,12 @@ struct ImageViewerWindow::BatchWindow final : Window {
             picker->show();
         });
         destination->set_text(initial);
-        if (originals) {
+        if (pages) {
+            place(std::make_shared<Label>("Name pattern ({page} = 0001)"), 14, 48, 258);
+            place(limit, 278, 48, 412);
+            limit->set_text(pages->pattern);
+            replace->set_text("New copy for changed output");
+        } else if (originals) {
             open_results->set_text("Open copies");
             place(std::make_shared<Label>("JPEG, PNG, BMP · original names, extensions and embedded metadata"), 14, 48, 676);
             place(replace_files, 324, 84, 366);
@@ -1769,31 +1798,37 @@ struct ImageViewerWindow::BatchWindow final : Window {
         edits->set_enabled(editable && !started && !preset);
         copies->set_enabled(editable);
         cancel->set_text(active ? "Cancel" : "Close");
-        back->set_enabled(!active && !blocked && (!started || preview));
-        back->set_text(started ? "Change policy" : preview ? "Change selection" : "Preview all");
-        action->set_enabled(!active && !blocked);
+        back->set_enabled(!active && !blocked && (preview || (!started && !pages)));
+        back->set_text(started ? "Change policy" : pages ? "Change options" : preview ? "Change selection" : "Preview all");
+        action->set_enabled(!active && !blocked && (!pages || started || !choices.empty()));
         action->set_text(preview ? (started ? "Resume all ready" : originals ? "Copy originals" : "Export PNG") :
-                         started ? "Verify batch" : "Preview selected");
+                         started ? "Verify batch" : pages ? "Preview pages" : "Preview selected");
         update();
     }
     void describe_mode() {
+        if (pages) {
+            size_t n = started || preview ? sources->size() : choices.size();
+            return parameters->set_text(std::to_string(n) + " images · " + std::to_string(pages->count(n)) +
+                " pages · " + std::to_string(pages->layout.columns) + " columns × " + std::to_string(pages->rows) + " rows/page");
+        }
         if (originals) return parameters->set_text("Byte-for-byte from disk · unsaved edits and view transforms are excluded.");
         if (preset) return parameters->set_text("Preset · " + preset->description());
         parameters->set_text(edits->is_checked() ? "Preview captures the current image’s applied crop, rotation and flips." :
                                                   "Disk originals · no manual crop, rotation or flips");
     }
     void select_sources(int selected) {
+        preview = false;
         describe_mode();
         capacity->set_text("");
         log_capacity->set_text("");
-        preview = false;
         totals->set_text("");
         std::vector<ListEntry> items;
         for (auto &file : choices) items.push_back({file.path, {}, {}});
-        list->set_multiple(true);
+        list->set_multiple(!pages);
         list->set_entries(std::move(items));
-        list->set_selected(selected);
-        message->set_text(originals ? "Ctrl / Shift to select disk originals. Preview before copying." :
+        list->set_selected(pages ? -1 : selected);
+        message->set_text(pages ? "All listed images will be included in order. Choose a folder and preview pages." :
+                          originals ? "Ctrl / Shift to select disk originals. Preview before copying." :
                           preset ? "Ctrl / Shift to select. Images outside the crop bounds will be skipped." :
                                    "Ctrl / Shift to select. Max edge applies after cropping.");
         controls();
@@ -1983,13 +2018,15 @@ struct ImageViewerWindow::BatchWindow final : Window {
         constexpr uint32_t spb1 = 0x31425053, spb2 = 0x32425053, spb3 = 0x33425053;
         constexpr uint32_t spb4 = 0x34425053; // Full preset, independent of the account catalog.
         constexpr uint32_t spc1 = 0x31435053; // Disk copies, no pixel recipe.
-        uint32_t magic = originals ? spc1 : preset ? spb4 : spb3, count = rows.size();
+        constexpr uint32_t spp1 = 0x31505053; // Ordered sheet inputs followed by page publication records.
+        uint32_t magic = pages ? spp1 : originals ? spc1 : preset ? spb4 : spb3, count = rows.size();
         uint8_t flags = keep | ((originals ? overwrite : nearest) << 1) | (recipe.has_value() << 2);
-        if (!io.scalar(magic) || (originals ? magic != spc1 : magic != spb1 && magic != spb2 && magic != spb3 && magic != spb4) ||
+        if (!io.scalar(magic) || (pages ? magic != spp1 : originals ? magic != spc1 : magic != spb1 && magic != spb2 && magic != spb3 && magic != spb4) ||
             !io.scalar(count) || !count || count > 4096 ||
             !io.scalar(flags) || flags > (magic == spb3 ? 7 : 3) || !io.scalar(longest) || longest < 0 || longest > PngSize::max_side ||
             !io.path(folder) || folder.empty() || !io.token(parent) || !parent.filesystem) return false;
         if (originals && (longest || flags == 3)) return false;
+        if (pages && (longest || flags > 1 || !pages->transfer(io, sources, count))) return false;
         if (reading) {
             preset.reset();
             if (magic == spb4) preset.emplace();
@@ -1998,22 +2035,33 @@ struct ImageViewerWindow::BatchWindow final : Window {
             keep = flags & 1;
             nearest = !originals && (flags & 2);
             overwrite = originals && (flags & 2);
-            sources = std::make_shared<Files>(count);
+            if (!pages) sources = std::make_shared<Files>(count);
             rows.resize(count);
         }
         if (preset && (longest || !preset->transfer(io) || nearest != preset->frame.resize.nearest)) return false;
         if (recipe && !recipe->transfer(io)) return false;
         std::set<std::string> names;
+        if (pages && reading) for (const auto &entry : *sources) names.insert(entry.path);
         for (size_t i = 0; i < count; ++i) {
             auto &entry = (*sources)[i];
             auto &st = entry.pinned.info;
             auto &row = rows[i];
-            if (!io.path(entry.path, 4095) || entry.path.empty() || !io.token(entry.version) || !io.token(entry.parent) ||
+            if (!pages && (!io.path(entry.path, 4095) || entry.path.empty() || !io.token(entry.version) || !io.token(entry.parent) ||
                 !io.scalar(st.st_mode) || !io.scalar(st.st_size) || !io.scalar(st.st_mtime) || !io.scalar(st.st_mtim.tv_nsec) ||
-                !io.scalar(st.st_ctime) || !io.scalar(st.st_ctim.tv_nsec) || !io.path(row.path) ||
+                !io.scalar(st.st_ctime) || !io.scalar(st.st_ctim.tv_nsec))) return false;
+            if (!io.path(row.path) ||
                 !io.scalar(row.state) || row.state > Row::Saved || !io.path(row.temporary) || !io.token(row.staged) ||
                 !io.scalar(row.proof.length) || !io.scalar(row.proof.checksum)) return false;
             if (magic != spb1 && (!io.scalar(row.failure) || row.failure > Failure::Unsynced)) return false;
+            if (pages) {
+                row.source = pages->dimensions(i, sources->size());
+                uint8_t skipped = row.skipped;
+                if (!io.scalar(skipped) || skipped > 1 || (skipped && (row.state != Row::Unpublished || !row.path.empty())))
+                    return false;
+                row.skipped = skipped;
+                if (row.state != Row::Unpublished && (!SingleExportJournal::stage_name(row.temporary) ||
+                    uint64_t(row.proof.length) > row.source.png_bound())) return false;
+            }
             if (originals) {
                 auto previous = row.previous.value_or(file_version_t{});
                 if (!io.token(previous)) return false;
@@ -2035,13 +2083,15 @@ struct ImageViewerWindow::BatchWindow final : Window {
             }
             if (!row.path.empty() && (parent_path(row.path) != folder || row.path.size() < 5 ||
                 (!originals && row.path.compare(row.path.size() - 4, 4, ".png")) || !names.insert(row.path).second ||
-                !S_ISREG(st.st_mode) || !has_choice(entry))) return false;
+                (!pages && (!S_ISREG(st.st_mode) || !has_choice(entry))))) return false;
             if (row.state != Row::Unpublished && (row.path.empty() || !row.staged.filesystem || row.proof.length <= 0 ||
                 parent_path(row.temporary) != folder || row.temporary.compare(row.temporary.rfind('/') + 1, 12, ".szpontview-"))) return false;
             if (!reading) continue;
-            if (entry.version.filesystem) entry.pinned.version = entry.version;
-            else { st.st_dev = entry.version.generation; st.st_ino = entry.version.inode; }
-            row.result = row.state == Row::Saved ? "Saved" : row.state == Row::Sync ? "Sync pending" :
+            if (!pages) {
+                if (entry.version.filesystem) entry.pinned.version = entry.version;
+                else { st.st_dev = entry.version.generation; st.st_ino = entry.version.inode; }
+            }
+            row.result = row.skipped ? "Skipped: name conflict" : row.state == Row::Saved ? "Saved" : row.state == Row::Sync ? "Sync pending" :
                          row.state == Row::Staged ? "Check publication" : "Not published";
         }
         return io.finish();
@@ -2059,11 +2109,14 @@ struct ImageViewerWindow::BatchWindow final : Window {
             if (folder.empty() || folder.find('\0') != std::string::npos || folder.size() >= 256)
                 return message->set_text("Enter an existing output folder");
             longest = 0;
-            for (char c : limit->text()) {
+            if (pages) {
+                pages->pattern = limit->text();
+                if (!pages->valid_pattern()) return message->set_text("Use one {page} and a .png suffix, e.g. album-{page}.png");
+            } else for (char c : limit->text()) {
                 if (c < '0' || c > '9' || (longest = longest * 10 + c - '0') > PngSize::max_side)
                     return message->set_text("Use a maximum edge of 1–16384 pixels");
             }
-            if (!longest && !limit->text().empty()) return message->set_text("Leave blank for original size");
+            if (!pages && !longest && !limit->text().empty()) return message->set_text("Leave blank for original size");
             nearest = preset ? preset->frame.resize.nearest : pixels->is_checked();
             recipe.reset();
             if (!preset && edits->is_checked()) {
@@ -2080,9 +2133,9 @@ struct ImageViewerWindow::BatchWindow final : Window {
             parent = folder == picked_folder ? picked_version : file_version_t{};
             sources = std::make_shared<Files>();
             for (size_t i = 0; i < choices.size(); ++i)
-                if (all || list->selected_indices().count(i)) sources->push_back(choices[i]);
+                if (pages || all || list->selected_indices().count(i)) sources->push_back(choices[i]);
             if (sources->empty()) return message->set_text("Select at least one image");
-            rows.assign(sources->size(), {});
+            rows.assign(pages ? pages->count(sources->size()) : sources->size(), {});
         }
         keep = copies->is_checked();
         overwrite = originals && !keep && replace_files->is_checked();
@@ -2145,6 +2198,50 @@ struct ImageViewerWindow::BatchWindow final : Window {
         }
     }
 
+    void plan_page(size_t i, PngNames &names, Export &task) {
+        auto &row = rows[i];
+        const bool new_copy = int(i) == resolve;
+        if (!new_copy && row.skipped && !keep) {
+            row.conflict = true;
+            row.result = "Skipped: name conflict";
+            return;
+        }
+        if (!new_copy && row.state != Row::Unpublished && !verify(row, task)) return;
+        const bool published = !new_copy && (row.state == Row::Saved || row.state == Row::Sync);
+        for (size_t j = pages->first(i); j < pages->end(i, sources->size()); ++j) {
+            if (task.cancelled) return;
+            Snapshot named;
+            if ((*sources)[j].audit(named) != Entry::Valid) {
+                // A source conflict cannot invalidate an already verified PNG
+                // or turn a directory sync retry into a second render.
+                if (published) {
+                    row.result += " · source " + std::to_string(j + 1) + " changed";
+                    return;
+                }
+                row.conflict = true;
+                row.result = "Source " + std::to_string(j + 1) + " changed; restore or start a new plan";
+                return;
+            }
+        }
+        if (published) return;
+        if (new_copy || row.path.empty()) {
+            std::string chosen;
+            int error = names.choose(folder, pages->name(i), keep || new_copy, task.cancelled, chosen);
+            if (error) {
+                row.conflict = error == EEXIST;
+                if (row.path.empty()) row.skipped = row.conflict;
+                row.result = row.conflict ? "Skipped: name conflict" : strerror(error);
+                return;
+            }
+            row = {};
+            row.path = std::move(chosen);
+        }
+        FilePicker::SaveTarget target{row.path, parent, std::nullopt};
+        row.conflict = target.conflict() != nullptr;
+        row.ready = !row.conflict;
+        row.result = row.conflict ? "Destination changed" : row.state == Row::Staged ? "Staged; publish" : "Ready";
+    }
+
     // Worker only. The UI reads the plan after the ready_export handoff.
     int plan(Worker &engine, Export &task) {
         if (rows.size() > 4096) return E2BIG;
@@ -2170,6 +2267,10 @@ struct ImageViewerWindow::BatchWindow final : Window {
             if (task.cancelled) return ECANCELED;
             auto &row = rows[i];
             row.ready = row.conflict = false;
+            if (pages) {
+                plan_page(i, names, task);
+                continue;
+            }
             auto &entry = (*sources)[i];
             const bool resolve_this = int(i) == resolve;
             if (!resolve_this && row.state != Row::Unpublished) {
@@ -2235,6 +2336,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
         for (size_t i = 0; i < rows.size(); ++i) {
             if (task.cancelled) return ECANCELED;
             if (!rows[i].ready || rows[i].state != Row::Unpublished) continue;
+            if (pages) {
+                disk.png(rows[i].source);
+                journal_bytes += folder.size() + (folder == "/" ? 0 : 1) + 24;
+                continue;
+            }
             if (originals) {
                 disk.original((*sources)[i].pinned.info.st_size);
                 journal_bytes += folder.size() + (folder == "/" ? 0 : 1) + 24;
@@ -2267,6 +2373,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
             disk.png(result);
             journal_bytes += folder.size() + (folder == "/" ? 0 : 1) + 24;
         }
+        if (journal_bytes > BatchExportJournal::maximum) return EFBIG;
         disk.journal(journal_bytes, journal.size());
         estimate = disk.summary(originals);
         log_estimate = disk.log(originals);
@@ -2287,10 +2394,15 @@ struct ImageViewerWindow::BatchWindow final : Window {
         // Only an intact stage and the reviewed destination qualify.
         // Bind the source and directory checks to the actual rename epoch.
         auto epoch = szpont_tree_epoch();
-        const auto &entry = (*sources)[cursor];
-        Snapshot source, directory;
-        if (!source.lookup(entry.path) || !entry.accepts(source) || !directory.capture(output.directory->fd) ||
-            !directory.matches_token(parent) || output.target.conflict()) return EAGAIN;
+        Snapshot directory;
+        if (pages) {
+            if (int error = output.check_sources()) return error;
+        } else {
+            const auto &entry = (*sources)[cursor];
+            Snapshot source;
+            if (!source.lookup(entry.path) || !entry.accepts(source)) return EAGAIN;
+        }
+        if (!directory.capture(output.directory->fd) || !directory.matches_token(parent) || output.target.conflict()) return EAGAIN;
         if (output.target.version) {
             Snapshot disk;
             if (!overwrite || !disk.lookup(output.target.path) || !replaceable(disk) ||
@@ -2311,6 +2423,15 @@ struct ImageViewerWindow::BatchWindow final : Window {
     int export_row(Worker &engine, Export &output) {
         auto &row = rows[cursor];
         row.failure = Failure::Clear;
+        if (pages) {
+            auto first = pages->first(cursor), end = pages->end(cursor, sources->size());
+            output.sheet = std::make_shared<Files>(sources->begin() + first, sources->begin() + end);
+            output.layout = pages->layout;
+            output.active_cell = pages->edited >= first && pages->edited < end ? pages->edited - first : SIZE_MAX;
+            output.frame = pages->frame;
+            output.original = pages->original;
+            output.rebuilding = output.confirmed = true;
+        }
         int error = row.state == Row::Unpublished ? convert(engine, output) : resume_stage(engine, output);
         row.failure = BatchExportJournal::classify(error);
         if (journal_error) {
@@ -2330,14 +2451,6 @@ struct ImageViewerWindow::BatchWindow final : Window {
         return error;
     }
     int convert(Worker &engine, Export &output) {
-        Worker::Job input;
-        input.generation = output.generation;
-        input.document = std::make_shared<Document>();
-        auto &doc = *input.document;
-        doc.collection = sources;
-        doc.position = cursor;
-        doc.path = (*sources)[cursor].path;
-        output.document = input.document;
         output.target = {rows[cursor].path, parent, rows[cursor].previous};
         output.before_publish = [this, &output] {
             auto &row = rows[cursor];
@@ -2347,6 +2460,15 @@ struct ImageViewerWindow::BatchWindow final : Window {
             row.state = Row::Staged;
             return checkpoint(&output.checkpoint_unchanged);
         };
+        if (pages) return engine.save(output);
+        Worker::Job input;
+        input.generation = output.generation;
+        input.document = std::make_shared<Document>();
+        auto &doc = *input.document;
+        doc.collection = sources;
+        doc.position = cursor;
+        doc.path = (*sources)[cursor].path;
+        output.document = input.document;
         if (originals) {
             const auto &entry = (*sources)[cursor];
             File source(entry.path, 0, entry.base.get());
@@ -2417,6 +2539,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
             if (operation == Operation::Forget || rows.empty()) {
                 rows.clear();
                 sources.reset();
+                pages = requested_pages;
+                if (pages) limit->set_text(pages->pattern);
                 recipe.reset();
                 preset = requested;
                 if (preset) {
@@ -2432,12 +2556,13 @@ struct ImageViewerWindow::BatchWindow final : Window {
             }
             recorded = started = true;
             destination->set_text(folder);
-            limit->set_text(longest ? std::to_string(longest) : "");
+            limit->set_text(pages ? pages->pattern : longest ? std::to_string(longest) : "");
             pixels->set_checked(nearest);
             edits->set_checked(recipe.has_value());
             copies->set_checked(keep);
             replace_files->set_checked(overwrite);
             report(false);
+            if (pages && !choices.empty()) message->set_text("Saved pages loaded. Forget the record to use your new selection.");
             if (requested) message->set_text("Saved batch loaded. Forget its record to start with the selected preset.");
             return;
         }
@@ -2505,7 +2630,9 @@ struct ImageViewerWindow::BatchWindow final : Window {
             if (row.state != Row::Unpublished) dimensions += " · " + std::to_string(row.proof.length) + " B";
             else if (originals && row.ready) dimensions += " · " + std::to_string((*sources)[i].pinned.info.st_size) + " B";
             else if (size.valid()) dimensions += " · ≤" + std::to_string(size.png_bound()) + " B";
-            items.push_back({reason + row.result + dimensions + "   " + row.path.substr(row.path.rfind('/') + 1), (*sources)[i].path, {}});
+            auto prefix = pages ? "#" + std::to_string(i + 1) + " · " + pages->range(i, sources->size()) + " · " : std::string{};
+            items.push_back({prefix + reason + row.result + dimensions + "   " + row.path.substr(row.path.rfind('/') + 1),
+                             (*sources)[pages ? pages->first(i) : i].path, {}});
         }
         list->set_multiple(started);
         list->set_entries(std::move(items));
@@ -2527,8 +2654,9 @@ struct ImageViewerWindow::SheetWindow final : Window {
     std::shared_ptr<CheckBox> all = std::make_shared<CheckBox>("All images (off: Ctrl / Shift selection)", true);
     std::shared_ptr<Label> preview = std::make_shared<Label>();
     std::shared_ptr<Button> save = std::make_shared<Button>("Save as…");
-    std::array<std::shared_ptr<TextBox>, 3> fields;
-    PngSheet layout;
+    std::array<std::shared_ptr<TextBox>, 4> fields;
+    BatchWindow::PagePlan plan;
+    PngSheet &layout = plan.layout;
     size_t total;
     bool ready{};
 
@@ -2546,11 +2674,28 @@ struct ImageViewerWindow::SheetWindow final : Window {
         layout.columns = number(fields[0]->text());
         layout.cell = number(fields[1]->text());
         layout.gap = number(fields[2]->text());
+        plan.rows = number(fields[3]->text());
         size_t count = all->is_checked() ? total : list->selected_indices().size();
+        bool paginate = !fields[3]->text().empty();
+        save->set_text(paginate ? "Pages…" : "Save as…");
+        if (paginate && ready && count) {
+            auto n = plan.count(count);
+            save->set_enabled(n != 0);
+            if (count > SheetPages::max_images) return preview->set_text("Select at most 65536 images");
+            if (plan.rows > 0 && layout.columns > 0 && count > SheetPages::max_pages * plan.capacity())
+                return preview->set_text("More than 4096 pages. Increase rows or columns.");
+            if (!n) return preview->set_text("Invalid rows or page size (max 16384 px/side, 16 MP)");
+            auto details = [&](size_t page) {
+                auto size = plan.dimensions(page, count);
+                return plan.range(page, count) + ": " + std::to_string(size.width) + "×" + std::to_string(size.height);
+            };
+            return preview->set_text(std::to_string(n) + " pages · " + details(0) +
+                                     (n > 1 ? " … " + details(n - 1) : "") + " px");
+        }
         auto size = layout.dimensions(count);
         save->set_enabled(ready && count <= 4096 && size.valid());
         preview->set_text(!ready ? "Checking source versions…" : !count ? "Select at least one image" :
-            count > 4096 ? "Select at most 4096 images" :
+            count > 4096 ? "Enter rows per page for more than 4096 images" :
             !size.valid() ? "Invalid layout: max 16384 px per side and 16,777,216 pixels" :
             std::to_string(count) + " images · PNG " + std::to_string(size.width) + " × " +
             std::to_string(size.height) + " px");
@@ -2567,17 +2712,18 @@ struct ImageViewerWindow::SheetWindow final : Window {
             add_child(widget);
             widget->set_bounds({ui_px(x), ui_px(y), ui_px(w), ui_px(h)});
         };
-        const char *labels[] = {"Columns", "Cell (px)", "Gap (px)"};
-        for (int i = 0; i < 3; ++i) {
+        const char *labels[] = {"Columns", "Cell (px)", "Gap (px)", "Rows/page"};
+        for (int i = 0; i < 4; ++i) {
             place(std::make_shared<Label>(labels[i]), 16 + i * 112, 8, 104);
             fields[i] = std::make_shared<TextBox>();
-            fields[i]->set_text(i == 0 ? std::to_string(std::min<size_t>(4, total)) : i == 1 ? "192" : "8");
+            fields[i]->set_text(i == 0 ? std::to_string(std::min<size_t>(4, total)) : i == 1 ? "192" :
+                                i == 2 ? "8" : total > 80 ? "5" : "");
             place(fields[i], 16 + i * 112, 42, 100);
             fields[i]->on_text_changed.connect([this](const auto &) { refresh(); });
         }
         auto background = std::make_shared<Button>("Transparent");
-        place(std::make_shared<Label>("Background"), 356, 8, 220);
-        place(background, 356, 42, 228);
+        place(std::make_shared<Label>("Background"), 464, 8, 120);
+        place(background, 464, 42, 120);
         background->on_click.connect([this, button = background.get()] {
             layout.background = layout.background == PngSheet::Transparent ? PngSheet::White :
                                 layout.background == PngSheet::White ? PngSheet::Black : PngSheet::Transparent;
@@ -2594,9 +2740,17 @@ struct ImageViewerWindow::SheetWindow final : Window {
         list->set_selected(active < total ? int(active) : 0);
         list->on_selected.connect([this](int) { refresh(); });
         all->on_toggled.connect([this](bool) { refresh(); });
-        place(std::make_shared<Label>("Includes current edits. Other images use disk originals."), 16, 330, 568);
+        place(std::make_shared<Label>("Blank rows = one PNG. Includes current edits; others from disk."), 16, 330, 568);
         place(preview, 16, 366, 568);
         auto cancel = std::make_shared<Button>("Cancel");
+        auto resume = std::make_shared<Button>("Resume saved pages…");
+        place(resume, 16, 418, 244);
+        resume->on_click.connect([this, &owner] {
+            close();
+            owner.batch_window_ = std::make_shared<BatchWindow>(owner, Files{}, owner.directory_, 0,
+                std::nullopt, false, BatchWindow::PagePlan{});
+            owner.batch_window_->show();
+        });
         place(cancel, 306, 418, 124);
         place(save, 444, 418, 140);
         cancel->on_click.connect([this] { close(); });
@@ -2613,6 +2767,19 @@ struct ImageViewerWindow::SheetWindow final : Window {
                     }
                     if (i == active) current = sources->size();
                     sources->push_back((*files)[i]);
+                }
+                if (!fields[3]->text().empty()) {
+                    if (!plan.count(sources->size())) return refresh();
+                    if (!owner.current_ || ticket != owner.worker_->generation || owner.transforming())
+                        return preview->set_text("Collection changed; reopen sheet options");
+                    plan.edited = current;
+                    plan.frame = owner.painted_.frame();
+                    plan.original = owner.current_->original.oriented_size();
+                    auto folder = owner.directory_.empty() ? parent_path(sources->front().path) : owner.directory_;
+                    owner.batch_window_ = std::make_shared<BatchWindow>(owner, std::move(*sources), folder, 0,
+                        std::nullopt, false, plan);
+                    close();
+                    return owner.batch_window_->show();
                 }
                 if (!layout.dimensions(sources->size()).valid()) return refresh();
                 close();
@@ -2960,9 +3127,12 @@ void ImageViewerWindow::send_transfer(std::shared_ptr<Transfer> request, std::st
 
 void ImageViewerWindow::choose_sheet() try {
     stop_slides();
-    if (refresh_blocked() || !worker_available()) return;
+    if (refresh_blocked() || !worker_available() || (batch_window_ && batch_window_->is_visible())) return;
     if (pending_sync_) return resolve_sync({});
-    if (!image_count()) return (void)fail(current_file_, "Open a collection or image folder first");
+    if (!image_count()) {
+        batch_window_ = std::make_shared<BatchWindow>(*this, Files{}, directory_, 0, std::nullopt, false, BatchWindow::PagePlan{});
+        return batch_window_->show();
+    }
     auto files = std::make_shared<Files>();
     const auto active = image_cursor();
     for (size_t i = 0; i < image_count(); ++i) {
@@ -4044,7 +4214,8 @@ int ImageViewerWindow::Worker::save(Export &job) {
     if (cancelled()) return ECANCELED;
     ImagePixels canvas;
     if (job.sheet) {
-        if (int error = job.prepare_sheet(lock)) return error;
+        // Page batches already checkpointed the whole recipe before the first render.
+        if (int error = journaled ? job.prepare_sheet(lock) : job.check_sources()) return error;
         if (!job.confirmed) return 0;
         if (int error = compose(job, canvas)) return error;
         if (cancelled()) return ECANCELED;

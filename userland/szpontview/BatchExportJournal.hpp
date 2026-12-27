@@ -18,7 +18,6 @@ class BatchExportJournal {
     size_t record_bytes{};
     file_version_t base{}, guard{};
     std::string lock_path;
-    static constexpr size_t maximum = 24u << 20;
 
     static bool exact(file_version_t a, file_version_t b) {
         return a.filesystem == b.filesystem && a.inode == b.inode &&
@@ -33,8 +32,9 @@ class BatchExportJournal {
         return !szpont_lversion(lock_path.c_str(), &current) && exact(current, guard);
     }
 public:
-    explicit BatchExportJournal(bool originals = false)
-        : name((originals ? "szpontview-originals-" : "szpontview-batch-") + std::to_string(getuid())) {}
+    static constexpr size_t maximum = 24u << 20;
+    explicit BatchExportJournal(bool originals = false, bool pages = false)
+        : name((pages ? "szpontview-pages-" : originals ? "szpontview-originals-" : "szpontview-batch-") + std::to_string(getuid())) {}
     static bool read_bytes(int fd, std::string &data, size_t limit = maximum) {
         struct stat st{};
         if (!owned(fd, st) || st.st_size < 8 || st.st_size > off_t(limit)) return false;

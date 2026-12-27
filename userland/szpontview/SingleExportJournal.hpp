@@ -14,6 +14,19 @@ struct SingleExportJournal {
     unsigned slot{slots};
     file_version_t version{};
 
+    // Single sheets and paginated batches use identical source pins and
+    // stage names. Only one journal owns a given rename intent.
+    static bool sheet_input(BatchExportJournal::Codec &io, std::string &path,
+                            file_version_t &parent, file_version_t &source) {
+        return io.path(path, 4095) && !path.empty() && io.token(parent) && parent.filesystem &&
+               io.token(source) && source.filesystem;
+    }
+    static bool stage_name(const std::string &path) {
+        auto leaf = path.substr(path.rfind('/') + 1);
+        return leaf.size() == 24 && !leaf.compare(0, 12, ".szpontview-") &&
+               leaf.find_first_not_of("0123456789abcdef", 12) == std::string::npos;
+    }
+
     static std::string name(unsigned i) {
         return (i < first_sheet ? "szpontview-png-" : i < first_undo ? "szpontview-sheet-" : "szpontview-undo-") +
                std::to_string(getuid()) + "-" + std::to_string(i % first_sheet);
