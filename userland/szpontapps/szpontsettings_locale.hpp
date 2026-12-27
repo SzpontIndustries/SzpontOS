@@ -11,6 +11,16 @@ struct Message {
 };
 
 inline constexpr Message messages[] = {
+    {"Review changes", "Przegląd zmian"},
+    {"Apply and Revert affect only checked sections here.", "Zastosuj i Cofnij dotyczą tu tylko zaznaczonych sekcji."},
+    {"Select all", "Wszystkie"}, {"Include section", "Uwzględnij sekcję"},
+    {"Saved → Draft", "Zapisane → Szkic"}, {"Screen", "Ekran"},
+    {"Sign in again for open apps.", "Dla otwartych aplikacji zaloguj się ponownie."},
+    {"Takes effect at next login.", "Zmiana zadziała przy następnym logowaniu."},
+    {"Private wallpaper copy", "Prywatna kopia tapety"},
+    {"Multiple or invalid defaults", "Wiele ustawień domyślnych lub błędny wpis"},
+    {"No pending changes.", "Brak niezapisanych zmian."},
+    {"Select a changed section.", "Zaznacz sekcję ze zmianami."},
     {"Session presets", "Zestawy sesji"},
     {"Save drafts and compare selected sections before applying", "Zapisz ustawienia i porównaj wybrane sekcje przed zastosowaniem"},
     {"Save the current draft under a new name.", "Zapisz bieżący szkic pod nową nazwą."},

@@ -1425,7 +1425,9 @@ public:
              "xdg user-dirs documents downloads desktop pictures music videos folders directories "
              "dokumenty pobrane pulpit obrazy zdjęcia muzyka filmy katalogi foldery"},
             {Symbol::File, "Session presets", "Save drafts and compare selected sections before applying",
-             "presets profile restore compare session zestawy sesja profil przywróć porównaj backup export import kopia eksport"}
+             "presets profile restore compare session zestawy sesja profil przywróć porównaj backup export import kopia eksport"},
+            {Symbol::Info, "Review changes", "Apply and Revert affect only checked sections here.",
+             "changes review unsaved draft apply revert zmiany przegląd szkic zastosuj cofnij"}
         };
 
         for (size_t i = 0; i < std::size(tab_defs); ++i) {
@@ -1458,6 +1460,8 @@ public:
         build_startup_tab();
         build_dirs_tab();
         build_presets_tab();
+        review_tab_ = int(pages_.size());
+        pages_.push_back(std::make_shared<TabPage>("ReviewPage"));
         mode_wait_->set_visible(false);
         add_child(mode_wait_);
         add_child(mode_dialog_);
@@ -1646,7 +1650,17 @@ private:
         if (appearance && catalog_pending_ && catalog_view_ == CatalogView::Defaults) invalidate_catalog();
         // A delayed widget callback (e.g. paste) can outlive the focus change.
         if (transaction_) ++generation_;
-        if (appearance) dirty_ = true;
+        if (appearance) dirty_ = !(appearance_draft() == saved_app_) || (wallpaper_edited_ && wall_copy_->is_checked());
+        if (sys_dirty_ || login_dirty_) {
+            auto fields = config_fields();
+            auto changed = [&](int file) {
+                for (const auto &[key, value] : fields[file])
+                    if (value != config_base_[file].displayed(key)) return true;
+                return false;
+            };
+            if (sys_dirty_) sys_dirty_ = changed(HostFile) || changed(ResolverFile) || changed(ServicesFile);
+            if (login_dirty_) login_dirty_ = changed(LoginFile);
+        }
         update(header_rect_);
     }
 
@@ -1734,6 +1748,7 @@ private:
         for (size_t i = 0; i < tab_buttons_.size(); ++i) {
             tab_buttons_[i]->set_active(static_cast<int>(i) == idx);
         }
+        if (idx == review_tab_) build_review();
         scroll_->set_content(pages_[idx]);
         if (idx == presets_tab_) reload_presets(selected_preset());
         if (idx == system_tab_) refresh_live_stats();
@@ -1743,7 +1758,7 @@ private:
     }
 
     void update_actions(int idx) {
-        defaults_btn_->set_text(idx == presets_tab_ ? tr("Refresh") :
+        defaults_btn_->set_text(idx == review_tab_ ? tr("Select all") : idx == presets_tab_ ? tr("Refresh") :
                                 idx == apps_tab_ || idx == startup_tab_ ? tr("Reset") : tr("Defaults"));
         revert_btn_->set_text(idx == apps_tab_ ? tr("Discard") :
             idx == terminal_tab_ || idx == startup_tab_ ? tr("Reload") : tr("Revert"));
@@ -2094,13 +2109,14 @@ private:
         mode_wait_->set_visible(saving_);
         window_.set_focus_scope(saving_ ? mode_wait_.get() : nullptr);
         bool kept = result == DisplayReply::Kept && decision_ == Decision::Keep && save_error_.empty();
-        if (kept) mode_key_.clear();
+        if (kept && !batch_mode_) mode_key_.clear();
         refresh_modes();
         update(header_rect_);
         if (kept) {
-            if (batch_mode_ && transaction_ && transaction_serial_ == serial && transaction_->phase == Phase::Published)
+            if (batch_mode_ && transaction_ && transaction_serial_ == serial && transaction_->phase == Phase::Published) {
+                transaction_->mode_kept = true;
                 transaction_->resume(Phase::Committing);
-            else set_status(tr("Display saved."));
+            } else set_status(tr("Display saved."));
             return;
         }
         const char *message = "Mode unavailable or preview expired.";
@@ -2811,6 +2827,8 @@ private:
     }
 
     void stage_app(const std::string &mime, const std::string &id) {
+        std::string stored;
+        if (app_versions_.at(mime).stored_default(stored) && stored == id) return discard_app(mime);
         // Only an explicit conflict decision may rebase an existing draft.
         app_base_.try_emplace(mime, app_versions_.at(mime));
         app_drafts_[mime] = id;
@@ -3079,7 +3097,7 @@ private:
         if (sections_[Language]->is_checked()) strcpy(pending_region_.lang, next.session.lang);
         if (sections_[SettingsPresets::Layout]->is_checked()) strcpy(pending_region_.layout, next.session.layout);
         if (sections_[Zone]->is_checked()) strcpy(pending_region_.zone, next.session.zone);
-        if (sections_[Input]->is_checked()) {
+        if (sections_[SettingsPresets::Input]->is_checked()) {
             pending_region_.input = next.session.input;
             pending_region_.dpms_minutes = next.session.dpms_minutes;
             sync_display_input();
@@ -3091,9 +3109,9 @@ private:
             bool copy = wall_copy_->is_checked(), edited = wallpaper_edited_;
             pending_app_ = next.look;
             sync_appearance();
-            dirty_ = !(appearance_draft() == saved_app_);
             if (same_image) wall_copy_->set_checked(copy, false);
             wallpaper_edited_ = same_image ? edited : pending_app_.wallpaper != displayed_app_.wallpaper;
+            mark_dirty();
         }
         if (sections_[Terminal]->is_checked()) {
             terminal_.load(next.term);
@@ -3213,7 +3231,7 @@ private:
     }
 
     void region_changed() {
-        region_dirty_ = true;
+        region_dirty_ = session_difference(&saved_region_, &pending_region_) & (SESSION_LANG | SESSION_LAYOUT | SESSION_ZONE);
         update();
     }
 
@@ -3335,6 +3353,10 @@ private:
 
     void reset_defaults() {
         if (pending_mode_ || saving_) return;
+        if (active_tab_ == review_tab_) {
+            for (auto &[section, toggle] : review_switches_) toggle->set_checked(true, false);
+            return;
+        }
         if (active_tab_ == presets_tab_) return reload_presets(selected_preset());
         if (active_tab_ == dirs_tab_) {
             if (dirs_loading_ || !config_base_[DirsFile].readable) return;
@@ -3410,8 +3432,185 @@ private:
         set_status(tr("Defaults loaded. Click Apply to save."));
     }
 
+    enum Section : unsigned {
+        Look = 1, Term = 2, Region = 4, Input = 8, Screen = 16, Startup = 32,
+        Apps = 64, Folders = 128, Services = 256, Login = 512
+    };
+    int review_tab_{-1};
+    unsigned applying_{};
+    std::map<Section, std::shared_ptr<Switch>> review_switches_;
+
+    // These sections share one file. Keep the original merge base for every
+    // excluded section, even when another session edited it during this save.
+    static void copy_sections(session_settings_t &to, const session_settings_t &from, unsigned sections) {
+        if (sections & Region) {
+            strcpy(to.lang, from.lang);
+            strcpy(to.zone, from.zone);
+            strcpy(to.layout, from.layout);
+        }
+        if (sections & Input) to.input = from.input;
+        if (sections & Screen) to.dpms_minutes = from.dpms_minutes;
+    }
+
+    using ConfigFields = std::array<std::map<int, std::string>, FileCount>;
+    ConfigFields config_fields() const {
+        ConfigFields fields;
+        for (int key = DocumentsDir; key < FieldCount; ++key)
+            fields[DirsFile][key] = dir_boxes_[key - DocumentsDir]->text();
+        fields[HostFile] = {{Host, hostname_box_->text()}};
+        fields[ResolverFile] = {{Primary, dns1_box_->text()}, {Secondary, dns2_box_->text()}};
+        fields[ServicesFile] = {{Network, svc_net_switch_->is_checked() ? "true" : "false"},
+                                {Httpd, svc_httpd_switch_->is_checked() ? "true" : "false"},
+                                {Sshd, svc_sshd_switch_->is_checked() ? "true" : "false"}};
+        fields[LoginFile] = {{Title, login_title_box_->text()}, {Username, login_user_box_->text()},
+                             {AllowRoot, login_root_switch_->is_checked() ? "true" : "false"}};
+        return fields;
+    }
+
+    unsigned selected_sections() const {
+        unsigned mask = 0;
+        for (auto &[section, toggle] : review_switches_)
+            if (toggle->is_checked()) mask |= section;
+        return mask;
+    }
+
+    void build_review() {
+        auto page = std::make_shared<TabPage>("ReviewPage");
+        pages_[review_tab_] = page;
+        review_switches_.clear();
+        std::map<Section, std::shared_ptr<SectionCard>> cards;
+        auto add = [&](Section section, std::string label, std::string before, std::string after) {
+            auto &card = cards[section];
+            if (!card) {
+                const char *title = section == Look ? "Appearance" : section == Term ? "Terminal" :
+                    section == Region ? "Region & Language" : section == Input ? "Keyboard & Pointer" :
+                    section == Screen ? "Screen" : section == Startup ? "Startup Apps" :
+                    section == Apps ? "Default Apps" : section == Folders ? "User Folders" :
+                    section == Services ? "Network" : "Display Manager (/etc/szpontlogin.conf)";
+                card = std::make_shared<SectionCard>(title, "Saved → Draft");
+                auto toggle = review_switches_[section] = std::make_shared<Switch>("", true);
+                const char *note = section == Region || section == Folders ? "Sign in again for open apps." :
+                    section == Startup || section == Login ? "Takes effect at next login." : "";
+                card->add_row("Include section", note, toggle);
+                page->add_card(card);
+            }
+            if (before.empty()) before = "—";
+            if (after.empty()) after = "—";
+            // Keep long paths and command lines inspectable without splitting UTF-8.
+            std::string text = before + " → " + after;
+            for (size_t pos = 0; pos < text.size();) {
+                size_t end = std::min(pos + 48, text.size());
+                while (end < text.size() && (text[end] & 0xc0) == 0x80) --end;
+                if (end == pos) end = pos + 1;
+                card->add_dynamic_row([label, value = text.substr(pos, end - pos)] {
+                    return std::make_pair(label, value);
+                });
+                pos = end;
+            }
+        };
+        auto before = SettingsPresets::Draft{saved_region_, displayed_app_, saved_terminal_}.fields();
+        auto after = current_preset().fields();
+        for (size_t i = 0; i < before.size(); ++i) {
+            const auto &field = after[i];
+            if (before[i].value == field.value) continue;
+            Section section = field.section == SettingsPresets::Look ? Look :
+                field.section == SettingsPresets::Terminal ? Term :
+                field.section != SettingsPresets::Input ? Region :
+                std::string_view(field.label) == "Screen power" ? Screen : Input;
+            add(section, tr(field.label), before[i].value, field.value);
+        }
+        if (wallpaper_edited_ && wall_copy_->is_checked())
+            add(Look, tr("Private wallpaper copy"), tr("Off"), tr("On"));
+        if (!mode_key_.empty()) {
+            std::string current = tr("Unavailable"), next = mode_key_;
+            for (const auto &target : modes_) {
+                if (target.key != mode_key_) continue;
+                next = mode_label(target);
+                for (const auto &mode : modes_)
+                    if (mode.current && mode.output == target.output) current = mode_label(mode);
+                break;
+            }
+            add(Screen, tr("Resolution"), current, next);
+        }
+        for (auto &[id, enabled] : startup_drafts_) {
+            auto base = find_startup(startup_entries_, id);
+            add(Startup, id, base ? tr(base->active() ? "On" : "Off") : tr("(missing)"), tr(enabled ? "On" : "Off"));
+        }
+        for (auto &[mime, id] : app_drafts_) {
+            std::string old;
+            if (!app_base_.at(mime).stored_default(old)) old = tr("Multiple or invalid defaults");
+            add(Apps, mime, old.empty() ? tr("Inherited") : old, id.empty() ? tr("Inherited") : id);
+        }
+        if (emulator_draft_) {
+            const auto &records = emulator_base_.records;
+            add(Apps, tr("Default terminal"), records.empty() ? tr("System default") : records.back(),
+                emulator_draft_->empty() ? tr("System default") : *emulator_draft_);
+        }
+        auto fields = config_fields();
+        for (int file = 0; file < FileCount; ++file) {
+            if (file == LoginFile ? !login_dirty_ : file != DirsFile && !sys_dirty_) continue;
+            for (auto &[key, value] : fields[file]) {
+                auto old = config_base_[file].displayed(key);
+                if (old != value) add(file == DirsFile ? Folders : file == LoginFile ? Login : Services,
+                                      tr(field_names[key]), old, value);
+            }
+        }
+        if (cards.empty()) page->add_card(std::make_shared<SectionCard>("No pending changes.", ""));
+    }
+
+    void refresh_review() {
+        if (active_tab_ != review_tab_) return;
+        auto previous = selected_sections();
+        select_tab(review_tab_);
+        for (auto &[section, toggle] : review_switches_) toggle->set_checked(previous & section, false);
+    }
+
+    void revert_selected() {
+        unsigned mask = selected_sections();
+        if (!mask) return set_status(tr("Select a changed section."), true);
+        if (mask & Look) {
+            pending_app_ = displayed_app_;
+            sync_appearance();
+        }
+        if (mask & Term) {
+            terminal_.load(saved_terminal_);
+            preview_terminal();
+        }
+        copy_sections(pending_region_, saved_region_, mask);
+        if (mask & Region) sync_region();
+        if (mask & (Input | Screen)) sync_display_input();
+        if (mask & Screen) {
+            mode_key_.clear();
+            refresh_modes();
+        }
+        if (mask & Startup) {
+            startup_drafts_.clear();
+            startup_choices_.clear();
+            show_startup_list();
+        }
+        if (mask & Apps) {
+            app_drafts_.clear();
+            app_base_.clear();
+            emulator_draft_.reset();
+            show_apps();
+            show_emulators();
+        }
+        if (mask & Folders) sync_configs(DirsFile, DirsFile);
+        if (mask & Services) {
+            sync_configs(HostFile, ServicesFile);
+            sys_dirty_ = false;
+        }
+        if (mask & Login) {
+            sync_configs(LoginFile, LoginFile);
+            login_dirty_ = false;
+        }
+        refresh_review();
+        set_status(tr("Changes reverted."));
+    }
+
     void revert_changes() {
         if (pending_mode_ || saving_) return;
+        if (active_tab_ == review_tab_) return revert_selected();
         if (active_tab_ == presets_tab_) {
             pending_region_ = saved_region_;
             sync_region();
@@ -3563,12 +3762,13 @@ private:
         // Frozen on the X11 thread. No widgets, manager instances or UI callbacks.
         struct Draft {
             uint64_t generation;
-            std::string mode;
+            std::string mode, display_record;
             ConfigState config_base_;
-            std::array<std::map<int, std::string>, FileCount> fields;
+            ConfigFields fields;
             std::map<int, ConfigConflict> config_choices_;
             bool sys_dirty_, login_dirty_, session, terminal, appearance;
-            session_settings_t saved_region_, pending_region_;
+            unsigned sections;
+            session_settings_t saved_region_, pending_region_, form_region;
             TerminalProfile terminal_draft, saved_terminal_;
             Appearance appearance_draft, saved_app_;
             std::optional<WallpaperSource> wallpaper;
@@ -4127,6 +4327,32 @@ private:
             return true;
         }
 
+        // The WM owns the trial and writes the display profile before our
+        // final verification. Cover that last interval with a versioned undo.
+        FileSnapshot display_before;
+        bool mode_kept{}, display_restored{};
+
+        bool track_display() {
+            if (!mode_kept) return true;
+            FileSnapshot live;
+            if (!live.capture(display_before.path) || live.data.rfind(draft.display_record, 0) != 0) {
+                save_error_ = tr("Conflict: display profile changed elsewhere.");
+                restored = false;
+                return false;
+            }
+            display_before.published = live.base;
+            profiles.emplace_back(live.path, live.base);
+            undo_.push_back([this] {
+                ProfileLock lock;
+                lock.fd = open(getenv("HOME"), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (lock.fd < 0 || flock(lock.fd, LOCK_EX | LOCK_NB)) return false;
+                display_restored = session_same_version(&display_before.base, &display_before.published)
+                    ? display_before.matches(display_before.base) : display_before.restore();
+                return display_restored;
+            });
+            return true;
+        }
+
         bool prepare() {
             if (!save_startup(StartupPass::Check)) return false;
             if (draft.wallpaper && !draft.wallpaper->matches()) {
@@ -4154,6 +4380,10 @@ private:
             if (draft.terminal && !TerminalProfiles::prepare_disk(draft.terminal_draft, draft.saved_terminal_,
                                                                   terminal_merge_, save_error_)) return false;
             if (draft.mode.empty()) return true;
+            if (!display_before.capture(std::string(getenv("HOME")) + "/.szpontos-display")) {
+                save_error_ = tr("Cannot save display profile.");
+                return false;
+            }
             if (!prepare_session()) return false;
             session_lock_.release();
             return save_configs(save_error_, true);
@@ -4167,6 +4397,10 @@ private:
             if (draft.appearance) {
                 effective_app = published_app;
                 load_desktop_defaults(effective_app);
+            }
+            if (!draft.mode.empty() && !display_before.matches(display_before.base)) {
+                save_error_ = tr("Conflict: display profile changed elsewhere.");
+                return false;
             }
             return !cancelled && (!draft.session || save_session()) && verify();
         }
@@ -4203,7 +4437,7 @@ private:
             if (journal.begin(false, ProfileIO::profile_directory(), XdgRegistry::defaults_path()) &&
                 prepare() && (draft.mode.empty() || handoff(Phase::Preview))) {
                 phase = Phase::Writing;
-                committed = publish() && handoff(Phase::Published) && verify() && !cancelled && journal.commit();
+                committed = publish() && handoff(Phase::Published) && track_display() && verify() && !cancelled && journal.commit();
             }
             if (!committed) {
                 if (cancelled && importing()) save_error_ = tr("Wallpaper import cancelled.");
@@ -4404,7 +4638,7 @@ private:
         if (!transaction_ || transaction_->draft.generation != generation) return;
         auto &tx = *transaction_;
         auto phase = tx.phase.load();
-        const bool stale = generation != generation_ || session_difference(&pending_region_, &tx.draft.pending_region_);
+        const bool stale = generation != generation_ || session_difference(&pending_region_, &tx.draft.form_region);
         if (stale && !tx.cancelled && phase != Phase::Done && phase != Phase::Committing &&
             !(pending_mode_ && decision_ == Decision::Keep)) {
             if (pending_mode_) cancel_preview();
@@ -4443,9 +4677,14 @@ private:
     }
 
     void report_failure(Transaction &tx, bool stale) {
-        const bool mode_saved = !tx.draft.mode.empty() && decision_ == Decision::Keep && mode_key_.empty();
-        bool restored = tx.restored && !mode_saved;
-        if (mode_saved) save_error_ = tr("Display already saved.");
+        bool restored = tx.restored;
+        if (tx.mode_kept) {
+            if (!tx.display_restored || !preview_matches() || !X11Backend::instance().restore_mode(previous_mode_)) {
+                restored = false;
+                save_error_ = tr("Cannot undo display profile. Check settings.");
+            }
+            refresh_modes();
+        }
         if (tx.external_region) {
             const auto &r = *tx.external_region;
             apply_language(r);
@@ -4491,6 +4730,7 @@ private:
                 tr("Keep your draft to overwrite on the next Apply,\nor use the external choice for this type only."),
                 tr("Keep mine"), [this, mime, version = tx.conflict_version_] {
                     app_base_[mime] = version;
+                    refresh_review();
                     set_status(tr("Draft kept. Apply to overwrite ") + type_label(mime) + ".");
                 }, tr("Use external"), [this, mime] {
                     discard_app(mime);
@@ -4498,6 +4738,7 @@ private:
                     displayed_mime_.clear();
                     if (active_tab_ == apps_tab_) refresh_catalog();
                     mark_dirty(false);
+                    refresh_review();
                     set_status(tr("Using external choice for ") + type_label(mime) + ".");
                 });
         }
@@ -4505,11 +4746,17 @@ private:
     }
 
     void finish_save(Transaction &tx) {
-        bool regional = region_dirty_ || !tx.draft.dirs_path.empty();
+        const auto mask = tx.draft.sections;
+        if (tx.mode_kept) {
+            mode_key_.clear();
+            refresh_modes();
+        }
+        bool regional = ((mask & Region) && region_dirty_) || !tx.draft.dirs_path.empty();
         if (tx.draft.session) {
-            saved_region_ = pending_region_ = tx.merged_region_;
-            sync_display_input();
-            sync_region();
+            copy_sections(saved_region_, tx.merged_region_, mask);
+            copy_sections(pending_region_, tx.merged_region_, mask);
+            if (mask & (Input | Screen)) sync_display_input();
+            if (mask & Region) sync_region();
             X11Backend::instance().notify_session_settings();
         }
         if (tx.draft.appearance) {
@@ -4521,16 +4768,23 @@ private:
             terminal_.load(saved_terminal_);
             preview_terminal();
         }
-        if (sys_dirty_ || login_dirty_ || !tx.draft.dirs_path.empty()) {
-            config_base_ = std::move(tx.config_pending_);
-            if (sys_dirty_ || login_dirty_) sync_configs(HostFile, LoginFile);
-            if (!tx.draft.dirs_path.empty()) {
-                dir_defaults_ = std::move(tx.pending_defaults_);
-                auto root = dirs_path_.substr(0, dirs_path_.rfind('/'));
-                if (!selector_base_.empty() || root != std::string(getenv("HOME")) + "/.config") selector_base_ = root;
-                sync_configs(DirsFile, DirsFile);
-            }
-            sys_dirty_ = login_dirty_ = false;
+        if (tx.draft.sys_dirty_) {
+            for (int file = HostFile; file <= ServicesFile; ++file)
+                config_base_[file] = std::move(tx.config_pending_[file]);
+            sync_configs(HostFile, ServicesFile);
+            sys_dirty_ = false;
+        }
+        if (tx.draft.login_dirty_) {
+            config_base_[LoginFile] = std::move(tx.config_pending_[LoginFile]);
+            sync_configs(LoginFile, LoginFile);
+            login_dirty_ = false;
+        }
+        if (!tx.draft.dirs_path.empty()) {
+            config_base_[DirsFile] = std::move(tx.config_pending_[DirsFile]);
+            dir_defaults_ = std::move(tx.pending_defaults_);
+            auto root = dirs_path_.substr(0, dirs_path_.rfind('/'));
+            if (!selector_base_.empty() || root != std::string(getenv("HOME")) + "/.config") selector_base_ = root;
+            sync_configs(DirsFile, DirsFile);
         }
         if (tx.draft.emulator) {
             emulator_base_.records.clear();
@@ -4538,19 +4792,22 @@ private:
             emulator_draft_.reset();
             show_emulators();
         }
-        app_drafts_.clear();
-        startup_drafts_.clear();
-        startup_choices_.clear();
         // A parent preference can affect every subtype's version.
         if (!tx.draft.apps.empty()) {
+            app_drafts_.clear();
             app_base_.clear();
             app_versions_.clear();
             displayed_mime_.clear();
             show_apps();
         }
-        if (!tx.draft.startup_drafts.empty()) startup_valid_ = false;
-        show_startup_list();
+        if (!tx.draft.startup_drafts.empty()) {
+            startup_drafts_.clear();
+            startup_choices_.clear();
+            startup_valid_ = false;
+            show_startup_list();
+        }
         saving_ = false;
+        refresh_review();
         if (active_tab_ == presets_tab_) preview_preset();
         set_status(regional ? tr("Saved. Sign in again for open apps.") : tr("Settings applied."));
         update();
@@ -4563,6 +4820,8 @@ private:
 
     void apply_all(bool close_after = false) {
         if (saving_ || pending_mode_ || mode_dialog_->is_visible()) return;
+        applying_ = !close_after && active_tab_ == review_tab_ ? selected_sections() : ~0u;
+        if (!applying_) return set_status(tr("Select a changed section."), true);
         session_choices_ = {};
         config_choices_.clear();
         startup_choices_.clear();
@@ -4583,29 +4842,49 @@ private:
             return;
         }
         if (browse_index_ >= 0) select_tab(dirs_tab_);
-        if (!mode_key_.empty()) {
+        std::string display_record;
+        if ((applying_ & Screen) && !mode_key_.empty()) {
             int i = mode_list_->selected();
             if (i < 0 || size_t(i) >= modes_.size() || modes_[i].key != mode_key_) {
                 set_status(tr("Selected display mode unavailable. Select another or revert."), true);
                 return;
             }
             selected_mode_ = modes_[i];
+            auto current = std::find_if(modes_.begin(), modes_.end(), [this](const auto &m) {
+                return m.current && m.output == selected_mode_.output;
+            });
+            if (current == modes_.end()) return set_status(tr("Selected display mode unavailable."), true);
+            previous_mode_ = *current;
+            display_record = "SzpontDisplay 3\n" + selected_mode_.topology_id + "\t" +
+                             selected_mode_.monitor_id + "\t" + selected_mode_.key + "\n";
         }
-        if (wallpaper_edited_ && !wall_preview_->valid()) {
+        if ((applying_ & Look) && wallpaper_edited_ && !wall_preview_->valid()) {
             set_status(wall_preview_->validating() ? tr("Checking wallpaper. Please try again shortly.")
                                                    : tr("Wallpaper invalid or changed. Select a readable PNG or JPEG."), true);
             return;
         }
         invalidate_catalog();
-        Transaction::Draft draft{++generation_, mode_key_, config_base_, {}, config_choices_,
-            sys_dirty_, login_dirty_, region_dirty_ || display_input_changed(), terminal_dirty(), dirty_,
-            saved_region_, pending_region_, terminal_.draft(), saved_terminal_, appearance_draft(), saved_app_,
-            {}, app_drafts_, app_base_, desktop_path_, emulator_base_, emulator_draft_,
-            startup_entries_, startup_drafts_, startup_choices_,
-            dirs_dirty() ? dirs_path_ : std::string{}, selector_base_};
-        for (int key = DocumentsDir; key < FieldCount; ++key)
-            draft.fields[DirsFile][key] = dir_boxes_[key - DocumentsDir]->text();
-        if (wallpaper_edited_) {
+        auto session = saved_region_;
+        copy_sections(session, pending_region_, applying_);
+        Transaction::Draft draft{++generation_, (applying_ & Screen) ? mode_key_ : std::string{}, display_record,
+            config_base_, config_fields(), config_choices_,
+            (applying_ & Services) && sys_dirty_, (applying_ & Login) && login_dirty_,
+            session_difference(&saved_region_, &session) != 0, (applying_ & Term) && terminal_dirty(),
+            (applying_ & Look) && dirty_, applying_, saved_region_, session, pending_region_,
+            terminal_.draft(), saved_terminal_, appearance_draft(), saved_app_,
+            {}, {}, {}, desktop_path_, emulator_base_, {}, {}, {}, {},
+            (applying_ & Folders) && dirs_dirty() ? dirs_path_ : std::string{}, selector_base_};
+        if (applying_ & Apps) {
+            draft.apps = app_drafts_;
+            draft.versions = app_base_;
+            draft.emulator = emulator_draft_;
+        }
+        if (applying_ & Startup) {
+            draft.startup = startup_entries_;
+            draft.startup_drafts = startup_drafts_;
+            draft.startup_choices = startup_choices_;
+        }
+        if (draft.appearance && wallpaper_edited_) {
             draft.wallpaper = wall_preview_->source();
             if (wall_copy_->is_checked()) {
                 if (draft.wallpaper->destination.empty()) {
@@ -4615,13 +4894,6 @@ private:
                 draft.appearance_draft.wallpaper = draft.wallpaper->destination;
             } else draft.wallpaper->destination.clear();
         }
-        draft.fields[HostFile] = {{Host, hostname_box_->text()}};
-        draft.fields[ResolverFile] = {{Primary, dns1_box_->text()}, {Secondary, dns2_box_->text()}};
-        draft.fields[ServicesFile] = {{Network, svc_net_switch_->is_checked() ? "true" : "false"},
-                                      {Httpd, svc_httpd_switch_->is_checked() ? "true" : "false"},
-                                      {Sshd, svc_sshd_switch_->is_checked() ? "true" : "false"}};
-        draft.fields[LoginFile] = {{Title, login_title_box_->text()}, {Username, login_user_box_->text()},
-                                   {AllowRoot, login_root_switch_->is_checked() ? "true" : "false"}};
         transaction_ = std::make_unique<Transaction>(std::move(draft));
         transaction_->session_choices_ = session_choices_;
         transaction_->terminal_merge_ = terminal_merge_;
@@ -4694,7 +4966,7 @@ private:
 
     Window &window_;
     std::vector<DisplayMode> modes_;
-    DisplayMode selected_mode_, requested_;
+    DisplayMode selected_mode_, requested_, previous_mode_;
     std::shared_ptr<ListBox> mode_list_{std::make_shared<ListBox>()};
     std::vector<std::pair<std::shared_ptr<SegmentedControl>, std::shared_ptr<SegmentedControl>>> terminal_choices_;
     std::vector<std::pair<std::shared_ptr<Button>, std::string>> buttons_;
