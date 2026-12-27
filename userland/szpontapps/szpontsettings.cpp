@@ -62,6 +62,7 @@ std::string tr(std::string_view key) {
 }
 
 std::string type_label(const std::string &mime) {
+    if (mime == XdgRegistry::settings_mime) return tr("Settings backup");
     if (mime == "inode/directory") return tr("Folders");
     if (mime == "text/plain") return tr("Text");
     if (mime == "image/png") return "PNG";
@@ -1373,6 +1374,7 @@ public:
         dirs_path_ = startup.path(SETTINGS_DIRS);
         desktop_path_ = startup.path(SETTINGS_DESKTOP);
         selector_path_ = startup.path(SETTINGS_XDG);
+        for (size_t i = 0; i < backup_profiles_.size(); ++i) backup_profiles_[i].path = startup.path(i);
         // Load profiles & desktop defaults
         load_appearance(ThemeManager::instance().read_appearance());
         saved_region_ = session_settings(1);
@@ -1750,7 +1752,10 @@ private:
         }
         if (idx == review_tab_) build_review();
         scroll_->set_content(pages_[idx]);
-        if (idx == presets_tab_) reload_presets(selected_preset());
+        if (idx == presets_tab_) {
+            if (portable_) preview_preset();
+            else reload_presets(selected_preset());
+        }
         if (idx == system_tab_) refresh_live_stats();
         int ch = pages_[idx]->layout_cards(scroll_->viewport_width());
         scroll_->set_content_height(ch);
@@ -2888,6 +2893,17 @@ private:
     std::shared_ptr<Switch> desktop_section_{std::make_shared<Switch>("", true)};
     std::shared_ptr<Button> cancel_import_;
     bool portable_{};
+    static constexpr auto profile_changed = "Account profile changed. Reopen Settings and import again.";
+    static constexpr auto backup_changed = "Backup changed. Import it again.";
+    // Journal order: appearance, terminal, session. Staged values retain
+    // their own versions even after closing or replacing the preview.
+    std::array<FileSnapshot, 3> backup_profiles_;
+    struct ImportField {
+        std::string value, source;
+        file_version_t version;
+        FileSnapshot profile;
+    };
+    std::map<size_t, ImportField> imported_fields_;
     std::shared_ptr<Button> stage_preset_, rename_preset_, delete_preset_;
     FileSnapshot preset_file_;
     file_version_t preset_generation_{};
@@ -2916,6 +2932,34 @@ private:
         return "This theme could not be loaded.";
     }
 
+public:
+    void open_backup(const std::string &path) {
+        FileSnapshot file;
+        if (!file.capture(path, SettingsTransfer::limit) || !file.base.filesystem)
+            return set_status(tr("Backup unreadable or too large."), true);
+        SettingsPresets::Draft check;
+        if (auto error = decode_preset(file.data, check, true)) return set_status(tr(error), true);
+        auto profiles = backup_profiles_;
+        for (auto &profile : profiles)
+            if (session_probe_name(profile.path.c_str(), &profile.base)) return set_status(tr(profile_changed), true);
+        auto region = session_settings(1);
+        if ((session_read_profile(getenv("HOME"), &region) && errno != ENOENT) ||
+            session_difference(&region, &saved_region_) || !(ThemeManager::instance().read_appearance() == saved_app_) ||
+            !(TerminalProfiles::instance().read() == saved_terminal_)) return set_status(tr(profile_changed), true);
+        backup_profiles_ = std::move(profiles);
+        preset_list_->set_selected(-1, false);
+        preset_name_->set_text({});
+        rename_preset_->set_enabled(false);
+        delete_preset_->set_enabled(false);
+        portable_ = true;
+        cancel_import_->set_enabled(true);
+        preset_file_ = std::move(file);
+        if (active_tab_ != presets_tab_) select_tab(presets_tab_);
+        else preview_preset();
+        set_status(tr("Review the backup below. No changes staged."));
+    }
+
+private:
     void pick_backup(bool save) {
         const char *home = getenv("HOME");
         std::string initial = home && *home == '/' ? home : "/";
@@ -2937,22 +2981,7 @@ private:
                 set_status(tr("Backup exported."));
             });
         } else {
-            picker_->on_path.connect([this](const std::string &path) {
-                FileSnapshot file;
-                if (!file.capture(path, SettingsTransfer::limit) || !file.base.filesystem)
-                    return set_status(tr("Backup unreadable or too large."), true);
-                SettingsPresets::Draft check;
-                if (auto error = decode_preset(file.data, check, true)) return set_status(tr(error), true);
-                preset_list_->set_selected(-1, false);
-                preset_name_->set_text({});
-                rename_preset_->set_enabled(false);
-                delete_preset_->set_enabled(false);
-                portable_ = true;
-                cancel_import_->set_enabled(true);
-                preset_file_ = std::move(file);
-                preview_preset();
-                set_status(tr("Review the backup below. No changes staged."));
-            });
+            picker_->on_path.connect([this](const std::string &path) { open_backup(path); });
         }
         picker_->show();
     }
@@ -3078,8 +3107,10 @@ private:
             unchanged = preset_file_.matches(preset_file_.base);
             if (!unchanged) {
                 stage_preset_->set_enabled(false);
-                return set_status(tr("Backup changed. Import it again."), true);
+                return set_status(tr(backup_changed), true);
             }
+            for (const auto &profile : backup_profiles_)
+                if (!profile.matches(profile.base)) return set_status(tr(profile_changed), true);
         } else {
             Store store;
             unchanged = store.open(false) && store.current(preset_generation_) &&
@@ -3092,6 +3123,7 @@ private:
             else reload_presets(selected_preset());
             return set_status(tr("Preview changed. Review the differences again."), true);
         }
+        auto before = current_preset().fields();
         // Only change the form. Retain the original baselines for three-way
         // merges and let Apply perform validation, journal and activation.
         if (sections_[Language]->is_checked()) strcpy(pending_region_.lang, next.session.lang);
@@ -3116,6 +3148,16 @@ private:
         if (sections_[Terminal]->is_checked()) {
             terminal_.load(next.term);
             preview_terminal();
+        }
+        auto after = current_preset().fields();
+        for (size_t i = 0; i < after.size(); ++i) {
+            if (before[i].value == after[i].value) continue;
+            if (!portable_) imported_fields_.erase(i);
+            else {
+                auto section = after[i].section;
+                const auto &profile = backup_profiles_[section == SettingsPresets::Look ? 0 : section == Terminal ? 1 : 2];
+                imported_fields_[i] = {after[i].value, preset_file_.path, preset_file_.base, profile};
+            }
         }
         mark_dirty(false);
         preview_preset();
@@ -3159,7 +3201,6 @@ private:
             select_preset(store.open(false) ? &store : nullptr);
         });
         files->add_full_widget(dir_actions({create, rename_preset_, delete_preset_}), 38);
-        page->add_card(files);
         auto compare = std::make_shared<SectionCard>("Sections to load", "Current draft → selection. Apply saves all pending changes.");
         for (size_t i = 0; i < sections_.size(); ++i) {
             sections_[i] = std::make_shared<Switch>("", true);
@@ -3173,6 +3214,7 @@ private:
         stage_preset_->on_click.connect([this] { load_preset(); });
         compare->add_full_widget(stage_preset_, 38);
         page->add_card(compare);
+        page->add_card(files);
         pages_.push_back(page);
     }
 
@@ -3474,6 +3516,13 @@ private:
         return mask;
     }
 
+    static Section field_section(const SettingsPresets::Field &field) {
+        if (field.section == SettingsPresets::Look) return Look;
+        if (field.section == SettingsPresets::Terminal) return Term;
+        if (field.section != SettingsPresets::Input) return Region;
+        return std::string_view(field.label) == "Screen power" ? Screen : Input;
+    }
+
     void build_review() {
         auto page = std::make_shared<TabPage>("ReviewPage");
         pages_[review_tab_] = page;
@@ -3513,11 +3562,7 @@ private:
         for (size_t i = 0; i < before.size(); ++i) {
             const auto &field = after[i];
             if (before[i].value == field.value) continue;
-            Section section = field.section == SettingsPresets::Look ? Look :
-                field.section == SettingsPresets::Terminal ? Term :
-                field.section != SettingsPresets::Input ? Region :
-                std::string_view(field.label) == "Screen power" ? Screen : Input;
-            add(section, tr(field.label), before[i].value, field.value);
+            add(field_section(field), tr(field.label), before[i].value, field.value);
         }
         if (wallpaper_edited_ && wall_copy_->is_checked())
             add(Look, tr("Private wallpaper copy"), tr("Off"), tr("On"));
@@ -3612,6 +3657,7 @@ private:
         if (pending_mode_ || saving_) return;
         if (active_tab_ == review_tab_) return revert_selected();
         if (active_tab_ == presets_tab_) {
+            imported_fields_.clear();
             pending_region_ = saved_region_;
             sync_region();
             sync_display_input();
@@ -3781,6 +3827,7 @@ private:
             std::map<std::string, bool> startup_drafts;
             StartupChoices startup_choices;
             std::string dirs_path, selector_base;
+            std::vector<ImportField> imports;
         };
         const Draft draft;
         explicit Transaction(Draft d) : draft(std::move(d)) {}
@@ -4062,6 +4109,7 @@ private:
                 session_lock_.release();
                 return false;
             }
+            if (!reviewed_profile(session_update_.path, session_update_.base)) return false;
             if (!session_update_.base.filesystem) profile = session_settings(1);
             session_conflicts_ = session_merge_profile(&draft.saved_region_, &draft.pending_region_, &profile,
                                                        &session_choices_, &merged_region_);
@@ -4258,10 +4306,23 @@ private:
             settings_sync(old.c_str());
         }
 
+        // Compare again under the writer's lock, against the exact version
+        // used for publication rather than a fresh lookup of the pathname.
+        bool reviewed_profile(const std::string &path, const file_version_t &base) {
+            for (const auto &field : draft.imports) {
+                if (field.profile.path == path && !session_same_version(&field.profile.base, &base)) {
+                    save_error_ = tr(profile_changed);
+                    return false;
+                }
+            }
+            return true;
+        }
+
         bool save_ui_profile(bool terminal) {
             FileSnapshot before;
             auto capture = [&](const std::string &path, int staged) {
                 if (cancelled || !before.capture(path) || fversion(staged, &before.published)) return false;
+                if (!reviewed_profile(path, before.base)) return false;
                 if (!terminal && draft.wallpaper) {
                     if (!draft.wallpaper->matches(nullptr, &cancelled)) return false;
                     if (importing() && published_app.wallpaper == draft.wallpaper->destination &&
@@ -4291,7 +4352,22 @@ private:
             return result == ProfileSave::Saved;
         }
 
+        bool check_imports(bool published) {
+            for (const auto &field : draft.imports) {
+                if (!settings_matches(field.source.c_str(), &field.version)) {
+                    save_error_ = tr(backup_changed);
+                    return false;
+                }
+                if (!published && !field.profile.matches(field.profile.base)) {
+                    save_error_ = tr(profile_changed);
+                    return false;
+                }
+            }
+            return true;
+        }
+
         bool verify() {
+            if (!check_imports(true)) return false;
             if (draft.emulator && !draft.emulator->empty() && !TerminalChoice::available(*draft.emulator)) {
                 save_error_ = tr("Default terminal") + ": " + tr("Unavailable");
                 return false;
@@ -4354,6 +4430,7 @@ private:
         }
 
         bool prepare() {
+            if (!check_imports(false)) return false;
             if (!save_startup(StartupPass::Check)) return false;
             if (draft.wallpaper && !draft.wallpaper->matches()) {
                 save_error_ = tr("Wallpaper changed. Select it again.");
@@ -4390,6 +4467,7 @@ private:
         }
 
         bool publish() {
+            if (!check_imports(false)) return false;
             if (cancelled || !prepare_session() || cancelled || !save_configs(save_error_) ||
                 cancelled || !save_emulator() || !save_apps() || !save_startup(StartupPass::Write)) return false;
             if (cancelled || (draft.terminal && !save_ui_profile(true))) return false;
@@ -4747,6 +4825,30 @@ private:
 
     void finish_save(Transaction &tx) {
         const auto mask = tx.draft.sections;
+        if (portable_) {
+            // Keep the preview usable for another selection after our own save.
+            for (auto &profile : backup_profiles_) {
+                if (tx.draft.session && profile.path == tx.session_update_.path)
+                    profile.base = tx.session_update_.published;
+                for (const auto &[path, version] : tx.profiles)
+                    if (profile.path == path) profile.base = version;
+            }
+        }
+        if (!imported_fields_.empty()) {
+            auto fields = current_preset().fields();
+            for (auto it = imported_fields_.begin(); it != imported_fields_.end();) {
+                if (mask & field_section(fields[it->first])) {
+                    it = imported_fields_.erase(it);
+                    continue;
+                }
+                // A partial review can publish only one part of session.conf.
+                auto &profile = it->second.profile;
+                if (tx.draft.session && profile.path == tx.session_update_.path &&
+                    session_same_version(&profile.base, &tx.session_update_.base))
+                    profile.base = tx.session_update_.published;
+                ++it;
+            }
+        }
         if (tx.mode_kept) {
             mode_key_.clear();
             refresh_modes();
@@ -4873,7 +4975,14 @@ private:
             (applying_ & Look) && dirty_, applying_, saved_region_, session, pending_region_,
             terminal_.draft(), saved_terminal_, appearance_draft(), saved_app_,
             {}, {}, {}, desktop_path_, emulator_base_, {}, {}, {}, {},
-            (applying_ & Folders) && dirs_dirty() ? dirs_path_ : std::string{}, selector_base_};
+            (applying_ & Folders) && dirs_dirty() ? dirs_path_ : std::string{}, selector_base_, {}};
+        if (!imported_fields_.empty()) {
+            auto fields = current_preset().fields();
+            auto saved = SettingsPresets::Draft{saved_region_, displayed_app_, saved_terminal_}.fields();
+            for (const auto &[i, field] : imported_fields_)
+                if ((applying_ & field_section(fields[i])) && fields[i].value == field.value &&
+                    fields[i].value != saved[i].value) draft.imports.push_back(field);
+        }
         if (applying_ & Apps) {
             draft.apps = app_drafts_;
             draft.versions = app_base_;
@@ -5134,7 +5243,8 @@ int settings_console(int argc, char **argv) {
     else if (argc == 3 && !strcmp(argv[1], "--quarantine") && !strcmp(argv[2], "--confirm"))
         action = Action::Quarantine;
     else {
-        puts("szpontsettings [--status | --recover | --quarantine --confirm]");
+        puts("szpontsettings [FILE.szsettings | --status | --recover | --quarantine --confirm]");
+        puts(tr("Opening a backup previews changes without applying them.").c_str());
         puts(tr("Quarantine archives a corrupt journal without restoring settings.").c_str());
         return argc == 2 && !strcmp(argv[1], "--help") ? 0 : 2;
     }
@@ -5166,7 +5276,9 @@ int settings_console(int argc, char **argv) {
 } // namespace
 
 int main(int argc, char **argv) {
-    if (argc > 1) return settings_console(argc, argv);
+    std::string document;
+    if (argc == 2 && *argv[1] && *argv[1] != '-') document = argv[1];
+    else if (argc > 1) return settings_console(argc, argv);
     SettingsJournal startup;
     bool ready = startup.begin(true, ProfileIO::profile_directory(), XdgRegistry::defaults_path());
     Application app(argc, argv);
@@ -5185,6 +5297,7 @@ int main(int argc, char **argv) {
     auto root = std::make_shared<SettingsCenter>(*window, startup);
     startup.release();
     window->set_root_widget(root);
+    if (!document.empty()) root->open_backup(document);
     auto stats_timer = app.set_interval(2000, [root]() { root->refresh_live_stats(); });
     window->show();
     window->focus_next();

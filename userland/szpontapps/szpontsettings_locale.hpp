@@ -35,6 +35,8 @@ inline constexpr Message messages[] = {
     {"Backup unreadable or too large.", "Nie można odczytać kopii lub plik jest za duży."},
     {"Review the backup below. No changes staged.", "Sprawdź kopię poniżej. Szkic nie został zmieniony."},
     {"Backup changed. Import it again.", "Kopia się zmieniła. Zaimportuj ją ponownie."},
+    {"Account profile changed. Reopen Settings and import again.", "Profil konta się zmienił. Otwórz ponownie Ustawienia i powtórz import."},
+    {"Opening a backup previews changes without applying them.", "Otwarcie kopii pokazuje podgląd zmian bez ich zapisywania."},
     {"Taskbar and pinned applications", "Pasek zadań i przypięte aplikacje"},
     {"Preset name", "Nazwa zestawu"}, {"Save as new", "Zapisz jako nowy"},
     {"Rename", "Zmień nazwę"}, {"Delete", "Usuń"}, {"Delete preset?", "Usunąć zestaw?"},

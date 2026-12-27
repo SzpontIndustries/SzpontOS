@@ -236,6 +236,8 @@ static std::string probe_document(const std::string &path, bool desktop_entry, b
     if (jpeg_header(buf, n, size)) return "image/jpeg";
     if (bmp_header(buf, n, size)) return "image/bmp";
     std::string_view sample(reinterpret_cast<const char *>(buf), n);
+    if (sample.substr(0, XdgRegistry::settings_header.size()) == XdgRegistry::settings_header)
+        return XdgRegistry::settings_mime;
     if (Utf16::has_bom(sample)) {
         if ((size & 1) || !Utf16::read_text(sample, probe_limit, [](unsigned) { return true; })) return {};
         return "text/plain";
@@ -282,7 +284,7 @@ std::string_view XdgRegistry::document_parent(std::string_view mime) {
 
 const std::vector<std::string> &XdgRegistry::document_types() {
     static const auto types = [] {
-        std::vector<std::string> result{"text/plain", "image/png", "image/jpeg", "image/bmp", "inode/directory"};
+        std::vector<std::string> result{"text/plain", "image/png", "image/jpeg", "image/bmp", "inode/directory", settings_mime};
         for (const auto &format : text_formats) result.emplace_back(format.mime);
         return result;
     }();
@@ -315,6 +317,7 @@ std::string XdgRegistry::document_type(const std::string &name, const std::strin
     for (char &c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
     if (probe_path.empty()) {
         if (ext == ".desktop") return {};
+        if (ext == ".szsettings") return settings_mime;
         if (ext == ".png") return "image/png";
         if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
         if (ext == ".bmp") return "image/bmp";

@@ -1,10 +1,11 @@
 #pragma once
 
 #include "settings_presets.hpp"
+#include "XdgApp.hpp"
 
 namespace SettingsTransfer {
 using SettingsPresets::Draft;
-inline constexpr std::string_view header = "SzpontSettings/1\n";
+inline constexpr auto header = SzpontDesktop::XdgRegistry::settings_header;
 inline constexpr const char *invalid = "Invalid or unsupported settings backup.";
 inline constexpr size_t limit = header.size() + SettingsPresets::limit;
 
