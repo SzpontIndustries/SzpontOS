@@ -195,7 +195,14 @@ static int profile_choice(int argc, char **argv) {
     if (argc != 3 || !getenv("XAUTHORITY") || load_system_session_settings()) return 1;
     LoginLanguage tr{!strcmp(getenv("LANG"), "pl_PL.UTF-8")};
     const char *reason;
+    const char *message = tr("Retry recovery or use system settings\nfor this session only, without saving changes.",
+                             "Ponów odzyskiwanie lub użyj ustawień\nsystemowych tylko na czas tej sesji.");
     switch (atoi(argv[2])) {
+    case SETTINGS_BAD_PROFILE:
+        reason = tr("Invalid regional settings", "Błędne ustawienia regionalne");
+        message = tr("Fix session.conf and retry, or use system\nsettings this time without changing the file.",
+                     "Popraw session.conf i ponów odczyt lub użyj\ntymczasowo ustawień systemowych.");
+        break;
     case SETTINGS_BUSY: reason = tr("Settings save in progress", "Trwa zapis ustawień"); break;
     case SETTINGS_CONFLICT: reason = tr("Conflicting profile changes", "Konflikt zmian profilu"); break;
     case SETTINGS_INVALID: reason = tr("Damaged settings journal", "Uszkodzony dziennik ustawień"); break;
@@ -218,8 +225,7 @@ static int profile_choice(int argc, char **argv) {
     }
     int choice = 0;
     dialog->on_dismissed.connect([&] { app.quit(); });
-    dialog->present(reason, tr("Retry recovery or use system settings\nfor this session only, without saving changes.",
-                               "Ponów odzyskiwanie lub użyj ustawień\nsystemowych tylko na czas tej sesji."),
+    dialog->present(reason, message,
                     tr("Retry", "Ponów"), [&] { choice = RetryProfile; },
                     tr("System only", "Systemowe"), [&] { choice = SystemProfile; });
     window->show();
@@ -232,8 +238,10 @@ static int profile_choice(int argc, char **argv) {
     return choice;
 }
 
-static int recover_profile(int result) {
-    while (result > 0) {
+static int recover_profile(const std::string &home) {
+    for (;;) {
+        int result = settings_login(home.c_str(), SETTINGS_GRAPHICAL);
+        if (result <= 0) return result;
         char reason[16];
         snprintf(reason, sizeof(reason), "%d", result);
         pid_t pid = fork();
@@ -247,9 +255,7 @@ static int recover_profile(int result) {
         if (!WIFEXITED(status)) return -1;
         if (WEXITSTATUS(status) == SystemProfile) return settings_system_session();
         if (WEXITSTATUS(status) != RetryProfile) return -1;
-        result = settings_login(getenv("HOME"), 1);
     }
-    return result;
 }
 
 class LoginView final : public Widget {
@@ -659,9 +665,14 @@ private:
             (account->pw_uid == 0 ? !config_.allow_root : account->pw_uid < config_.min_uid) ||
             session_parent(&runtime)) fail(Reply::Failed);
         send_reply(reply, Reply::Preparing);
-        int prepared = prepare_login_session_with_profile(account, &runtime, true, installer_->is_visible(), system_only);
+        int prepared = prepare_login_environment(account, &runtime, true, installer_->is_visible());
         close(lock);
-        if (recover_profile(prepared)) fail(Reply::Failed);
+        if (prepared) fail(Reply::Failed);
+        // Pin the authenticated HOME across retries. Only profile reads repeat;
+        // an explicit temporary login skips even the first journal inspection.
+        const char *home = getenv("HOME");
+        if (!home || *home != '/' || (system_only ? settings_system_session() : recover_profile(home)))
+            fail(Reply::Failed);
 
         std::vector<std::string> arguments;
         const auto &command = config_.session_command;

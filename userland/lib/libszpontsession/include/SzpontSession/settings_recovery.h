@@ -636,8 +636,7 @@ static inline int settings_login(const char *home, int mode) {
     if (result == SETTINGS_ROLLED_BACK) result = SETTINGS_OK;
     session_settings_t region;
     if (result == SETTINGS_OK && session_read_profile(home, &region)) {
-        if (errno == ENOENT || optional || (errno == EINVAL && mode == SETTINGS_GRAPHICAL))
-            region = session_system_settings();
+        if (errno == ENOENT || optional) region = session_system_settings();
         else if (errno == EINVAL) result = SETTINGS_BAD_PROFILE;
         else if (errno == EAGAIN || errno == EBUSY) result = SETTINGS_BUSY;
         else result = errno == EACCES ? SETTINGS_OWNER : SETTINGS_IO;
