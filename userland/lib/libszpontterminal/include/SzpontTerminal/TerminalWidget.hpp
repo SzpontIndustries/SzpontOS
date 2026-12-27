@@ -95,6 +95,11 @@ private:
     void sync_profile_defaults();
     void publish_selection(SzpontUI::X11Backend::Channel channel);
     struct ExportJob;
+    struct BookmarkPanel;
+    std::unique_ptr<BookmarkPanel> bookmarks_;
+    void open_bookmarks();
+    void bookmark_key(SzpontUI::KeyEvent &event);
+    void paint_bookmarks(SzpontUI::Painter &p);
     struct SearchReview;
     std::unique_ptr<SearchReview> search_review_;
     void show_search_controls(bool visible);

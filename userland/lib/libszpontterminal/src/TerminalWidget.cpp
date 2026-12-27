@@ -1,5 +1,6 @@
 #include <SzpontTerminal/TerminalWidget.hpp>
 #include "ExportJournal.hpp"
+#include "SearchBookmarks.hpp"
 #include "../../../szpontdesktop/include/DocumentLaunch.hpp"
 #include "../../../szpontdesktop/include/LegacyText.hpp"
 #include <SzpontUI/Core/String.hpp>
@@ -202,6 +203,14 @@ struct FileGuard {
 };
 
 } // namespace
+
+struct TerminalWidget::BookmarkPanel {
+    enum class Action { Browse, Add, Replace, Remove } action{Action::Browse};
+    SearchBookmarks::Catalog entries;
+    size_t selected{}, offset{};
+    std::string name, message;
+    bool writable{};
+};
 
 struct TerminalWidget::SearchReview {
     TerminalSession::SearchExport snapshot;
@@ -698,6 +707,7 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
     search_box_->on_text_changed.connect([this](const std::string &) { run_search(); });
     search_box_->on_return_pressed.connect([this](const std::string &) { run_search(1); });
     auto change_mode = [this](bool) {
+        if (bookmarks_) return; // Restore all three options before rebuilding the index.
         run_search(0, true);
         search_box_->set_focus();
     };
@@ -1197,8 +1207,158 @@ void TerminalWidget::show_search_controls(bool visible) {
     search_close_->set_visible(visible);
 }
 
+void TerminalWidget::open_bookmarks() {
+    if (export_pending() || starting_ || state_.mouse_buttons) return;
+    auto panel = std::make_unique<BookmarkPanel>();
+    ProfileRead status;
+    panel->entries = ProfileIO::read_profile(SearchBookmarks::profile, SearchBookmarks::Catalog{},
+                                             SearchBookmarks::load, &status);
+    panel->writable = status == ProfileRead::Loaded || status == ProfileRead::Missing;
+    if (!panel->writable) panel->message = "Cannot read private bookmarks. F5: retry";
+    bookmarks_ = std::move(panel);
+    menu_open_ = false;
+    stop_drag();
+    cancel_paste();
+    show_search_controls(false);
+    set_focus();
+    sync_input_focus();
+    update();
+}
+
+void TerminalWidget::bookmark_key(KeyEvent &event) {
+    using namespace SearchBookmarks;
+    using Action = BookmarkPanel::Action;
+    auto &panel = *bookmarks_;
+    auto &entries = panel.entries;
+    auto &index = panel.selected;
+    auto key = event.keysym();
+    bool enter = key == XK_Return || key == XK_KP_Enter;
+    auto close_panel = [&] {
+        bookmarks_.reset();
+        show_search_controls(true);
+        search_box_->set_focus();
+    };
+    update();
+    if (key == XK_Escape) {
+        if (panel.action == Action::Browse) return close_panel();
+        panel.action = Action::Browse;
+        panel.message.clear();
+        return;
+    }
+    if (key == XK_F5) return open_bookmarks();
+    if (!panel.writable) return;
+    auto message = [&](std::string text) { panel.message = std::move(text); };
+    if (panel.action == Action::Browse) {
+        if (enter && !entries.empty()) {
+            const auto &entry = entries[index];
+            search_case_->set_checked(entry.exact);
+            search_words_->set_checked(entry.words);
+            search_regex_->set_checked(entry.regex);
+            search_box_->set_text(entry.query);
+            close_panel();
+            return run_search(); // Always discard the anchor and index, even for the same query.
+        }
+        if (!entries.empty() && (key == XK_Left || key == XK_Right)) {
+            panel.offset = Utf8::character_step(entries[index].query, panel.offset, key == XK_Left);
+            return;
+        }
+        if (key == XK_Up || key == XK_Down) {
+            if (!entries.empty()) index = (index + (key == XK_Down ? 1 : entries.size() - 1)) % entries.size();
+        } else if (key == XK_Delete && !entries.empty()) panel.action = Action::Remove;
+        else if (key == XK_n || key == XK_N || ((key == XK_u || key == XK_U) && !entries.empty())) {
+            if (!valid(search_box_->text(), query_limit)) return message("Enter a query of 1–4096 UTF-8 bytes first.");
+            if (state_.search && !state_.search->error.empty()) return message(state_.search->error);
+            if (key == XK_n || key == XK_N) {
+                if (entries.size() == capacity) return message("All 32 slots used. Delete a bookmark first.");
+                panel.name.clear();
+                panel.action = Action::Add;
+            } else panel.action = Action::Replace;
+        } else return;
+        panel.offset = 0;
+        panel.message.clear();
+        return;
+    }
+    if (!enter) {
+        if (panel.action != Action::Add) return;
+        if (key == XK_BackSpace) panel.name.resize(Utf8::character_step(panel.name, panel.name.size(), true));
+        else if (!event.text().empty() && !event.modifiers().ctrl && !event.modifiers().meta) {
+            auto name = panel.name + std::string(event.text());
+            if (!valid(name, name_limit)) return message("Name must fit in 80 UTF-8 bytes.");
+            panel.name = std::move(name);
+        } else return;
+        panel.message.clear();
+        return;
+    }
+    Catalog next = entries;
+    size_t target = index;
+    if (panel.action == Action::Remove) next.erase(next.begin() + index);
+    else {
+        if (panel.action == Action::Add) {
+            auto name = ProfileIO::trim(panel.name);
+            if (name.empty()) return message("Enter a name.");
+            for (const auto &e : entries) if (e.name == name) return message("Name already used. Choose another.");
+            target = next.size();
+            next.emplace_back().name = std::move(name);
+        }
+        auto &entry = next[target];
+        entry.query = search_box_->text();
+        entry.exact = search_case_->is_checked();
+        entry.words = search_words_->is_checked();
+        entry.regex = search_regex_->is_checked();
+    }
+    std::string error;
+    auto result = SearchBookmarks::save(entries, next, error);
+    if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) {
+        index = entries.empty() ? 0 : std::min(target, entries.size() - 1);
+        panel.action = Action::Browse;
+        return message(result == ProfileSave::Saved ? "Bookmarks saved" : "Applied, but disk sync failed.");
+    }
+    if (result == ProfileSave::Conflict || result == ProfileSave::Indeterminate) {
+        panel.writable = false;
+        panel.action = Action::Browse;
+        return message("Bookmarks changed or save uncertain. F5: reload");
+    }
+    message(error);
+}
+
+void TerminalWidget::paint_bookmarks(Painter &p) {
+    using Action = BookmarkPanel::Action;
+    const auto &panel = *bookmarks_;
+    const auto &entries = panel.entries;
+    auto &theme = current_theme();
+    const int h = ui_px(24), pad = ui_px(8), w = width() - 2 * pad;
+    p.fill_rect({0, 0, width(), height()}, theme.surface());
+    auto line = [&](int row, const std::string &text, Color color) {
+        p.draw_text({pad, row * h, w, h}, text, theme.caption_font(), color,
+                    TextAlignment::Left, VerticalAlignment::Center);
+    };
+    if (w < ui_px(300) || height() < 8 * h) return line(0, "Enlarge or Esc to cancel", theme.text_primary());
+    auto options = [](bool exact, bool words, bool regex) {
+        return std::string(regex ? "Regex" : "Literal") + (words ? " · Whole words" : " · Substrings") +
+               (exact ? " · Match case" : " · Ignore case");
+    };
+    line(0, "Search bookmarks   ·   " + std::to_string(entries.size()) + "/32     F5 reload   Esc back", theme.accent());
+    if (!entries.empty()) {
+        const auto &entry = entries[panel.selected];
+        line(1, std::to_string(panel.selected + 1) + ".  " + entry.name, theme.text_primary());
+        line(2, options(entry.exact, entry.words, entry.regex), theme.text_secondary());
+        line(3, (panel.offset ? "…" : "") + entry.query.substr(panel.offset), theme.text_primary());
+    } else if (panel.writable) line(1, "No bookmarks yet. N saves the current search.", theme.text_primary());
+    if (panel.action == Action::Browse) {
+        line(4, "↑ ↓ select   ← → preview   Enter run in this tab", theme.text_secondary());
+        line(5, "N save new   U update from search   Del delete", theme.text_secondary());
+    } else if (panel.action == Action::Remove) line(4, "Enter: delete this bookmark", theme.warning());
+    else {
+        line(4, options(search_case_->is_checked(), search_words_->is_checked(), search_regex_->is_checked()), theme.text_secondary());
+        line(5, "Current: " + search_box_->text(), theme.text_primary());
+        line(6, panel.action == Action::Add ? "Enter saves · Name: " + panel.name + "|" : "Enter: replace selected search", theme.accent());
+    }
+    line(7, panel.message, theme.warning());
+}
+
 void TerminalWidget::toggle_search() {
     if (links_) return;
+    bookmarks_.reset();
     if (search_review_) return search_review_key(XK_Escape);
     if (state_.browse) toggle_history();
     if (state_.review) cancel_paste();
@@ -1378,7 +1538,7 @@ void TerminalWidget::export_text(TerminalSession::ExportRange range) {
 
 // Command output uses shell markers rather than a screen range.
 void TerminalWidget::begin_export(std::optional<TerminalSession::ExportRange> range) try {
-    if (links_) return;
+    if (links_ || bookmarks_) return;
     if (!window() || mode_ != Mode::Interactive || closing() || starting_ || state_.review) return;
     if (unresolved_export_) return review_export();
     if (export_pending())
@@ -1768,7 +1928,7 @@ void TerminalWidget::paste_clipboard() {
 
 void TerminalWidget::pick_document(DocumentPaste kind) try {
     if (!window() || !is_visible() || mode_ != Mode::Interactive || closing() || finished() || starting_ ||
-        state_.review || search_review_ || state_.browse || document_picker_) return;
+        state_.review || bookmarks_ || search_review_ || state_.browse || document_picker_) return;
     cancel_paste();
     menu_open_ = false;
     if (search_open_) toggle_search();
@@ -1848,7 +2008,7 @@ bool TerminalWidget::paste_paths(const std::vector<std::string> &paths) {
     // XDND can leave X focus with the source. Require the terminal itself
     // to own focus inside the target window, not a search field or dialog.
     if (paths.empty() || mode_ == Mode::Preview || !window() || !is_visible() || !is_focused() ||
-        closing() || finished() || state_.review || search_review_ || state_.browse) return false;
+        closing() || finished() || state_.review || bookmarks_ || search_review_ || state_.browse) return false;
     auto session = state_.session;
     cancel_paste();
     auto group = session->foreground_group();
@@ -1893,7 +2053,7 @@ void TerminalWidget::cancel_paste() {
 
 void TerminalWidget::request_paste(X11Backend::Channel channel) {
     if (state_.browse) return;
-    if (mode_ == Mode::Preview || !window() || closing() || finished() || state_.review || search_review_) return;
+    if (mode_ == Mode::Preview || !window() || closing() || finished() || state_.review || bookmarks_ || search_review_) return;
     auto session = state_.session;
     cancel_paste();
     auto group = session->foreground_group();
@@ -1919,7 +2079,7 @@ void TerminalWidget::request_paste(X11Backend::Channel channel) {
 bool TerminalWidget::prepare_paste(std::string text, uint64_t epoch, pid_t group,
                                    std::shared_ptr<DocumentJob> document) {
     auto session = state_.session;
-    if (text.empty() || closing() || finished() || links_ || state_.review || search_review_ || !session->validate_paste(text)) return false;
+    if (text.empty() || closing() || finished() || links_ || bookmarks_ || state_.review || search_review_ || !session->validate_paste(text)) return false;
 
     // Inspect Unicode scalars, never UTF-8 continuation bytes.
     size_t breaks = document ? document->breaks : 0;
@@ -2148,6 +2308,7 @@ TerminalWidget::Palette TerminalWidget::current_palette() const {
 }
 
 void TerminalWidget::on_paint(Painter &painter) {
+    if (bookmarks_) return paint_bookmarks(painter);
     if (links_) return paint_documents(painter);
     if (search_review_) return paint_search_review(painter);
     if (state_.review) return paint_paste(painter);
@@ -2377,6 +2538,7 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
         else if (index && index->matches.empty()) status = "No matches";
         else if (index) status = "Match " + std::to_string(state_.active_match + 1) + "/" +
                                  std::to_string(index->matches.size()) + "   ·   F3 / Shift+F3";
+        status = "F4 Bookmarks   ·   " + status;
         painter.draw_text({search_bar_rect_.x + ui_px(8), search_bar_rect_.bottom() - ui_px(27),
                            search_bar_rect_.width - ui_px(16), ui_px(24)}, status, theme.caption_font(),
                           theme.text_secondary(), TextAlignment::Left, VerticalAlignment::Center);
@@ -2956,6 +3118,7 @@ void TerminalWidget::extend_drag() {
 
 void TerminalWidget::on_mouse_down(MouseEvent &event) {
     if (mode_ == Mode::Preview || !window()) return;
+    if (bookmarks_) { event.accept(); set_focus(); return; }
     if (links_) {
         event.accept();
         set_focus();
@@ -3123,7 +3286,7 @@ void TerminalWidget::on_mouse_leave(MouseEvent &) {
 }
 
 void TerminalWidget::on_mouse_move(MouseEvent &event) {
-    if (links_ || state_.review || search_review_ || state_.browse) { event.accept(); return; }
+    if (bookmarks_ || links_ || state_.review || search_review_ || state_.browse) { event.accept(); return; }
     if (mode_ == Mode::Preview || !window()) return;
     if (menu_open_) {
         int next = -1;
@@ -3167,7 +3330,7 @@ void TerminalWidget::on_mouse_move(MouseEvent &event) {
 }
 
 void TerminalWidget::on_mouse_up(MouseEvent &event) {
-    if (links_ || state_.review || search_review_) { event.accept(); return; }
+    if (bookmarks_ || links_ || state_.review || search_review_) { event.accept(); return; }
     if (mode_ == Mode::Preview || !window()) return;
     int button = mouse_button(event.button());
     if (state_.mouse_buttons & (1 << button)) {
@@ -3196,6 +3359,7 @@ void TerminalWidget::on_mouse_up(MouseEvent &event) {
 }
 
 void TerminalWidget::on_mouse_wheel(MouseEvent &event) {
+    if (bookmarks_) { event.accept(); return; }
     if (links_) {
         event.accept();
         return document_key(event.wheel() > 0 ? XK_Down : XK_Up);
@@ -3405,6 +3569,10 @@ bool TerminalWidget::send_special_key(uint32_t sym, KeyModifiers mods, std::stri
 
 void TerminalWidget::on_key_down(KeyEvent &event) {
     if (mode_ == Mode::Preview || !window()) return;
+    if (bookmarks_) {
+        event.accept();
+        return bookmark_key(event);
+    }
     if (links_) {
         event.accept();
         return document_key(event.keysym());
@@ -3427,6 +3595,10 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
         option->set_checked(!option->is_checked());
         event.accept();
         return;
+    }
+    if (search_open_ && sym == XK_F4 && !ctrl && !shift && !alt) {
+        event.accept();
+        return open_bookmarks();
     }
     if (search_open_ && sym == XK_F3) {
         run_search(shift ? -1 : 1);
@@ -3558,13 +3730,13 @@ void TerminalWidget::restore_input_focus() {
 }
 
 void TerminalWidget::focus_input() {
-    if (search_open_ && !search_review_ && !is_focused()) search_box_->set_focus();
+    if (search_open_ && !bookmarks_ && !search_review_ && !is_focused()) search_box_->set_focus();
     else set_focus();
 }
 
 void TerminalWidget::sync_input_focus() {
     auto *win = window();
-    bool focused = is_visible() && is_focused() && win && win->is_focused();
+    bool focused = !bookmarks_ && is_visible() && is_focused() && win && win->is_focused();
     if (!focused) {
         stop_drag();
         // The picker temporarily owns X focus while the user chooses a file.
