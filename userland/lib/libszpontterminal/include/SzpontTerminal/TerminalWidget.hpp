@@ -116,7 +116,7 @@ private:
         bool requesting_paste{};
         uint64_t search_revision{};
         SzpontUI::TimerId search_timer{};
-        bool search_pending{}, reveal_match{};
+        bool search_pending{}, reveal_match{}, select_latest{};
         int search_steps{};
         std::string displayed_title;
         std::string export_message;

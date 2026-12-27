@@ -981,6 +981,10 @@ void TerminalSession::fit_screen(int cols, int rows) {
     // Full-screen applications address a rectangular grid and redraw on SIGWINCH.
     if (s.cursor.x >= cols) s.cluster = ClusterState::Closed;
     int shift = std::max(0, s.cursor.y + 1 - rows);
+    if (s.search_anchor.line >= 0) {
+        s.search_anchor.line -= shift;
+        if (s.search_anchor.line >= rows || s.search_anchor.col >= cols) s.search_anchor = {-1, 0};
+    }
     s.grid.erase(s.grid.begin(), s.grid.begin() + shift);
     s.grid.resize(rows);
     for (auto &line : s.grid) {
@@ -1025,6 +1029,7 @@ void TerminalSession::reflow(int cols, int rows) {
     const auto selection = s.selection;
     const TermCoord view = s.view_anchor;
     const TermCoord search = s.search_anchor;
+    s.search_anchor = {-1, 0};
     const Cursor cursor = s.cursor, saved = s.saved;
     int required = std::max(history + 1, history + std::max(cursor.y + cursor.reflow_delta,
                                                           saved.y + saved.reflow_delta) + 1);
@@ -1093,7 +1098,7 @@ void TerminalSession::reflow(int cols, int rows) {
             return positions[std::clamp(from.col, 0, std::max(0, length - 1))];
         };
         if (view.line == line) s.view_anchor = map(view);
-        if (search.line == line) s.search_anchor = map(search);
+        if (search.line == line && search.col < extent) s.search_anchor = positions[search.col];
         if (selection.anchor.line == line)
             s.selection.anchor = map(selection.anchor, selection.anchor < selection.end);
         if (selection.end.line == line)
@@ -1243,11 +1248,28 @@ void TerminalSession::push_scrollback(const Row &row) {
     trim_history(scrollback_limit_);
 }
 
+// Full-screen scrolling into history preserves unified coordinates. Region
+// edits instead move the anchored graphic within a bounded row or column range.
+void TerminalSession::shift_search_anchor(int top, int delta, bool columns) {
+    auto &anchor = screen_.search_anchor;
+    const int history = scrollback_count();
+    if (columns && anchor.line != history + screen_.cursor.y) return;
+    int &position = columns ? anchor.col : anchor.line;
+    if (!columns) top += history;
+    const int bottom = columns ? cols_ - 1 : history + screen_.bottom;
+    if (position < top || position > bottom) return;
+    position += delta;
+    if (position < top || position > bottom) anchor = {-1, 0};
+}
+
 void TerminalSession::scroll_up(int count) {
     int n = std::min(count, screen_.bottom - screen_.top + 1);
     if (!alt_screen_ && screen_.top == 0 && screen_.bottom == rows_ - 1)
         for (int i = 0; i < n; ++i) push_scrollback(screen_.grid[i]);
-    else break_before(screen_.top);
+    else {
+        shift_search_anchor(screen_.top, -n);
+        break_before(screen_.top);
+    }
     std::rotate(screen_.grid.begin() + screen_.top, screen_.grid.begin() + screen_.top + n,
                 screen_.grid.begin() + screen_.bottom + 1);
     for (int i = 0; i < n; ++i) clear_line(screen_.bottom - i, 0, cols_, false);
@@ -1255,6 +1277,7 @@ void TerminalSession::scroll_up(int count) {
 
 void TerminalSession::scroll_down(int count) {
     int n = std::min(count, screen_.bottom - screen_.top + 1);
+    shift_search_anchor(screen_.top, n);
     auto end = screen_.grid.begin() + screen_.bottom + 1;
     std::rotate(screen_.grid.begin() + screen_.top, end - n, end);
     screen_.grid[screen_.bottom].wrapped = false;
@@ -1264,6 +1287,7 @@ void TerminalSession::scroll_down(int count) {
 void TerminalSession::insert_lines(int count) {
     if (screen_.cursor.y < screen_.top || screen_.cursor.y > screen_.bottom) return;
     int n = std::min(count, screen_.bottom - screen_.cursor.y + 1);
+    shift_search_anchor(screen_.cursor.y, n);
     auto end = screen_.grid.begin() + screen_.bottom + 1;
     std::rotate(screen_.grid.begin() + screen_.cursor.y, end - n, end);
     screen_.grid[screen_.bottom].wrapped = false;
@@ -1274,6 +1298,7 @@ void TerminalSession::insert_lines(int count) {
 void TerminalSession::delete_lines(int count) {
     if (screen_.cursor.y < screen_.top || screen_.cursor.y > screen_.bottom) return;
     int n = std::min(count, screen_.bottom - screen_.cursor.y + 1);
+    shift_search_anchor(screen_.cursor.y, -n);
     break_before(screen_.cursor.y);
     std::rotate(screen_.grid.begin() + screen_.cursor.y, screen_.grid.begin() + screen_.cursor.y + n,
                 screen_.grid.begin() + screen_.bottom + 1);
@@ -1285,6 +1310,7 @@ void TerminalSession::insert_chars(int count) {
     if (count <= 0) count = 1;
     if (screen_.cursor.y < 0 || screen_.cursor.y >= rows_ || screen_.cursor.x < 0 || screen_.cursor.x >= cols_) return;
     count = std::min(count, cols_ - screen_.cursor.x);
+    shift_search_anchor(screen_.cursor.x, count, true);
     auto &row = screen_.grid[screen_.cursor.y].cells;
     screen_.grid[screen_.cursor.y].wrapped = false;
     Cell blank{' ', screen_.cursor.fg, screen_.cursor.bg};
@@ -1298,6 +1324,7 @@ void TerminalSession::delete_chars(int count) {
     if (count <= 0) count = 1;
     if (screen_.cursor.y < 0 || screen_.cursor.y >= rows_ || screen_.cursor.x < 0 || screen_.cursor.x >= cols_) return;
     count = std::min(count, cols_ - screen_.cursor.x);
+    shift_search_anchor(screen_.cursor.x, -count, true);
     auto &row = screen_.grid[screen_.cursor.y].cells;
     Cell blank{' ', screen_.cursor.fg, screen_.cursor.bg};
     split_at(row, screen_.cursor.x, blank);
@@ -1965,6 +1992,12 @@ std::pair<TermCoord, TermCoord> TerminalSession::word_bounds_at(int abs_line, in
     return {{abs_line, left}, {abs_line, right}};
 }
 
+std::pair<int, int> SearchMatch::columns(int line, int extent) const {
+    if (line < first.line || line > last.line) return {};
+    return {line == first.line ? std::min(first.col, extent) : 0,
+            line == last.line ? std::min(last.col + 1, extent) : extent};
+}
+
 // Compare Polish letters in decomposed form on both sides. The boundaries
 // passed to emit still belong to the original terminal graphic.
 template<class Emit>
@@ -2021,14 +2054,25 @@ bool TerminalSession::scan(SearchIndex &idx, int budget) const {
     }
     // A cut through a completed, self-overlapping hit can move subsequent hits.
     const bool realign = idx.begin && idx.matches[idx.begin - 1].last.line >= idx.origin && idx.failure.back();
-    if (idx.epoch != history_epoch_ || removed > uint64_t(idx.scanned) || realign ||
-        idx.origin > scrollback_limit_) {
+    if (idx.epoch != history_epoch_ || removed > uint64_t(idx.scanned) || realign) {
         idx.epoch = history_epoch_;
         idx.dropped = dropped_rows_;
         idx.scanned = idx.origin = 0;
         idx.history.matched = idx.history.next = 0;
         idx.begin = idx.history_matches = 0;
         idx.matches.clear();
+    } else if (idx.origin > scrollback_limit_) {
+        // Rebase surviving hits and the pending prefix together. A full turn
+        // of the scrollback buffer need not restart a batched history scan.
+        idx.matches.erase(idx.matches.begin(), idx.matches.begin() + idx.begin);
+        for (auto &hit : idx.matches) {
+            hit.first.line -= idx.origin;
+            hit.last.line -= idx.origin;
+        }
+        for (auto &start : idx.history.starts) start.line -= idx.origin;
+        idx.scanned -= idx.origin;
+        idx.dropped = dropped_rows_;
+        idx.origin = idx.begin = 0;
     }
 
     // Streaming KMP: carry only the query-sized ring across soft wraps. A

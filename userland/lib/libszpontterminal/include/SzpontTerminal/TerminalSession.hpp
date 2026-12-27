@@ -57,6 +57,8 @@ struct TermCoord {
 
 struct SearchMatch {
     TermCoord first, last; // Inclusive, including the final graphic's full width.
+    // Half-open columns on one physical row, excluding any soft-wrap gap.
+    std::pair<int, int> columns(int line, int extent) const;
 };
 
 struct Selection {
@@ -217,6 +219,7 @@ private:
     void trim_history(int limit);
     void push_scrollback(const Row &row);
     void scroll_up(int count);
+    void shift_search_anchor(int top, int delta, bool columns = false);
     void scroll_down(int count);
     void insert_lines(int count);
     void delete_lines(int count);

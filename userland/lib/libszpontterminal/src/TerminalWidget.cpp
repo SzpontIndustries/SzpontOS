@@ -543,6 +543,7 @@ bool TerminalWidget::commit_start(int code, const std::vector<std::string> &exec
             selecting_ = dragging_scrollbar_ = false;
             session->screen_.search_anchor = {-1, 0};
             state_.active_match = -1;
+            state_.select_latest = true;
         }
         // A single PTY dispatch can end one frame and begin another.
         if (frame && !std::exchange(frame->needs_paint, false)) return;
@@ -633,6 +634,7 @@ void TerminalWidget::run_search(bool advance, int dir) {
         state_.session->screen_.search_anchor = {-1, 0};
         state_.active_match = -1;
         state_.search_steps = 0;
+        state_.select_latest = true;
         state_.search_pending = !q.empty();
         if (!q.empty()) state_.search.emplace(q);
     } else {
@@ -684,7 +686,16 @@ void TerminalWidget::refresh_search() {
     auto it = anchor.line < 0 ? hits.end() : std::lower_bound(begin, hits.end(),
         TermCoord{anchor.line + index.origin, anchor.col},
         [](const SearchMatch &hit, TermCoord pos) { return hit.first < pos; });
-    int current = it == hits.end() ? count - 1 : int(it - begin);
+    const bool found = it != hits.end() && it->first == TermCoord{anchor.line + index.origin, anchor.col};
+    // A lower_bound successor is not the same occurrence. After eviction keep
+    // the remaining hits navigable, but select one only on explicit navigation.
+    if (!found && !state_.select_latest && !steps) {
+        anchor = {-1, 0};
+        state_.active_match = -1;
+        return;
+    }
+    int current = found ? int(it - begin) : (state_.select_latest ? count - 1 : (steps > 0 ? -1 : 0));
+    state_.select_latest = false;
     state_.active_match = int(index.begin) + ((current + steps) % count + count) % count;
     const auto &hit = hits[state_.active_match];
     anchor = {hit.first.line - index.origin, hit.first.col};
@@ -1194,6 +1205,18 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
         const auto &row = sess.visible_row(r);
         const int abs_line = first_abs + r;
         const int py = grid_rect_.y + r * cell_h_;
+        const int search_line = index ? abs_line + index->origin : 0;
+        const int extent = index ? sess.line_at(abs_line).extent() : 0;
+        auto next_span = [&]() -> std::pair<int, int> {
+            if (index) {
+                const auto &hits = index->matches;
+                while (mi < hits.size() && hits[mi].last.line < search_line) ++mi;
+                if (mi < hits.size() && hits[mi].first.line <= search_line)
+                    return hits[mi].columns(search_line, extent);
+            }
+            return {sess.cols(), sess.cols()};
+        };
+        auto span = next_span();
 
         for (int c = 0; c < sess.cols() && c < static_cast<int>(row.size()); ++c) {
             const Cell &cell = row[c];
@@ -1213,15 +1236,14 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
                 }
             }
 
-            if (index && mi < index->matches.size()) {
-                const TermCoord here{abs_line + index->origin, c};
-                while (mi < index->matches.size() && index->matches[mi].last < here) ++mi;
-                if (mi < index->matches.size() && !(here < index->matches[mi].first) &&
-                    (c != sess.cols() - 1 || cell.printed || !sess.line_at(abs_line).padded)) {
-                    bool is_cur = static_cast<int>(mi) == state_.active_match;
-                    painter.fill_rect(cr, is_cur ? pal.accent.with_opacity(0.55f)
-                                                 : current_theme().warning().with_opacity(0.28f));
-                }
+            if (c >= span.second && c < extent) {
+                ++mi;
+                span = next_span();
+            }
+            if (c >= span.first && c < span.second) {
+                bool is_cur = static_cast<int>(mi) == state_.active_match;
+                painter.fill_rect(cr, is_cur ? pal.accent.with_opacity(0.55f)
+                                             : current_theme().warning().with_opacity(0.28f));
             }
 
             if (cell.attrs & AttrBold) fg = brighten_bold(fg);
