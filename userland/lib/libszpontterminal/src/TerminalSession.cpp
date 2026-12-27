@@ -77,6 +77,45 @@ bool current_directory(char (&path)[cwd_capacity]) {
     return access(path, X_OK) == 0;
 }
 
+// Apply can publish session.conf before deciding to roll back. A crashed
+// writer also leaves a journal after its exclusive directory lock is gone.
+int read_locked_region(const char *home, int dir, session_settings_t &region) {
+    file_version_t before{}, after{};
+    if (fversion(dir, &before)) return errno;
+    struct stat journal{};
+    if (!fstatat(dir, ".settings.journal", &journal, AT_SYMLINK_NOFOLLOW)) return EBUSY;
+    if (errno != ENOENT) return errno;
+
+    session_update_t profile;
+    if (session_begin_profile(home, dir, &profile, &region) ||
+        session_check_profile(&profile, &profile.base) || fversion(dir, &after))
+        return errno == ENOENT ? EAGAIN : errno;
+    // Include the journal probe in the same directory revision as the
+    // owner-checked profile read, even during recovery by a different lock.
+    if (!session_same_version(&before, &profile.parent) || !session_same_version(&before, &after))
+        return EAGAIN;
+    if (!profile.base.filesystem) region = session_system_settings();
+    return 0;
+}
+
+int snapshot_region(session_settings_t &region) {
+    if (session_system_only()) {
+        region = session_system_settings();
+        return 0;
+    }
+    if (getuid() != geteuid() || getgid() != getegid()) return EACCES;
+    const char *home = getenv("HOME");
+    int dir = session_lock_profile(home, LOCK_SH);
+    if (dir < 0) {
+        if (errno != ENOENT) return errno;
+        region = session_system_settings();
+        return 0;
+    }
+    int code = read_locked_region(home, dir, region);
+    if (close(dir)) return errno;
+    return code;
+}
+
 const uint32_t g_ansi_16[16] = {
     0xFF0E171B, // 0: Black
     0xFFF87171, // 1: Red
@@ -434,6 +473,7 @@ bool TerminalSession::begin_spawn(int cols, int rows, const std::string &shell_p
         if (fallback < 0) fallback = open_directory(getenv("HOME"));
         if (fallback < 0) fallback = open_directory("/");
     }
+    spawn_deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(spawn_timeout_ms);
     pid_t pid = fork();
     if (pid != 0) {
         int saved = errno;
@@ -507,11 +547,21 @@ bool TerminalSession::begin_spawn(int cols, int rows, const std::string &shell_p
         if (sigemptyset(&empty) || sigprocmask(SIG_SETMASK, &empty, nullptr) < 0)
             fail(Stage::Signals, errno);
 
-        // A tab can be opened long after the terminal itself was started.
+        // Fork freezes this launch's credentials and HOME. Keep disk I/O and
+        // retries off the dispatcher, reserving time to report and exec.
+        session_settings_t region{};
+        const auto retry_until = spawn_deadline_ - std::chrono::milliseconds(500);
+        for (;;) {
+            int error = snapshot_region(region);
+            if (!error) break;
+            if (!temporary_error(error)) fail(Stage::Environment, error);
+            if (std::chrono::steady_clock::now() >= retry_until) fail(Stage::Environment, EBUSY);
+            if (usleep(25000) && errno != EINTR) fail(Stage::Environment, errno);
+        }
         if (setenv("TERM", "xterm-256color", 1) || setenv("COLORTERM", "truecolor", 1) ||
             setenv("TERM_PROGRAM", "Szponterm", 1) ||
             (exec_args.empty() && !shell_path.empty() && setenv("SHELL", shell, 1)) ||
-            load_account_session_settings(getenv("HOME")) ||
+            export_session_settings(&region) ||
             unsetenv("LINES") || unsetenv("COLUMNS")) fail(Stage::Environment, errno);
 
         // Distinguish death during preparation from CLOEXEC. This marker
@@ -530,7 +580,6 @@ bool TerminalSession::begin_spawn(int cols, int rows, const std::string &shell_p
     close(ready[1]);
     close(slave);
     ready_fd_ = ready[0];
-    spawn_deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(spawn_timeout_ms);
     requested_ = initial;
     master_fd_ = master;
     child_pid_ = pid;
