@@ -7,18 +7,24 @@ namespace SzpontDesktop {
 
 class WallpaperManager {
 public:
-    WallpaperManager(Display *display, Window root, int screen)
-        : display_(display), root_(root), screen_(screen) {}
+    WallpaperManager(Display *display, Window root, int screen);
     ~WallpaperManager();
     void apply(SzpontUI::Size size, const std::string &path);
 
 private:
+    struct Worker;
+    struct Upload;
+    void receive();
+    void upload_rows();
+
     Display *display_;
     Window root_;
     int screen_;
     Pixmap pixmap_{None};
     SzpontUI::Size size_;
     std::string path_;
+    std::unique_ptr<Worker> worker_;
+    std::unique_ptr<Upload> upload_;
 };
 
 } // namespace SzpontDesktop
