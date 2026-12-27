@@ -44,6 +44,7 @@ USR_BIN_PROGS := \
     $(ROOTFS_DIR)/usr/bin/clear \
     $(ROOTFS_DIR)/usr/bin/clock \
     $(ROOTFS_DIR)/usr/bin/cmp \
+    $(ROOTFS_DIR)/usr/bin/diff \
     $(ROOTFS_DIR)/usr/bin/donut \
     $(ROOTFS_DIR)/usr/bin/du \
     $(ROOTFS_DIR)/usr/bin/env \
