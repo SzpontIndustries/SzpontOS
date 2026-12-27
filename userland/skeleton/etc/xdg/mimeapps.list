@@ -1,5 +1,6 @@
 [Default Applications]
 text/plain=szpontedit.desktop;
+application/x-szpontcalc=szpontcalc.desktop;
 image/png=szpontview.desktop;
 image/jpeg=szpontview.desktop;
 image/bmp=szpontview.desktop;

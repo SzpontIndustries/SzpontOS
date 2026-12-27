@@ -254,7 +254,13 @@ static std::string probe_document(const std::string &path, bool text_name, int &
         return "text/plain";
     }
     auto utf8 = utf8_text(buf, n);
-    if (utf8 == Utf8Probe::Text) return "text/plain";
+    if (utf8 == Utf8Probe::Text) {
+        // Match Calc's complete first line, including a header-only sheet at EOF.
+        auto line = sample.substr(0, sample.find('\n'));
+        if (line.substr(0, 3) == "\xef\xbb\xbf") line.remove_prefix(3);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        return line == XdgRegistry::calc_header ? XdgRegistry::calc_mime : "text/plain";
+    }
     if (!text_name) return "application/octet-stream";
     if (utf8 == Utf8Probe::Control || sample.substr(0, 3) == "\xef\xbb\xbf") return {};
     // Only classify the MIME family. SzpontEdit previews the full document
@@ -271,6 +277,8 @@ static constexpr struct TextFormat {
     std::string_view extensions[5];
     std::string_view filename;
 } text_formats[] = {
+    // Content-only subtype: offer text editors without claiming every .txt file.
+    {XdgRegistry::calc_mime, {}, {}},
     {"text/markdown", {".md", ".markdown", ".mdown", ".mkd"}, {}},
     {"text/csv", {".csv"}, {}},
     {"application/json", {".json"}, {}},
@@ -474,7 +482,7 @@ std::string XdgRegistry::document_type(const std::string &name, const std::strin
     if (ext == ".desktop") return {};
     const auto &db = mime_db();
     auto named = db.match(name.substr(name.rfind('/') + 1));
-    if (named == "application/x-desktop" || named == "application/x-executable" ||
+    if (named == calc_mime || named == "application/x-desktop" || named == "application/x-executable" ||
         named == "application/x-sharedlib" || named.compare(0, 6, "inode/") == 0) named.clear();
     if (named.empty()) named = db.canonical(named_text_type(name, ext));
     if (probe_path.empty()) {
@@ -487,7 +495,7 @@ std::string XdgRegistry::document_type(const std::string &name, const std::strin
     auto family = db.lineage(named);
     bool text = family.back() == "text/plain";
     auto detected = probe_document(probe_path, text, error);
-    if (detected.empty() || detected == "inode/directory" || detected == settings_mime ||
+    if (detected.empty() || detected == "inode/directory" || detected == settings_mime || detected == calc_mime ||
         detected == "image/png" || detected == "image/jpeg" || detected == "image/bmp") return detected;
     if (detected == "application/octet-stream" || detected == "text/plain") {
         if (named.empty() || named == "image/png" || named == "image/jpeg" || named == "image/bmp" ||

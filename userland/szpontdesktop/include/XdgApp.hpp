@@ -177,6 +177,8 @@ public:
                                   bool preview, Audit &issues);
     static constexpr const char *settings_mime = "application/x-szpont-settings";
     static constexpr std::string_view settings_header = "SzpontSettings/1\n";
+    static constexpr const char *calc_mime = "application/x-szpontcalc";
+    static constexpr std::string_view calc_header = "SzpontCalc 1";
     static const std::vector<std::string> &document_types();
     static std::string_view document_parent(std::string_view mime);
     static std::string document_type(const std::string &name, const std::string &probe_path = {});
