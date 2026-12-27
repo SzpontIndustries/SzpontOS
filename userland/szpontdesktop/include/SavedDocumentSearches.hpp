@@ -46,6 +46,12 @@ public:
     enum class Edit { Create, Update, Rename, Remove };
     using Save = SzpontUI::ProfileSave;
     using List = std::vector<Entry>;
+    static constexpr size_t limit = 32;
+    static bool duplicate(const List &list, const std::string &name) {
+        auto key = search_key(name);
+        return std::any_of(list.begin(), list.end(), [&](const Entry &e) { return search_key(e.name) == key; });
+    }
+    file_version_t version() const { return loaded_version_; }
     const List &entries() const { return entries_; }
     bool temporary() const { return temporary_; }
 
@@ -114,8 +120,27 @@ public:
         return result;
     }
 
+    Save import_selected(List batch, file_version_t preview) {
+        if (temporary_ || pending() || batch.empty()) return Save::Failed;
+        return transact(false, [&](List &next, SearchProfileJournal::Intent &plan) {
+            if (batch.size() > limit - next.size()) return Save::Failed;
+            auto roots = DocumentSearch::account_roots();
+            for (auto &e : batch) {
+                if (duplicate(next, e.name)) return Save::Conflict;
+                if (!e.valid() || !e.location_current() ||
+                    (!e.location.empty() && !roots.includes(e.scope, e.location)) ||
+                    getentropy(&e.revision, sizeof(e.revision)) || !e.revision) return Save::Failed;
+                next.push_back(std::move(e));
+            }
+            // A batch is a single append-only Create intent, including on replay.
+            plan.action = uint64_t(Edit::Create);
+            plan.revision = next.back().revision;
+            plan.data = encode(next);
+            return Save::Saved;
+        }, &preview);
+    }
+
 private:
-    static constexpr size_t limit = 32;
     List entries_;
     using Journal = SearchProfileJournal;
     std::optional<Journal::Intent> intent_;
@@ -142,10 +167,6 @@ private:
     static bool text(const std::string &s, size_t max) {
         return s.size() <= max && SzpontUI::Utf8::valid(s) &&
                std::none_of(s.begin(), s.end(), [](unsigned char c) { return c < 32 || c == 127; });
-    }
-    static bool duplicate(const List &list, const std::string &name) {
-        auto key = search_key(name);
-        return std::any_of(list.begin(), list.end(), [&](const Entry &e) { return search_key(e.name) == key; });
     }
 
     static std::string encode(const List &entries) {
@@ -203,7 +224,8 @@ private:
         return true;
     }
 
-    Save transact(bool discard, const std::function<Save(List &, Journal::Intent &)> &edit) {
+    Save transact(bool discard, const std::function<Save(List &, Journal::Intent &)> &edit,
+                  const file_version_t *preview = nullptr) {
         using namespace SzpontUI;
         const bool retry = unresolved_;
         unresolved_ = true;
@@ -227,6 +249,14 @@ private:
             return name == path && !fversion(fd, &current) && load(fd, data) && decode(data, snapshot);
         });
         if (read != ProfileRead::Loaded && read != ProfileRead::Missing) return Save::Indeterminate;
+        // An import may only append to the exact catalog reviewed by the user.
+        // Leave another session's pending publication to normal recovery.
+        if (preview && (present || !Journal::same(*preview, current))) {
+            entries_ = std::move(snapshot);
+            loaded_version_ = current;
+            unresolved_ = present;
+            return Save::Conflict;
+        }
         // Keep the selection's old revision until prepare() has compared it
         // with the locked snapshot. Never apply a new click to a prior intent.
         if (present) {
@@ -273,6 +303,7 @@ private:
             List next;
             if (!decode(plan.data, next) || (plan.action != uint64_t(Edit::Remove) &&
                 (next.empty() || next.back().revision != plan.revision))) return Save::Indeterminate;
+            if (plan.action == uint64_t(Edit::Create) && next.size() <= entries_.size()) return Save::Indeterminate;
             if (!present) {
                 auto result = journal.prepare(plan);
                 if (result != Save::Saved) return result == Save::PublishedUnsynced ? Save::Indeterminate : result;
@@ -282,8 +313,20 @@ private:
             auto result = file.publish([&](FILE *out) {
                 return fwrite(plan.data.data(), plan.data.size(), 1, out) == 1;
             }, [&](const std::string &name, int) {
-                return name == path && stable() && journal.present() &&
-                    (plan.action > uint64_t(Edit::Update) || next.back().location_current());
+                if (name != path || !stable() || !journal.present()) return false;
+                if (plan.action == uint64_t(Edit::Create)) {
+                    auto first = next.begin() + entries_.size();
+                    if (!std::all_of(first, next.end(), [](const Entry &e) { return e.location_current(); })) return false;
+                    if ((preview || !fresh) && std::any_of(first, next.end(), [](const Entry &e) {
+                            return !e.location.empty();
+                        })) {
+                        auto roots = DocumentSearch::account_roots();
+                        for (; first != next.end(); ++first)
+                            if (!first->location.empty() && !roots.includes(first->scope, first->location)) return false;
+                    }
+                    return true;
+                }
+                return plan.action != uint64_t(Edit::Update) || next.back().location_current();
             }, error, [&](int fd, const std::string &) {
                 std::string actual;
                 return load(fd, actual) && actual == plan.data && !fversion(fd, &current);

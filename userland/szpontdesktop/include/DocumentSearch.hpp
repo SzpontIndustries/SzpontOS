@@ -330,7 +330,30 @@ private:
         roots.insert(std::move(path));
     }
 
-    void standard_roots(Paths &roots, const std::string &home) {
+public:
+    // Resolve portable identifiers and picker candidates with the same rules as scan().
+    struct AccountRoots {
+        Roots named;
+        Paths standard, bookmarks;
+        bool includes(DocumentScope scope, const std::string &path) const {
+            return (scope != DocumentScope::Bookmarks && standard.count(path)) ||
+                   (scope != DocumentScope::Standard && bookmarks.count(path));
+        }
+    };
+
+    static AccountRoots account_roots() {
+        AccountRoots out;
+        for (auto scope : {DocumentScope::Standard, DocumentScope::Bookmarks}) {
+            DocumentSearch picker({}, {scope, DocumentKind::Any, {}});
+            picker.scan(&out.named);
+            auto &paths = scope == DocumentScope::Standard ? out.standard : out.bookmarks;
+            paths.insert(picker.locations.begin(), picker.locations.end());
+        }
+        return out;
+    }
+
+private:
+    void standard_roots(Paths &roots, const std::string &home, Roots *named) {
         Roots dirs{{"DOCUMENTS", "Documents"}, {"DESKTOP", "Desktop"}, {"DOWNLOAD", "Downloads"},
                    {"PICTURES", "Pictures"}, {"MUSIC", "Music"}, {"VIDEOS", "Videos"},
                    {"PUBLICSHARE", "Public"}, {"TEMPLATES", "Templates"}};
@@ -341,24 +364,28 @@ private:
         // HOME contributes immediate entries only. A disabled XDG directory
         // ($HOME/) must not turn into a recursive scan of the entire account.
         add_root(roots, home);
+        if (named) (*named)["HOME"] = home;
         for (auto &[type, root] : dirs) {
+            if (named) (*named)[type] = {};
             if (root.empty()) continue;
             if (root == "$HOME" || root.find("$HOME/") == 0) root.replace(0, 5, home);
             else if (root == "${HOME}" || root.find("${HOME}/") == 0) root.replace(0, 7, home);
             else if (root.front() != '/') root = home + '/' + root;
             if (root.find("//") == 0) root.erase(0, 1);
+            while (root.size() > 1 && root.back() == '/') root.pop_back();
+            if (named && root != home) (*named)[type] = root;
             add_root(roots, std::move(root));
         }
     }
 
-    void scan() {
+    void scan(Roots *named = nullptr) {
         auto env = getenv("HOME");
         std::string home = env && *env == '/' ? env : "";
         while (home.size() > 1 && home.back() == '/') home.pop_back();
         Paths roots;
         if (filters_.scope != DocumentScope::Bookmarks) {
             if (home.empty()) partial = true;
-            else standard_roots(roots, home);
+            else standard_roots(roots, home, named);
         }
         if (!cancelled && filters_.scope != DocumentScope::Standard) {
             using namespace SzpontUI;

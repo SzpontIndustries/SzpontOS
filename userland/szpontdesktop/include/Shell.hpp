@@ -6,7 +6,7 @@
 #include <deque>
 #include <optional>
 #include "XdgApp.hpp"
-#include "SavedDocumentSearches.hpp"
+#include "SearchTransfer.hpp"
 
 namespace SzpontDesktop {
 
@@ -199,6 +199,17 @@ private:
     void toggle_locations();
     void toggle_saved();
     void show_saved(const char *message = nullptr);
+    void start_transfer(bool importing);
+    void show_transfer(int index);
+    void select_transfer(int index);
+    void rename_transfer();
+    void choose_transfer_folder();
+    void finish_transfer();
+    std::shared_ptr<SearchTransfer> transfer_;
+    std::vector<std::string> transfer_folders_;
+    int mapping_row_{-1};
+    std::shared_ptr<SzpontUI::TextBox> transfer_path_;
+    std::shared_ptr<SzpontUI::Button> import_searches_, export_searches_;
     void edit_saved(SavedDocumentSearches::Edit edit);
     void restore_saved(int index);
     void update_saved();
@@ -207,7 +218,8 @@ private:
     bool check_location();
     struct SavedJob;
     using Save = SzpontUI::ProfileSave;
-    void run_saved(std::function<Save(SavedDocumentSearches &)> work, std::function<void(Save)> finish = {});
+    void run_saved(std::function<Save(SavedDocumentSearches &)> work, std::function<void(Save)> finish = {},
+                   bool defer_on_failure = true);
     void poll_saved();
     void apply_saved(const SavedDocumentSearches::Entry &entry);
     void load_criteria(const SearchCriteria &entry);
