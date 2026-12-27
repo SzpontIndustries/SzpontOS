@@ -95,7 +95,13 @@ private:
     bool request_activation(ClientWindow &window, long source, uint32_t time, Window requester);
     void map_client(ClientWindow &window);
     ClientWindow *family_target(ClientWindow *root) const;
+    struct FocusPolicy { bool direct, take_focus; };
+    FocusPolicy focus_policy(Window client) const;
     bool focus_client(ClientWindow *window, uint32_t time);
+    void cycle_switcher(bool reverse, Time time);
+    void prune_switcher();
+    void paint_switcher();
+    void finish_switcher(Time commit = CurrentTime);
     void set_attention(ClientWindow &window, bool attention);
     bool send_delete(ClientWindow &window, Time timestamp = CurrentTime, bool *ping = nullptr);
     void watch_close(ClientWindow &window, bool sent, bool ping);
@@ -151,6 +157,12 @@ private:
     std::vector<std::unique_ptr<ClientWindow>> clients_;
     std::vector<ClientWindow *> stacking_; // Root children, bottom to top, including iconic frames.
     std::vector<ClientWindow *> recent_;
+    struct Switcher {
+        Window overlay{None};
+        std::vector<Window> roots;
+        size_t selected{};
+        bool reverse{};
+    } switcher_;
     ClientWindow *focused_{nullptr};
     uint32_t last_action_{};
     uint32_t launch_time_{};

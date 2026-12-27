@@ -62,6 +62,25 @@ int window_error(Display *display, XErrorEvent *event) {
 
 unsigned long pixel(SzpontUI::Color color) { return color.to_argb() & 0xFFFFFF; }
 
+bool alt_held(Display *display, Window root) {
+    Window parent, child;
+    int x, y, wx, wy;
+    unsigned mask = 0;
+    XQueryPointer(display, root, &parent, &child, &x, &y, &wx, &wy, &mask);
+    return mask & Mod1Mask;
+}
+
+void put_surface(Display *display, int screen, Window window, GC gc, SzpontUI::BitmapSurface &buf) {
+    if (buf.width() <= 0 || buf.height() <= 0) return;
+    XImage *image = XCreateImage(display, DefaultVisual(display, screen), DefaultDepth(display, screen),
+                                ZPixmap, 0, reinterpret_cast<char *>(buf.pixels()),
+                                buf.width(), buf.height(), 32, buf.width() * 4);
+    if (!image) return;
+    XPutImage(display, window, gc, image, 0, 0, 0, 0, buf.width(), buf.height());
+    image->data = nullptr;
+    XDestroyImage(image);
+}
+
 // A bounded lattice of client pixels. Prefer visible decorations over an
 // impossible minimum, and explicit bounds over a contradictory increment.
 struct SizeGrid {
@@ -123,6 +142,7 @@ WindowManager::WindowManager(Display *display, int screen, Window root)
 
 WindowManager::~WindowManager() {
     on_windows_changed = nullptr;
+    finish_switcher();
     XUngrabKeyboard(display_, CurrentTime);
     XUngrabPointer(display_, CurrentTime);
     XUngrabKey(display_, AnyKey, AnyModifier, root_);
@@ -241,6 +261,7 @@ bool WindowManager::initialize() {
 
 void WindowManager::update_layout(Size size, Rect workarea, const DesktopConfig &config) {
     finish_drag(true);
+    finish_switcher();
     size_ = size;
     workarea_ = workarea;
     config_ = config;
@@ -361,6 +382,7 @@ void WindowManager::refresh_relationships() {
         if (owner && owner->client == entry->transient_for_id && family_root(owner) != entry.get())
             entry->owner = owner;
     }
+    prune_switcher();
     cancel_blocked_operations();
 }
 
@@ -562,17 +584,6 @@ void WindowManager::paint_frame(ClientWindow &window) {
         ? std::min({ui_px(config_.window_radius), frame_w / 2, frame_h / 2})
         : 0;
 
-    auto blit = [&](const SzpontUI::BitmapSurface &buf, int dst_x, int dst_y) {
-        if (buf.width() <= 0 || buf.height() <= 0) return;
-        XImage *image = XCreateImage(display_, DefaultVisual(display_, screen_), DefaultDepth(display_, screen_),
-                                      ZPixmap, 0, reinterpret_cast<char *>(const_cast<uint32_t *>(buf.pixels())),
-                                      buf.width(), buf.height(), 32, buf.width() * 4);
-        if (!image) return;
-        XPutImage(display_, window.frame, gc_, image, 0, 0, dst_x, dst_y, buf.width(), buf.height());
-        image->data = nullptr;
-        XDestroyImage(image);
-    };
-
     if (bar > 0) {
         const int top_h = border + bar;
         SzpontUI::BitmapSurface buffer(frame_w, top_h);
@@ -603,7 +614,7 @@ void WindowManager::paint_frame(ClientWindow &window) {
                           window.title, theme.default_font(),
                           active ? theme.text_primary() : theme.text_secondary());
         painter.pop_clip();
-        blit(buffer, 0, 0);
+        put_surface(display_, screen_, window.frame, gc_, buffer);
     }
 
     if (border > 0) {
@@ -667,6 +678,7 @@ void WindowManager::refresh_properties() {
     Window active = focused_ ? focused_->client : None;
     XChangeProperty(display_, root_, atom("_NET_ACTIVE_WINDOW"), XA_WINDOW, 32, PropModeReplace,
                     reinterpret_cast<const unsigned char *>(&active), 1);
+    if (switcher_.overlay) paint_switcher();
     if (on_windows_changed) on_windows_changed();
 }
 
@@ -863,6 +875,7 @@ void WindowManager::set_attention(ClientWindow &window, bool attention) {
 }
 
 bool WindowManager::request_activation(ClientWindow &window, long source, uint32_t time, Window requester) {
+    if (switcher_.overlay) return false;
     // EWMH: 2 is an explicit pager action; legacy (0) gets application policy.
     if (source < 0 || source > 2) return false;
     const bool pager = source == 2;
@@ -927,7 +940,115 @@ void WindowManager::activate_family(ClientWindow *root, Time time) {
     activate_window(family_target(root), time);
 }
 
+void WindowManager::cycle_switcher(bool reverse, Time time) {
+    auto &s = switcher_;
+    bool held = true;
+    if (!s.overlay) {
+        if (negotiating_ || drag_.window || clients_.empty()) return;
+        // The passive grab ends on Tab-up. Replace it before doing any
+        // property round trips, then catch Alt-up if it already raced us.
+        if (XGrabKeyboard(display_, root_, False, GrabModeAsync, GrabModeAsync, time) != GrabSuccess) return;
+        held = alt_held(display_, root_);
+
+        auto append = [&](ClientWindow *window) {
+            auto *family = family_root(window);
+            if (std::find(s.roots.begin(), s.roots.end(), family->client) != s.roots.end()) return;
+            const auto policy = focus_policy(family_target(family)->client);
+            if (policy.direct || policy.take_focus) s.roots.push_back(family->client);
+        };
+        for (auto *window : recent_) append(window);
+        // Include never-focused families, including initially iconic ones.
+        for (const auto &entry : clients_) if (!entry->owner) append(entry.get());
+        if (s.roots.empty()) {
+            XUngrabKeyboard(display_, CurrentTime);
+            XFlush(display_);
+            return;
+        }
+        auto *current = family_root(focused_);
+        auto it = std::find(s.roots.begin(), s.roots.end(), current ? current->client : None);
+        s.selected = it == s.roots.end() ? (reverse ? 0 : s.roots.size() - 1) : it - s.roots.begin();
+
+        XSetWindowAttributes attrs{};
+        attrs.override_redirect = True;
+        attrs.event_mask = ExposureMask | ButtonPressMask;
+        attrs.background_pixel = pixel(SzpontUI::current_theme().surface());
+        s.overlay = XCreateWindow(display_, root_, 0, 0, 1, 1, 0, CopyFromParent, InputOutput,
+                                  CopyFromParent, CWOverrideRedirect | CWEventMask | CWBackPixel, &attrs);
+    }
+    s.reverse = reverse;
+    s.selected = (s.selected + (reverse ? s.roots.size() - 1 : 1)) % s.roots.size();
+    if (held) paint_switcher();
+    else finish_switcher(time);
+}
+
+void WindowManager::prune_switcher() {
+    auto &s = switcher_;
+    if (!s.overlay) return;
+    // Keep the selected XID if possible; otherwise continue in the last
+    // traversal direction. Never admit new maps to an in-flight snapshot.
+    for (size_t i = s.roots.size(); i-- > 0;) {
+        auto *root = find(s.roots[i]);
+        if (root && root->client == s.roots[i] && !root->owner) continue;
+        s.roots.erase(s.roots.begin() + i);
+        if (s.roots.empty()) return finish_switcher();
+        if (i < s.selected || (i == s.selected && s.reverse))
+            s.selected = s.selected ? s.selected - 1 : s.roots.size() - 1;
+        if (s.selected == s.roots.size()) s.selected = 0;
+    }
+}
+
+void WindowManager::finish_switcher(Time commit) {
+    if (!switcher_.overlay) return;
+    const Window id = commit ? switcher_.roots[switcher_.selected] : None;
+    XUngrabKeyboard(display_, CurrentTime);
+    XDestroyWindow(display_, switcher_.overlay);
+    switcher_ = {};
+    XFlush(display_);
+    if (!id) return;
+    // Dialogs, hints and modality may have changed since the first Tab.
+    auto *root = find(id);
+    if (root && root->client == id && !root->owner) focus_client(family_target(root), commit);
+}
+
+void WindowManager::paint_switcher() {
+    const auto &s = switcher_;
+    const int pad = ui_px(8), row = ui_px(36);
+    const int width = std::max(1, std::min(workarea_.width, ui_px(460)));
+    const int count = static_cast<int>(s.roots.size());
+    const int rows = std::clamp((workarea_.height - 2 * pad) / row, 1, std::min(count, 10));
+    const int first = std::clamp(static_cast<int>(s.selected) - rows / 2, 0, count - rows);
+    const int height = rows * row + 2 * pad;
+    XMoveResizeWindow(display_, s.overlay, workarea_.x + (workarea_.width - width) / 2,
+                      workarea_.y + (workarea_.height - height) / 2, width, height);
+    XMapRaised(display_, s.overlay);
+    auto &theme = SzpontUI::current_theme();
+    SzpontUI::BitmapSurface buffer(width, height);
+    buffer.clear(theme.surface_border());
+    SzpontUI::Painter painter(buffer);
+    painter.fill_rect({1, 1, width - 2, height - 2}, theme.surface());
+    for (int i = 0; i < rows; ++i) {
+        const size_t index = first + i;
+        auto *root = find(s.roots[index]);
+        if (!root) continue;
+        const int y = pad + i * row;
+        const bool selected = index == s.selected;
+        if (selected) painter.fill_rounded_rect({pad, y, width - 2 * pad, row}, ui_px(6), theme.accent());
+        const auto text = selected ? theme.accent_text() : theme.text_primary();
+        std::string label = root->title;
+        if (!root->app_id.empty() && root->app_id != label) label = root->app_id + " — " + label;
+        Rect bounds{2 * pad, y, std::max(0, width - 6 * pad), row};
+        painter.push_clip(bounds);
+        painter.draw_text(bounds, label, theme.default_font(), text);
+        painter.pop_clip();
+        if (root->minimized)
+            SzpontUI::draw_symbol(painter, Symbol::Minimize, {width - 3 * pad, y + row / 2 - pad, 2 * pad, 2 * pad}, text);
+    }
+    put_surface(display_, screen_, s.overlay, gc_, buffer);
+    XFlush(display_);
+}
+
 void WindowManager::activate_window(ClientWindow *window, Time time) {
+    finish_switcher();
     window = active_target(window);
     if (!window || focus_client(window, time ? time : server_time())) return;
     // A no-input utility can still be shown and raised by the user.
@@ -937,17 +1058,22 @@ void WindowManager::activate_window(ClientWindow *window, Time time) {
     refresh_properties();
 }
 
-bool WindowManager::focus_client(ClientWindow *window, uint32_t time) {
-    if (!window || !time) return false;
-    XWMHints *hints = XGetWMHints(display_, window->client);
+WindowManager::FocusPolicy WindowManager::focus_policy(Window client) const {
+    XWMHints *hints = XGetWMHints(display_, client);
     const bool direct = !hints || !(hints->flags & InputHint) || hints->input;
     if (hints) XFree(hints);
     Atom *list = nullptr;
     int count = 0;
     Atom take_focus = atom("WM_TAKE_FOCUS");
-    const bool protocol = XGetWMProtocols(display_, window->client, &list, &count) && list &&
+    const bool protocol = XGetWMProtocols(display_, client, &list, &count) && list &&
                           std::find(list, list + count, take_focus) != list + count;
     if (list) XFree(list);
+    return {direct, protocol};
+}
+
+bool WindowManager::focus_client(ClientWindow *window, uint32_t time) {
+    if (!window || !time) return false;
+    const auto [direct, protocol] = focus_policy(window->client);
     if (!direct && !protocol) return false;
     last_action_ = time;
     if (drag_.window && drag_.window != window) finish_drag(true);
@@ -969,7 +1095,7 @@ bool WindowManager::focus_client(ClientWindow *window, uint32_t time) {
     if (protocol) {
         XEvent event{};
         event.xclient = {ClientMessage, 0, True, display_, window->client, atom("WM_PROTOCOLS"), 32, {}};
-        event.xclient.data.l[0] = take_focus;
+        event.xclient.data.l[0] = atom("WM_TAKE_FOCUS");
         event.xclient.data.l[1] = time;
         XSendEvent(display_, window->client, False, NoEventMask, &event);
     }
@@ -1103,6 +1229,7 @@ void WindowManager::resolve_close(uint64_t serial, RecoveryAction action) {
 
 void WindowManager::request_logout() {
     finish_drag(true);
+    finish_switcher();
     negotiating_ = true;
     for (auto &entry : clients_) {
         if (entry->close_watch.serial && !entry->owner && !entry->modal)
@@ -1236,7 +1363,7 @@ void WindowManager::start_drag(ClientWindow &window, const XButtonEvent &event, 
 }
 
 void WindowManager::begin_drag(ClientWindow &window, Point start, Point edges, unsigned button, bool keyboard) {
-    if (drag_.window || negotiating_ || window.minimized || active_target(&window) != &window ||
+    if (drag_.window || switcher_.overlay || negotiating_ || window.minimized || active_target(&window) != &window ||
         window.fullscreen || (edges != Point{} && window.hints.fixed())) return;
 
     if (XGrabPointer(display_, root_, False, ButtonPressMask | ButtonReleaseMask | PointerMotionMask,
@@ -1427,6 +1554,10 @@ bool WindowManager::handle_event(const XEvent &event) {
         }
         case DestroyNotify: {
             if (event.xdestroywindow.send_event) break;
+            if (switcher_.overlay && event.xdestroywindow.window == switcher_.overlay) {
+                finish_switcher();
+                return true;
+            }
             if (auto *window = find(event.xdestroywindow.window)) {
                 remove(*window, true);
                 return true;
@@ -1434,6 +1565,10 @@ bool WindowManager::handle_event(const XEvent &event) {
             break;
         }
         case UnmapNotify: {
+            if (switcher_.overlay && event.xunmap.window == switcher_.overlay && !event.xunmap.send_event) {
+                finish_switcher();
+                return true;
+            }
             if (auto *window = find(event.xunmap.window)) {
                 const auto &unmap = event.xunmap;
                 if (unmap.window != window->client || unmap.from_configure) return true;
@@ -1522,6 +1657,7 @@ bool WindowManager::handle_event(const XEvent &event) {
                     event.xproperty.atom == atom("_NET_WM_NAME")) {
                     read_identity(*window);
                     paint_frame(*window);
+                    if (switcher_.overlay) paint_switcher();
                     if (on_windows_changed) on_windows_changed();
                 }
                 if (event.xproperty.atom == atom("_NET_WM_STATE")) {
@@ -1598,6 +1734,10 @@ bool WindowManager::handle_event(const XEvent &event) {
             return true;
         }
         case Expose: {
+            if (switcher_.overlay && event.xexpose.window == switcher_.overlay) {
+                if (!event.xexpose.count) paint_switcher();
+                return true;
+            }
             auto *window = find(event.xexpose.window);
             if (window && window->frame == event.xexpose.window) {
                 if (event.xexpose.count == 0) paint_frame(*window);
@@ -1606,6 +1746,7 @@ bool WindowManager::handle_event(const XEvent &event) {
             break;
         }
         case ButtonPress: {
+            if (switcher_.overlay) finish_switcher();
             if (drag_.window) {
                 if (drag_.keyboard) finish_drag(event.xbutton.button == Button3);
                 return true;
@@ -1671,6 +1812,20 @@ bool WindowManager::handle_event(const XEvent &event) {
         case KeyPress:
         case KeyRelease: {
             auto key = XLookupKeysym(const_cast<XKeyEvent *>(&event.xkey), 0);
+            if (switcher_.overlay) {
+                // Core autorepeat sends Tab release/press pairs. Advance once
+                // per press and keep the grab across intervening releases.
+                if (event.type == KeyPress) {
+                    if (key == XK_Escape) finish_switcher();
+                    else if (key == XK_Tab || key == XK_ISO_Left_Tab)
+                        cycle_switcher(event.xkey.state & ShiftMask, event.xkey.time);
+                } else if (key != XK_Tab && key != XK_ISO_Left_Tab && key != XK_Shift_L && key != XK_Shift_R) {
+                    // Mod1 can be remapped or held by both Alt keys. The
+                    // event's state still describes the instant before key-up.
+                    if (!alt_held(display_, root_)) finish_switcher(event.xkey.time);
+                }
+                return true;
+            }
             if (drag_.window) {
                 if (event.type == KeyPress) drag_key(key, event.xkey.state);
                 return true;
@@ -1705,27 +1860,9 @@ bool WindowManager::handle_event(const XEvent &event) {
             }
             else if (key == XK_m) minimize_window(focused_);
             else if (key == XK_q) { if (on_session_exit_requested) on_session_exit_requested(); }
-            else if (key == XK_Tab) {
-                std::vector<ClientWindow *> families;
-                // Mapping order is stable across focus changes, unlike recent_.
-                for (const auto &entry : clients_)
-                    if (!entry->owner) families.push_back(entry.get());
-                auto *current = family_root(focused_);
-                auto it = std::find(families.begin(), families.end(), current);
-                if (!families.empty()) {
-                    const bool reverse = event.xkey.state & ShiftMask;
-                    size_t next = reverse ? families.size() - 1 : 0;
-                    if (it != families.end()) {
-                        const size_t step = reverse ? families.size() - 1 : 1;
-                        next = (static_cast<size_t>(it - families.begin()) + step) % families.size();
-                    }
-                    // Skip no-input utilities instead of getting stuck on one.
-                    for (size_t i = 0; i < families.size(); ++i) {
-                        if (focus_client(family_target(families[next]), event.xkey.time)) break;
-                        next = (next + (reverse ? families.size() - 1 : 1)) % families.size();
-                    }
-                }
-            } else break;
+            else if (key == XK_Tab || key == XK_ISO_Left_Tab)
+                cycle_switcher(event.xkey.state & ShiftMask, event.xkey.time);
+            else break;
             return true;
         }
     }
