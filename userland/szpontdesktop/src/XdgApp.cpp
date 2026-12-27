@@ -2,6 +2,8 @@
 #include <SzpontUI/Platform/X11Backend.hpp>
 #include <algorithm>
 #include <cctype>
+#include <climits>
+#include <strings.h>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -1852,5 +1854,162 @@ pid_t XdgApp::launch_command(std::vector<std::string> args, const std::string &d
     errno = error;
     return -1;
 }
+
+namespace XdgCli {
+static int hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+// Decode only URI operands. Percent signs, '?' and '#' in paths are literal.
+static bool local_path(std::string_view arg, std::string &path) {
+    constexpr std::string_view letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    auto colon = arg.find(':');
+    if (colon == arg.npos || !colon || letters.find(arg.front()) == letters.npos ||
+        arg.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-.") != colon) {
+        path = arg;
+        return true;
+    }
+    if (colon != 4 || strncasecmp(arg.data(), "file", 4)) return false;
+    arg.remove_prefix(5);
+    if (arg.substr(0, 2) == "//") {
+        arg.remove_prefix(2);
+        auto slash = arg.find('/');
+        if (slash != 0 && (slash != 9 || strncasecmp(arg.data(), "localhost", 9))) return false;
+        arg.remove_prefix(slash);
+    }
+    if (arg.empty() || arg.front() != '/' || arg.find_first_of("?#") != arg.npos) return false;
+    for (size_t i = 0; i < arg.size(); ++i) {
+        if (arg[i] != '%') {
+            path += arg[i];
+            continue;
+        }
+        if (i + 2 >= arg.size()) return false;
+        int hi = hex_digit(arg[i + 1]), lo = hex_digit(arg[i + 2]);
+        if (hi < 0 || lo < 0 || (!hi && !lo)) return false;
+        path += static_cast<char>(hi * 16 + lo);
+        i += 2;
+    }
+    return true;
+}
+
+int registry_error(const char *tool, const std::string &mime, int error) {
+    fprintf(stderr, "%s: XDG applications and preferences (%s): %s\n", tool, mime.c_str(),
+            error == EAGAIN ? "changed during lookup; retry" : strerror(error));
+    return error == EAGAIN ? Conflict : AssociationError;
+}
+
+// The registry returns eligible handlers in default-first order. Capture the
+// version in that same scan so a later prompt cannot silently rebase a choice.
+int resolve(const char *tool, const std::string &mime, std::vector<XdgApp> &apps, bool only_default,
+            XdgRegistry::Version &version) {
+    int error = 0;
+    // Keep the concrete MIME key even when the first candidate is inherited.
+    // Query, launch and the chooser use the same ranked snapshot.
+    apps = XdgRegistry::scan_applications(mime, version, error);
+    if (error) return registry_error(tool, mime, error);
+    if (only_default && apps.size() > 1) apps.resize(1);
+    if (apps.empty()) {
+        fprintf(stderr, "%s: no usable application for %s\n", tool, mime.c_str());
+        return AssociationError;
+    }
+    return 0;
+}
+
+const XdgApp *select_app(const char *tool, const std::string &mime, const std::vector<XdgApp> &apps,
+                         const std::string &id) {
+    for (const auto &app : apps) if (app.id == id) return &app;
+    fprintf(stderr, "%s: %s is not available for %s\n", tool, id.c_str(), mime.c_str());
+    return nullptr;
+}
+
+bool Document::fail(const char *reason) const {
+    fprintf(stderr, "%s: %s: %s\n", tool, operand.c_str(), reason);
+    return false;
+}
+
+bool Document::current() const {
+    // Re-resolve the decoded operand too: a symlink may now point elsewhere.
+    char absolute[PATH_MAX];
+    file_version_t dir{}, file{};
+    if (!realpath(operand.c_str(), absolute)) return fail(strerror(errno));
+    if (path != absolute) return fail("document path changed");
+    if (approved && access(path.c_str(), R_OK)) return fail(strerror(errno));
+    if (szpont_lversion(path.c_str(), &file) < 0 || szpont_lversion(parent.c_str(), &dir) < 0)
+        return fail(strerror(errno));
+    // Unrelated sibling changes do not invalidate the parent identity.
+    if (!DocumentLaunch::same_object(directory, dir)) return fail("parent directory changed");
+    if (!DocumentLaunch::same_object(version, file) || version.changes != file.changes)
+        return fail("document changed");
+    return true;
+}
+
+bool Document::probe(std::string &type) const {
+    type.clear();
+    struct stat st{};
+    if (lstat(path.c_str(), &st) < 0) return fail(strerror(errno));
+    if (!current()) return false;
+    if (approved && !S_ISREG(st.st_mode)) return fail("expected a regular search result");
+    if (folder || S_ISDIR(st.st_mode)) type = "inode/directory";
+    else if (S_ISREG(st.st_mode)) {
+        int error;
+        type = XdgRegistry::document_type(path.substr(path.rfind('/') + 1), path, error);
+        if (error) return fail(error == EAGAIN ? "document changed during MIME detection" : strerror(error));
+    }
+    return current();
+}
+
+bool Document::prepare(const char *arg, const DocumentLaunch::File *approval, bool containing_folder) {
+    operand.clear();
+    if (!local_path(arg, operand)) {
+        fprintf(stderr, "%s: invalid or unsupported URI: %s\n", tool, arg);
+        return false;
+    }
+    approved = approval != nullptr;
+    folder = approved && containing_folder;
+    if (approved) {
+        const auto &file = *approval;
+        path = file.path;
+        parent = path.substr(0, path.rfind('/'));
+        version = file.version;
+        directory = file.parent;
+        if (parent.empty() || path.size() >= 256 || path != operand) return fail("invalid search result");
+    } else {
+        char absolute[PATH_MAX];
+        if (!realpath(operand.c_str(), absolute)) return fail(strerror(errno));
+        path = absolute;
+        parent = path.substr(0, path.rfind('/'));
+        if (parent.empty()) parent = "/";
+        if (szpont_lversion(parent.c_str(), &directory) < 0 || szpont_lversion(path.c_str(), &version) < 0)
+            return fail(strerror(errno));
+    }
+    if (!probe(mime)) return false;
+    return !mime.empty() || fail("unsupported or unreadable document");
+}
+
+int report_update(const char *tool, const XdgRegistry::Result &result) {
+    using Update = XdgRegistry::UpdateStatus;
+    switch (result.status) {
+    case Update::Conflict:
+        fprintf(stderr, "%s: association conflict for %s; retry with current settings\n", tool, result.mime.c_str());
+        return Conflict;
+    case Update::PublishedUnsynced:
+        fprintf(stderr, "%s: defaults published but synchronization failed: %s\n", tool, strerror(result.error));
+        return PublishedUnsynced;
+    case Update::Indeterminate:
+        fprintf(stderr, "%s: cannot verify publication; check mimeapps.list before retrying: %s\n", tool, strerror(result.error));
+        return AssociationError;
+    case Update::Failed:
+        fprintf(stderr, "%s: cannot update mimeapps.list: %s\n", tool, strerror(result.error));
+        return AssociationError;
+    case Update::Published:
+    case Update::Unchanged:
+        return 0;
+    }
+    return AssociationError;
+}
+} // namespace XdgCli
 
 } // namespace SzpontDesktop

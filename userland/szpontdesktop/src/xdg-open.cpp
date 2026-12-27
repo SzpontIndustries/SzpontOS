@@ -2,24 +2,21 @@
 #include "XdgApp.hpp"
 #include <algorithm>
 #include <cerrno>
-#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <set>
 #include <string_view>
-#include <strings.h>
-#include <sys/stat.h>
 #include <tuple>
 #include <unistd.h>
 #include <X11/Xlib.h>
 
 using namespace SzpontDesktop;
 
+using namespace SzpontDesktop::XdgCli;
+
 namespace {
-enum ExitCode { Usage = 1, DocumentError, AssociationError, LaunchError, Cancelled,
-                Conflict, PublishedUnsynced, PartialLaunch };
 constexpr const char *usage =
     "Usage: xdg-open [--list | --query | --reset | --choose | --app ID] [--remember] [--] PATH|file:///PATH ...\n"
     "  --list       List compatible applications per MIME type (* = default)\n"
@@ -71,45 +68,6 @@ struct Options {
     }
 };
 
-int hex_digit(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    return -1;
-}
-
-// Decode only URI operands. Percent signs, '?' and '#' in paths are literal.
-bool local_path(std::string_view arg, std::string &path) {
-    constexpr std::string_view letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
-    auto colon = arg.find(':');
-    if (colon == arg.npos || !colon || letters.find(arg.front()) == letters.npos ||
-        arg.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-.") != colon) {
-        path = arg;
-        return true;
-    }
-    if (colon != 4 || strncasecmp(arg.data(), "file", 4)) return false;
-    arg.remove_prefix(5);
-    if (arg.substr(0, 2) == "//") {
-        arg.remove_prefix(2);
-        auto slash = arg.find('/');
-        if (slash != 0 && (slash != 9 || strncasecmp(arg.data(), "localhost", 9))) return false;
-        arg.remove_prefix(slash);
-    }
-    if (arg.empty() || arg.front() != '/' || arg.find_first_of("?#") != arg.npos) return false;
-    for (size_t i = 0; i < arg.size(); ++i) {
-        if (arg[i] != '%') {
-            path += arg[i];
-            continue;
-        }
-        if (i + 2 >= arg.size()) return false;
-        int hi = hex_digit(arg[i + 1]), lo = hex_digit(arg[i + 2]);
-        if (hi < 0 || lo < 0 || (!hi && !lo)) return false;
-        path += static_cast<char>(hi * 16 + lo);
-        i += 2;
-    }
-    return true;
-}
-
 struct Handler {
     XdgApp app;
     std::vector<XdgApp> candidates;
@@ -122,36 +80,6 @@ struct Handler {
                         app.path, app.try_exec, app.terminal, app.startup_class);
     }
 };
-
-int registry_error(const std::string &mime, int error) {
-    fprintf(stderr, "xdg-open: XDG applications and preferences (%s): %s\n", mime.c_str(),
-            error == EAGAIN ? "changed during lookup; retry" : strerror(error));
-    return error == EAGAIN ? Conflict : AssociationError;
-}
-
-// The registry returns eligible handlers in default-first order. Capture the
-// version in that same scan so a later prompt cannot silently rebase a choice.
-int resolve(const std::string &mime, std::vector<XdgApp> &apps, bool only_default,
-            XdgRegistry::Version &version) {
-    int error = 0;
-    // Keep the concrete MIME key even when the first candidate is inherited.
-    // Query, launch and the chooser use the same ranked snapshot.
-    apps = XdgRegistry::scan_applications(mime, version, error);
-    if (error) return registry_error(mime, error);
-    // The bundled file manager accepts one directory but has no MIME entry.
-    if (apps.empty() && mime == "inode/directory") {
-        auto &app = apps.emplace_back();
-        app.id = "szponter";
-        app.name = "Szponter";
-        app.exec = "/usr/bin/szponter %f";
-    }
-    if (only_default && apps.size() > 1) apps.resize(1);
-    if (apps.empty()) {
-        fprintf(stderr, "xdg-open: no usable application for %s\n", mime.c_str());
-        return AssociationError;
-    }
-    return 0;
-}
 
 std::string printable(std::string text) {
     for (char &c : text) if (static_cast<unsigned char>(c) < 32 || c == 127) c = '?';
@@ -193,71 +121,6 @@ int choose(int tty, const std::string &mime, Handler &handler) {
     }
 }
 
-struct Document {
-    std::string operand, path, parent, mime;
-    file_version_t version{}, directory{};
-    bool approved{}, folder{};
-
-    int invalid() const { return approved ? DocumentLaunch::stale_result : DocumentError; }
-
-    bool fail(const char *reason) const {
-        fprintf(stderr, "xdg-open: %s: %s\n", operand.c_str(), reason);
-        return false;
-    }
-
-    bool current() const {
-        // Re-resolve the decoded operand too: a symlink may now point elsewhere.
-        char absolute[PATH_MAX];
-        file_version_t dir{}, file{};
-        if (!realpath(operand.c_str(), absolute)) return fail(strerror(errno));
-        if (path != absolute) return fail("document path changed");
-        if (approved && access(path.c_str(), R_OK)) return fail(strerror(errno));
-        if (szpont_lversion(path.c_str(), &file) < 0 || szpont_lversion(parent.c_str(), &dir) < 0)
-            return fail(strerror(errno));
-        // Unrelated sibling changes do not invalidate the parent identity.
-        if (!DocumentLaunch::same_object(directory, dir)) return fail("parent directory changed");
-        if (!DocumentLaunch::same_object(version, file) || version.changes != file.changes)
-            return fail("document changed");
-        return true;
-    }
-
-    bool probe(std::string &type) const {
-        struct stat st{};
-        if (lstat(path.c_str(), &st) < 0) return fail(strerror(errno));
-        if (!current()) return false;
-        if (approved && !S_ISREG(st.st_mode)) return fail("expected a regular search result");
-        if (folder || S_ISDIR(st.st_mode)) type = "inode/directory";
-        else if (S_ISREG(st.st_mode)) {
-            int error;
-            type = XdgRegistry::document_type(path.substr(path.rfind('/') + 1), path, error);
-            if (error) return fail(error == EAGAIN ? "document changed during MIME detection" : strerror(error));
-        }
-        return current();
-    }
-
-    bool prepare(const Options &options) {
-        if (!options.approved.empty()) {
-            const auto &file = options.approved.front();
-            approved = true;
-            folder = options.folder;
-            path = file.path;
-            parent = path.substr(0, path.rfind('/'));
-            version = file.version;
-            directory = file.parent;
-            if (parent.empty() || path.size() >= 256 || path != operand) return fail("invalid search result");
-            return probe(mime);
-        }
-        char absolute[PATH_MAX];
-        if (!realpath(operand.c_str(), absolute)) return fail(strerror(errno));
-        path = absolute;
-        parent = path.substr(0, path.rfind('/'));
-        if (parent.empty()) parent = "/";
-        if (szpont_lversion(parent.c_str(), &directory) < 0 || szpont_lversion(path.c_str(), &version) < 0)
-            return fail(strerror(errno));
-        return probe(mime);
-    }
-};
-
 struct Batch {
     const Handler *handler;
     std::vector<Document> documents;
@@ -288,7 +151,7 @@ struct Batch {
             if (mode == Mode::Reset) break;
             std::vector<XdgApp> apps;
             XdgRegistry::Version version;
-            if (int error = resolve(mime, apps, mode == Mode::Open, version)) return error;
+            if (int error = resolve("xdg-open", mime, apps, mode == Mode::Open, version)) return error;
             if (std::none_of(apps.begin(), apps.end(), [&](const auto &app) {
                 return Handler::key(app) == Handler::key(handler->app);
             })) {
@@ -323,25 +186,7 @@ int publish(const std::vector<Batch> &batches, Mode mode, const XdgRegistry::Cho
         return rejected ? ECANCELED : 0;
     });
     if (rejected) return rejected;
-    using Update = XdgRegistry::UpdateStatus;
-    switch (result.status) {
-    case Update::Conflict:
-        fprintf(stderr, "xdg-open: association conflict for %s; retry with current settings\n", result.mime.c_str());
-        return Conflict;
-    case Update::PublishedUnsynced:
-        fprintf(stderr, "xdg-open: defaults published but synchronization failed: %s\n", strerror(result.error));
-        return PublishedUnsynced;
-    case Update::Indeterminate:
-        fprintf(stderr, "xdg-open: cannot verify publication; check mimeapps.list before retrying: %s\n", strerror(result.error));
-        return AssociationError;
-    case Update::Failed:
-        fprintf(stderr, "xdg-open: cannot update mimeapps.list: %s\n", strerror(result.error));
-        return AssociationError;
-    case Update::Published:
-    case Update::Unchanged:
-        return 0;
-    }
-    return AssociationError;
+    return report_update("xdg-open", result);
 }
 } // namespace
 
@@ -365,16 +210,9 @@ int main(int argc, char **argv) {
     std::map<std::string, Handler> handlers;
     std::vector<std::string> types;
     for (auto operand : options.operands) {
-        auto &doc = documents.emplace_back();
-        if (!local_path(operand, doc.operand)) {
-            fprintf(stderr, "xdg-open: invalid or unsupported URI: %s\n", operand);
-            return DocumentError;
-        }
-        if (!doc.prepare(options)) return doc.invalid();
-        if (doc.mime.empty()) {
-            doc.fail("unsupported or unreadable document");
-            return DocumentError;
-        }
+        auto &doc = documents.emplace_back("xdg-open");
+        const auto *approval = options.approved.empty() ? nullptr : &options.approved.front();
+        if (!doc.prepare(operand, approval, options.folder)) return doc.invalid();
         if (!handlers[doc.mime].count++) types.push_back(doc.mime);
     }
 
@@ -390,17 +228,14 @@ int main(int argc, char **argv) {
             return AssociationError;
         }
         if (mode == Mode::Reset) {
-            if (int error = XdgRegistry::read_version(mime, versions[mime])) return registry_error(mime, error);
+            if (int error = XdgRegistry::read_version(mime, versions[mime])) return registry_error("xdg-open", mime, error);
             choices[mime] = {};
             continue;
         }
-        if (int error = resolve(mime, apps, mode == Mode::Open || mode == Mode::Query, versions[mime])) return error;
+        if (int error = resolve("xdg-open", mime, apps, mode == Mode::Open || mode == Mode::Query, versions[mime])) return error;
         if (mode == Mode::App) {
-            auto found = std::find_if(apps.begin(), apps.end(), [&](const auto &app) { return app.id == options.id; });
-            if (found == apps.end()) {
-                fprintf(stderr, "xdg-open: %s is not available for %s\n", options.id.c_str(), mime.c_str());
-                return AssociationError;
-            }
+            auto found = select_app("xdg-open", mime, apps, options.id);
+            if (!found) return AssociationError;
             handler.app = *found;
         } else handler.app = apps.front();
     }

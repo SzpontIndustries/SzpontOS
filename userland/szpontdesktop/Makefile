@@ -4,6 +4,7 @@ include $(ROOT_DIR)/config.mk
 
 TARGET_BIN := $(ROOTFS_DIR)/usr/bin/szpontdesktop
 OPEN_BIN := $(ROOTFS_DIR)/usr/bin/xdg-open
+MIME_BIN := $(ROOTFS_DIR)/usr/bin/xdg-mime
 SYMLINK_BIN := $(ROOTFS_DIR)/bin/szpontdesktop
 BUILD_OBJ_DIR := $(BUILD_DIR)/userland/szpontdesktop
 
@@ -20,16 +21,22 @@ CXXFLAGS_DESKTOP := $(filter-out -MMD,$(USER_CXXFLAGS)) \
 	-isystem $(SYSROOT_DIR)/usr/include/harfbuzz \
 	-isystem $(SYSROOT_DIR)/usr/include/pixman-1
 
-.PHONY: all clean
+.PHONY: all clean xdg-mime
 
-all: $(TARGET_BIN) $(SYMLINK_BIN) $(OPEN_BIN)
+all: $(TARGET_BIN) $(SYMLINK_BIN) $(OPEN_BIN) $(MIME_BIN)
+xdg-mime: $(MIME_BIN)
 
 # GNU Make 3.81 lacks private target-specific variables. Select libraries at link time.
-GUI_LIBS_szpontdesktop := -lharfbuzz -lfreetype -lz -lpixman-1 -lX11 -lXext -lxcb -lXau -lXdmcp
-GUI_LIBS_xdg-open := -lX11
+GUI_LIBS_szpontdesktop := -lszpontui -lharfbuzz -lfreetype -lz -lpixman-1 -lX11 -lXext -lxcb -lXau -lXdmcp
+GUI_LIBS_xdg-open := -lszpontui -lX11
+# Drop the startup notification and launch code from the console-only tool.
+GUI_LIBS_xdg-mime := -Wl,--gc-sections
+$(BUILD_OBJ_DIR)/XdgApp.o: CXXFLAGS_DESKTOP += -ffunction-sections -fdata-sections
 
 $(TARGET_BIN): $(OBJS) $(ROOTFS_DIR)/usr/lib/libX11.so
 $(OPEN_BIN): $(OPEN_OBJS) $(ROOTFS_DIR)/usr/lib/libX11.so
+$(TARGET_BIN) $(OPEN_BIN): $(ROOTFS_DIR)/usr/lib/libszpontui.so
+$(MIME_BIN): $(BUILD_OBJ_DIR)/xdg-mime.o $(BUILD_OBJ_DIR)/XdgApp.o
 
 $(BUILD_OBJ_DIR):
 	@mkdir -p $@
@@ -39,7 +46,7 @@ $(BUILD_OBJ_DIR)/%.o: src/%.cpp Makefile | $(SYSROOT_STAMP) $(BUILD_OBJ_DIR)
 	@echo "  [CXX-SZPONTDESKTOP] $<"
 	@$(CXX) $(CXXFLAGS_DESKTOP) -MD -MP -MF $(BUILD_OBJ_DIR)/$*.d -c $< -o $@
 
-$(TARGET_BIN) $(OPEN_BIN): $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) $(ROOTFS_DIR)/usr/lib/libszpontui.so | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(LIBC_SO) $(LIBM_SO) $(LIBSTDCXX_SO)
+$(TARGET_BIN) $(OPEN_BIN) $(MIME_BIN): $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(LIBC_SO) $(LIBM_SO) $(LIBSTDCXX_SO)
 	@mkdir -p $(ROOTFS_DIR)/usr/bin
 	@rm -f $@
 	@echo "  [LD-SZPONTDESKTOP] $@"
@@ -47,7 +54,7 @@ $(TARGET_BIN) $(OPEN_BIN): $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) $(ROO
 		$(CRT0_O) $(CRTI_O) $$($(CC) -print-file-name=crtbegin.o) $(filter $(BUILD_OBJ_DIR)/%.o,$^) $$($(CC) -print-file-name=crtend.o) $(CRTN_O) \
 		-L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib \
 		-Wl,-rpath-link=$(ROOTFS_DIR)/usr/lib \
-		-lszpontui $(GUI_LIBS_$(@F)) -lstdc++ -lm -lc -o $@
+		$(GUI_LIBS_$(@F)) -lstdc++ -lm -lc -o $@
 	@chmod +x $@
 
 $(SYMLINK_BIN): $(TARGET_BIN)
@@ -55,6 +62,6 @@ $(SYMLINK_BIN): $(TARGET_BIN)
 	@ln -sf /usr/bin/szpontdesktop $(SYMLINK_BIN)
 
 clean:
-	@rm -rf $(BUILD_OBJ_DIR) $(TARGET_BIN) $(SYMLINK_BIN) $(OPEN_BIN)
+	@rm -rf $(BUILD_OBJ_DIR) $(TARGET_BIN) $(SYMLINK_BIN) $(OPEN_BIN) $(MIME_BIN)
 
 -include $(wildcard $(BUILD_OBJ_DIR)/*.d)

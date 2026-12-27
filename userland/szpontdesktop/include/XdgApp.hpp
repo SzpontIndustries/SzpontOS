@@ -187,4 +187,30 @@ private:
                                        const std::string *user_data = nullptr);
 };
 
+namespace XdgCli {
+enum ExitCode { Usage = 1, DocumentError, AssociationError, LaunchError, Cancelled,
+                Conflict, PublishedUnsynced, PartialLaunch };
+
+struct Document {
+    const char *tool;
+    std::string operand, path, parent, mime;
+    file_version_t version{}, directory{};
+    bool approved{}, folder{};
+
+    explicit Document(const char *name) : tool(name) {}
+    int invalid() const { return approved ? DocumentLaunch::stale_result : DocumentError; }
+    bool fail(const char *reason) const;
+    bool current() const;
+    bool probe(std::string &type) const;
+    bool prepare(const char *arg, const DocumentLaunch::File *approval = nullptr, bool containing_folder = false);
+};
+
+int registry_error(const char *tool, const std::string &mime, int error);
+int resolve(const char *tool, const std::string &mime, std::vector<XdgApp> &apps,
+            bool only_default, XdgRegistry::Version &version);
+const XdgApp *select_app(const char *tool, const std::string &mime, const std::vector<XdgApp> &apps,
+                         const std::string &id);
+int report_update(const char *tool, const XdgRegistry::Result &result);
+} // namespace XdgCli
+
 } // namespace SzpontDesktop
