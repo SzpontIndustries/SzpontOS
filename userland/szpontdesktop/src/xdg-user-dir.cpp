@@ -227,45 +227,261 @@ int sync_fd(int fd) {
     return 0;
 }
 
-bool publish(const string &config, int dir, const Profile &profile) {
-    auto file = config + "/user-dirs.dirs";
-    auto tmp = config + "/.user-dirs.XXXXXX";
+bool stage(const string &config, const string &data, string &tmp, file_version_t &staged) {
+    tmp = config + "/.user-dirs.XXXXXX";
     int fd = mkstemp(tmp.data());
     if (fd < 0) return problem(tmp, errno);
     int error = 0;
-    for (size_t offset = 0; offset < profile.data.size();) {
-        ssize_t n = write(fd, profile.data.data() + offset, profile.data.size() - offset);
+    for (size_t offset = 0; offset < data.size();) {
+        ssize_t n = write(fd, data.data() + offset, data.size() - offset);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) { error = n ? errno : EIO; break; }
         offset += n;
     }
     if (!error) error = sync_fd(fd);
-    file_version_t staged{};
     if (fversion(fd, &staged) && !error) error = errno;
     if (close(fd) && !error) error = errno;
-    if (!error) {
-        // Retry unrelated namespace activity, never refresh the destination token.
-        for (int attempt = 0; attempt < 5; ++attempt) {
-            auto epoch = szpont_tree_epoch();
-            file_version_t parent{};
-            if (fversion(dir, &parent)) { error = errno; break; }
-            if (!szpont_publish_sibling(tmp.c_str(), file.c_str(), &staged,
-                    profile.version.filesystem ? &profile.version : nullptr, &parent, epoch)) {
-                if (int rc = sync_fd(dir)) return problem(file + " published but directory sync failed", rc);
-                return true;
-            }
-            error = errno;
-            if (error != EAGAIN || epoch == szpont_tree_epoch()) break;
+    if (!error) return true;
+    if (staged.filesystem) szpont_publish_file(tmp.c_str(), nullptr, 0, &staged, nullptr);
+    return problem(tmp, error);
+}
+
+bool publish(const string &config, int dir, const Profile &profile) {
+    auto file = config + "/user-dirs.dirs";
+    string tmp;
+    file_version_t staged{};
+    if (!stage(config, profile.data, tmp, staged)) return false;
+    int error = 0;
+    // Retry unrelated namespace activity, never refresh the destination token.
+    for (int attempt = 0; attempt < 5; ++attempt) {
+        auto epoch = szpont_tree_epoch();
+        file_version_t parent{};
+        if (fversion(dir, &parent)) { error = errno; break; }
+        if (!szpont_publish_sibling(tmp.c_str(), file.c_str(), &staged,
+                profile.version.filesystem ? &profile.version : nullptr, &parent, epoch)) {
+            if (int rc = sync_fd(dir)) return problem(file + " published but directory sync failed", rc);
+            return true;
         }
+        error = errno;
+        if (error != EAGAIN || epoch == szpont_tree_epoch()) break;
     }
     if (staged.filesystem) szpont_publish_file(tmp.c_str(), nullptr, 0, &staged, nullptr);
     return problem(error == EAGAIN || error == EEXIST ? file + " changed concurrently" : file, error);
 }
 
 struct Request {
-    bool inspect{}, force{};
+    bool inspect{}, force{}, move{}, preview{}, resume{}, rollback{};
     string name, path;
 };
+
+bool same(const file_version_t &a, const file_version_t &b, bool exact = true) {
+    return a.filesystem && a.filesystem == b.filesystem && a.inode == b.inode &&
+           a.generation == b.generation && (!exact || a.changes == b.changes);
+}
+
+string parent_of(const string &path) {
+    auto slash = path.rfind('/');
+    return slash ? path.substr(0, slash) : "/";
+}
+
+bool contains(const string &root, const string &path) {
+    return root == "/" || root == path || !path.compare(0, root.size() + 1, root + '/');
+}
+
+// The journal is immutable. The tree's location and the version installed at
+// user-dirs.dirs are the two commit points, so no phase flag can lag a rename.
+struct Migration {
+    string name, from, to, tmp;
+    file_version_t tree{}, sourceParent{}, targetParent{}, account{}, configDir{}, before{}, after{};
+
+    string encode() const {
+        string text = "xdg-user-dirs-move-v1\n" + name + '\n' + from + '\n' + to + '\n' + tmp + '\n';
+        for (auto v : {tree, sourceParent, targetParent, account, configDir, before, after})
+            for (auto n : {v.filesystem, v.inode, v.generation, v.changes}) text += std::to_string(n) + '\n';
+        return text;
+    }
+
+    bool decode(const string &text, const string &config) {
+        size_t pos = 0;
+        auto line = [&]() {
+            size_t end = text.find('\n', pos);
+            if (end == string::npos) return string{};
+            auto value = text.substr(pos, end - pos);
+            pos = end + 1;
+            return value;
+        };
+        if (line() != "xdg-user-dirs-move-v1") return false;
+        name = line(); from = line(); to = line(); tmp = line();
+        auto prefix = config + "/.user-dirs.";
+        if (!absolute(tmp) || tmp.size() != prefix.size() + 6 || tmp.compare(0, prefix.size(), prefix) ||
+            parent_of(tmp) != config || tmp == from || tmp == to) return false;
+        for (auto v : {&tree, &sourceParent, &targetParent, &account, &configDir, &before, &after}) {
+            for (auto n : {&v->filesystem, &v->inode, &v->generation, &v->changes}) {
+                auto value = line();
+                if (value.empty() || value.size() > 20) return false;
+                errno = 0;
+                *n = strtoul(value.c_str(), nullptr, 10);
+                if (errno || std::to_string(*n) != value) return false;
+            }
+            if (!v->filesystem) return false;
+        }
+        return pos == text.size() && !same(before, after, false);
+    }
+};
+
+bool migrate(const string &home, const string &config, int dir, const string &journal,
+             Profile &profile, const Request &request) {
+    Migration m;
+    Profile record;
+    const string file = config + "/user-dirs.dirs";
+    if (journal.size() >= 256 || home.size() + 18 >= 256) return problem(home, ENAMETOOLONG);
+    if (int rc = directory(home, false, true)) return problem(home, rc);
+    if (request.move) {
+        auto it = profile.entries.find(request.name);
+        if (it == profile.entries.end()) return problem(request.name, ENOENT);
+        m.name = request.name; m.from = it->second.path; m.to = request.path;
+        m.before = profile.version;
+    } else {
+        if (!record.load(journal, home)) return false;
+        if (!record.version.filesystem) return problem(journal, ENOENT);
+        if (!m.decode(record.data, config)) return problem(journal, EINVAL);
+    }
+    if (!name_ok(m.name) || !absolute(m.from) || !absolute(m.to) ||
+        strip_slash(m.from) != m.from || strip_slash(m.to) != m.to ||
+        contains(m.from, home) || contains(m.to, home) || contains(m.from, config) ||
+        contains(m.to, config) || contains(m.from, m.to) || contains(m.to, m.from) ||
+        m.to == journal || m.from == journal)
+        return problem("unsafe migration paths", EINVAL);
+
+    const bool committed = same(profile.version, m.after);
+    auto entry = profile.entries.find(m.name);
+    // Rollback never writes the profile. Allow unrelated edits only while the
+    // assignment still names the original tree and the staged file survives.
+    if ((!committed && !request.rollback && !same(profile.version, m.before)) || entry == profile.entries.end() ||
+        entry->second.path != (committed ? m.to : m.from)) return problem(file + " changed concurrently", EAGAIN);
+    if (committed && request.rollback) return problem("profile already committed; use --resume", EPERM);
+    if (!committed && !request.rollback && !profile.assign(m.name, m.to, home)) return false;
+
+    const auto src = parent_of(m.from), dst = parent_of(m.to);
+    constexpr int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    Descriptor root{open(home.c_str(), flags)}, left{open(src.c_str(), flags)}, right{open(dst.c_str(), flags)};
+    auto bind = [&](const string &path, int fd, file_version_t &id) {
+        if (int rc = directory(path, false, path == home || path == config)) return problem(path, rc);
+        file_version_t live{};
+        if (fd < 0 || fversion(fd, &live)) return problem(path, fd < 0 ? ENOENT : errno);
+        if (request.move) id = live;
+        return same(id, live, false) || problem(path + " replaced", EAGAIN);
+    };
+    if (!bind(home, root.fd, m.account) || !bind(config, dir, m.configDir) ||
+        !bind(src, left.fd, m.sourceParent) || !bind(dst, right.fd, m.targetParent)) return false;
+    if (m.sourceParent.filesystem != m.targetParent.filesystem) return problem(m.to, EXDEV);
+
+    bool moved = false;
+    struct stat st{};
+    if (lstat(m.from.c_str(), &st)) {
+        if (errno != ENOENT || request.move) return problem(m.from, errno);
+        moved = true;
+    }
+    if (committed && !moved) return problem(m.from, EEXIST);
+    if (request.move) {
+        if (int rc = directory(m.from, false)) return problem(m.from, rc);
+        if (szpont_lversion(m.from.c_str(), &m.tree)) return problem(m.from, errno);
+        if (m.tree.filesystem != m.sourceParent.filesystem) return problem(m.from, EXDEV);
+        if (access(src.c_str(), W_OK) || access(dst.c_str(), W_OK)) return problem("migration parents", errno);
+    }
+    auto sync = [](int fd, const string &path) {
+        int rc = sync_fd(fd);
+        return !rc || problem(path, rc);
+    };
+    auto check = [](const string &path, const file_version_t &expected, bool exact = true) {
+        file_version_t live{};
+        if (szpont_lversion(path.c_str(), &live)) return problem(path, errno);
+        return same(live, expected, exact) || problem(path + " changed concurrently", EAGAIN);
+    };
+    auto absent = [](const string &path) {
+        struct stat info{};
+        if (!lstat(path.c_str(), &info)) return problem(path, S_ISLNK(info.st_mode) ? ELOOP : EEXIST);
+        return errno == ENOENT || problem(path, errno);
+    };
+    bool installed = committed;
+    auto validate = [&]() {
+        const auto &live = moved ? m.to : m.from;
+        for (auto path : {&home, &config, &src, &dst, &live})
+            if (int rc = directory(*path, false, *path == home || *path == config)) return problem(*path, rc);
+        return check(home, m.account, false) && check(config, m.configDir, false) &&
+               check(src, m.sourceParent, false) && check(dst, m.targetParent, false) &&
+               check(live, m.tree, false) && ((!moved && request.rollback) || absent(moved ? m.from : m.to)) &&
+               check(file, installed ? m.after : profile.version) &&
+               (installed || !m.after.filesystem || check(m.tmp, m.after)) &&
+               (record.version.filesystem ? check(journal, record.version) : absent(journal));
+    };
+    // Take the epoch BEFORE checking all names. Retry only namespace churn;
+    // never adopt replacement objects or refresh the saved profile version.
+    auto guarded = [&](const string &label, auto operation) {
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            auto epoch = szpont_tree_epoch();
+            if (!validate()) return false;
+            if (epoch != szpont_tree_epoch()) continue;
+            if (!operation(epoch)) return true;
+            int rc = errno;
+            if (rc != EAGAIN || epoch == szpont_tree_epoch()) return problem(label, rc);
+        }
+        return problem(label, EAGAIN);
+    };
+    if (request.move) {
+        if (!validate()) return false;
+        if (request.preview) return printf("%s\t%s -> %s\n", m.name.c_str(), m.from.c_str(), m.to.c_str()) >= 0 && !fflush(stdout);
+        if (!stage(config, profile.data, m.tmp, m.after)) return false;
+        string temp;
+        file_version_t token{};
+        if (!sync(dir, config) || !stage(home, m.encode(), temp, token) ||
+            !guarded(journal, [&](unsigned long epoch) {
+                file_version_t parent{};
+                if (fversion(root.fd, &parent)) return -1;
+                return szpont_publish_sibling(temp.c_str(), journal.c_str(), &token, nullptr, &parent, epoch);
+            })) {
+            if (token.filesystem) szpont_publish_file(temp.c_str(), nullptr, 0, &token, nullptr);
+            szpont_publish_file(m.tmp.c_str(), nullptr, 0, &m.after, nullptr);
+            return false;
+        }
+        record.version = token;
+    } else if (!committed) {
+        Profile staged;
+        if (!staged.load(m.tmp, home)) return false;
+        if (!same(staged.version, m.after) || (!request.rollback && staged.data != profile.data))
+            return problem(m.tmp, EAGAIN);
+    }
+    if (!sync(root.fd, home)) return false;
+    if (request.rollback ? moved : !moved) {
+        const auto &oldPath = moved ? m.to : m.from, &newPath = moved ? m.from : m.to;
+        if (!guarded(newPath, [&](unsigned long epoch) {
+            file_version_t tree{}, parent{};
+            if (szpont_lversion(oldPath.c_str(), &tree) || fversion(moved ? left.fd : right.fd, &parent)) return -1;
+            if (!same(tree, m.tree, false)) { errno = EAGAIN; return -1; }
+            return szpont_publish_tree(oldPath.c_str(), newPath.c_str(), &tree, &parent, epoch);
+        })) return false;
+        moved = !moved;
+    }
+    if (!sync(left.fd, src) || !sync(right.fd, dst)) return false;
+    if (!installed && !request.rollback) {
+        if (!guarded(file, [&](unsigned long epoch) {
+            file_version_t parent{};
+            if (fversion(dir, &parent)) return -1;
+            return szpont_publish_sibling(m.tmp.c_str(), file.c_str(), &m.after, &m.before, &parent, epoch);
+        })) return false;
+        installed = true;
+    }
+    if (!sync(dir, config) || !guarded(journal, [&](unsigned long epoch) {
+        file_version_t parent{};
+        if (fversion(root.fd, &parent)) return -1;
+        return szpont_publish_sibling(journal.c_str(), nullptr, &record.version, nullptr, &parent, epoch);
+    }) || !sync(root.fd, home)) return false;
+    if (request.rollback) {
+        if (szpont_publish_file(m.tmp.c_str(), nullptr, 0, &m.after, nullptr)) return problem(m.tmp, errno);
+        return sync(dir, config);
+    }
+    return true;
+}
 
 bool initialize(const string &home, const string &config, const Request &request = {}) {
     if (!absolute(home) || !absolute(config) || config.size() + 18 >= 256) return problem(config, EINVAL);
@@ -285,8 +501,16 @@ bool initialize(const string &home, const string &config, const Request &request
     }
     if (!read_settings(config + "/user-dirs.conf", options)) return false;
     bool disabled = !strcasecmp(options["enabled"].c_str(), "false") || options["enabled"] == "0";
-    if (disabled && !request.inspect)
-        return request.name.empty() || problem("updates disabled by user-dirs.conf", EPERM);
+    const string journal = home + "/.xdg-user-dirs.move";
+    const bool migration = request.move || request.resume || request.rollback;
+    if (disabled && !request.inspect && !request.rollback)
+        return (!migration && request.name.empty()) || problem("updates disabled by user-dirs.conf", EPERM);
+    if (!migration && !request.inspect && journal.size() < 256) {
+        struct stat st{};
+        if (!lstat(journal.c_str(), &st)) return problem("pending migration: use --resume or --rollback", EBUSY);
+        if (errno != ENOENT) return problem(journal, errno);
+    }
+    if (migration && status) return problem(config, status);
     if (!request.inspect && status == ENOENT) {
         if (int rc = directory(config, true, true)) return problem(config, rc);
     }
@@ -295,6 +519,7 @@ bool initialize(const string &home, const string &config, const Request &request
     Profile profile;
     auto file = config + "/user-dirs.dirs";
     if (!profile.load(file, home)) return false;
+    if (migration) return migrate(home, config, dir.fd, journal, profile, request);
     if (request.inspect) {
         if (printf("%s (updates %s)\n", file.c_str(), disabled ? "disabled" : "enabled") < 0) return false;
         for (const auto &[name, entry] : profile.entries) {
@@ -361,6 +586,17 @@ int main(int argc, char **argv) {
     if (update && argc > 1) {
         if (argc == 2 && (!strcmp(argv[1], "--inspect") || !strcmp(argv[1], "--list"))) request.inspect = true;
         else if (argc == 2 && !strcmp(argv[1], "--force")) request.force = true;
+        else if (argc == 2 && !strcmp(argv[1], "--resume")) request.resume = true;
+        else if (argc == 2 && !strcmp(argv[1], "--rollback")) request.rollback = true;
+        else if ((argc == 4 && !strcmp(argv[1], "--move")) ||
+                 (argc == 5 && (!strcmp(argv[1], "--dry-run") || !strcmp(argv[1], "--preview")) &&
+                  !strcmp(argv[2], "--move"))) {
+            request.move = true;
+            request.preview = argc == 5;
+            request.name = argv[argc - 2];
+            syntax = !name_ok(request.name) || !absolute(argv[argc - 1]);
+            request.path = strip_slash(argv[argc - 1]);
+        }
         else if (argc == 4 && !strcmp(argv[1], "--set") && name_ok(argv[2]) && absolute(argv[3])) {
             request.name = argv[2];
             request.path = strip_slash(argv[3]);
@@ -368,10 +604,14 @@ int main(int argc, char **argv) {
     }
     if (help || syntax) {
         fprintf(help ? stdout : stderr, "Usage: %s%s\n", tool,
-                paths ? " [--get-backend] [--] PATH..." : update ? " [--inspect | --force | --set NAME ABSOLUTE_PATH]" : " NAME");
+                paths ? " [--get-backend] [--] PATH..." : update ? " [--inspect | --force | --set NAME ABSOLUTE_PATH | [--dry-run] --move NAME ABSOLUTE_PATH | --resume | --rollback]" : " NAME");
         if (help && update) puts("  --inspect, --list  Show locations and their state without writing\n"
                                  "  --force            Also recreate missing custom directories under HOME\n"
-                                 "  --set NAME PATH    Set one location without moving files; HOME disables it");
+                                 "  --set NAME PATH    Set one location without moving files; HOME disables it\n"
+                                 "  --move NAME PATH   Rename the directory to an unused path on the same filesystem\n"
+                                 "  --dry-run, --preview  Check --move without writing\n"
+                                 "  --resume           Finish the pending move recorded in $HOME/.xdg-user-dirs.move\n"
+                                 "  --rollback         Undo a pending move before profile publication");
         return help ? 0 : XDG_SYNTAX;
     }
     if (paths) return canonicalize(argc, argv);
