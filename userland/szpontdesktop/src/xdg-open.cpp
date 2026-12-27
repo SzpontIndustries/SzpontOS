@@ -73,6 +73,11 @@ constexpr const char *usage =
     "  --state=FILE Create a new dispatch journal instead of --remaining0; only selected paths can resume\n"
     "  --resume=FILE Resume pending journal groups (unknown results require --retry-unknown)\n"
     "  --review-state=FILE Show every journal record and its result\n"
+    "    --relocate-base=DIR  Preview pending records beneath a new base (rooted journals only)\n"
+    "    --index=N --replace-with=PATH  Preview one literal replacement (any journal)\n"
+    "    --apply              Save eligible corrections without launching; then use --resume\n"
+    "                         Changed identities require --index=N --accept-changed. MIME and app must match.\n"
+    "                         No symlinks. Unknown deliveries still require --retry-unknown on resume.\n"
     "  --discard=FILE Remove a dispatch journal without launching anything\n"
     "  --retry-unknown With --resume or --retry-report, repeat unknown deliveries (may open duplicates)\n";
 
@@ -119,6 +124,8 @@ struct Options {
     bool folder{};
     bool review{};
     const char *state{}, *resume{}, *review_state{}, *discard{};
+    const char *replacement{};
+    bool apply{};
     bool retry_unknown{};
     OpenCollectionReport failures;
 
@@ -181,6 +188,12 @@ struct Options {
             else if (arg == "--review" && !review) review = true;
             else if (arg == "--retry-unknown" && !retry_unknown) retry_unknown = true;
             else if (arg == "--accept-changed" && !failures.accept) failures.accept = true;
+            else if (arg == "--apply" && !apply) apply = true;
+            else if (arg == "--replace-with" || arg.find("--replace-with=") == 0) {
+                if (replacement || (arg == "--replace-with" && ++i == argc)) return false;
+                replacement = arg == "--replace-with" ? argv[i] : argv[i] + sizeof("--replace-with=") - 1;
+                if (!*replacement) return false;
+            }
             else if (arg == "--relocate-base" || arg.find("--relocate-base=") == 0) {
                 if (failures.relocate) return false;
                 if (arg == "--relocate-base" && ++i == argc) return false;
@@ -241,8 +254,11 @@ struct Options {
         if (positioned_list && (position.line || position.column || folder || review || state || failures.name ||
                                 (mode != Mode::Open && mode != Mode::App && mode != Mode::Choose))) return false;
         if (retry_unknown && !resume && !failures.retry) return false;
-        if (failures.relocate && !failures.retry && !failures.inspect) return false;
-        if ((!failures.indices.empty() && !failures.retry) || (failures.accept && failures.indices.empty())) return false;
+        bool correction = review_state && (failures.relocate || replacement);
+        if (replacement && (!correction || failures.relocate || failures.indices.size() != 1)) return false;
+        if (apply && !correction) return false;
+        if (failures.relocate && !failures.retry && !failures.inspect && !correction) return false;
+        if ((!failures.indices.empty() && !failures.retry && !correction) || (failures.accept && failures.indices.empty())) return false;
         if (failures.name) {
             if (remaining0 || remember || position.line || position.column ||
                 (mode != Mode::Open && mode != Mode::App && mode != Mode::Choose)) return false;
@@ -660,6 +676,7 @@ struct Batch {
 };
 
 #include "OpenDispatchReview.hpp"
+#include "OpenDispatchRelocation.hpp"
 
 int finish(Options &options, const std::vector<Batch> &batches, size_t launched, int status) {
     auto &report = options.failures;

@@ -11,17 +11,21 @@ struct Dispatch {
         Result result{Pending};
         int error{};
         bool unresolved{};
+        std::string destination, record;
+        file_version_t root{}, parent{}, file{};
     };
     struct Group {
         Handler handler;
         unsigned long fingerprint{};
     };
     OpenDispatchJournal journal;
+    std::map<std::string, OpenCollectionRoot> roots;
     std::vector<Group> groups;
     std::vector<Item> items;
     std::string base, canonical;
     file_version_t identity{};
     size_t sequence{};
+    bool awaiting_receipt{};
 
     static std::string absolute(const std::string &name) {
         if (name.empty() || name.front() == '/') return name;
@@ -169,11 +173,18 @@ struct Dispatch {
         return true;
     }
 
+    bool replay_correction(Reader &in);
+    int relocate(Options &options, std::vector<Batch> &saved, const std::string &terminal);
+
     bool replay(Reader &in) {
         size_t result, error, count, group = 0;
-        if (!in.word(result) || result < Unknown || result > Failed || !in.word(error) || error > INT_MAX ||
+        if (!in.word(result)) return false;
+        if (result == OpenDispatchJournal::correction) return replay_correction(in);
+        if (result < Unknown || result > Failed || !in.word(error) || error > INT_MAX ||
             !in.word(count) || !count || count > items.size()) return false;
         if (result == Unknown) ++sequence;
+        else if (!awaiting_receipt) return false;
+        awaiting_receipt = result == Unknown;
         for (size_t i = 0; i < count; ++i) {
             size_t index;
             if (!in.word(index) || index >= items.size()) return false;
@@ -203,10 +214,31 @@ struct Dispatch {
         return false;
     }
 
+    using Candidates = std::map<std::string, std::vector<XdgApp>>;
+    bool eligible(Group &group, size_t count, const std::string &mime, const Options &options,
+                  const std::string &terminal, Candidates &candidates) {
+        auto [list, scan] = candidates.try_emplace(mime);
+        auto &apps = list->second;
+        if (scan) {
+            XdgRegistry::Version version;
+            if (resolve("xdg-open", mime, apps, options.mode == Mode::Open, version)) apps.clear();
+        }
+        auto &handler = group.handler;
+        auto app = select_app("xdg-open", mime, apps, handler.app.id);
+        unsigned long key;
+        if (!app || !signature(*app, terminal, key) || key != group.fingerprint ||
+            (!options.folder && count > app->document_batch_size())) {
+            fprintf(stderr, "xdg-open: application changed or unavailable: %s (%s)\n", handler.app.id.c_str(), mime.c_str());
+            return false;
+        }
+        handler.app = *app;
+        return true;
+    }
+
     int restore(Options &options, std::vector<Batch> &batches, Review &review, const std::string &terminal) {
         auto name = options.resume ? options.resume : options.discard ? options.discard : options.review_state;
         std::vector<Batch> saved;
-        if (!journal.load(name, options.resume != nullptr, [&](Reader &in, bool plan) {
+        if (!journal.load(name, options.resume || options.apply, [&](Reader &in, bool plan) {
                 return plan ? decode(in, options, saved) : replay(in);
             })) {
             fputs("xdg-open: invalid, inaccessible or busy dispatch journal\n", stderr);
@@ -217,38 +249,38 @@ struct Dispatch {
             fputs("xdg-open: cannot remove or synchronize journal\n", stderr);
             return DocumentError;
         }
+        // Overlay only location tokens. Delivery history, group and MIME stay
+        // bound to the original plan even across multiple moves.
+        for (auto &batch : saved) for (auto &doc : batch.documents) {
+            const auto &item = items[doc.input_index];
+            if (item.destination.empty()) continue;
+            doc.operand = doc.path = item.destination + (item.destination == "/" ? "" : "/") + item.record;
+            doc.parent = doc.path.substr(0, std::max<size_t>(1, doc.path.rfind('/')));
+            doc.directory = item.parent;
+            doc.version = item.file;
+            doc.mapped_record = &item.record;
+            doc.check_access = true;
+        }
+        if (options.replacement || options.failures.relocate) return relocate(options, saved, terminal);
         file_version_t now{};
         bool base_ok = base.empty() || (options.root.prepare(base.c_str()) &&
             options.root.join(".") == canonical + (canonical == "/" ? "." : "/.") &&
             !szpont_lversion(canonical.c_str(), &now) && DocumentLaunch::same_object(identity, now));
-        if (!base_ok) fputs("xdg-open: collection base changed or unavailable\n", stderr);
+        if (!base_ok && std::any_of(items.begin(), items.end(), [](const Item &item) {
+            return item.group && item.result != Confirmed && item.destination.empty();
+        })) fputs("xdg-open: collection base changed or unavailable\n", stderr);
         std::vector<std::string> status(items.size(), "skipped");
-        std::map<std::string, std::vector<XdgApp>> candidates;
+        Candidates candidates;
         for (size_t i = 0; i < saved.size(); ++i) {
             auto &batch = saved[i];
             auto &handler = groups[i].handler;
             // A multi-file Exec may span several associations. An obsolete
             // default for one type must not suppress other eligible types.
             std::map<std::string, bool> checked;
-            auto eligible = [&](const std::string &mime) {
+            auto available = [&](const std::string &mime) {
                 auto [entry, fresh] = checked.try_emplace(mime, false);
-                if (!fresh) return entry->second;
-                auto [list, scan] = candidates.try_emplace(mime);
-                auto &apps = list->second;
-                if (scan) {
-                    XdgRegistry::Version version;
-                    if (resolve("xdg-open", mime, apps, options.mode == Mode::Open, version)) apps.clear();
-                }
-                auto app = select_app("xdg-open", mime, apps, handler.app.id);
-                unsigned long key;
-                if (!app || !signature(*app, terminal, key) || key != groups[i].fingerprint ||
-                    (!options.folder && batch.documents.size() > app->document_batch_size())) {
-                    fprintf(stderr, "xdg-open: application changed or unavailable: %s (%s)\n", handler.app.id.c_str(), mime.c_str());
-                    return false;
-                }
-                handler.app = *app;
-                entry->second = true;
-                return true;
+                if (fresh) entry->second = eligible(groups[i], batch.documents.size(), mime, options, terminal, candidates);
+                return entry->second;
             };
             size_t previous = 0;
             for (auto &doc : batch.documents) {
@@ -261,18 +293,28 @@ struct Dispatch {
                     review.failure = Conflict;
                     continue;
                 }
-                bool current = base_ok && (base.empty() || (options.root.valid_record(options.operands[doc.input_index]) &&
-                    options.root.join(options.operands[doc.input_index]) == doc.operand && options.root.contains(doc.path))) &&
-                    doc.current() && doc.recheck_type();
+                bool located = base_ok;
+                if (doc.mapped_record) {
+                    auto [it, fresh] = roots.try_emplace(item.destination);
+                    doc.root = &it->second;
+                    located = (!fresh || it->second.prepare(item.destination.c_str(), true)) &&
+                        doc.root->path() == item.destination && DocumentLaunch::same_object(item.root, doc.root->version());
+                } else if (!base.empty()) {
+                    const auto &record = options.operands[doc.input_index];
+                    located = base_ok && options.root.valid_record(record) && options.root.join(record) == doc.operand &&
+                              options.root.contains(doc.path);
+                }
+                bool current = located && doc.current() && doc.recheck_type();
                 label = unknown ? "unknown" : item.result == Failed ? "failed" : "unsent";
-                if (!current || !eligible(doc.mime)) {
+                if (!current || !available(doc.mime)) {
                     label += !current ? ":stale" : ":stale-application";
                     review.failure = Conflict;
                     continue;
                 }
                 if (!options.resume) continue;
                 // Preserve distinct attempt boundaries after E2BIG splitting.
-                if (previous != item.attempt || batches.empty() || batches.back().handler != &handler)
+                if (previous != item.attempt || batches.empty() || batches.back().handler != &handler ||
+                    (doc.folder && !DocumentLaunch::same_object(doc.directory, batches.back().documents.front().directory)))
                     batches.push_back({&handler, {}});
                 previous = item.attempt;
                 batches.back().documents.push_back(std::move(doc));
@@ -283,8 +325,11 @@ struct Dispatch {
             for (size_t i = 0; i < items.size(); ++i) {
                 const auto &item = items[i];
                 const char *id = item.group ? groups[item.group - 1].handler.app.id.c_str() : "-";
-                printf("%zu\tgroup=%zu\tattempt=%zu\t%s\t%s\t%s\t%s\n", i + 1, item.group, item.attempt,
+                printf("%zu\tgroup=%zu\tattempt=%zu\t%s\t%s\t%s\t%s", i + 1, item.group, item.attempt,
                        status[i].c_str(), id, printable(options.operands[i]).c_str(), item.error ? strerror(item.error) : "-");
+                if (!item.destination.empty()) printf("\tmapped-base=%s\trecord=%s", OpenCollectionReport::escaped(item.destination).c_str(),
+                                                       OpenCollectionReport::escaped(item.record).c_str());
+                putchar('\n');
             }
             return fflush(stdout) ? DocumentError : 0;
         }

@@ -53,6 +53,9 @@ class OpenDispatchJournal {
     }
 
 public:
+    // Outside the v1 delivery result range. One frame commits the entire edit.
+    static constexpr unsigned long correction = 4, correction_version = 1;
+    bool aliases(const file_version_t &file) const { return DocumentLaunch::same_object(held, file); }
     OpenDispatchJournal() = default;
     OpenDispatchJournal(const OpenDispatchJournal &) = delete;
     ~OpenDispatchJournal() {
@@ -162,7 +165,7 @@ public:
             return false;
         // Only an incomplete last frame can extend past the verified prefix.
         struct stat st{};
-        if (fstat(fd, &st) || (st.st_size != static_cast<off_t>(end) && ftruncate(fd, end))) return false;
+        if (fstat(fd, &st) || (st.st_size != static_cast<off_t>(end) && (ftruncate(fd, end) || !sync(fd)))) return false;
         end += bytes.size();
         return write_all(bytes) && attached();
     }
