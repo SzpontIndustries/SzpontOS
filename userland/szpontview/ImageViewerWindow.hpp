@@ -101,7 +101,7 @@ private:
     std::string notice_;
     std::string status_;
     void choose_export();
-    void prepare_export(std::string path, uint64_t generation, int rotation);
+    void prepare_export(const SzpontUI::FilePicker::SaveTarget &target, uint64_t generation, int rotation);
     void cancel_export();
     void submit_export(const std::shared_ptr<Export> &job);
     void copy_image();

@@ -225,8 +225,8 @@ Conflict classify(const Destination &current, const std::string &before, const s
     if (current.state == FileResult::Missing) return identity ? Conflict::Deleted : Conflict::None;
     if (current.state != FileResult::Ok) return Conflict::Unavailable;
     if (!identity) return Conflict::Created;
-    if (current.before != before) return Conflict::Contents;
     if (!same_file(current.expected, *identity)) return Conflict::Replaced;
+    if (current.before != before) return Conflict::Contents;
     return metadata_conflict(current.expected, *identity, sync_only);
 }
 
@@ -394,8 +394,12 @@ StoreResult store_file(const Directory &dir, const Destination &target, const st
         if (staged.filesystem) dir.publish(temporary, nullptr, staged);
         if (conflict) {
             // Diagnose only after rejection; this lookup never authorizes a rename.
-            auto reason = classify(Destination(path), target.before, exists ? &expected : nullptr);
-            if (!report_conflict(reason, Phase::Destination, error))
+            Destination now(path);
+            auto reason = classify(now, target.before, exists ? &expected : nullptr);
+            if (!same_generation(now.parent, target.parent)) error = "Destination folder changed or unavailable.";
+            else if (exists && now.state == FileResult::Ok && !same_generation(now.version, target.version))
+                report_conflict(Conflict::Replaced, Phase::Destination, error);
+            else if (!report_conflict(reason, Phase::Destination, error))
                 error = "File changed. Use Save as (Ctrl+Shift+S) to keep your edits.";
             return StoreResult::Conflict;
         }
@@ -1614,10 +1618,27 @@ void FileJob::run() {
         break;
     }
     case Operation::Save:
+        if (selection) {
+            if (const char *reason = selection->conflict()) {
+                result = StoreResult::Conflict;
+                error = std::string(reason) + " Choose the destination again.";
+                break;
+            }
+        }
         // Keep the exact pre-prompt destination across the round trip.
         if (!target) {
             normalize_path(path);
             target = std::make_unique<Destination>(path);
+            // The descriptor snapshot must agree with the picker even if the
+            // name changed between preflight and opening the file.
+            if (selection && (!same_generation(selection->parent, target->parent) ||
+                (selection->version ? target->state != FileResult::Ok || !same_version(*selection->version, target->version)
+                                    : target->state != FileResult::Missing))) {
+                result = StoreResult::Conflict;
+                auto reason = selection->conflict();
+                error = reason ? reason : "Cannot verify the selected file. Choose the destination again.";
+                break;
+            }
             if ((copy || (base->recovered && path != base->path)) &&
                 (path == base->path || target->state != FileResult::Missing)) {
                 error = "Choose a new filename for the copy.";

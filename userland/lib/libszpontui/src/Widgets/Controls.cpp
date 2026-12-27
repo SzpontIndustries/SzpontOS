@@ -497,6 +497,7 @@ struct PickerIO {
         Action action;
         uint64_t generation;
         std::string target, initial_name, folder_name;
+        std::string save_extension;
         PickerIdentity parent;
         std::optional<PickerIdentity> checked, rescan;
         bool hidden{}, created{};
@@ -855,7 +856,7 @@ struct PickerIO {
     // Also called at delivery: a result can sit in the mailbox while the UI
     // handles input. Only check the two paths, never walk the list here.
     static int check_selection(const std::string &target, const PickerIdentity &parent,
-                               const std::optional<PickerIdentity> &checked) {
+                               const std::optional<PickerIdentity> &checked, bool save = false) {
         if (int error = check_folder(parent_dir(target), parent)) return error;
         if (!checked) {
             struct stat st{};
@@ -864,11 +865,12 @@ struct PickerIO {
         }
         PickerIdentity current;
         if (int error = current.read(target)) return error;
+        if (save && current.object.changes != checked->object.changes) return EAGAIN;
         return current == *checked ? 0 : EAGAIN;
     }
 
     static int validate(Job &job) {
-        int error = check_selection(job.target, job.parent, job.checked);
+        int error = check_selection(job.target, job.parent, job.checked, job.action == Action::Save);
         if (error) job.conflict = true;
         return error;
     }
@@ -911,6 +913,16 @@ struct PickerIO {
             target = join_path(cwd, target);
         }
         if (job.action == Action::Create) return create(job);
+        if (!job.save_extension.empty() && (target.size() < job.save_extension.size() ||
+            picker_key(target.substr(target.size() - job.save_extension.size())) != job.save_extension)) {
+            // Preserve navigation into a typed directory. A row for the bare
+            // name cannot authorize replacement of the suffixed file.
+            struct stat st{};
+            if (!job.expected && !stat(target.c_str(), &st) && S_ISDIR(st.st_mode)) return scan(job);
+            if (target.back() == '/') return ENOTDIR;
+            target += job.save_extension;
+            job.expected.reset();
+        }
         if (job.expected) {
             job.checked = job.expected->identity;
             if (int error = validate(job)) return error;
@@ -953,6 +965,19 @@ struct PickerIO {
 
 } // namespace
 
+const char *FilePicker::SaveTarget::conflict() const {
+    file_version_t current{};
+    if (!parent.filesystem || szpont_lversion(parent_dir(path).c_str(), &current) ||
+        !PickerIdentity::same(parent, current)) return "Destination folder changed or unavailable.";
+    if (szpont_lversion(path.c_str(), &current)) {
+        if (errno != ENOENT) return "Cannot verify the destination.";
+        return version ? "The selected file was deleted." : nullptr;
+    }
+    if (!version) return "A file appeared at the selected name.";
+    if (!version->filesystem || !PickerIdentity::same(*version, current)) return "The selected file was replaced.";
+    return version->changes != current.changes ? "The selected file contents or metadata changed." : nullptr;
+}
+
 bool FilePicker::Filter::matches_extension(std::string_view folded_name) const {
     return std::any_of(extensions.begin(), extensions.end(), [&](const std::string &ext) {
         return !ext.empty() && folded_name.size() >= ext.size() &&
@@ -992,6 +1017,8 @@ struct FilePicker::Content : Widget {
     };
     FilePicker &picker;
     bool save;
+    Signal<const SaveTarget &> on_save;
+    std::string save_extension;
     std::vector<Filter> filters;
     std::string query;
     std::shared_ptr<TextBox> search{std::make_shared<NavigationInput<TextBox>>()};
@@ -1230,7 +1257,11 @@ struct FilePicker::Content : Widget {
         filter_pending = false;
         if (job.error) { status = std::strerror(job.error); return; }
         files->snapshot.visible.swap(job.snapshot.visible);
-        if (job.lost_selection) selection_conflict();
+        // A refresh may follow a rename, but must not silently approve
+        // new contents of a selected replacement target.
+        if (job.lost_selection || (save && job.matched >= 0 && S_ISREG(job.restore->identity.type) &&
+            (*files->snapshot.rows)[job.matched].identity.object.changes != job.restore->identity.object.changes))
+            selection_conflict();
         else if (job.matched >= 0 && (job.selected >= 0 || (save && S_ISREG(job.restore->identity.type)))) {
             // Keep a filtered-out Save target bound to its identity, including
             // a rename. Never turn a hidden selection into an unguarded draft.
@@ -1553,6 +1584,7 @@ struct FilePicker::Content : Widget {
             }
         }
         if (action == Action::Create) job->folder_name = folder_name->text();
+        if (action == Action::Save) job->save_extension = save_extension;
         io->request(std::move(job));
         update();
     }
@@ -1612,7 +1644,10 @@ struct FilePicker::Content : Widget {
             return;
         }
         bool refreshing = job->action == Action::Refresh;
-        if (!job->error && job->choices.empty() && (job->accepted || job->expected)) job->error = PickerIO::validate(*job);
+        // Token consumers revalidate on their worker and at publication.
+        bool token_only = job->accepted && job->action == Action::Save && picker.on_path.is_empty();
+        if (!token_only && !job->error && job->choices.empty() && (job->accepted || job->expected))
+            job->error = PickerIO::validate(*job);
         if (!job->error && !job->accepted && job->failed.empty()) {
             job->error = PickerIO::check_folder(job->target, job->snapshot.folder, true);
             // The new watch spans enumeration and mailbox latency. Don't
@@ -1685,6 +1720,15 @@ struct FilePicker::Content : Widget {
             status = "Deselected " + std::to_string(job->failed.size()) + " — " + job->failure;
             dirty = true;
         } else if (job->accepted) {
+            // Atomic sibling publication operates on the entry itself, not
+            // a symlink's referent. Never export a fallback stat as a token.
+            if (job->action == Action::Save && !on_save.is_empty() &&
+                (job->parent.link.inode || !job->parent.object.filesystem ||
+                 (job->checked && (job->checked->link.inode || !job->checked->object.filesystem)))) {
+                status = "Choose a versioned folder and file without symbolic links.";
+                update();
+                return;
+            }
             bool multiple = files->multiple_;
             if (multiple && job->paths.empty())
                 job->paths.push_back({job->target, job->checked->object, job->parent.object});
@@ -1692,7 +1736,14 @@ struct FilePicker::Content : Widget {
             picker.close();
             if (!io) {
                 if (multiple) picker.on_paths(job->paths);
-                else picker.on_path(job->target);
+                else {
+                    if (job->action == Action::Save && !on_save.is_empty()) {
+                        SaveTarget result{job->target, job->parent.object, std::nullopt};
+                        if (job->checked) result.version = job->checked->object;
+                        on_save(result);
+                    }
+                    picker.on_path(job->target);
+                }
             }
             return;
         } else {
@@ -1816,6 +1867,14 @@ FilePicker::FilePicker(std::string title, bool save, const std::string &initial,
 }
 
 FilePicker::~FilePicker() { content_->stop(); }
+
+Signal<const FilePicker::SaveTarget &> &FilePicker::on_save() { return content_->on_save; }
+
+void FilePicker::set_save_extension(std::string extension) {
+    if (extension.find('/') != std::string::npos) return;
+    if (!extension.empty() && extension.front() != '.') extension.insert(0, 1, '.');
+    content_->save_extension = picker_key(extension);
+}
 
 void FilePicker::set_multiple(bool enabled) {
     if (content_->save || content_->files->multiple_ == enabled) return;

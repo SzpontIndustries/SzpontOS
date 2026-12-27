@@ -106,8 +106,10 @@ struct ImageViewerWindow::Export {
     std::shared_ptr<const Document> document;
     bool clipboard{};
     std::string png;
-    std::string path, folder;
-    Snapshot target, parent;
+    FilePicker::SaveTarget target;
+    Snapshot displayed;
+    const char *conflict{};
+    bool confirmed{};
     uint64_t generation{};
     int rotation{}, error{};
     std::atomic<bool> cancelled{false};
@@ -189,7 +191,11 @@ struct ImageViewerWindow::Worker {
             pthread_mutex_unlock(&mutex);
             if (replacement) index.swap(replacement);
             if (output) {
-                try { output->error = save(*output); }
+                try {
+                    output->error = save(*output);
+                    if (output->error && !output->clipboard && !output->published && !output->cancelled && !output->conflict)
+                        output->conflict = output->target.conflict();
+                }
                 catch (const std::bad_alloc &) { output->error = ENOMEM; }
                 pthread_mutex_lock(&mutex);
                 ready_export = std::move(output);
@@ -359,59 +365,30 @@ void ImageViewerWindow::choose_export() try {
     if (dot != std::string::npos && dot > name.rfind('/') + 1) name.resize(dot);
     picker_ = std::make_shared<FilePicker>("Save Copy as PNG", true, name + "-copy.png", this,
                                            std::vector<FilePicker::Filter>{{"PNG", {".png"}}});
-    picker_->on_path.connect([this, ticket = worker_->generation.load(), rotation = view_.rotation](const std::string &path) {
-        prepare_export(path, ticket, rotation);
+    picker_->set_save_extension(".png");
+    picker_->on_save().connect([this, ticket = worker_->generation.load(), rotation = view_.rotation](const auto &target) {
+        prepare_export(target, ticket, rotation);
     });
     picker_->show();
 } catch (const std::bad_alloc &) {
     fail(current_file_, "Not enough memory for PNG export");
 }
 
-void ImageViewerWindow::prepare_export(std::string path, uint64_t generation, int rotation) try {
+void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uint64_t generation, int rotation) try {
     if (worker_->stopping || exporting_) return;
     if (generation != worker_->generation || loading_ || view_.rotation != rotation) {
-        fail(path, "Image changed; choose the destination again");
+        fail(target.path, "Image changed; choose the destination again");
         return;
     }
-    std::string suffix = path.size() >= 4 ? path.substr(path.size() - 4) : "";
-    for (char &c : suffix) c = std::tolower(static_cast<unsigned char>(c));
-    if (suffix != ".png") path += ".png";
     auto job = std::make_shared<Export>();
-    job->path = path;
-    auto slash = path.rfind('/');
-    job->folder = slash == std::string::npos ? "." : path.substr(0, slash ? slash : 1);
+    job->target = target;
+    job->displayed = displayed_;
     job->generation = generation;
     job->rotation = rotation;
     job->document = current_;
-    if (!job->parent.lookup(job->folder, true) || !job->parent.version.filesystem) {
-        fail(path, "Cannot verify destination folder");
-        return;
-    }
-    auto submit = [this, job] {
-        if (worker_->stopping || exporting_) return;
-        if (job->generation != worker_->generation || job->document != current_ || job->rotation != view_.rotation) {
-            fail(job->path, "Image changed; export cancelled");
-            return;
-        }
-        submit_export(job);
-    };
-    struct stat st{};
-    if (lstat(path.c_str(), &st)) {
-        if (errno == ENOENT) submit();
-        else fail(path, strerror(errno));
-        return;
-    }
-    File target(path, O_NOFOLLOW);
-    if (!S_ISREG(st.st_mode) || !job->target.capture(target.fd) || !job->target.version.filesystem ||
-        !S_ISREG(job->target.info.st_mode) || job->target.info.st_nlink != 1 ||
-        job->target.same_object(displayed_) || access(path.c_str(), W_OK)) {
-        fail(path, "Choose a separate writable PNG file");
-        return;
-    }
-    confirm_->present("Replace existing PNG?", filename_only(path) + "\nThe previous contents will be replaced.",
-                      "Replace", std::move(submit));
+    submit_export(job);
 } catch (const std::bad_alloc &) {
-    fail(path, "Not enough memory for PNG export");
+    fail(target.path, "Not enough memory for PNG export");
 }
 
 void ImageViewerWindow::submit_export(const std::shared_ptr<Export> &job) {
@@ -476,9 +453,28 @@ int ImageViewerWindow::Worker::save(Export &job) {
     if (cancelled()) return ECANCELED;
     if (job.clipboard)
         return encode_png(job.png, X11Backend::clipboard_limit, job.document->original, job.rotation, job.cancelled);
-    File directory(job.folder, O_DIRECTORY | O_NOFOLLOW);
-    Snapshot parent;
-    if (!parent.capture(directory.fd) || !parent.same_object(job.parent)) return EAGAIN;
+    const auto &path = job.target.path;
+    auto slash = path.rfind('/');
+    auto folder = path.substr(0, slash ? slash : 1);
+    job.conflict = job.target.conflict();
+    if (job.conflict) return EAGAIN;
+    File directory(folder, O_DIRECTORY | O_NOFOLLOW);
+    Snapshot parent, selected_parent;
+    selected_parent.version = job.target.parent;
+    if (!parent.capture(directory.fd) || !parent.same_object(selected_parent)) return EAGAIN;
+    if (job.target.version) {
+        File file(path, O_NOFOLLOW);
+        Snapshot current, selected;
+        selected.version = *job.target.version;
+        if (!current.capture(file.fd) || !current.same_object(selected) ||
+            current.version.changes != selected.version.changes) return EAGAIN;
+        if (!S_ISREG(current.info.st_mode) || current.info.st_nlink != 1 ||
+            current.same_object(job.displayed) || access(path.c_str(), W_OK)) return EACCES;
+        // Return to X11 for consent before staging. On resubmission we run
+        // the same checks against the original selection, never a new one.
+        if (!job.confirmed) return 0;
+    }
+    if (cancelled()) return ECANCELED;
     std::string temporary;
     int out = -1;
     for (int attempt = 0; attempt < 16; ++attempt) {
@@ -486,9 +482,9 @@ int ImageViewerWindow::Worker::save(Export &job) {
         if (getentropy(random, sizeof(random))) return errno;
         std::string leaf = ".szpontview-";
         for (auto byte : random) leaf += "0123456789abcdef"[byte & 15];
-        temporary = job.folder + (job.folder == "/" ? "" : "/") + leaf;
+        temporary = folder + (folder == "/" ? "" : "/") + leaf;
         // Both paths must fit the tree operation's buffers, including cleanup.
-        if (temporary.size() >= 256 || job.path.size() >= 256) return ENAMETOOLONG;
+        if (temporary.size() >= 256 || path.size() >= 256) return ENAMETOOLONG;
         out = openat(directory.fd, leaf.c_str(), O_CREAT | O_EXCL | O_NOFOLLOW | O_RDWR | O_CLOEXEC, 0600);
         if (out >= 0 || errno != EEXIST) break;
     }
@@ -501,10 +497,10 @@ int ImageViewerWindow::Worker::save(Export &job) {
     // Only refresh the parent change counter. The target version stays bound
     // to the confirmation; a null version requires the name to remain free.
     auto publish = [&](bool remove) -> int {
-        const auto *target = !remove && job.target.version.filesystem ? &job.target.version : nullptr;
+        const auto *target = !remove && job.target.version ? &*job.target.version : nullptr;
         for (int attempt = 0; attempt < 4; ++attempt) {
             auto epoch = szpont_tree_epoch();
-            if (!parent.capture(directory.fd) || !parent.same_object(job.parent)) return EAGAIN;
+            if (!parent.capture(directory.fd) || !parent.same_object(selected_parent)) return EAGAIN;
             if (!remove) {
                 Snapshot source;
                 if (cancelled()) return ECANCELED;
@@ -516,7 +512,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
                     return ECANCELED;
                 }
             }
-            int rc = szpont_publish_sibling(temporary.c_str(), remove ? nullptr : job.path.c_str(),
+            int rc = szpont_publish_sibling(temporary.c_str(), remove ? nullptr : path.c_str(),
                                             &staged, target, &parent.version, epoch);
             int cause = rc ? errno : 0;
             if (!remove) {
@@ -1013,18 +1009,32 @@ void ImageViewerWindow::receive_render() try {
                     }
                 }
             } else if (output->published) {
-                if (output->error) fail(output->path, "PNG saved but folder sync failed");
+                if (output->error) fail(output->target.path, "PNG saved but folder sync failed");
                 else {
                     if (unsaved_) {
                         unsaved_ = false;
                         set_title("SzpontView - Clipboard");
                     }
-                    notice_ = "Saved PNG copy: " + filename_only(output->path);
+                    notice_ = "Saved PNG copy: " + filename_only(output->target.path);
                 }
             } else if (output->cancelled) notice_ = "PNG export cancelled";
+            else if (!output->error && output->target.version && !output->confirmed) {
+                confirm_->present("Replace existing PNG?", filename_only(output->target.path) +
+                                  "\nThe previous contents will be replaced.", "Replace", [this, output] {
+                    if (worker_->stopping || exporting_) return;
+                    if (output->generation != worker_->generation || output->document != current_ ||
+                        output->rotation != view_.rotation || loading_) {
+                        fail(output->target.path, "Image changed; export cancelled");
+                        return;
+                    }
+                    output->confirmed = true;
+                    submit_export(output);
+                });
+            } else if (output->conflict) fail(output->target.path, output->conflict);
+            else if (output->error == EACCES) fail(output->target.path, "Choose a separate writable PNG file");
             else if (output->error == EAGAIN || output->error == EEXIST || output->error == ENOENT)
-                fail(output->path, "File or folder changed; copy not saved");
-            else fail(output->path, strerror(output->error));
+                fail(output->target.path, "File or folder changed; copy not saved");
+            else fail(output->target.path, strerror(output->error));
         }
         update();
         if (deferred_sync_ && !loading_) {

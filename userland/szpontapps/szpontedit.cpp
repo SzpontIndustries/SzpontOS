@@ -1328,10 +1328,10 @@ private:
             picker_->set_multiple(true);
             picker_->on_paths.connect([this](const auto &files) { tabs_.open_selected(files); });
         } else {
-            picker_->on_path.connect([this, after, copy, revision = revision_, generation = generation_](const std::string &selected) {
+            picker_->on_save().connect([this, after, copy, revision = revision_, generation = generation_](const FilePicker::SaveTarget &selected) {
                 if (revision != revision_ || generation != generation_)
                     return status("Document changed. Choose the file again.", true);
-                save_to(selected, after, copy);
+                save_to(selected.path, after, copy, &selected);
             });
         }
         picker_->show();
@@ -1378,12 +1378,14 @@ private:
         else save_to(document_->path, after);
     }
 
-    void save_to(const std::string &destination, Transition after, bool copy = false) {
+    void save_to(const std::string &destination, Transition after, bool copy = false,
+                 const FilePicker::SaveTarget *selection = nullptr) {
         ++generation_;
         auto job = request(Operation::Save);
         if (after == Transition::Batch && !tabs_.bind_save(*job))
             return status("Save request expired. Buffer kept.", true);
         job->path = destination;
+        if (selection) job->selection = *selection;
         job->buffer = buffer_;
         job->copy = copy;
         may_confirm_ = destination != document_->path;

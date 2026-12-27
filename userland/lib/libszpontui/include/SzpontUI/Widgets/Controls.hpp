@@ -4,6 +4,7 @@
 #include <SzpontUI/Widgets/Button.hpp>
 #include <SzpontUI/Widgets/TextBox.hpp>
 #include <string_view>
+#include <optional>
 #include <set>
 #include <stdio.h>
 
@@ -114,6 +115,16 @@ public:
         file_version_t version, parent;
     };
     Signal<const std::vector<OpenFile> &> on_paths;
+    struct SaveTarget {
+        std::string path;
+        file_version_t parent{};
+        // nullopt means the worker verified ENOENT for this exact name.
+        std::optional<file_version_t> version;
+        // Worker-only preflight/diagnosis. Publication must still use the original tokens.
+        const char *conflict() const;
+    };
+    void set_save_extension(std::string extension);
+    Signal<const SaveTarget &> &on_save();
     Signal<const std::string &> on_path;
 
 protected:

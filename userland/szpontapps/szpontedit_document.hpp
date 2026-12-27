@@ -1,6 +1,7 @@
 #pragma once
 
 #include <SzpontUI/Widgets/TextArea.hpp>
+#include <SzpontUI/Widgets/Controls.hpp>
 #include <string>
 #include <memory>
 #include <optional>
@@ -163,6 +164,7 @@ struct FileJob {
     size_t start_line{}, start_column{}; // Optional one-based command-line position.
     bool copy{false}, confirm{false};
     std::unique_ptr<Destination> target;
+    std::optional<SzpontUI::FilePicker::SaveTarget> selection;
     Document document;
     std::unique_ptr<Document> reviewed;
     std::vector<ChangeFragment> fragments;
