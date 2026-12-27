@@ -12,6 +12,7 @@
 #include "Shell.hpp"
 #include "PlacementExitDialog.hpp"
 #include "StartupReview.hpp"
+#include "AutostartSchedule.hpp"
 #include "Wallpaper.hpp"
 #include "WindowManager.hpp"
 #include "XdgApp.hpp"
@@ -960,14 +961,17 @@ private:
 
     // Yield to input and logout between starts. A rescan always resolves the
     // remaining IDs afresh, never replaying a previously accepted command.
-    void next_startup() {
+    void arm_startup(int milliseconds) {
+        startup_timer_ = app_.set_timeout(milliseconds, [this] { dispatch_startup(); });
+    }
+
+    void dispatch_startup() {
         startup_timer_ = 0;
         if (!pending_startup_ || logout_ != Logout::Idle || refresh_pending_) return stop_startup();
         auto &job = *pending_startup_;
         if (job.startup_changed()) return invalidate_catalog();
-        while (startup_index_ < job.autostart.size()) {
-            const auto &entry = job.autostart[startup_index_];
-            ++startup_index_;
+        while (timeline_.cursor < job.autostart.size()) {
+            const auto &entry = job.autostart[timeline_.cursor++];
             const auto &app = entry.app;
             if (started_ids_.count(app.id) || skipped_ids_.count(app.id)) continue;
             if (attempted_ids_.count(app.id)) continue;
@@ -986,18 +990,13 @@ private:
             }
             // Delays are minimum offsets, not cumulative sleeps. Keep the
             // original epoch across directory rescans and F8 retries.
-            auto due = startup_epoch_ + std::chrono::seconds(entry.schedule.delay);
-            auto now = std::chrono::steady_clock::now();
-            if (now < due) {
-                --startup_index_;
-                auto wait = std::chrono::ceil<std::chrono::milliseconds>(due - now);
-                startup_timer_ = app_.set_timeout(int(wait.count()), [this] { next_startup(); });
-                return;
+            if (int wait = timeline_.remaining(entry.schedule)) {
+                --timeline_.cursor;
+                return arm_startup(wait);
             }
             attempted_ids_.insert(app.id);
             launch(app, false);
-            startup_timer_ = app_.set_timeout(1, [this] { next_startup(); });
-            return;
+            return arm_startup(1);
         }
         retry_startup(job.startup_error);
     }
@@ -1064,18 +1063,27 @@ private:
             early_shortcuts_.clear();
         }
         if (job->include_autostart) {
-            if (startup_epoch_ == std::chrono::steady_clock::time_point{})
-                startup_epoch_ = std::chrono::steady_clock::now();
+            // A failed scan cannot prove that a command isn't masked by XDG.
+            if (job->startup_error) return retry_startup(job->startup_error);
+            timeline_.restart();
+            std::sort(job->autostart.begin(), job->autostart.end(), [](const auto &a, const auto &b) {
+                return AutostartTimeline::earlier(a.schedule, a.app.id, b.schedule, b.app.id);
+            });
             std::set<std::string> xdg_ids;
             for (const auto &entry : job->autostart) xdg_ids.insert(entry.app.id);
             std::vector<XdgRegistry::AutostartEntry> commands;
             for (const auto &command : config_.autostart) {
                 auto app = resolve_command(command);
-                if (!xdg_ids.count(app.id)) commands.emplace_back().app = std::move(app);
+                if (xdg_ids.insert(app.id).second) commands.emplace_back().app = std::move(app);
             }
-            job->autostart.insert(job->autostart.begin(), std::make_move_iterator(commands.begin()),
+            // Legacy commands occupy one ordered block before XDG rank 50.
+            // Even a disabled XDG entry wins over a matching command ID.
+            auto slot = std::find_if(job->autostart.begin(), job->autostart.end(), [](const auto &entry) {
+                return entry.schedule.order >= StartupSchedule{}.order;
+            });
+            job->autostart.insert(slot, std::make_move_iterator(commands.begin()),
                                  std::make_move_iterator(commands.end()));
-            if (!job->startup_error) {
+            {
                 std::set<std::string> current;
                 for (const auto &entry : job->autostart) current.insert(entry.app.id);
                 for (auto it = startup_failures_.begin(); it != startup_failures_.end();) {
@@ -1083,14 +1091,8 @@ private:
                     else ++it;
                 }
             }
-            // Retain config order and catalog collation for ties.
-            std::stable_sort(job->autostart.begin(), job->autostart.end(), [](const auto &a, const auto &b) {
-                if (a.schedule.order != b.schedule.order) return a.schedule.order < b.schedule.order;
-                return a.schedule.delay < b.schedule.delay;
-            });
             pending_startup_ = std::move(job);
-            startup_index_ = 0;
-            next_startup();
+            arm_startup(1);
         }
     }
 
@@ -2477,10 +2479,10 @@ private:
     std::map<std::string, StartupFailure> startup_failures_;
     std::unique_ptr<SzpontUI::Window> startup_prompt_;
     std::shared_ptr<StartupReview> startup_dialog_;
-    size_t startup_index_{};
+    AutostartTimeline timeline_;
     TimerId startup_timer_{};
     unsigned startup_retries_{};
-    std::chrono::steady_clock::time_point startup_retry_{}, startup_epoch_{};
+    std::chrono::steady_clock::time_point startup_retry_{};
     std::shared_ptr<CatalogScan> scan_;
     AppCatalog apps_{std::make_shared<const std::vector<XdgApp>>()};
     WindowManager wm_;

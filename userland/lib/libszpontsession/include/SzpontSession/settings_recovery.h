@@ -189,14 +189,15 @@ typedef struct {
     char sibling[256];
 } settings_record_t;
 
-/* Only direct .desktop children and the publisher's private temporary names.
+/* Only direct .desktop children, the schedule and the publisher's private temporary names.
  * The root must also agree with any fixed XDG records in the same log. */
 static inline int settings_startup_path(const char *home, const char *path, const char *leaf, char root[256]) {
     char dir[256];
     if (!settings_parent(path, dir)) return 0;
     const char *name = strrchr(path, '/') + 1;
     size_t n = strlen(name);
-    if (n <= 8 || n > 255 || strcmp(name + n - 8, ".desktop") || strpbrk(name, "\r\n") ||
+    if (n <= 8 || n > 255 || (strcmp(name + n - 8, ".desktop") && strcmp(name, ".szpont-schedule")) ||
+        strpbrk(name, "\r\n") ||
         strlen(leaf) != 11 || strncmp(leaf, ".xdg-", 5) || strspn(leaf + 5,
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != 6) return 0;
     char *suffix = strrchr(dir, '/');

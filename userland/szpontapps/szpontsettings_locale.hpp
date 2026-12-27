@@ -535,6 +535,8 @@ inline constexpr Message messages[] = {
     {"Reset restores the selected default. Reload discards all startup edits.", "Przywróć ustawia wartość domyślną. Odśwież odrzuca wszystkie zmiany autostartu."},
     {"Start at login", "Uruchom po zalogowaniu"},
     {"Startup order", "Kolejność uruchamiania"},
+    {"Reset schedule", "Resetuj harmonogram"},
+    {"Cannot move past a fixed startup position.", "Nie można przesunąć wpisu poza stałą pozycję autostartu."},
     {"Minimum delay", "Minimalne opóźnienie"},
     {" · Lower numbers run first", " · Niższe numery startują wcześniej"},
     {" s · From start of login queue", " s · Od początku autostartu"},

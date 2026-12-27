@@ -198,6 +198,7 @@ public:
         bool user{}, editable{}, default_enabled{};
         StartupSchedule schedule, default_schedule;
         StartupPreference preference() const { return {active(), schedule}; }
+        bool same_profile(const AutostartEntry &other) const;
         bool active() const { return skip_reason.empty(); }
     private:
         friend class XdgRegistry;
@@ -212,10 +213,9 @@ public:
         file_version_t parent, previous, staged; // absent staged = move mask to sibling
     };
     using BeforeAutostart = std::function<int(const AutostartChange &, const std::string *replacement)>;
-    static int update_autostart(const AutostartEntry &entry, StartupPreference preference, const BeforeAutostart &before);
-    static int update_autostart(const AutostartEntry &entry, bool enable, const BeforeAutostart &before) {
-        return update_autostart(entry, {enable, entry.schedule}, before);
-    }
+    using ScheduleEdits = std::vector<std::pair<const AutostartEntry *, StartupSchedule>>;
+    static int update_schedules(const ScheduleEdits &edits, const BeforeAutostart &before);
+    static int update_autostart(const AutostartEntry &entry, bool enable, const BeforeAutostart &before);
     static std::vector<XdgApp> scan_autostart();
     static std::vector<XdgApp> scan_autostart(int &error, const DirectoryObserver &observe = {});
     static XdgApp default_application(const std::string &mime_type, int *read_error = nullptr);

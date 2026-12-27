@@ -2,6 +2,8 @@
 
 #include "settings_catalog.hpp"
 #include "settings_mime_transfer.hpp"
+#include "AutostartSchedule.hpp"
+#include <algorithm>
 #include <optional>
 
 namespace SettingsTransfer::Startup {
@@ -14,7 +16,7 @@ struct Choice {
 using Choices = std::map<std::string, Choice>;
 inline constexpr std::string_view header = "SzpontStartup/2\n", legacy = "SzpontStartup/1\n";
 inline constexpr size_t limit = 256 * 1024;
-inline constexpr size_t max_entries = 1024;
+inline constexpr size_t max_entries = SzpontDesktop::AutostartProfile::capacity;
 
 inline std::string encode(const Choices &choices) {
     if (choices.empty() || choices.size() > max_entries) return {};
@@ -128,6 +130,13 @@ inline std::vector<Row> compare(const Choices &choices, const SettingsCatalog::S
         }
         rows.push_back(std::move(row));
     }
+    // Preview in destination launch order, including local delays retained
+    // when importing a v1 backup. Keep missing applications visible last.
+    std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) {
+        if (!a.base || !b.base) return a.base ? true : b.base ? false : a.id < b.id;
+        return SzpontDesktop::AutostartTimeline::earlier(a.preference().schedule, a.id,
+                                                        b.preference().schedule, b.id);
+    });
     return rows;
 }
 } // namespace SettingsTransfer::Startup

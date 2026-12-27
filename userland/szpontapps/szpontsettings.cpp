@@ -20,6 +20,7 @@
 #include "Config.hpp"
 #include "DisplayProfile.hpp"
 #include "XdgApp.hpp"
+#include "AutostartSchedule.hpp"
 #include "MimeHistoryReview.hpp"
 #include "WindowPlacementStore.hpp"
 #include <cerrno>
@@ -3185,6 +3186,25 @@ private:
         startup_order_->on_value_changed.connect([this](float) { edit_startup(); });
         startup_delay_->on_value_changed.connect([this](float) { edit_startup(); });
         card->add_full_widget(startup_list_, 214);
+        auto actions = std::make_shared<Widget>();
+        auto layout = std::make_shared<HBoxLayout>();
+        layout->set_spacing(ui_px(8));
+        startup_up_->on_click.connect([this] { move_startup(-1); });
+        startup_down_->on_click.connect([this] { move_startup(1); });
+        startup_defaults_->on_click.connect([this] {
+            if (!startup_valid_ || saving_ || pending_mode_) return;
+            for (const auto &entry : startup_entries_) {
+                if (!entry.editable) continue;
+                auto value = startup_value(entry);
+                value.schedule = entry.default_schedule;
+                stage_startup(entry, value);
+            }
+            show_startup_list();
+            mark_dirty(false);
+        });
+        for (auto button : {startup_up_, startup_down_, startup_defaults_}) layout->add_widget(button, 1);
+        actions->set_layout(layout);
+        card->add_full_widget(actions, 36);
         card->add_full_widget(startup_source_, 26);
         card->add_full_widget(startup_state_, 26);
         card->add_row("Start at login", "Apply saves changes for this account", startup_switch_);
@@ -3216,6 +3236,10 @@ private:
         startup_switch_->set_enabled(editable);
         startup_order_->set_enabled(editable);
         startup_delay_->set_enabled(editable);
+        int index = startup_list_->selected();
+        startup_up_->set_enabled(editable && index > 0);
+        startup_down_->set_enabled(editable && size_t(index + 1) < startup_entries_.size());
+        startup_defaults_->set_enabled(startup_valid_ && !startup_entries_.empty());
         auto value = entry ? startup_value(*entry) : StartupPreference{};
         syncing_startup_ = true;
         startup_order_->set_value(value.schedule.order);
@@ -3244,6 +3268,10 @@ private:
         auto current = selected_startup();
         std::string id = current ? current->app.id : "";
         if (loaded) startup_entries_ = std::move(*loaded);
+        std::sort(startup_entries_.begin(), startup_entries_.end(), [this](const auto &a, const auto &b) {
+            return SzpontDesktop::AutostartTimeline::earlier(startup_value(a).schedule, a.app.id,
+                                                            startup_value(b).schedule, b.app.id);
+        });
         std::vector<ListEntry> rows;
         int selected = startup_entries_.empty() ? -1 : 0;
         for (const auto &entry : startup_entries_) {
@@ -3268,15 +3296,56 @@ private:
         draft_startup({startup_switch_->is_checked(), {int(startup_order_->value() + .5f), int(startup_delay_->value() + .5f)}});
     }
 
+    void stage_startup(const XdgRegistry::AutostartEntry &entry, StartupPreference value) {
+        if (value == startup_value(entry)) return;
+        imported_startup_.erase(entry.app.id);
+        startup_choices_.erase(entry.app.id);
+        if (value == entry.preference()) startup_drafts_.erase(entry.app.id);
+        else startup_drafts_[entry.app.id] = value;
+        if (catalog_discard_) invalidate_catalog();
+    }
+
+    void move_startup(int direction) {
+        auto entry = selected_startup();
+        int from = startup_list_->selected(), to = from + direction;
+        if (!startup_valid_ || !entry || !entry->editable || saving_ || pending_mode_ ||
+            to < 0 || size_t(to) >= startup_entries_.size()) return;
+        std::vector<const XdgRegistry::AutostartEntry *> order;
+        for (const auto &item : startup_entries_) order.push_back(&item);
+        std::swap(order[from], order[to]);
+        // Shift only the ranks that would break the requested order. If a
+        // boundary or a read-only row blocks one direction, try the other.
+        for (int step : {direction, -direction}) {
+            std::vector<StartupPreference> values;
+            for (auto item : order) values.push_back(startup_value(*item));
+            bool possible = true;
+            for (int i = step > 0 ? 1 : int(order.size()) - 2; i >= 0 && size_t(i) < order.size(); i += step) {
+                int j = i - step;
+                auto &rank = values[i].schedule.order;
+                auto earlier = [&] {
+                    int a = std::min(i, j), b = std::max(i, j);
+                    return SzpontDesktop::AutostartTimeline::earlier(values[a].schedule, order[a]->app.id,
+                                                                    values[b].schedule, order[b]->app.id);
+                };
+                if (earlier()) continue;
+                rank = values[j].schedule.order;
+                if (!earlier()) rank += step;
+                if (!order[i]->editable || !values[i].schedule.valid()) { possible = false; break; }
+            }
+            if (!possible) continue;
+            for (size_t i = 0; i < order.size(); ++i) stage_startup(*order[i], values[i]);
+            show_startup_list();
+            mark_dirty(false);
+            return;
+        }
+        set_status(tr("Cannot move past a fixed startup position."), true);
+    }
+
     void draft_startup(StartupPreference value) {
         auto entry = selected_startup();
         if (!startup_valid_ || !entry || !entry->editable || saving_ || pending_mode_ || !value.schedule.valid()) { show_startup(); return; }
         if (value == startup_value(*entry)) return;
-        imported_startup_.erase(entry->app.id);
-        startup_choices_.erase(entry->app.id);
-        if (value == entry->preference()) startup_drafts_.erase(entry->app.id);
-        else startup_drafts_[entry->app.id] = value;
-        if (catalog_discard_) invalidate_catalog();
+        stage_startup(*entry, value);
         show_startup_list();
         mark_dirty(false);
     }
@@ -4625,11 +4694,19 @@ private:
 
     bool validate_startup_preview() {
         SettingsCatalog::Startup entries;
-        size_t count = startup_drafts_.size();
+        size_t switches = 0;
+        bool schedule = false;
+        auto count = [&](const auto &base, StartupPreference value) {
+            switches += base.active() != value.enabled;
+            schedule |= !(base.schedule == value.schedule);
+        };
+        for (const auto &[id, value] : startup_drafts_)
+            if (auto base = find_startup(startup_entries_, id)) count(*base, value);
         bool loaded = false;
         for (auto &row : startup_rows_) {
             if (!row.selected) continue;
-            if (++count > SETTINGS_STARTUP_MAX) {
+            if (row.base) count(*row.base, row.preference());
+            if (switches + schedule > SETTINGS_STARTUP_MAX) {
                 set_status(tr("Select at most 64 startup changes per Apply."), true);
                 return false;
             }
@@ -4640,7 +4717,7 @@ private:
             loaded = true;
             auto current = find_startup(entries, row.id);
             if (!row.selectable() || startup_drafts_.count(row.id) || !current ||
-                !same_startup(*row.base, *current) || !row.guard.entries_match(false)) {
+                !row.base->same_profile(*current) || !same_startup(*row.base, *current) || !row.guard.entries_match(false)) {
                 row.conflict = true;
                 preview_preset();
                 set_status(tr("Startup ") + row.id + tr(" changed elsewhere."), true);
@@ -6902,6 +6979,8 @@ private:
                 save_error_ = tr("Read failed: ") + tr(strerror(error));
                 return false;
             }
+            XdgRegistry::ScheduleEdits schedules;
+            std::vector<std::pair<const StartupEntry *, bool>> switches;
             for (const auto &[id, local] : draft.startup_drafts) {
                 if (cancelled) return false;
                 auto current = find_startup(entries, id);
@@ -6909,7 +6988,8 @@ private:
                 // An imported choice was reviewed against a specific local
                 // entry. Never accept a concurrent change as already applied.
                 if (pass != StartupPass::Verify && draft.startup_imports.count(id) &&
-                    (!current || !base || !same_startup(*base, *current))) return conflict_startup(id);
+                    (!current || !base || !base->same_profile(*current) || !same_startup(*base, *current)))
+                    return conflict_startup(id);
                 auto reviewed = draft.startup_choices.find(id);
                 if (reviewed != draft.startup_choices.end()) {
                     const auto &choice = reviewed->second;
@@ -6931,21 +7011,33 @@ private:
                 }
                 if (pass == StartupPass::Verify || !same_startup(*base, *current))
                     return conflict_startup(id);
+                if (!(base->schedule == local.schedule) && !base->same_profile(*current)) return conflict_startup(id);
                 if (pass == StartupPass::Check) continue;
 
                 // Use the reviewed version, not the scan's newer opaque file
                 // tokens: even changes invisible in XdgApp must pass the CAS.
-                int error = XdgRegistry::update_autostart(*base, local,
-                    [&](const XdgRegistry::AutostartChange &change, const std::string *replacement) {
-                        if (cancelled) return int(ECANCELED);
-                        return journal.record_startup(change.path, change.sibling, change.parent,
-                                                      change.previous, change.staged, replacement);
-                    });
-                if (error) {
-                    if (error == EAGAIN) return conflict_startup(id);
-                    save_error_ = tr("Startup ") + id + ": " + tr(strerror(error));
-                    return false;
-                }
+                if (!(base->schedule == local.schedule)) schedules.emplace_back(base, local.schedule);
+                if (base->active() != local.enabled) switches.emplace_back(base, local.enabled);
+            }
+            if (switches.size() + !schedules.empty() > SETTINGS_STARTUP_MAX) {
+                save_error_ = tr("Select at most 64 startup changes per Apply.");
+                return false;
+            }
+            auto record = [&](const XdgRegistry::AutostartChange &change, const std::string *replacement) {
+                if (cancelled) return int(ECANCELED);
+                return journal.record_startup(change.path, change.sibling, change.parent,
+                                              change.previous, change.staged, replacement);
+            };
+            auto fail = [&](const std::string &id, int error) {
+                if (error == EAGAIN) return conflict_startup(id);
+                save_error_ = tr("Startup ") + id + ": " + tr(strerror(error));
+                return false;
+            };
+            if (int error = XdgRegistry::update_schedules(schedules, record))
+                return fail(schedules.front().first->app.id, error);
+            for (auto [entry, enabled] : switches) {
+                if (int error = XdgRegistry::update_autostart(*entry, enabled, record))
+                    return fail(entry->app.id, error);
             }
             return true;
         }
@@ -8603,6 +8695,8 @@ private:
     std::shared_ptr<Slider> startup_order_{std::make_shared<Slider>(0, StartupSchedule::max_order, 50)};
     std::shared_ptr<Slider> startup_delay_{std::make_shared<Slider>(0, StartupSchedule::max_delay, 0)};
     std::shared_ptr<ListBox> startup_list_{std::make_shared<ListBox>()};
+    std::shared_ptr<Button> startup_up_{button("Move up")}, startup_down_{button("Move down")},
+                            startup_defaults_{button("Reset schedule")};
     std::shared_ptr<Switch> startup_switch_{std::make_shared<Switch>("", false)};
     std::shared_ptr<Label> startup_source_{std::make_shared<Label>()}, startup_state_{std::make_shared<Label>()};
     int network_tab_{-1};

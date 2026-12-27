@@ -1,4 +1,5 @@
 #include "XdgApp.hpp"
+#include "AutostartSchedule.hpp"
 #include "OpenPositionBatch.hpp"
 #include "AssociationJournal.hpp"
 #include "LegacyText.hpp"
@@ -1092,7 +1093,13 @@ static int read_list(const std::string &path, std::string &data, StartupFile *st
     return 0;
 }
 
+struct ScheduleSnapshot : AutostartProfile {
+    file_version_t version{};
+};
+
 struct XdgRegistry::AutostartVersion {
+    std::shared_ptr<const ScheduleSnapshot> profile;
+    StartupSchedule inherited;
     std::string directory, filename, inherited_keys;
     StartupFile local, system;
     file_version_t parent{}; // pin the directory for undo, including a removed mask
@@ -1228,6 +1235,17 @@ std::vector<XdgRegistry::AutostartEntry> XdgRegistry::autostart_entries(int &err
     }
     if (failure) { error = failure; return {}; }
 
+    auto profile = std::make_shared<ScheduleSnapshot>();
+    if (!local.empty() && !roots.front().missing) {
+        auto path = local + "/" + AutostartProfile::filename;
+        std::string data;
+        int issue = read_list(path, data, nullptr, &profile->version);
+        if (issue != ENOENT && (issue || !profile->parse(data))) {
+            error = issue ? issue : EINVAL;
+            return {};
+        }
+    }
+
     std::vector<AutostartEntry> entries;
     for (auto &[name, version] : files) {
         auto &own = version.local, &system = version.system;
@@ -1262,6 +1280,10 @@ std::vector<XdgRegistry::AutostartEntry> XdgRegistry::autostart_entries(int &err
             entry.editable = preview.reason.empty() && !enabled.hidden;
         }
         if (system.path.empty()) entry.default_enabled = true;
+        version.profile = profile;
+        version.inherited = entry.schedule;
+        auto scheduled = profile->rows.find(id);
+        if (scheduled != profile->rows.end()) entry.schedule = scheduled->second;
         entry.version = std::make_shared<AutostartVersion>(std::move(version));
         entries.push_back(std::move(entry));
     }
@@ -1585,6 +1607,11 @@ static bool same_object(const file_version_t &a, const file_version_t &b) {
 
 static bool same_version(const file_version_t &a, const file_version_t &b) {
     return !memcmp(&a, &b, sizeof(a));
+}
+
+bool XdgRegistry::AutostartEntry::same_profile(const AutostartEntry &other) const {
+    return version && other.version && version->directory == other.version->directory &&
+           same_version(version->profile->version, other.version->profile->version);
 }
 
 bool XdgRegistry::Version::require_profile(const Version &base) {
@@ -1980,37 +2007,46 @@ static bool startup_matches(const XdgRegistry::AutostartVersion &base, int dir) 
     return same_startup_file(system, base.system);
 }
 
-int XdgRegistry::update_autostart(const AutostartEntry &entry, StartupPreference preference, const BeforeAutostart &before) {
-    if (!entry.version || !entry.editable || !before || !preference.schedule.valid()) return EINVAL;
-    if (entry.preference() == preference) return 0;
-    bool enable = preference.enabled;
+int XdgRegistry::update_schedules(const ScheduleEdits &edits, const BeforeAutostart &before) {
+    if (edits.empty()) return 0;
+    if (!before || !edits.front().first || !edits.front().first->version) return EINVAL;
+    const auto &base = *edits.front().first->version;
+    auto profile = *base.profile;
+    for (auto [entry, schedule] : edits) {
+        if (!entry || !entry->version || !entry->editable || !schedule.valid() ||
+            !AutostartProfile::valid_id(entry->app.id)) return EINVAL;
+        const auto &version = *entry->version;
+        if (version.directory != base.directory || version.filename != entry->app.id + ".desktop" ||
+            !same_version(version.profile->version, profile.version)) return EAGAIN;
+        if (schedule == version.inherited) profile.rows.erase(entry->app.id);
+        else profile.rows[entry->app.id] = schedule;
+    }
+    auto data = profile.encode();
+    if (data.empty()) return EFBIG;
+    DirectoryLock dir{base.parent.filesystem
+        ? open(base.directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        : open_config(base.directory, true)};
+    if (dir.fd < 0 || flock(dir.fd, LOCK_EX | LOCK_NB)) return errno;
+    auto validate = [&] {
+        for (const auto &edit : edits)
+            if (!startup_matches(*edit.first->version, dir.fd)) return int(EAGAIN);
+        return 0;
+    };
+    if (validate()) return EAGAIN;
+    return publish_list(dir, base.directory, AutostartProfile::filename, profile.version, &data,
+                        validate, {}, base.parent, before).error;
+}
+
+int XdgRegistry::update_autostart(const AutostartEntry &entry, bool enable, const BeforeAutostart &before) {
+    if (!entry.version || !entry.editable || !before) return EINVAL;
+    if (entry.active() == enable) return 0;
     auto base = entry.version;
     const auto &local = base->local;
     bool managed = local.data == startup_mask;
-    bool defaults = preference.schedule == entry.default_schedule;
-    bool remove = enable && managed && defaults;
+    bool remove = enable && managed;
     const auto &source = entry.user && !managed ? local : base->system;
-    auto data = !entry.user && !enable && defaults ? startup_mask :
+    auto data = !entry.user && !enable ? startup_mask :
                 startup_hidden(source, !enable, base->inherited_keys);
-    if (!(preference.schedule == entry.schedule)) {
-        // Work on the completed entry: Hidden and inherited keys may have
-        // shifted offsets. Never rewrite action groups or unrelated keys.
-        auto line = "X-Szpont-Startup=" + preference.schedule.encode();
-        size_t pos = source.section;
-        while (pos < data.size()) {
-            auto end = data.find('\n', pos);
-            auto text = trim(data.substr(pos, end - pos));
-            if (!text.empty() && text.front() == '[') break;
-            if (trim(text.substr(0, text.find('='))) == "X-Szpont-Startup") {
-                data.replace(pos, end - pos, line);
-                line.clear();
-                break;
-            }
-            if (end == std::string::npos) break;
-            pos = end + 1;
-        }
-        if (!line.empty()) data.insert(source.section, line + '\n');
-    }
     if (data.size() > 4 * 1024 * 1024) return EFBIG;
     DirectoryLock dir{base->parent.filesystem
         ? open(base->directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
