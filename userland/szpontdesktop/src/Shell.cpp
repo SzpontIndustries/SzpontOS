@@ -1058,6 +1058,30 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     set_override_redirect(true);
     set_visible(false);
     add_child(search_);
+    for (auto *button : {&pins_button_, &pin_open_, &pin_up_, &pin_down_, &unpin_, &pin_rename_, &pin_bind_}) {
+        *button = std::make_shared<Button>();
+        add_child(*button);
+    }
+    pin_label_ = std::make_shared<TextBox>();
+    pin_path_ = std::make_shared<TextBox>();
+    add_child(pin_label_);
+    add_child(pin_path_);
+    pins_button_->on_click.connect([this] { toggle_pins(); });
+    pin_open_->on_click.connect([this] { check_pin(true); });
+    pin_up_->on_click.connect([this] { edit_pin(PinEdit::Up); });
+    pin_down_->on_click.connect([this] { edit_pin(PinEdit::Down); });
+    unpin_->on_click.connect([this] { edit_pin(PinEdit::Remove); });
+    pin_rename_->on_click.connect([this] { edit_pin(PinEdit::Rename); });
+    pin_bind_->on_click.connect([this] { edit_pin(PinEdit::Bind); });
+    pin_label_->on_return_pressed.connect([this](const std::string &) { edit_pin(PinEdit::Rename); });
+    pin_path_->on_return_pressed.connect([this](const std::string &) { check_pin(false); });
+    pin_path_->on_text_changed.connect([this](const std::string &) {
+        pin_preview_.reset();
+        if (!browsing_pins_) return;
+        pin_status_ = shell_text("Enter an absolute path and preview it", "Podaj ścieżkę bezwzględną i sprawdź ją");
+        update_button();
+        update();
+    });
     saved_name_ = std::make_shared<TextBox>();
     add_child(saved_name_);
     transfer_path_ = std::make_shared<TextBox>();
@@ -1146,6 +1170,7 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     search_->on_text_changed.connect([this](const std::string &) { if (!reviewing_ && action_app_.empty()) filter(); });
     search_->on_return_pressed.connect([this](const std::string &) { launch(list_->selected()); });
     list_->on_selected.connect([this](int index) {
+        if (browsing_pins_) return select_pin(index);
         if (transfer_) saved_name_->set_text({});
         if (choosing_location_ && candidate_ >= 0 && candidate_ != index) {
             candidate_ = -1;
@@ -1177,7 +1202,180 @@ std::u32string search_key(std::string_view text) {
     return key;
 }
 
+struct LauncherWindow::PinJob {
+    PinnedDocuments profile;
+    std::optional<PinnedDocuments::List> next;
+    std::optional<PinnedDocuments::Entry> add;
+    int index{};
+    uint64_t generation{};
+    pthread_t thread{};
+    Save result{Save::Failed};
+    std::atomic<bool> done{};
+
+    static void *run(void *arg) {
+        auto &job = *static_cast<PinJob *>(arg);
+        job.result = job.profile.transact(std::move(job.next), job.add);
+        job.done = true;
+        return nullptr;
+    }
+};
+
+void LauncherWindow::run_pins(int index, std::optional<PinnedDocuments::List> next,
+                              std::optional<PinnedDocuments::Entry> add) {
+    if (pin_job_) return;
+    auto job = std::make_shared<PinJob>();
+    job->profile = pins_;
+    job->index = index;
+    job->generation = search_generation_;
+    job->next = std::move(next);
+    job->add = std::move(add);
+    pin_job_ = job;
+    if (pthread_create(&job->thread, nullptr, PinJob::run, job.get())) {
+        pin_job_.reset();
+        export_status_ = shell_text("Cannot start pin update", "Nie można zaktualizować przypięć");
+        pin_status_ = export_status_;
+    } else {
+        pin_timer_ = Application::instance()->set_interval(25, [this] { poll_pins(); });
+        pin_status_ = search_status();
+        if (files_) export_status_ = search_status();
+    }
+    update_button();
+    update();
+}
+
+void LauncherWindow::poll_pins() {
+    if (!pin_job_ || !pin_job_->done) return;
+    Application::instance()->cancel_timer(pin_timer_);
+    pin_timer_ = 0;
+    auto job = std::move(pin_job_);
+    pthread_join(job->thread, nullptr);
+    pins_ = std::move(job->profile);
+    const char *message = nullptr;
+    if (job->result == Save::Conflict) message = shell_text("List or target changed; review again", "Lista lub obiekt zmieniony. Sprawdź ponownie");
+    else if (job->result == Save::PublishedUnsynced) message = shell_text("Disk sync pending", "Nie potwierdzono zapisu na dysk");
+    else if (job->result == Save::Failed && job->add && pins_.entries.size() >= PinnedDocuments::limit)
+        message = shell_text("Pin limit reached", "Osiągnięto limit przypięć");
+    else if (job->result != Save::Saved) message = shell_text("Cannot read or save pins", "Błąd odczytu lub zapisu przypięć");
+    if (browsing_pins_) {
+        std::vector<ListEntry> rows;
+        for (auto &e : pins_.entries) rows.push_back({e.label, e.file.path, e.folder ? ":folder" : ":file"});
+        list_->set_entries(std::move(rows));
+        int index = std::min(job->index, int(pins_.entries.size()) - 1);
+        list_->set_selected(index);
+        select_pin(index);
+        if (message) {
+            pin_preview_.reset();
+            pin_status_ = message;
+        }
+        if (index >= 0) list_->set_focus();
+    } else if (job->add && files_ && job->generation == search_generation_) {
+        export_status_ = message ? message : shell_text("Pinned", "Przypięto");
+    }
+    update_button();
+    update();
+    if (on_search_status) on_search_status();
+}
+
+void LauncherWindow::toggle_pins() {
+    if (recent_ || reviewing_ || !action_app_.empty() || browsing_saved_ || choosing_location_) return;
+    if (files_) {
+        int i = list_->selected();
+        if (pin_job_ || pending_search_ || !documents_ || i < 0 || size_t(i) >= documents_->results.size()) return;
+        const auto &hit = documents_->results[i];
+        if (!hit.current()) {
+            export_status_ = shell_text("Result changed; search again", "Wynik zmieniony. Ponów wyszukiwanie");
+            return update();
+        }
+        return run_pins(0, {}, PinnedDocuments::Entry{hit.name, {hit.path(), hit.version, hit.parent},
+                                                      hit.kind == DocumentKind::Directory});
+    }
+    browsing_pins_ = !browsing_pins_;
+    pin_preview_.reset();
+    if (browsing_pins_) {
+        list_->set_entries({});
+        pin_label_->set_text({});
+        pin_path_->set_text({});
+        pin_status_ = shell_text("Updating pins…", "Aktualizacja przypięć…");
+        if (!pin_job_) run_pins(0);
+        list_->set_focus();
+    } else {
+        filter();
+        search_->set_focus();
+    }
+    update_button();
+    layout_controls();
+    update();
+}
+
+void LauncherWindow::select_pin(int index) {
+    pin_preview_.reset();
+    bool valid = index >= 0 && size_t(index) < pins_.entries.size();
+    pin_label_->set_text(valid ? pins_.entries[index].label : "");
+    pin_path_->set_text(valid ? pins_.entries[index].file.path : "");
+    if (valid) check_pin(false);
+    else {
+        pin_status_ = shell_text("Pin files and folders from search results", "Przypinaj pliki i katalogi z wyników wyszukiwania");
+        update_button();
+        update();
+    }
+}
+
+void LauncherWindow::check_pin(bool open) {
+    int index = list_->selected();
+    if (!browsing_pins_ || pin_job_ || index < 0 || size_t(index) >= pins_.entries.size()) return;
+    const auto &old = pins_.entries[index];
+    if (open && pin_path_->text() != old.file.path) return check_pin(false);
+    auto now = PinnedDocuments::inspect(pin_path_->text());
+    pin_preview_.reset();
+    if (!now) pin_status_ = shell_text("Unavailable or unsafe path. Enter a new location.", "Ścieżka niedostępna lub niebezpieczna. Podaj nową.");
+    else if (old.folder != now->folder) pin_status_ = shell_text("Different object type. Choose another path.", "Inny typ obiektu. Wybierz inną ścieżkę.");
+    else if (std::any_of(pins_.entries.begin(), pins_.entries.end(), [&](const auto &e) {
+        return &old != &e && e.file.path == now->file.path;
+    })) pin_status_ = shell_text("This location is already pinned", "Ta lokalizacja jest już przypięta");
+    else if (!old.matches(*now)) {
+        bool moved = DocumentLaunch::same_object(old.file.version, now->file.version);
+        pin_status_ = moved ? shell_text("Location changed", "Zmiana lokalizacji") : shell_text("Different object", "Inny obiekt");
+        pin_status_ += " · " + std::to_string(old.file.version.inode) + " → " + std::to_string(now->file.version.inode);
+        pin_preview_ = std::move(now);
+    } else if (open) {
+        dismiss();
+        if (now->folder) { if (on_directory) on_directory(now->file, false); }
+        else if (on_documents) on_documents({{now->file}, {}}, false, std::nullopt);
+        return;
+    } else pin_status_ = old.folder ? shell_text("Folder · Szponter", "Katalog · Szponter") :
+                                      shell_text("Document · default application", "Dokument · domyślna aplikacja");
+    update_button();
+    update();
+}
+
+void LauncherWindow::edit_pin(PinEdit edit) {
+    int index = list_->selected();
+    if (!browsing_pins_ || pin_job_ || index < 0 || size_t(index) >= pins_.entries.size()) return;
+    auto next = pins_.entries;
+    auto &entry = next[index];
+    if (edit == PinEdit::Bind) {
+        if (!pin_preview_) return check_pin(false);
+        auto now = PinnedDocuments::inspect(pin_path_->text());
+        if (!now || !now->matches(*pin_preview_)) return check_pin(false);
+        entry.file = now->file;
+    } else if (edit == PinEdit::Rename) {
+        if (!PinnedDocuments::valid_label(pin_label_->text())) {
+            pin_status_ = shell_text("Invalid or empty label", "Nieprawidłowa lub pusta etykieta");
+            return update();
+        }
+        entry.label = pin_label_->text();
+    } else if (edit == PinEdit::Remove) next.erase(next.begin() + index);
+    else {
+        index += edit == PinEdit::Up ? -1 : 1;
+        if (index < 0 || size_t(index) >= next.size()) return;
+        std::swap(entry, next[index]);
+    }
+    run_pins(index, std::move(next));
+}
+
 LauncherWindow::~LauncherWindow() {
+    if (pin_job_) pthread_join(pin_job_->thread, nullptr);
+    if (pin_timer_ && Application::instance()) Application::instance()->cancel_timer(pin_timer_);
     if (saved_timer_ && Application::instance()) Application::instance()->cancel_timer(saved_timer_);
     if (export_timer_ && Application::instance()) Application::instance()->cancel_timer(export_timer_);
     export_picker_.reset();
@@ -1433,6 +1631,7 @@ struct LauncherWindow::SavedJob {
 };
 
 const char *LauncherWindow::search_status() const {
+    if (pin_job_) return shell_text("Updating pins…", "Aktualizacja przypięć…");
     if (export_job_) return shell_text("Saving document list…", "Zapisywanie listy dokumentów…");
     if (saved_job_) return shell_text("Checking searches…", "Sprawdzanie wyszukiwań…");
     if (saved_result_ == Save::Conflict) return shell_text("Profile changed. Retry or discard edit", "Profil zmieniony. Ponów lub odrzuć zmianę");
@@ -2325,7 +2524,7 @@ void LauncherWindow::set_apps(AppCatalog apps) {
 }
 
 void LauncherWindow::filter(const std::string *restore_id) {
-    if (browsing_saved_) return;
+    if (browsing_saved_ || browsing_pins_) return;
     if (reviewing_) {
         visible_apps_.clear();
         std::vector<ListEntry> rows;
@@ -2411,6 +2610,38 @@ void LauncherWindow::filter(const std::string *restore_id) {
 void LauncherWindow::update_button() {
     int index = list_->selected();
     bool showing = reviewing_ || !action_app_.empty();
+    bool pinnable = files_ && !browsing_saved_ && !choosing_location_ && documents_ &&
+                    index >= 0 && size_t(index) < documents_->results.size();
+    pins_button_->set_visible(pinnable || (!files_ && !recent_ && !showing));
+    pins_button_->set_enabled(!files_ || (!pending_search_ && !pin_job_));
+    pins_button_->set_text(browsing_pins_ ? shell_text("Back (Esc)", "Wstecz (Esc)") : files_ ?
+        shell_text("Pin (Ctrl+P)", "Przypnij (Ctrl+P)") : shell_text("Pinned (Ctrl+P)", "Przypięte (Ctrl+P)"));
+    for (auto &b : {pin_open_, pin_up_, pin_down_, unpin_, pin_rename_, pin_bind_}) b->set_visible(browsing_pins_);
+    pin_label_->set_visible(browsing_pins_);
+    pin_path_->set_visible(browsing_pins_);
+    mode_->set_visible(!browsing_pins_);
+    actions_->set_visible(!browsing_pins_);
+    list_->set_enabled(!browsing_pins_ || !pin_job_);
+    if (browsing_pins_) {
+        history_->set_visible(false);
+        pick_->set_visible(false);
+        review_button_->set_visible(false);
+        search_->set_visible(false);
+        bool selected = !pin_job_ && index >= 0 && size_t(index) < pins_.entries.size();
+        pin_label_->set_enabled(selected);
+        pin_path_->set_enabled(selected);
+        pin_up_->set_enabled(selected && index > 0);
+        pin_down_->set_enabled(selected && size_t(index + 1) < pins_.entries.size());
+        pin_open_->set_enabled(selected && pin_path_->text() == pins_.entries[index].file.path);
+        for (auto &b : {pin_rename_, pin_bind_, unpin_}) b->set_enabled(selected);
+        pin_rename_->set_text(shell_text("Rename", "Zmień nazwę"));
+        pin_bind_->set_text(pin_preview_ ? shell_text("Rebind", "Powiąż ponownie") : shell_text("Preview", "Podgląd"));
+        pin_up_->set_text(shell_text("Up", "W górę"));
+        pin_down_->set_text(shell_text("Down", "W dół"));
+        unpin_->set_text(shell_text("Unpin", "Odepnij"));
+        pin_open_->set_text(shell_text("Open", "Otwórz"));
+        return;
+    }
     review_button_->set_visible(!files_ && !recent_ && !failures_.empty());
     review_button_->set_enabled(action_app_.empty());
     review_button_->set_text(reviewing_ ? shell_text("Back (Esc)", "Wstecz (Esc)") :
@@ -2592,6 +2823,7 @@ void LauncherWindow::show_actions(const XdgApp &app, const std::string *restore_
 }
 
 bool LauncherWindow::back() {
+    if (browsing_pins_) { toggle_pins(); return true; }
     if (reviewing_) { toggle_review(); return true; }
     if (browsing_saved_) { toggle_saved(); return true; }
     if (choosing_location_) { toggle_locations(); return true; }
@@ -2620,6 +2852,7 @@ void LauncherWindow::toggle_actions() {
 
 void LauncherWindow::launch(int index) {
     if (!is_visible()) return;
+    if (browsing_pins_) return check_pin(true);
     if (reviewing_) return retry_search(index);
     if (browsing_saved_ && transfer_) return select_transfer(index);
     if (browsing_saved_) return restore_saved(index);
@@ -2702,6 +2935,8 @@ void LauncherWindow::open(Rect area, int anchor_center_x) {
 }
 
 void LauncherWindow::dismiss() {
+    browsing_pins_ = false;
+    pin_preview_.reset();
     transfer_.reset();
     reviewing_ = false;
     if (export_preview_) {
@@ -2744,6 +2979,24 @@ void LauncherWindow::layout_controls() {
     mode_->set_bounds({width() - pad - tab, pad, tab, row});
     history_->set_bounds({width() - 2 * pad - 2 * tab, pad, tab, row});
     content_button_->set_bounds(history_->bounds());
+    pins_button_->set_bounds({pad, pad, history_->bounds().x - pad - ui_px(6), row});
+    if (browsing_pins_) {
+        int gap = ui_px(6), full = width() - 2 * pad, cell = (full - 3 * gap) / 4;
+        int y = height() - pad - row, x = pad;
+        for (auto &b : {pin_up_, pin_down_, unpin_, pin_open_}) {
+            b->set_bounds({x, y, cell, row});
+            x += cell + gap;
+        }
+        y -= row + gap;
+        pin_path_->set_bounds({pad, y, full - tab - gap, row});
+        pin_bind_->set_bounds({width() - pad - tab, y, tab, row});
+        y -= row + gap;
+        pin_label_->set_bounds({pad, y, full - tab - gap, row});
+        pin_rename_->set_bounds({width() - pad - tab, y, tab, row});
+        int top = pad + row + gap;
+        list_->set_bounds({pad, top, full, std::max(0, y - top - row)});
+        return;
+    }
     int gap = files_ ? ui_px(6) : pad;
     int y = pad + gap + row;
     search_->set_bounds({pad, y, width() - 3 * pad - button, row});
@@ -2831,6 +3084,14 @@ void LauncherWindow::on_paint(Painter &painter) {
     painter.fill_rect(area, theme.control_border());
     painter.fill_rounded_rect(area, r, theme.surface());
     painter.draw_rounded_rect(area, r, theme.control_border(), 1);
+    if (browsing_pins_) {
+        painter.draw_text({history_->bounds().x, ui_px(14), width() - history_->bounds().x - ui_px(14), mode_->height()},
+                          shell_text("Pinned files and folders", "Przypięte pliki i katalogi"), theme.title_font(), theme.text_primary());
+        painter.draw_text({ui_px(14), list_->bounds().bottom(), width() - ui_px(28), mode_->height()},
+                          pin_status_, theme.caption_font(), theme.text_secondary());
+        list_->set_visible(true);
+        return;
+    }
     const bool ready = documents_ != nullptr;
     const char *heading = files_ ? shell_text("Files", "Pliki") : shell_text("Applications", "Aplikacje");
     if (recent_) heading = shell_text("Recent", "Ostatnie");
@@ -2838,7 +3099,7 @@ void LauncherWindow::on_paint(Painter &painter) {
     if (browsing_saved_) heading = shell_text("Saved", "Zapisane");
     if (search_failed_) heading = shell_text("Scan failed", "Błąd skanu");
     else if (ready && documents_->partial) heading = shell_text("Scan incomplete", "Niepełny skan");
-    painter.draw_text({ui_px(14), ui_px(14), std::max(0, history_->bounds().x - ui_px(20)), mode_->height()}, heading,
+    if (!pins_button_->is_visible()) painter.draw_text({ui_px(14), ui_px(14), std::max(0, history_->bounds().x - ui_px(20)), mode_->height()}, heading,
                       theme.title_font(), theme.text_primary());
     if (browsing_saved_) {
         const char *status = saved_status_ ? saved_status_ : saved_->temporary() ?
@@ -2864,6 +3125,7 @@ void LauncherWindow::on_paint(Painter &painter) {
         std::string status = shell_text("Page ", "Strona ") + std::to_string(documents_->page);
         if (pending_search_) status = shell_text("Searching…", "Szukam…");
         else if (documents_->has_next) status += shell_text(" · more", " · więcej");
+        if (documents_->partial || search_failed_) status += std::string(" · ") + heading;
         if (export_status_) status += std::string(" · ") + export_status_;
         painter.draw_text({ui_px(14), list_->bounds().bottom(), width() - ui_px(28), ui_px(20)},
                           status, theme.caption_font(), theme.text_secondary(), TextAlignment::Center);
@@ -2891,6 +3153,13 @@ void LauncherWindow::on_paint(Painter &painter) {
 }
 
 void LauncherWindow::on_key_down(KeyEvent &event) {
+    if (event.modifiers().ctrl && event.keysym() == XK_p) return toggle_pins();
+    if (browsing_pins_) {
+        if (event.keysym() == XK_Escape) toggle_pins();
+        else if (!pin_job_ && event.keysym() == XK_Down) list_->move_selection(1);
+        else if (!pin_job_ && event.keysym() == XK_Up) list_->move_selection(-1);
+        return;
+    }
     if (event.modifiers().ctrl && event.keysym() == XK_r) toggle_review();
     else if (files_ && event.modifiers().ctrl && event.keysym() == XK_e) export_collection();
     else if (event.keysym() == XK_F6) toggle_files();

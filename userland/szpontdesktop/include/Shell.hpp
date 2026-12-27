@@ -7,6 +7,7 @@
 #include <optional>
 #include "XdgApp.hpp"
 #include "SearchTransfer.hpp"
+#include "PinnedDocuments.hpp"
 
 namespace SzpontDesktop {
 
@@ -189,7 +190,7 @@ public:
     void set_recent(const std::vector<std::string> &ids, bool enabled, HistoryStatus status);
     void recover_searches(bool discard = false);
     bool searches_pending() const { return searches_busy() || saved_->pending() || deferred_save_; }
-    bool searches_busy() const { return saved_job_ || export_job_; }
+    bool searches_busy() const { return saved_job_ || export_job_ || pin_job_; }
     const char *search_status() const;
     std::function<void()> on_search_status;
     void set_apps(AppCatalog apps);
@@ -237,6 +238,23 @@ private:
     bool check_location();
     struct SavedJob;
     using Save = SzpontUI::ProfileSave;
+    struct PinJob;
+    PinnedDocuments pins_;
+    std::shared_ptr<PinJob> pin_job_;
+    SzpontUI::TimerId pin_timer_{};
+    std::optional<PinnedDocuments::Entry> pin_preview_;
+    bool browsing_pins_{};
+    std::string pin_status_;
+    std::shared_ptr<SzpontUI::Button> pins_button_, pin_open_, pin_up_, pin_down_, unpin_, pin_rename_, pin_bind_;
+    std::shared_ptr<SzpontUI::TextBox> pin_label_, pin_path_;
+    void toggle_pins();
+    void select_pin(int index);
+    void check_pin(bool launch);
+    enum class PinEdit { Rename, Remove, Up, Down, Bind };
+    void edit_pin(PinEdit edit);
+    void run_pins(int index, std::optional<PinnedDocuments::List> next = {},
+                  std::optional<PinnedDocuments::Entry> add = {});
+    void poll_pins();
     void run_saved(std::function<Save(SavedDocumentSearches &)> work, std::function<void(Save)> finish = {},
                    bool defer_on_failure = true);
     void poll_saved();
