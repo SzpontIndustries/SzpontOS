@@ -5,12 +5,14 @@
 #include "settings_display_transfer.hpp"
 #include "settings_directories_transfer.hpp"
 #include "settings_wallpaper_transfer.hpp"
+#include "settings_startup_transfer.hpp"
 
 namespace SettingsTransfer {
 using SettingsPresets::Draft;
 inline constexpr auto header = SzpontDesktop::XdgRegistry::settings_header;
 inline constexpr const char *invalid = "Invalid or unsupported settings backup.";
-inline constexpr size_t limit = header.size() + SettingsPresets::limit + Screen::limit + Directories::limit + Mime::limit + Wallpaper::limit;
+inline constexpr size_t limit = header.size() + SettingsPresets::limit + Screen::limit + Directories::limit +
+                                Startup::limit + Mime::limit + Wallpaper::limit;
 
 inline bool artwork(const std::string &path) {
     return path == "auto" || path == "/usr/share/artwork/szpont-dark.png" ||
@@ -21,7 +23,8 @@ inline bool artwork(const std::string &path) {
 // two slots instead of transferring an executable or a personal image path.
 inline std::string encode(Draft draft, const Mime::Registry::Choices &choices = {},
                           const std::optional<Screen::Mode> &screen = {},
-                          const std::optional<Directories::Locations> &dirs = {}, std::string_view image = {}) {
+                          const std::optional<Directories::Locations> &dirs = {}, std::string_view image = {},
+                          const Startup::Choices &startup = {}) {
     if (image.size() > Wallpaper::max_bytes) return {};
     draft.term.shell = "/bin/sh";
     // The checksummed /+ marker makes truncation at the section boundary
@@ -30,21 +33,23 @@ inline std::string encode(Draft draft, const Mime::Registry::Choices &choices = 
     else if (!artwork(draft.look.wallpaper)) draft.look.wallpaper = "/-";
     auto section = Mime::encode(choices);
     if (!choices.empty() && section.empty()) return {};
+    auto apps = Startup::encode(startup);
+    if (!startup.empty() && apps.empty()) return {};
     auto display = screen ? screen->encode() : std::string{};
     if (screen && display.empty()) return {};
     auto locations = dirs ? Directories::encode(*dirs) : std::string{};
     if (dirs && locations.empty()) return {};
     auto bytes = std::string(header) + draft.encode();
-    bytes.reserve(bytes.size() + image.size() + 64 + display.size() + locations.size() + section.size());
+    bytes.reserve(bytes.size() + image.size() + 64 + display.size() + locations.size() + apps.size() + section.size());
     if (!image.empty() && !Wallpaper::append(bytes, image)) return {};
-    bytes += display + locations + section;
+    bytes += display + locations + apps + section;
     return bytes;
 }
 
 inline bool unpack(const std::string &bytes, std::string &payload, Mime::Registry::Choices &choices,
                    std::optional<Screen::Mode> *screen = nullptr,
                    std::optional<Directories::Locations> *dirs = nullptr,
-                   std::string_view *image = nullptr) {
+                   std::string_view *image = nullptr, Startup::Choices *startup = nullptr) {
     if (bytes.size() > limit || bytes.compare(0, header.size(), header)) return false;
     size_t pos = header.size();
     for (int i = 0; i < 30; ++i) {
@@ -63,7 +68,10 @@ inline bool unpack(const std::string &bytes, std::string &payload, Mime::Registr
     std::optional<Directories::Locations> locations;
     std::string_view data;
     if (lines[13] == "/+" && !Wallpaper::consume(tail, data)) return false;
-    if (!Screen::consume(tail, mode) || !Directories::consume(tail, locations) || !Mime::decode(tail, choices)) return false;
+    Startup::Choices apps;
+    if (!Screen::consume(tail, mode) || !Directories::consume(tail, locations) ||
+        !Startup::consume(tail, apps) || !Mime::decode(tail, choices)) return false;
+    if (startup) *startup = std::move(apps);
     if (image) *image = data;
     if (dirs) *dirs = std::move(locations);
     if (screen) *screen = std::move(mode);
@@ -73,11 +81,11 @@ inline bool unpack(const std::string &bytes, std::string &payload, Mime::Registr
 inline const char *decode(const std::string &bytes, const Draft &local, Draft &out,
                           Mime::Registry::Choices *mime = nullptr, std::optional<Screen::Mode> *screen = nullptr,
                           std::optional<Directories::Locations> *dirs = nullptr,
-                          Wallpaper::Snapshot *image = nullptr) {
+                          Wallpaper::Snapshot *image = nullptr, Startup::Choices *startup = nullptr) {
     std::string payload;
     Mime::Registry::Choices choices;
     std::string_view data;
-    if (!unpack(bytes, payload, choices, screen, dirs, &data)) return invalid;
+    if (!unpack(bytes, payload, choices, screen, dirs, &data, startup)) return invalid;
     if (auto error = out.decode(payload)) return error == SettingsPresets::invalid ? invalid : error;
     out.term.shell = local.term.shell;
     if (image) image->reset();

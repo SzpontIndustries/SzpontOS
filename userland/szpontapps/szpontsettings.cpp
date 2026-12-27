@@ -2786,6 +2786,7 @@ private:
             if (active_tab_ != startup_tab_) return;
             if (result.discard) {
                 startup_drafts_.clear();
+                imported_startup_.clear();
                 set_status(tr("Startup apps reloaded."));
             }
             auto &entries = result.data.startup;
@@ -2878,6 +2879,7 @@ private:
     void draft_startup(bool enabled) {
         auto entry = selected_startup();
         if (!startup_valid_ || !entry || !entry->editable || saving_ || pending_mode_) { show_startup(); return; }
+        imported_startup_.erase(entry->app.id);
         if (enabled == entry->active()) startup_drafts_.erase(entry->app.id);
         else startup_drafts_[entry->app.id] = enabled;
         if (catalog_discard_) invalidate_catalog();
@@ -3143,6 +3145,13 @@ private:
     std::shared_ptr<Switch> include_screen_{std::make_shared<Switch>("", false)};
     std::shared_ptr<ListBox> screen_comparison_{std::make_shared<ListBox>()};
     SettingsTransfer::Mime::Preview mime_preview_;
+    using StartupImports = std::map<std::string, SettingsTransfer::Startup::Guard>;
+    StartupImports imported_startup_;
+    SettingsTransfer::Startup::Choices backup_startup_;
+    std::vector<SettingsTransfer::Startup::Row> startup_rows_;
+    std::shared_ptr<ListBox> startup_comparison_{std::make_shared<ListBox>()};
+    std::shared_ptr<Switch> export_startup_{std::make_shared<Switch>("", true)};
+    std::shared_ptr<Switch> include_startup_{std::make_shared<Switch>("", false)};
     std::shared_ptr<ListBox> mime_comparison_{std::make_shared<ListBox>()};
     std::shared_ptr<Switch> export_mime_{std::make_shared<Switch>("", true)};
     std::shared_ptr<Switch> include_mime_{std::make_shared<Switch>("", false)};
@@ -3164,8 +3173,9 @@ private:
                               XdgRegistry::Choices *mime = nullptr,
                               std::optional<SettingsTransfer::Screen::Mode> *screen = nullptr,
                               std::optional<FoldersTransfer::Locations> *dirs = nullptr,
-                              SettingsTransfer::Wallpaper::Snapshot *image = nullptr) const {
-        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image) : draft.decode(bytes))
+                              SettingsTransfer::Wallpaper::Snapshot *image = nullptr,
+                              SettingsTransfer::Startup::Choices *startup = nullptr) const {
+        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup) : draft.decode(bytes))
             return error;
         if (portable) {
             auto pins = draft.look;
@@ -3189,7 +3199,8 @@ public:
         std::optional<SettingsTransfer::Screen::Mode> screen;
         std::optional<FoldersTransfer::Locations> dirs;
         WallpaperSource source;
-        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded))
+        SettingsTransfer::Startup::Choices startup;
+        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup))
             return set_status(tr(error), true);
         if (!preview.read(choices)) return set_status(tr(profile_changed), true);
         auto profiles = backup_profiles_;
@@ -3237,6 +3248,9 @@ public:
             }
         }
         mime_preview_ = std::move(preview);
+        backup_startup_ = std::move(startup);
+        refresh_startup_preview(file);
+        startup_comparison_->set_selected(-1, false);
         mime_comparison_->set_selected(-1, false);
         preset_list_->set_selected(-1, false);
         preset_name_->set_text({});
@@ -3344,9 +3358,18 @@ private:
                     return BackupState::Failed;
                 }
             }
+            SettingsTransfer::Startup::Choices startup;
+            if (target && export_startup_->is_checked()) {
+                SettingsJournal lock;
+                if (!lock.begin(false, ProfileIO::profile_directory(), XdgRegistry::defaults_path()) ||
+                    !SettingsTransfer::Startup::capture(startup)) {
+                    validation_error = "Cannot read saved startup apps. Retry or exclude them from export.";
+                    return BackupState::Failed;
+                }
+            }
             std::string bytes;
             if (target) bytes = SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_},
-                                                         choices, screen, dirs, image);
+                                                         choices, screen, dirs, image, startup);
             std::string().swap(image);
             SettingsPresets::Draft check;
             validation_error = decode_preset(target ? bytes : journal.bytes, check, true);
@@ -3388,6 +3411,82 @@ private:
             look.pinned_apps != join_csv(SzpontDesktop::DesktopConfig::load().pinned_apps)) look.has_pinned_apps = true;
         next.look = std::move(look);
         return nullptr;
+    }
+
+    void refresh_startup_preview(const FileSnapshot &file) {
+        SettingsCatalog::Startup entries;
+        if (!backup_startup_.empty() && SettingsCatalog::read_startup(entries)) entries.clear();
+        startup_rows_ = SettingsTransfer::Startup::compare(backup_startup_, entries, file);
+    }
+
+    SettingsTransfer::Startup::Row *selected_startup_row() {
+        int i = startup_comparison_->selected();
+        return i >= 0 && size_t(i) < startup_rows_.size() ? &startup_rows_[i] : nullptr;
+    }
+
+    void sync_startup_switch() {
+        auto row = selected_startup_row();
+        include_startup_->set_enabled(row && row->selectable() && !startup_drafts_.count(row->id));
+        include_startup_->set_checked(row && row->selected, false);
+    }
+
+    void preview_startup(std::vector<ListEntry> &changes) {
+        using SettingsTransfer::Startup::Intent;
+        auto state = [](bool on) { return tr(on ? "On" : "Off"); };
+        std::vector<ListEntry> rows;
+        int index = startup_comparison_->selected();
+        for (auto &row : startup_rows_) {
+            auto pending = startup_drafts_.find(row.id);
+            auto title = row.id;
+            auto from = row.base ? state(row.base->active()) : tr("(missing)");
+            auto to = row.intent == Intent::Default ? tr("Default") : state(row.intent == Intent::Enable);
+            if (row.intent == Intent::Default && row.base) to += " (" + state(row.enabled()) + ")";
+            if (pending != startup_drafts_.end()) {
+                bool agrees = !row.conflict && row.base && pending->second == row.enabled();
+                title = tr(agrees ? "Pending: " : "Conflict: ") + title;
+                if (!agrees) from = tr("Pending: ") + state(pending->second);
+                row.selected = false;
+            } else if (row.conflict) title = tr("Conflict: ") + title;
+            else if (!row.base || !row.base->editable) title = tr("Unavailable") + " • " + title;
+            if (!row.selectable()) row.selected = false;
+            auto detail = from + " → " + to;
+            if (row.selected) {
+                changes.push_back({tr("Startup ") + row.id, detail, {}});
+                title = "✓ " + title;
+            }
+            rows.push_back({title, detail, {}});
+        }
+        if (rows.empty()) rows.push_back({tr("No startup apps to import."), {}, {}});
+        startup_comparison_->set_entries(std::move(rows));
+        startup_comparison_->set_selected(index < 0 ? 0 : index, false);
+        sync_startup_switch();
+    }
+
+    bool validate_startup_preview() {
+        SettingsCatalog::Startup entries;
+        size_t count = startup_drafts_.size();
+        bool loaded = false;
+        for (auto &row : startup_rows_) {
+            if (!row.selected) continue;
+            if (++count > SETTINGS_STARTUP_MAX) {
+                set_status(tr("Select at most 64 startup changes per Apply."), true);
+                return false;
+            }
+            if (!loaded && SettingsCatalog::read_startup(entries)) {
+                set_status(tr(profile_changed), true);
+                return false;
+            }
+            loaded = true;
+            auto current = find_startup(entries, row.id);
+            if (!row.selectable() || startup_drafts_.count(row.id) || !current ||
+                !same_startup(*row.base, *current) || !row.guard.entries_match(false)) {
+                row.conflict = true;
+                preview_preset();
+                set_status(tr("Startup ") + row.id + tr(" changed elsewhere."), true);
+                return false;
+            }
+        }
+        return true;
     }
 
     SettingsTransfer::Mime::Comparison *selected_comparison() {
@@ -3507,6 +3606,7 @@ private:
                                         sections_[SettingsPresets::Look]->is_checked());
         std::vector<ListEntry> rows;
         preview_associations(rows);
+        preview_startup(rows);
         preview_screen(rows);
         preview_folders(rows);
         SettingsPresets::Draft next;
@@ -3546,6 +3646,8 @@ private:
         backup_screen_.reset();
         backup_dirs_.reset();
         mime_preview_ = {};
+        backup_startup_.clear();
+        startup_rows_.clear();
         cancel_import_->set_enabled(false);
         std::string name = selected_preset();
         preset_name_->set_text(name);
@@ -3625,6 +3727,7 @@ private:
             }
             for (const auto &profile : backup_profiles_)
                 if (!profile.matches(profile.base)) return set_status(tr(profile_changed), true);
+            if (!validate_startup_preview()) return;
             if (backup_dirs_) for (int i = 0; i < DirCount; ++i) {
                 auto &row = folder_rows_[i];
                 if (!row.selected) continue;
@@ -3698,6 +3801,17 @@ private:
             imported_apps_[row.mime] = {row.target, preset_file_.path, preset_file_.base, mime_preview_.profile};
             row.selected = false;
         }
+        for (auto &row : startup_rows_) {
+            if (!row.selected) continue;
+            auto it = std::find_if(startup_entries_.begin(), startup_entries_.end(),
+                                   [&](const auto &entry) { return entry.app.id == row.id; });
+            if (it == startup_entries_.end()) startup_entries_.push_back(*row.base);
+            else *it = *row.base;
+            startup_drafts_[row.id] = row.enabled();
+            imported_startup_[row.id] = row.guard;
+            row.selected = false;
+        }
+        if (!startup_rows_.empty()) show_startup_list();
         if (sections_[Language]->is_checked()) strcpy(pending_region_.lang, next.session.lang);
         if (sections_[SettingsPresets::Layout]->is_checked()) strcpy(pending_region_.layout, next.session.layout);
         if (sections_[Zone]->is_checked()) strcpy(pending_region_.zone, next.session.zone);
@@ -3744,6 +3858,7 @@ private:
         auto page = std::make_shared<TabPage>("SessionPresets");
         auto backup = std::make_shared<SectionCard>("Settings backup", "Export saved settings without custom wallpaper paths or shell commands.");
         backup->add_row("Export document associations", "Desktop IDs and inheritance only", export_mime_);
+        backup->add_row("Export startup apps", "Application IDs and login preferences only", export_startup_);
         backup->add_row("Export display mode", "First active screen with a confirmed mode", export_screen_);
         backup->add_row("Export user folders", "Only locations relative to HOME", export_dirs_);
         backup->add_row("Export custom wallpaper", "Include the original PNG or JPEG (up to 32 MiB)", export_wallpaper_);
@@ -3806,6 +3921,15 @@ private:
         compare->add_full_widget(screen_comparison_, 148);
         include_screen_->on_toggled.connect([this](bool) { preview_preset(); });
         compare->add_row("Include display mode", "Apply starts a 15-second preview", include_screen_);
+        startup_comparison_->on_selected.connect([this](int) { sync_startup_switch(); });
+        include_startup_->on_toggled.connect([this](bool checked) {
+            auto row = selected_startup_row();
+            if (!row || !row->selectable() || startup_drafts_.count(row->id)) return;
+            row->selected = checked;
+            preview_preset();
+        });
+        compare->add_full_widget(startup_comparison_, 180);
+        compare->add_row("Include startup app", "Default uses this account's login default", include_startup_);
         mime_comparison_->on_selected.connect([this](int) { sync_mime_switch(); });
         include_mime_->on_toggled.connect([this](bool checked) {
             auto row = selected_comparison();
@@ -4271,6 +4395,7 @@ private:
         }
         if (mask & Startup) {
             startup_drafts_.clear();
+            imported_startup_.clear();
             startup_choices_.clear();
             show_startup_list();
         }
@@ -4306,6 +4431,9 @@ private:
             dirs_page_->update();
             for (const auto &mime : XdgRegistry::document_types())
                 if (imported_apps_.count(mime)) discard_app(mime);
+            for (const auto &item : imported_startup_) startup_drafts_.erase(item.first);
+            imported_startup_.clear();
+            show_startup_list();
             pending_region_ = saved_region_;
             sync_region();
             sync_display_input();
@@ -4480,6 +4608,7 @@ private:
             std::vector<ImportField> imports;
             AssociationIssues repairs;
             std::vector<FolderImport> folders;
+            StartupImports startup_imports;
         };
         const Draft draft;
         explicit Transaction(Draft d) : draft(std::move(d)) {}
@@ -4524,6 +4653,10 @@ private:
                 if (cancelled) return false;
                 auto current = find_startup(entries, id);
                 auto base = find_startup(draft.startup, id);
+                // An imported choice was reviewed against a specific local
+                // entry. Never accept a concurrent change as already applied.
+                if (pass != StartupPass::Verify && draft.startup_imports.count(id) &&
+                    (!current || !base || !same_startup(*base, *current))) return conflict_startup(id);
                 auto reviewed = draft.startup_choices.find(id);
                 if (reviewed != draft.startup_choices.end()) {
                     const auto &choice = reviewed->second;
@@ -5042,6 +5175,13 @@ private:
 
         bool check_imports(bool published) {
             if (!check_folders()) return false;
+            for (const auto &[id, guard] : draft.startup_imports) {
+                if (!guard.source.matches(guard.source.base)) {
+                    save_error_ = tr(backup_changed);
+                    return false;
+                }
+                if (!guard.entries_match(published)) return conflict_startup(id);
+            }
             for (const auto &field : draft.imports) {
                 if (!settings_matches(field.source.c_str(), &field.version)) {
                     save_error_ = tr(backup_changed);
@@ -5490,7 +5630,13 @@ private:
                                   tr("Review"), [this] { update(); });
         } else if (session_conflicts_) resolve_session(close_after);
         else if (config_conflict_) resolve_config(close_after);
-        else if (tx.startup_conflict) resolve_startup(*tx.startup_conflict, close_after);
+        else if (tx.startup_conflict) {
+            if (imported_startup_.count(tx.startup_conflict->id)) {
+                for (auto &row : startup_rows_) if (row.id == tx.startup_conflict->id) row.conflict = true;
+                if (portable_) preview_preset();
+                set_status(save_error_ + " " + tr("Revert the startup draft and import again."), true);
+            } else resolve_startup(*tx.startup_conflict, close_after);
+        }
         else if (terminal_merge_.conflicted()) resolve_terminal(close_after);
         else if (!appearance_merge_.conflict.field.empty()) resolve_appearance(close_after);
         else if (!tx.app_conflict_.empty()) {
@@ -5609,9 +5755,12 @@ private:
         }
         if (!tx.draft.startup_drafts.empty()) {
             startup_drafts_.clear();
+            imported_startup_.clear();
             startup_choices_.clear();
             startup_valid_ = false;
             show_startup_list();
+            if (!tx.draft.session) X11Backend::instance().notify_session_settings();
+            if (portable_) refresh_startup_preview(preset_file_);
         }
         saving_ = false;
         refresh_review();
@@ -5688,7 +5837,7 @@ private:
             (applying_ & Look) && dirty_, applying_, saved_region_, session, pending_region_,
             terminal_.draft(), saved_terminal_, appearance_draft(), saved_app_,
             {}, {}, {}, desktop_path_, emulator_base_, {}, {}, {}, {},
-            (applying_ & Folders) && dirs_dirty() ? dirs_path_ : std::string{}, selector_base_, {}, {}, {}};
+            (applying_ & Folders) && dirs_dirty() ? dirs_path_ : std::string{}, selector_base_, {}, {}, {}, {}};
         if (!draft.dirs_path.empty()) for (const auto &[i, item] : imported_dirs_) {
             if (dir_value(dir_boxes_[i]->text()) != item.target.value) continue;
             draft.folders.push_back(item);
@@ -5715,6 +5864,7 @@ private:
             draft.startup = startup_entries_;
             draft.startup_drafts = startup_drafts_;
             draft.startup_choices = startup_choices_;
+            draft.startup_imports = imported_startup_;
         }
         if (draft.appearance && wallpaper_edited_) {
             draft.wallpaper = wall_preview_->source();

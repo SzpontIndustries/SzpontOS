@@ -26,7 +26,9 @@ inline std::string environment() {
 // autostart_entries() is best effort. Verify both the effective path and
 // the masked system path before accepting a potentially shorter snapshot.
 inline int read_startup(Startup &entries) {
-    entries = XdgRegistry::autostart_entries();
+    int scan_error = 0;
+    entries = XdgRegistry::autostart_entries(scan_error);
+    if (scan_error) return scan_error;
     using Paths = std::pair<std::string, std::string>;
     std::map<std::string, Paths> expected;
     auto inspect = [&](const std::string &root, bool user) -> int {
