@@ -441,6 +441,13 @@ bool WindowManager::attached_to_frame(const ClientWindow &window) const {
     return attached;
 }
 
+bool WindowManager::can_reveal(const ClientWindow &window) const {
+    // Only an iconic client is expected to be unmapped inside its frame.
+    XWindowAttributes attrs{};
+    return attached_to_frame(window) && XGetWindowAttributes(display_, window.client, &attrs) &&
+           (window.minimized || attrs.map_state != IsUnmapped);
+}
+
 void WindowManager::sync_visibility(const ClientWindow &window) {
     // Keep the client mapped inside its frame unless it is genuinely iconic.
     if (window.workspace == workspace_ && !desktop_.showing && !window.minimized)
@@ -531,20 +538,31 @@ ClientWindow *WindowManager::family_root(ClientWindow *window) const {
     return window;
 }
 
-ClientWindow *WindowManager::active_target(ClientWindow *window) const {
+ClientWindow *WindowManager::active_target(ClientWindow *window, const std::vector<ClientWindow *> *live) const {
     if (!window) return nullptr;
+    const auto &stack = live ? *live : stacking_;
     // Prefer the topmost modal branch, even when siblings have been restacked.
     for (;;) {
-        auto child = std::find_if(stacking_.rbegin(), stacking_.rend(), [&](auto *entry) {
+        auto child = std::find_if(stack.rbegin(), stack.rend(), [&](auto *entry) {
             if (!entry->modal || (entry->minimized && !window->minimized)) return false;
             for (auto *p = entry->owner; p; p = p->owner)
                 if (p == window) return true;
             return false;
         });
-        if (child == stacking_.rend()) break;
+        if (child == stack.rend()) break;
         window = *child;
     }
     return window;
+}
+
+ClientWindow *WindowManager::focus_target(ClientWindow *window, const std::vector<ClientWindow *> *live) const {
+    auto *root = family_root(window);
+    auto *modal = active_target(root, live);
+    // An activation of a sibling must not bypass the current modal branch.
+    // A control window belonging to that branch can still receive focus.
+    for (auto *entry = window; entry; entry = entry->owner)
+        if (entry == modal) return window;
+    return modal;
 }
 
 ClientWindow *WindowManager::manage(Window id) {
@@ -1072,7 +1090,7 @@ bool WindowManager::request_activation(ClientWindow &window, long source, uint32
     const bool pager = source == 2;
     if (!pager && window.workspace != workspace_) return false;
     uint32_t hint = 0;
-    auto *target = active_target(&window);
+    auto *target = focus_target(&window);
     if (!pager && user_time(window.client, hint)) {
         if (!hint) return false;
         if (!time) time = hint;
@@ -1091,10 +1109,13 @@ bool WindowManager::request_activation(ClientWindow &window, long source, uint32
              !later(active_time, now) && later(active_time, time))) return false;
     }
     if (window.workspace != workspace_) {
+        if (desktop_.showing && !can_reveal(*target)) return false;
         switch_workspace(window.workspace);
-        return focus_client(target, server_time());
+        time = server_time();
     }
-    return focus_client(target, time ? time : now);
+    if (focus_client(target, time ? time : now)) return true;
+    // Like a taskbar click, a pager may reveal a no-input utility.
+    return pager && show_utility(*target);
 }
 
 void WindowManager::map_client(ClientWindow &window) {
@@ -1254,14 +1275,20 @@ void WindowManager::activate_window(ClientWindow *window, Time time) {
         switch_workspace(window->workspace);
         time = CurrentTime;
     }
-    window = active_target(window);
+    window = focus_target(window);
     if (!window || focus_client(window, time ? time : server_time())) return;
+    show_utility(*window);
+}
+
+bool WindowManager::show_utility(ClientWindow &window) {
     // A no-input utility can still be shown and raised by the user.
+    if (!can_reveal(window)) return false;
     set_showing_desktop(false);
-    if (window->minimized) set_minimized(family_root(window), false);
-    raise_family(window);
-    set_attention(*window, false);
+    if (window.minimized) set_minimized(family_root(&window), false);
+    raise_family(&window);
+    set_attention(window, false);
     refresh_properties();
+    return true;
 }
 
 WindowManager::FocusPolicy WindowManager::focus_policy(Window client) const {
@@ -1277,12 +1304,29 @@ WindowManager::FocusPolicy WindowManager::focus_policy(Window client) const {
     return {direct, protocol};
 }
 
-bool WindowManager::focus_client(ClientWindow *window, uint32_t time, bool raise) {
+bool WindowManager::within_client(Window child, Window client) const {
+    while (child && child != PointerRoot && child != root_) {
+        if (child == client) return true;
+        Window root, parent, *children = nullptr;
+        unsigned count = 0;
+        if (!XQueryTree(display_, child, &root, &parent, &children, &count)) return false;
+        if (children) XFree(children);
+        child = parent;
+    }
+    return false;
+}
+
+bool WindowManager::focus_client(ClientWindow *window, uint32_t time, bool raise, Window child) {
     if (!window || !time || window->workspace != workspace_) return false;
-    if (desktop_.showing && !attached_to_frame(*window)) return false;
+    if (desktop_.showing && !can_reveal(*window)) return false;
     const auto [direct, protocol] = focus_policy(window->client);
     if (!direct && !protocol) return false;
-    set_showing_desktop(false, false);
+    if (desktop_.showing) {
+        set_showing_desktop(false, false);
+        // The initiating key or pager timestamp can predate release_focus().
+        // X rejects a focus change older than the last SetInputFocus.
+        time = server_time();
+    }
     last_action_ = time;
     if (drag_.window && drag_.window != window) finish_drag(true);
     if (window->minimized) set_minimized(family_root(window), false);
@@ -1300,7 +1344,14 @@ bool WindowManager::focus_client(ClientWindow *window, uint32_t time, bool raise
     history.insert(history.begin(), window);
     if (raise) raise_family(window);
 
-    if (direct) XSetInputFocus(display_, window->client, RevertToPointerRoot, time);
+    if (direct) {
+        Window input = window->client;
+        XWindowAttributes attrs{};
+        if (child && child != input && within_client(child, input) &&
+            XGetWindowAttributes(display_, child, &attrs) && attrs.map_state == IsViewable)
+            input = child;
+        XSetInputFocus(display_, input, RevertToPointerRoot, time);
+    }
     if (protocol) {
         XEvent event{};
         event.xclient = {ClientMessage, 0, True, display_, window->client, atom("WM_PROTOCOLS"), 32, {}};
@@ -1342,6 +1393,12 @@ void WindowManager::set_showing_desktop(bool show, bool restore_focus) {
             desktop_.clients.push_back({entry, entry->owner ? entry->owner->frame : None});
             if (entry == focused_) desktop_.focus = entry;
         }
+        if (desktop_.focus) {
+            Window input = None;
+            int revert = 0;
+            XGetInputFocus(display_, &input, &revert);
+            if (within_client(input, desktop_.focus->client)) desktop_.input_focus = input;
+        }
         release_focus();
         for (auto it = stacking_.rbegin(); it != stacking_.rend(); ++it)
             if ((*it)->workspace == workspace_) sync_visibility(**it);
@@ -1358,9 +1415,7 @@ void WindowManager::set_showing_desktop(bool show, bool restore_focus) {
     // empty frame while its child's withdrawal is still in the event queue.
     std::vector<ClientWindow *> live;
     for (auto *entry : stacking_) {
-        if (entry->workspace != workspace_ || entry->minimized || !attached_to_frame(*entry)) continue;
-        XWindowAttributes attrs{};
-        if (XGetWindowAttributes(display_, entry->client, &attrs) && attrs.map_state != IsUnmapped)
+        if (entry->workspace == workspace_ && !entry->minimized && can_reveal(*entry))
             live.push_back(entry);
     }
     // Mapping preserves server order. Repair only inversions, without raising
@@ -1391,17 +1446,20 @@ void WindowManager::set_showing_desktop(bool show, bool restore_focus) {
     const auto time = server_time();
     auto restore = [&](ClientWindow *entry) {
         if (std::find(live.begin(), live.end(), entry) == live.end()) return false;
-        auto *root = family_root(entry);
-        auto *modal = active_target(root);
-        auto *target = modal == root ? entry : modal;
-        if (std::find(live.begin(), live.end(), target) == live.end()) return false;
+        // A modal may already be withdrawn on the server with its notification
+        // still queued. Only a surviving modal can block its owner.
+        auto *target = focus_target(entry, &live);
         XWindowAttributes attrs{};
         if (!XGetWindowAttributes(display_, target->client, &attrs) || attrs.map_state != IsViewable) return false;
         uint32_t hint = 0;
         if (target != saved.focus && user_time(target->client, hint) && !hint) return false;
-        return focus_client(target, time, false);
+        return focus_client(target, time, false, target == saved.focus ? saved.input_focus : None);
     };
     if (saved.focus && restore(saved.focus)) return;
+    // If the focused family closed or was iconified, follow Alt+Tab history
+    // without raising the replacement above the restored stack.
+    for (auto *entry : recent_[workspace_])
+        if (entry != saved.focus && restore(entry)) return;
     for (auto it = live.rbegin(); it != live.rend(); ++it)
         if (*it != saved.focus && restore(*it)) return;
     refresh_properties();
@@ -1412,9 +1470,7 @@ void WindowManager::focus_previous() {
     auto time = server_time();
     auto restore = [&](ClientWindow *window, bool remembered) {
         if (window->workspace != workspace_ || window->minimized) return false;
-        auto *root = family_root(window);
-        auto *modal = active_target(root);
-        auto *target = modal == root ? window : modal;
+        auto *target = focus_target(window);
         uint32_t hint = 0;
         if (!remembered && user_time(target->client, hint) && !hint) return false;
         // A queued withdrawal can race a workspace switch.
@@ -1458,7 +1514,7 @@ void WindowManager::sync_family(ClientWindow &window) {
         minimize_window(focused_);
         return;
     }
-    auto *target = active_target(focused_);
+    auto *target = focus_target(focused_);
     if (target != focused_ && request_activation(*target, 1, 0, None)) return;
     refresh_properties();
 }
@@ -1638,7 +1694,10 @@ void WindowManager::remove(ClientWindow &window, bool destroyed) {
     saved.erase(std::remove_if(saved.begin(), saved.end(), [&](const auto &member) {
         return member.window == &window;
     }), saved.end());
-    if (desktop_.focus == &window) desktop_.focus = owner;
+    if (desktop_.focus == &window) {
+        desktop_.focus = owner;
+        desktop_.input_focus = None;
+    }
     for (auto &entry : clients_)
         if (entry->transient_for_id == window.client) entry->transient_for_id = None;
     const bool active = focused_ == &window;
@@ -1921,14 +1980,7 @@ bool WindowManager::handle_event(const XEvent &event) {
                 XGetInputFocus(display_, &actual, &revert);
                 // A globally active client may focus a child. Ignore queued
                 // notifications if focus has already moved elsewhere.
-                while (actual && actual != PointerRoot && actual != root_ && actual != window->client) {
-                    Window root, parent, *children = nullptr;
-                    unsigned count = 0;
-                    if (!XQueryTree(display_, actual, &root, &parent, &children, &count)) break;
-                    if (children) XFree(children);
-                    actual = parent;
-                }
-                if (actual == window->client) {
+                if (within_client(actual, window->client)) {
                     auto time = server_time();
                     if (!focused_ || !focus_client(focused_, time))
                         XSetInputFocus(display_, root_, RevertToPointerRoot, time);
@@ -2125,7 +2177,7 @@ bool WindowManager::handle_event(const XEvent &event) {
                 XAllowEvents(display_, AsyncPointer, event.xbutton.time);
                 return true;
             }
-            auto *target = active_target(window);
+            auto *target = focus_target(window);
             if (target != window) {
                 XAllowEvents(display_, AsyncPointer, event.xbutton.time);
                 activate_window(target, event.xbutton.time);

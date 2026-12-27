@@ -105,14 +105,18 @@ private:
     void move_family(ClientWindow &window, unsigned index);
     void sync_visibility(const ClientWindow &window);
     bool attached_to_frame(const ClientWindow &window) const;
+    bool can_reveal(const ClientWindow &window) const;
     void release_focus();
     bool user_time(Window client, uint32_t &time) const;
     bool request_activation(ClientWindow &window, long source, uint32_t time, Window requester);
+    bool show_utility(ClientWindow &window);
     void map_client(ClientWindow &window);
     ClientWindow *family_target(ClientWindow *root) const;
     struct FocusPolicy { bool direct, take_focus; };
     FocusPolicy focus_policy(Window client) const;
-    bool focus_client(ClientWindow *window, uint32_t time, bool raise = true);
+    bool within_client(Window child, Window client) const;
+    bool focus_client(ClientWindow *window, uint32_t time, bool raise = true, Window child = None);
+    ClientWindow *focus_target(ClientWindow *window, const std::vector<ClientWindow *> *live = nullptr) const;
     void set_showing_desktop(bool show, bool restore_focus = true);
     void publish_showing_desktop();
     void cycle_switcher(bool reverse, Time time);
@@ -135,7 +139,7 @@ private:
     void align_family(ClientWindow &window);
     std::vector<ClientWindow *> family_order(ClientWindow *window) const;
     void refresh_relationships();
-    ClientWindow *active_target(ClientWindow *window) const;
+    ClientWindow *active_target(ClientWindow *window, const std::vector<ClientWindow *> *live = nullptr) const;
     void raise_family(ClientWindow *window);
     void set_minimized(ClientWindow *root, bool minimized);
     void map_frame(ClientWindow &window, bool client_mapped);
@@ -184,6 +188,7 @@ private:
         struct Member { ClientWindow *window; Window owner_frame; };
         bool showing{};
         ClientWindow *focus{};
+        Window input_focus{None}; // A toolkit may focus a child of the managed client.
         std::vector<Member> clients; // Visible family members in bottom-to-top order.
     } desktop_;
     struct Switcher {
