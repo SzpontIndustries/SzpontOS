@@ -10,8 +10,15 @@
 #include <wchar.h>
 #include <wctype.h>
 
+/* Count scalars directly; the shared header also defines a UTF-8 encoder. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "head_encoding.h"
+#pragma GCC diagnostic pop
+
 enum field { LINES, WORDS, CHARS, BYTES, WIDTH, FIELD_COUNT };
 static bool show[FIELD_COUNT];
+static Encoding encoding = RAW;
 
 struct counts {
     unsigned long value[FIELD_COUNT];
@@ -37,40 +44,72 @@ static bool separator(wchar_t c) {
     return iswspace(c) || c == 0x85 || c == 0xa0 || c == 0x2007 || c == 0x202f;
 }
 
-static bool wc_fd(int fd, struct counts *out, bool *malformed) {
-    char buf[8192];
+/* Consume only the malformed prefix, preserving the next complete character. */
+static size_t bad_prefix(const struct decoder *d) {
+    size_t remaining = d->end - d->pos;
+    if (d->encoding == UTF16LE || d->encoding == UTF16BE)
+        return remaining < 2 ? 1 : 2;
+    const unsigned char *p = d->data + d->pos;
+    if (d->encoding != UTF8 || p[0] < 0xc2 || p[0] > 0xf4) return 1;
+    size_t width = p[0] < 0xe0 ? 2 : p[0] < 0xf0 ? 3 : 4;
+    size_t i = 1;
+    while (i < remaining && i < width && (p[i] & 0xc0) == 0x80) i++;
+    return i;
+}
+
+static bool wc_fd(int fd, struct counts *out, const char *label) {
+    struct decoder d = {.encoding = encoding};
     mbstate_t state = {0};
     unsigned long column = 0;
-    bool in_word = false;
+    bool in_word = false, malformed = false;
     bool text = show[WORDS] || show[CHARS] || show[WIDTH];
 
     for (;;) {
-        ssize_t n = read(fd, buf, sizeof(buf));
+        ssize_t n = read(fd, d.data + d.end, sizeof(d.data) - d.end);
         if (n < 0) {
             if (errno == EINTR) continue;
             return false;
         }
         if (show[BYTES] && !add(&out->value[BYTES], n)) return false;
-        if (!text && !show[LINES] && n) continue;
+        if (encoding == RAW && !text && !show[LINES] && n) continue;
+        d.end += n;
 
-        /* At EOF flush an incomplete prefix as one replacement character. */
-        for (ssize_t i = 0; i < n || (!n && !mbsinit(&state));) {
+        while (d.pos < d.end || (!n && !mbsinit(&state))) {
             wchar_t c;
-            if (text && (!mbsinit(&state) || (unsigned char)buf[i] >= 0x80)) {
+            if (encoding != RAW) {
+                unsigned scalar;
+                int width = decode_scalar(&d, &scalar);
+                if (!width && n) break;
+                if (width <= 0) {
+                    if (!malformed) {
+                        fprintf(stderr, "wc: %s: %s at byte offset %zu replaced with U+FFFD\n",
+                                label, width ? "invalid input encoding" : "incomplete sequence", d.offset);
+                        malformed = true;
+                        status = 1;
+                    }
+                    width = (int)bad_prefix(&d);
+                    scalar = 0xfffd;
+                }
+                bool bom = !d.offset && scalar == 0xfeff;
+                d.pos += width;
+                if (!add(&d.offset, width)) return false;
+                if (bom) continue;
+                c = (wchar_t)scalar;
+            } else if (text && (!mbsinit(&state) || d.data[d.pos] >= 0x80)) {
                 bool pending = !mbsinit(&state);
-                size_t used = n ? mbrtowc(&c, buf + i, 1, &state) : (size_t)-1;
+                size_t used = n ? mbrtowc(&c, (const char *)d.data + d.pos, 1, &state) : (size_t)-1;
                 if (used == (size_t)-1) {
                     /* Replace the bad prefix, retrying the first byte after it. */
-                    *malformed = true;
+                    malformed = true;
                     state = (mbstate_t){0};
                     c = 0xfffd;
-                    if (!pending) i++;
+                    if (!pending) d.pos++;
                 } else {
-                    i++;
+                    d.pos++;
                     if (used == (size_t)-2) continue;
                 }
             } else {
-                c = (unsigned char)buf[i++];
+                c = d.data[d.pos++];
             }
 
             if (show[LINES] && c == '\n' && !add(&out->value[LINES], 1)) return false;
@@ -90,8 +129,17 @@ static bool wc_fd(int fd, struct counts *out, bool *malformed) {
                 }
             }
         }
-        if (!n) return true;
+        if (!n) break;
+        /* Keep up to three bytes of a split BOM, scalar or surrogate pair. */
+        d.end -= d.pos;
+        if (d.end) memmove(d.data, d.data + d.pos, d.end);
+        d.pos = 0;
     }
+    if (encoding == RAW && malformed) {
+        fprintf(stderr, "wc: %s: invalid UTF-8 replaced with U+FFFD\n", label);
+        status = 1;
+    }
+    return true;
 }
 
 static bool accumulate(struct counts *total, const struct counts *file) {
@@ -152,8 +200,7 @@ static bool count_file(const char *name) {
     }
 
     struct counts counts = {0};
-    bool malformed = false;
-    bool ok = wc_fd(fd, &counts, &malformed);
+    bool ok = wc_fd(fd, &counts, label);
     if (!ok) {
         fprintf(stderr, "wc: %s: %s\n", label, errno == EOVERFLOW ? "count overflow" : strerror(errno));
         status = 1;
@@ -163,10 +210,6 @@ static bool count_file(const char *name) {
         status = 1;
     }
     if (!ok) return true;
-    if (malformed) {
-        fprintf(stderr, "wc: %s: invalid UTF-8 replaced with U+FFFD\n", label);
-        status = 1;
-    }
     if (mode != TOTAL_ONLY && !print_counts(&counts, name)) return false;
     if (mode != TOTAL_NEVER && !total_overflow && !accumulate(&total, &counts)) {
         fprintf(stderr, "wc: total count overflow\n");
@@ -233,6 +276,14 @@ int main(int argc, char **argv) {
             first++;
             break;
         }
+        if (!strncmp(arg, "--encoding=", 11) || !strcmp(arg, "--encoding")) {
+            const char *name = arg[10] == '=' ? arg + 11 : argv[++first];
+            if (!name || !parse_encoding(name, &encoding)) {
+                fprintf(stderr, "wc: invalid --encoding: %s\n", name ? name : "missing argument");
+                return 1;
+            }
+            continue;
+        }
         if (!strncmp(arg, "--files0-from=", 14)) {
             if (list || !arg[14]) {
                 fprintf(stderr, "wc: specify one nonempty --files0-from=FILE\n");
@@ -261,8 +312,10 @@ int main(int argc, char **argv) {
             case 'c': show[BYTES] = true; break;
             case 'L': show[WIDTH] = true; break;
             default:
-                fprintf(stderr, "Usage: wc [-lwmcL] [--total=auto|always|only|never]\n"
-                                "          [--files0-from=FILE | [--] file ...]\n");
+                fprintf(stderr, "Usage: wc [-lwmcL] [--encoding=NAME] [--total=auto|always|only|never]\n"
+                                "          [--files0-from=FILE | [--] file ...]\n"
+                                "  NAME: auto (UTF BOM, otherwise UTF-8), UTF-8, UTF-16LE, UTF-16BE,\n"
+                                "        Windows-1250 or ISO-8859-2. Only -c includes the initial BOM.\n");
                 return 1;
             }
         }
