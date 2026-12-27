@@ -167,7 +167,8 @@ static void append(List *list, const char *parent, const char *name, const struc
 
 static int compare(const void *a, const void *b) {
     const Entry *left = a, *right = b;
-    return strcmp(left->name, right->name);
+    int order = strcoll(left->name, right->name);
+    return order ? order : strcmp(left->name, right->name);
 }
 
 static bool dot_entry(const char *name) {
@@ -372,6 +373,7 @@ static int output_status(void) {
 
 int main(int argc, char *argv[]) {
     setlocale(LC_CTYPE, "C.UTF-8");
+    setlocale(LC_COLLATE, "");
     tty = isatty(STDOUT_FILENO);
     error_tty = isatty(STDERR_FILENO);
     columns = tty;

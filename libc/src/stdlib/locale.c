@@ -6,6 +6,7 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 enum language { C_LOCALE, C_UTF8, EN_US, PL_PL, LANGUAGE_COUNT };
 static char names[LANGUAGE_COUNT][16] = {"C", "C.UTF-8", "en_US.UTF-8", "pl_PL.UTF-8"};
@@ -73,6 +74,146 @@ char *setlocale(int category, const char *locale) {
         memcpy(active, next, sizeof(active));
     }
     return category == LC_ALL ? describe_all() : names[active[category]];
+}
+
+typedef struct {
+    const unsigned char *bytes;
+    const wchar_t *wide;
+} CollationInput;
+
+/* LC_CTYPE can be C even when LC_COLLATE selects UTF-8. Consume only the
+ * offending byte on error and sort it beyond the Unicode scalar range. */
+static unsigned next_scalar(CollationInput *in) {
+    if (in->wide) return *in->wide++;
+    unsigned lead = *in->bytes++;
+    if (lead < 0x80) return lead;
+    unsigned invalid = 0x110000 + lead;
+    if (lead < 0xc2 || lead > 0xf4) return invalid;
+    unsigned count = lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : 3;
+    unsigned c = lead & (0x3f >> count);
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned b = in->bytes[i];
+        if ((b & 0xc0) != 0x80) return invalid;
+        c = (c << 6) | (b & 0x3f);
+    }
+    if ((count == 2 && c < 0x800) || (count == 3 && c < 0x10000) ||
+        (c >= 0xd800 && c <= 0xdfff) || c > 0x10ffff) return invalid;
+    in->bytes += count;
+    return c;
+}
+
+static const struct {
+    unsigned lower, upper, base, mark, rank;
+} polish[] = {
+    {L'ą', L'Ą', 'a', 0x0328, 1}, {L'ć', L'Ć', 'c', 0x0301, 1},
+    {L'ę', L'Ę', 'e', 0x0328, 1}, {L'ł', L'Ł', 'l', 0x0335, 1},
+    {L'ń', L'Ń', 'n', 0x0301, 1}, {L'ó', L'Ó', 'o', 0x0301, 1},
+    {L'ś', L'Ś', 's', 0x0301, 1}, {L'ź', L'Ź', 'z', 0x0301, 1},
+    {L'ż', L'Ż', 'z', 0x0307, 2}
+};
+
+typedef struct {
+    unsigned long primary;
+    int upper;
+} Weight;
+
+static Weight next_weight(CollationInput *in) {
+    unsigned c = next_scalar(in);
+    int upper = c >= 'A' && c <= 'Z';
+    if (upper) c += 'a' - 'A';
+    if (c >= 'a' && c <= 'z') {
+        CollationInput look = *in;
+        unsigned mark = next_scalar(&look);
+        if (mark == 0x0341) mark = 0x0301; /* canonical acute */
+        if (mark == 0x0337 || mark == 0x0338) mark = 0x0335; /* slashed L */
+        if (mark >= 0x0300 && mark <= 0x036f) {
+            for (size_t i = 0; i < sizeof(polish) / sizeof(*polish); ++i) {
+                if (c != polish[i].base || mark != polish[i].mark) continue;
+                *in = look;
+                return (Weight){4UL * c + polish[i].rank, upper};
+            }
+        }
+    } else if (c >= 0x80 && c <= 0x017f) {
+        for (size_t i = 0; i < sizeof(polish) / sizeof(*polish); ++i) {
+            if (c == polish[i].lower || c == polish[i].upper)
+                return (Weight){4UL * polish[i].base + polish[i].rank, c == polish[i].upper};
+        }
+    }
+    return (Weight){4UL * c, upper};
+}
+
+static int compare_polish(CollationInput a, CollationInput b) {
+    int secondary = 0;
+    for (;;) {
+        Weight x = next_weight(&a), y = next_weight(&b);
+        if (x.primary != y.primary) return x.primary < y.primary ? -1 : 1;
+        if (!x.primary) return secondary;
+        if (!secondary) secondary = x.upper - y.upper;
+    }
+}
+
+int strcoll(const char *a, const char *b) {
+    if (active[LC_COLLATE] != PL_PL) return strcmp(a, b);
+    return compare_polish((CollationInput){.bytes = (const unsigned char *)a},
+                          (CollationInput){.bytes = (const unsigned char *)b});
+}
+
+int wcscoll(const wchar_t *a, const wchar_t *b) {
+    if (active[LC_COLLATE] != PL_PL) return wcscmp(a, b);
+    return compare_polish((CollationInput){.wide = a}, (CollationInput){.wide = b});
+}
+
+typedef struct {
+    unsigned char *bytes;
+    wchar_t *wide;
+    size_t capacity, length;
+} CollationKey;
+
+static void emit(CollationKey *key, unsigned value) {
+    if (key->length < key->capacity) {
+        if (key->wide) key->wide[key->length] = value;
+        else if (key->bytes) key->bytes[key->length] = value;
+    }
+    ++key->length;
+}
+
+static size_t transform(CollationKey key, CollationInput src) {
+    if (active[LC_COLLATE] != PL_PL) {
+        if (src.wide) while (*src.wide) emit(&key, *src.wide++);
+        else while (*src.bytes) emit(&key, *src.bytes++);
+    } else {
+        /* Big-endian digits preserve numerical order. Reserve 0 for NUL
+         * and 1 for the level separator so a prefix precedes its extensions.
+         * Byte input needs 23 bits including invalid bytes; wide needs 34. */
+        unsigned bits = src.wide ? 17 : 6;
+        unsigned mask = (1u << bits) - 1;
+        CollationInput cursor = src;
+        for (;;) {
+            Weight w = next_weight(&cursor);
+            if (!w.primary) break;
+            for (unsigned shift = src.wide ? 34 : 24; shift; shift -= bits)
+                emit(&key, 2 + ((w.primary >> (shift - bits)) & mask));
+        }
+        if (key.length) {
+            emit(&key, 1);
+            for (;;) {
+                Weight w = next_weight(&src);
+                if (!w.primary) break;
+                emit(&key, 2 + w.upper);
+            }
+        }
+    }
+    emit(&key, 0);
+    return key.length - 1;
+}
+
+size_t strxfrm(char *dest, const char *src, size_t n) {
+    return transform((CollationKey){.bytes = (unsigned char *)dest, .capacity = n},
+                     (CollationInput){.bytes = (const unsigned char *)src});
+}
+
+size_t wcsxfrm(wchar_t *dest, const wchar_t *src, size_t n) {
+    return transform((CollationKey){.wide = dest, .capacity = n}, (CollationInput){.wide = src});
 }
 
 static char *separator(enum language lang) {

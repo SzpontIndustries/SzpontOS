@@ -309,10 +309,6 @@ int wcsncmp(const wchar_t *s1, const wchar_t *s2, size_t n) {
     return 0;
 }
 
-int wcscoll(const wchar_t *s1, const wchar_t *s2) {
-    return wcscmp(s1, s2);
-}
-
 wchar_t *wcschr(const wchar_t *s, wchar_t c) {
     while (*s) {
         if (*s == c)
@@ -803,12 +799,6 @@ wchar_t *wcstok(wchar_t *ws1, const wchar_t *ws2, wchar_t **ptr) {
         *ptr = NULL;
     }
     return ws1;
-}
-
-size_t wcsxfrm(wchar_t *ws1, const wchar_t *ws2, size_t n) {
-    size_t len = wcslen(ws2);
-    if (len < n) wcscpy(ws1, ws2);
-    return len;
 }
 
 size_t wcsftime(wchar_t *wcs, size_t maxsize, const wchar_t *format, const struct tm *timeptr) {

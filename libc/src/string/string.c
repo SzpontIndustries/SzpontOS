@@ -164,19 +164,6 @@ int strncmp(const char *s1, const char *s2, size_t n) {
     return 0;
 }
 
-int strcoll(const char *s1, const char *s2) {
-    return strcmp(s1, s2);
-}
-
-size_t strxfrm(char *dest, const char *src, size_t n) {
-    size_t len = strlen(src);
-    if (n > 0 && dest) {
-        strncpy(dest, src, n);
-        dest[n - 1] = '\0';
-    }
-    return len;
-}
-
 int strcasecmp(const char *s1, const char *s2) {
     while (*s1 && (tolower(*(unsigned char *)s1) == tolower(*(unsigned char *)s2))) {
         s1++;
