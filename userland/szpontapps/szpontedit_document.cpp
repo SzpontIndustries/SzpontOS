@@ -3,6 +3,7 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 #include "szpontedit_document.hpp"
+#include "szpontedit_save_batch.hpp"
 #include "LegacyText.hpp"
 #include "XdgApp.hpp"
 
@@ -1732,7 +1733,7 @@ bool recover_profile(const Directory &dir, const std::string &name, const file_v
     const std::string_view magic = name == "preferences" ? "SZEDPRF1" : name == "recent" ?
                                    (!bytes.compare(0, 8, legacy_recent_magic) ? legacy_recent_magic :
                                     !bytes.compare(0, 8, prior_recent_magic) ? prior_recent_magic : recent_magic) :
-                                   name == "versions" ? "SZEDVER1" : "SZEDTAB3";
+                                   name == "versions" ? "SZEDVER1" : name == "save-batch" ? "SZEDBAT1" : "SZEDTAB3";
     unsigned long sum;
     std::memcpy(&sum, bytes.data() + bytes.size() - sizeof(sum), sizeof(sum));
     if (bytes.compare(0, magic.size(), magic) ||
@@ -2659,7 +2660,7 @@ void Recovery::detach() {
 }
 
 bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *requested, bool require_identity,
-                          const SessionBase *session) {
+                          const SessionBase *session, const std::string &only, unsigned long inode) {
     if (fd_ >= 0 || !prepare(error)) return false;
     int scan = dup(directory_->fd);
     if (scan < 0) return recovery_error(error, "scan");
@@ -2671,6 +2672,7 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
     while (auto *entry = readdir(dir)) {
         std::string name(entry->d_name);
         if (name.size() != 14 || name.compare(0, 8, "session-")) continue;
+        if (!only.empty() && name != only) continue;
         auto base = directory_->path + "/" + name;
         if (!directory_->valid()) { recovery_error(error, "folder check", EAGAIN); break; }
         int lease = open(base.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
@@ -2680,7 +2682,7 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
         }
         file_version_t token{}, slots[2]{};
         if (!private_file(lease) || flock(lease, LOCK_EX | LOCK_NB) != 0 || fversion(lease, &token) ||
-            !attached(base, token)) {
+            (!only.empty() && token.inode != inode) || !attached(base, token)) {
             close(lease);
             continue;
         }
@@ -4195,6 +4197,196 @@ bool UnifiedPatch::apply(FileJob &job, bool preview) const {
     return true;
 }
 
+SaveBatch::~SaveBatch() {
+    if (lock >= 0) close(lock);
+}
+
+bool SaveBatch::acquire(bool loading, std::string &error) {
+    // Keep a nonblocking account lease through review and the last save.
+    // A second window must neither claim the drafts nor replace the plan.
+    std::string path;
+    if (!private_path(path)) return recovery_error(error, "batch folder");
+    directory = std::make_shared<Directory>(path);
+    auto &dir = *directory;
+    if (!dir.valid() || !dir.private_folder()) return recovery_error(error, "batch folder", EACCES);
+    lock = openat(dir.fd, "save-batch.lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
+    if (lock < 0 || !private_file(lock)) return recovery_error(error, "batch lock");
+    if (flock(lock, LOCK_EX | LOCK_NB)) {
+        if (!loading) error = "Another window owns the save queue.";
+        return false;
+    }
+    if (fversion(lock, &lease) || !attached(path + "/save-batch.lock", lease) ||
+        !recover_profile(dir, "save-batch", lease, pending)) return recovery_error(error, "batch journal");
+    pending = {};
+    int fd = openat(dir.fd, "save-batch", O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return errno == ENOENT || recovery_error(error, "batch open");
+    std::string bytes;
+    bool ok = read_checked(fd, expected, "SZEDBAT1", session_limit * (sizeof(Record) + 4096), bytes);
+    close(fd);
+    file_version_t observed{};
+    if (!ok || szpont_lversion((path + "/save-batch").c_str(), &observed) || !same_version(observed, expected))
+        return recovery_error(error, "batch manifest", EIO);
+    if (!loading) {
+        if (bytes.size() == 8) return true;
+        error = "An interrupted save is awaiting review. Reopen SzpontEdit first.";
+        return false;
+    }
+    std::string_view rest(bytes.data() + 8, bytes.size() - 8);
+    std::vector<Entry> parsed;
+    while (!rest.empty()) {
+        if (rest.size() < sizeof(Record) || parsed.size() == session_limit) return recovery_error(error, "batch size", EINVAL);
+        Entry e;
+        auto &r = e.record;
+        std::memcpy(&r, rest.data(), sizeof(r));
+        rest.remove_prefix(sizeof(r));
+        std::string_view name(r.session, sizeof(r.session));
+        if (r.length > rest.size() || r.length > 4096 || !r.inode || name.substr(0, 8) != "session-" ||
+            r.encoding > unsigned(Encoding::Iso88592) || r.ending > 255 ||
+            std::string_view("LWC").find(char(r.ending)) == name.npos || r.saved > 1 || r.skipped > 1 || r.copy > 1 ||
+            std::any_of(parsed.begin(), parsed.end(), [&](const Entry &old) { return old.record.inode == r.inode; }))
+            return recovery_error(error, "batch entry", EINVAL);
+        e.path = rest.substr(0, r.length);
+        if (!e.path.empty() && !valid_name(e.path)) return recovery_error(error, "batch path", EINVAL);
+        rest.remove_prefix(r.length);
+        parsed.push_back(std::move(e));
+    }
+    entries = std::move(parsed);
+    return true;
+}
+
+bool SaveBatch::write(std::string &error, bool clear) {
+    if (pending.folder.filesystem) {
+        if (!resume_profile(*directory, "save-batch", lease, pending)) return recovery_error(error, "batch sync");
+        expected = pending.published;
+        pending = {};
+    }
+    std::string bytes("SZEDBAT1");
+    if (!clear) for (auto &e : entries) {
+        e.record.length = e.path.size();
+        bytes.append(reinterpret_cast<const char *>(&e.record), sizeof(e.record));
+        bytes += e.path;
+    }
+    if (!publish_profile(*directory, "save-batch", bytes, expected, lease, pending))
+        return recovery_error(error, "batch update");
+    expected = pending.published;
+    pending = {};
+    return true;
+}
+
+void SaveBatch::prepare(std::string &error) {
+    if (!acquire(false, error)) return;
+    for (auto &e : entries) {
+        const auto &buffer = e.draft->buffer;
+        auto &r = e.record;
+        if (!e.store->checkpoint(*e.base, buffer, error)) {
+            error = (e.base->path.empty() ? "Untitled" : e.base->path) + ": " + error;
+            return;
+        }
+        auto name = e.store->session_name();
+        if (name.size() != sizeof(r.session)) {
+            recovery_error(error, "batch session", EINVAL);
+            return;
+        }
+        std::memcpy(r.session, name.data(), sizeof(r.session));
+        r.inode = e.store->session_inode();
+        r.target = SessionBase::capture(*e.base);
+        e.path = e.base->path;
+        r.text = fingerprint(buffer.text);
+        r.metadata = fingerprint(buffer.metadata());
+        r.encoding = unsigned(buffer.encoding);
+        r.ending = buffer.preferred;
+        e.draft.reset();
+        e.base.reset();
+        e.store.reset();
+    }
+    write(error);
+}
+
+void SaveBatch::inspect() {
+    size_t remaining = budget;
+    for (auto &e : entries) {
+        auto &r = e.record;
+        e.state = r.saved ? State::Saved : r.skipped ? State::Skipped : State::Unavailable;
+        if (r.skipped || (r.saved && r.copy)) continue;
+        auto store = std::make_shared<RecoveryStore>();
+        auto draft = std::make_unique<Recovery>();
+        std::string diagnostic;
+        Document disk;
+        disk.path = e.path;
+        bool readable = !r.saved && !e.path.empty() && load_file(e.path, disk.saved, disk.identity, disk.version, disk.parent,
+                                                      nullptr, &disk.parent_info) == FileResult::Ok;
+        const bool reboot = r.target.boot != boot_token();
+        if (!store->claim(*draft, diagnostic, readable ? &disk : nullptr, false, reboot ? &r.target : nullptr,
+                          std::string(r.session, sizeof(r.session)), r.inode)) continue;
+        auto &doc = draft->document;
+        auto &buffer = draft->buffer;
+        const auto intent = doc.unresolved;
+        const bool exact = r.text == fingerprint(buffer.text) && r.metadata == fingerprint(buffer.metadata()) &&
+                           r.encoding == unsigned(buffer.encoding) && r.ending == unsigned(buffer.preferred);
+        // Rename may have succeeded before the completion record was durable.
+        // Only confirm the directory barrier here; never re-run publication.
+        if (diagnostic.empty() && intent && intent->archived && draft->publication == StoreResult::SyncPending && exact &&
+            intent->submitted.text == buffer.text && intent->submitted.metadata() == buffer.metadata()) {
+            Directory parent(folder(intent->target.path));
+            if (parent.valid() && !fsync(parent.fd) &&
+                reconcile(parent, *intent, diagnostic) == StoreResult::SyncPending) {
+                e.state = State::Saved;
+                e.path = intent->target.path;
+                if (!r.saved) {
+                    r.saved = 1;
+                    std::string error;
+                    if (!write(error)) {
+                        e.store = std::move(store);
+                        continue;
+                    }
+                }
+                // A crash after the manifest update but before retirement
+                // must not also offer this same revision as a loose draft.
+                store->remove(diagnostic);
+                e.store = std::move(store);
+                continue;
+            }
+        }
+        if (r.saved) continue; // A newer draft belongs to ordinary recovery.
+        size_t cost = buffer.text.size() + buffer.endings.size() + doc.saved.size() + doc.baseline.text.size();
+        if (intent) cost += intent->contents.size() + intent->target.before.size() + intent->submitted.text.size();
+        if (cost > remaining) continue;
+        remaining -= cost;
+        const bool unchanged = e.path.empty() ? doc.path.empty() && draft->detached_path.empty() :
+            readable && doc.path == e.path && r.target.compare(disk) == DiskChange::Unchanged &&
+            doc.saved == disk.saved && !draft->disk;
+        if (intent) e.path = intent->target.path;
+        if (exact && unchanged && diagnostic.empty() && (!intent ||
+            (draft->publication == StoreResult::NotPublished && intent->submitted.text == buffer.text &&
+             intent->submitted.metadata() == buffer.metadata()))) {
+            e.state = State::Pending;
+            e.choice = r.copy ? Choice::Copy : Choice::Resume;
+        } else if (readable || e.path.empty()) e.state = State::Changed;
+        draft->disk.reset(); // Compare always obtains a fresh image through F7.
+        e.store = std::move(store);
+        e.draft = std::move(draft);
+    }
+}
+
+void SaveBatch::select(std::string &error) {
+    for (auto &entry : entries) {
+        if (entry.record.saved) continue;
+        entry.record.skipped = entry.choice == Choice::Skip || entry.choice == Choice::Review;
+        entry.record.copy = entry.choice == Choice::Copy;
+    }
+    write(error);
+}
+
+void SaveBatch::complete(FileJob &job) {
+    auto &entry = entries.at(job.batch_index);
+    if (job.op == Operation::SkipBatch) entry.record.skipped = 1;
+    else {
+        entry.record.saved = 1;
+        entry.path = job.rescue ? job.path : job.document.path;
+    }
+    write(job.batch_error);
+}
+
 void FileJob::run() {
     if (discard_profile) {
         if (session) return session->stop_tracking();
@@ -4219,6 +4411,22 @@ void FileJob::run() {
         }
     };
     switch (op) {
+    case Operation::LoadBatch:
+        if (batch->acquire(true, error)) batch->inspect();
+        break;
+    case Operation::PrepareBatch:
+        batch->prepare(error);
+        break;
+    case Operation::SelectBatch:
+        batch->select(error);
+        break;
+    case Operation::SkipBatch:
+        batch->complete(*this);
+        break;
+    case Operation::EndBatch:
+        batch->write(batch_error, true);
+        close(std::exchange(batch->lock, -1));
+        break;
     case Operation::RecoverProfile:
         if (!with_profile_lock(path, [&](const Directory &dir, const file_version_t &lease) {
                 return recover_profile(dir, path, lease, profile);
@@ -4592,6 +4800,7 @@ void FileJob::run() {
             }
         } else document = *base;
         result = document.save(*target, buffer, error, *store, rescue);
+        if (batch && result == StoreResult::Saved) batch->complete(*this);
         break;
     case Operation::Publish:
         if (base->preview) { error = "A preview cannot be a recovery snapshot."; break; }

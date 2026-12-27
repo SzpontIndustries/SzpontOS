@@ -234,7 +234,10 @@ public:
     bool remove(std::string &error);
     RecoveryState state() const { return state_; }
     bool claim(Recovery &recovery, std::string &error, const Document *requested = nullptr,
-               bool require_identity = false, const SessionBase *session = nullptr);
+               bool require_identity = false, const SessionBase *session = nullptr,
+               const std::string &only = {}, unsigned long inode = 0);
+    std::string session_name() const { return file_.substr(file_.rfind('/') + 1); }
+    unsigned long session_inode() const { return lease_.inode; }
 private:
     enum class Mutation { Publish, DropSlot, DropLease };
     struct Pending {
@@ -388,7 +391,9 @@ struct CollectionExport {
     std::shared_ptr<ExportProgress> progress;
 };
 
-enum class Operation { Page, EditRange, Export, Collection, SearchTabs, RecoverProfile, LoadPreferences, SavePreferences, ResetPreferences,
+struct SaveBatch;
+enum class Operation { PrepareBatch, LoadBatch, SelectBatch, SkipBatch, EndBatch,
+                       Page, EditRange, Export, Collection, SearchTabs, RecoverProfile, LoadPreferences, SavePreferences, ResetPreferences,
                        ListVersions, ListArchive, ReadVersion, RestoreVersion, ClearVersions,
                        CompareDocument, ApplyDocument, InsertDocument,
                        LoadSession, ResolveSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
@@ -418,6 +423,9 @@ struct FileJob {
     std::shared_ptr<std::atomic_bool> cancelled;
     std::shared_ptr<RangeExport> range;
     std::unique_ptr<CollectionExport> collection;
+    std::shared_ptr<SaveBatch> batch;
+    size_t batch_index{};
+    std::string batch_error;
     bool copy{false}, confirm{false}, automatic{false}, rescue{false};
     std::unique_ptr<Destination> target;
     std::optional<SzpontUI::FilePicker::SaveTarget> selection;
