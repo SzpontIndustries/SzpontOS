@@ -4,6 +4,7 @@
 #pragma once
 
 #include "szpontcalc_document.hpp"
+#include "szpontcalc_merge.hpp"
 #include <SzpontUI/Core/Utf8.hpp>
 #include <cstdlib>
 #include <cstring>
@@ -19,9 +20,17 @@ struct Record {
 struct Snapshot {
     Target target{};
     std::vector<Record> records;
+    std::optional<Expressions> base; // absent for untitled and legacy drafts
     size_t size = sizeof(header); // header plus LF
     std::string input;
     bool edited{}, pending_sync{};
+
+    Expressions expressions() const {
+        Expressions rows;
+        rows.reserve(records.size());
+        for (const auto &row : records) rows.push_back(row.expression);
+        return rows;
+    }
 
     bool append(std::string expression, std::string result, size_t corrected = 0) {
         auto length = expression.size() + result.size() + 4;
@@ -35,11 +44,11 @@ struct Snapshot {
     // paths or partially typed text. Never serialize optional or object padding.
     std::string encode() const {
         if (input.size() > max_bytes || target.path.size() > 4096) return {};
-        std::string bytes = "SZCALC01";
+        std::string bytes = "SZCALC02";
         auto put = [&](unsigned long n) { bytes.append(reinterpret_cast<const char *>(&n), sizeof(n)); };
         auto text = [&](const std::string &s) { put(s.size()); bytes += s; };
         auto version = [&](file_version_t v) { put(v.filesystem); put(v.inode); put(v.generation); put(v.changes); };
-        put(edited | (pending_sync << 1));
+        put(edited | (pending_sync << 1) | (base.has_value() << 2));
         text(target.path);
         version(target.parent);
         version(target.version.value_or(file_version_t{}));
@@ -50,11 +59,16 @@ struct Snapshot {
             text(row.result);
             put(row.corrected_line);
         }
+        if (base) {
+            put(base->size());
+            for (const auto &expression : *base) text(expression);
+        }
         return bytes;
     }
 
     bool decode(const std::string &bytes) {
-        if (bytes.compare(0, 8, "SZCALC01")) return false;
+        bool legacy = bytes.compare(0, 8, "SZCALC01") == 0;
+        if (!legacy && bytes.compare(0, 8, "SZCALC02")) return false;
         size_t pos = 8;
         auto get = [&](unsigned long &n) {
             if (bytes.size() - pos < sizeof(n)) return false;
@@ -74,7 +88,7 @@ struct Snapshot {
         };
         size_t flags, count;
         file_version_t source{};
-        if (!get(flags) || flags > 3 || !text(target.path) || target.path.size() > 4096 ||
+        if (!get(flags) || flags > (legacy ? 3UL : 7UL) || !text(target.path) || target.path.size() > 4096 ||
             !version(target.parent) || !version(source) || !text(input) || !get(count) || count > max_rows)
             return false;
         edited = flags & 1;
@@ -89,6 +103,18 @@ struct Snapshot {
                 r.expression.empty() || r.expression.find_first_of("\r\n=") != std::string::npos ||
                 r.result.empty() || r.result.find_first_not_of("0123456789.eE+-") != std::string::npos ||
                 !append(std::move(r.expression), std::move(r.result), r.corrected_line)) return false;
+        }
+        if (flags & 4) {
+            if (!target.version || !get(count) || count > max_rows) return false;
+            base.emplace();
+            size_t remaining = max_bytes;
+            for (size_t i = 0; i < count; ++i) {
+                std::string expression;
+                if (!text(expression) || expression.empty() || expression.size() > remaining ||
+                    expression.find_first_of("\r\n=") != std::string::npos) return false;
+                remaining -= expression.size();
+                base->push_back(std::move(expression));
+            }
         }
         return pos == bytes.size();
     }
@@ -149,7 +175,7 @@ public:
         if (lock.fd < 0 || fstat(lock.fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
             st.st_uid != geteuid() || (st.st_mode & 07777) != 0600 || flock(lock.fd, LOCK_EX | LOCK_NB) ||
             fversion(lock.fd, &id) || !same(id, *file.version) || id.changes != file.version->changes ||
-            !read_sheet(checked, bytes, 3 * max_bytes).empty() || !snapshot.decode(bytes)) return false;
+            !read_sheet(checked, bytes, 4 * max_bytes).empty() || !snapshot.decode(bytes)) return false;
         file_ = file;
         std::swap(lock.fd, lease_.fd);
         return true;

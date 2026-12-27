@@ -200,6 +200,7 @@ struct Worksheet : CalcDocument::Snapshot {
             if (end == std::string::npos || end + 1 == bytes.size()) break;
             start = end + 1;
         }
+        base = expressions();
         return {};
     }
 };
@@ -234,7 +235,7 @@ public:
             button->on_click.connect([this, symbol]() { press(symbol); });
         }
         keys_.back()->set_style(ButtonStyle::Primary);
-        for (auto label : {"New", "Open…", "Save", "Save As…", "Drafts"}) {
+        for (auto label : {"New", "Open…", "Save", "Save As…", "Drafts", "Row…", "Undo"}) {
             tools_.push_back(std::make_shared<Button>(label));
             add_child(tools_.back());
         }
@@ -243,6 +244,17 @@ public:
         tools_[2]->on_click.connect([this] { save(false); });
         tools_[3]->on_click.connect([this] { save(true); });
         tools_[4]->on_click.connect([this] { drafts(false); });
+        tools_[5]->on_click.connect([this] { change_row(); });
+        tools_[6]->on_click.connect([this] {
+            if (!previous_ || busy()) return;
+            dialog_->present("Undo merge?", "Restore the local buffer from before the merge?\nLater edits will be discarded.",
+                             "Restore", [this] {
+                auto local = std::move(*previous_);
+                display_sheet(std::move(local), previous_dirty_);
+                changed_ = notified_ = true;
+                checkpoint();
+            });
+        });
         add_child(review_);
         review_->set_visible(false);
         for (int i = 0; i < 4; ++i) {
@@ -323,9 +335,15 @@ public:
             review_->set_bounds({pad, pad + row, width() - 2 * pad, height() - 2 * (pad + row) - gap});
             return;
         }
-        int tool_width = (width() - 2 * pad - 4 * gap) / 5;
-        for (int i = 0; i < 5; ++i)
-            tools_[i]->set_bounds({pad + i * (tool_width + gap), pad, tool_width, row});
+        tools_[5]->set_visible(width() >= ui_px(490));
+        tools_[6]->set_visible(previous_.has_value());
+        int count = 5 + tools_[5]->is_visible() + tools_[6]->is_visible();
+        int tool_width = (width() - 2 * pad - (count - 1) * gap) / count;
+        int column = 0;
+        for (auto &tool : tools_) {
+            if (!tool->is_visible()) continue;
+            tool->set_bounds({pad + column++ * (tool_width + gap), pad, tool_width, row});
+        }
         int history_width = width() >= ui_px(490) ? width() / 3 : 0;
         int left_width = width() - 2 * pad - (history_width ? history_width + gap : 0);
         int cell = (left_width - gap * 3) / 4;
@@ -489,6 +507,8 @@ private:
 
     void display_sheet(Worksheet next, bool corrected) {
         ++generation_;
+        previous_.reset();
+        arrange(bounds());
         checkpoint_pending_ = draft_failed_ = changed_ = notified_ = false;
         sheet_ = std::move(next);
         dirty_ = corrected;
@@ -569,6 +589,8 @@ private:
         review_->set_visible(false);
         review_->set_entries({});
         candidates_.clear();
+        plan_.clear();
+        resolving_ = false;
         external_ = {};
         arrange(bounds());
         input_->set_focus();
@@ -629,13 +651,20 @@ private:
     void compare() {
         changed_ = notified_ = true;
         refresh_title();
-        command([this, path = sheet_.target.path](CalcDocument::Draft &) {
+        command([this, path = sheet_.target.path, base = sheet_.base, local = sheet_.expressions(),
+                 generation = generation_](CalcDocument::Draft &) {
             Worksheet external;
             external.target.path = path;
             size_t line = 0;
             std::vector<std::string> disk;
             auto error = external.load(line, &disk);
-            return [this, external = std::move(external), line, disk = std::move(disk), error]() mutable {
+            CalcDocument::Merge plan;
+            if (error.empty() && base) plan = CalcDocument::merge(*base, local, *external.base);
+            return [this, external = std::move(external), line, disk = std::move(disk), error,
+                    generation, plan = std::move(plan)]() mutable {
+                if (generation != generation_) { notified_ = false; return; }
+                compared_generation_ = generation;
+                plan_ = std::move(plan);
                 external_ = std::move(external);
                 external_change_ = line;
                 show_comparison(disk, error);
@@ -666,14 +695,84 @@ private:
             if (entries.empty()) entries.push_back({"All calculation rows match.", "File identity or formatting changed.", {}});
         }
         if (sheet_.edited) entries.push_back({"Unfinished input", sheet_.input, {}});
-        show_review(std::move(entries), "External change · local vs disk", "Save copy…", "Reload…", "Replace…");
+        auto conflicts = std::count_if(plan_.begin(), plan_.end(), [](const auto &part) { return part.conflict; });
+        auto title = !sheet_.base ? "External change · no base, save a copy" :
+                     "External change · " + std::to_string(conflicts) + " conflicts";
+        show_review(std::move(entries), title, "Save copy…", "Reload…", conflicts ? "Resolve…" : "Merge");
         actions_[1]->set_enabled(external_.target.version.has_value());
-        actions_[2]->set_enabled(external_.target.version.has_value());
+        actions_[2]->set_enabled(external_.target.version && sheet_.base);
+    }
+
+    void next_conflict() {
+        while (part_ < plan_.size() && !plan_[part_].conflict) ++part_;
+        if (part_ == plan_.size()) return apply_merge();
+        const auto &part = plan_[part_];
+        std::vector<ListEntry> entries;
+        for (size_t i = part.first; i < part.end; ++i)
+            entries.push_back({"Base " + std::to_string(i + 1), (*sheet_.base)[i], {}});
+        auto add = [&](const char *label, const auto &rows, const auto &other) {
+            if (rows.empty()) entries.push_back({label, "(deleted)", {}});
+            for (size_t i = 0; i < rows.size(); ++i) {
+                size_t prefix = 0;
+                if (i < other.size() && rows[i] != other[i]) {
+                    while (prefix < std::min(rows[i].size(), other[i].size()) && rows[i][prefix] == other[i][prefix])
+                        ++prefix;
+                }
+                entries.push_back({label, prefix > 18 ? "…" + rows[i].substr(prefix - 12) : rows[i], {}});
+            }
+        };
+        add("Local", part.local, part.disk);
+        add("Disk", part.disk, part.local);
+        bool gap = part.first == part.end;
+        show_review(std::move(entries), std::string(gap ? "Insert at row " : "Conflict at row ") +
+                    std::to_string(part.first + 1), "Use local", "Use disk", gap ? "Local + disk" : "Use base");
+    }
+
+    void apply_merge() {
+        Worksheet next;
+        next.target = external_.target;
+        next.base = std::move(external_.base);
+        next.edited = sheet_.edited;
+        next.input = sheet_.input;
+        auto plan = std::move(plan_);
+        end_review();
+        command([this, next = std::move(next), plan = std::move(plan)](CalcDocument::Draft &) mutable -> Action {
+            for (const auto &part : plan) {
+                for (const auto &expression : part.local) {
+                    double value;
+                    if (!Expression(expression).evaluate(value) || !next.append(expression, format_result(value)))
+                        return [this] { report("Invalid or oversized merge. Local worksheet kept."); };
+                }
+            }
+            if (!CalcDocument::current(next.target)) return [this] { compare(); };
+            return [this, next = std::move(next)]() mutable {
+                auto local = std::move(sheet_);
+                previous_dirty_ = dirty_;
+                display_sheet(std::move(next), true);
+                previous_ = std::move(local);
+                arrange(bounds());
+                checkpoint();
+            };
+        }, true);
     }
 
     void review_action(int index) {
         if (busy()) return;
         if (index == 3) return end_review();
+        if (candidates_.empty() && compared_generation_ != generation_) {
+            end_review();
+            return compare();
+        }
+        if (resolving_) {
+            auto &part = plan_[part_];
+            if (index == 1) part.local = std::move(part.disk);
+            if (index == 2) {
+                if (part.first == part.end) part.local.insert(part.local.end(), part.disk.begin(), part.disk.end());
+                else part.local.assign(sheet_.base->begin() + part.first, sheet_.base->begin() + part.end);
+            }
+            ++part_;
+            return next_conflict();
+        }
         if (!candidates_.empty()) {
             auto selected = review_->selected();
             if (selected < 0 || static_cast<size_t>(selected) >= candidates_.size()) return;
@@ -708,13 +807,10 @@ private:
                     end_review();
                     install(std::move(next), external_change_ != 0);
                 });
-        } else {
-            dialog_->present("Replace disk version?", "Overwrite the compared version with local rows?",
-                             "Replace", [this] {
-                auto target = external_.target;
-                end_review();
-                prepare_write(target, {}, true);
-            });
+        } else if (sheet_.base && external_.target.version) {
+            resolving_ = true;
+            part_ = 0;
+            next_conflict();
         }
     }
 
@@ -740,8 +836,8 @@ private:
         });
     }
 
-    void prepare_write(CalcDocument::Target target, Action after, bool replace_disk = false) {
-        auto commit = [this, target, after, replace_disk] { write_sheet(target, after, replace_disk); };
+    void prepare_write(CalcDocument::Target target, Action after) {
+        auto commit = [this, target, after] { write_sheet(target, after); };
         if (!sheet_.edited) return commit();
         dialog_->present("Unfinished input", "Calculate before saving? Rows only discards\nthe unfinished input after a successful save.",
                          "Calculate", [this, commit] {
@@ -750,8 +846,8 @@ private:
         }, "Rows only", commit);
     }
 
-    void write_sheet(CalcDocument::Target target, Action after, bool replace_disk) {
-        bool retry = !replace_disk && sheet_.pending_sync && target.path == sheet_.target.path;
+    void write_sheet(CalcDocument::Target target, Action after) {
+        bool retry = sheet_.pending_sync && target.path == sheet_.target.path;
         command([this, target = std::move(target), after, retry, snapshot = sheet_,
                  generation = generation_](CalcDocument::Draft &) mutable -> Action {
             bool published = false;
@@ -765,14 +861,17 @@ private:
                 error = CalcDocument::save_sheet(target, snapshot.serialize(), published);
             }
             bool conflict = !error.empty() && target.version && !CalcDocument::current(target);
-            return [this, generation, rows = snapshot.records.size(), target = std::move(target),
+            return [this, generation, base = snapshot.expressions(), target = std::move(target),
                     after, error, published, conflict]() mutable {
                 if (published || error.empty()) {
                     sheet_.target = std::move(target);
+                    sheet_.base = std::move(base);
+                    previous_.reset();
+                    arrange(bounds());
                     changed_ = notified_ = false;
-                    // Rows are append-only until the next document switch. A new
+                    // Only appends are allowed during publication. A new
                     // calculation must be published, not just directory-synced.
-                    sheet_.pending_sync = !error.empty() && rows == sheet_.records.size();
+                    sheet_.pending_sync = !error.empty() && sheet_.base->size() == sheet_.records.size();
                     if (error.empty() && generation == generation_) return saved(after);
                     // Rebase edits made during publication on the new file version.
                     // Never run a destructive continuation for an older generation.
@@ -820,6 +919,44 @@ private:
         picker_->show();
     }
 
+    void change_row() {
+        if (busy()) return;
+        int selected = history_->selected();
+        if (selected < 0 || static_cast<size_t>(selected) >= sheet_.records.size())
+            return report("Select a history row first.");
+        size_t index = sheet_.records.size() - 1 - selected;
+        auto change = [this, index](bool remove) {
+            auto &row = sheet_.records[index];
+            auto size = sheet_.size - row.expression.size() - row.result.size() - 4;
+            if (remove) {
+                sheet_.records.erase(sheet_.records.begin() + index);
+            } else {
+                auto text = input_->text();
+                text.erase(text.find_last_not_of(" \t") + 1);
+                double value;
+                Expression parser(text);
+                if (!Utf8::valid(text) || text.find_first_of("\r\n=") != std::string::npos || !parser.evaluate(value))
+                    return report("Enter a valid replacement expression.");
+                auto result = format_result(value);
+                size += text.size() + result.size() + 4;
+                if (size > CalcDocument::max_bytes) return report("Worksheet full.");
+                row = {std::move(text), std::move(result), 0};
+                sheet_.edited = false;
+                input_->set_text(row.result);
+            }
+            sheet_.size = size;
+            sheet_.pending_sync = false;
+            dirty_ = true;
+            result_ = sheet_.records.empty() ? "" : sheet_.records.back().result;
+            error_.clear();
+            checkpoint();
+            refresh_history();
+        };
+        dialog_->present("Change row " + std::to_string(index + 1) + "?",
+                         "Replace with the current input or delete this row?\n" + sheet_.records[index].expression,
+                         "Replace", [change] { change(false); }, "Delete", [change] { change(true); });
+    }
+
     void press(std::string symbol) {
         if (switching_) return;
         auto text = input_->text();
@@ -840,6 +977,7 @@ private:
     void calculate() {
         if (switching_ || modal()) return;
         auto expression = input_->text();
+        expression.erase(expression.find_last_not_of(" \t") + 1);
         if (expression.empty()) return;
         if (!Utf8::valid(expression) || expression.find_first_of("\r\n") != std::string::npos)
             return report("Enter a single expression.");
@@ -872,8 +1010,12 @@ private:
     std::vector<CalcDocument::Target> candidates_;
     std::string heading_;
     Worksheet external_;
+    CalcDocument::Merge plan_;
+    size_t part_{};
+    bool resolving_{}, previous_dirty_{};
+    std::optional<Worksheet> previous_;
     size_t external_change_{};
-    uint64_t generation_{};
+    uint64_t generation_{}, compared_generation_{};
     bool working_{}, switching_{}, checking_{}, closed_{}, close_requested_{};
     bool draft_failed_{}, checkpoint_pending_{}, changed_{}, notified_{}, startup_drafts_{};
     Worksheet sheet_;
