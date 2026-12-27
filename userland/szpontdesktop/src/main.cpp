@@ -17,6 +17,7 @@
 #include <X11/extensions/dpms.h>
 #include <X11/keysym.h>
 #include <deque>
+#include <set>
 #include <atomic>
 #include <cstring>
 #include <cstdio>
@@ -423,12 +424,39 @@ struct CatalogScan {
     std::vector<std::string> missing;
     std::atomic<bool> cancelled{false}, done{false};
     AppCatalog result;
-    bool include_autostart{};
+    bool include_menu{}, include_autostart{};
+    int startup_notify{-1}, startup_error{};
     std::vector<XdgApp> autostart;
 
     ~CatalogScan() {
         if (fd >= 0) close(fd);
         if (notify >= 0) close(notify);
+        if (startup_notify >= 0) close(startup_notify);
+    }
+
+    bool observe_startup(const std::string &path) {
+        if (cancelled) return false;
+        // Keep this stream separate: changes invalidate pending launches, not
+        // the menu. Version checks also cover filesystems without watches.
+        if (startup_notify >= 0) {
+            constexpr auto changes = IN_CREATE | IN_DELETE | IN_MOVE | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF;
+            if (inotify_add_watch(startup_notify, path.c_str(), IN_ONLYDIR | changes | IN_MODIFY | IN_CLOSE_WRITE) < 0 &&
+                errno == ENOENT) {
+                auto parent = path;
+                while (parent.size() > 1) {
+                    parent.resize(std::max<size_t>(1, parent.rfind('/')));
+                    if (inotify_add_watch(startup_notify, parent.c_str(), IN_ONLYDIR | changes) >= 0 || errno != ENOENT)
+                        break;
+                }
+            }
+        }
+        return true;
+    }
+
+    bool startup_changed() const {
+        if (startup_notify < 0) return false;
+        char events[1024];
+        return read(startup_notify, events, sizeof(events)) >= 0 || errno != EAGAIN;
     }
 
     bool observe(const std::string &path) {
@@ -448,23 +476,27 @@ struct CatalogScan {
         std::unique_ptr<std::shared_ptr<CatalogScan>> owner(static_cast<std::shared_ptr<CatalogScan> *>(arg));
         auto &job = **owner;
         try {
-            if (!job.cancelled) {
+            if (job.include_menu && !job.cancelled) {
                 job.notify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
                 auto apps = XdgRegistry::scan_menu([&job](const auto &path) { return job.observe(path); });
-                if (job.include_autostart && !job.cancelled)
-                    job.autostart = XdgRegistry::scan_autostart();
                 if (!job.cancelled) job.result = std::make_shared<const std::vector<XdgApp>>(std::move(apps));
             }
+            if (job.include_autostart && !job.cancelled) {
+                job.startup_notify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+                job.autostart = XdgRegistry::scan_autostart(job.startup_error,
+                    [&job](const auto &path) { return job.observe_startup(path); });
+            }
         } catch (const std::bad_alloc &) {
-            // Keep the previous snapshot and retry on the next maintenance tick.
+            job.startup_error = ENOMEM;
         }
         job.done = true;
         while (eventfd_write(job.fd, 1) < 0 && errno == EINTR) {}
         return nullptr;
     }
 
-    static std::shared_ptr<CatalogScan> start(bool include_autostart) {
+    static std::shared_ptr<CatalogScan> start(bool include_menu, bool include_autostart) {
         auto job = std::make_shared<CatalogScan>();
+        job->include_menu = include_menu;
         job->include_autostart = include_autostart;
         return start_worker(job) ? job : nullptr;
     }
@@ -484,6 +516,7 @@ public:
         clipboard_.on_history_changed = {};
         app_.cancel_timer(maintenance_);
         app_.cancel_timer(scan_timer_);
+        stop_startup();
         app_.cancel_timer(config_timer_);
         close_config_watch();
         if (config_scan_) app_.unwatch_fd(config_scan_->fd);
@@ -709,6 +742,7 @@ public:
                     if (!stat(path.c_str(), &st) && S_ISDIR(st.st_mode)) { retry_scan_ = true; break; }
                 }
                 if (retry_scan_ || (fallback_ticks_ && !--fallback_ticks_)) start_scan();
+                else if (startup_due()) start_scan(!menu_ready_);
             }
             if (refresh_pending_) refresh_session();
             panel_.update_time();
@@ -829,6 +863,7 @@ private:
 
     void invalidate_catalog() {
         // At most one scan plus one coalesced follow-up, even during bulk installs.
+        stop_startup();
         if (scan_) scan_->cancelled = true;
         else if (!scan_timer_) scan_timer_ = app_.set_timeout(150, [this] {
             scan_timer_ = 0;
@@ -836,9 +871,53 @@ private:
         });
     }
 
-    void start_scan() {
-        scan_ = CatalogScan::start(!autostarted_);
-        retry_scan_ = !scan_;
+    bool startup_due() const {
+        return !autostarted_ && !pending_startup_ && logout_ == Logout::Idle && !refresh_pending_ &&
+               std::chrono::steady_clock::now() >= startup_retry_;
+    }
+
+    void stop_startup() {
+        if (startup_timer_) app_.cancel_timer(startup_timer_);
+        startup_timer_ = 0;
+        pending_startup_.reset();
+    }
+
+    void retry_startup(int error) {
+        stop_startup();
+        if (!startup_delay_) {
+            fprintf(stderr, "[szpontdesktop] Autostart incomplete (errno %d); retrying.\n", error);
+            panel_.report("Autostart incomplete, retrying…", "Niepełny autostart, ponawiam…");
+        }
+        startup_delay_ = std::min(30, startup_delay_ ? startup_delay_ * 2 : 1);
+        startup_retry_ = std::chrono::steady_clock::now() + std::chrono::seconds(startup_delay_);
+    }
+
+    // Yield to input and logout between starts. A rescan always resolves the
+    // remaining IDs afresh, never replaying a previously accepted command.
+    void next_startup() {
+        startup_timer_ = 0;
+        if (!pending_startup_ || logout_ != Logout::Idle || refresh_pending_) return stop_startup();
+        auto &job = *pending_startup_;
+        if (job.startup_changed()) return retry_startup(EAGAIN);
+        while (startup_index_ < job.autostart.size()) {
+            const auto &app = job.autostart[startup_index_++];
+            if (started_ids_.count(app.id)) continue;
+            launch(app, false);
+            if (!started_ids_.count(app.id) && !job.startup_error) job.startup_error = EIO;
+            startup_timer_ = app_.set_timeout(10, [this] { next_startup(); });
+            return;
+        }
+        if (job.startup_error) return retry_startup(job.startup_error);
+        autostarted_ = true;
+        started_ids_.clear();
+        stop_startup();
+    }
+
+    void start_scan(bool include_menu = true) {
+        bool startup = startup_due();
+        scan_ = CatalogScan::start(include_menu, startup);
+        retry_scan_ = include_menu && !scan_;
+        if (!scan_ && startup) retry_startup(EAGAIN);
         if (scan_) app_.watch_fd(scan_->fd, [this] { complete_scan(); });
     }
 
@@ -860,32 +939,36 @@ private:
         auto job = std::move(scan_);
         app_.unwatch_fd(job->fd);
         if (job->cancelled) return invalidate_catalog();
-        if (!job->result) {
+        if (job->include_menu && !job->result) {
             retry_scan_ = true;
+            if (job->include_autostart && startup_due()) retry_startup(ENOMEM);
             return;
         }
-        apps_ = std::move(job->result);
-        launcher_.set_apps(apps_);
-        refresh_panel();
-        if (logout_ == Logout::Idle) {
-            for (const auto &id : recent_launches_) {
-                auto app = std::find_if(apps_->begin(), apps_->end(), [&](const auto &item) { return item.id == id; });
-                if (app != apps_->end()) launch(*app);
-                else panel_.report("Application no longer available", "Aplikacja nie jest już dostępna");
+        if (job->result) {
+            apps_ = std::move(job->result);
+            launcher_.set_apps(apps_);
+            refresh_panel();
+            if (logout_ == Logout::Idle) {
+                for (const auto &id : recent_launches_) {
+                    auto app = std::find_if(apps_->begin(), apps_->end(), [&](const auto &item) { return item.id == id; });
+                    if (app != apps_->end()) launch(*app);
+                    else panel_.report("Application no longer available", "Aplikacja nie jest już dostępna");
+                }
             }
+            recent_launches_.clear();
         }
-        recent_launches_.clear();
-        if (!autostarted_) {
-            // A locked profile or a cancelled logout can defer the first launch.
-            if (refresh_pending_ || logout_ != Logout::Idle) {
-                retry_scan_ = true;
-                return;
-            }
-            autostarted_ = true;
+        if (refresh_pending_ || logout_ != Logout::Idle) return;
+        if (!menu_ready_) {
+            menu_ready_ = true;
             for (const auto &id : early_shortcuts_) launch(id);
             early_shortcuts_.clear();
-            for (const auto &command : config_.autostart) launch(command, false);
-            for (const auto &app : job->autostart) launch(app, false);
+            for (const auto &command : config_.autostart)
+                if (!started_ids_.count(command)) launch(command, false);
+        }
+        if (job->include_autostart) {
+            pending_startup_ = std::move(job);
+            startup_index_ = 0;
+            next_startup();
         }
     }
 
@@ -1371,6 +1454,7 @@ private:
         if (pid > 0) {
             children_.push_back(pid);
             wm_.expect_launch(startup, pid, app.id);
+            if (!autostarted_ && action.empty()) started_ids_.insert(app.id);
             if (interactive && !app.desktop_file.empty()) history_.edit(app.id, false);
             return;
         }
@@ -1388,7 +1472,7 @@ private:
     void launch(const std::string &id, bool interactive = true) {
         // Resolve shortcuts pressed during startup against the first menu
         // snapshot rather than treating them as unregistered commands.
-        if (interactive && !autostarted_ && logout_ == Logout::Idle) {
+        if (interactive && !menu_ready_ && logout_ == Logout::Idle) {
             early_shortcuts_.push_back(id);
             return;
         }
@@ -1434,6 +1518,8 @@ private:
         end_trial(false);
         if (logout_ != Logout::Idle) return show_remaining(true);
         logout_action_ = action;
+        stop_startup();
+        if (scan_ && scan_->include_autostart) scan_->cancelled = true;
         stop_documents();
         early_shortcuts_.clear();
         recent_launches_.clear();
@@ -1488,6 +1574,10 @@ private:
         logout_ = Logout::Idle;
         logout_action_ = SessionMenu::Action::Logout;
         wm_.cancel_logout();
+        if (!autostarted_) {
+            startup_retry_ = {};
+            invalidate_catalog();
+        }
         remaining_.hide();
         restore_focus();
         panel_.report("Logout cancelled", "Anulowano wylogowanie");
@@ -1563,7 +1653,13 @@ private:
     unsigned fallback_ticks_{};
     int notify_fd_{-1};
     TimerId maintenance_{}, scan_timer_{};
-    bool retry_scan_{}, autostarted_{};
+    bool retry_scan_{}, menu_ready_{}, autostarted_{};
+    std::shared_ptr<CatalogScan> pending_startup_;
+    std::set<std::string> started_ids_;
+    size_t startup_index_{};
+    TimerId startup_timer_{};
+    int startup_delay_{};
+    std::chrono::steady_clock::time_point startup_retry_{};
     std::shared_ptr<CatalogScan> scan_;
     AppCatalog apps_{std::make_shared<const std::vector<XdgApp>>()};
     WindowManager wm_;

@@ -168,9 +168,13 @@ public:
         std::shared_ptr<AutostartVersion> version;
     };
     static std::vector<AutostartEntry> autostart_entries();
+    // A failed file still masks its ID. A failed directory cannot establish
+    // precedence at all. Only error == 0 completes login, even for an empty list.
+    static std::vector<AutostartEntry> autostart_entries(int &error, const DirectoryObserver &observe = {});
     // On an uncertain publication the undo first rechecks both names under lock.
     static int update_autostart(const AutostartEntry &entry, bool enable, std::function<bool()> &undo);
     static std::vector<XdgApp> scan_autostart();
+    static std::vector<XdgApp> scan_autostart(int &error, const DirectoryObserver &observe = {});
     static XdgApp default_application(const std::string &mime_type, int *read_error = nullptr);
     static XdgApp default_application(const std::string &mime_type, const std::vector<XdgApp> &candidates,
                                       int *read_error = nullptr, Version *version = nullptr);

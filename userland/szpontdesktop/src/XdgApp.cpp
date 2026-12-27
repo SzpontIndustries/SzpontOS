@@ -808,14 +808,15 @@ static int read_list(const std::string &path, std::string &data, StartupFile *st
     if (fd < 0) return errno;
     struct stat st{};
     file_version_t local{};
-    if (!startup && !snapshot) snapshot = &local;
+    if (startup) snapshot = &startup->version;
+    else if (!snapshot) snapshot = &local;
     int error = snapshot && fversion(fd, snapshot) ? errno : 0;
     if (!error && fstat(fd, &st)) error = errno;
     if (!error && entry && (entry->st_dev != st.st_dev || entry->st_ino != st.st_ino ||
                             entry->st_size != st.st_size || !S_ISREG(st.st_mode))) error = EAGAIN;
     if (!error && !S_ISREG(st.st_mode)) error = EINVAL;
     if (startup && !error) {
-        startup->writable = !fversion(fd, &startup->version) && st.st_uid == geteuid() && st.st_nlink == 1;
+        startup->writable = st.st_uid == geteuid() && st.st_nlink == 1;
     }
     constexpr size_t max_size = 4 * 1024 * 1024;
     bool oversized = !error && st.st_size > static_cast<off_t>(max_size);
@@ -828,7 +829,6 @@ static int read_list(const std::string &path, std::string &data, StartupFile *st
         if (data.size() + n > max_size) error = EIO;
         else data.append(buf, n);
     }
-    if (startup && startup->version.filesystem) snapshot = &startup->version;
     if (!error && snapshot) error = verify_read(fd, path, st, *snapshot);
     if (!error && !oversized && data.size() != static_cast<size_t>(st.st_size)) error = EIO;
     if (close(fd) && !error) error = errno;
@@ -859,17 +859,24 @@ static std::vector<std::string> system_startup_dirs() {
     return dirs;
 }
 
-static bool startup_file(const std::string &path, StartupFile &file) {
+static int startup_file(const std::string &path, StartupFile &file) {
     struct stat st{};
-    bool found = !lstat(path.c_str(), &st);
-    if (!found && errno == ENOENT) return false;
+    int error = lstat(path.c_str(), &st) ? errno : 0;
+    if (error == ENOENT) return error;
     file.path = path;
-    bool link = found && S_ISLNK(st.st_mode);
-    if (!found || (link && stat(path.c_str(), &st)) || !S_ISREG(st.st_mode) || read_list(path, file.data, &file)) {
+    bool link = !error && S_ISLNK(st.st_mode);
+    if (link && stat(path.c_str(), &st)) {
+        error = errno;
+        st = {};
+        if (error == ENOENT || error == ENOTDIR || error == ELOOP) error = 0;
+    }
+    if (!error && S_ISREG(st.st_mode)) error = read_list(path, file.data, &file, nullptr, &st);
+    if (error || file.data.empty()) {
+        file.data.clear();
         file.reason = "Unreadable or invalid file";
         file.writable = false;
     } else if (link) file.writable = false;
-    return true;
+    return error;
 }
 
 static XdgApp startup_app(StartupFile &file, const std::string &id) {
@@ -913,22 +920,61 @@ static std::string startup_hidden(const StartupFile &file, bool hidden, const st
 }
 
 std::vector<XdgRegistry::AutostartEntry> XdgRegistry::autostart_entries() {
+    int error;
+    return autostart_entries(error);
+}
+
+std::vector<XdgRegistry::AutostartEntry> XdgRegistry::autostart_entries(int &error, const DirectoryObserver &observe) {
+    error = 0;
     auto local = startup_directory();
     auto dirs = system_startup_dirs();
     std::map<std::string, AutostartVersion> files;
-    auto scan = [&](const std::string &directory, bool user) {
+    struct Root {
+        std::string path;
+        file_version_t version{};
+        bool missing{};
+    };
+    std::vector<Root> roots;
+    auto scan = [&](const std::string &directory, bool user) -> int {
+        if (observe && !observe(directory)) return ECANCELED;
+        roots.push_back({directory});
+        auto &root = roots.back();
         std::unique_ptr<DIR, int (*)(DIR *)> dir(opendir(directory.c_str()), closedir);
-        if (!dir) return;
-        while (auto *de = readdir(dir.get())) {
+        if (!dir) {
+            if (errno != ENOENT) return errno;
+            root.missing = true;
+            return 0;
+        }
+        int fd = dirfd(dir.get());
+        struct stat opened{};
+        if (fstat(fd, &opened) || fversion(fd, &root.version)) return errno;
+        if (!S_ISDIR(opened.st_mode)) return ENOTDIR;
+        for (;;) {
+            errno = 0;
+            auto *de = readdir(dir.get());
+            if (!de) {
+                if (errno == EINTR) continue;
+                if (errno) return errno;
+                break;
+            }
             std::string name(de->d_name);
             if (name.size() <= 8 || name.compare(name.size() - 8, 8, ".desktop")) continue;
             auto &item = files[name];
             auto &file = user ? item.local : item.system;
-            if (file.path.empty()) startup_file(directory + "/" + name, file);
+            if (!file.path.empty()) continue;
+            int issue = startup_file(directory + "/" + name, file);
+            if (issue == ENOENT || issue == EAGAIN) return EAGAIN;
+            if (issue && !error && (user || item.local.path.empty())) error = issue;
         }
+        if (int issue = verify_read(fd, directory, opened, root.version)) return issue;
+        return closedir(dir.release()) ? errno : 0;
     };
-    if (!local.empty()) scan(local, true);
-    for (const auto &dir : dirs) scan(dir, false);
+    int failure = local.empty() ? 0 : scan(local, true);
+    for (const auto &dir : dirs) {
+        if (failure) break;
+        failure = scan(dir, false);
+    }
+    if (failure) { error = failure; return {}; }
 
     std::vector<AutostartEntry> entries;
     for (auto &[name, version] : files) {
@@ -967,12 +1013,34 @@ std::vector<XdgRegistry::AutostartEntry> XdgRegistry::autostart_entries() {
     std::sort(entries.begin(), entries.end(), [&order](const auto &a, const auto &b) {
         return order(a.app, b.app);
     });
+    // A higher-priority directory (even a previously absent one) may have
+    // gained a mask while we were reading the lower layers. Check it last.
+    for (auto it = roots.rbegin(); it != roots.rend(); ++it) {
+        int fd = open(it->path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0) {
+            if (it->missing && errno == ENOENT) continue;
+            error = observed_error(errno);
+            return {};
+        }
+        file_version_t current{};
+        int issue = fversion(fd, &current) ? errno : 0;
+        if (close(fd) && !issue) issue = errno;
+        if (issue || it->missing || memcmp(&current, &it->version, sizeof(current))) {
+            error = issue ? issue : EAGAIN;
+            return {};
+        }
+    }
     return entries;
 }
 
 std::vector<XdgApp> XdgRegistry::scan_autostart() {
+    int error;
+    return scan_autostart(error);
+}
+
+std::vector<XdgApp> XdgRegistry::scan_autostart(int &error, const DirectoryObserver &observe) {
     std::vector<XdgApp> apps;
-    for (auto &entry : autostart_entries())
+    for (auto &entry : autostart_entries(error, observe))
         if (entry.active()) apps.push_back(std::move(entry.app));
     return apps;
 }
