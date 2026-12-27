@@ -20,7 +20,8 @@ all: $(BINARIES)
 include $(ROOT_DIR)/userland/lib/headers.mk
 
 vpath XdgApp.cpp $(ROOT_DIR)/userland/szpontdesktop/src
-$(ROOTFS_DIR)/usr/bin/szpontsettings: $(OBJECT_DIR)/XdgApp.o $(ROOTFS_DIR)/usr/lib/libszpontterminal.so
+vpath Config.cpp $(ROOT_DIR)/userland/szpontdesktop/src
+$(ROOTFS_DIR)/usr/bin/szpontsettings: $(OBJECT_DIR)/XdgApp.o $(OBJECT_DIR)/Config.o $(ROOTFS_DIR)/usr/lib/libszpontterminal.so
 $(ROOTFS_DIR)/usr/bin/szpontsettings: APP_LIBS := -lszpontterminal
 
 $(OBJECT_DIR)/%.o: %.cpp Makefile | $(SYSROOT_STAMP) $(UI_HEADERS)

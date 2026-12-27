@@ -8,6 +8,7 @@
 #include <SzpontTerminal/TerminalControls.hpp>
 #include <SzpontTerminal/TerminalWidget.hpp>
 #include <SzpontSession/session_settings.h>
+#include "Config.hpp"
 #include "XdgApp.hpp"
 #include <cerrno>
 #include <X11/keysym.h>
@@ -1314,6 +1315,7 @@ private:
         revert_btn_->set_text(idx == apps_tab_ || idx == terminal_tab_ || idx == startup_tab_ ? "Reload" : "Revert");
         if (idx == startup_tab_ && startup_drafts_.empty()) refresh_startup(true);
         if (idx == apps_tab_) refresh_apps();
+        if (idx == desktop_tab_) reload_catalog();
         for (size_t i = 0; i < tab_buttons_.size(); ++i) {
             tab_buttons_[i]->set_active(static_cast<int>(i) == idx);
         }
@@ -1391,7 +1393,88 @@ private:
         pages_.push_back(page);
     }
 
+    void reload_catalog() {
+        catalog_ = XdgRegistry::scan_applications();
+        refresh_pins(pinned_list_->selected());
+    }
+
+    void filter_catalog() {
+        const auto query = lower_str(trim(pin_search_->text()));
+        std::vector<ListEntry> rows;
+        available_ids_.clear();
+        for (const auto &app : catalog_) {
+            if (std::find(pin_ids_.begin(), pin_ids_.end(), app.id) != pin_ids_.end()) continue;
+            if (!query.empty() && lower_str(app.name + " " + app.generic_name + " " + app.id + ".desktop").find(query)
+                                      == std::string::npos) continue;
+            available_ids_.push_back(app.id);
+            rows.push_back({app.name, app.id + ".desktop", app.icon});
+        }
+        if (rows.empty()) rows.push_back({"No matching unpinned applications", {}, {}});
+        available_list_->set_entries(std::move(rows));
+        pin_btn_->set_enabled(!available_ids_.empty());
+    }
+
+    void update_pin_actions(int index) {
+        bool selected = index >= 0 && index < static_cast<int>(pin_ids_.size());
+        unpin_btn_->set_enabled(selected);
+        up_btn_->set_enabled(selected && index > 0);
+        down_btn_->set_enabled(selected && index + 1 < static_cast<int>(pin_ids_.size()));
+    }
+
+    void refresh_pins(int selected) {
+        pin_ids_ = split_csv(pending_app_.pinned_apps);
+        std::vector<ListEntry> rows;
+        for (const auto &id : pin_ids_) {
+            const auto *app = XdgRegistry::find_by_id(catalog_, id);
+            if (app && app->id == id) rows.push_back({app->name, id + ".desktop", app->icon});
+            else rows.push_back({id, "Unavailable", {}});
+        }
+        if (rows.empty()) rows.push_back({"No pinned applications", {}, {}});
+        pinned_list_->set_entries(std::move(rows), true);
+        pinned_list_->set_selected(std::max(0, selected));
+        update_pin_actions(pinned_list_->selected());
+        filter_catalog();
+    }
+
+    void edit_pins(const std::vector<std::string> &ids, int selected) {
+        pending_app_.pinned_apps = join_csv(ids);
+        // An empty override must suppress the desktop defaults on next login.
+        pending_app_.has_pinned_apps = true;
+        refresh_pins(selected);
+        mark_dirty();
+    }
+
+    void pin_selected() {
+        int index = available_list_->selected();
+        if (index < 0 || index >= static_cast<int>(available_ids_.size())) return;
+        auto ids = pin_ids_;
+        ids.push_back(available_ids_[index]);
+        // Reject IDs that cannot round-trip through the panel's CSV parser.
+        Appearance candidate;
+        candidate.has_pinned_apps = true;
+        candidate.pinned_apps = join_csv(ids);
+        SzpontDesktop::DesktopConfig parsed;
+        parsed.pinned_apps.clear();
+        parsed.apply(candidate);
+        if (parsed.pinned_apps != ids || candidate.pinned_apps.size() > 1024) {
+            set_status("Cannot pin: invalid desktop ID or taskbar list too long.", true);
+            return;
+        }
+        edit_pins(ids, static_cast<int>(ids.size()) - 1);
+    }
+
+    void move_pin(int offset) {
+        int index = pinned_list_->selected();
+        int target = index + offset;
+        int count = static_cast<int>(pin_ids_.size());
+        if (index < 0 || index >= count || target < 0 || target >= count) return;
+        auto ids = pin_ids_;
+        std::swap(ids[index], ids[target]);
+        edit_pins(ids, target);
+    }
+
     void build_desktop_tab() {
+        desktop_tab_ = static_cast<int>(pages_.size());
         auto page = std::make_shared<TabPage>("DesktopPage");
 
         auto panel_card = std::make_shared<SectionCard>("Floating Bottom Taskbar", "Configure taskbar alignment and panel height");
@@ -1411,32 +1494,37 @@ private:
         panel_card->add_row("Taskbar Height", "Adjust floating bottom panel height (34px – 64px)", panel_height_slider_);
         page->add_card(panel_card);
 
-        auto pins_card = std::make_shared<SectionCard>("Pinned Taskbar Applications", "Choose which apps stay pinned on the bottom taskbar");
-        const struct { const char *id; const char *label; } pinned_list[] = {
-            {"szponter", "Szponter File Manager"},
-            {"szponterm", "SzponTerm Terminal"},
-            {"szpontview", "SzpontView Image Viewer"},
-            {"szpontedit", "SzpontEdit Text Editor"},
-            {"szpontcalc", "Calculator"},
-            {"szpontmon", "System Monitor"},
-            {"szpontsettings", "Settings"}
-        };
-        for (const auto &app : pinned_list) {
-            auto cb = std::make_shared<CheckBox>(app.label);
-            std::string id = app.id;
-            cb->on_toggled.connect([this, id](bool checked) {
-                if (syncing_appearance_) return;
-                auto list = split_csv(pending_app_.pinned_apps);
-                list.erase(std::remove(list.begin(), list.end(), id), list.end());
-                if (checked) list.push_back(id);
-                pending_app_.pinned_apps = join_csv(list);
-                pending_app_.has_pinned_apps = true;
-                mark_dirty();
-            });
-            pinned_checks_.push_back({id, cb});
-            pins_card->add_full_widget(cb, 28);
-        }
+        auto pins_card = std::make_shared<SectionCard>("Pinned Taskbar Applications", "Top to bottom sets the left-to-right order for this account.");
+        pinned_list_->on_selected.connect([this](int i) { update_pin_actions(i); });
+        up_btn_->on_click.connect([this] { move_pin(-1); });
+        down_btn_->on_click.connect([this] { move_pin(1); });
+        unpin_btn_->on_click.connect([this] {
+            int i = pinned_list_->selected();
+            if (i < 0 || i >= static_cast<int>(pin_ids_.size())) return;
+            auto ids = pin_ids_;
+            ids.erase(ids.begin() + i);
+            edit_pins(ids, i);
+        });
+        auto actions = std::make_shared<Widget>();
+        auto layout = std::make_shared<HBoxLayout>();
+        layout->set_spacing(ui_px(8));
+        for (auto button : {up_btn_, down_btn_, unpin_btn_}) layout->add_widget(button, 1);
+        actions->set_layout(layout);
+        pins_card->add_full_widget(pinned_list_, 180);
+        pins_card->add_full_widget(actions, 36);
         page->add_card(pins_card);
+
+        auto catalog = std::make_shared<SectionCard>("Available Applications");
+        pin_search_->set_placeholder("Search by name or desktop ID…");
+        pin_search_->on_text_changed.connect([this](const std::string &) { filter_catalog(); });
+        pin_btn_->on_click.connect([this] { pin_selected(); });
+        auto refresh = std::make_shared<Button>("Refresh");
+        refresh->on_click.connect([this] { reload_catalog(); });
+        catalog->add_full_widget(pin_search_, 36);
+        catalog->add_full_widget(available_list_, 180);
+        catalog->add_full_widget(pin_btn_, 36);
+        catalog->add_row("Application catalog", "Rescan installed applications", refresh);
+        page->add_card(catalog);
 
         auto wm_card = std::make_shared<SectionCard>("Window Frames & Borders", "Customize rounded corners and window outlines");
         radius_seg_->set_options({"0px", "4px", "8px", "12px", "16px"});
@@ -2076,11 +2164,7 @@ private:
         taskbar_align_seg_->set_selected(pending_app_.taskbar_align == "left" ? 1 : 0, false);
         panel_height_slider_->set_value(static_cast<float>(std::clamp(pending_app_.panel_height, 34, 64)));
 
-        auto pinned = split_csv(pending_app_.pinned_apps);
-        for (auto &item : pinned_checks_) {
-            bool on = std::find(pinned.begin(), pinned.end(), item.first) != pinned.end();
-            item.second->set_checked(on);
-        }
+        refresh_pins(0);
 
         int rad_idx = 2;
         if (pending_app_.window_radius == 0) rad_idx = 0;
@@ -2136,7 +2220,14 @@ private:
         pending_app_.scale = 100;
         pending_app_.wallpaper = "auto";
         pending_app_.taskbar_align = "center";
-        pending_app_.pinned_apps = "szponter,szponterm,szpontview,szpontedit,szpontsettings";
+        auto defaults = SzpontDesktop::DesktopConfig{}.pinned_apps;
+        catalog_ = XdgRegistry::scan_applications();
+        for (const auto &id : pin_ids_) {
+            const auto *app = XdgRegistry::find_by_id(catalog_, id);
+            if ((!app || app->id != id) && std::find(defaults.begin(), defaults.end(), id) == defaults.end())
+                defaults.push_back(id);
+        }
+        pending_app_.pinned_apps = join_csv(defaults);
         pending_app_.has_pinned_apps = true;
         pending_app_.accent = "auto";
         pending_app_.panel_height = 48;
@@ -2697,6 +2788,7 @@ private:
     }
 
     void load_desktop_defaults(Appearance &out) {
+        if (!out.has_pinned_apps) out.pinned_apps = join_csv(SzpontDesktop::DesktopConfig::load().pinned_apps);
         FILE *file = fopen("/etc/szpontdesktop.conf", "r");
         if (!file) return;
         char line[256];
@@ -2708,9 +2800,6 @@ private:
             auto value = trim(text.substr(equals + 1));
             if (setting == "taskbar_align" && out.taskbar_align.empty() &&
                 (value == "center" || value == "left")) out.taskbar_align = value;
-            else if ((setting == "pinned_apps" || setting == "dock_pinned") &&
-                     !out.has_pinned_apps && out.pinned_apps.empty())
-                out.pinned_apps = value;
             else if (setting == "panel_height" && out.panel_height == 0)
                 out.panel_height = std::clamp(atoi(value.c_str()), 34, 64);
             else if (setting == "window_radius" && out.window_radius < 0)
@@ -2773,7 +2862,16 @@ private:
     // Taskbar & Windows controls
     std::shared_ptr<SegmentedControl> taskbar_align_seg_{std::make_shared<SegmentedControl>()};
     std::shared_ptr<Slider> panel_height_slider_{std::make_shared<Slider>(34.0f, 64.0f, 48.0f)};
-    std::vector<std::pair<std::string, std::shared_ptr<CheckBox>>> pinned_checks_;
+    int desktop_tab_{-1};
+    std::vector<SzpontDesktop::XdgApp> catalog_;
+    std::vector<std::string> pin_ids_, available_ids_;
+    std::shared_ptr<TextBox> pin_search_{std::make_shared<TextBox>()};
+    std::shared_ptr<ListBox> pinned_list_{std::make_shared<ListBox>()};
+    std::shared_ptr<ListBox> available_list_{std::make_shared<ListBox>()};
+    std::shared_ptr<Button> pin_btn_{std::make_shared<Button>("Pin to taskbar")};
+    std::shared_ptr<Button> unpin_btn_{std::make_shared<Button>("Unpin")};
+    std::shared_ptr<Button> up_btn_{std::make_shared<Button>("Move up")};
+    std::shared_ptr<Button> down_btn_{std::make_shared<Button>("Move down")};
     std::shared_ptr<SegmentedControl> radius_seg_{std::make_shared<SegmentedControl>()};
     std::shared_ptr<SegmentedControl> border_seg_{std::make_shared<SegmentedControl>()};
 
