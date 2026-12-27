@@ -946,11 +946,12 @@ public:
     void scan();
     void restore(bool startup = false, bool explicit_files = false);
     void repair_paths();
+    void locate_folder(Editor &editor);
     bool repairing() const { return repair_->is_visible(); }
     void restore_marks(Editor &editor, const RecentEntry *source = nullptr, const SessionTab *closed = nullptr);
     void clear_session();
     void checkpoint(unsigned long selected = 0);
-    int watch_parent(const std::string &path);
+    int watch_parent(const std::string &path, bool direct);
     void release_watch(int wd);
     bool drain_events();
     Editor &destination();
@@ -1057,6 +1058,10 @@ private:
     EditorWindow &window_;
     std::vector<std::shared_ptr<Editor>> tabs_;
     int watch_fd_{-1};
+    void observe_folder(const inotify_event &event, std::string_view leaf);
+    std::vector<Relocation> folder_tabs(const std::string &from);
+    void finish_folder(FileJob &job);
+    void show_repair(const std::string &from, bool live);
     std::deque<std::unique_ptr<FileJob>> arrivals_;
     std::deque<std::unique_ptr<FileJob>> queued_opens_;
     bool reading_selection_{};
@@ -1151,7 +1156,10 @@ public:
         save_->set_style(ButtonStyle::Primary);
         keep_->set_visible(false);
         locate_->set_visible(false);
-        locate_->on_click.connect([this]() { choose_file(PickerMode::Locate); });
+        locate_->on_click.connect([this]() {
+            if (observed_.change == DiskChange::Folder) tabs_.locate_folder(*this);
+            else choose_file(PickerMode::Locate);
+        });
         copy_->set_visible(false);
         compare_->set_visible(false);
         compare_->on_click.connect([this]() { compare(); });
@@ -1525,7 +1533,7 @@ public:
         case DiskChange::Deleted: notice("File moved or deleted."); break;
         case DiskChange::Unavailable: notice("File unavailable or access denied."); break;
         case DiskChange::Metadata: notice("File metadata changed on disk."); break;
-        case DiskChange::Folder: notice("Original folder unavailable. Save a copy elsewhere."); break;
+        case DiskChange::Folder: notice("Folder moved or replaced. Locate folder (Ctrl+Shift+L)."); break;
         }
     }
 
@@ -1605,7 +1613,7 @@ public:
         if (key == XK_n || key == XK_N) { tabs_.add(); event.accept(); }
         else if (key == XK_i || key == XK_I) { choose_file(PickerMode::Insert); event.accept(); }
         else if ((key == XK_l || key == XK_L) && event.modifiers().shift && !document_->path.empty()) {
-            choose_file(PickerMode::Locate);
+            locate_->on_click();
             event.accept();
         }
         else if (key == XK_o || key == XK_O) {
@@ -2373,32 +2381,10 @@ private:
                                      "Open separately", [this, file = *job->picked]() { tabs_.open_selected({file}); });
                 break;
             }
-            // Local edits do not invalidate a disk-only change. Leave both
-            // text areas, their undo stacks and the live buffer untouched.
-            if (document_->preview) cancel_page();
-            tabs_.invalidate_source(id_);
-            document_ = std::make_shared<Document>(std::move(job->document));
-            monitor_document();
-            cancel_recovery();
-            if (dirty()) publish();
+            adopt_move(std::make_shared<Document>(std::move(job->document)), job->inspection,
+                       job->requested_at, !job->recent_source);
             tabs_.checkpoint();
-            title();
-            inspected(job->inspection);
-            schedule_autosave();
-            if (job->inspection.change == DiskChange::Unchanged) status("Document moved to " + document_->path);
-            else if (document_->preview) status("Document moved and changed. Reload (Ctrl+R) to continue.");
-            else status("Document moved and changed. Review changes (F7).");
-            if (job->recent_source) {
-                remember_recent(*job, std::move(job->reviewed));
-                break;
-            }
-            auto recent = request(Operation::RenameRecent);
-            recent->requested_at = job->requested_at;
-            if (document_->preview) recent->inspection = job->inspection;
-            recent->entry.path = job->base->path;
-            recent->entry.version = job->base->version;
-            recent->entry.parent = job->base->parent;
-            tabs_.submit_profile(std::move(recent));
+            if (job->recent_source) remember_recent(*job, std::move(job->reviewed));
             break;
         }
         case Operation::Save:
@@ -2441,6 +2427,32 @@ private:
             if (!job->error.empty()) status(job->error, true);
             break;
         }
+    }
+
+    // Only rebind the disk snapshot. Both text areas, undo history, selections
+    // and the recovery lease belong to this live tab, not its pathname.
+    void adopt_move(std::shared_ptr<Document> next, Inspection change, unsigned long requested, bool history) {
+        auto old = document_;
+        if (old->preview) cancel_page();
+        tabs_.invalidate_source(id_);
+        document_ = std::move(next);
+        monitor_document();
+        cancel_recovery();
+        if (dirty()) publish();
+        title();
+        inspected(change);
+        schedule_autosave();
+        if (change.change == DiskChange::Unchanged) status("Document moved to " + document_->path);
+        else if (document_->preview) status("Document moved and changed. Reload (Ctrl+R) to continue.");
+        else status("Document moved and changed. Review changes (F7).");
+        if (!history) return;
+        auto recent = request(Operation::RenameRecent);
+        recent->requested_at = requested;
+        if (document_->preview) recent->inspection = change;
+        recent->entry.path = old->path;
+        recent->entry.version = old->version;
+        recent->entry.parent = old->parent;
+        tabs_.submit_profile(std::move(recent));
     }
 
     void publish() {
@@ -2521,6 +2533,7 @@ private:
             reviewable = false;
         }
         notice_ = std::move(message);
+        locate_->set_text(observed_.change == DiskChange::Folder ? "Folder…" : "Locate…");
         locate_->set_visible(missing && !notice_.empty() && !document_->path.empty());
         compare_->set_visible(reviewable && !notice_.empty() && !document_->path.empty());
         keep_->set_visible(!document_->preview && !notice_.empty());
@@ -2538,7 +2551,21 @@ private:
 
     void detach_watch() {
         reset_move();
-        if (watch_id_ >= 0) tabs_.release_watch(std::exchange(watch_id_, -1));
+        watch_id_ = -1;
+        for (auto &folder : folders_) if (folder.wd >= 0)
+            tabs_.release_watch(std::exchange(folder.wd, -1));
+    }
+
+    void attach_watches() {
+        for (auto &folder : folders_) {
+            if (folder.wd >= 0) continue;
+            file_version_t now{};
+            if (szpont_lversion(folder.path.c_str(), &now) || !now.filesystem) continue;
+            if (!folder.id.filesystem) folder.id = now;
+            if (folder.id.filesystem == now.filesystem && folder.id.inode == now.inode &&
+                folder.id.generation == now.generation) folder.wd = tabs_.watch_parent(folder.path, folder.path == parent_);
+        }
+        watch_id_ = folders_.front().wd;
     }
 
     void stop_monitor() {
@@ -2588,6 +2615,9 @@ private:
 
     void monitor_document() {
         stop_monitor();
+        folders_.clear();
+        lost_folder_.clear();
+        folder_cookie_ = 0;
         observed_ = {};
         if (!notice_.empty()) notice({});
         const auto &path = document_->path;
@@ -2599,9 +2629,14 @@ private:
         auto slash = path.find_last_of('/');
         parent_ = slash == std::string::npos ? "." : path.substr(0, slash == 0 ? 1 : slash);
         filename_ = path.substr(slash + 1);
-        watch_id_ = tabs_.watch_parent(parent_);
+        folders_.push_back({parent_, document_->parent, -1});
+        for (auto dir = parent_; dir.size() > 1 && dir.front() == '/';) {
+            dir.resize(std::max<size_t>(1, dir.rfind('/')));
+            folders_.push_back({dir, {}, -1});
+        }
+        attach_watches();
         poll_timer_ = Application::instance()->set_interval(1500, [this]() {
-            if (watch_id_ < 0) watch_id_ = tabs_.watch_parent(parent_);
+            attach_watches();
             check_disk();
         });
         // Cover changes between reading/publishing the snapshot and attaching.
@@ -3486,6 +3521,10 @@ private:
     Inspection observed_;
     std::string notice_, parent_, filename_;
     int watch_id_{-1}, move_watch_{-1};
+    struct FolderWatch { std::string path; file_version_t id; int wd; };
+    std::vector<FolderWatch> folders_;
+    std::string lost_folder_;
+    uint32_t folder_cookie_{};
     unsigned long watch_serial_{};
     uint32_t move_cookie_{};
     std::string move_name_, move_path_;
@@ -3747,7 +3786,8 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
         repair_->invalidate_preview();
         repair_->check->set_enabled(false);
         repair_->check->set_text("Checking…");
-        auto job = std::make_unique<FileJob>(Operation::PreviewRelocation, repair_->serial, 0);
+        auto job = std::make_unique<FileJob>(repair_->live ? Operation::FollowRename : Operation::PreviewRelocation,
+                                             repair_->serial, 0);
         job->path = repair_->from->text();
         job->new_folder = repair_->to->text();
         job->destination_parent = repair_->picked;
@@ -3857,7 +3897,11 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
                 finish_repair(false);
                 continue;
             }
-            if (job->op == Operation::PreviewRelocation) {
+            if (job->op == Operation::FollowRename && !job->relocations.empty() && (job->automatic || job->confirm)) {
+                finish_folder(*job);
+                continue;
+            }
+            if (job->op == Operation::PreviewRelocation || (job->op == Operation::FollowRename && !job->relocations.empty())) {
                 if (repairing() && repair_->serial == job->generation) {
                     repair_->items = std::move(job->relocations);
                     repair_->check->set_text("Preview");
@@ -4103,19 +4147,114 @@ bool EditorTabs::shortcut(XKeyEvent key) {
 
 // One ordered queue keeps both halves of a cross-directory move together,
 // even when the destination tab is inactive or several tabs share a folder.
-int EditorTabs::watch_parent(const std::string &path) {
+std::vector<Relocation> EditorTabs::folder_tabs(const std::string &from) {
+    std::vector<Relocation> items;
+    for (const auto &tab : tabs_) for (const auto &folder : tab->folders_) {
+        if (folder.path != from || tab->closing_) continue;
+        Relocation item{};
+        item.slot = tab->id_;
+        item.generation = tab->generation_;
+        item.original.pending = tab->document_;
+        item.original.path = tab->document_->path;
+        item.root_id = folder.id;
+        items.push_back(std::move(item));
+        break;
+    }
+    return items;
+}
+
+void EditorTabs::observe_folder(const inotify_event &event, std::string_view leaf) {
+    if (!event.cookie || !(event.mask & IN_MOVE)) return;
+    std::string path;
+    for (const auto &tab : tabs_) for (const auto &folder : tab->folders_) {
+        if (folder.wd != event.wd) continue;
+        auto name = folder.path + (folder.path == "/" ? "" : "/") + std::string(leaf);
+        if (!path.empty() && path != name) return; // Ambiguous watch alias.
+        path = std::move(name);
+    }
+    if (path.empty()) return;
+    if (event.mask & IN_MOVED_FROM) {
+        for (auto &tab : tabs_) for (const auto &folder : tab->folders_) {
+            if (folder.path != path) continue;
+            tab->lost_folder_ = path;
+            tab->folder_cookie_ = event.cookie;
+            tab->reset_move();
+            tab->check_disk();
+            break;
+        }
+        return;
+    }
+    std::string from;
+    for (auto &tab : tabs_) if (tab->folder_cookie_ == event.cookie) {
+        from = tab->lost_folder_;
+        tab->folder_cookie_ = 0;
+    }
+    if (from.empty()) return;
+    auto job = std::make_unique<FileJob>(Operation::FollowRename, 0, 0);
+    job->automatic = true;
+    job->path = from;
+    job->new_folder = path;
+    job->relocations = folder_tabs(from);
+    if (!job->relocations.empty()) io_.submit(std::move(job));
+}
+
+void EditorTabs::finish_folder(FileJob &job) {
+    if (!job.automatic && (!repairing() || !repair_->live || repair_->serial != job.generation)) return;
+    bool ready = batch_ == Batch::Idle && !restoring_ && !committing_ && (watch_fd_ < 0 || drain_events());
+    std::vector<Relocation *> valid;
+    for (auto &item : job.relocations) {
+        auto *tab = source(item.slot);
+        if (!ready || !item.rebound || !tab || tab->document_ != item.original.pending ||
+            tab->generation_ != item.generation || tab->saving_ || (job.automatic && tab->modal()) ||
+            !item.current(job.automatic ? &item.change : nullptr)) continue;
+        if (std::any_of(tabs_.begin(), tabs_.end(), [&](const auto &other) {
+                return other.get() != tab && other->document_->path == item.path;
+            })) continue;
+        valid.push_back(&item);
+    }
+    if (!job.automatic) {
+        repair_->publishing(false);
+        if (valid.size() != job.relocations.size()) {
+            repair_->invalidate_preview();
+            repair_->message = "Files or tabs changed. Preview again before updating.";
+            repair_->update();
+            return;
+        }
+    }
+    for (auto *item : valid) {
+        auto *tab = source(item->slot);
+        // File-manager windows keep the ordinary startup layout separately.
+        // Move only a saved view that belongs to this exact disk snapshot.
+        auto rebind_view = [&](SessionTab &view) {
+            if (view.path != item->original.path || !view.base.same_object(item->original.base) ||
+                view.base.hash != item->original.base.hash) return;
+            view = view.relocated(item->path, item->original.base, true);
+            marks_active_ = true;
+        };
+        for (auto &[index, view] : skipped_views_) rebind_view(view);
+        for (auto &view : archived_marks_) rebind_view(view);
+        ++tab->generation_;
+        tab->adopt_move(std::move(item->rebound), item->change, job.requested_at, true);
+    }
+    if (!job.automatic) finish_repair(false);
+    if (!valid.empty()) checkpoint();
+}
+
+int EditorTabs::watch_parent(const std::string &path, bool direct) {
     if (watch_fd_ < 0) {
         watch_fd_ = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
         if (watch_fd_ < 0) return -1;
         Application::instance()->watch_fd(watch_fd_, [this]() { drain_events(); });
     }
-    const uint32_t mask = IN_ONLYDIR | IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_CREATE |
-                          IN_DELETE | IN_MOVE | IN_DELETE_SELF | IN_MOVE_SELF;
+    // Ancestors only need move notifications. Never narrow a shared watch
+    // that also serves as another document's immediate parent.
+    uint32_t mask = IN_ONLYDIR | IN_MASK_ADD | IN_MOVE | IN_DELETE_SELF | IN_MOVE_SELF;
+    if (direct) mask |= IN_MODIFY | IN_ATTRIB | IN_CLOSE_WRITE | IN_CREATE | IN_DELETE;
     return inotify_add_watch(watch_fd_, path.c_str(), mask);
 }
 
 void EditorTabs::release_watch(int wd) {
-    for (auto &tab : tabs_) if (tab->watch_id_ == wd) return;
+    for (auto &tab : tabs_) for (auto &folder : tab->folders_) if (folder.wd == wd) return;
     inotify_rm_watch(watch_fd_, wd);
     for (auto &tab : tabs_) if (tab->move_watch_ == wd) {
         tab->reset_move();
@@ -4130,6 +4269,8 @@ bool EditorTabs::drain_events() {
         watch_fd_ = -1;
         for (auto &tab : tabs_) {
             tab->watch_id_ = -1;
+            for (auto &folder : tab->folders_) folder.wd = -1;
+            tab->folder_cookie_ = 0;
             tab->reset_move();
             tab->check_disk();
         }
@@ -4152,11 +4293,12 @@ bool EditorTabs::drain_events() {
             auto owner = std::find_if(tabs_.begin(), tabs_.end(), [&](const auto &tab) {
                 return tab->watch_id_ >= 0 && tab->watch_id_ == event.wd;
             });
-            if (owner == tabs_.end()) continue; // Retired watch, including its IN_IGNORED.
             if (event.mask & (IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF | IN_UNMOUNT)) {
-                for (auto &tab : tabs_) if (tab->watch_id_ == event.wd) {
+                for (auto &tab : tabs_) for (auto &folder : tab->folders_) if (folder.wd == event.wd) {
+                    if (event.mask & IN_MOVE_SELF) tab->lost_folder_ = folder.path;
                     tab->detach_watch();
                     tab->check_disk();
+                    break;
                 }
                 continue;
             }
@@ -4169,7 +4311,8 @@ bool EditorTabs::drain_events() {
                 }
             } else if (leaf.empty() || leaf.size() == event.len || leaf == "." || leaf == ".." ||
                        leaf.find('/') != leaf.npos) return invalidate();
-            else for (auto &tab : tabs_) tab->observe_entry(event, leaf, **owner);
+            else if (event.mask & IN_ISDIR) observe_folder(event, leaf);
+            else if (owner != tabs_.end()) for (auto &tab : tabs_) tab->observe_entry(event, leaf, **owner);
         }
     }
     return false;
@@ -4735,7 +4878,21 @@ void EditorTabs::repair_paths() {
         repair_->items.push_back(std::move(item));
     }
     if (common.size() > 1) common.pop_back();
-    repair_->from->set_text(common);
+    show_repair(common, false);
+}
+
+void EditorTabs::locate_folder(Editor &editor) {
+    if (blocked() || restoring_ || clearing_ || batch_ != Batch::Idle || editor.saving_) return;
+    const auto &from = editor.lost_folder_.empty() ? editor.parent_ : editor.lost_folder_;
+    repair_->items = folder_tabs(from);
+    if (repair_->items.empty()) return;
+    show_repair(from, true);
+}
+
+void EditorTabs::show_repair(const std::string &from, bool live) {
+    repair_->live = live;
+    repair_->publishing(false);
+    repair_->from->set_text(from);
     repair_->picked = {};
     repair_->to->set_text("");
     repair_->invalidate_preview();
@@ -4749,6 +4906,18 @@ void EditorTabs::repair_paths() {
 void EditorTabs::finish_repair(bool apply) {
     if (!repairing() || repair_->saving) return;
     if (apply) {
+        if (repair_->live) {
+            auto job = std::make_unique<FileJob>(Operation::FollowRename, repair_->serial, 0);
+            job->confirm = true;
+            job->path = repair_->from->text();
+            job->new_folder = repair_->to->text();
+            job->destination_parent = repair_->picked;
+            for (const auto &item : repair_->items)
+                if (item.selected && item.preview) job->relocations.push_back(item);
+            if (job->relocations.empty()) return;
+            repair_->publishing(true);
+            return io_.submit(std::move(job));
+        }
         if (!tracking_ || session_queue_.active || !session_queue_.jobs.empty()) {
             repair_->message = "Session write pending. Try again or choose Later and review with F10.";
             repair_->update();
@@ -4765,6 +4934,7 @@ void EditorTabs::finish_repair(bool apply) {
         return;
     }
     repair_->items.clear();
+    repair_->live = false;
     window_.set_focus_scope(nullptr);
     repair_->set_visible(false);
     remove_child(repair_);

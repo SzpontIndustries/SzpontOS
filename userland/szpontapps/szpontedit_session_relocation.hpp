@@ -38,6 +38,7 @@ public:
         check->set_text("Preview");
         for (auto &item : items) {
             item.preview.reset();
+            item.rebound.reset();
             item.path.clear();
             item.status.clear();
             item.selected = item.moved = false;
@@ -48,9 +49,10 @@ public:
     void publishing(bool busy) {
         saving = busy;
         for (auto button : {check, toggle, apply, back, use_folder, browse}) button->set_enabled(!busy);
-        from->set_enabled(!busy);
         to->set_enabled(!busy);
         list->set_enabled(!busy);
+        from->set_enabled(!busy && !live);
+        use_folder->set_enabled(!busy && !live);
         if (busy) message = "Checking selected files and saving the session…";
         update();
     }
@@ -67,7 +69,7 @@ public:
         }
         list->set_entries(std::move(rows), true);
         toggle->set_enabled(std::any_of(items.begin(), items.end(), [](const auto &v) { return bool(v.preview); }));
-        apply->set_text("Open selected (" + std::to_string(count) + ")");
+        apply->set_text((live ? "Update tabs (" : "Open selected (") + std::to_string(count) + ")");
         apply->set_enabled(count != 0);
         update();
     }
@@ -91,7 +93,7 @@ public:
     }
 
     unsigned long serial{};
-    bool saving{};
+    bool saving{}, live{};
     std::string message;
     file_version_t picked{};
     std::shared_ptr<SzpontUI::FilePicker> picker;
@@ -120,7 +122,8 @@ private:
             painter.draw_text({ui_px(8), y, width() - ui_px(16), from->height()}, text,
                               theme.default_font(), theme.text_primary());
         };
-        label(0, message.empty() ? "Repair session — only verified moves are preselected. Toggle to approve a replacement." : message.c_str());
+        label(0, !message.empty() ? message.c_str() : live ? "Locate moved folder — only verified originals can update open tabs. Edits are kept." :
+              "Repair session — only verified moves are preselected. Toggle to approve a replacement.");
         label(from->bounds().y, "Old folder");
         label(to->bounds().y, "New folder");
     }

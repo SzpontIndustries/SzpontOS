@@ -2162,7 +2162,7 @@ SessionTab SessionTab::relocated(const std::string &destination, const SessionBa
     return view;
 }
 
-bool Relocation::current() const {
+bool Relocation::current(Inspection *concurrent) const {
     if (!preview || !attached(root, root_id) || !attached(folder(path), preview->parent)) return false;
     // Reject a symlink in the relative suffix, including one substituted
     // between preview and publication that leads back to the same leaf.
@@ -2171,8 +2171,56 @@ bool Relocation::current() const {
         if (lstat(path.substr(0, i).c_str(), &st) || !S_ISDIR(st.st_mode)) return false;
     }
     file_version_t now{};
-    return !szpont_lversion(path.c_str(), &now) && same_version(preview->version, now) &&
-           (!moved || path == original.path || original_absent(original.path));
+    if (szpont_lversion(path.c_str(), &now) || !same_generation(preview->version, now)) return false;
+    if (!same_version(preview->version, now)) {
+        // A write after the worker's inspection still belongs to the moved
+        // object. Explicit approvals, however, are for one exact version.
+        if (!concurrent || !original.pending) return false;
+        *concurrent = {DiskChange::Contents, now};
+    }
+    if (original.pending) return !attached(folder(original.path), original.pending->parent);
+    return !moved || path == original.path || original_absent(original.path);
+}
+
+void Relocation::follow_folder(const std::string &from, const std::string &to, const file_version_t &picked) {
+    const auto &source = *original.pending;
+    auto approved = preview;
+    preview.reset();
+    rebound.reset();
+    moved = selected = false;
+    status = "Folder unavailable or replaced";
+    if (!session_path(from) || !session_path(to) || !session_path(source.path) ||
+        source.path.compare(0, from.size() + 1, from + "/") || from == to) return;
+    root = to;
+    path = to + source.path.substr(from.size());
+    if (!session_path(path) || !attached(root, root_id) || (picked.filesystem && !same_generation(picked, root_id)) ||
+        attached(from, root_id) || source.unresolved || source.publication_barrier) return;
+
+    // A directory rename changes neither the file nor its immediate parent.
+    // Inspect against the old snapshot so an intervening write cannot silently
+    // become the new save baseline. No decoding or buffer replacement here.
+    auto candidate = std::make_shared<Document>(source);
+    candidate->path = path;
+    change = candidate->inspect();
+    status = "Missing, replaced or inaccessible";
+    if (change.change != DiskChange::Unchanged && change.change != DiskChange::Metadata &&
+        change.change != DiskChange::Contents) return;
+    original.base = SessionBase::capture(source);
+    preview = original.base;
+    if (change.change != DiskChange::Unchanged) preview->version = change.version;
+    moved = true;
+    if ((approved && !same_version(approved->version, preview->version)) || !current(approved ? nullptr : &change)) {
+        preview.reset();
+        moved = false;
+        status = "Changed during review — preview again";
+        return;
+    }
+    if (change.change != DiskChange::Unchanged) preview->version = change.version;
+    if (!candidate->draft_origin)
+        candidate->draft_origin = std::make_shared<DraftOrigin>(DraftOrigin{source.path, original.base});
+    rebound = std::move(candidate);
+    selected = true;
+    status = change.change == DiskChange::Unchanged ? "Verified original" : "Original edited — review with F7";
 }
 
 void Relocation::inspect(const std::string &from, const std::string &to, const file_version_t &directory) {
@@ -3561,6 +3609,7 @@ Inspection Document::follow_move(const Document &source, const file_version_t &d
     sync_pending = source.sync_pending;
     publication_barrier = source.publication_barrier;
     unresolved = source.unresolved;
+    draft_origin = source.draft_origin;
     return change;
 }
 
@@ -4930,6 +4979,14 @@ void FileJob::run() {
         inspection = base->inspect();
         break;
     case Operation::FollowRename: {
+        if (!relocations.empty()) {
+            if (new_folder.size() > 1 && new_folder.back() == '/') new_folder.pop_back();
+            for (auto &item : relocations) {
+                item.follow_folder(path, new_folder, destination_parent);
+                if (!automatic && !confirm) item.rebound.reset(); // Keep just the preview until approval.
+            }
+            break;
+        }
         document.path = picked ? picked->path : path;
         inspection = document.follow_move(*base, picked ? picked->parent : destination_parent,
                                           picked ? &*picked : nullptr, error);

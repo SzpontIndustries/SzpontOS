@@ -359,8 +359,13 @@ struct Relocation {
     std::string root;
     file_version_t root_id{};
     bool moved{}, selected{};
+    // Live tabs keep their immutable disk baseline, even on conflict.
+    unsigned long generation{};
+    Inspection change{};
+    std::shared_ptr<Document> rebound;
+    void follow_folder(const std::string &from, const std::string &to, const file_version_t &picked);
     void inspect(const std::string &from, const std::string &to, const file_version_t &directory);
-    bool current() const;
+    bool current(Inspection *concurrent = nullptr) const;
     bool matches(const Document &doc) const;
 };
 
