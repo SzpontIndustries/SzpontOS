@@ -150,6 +150,17 @@ bool is_word_char(uint32_t cp) {
     return cp == '_' || cp == '-' || cp == '.' || cp == '/' || cp == ':' || cp == '~' || cp >= 0x80;
 }
 
+bool regional(uint32_t cp) { return cp >= 0x1f1e6 && cp <= 0x1f1ff; }
+
+// Limit positive-width joins to pictographs. A stray ZWJ must not consume
+// the next printable shell character or turn ordinary text into wide cells.
+bool pictograph(uint32_t cp) {
+    return (cp >= 0x1f000 && cp <= 0x1faff && !regional(cp)) ||
+           (cp >= 0x2190 && cp <= 0x2bff) || cp == 0xa9 || cp == 0xae ||
+           cp == 0x203c || cp == 0x2049 || cp == 0x2122 || cp == 0x2139 ||
+           cp == 0x3030 || cp == 0x303d || cp == 0x3297 || cp == 0x3299;
+}
+
 // A column edit can cut a graphic at either endpoint. Clear both halves
 // before moving columns so unrelated halves can never be joined together.
 void split_at(std::vector<Cell> &cells, int col, const Cell &blank) {
@@ -162,7 +173,7 @@ void split_at(std::vector<Cell> &cells, int col, const Cell &blank) {
 std::string Cell::utf8() const {
     if (!width) return {};
     auto text = SzpontUI::Utf8::encode(codepoint);
-    if (marks) for (auto mark : *marks) text += SzpontUI::Utf8::encode(mark);
+    if (suffix) for (auto cp : *suffix) text += SzpontUI::Utf8::encode(cp);
     return text;
 }
 
@@ -808,6 +819,7 @@ void TerminalSession::fit_screen(int cols, int rows) {
     int old_rows = static_cast<int>(s.grid.size());
     int old_cols = static_cast<int>(s.grid.front().cells.size());
     if (old_rows == rows && old_cols == cols) return;
+    if (s.at_margin && cols != old_cols) s.cluster = ClusterState::Closed;
     s.bottom = s.bottom == old_rows - 1 ? rows - 1 : std::min(s.bottom, rows - 1);
     if (s.top >= s.bottom) {
         s.top = 0;
@@ -819,6 +831,7 @@ void TerminalSession::fit_screen(int cols, int rows) {
     }
 
     // Full-screen applications address a rectangular grid and redraw on SIGWINCH.
+    if (s.cursor.x >= cols) s.cluster = ClusterState::Closed;
     int shift = std::max(0, s.cursor.y + 1 - rows);
     s.grid.erase(s.grid.begin(), s.grid.begin() + shift);
     s.grid.resize(rows);
@@ -891,11 +904,16 @@ void TerminalSession::reflow(int cols, int rows) {
         if (!line || !line_at(line - 1).wrapped) next_row(false);
         const auto &src = line_at(line);
         const int extent = src.extent();
-        for (int i = 0; i < extent; ++i) {
+        for (int i = 0; i < extent;) {
             const auto &cell = src.cells[i];
-            if (x + cell.width > cols) next_row(true);
-            positions[i] = {produced - 1, x};
-            output.back().cells[x++] = cell;
+            const int span = cell.width == 2 ? 2 : 1;
+            if (x + span > cols) next_row(true);
+            // Keep physical offsets for CUP and selection, but wrap only
+            // between clusters, never between a lead and its continuation.
+            for (int j = 0; j < span; ++j, ++i) {
+                positions[i] = {produced - 1, x};
+                output.back().cells[x++] = src.cells[i];
+            }
         }
         positions[extent] = {produced - 1, x};
         int length = extent;
@@ -1134,6 +1152,7 @@ void TerminalSession::erase_chars(int count) {
 }
 
 void TerminalSession::home() {
+    screen_.cluster = ClusterState::Closed;
     auto &c = screen_.cursor;
     c.reflow_delta = 0;
     c.x = 0;
@@ -1142,6 +1161,7 @@ void TerminalSession::home() {
 }
 
 void TerminalSession::restore_cursor() {
+    screen_.cluster = ClusterState::Closed;
     auto &c = screen_.cursor;
     c = screen_.saved;
     if (c.origin) c.y = std::clamp(c.y, screen_.top, screen_.bottom);
@@ -1165,6 +1185,7 @@ void TerminalSession::set_alt_screen(int mode, bool enable) {
 }
 
 void TerminalSession::index_line(bool reverse) {
+    screen_.cluster = ClusterState::Closed;
     auto &c = screen_.cursor;
     c.reflow_delta = 0;
     if (!reverse) screen_.grid[c.y].wrapped = false;
@@ -1274,7 +1295,7 @@ void TerminalSession::handle_csi(char final_char) {
             switch (mode) {
             case 1: set_input_mode(app_cursor_, enable); break;
             case 6: c.origin = enable; home(); break;
-            case 7: c.auto_wrap = enable; c.wrap_pending = false; break;
+            case 7: c.auto_wrap = enable; c.wrap_pending = false; screen_.cluster = ClusterState::Closed; break;
             case 12: screen_.appearance.blink = enable; break;
             case 25: screen_.appearance.visible = enable; break;
             case 66: set_input_mode(app_keypad_, enable); break;
@@ -1315,6 +1336,7 @@ void TerminalSession::handle_csi(char final_char) {
     int origin = c.origin ? screen_.top : 0;
     int limit = c.origin ? screen_.bottom : rows_ - 1;
     if (std::string_view("ABCDEFGH`adefIJKLMPSTXZ@").find(final_char) != std::string_view::npos) {
+        screen_.cluster = ClusterState::Closed;
         c.wrap_pending = false;
         c.reflow_delta = 0;
     }
@@ -1407,22 +1429,50 @@ void TerminalSession::handle_csi(char final_char) {
 
 void TerminalSession::put_codepoint(uint32_t cp) {
     int width = wcwidth(static_cast<wchar_t>(cp));
-    if (!width) {
-        auto &c = screen_.cursor;
-        int x = c.x - !c.wrap_pending;
-        auto &cells = screen_.grid[c.y].cells;
-        if (!c.auto_wrap && c.x == cols_ - 1 && cells[c.x].printed) x = c.x;
-        if (x < 0) return;
-        if (!cells[x].width) --x;
-        auto &base = cells[x];
-        if (!base.printed || (base.marks && base.marks->size() >= Cell::max_marks)) return;
-        auto marks = std::make_shared<std::u32string>();
-        if (base.marks) *marks = *base.marks;
-        marks->push_back(cp);
-        base.marks = std::move(marks);
-        screen_.last_graphic = base;
-        return;
+    auto &s = screen_;
+    auto &c = s.cursor;
+    const bool modifier = cp >= 0x1f3fb && cp <= 0x1f3ff;
+    const bool extend = !width || cp == 0x200d || (cp >= 0xe0020 && cp <= 0xe007f) ||
+        (cp >= 0x300 && SzpontUI::Utf8::unicode_class(SzpontUI::Utf8::encode(cp), 0) ==
+                        SzpontUI::Utf8::WordClass::Mark);
+    const bool pair = regional(cp) && regional(s.last_graphic.codepoint) && !s.last_graphic.suffix;
+    const bool joined = s.cluster == ClusterState::AfterJoiner && pictograph(cp);
+    const bool toned = modifier && pictograph(s.last_graphic.codepoint);
+    if (s.cluster != ClusterState::Closed && (extend || pair || joined || toned)) {
+        // Resolve from the live cursor rather than retaining a pointer across
+        // PTY reads, scrolls, reflow or an alternate-screen round trip.
+        int end = c.x + int(c.wrap_pending || s.at_margin);
+        int x = end - s.last_graphic.width;
+        auto &cells = s.grid[c.y].cells;
+        if (x >= 0 && cells[x].printed && cells[x].width == s.last_graphic.width &&
+            cells[x].codepoint == s.last_graphic.codepoint && cells[x].suffix == s.last_graphic.suffix) {
+            auto &base = cells[x];
+            // Continue consuming the cluster after truncation, without ever
+            // retaining an unbounded pending string or swallowing the next base.
+            s.cluster = cp == 0x200d && pictograph(base.codepoint)
+                ? ClusterState::AfterJoiner : ClusterState::Open;
+            if (base.suffix && base.suffix->size() >= Cell::max_suffix) return;
+            auto suffix = std::make_shared<std::u32string>();
+            if (base.suffix) *suffix = *base.suffix;
+            suffix->push_back(cp);
+            base.suffix = std::move(suffix);
+            const bool key = base.codepoint == '#' || base.codepoint == '*' ||
+                             (base.codepoint >= '0' && base.codepoint <= '9');
+            const bool wide = pair || joined || toned || (key && cp == 0x20e3) ||
+                              (cp == 0xfe0f && (key || pictograph(base.codepoint)));
+            if (wide && base.width == 1 && (x + 1 < cols_ || c.auto_wrap)) {
+                Cell graphic = base;
+                graphic.width = 2;
+                c.x = x;
+                c.wrap_pending = false;
+                put_graphic(graphic, true);
+            } else {
+                s.last_graphic = base;
+            }
+            return;
+        }
     }
+    if (!width || cp == 0x200d || (cp >= 0xe0020 && cp <= 0xe007f)) return;
     if (width < 0) { cp = 0xfffd; width = 1; }
     Cell graphic;
     graphic.codepoint = cp;
@@ -1431,34 +1481,53 @@ void TerminalSession::put_codepoint(uint32_t cp) {
     put_graphic(graphic);
 }
 
-void TerminalSession::put_graphic(Cell graphic) {
+void TerminalSession::put_graphic(Cell graphic, bool widening) {
     auto &c = screen_.cursor;
     c.reflow_delta = 0;
+    screen_.cluster = ClusterState::Closed;
     bool pad = !c.wrap_pending && c.x + graphic.width > cols_;
     if (pad && !c.auto_wrap) return;
     if (c.wrap_pending || pad) {
+        auto &sel = screen_.selection;
+        TermCoord old{scrollback_count() + c.y, c.x};
+        bool move_anchor = widening && sel.active && sel.anchor == old;
+        bool move_end = widening && sel.active && sel.end == old;
         if (pad) clear_line(c.y, c.x, cols_, false);
         c.x = 0;
         bool advances = c.y == screen_.bottom || c.y < rows_ - 1;
         index_line();
+        TermCoord start{scrollback_count() + c.y, 0};
+        if (move_anchor) sel.anchor = start;
+        if (move_end) sel.end = start;
         if (advances && c.y > 0) {
             auto &prev = screen_.grid[c.y - 1];
             prev.wrapped = true;
             prev.padded = pad;
         }
     }
-    if (insert_mode_) insert_chars(graphic.width);
+    if (insert_mode_) {
+        // In-place growth already inserted the lead column on the first print.
+        if (widening && !pad) {
+            ++c.x;
+            insert_chars(1);
+            --c.x;
+        } else insert_chars(graphic.width);
+    }
     auto &line = screen_.grid[c.y];
     auto &cells = line.cells;
     Cell blank{' ', c.fg, c.bg};
     split_at(cells, c.x, blank);
     split_at(cells, c.x + graphic.width, blank);
-    graphic.fg = c.fg;
-    graphic.bg = c.bg;
-    graphic.attrs = c.attrs;
+    if (!widening) {
+        graphic.fg = c.fg;
+        graphic.bg = c.bg;
+        graphic.attrs = c.attrs;
+    }
     cells[c.x] = screen_.last_graphic = graphic;
-    if (graphic.width == 2) cells[c.x + 1] = {0, c.fg, c.bg, c.attrs, true, 0};
+    if (graphic.width == 2) cells[c.x + 1] = {0, graphic.fg, graphic.bg, graphic.attrs, true, 0};
     c.x += graphic.width;
+    screen_.cluster = ClusterState::Open;
+    screen_.at_margin = !c.auto_wrap && c.x == cols_;
     if (c.x == cols_) {
         line.padded = false;
         --c.x;
@@ -1572,6 +1641,7 @@ void TerminalSession::put_byte(uint8_t byte) {
         }
     }
     if (byte < 32 || byte == 127) {
+        if (byte == '\r' || byte == '\b' || byte == '\t') screen_.cluster = ClusterState::Closed;
         switch (byte) {
         case 0x1b: state_ = State::Esc; break;
         case '\r': c.x = 0; c.wrap_pending = false; break;
@@ -1709,7 +1779,7 @@ std::optional<std::string> TerminalSession::extract_range(TermCoord a, TermCoord
         for (int c = c0; c <= c1; ++c) {
             const auto &cell = (*row)[c];
             if (!cell.width) continue;
-            if (!cell.marks && cell.codepoint < 128) out += static_cast<char>(cell.codepoint);
+            if (!cell.suffix && cell.codepoint < 128) out += static_cast<char>(cell.codepoint);
             else out += cell.utf8();
         }
         if (!source.wrapped && line < b.line) out += '\n';
@@ -1761,7 +1831,7 @@ std::vector<SearchMatch> TerminalSession::search(std::string_view query) const {
                 columns.push_back(x);
             };
             append(cell.codepoint);
-            if (cell.marks) for (auto mark : *cell.marks) append(mark);
+            if (cell.suffix) for (auto cp : *cell.suffix) append(cp);
         }
         size_t pos = 0;
         while ((pos = line_lower.find(q_lower, pos)) != std::string::npos) {

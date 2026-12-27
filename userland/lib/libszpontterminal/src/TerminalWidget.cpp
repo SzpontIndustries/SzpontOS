@@ -1005,7 +1005,7 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
     const int first_abs = sess.visible_first_line();
 
     auto draw_cell = [&](const Cell &cell, Rect cr, Color fg) {
-        if (cell.marks || cell.width == 2) {
+        if (cell.suffix || cell.width == 2) {
             // Shape only this graphic: shaping across cells would let font
             // advances and ligatures move text away from the PTY columns.
             auto run = TextShaper::shape_text(cell.utf8(), mono_font_);

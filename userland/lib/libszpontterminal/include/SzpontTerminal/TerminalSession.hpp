@@ -40,8 +40,9 @@ struct Cell {
     uint16_t attrs{0};
     bool printed{}; // A typed space occupies a position; grid padding does not.
     uint8_t width{1}; // 0 is the trailing column of a width-2 graphic.
-    static constexpr size_t max_marks = 16;
-    std::shared_ptr<const std::u32string> marks{};
+    // Immutable suffix shared by history, REP and frozen DEC 2026 frames.
+    static constexpr size_t max_suffix = 16;
+    std::shared_ptr<const std::u32string> suffix{};
     std::string utf8() const;
 };
 
@@ -241,7 +242,7 @@ private:
     void handle_csi(char final_char);
     void put_byte(uint8_t byte);
     void put_codepoint(uint32_t cp);
-    void put_graphic(Cell graphic);
+    void put_graphic(Cell graphic, bool widening = false);
 
     int master_fd_{-1};
     termios initial_modes_{};
@@ -276,6 +277,7 @@ private:
         std::optional<bool> blink;
         bool visible{true};
     };
+    enum class ClusterState { Closed, Open, AfterJoiner };
     struct Screen {
         CursorAppearance appearance;
         std::vector<Row> grid;
@@ -285,6 +287,8 @@ private:
         int offset{};
         TermCoord view_anchor{-1, 0};
         Cell last_graphic{};
+        ClusterState cluster{};
+        bool at_margin{}; // Last print reached the edge with DECAWM disabled.
     } screen_, inactive_;
 
     CursorShape profile_shape_{CursorShape::Block};
