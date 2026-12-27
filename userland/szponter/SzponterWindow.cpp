@@ -1432,11 +1432,12 @@ public:
     std::shared_ptr<ListBox> rows = std::make_shared<ListBox>();
     std::shared_ptr<Button> prev = std::make_shared<Button>("Prev page"), next = std::make_shared<Button>("Next page"),
         open = std::make_shared<Button>("Open"), choose = std::make_shared<Button>("Open with…"),
+        save = std::make_shared<Button>("Export hit…"),
         close = std::make_shared<Button>("Close");
 
     OccurrencePanel() : Widget("Occurrences") {
         add_child(rows);
-        for (auto &b : {prev, next, open, choose, close}) add_child(b);
+        for (auto &b : {prev, next, open, choose, save, close}) add_child(b);
         set_visible(false);
     }
 
@@ -1447,9 +1448,9 @@ public:
         int w = std::min(width() - ui_px(12), ui_px(800)), h = std::min(height(), ui_px(600));
         card = {(width() - w) / 2, (height() - h) / 2, w, h};
         int pad = ui_px(8), x = card.x + pad, row = ThemeManager::instance().control_height();
-        int step = (w - pad) / 5, y = card.bottom() - row - pad;
+        int step = (w - pad) / 6, y = card.bottom() - row - pad;
         rows->set_bounds({x, card.y + 2 * row, w - 2 * pad, std::max(1, h - 3 * row - 2 * pad)});
-        for (auto &b : {prev, next, open, choose, close}) {
+        for (auto &b : {prev, next, open, choose, save, close}) {
             b->set_bounds({x, y, step - pad, row});
             x += step;
         }
@@ -1678,6 +1679,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     occurrences_->close->on_click.connect([this] { close_occurrences(); });
     occurrences_->open->on_click.connect([this] { open_occurrence(false); });
     occurrences_->choose->on_click.connect([this] { open_occurrence(true); });
+    occurrences_->save->on_click.connect([this] { open_occurrence(false, true); });
     occurrences_->rows->on_activated.connect([this](int) { open_occurrence(false); });
     searches_action_.on_click.connect([this] { show_searches(); });
     searches_->run->on_click.connect([this] { run_saved_search(); });
@@ -2814,6 +2816,7 @@ struct SzponterWindow::Search {
     std::vector<std::string> failures;
     std::string message;
     bool recheck{}, sync_failed{};
+    std::atomic_flag commit_gate = ATOMIC_FLAG_INIT;
 
     void process_manifest() {
         namespace M = DocumentManifest;
@@ -2882,7 +2885,7 @@ struct SzponterWindow::Search {
             }
             if (!destination) {
                 item.match_line = record.line;
-                item.match_column = item.nano_column = record.column;
+                item.match_column = record.column;
                 if (record.line) item.record = record.ordinal;
                 documents.push_back(std::move(item));
                 continue;
@@ -2907,11 +2910,12 @@ struct SzponterWindow::Search {
             }
             if (output.size() > M::max_paths) { message = "More than 4096 records."; return; }
         }
+        if (position_source && !destination) validate_positions();
         if ((source && !M::current(*source)) || (position_source && !M::current(*position_source)) || !base.current())
             message = "Document list or base folder changed. Import again.";
         if (!destination || !failures.empty() || !message.empty() || cancelled) return;
         bool published = false;
-        int rc = M::save(*destination, output, published);
+        int rc = M::save(*destination, output, published, position_source ? &*position_source : nullptr, commit_gate);
         sync_failed = published && rc;
         if (sync_failed) message = "List published, but directory sync failed: ";
         else if (rc == EAGAIN || rc == EEXIST) message = "Document or destination changed. Choose again: ";
@@ -2961,28 +2965,108 @@ struct SzponterWindow::Search {
 
     enum class ScanResult { Valid, Invalid, RetryLegacy, Interrupted };
 
-    ScanResult scan_text(int fd, size_t size, OccurrencePage &result,
-                         const SzpontDesktop::LegacyText::CodePage *page = nullptr,
-                         std::optional<size_t> skip = {}) {
+    template<class Emit>
+    ScanResult decode(int fd, size_t size, const SzpontDesktop::LegacyText::CodePage *page, Emit emit) {
         DocumentDecoder decoder(page);
-        EditorColumn editor;
-        NanoColumn nano;
-        uint32_t recent[max_query + context];
-        struct Columns { size_t editor, nano; } columns[max_query + context];
-        const size_t capacity = query.size() + context;
-        size_t remaining = size, line = 1, column = 0, matched = 0, offset = 0, count = 0;
-        size_t pending = 0, tails[OccurrencePage::limit]{};
-        bool cr = false;
-        auto append = [](Occurrence &hit, uint32_t cp) {
-            hit.excerpt += Utf8::encode(cp == '\t' || cp == '\f' ? ' ' : cp);
-        };
-        auto &hits = result.hits;
+        size_t remaining = size;
         while (remaining && !cancelled) {
             ssize_t n = pread(fd, decoder.data(), std::min(remaining, decoder.block_size), size - remaining);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) { incomplete = true; return ScanResult::Interrupted; }
             remaining -= n;
             if (!decoder.consume(n, !remaining, [&](uint32_t cp) {
+                emit(cp, decoder);
+                return true;
+            })) return decoder.may_retry_legacy() ? ScanResult::RetryLegacy : ScanResult::Invalid;
+        }
+        return cancelled ? ScanResult::Interrupted : ScanResult::Valid;
+    }
+
+    // Sort only indices: duplicate and out-of-order records keep their original
+    // rows. Decode once per document, even for thousands of positions.
+    void validate_positions() {
+        namespace Legacy = SzpontDesktop::LegacyText;
+        using Point = std::pair<size_t, size_t>;
+        auto point = [&](size_t i) { return Point{documents[i].match_line, documents[i].match_column}; };
+        std::map<std::string, std::vector<size_t>> groups;
+        std::vector<std::optional<size_t>> columns(documents.size());
+        for (size_t i = 0; i < documents.size(); ++i) groups[documents[i].full_path].push_back(i);
+        for (auto &[path, indices] : groups) {
+            if (cancelled) return;
+            std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) { return point(a) < point(b); });
+            const auto &item = documents[indices.front()];
+            auto check = [&](int fd, const Legacy::CodePage *page) {
+                size_t line = 1, cursor = 0;
+                EditorColumn editor;
+                NanoColumn nano;
+                bool cr = false, utf8 = !page;
+                for (auto i : indices) columns[i].reset();
+                auto visit = [&](size_t column, size_t nano_column) {
+                    Point here{line, column};
+                    while (cursor < indices.size() && point(indices[cursor]) <= here) {
+                        auto i = indices[cursor++];
+                        if (point(i) == here) columns[i] = utf8 ? nano_column : 0;
+                    }
+                };
+                auto status = decode(fd, item.size, page, [&](uint32_t cp, const DocumentDecoder &decoder) {
+                    if (cursor == indices.size()) return; // Still validate the encoding through EOF.
+                    utf8 = decoder.utf8();
+                    if (line == 1 && editor.end_column() == 1 && decoder.utf8_bom()) nano.push(0xfeff);
+                    if (cp == '\n' && cr) { cr = false; return; }
+                    cr = cp == '\r';
+                    if (cr || cp == '\n') {
+                        visit(editor.end_column(), nano.end_column());
+                        ++line;
+                        editor = {};
+                        nano = {};
+                    } else visit(editor.push(cp), utf8 ? nano.push(cp) : 0);
+                });
+                if (status == ScanResult::Valid) visit(editor.end_column(), nano.end_column());
+                return status;
+            };
+            bool valid = checked_read(AT_FDCWD, item, [&](int fd) {
+                auto status = check(fd, nullptr);
+                if (status == ScanResult::RetryLegacy && item.type == FileType::Text) {
+                    status = check(fd, &Legacy::windows1250);
+                    if (status == ScanResult::Invalid) status = check(fd, &Legacy::iso88592);
+                }
+                return status == ScanResult::Valid;
+            });
+            if (cancelled) return;
+            if (!valid || !DocumentManifest::current({path, item.version, item.parent}))
+                for (auto i : indices) columns[i].reset();
+            for (auto i : indices) {
+                auto &row = documents[i];
+                if (columns[i] && same_version(item.version, row.version) && same_object(item.parent, row.parent)) {
+                    row.nano_column = *columns[i];
+                    continue;
+                }
+                failures.push_back("Record " + std::to_string(row.record) + ": Cannot verify line " +
+                    std::to_string(row.match_line) + ":" + std::to_string(row.match_column) + " in " +
+                    FileOperations::encode_path(path));
+                row.record = 0;
+            }
+        }
+        documents.erase(std::remove_if(documents.begin(), documents.end(),
+            [](const FileItem &item) { return !item.record; }), documents.end());
+    }
+
+    ScanResult scan_text(int fd, size_t size, OccurrencePage &result,
+                         const SzpontDesktop::LegacyText::CodePage *page = nullptr,
+                         std::optional<size_t> skip = {}) {
+        EditorColumn editor;
+        NanoColumn nano;
+        uint32_t recent[max_query + context];
+        struct Columns { size_t editor, nano; } columns[max_query + context];
+        const size_t capacity = query.size() + context;
+        size_t line = 1, column = 0, matched = 0, offset = 0, count = 0;
+        size_t pending = 0, tails[OccurrencePage::limit]{};
+        bool cr = false;
+        auto append = [](Occurrence &hit, uint32_t cp) {
+            hit.excerpt += Utf8::encode(cp == '\t' || cp == '\f' ? ' ' : cp);
+        };
+        auto &hits = result.hits;
+        auto status = decode(fd, size, page, [&](uint32_t cp, const DocumentDecoder &decoder) {
                 ++offset;
                 if (cp == '\r' || cp == '\n') {
                     if (!cr || cp != '\n') ++line;
@@ -3031,9 +3115,8 @@ struct SzponterWindow::Search {
                 tails[hits.size() - 1] = std::min(context, preview - shown);
                 for (size_t i = 0; i < shown; ++i) append(hit, recent[(start + i) % capacity]);
                 return true;
-            })) return decoder.may_retry_legacy() ? ScanResult::RetryLegacy : ScanResult::Invalid;
-        }
-        if (cancelled) return ScanResult::Interrupted;
+        });
+        if (status != ScanResult::Valid) return status;
         // Count first when going backwards, so dense documents never require
         // retaining every preceding excerpt or an unbounded page index.
         if (backwards && !skip && count) {
@@ -3068,7 +3151,8 @@ struct SzponterWindow::Search {
         return true;
     }
 
-    bool content_matches(int parent, FileItem &item) {
+    template<class Read>
+    bool checked_read(int parent, const FileItem &item, Read read) {
         if (!item.version.filesystem || item.size > max_document) { incomplete = true; return false; }
         const auto &name = parent == AT_FDCWD ? item.full_path : item.name;
         int fd = openat(parent, name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | O_NOCTTY);
@@ -3078,11 +3162,15 @@ struct SzponterWindow::Search {
         auto unchanged = [&] { return !fversion(fd, &version) && same_version(version, item.version); };
         bool valid = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size >= 0 &&
                      static_cast<size_t>(st.st_size) == item.size && unchanged();
-        bool found = valid && read_text(fd, item);
+        bool found = valid && read(fd);
         if (!cancelled && valid) valid = unchanged() && !szpont_lversion(item.full_path.c_str(), &version) &&
                                          same_version(version, item.version);
         if (::close(fd) || !valid) { incomplete = true; return false; }
-        if (!found || cancelled) return false;
+        return found && !cancelled;
+    }
+
+    bool content_matches(int parent, FileItem &item) {
+        if (!checked_read(parent, item, [&](int fd) { return read_text(fd, item); })) return false;
         item.type = FileType::Text;
         return true;
     }
@@ -3223,7 +3311,7 @@ bool SzponterWindow::sort_ready(Scan &scan) {
     return false;
 }
 
-void SzponterWindow::pick_manifest(bool save, bool all, bool positions) {
+void SzponterWindow::pick_manifest(bool save, bool all, bool positions, const FileItem *single) {
     if (closing_ || manifest_ || request_ || waiting_ || executor_.active() || opening_ || unavailable_ ||
         protected_path(current_path_) || editing_name() || (manifest_picker_ && manifest_picker_->is_visible())) return;
     auto job = std::make_shared<Search>();
@@ -3231,7 +3319,10 @@ void SzponterWindow::pick_manifest(bool save, bool all, bool positions) {
     job->identity = directory_;
     job->generation = navigation_;
     job->trash = trash_root_;
-    if (save) {
+    if (single) {
+        job->paths.push_back({{single->full_path, single->version, single->parent},
+                              single->match_line, single->match_column});
+    } else if (save) {
         if ((all || positions) && (!recursive_ || search_pending_ || (job_ && !collection_) || scan_))
             return paste_status("Wait for search to finish.");
         job->position_source = position_source_;
@@ -3290,7 +3381,7 @@ void SzponterWindow::start_manifest(std::shared_ptr<Search> job) {
         return paste_status("Folder or operation changed. Choose again.");
     if (int rc = job->start()) return paste_status(std::string("Cannot process document list: ") + strerror(rc));
     manifest_ = std::move(job);
-    paste_status("Checking document list…");
+    paste_status("Checking document list… · Esc to cancel");
     manifest_timer_ = Application::instance()->set_interval(60, [this] { finish_manifest(); });
 }
 
@@ -3301,7 +3392,7 @@ void SzponterWindow::finish_manifest() {
     manifest_timer_ = 0;
     auto job = std::move(manifest_);
     if (manifest_picker_ && !manifest_picker_->is_visible()) manifest_picker_.reset();
-    if (job->cancelled) return paste_status("Import cancelled.");
+    if (job->cancelled) return paste_status(job->destination ? "Export cancelled." : "Import cancelled.");
     if (job->sync_failed) {
         FileOperations::Result report;
         report.detail = "Document list synchronization unconfirmed";
@@ -3326,6 +3417,8 @@ void SzponterWindow::finish_manifest() {
 }
 
 void SzponterWindow::accept_collection(std::shared_ptr<Search> job) {
+    if (job->position_source && !DocumentManifest::current(*job->position_source))
+        return paste_status("Document list changed. Import again.");
     if (closing_ || request_ || waiting_ || executor_.active() || editing_name() || pending_created_.filesystem ||
         !pending_selection_.empty() || job->generation != navigation_ || !same_object(directory_, job->identity) ||
         !current_directory() || job->documents.empty()) return paste_status("View changed. Import the list again.");
@@ -3370,6 +3463,7 @@ void OccurrencePanel::display(FileItem document, size_t page, bool back) {
               " matches per page · ←/→ pages · ↑/↓ select · Enter opens · Esc closes";
     prev->set_enabled(number != 0);
     next->set_enabled(back || matches.more);
+    save->set_enabled(true);
     open->set_enabled(true);
     choose->set_enabled(true);
     rows->set_enabled(true);
@@ -3417,7 +3511,7 @@ void SzponterWindow::change_page(bool back) {
         return panel.update();
     }
     panel.caption = "Checking document and loading matches… · Esc to cancel";
-    for (auto &b : {panel.prev, panel.next, panel.open, panel.choose}) b->set_enabled(false);
+    for (auto &b : {panel.prev, panel.next, panel.open, panel.choose, panel.save}) b->set_enabled(false);
     panel.rows->set_enabled(false);
     panel.update();
     page_timer_ = Application::instance()->set_interval(40, [this] {
@@ -3435,7 +3529,7 @@ void SzponterWindow::change_page(bool back) {
     });
 }
 
-void SzponterWindow::open_occurrence(bool choose) {
+void SzponterWindow::open_occurrence(bool choose, bool save) {
     auto &panel = *occurrences_;
     if (!panel.is_visible() || (page_job_ && !page_job_->cancelled)) return;
     size_t index = panel.rows->selected();
@@ -3449,6 +3543,7 @@ void SzponterWindow::open_occurrence(bool choose) {
         restart_search();
         return paste_status("Document changed. Repeating search.");
     }
+    if (save) return pick_manifest(true, false, true, &item);
     begin_open({item}, choose);
 }
 
@@ -6314,8 +6409,8 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
         return;
     }
     if (key == XK_Escape) {
-        if (manifest_ && !manifest_->destination) {
-            manifest_->cancelled = true;
+        if (manifest_) {
+            if (!manifest_->done && !manifest_->commit_gate.test_and_set()) manifest_->cancelled = true;
             event.accept();
             return;
         }

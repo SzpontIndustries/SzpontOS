@@ -1,6 +1,7 @@
 #pragma once
 
 #include <SzpontUI/Widgets/Controls.hpp>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <climits>
@@ -118,7 +119,9 @@ inline int load(const File &source, std::vector<Record> &files, std::string &iss
 
 // Publication and durability are separate outcomes: never retry a successful
 // rename just because the directory barrier failed.
-inline int save(const Target &target, const std::vector<Record> &files, bool &published) {
+inline int save(const Target &target, const std::vector<Record> &files, bool &published,
+                const File *source, std::atomic_flag &commit_gate) {
+    published = false;
     if (files.empty() || files.size() > max_paths || !valid(target.path)) return EINVAL;
     std::string bytes;
     const bool positions = positioned(target.path);
@@ -157,15 +160,24 @@ inline int save(const Target &target, const std::vector<Record> &files, bool &pu
         if (close(fd) && !error) error = errno;
     }
     if (!error && fsync(parent)) error = errno;
-    if (!error) for (const auto &record : files) {
-        const auto &file = record.file;
-        if (!current(file) || access(file.path.c_str(), R_OK)) { error = EAGAIN; break; }
-    }
     auto change = [&](bool publish) {
         for (int attempt = 0; attempt < 4; ++attempt) {
             auto epoch = szpont_tree_epoch();
             if (!epoch || fversion(parent, &id) || !matches(id, target.parent, false)) return EAGAIN;
-            if (publish && target.conflict()) return EAGAIN;
+            if (publish) {
+                // Repeat source checks inside each guarded namespace snapshot.
+                const File *last = nullptr;
+                for (const auto &record : files) {
+                    const auto &file = record.file;
+                    if (last && last->path == file.path && matches(last->version, file.version) &&
+                        matches(last->parent, file.parent, false)) continue;
+                    if (!current(file) || access(file.path.c_str(), R_OK)) return EAGAIN;
+                    last = &file;
+                }
+                if ((source && !current(*source)) || target.conflict()) return EAGAIN;
+                // Escape and the first publication attempt compete for this gate.
+                if (!attempt && commit_gate.test_and_set()) return ECANCELED;
+            }
             if (!szpont_publish_sibling(temp.c_str(), publish ? target.path.c_str() : nullptr, &staged,
                     publish && target.version ? &*target.version : nullptr, &id, epoch)) return 0;
             if (errno != EAGAIN) return errno;

@@ -114,6 +114,7 @@ class EditorColumn {
     }
 
 public:
+    size_t end_column() const { return next_ + 1; }
     size_t push(unsigned cp) {
         if (boundary(cp)) {
             start_ = next_;
@@ -129,6 +130,7 @@ public:
 class NanoColumn {
     size_t next_{};
 public:
+    size_t end_column() const { return next_ + 1; }
     size_t push(unsigned cp) {
         size_t start = next_;
         if (cp == '\t') next_ += 8 - next_ % 8;

@@ -182,7 +182,7 @@ private:
     void show_occurrences();
     void close_occurrences();
     void change_page(bool back);
-    void open_occurrence(bool choose);
+    void open_occurrence(bool choose, bool save = false);
     std::shared_ptr<SavedSearchPanel> searches_;
     SzpontUI::Button searches_action_{"Saved searches…"};
     void show_searches();
@@ -200,7 +200,7 @@ private:
     SzpontUI::Button export_results_{"Export all results (NUL)…"};
     SzpontUI::Button export_positions_{"Export selected matches (.positions0)…"};
     SzpontUI::Button export_all_positions_{"Export all matches (.positions0)…"};
-    void pick_manifest(bool save, bool all, bool positions = false);
+    void pick_manifest(bool save, bool all, bool positions = false, const FileItem *single = nullptr);
     void start_manifest(std::shared_ptr<Search> job);
     void finish_manifest();
     void accept_collection(std::shared_ptr<Search> job);
