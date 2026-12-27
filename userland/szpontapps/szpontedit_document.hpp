@@ -6,6 +6,7 @@
 #include <atomic>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <deque>
 #include <vector>
 #include <pthread.h>
@@ -77,7 +78,8 @@ struct Buffer {
 
     bool decode(std::string_view bytes, Encoding interpretation = Encoding::Utf8);
     bool valid_edit(std::string &error) const;
-    bool serialize(std::string &bytes, std::string &error, bool *unrepresentable = nullptr) const;
+    bool serialize(std::string &bytes, std::string &error, bool *unrepresentable = nullptr,
+                   bool continuation = false) const;
     std::string format() const;
     std::string metadata() const;
     void restore_metadata(std::string_view data);
@@ -116,6 +118,17 @@ struct Publication {
 
 struct PageMark {
     size_t offset{}, line{}, column{}, logical{}, number{};
+};
+
+using PreviewPosition = std::pair<size_t, size_t>; // Zero-based line and display column.
+struct RangeExport {
+    PreviewPosition first, end; // Half-open, like a TextArea selection.
+    bool utf8{};
+    enum State { Running, Cancelled, Publishing };
+    std::atomic<State> state{Running};
+    std::atomic<size_t> bytes{};
+    std::atomic<size_t> scanned{};
+    std::atomic_bool verifying{};
 };
 
 struct Preview {
@@ -307,6 +320,7 @@ struct FileJob {
     size_t anchor{}, cursor{};
     SzpontUI::TextArea::MatchIndex find;
     std::shared_ptr<std::atomic_bool> cancelled;
+    std::shared_ptr<RangeExport> range;
     bool copy{false}, confirm{false}, automatic{false};
     std::unique_ptr<Destination> target;
     std::optional<SzpontUI::FilePicker::SaveTarget> selection;

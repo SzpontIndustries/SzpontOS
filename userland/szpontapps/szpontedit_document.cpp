@@ -797,7 +797,7 @@ bool Buffer::valid_edit(std::string &error) const {
     return true;
 }
 
-bool Buffer::serialize(std::string &bytes, std::string &error, bool *unrepresentable) const {
+bool Buffer::serialize(std::string &bytes, std::string &error, bool *unrepresentable, bool continuation) const {
     if (unrepresentable) *unrepresentable = false;
     if (text.size() > SzpontUI::max_text_bytes || !SzpontUI::Utf8::valid(text) ||
         text.find('\r') != text.npos || endings.find_first_not_of("LWC") != endings.npos ||
@@ -807,8 +807,8 @@ bool Buffer::serialize(std::string &bytes, std::string &error, bool *unrepresent
     }
     bytes.clear();
     bytes.reserve(text.size() + 3);
-    if (encoding == Encoding::Utf8Bom) bytes += "\xef\xbb\xbf";
-    if (encoding == Encoding::Utf8 && text.compare(0, 3, "\xef\xbb\xbf") == 0) {
+    if (!continuation && encoding == Encoding::Utf8Bom) bytes += "\xef\xbb\xbf";
+    if (!continuation && encoding == Encoding::Utf8 && text.compare(0, 3, "\xef\xbb\xbf") == 0) {
         error = "Leading U+FEFF requires an encoding with BOM.";
         return false;
     }
@@ -830,7 +830,7 @@ bool Buffer::serialize(std::string &bytes, std::string &error, bool *unrepresent
             bytes += char(le ? u : u >> 8);
             bytes += char(le ? u >> 8 : u);
         };
-        if (!page) unit(0xfeff);
+        if (!page && !continuation) unit(0xfeff);
         // UTF-8 was validated before expanding the ASCII separators.
         for (size_t i = 0; i < source.size();) {
             unsigned c = static_cast<unsigned char>(source[i++]);
@@ -2773,6 +2773,192 @@ struct PageReader {
     }
 };
 
+PreviewPosition position(const PageMark &mark) { return {mark.line, mark.column}; }
+
+// Snap a column inside a tab to its leading edge, just like Go to.
+size_t page_offset(const PageMark &at, std::string_view text, PreviewPosition target) {
+    auto [line, column] = position(at);
+    for (size_t i = 0; i <= text.size() && line <= target.first;) {
+        if (line == target.first && column == target.second) return i;
+        if (i == text.size()) break;
+        if (text[i] == '\n') { ++line; column = 0; }
+        else {
+            column += text[i] == '\t' ? 4 - column % 4 : 1;
+            if (line == target.first && column > target.second) return i;
+        }
+        i = SzpontUI::Utf8::next_grapheme(text, i);
+    }
+    return text.npos;
+}
+
+// Reproduce the stream for read-back verification rather than retaining the
+// output or trusting a checksum. Both passes use the same pinned source.
+bool stream_range(PageReader &reader, RangeExport &range, int fd, bool verify,
+                  size_t &total, std::string &error) {
+    PageMark at;
+    for (const auto &mark : reader.pages.index) {
+        if (position(mark) > range.first) break;
+        at = mark;
+    }
+    total = 0;
+    range.scanned = at.offset;
+    range.bytes = 0;
+    range.verifying = verify;
+    while (at.offset < reader.size) {
+        if (range.state == RangeExport::Cancelled) { error = "Export cancelled."; return false; }
+        Buffer page;
+        PageMark next;
+        if (!reader.read(at, page, next, error)) return false;
+        range.scanned = next.offset;
+        if (position(next) > range.first) {
+            bool final = position(next) >= range.end;
+            size_t first = position(at) < range.first ? page_offset(at, page.text, range.first) : 0;
+            size_t last = final ? page_offset(at, page.text, range.end) : page.text.size();
+            if (first == page.text.npos || last == page.text.npos || first > last) break;
+            page.text.resize(last);
+            page.endings.resize(std::count(page.text.begin(), page.text.end(), '\n'));
+            page.endings.erase(0, std::count(page.text.begin(), page.text.begin() + first, '\n'));
+            page.text.erase(0, first);
+            if (range.utf8) page.encoding = Encoding::Utf8;
+            if (!total && page.encoding == Encoding::Utf8 && page.text.compare(0, 3, "\xef\xbb\xbf") == 0)
+                page.encoding = Encoding::Utf8Bom;
+            std::string bytes;
+            if (!page.text.empty() && !page.serialize(bytes, error, nullptr, total != 0)) return false;
+            for (size_t done = 0; done < bytes.size();) {
+                char check[8192];
+                size_t left = bytes.size() - done;
+                auto n = verify ? pread(fd, check, std::min(left, sizeof(check)), total) :
+                                  write(fd, bytes.data() + done, left);
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0) return report_save_error(n ? errno : EIO, verify ? "Verification failed" : "Export failed", error);
+                if (verify && std::memcmp(check, bytes.data() + done, n)) {
+                    error = "Export verification failed. Destination kept.";
+                    return false;
+                }
+                done += n;
+                total += n;
+            }
+            range.bytes = total;
+            if (final && total) return true;
+            if (final) break;
+        }
+        at = next;
+    }
+    error = "Empty range or line/column outside the document.";
+    return false;
+}
+
+StoreResult export_range(FileJob &job) {
+    auto &error = job.error;
+    auto &range = *job.range;
+    const auto &target = *job.selection;
+    const auto &path = target.path;
+    Directory dir(folder(path));
+    struct stat original{};
+    if (range.state == RangeExport::Cancelled) {
+        error = "Export cancelled.";
+        return StoreResult::NotPublished;
+    }
+    if (!dir.valid() || !same_generation(dir.id, target.parent) || path == job.base->path || target.conflict()) {
+        error = "Destination changed or protected. Choose another file.";
+        return StoreResult::Conflict;
+    }
+    if (target.version && (same_generation(*target.version, job.base->version) ||
+        lstat(path.c_str(), &original) || !S_ISREG(original.st_mode) || same_file(original, job.base->identity) ||
+        replacement_conflict(original) != Conflict::None || access(path.c_str(), W_OK) || target.conflict())) {
+        error = "Destination changed or protected. Choose another file.";
+        return StoreResult::Conflict;
+    }
+    job.document = *job.base;
+    PageReader reader(job.document);
+    if (!reader.valid() || job.base->inspect().change != DiskChange::Unchanged) {
+        error = stale_preview;
+        return StoreResult::Conflict;
+    }
+    std::string temporary;
+    int fd = dir.temporary(temporary, ".szpontedit-");
+    if (fd < 0) {
+        report_save_error(errno, "Export creation failed", error);
+        return StoreResult::Rejected;
+    }
+    file_version_t parent{}, source_parent{}, staged{};
+    const auto source_folder = folder(job.base->path);
+    auto prepare = [&]() {
+        if (fversion(dir.fd, &parent) || !dir.valid() || szpont_lversion(source_folder.c_str(), &source_parent) ||
+            !same_generation(source_parent, job.base->parent) || target.conflict()) {
+            error = "Source or destination folder changed.";
+            return false;
+        }
+        size_t written, verified;
+        if (!stream_range(reader, range, fd, false, written, error)) return false;
+        struct stat st{};
+        if (target.version) {
+            if (fstat(fd, &st) || !same_ownership(st, original) || st.st_nlink != 1) {
+                error = "Cannot preserve ownership. Export to a new file.";
+                return false;
+            }
+            if (fchmod(fd, original.st_mode & 0777))
+                return report_save_error(errno, "Setting permissions failed", error);
+        }
+        if (fsync(fd) || fversion(fd, &staged) || fstat(fd, &st))
+            return report_save_error(errno, "Export sync failed", error);
+        if (st.st_nlink != 1 || size_t(st.st_size) != written ||
+            (target.version && !same_metadata(st, original))) {
+            error = "Export size, ownership or permissions changed. Destination kept.";
+            return false;
+        }
+        if (!stream_range(reader, range, fd, true, verified, error)) return false;
+        if (written != verified) { error = "Export size mismatch."; return false; }
+        return true;
+    };
+    bool ok = prepare();
+    if (!ok) fversion(fd, &staged);
+    if (close(fd) && ok) ok = report_save_error(errno, "Export close failed", error);
+    auto discard = [&]() {
+        if (staged.filesystem) dir.publish(temporary, nullptr, staged);
+        return StoreResult::NotPublished;
+    };
+    if (!ok) return discard();
+
+    auto epoch = szpont_tree_epoch();
+    file_version_t now{};
+    if (!dir.valid() || target.conflict() || !reader.valid() || job.base->inspect().change != DiskChange::Unchanged ||
+        szpont_lversion(source_folder.c_str(), &now) || !same_version(now, source_parent)) {
+        error = "Source or destination changed. Export stopped.";
+        return discard();
+    }
+    auto running = RangeExport::Running;
+    if (!range.state.compare_exchange_strong(running, RangeExport::Publishing)) {
+        error = "Export cancelled.";
+        return discard();
+    }
+    if (szpont_publish_sibling(temporary.c_str(), path.c_str(), &staged,
+                              target.version ? &*target.version : nullptr, &parent, epoch)) {
+        // A failed rename can already have taken effect. Inspect both names
+        // under a stable directory version, without loading either file.
+        int cause = errno;
+        file_version_t before{}, leaf{}, stage{};
+        bool stable = dir.valid() && !fversion(dir.fd, &before);
+        bool remains = !szpont_lversion(temporary.c_str(), &stage);
+        bool gone = !remains && errno == ENOENT;
+        bool published = !szpont_lversion(path.c_str(), &leaf) && same_version(staged, leaf);
+        stable = stable && !fversion(dir.fd, &now) && same_version(before, now) && dir.valid();
+        if (stable && remains && same_version(stage, staged) && !published) {
+            report_save_error(cause, "Export publication failed", error);
+            return discard();
+        }
+        if (!stable || !gone || !published) {
+            error = "Export outcome unknown. Check before retrying: " + path;
+            return StoreResult::InspectPending;
+        }
+    }
+    if (fsync(dir.fd) || !dir.valid()) {
+        error = "Export published, folder sync unconfirmed: " + path;
+        return StoreResult::SyncPending;
+    }
+    return StoreResult::Saved;
+}
+
 void page_job(FileJob &job) {
     auto &doc = job.document;
     doc = *job.base;
@@ -2853,21 +3039,13 @@ void page_job(FileJob &job) {
                 return;
             }
         } else if (job.start_line) {
-            size_t line = at.line, col = at.column;
-            for (size_t i = 0; i <= page.text.size();) {
-                if (line == job.start_line-1 && (col == job.start_column-1 ||
-                    (i < page.text.size() && page.text[i] == '\t' && col + 4 - col%4 >= job.start_column))) {
-                    if (i == page.text.size() && next.offset < reader.size) break;
-                    job.anchor = job.cursor = i;
-                    doc.baseline = std::move(page);
-                    p.first = at;
-                    p.next = next;
-                    return;
-                }
-                if (i == page.text.size() || line >= job.start_line) break;
-                if (page.text[i] == '\n') { ++line; col = 0; }
-                else col += page.text[i] == '\t' ? 4 - col%4 : 1;
-                i = SzpontUI::Utf8::next_grapheme(page.text, i);
+            auto i = page_offset(at, page.text, {job.start_line-1, job.start_column-1});
+            if (i < page.text.size() || (i == page.text.size() && next.offset == reader.size)) {
+                job.anchor = job.cursor = i;
+                doc.baseline = std::move(page);
+                p.first = at;
+                p.next = next;
+                return;
             }
             if (next.line >= job.start_line || next.offset == reader.size) {
                 job.error = "Line or column outside the document.";
@@ -2911,17 +3089,9 @@ void FileJob::run() {
         if (base->inspect().change != DiskChange::Unchanged) error = stale_preview;
         break;
     case Operation::Export: {
-        if (!base->preview || !selection || selection->version || selection->conflict() ||
-            selection->path == base->path || base->inspect().change != DiskChange::Unchanged) {
-            error = "Check the source and choose a new filename for the selection.";
-            break;
-        }
-        Destination output(selection->path);
-        if (output.state != FileResult::Missing || !same_generation(output.parent, selection->parent)) {
-            error = "Destination changed. Choose a new filename.";
-            break;
-        }
-        result = document.save(output, buffer, error);
+        if (!base || !base->preview || !selection || !range || range->first >= range->end)
+            error = "Invalid preview range.";
+        else result = export_range(*this);
         break;
     }
     case Operation::SearchTabs:

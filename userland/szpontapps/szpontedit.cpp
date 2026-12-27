@@ -1078,6 +1078,8 @@ public:
 
     void shutdown() {
         cancel_page();
+        cancel_export();
+        if (export_timer_) Application::instance()->cancel_timer(std::exchange(export_timer_, 0));
         cancel_autosave();
         if (position_timer_) Application::instance()->cancel_timer(position_timer_);
         if (!allow_close_) remember_position();
@@ -1190,13 +1192,24 @@ public:
         if (review_->is_visible()) return;
         if (key == XK_Escape) {
             if (dialog_->is_visible()) dialog_->dismiss();
+            else if (exporting_) cancel_export();
             else if (page_cancel_) { cancel_page(); preview_status(); }
             else if (destination_->is_visible()) show_go(false);
             else if (query_->is_visible()) show_search(false);
             return;
         }
         if (modal() || closing_) return;
-        if (document_->preview && (key == XK_F7 || key == XK_F9)) return;
+        if (document_->preview && key == XK_F7) {
+            if (!saving_) {
+                auto here = preview_position(text_->view_state().cursor);
+                if (mark_ == here) mark_.reset();
+                else mark_ = here;
+                preview_status();
+            }
+            event.accept();
+            return;
+        }
+        if (document_->preview && key == XK_F9) return;
         if (key == XK_F10) { tabs_.review_profile(); event.accept(); return; }
         if (key == XK_F7) {
             if (event.modifiers().shift) tabs_.choose_source(*this);
@@ -1669,9 +1682,14 @@ private:
         }
         switch (job->op) {
         case Operation::Export: {
+            if (export_timer_) Application::instance()->cancel_timer(std::exchange(export_timer_, 0));
+            exporting_.reset();
             saving_ = false;
             auto pending = std::exchange(pending_, PendingTransition{});
-            if (job->result == StoreResult::Saved) status("Selection exported — " + job->selection->path);
+            if (job->result == StoreResult::Saved) {
+                mark_.reset();
+                status("Range exported — " + job->selection->path + " · Ctrl+O to open");
+            }
             else status(job->error.empty() ? "Export not confirmed. Check the destination." : job->error, true);
             if (job->result == StoreResult::Saved && pending.action != Transition::Idle) perform(pending.action);
             break;
@@ -2073,6 +2091,7 @@ private:
 
     void install(Document document, Buffer *restored = nullptr, std::shared_ptr<RecoveryStore> store = {}) {
         remember_position();
+        mark_.reset();
         checkpoint_.reset();
         merge_offset_ = 0;
         merge_undone_ = false;
@@ -2266,7 +2285,7 @@ private:
                          "Reload", reload, "Save copy", [this]() { choose_file(PickerMode::Copy); });
     }
 
-    void choose_file(PickerMode mode, Transition after = Transition::Idle) {
+    void choose_file(PickerMode mode, Transition after = Transition::Idle, std::shared_ptr<RangeExport> range = {}) {
         if (saving_ || closing_ || modal()) return;
         if (document_->preview && mode != PickerMode::Open && mode != PickerMode::Copy) return;
         cancel_page();
@@ -2274,7 +2293,7 @@ private:
         const bool copy = mode == PickerMode::Copy, save = mode == PickerMode::Save || copy;
         const char *caption = mode == PickerMode::Locate ? "Locate moved document" :
                               mode == PickerMode::Compare ? "Compare with one document" :
-                              copy && document_->preview ? "Export selection to a new file" :
+                               copy && document_->preview ? "Export text range" :
                               copy ? "Save Copy As" : save ? "Save Document" : "Open Document";
         picker_ = std::make_shared<FilePicker>(caption, save, copy ? document_->path + ".copy" : document_->path, &window_);
         if (!save) {
@@ -2294,16 +2313,33 @@ private:
                 compare_document(0, &files.front());
             });
         } else {
-            picker_->on_save().connect([this, after, copy, revision = revision_, generation = generation_](const FilePicker::SaveTarget &selected) {
+            picker_->on_save().connect([this, after, copy, range, revision = revision_, generation = generation_](const FilePicker::SaveTarget &selected) {
                 if (revision != revision_ || generation != generation_)
                     return status("Document changed. Choose the file again.", true);
                 if (document_->preview) {
-                    auto job = request(Operation::Export);
-                    job->selection = selected;
-                    job->buffer = std::move(fragment_);
-                    saving_ = true;
-                    status("Exporting selection…");
-                    return io_.submit(std::move(job));
+                    if (!range || saving_) return;
+                    auto start = [this, range, selected, generation]() {
+                        if (generation != generation_ || saving_ || closing_) return;
+                        auto job = request(Operation::Export);
+                        job->selection = selected;
+                        job->range = exporting_ = range;
+                        saving_ = true;
+                        status("Export queued · Esc to cancel");
+                        export_timer_ = Application::instance()->set_interval(200, [this]() {
+                            if (!exporting_) return;
+                            if (exporting_->state == RangeExport::Publishing) return status("Publishing export…");
+                            if (exporting_->state == RangeExport::Cancelled) return status("Cancelling export…");
+                            if (!exporting_->bytes) return status("Finding range · " +
+                                std::to_string(exporting_->scanned.load() / 1024) + " KiB · Esc to cancel");
+                            status(std::string(exporting_->verifying ? "Verifying" : "Exporting") + " · " +
+                                   std::to_string(exporting_->bytes.load() / 1024) + " KiB · Esc to cancel");
+                        });
+                        io_.submit(std::move(job));
+                    };
+                    if (selected.version) dialog_->present("Replace existing file?", selected.path +
+                        "\nThe exported range will replace its contents.", "Replace", start);
+                    else start();
+                    return;
                 }
                 save_to(selected.path, after, copy, &selected);
             });
@@ -2349,20 +2385,16 @@ private:
     void save_document(bool choose, Transition after = Transition::Idle) {
         if (closing_ || modal()) return;
         if (document_->preview) {
-            if (!choose) return status("Read-only preview. Use Export (Ctrl+Shift+S) for selected text.");
+            if (!choose) return status("Read-only preview. Use Export (Ctrl+Shift+S) for a range.");
             if (saving_) return;
+            cancel_page();
             auto view = text_->view_state();
-            auto first = std::min(view.anchor, view.cursor), last = std::max(view.anchor, view.cursor);
-            if (first == last) return status("Select text to export first.", true);
-            fragment_ = {};
-            fragment_.text = buffer_.text.substr(first, last-first);
-            fragment_.encoding = buffer_.encoding;
-            if (fragment_.encoding == Encoding::Utf8 && fragment_.text.compare(0, 3, "\xef\xbb\xbf") == 0)
-                fragment_.encoding = Encoding::Utf8Bom;
-            fragment_.preferred = buffer_.preferred;
-            fragment_.endings = buffer_.endings.substr(std::count(buffer_.text.begin(), buffer_.text.begin()+first, '\n'),
-                                                        std::count(fragment_.text.begin(), fragment_.text.end(), '\n'));
-            return choose_file(PickerMode::Copy);
+            auto first = mark_.value_or(preview_position(view.anchor));
+            auto last = preview_position(view.cursor);
+            if (last < first) std::swap(first, last);
+            show_go(true, true);
+            destination_->set_text(coordinates(first) + "-" + (first == last ? "" : coordinates(last)));
+            return status("Range: line:column-line:column · End excluded · e.g. 1:1-5000:1");
         }
         if (saving_) {
             if (!choose && pending_.action != Transition::Batch) {
@@ -2513,10 +2545,29 @@ private:
 
     static constexpr auto position_error = "Line or column outside the document.";
 
+    PreviewPosition preview_position(size_t offset) const {
+        const auto &at = document_->preview->first;
+        size_t line = at.line, column = at.column;
+        for (size_t i = 0; i < offset && i < buffer_.text.size(); i = Utf8::next_grapheme(buffer_.text, i)) {
+            if (buffer_.text[i] == '\n') { ++line; column = 0; }
+            else column += buffer_.text[i] == '\t' ? 4 - column % 4 : 1;
+        }
+        return {line, column};
+    }
+
+    static std::string coordinates(PreviewPosition p) {
+        return std::to_string(p.first + 1) + ":" + std::to_string(p.second + 1);
+    }
+
+    void cancel_export() {
+        auto running = RangeExport::Running;
+        if (exporting_) exporting_->state.compare_exchange_strong(running, RangeExport::Cancelled);
+    }
+
     void preview_status() {
         const auto &p = *document_->preview;
         status("Read-only · Page " + std::to_string(p.first.number+1) + " · " + encoding_name(buffer_.encoding) +
-               " · Ctrl+PgUp/PgDn · Ctrl+Shift+S exports selection");
+               (mark_ ? " · Mark " + coordinates(*mark_) : " · F7 mark") + " · Ctrl+Shift+S export · Ctrl+PgUp/PgDn");
     }
 
     void cancel_page() {
@@ -2558,8 +2609,11 @@ private:
         cancel_go_->set_visible(showing);
     }
 
-    void show_go(bool showing) {
-        if (showing && !destination_->is_visible()) destination_->clear();
+    void show_go(bool showing, bool range = false) {
+        if (showing && (!destination_->is_visible() || range_input_ != range)) destination_->clear();
+        range_input_ = range;
+        go_->set_text(range ? "Export…" : "Go to");
+        destination_->set_placeholder(range ? "Start-end, e.g. 1:1-5000:1" : "Line or line:column (e.g. 12:4)");
         go_visible(showing);
         arrange(bounds());
         if (showing) destination_->set_focus();
@@ -2572,6 +2626,25 @@ private:
 
     void submit_go() {
         if (modal() || closing_) return;
+        if (range_input_) {
+            const auto input = destination_->text();
+            auto dash = input.find('-');
+            Position a, b;
+            if (dash == input.npos || !parse_position(input.substr(0, dash), a) || !parse_position(input.substr(dash+1), b) ||
+                PreviewPosition{a.line, a.column} >= PreviewPosition{b.line, b.column}) {
+                go_error_ = "Enter start-end in ascending order, e.g. 1:1-5000:1.";
+                update(status_rect_);
+                return destination_->set_focus();
+            }
+            auto range = std::make_shared<RangeExport>();
+            range->first = {a.line-1, a.column-1};
+            range->end = {b.line-1, b.column-1};
+            show_go(false);
+            auto choose = [this, range]() { choose_file(PickerMode::Copy, Transition::Idle, range); };
+            if (buffer_.encoding == Encoding::Utf8) return choose();
+            return dialog_->present("Export " + input, "Keep original line endings. Choose output encoding:",
+                encoding_name(buffer_.encoding), choose, "UTF-8", [range, choose]() { range->utf8 = true; choose(); });
+        }
         Position target;
         if (!parse_position(destination_->text(), target))
             go_error_ = "Enter a positive line or line:column, e.g. 12:4.";
@@ -2671,7 +2744,10 @@ private:
     unsigned long approved_{}, approved_revision_{};
     std::shared_ptr<Button> tab_{std::make_shared<Button>()};
     Buffer buffer_;
-    Buffer fragment_;
+    bool range_input_{};
+    std::optional<PreviewPosition> mark_;
+    std::shared_ptr<RangeExport> exporting_;
+    TimerId export_timer_{};
     std::shared_ptr<std::atomic_bool> page_cancel_;
     std::optional<TextArea::ViewState> rejected_edit_;
     std::shared_ptr<Button> format_{std::make_shared<Button>(buffer_.format())};
@@ -3106,6 +3182,10 @@ void EditorTabs::review_profile(bool closing) {
 bool EditorTabs::shortcut(XKeyEvent key) {
     auto *editor = window_.editor;
     if (!editor || editor->modal()) return false;
+    if (editor->exporting_ && XLookupKeysym(&key, 0) == XK_Escape) {
+        editor->cancel_export();
+        return true;
+    }
     const bool ctrl = key.state & ControlMask;
     const bool readonly = editor->document_->preview && window_.focused_widget() == editor->text_.get();
     if (!ctrl && !readonly) return false;
