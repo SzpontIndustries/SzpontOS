@@ -887,6 +887,8 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         stop_slides();
         end_comparison();
         if (batch_window_ && batch_window_->is_visible()) return false;
+        for (const auto &window : result_windows_)
+            if (window->is_visible()) return fail("Batch PNG", "Close the result collection first");
         if (sheet_window_ && sheet_window_->is_visible()) return false;
         if (transfer_window_ && transfer_window_->is_visible()) return false;
         if (writing_list_) { writing_list_->cancel(); return false; }
@@ -1228,7 +1230,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
         bool ready{}, conflict{};
     };
     BatchExportJournal journal;
-    enum class Operation { Load, Forget, Plan, Begin, ExportRow } operation = Operation::Load;
+    enum class Operation { Load, Forget, Plan, Begin, ExportRow, Open, Reveal, List } operation = Operation::Load;
+    ImageViewerWindow &owner;
+    std::shared_ptr<FilePicker> picker;
+    std::shared_ptr<ListExport> results;
+    std::set<int> selected_rows;
     bool recorded{}, blocked{}, confirm_forget{};
     int journal_error{};
     int initial_selection;
@@ -1248,16 +1254,21 @@ struct ImageViewerWindow::BatchWindow final : Window {
     std::shared_ptr<CheckBox> pixels = std::make_shared<CheckBox>("Nearest (pixel art)");
     std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
     std::shared_ptr<ProgressBar> progress = std::make_shared<ProgressBar>();
+    std::shared_ptr<Label> totals = std::make_shared<Label>();
     std::shared_ptr<Label> message = std::make_shared<Label>();
     std::shared_ptr<Button> back = std::make_shared<Button>("Preview all");
     std::shared_ptr<Button> action = std::make_shared<Button>("Preview selected");
     std::shared_ptr<Button> cancel = std::make_shared<Button>("Close");
     std::shared_ptr<Button> forget = std::make_shared<Button>("Forget record");
     std::shared_ptr<Button> replace = std::make_shared<Button>("Use current source / new copy");
+    std::shared_ptr<Button> open_results = std::make_shared<Button>("Open PNGs");
+    std::shared_ptr<Button> reveal = std::make_shared<Button>("Show in folder");
+    std::shared_ptr<Button> save_paths = std::make_shared<Button>("Export NUL…");
+    std::shared_ptr<Button> retry = std::make_shared<Button>("Retry selected");
     std::unique_ptr<Worker> worker = std::make_unique<Worker>();
 
-    BatchWindow(Files files, const std::string &initial, int selected)
-        : Window({ui_px(704), ui_px(566)}, "Batch PNG — originals from disk"), initial_selection(selected), choices(std::move(files)) {
+    BatchWindow(ImageViewerWindow &viewer, Files files, const std::string &initial, int selected)
+        : Window({ui_px(704), ui_px(566)}, "Batch PNG — originals from disk"), owner(viewer), initial_selection(selected), choices(std::move(files)) {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int w, int h = 32) {
             add_child(widget);
@@ -1270,9 +1281,18 @@ struct ImageViewerWindow::BatchWindow final : Window {
         place(limit, 278, 48, 108);
         place(pixels, 406, 48, 280);
         place(copies, 14, 84, 676);
-        place(list, 14, 122, 676, 260);
+        place(list, 14, 122, 676, 218);
+        place(open_results, 14, 350, 152);
+        place(reveal, 176, 350, 168);
+        place(save_paths, 354, 350, 158);
+        place(retry, 522, 350, 168);
+        open_results->on_click.connect([this] { select_results(Operation::Open); });
+        reveal->on_click.connect([this] { select_results(Operation::Reveal); });
+        save_paths->on_click.connect([this] { select_results(Operation::List); });
+        retry->on_click.connect([this] { begin(true); });
         place(progress, 14, 392, 676, 22);
-        place(message, 14, 424, 676);
+        place(totals, 14, 416, 676, 26);
+        place(message, 14, 442, 676, 26);
         place(back, 14, 472, 190);
         place(action, 316, 472, 242);
         place(cancel, 570, 472, 120);
@@ -1315,15 +1335,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
         action->on_click.connect([this] {
             if (active) return;
             if (!preview) return prepare(false);
-            preview = false;
-            cursor = 0;
-            operation = Operation::Begin;
-            auto job = std::make_shared<Export>();
-            job->batch_step = [this](Worker &, Export &) { return checkpoint(); };
-            submit(job);
+            begin(false);
         });
         cancel->on_click.connect([this] { close(); });
         set_close_guard([this] {
+            if (picker && picker->is_visible()) return false;
             if (!active) return true;
             interrupt();
             message->set_text("Cancelling…");
@@ -1335,11 +1351,17 @@ struct ImageViewerWindow::BatchWindow final : Window {
             Application::instance()->watch_fd(worker->fd, [this] { receive(); });
             message->set_text("Looking for a saved PNG batch…");
             auto job = std::make_shared<Export>();
-            job->batch_step = [this](Worker &, Export &) {
+            job->batch_step = [this](Worker &, Export &task) {
                 std::string bytes;
                 if (int error = journal.load(bytes)) return error;
                 if (bytes.empty()) return 0;
-                return transfer(bytes, true) ? 0 : EINVAL;
+                if (!transfer(bytes, true)) return EINVAL;
+                for (auto &row : rows) {
+                    if (task.cancelled) return ECANCELED;
+                    if (row.state != Row::Unpublished) verify(row, task);
+                    row.ready = false;
+                }
+                return 0;
             };
             submit(job);
         }
@@ -1374,6 +1396,9 @@ struct ImageViewerWindow::BatchWindow final : Window {
         forget->set_text("Forget record");
         forget->set_enabled(!active && recorded && !blocked);
         replace->set_enabled(!active && started && !blocked);
+        for (auto button : {open_results, reveal, save_paths}) button->set_enabled(!active && started && !blocked);
+        retry->set_enabled(!active && started && preview && !blocked);
+        list->set_enabled(!active);
         const bool editable = !active && !preview && !blocked;
         destination->set_enabled(editable && !started);
         limit->set_enabled(editable && !started);
@@ -1383,12 +1408,13 @@ struct ImageViewerWindow::BatchWindow final : Window {
         back->set_enabled(!active && !blocked && (!started || preview));
         back->set_text(started ? "Change policy" : preview ? "Change selection" : "Preview all");
         action->set_enabled(!active && !blocked);
-        action->set_text(preview ? (started ? "Resume unfinished" : "Export PNG") :
+        action->set_text(preview ? (started ? "Resume all ready" : "Export PNG") :
                          started ? "Verify batch" : "Preview selected");
         update();
     }
     void select_sources(int selected) {
         preview = false;
+        totals->set_text("");
         std::vector<ListEntry> items;
         for (auto &file : choices) items.push_back({file.path, {}, {}});
         list->set_multiple(true);
@@ -1407,6 +1433,150 @@ struct ImageViewerWindow::BatchWindow final : Window {
         pthread_mutex_unlock(&worker->mutex);
         controls();
     }
+    void begin(bool selected_only) {
+        if (active || !preview || blocked) return;
+        if (std::none_of(rows.begin(), rows.end(), [](const Row &row) { return row.ready; }))
+            return message->set_text("No pending work. Change policy to verify again.");
+        if (selected_only) {
+            const auto &marks = list->selected_indices();
+            if (std::none_of(marks.begin(), marks.end(), [this](int i) { return rows[i].ready; }))
+                return message->set_text("Select ready or sync-pending rows in the verified preview.");
+            for (size_t i = 0; i < rows.size(); ++i) {
+                if (!rows[i].ready || marks.count(i)) continue;
+                rows[i].ready = false;
+                if (rows[i].state != Row::Sync) rows[i].result = "Deferred";
+            }
+        }
+        preview = false;
+        totals->set_text("");
+        cursor = 0;
+        operation = Operation::Begin;
+        auto job = std::make_shared<Export>();
+        job->batch_step = [this](Worker &, Export &) { return checkpoint(); };
+        submit(job);
+    }
+
+    // The rename preserves the stage token. Only a completed directory
+    // barrier (Saved) makes the verified name eligible for handoff.
+    bool verify(Row &row, Export &task, Snapshot *pin = nullptr) {
+        Export evidence;
+        restore(row, evidence);
+        auto reject = [&](const char *reason) {
+            if (!task.cancelled) {
+                row.conflict = true;
+                row.ready = false;
+                row.result = reason;
+            }
+            return false;
+        };
+        if (task.cancelled || evidence.reconcile(0, true)) return reject("Output missing, replaced or unavailable");
+        const bool published = evidence.outcome == Export::Published;
+        File png(published ? row.path : row.temporary, O_NOFOLLOW);
+        if (!published) evidence.outcome = Export::Unknown;
+        Snapshot checked;
+        if (row.proof.verify(png.fd, task.cancelled) || !checked.capture(png.fd) ||
+            !checked.matches_token(row.staged) || checked.version.changes != row.staged.changes ||
+            evidence.reconcile(0, true) || published != (evidence.outcome == Export::Published))
+            return reject("PNG changed or unreadable");
+        row.conflict = false;
+        if (!published) {
+            row.result = "Staged; not published";
+            return true;
+        }
+        if (row.state != Row::Saved) row.state = Row::Sync;
+        row.ready = row.state == Row::Sync;
+        row.result = row.ready ? "Published; sync pending" : "Saved · verified";
+        if (pin) *pin = checked;
+        return true;
+    }
+
+    void select_results(Operation op) try {
+        if (active || !started || blocked || (picker && picker->is_visible())) return;
+        selected_rows.clear();
+        for (int i : list->selected_indices())
+            if (rows[i].state == Row::Saved && !rows[i].conflict) selected_rows.insert(i);
+        if (selected_rows.empty()) return message->set_text("Ctrl/Shift to select confirmed PNGs. Verify batch to refresh.");
+        if (op == Operation::Reveal && selected_rows.size() > 123)
+            return message->set_text("Select at most 123 PNGs to show in Szponter.");
+        operation = op;
+        results = std::make_shared<ListExport>();
+        if (op != Operation::List) return run_results();
+        picker = std::make_shared<FilePicker>("Export confirmed PNG paths", true, "exports.files0", this,
+                                               std::vector<FilePicker::Filter>{{"NUL paths", {".files0"}}});
+        picker->set_save_extension(".files0");
+        picker->on_save().connect([this](const FilePicker::SaveTarget &target) {
+            if (target.version) return message->set_text("Choose an unused name for the result list.");
+            results->target = target;
+            run_results();
+        });
+        picker->on_close.connect([this] { controls(); });
+        for (auto button : {open_results, reveal, save_paths, retry, action, back, replace, forget}) button->set_enabled(false);
+        list->set_enabled(false);
+        picker->show();
+    } catch (const std::bad_alloc &) { controls(); message->set_text("Not enough memory for selection"); }
+
+    void run_results() {
+        auto job = std::make_shared<Export>();
+        job->batch_step = [this](Worker &engine, Export &task) {
+            results->ticket = task.generation;
+            for (int index : selected_rows) {
+                auto &row = rows[index];
+                Snapshot pin;
+                if (task.cancelled) return ECANCELED;
+                if (row.state != Row::Saved || !verify(row, task, &pin)) return task.cancelled ? ECANCELED : EAGAIN;
+                results->files.push_back({{row.path, row.staged, parent}, pin});
+            }
+            if (operation == Operation::List) {
+                results->include.assign(results->files.size(), true);
+                // Protect unselected outputs and original names too, including
+                // missing members, in the list writer's final epoch check.
+                for (const auto &row : rows) if (!row.path.empty())
+                    results->files.push_back({{row.path, row.staged, parent}, {}});
+                results->files.insert(results->files.end(), sources->begin(), sources->end());
+                results->include.resize(results->files.size(), false);
+                return results->save(engine.generation);
+            }
+            std::vector<std::string> args{Handoff::Launch::opener, "--show-in-folder", "--"};
+            size_t position = 0;
+            for (int index : selected_rows) {
+                const auto &entry = results->files[position++];
+                Snapshot named;
+                if (entry.audit(named) != Entry::Valid) {
+                    rows[index].conflict = true;
+                    rows[index].result = "Output changed during verification";
+                    return EAGAIN;
+                }
+                if (operation == Operation::Reveal) args.push_back(entry.path);
+            }
+            if (task.cancelled) return ECANCELED;
+            return operation == Operation::Reveal ? Handoff::run(args, nullptr) : 0;
+        };
+        message->set_text("Checking selected PNG versions and checksums…");
+        submit(job);
+    }
+
+    void finish_results(int error) try {
+        auto verified = std::move(results);
+        controls();
+        if (error) {
+            report(false);
+            if (verified->phase == ListExport::Published) return message->set_text("List published; directory sync failed");
+            return message->set_text(error == EAGAIN ? "PNG or destination changed. Verify batch and select again." :
+                error == E2BIG ? "Selection too large; select fewer PNGs." : strerror(error));
+        }
+        if (operation == Operation::Open) {
+            auto &windows = owner.result_windows_;
+            windows.erase(std::remove_if(windows.begin(), windows.end(), [](const auto &w) { return !w->is_visible(); }), windows.end());
+            auto viewer = std::make_shared<ImageViewerWindow>();
+            windows.push_back(viewer);
+            viewer->show();
+            auto files = std::make_shared<Files>(std::move(verified->files));
+            if (!viewer->start_open(files->front().path, files, 0, OpenMode::Next, files->size()))
+                return message->set_text("Cannot open the result collection");
+        }
+        message->set_text(std::to_string(selected_rows.size()) + (operation == Operation::Open ? " PNGs opened in a new collection" :
+            operation == Operation::Reveal ? " PNGs sent to Szponter" : " PNG paths exported to " + verified->target.path));
+    } catch (const std::bad_alloc &) { message->set_text("Not enough memory for the result collection"); }
     bool transfer(std::string &bytes, bool reading) {
         BatchExportJournal::Codec io{bytes, reading};
         uint32_t magic = 0x31425053, count = rows.size(); // SPB1
@@ -1505,35 +1675,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
             auto &entry = (*sources)[i];
             const bool resolve_this = int(i) == resolve;
             if (!resolve_this && row.state != Row::Unpublished) {
-                Export evidence;
-                restore(row, evidence);
-                if (evidence.reconcile(0, true)) {
-                    row.conflict = true;
-                    row.result = "Output changed or unavailable";
-                    continue;
-                }
-                File png(evidence.outcome == Export::Published ? row.path : row.temporary, O_NOFOLLOW);
-                if (evidence.outcome == Export::NotPublished) evidence.outcome = Export::Unknown;
-                Snapshot checked;
-                if (row.proof.verify(png.fd, task.cancelled) || !checked.capture(png.fd) ||
-                    !checked.matches_token(row.staged) || checked.version.changes != row.staged.changes ||
-                    evidence.reconcile(0, true)) {
-                    row.conflict = true;
-                    row.result = "PNG changed or unreadable";
-                    continue;
-                }
-                if (evidence.outcome == Export::Published) {
-                    if (row.state != Row::Saved) row.state = Row::Sync;
-                    row.ready = row.state == Row::Sync;
-                    row.result = row.ready ? "Published; sync pending" : "Saved · verified";
-                    Snapshot source;
-                    if (!source.lookup(entry.path) || !entry.accepts(source)) {
-                        row.result += " · source changed";
-                        row.conflict = true;
-                        row.ready = false;
-                    }
-                    continue;
-                }
+                // Published copies remain valid independently of the originals.
+                if (!verify(row, task) || row.state != Row::Staged) continue;
             }
             Snapshot file, dir_before, dir_after;
             auto path = parent_path(entry.path);
@@ -1670,6 +1813,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
         if (!job) return;
         active.reset();
         resolve = -1;
+        if (operation == Operation::Open || operation == Operation::Reveal || operation == Operation::List)
+            return finish_results(job->error);
         if (journal_error || ((operation == Operation::Load || operation == Operation::Forget || operation == Operation::Begin) && job->error)) {
             blocked = true;
             controls();
@@ -1690,8 +1835,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
             limit->set_text(longest ? std::to_string(longest) : "");
             pixels->set_checked(nearest);
             copies->set_checked(keep);
-            report(false);
-            return message->set_text("Saved batch · Verify sources and outputs before resuming.");
+            return report(false);
         }
         if (operation == Operation::Begin) {
             recorded = started = running = true;
@@ -1711,7 +1855,10 @@ struct ImageViewerWindow::BatchWindow final : Window {
         job->batch_step = {};
         auto &row = rows[cursor];
         row.ready = false;
-        if (row.state == Row::Sync) row.result = job->conflict ? job->conflict : "Published; sync unconfirmed";
+        if (row.state == Row::Sync) {
+            row.conflict = job->conflict != nullptr;
+            row.result = job->conflict ? job->conflict : "Published; sync unconfirmed";
+        }
         else if (row.state == Row::Saved) row.result = "Saved";
         else if (row.state == Row::Staged) row.result = job->conflict ? job->conflict : "Check staged PNG";
         else if (job->cancelled) row.result = "Cancelled";
@@ -1728,27 +1875,32 @@ struct ImageViewerWindow::BatchWindow final : Window {
     }
     void report(bool stopped) {
         running = false;
-        size_t saved = 0, pending = 0;
+        size_t saved = 0, pending = 0, sync = 0, unfinished = 0;
         std::vector<ListEntry> items;
         for (size_t i = 0; i < rows.size(); ++i) {
             auto &row = rows[i];
-            if (stopped && row.ready) { row.ready = false; row.result = "Not attempted"; }
+            if (stopped && row.ready) {
+                row.ready = false;
+                if (row.state != Row::Sync) row.result = "Not attempted";
+            }
             if (row.state == Row::Saved && !row.conflict) ++saved;
+            else if (row.state == Row::Sync && !row.conflict) ++sync;
+            else if (!row.ready) ++unfinished;
             if (row.ready) ++pending;
             items.push_back({row.result + "   " + row.path.substr(row.path.rfind('/') + 1), (*sources)[i].path, {}});
         }
-        list->set_multiple(false);
+        list->set_multiple(started);
         list->set_entries(std::move(items));
         controls();
-        if (preview) {
-            message->set_text(std::to_string(pending) + " to export or verify · " + std::to_string(rows.size()) + " selected");
-            action->set_enabled(pending != 0);
-        } else {
-            progress->set_value(float(cursor) / rows.size());
-            message->set_text(std::string(stopped ? "Cancelled · " : "") + std::to_string(saved) + " saved · " +
-                              std::to_string(rows.size() - saved) + " unfinished");
-            action->set_enabled(true);
-        }
+        totals->set_text(std::to_string(saved) + " confirmed · " + std::to_string(sync) + " need sync · " +
+                         std::to_string(unfinished) +
+                         " failed/unfinished" + (preview ? " · " + std::to_string(pending) + " ready" : ""));
+        if (!preview) progress->set_value(float(saved) / rows.size());
+        message->set_text(!started ? "Review output names before exporting." : preview ?
+            "Ctrl/Shift: select confirmed PNGs or retry ready rows." :
+            std::string(stopped ? "Stopped · " : "") + "Ctrl/Shift: select PNGs. Verify batch to retry.");
+        action->set_enabled(!preview || pending != 0);
+        retry->set_enabled(started && preview && pending != 0);
     }
 };
 
@@ -2235,7 +2387,7 @@ void ImageViewerWindow::choose_batch() try {
             files.push_back(std::move(entry));
         }
     }
-    batch_window_ = std::make_shared<BatchWindow>(std::move(files), directory_, selected);
+    batch_window_ = std::make_shared<BatchWindow>(*this, std::move(files), directory_, selected);
     batch_window_->show();
 } catch (const std::bad_alloc &) {
     fail(current_file_, "Not enough memory for batch export");

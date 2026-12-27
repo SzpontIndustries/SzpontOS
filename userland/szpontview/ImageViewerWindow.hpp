@@ -349,6 +349,7 @@ private:
     void save_sheet(std::shared_ptr<const Files> files, size_t active, PngSheet layout, uint64_t ticket);
     struct BatchWindow;
     std::shared_ptr<SzpontUI::Window> batch_window_;
+    std::vector<std::shared_ptr<ImageViewerWindow>> result_windows_;
     void choose_batch();
     std::shared_ptr<Export> exporting_;
     std::shared_ptr<Export> pending_sync_;
