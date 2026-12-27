@@ -1772,8 +1772,8 @@ bool recover_profile(const Directory &dir, const std::string &name, const file_v
     if (!ok || bytes.size() != intent_magic.size() + sizeof(h)) return conflict();
     std::memcpy(&h, bytes.data() + intent_magic.size(), sizeof(h));
     std::string suffix(h.suffix, sizeof(h.suffix));
-    const bool persistent_batch = name == "save-batch" && (dir.id.filesystem & (1UL << 63));
-    if (!h.boot || (h.boot != boot_token() && !persistent_batch) || !same_generation(h.folder, dir.id) ||
+    const bool persistent = (name == "save-batch" || name == "move") && (dir.id.filesystem & (1UL << 63));
+    if (!h.boot || (h.boot != boot_token() && !persistent) || !same_generation(h.folder, dir.id) ||
         !same_version(h.owner, lease) || !h.staged.filesystem || h.name_hash != fingerprint(name) ||
         suffix.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != suffix.npos ||
         h.size < 8 + sizeof(unsigned long) ||
@@ -3234,7 +3234,18 @@ bool RecoveryStore::current_intent() const {
            !szpont_lversion((file_ + (slot ? ".1" : ".0")).c_str(), &record) && same_version(record, slots_[slot]);
 }
 
+void RecoveryStore::moved(const std::shared_ptr<const Document> &before, const std::shared_ptr<Document> &after) {
+    before_move_ = before;
+    after_move_ = after;
+}
+
 bool RecoveryStore::checkpoint(const Document &doc, const Buffer &buffer, std::string &error) {
+    // Typing and display disconnects can enqueue a snapshot before the UI
+    // receives Move. Redirect only that exact immutable tab baseline.
+    if (after_move_) {
+        if (before_move_.lock().get() == &doc) return publish(*after_move_, buffer, error);
+        after_move_.reset();
+    }
     if (submission_ && !same_version(doc.version, submission_->staged)) {
         Document snapshot = doc;
         snapshot.unresolved = submission_;
@@ -5041,6 +5052,224 @@ void SaveBatch::complete(FileJob &job) {
     write(job.batch_error);
 }
 
+namespace {
+// The journal is written before the first visible rename. Its phase can be
+// inferred from the two guarded names, including a crash inside publication.
+struct MoveRecord {
+    file_version_t source{}, parent{}, destination{}, copy{};
+    struct stat from_folder{}, to_folder{};
+    unsigned long boot{}, hash{}, length{};
+    char suffix[6]{};
+
+    bool copying() const { return parent.filesystem != destination.filesystem; }
+    std::string stage(const MoveRequest &m) const {
+        return folder(m.to) + "/.szpontedit-" + std::string(suffix, sizeof(suffix));
+    }
+    bool read(const Directory &dir, MoveRequest &m) {
+        int fd = openat(dir.fd, "move", O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+        if (fd < 0) return errno == ENOENT;
+        std::string bytes;
+        bool ok = read_checked(fd, m.journal, "SZEDMOV1", sizeof(*this) + 8192, bytes);
+        close(fd);
+        if (!ok || bytes.size() <= 8 + sizeof(*this)) return false;
+        std::memcpy(this, bytes.data() + 8, sizeof(*this));
+        bytes.erase(0, 8 + sizeof(*this));
+        if (length >= bytes.size() || !boot || !source.filesystem || !copy.filesystem ||
+            parent.filesystem != source.filesystem || destination.filesystem != copy.filesystem ||
+            !S_ISDIR(from_folder.st_mode) || !S_ISDIR(to_folder.st_mode) ||
+            (!copying() && !same_version(source, copy)) ||
+            (copying() && std::string_view(suffix, sizeof(suffix)).find_first_not_of(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != std::string_view::npos)) return false;
+        m.from = bytes.substr(0, length);
+        m.to = bytes.substr(length);
+        return session_path(m.from) && session_path(m.to) && m.from != m.to;
+    }
+    bool write(const Directory &dir, const file_version_t &lease, MoveRequest &m) {
+        length = m.from.size();
+        std::string bytes("SZEDMOV1");
+        bytes.append(reinterpret_cast<const char *>(this), sizeof(*this));
+        bytes += m.from + m.to;
+        ProfileWrite p;
+        if (!publish_profile(dir, "move", bytes, {}, lease, p)) return false;
+        m.journal = p.published;
+        return true;
+    }
+};
+
+void move_document(FileJob &job) {
+    auto &m = job.move;
+    auto fail = [&](MoveResult result, const std::string &message) {
+        m.result = result;
+        job.error = message;
+        return true; // Handled; the account lock may be released.
+    };
+    auto conflict = [&] { return fail(MoveResult::Conflict, "Move conflict: file or folder changed. Buffer kept."); };
+    bool ok = with_profile_lock("move", [&](const Directory &dir, const file_version_t &lease) {
+        MoveRecord record{};
+        MoveRequest pending;
+        if (!record.read(dir, pending)) return fail(MoveResult::Conflict, "Cannot verify the pending move journal.");
+        if (job.op == Operation::CheckMove) {
+            m = std::move(pending);
+            if (m.journal.filesystem) job.path = original_absent(m.from) ? m.to : m.from;
+            return true;
+        }
+        const bool resume = m.journal.filesystem;
+        if (!same_version(m.journal, pending.journal) || (resume && (m.from != pending.from || m.to != pending.to)))
+            return fail(MoveResult::Conflict, "Move queue changed. Choose Rename / Move again.");
+        const auto journal = dir.path + "/move", lock = journal + ".lock";
+        auto clear = [&] { return dir.publish(journal, nullptr, m.journal, nullptr, &lock, &lease) && !fsync(dir.fd); };
+        if (resume && m.keep) {
+            // A crash before publication may have left only the hidden stage.
+            // Never remove either visible name, or a substitute for the stage.
+            if (record.copying() && record.boot == boot_token() && original_absent(m.to)) {
+                Directory target(folder(m.to));
+                file_version_t original{};
+                if (same_generation(target.id, record.destination) &&
+                    !szpont_lversion(m.from.c_str(), &original) && same_version(original, record.source) &&
+                    target.publish(record.stage(m), nullptr, record.copy)) fsync(target.fd);
+            }
+            if (!clear()) return fail(MoveResult::SyncPending, "Files kept. Move journal cleanup unconfirmed.");
+            m.result = MoveResult::Kept;
+            return true;
+        }
+        const auto &base = *job.base;
+        if (base.preview || base.sync_pending || base.unresolved || !base.version.filesystem ||
+            replacement_conflict(base.identity) != Conflict::None)
+            return fail(MoveResult::Conflict, "Move requires a regular, single-link document with no pending save.");
+        if (!resume) {
+            if (!job.selection || job.selection->version || job.selection->conflict()) return conflict();
+            m.from = base.path;
+            m.to = job.selection->path;
+            if (!session_path(m.from) || !session_path(m.to) || m.from == m.to) return conflict();
+        }
+        Directory from(folder(m.from)), to(folder(m.to));
+        if (!from.valid() || !to.valid() || same_generation(dir.id, from.id) || same_generation(dir.id, to.id))
+            return conflict();
+        if (!resume) {
+            if (!same_generation(base.parent, from.id) || !same_version(job.selection->parent, to.id) ||
+                base.inspect().change != DiskChange::Unchanged || !original_absent(m.to)) return conflict();
+            record.source = record.copy = base.version;
+            record.parent = from.id;
+            record.destination = to.id;
+            record.hash = fingerprint(base.saved);
+            record.boot = boot_token();
+            if (!record.boot || fstat(from.fd, &record.from_folder) || fstat(to.fd, &record.to_folder)) return conflict();
+        }
+        const bool source_tab = base.path == m.from && same_version(base.version, record.source) &&
+                                same_generation(base.parent, record.parent);
+        const bool target_tab = base.path == m.to && same_version(base.version, record.copy) &&
+                                same_generation(base.parent, record.destination);
+        if ((!source_tab && !target_tab) || fingerprint(base.saved) != record.hash ||
+            (record.boot != boot_token() && (!(record.parent.filesystem >> 63) || !(record.destination.filesystem >> 63))) ||
+            !same_generation(from.id, record.parent) || !same_generation(to.id, record.destination)) return conflict();
+        if (base.dirty(job.buffer) && !job.store->checkpoint(base, job.buffer, job.recovery_error))
+            return fail(MoveResult::Failed, "Move stopped: " + job.recovery_error);
+
+        const bool cross = record.copying();
+        std::string stage;
+        if (!resume && cross) {
+            // Copy the immutable encoded disk bytes, never the unsaved widget.
+            Destination metadata;
+            metadata.path = m.to;
+            metadata.state = FileResult::Ok;
+            metadata.expected = base.identity;
+            metadata.parent = to.id;
+            Publication prepared;
+            auto result = prepare_file(to, metadata, base.saved, {}, prepared, job.error);
+            if (result != StoreResult::NotPublished) {
+                m.result = result == StoreResult::Conflict ? MoveResult::Conflict : MoveResult::Failed;
+                return true;
+            }
+            stage = prepared.temporary;
+            record.copy = prepared.staged;
+            std::memcpy(record.suffix, stage.data() + stage.size() - sizeof(record.suffix), sizeof(record.suffix));
+            if (fsync(to.fd) || fversion(to.fd, &record.destination)) {
+                to.publish(stage, nullptr, record.copy);
+                return fail(MoveResult::Failed, "Cannot sync staged copy. Source kept.");
+            }
+        } else if (cross) stage = record.stage(m);
+        auto running = ExportProgress::Running;
+        if (!job.range->state.compare_exchange_strong(running, ExportProgress::Publishing)) {
+            if (!resume && cross) to.publish(stage, nullptr, record.copy);
+            return fail(MoveResult::Cancelled, "Move cancelled. Documents unchanged.");
+        }
+        if (!resume && !record.write(dir, lease, m)) {
+            if (cross) to.publish(stage, nullptr, record.copy);
+            return fail(MoveResult::Failed, "Cannot persist move journal. Source kept.");
+        }
+        auto matches = [](const std::string &path, const file_version_t &expected) {
+            file_version_t now{};
+            return !szpont_lversion(path.c_str(), &now) && same_version(now, expected);
+        };
+        auto guarded = [&] {
+            return dir.valid() && dir.private_folder() && matches(lock, lease) && matches(journal, m.journal) &&
+                   from.valid() && to.valid() && same_folder_metadata(from.path, record.from_folder) &&
+                   same_folder_metadata(to.path, record.to_folder);
+        };
+        // The epoch binds the other parent and all path lookups to the
+        // filesystem's locked version check. A null target token means absent.
+        if (!resume || original_absent(m.to)) {
+            int cause = EAGAIN;
+            for (int i = 0; i < 4; ++i) {
+                auto epoch = szpont_tree_epoch();
+                if (!source_tab || !guarded() || !matches(from.path, from.id) ||
+                    !matches(to.path, resume ? to.id : record.destination) || !original_absent(m.to) ||
+                    base.inspect().change != DiskChange::Unchanged) break;
+                int rc = cross ? szpont_publish_sibling(stage.c_str(), m.to.c_str(), &record.copy, nullptr,
+                                                        resume ? &to.id : &record.destination, epoch)
+                               : szpont_publish_tree(m.from.c_str(), m.to.c_str(), &record.source, &to.id, epoch);
+                cause = rc ? errno : 0;
+                if (cause != EAGAIN || epoch == szpont_tree_epoch()) break;
+            }
+            if (cause && !matches(m.to, record.copy)) {
+                if (!resume && matches(m.from, record.source) && (!cross || to.publish(stage, nullptr, record.copy))) clear();
+                if (cause == EAGAIN || cause == EEXIST || cause == ENOENT) return conflict();
+                return fail(MoveResult::Failed, std::string("Move failed: ") + std::strerror(cause));
+            }
+        }
+        auto partial = [&] { return fail(MoveResult::Partial, "Move incomplete. Rename / Move: retry or keep both files."); };
+        auto sync_pending = [&] { return fail(MoveResult::SyncPending, "Move durability unconfirmed. Retry Rename / Move."); };
+        if (!guarded() || !matches(m.to, record.copy)) return partial();
+        const bool published_durably = !fsync(to.fd);
+        if (!published_durably && cross && !original_absent(m.from)) return sync_pending();
+        auto &next = job.document;
+        next.path = m.to;
+        if (!cross && source_tab) {
+            job.inspection = next.follow_move(base, to.id, nullptr, job.error);
+            if (!job.error.empty() || job.inspection.change != DiskChange::Unchanged) return partial();
+        } else {
+            next = base;
+            next.path = m.to;
+            if (load_file(m.to, next.saved, next.identity, next.version, next.parent, nullptr, &next.parent_info) != FileResult::Ok ||
+                !same_metadata(next.identity, base.identity) || next.saved != base.saved) return partial();
+        }
+        if (!same_generation(next.parent, to.id) || !same_version(next.version, record.copy)) return partial();
+        if (cross && !original_absent(m.from)) {
+            if (!source_tab || !published_durably) return partial();
+            for (int i = 0; i < 4; ++i) {
+                auto epoch = szpont_tree_epoch();
+                if (!guarded() || !matches(from.path, from.id) || next.inspect().change != DiskChange::Unchanged ||
+                    base.inspect().change != DiskChange::Unchanged) return partial();
+                if (!szpont_publish_sibling(m.from.c_str(), nullptr, &record.source, nullptr, &from.id, epoch)) break;
+                if (errno != EAGAIN || epoch == szpont_tree_epoch()) break;
+            }
+        }
+        if (!original_absent(m.from) || !guarded() || next.inspect().change != DiskChange::Unchanged) return partial();
+        const bool durable = published_durably && !fsync(from.fd) && from.valid() && to.valid();
+        if (source_tab) {
+            m.rebound = std::make_shared<Document>(std::move(next));
+            job.store->moved(job.base, m.rebound);
+            if (base.dirty(job.buffer) && !job.store->publish(*m.rebound, job.buffer, job.recovery_error))
+                return fail(MoveResult::Partial, "Moved; draft update failed. " + job.recovery_error);
+        }
+        if (!durable || !clear()) return sync_pending();
+        m.result = MoveResult::Moved;
+        return true;
+    });
+    if (!ok) fail(MoveResult::Failed, "Cannot access the private move journal.");
+}
+} // namespace
+
 void FileJob::run() {
     if (discard_profile) {
         if (session) return session->stop_tracking();
@@ -5065,6 +5294,9 @@ void FileJob::run() {
         }
     };
     switch (op) {
+    case Operation::CheckMove:
+    case Operation::Move:
+        return move_document(*this);
     case Operation::LoadBatch:
         if (batch->acquire(true, error)) {
             batch->inspect();

@@ -1164,7 +1164,7 @@ private:
 class Editor final : public Widget {
     friend class EditorTabs;
     enum class Transition { Idle, Close, Window, Batch, Nano };
-    enum class PickerMode { Open, Insert, Save, Copy, Compare, Patch, Locate, LocateRecent };
+    enum class PickerMode { Open, Insert, Save, Move, Copy, Compare, Patch, Locate, LocateRecent };
     struct PendingTransition {
         Transition action{Transition::Idle};
         unsigned long revision{0};
@@ -1174,7 +1174,7 @@ public:
     Editor(EditorWindow &window, EditorTabs &tabs, unsigned long id)
         : Widget("Editor"), window_(window), tabs_(tabs), id_(id), io_(tabs.io_) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 new_, open_, insert_, pair_, versions_, reload_, save_, save_as_, nano_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_, default_wrap_, default_numbers_,
+                 new_, open_, insert_, pair_, versions_, reload_, save_, save_as_, move_, nano_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_, default_wrap_, default_numbers_,
                  default_encoding_, default_ending_, autosave_, reset_defaults_, keep_, copy_, locate_, query_, previous_, next_,
                   case_, regex_, selection_, all_tabs_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
                  compare_, format_, utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, recent_, text_, alternate_, review_, recents_, cleanup_panel_, dialog_}) add_child(item);
@@ -1422,6 +1422,13 @@ public:
             if (!text_->copy()) status("Select text to copy first.", true);
         });
         save_as_->on_click.connect([this]() { save_document(true); });
+        move_->on_click.connect([this]() {
+            if (saving_ || closing_ || modal() || !tabs_.autosave_ready()) return;
+            ++generation_;
+            interactive_ = {generation_, Operation::CheckMove};
+            status("Checking pending moves…");
+            io_.submit(request(Operation::CheckMove));
+        });
         nano_->on_click.connect([this]() { edit_in_nano(); });
         undo_->on_click.connect([this]() { if (document_->preview) page(true); else history(false); });
         redo_->on_click.connect([this]() { if (document_->preview) page(false); else history(true); });
@@ -1733,8 +1740,8 @@ public:
         int pad = ui_px(12), gap = ThemeManager::instance().spacing();
         int row = ThemeManager::instance().control_height();
         int left = pad, top = pad;
-        for (auto &button : {new_, open_, insert_, recent_, pair_, versions_, reload_, save_, save_as_, nano_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_}) {
-            int w = button == recent_ || button == pair_ || button == mark_button_ || button == marks_button_ ? ui_px(142) :
+        for (auto &button : {new_, open_, insert_, recent_, pair_, versions_, reload_, save_, save_as_, move_, nano_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_}) {
+            int w = button == move_ ? ui_px(166) : button == recent_ || button == pair_ || button == mark_button_ || button == marks_button_ ? ui_px(142) :
                     button == defaults_ || button == versions_ || button == cleanup_ || button == insert_ || button == nano_ ? ui_px(114) :
                     button == save_as_ || button == wrap_ || button == numbers_ || button == indent_ ? ui_px(90) : ui_px(62);
             if (left + w > width() - pad && left > pad) { left = pad; top += row + gap; }
@@ -2228,6 +2235,39 @@ private:
             });
         }
         switch (job->op) {
+        case Operation::CheckMove:
+            if (job->base != document_ || job->generation != generation_ || !is_visible() || saving_ || closing_ || modal()) break;
+            if (!job->error.empty()) return status(job->error, true);
+            if (job->move.journal.filesystem) return review_move(job->move, job->path);
+            if (document_->path.empty() || document_->preview || !document_->version.filesystem)
+                return status("Open or save an editable document first.", true);
+            if (document_->unresolved || document_->sync_pending || nano_watch_)
+                return status("Finish the pending save or nano session first.", true);
+            status("Choose an unused name. Unsaved edits stay in this tab.");
+            return choose_file(PickerMode::Move);
+        case Operation::Move: {
+            saving_ = false;
+            exporting_.reset();
+            auto pending = std::exchange(pending_, PendingTransition{});
+            auto again = std::move(repeat_save_);
+            if (job->base != document_) return status("Tab changed. Check both move paths.", true);
+            if (job->move.rebound) {
+                adopt_move(std::move(job->move.rebound), job->inspection, job->requested_at, true);
+                tabs_.checkpoint();
+            }
+            if (!dirty() && recovery_published_) retire_session();
+            check_disk();
+            if (job->move.result == MoveResult::Partial || job->move.result == MoveResult::SyncPending) {
+                cancel_autosave();
+                autosave_paused_ = true;
+                autosave_state_ = "paused";
+            } else schedule_autosave();
+            if (!job->error.empty()) return status(job->error, job->move.result != MoveResult::Cancelled);
+            status(job->move.result == MoveResult::Kept ? "Move dismissed. Files kept." : "Moved to " + display_path(document_->path));
+            if (again && again->revision == revision_ && job->move.result == MoveResult::Moved) return save_document(false, pending.action);
+            if (pending.action != Transition::Idle) return transition(pending.action);
+            break;
+        }
         case Operation::InsertDocument:
             return finish_insertion(std::move(job));
         case Operation::Export: {
@@ -3115,6 +3155,36 @@ private:
         choose_file(PickerMode::LocateRecent, Transition::Idle, {}, item, observed);
     }
 
+    void submit_move(MoveRequest move, std::optional<FilePicker::SaveTarget> target = {}) {
+        if (saving_ || closing_ || modal()) return;
+        ++generation_;
+        reset_move();
+        cancel_autosave();
+        auto job = request(Operation::Move);
+        job->selection = std::move(target);
+        job->move = std::move(move);
+        job->store = recovery_;
+        job->buffer = buffer_;
+        job->range = exporting_ = std::make_shared<RangeExport>();
+        if (dirty() && !job->move.keep) recovery_published_ = true;
+        saving_ = true;
+        status(job->move.keep ? "Closing move journal…" : "Preparing move · Esc to cancel before publication");
+        io_.submit(std::move(job));
+    }
+
+    void review_move(MoveRequest move, const std::string &path) {
+        bool here = document_->path == path;
+        auto message = display_path(move.from) + " → " + display_path(move.to);
+        if (!here) message += "\nOpen the document and choose Rename / Move to finish.";
+        dialog_->present("Interrupted move", message, here ? "Finish" : "Open", [this, move, here, path]() {
+            if (here) submit_move(move);
+            else tabs_.open(path);
+        }, "Keep both", [this, move]() mutable {
+            move.keep = true;
+            submit_move(move);
+        });
+    }
+
     void choose_file(PickerMode mode, Transition after = Transition::Idle, std::shared_ptr<RangeExport> range = {},
                      std::optional<RecentEntry> recent = {}, unsigned long observed = 0) {
         if (saving_ || closing_ || modal()) return;
@@ -3122,8 +3192,9 @@ private:
         if (mode == PickerMode::Insert && document_->unresolved) return pending_notice();
         cancel_page();
         ++generation_;
-        const bool copy = mode == PickerMode::Copy, save = mode == PickerMode::Save || copy;
+        const bool copy = mode == PickerMode::Copy, save = mode == PickerMode::Save || mode == PickerMode::Move || copy;
         const char *caption = mode == PickerMode::LocateRecent ? "Locate recent document" :
+                              mode == PickerMode::Move ? "Rename / Move — choose a new name" :
                               mode == PickerMode::Insert ? "Insert document at selection" :
                               mode == PickerMode::Locate ? "Locate moved document" :
                               mode == PickerMode::Patch ? "Review unified diff" :
@@ -3163,9 +3234,14 @@ private:
                 compare_document(0, &files.front(), mode == PickerMode::Patch);
             });
         } else {
-            picker_->on_save().connect([this, after, copy, range, revision = revision_, generation = generation_](const FilePicker::SaveTarget &selected) {
+            picker_->on_save().connect([this, mode, after, copy, range, revision = revision_, generation = generation_](const FilePicker::SaveTarget &selected) {
                 if (revision != revision_ || generation != generation_)
                     return status("Document changed. Choose the file again.", true);
+                if (mode == PickerMode::Move) {
+                    if (selected.version || selected.path == document_->path)
+                        return status("Move requires an unused name. No file replaced.", true);
+                    return submit_move({}, selected);
+                }
                 if (document_->preview) {
                     if (!range || saving_) return;
                     auto start = [this, range, selected, generation]() {
@@ -3736,6 +3812,7 @@ private:
     std::shared_ptr<Button> copy_{std::make_shared<Button>("Save copy")};
     std::shared_ptr<Button> save_{std::make_shared<Button>("Save")};
     std::shared_ptr<Button> save_as_{std::make_shared<Button>("Save as")};
+    std::shared_ptr<Button> move_{std::make_shared<Button>("Rename / Move…")};
     std::shared_ptr<Button> nano_{std::make_shared<Button>("Edit in nano")};
     struct NanoWatch {
         std::string path;
@@ -4160,6 +4237,7 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
     });
     // The first editable tab must already have the account's clean baseline.
     io_.submit(std::make_unique<FileJob>(Operation::LoadPreferences, 0, 0));
+    io_.submit(std::make_unique<FileJob>(Operation::CheckMove, 0, 0));
     auto interrupted = std::make_unique<FileJob>(Operation::LoadBatch, 0, 0);
     interrupted->batch = std::make_shared<SaveBatch>();
     io_.submit(std::move(interrupted));
@@ -5986,6 +6064,11 @@ void EditorTabs::dispatch() {
         }
         auto job = std::move(arrivals_.front());
         arrivals_.pop_front();
+        if (job->op == Operation::CheckMove) {
+            if (!job->error.empty()) window_.editor->status(job->error, true);
+            else if (job->move.journal.filesystem) window_.editor->review_move(job->move, job->path);
+            continue;
+        }
         if (job->op == Operation::LoadBatch) {
             if (!job->error.empty()) window_.editor->status(job->error, true);
             if (job->batch->entries.empty()) continue;

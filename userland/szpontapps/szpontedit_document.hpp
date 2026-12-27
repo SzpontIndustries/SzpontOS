@@ -242,6 +242,7 @@ public:
     ~RecoveryStore();
     bool publish(const Document &document, const Buffer &buffer, std::string &error);
     bool checkpoint(const Document &document, const Buffer &buffer, std::string &error);
+    void moved(const std::shared_ptr<const Document> &before, const std::shared_ptr<Document> &after);
     bool current_intent() const;
     bool remove(std::string &error);
     RecoveryState state() const { return state_; }
@@ -263,6 +264,8 @@ private:
     // Worker-side submission survives snapshots queued before the GUI has
     // received the Save completion (including a display disconnect).
     std::shared_ptr<const Publication> submission_;
+    std::weak_ptr<const Document> before_move_;
+    std::shared_ptr<const Document> after_move_;
     RecoveryState state_{RecoveryState::Ready};
     enum class LeaseBarrier { File, Folder, Ready };
     LeaseBarrier barrier_{LeaseBarrier::Ready};
@@ -426,7 +429,15 @@ struct CollectionExport {
 };
 
 struct SaveBatch;
-enum class Operation { PrepareBatch, LoadBatch, SelectBatch, SkipBatch, EndBatch,
+enum class MoveResult { Ready, Conflict, Cancelled, Failed, Partial, SyncPending, Moved, Kept };
+struct MoveRequest {
+    std::string from, to;
+    file_version_t journal{};
+    MoveResult result{MoveResult::Ready};
+    bool keep{};
+    std::shared_ptr<Document> rebound;
+};
+enum class Operation { CheckMove, Move, PrepareBatch, LoadBatch, SelectBatch, SkipBatch, EndBatch,
                        Page, EditRange, Export, Collection, SearchTabs, RecoverProfile, LoadPreferences, SavePreferences, ResetPreferences,
                        ListVersions, ListArchive, ReadVersion, RestoreVersion, ClearVersions,
                        CompareDocument, ApplyDocument, InsertDocument,
@@ -456,6 +467,7 @@ struct FileJob {
     SzpontUI::TextArea::MatchIndex find;
     std::shared_ptr<std::atomic_bool> cancelled;
     std::shared_ptr<RangeExport> range;
+    MoveRequest move;
     std::unique_ptr<CollectionExport> collection;
     std::shared_ptr<SaveBatch> batch;
     size_t batch_index{};
