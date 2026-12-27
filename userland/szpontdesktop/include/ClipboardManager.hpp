@@ -47,8 +47,9 @@ private:
     };
     Transaction load_preference() const;
     Transaction save_preference(bool enabled) const;
+    Transaction resolve_preference(std::optional<bool> edit) const;
     bool start_preference(std::optional<bool> save);
-    bool can_record() const { return collecting() && transaction_.enabled; }
+    bool can_record() const { return collecting() && transaction_.enabled && !recovering_; }
     void join_preference();
     void poll_preference();
     void finish_preference();
@@ -73,6 +74,7 @@ private:
     unsigned poll_ticks_{};
     bool running_{}, readable_{}, initial_{true};
     std::atomic<bool> done_{};
+    mutable std::atomic<bool> recovering_{};
     std::vector<Atom> text_targets_;
     std::vector<std::string> history_;
 };

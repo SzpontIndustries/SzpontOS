@@ -1,4 +1,5 @@
 #include "ClipboardManager.hpp"
+#include "ClipboardPreferenceJournal.hpp"
 #include <SzpontUI/Core/Utf8.hpp>
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <X11/Xatom.h>
@@ -30,69 +31,93 @@ bool ClipboardManager::Transaction::matches(const Transaction &other) const {
            version.changes == other.version.changes;
 }
 
-ClipboardManager::Transaction ClipboardManager::load_preference() const try {
-    using namespace SzpontUI;
-    if (profile_ != clipboard_profile() || directory_ != ProfileIO::profile_directory()) return {};
-    ProfileRead state;
-    auto result = ProfileIO::read_profile<Transaction>(profile_, {}, [](int fd, Transaction &out) {
-        return !fversion(fd, &out.version) && out.version.filesystem && read_collecting(fd, out.enabled);
-    }, &state);
-    if (profile_ != clipboard_profile() || directory_ != ProfileIO::profile_directory()) return {};
-    if (state == ProfileRead::Missing) return {Preference::Ready, true};
-    if (state == ProfileRead::Loaded) result.state = Preference::Ready;
-    return result;
-} catch (const std::bad_alloc &) {
-    return {};
+ClipboardManager::Transaction ClipboardManager::load_preference() const {
+    return resolve_preference(std::nullopt);
 }
 
-ClipboardManager::Transaction ClipboardManager::save_preference(bool enabled) const try {
+ClipboardManager::Transaction ClipboardManager::save_preference(bool enabled) const {
+    return resolve_preference(enabled);
+}
+
+ClipboardManager::Transaction ClipboardManager::resolve_preference(std::optional<bool> edit) const try {
     using namespace SzpontUI;
     const auto expected = directory_ + "/" + profile_ + ".conf";
     auto attached = [this] {
-        return profile_ == clipboard_profile() && directory_ == ProfileIO::profile_directory();
+        return !directory_.empty() && getuid() == geteuid() && profile_ == clipboard_profile() &&
+               directory_ == ProfileIO::profile_directory();
     };
     if (!attached()) return {};
     ProfileIO::ProfileFile file(profile_);
     if (file.open_locked(true) != ProfileRead::Loaded || !attached()) return {};
 
-    // Compare the exact version the user saw, even after a disable/enable cycle.
-    // ProfileFile also guards the destination between snapshot and rename.
+    // All sessions take the same locks in profile -> journal order, including
+    // periodic readers. A missing profile is never evidence of consent.
+    ClipboardPreferenceJournal journal(directory_, profile_);
+    auto pending = journal.load();
+    // Stop accepting snapshots even if recovery blocks on the disk barrier.
+    if (pending != ProfileRead::Missing) recovering_ = true;
+    if (pending != ProfileRead::Missing && pending != ProfileRead::Loaded) return {};
+    auto snapshot = [&](Transaction &out) {
+        out = {Preference::Ready, false};
+        auto state = file.snapshot([&](int fd, const std::string &path) {
+            return path == expected && !fversion(fd, &out.version) && out.version.filesystem &&
+                   read_collecting(fd, out.enabled);
+        });
+        return attached() && (state == ProfileRead::Loaded || state == ProfileRead::Missing);
+    };
     Transaction current;
-    auto state = file.snapshot([&](int fd, const std::string &path) {
-        if (path != expected || fversion(fd, &current.version) || !current.version.filesystem ||
-            !read_collecting(fd, current.enabled)) return false;
-        // Keep the durability barrier inside snapshot's final path/version check.
-        current.state = Preference::Ready;
-        if (current.enabled == enabled && current.matches(transaction_) && !sync_parent_directory(path))
-            current.state = Preference::PublishedUnsynced;
-        return true;
-    });
-    if (!attached() || (state != ProfileRead::Loaded && state != ProfileRead::Missing)) return {};
-    if (state == ProfileRead::Missing) current = {Preference::Ready, true};
-    if (!current.matches(transaction_)) {
-        current.superseded = true;
-        return current;
-    }
-    if (current.enabled == enabled) return current;
+    if (!snapshot(current)) return {};
+    const Transaction uncertain{Preference::Indeterminate};
+    auto complete = [&](Transaction installed) {
+        Transaction checked;
+        if (!sync_parent_directory(expected) || !snapshot(checked) || !checked.matches(installed) ||
+            !journal.retire() || !attached()) return uncertain;
+        return installed;
+    };
 
-    Transaction staged{Preference::Ready, enabled};
+    const bool recovering = pending == ProfileRead::Loaded;
+    if (recovering) {
+        // Reconfirm an installed change without publishing it twice. Never
+        // replay over a different revision, even one with the same old bit.
+        if (!journal.present()) return uncertain;
+        if (current.enabled == journal.intended && current.version.filesystem) {
+            current.superseded = true;
+            return complete(current);
+        }
+        Transaction base{Preference::Ready, !journal.intended, journal.base};
+        if (!current.matches(base)) return uncertain;
+        // An interrupted opt-in requires a fresh decision. Only an opt-out
+        // may be rolled forward from the original, still installed version.
+        if (journal.intended) {
+            current.superseded = true;
+            return complete(current);
+        }
+        edit = false;
+    } else {
+        if (!edit) return current;
+        if (!current.matches(transaction_)) {
+            current.superseded = true;
+            return current;
+        }
+        if (current.enabled == *edit) return current;
+        if (!journal.prepare(current.version, *edit)) return uncertain;
+    }
+
+    const bool enabled = *edit;
+    Transaction staged{Preference::Ready, enabled, {}, recovering};
     std::string error;
     auto result = file.publish(
         [enabled](FILE *out) { return fprintf(out, "collecting=%d\n", enabled) > 0; },
-        [&](const std::string &path, int) { return attached() && path == expected; }, error,
+        [&](const std::string &path, int) { return attached() && path == expected && journal.present(); }, error,
         [&](int fd, const std::string &) {
             bool value{};
             return !fversion(fd, &staged.version) && staged.version.filesystem &&
                    read_collecting(fd, value) && value == enabled;
         });
-    if (!attached() || result == ProfileSave::Conflict) return {};
-    if (result == ProfileSave::Saved) return staged;
-    if (result == ProfileSave::PublishedUnsynced) {
-        staged.state = Preference::PublishedUnsynced;
-        return staged;
-    }
-    current.state = result == ProfileSave::Indeterminate ? Preference::Indeterminate : Preference::SaveError;
-    return current;
+    if (!attached()) return uncertain;
+    if (result == ProfileSave::Saved) return complete(staged);
+    if (result == ProfileSave::PublishedUnsynced) return {Preference::PublishedUnsynced};
+    return uncertain;
 } catch (const std::bad_alloc &) {
     return {};
 }
@@ -114,26 +139,28 @@ bool ClipboardManager::start_preference(std::optional<bool> save) {
 void ClipboardManager::join_preference() {
     pthread_join(worker_, nullptr);
     running_ = false;
+    recovering_ = false;
     const auto &result = worker_result_;
-    readable_ = result.state != Preference::ReadError && result.state != Preference::Indeterminate;
+    readable_ = result.state == Preference::Ready;
     if (!readable_) {
         preference_ = result.state;
         // Keep a pending opt-out tied to its original version across transient failures.
-        if (result.state == Preference::ReadError && decision_.value_or(false)) decision_.reset();
+        if (decision_.value_or(false)) decision_.reset();
         return;
     }
 
     const bool external = result.superseded || (!saving_value_ && !result.matches(transaction_));
-    if (external || (saving_value_ == decision_ && result.state == Preference::Ready))
+    // A pause queued while enabling must survive recovery of that opt-in.
+    const bool queued_pause = decision_ && !*decision_ && !transaction_.enabled && result.enabled;
+    if (!queued_pause && (external || saving_value_ == decision_))
         decision_.reset();
     if (!saving_value_ && !external && decision_) {
         // An unchanged periodic read cannot acknowledge a queued edit or fsync.
-        if (preference_ == Preference::ReadError || preference_ == Preference::Indeterminate)
-            preference_ = Preference::Saving;
+        preference_ = Preference::Saving;
         return;
     }
     transaction_ = result;
-    preference_ = decision_ && decision_ != saving_value_ ? Preference::Saving : result.state;
+    preference_ = decision_ ? Preference::Saving : result.state;
 }
 
 void ClipboardManager::poll_preference() {
@@ -141,6 +168,11 @@ void ClipboardManager::poll_preference() {
     const auto previous = preference_;
     const auto base = transaction_;
     if (running_) {
+        if (recovering_ && readable_) {
+            readable_ = false;
+            clear_history();
+            if (on_history_changed) on_history_changed();
+        }
         if (!done_) return;
         join_preference();
     } else if (preference_ != Preference::Saving && poll_ticks_ && --poll_ticks_) {
@@ -167,9 +199,13 @@ void ClipboardManager::finish_preference() {
     if (save_timer_) app_.cancel_timer(save_timer_);
     save_timer_ = 0;
     if (running_) join_preference();
-    // Flush a debounced edit or durability retry using the same version guard.
-    if (decision_ && transaction_.state != Preference::ReadError && start_preference(decision_))
+    // Flush a queued edit or durability retry using the same version guard.
+    // Recovery can first confirm an in-flight opt-in with a newer pause queued.
+    for (int attempt = 0; attempt < 2 && decision_ && transaction_.state != Preference::ReadError; ++attempt) {
+        if (!start_preference(decision_)) break;
         join_preference();
+        if (preference_ != Preference::Saving) break;
+    }
 }
 
 void ClipboardManager::initialize() {
@@ -266,6 +302,12 @@ void ClipboardManager::set_collecting(bool enabled) {
     // Do not import the clipboard left behind while collection was paused.
     clear_history();
     preference_ = Preference::Saving;
+    // Start journaling immediately rather than waiting for the next poll.
+    if (!running_ && !start_preference(decision_)) {
+        readable_ = false;
+        preference_ = Preference::ReadError;
+        if (enabled) decision_.reset();
+    }
 }
 
 void ClipboardManager::retry_preference() {
