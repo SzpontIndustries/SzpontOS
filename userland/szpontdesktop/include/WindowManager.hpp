@@ -1,6 +1,7 @@
 #pragma once
 
 #include <SzpontUI/Core/Geometry.hpp>
+#include <SzpontUI/Platform/X11Backend.hpp>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -59,6 +60,8 @@ struct ClientWindow {
     bool fullscreen{false};
     bool minimized{false};
     unsigned workspace{};
+    uint32_t startup_time{};
+    bool background_map{};
     std::vector<unsigned long> pending_unmaps;
     std::string title;
     std::string app_id;
@@ -96,7 +99,9 @@ public:
 
     void minimize_window(ClientWindow *window);
     void activate_window(ClientWindow *window, Time time = CurrentTime);
-    void expect_launch(const std::string &id, const std::string &startup_class);
+    SzpontUI::X11Startup startup_context(bool interactive);
+    void expect_launch(const SzpontUI::X11Startup &startup, int pid, const std::string &app);
+    void expire_launches(int exited_pid = 0);
     void close_window(ClientWindow *window, Time timestamp = CurrentTime);
     ClientWindow *expired_close(uint64_t serial = 0);
     void resolve_close(uint64_t serial, RecoveryAction action);
@@ -225,8 +230,22 @@ private:
     } switcher_;
     ClientWindow *focused_{nullptr};
     uint32_t last_action_{};
-    uint32_t launch_time_{};
-    std::string launch_id_, launch_class_;
+    using Deadline = std::chrono::steady_clock::time_point;
+    struct Launch {
+        std::string id, wm_class, app;
+        int pid{};
+        unsigned workspace{};
+        uint32_t time{};
+        bool child{}, interactive{};
+        Deadline deadline;
+    };
+    struct Fragment { std::string bytes; Deadline deadline; };
+    std::vector<Launch> launches_;
+    std::unordered_map<Window, Fragment> fragments_;
+    void register_launch(Launch launch);
+    void complete_launch(const Launch &launch);
+    void match_launch(ClientWindow &window);
+    void startup_message(const XClientMessageEvent &message);
     struct Drag {
         ClientWindow *window{};
         SzpontUI::Rect before, saved, origin;

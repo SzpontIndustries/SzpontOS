@@ -7,6 +7,8 @@
 #include <vector>
 #include <sys/types.h>
 
+namespace SzpontUI { struct X11Startup; }
+
 namespace SzpontDesktop {
 
 struct XdgAction {
@@ -37,6 +39,8 @@ struct XdgApp {
     static constexpr const char *default_terminal = "/usr/bin/szponterm";
     // The terminal is one executable, not a shell command line.
     pid_t launch_action(const std::string &action_id, const std::string &terminal_bin = default_terminal) const;
+    pid_t launch_desktop(const std::string &terminal_bin, const std::string &action_id,
+                         SzpontUI::X11Startup &startup) const;
     pid_t launch(const std::string &terminal_bin = default_terminal,
                  const std::string &document = {}, const std::string &directory = {}) const;
     // One exec per call. Split selections at this limit (1 for %f/%u) so
@@ -47,7 +51,7 @@ struct XdgApp {
                            const std::string &terminal_bin = default_terminal,
                            const std::string &directory = {}, LaunchMode mode = LaunchMode::Inherit) const;
     static pid_t launch_command(std::vector<std::string> args, const std::string &directory = {},
-                                LaunchMode mode = LaunchMode::Inherit);
+                                LaunchMode mode = LaunchMode::Inherit, SzpontUI::X11Startup *startup = nullptr);
 };
 
 class XdgRegistry {

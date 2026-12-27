@@ -26,6 +26,17 @@ namespace SzpontUI {
 
 using RawEventFilter = std::function<bool(const void *native_event)>;
 
+struct X11Startup {
+    Display *display{};
+    XID sender{};
+    uint32_t time{}, desktop{};
+    std::string id, wm_class;
+    bool interactive{true};
+
+    void announce(int pid, const std::string &program);
+    void complete() const;
+};
+
 struct DisplayMode {
     XID output{}, crtc{}, mode{}, config_time{};
     std::string name, key;
@@ -169,6 +180,8 @@ private:
     ~X11Backend() override;
 
     Display *dpy_{nullptr};
+    std::string startup_id_;
+    XID user_time_atom_{};
     int screen_{0};
     Window_X11 root_{0};
     unsigned long wm_delete_window_{0}, wm_protocols_{0}, net_wm_ping_{0};

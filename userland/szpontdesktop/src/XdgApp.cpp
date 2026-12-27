@@ -1,4 +1,5 @@
 #include "XdgApp.hpp"
+#include <SzpontUI/Platform/X11Backend.hpp>
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -1257,7 +1258,8 @@ const XdgAction *XdgApp::find_action(const std::string &action_id) const {
 
 static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, const std::vector<std::string> &documents,
                           const std::string &directory, const XdgAction *action,
-                          XdgApp::LaunchMode mode = XdgApp::LaunchMode::Inherit) {
+                          XdgApp::LaunchMode mode = XdgApp::LaunchMode::Inherit,
+                          SzpontUI::X11Startup *startup = nullptr) {
     auto args = arguments(app, documents, false, action);
     if (args.empty()) { errno = EINVAL; return -1; }
     if (!app.try_exec.empty() && !executable(app.try_exec)) { errno = ENOENT; return -1; }
@@ -1268,7 +1270,17 @@ static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, co
         if (terminal_bin.empty() || !valid_command(args, cwd)) { errno = ENOENT; return -1; }
         args.insert(args.begin(), {terminal_bin, "-e"});
     }
-    return XdgApp::launch_command(std::move(args), cwd, mode);
+    SzpontUI::X11Startup local;
+    if (!startup) startup = &local;
+    startup->wm_class = app.terminal ? terminal_bin.substr(terminal_bin.find_last_of('/') + 1) : app.startup_class;
+    return XdgApp::launch_command(std::move(args), cwd, mode, startup);
+}
+
+pid_t XdgApp::launch_desktop(const std::string &terminal_bin, const std::string &action_id,
+                             SzpontUI::X11Startup &startup) const {
+    auto *action = action_id.empty() ? nullptr : find_action(action_id);
+    if (!action_id.empty() && !action) { errno = ENOENT; return -1; }
+    return launch_entry(*this, terminal_bin, {}, {}, action, LaunchMode::Inherit, &startup);
 }
 
 pid_t XdgApp::launch_action(const std::string &action_id, const std::string &terminal_bin) const {
@@ -1309,12 +1321,26 @@ static int detach_terminal() {
     return 0;
 }
 
-pid_t XdgApp::launch_command(std::vector<std::string> args, const std::string &directory, LaunchMode mode) {
+pid_t XdgApp::launch_command(std::vector<std::string> args, const std::string &directory, LaunchMode mode,
+                             SzpontUI::X11Startup *startup) {
     if (args.empty() || args.front().empty()) { errno = EINVAL; return -1; }
     if (!valid_command(args, directory)) { errno = ENOENT; return -1; }
     std::vector<char *> argv;
     for (auto &arg : args) argv.push_back(arg.data());
     argv.push_back(nullptr);
+
+    SzpontUI::X11Startup local;
+    if (!startup) startup = &local;
+    startup->id.clear();
+    if (startup->wm_class.empty()) startup->wm_class = args.front().substr(args.front().find_last_of('/') + 1);
+    // Prepare a private environment before fork, including space for the PID-dependent ID.
+    constexpr char key[] = "DESKTOP_STARTUP_ID=";
+    char variable[128] = "DESKTOP_STARTUP_ID=";
+    std::vector<char *> env;
+    for (auto p = environ; p && *p; ++p)
+        if (strncmp(*p, key, sizeof(key) - 1)) env.push_back(*p);
+    env.push_back(nullptr);
+    env.push_back(nullptr);
 
     // EOF confirms exec closed the writer; a failed child sends its errno instead.
     int report[2];
@@ -1328,13 +1354,31 @@ pid_t XdgApp::launch_command(std::vector<std::string> args, const std::string &d
         if (writer < 0) { close(report[0]); errno = error; return -1; }
         report[1] = writer;
     }
+    int token[2];
+    if (startup->interactive && pipe2(token, O_CLOEXEC) < 0) {
+        int error = errno;
+        close(report[0]); close(report[1]);
+        errno = error;
+        return -1;
+    }
     errno = 0;
     pid_t pid = fork();
     if (pid == 0) {
         close(report[0]);
         int error = 0;
-        if (mode == LaunchMode::Detached) error = detach_terminal();
-        else setpgid(0, 0);
+        if (startup->interactive) {
+            close(token[1]);
+            ssize_t n;
+            auto value = variable + sizeof(key) - 1;
+            do { n = read(token[0], value, sizeof(variable) - sizeof(key) + 1); } while (n < 0 && errno == EINTR);
+            close(token[0]);
+            if (n <= 0 || value[n - 1]) error = EIO;
+            else if (*value) env[env.size() - 2] = variable;
+        }
+        environ = env.data();
+        if (mode == LaunchMode::Detached) {
+            if (!error) error = detach_terminal();
+        } else setpgid(0, 0);
         signal(SIGINT, SIG_DFL);
         signal(SIGQUIT, SIG_DFL);
         signal(SIGTSTP, SIG_DFL);
@@ -1351,6 +1395,14 @@ pid_t XdgApp::launch_command(std::vector<std::string> args, const std::string &d
     // SzpontOS libc can return the negative syscall error directly.
     int error = errno ? errno : -pid;
     close(report[1]);
+    if (startup->interactive) {
+        if (pid > 0) {
+            startup->announce(pid, args.front());
+            // One atomic pipe write. Keep our reader until done even if the child exits early.
+            while (write(token[1], startup->id.c_str(), startup->id.size() + 1) < 0 && errno == EINTR) {}
+        }
+        close(token[0]); close(token[1]);
+    }
     if (pid < 0) {
         close(report[0]);
         errno = error;
@@ -1363,6 +1415,7 @@ pid_t XdgApp::launch_command(std::vector<std::string> args, const std::string &d
     if (count < 0) error = errno;
     close(report[0]);
     if (count == 0) return pid;
+    startup->complete();
     if (count > 0) {
         while (waitpid(pid, nullptr, 0) < 0 && errno == EINTR) {}
         if (count != sizeof(error)) error = EIO;

@@ -17,6 +17,8 @@
 #include <X11/extensions/XShm.h>
 #include <X11/extensions/Xrandr.h>
 #include <cstdio>
+#include <cstdlib>
+#include <unistd.h>
 #include <cstring>
 #include <algorithm>
 #include <string_view>
@@ -26,6 +28,78 @@
 extern "C" unsigned int KeySymToUcs4(KeySym);
 
 namespace SzpontUI {
+
+static std::string startup_field(const std::string &value) {
+    std::string result;
+    for (char c : value) {
+        if (c == ' ' || c == '\\' || c == '"') result += '\\';
+        result += c;
+    }
+    return result;
+}
+
+static void send_startup(Display *display, XID sender, const std::string &message) {
+    XEvent event{};
+    auto &m = event.xclient;
+    m.type = ClientMessage;
+    m.window = sender;
+    m.format = 8;
+    m.message_type = XInternAtom(display, "_NET_STARTUP_INFO_BEGIN", False);
+    Atom more = XInternAtom(display, "_NET_STARTUP_INFO", False);
+    for (size_t pos = 0; pos <= message.size(); pos += sizeof(m.data.b)) {
+        memset(m.data.b, 0, sizeof(m.data.b));
+        memcpy(m.data.b, message.data() + pos, std::min(sizeof(m.data.b), message.size() - pos));
+        XSendEvent(display, DefaultRootWindow(display), False, PropertyChangeMask, &event);
+        m.message_type = more;
+    }
+}
+
+void X11Startup::announce(int pid, const std::string &program) {
+    // Non-shell launchers (including xdg-open) have no WM clock or sender.
+    Display *d = display ? display : XOpenDisplay(nullptr);
+    if (!d) return;
+    auto root = DefaultRootWindow(d);
+    XID source = sender;
+    if (!source) {
+        source = XCreateSimpleWindow(d, root, 0, 0, 1, 1, 0, 0, 0);
+        XSelectInput(d, source, PropertyChangeMask);
+        XChangeProperty(d, source, XA_INTEGER, XA_INTEGER, 8, PropModeReplace, nullptr, 0);
+        XEvent stamp{};
+        XWindowEvent(d, source, PropertyChangeMask, &stamp);
+        time = stamp.xproperty.time;
+        Atom actual;
+        int format;
+        unsigned long count, rest;
+        unsigned char *data = nullptr;
+        if (XGetWindowProperty(d, root, XInternAtom(d, "_NET_CURRENT_DESKTOP", False), 0, 1, False,
+                               XA_CARDINAL, &actual, &format, &count, &rest, &data) == Success &&
+            actual == XA_CARDINAL && format == 32 && count == 1 && !rest && data)
+            desktop = *reinterpret_cast<unsigned long *>(data);
+        if (data) XFree(data);
+    }
+    id = "szpont/" + std::to_string(getpid()) + "-" + std::to_string(pid) + "-" +
+         std::to_string(desktop) + "_TIME" + std::to_string(time);
+    auto name = program.substr(program.find_last_of('/') + 1, 256);
+    if (wm_class.empty()) wm_class = name;
+    send_startup(d, source, "new: ID=" + id + " NAME=" + startup_field(name) +
+                 " SCREEN=" + std::to_string(DefaultScreen(d)) + " PID=" + std::to_string(pid) +
+                 " DESKTOP=" + std::to_string(desktop) + " TIMESTAMP=" + std::to_string(time) +
+                 " WMCLASS=" + startup_field(wm_class.substr(0, 256)));
+    if (!sender) XDestroyWindow(d, source);
+    XSync(d, False); // Queue new: before the child can issue MapWindow.
+    if (!display) XCloseDisplay(d);
+}
+
+void X11Startup::complete() const {
+    if (id.empty()) return;
+    Display *d = display ? display : XOpenDisplay(nullptr);
+    if (!d) return;
+    auto source = sender ? sender : XCreateSimpleWindow(d, DefaultRootWindow(d), 0, 0, 1, 1, 0, 0, 0);
+    send_startup(d, source, "remove: ID=" + startup_field(id));
+    if (!sender) XDestroyWindow(d, source);
+    if (!display) XCloseDisplay(d);
+    else XFlush(d);
+}
 
 // Xlib's error handler is process-wide. Chain unrelated errors (including
 // other displays) and only record failures here: never call Xlib recursively.
@@ -170,6 +244,11 @@ bool X11Backend::initialize() {
 
     screen_ = DefaultScreen(dpy_);
     root_ = RootWindow(dpy_, screen_);
+    user_time_atom_ = XInternAtom(dpy_, "_NET_WM_USER_TIME", False);
+    if (auto id = getenv("DESKTOP_STARTUP_ID")) {
+        if (strlen(id) <= 1024) startup_id_ = id;
+        unsetenv("DESKTOP_STARTUP_ID");
+    }
     display_atom_ = XInternAtom(dpy_, display_atom, False);
     int rr_error, rr_major, rr_minor;
     if (XRRQueryExtension(dpy_, &randr_event_, &rr_error) &&
@@ -321,6 +400,13 @@ void *X11Backend::create_window(Window *win, Size size, const std::string &title
     }
 
     XStoreName(dpy_, x_win, title.c_str());
+    unsigned long pid = getpid();
+    XChangeProperty(dpy_, x_win, XInternAtom(dpy_, "_NET_WM_PID", False), XA_CARDINAL, 32,
+                    PropModeReplace, reinterpret_cast<unsigned char *>(&pid), 1);
+    char host[256]{};
+    if (!gethostname(host, sizeof(host) - 1))
+        XChangeProperty(dpy_, x_win, XA_WM_CLIENT_MACHINE, XA_STRING, 8, PropModeReplace,
+                        reinterpret_cast<unsigned char *>(host), strlen(host));
     XChangeProperty(dpy_, x_win, static_cast<Atom>(net_wm_name_), static_cast<Atom>(utf8_), 8,
                     PropModeReplace, reinterpret_cast<const unsigned char*>(title.data()), title.size());
 
@@ -528,6 +614,25 @@ void X11Backend::set_window_size_hints(void *handle, Size base, Size inc, Size m
 void X11Backend::show_window(void *handle) {
     auto data = static_cast<X11WindowData*>(handle);
     if (!data || !dpy_) return;
+    if (!startup_id_.empty()) {
+        XWindowAttributes attrs{};
+        Window_X11 owner{};
+        Atom actual;
+        int format;
+        unsigned long count, rest;
+        unsigned char *types = nullptr;
+        if (XGetWindowAttributes(dpy_, data->x_win, &attrs) && !attrs.override_redirect &&
+            !XGetTransientForHint(dpy_, data->x_win, &owner) &&
+            XGetWindowProperty(dpy_, data->x_win, XInternAtom(dpy_, "_NET_WM_WINDOW_TYPE", False),
+                               0, 1, False, XA_ATOM, &actual, &format, &count, &rest, &types) == Success &&
+            (actual == None || (format == 32 && count && types &&
+             *reinterpret_cast<Atom *>(types) == XInternAtom(dpy_, "_NET_WM_WINDOW_TYPE_NORMAL", False)))) {
+            XChangeProperty(dpy_, data->x_win, XInternAtom(dpy_, "_NET_STARTUP_ID", False), utf8_, 8,
+                            PropModeReplace, reinterpret_cast<const unsigned char *>(startup_id_.data()), startup_id_.size());
+            startup_id_.clear();
+        }
+        if (types) XFree(types);
+    }
     XMapWindow(dpy_, data->x_win);
     XFlush(dpy_);
 }
@@ -2238,6 +2343,12 @@ void X11Backend::pump_events() {
             continue;
         }
 
+        if (!xev.xany.send_event && (xev.type == KeyPress || xev.type == ButtonPress) &&
+            windows_.count(xev.xany.window)) {
+            unsigned long stamp = xev.type == KeyPress ? xev.xkey.time : xev.xbutton.time;
+            XChangeProperty(dpy_, xev.xany.window, user_time_atom_, XA_CARDINAL, 32, PropModeReplace,
+                            reinterpret_cast<unsigned char *>(&stamp), 1);
+        }
         if (drag_event(xev) || clipboard_event(xev)) continue;
         KeyRoute route = KeyRoute::Normal;
         if (xev.type == KeyPress || xev.type == KeyRelease || xev.type == FocusOut || xev.type == DestroyNotify) {

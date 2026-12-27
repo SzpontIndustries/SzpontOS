@@ -906,14 +906,11 @@ private:
         if (logout_ != Logout::Idle) return show_remaining(true);
         if (app.desktop_file == "/usr/share/applications/szpontinstall-gui.desktop" &&
             getenv("SZPONT_LIVE_INSTALLER")) return request_installer();
-        auto pid = action.empty() ? app.launch(config_.terminal) : app.launch_action(action, config_.terminal);
+        auto startup = wm_.startup_context(interactive);
+        auto pid = app.launch_desktop(config_.terminal, action, startup);
         if (pid > 0) {
             children_.push_back(pid);
-            if (interactive) {
-                // The emulator owns the mapped window, including for Desktop Actions.
-                const auto &bin = config_.terminal;
-                wm_.expect_launch(app.id, app.terminal ? bin.substr(bin.find_last_of('/') + 1) : app.startup_class);
-            }
+            wm_.expect_launch(startup, pid, app.id);
             return;
         }
         const int error = errno;
@@ -1027,12 +1024,14 @@ private:
     }
 
     void reap() {
+        wm_.expire_launches();
         int status = 0;
         pid_t pid;
         for (;;) {
             pid = waitpid(-1, &status, WNOHANG);
             if (pid < 0 && errno == EINTR) continue;
             if (pid <= 0) break;
+            wm_.expire_launches(pid);
             children_.erase(std::remove(children_.begin(), children_.end(), pid), children_.end());
             if (WIFEXITED(status) && WEXITSTATUS(status) == 127)
                 panel_.report("The application could not be started",

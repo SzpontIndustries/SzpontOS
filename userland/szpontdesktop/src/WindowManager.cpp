@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <strings.h>
+#include <unistd.h>
 
 namespace SzpontDesktop {
 using SzpontUI::Rect;
@@ -202,6 +203,7 @@ WindowManager::WindowManager(Display *display, int screen, Window root)
       workarea_(0, 0, size_.width, size_.height) {}
 
 WindowManager::~WindowManager() {
+    for (const auto &launch : launches_) complete_launch(launch);
     on_windows_changed = nullptr;
     set_showing_desktop(false, false);
     finish_switcher();
@@ -236,7 +238,7 @@ bool WindowManager::initialize() {
     XSync(display_, False);
     redirect_error = 0;
     auto previous = XSetErrorHandler(claim_error);
-    XSelectInput(display_, root_, SubstructureRedirectMask | SubstructureNotifyMask | StructureNotifyMask);
+    XSelectInput(display_, root_, SubstructureRedirectMask | SubstructureNotifyMask | StructureNotifyMask | PropertyChangeMask);
     XSync(display_, False);
     if (redirect_error) { XSetErrorHandler(previous); return false; }
     XSetErrorHandler(window_error);
@@ -267,6 +269,7 @@ bool WindowManager::initialize() {
                              "_NET_REQUEST_FRAME_EXTENTS", "_NET_FRAME_EXTENTS",
                              "_NET_ACTIVE_WINDOW", "_NET_WORKAREA", "_NET_NUMBER_OF_DESKTOPS",
                              "_NET_DESKTOP_NAMES", "_NET_WM_DESKTOP",
+                             "_NET_STARTUP_ID", "_NET_STARTUP_INFO_BEGIN", "_NET_STARTUP_INFO", "_NET_WM_PID",
                              "_NET_WM_USER_TIME", "_NET_WM_USER_TIME_WINDOW", "_NET_WM_STATE_DEMANDS_ATTENTION",
                               "_NET_CURRENT_DESKTOP", "_NET_WM_STATE", "_NET_WM_STATE_MAXIMIZED_VERT",
                               "_NET_WM_STATE_MAXIMIZED_HORZ", "_NET_WM_STATE_HIDDEN",
@@ -549,6 +552,10 @@ void WindowManager::release_focus() {
 
 void WindowManager::switch_workspace(unsigned index) {
     if (index >= workspace_count || index == workspace_) return;
+    // Pager requests need not carry an input timestamp. Even switching back
+    // to an empty workspace must not renew a pending activation.
+    last_action_ = server_time();
+    for (auto &launch : launches_) launch.interactive = false;
     finish_drag(true);
     finish_switcher();
     release_focus();
@@ -732,6 +739,7 @@ ClientWindow *WindowManager::manage(Window id) {
         return nullptr;
     }
     auto *client = entry.get();
+    if (client->kind == WindowKind::Normal && !client->transient_for_id) match_launch(*client);
     clients_.push_back(std::move(entry));
     stacking_.push_back(client);
     client->geometry = geometry;
@@ -1261,10 +1269,187 @@ bool WindowManager::user_time(Window client, uint32_t &time) const {
     return read_value(client, property, XA_CARDINAL, time);
 }
 
-void WindowManager::expect_launch(const std::string &id, const std::string &startup_class) {
-    last_action_ = launch_time_ = server_time();
-    launch_id_ = id;
-    launch_class_ = startup_class;
+SzpontUI::X11Startup WindowManager::startup_context(bool interactive) {
+    SzpontUI::X11Startup startup;
+    startup.display = display_;
+    startup.sender = check_window_;
+    startup.desktop = workspace_;
+    startup.interactive = interactive;
+    if (interactive) last_action_ = startup.time = server_time();
+    return startup;
+}
+
+void WindowManager::complete_launch(const Launch &launch) {
+    SzpontUI::X11Startup startup;
+    startup.display = display_;
+    startup.sender = check_window_;
+    startup.id = launch.id;
+    startup.complete();
+}
+
+void WindowManager::expire_launches(int exited_pid) {
+    auto now = std::chrono::steady_clock::now();
+    for (auto it = fragments_.begin(); it != fragments_.end();) {
+        if (now >= it->second.deadline) it = fragments_.erase(it);
+        else ++it;
+    }
+    launches_.erase(std::remove_if(launches_.begin(), launches_.end(), [&](const Launch &launch) {
+        if (now < launch.deadline && !(launch.child && exited_pid && exited_pid == launch.pid)) return false;
+        complete_launch(launch);
+        return true;
+    }), launches_.end());
+}
+
+void WindowManager::register_launch(Launch launch) {
+    expire_launches();
+    if (launches_.size() >= 128) {
+        complete_launch(launches_.front());
+        launches_.erase(launches_.begin());
+    }
+    // Placement outlives the much shorter activation privilege.
+    launch.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    if (launch.interactive && launch.time) {
+        if (!last_action_ || later(launch.time, last_action_)) last_action_ = launch.time;
+        for (auto &other : launches_)
+            if (other.time == launch.time) other.interactive = false;
+    }
+    launches_.push_back(std::move(launch));
+}
+
+void WindowManager::expect_launch(const SzpontUI::X11Startup &startup, int pid, const std::string &app) {
+    register_launch({startup.id, startup.wm_class, app, pid, startup.desktop, startup.time,
+                     true, startup.interactive, {}});
+}
+
+static bool startup_number(const std::string &text, uint32_t &value) {
+    if (text.empty()) return false;
+    uint64_t n = 0;
+    for (char c : text) {
+        if (c < '0' || c > '9') return false;
+        n = n * 10 + c - '0';
+        if (n > UINT32_MAX) return false;
+    }
+    value = n;
+    return true;
+}
+
+void WindowManager::startup_message(const XClientMessageEvent &message) {
+    // Our own sequences are registered synchronously after exec succeeds.
+    if (!message.window || message.window == check_window_ || message.format != 8) return;
+    expire_launches();
+    if (message.message_type == atom("_NET_STARTUP_INFO_BEGIN")) {
+        if (fragments_.size() >= 64 && !fragments_.count(message.window)) return;
+        fragments_[message.window] = {{}, std::chrono::steady_clock::now() + std::chrono::seconds(2)};
+    }
+    auto part = fragments_.find(message.window);
+    if (part == fragments_.end()) return;
+    auto length = strnlen(message.data.b, sizeof(message.data.b));
+    auto &bytes = part->second.bytes;
+    if (bytes.size() + length > 4096) { fragments_.erase(part); return; }
+    bytes.append(message.data.b, length);
+    if (length == sizeof(message.data.b)) return;
+    std::string text = std::move(bytes);
+    fragments_.erase(part);
+
+    auto colon = text.find(':');
+    auto verb = text.substr(0, colon);
+    if (colon == std::string::npos || (verb != "new" && verb != "change" && verb != "remove")) return;
+    std::unordered_map<std::string, std::string> fields;
+    for (size_t i = colon + 1; i < text.size();) {
+        if (text[i] == ' ') { ++i; continue; }
+        auto eq = text.find_first_of("= ", i);
+        if (eq == std::string::npos || text[eq] != '=' || eq == i) return;
+        auto key = text.substr(i, eq - i);
+        if (fields.count(key)) return;
+        auto &value = fields[key];
+        bool quoted = false;
+        for (i = eq + 1; i < text.size(); ++i) {
+            if (text[i] == ' ' && !quoted) break;
+            if (text[i] == '"') { quoted = !quoted; continue; }
+            if (text[i] == '\\' && ++i == text.size()) return;
+            value += text[i];
+        }
+        if (quoted) return;
+    }
+    auto id = fields["ID"];
+    if (id.empty() || id.size() > 1024) return;
+    auto it = std::find_if(launches_.begin(), launches_.end(), [&](const Launch &l) { return l.id == id; });
+    if (verb == "remove") {
+        if (it != launches_.end()) launches_.erase(it);
+        return;
+    }
+    if ((verb == "new") != (it == launches_.end()) || (it != launches_.end() && it->child)) return;
+    Launch launch;
+    if (it != launches_.end()) launch = *it;
+    else {
+        launch.id = id;
+        launch.workspace = workspace_;
+        auto pos = id.rfind("_TIME");
+        if (pos != std::string::npos) startup_number(id.substr(pos + 5), launch.time);
+        if (fields.count("TIMESTAMP") && !startup_number(fields["TIMESTAMP"], launch.time)) return;
+        launch.interactive = launch.time && server_time() - launch.time <= 10000;
+    }
+    uint32_t n;
+    if (fields.count("SCREEN") && (!startup_number(fields["SCREEN"], n) || n != unsigned(screen_))) return;
+    if (fields.count("DESKTOP")) {
+        if (!startup_number(fields["DESKTOP"], n) || n >= workspace_count) return;
+        launch.workspace = n;
+    }
+    if (fields.count("PID")) {
+        if (!startup_number(fields["PID"], n) || !n || n > INT32_MAX) return;
+        launch.pid = n;
+    }
+    if (fields.count("WMCLASS")) launch.wm_class = fields["WMCLASS"];
+    if (it == launches_.end()) register_launch(std::move(launch));
+    else *it = std::move(launch);
+}
+
+void WindowManager::match_launch(ClientWindow &window) {
+    expire_launches();
+    std::string id;
+    auto read_text = [&](Window w, Atom key, Atom expected, std::string &out) {
+        Atom type = None;
+        int format;
+        unsigned long count, rest;
+        unsigned char *data = nullptr;
+        if (XGetWindowProperty(display_, w, key, 0, 256, False, expected, &type, &format, &count, &rest,
+                               &data) == Success && type == expected && format == 8 && !rest && data &&
+            !memchr(data, 0, count)) out.assign(reinterpret_cast<char *>(data), count);
+        if (data) XFree(data);
+        return type != None;
+    };
+    auto startup_id = [&](Window w) { return read_text(w, atom("_NET_STARTUP_ID"), atom("UTF8_STRING"), id); };
+    uint32_t leader = 0;
+    bool explicit_id = startup_id(window.client) ||
+        (read_value(window.client, atom("WM_CLIENT_LEADER"), XA_WINDOW, leader) && leader && startup_id(leader));
+    auto match = launches_.end();
+    if (explicit_id) {
+        // Unknown, malformed or already consumed tokens must not fall through to another instance.
+        window.background_map = true;
+        if (id.empty()) return;
+        match = std::find_if(launches_.begin(), launches_.end(), [&](const Launch &l) { return l.id == id; });
+    } else if (!launches_.empty()) {
+        uint32_t pid;
+        if (!read_value(window.client, atom("_NET_WM_PID"), XA_CARDINAL, pid) || !pid || pid > INT32_MAX) return;
+        std::string machine;
+        char host[256]{};
+        if (read_text(window.client, XA_WM_CLIENT_MACHINE, XA_STRING, machine) &&
+            (machine.empty() || gethostname(host, sizeof(host) - 1) || machine != host)) return;
+        for (auto it = launches_.begin(); it != launches_.end(); ++it) {
+            if (it->pid != int(pid)) continue;
+            if (!it->interactive) window.background_map = true;
+            if (window.app_id.empty() || (strcasecmp(window.app_id.c_str(), it->wm_class.c_str()) &&
+                                          strcasecmp(window.app_id.c_str(), it->app.c_str()))) continue;
+            if (match != launches_.end()) { window.background_map = true; return; }
+            match = it;
+        }
+    }
+    if (match == launches_.end()) return;
+    window.workspace = match->workspace;
+    window.startup_time = match->time;
+    window.background_map = !match->interactive || !match->time;
+    complete_launch(*match);
+    launches_.erase(match);
 }
 
 void WindowManager::set_attention(ClientWindow &window, bool attention) {
@@ -1315,23 +1500,20 @@ void WindowManager::map_client(ClientWindow &window) {
         sync_family(window);
         return;
     }
-    // Native applications may not implement startup notification. Match only
-    // the next window of the explicitly launched app, never arbitrary maps.
-    uint32_t launch = 0;
-    if (launch_time_ && !window.app_id.empty() &&
-        (!strcasecmp(window.app_id.c_str(), launch_id_.c_str()) ||
-         !strcasecmp(window.app_id.c_str(), launch_class_.c_str()))) {
-        launch = launch_time_;
-        launch_time_ = 0;
-    }
+    const auto launch = window.startup_time;
+    const bool background = window.background_map;
+    window.startup_time = 0;
+    window.background_map = false;
     if (window.minimized || window.workspace != workspace_) {
         sync_family(window);
         return;
     }
-    if (request_activation(window, 1, launch, None)) return;
+    const bool inactive_owner = window.owner && (!focused_ || family_root(focused_) != family_root(&window));
+    if (!background && !inactive_owner && (!desktop_.showing || launch) &&
+        request_activation(window, 1, launch, None)) return;
     // A no-input or background map still needs a visible frame, but should
     // leave focus with the previously active application.
-    set_showing_desktop(false);
+    if (desktop_.showing) { sync_family(window); return; }
     if (focused_ && family_root(&window) != family_root(focused_)) {
         restack(window, focused_->frame, Below);
     } else sync_family(window);
@@ -1578,6 +1760,8 @@ void WindowManager::set_showing_desktop(bool show, bool restore_focus) {
     if (show) {
         finish_drag(true);
         if (!read_stack()) return;
+        last_action_ = server_time();
+        for (auto &launch : launches_) launch.interactive = false;
         desktop_.showing = true;
         // Unmapping only the frame preserves stacking and ICCCM NormalState.
         // A subsequent client UnmapNotify still means a real withdrawal.
@@ -2282,6 +2466,11 @@ bool WindowManager::handle_event(const XEvent &event) {
         }
         case ClientMessage: {
             const auto &message = event.xclient;
+            if (message.message_type == atom("_NET_STARTUP_INFO_BEGIN") ||
+                message.message_type == atom("_NET_STARTUP_INFO")) {
+                startup_message(message);
+                return true;
+            }
             if (message.window == root_ && message.format == 32) {
                 if (message.message_type == atom("_NET_CURRENT_DESKTOP")) {
                     switch_workspace(static_cast<uint32_t>(message.data.l[0]));
