@@ -98,14 +98,16 @@ bool valid_name(const std::string &name) {
            std::none_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; });
 }
 
-bool read_private(const std::string &path, file_version_t &version, std::string &data, size_t limit) {
+bool read_snapshot(const std::string &path, file_version_t &version, std::string &data, size_t limit,
+                   bool private_file) {
     version = {};
     if (path.empty()) return false;
     int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return errno == ENOENT;
+    if (fd < 0) return private_file && errno == ENOENT;
     struct stat st{};
-    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
-              !(st.st_mode & 077) && !fversion(fd, &version) && version.filesystem && version.generation;
+    bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && size_t(st.st_size) <= limit &&
+              (!private_file || (st.st_uid == geteuid() && !(st.st_mode & 077))) &&
+              !fversion(fd, &version) && version.filesystem && version.generation;
     while (ok) {
         char buf[1024];
         auto n = read(fd, buf, sizeof(buf));
@@ -119,6 +121,10 @@ bool read_private(const std::string &path, file_version_t &version, std::string 
          !std::memcmp(&after, &version, sizeof(version));
     close(fd);
     return ok;
+}
+
+bool read_private(const std::string &path, file_version_t &version, std::string &data, size_t limit) {
+    return read_snapshot(path, version, data, limit, true);
 }
 
 bool decode_layout(const std::string &data, std::vector<WindowLayout> &layouts) {
@@ -563,8 +569,9 @@ struct Profile {
     std::string path, parent, journal;
     file_version_t directory{};
 
-    explicit Profile(ProfileKind type) : kind(type), path(session_path(type)),
-        parent(path.substr(0, path.rfind('/'))), journal(path + ".pending") {}
+    explicit Profile(ProfileKind type) : Profile(type, session_path(type)) {}
+    Profile(ProfileKind type, std::string file) : kind(type), path(std::move(file)),
+        parent(path.substr(0, std::max<size_t>(1, path.rfind('/')))), journal(path + ".pending") {}
 
     bool pin() {
         file_version_t now{};
@@ -633,6 +640,8 @@ uint64_t checksum(const std::string &bytes) {
     for (unsigned char c : bytes) hash = (hash ^ c) * 1099511628211ULL;
     return hash;
 }
+
+#include "SessionTransfer.hpp"
 
 struct Intent {
     static constexpr size_t overhead = 5 + 6 + 3 * 32 + 8;
@@ -873,7 +882,8 @@ uint64_t LayoutIds::allocate_id(uint64_t requested) {
 // The worker owns only a snapshot, never a widget or a live PTY.
 struct TerminalTabs::SessionWrite {
     enum class Task { Restore, InspectClear, Publish, Verify, Sync } task{Task::Publish};
-    enum class Edit { Automatic, List, Save, Rename, Delete, Startup } edit{Edit::Automatic};
+    enum class Edit { Automatic, List, Save, Rename, Delete, Startup, Export, Preview, Import } edit{Edit::Automatic};
+    std::string transfer_path;
     Catalog catalog;
     std::string key, destination, encoded;
     bool startup{}, named_restore{};
@@ -948,11 +958,26 @@ struct TerminalTabs::SessionWrite {
             }
             // A cached identity may have disappeared since the last cwd
             // sample. Never replace a good snapshot with a stale local path.
-            for (auto &window : layouts) for (auto dir : window.dirs) {
-                if (check_directory(dir) != Location::Ready) {
+            if (edit == Edit::Import) {
+                bool changed = false;
+                for (auto &row : restore.repairs) {
+                    if (!row.selected) continue;
+                    row.error = prepare_directory(row.target);
+                    if (!row.error.empty()) {
+                        row.selected = false;
+                        changed = true;
+                    }
+                }
+                if (changed) {
                     result = Publication::Failed;
                     return false;
                 }
+                layouts = selected_layouts(restore);
+                if (layouts.empty()) return false;
+            } else for (auto &window : layouts) for (auto dir : window.dirs) {
+                if (check_directory(dir) == Location::Ready) continue;
+                result = Publication::Failed;
+                return false;
             }
             if (needs_merge) {
                 Layouts remote;
@@ -1040,6 +1065,14 @@ struct TerminalTabs::SessionWrite {
 
     void execute() {
         recovery_failed = false;
+        if (edit == Edit::Export) {
+            result = export_set(transfer_path, key, layouts);
+            return;
+        }
+        if (edit == Edit::Preview) {
+            if (preview_set(transfer_path, key, restore)) result = Publication::Saved;
+            return;
+        }
         if (task == Task::Sync || task == Task::Verify) {
             Profile profile(edit == Edit::Automatic ? ProfileKind::Automatic : ProfileKind::Sets);
             return verify_publication(profile);
@@ -1116,7 +1149,8 @@ void TerminalTabs::run_session_job(Job job) {
         job->task == SessionWrite::Task::Verify ? Publication::Unknown : Publication::Failed;
     stay_open_ = false;
     write_ = job;
-    bool saving = job->edit != SessionWrite::Edit::List && job->task != SessionWrite::Task::Restore &&
+    bool saving = job->edit != SessionWrite::Edit::List && job->edit != SessionWrite::Edit::Preview &&
+                  job->task != SessionWrite::Task::Restore &&
                   job->task != SessionWrite::Task::InspectClear;
     if (pthread_create(&job->thread, nullptr, SessionWrite::run, job.get())) {
         write_.reset();
@@ -1501,6 +1535,7 @@ void TerminalTabs::restore_session(const std::string &title, const std::string &
 }
 
 void TerminalTabs::review_directories(Job job, int selected) {
+    bool importing = job->edit == SessionWrite::Edit::Preview;
     if (!repairs_) {
         repairs_ = std::make_shared<ListBox>();
         repairs_->set_wants_tab(true);
@@ -1510,7 +1545,7 @@ void TerminalTabs::review_directories(Job job, int selected) {
     if (!dialog_->is_visible()) {
         add_child(dialog_);
         dialog_->arrange({0, 0, width(), height()});
-        dialog_->present("Unavailable directories", "", "Cancel", {});
+        dialog_->present(importing ? "Import session set" : "Unavailable directories", "", "Cancel", {});
     }
     repair_job_ = job;
     const auto &plan = job->restore;
@@ -1523,11 +1558,19 @@ void TerminalTabs::review_directories(Job job, int selected) {
         {"Cancel restore", plan.base.empty() ? "" : "Enter on a tab toggles its mapping", {}}
     };
     repair_rows_.clear();
+    if (importing) {
+        entries = {
+            {"Rename…  " + job->key, job->catalog.sets.count(job->key) ? "Name conflict" : "", {}},
+            {"Import selected tabs", std::to_string(count) + " selected, " +
+                std::to_string(plan.repairs.size() - count) + " skipped", {}},
+            {"Skip set", "Enter on a tab to select or map", {}}
+        };
+    }
     // Keep the distinguishing tail of deep paths visible, and make every
     // continuation line toggle the same slot as its header.
     size_t columns = std::max(12, (width() - ui_px(72)) / ui_px(13));
     auto append_path = [&](std::string label, const std::string &path) {
-        if (!valid_name(path)) {
+        if (!valid_name(path) && !(importing && path.size() == max_directory + 1 && path.front() == '~')) {
             entries.push_back({label + "Invalid path text", {}, {}});
             return;
         }
@@ -1541,11 +1584,13 @@ void TerminalTabs::review_directories(Job job, int selected) {
     };
     for (size_t i = 0; i < plan.repairs.size(); ++i) {
         const auto &row = plan.repairs[i];
-        const auto &dir = job->layouts[row.window].dirs[row.tab];
+        const auto &window = (importing ? plan.windows : job->layouts)[row.window];
+        const auto &dir = window.dirs[row.tab];
         auto slot = "Window " + std::to_string(row.window + 1) + " · Tab " + std::to_string(row.tab + 1);
+        if (importing && window.active == row.tab) slot += " · Active";
         if (!dir.name.empty()) slot += " · " + dir.name;
-        bool mapped = !plan.base.empty();
-        if (mapped) slot.insert(0, row.selected ? "[x] " : row.error.empty() ? "[ ] " : "Retry · ");
+        bool mapped = importing || !plan.base.empty();
+        if (mapped) slot.insert(0, row.selected ? "[x] " : importing || row.error.empty() ? "[ ] " : "Retry · ");
         entries.push_back({slot, mapped && !row.error.empty() ? row.error : row.reason, {}});
         append_path("From: ", dir.path);
         if (mapped) append_path("To: ", row.target.path);
@@ -1562,6 +1607,13 @@ void TerminalTabs::select_repair(int index) {
     auto job = repair_job_;
     if (!job || index < 0) return;
     auto &plan = job->restore;
+    if (job->edit == SessionWrite::Edit::Preview) {
+        if (index >= 3 && size_t(index - 3) >= repair_rows_.size()) return;
+        dialog_->dismiss();
+        if (index == 1) return import_set(job);
+        if (index != 2) edit_import(job, index);
+        return;
+    }
     if (index >= 3) {
         if (plan.base.empty()) return;
         if (size_t(index - 3) >= repair_rows_.size()) return;
@@ -1832,10 +1884,12 @@ void TerminalTabs::show_sets(Job job) {
     menu_job_ = job;
     std::vector<ListEntry> entries;
     if (!job->key.empty()) {
-        entries = {{"Use at startup", job->key, {}}, {"Rename…", job->key, {}}, {"Delete…", job->key, {}}};
+        entries = {{"Use at startup", job->key, {}}, {"Rename…", job->key, {}}, {"Delete…", job->key, {}},
+                   {"Export set…", job->key, {}}};
     } else {
         entries.push_back({"Save these windows as…", {}, {}});
         entries.push_back({"Last session", job->catalog.startup.empty() ? "Startup" : "Automatic", {}});
+        entries.push_back({"Import set…", "Preview and map folders", {}});
         for (auto &[name, payload] : job->catalog.sets) {
             std::string label = name == job->catalog.startup ? "Startup" : "";
             if (set_ && set_->name == name) label += " • Open";
@@ -1852,7 +1906,7 @@ void TerminalTabs::show_sets(Job job) {
 void TerminalTabs::select_set(int index) {
     auto job = std::move(menu_job_);
     hide_sessions();
-    if (index < 0 || index >= int(job->catalog.sets.size()) + 2 || session_busy()) return;
+    if (index < 0 || index >= (job->key.empty() ? int(job->catalog.sets.size()) + 3 : 4) || session_busy()) return;
     auto startup = [this, job] {
         job->edit = SessionWrite::Edit::Startup;
         run_session_job(job);
@@ -1860,6 +1914,7 @@ void TerminalTabs::select_set(int index) {
     if (!job->key.empty()) {
         if (!index) return startup();
         if (index == 1) return prompt_set(job, true);
+        if (index == 3) return prompt_transfer(job, true);
         dialog_->present("Delete " + job->key + "?",
             job->catalog.startup == job->key ? "Startup will revert to Last session." : "Open tabs stay live. This cannot be undone.",
             "Delete", [this, job] {
@@ -1874,8 +1929,9 @@ void TerminalTabs::select_set(int index) {
             "Open Copy", [this] { restore_session(); }, "Set Startup", startup);
         return;
     }
+    if (index == 2) return prompt_transfer(job, false);
     auto it = job->catalog.sets.begin();
-    std::advance(it, index - 2);
+    std::advance(it, index - 3);
     job->key = it->first;
     job->encoded = it->second;
     if (!decode_layout(job->encoded, job->layouts)) return session_notice("Cannot read the saved layout.");
@@ -1890,6 +1946,74 @@ void TerminalTabs::select_set(int index) {
             job->layouts.clear();
             run_session_job(job);
         }, "Manage", [this, job] { show_sets(job); });
+}
+
+void TerminalTabs::prompt_transfer(Job job, bool exporting) {
+    auto home = home_directory();
+    name_input_->set_placeholder("Absolute file path");
+    name_input_->set_text(home + (home.back() == '/' ? "" : "/") + "tabs.szp");
+    name_input_->set_visible(true);
+    submit_input_ = [this, job, exporting](std::string path) {
+        if (!clean_path(path) || path == "/") return session_notice("Use an absolute file path without . or .. components.");
+        job->transfer_path = std::move(path);
+        job->edit = exporting ? SessionWrite::Edit::Export : SessionWrite::Edit::Preview;
+        run_session_job(job);
+    };
+    dialog_->present(exporting ? "Export to a new private file" : "Import session set", "",
+        exporting ? "Export" : "Preview", [this, submit = submit_input_] { submit(name_input_->text()); });
+    name_input_->set_focus();
+}
+
+void TerminalTabs::edit_import(Job job, int index) {
+    // Row zero edits the destination name. Each other row maps one slot,
+    // even when several source tabs shared the same directory.
+    auto *row = index ? &job->restore.repairs[repair_rows_[index - 3]] : nullptr;
+    name_input_->set_placeholder(row ? "Absolute destination folder" : "New set name");
+    name_input_->set_text(!row ? job->key : row->error.empty() ? row->target.path : "");
+    name_input_->set_visible(true);
+    auto back = [this, job, index] { review_directories(job, index); };
+    submit_input_ = [this, job, row, back](std::string value) {
+        std::string error;
+        if (!row) {
+            if (!valid_set(value)) error = "Use 1–64 UTF-8 bytes without outer spaces or controls.";
+            else job->key = value;
+        } else {
+            SessionDirectory target{value};
+            if (!clean_path(value)) error = "Use an absolute folder without . or .. components.";
+            else error = prepare_directory(target);
+            if (error.empty() && !clean_path(target.path)) error = "Invalid resolved folder name.";
+            if (error.empty()) {
+                row->target = std::move(target);
+                row->error.clear();
+                row->reason = "Mapped";
+                row->selected = true;
+            }
+        }
+        if (!error.empty()) return dialog_->present("Cannot apply change", error, "Review", back);
+        back();
+    };
+    dialog_->present(row ? "Assign destination folder" : "Import under a new name", "", row ? "Map" : "Rename",
+        [this, submit = submit_input_] { submit(name_input_->text()); },
+        !row || !row->error.empty() ? "Back" : row->selected ? "Skip tab" : "Select tab",
+        [row, back] {
+            if (row && row->error.empty()) row->selected = !row->selected;
+            back();
+        });
+    name_input_->set_focus();
+}
+
+void TerminalTabs::import_set(Job job) {
+    const auto &rows = job->restore.repairs;
+    if (std::none_of(rows.begin(), rows.end(), [](const auto &row) { return row.selected; }))
+        return dialog_->present("No tabs selected", "Select or map at least one tab.",
+            "Review", [this, job] { review_directories(job); });
+    auto publish = [this, job] {
+        job->edit = SessionWrite::Edit::Import;
+        run_session_job(job);
+    };
+    if (!job->catalog.sets.count(job->key)) return publish();
+    dialog_->present("Replace saved set?", job->key + "\nCancel skips this import.", "Replace", publish,
+                     "New name", [this, job] { edit_import(job, 0); });
 }
 
 void TerminalTabs::prompt_set(Job job, bool rename) {
@@ -1948,6 +2072,16 @@ void TerminalTabs::save_set(Job job) {
 
 void TerminalTabs::set_result(Job job) {
     using Edit = SessionWrite::Edit;
+    if (job->edit == Edit::Export || job->edit == Edit::Preview) {
+        if (stay_open_) return;
+        if (job->edit == Edit::Preview) {
+            if (job->result != Publication::Saved) return session_notice("Cannot read a valid portable session set.");
+            return review_directories(job);
+        }
+        if (job->result == Publication::Unsynced) return session_notice("Export created, but directory sync failed.");
+        if (job->result != Publication::Saved) return session_notice("Cannot export. Check HOME, permissions and use a new filename.");
+        return session_notice("Exported private file: " + job->transfer_path);
+    }
     if (job->edit == Edit::List) {
         if (stay_open_) return;
         if (job->result != Publication::Saved) return session_notice("Cannot read session sets.");
@@ -1974,6 +2108,7 @@ void TerminalTabs::set_result(Job job) {
     auto retry = [this, job] { run_session_job(job); };
     switch (job->result) {
     case Publication::Saved:
+        if (job->edit == Edit::Import) return session_notice("Imported set: " + job->key);
         return session_notice(job->edit == Edit::Save ? "Saved set: " + job->key : "Session sets updated.");
     case Publication::Conflict:
         if (!job->detail.empty()) {
@@ -1990,6 +2125,13 @@ void TerminalTabs::set_result(Job job) {
         dialog_->present("Directory sync failed", "Published changes may not survive a crash.", "Retry sync", retry);
         break;
     case Publication::Failed:
+        if (job->edit == Edit::Import) {
+            dialog_->present("Import failed", "Check folders, permissions and free space.", "Review", [this, job] {
+                job->edit = Edit::Preview;
+                review_directories(job);
+            });
+            break;
+        }
         dialog_->present("Cannot update session sets", "Check directories, permissions and free space.", "Retry", retry);
         break;
     }
@@ -2734,7 +2876,7 @@ void TerminalTabs::layout_tabs(bool reveal_active) {
     const int top = tab_bar_rect_.bottom();
     const int items = closed_tabs_ ? int(closed_tabs_->entries.size()) + 1 + int(closed_tabs_->enabled) :
                       !menu_job_ ? count + 2 :
-                      menu_job_->key.empty() ? int(menu_job_->catalog.sets.size()) + 2 : 3;
+                      menu_job_->key.empty() ? int(menu_job_->catalog.sets.size()) + 3 : 4;
     const int rows = std::min({items, 12, std::max(1, (height() - top) / row)});
     const int menu_w = std::min(width(), ui_px(340));
     sessions_->arrange({width() - menu_w, top, menu_w, std::min(height() - top, rows * row)});

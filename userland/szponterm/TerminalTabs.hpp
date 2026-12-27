@@ -115,6 +115,9 @@ private:
     void manage_sets();
     void show_sets(Job job);
     void select_set(int index);
+    void prompt_transfer(Job job, bool exporting);
+    void edit_import(Job job, int index);
+    void import_set(Job job);
     void prompt_set(Job job, bool rename);
     void save_set(Job job);
     void set_result(Job job);
