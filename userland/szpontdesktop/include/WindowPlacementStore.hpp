@@ -18,6 +18,10 @@ public:
         int slot;
         Placement placement;
         SzpontUI::Rect floating, area;
+        bool operator==(const Record &other) const {
+            return app == other.app && slot == other.slot && placement == other.placement &&
+                   floating == other.floating && area == other.area;
+        }
     };
 
     static bool valid_id(const std::string &id) {
@@ -26,17 +30,29 @@ public:
     }
 
     WindowPlacementStore() {
-        if (attached(*job_)) records_ = SzpontUI::ProfileIO::read_profile<List>(name, {}, load);
+        using namespace SzpontUI;
+        if (!attached(job_) || !lock_available(job_, name) || !lock_available(job_, pending_name)) return;
+        ProfileRead state{};
+        job_.base = ProfileIO::read_profile<List>(name, {}, load, &state);
+        if (!readable(state)) return;
+        records_ = job_.base;
+        auto journal = ProfileIO::read_profile<Journal>(pending_name, {}, load_journal, &state);
+        if (!readable(state)) return;
+        job_.recover = !journal.edits.empty();
+        for (const auto &row : journal.edits)
+            if (applicable(journal, job_.base, row)) put(records_, row);
     }
 
     const Record *find(const std::string &app, int slot) const {
-        for (const auto &row : records_) if (row.slot == slot && row.app == app) return &row;
-        return nullptr;
+        return lookup(records_, app, slot);
     }
 
     void remember(const Record &row) {
         auto old = find(row.app, row.slot);
-        if (old && old->floating == row.floating && old->area == row.area && old->placement == row.placement) return;
+        if (old && *old == row) return;
+        // Preserve what the user saw, even if an in-flight worker discovers
+        // another writer's change to this slot before we collect it.
+        if (!lookup(pending_, row.app, row.slot)) set_base(pending_base_, row, old);
         put(records_, row);
         put(pending_, row);
     }
@@ -46,58 +62,80 @@ public:
     bool flush(bool final = false) {
         const auto now = Clock::now();
         if (running_) {
-            if (!job_->done) return false;
-            running_ = false;
-            if (job_->edits.empty() && !job_->receipt) {
-                failures_ = 0;
-            } else backoff(now, final);
+            if (!job_.done || !collect()) return false;
+            if (!job_.recover) failures_ = 0;
+            else backoff(now, final);
         }
-        if (pending_.empty() && job_->edits.empty() && !job_->receipt) return true;
-        if (failures_ && now < retry_ && (!final || now < final_retry_)) return false;
-        for (const auto &row : pending_) put(job_->edits, row);
-        pending_.clear();
-        job_->done = false;
-        // A blocked profile lock must not keep the display or the store alive.
-        auto *owner = new std::shared_ptr<Job>(job_);
-        pthread_t thread;
-        if (pthread_create(&thread, nullptr, [](void *arg) -> void * {
-            std::unique_ptr<std::shared_ptr<Job>> owner(static_cast<std::shared_ptr<Job> *>(arg));
-            auto &job = **owner;
-            try { publish(job); } catch (const std::bad_alloc &) { /* retry the retained batch */ }
+        if (pending_.empty() && !job_.recover) return true;
+        if (failures_ && now < retry_ && (!final || now < final_retry_) && pending_.empty()) return false;
+        freeze();
+        job_.done = false;
+        if (pthread_create(&thread_, nullptr, [](void *arg) -> void * {
+            auto &job = *static_cast<Job *>(arg);
+            attempt(job);
             job.done = true;
             return nullptr;
-        }, owner)) {
-            delete owner;
+        }, &job_)) {
             backoff(now, final);
-        } else {
-            running_ = true;
-            pthread_detach(thread);
-        }
+        } else running_ = true;
         return false;
+    }
+
+    bool finish() {
+        if (running_ && !collect()) return false;
+        if (pending_.empty() && !job_.recover) return true;
+        freeze();
+        attempt(job_);
+        return !job_.recover;
     }
 
 private:
     using List = std::vector<Record>;
     static constexpr size_t limit = 128;
     static constexpr const char *name = "window-placement";
-    struct Receipt {
-        file_version_t parent{}, staged{};
-        std::string temp;
-        List uncertain;
+    static constexpr const char *pending_name = "window-placement-pending";
+    struct Journal {
+        List base, attempted, edits;
     };
     struct Job {
         const std::string home = getenv("HOME") ? getenv("HOME") : "";
         const std::string directory = SzpontUI::ProfileIO::profile_directory();
-        List edits;
-        std::optional<Receipt> receipt;
+        List base, edit_base, edits;
+        bool recover{true};
         std::atomic<bool> done{};
     };
-    std::shared_ptr<Job> job_ = std::make_shared<Job>();
-    List records_, pending_;
+    Job job_;
+    pthread_t thread_{};
+    List records_, pending_, pending_base_;
     using Clock = std::chrono::steady_clock;
     Clock::time_point retry_{}, final_retry_{};
     bool running_{};
     unsigned failures_{};
+
+    void freeze() {
+        for (const auto &row : pending_) {
+            if (!lookup(job_.edits, row.app, row.slot))
+                set_base(job_.edit_base, row, lookup(pending_base_, row.app, row.slot));
+            put(job_.edits, row);
+        }
+        pending_.clear();
+        pending_base_.clear();
+        job_.recover = true;
+    }
+
+    bool collect() {
+        if (pthread_join(thread_, nullptr)) return false;
+        running_ = false;
+        if (!job_.recover) {
+            records_ = job_.base;
+            for (const auto &row : pending_) put(records_, row);
+        }
+        return true;
+    }
+
+    static void attempt(Job &job) {
+        try { publish(job); } catch (const std::bad_alloc &) { /* retain the batch for retry */ }
+    }
 
     void backoff(Clock::time_point now, bool final) {
         retry_ = now + std::chrono::milliseconds(750 << failures_);
@@ -128,17 +166,45 @@ private:
         list.push_back(row);
     }
 
-    static bool load(int fd, List &rows) {
+    static void set_base(List &rows, const Record &key, const Record *base) {
+        if (base) put(rows, *base);
+        else if (auto *old = lookup(rows, key.app, key.slot)) rows.erase(rows.begin() + (old - rows.data()));
+    }
+
+    // ProfileFile acquires a blocking flock. Defer busy profiles to the next
+    // timer tick rather than queuing a joinable worker behind a stalled writer.
+    static bool lock_available(const Job &job, const char *profile) {
+        const auto path = job.directory + "/." + profile + ".lock";
+        int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0) return errno == ENOENT;
+        struct stat st{};
+        bool available = !fstat(fd, &st) && S_ISREG(st.st_mode) && !flock(fd, LOCK_EX | LOCK_NB);
+        close(fd);
+        return available;
+    }
+
+    static bool read_data(int fd, std::string &data, size_t maximum) {
         struct stat st{};
         if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
-            (st.st_mode & 0077) || st.st_size < 0 || st.st_size > off_t(320 * limit)) return false;
-        std::string data(st.st_size, '\0');
+            (st.st_mode & 0077) || st.st_size < 0 || st.st_size > off_t(maximum)) return false;
+        data.resize(st.st_size);
         for (size_t pos = 0; pos < data.size();) {
             auto n = read(fd, data.data() + pos, data.size() - pos);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return false;
             pos += n;
         }
+        return true;
+    }
+
+    static bool load(int fd, List &rows) {
+        std::string data;
+        if (!read_data(fd, data, 320 * limit)) return false;
+        decode(data, rows);
+        return true;
+    }
+
+    static void decode(const std::string &data, List &rows) {
         // Versioned rows: fixed numeric prefix, then the literal WM_CLASS
         // (including spaces). Ignore damaged rows without losing other apps.
         for (size_t pos = 0; pos < data.size();) {
@@ -166,7 +232,6 @@ private:
             row.placement = static_cast<Placement>(state);
             if (valid_id(row.app)) put(rows, row);
         }
-        return true;
     }
 
     static bool same_object(const file_version_t &a, const file_version_t &b) {
@@ -177,89 +242,160 @@ private:
         return same_object(a, b) && a.changes == b.changes;
     }
 
-    // The profile lock spans reconciliation and the next read/modify/write.
-    // Only a still-present staging file proves an ambiguous rename did not run.
-    static bool reconcile(Job &job, const std::string &path, const file_version_t &current) {
-        auto &receipt = *job.receipt;
+    static const Record *lookup(const List &rows, const std::string &app, int slot) {
+        for (const auto &row : rows) if (row.slot == slot && row.app == app) return &row;
+        return nullptr;
+    }
+
+    static bool applicable(const Journal &journal, const List &current, const Record &edit) {
+        const auto *now = lookup(current, edit.app, edit.slot);
+        const auto *base = lookup(journal.base, edit.app, edit.slot);
+        const auto *previous = lookup(journal.attempted, edit.app, edit.slot);
+        if (!now) return !base;
+        return *now == edit || (base && *now == *base) || (previous && *now == *previous);
+    }
+
+    static bool readable(SzpontUI::ProfileRead state) {
+        return state == SzpontUI::ProfileRead::Loaded || state == SzpontUI::ProfileRead::Missing;
+    }
+
+    static std::string encode(const List &rows) {
+        std::string data;
+        for (const auto &row : rows) {
+            const auto &r = row.floating, &a = row.area;
+            char prefix[128];
+            snprintf(prefix, sizeof(prefix), "v1 %d %d %d %d %d %d %d %d %d %d ", row.slot,
+                     int(row.placement), r.x, r.y, r.width, r.height, a.x, a.y, a.width, a.height);
+            data += prefix;
+            data += row.app;
+            data += '\n';
+        }
+        return data;
+    }
+
+    // A missing baseline row means the slot was absent. Keep the last attempted
+    // value separately: a newer edit may arrive before its rename is confirmed.
+    static std::string encode(const Journal &journal) {
+        return "base-v1\n" + encode(journal.base) + "attempted\n" + encode(journal.attempted) +
+               "edits\n" + encode(journal.edits) + "end\n";
+    }
+
+    static bool load_journal(int fd, Journal &journal) {
+        std::string data;
+        if (!read_data(fd, data, 3 * 320 * limit + 64)) return false;
+        auto split = data.find("\nattempted\n"), edits = data.find("\nedits\n");
+        if (split == std::string::npos || edits == std::string::npos || split >= edits) return false;
+        decode(data.substr(0, split + 1), journal.base);
+        decode(data.substr(split + 1, edits - split), journal.attempted);
+        decode(data.substr(edits + 1), journal.edits);
+        // Unlike a best-effort geometry profile, a truncated log must never
+        // silently turn an unknown baseline into permission to create a slot.
+        return encode(journal) == data;
+    }
+
+    static bool confirm(const Job &job, const std::string &path, const file_version_t &version) {
         file_version_t parent{}, named{};
-        if (szpont_lversion(job.directory.c_str(), &parent)) return false;
-        if (!same_object(parent, receipt.parent)) {
-            if (job.edits.empty()) return false;
-            fputs("[szpontdesktop] Profile directory changed before window placement was confirmed.\n", stderr);
-            job.receipt.reset();
-            return true;
-        }
-        if (same_version(current, receipt.staged)) {
-            receipt.uncertain.clear();
-            // A fresh publication includes the installed rows and supplies
-            // its own barrier. Keep the old receipt if staging fails.
-            if (!job.edits.empty()) return true;
-            int fd = open(job.directory.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-            if (fd < 0) return false;
-            bool synced = !fversion(fd, &parent) && same_object(parent, receipt.parent) &&
-                !szpont_lversion(path.c_str(), &named) && same_version(named, current) && !fsync(fd);
-            if (close(fd) || !synced || szpont_lversion(job.directory.c_str(), &parent) ||
-                !same_object(parent, receipt.parent) || szpont_lversion(path.c_str(), &named) ||
-                !same_version(named, current)) return false;
-        } else {
-            bool superseded = true;
-            if (!receipt.uncertain.empty()) {
-                auto epoch = szpont_tree_epoch();
-                if (!szpont_lversion(receipt.temp.c_str(), &named)) {
-                    if (!same_version(named, receipt.staged)) return false;
-                    List retry = receipt.uncertain;
-                    for (const auto &row : job.edits) put(retry, row);
-                    if (szpont_publish_sibling(receipt.temp.c_str(), nullptr, &named, nullptr, &parent, epoch))
-                        return false;
-                    job.edits.swap(retry);
-                    superseded = false;
-                } else if (errno != ENOENT) return false;
-            }
-            if (superseded) fputs("[szpontdesktop] Unconfirmed window placement profile was replaced.\n", stderr);
-        }
-        job.receipt.reset();
-        return true;
+        int fd = open(job.directory.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return false;
+        bool synced = !fversion(fd, &parent) && !szpont_lversion(path.c_str(), &named) &&
+                      same_version(named, version) && !fsync(fd);
+        return !close(fd) && synced && attached(job) && !szpont_lversion(job.directory.c_str(), &named) &&
+               same_object(parent, named) && !szpont_lversion(path.c_str(), &named) && same_version(named, version);
+    }
+
+    static bool install(const Job &job, SzpontUI::ProfileIO::ProfileFile &file,
+                        const std::string &path, const std::string &data) {
+        using namespace SzpontUI;
+        std::string error;
+        file_version_t staged{}, named{};
+        auto result = file.publish([&](FILE *out) {
+            return fwrite(data.data(), 1, data.size(), out) == data.size();
+        }, [&](const std::string &target, int fd) {
+            return target == path && attached(job) && !fversion(fd, &staged);
+        }, error, [&](int fd, const std::string &) {
+            std::string actual;
+            return read_data(fd, actual, data.size()) && actual == data;
+        });
+        if (result != ProfileSave::Saved) return false;
+        return attached(job) && !szpont_lversion(path.c_str(), &named) && same_version(staged, named);
     }
 
     static void publish(Job &job) {
         using namespace SzpontUI;
-        if (!attached(job)) return;
+        if (!attached(job) || !lock_available(job, pending_name)) return;
+        // Always lock the log first. Checkpoint new edits even when the main
+        // profile is unreadable, then hold this lock through acknowledgement.
+        ProfileIO::ProfileFile log(pending_name);
+        if (log.open_locked(true) != ProfileRead::Loaded || !attached(job)) return;
+        const auto log_path = job.directory + "/" + pending_name + ".conf";
+        Journal journal;
+        file_version_t logged{};
+        auto state = log.snapshot([&](int fd, const std::string &target) {
+            return target == log_path && !fversion(fd, &logged) && load_journal(fd, journal);
+        });
+        if (!readable(state)) return;
+        auto snapshot = encode(journal);
+        for (const auto &edit : job.edits) {
+            if (!lookup(journal.edits, edit.app, edit.slot)) {
+                set_base(journal.base, edit, lookup(job.edit_base, edit.app, edit.slot));
+                put(journal.attempted, edit);
+            }
+            put(journal.edits, edit);
+        }
+        const auto checkpoint = encode(journal);
+        if (checkpoint != snapshot) {
+            List decoded;
+            decode(encode(journal.edits), decoded);
+            if (decoded != journal.edits) return;
+            if (!install(job, log, log_path, checkpoint)) return;
+        } else if (state == ProfileRead::Loaded && !confirm(job, log_path, logged)) return;
+        job.edits.clear();
+        job.edit_base.clear();
+
+        if (!lock_available(job, name)) return;
         ProfileIO::ProfileFile file(name);
         if (file.open_locked(true) != ProfileRead::Loaded || !attached(job)) return;
         const auto path = job.directory + "/window-placement.conf";
-        List merged;
-        file_version_t current{};
-        auto state = file.snapshot([&](int fd, const std::string &target) {
-            return target == path && !fversion(fd, &current) && load(fd, merged);
+        List current;
+        file_version_t version{};
+        state = file.snapshot([&](int fd, const std::string &target) {
+            return target == path && !fversion(fd, &version) && load(fd, current);
         });
-        if (state != ProfileRead::Loaded && state != ProfileRead::Missing) return;
-        if (job.receipt && !reconcile(job, path, current)) return;
-        if (job.edits.empty()) return;
-        for (const auto &row : job.edits) put(merged, row);
-        Receipt next;
-        std::string error;
-        auto result = file.publish([&](FILE *out) {
-            for (const auto &row : merged) {
-                const auto &r = row.floating, &a = row.area;
-                if (fprintf(out, "v1 %d %d %d %d %d %d %d %d %d %d %s\n", row.slot, int(row.placement),
-                            r.x, r.y, r.width, r.height, a.x, a.y, a.width, a.height, row.app.c_str()) < 0)
-                    return false;
+        if (!readable(state)) return;
+        List merged = current;
+        Journal next;
+        for (const auto &edit : journal.edits) {
+            if (!applicable(journal, current, edit)) {
+                fputs("[szpontdesktop] Keeping externally changed window placement slot.\n", stderr);
+                continue;
             }
-            return true;
-        }, [&](const std::string &target, int fd) {
-            return target == path && attached(job) && !fversion(fd, &next.staged) &&
-                !szpont_lversion(job.directory.c_str(), &next.parent);
-        }, error, [&](int fd, const std::string &temp) {
-            next.temp = temp;
-            List decoded;
-            return load(fd, decoded) && decoded.size() == merged.size();
+            const auto *now = lookup(current, edit.app, edit.slot);
+            if (now && *now == edit) continue;
+            if (now) put(next.base, *now);
+            put(next.edits, edit);
+            put(merged, edit);
+        }
+        if (!next.edits.empty()) {
+            next.attempted = next.edits;
+            const auto intent = encode(next);
+            // ProfileFile's compare-and-swap uses the last snapshot as its
+            // expected version. Re-open after each journal replacement.
+            if (intent != checkpoint && !replace_log(job, log, log_path, checkpoint, intent)) return;
+            if (!install(job, file, path, encode(merged))) return;
+        } else if (state == ProfileRead::Loaded && !confirm(job, path, version)) return;
+        job.base = std::move(merged);
+        if (!journal.edits.empty() && !replace_log(job, log, log_path,
+                next.edits.empty() ? checkpoint : encode(next), encode(Journal{}))) return;
+        job.recover = false;
+    }
+
+    static bool replace_log(const Job &job, SzpontUI::ProfileIO::ProfileFile &log, const std::string &path,
+                            const std::string &expected, const std::string &replacement) {
+        auto state = log.snapshot([&](int fd, const std::string &target) {
+            std::string data;
+            return target == path && read_data(fd, data, expected.size()) && data == expected;
         });
-        if (result == ProfileSave::Failed) return;
-        if (result == ProfileSave::Conflict || result == ProfileSave::Indeterminate)
-            next.uncertain.swap(job.edits);
-        else job.edits.clear();
-        if (result == ProfileSave::Saved) job.receipt.reset();
-        else job.receipt = std::move(next);
+        return state == SzpontUI::ProfileRead::Loaded && install(job, log, path, replacement);
     }
 };
 

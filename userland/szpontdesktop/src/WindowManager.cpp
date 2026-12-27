@@ -311,6 +311,10 @@ WindowManager::~WindowManager() {
     XUngrabKey(display_, AnyKey, AnyModifier, root_);
     XUngrabButton(display_, AnyButton, AnyModifier, root_);
     while (!clients_.empty()) remove(*clients_.back(), false);
+    // Removing the last clients can enqueue a newer generation than the
+    // logout timer saw. Drain its worker before releasing the store.
+    if (placements_ && !placements_->finish())
+        fputs("[szpontdesktop] Final window placement durability could not be confirmed.\n", stderr);
     for (const auto &[id, panel] : panels_)
         if (panel.hidden) XMapWindow(display_, id);
     if (check_window_) {
