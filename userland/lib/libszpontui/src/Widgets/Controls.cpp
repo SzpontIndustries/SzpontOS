@@ -901,6 +901,7 @@ struct CollectionIssue {
 };
 
 #include "PickerCollections.hpp"
+#include "CollectionRelocation.hpp"
 
 struct DocumentPreview {
     struct Match {
@@ -1111,6 +1112,7 @@ struct PickerIO {
         std::map<std::pair<unsigned long, unsigned long>, int> unique_files;
         std::vector<FilePicker::OpenFile> paths;
         std::vector<CollectionIssue> issues;
+        std::optional<CollectionRelocation> relocation;
         std::string failure;
         uint64_t revision{};
         std::string filter_query;
@@ -2076,16 +2078,16 @@ struct PickerIO {
         return error;
     }
 
-    static int read_document(const std::string &path, DocumentVersion &version) {
+    static int read_document(const std::string &path, DocumentVersion &version, bool follow_links = true) {
         auto folder = parent_dir(path);
-        if (int error = version.parent.read(folder)) return error;
+        if (int error = version.parent.read(folder, -1, follow_links)) return error;
         if (!S_ISDIR(version.parent.type)) return ENOTDIR;
-        if (int error = version.file.read(path)) return error;
+        if (int error = version.file.read(path, -1, follow_links)) return error;
         if (!S_ISREG(version.file.type)) return EINVAL;
         if (access(path.c_str(), R_OK)) return errno;
         DocumentVersion after;
-        if (int error = after.file.read(path)) return error;
-        if (int error = after.parent.read(folder)) return error;
+        if (int error = after.file.read(path, -1, follow_links)) return error;
+        if (int error = after.parent.read(folder, -1, follow_links)) return error;
         return version.same_parent(after) && version.file.same_revision(after.file) ? 0 : EAGAIN;
     }
 
@@ -2118,6 +2120,10 @@ struct PickerIO {
             else if (!doc.approved.file.same_revision(current.file))
                 job.issues[i] = {"File changed", current};
             else job.paths.push_back({doc.path, current.file.object, current.parent.object});
+        }
+        if (job.relocation) {
+            return job.relocation->scan(job.documents, job.issues, job.filter, read_document,
+                                         [&] { return generation != job.generation; });
         }
         job.accepted = !job.review_only && job.paths.size() == job.documents.size();
         return 0;
@@ -2500,6 +2506,12 @@ struct FilePicker::Content : Widget {
         CollectionIssue issue;
     };
     std::vector<CollectedEntry> collection;
+    std::optional<CollectionRelocation> relocation;
+    std::shared_ptr<TextBox> old_base{std::make_shared<NavigationInput<TextBox>>()};
+    std::shared_ptr<Button> relocate{std::make_shared<Button>("Relocate…")};
+    std::string restored_name;
+    uint64_t restored_revision{};
+    file_version_t restored_version{};
     int reselect_index{-1};
     std::shared_ptr<ListBox> collected{std::make_shared<NavigationInput<ListBox>>()};
     std::shared_ptr<Button> collect{std::make_shared<Button>("Add to list")};
@@ -2771,7 +2783,10 @@ struct FilePicker::Content : Widget {
             schedule_filter();
         });
         add_child(files);
-        for (const auto &button : {basket, collect, earlier, later, discard, use_current, recheck}) {
+        add_child(old_base);
+        old_base->set_visible(false);
+        old_base->set_placeholder("Original base folder");
+        for (const auto &button : {basket, collect, earlier, later, discard, use_current, recheck, relocate}) {
             add_child(button);
             button->set_visible(false);
         }
@@ -2793,12 +2808,19 @@ struct FilePicker::Content : Widget {
         save_set->on_click.connect([this] { edit_sets(CollectionEdit::Create); });
         update_set->on_click.connect([this] { edit_sets(CollectionEdit::Update); });
         delete_set->on_click.connect([this] { edit_sets(CollectionEdit::Delete); });
-        basket->on_click.connect([this] { show_collection(!collected->is_visible()); });
+        relocate->on_click.connect([this] {
+            if (reviewing_move()) verify_collection(true, true);
+            else start_move();
+        });
+        basket->on_click.connect([this] {
+            if (relocation) cancel_move();
+            else show_collection(!collected->is_visible());
+        });
         collect->on_click.connect([this] { collect_selection(); });
         earlier->on_click.connect([this] { move_document(-1); });
         later->on_click.connect([this] { move_document(1); });
         discard->on_click.connect([this] {
-            if (checking_collection() || collected->selected() < 0) return;
+            if (relocation || checking_collection() || collected->selected() < 0) return;
             int index = collected->selected();
             collection.erase(collection.begin() + index);
             if (!unresolved()) status.clear();
@@ -2806,6 +2828,7 @@ struct FilePicker::Content : Widget {
         });
         use_current->on_click.connect([this] {
             int index = collected->selected();
+            if (reviewing_move()) return toggle_move(index);
             if (checking_collection() || index < 0 || !collection[index].issue.reason) return;
             if (!collection[index].issue.observed) {
                 reselect_index = index;
@@ -2825,6 +2848,7 @@ struct FilePicker::Content : Widget {
         });
         recheck->on_click.connect([this] { verify_collection(true); });
         collected->on_selected.connect([this](int) { update_collection_buttons(); });
+        collected->on_activated.connect([this](int index) { toggle_move(index); });
         add_child(cancel);
         add_child(preview_toggle);
         add_child(preview_encoding);
@@ -2842,8 +2866,9 @@ struct FilePicker::Content : Widget {
         apply->set_style(ButtonStyle::Primary);
         apply->on_click.connect([this]() { submit(); });
         cancel->on_click.connect([this]() { picker.close(); });
-        path->on_return_pressed.connect([this](const std::string &) {
-            if (files->multiple_) collect_selection();
+        path->on_return_pressed.connect([this](const std::string &text) {
+            if (relocation && !collected->is_visible() && !text.empty()) request(Action::Browse, text);
+            else if (files->multiple_) collect_selection();
             else submit();
         });
         path->on_text_changed.connect([this](const std::string &text) {
@@ -2905,7 +2930,7 @@ struct FilePicker::Content : Widget {
                 if (S_ISDIR(row.identity.type)) {
                     selection = row;
                     request(Action::Browse, join_path(directory, row.entry.title), -1, true);
-                } else if (files->can_mark(index)) {
+                } else if (!relocation && files->can_mark(index)) {
                     if (files->marks_.empty()) files->set_selected(index, true);
                     collect_selection();
                 }
@@ -3057,13 +3082,87 @@ struct FilePicker::Content : Widget {
         return ready;
     }
 
+    bool reviewing_move() const { return relocation && !relocation->rows.empty(); }
+
+    void start_move() {
+        if (!io || sets_busy || checking_collection() || !unresolved()) return;
+        std::string base;
+        for (const auto &entry : collection) {
+            const auto &name = entry.document.path;
+            if (!entry.issue.reason || name == "/" || !CollectionRelocation::safe(name)) continue;
+            if (base.empty()) base = parent_dir(name);
+            while (!CollectionRelocation::below(name, base)) base = parent_dir(base);
+        }
+        if (base.empty()) return;
+        if (showing_recent) show_recent(false);
+        clear_choices();
+        selection.reset();
+        files->set_selected(-1);
+        path->set_text(directory);
+        old_base->set_text(base);
+        relocation.emplace();
+        show_collection(false, true);
+        status = "Old base below. Browse to the new folder.";
+    }
+
+    void scan_move() {
+        if (!io || (busy && active != Action::Refresh)) return;
+        auto &move = *relocation;
+        if (!choices.empty() || (selection && !S_ISDIR(selection->identity.type))) {
+            status = "Select a folder, not a document.";
+            update();
+            return;
+        }
+        if (!selection && !path->text().empty() && path->text() != directory &&
+            path->text() != join_path(directory, "")) {
+            status = "Press Enter to browse to the typed folder first.";
+            update();
+            return;
+        }
+        move.source = old_base->text();
+        while (move.source.size() > 1 && move.source.back() == '/') move.source.pop_back();
+        move.destination = directory;
+        move.folder = files->snapshot.folder;
+        if (selection && S_ISDIR(selection->identity.type)) {
+            move.destination = selection->location ? selection->location->path : join_path(directory, selection->entry.title);
+            move.folder = selection->identity;
+        }
+        if (!CollectionRelocation::safe(move.source) || move.source == move.destination ||
+            !CollectionRelocation::safe(move.destination) || move.folder.link.inode || showing_recent) {
+            status = "Choose distinct, absolute folders without links.";
+            update();
+            return;
+        }
+        show_collection(true);
+        verify_collection(true, true);
+    }
+
+    void cancel_move() {
+        if (checking_collection()) invalidate_request();
+        relocation.reset();
+        status.clear();
+        show_collection(true);
+        refresh_collection(collected->selected());
+    }
+
+    void toggle_move(int index) {
+        if (!reviewing_move() || checking_collection() || index < 0) return;
+        auto &row = relocation->rows[index];
+        if (!row.version) return;
+        row.selected = !row.selected;
+        refresh_collection(index);
+    }
+
     void restore_set() {
         int index = set_list->selected();
-        if (!io || !sets_loaded || sets_busy || index < 0 || !collected->is_visible() ||
+        if (!io || relocation || !sets_loaded || sets_busy || index < 0 || !collected->is_visible() ||
             (busy && active != Action::Refresh)) return;
         const auto &name = set_list->item_at(index).title;
         if (!collection.empty() && !confirmed(load_set.get(), "Replace current list with " + name + "?")) return;
         reset_confirmation();
+        restored_name = name;
+        restored_revision = saved_sets.revision;
+        restored_version = saved_sets.version;
         collection.clear();
         for (const auto &doc : saved_sets.sets.at(name))
             collection.push_back({doc, {"Not checked", {}}});
@@ -3075,8 +3174,28 @@ struct FilePicker::Content : Widget {
         verify_collection(true);
     }
 
+    // Partial repairs may preserve unresolved approvals from the loaded set,
+    // never introduce unchecked entries or silently rebase after a reload.
+    bool can_update(const std::string &name) const {
+        if (name != restored_name) return !unresolved();
+        if (restored_revision != saved_sets.revision || !picker_revision(restored_version, saved_sets.version))
+            return false;
+        if (!unresolved()) return true;
+        const auto &original = saved_sets.sets.at(name);
+        if (original.size() != collection.size()) return false;
+        bool repaired = false;
+        for (size_t i = 0; i < original.size(); ++i) {
+            auto &doc = collection[i].document;
+            if (original[i].path == doc.path && original[i].approved.same_parent(doc.approved) &&
+                original[i].approved.file.same_revision(doc.approved.file)) continue;
+            if (collection[i].issue.reason) return false;
+            repaired = true;
+        }
+        return repaired;
+    }
+
     void edit_sets(CollectionEdit::Operation op) {
-        if (!io || sets_busy || !files->multiple_) return;
+        if (!io || relocation || sets_busy || !files->multiple_) return;
         auto edit = std::make_unique<CollectionEdit>();
         edit->operation = op;
         edit->expected = saved_sets.revision;
@@ -3095,11 +3214,12 @@ struct FilePicker::Content : Widget {
                 if (set_list->selected() < 0) return;
                 edit->name = set_list->item_at(set_list->selected()).title;
                 bool deleting = op == CollectionEdit::Delete;
+                if (!deleting && !can_update(edit->name)) return;
                 if (!confirmed(deleting ? delete_set.get() : update_set.get(),
                                (deleting ? "Delete set " : "Overwrite set ") + edit->name + "?")) return;
             }
             if (op != CollectionEdit::Delete) {
-                if (collection.empty() || unresolved()) return;
+                if (collection.empty() || (op == CollectionEdit::Create && unresolved())) return;
                 for (const auto &entry : collection) edit->documents.push_back(entry.document);
             }
         }
@@ -3117,6 +3237,11 @@ struct FilePicker::Content : Widget {
         bool installed = edit.state == ProfileSave::Saved || edit.state == ProfileSave::PublishedUnsynced;
         if (installed) {
             saved_sets = std::move(edit.result);
+            if (edit.operation == CollectionEdit::Update || edit.operation == CollectionEdit::Create) {
+                restored_name = edit.name;
+                restored_revision = saved_sets.revision;
+                restored_version = saved_sets.version;
+            }
             sets_loaded = true;
             std::vector<ListEntry> rows;
             int selected = -1;
@@ -3141,12 +3266,20 @@ struct FilePicker::Content : Widget {
         update();
     }
 
-    void show_collection(bool visible) {
+    void show_collection(bool visible, bool choosing_base = false) {
         cancel_rename();
         bool multiple = files->multiple_;
         visible = visible && multiple;
+        if (relocation && !visible && !choosing_base) {
+            if (checking_collection()) invalidate_request();
+            relocation.reset();
+            refresh_collection(collected->selected());
+        }
+        old_base->set_visible(relocation && !visible);
+        relocate->set_visible(visible);
         if (visible || !multiple) reselect_index = -1;
-        collect->set_text(reselect_index < 0 ? "Add to list" : "Replace #" + std::to_string(reselect_index + 1));
+        collect->set_text(relocation ? "Use folder" : reselect_index < 0 ? "Add to list" :
+                          "Replace #" + std::to_string(reselect_index + 1));
         reset_confirmation();
         if (visible) clear_preview();
         places->set_visible(!visible);
@@ -3155,7 +3288,8 @@ struct FilePicker::Content : Widget {
         set_name->set_visible(visible);
         for (const auto &button : {reload_sets, load_set, save_set, update_set, delete_set})
             button->set_visible(visible);
-        if (visible && (!collected->is_visible() || !sets_loaded)) edit_sets(CollectionEdit::Read);
+        if (visible && !relocation && (!sets_loaded || (!collected->is_visible() && restored_name.empty())))
+            edit_sets(CollectionEdit::Read);
         files->set_visible(!visible);
         collected->set_visible(visible);
         basket->set_visible(multiple);
@@ -3172,25 +3306,34 @@ struct FilePicker::Content : Widget {
     void update_collection_buttons() {
         int index = collected->selected();
         bool idle = !checking_collection(), selected = idle && index >= 0;
-        basket->set_text(collected->is_visible() ? "Browse" : collection.empty() ? "Saved sets" :
+        basket->set_text(relocation ? "Cancel" : collected->is_visible() ? "Browse" : collection.empty() ? "Saved sets" :
                          "List (" + std::to_string(collection.size()) + ")");
-        basket->set_enabled(io && idle);
+        basket->set_enabled(io && (idle || relocation));
+        size_t count = 0;
+        if (relocation) for (const auto &row : relocation->rows) count += row.selected;
+        relocate->set_text(reviewing_move() ? "Apply " + std::to_string(count) : "Relocate…");
+        relocate->set_enabled(io && idle && !sets_busy && (relocation ? count > 0 : unresolved()));
+        bool toggle = reviewing_move() && selected && relocation->rows[index].version;
+        idle = idle && !relocation;
+        selected = selected && idle;
         bool ready = io && sets_loaded && !sets_busy && idle;
+        set_list->set_enabled(!relocation);
         bool named = ready && set_list->selected() >= 0;
         bool writable = ready && !collection.empty() && !unresolved();
         reload_sets->set_enabled(io && !sets_busy && idle);
         load_set->set_enabled(named);
         delete_set->set_enabled(named);
-        update_set->set_enabled(named && writable);
+        update_set->set_enabled(named && !collection.empty() && can_update(set_list->item_at(set_list->selected()).title));
         save_set->set_enabled(writable);
         if (!save && !repair_source) apply->set_text(collection.empty() ? "Open" : "Open list");
-        collect->set_enabled(io && idle);
+        collect->set_enabled(io && (idle || (relocation && !showing_recent && !checking_collection())));
         earlier->set_enabled(selected && index > 0);
         later->set_enabled(selected && index + 1 < int(collection.size()));
         discard->set_enabled(selected);
         bool issue = selected && collection[index].issue.reason;
-        use_current->set_enabled(issue);
-        use_current->set_text(issue && !collection[index].issue.observed ? "Choose again" : "Use current version");
+        use_current->set_enabled(issue || toggle);
+        use_current->set_text(relocation ? (toggle && relocation->rows[index].selected ? "Exclude" : "Include") :
+                              issue && !collection[index].issue.observed ? "Choose again" : "Use current version");
         recheck->set_enabled(io && idle && !collection.empty());
         apply->set_enabled(repair_source ? !replacement : !files->multiple_ ||
                            (io && idle && !unresolved() && (!collected->is_visible() || !collection.empty())));
@@ -3204,6 +3347,14 @@ struct FilePicker::Content : Widget {
             const auto &name = entry.document.path;
             std::string detail = parent_dir(name);
             if (entry.issue.reason) detail = std::string(entry.issue.reason) + " · " + detail;
+            if (reviewing_move()) {
+                const auto &row = relocation->rows[entries.size()];
+                if (row.label) {
+                    detail = row.version ? (row.selected ? "[+] " : "[ ] ") : "";
+                    detail += row.label;
+                    detail += " · " + (row.path.empty() ? name : row.path);
+                }
+            }
             entries.push_back({std::to_string(entries.size() + 1) + ". " + name.substr(name.rfind('/') + 1),
                                std::move(detail), ":file"});
         }
@@ -3215,7 +3366,7 @@ struct FilePicker::Content : Widget {
 
     void move_document(int step) {
         int from = collected->selected(), to = from + step;
-        if (checking_collection() || from < 0 || to < 0 || to >= int(collection.size())) return;
+        if (relocation || checking_collection() || from < 0 || to < 0 || to >= int(collection.size())) return;
         std::swap(collection[from], collection[to]);
         refresh_collection(to);
     }
@@ -3228,6 +3379,10 @@ struct FilePicker::Content : Widget {
 
     void collect_selection(bool open_after = false) {
         if (renaming) return;
+        if (relocation) {
+            if (!collected->is_visible()) scan_move();
+            return;
+        }
         if (!io || checking_collection() || (busy && active != Action::Refresh)) return;
         if (filter_pending || (searching && !files->item_count()) || conflict) return;
         if (reselect_index >= 0 && choices.size() > 1) {
@@ -3291,11 +3446,13 @@ struct FilePicker::Content : Widget {
         return true;
     }
 
-    void verify_collection(bool review_only) {
+    void verify_collection(bool review_only, bool moving = false) {
+        if (relocation && !moving) return;
         if (!io || checking_collection() || collection.empty() || (!review_only && unresolved())) return;
         if (busy && active != Action::Refresh) return;
         auto job = std::make_unique<PickerIO::Job>();
         job->action = Action::VerifyCollection;
+        if (moving) job->relocation = relocation;
         auto type = static_cast<size_t>(types->selected());
         if (type < filters.size()) job->filter = filters[type];
         job->review_only = review_only;
@@ -3305,7 +3462,7 @@ struct FilePicker::Content : Widget {
         searching = false;
         busy = true;
         active = Action::VerifyCollection;
-        status = "Checking collected documents…";
+        status = moving ? "Checking relocated documents…" : "Checking collected documents…";
         update_collection_buttons();
         io->request(std::move(job));
         update();
@@ -4054,6 +4211,11 @@ struct FilePicker::Content : Widget {
         busy = false;
         update_collection_buttons();
         if (job.error) {
+            if (job.relocation) {
+                cancel_move();
+                status = "Cannot verify moved files. Relocate again.";
+                return;
+            }
             status = std::strerror(job.error);
             return;
         }
@@ -4062,11 +4224,31 @@ struct FilePicker::Content : Widget {
             return;
         }
         int first = -1;
+        if (job.relocation) {
+            if (!relocation) return;
+            if (!reviewing_move()) {
+                relocation = std::move(job.relocation);
+                for (size_t i = 0; i < collection.size(); ++i) {
+                    collection[i].issue = std::move(job.issues[i]);
+                    if (first < 0 && relocation->rows[i].label) first = int(i);
+                }
+                status = first < 0 ? "No affected documents under this base." : "Review matches. Include changed files individually.";
+                refresh_collection(first);
+                return;
+            }
+            for (size_t i = 0; i < collection.size(); ++i) {
+                if (!relocation->rows[i].selected) continue;
+                collection[i].document = std::move(job.documents[i]);
+                job.issues[i] = {};
+            }
+            relocation.reset();
+        }
         for (size_t i = 0; i < collection.size(); ++i) {
             collection[i].issue = std::move(job.issues[i]);
             if (first < 0 && collection[i].issue.reason) first = int(i);
         }
-        status = first >= 0 ? "Review or remove the marked documents." : "Documents checked. Ready to open.";
+        status = job.relocation ? "List repaired. Use Update to save changes." :
+                 first >= 0 ? "Review or remove the marked documents." : "Documents checked. Ready to open.";
         refresh_collection(first < 0 ? collected->selected() : first);
         if (first >= 0 && !collected->is_visible()) show_collection(true);
     }
@@ -4485,7 +4667,7 @@ struct FilePicker::Content : Widget {
                 list_height -= row + gap;
                 int controls_y = y - row - gap;
                 int right = width() - gap;
-                for (const auto &control : {delete_set, update_set, load_set, save_set}) {
+                for (const auto &control : {relocate, delete_set, update_set, load_set, save_set}) {
                     right -= button;
                     control->set_bounds({right, controls_y, button, row});
                     right -= gap;
@@ -4503,6 +4685,8 @@ struct FilePicker::Content : Widget {
             } else {
                 basket->set_bounds({width() - gap - action, y, action, row});
                 collect->set_bounds({width() - 2 * (gap + action), y, action, row});
+                int label = ui_px(76);
+                old_base->set_bounds({gap + label, y, collect->bounds().x - 2 * gap - label, row});
             }
         }
         int sidebar = width() / 3;
@@ -4531,7 +4715,11 @@ struct FilePicker::Content : Widget {
         painter.draw_text({places->bounds().x, y, places->width(), ui_px(28)},
                           collected->is_visible() ? "Saved sets" : "Places",
                           theme.caption_font(), theme.text_secondary());
-        auto heading = collected->is_visible() ? "Opening order · " + std::to_string(collection.size()) :
+        if (old_base->is_visible())
+            painter.draw_text({ui_px(12), old_base->bounds().y, ui_px(76), old_base->height()}, "Old base",
+                              theme.caption_font(), theme.text_secondary());
+        auto heading = reviewing_move() ? relocation->source + " → " + relocation->destination :
+                       collected->is_visible() ? "Opening order · " + std::to_string(collection.size()) :
                        (files->multiple_ ? std::to_string(files->marks_.size()) + " selected · " : "") +
                        (showing_recent ? "Recent documents" : directory);
         painter.draw_text({files->bounds().x, y, files->width(), ui_px(28)}, heading,
@@ -4676,6 +4864,8 @@ void FilePicker::set_multiple(bool enabled) {
     }
     content_->files->set_multiple(enabled);
     if (!enabled) {
+        content_->relocation.reset();
+        content_->restored_name.clear();
         content_->collection.clear();
         content_->saved_sets = {};
         content_->sets_loaded = false;
@@ -4753,6 +4943,11 @@ void FilePicker::on_key_down(KeyEvent &event) {
             case XK_Home: content_->request(Content::Action::Browse, content_->home_path); event.accept(); return;
             case XK_Up: content_->go_up(); event.accept(); return;
         }
+    }
+    if (event.keysym() == XK_Escape && content_->relocation) {
+        event.accept();
+        content_->cancel_move();
+        return;
     }
     if (event.keysym() == XK_Escape) { event.accept(); close(); }
     else Window::on_key_down(event);
