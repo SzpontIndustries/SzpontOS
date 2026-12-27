@@ -1,162 +1,256 @@
 /*
  * SzpontOS - ls (List directory contents)
- * Inspired by FreeBSD /bin/ls
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <pwd.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdbool.h>
-#include <dirent.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
-/* ANSI Colors */
-#define C_RESET "\033[0m"
-#define C_BOLD "\033[1m"
-#define C_BLUE "\033[1;34m"
-#define C_GREEN "\033[1;32m"
-#define C_CYAN "\033[1;36m"
-#define C_RED "\033[1;31m"
-#define C_YELLOW "\033[1;33m"
-#define C_MAGENTA "\033[1;35m"
-#define C_WHITE "\033[1;37m"
-#define C_GRAY "\033[0;90m"
+static bool all, almost_all, directory, detailed, human, recursive, single, tty;
+static bool printed;
+static int status;
 
-static void format_mode(mode_t mode, char *buf) {
-    buf[0] = S_ISDIR(mode) ? 'd' : (S_ISLNK(mode) ? 'l' : '-');
-    buf[1] = (mode & S_IRUSR) ? 'r' : '-';
-    buf[2] = (mode & S_IWUSR) ? 'w' : '-';
-    buf[3] = (mode & S_IXUSR) ? 'x' : '-';
-    buf[4] = (mode & S_IRGRP) ? 'r' : '-';
-    buf[5] = (mode & S_IWGRP) ? 'w' : '-';
-    buf[6] = (mode & S_IXGRP) ? 'x' : '-';
-    buf[7] = (mode & S_IROTH) ? 'r' : '-';
-    buf[8] = (mode & S_IWOTH) ? 'w' : '-';
-    buf[9] = (mode & S_IXOTH) ? 'x' : '-';
-    buf[10] = '\0';
-}
-
-static const char *color_for_entry(struct dirent *d, const char *fullpath) {
-    if (d->d_type == DT_DIR)
-        return C_BLUE;
-
+typedef struct {
+    char *name;
     struct stat st;
-    if (stat(fullpath, &st) == 0) {
-        if (S_ISLNK(st.st_mode))
-            return C_CYAN;
-        if (st.st_mode & (S_IXUSR | S_IXGRP | S_IXOTH))
-            return C_GREEN;
-    }
+} Entry;
 
-    /* Color by extension */
-    const char *dot = strrchr(d->d_name, '.');
-    if (dot) {
-        if (strcmp(dot, ".c") == 0 || strcmp(dot, ".h") == 0)
-            return C_YELLOW;
-        if (strcmp(dot, ".so") == 0 || strcmp(dot, ".a") == 0)
-            return C_MAGENTA;
-        if (strcmp(dot, ".sko") == 0)
-            return C_RED;
-        if (strcmp(dot, ".txt") == 0 || strcmp(dot, ".md") == 0)
-            return C_WHITE;
-        if (strcmp(dot, ".conf") == 0 || strcmp(dot, ".jsonc") == 0)
-            return C_GRAY;
-    }
-    return C_RESET;
-}
+typedef struct {
+    Entry *items;
+    size_t count, capacity;
+} List;
 
-static void format_size(off_t size, char *buf, size_t buflen, bool human) {
-    if (!human) {
-        snprintf(buf, buflen, "%7ld", (long)size);
-        return;
-    }
-    if (size < 1024)
-        snprintf(buf, buflen, "%4ldB", (long)size);
-    else if (size < 1024 * 1024)
-        snprintf(buf, buflen, "%4ldK", (long)(size / 1024));
-    else
-        snprintf(buf, buflen, "%4ldM", (long)(size / (1024 * 1024)));
-}
-
-static void ls_long(const char *path, bool show_all, bool human) {
-    DIR *dir = opendir(path);
-    if (!dir) {
-        fprintf(stderr, "ls: cannot access '%s': No such file or directory\n", path);
-        return;
-    }
-
-    printf(C_BOLD "total" C_RESET "\n");
-
-    struct dirent *d;
-    while ((d = readdir(dir)) != NULL) {
-        if (!show_all && d->d_name[0] == '.')
-            continue;
-
-        char fullpath[512];
-        if (strcmp(path, "/") == 0)
-            snprintf(fullpath, sizeof(fullpath), "/%s", d->d_name);
-        else
-            snprintf(fullpath, sizeof(fullpath), "%s/%s", path, d->d_name);
-
-        struct stat st;
-        if (stat(fullpath, &st) != 0) {
-            memset(&st, 0, sizeof(st));
-        }
-
-        char modebuf[12];
-        format_mode(st.st_mode, modebuf);
-
-        char sizebuf[16];
-        format_size(st.st_size, sizebuf, sizeof(sizebuf), human);
-
-        const char *color = color_for_entry(d, fullpath);
-        const char *suffix = (d->d_type == DT_DIR) ? "/" : "";
-
-        printf("%s %s %s%s%s%s\n", modebuf, sizebuf, color, d->d_name, suffix, C_RESET);
-    }
-    closedir(dir);
-}
-
-static void ls_short(const char *path, bool show_all) {
-    DIR *dir = opendir(path);
-    if (!dir) {
-        fprintf(stderr, "ls: cannot access '%s': No such file or directory\n", path);
-        return;
-    }
-
-    struct dirent *d;
-    while ((d = readdir(dir)) != NULL) {
-        if (!show_all && d->d_name[0] == '.')
-            continue;
-
-        char fullpath[512];
-        if (strcmp(path, "/") == 0)
-            snprintf(fullpath, sizeof(fullpath), "/%s", d->d_name);
-        else
-            snprintf(fullpath, sizeof(fullpath), "%s/%s", path, d->d_name);
-
-        const char *color = color_for_entry(d, fullpath);
-        const char *suffix = (d->d_type == DT_DIR) ? "/" : "";
-
-        printf("%s%s%s%s  ", color, d->d_name, suffix, C_RESET);
-    }
-    printf("\n");
-    closedir(dir);
-}
-
-static void usage(void) {
-    fprintf(stderr, "Usage: ls [-lahR] [directory...]\n"
+static void usage(FILE *stream) {
+    fprintf(stream, "Usage: ls [-aAdlhR1] [--] [file ...]\n"
                     "       ls --numeric-stat path  (uid gid octal-mode bytes path)\n"
                     "       ls --inode-stat path    (inode links path)\n");
 }
 
+static void report(const char *parent, const char *name) {
+    int error = errno;
+    fprintf(stderr, "ls: %s%s%s: %s\n", parent ? parent : "",
+            parent && parent[strlen(parent) - 1] != '/' ? "/" : "", name, strerror(error));
+    status = 1;
+}
+
+static void no_memory(void) {
+    fprintf(stderr, "ls: out of memory\n");
+    exit(1);
+}
+
+static void append(List *list, const char *parent, const char *name, const struct stat *st) {
+    if (list->count == list->capacity) {
+        if (list->capacity > SIZE_MAX / sizeof(Entry) / 2) no_memory();
+        list->capacity = list->capacity ? list->capacity * 2 : 16;
+        Entry *items = realloc(list->items, list->capacity * sizeof(Entry));
+        if (!items) no_memory();
+        list->items = items;
+    }
+    char *path;
+    if (parent) {
+        const char *sep = parent[strlen(parent) - 1] == '/' ? "" : "/";
+        if (asprintf(&path, "%s%s%s", parent, sep, name) < 0) no_memory();
+    } else {
+        path = strdup(name);
+        if (!path) no_memory();
+    }
+    list->items[list->count++] = (Entry){path, *st};
+}
+
+static int compare(const void *a, const void *b) {
+    const Entry *left = a, *right = b;
+    return strcmp(left->name, right->name);
+}
+
+static bool dot_entry(const char *name) {
+    return !strcmp(name, ".") || !strcmp(name, "..");
+}
+
+static void format_mode(mode_t mode, char *buf) {
+    switch (mode & S_IFMT) {
+    case S_IFREG: buf[0] = '-'; break;
+    case S_IFDIR: buf[0] = 'd'; break;
+    case S_IFLNK: buf[0] = 'l'; break;
+    case S_IFCHR: buf[0] = 'c'; break;
+    case S_IFBLK: buf[0] = 'b'; break;
+    case S_IFIFO: buf[0] = 'p'; break;
+    case S_IFSOCK: buf[0] = 's'; break;
+    default: buf[0] = '?'; break;
+    }
+    for (int i = 0; i < 9; ++i)
+        buf[i + 1] = mode & (0400 >> i) ? "rwx"[i % 3] : '-';
+    if (mode & S_ISUID) buf[3] = mode & S_IXUSR ? 's' : 'S';
+    if (mode & S_ISGID) buf[6] = mode & S_IXGRP ? 's' : 'S';
+    if (mode & S_ISVTX) buf[9] = mode & S_IXOTH ? 't' : 'T';
+    buf[10] = 0;
+}
+
+static void format_size(off_t size, char *buf, size_t len) {
+    if (!human || size < 1024) {
+        snprintf(buf, len, "%ld", (long)size);
+        return;
+    }
+    unsigned long value = size, remainder;
+    const char *unit = "KMGTPE";
+    do {
+        remainder = value % 1024;
+        value /= 1024;
+        if (value < 1024) break;
+        ++unit;
+    } while (true);
+    unsigned long tenth = (remainder * 10 + 512) / 1024;
+    if (value < 10 && tenth < 10)
+        snprintf(buf, len, "%lu.%lu%c", value, tenth, *unit);
+    else
+        snprintf(buf, len, "%lu%c", value + (remainder >= 512), *unit);
+}
+
+static void print_metadata(const struct stat *st) {
+    char mode[11], size[32], date[32], uid[16], gid[16];
+    format_mode(st->st_mode, mode);
+    format_size(st->st_size, size, sizeof(size));
+    struct tm local;
+    if (!localtime_r(&st->st_mtime, &local) ||
+        !strftime(date, sizeof(date), "%Y-%m-%d %H:%M", &local))
+        snprintf(date, sizeof(date), "%ld", (long)st->st_mtime);
+    struct passwd *pw = getpwuid(st->st_uid);
+    struct group *gr = getgrgid(st->st_gid);
+    if (!pw) snprintf(uid, sizeof(uid), "%u", (unsigned)st->st_uid);
+    if (!gr) snprintf(gid, sizeof(gid), "%u", (unsigned)st->st_gid);
+    printf("%s %lu %s %s %8s %s ", mode, (unsigned long)st->st_nlink,
+           pw ? pw->pw_name : uid, gr ? gr->gr_name : gid, size, date);
+}
+
+static void print_target(int fd, const char *parent, const char *name) {
+    for (size_t cap = 128; ; cap *= 2) {
+        char *target = malloc(cap + 1);
+        if (!target) no_memory();
+        ssize_t n = parent ? readlinkat(fd, name, target, cap) : readlink(name, target, cap);
+        if (n < 0) report(parent, name);
+        else if ((size_t)n < cap) {
+            target[n] = 0;
+            printf(" -> %s", target);
+        }
+        free(target);
+        if (n < 0 || (size_t)n < cap) return;
+        if (cap >= SIZE_MAX / 2) no_memory();
+    }
+}
+
+static const char *color_for_entry(const Entry *entry) {
+    mode_t mode = entry->st.st_mode;
+    if (S_ISDIR(mode)) return "\033[1;34m";
+    if (S_ISLNK(mode)) return "\033[1;36m";
+    if (mode & 0111) return "\033[1;32m";
+    const char *ext = strrchr(entry->name, '.');
+    if (!ext) return NULL;
+    if (!strcmp(ext, ".c") || !strcmp(ext, ".h")) return "\033[1;33m";
+    if (!strcmp(ext, ".so") || !strcmp(ext, ".a")) return "\033[1;35m";
+    if (!strcmp(ext, ".sko")) return "\033[1;31m";
+    if (!strcmp(ext, ".txt") || !strcmp(ext, ".md")) return "\033[1;37m";
+    if (!strcmp(ext, ".conf") || !strcmp(ext, ".jsonc")) return "\033[0;90m";
+    return NULL;
+}
+
+static void display(List *list, int fd, const char *parent, List *pending) {
+    if (list->count > 1) qsort(list->items, list->count, sizeof(Entry), compare);
+    for (size_t i = 0; i < list->count; ++i) {
+        Entry *e = &list->items[i];
+        if (detailed) print_metadata(&e->st);
+        const char *color = tty ? color_for_entry(e) : NULL;
+        if (color) fputs(color, stdout);
+        fputs(e->name, stdout);
+        if (color) fputs("\033[0m", stdout);
+        if (detailed && S_ISLNK(e->st.st_mode)) print_target(fd, parent, e->name);
+        fputs(detailed || single || !tty || i + 1 == list->count ? "\n" : "  ", stdout);
+        printed = true;
+    }
+    /* Reverse push gives sorted depth-first traversal without retaining open directories. */
+    while (list->count) {
+        Entry *e = &list->items[--list->count];
+        if (parent && recursive && S_ISDIR(e->st.st_mode) && !dot_entry(e->name))
+            append(pending, parent, e->name, &e->st);
+        free(e->name);
+    }
+    free(list->items);
+}
+
+static void list_directory(const Entry *entry, bool header, List *pending) {
+    const char *path = entry->name;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    if (fd < 0) {
+        report(NULL, path);
+        return;
+    }
+    struct stat actual;
+    if (fstat(fd, &actual) < 0) {
+        report(NULL, path);
+        close(fd);
+        return;
+    }
+    if (actual.st_dev != entry->st.st_dev || actual.st_ino != entry->st.st_ino) {
+        fprintf(stderr, "ls: %s: directory changed during traversal\n", path);
+        status = 1;
+        close(fd);
+        return;
+    }
+    DIR *dir = fdopendir(fd);
+    if (!dir) {
+        report(NULL, path);
+        close(fd);
+        return;
+    }
+    if (header) {
+        printf("%s%s:\n", printed ? "\n" : "", path);
+        printed = true;
+    }
+    List entries = {0};
+    /* Some native filesystems omit the two implicit directory entries. */
+    if (all) {
+        append(&entries, NULL, ".", &actual);
+        struct stat up;
+        if (fstatat(fd, "..", &up, AT_SYMLINK_NOFOLLOW) < 0) report(path, "..");
+        else append(&entries, NULL, "..", &up);
+    }
+    for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(dir);
+        if (!de) {
+            if (errno == EINTR) continue;
+            if (errno) report(NULL, path);
+            break;
+        }
+        const char *name = de->d_name;
+        if (name[0] == '.' && ((!all && !almost_all) || dot_entry(name))) continue;
+        struct stat st;
+        if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) < 0) report(path, name);
+        else append(&entries, NULL, name, &st);
+    }
+    display(&entries, fd, path, pending);
+    if (closedir(dir) < 0) report(NULL, path);
+}
+
+static int output_status(void) {
+    if (fflush(stdout) == EOF || ferror(stdout)) report(NULL, "stdout");
+    return status;
+}
+
 int main(int argc, char *argv[]) {
-    bool inode_stat = argc > 1 && strcmp(argv[1], "--inode-stat") == 0;
-    if (inode_stat || (argc > 1 && strcmp(argv[1], "--numeric-stat") == 0)) {
+    bool inode_stat = argc > 1 && !strcmp(argv[1], "--inode-stat");
+    if (inode_stat || (argc > 1 && !strcmp(argv[1], "--numeric-stat"))) {
         if (argc != 3) {
-            usage();
+            usage(stderr);
             return 1;
         }
         struct stat st;
@@ -164,69 +258,67 @@ int main(int argc, char *argv[]) {
             perror(argv[2]);
             return 1;
         }
-        if (inode_stat) {
+        if (inode_stat)
             printf("%lu %lu %s\n", (unsigned long)st.st_ino, (unsigned long)st.st_nlink, argv[2]);
-            return 0;
-        }
-        printf("%u %u %o %ld %s\n", (unsigned)st.st_uid, (unsigned)st.st_gid,
-               (unsigned)st.st_mode, (long)st.st_size, argv[2]);
-        return 0;
-    }
-
-    bool opt_long = false;
-    bool opt_all = false;
-    bool opt_human = false;
-    const char *paths[32];
-    int path_count = 0;
-
-    for (int i = 1; i < argc; i++) {
-        if (argv[i][0] == '-' && argv[i][1] != '\0') {
-            for (int j = 1; argv[i][j]; j++) {
-                switch (argv[i][j]) {
-                case 'l':
-                    opt_long = true;
-                    break;
-                case 'a':
-                    opt_all = true;
-                    break;
-                case 'h':
-                    opt_human = true;
-                    break;
-                case '-':
-                    if (strcmp(argv[i], "--help") == 0) {
-                        usage();
-                        return 0;
-                    }
-                    break;
-                default:
-                    fprintf(stderr, "ls: invalid option -- '%c'\n", argv[i][j]);
-                    usage();
-                    return 1;
-                }
-            }
-        } else {
-            if (path_count < 32)
-                paths[path_count++] = argv[i];
-        }
-    }
-
-    if (path_count == 0) {
-        paths[0] = ".";
-        path_count = 1;
-    }
-
-    for (int i = 0; i < path_count; i++) {
-        if (path_count > 1)
-            printf("%s%s:%s\n", C_BOLD, paths[i], C_RESET);
-
-        if (opt_long)
-            ls_long(paths[i], opt_all, opt_human);
         else
-            ls_short(paths[i], opt_all);
-
-        if (i < path_count - 1)
-            printf("\n");
+            printf("%u %u %o %ld %s\n", (unsigned)st.st_uid, (unsigned)st.st_gid,
+                   (unsigned)st.st_mode, (long)st.st_size, argv[2]);
+        return output_status();
     }
 
-    return 0;
+    bool options = true;
+    int count = 0;
+    for (int i = 1; i < argc; ++i) {
+        char *arg = argv[i];
+        if (!options || arg[0] != '-' || !arg[1]) {
+            argv[count++] = arg;
+            continue;
+        }
+        if (!strcmp(arg, "--")) {
+            options = false;
+            continue;
+        }
+        if (!strcmp(arg, "--help")) {
+            usage(stdout);
+            return output_status();
+        }
+        for (const char *opt = arg + 1; *opt; ++opt) {
+            switch (*opt) {
+            case 'a': all = true; break;
+            case 'A': almost_all = true; break;
+            case 'd': directory = true; break;
+            case 'l': detailed = true; break;
+            case 'h': human = true; break;
+            case 'R': recursive = true; break;
+            case '1': single = true; break;
+            default:
+                fprintf(stderr, "ls: invalid option -- '%c'\n", *opt);
+                usage(stderr);
+                return 1;
+            }
+        }
+    }
+    tty = isatty(STDOUT_FILENO);
+    if (!count) argv[count++] = ".";
+    List files = {0}, dirs = {0};
+    for (int i = 0; i < count; ++i) {
+        struct stat st;
+        if (lstat(argv[i], &st) < 0) report(NULL, argv[i]);
+        else append(!directory && S_ISDIR(st.st_mode) ? &dirs : &files, NULL, argv[i], &st);
+    }
+    display(&files, AT_FDCWD, NULL, NULL);
+    if (dirs.count > 1) qsort(dirs.items, dirs.count, sizeof(Entry), compare);
+    List pending = {0};
+    for (size_t i = 0; i < dirs.count; ++i) {
+        list_directory(&dirs.items[i], recursive || count > 1, &pending);
+        free(dirs.items[i].name);
+        while (pending.count) {
+            Entry next = pending.items[--pending.count];
+            list_directory(&next, true, &pending);
+            free(next.name);
+        }
+    }
+    free(pending.items);
+    free(dirs.items);
+    return output_status();
 }
