@@ -7,6 +7,17 @@ namespace SzpontUI { struct Appearance; }
 
 namespace SzpontDesktop {
 
+// An empty selection removes the account override. Keep every occurrence as
+// the edit token so unrelated desktop settings can change concurrently.
+struct TerminalChoice {
+    static constexpr size_t limit = 32768;
+    std::vector<std::string> records;
+    static std::vector<std::string> installed();
+    static bool available(const std::string &path);
+    bool parse(const std::string &text, std::string *remaining = nullptr);
+    bool update(const std::string &text, const std::string &selection, std::string &result) const;
+};
+
 struct DesktopConfig {
     std::string wallpaper{"auto"};
     std::string terminal{"/usr/bin/szponterm"};

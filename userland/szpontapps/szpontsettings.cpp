@@ -46,6 +46,7 @@
 using namespace SzpontUI;
 using namespace SzpontTerminal;
 using SzpontDesktop::XdgRegistry;
+using SzpontDesktop::TerminalChoice;
 using SzpontSession::FileSnapshot;
 using SzpontSession::SettingsJournal;
 using SzpontSession::replace_text;
@@ -1369,6 +1370,7 @@ public:
     explicit SettingsCenter(Window &win, const SettingsJournal &startup) : Widget("SettingsCenter"), window_(win) {
         const char *recovery = startup.notice;
         dirs_path_ = startup.path(SETTINGS_DIRS);
+        desktop_path_ = startup.path(SETTINGS_DESKTOP);
         selector_path_ = startup.path(SETTINGS_XDG);
         // Load profiles & desktop defaults
         load_appearance(ThemeManager::instance().read_appearance());
@@ -1409,7 +1411,7 @@ public:
              "region language locale lang time zone timezone tz keyboard layout xkb polish warsaw"
              " język strefa czasowa czas zegar warszawa klawiatura układ klawiatury polski"},
             {Symbol::File, "Default Apps", "Choose how this account opens files and folders",
-             "default applications open with mime text editor nano images png jpeg bmp"
+             "default applications open with mime text editor nano images png jpeg bmp terminal emulator szponterm xterm"
              " file manager folders directories inode/directory szponter menedżer plików foldery katalogi"
              " aplikacje domyślne otwórz za pomocą dokumenty edytor tekstu obrazy dziedziczenie przypnij inherit pin"},
             {Symbol::Terminal, "Terminal", "Szponterm preferences for this account",
@@ -1647,7 +1649,7 @@ private:
 
     bool has_changes() const {
         return dirty_ || sys_dirty_ || login_dirty_ || terminal_dirty() || region_dirty_ || display_input_changed() ||
-               dirs_dirty() || !app_drafts_.empty() || !startup_drafts_.empty() || !mode_key_.empty();
+               dirs_dirty() || emulator_draft_ || !app_drafts_.empty() || !startup_drafts_.empty() || !mode_key_.empty();
     }
 
     void preview_terminal() {
@@ -1753,6 +1755,7 @@ private:
         language_->set_options({"C", tr("English"), "Polski"});
         zone_search_->set_placeholder(tr("Search time zones…"));
         filter_zones();
+        show_emulators();
         mime_types_->refresh(app_versions_, app_drafts_);
         std::vector<std::string> times;
         for (int minutes : session_dpms_minutes) times.push_back(power_label(minutes));
@@ -2580,7 +2583,7 @@ private:
         }
         catalog_pending_ = true;
         catalog_discard_ = discard;
-        SettingsCatalog::Request request{++catalog_generation_, generation_, view, mime, account, discard, false, {}};
+        SettingsCatalog::Request request{++catalog_generation_, generation_, view, mime, account, discard, false, {}, desktop_path_};
         if (view == CatalogView::Apps) {
             request.overview = overview || discard || app_versions_.empty();
             if (discard) {
@@ -2601,6 +2604,11 @@ private:
         clear_catalog_error();
         if (result.view == CatalogView::Apps) {
             if (active_tab_ != apps_tab_ || result.mime != selected_mime()) return;
+            emulator_ready_ = result.data.emulator_readable;
+            if (!emulator_draft_) emulator_base_ = std::move(result.data.emulator);
+            emulators_ = std::move(result.data.emulators);
+            inherited_emulator_ = std::move(result.data.inherited);
+            show_emulators();
             for (const auto &type : result.discard_types) discard_app(type);
             if (result.discard) set_status(tr("Selected types reloaded."));
             for (auto &[type, version] : result.data.versions) app_versions_[type] = std::move(version);
@@ -2710,13 +2718,61 @@ private:
         mark_dirty(false);
     }
 
+    void show_emulators() {
+        std::vector<ListEntry> rows;
+        auto local = emulator_base_.records.empty() ? std::string{} : emulator_base_.records.back();
+        auto choice = emulator_draft_.value_or(local);
+        int selected = choice.empty() && (emulator_draft_ || emulator_base_.records.empty()) ? 0 : -1;
+        rows.push_back({tr("System default"), emulators_.empty() ? tr("Unavailable") : inherited_emulator_, {}});
+        for (const auto &path : emulators_) {
+            auto name = path.substr(path.rfind('/') + 1);
+            if (path == choice || choice == "/bin/" + name) selected = static_cast<int>(rows.size());
+            rows.push_back({name == "szponterm" ? "Szponterm" : "xterm", path, name});
+        }
+        if (selected < 0) rows.front().detail = tr("Account choice") + ": " + tr("Unavailable") + " → " + rows.front().detail;
+        if (!emulator_ready_) rows = {{tr("Cannot read szpontdesktop.conf."), {}, {}}};
+        emulator_list_->set_entries(std::move(rows), true);
+        emulator_list_->set_selected(emulator_ready_ ? selected : -1, false);
+        emulator_list_->set_enabled(emulator_ready_);
+        discard_emulator_->set_enabled(emulator_draft_.has_value());
+    }
+
+    void choose_emulator(int i) {
+        if (saving_ || !emulator_ready_ || i < 0 || size_t(i) > emulators_.size()) return;
+        editing_emulator_ = true;
+        std::string choice = i ? emulators_[i - 1] : "";
+        const auto &records = emulator_base_.records;
+        if (i ? (!records.empty() && records.back() == choice) : records.empty()) emulator_draft_.reset();
+        else emulator_draft_ = choice;
+        show_emulators();
+        mark_dirty(false);
+    }
+
+    void discard_emulator() {
+        if (saving_) return;
+        emulator_draft_.reset();
+        show_emulators();
+        mark_dirty(false);
+        refresh_catalog();
+    }
+
     void build_apps_tab() {
         apps_tab_ = static_cast<int>(pages_.size());
         auto page = std::make_shared<TabPage>("DefaultAppsPage");
+        auto terminal = std::make_shared<SectionCard>("Default terminal",
+            "Desktop, F4 in Szponter and console applications. Select System default to reset.");
+        emulator_list_->on_selected.connect([this](int i) { choose_emulator(i); });
+        emulator_list_->on_activated.connect([this](int) { editing_emulator_ = true; });
+        discard_emulator_->on_click.connect([this] { discard_emulator(); });
+        terminal->add_full_widget(emulator_list_, 144);
+        terminal->add_full_widget(discard_emulator_, 36);
+        page->add_card(terminal);
         auto card = std::make_shared<SectionCard>("Files and folders",
             "Ctrl/Shift: reset or discard for multiple types. Apply saves all edits.");
+        mime_types_->on_activated.connect([this](int) { editing_emulator_ = false; });
         mime_types_->on_selected.connect([this](int i) {
             if (i < 0) return;
+            editing_emulator_ = false;
             const auto &marks = mime_types_->selected_indices();
             mime_index_ = marks.size() == 1 ? *marks.begin() : i;
             set_status({});
@@ -2754,6 +2810,7 @@ private:
     }
 
     void choose_app(const std::string &id) {
+        editing_emulator_ = false;
         const auto &mime = selected_mime();
         if (saving_ || active_tab_ != apps_tab_ || displayed_mime_ != mime ||
             mime_types_->selected_indices().size() != 1 || handlers_.empty()) return;
@@ -2996,6 +3053,7 @@ private:
             return;
         }
         if (active_tab_ == apps_tab_) {
+            if (editing_emulator_) return choose_emulator(0);
             const auto &marks = mime_types_->selected_indices();
             if (marks.empty()) return set_status(tr("Select at least one type."), true);
             if (app_versions_.empty()) return refresh_catalog();
@@ -3050,6 +3108,7 @@ private:
 
     void revert_changes() {
         if (pending_mode_ || saving_) return;
+        if (active_tab_ == apps_tab_ && editing_emulator_) return discard_emulator();
         if (active_tab_ == startup_tab_ || active_tab_ == apps_tab_) return refresh_catalog(true);
         if (catalog_pending_ && catalog_view_ == CatalogView::Defaults) invalidate_catalog();
         if (active_tab_ == terminal_tab_) {
@@ -3200,6 +3259,9 @@ private:
             std::optional<WallpaperSource> wallpaper;
             XdgRegistry::Choices apps;
             XdgRegistry::Versions versions;
+            std::string desktop_path;
+            TerminalChoice emulator_base;
+            std::optional<std::string> emulator;
             std::vector<XdgRegistry::AutostartEntry> startup;
             std::map<std::string, bool> startup_drafts;
             StartupChoices startup_choices;
@@ -3286,6 +3348,22 @@ private:
                 }
             }
             return true;
+        }
+
+        bool save_emulator() {
+            if (!draft.emulator) return true;
+            FileSnapshot file;
+            std::string content;
+            if (!file.capture(draft.desktop_path, TerminalChoice::limit) ||
+                (file.base.filesystem && (file.original.st_uid != geteuid() || (file.original.st_mode & 0022)))) {
+                save_error_ = tr("Cannot read szpontdesktop.conf.");
+                return false;
+            }
+            if (!draft.emulator_base.update(file.data, *draft.emulator, content)) {
+                save_error_ = tr("Terminal unavailable or settings changed. Discard the terminal choice and retry.");
+                return false;
+            }
+            return publish_account_file(file, content, save_error_);
         }
 
         bool save_apps() {
@@ -3403,14 +3481,16 @@ private:
             bool ready = (!draft.sys_dirty_ || (merge_config(HostFile, error) && merge_config(ResolverFile, error) &&
                                                 merge_config(ServicesFile, error))) &&
                          (!draft.login_dirty_ || merge_config(LoginFile, error));
-            if (ready && !draft.dirs_path.empty()) {
-                auto root = draft.dirs_path.substr(0, draft.dirs_path.rfind('/'));
-                if (draft.dirs_path != journal.path(SETTINGS_DIRS) ||
+            if (ready && (!draft.dirs_path.empty() || draft.emulator)) {
+                auto &path = draft.emulator ? draft.desktop_path : draft.dirs_path;
+                auto root = path.substr(0, path.rfind('/'));
+                if ((!draft.dirs_path.empty() && draft.dirs_path != journal.path(SETTINGS_DIRS)) ||
+                    (draft.emulator && draft.desktop_path != journal.path(SETTINGS_DESKTOP)) ||
                     !settings_config_root(getenv("HOME"), root.c_str(), SETTINGS_CREATE)) {
-                    error = tr("Cannot verify ") + draft.dirs_path;
+                    error = tr("Cannot verify ") + path;
                     return false;
                 }
-                if (!merge_config(DirsFile, error)) return false;
+                if (!draft.dirs_path.empty() && !merge_config(DirsFile, error)) return false;
                 if (!preview) {
                     FileSnapshot selector;
                     if (!selector.capture(journal.path(SETTINGS_XDG), 220) ||
@@ -3689,6 +3769,10 @@ private:
         }
 
         bool verify() {
+            if (draft.emulator && !draft.emulator->empty() && !TerminalChoice::available(*draft.emulator)) {
+                save_error_ = tr("Default terminal") + ": " + tr("Unavailable");
+                return false;
+            }
             if (!save_startup(StartupPass::Verify)) return false;
             std::string changed;
             if (!journal.verify_startup(changed)) {
@@ -3754,7 +3838,7 @@ private:
 
         bool publish() {
             if (cancelled || !prepare_session() || cancelled || !save_configs(save_error_) ||
-                cancelled || !save_apps() || !save_startup(StartupPass::Write)) return false;
+                cancelled || !save_emulator() || !save_apps() || !save_startup(StartupPass::Write)) return false;
             if (cancelled || (draft.terminal && !save_ui_profile(true))) return false;
             if (cancelled || (draft.appearance && !save_ui_profile(false))) return false;
             if (draft.appearance) {
@@ -4125,6 +4209,12 @@ private:
             }
             sys_dirty_ = login_dirty_ = false;
         }
+        if (tx.draft.emulator) {
+            emulator_base_.records.clear();
+            if (!tx.draft.emulator->empty()) emulator_base_.records.push_back(*tx.draft.emulator);
+            emulator_draft_.reset();
+            show_emulators();
+        }
         app_drafts_.clear();
         startup_drafts_.clear();
         startup_choices_.clear();
@@ -4186,7 +4276,8 @@ private:
         Transaction::Draft draft{++generation_, mode_key_, config_base_, {}, config_choices_,
             sys_dirty_, login_dirty_, region_dirty_ || display_input_changed(), terminal_dirty(), dirty_,
             saved_region_, pending_region_, terminal_.draft(), saved_terminal_, appearance_draft(), saved_app_,
-            {}, app_drafts_, app_base_, startup_entries_, startup_drafts_, startup_choices_,
+            {}, app_drafts_, app_base_, desktop_path_, emulator_base_, emulator_draft_,
+            startup_entries_, startup_drafts_, startup_choices_,
             dirs_dirty() ? dirs_path_ : std::string{}, selector_base_};
         for (int key = DocumentsDir; key < FieldCount; ++key)
             draft.fields[DirsFile][key] = dir_boxes_[key - DocumentsDir]->text();
@@ -4402,6 +4493,13 @@ private:
     std::shared_ptr<Label> startup_source_{std::make_shared<Label>()}, startup_state_{std::make_shared<Label>()};
     int network_tab_{-1};
     std::shared_ptr<MimeList> mime_types_{std::make_shared<MimeList>()};
+    std::shared_ptr<ListBox> emulator_list_{std::make_shared<ListBox>()};
+    std::shared_ptr<Button> discard_emulator_{button("Discard terminal choice")};
+    std::string desktop_path_, inherited_emulator_;
+    std::vector<std::string> emulators_;
+    TerminalChoice emulator_base_;
+    std::optional<std::string> emulator_draft_;
+    bool emulator_ready_{}, editing_emulator_{};
     int mime_index_{};
     std::shared_ptr<ListBox> app_list_{std::make_shared<ListBox>()};
     std::shared_ptr<Label> current_app_{std::make_shared<Label>()};

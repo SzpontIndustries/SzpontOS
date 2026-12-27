@@ -1,6 +1,8 @@
 #pragma once
 
 #include "XdgApp.hpp"
+#include "Config.hpp"
+#include <SzpontSession/SettingsJournal.hpp>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -83,6 +85,10 @@ inline int read_startup(Startup &entries) {
 
 enum class View { Apps, Startup, Menu, Defaults };
 struct Snapshot {
+    std::vector<std::string> emulators;
+    SzpontDesktop::TerminalChoice emulator;
+    std::string inherited;
+    bool emulator_readable{};
     std::vector<SzpontDesktop::XdgApp> apps;
     XdgRegistry::Versions versions;
     Startup startup;
@@ -95,6 +101,7 @@ struct Request {
     bool discard{};
     bool overview{};
     std::vector<std::string> discard_types;
+    std::string desktop_path;
     struct Result;
     Result run();
 };
@@ -109,6 +116,14 @@ inline Request::Result Request::run() {
     auto &data = result.data;
     if (account != environment()) result.error = EAGAIN;
     else if (view == View::Apps) {
+        data.emulators = SzpontDesktop::TerminalChoice::installed();
+        data.inherited = SzpontDesktop::DesktopConfig::load("/etc/szpontdesktop.conf").terminal;
+        SzpontSession::FileSnapshot file;
+        data.emulator_readable = !desktop_path.empty() &&
+            settings_config_root(getenv("HOME"), desktop_path.substr(0, desktop_path.rfind('/')).c_str(), SETTINGS_OPTIONAL) &&
+            file.capture(desktop_path, SzpontDesktop::TerminalChoice::limit) &&
+            (!file.base.filesystem || (file.original.st_uid == geteuid() && !(file.original.st_mode & 0022))) &&
+            data.emulator.parse(file.data);
         // Keep the effective handler and its token from the same resolution.
         // Other rows only need a reset token, even for an orphaned override.
         auto &version = data.versions[mime];

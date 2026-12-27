@@ -15,6 +15,7 @@ namespace SzpontDesktop {
 namespace {
 using SzpontUI::ProfileIO::integer;
 using SzpontUI::ProfileIO::trim;
+constexpr size_t max_record = 510;
 
 bool valid_name(const std::string &name) {
     return !name.empty() && name.size() <= NAME_MAX && name != "." && name != ".." &&
@@ -87,10 +88,8 @@ bool read_record(DesktopConfig &cfg, const std::string &line) {
             cfg.wallpaper = value;
         else return false;
     } else if (key == "terminal") {
-        struct stat status {};
-        if (valid_path(value) && stat(value.c_str(), &status) == 0 && S_ISREG(status.st_mode) &&
-            access(value.c_str(), X_OK) == 0) cfg.terminal = value;
-        else return false;
+        // A removed or unsupported emulator must not invalidate the desktop.
+        if (TerminalChoice::available(value)) cfg.terminal = value;
     } else if (key == "taskbar_align") {
         if (value == "center" || value == "left") cfg.taskbar_align = value;
         else return false;
@@ -138,10 +137,31 @@ struct Source {
     }
 };
 
+bool parse_text(DesktopConfig &cfg, const std::string &text, TerminalChoice *choice = nullptr,
+                std::string *remaining = nullptr) {
+    if (text.size() > TerminalChoice::limit || text.find('\0') != std::string::npos) return false;
+    // Never interpret the tail of an oversized record as a separate setting.
+    for (size_t pos = 0; pos < text.size();) {
+        auto end = text.find('\n', pos);
+        if (end == std::string::npos) end = text.size();
+        auto next = end + (end < text.size());
+        if (end > pos && text[end - 1] == '\r') --end;
+        if (end - pos > max_record) return false;
+        auto line = trim(text.substr(pos, end - pos));
+        if (!read_record(cfg, line)) return false;
+        if (choice) {
+            auto eq = line.find('=');
+            if (eq != std::string::npos && trim(line.substr(0, eq)) == "terminal")
+                choice->records.push_back(trim(line.substr(eq + 1)));
+            else if (remaining) remaining->append(text, pos, next - pos);
+        }
+        pos = next;
+    }
+    return true;
+}
+
 bool overlay(DesktopConfig &cfg, int fd, off_t size) {
-    constexpr off_t max_file = 32768;
-    constexpr size_t max_record = 510;
-    if (size <= 0 || size > max_file) return false;
+    if (size <= 0 || size > static_cast<off_t>(TerminalChoice::limit)) return false;
     std::string text(size, '\0');
     for (size_t pos = 0; pos < text.size();) {
         auto count = read(fd, text.data() + pos, text.size() - pos);
@@ -150,21 +170,54 @@ bool overlay(DesktopConfig &cfg, int fd, off_t size) {
         pos += count;
     }
     char extra;
-    if (read(fd, &extra, 1) != 0 || text.find('\0') != std::string::npos) return false;
-
-    // Never interpret the tail of an oversized record as a separate setting.
-    size_t start = 0;
-    while (start < text.size()) {
-        auto end = text.find('\n', start);
-        if (end == std::string::npos) end = text.size();
-        auto len = end - start;
-        if (len && text[end - 1] == '\r') --len;
-        if (len > max_record || !read_record(cfg, trim(text.substr(start, len)))) return false;
-        start = end + 1;
-    }
-    return true;
+    return read(fd, &extra, 1) == 0 && parse_text(cfg, text);
 }
 } // namespace
+
+bool TerminalChoice::available(const std::string &path) {
+    // Only system emulators with an argv-based -e interface. Never search PATH.
+    if (path != "/usr/bin/szponterm" && path != "/bin/szponterm" &&
+        path != "/usr/bin/xterm" && path != "/bin/xterm") return false;
+    struct stat st{};
+    return !stat(path.c_str(), &st) && S_ISREG(st.st_mode) && !access(path.c_str(), X_OK);
+}
+
+std::vector<std::string> TerminalChoice::installed() {
+    std::vector<std::string> paths;
+    for (std::string name : {"szponterm", "xterm"}) {
+        for (auto dir : {"/usr/bin/", "/bin/"}) {
+            if (!available(dir + name)) continue;
+            paths.push_back(dir + name);
+            break;
+        }
+    }
+    return paths;
+}
+
+bool TerminalChoice::parse(const std::string &text, std::string *remaining) {
+    records.clear();
+    if (remaining) remaining->clear();
+    DesktopConfig check;
+    return parse_text(check, text, this, remaining);
+}
+
+bool TerminalChoice::update(const std::string &text, const std::string &selection, std::string &result) const {
+    TerminalChoice disk;
+    if (!disk.parse(text, &result) || disk.records != records) return false;
+    if (!selection.empty()) {
+        if (!available(selection)) return false;
+        if (!result.empty() && result.back() != '\n') result += '\n';
+        result += "terminal = " + selection + "\n";
+    }
+    if (result.empty()) result = "# Desktop settings\n";
+    return result.size() <= limit;
+}
+
+static void resolve_terminal(DesktopConfig &cfg) {
+    if (TerminalChoice::available(cfg.terminal)) return;
+    auto paths = TerminalChoice::installed();
+    if (!paths.empty()) cfg.terminal = paths.front();
+}
 
 bool DesktopConfig::operator==(const DesktopConfig &other) const {
     return wallpaper == other.wallpaper && terminal == other.terminal && taskbar_align == other.taskbar_align &&
@@ -246,6 +299,7 @@ bool ConfigSources::read(DesktopConfig &out, bool *explicit_alignment) const {
             return true;
         }) || !system.unchanged() || !user.unchanged() || !appearance.unchanged()) return false;
     if (explicit_alignment) *explicit_alignment = aligned;
+    resolve_terminal(next);
     out = std::move(next);
     return true;
 }
@@ -260,7 +314,8 @@ DesktopConfig DesktopConfig::load(const std::string &path) {
     DesktopConfig cfg;
     Source source{path};
     if (!source.load([&](int fd, off_t size) { return overlay(cfg, fd, size); }) || !source.unchanged())
-        return {};
+        cfg = {};
+    resolve_terminal(cfg);
     return cfg;
 }
 

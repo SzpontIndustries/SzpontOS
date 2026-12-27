@@ -2834,15 +2834,11 @@ void SzponterWindow::show_apps(std::shared_ptr<OpenJob> job) {
 void SzponterWindow::open_terminal() {
     if (!current_directory()) return unavailable();
     error_.clear();
-    const char *program = access("/usr/bin/szponterm", X_OK) == 0 ? "/usr/bin/szponterm"
-                        : access("/bin/szponterm", X_OK) == 0     ? "/bin/szponterm"
-                                                                  : nullptr;
-    if (!program) {
-        error_ = "SzponTerm executable not found.";
-        update();
-        return;
-    }
-    if (SzpontDesktop::XdgApp::launch_command({program, "--working-directory", current_path_}, {}) < 0) {
+    auto program = SzpontDesktop::DesktopConfig::load().terminal;
+    std::vector<std::string> args{program};
+    if (program == "/usr/bin/szponterm" || program == "/bin/szponterm")
+        args.insert(args.end(), {"--no-restore", "--working-directory", current_path_});
+    if (SzpontDesktop::XdgApp::launch_command(std::move(args), current_path_) < 0) {
         error_ = std::string("Could not launch terminal: ") + strerror(errno);
         update();
     }
