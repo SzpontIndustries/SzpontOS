@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <set>
+#include <signal.h>
 #include <string_view>
 #include <tuple>
 #include <unistd.h>
@@ -23,6 +24,7 @@ constexpr const char *usage =
     "Usage: xdg-open [--list | --query | --reset | --choose | --app ID] [--remember] [--] PATH|file:///PATH ...\n"
     "       xdg-open [--list | --query | --reset | --choose | --app ID] [--remember] --files0-from=FILE\n"
     "       xdg-open --review [--choose | --app ID] ([--] PATH... | --files0-from=FILE)\n"
+    "       xdg-open (--filter-mime TYPE | --filter-app ID) ([--] PATH... | --files0-from=FILE)\n"
     "       xdg-open [--choose | --app ID] [--remember] +LINE[:COLUMN] [--] PATH|file:///PATH\n"
     "       xdg-open --show-in-folder [--] PATH|file:///PATH ...\n"
     "       xdg-open --show-in-folder --files0-from=FILE\n"
@@ -33,6 +35,9 @@ constexpr const char *usage =
     "                         Lines and character columns start at 1; column defaults to 1\n"
     "  --list       List compatible applications per MIME type (* = default)\n"
     "  --query      Print MIME type and default application ID\n"
+    "  --filter-mime TYPE  Match the exact detected MIME type\n"
+    "  --filter-app ID     Match the effective default application (optional .desktop suffix)\n"
+    "               Both filters write NUL-terminated paths in input order without opening them.\n"
     "  --reset      Remove account overrides without opening documents\n"
     "  --choose     Choose once per MIME type on the controlling terminal\n"
     "  --review     Review up to 4096 paths (512 KiB) on /dev/tty; open each selected path once\n"
@@ -40,7 +45,7 @@ constexpr const char *usage =
     "  --app ID     Open once with a compatible desktop ID\n"
     "  --remember   Save --choose or --app selections for this account\n";
 
-enum class Mode { Open, List, Query, Reset, Choose, App };
+enum class Mode { Open, List, Query, Reset, Choose, App, FilterMime, FilterApp };
 struct Position {
     size_t line{}, column{};
 
@@ -73,6 +78,8 @@ struct Options {
     std::vector<DocumentLaunch::File> approved;
     bool folder{};
     bool review{};
+
+    bool filtering() const { return mode == Mode::FilterMime || mode == Mode::FilterApp; }
 
     bool parse(int argc, char **argv) {
         if (DocumentLaunch::present(argc, argv)) {
@@ -120,20 +127,34 @@ struct Options {
             else if (arg == "--query") mode = Mode::Query;
             else if (arg == "--reset") mode = Mode::Reset;
             else if (arg == "--choose") mode = Mode::Choose;
-            else if (arg == "--app" && ++i < argc) {
-                mode = Mode::App;
-                id = argv[i];
+            else if (arg == "--app" || arg == "--filter-app" || arg == "--filter-mime" ||
+                     arg.find("--filter-app=") == 0 || arg.find("--filter-mime=") == 0) {
+                const auto equal = arg.find('=');
+                const auto option = arg.substr(0, equal);
+                if (equal == arg.npos && ++i == argc) return false;
+                id = equal == arg.npos ? std::string_view(argv[i]) : arg.substr(equal + 1);
+                if (option == "--filter-mime") {
+                    mode = Mode::FilterMime;
+                    const auto &types = XdgRegistry::document_types();
+                    if (std::find(types.begin(), types.end(), id) == types.end()) {
+                        fprintf(stderr, "xdg-open: unsupported MIME type: %s\n", id.c_str());
+                        return false;
+                    }
+                    continue;
+                }
+                mode = option == "--app" ? Mode::App : Mode::FilterApp;
                 if (id.size() >= 8 && id.compare(id.size() - 8, 8, ".desktop") == 0) id.resize(id.size() - 8);
+                if (mode == Mode::FilterApp && !XdgRegistry::valid_id(id)) return false;
                 if (id.empty() || id.front() == '-' || id.find_first_of("/;\r\n") != id.npos) return false;
             } else return false;
         }
-        if (review) {
+        if (review || filtering()) {
             if (folder || remember || position.line || position.column ||
-                (mode != Mode::Open && mode != Mode::Choose && mode != Mode::App)) return false;
+                (review && mode != Mode::Open && mode != Mode::Choose && mode != Mode::App)) return false;
             size_t remaining = max_bytes;
             for (const auto &arg : operands) {
                 if (operands.size() > max_paths || arg.size() >= remaining) {
-                    fputs("xdg-open: review exceeds 4096 paths or 512 KiB\n", stderr);
+                    fputs("xdg-open: collection exceeds 4096 paths or 512 KiB\n", stderr);
                     return false;
                 }
                 remaining -= arg.size() + 1;
@@ -180,8 +201,6 @@ struct Options {
                     continue;
                 }
                 if (path.empty()) return fail("empty path");
-                // Keep a colon in the first component out of prepare()'s URI decoder.
-                if (path.find(':') < path.find('/')) path.insert(0, "./");
                 operands.push_back(std::move(path));
                 path.clear();
             }
@@ -215,8 +234,16 @@ struct OpenDocument : Document {
     Position position;
     explicit OpenDocument(Position location) : Document("xdg-open"), position(location) {}
 
-    bool prepare_path(const char *arg, bool containing_folder) {
-        if (!prepare(arg)) return false;
+    bool recheck_type() const {
+        std::string type;
+        return probe(type) && (type == mime || fail("document type changed"));
+    }
+
+    bool prepare_path(const std::string &arg, bool containing_folder, bool literal) {
+        // Protect literal names from URI decoding without changing the input record.
+        if (literal && arg.find(':') < arg.find('/')) {
+            if (!prepare(("./" + arg).c_str())) return false;
+        } else if (!prepare(arg.c_str())) return false;
         if (!containing_folder) return true;
         if (mime == "inode/directory") return fail("--show-in-folder requires a regular document");
         folder = true;
@@ -361,13 +388,8 @@ struct Batch {
         std::set<std::string> types;
         for (size_t i = start; i < start + count; ++i) {
             const auto &doc = documents[i];
-            std::string type;
-            if (!doc.probe(type)) return invalid(i);
-            if (type != doc.mime) {
-                doc.fail("document type changed");
-                return invalid(i);
-            }
-            types.insert(type);
+            if (!doc.recheck_type()) return invalid(i);
+            types.insert(doc.mime);
             if (files && doc.folder) {
                 // A folder batch has one Exec operand but every document is a guard.
                 if (i != start) continue;
@@ -402,6 +424,48 @@ struct Batch {
         return 0;
     }
 };
+
+int filter_paths(const Options &options, const std::vector<OpenDocument> &documents,
+                 const std::map<std::string, Handler> &handlers, const XdgRegistry::Versions &versions) {
+    // A change to a non-match can also change the result. Stage the entire
+    // bounded stream before writing even the first record to a downstream opener.
+    std::string output;
+    for (size_t i = 0; i < documents.size(); ++i) {
+        const auto &doc = documents[i];
+        if (!doc.recheck_type()) return doc.invalid();
+        const auto &key = options.mode == Mode::FilterMime ? doc.mime : handlers.at(doc.mime).app.id;
+        if (key != options.id) continue;
+        const auto &path = options.files0_from ? options.operands[i] : doc.operand;
+        output.append(path).push_back('\0');
+    }
+    for (const auto &[mime, version] : versions) {
+        XdgRegistry::Version current;
+        int error;
+        auto app = XdgRegistry::read_only_default(mime, current, error);
+        if (error) return registry_error("xdg-open", mime, error);
+        if (!current.require_profile(version) || !current.same_association(version) ||
+            Handler::key(app) != Handler::key(handlers.at(mime).app))
+            return registry_error("xdg-open", mime, EAGAIN);
+    }
+    for (const auto &doc : documents) if (!doc.current()) return doc.invalid();
+    if (output.empty()) return 0;
+    if (signal(SIGPIPE, SIG_IGN) == SIG_ERR) {
+        perror("xdg-open: SIGPIPE");
+        return DocumentError;
+    }
+    size_t offset = 0;
+    while (offset < output.size()) {
+        ssize_t n = write(STDOUT_FILENO, output.data() + offset, output.size() - offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) {
+            if (!n) errno = EIO;
+            perror("xdg-open: cannot write filtered paths");
+            return DocumentError;
+        }
+        offset += n;
+    }
+    return 0;
+}
 
 int current_selection(const std::vector<Batch> &batches) {
     for (const auto &batch : batches)
@@ -458,7 +522,7 @@ int main(int argc, char **argv) {
     std::vector<std::string> types;
     for (size_t i = 0; i < options.operands.size(); ++i) {
         auto &doc = documents.emplace_back(options.position);
-        const bool ready = options.approved.empty() ? doc.prepare_path(options.operands[i].c_str(), options.folder) :
+        const bool ready = options.approved.empty() ? doc.prepare_path(options.operands[i], options.folder, options.files0_from != nullptr) :
                            doc.prepare_approved(options.approved[i], options.folder);
         if (options.review && !ready) {
             ++review.errors;
@@ -488,6 +552,16 @@ int main(int argc, char **argv) {
     // Snapshot all types before the first prompt, including later groups.
     for (const auto &mime : types) {
         auto &handler = handlers.at(mime);
+        if (options.filtering()) {
+            // No default is a legitimate non-match for --filter-app. It does
+            // not prevent selecting a recognized type with --filter-mime.
+            int error;
+            auto &version = versions[mime];
+            handler.app = XdgRegistry::read_only_default(mime, version, error);
+            if (error) return registry_error("xdg-open", mime, error);
+            if (!version.require_profile(versions.at(types.front()))) return registry_error("xdg-open", mime, EAGAIN);
+            continue;
+        }
         auto &apps = handler.candidates;
         const auto &supported = XdgRegistry::document_types();
         if (persist && std::find(supported.begin(), supported.end(), mime) == supported.end()) {
@@ -515,6 +589,7 @@ int main(int argc, char **argv) {
         }
         if (options.review && mode != Mode::Choose) apps.clear();
     }
+    if (options.filtering()) return filter_paths(options, documents, handlers, versions);
     if (mode == Mode::List || mode == Mode::Query || (mode == Mode::Choose && !options.review))
         for (const auto &doc : documents) if (!doc.current()) return doc.invalid();
     if (mode == Mode::List || mode == Mode::Query) {

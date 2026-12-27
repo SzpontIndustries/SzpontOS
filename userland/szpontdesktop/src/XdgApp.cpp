@@ -1164,7 +1164,7 @@ static std::vector<std::string> mime_profiles() {
 static int recover_associations(const std::string &directory, file_version_t &parent, bool read_only = false);
 
 std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *version, int *error,
-                                         const std::string *user_data, DefaultAudit *audit) {
+                                         const std::string *user_data, DefaultAudit *audit, bool read_only) {
     if (error) *error = 0;
     if (version) *version = {};
     if (mime.empty()) return {};
@@ -1172,7 +1172,7 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
     // Staged reads and audits supply an already captured profile.
     file_version_t config_parent{};
     if (!user_data && !config.empty()) {
-        if (int reason = recover_associations(config, config_parent)) {
+        if (int reason = recover_associations(config, config_parent, read_only)) {
             if (error) *error = reason;
             errno = reason;
             return {};
@@ -1332,6 +1332,11 @@ std::vector<XdgApp> XdgRegistry::scan_applications(const std::string &mime, Vers
     return resolve(mime, &version, &error);
 }
 
+XdgApp XdgRegistry::read_only_default(const std::string &mime, Version &version, int &error) {
+    auto apps = resolve(mime, &version, &error, nullptr, nullptr, true);
+    return apps.empty() ? XdgApp{} : std::move(apps.front());
+}
+
 XdgApp XdgRegistry::default_application(const std::string &mime_type, int *read_error) {
     auto apps = resolve(mime_type, nullptr, read_error);
     return apps.empty() ? XdgApp{} : std::move(apps.front());
@@ -1382,6 +1387,12 @@ bool XdgRegistry::Version::require_profile(const Version &base) {
         !same_version(profile, base.profile)) return false;
     guard_profile = true;
     return true;
+}
+
+bool XdgRegistry::Version::same_association(const Version &base) const {
+    return valid() && directory == base.directory && filename == base.filename && mime == base.mime &&
+           inherited == base.inherited && lines == base.lines && parent_lines == base.parent_lines &&
+           handlers == base.handlers;
 }
 
 bool XdgRegistry::Version::stored_default(std::string &desktop) const {
@@ -1847,9 +1858,7 @@ XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions
         current.profile = snapshot;
         if ((expected.parent.filesystem && !same_object(expected.parent, held)) ||
             (expected.guard_profile && !same_version(snapshot, expected.profile)) ||
-            current.directory != config || current.filename != filename || current.filename != expected.filename ||
-            current.inherited != expected.inherited || current.lines != expected.lines ||
-            current.parent_lines != expected.parent_lines || current.handlers != expected.handlers) {
+            current.directory != config || current.filename != filename || !current.same_association(expected)) {
             result.mime = mime;
             result.current = std::move(current);
             result.status = UpdateStatus::Conflict;

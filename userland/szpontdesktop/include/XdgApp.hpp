@@ -138,6 +138,7 @@ public:
         bool stored_default(std::string &desktop) const;
         // Batch restores require one profile generation, even across unrelated keys.
         bool require_profile(const Version &base);
+        bool same_association(const Version &base) const;
     };
     using Versions = std::map<std::string, Version>;
     using Choices = std::map<std::string, std::string>; // empty ID removes the override
@@ -209,6 +210,8 @@ public:
     static std::vector<XdgApp> scan_autostart();
     static std::vector<XdgApp> scan_autostart(int &error, const DirectoryObserver &observe = {});
     static XdgApp default_application(const std::string &mime_type, int *read_error = nullptr);
+    // Refuse pending publications instead of recovering them during a filter.
+    static XdgApp read_only_default(const std::string &mime, Version &version, int &error);
     static XdgApp default_application(const std::string &mime_type, const std::vector<XdgApp> &candidates,
                                       int *read_error = nullptr, Version *version = nullptr);
     static bool set_default(const std::string &mime_type, const std::string &id);
@@ -220,7 +223,8 @@ private:
     static Result transact(const Choices &choices, const Versions &base, const BeforeDefaults &before,
                            const std::function<int()> &check = {});
     static std::vector<XdgApp> resolve(const std::string &mime, Version *version, int *error,
-                                       const std::string *user_data = nullptr, DefaultAudit *audit = nullptr);
+                                        const std::string *user_data = nullptr, DefaultAudit *audit = nullptr,
+                                        bool read_only = false);
 };
 
 namespace XdgCli {
