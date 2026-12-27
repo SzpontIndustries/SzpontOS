@@ -18,7 +18,9 @@ typedef struct {
 static Change *changes;
 static size_t count;
 static mode_t numeric, creation_mask;
-static bool recursive, verbose;
+static bool recursive;
+static char traversal = 'H';
+static enum { QUIET, VERBOSE, CHANGED } output;
 static int status;
 
 static bool is_op(char c) {
@@ -118,56 +120,90 @@ static char *child_path(const char *path, const char *name) {
     return result;
 }
 
-static void apply_mode(int parent, const char *name, const char *path, int fd, mode_t original) {
-    mode_t mode = new_mode(original);
-    int rc;
-    if (fd >= 0)
-        rc = fchmod(fd, mode);
-    else if (parent == AT_FDCWD)
-        rc = chmod(name, mode);
-    else
-        rc = fchmodat(parent, name, mode, AT_SYMLINK_NOFOLLOW);
+typedef struct ancestor {
+    dev_t dev;
+    ino_t ino;
+    const struct ancestor *parent;
+} Ancestor;
 
-    if (rc < 0) report(path, errno);
-    else if (verbose)
-        printf("%s: %04o -> %04o\n", path, (unsigned)(original & 07777), (unsigned)mode);
+static void replaced(const char *path) {
+    fprintf(stderr, "chmod: %s: entry changed during lookup\n", path);
+    status = 1;
 }
 
-static void visit(int parent, const char *name, const char *path) {
-    /* Follow explicit operands only. Descendants are always single names
-     * relative to a pinned directory, including the final chmod lookup. */
-    int flags = parent == AT_FDCWD ? 0 : AT_SYMLINK_NOFOLLOW;
-    struct stat st;
-    if (fstatat(parent, name, &st, flags) < 0) {
+/* Follow only a link actually observed under the selected policy. Never
+ * retry a failed descriptor operation by changing permissions by name. */
+static int open_verified(int parent, const char *name, const char *path, ino_t ino,
+                         bool follow, bool require_dir, struct stat *actual) {
+    struct stat expected;
+    if (fstatat(parent, name, &expected, AT_SYMLINK_NOFOLLOW) < 0) {
         report(path, errno);
-        return;
+        return -1;
     }
-    if (S_ISLNK(st.st_mode)) return;
-    if (!recursive || !S_ISDIR(st.st_mode)) {
-        apply_mode(parent, name, path, -1, st.st_mode);
-        return;
+    if (ino && ino != expected.st_ino) {
+        replaced(path);
+        return -1;
     }
-
-    int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | (flags ? O_NOFOLLOW : 0));
+    int flags = O_NONBLOCK | O_NOCTTY | O_CLOEXEC;
+    if (S_ISLNK(expected.st_mode)) {
+        if (!follow) return -1;
+        if (fstatat(parent, name, &expected, 0) < 0) {
+            report(path, errno);
+            return -1;
+        }
+    } else flags |= O_NOFOLLOW;
+    if (require_dir || S_ISDIR(expected.st_mode)) flags |= O_DIRECTORY;
+    int fd = openat(parent, name, O_RDONLY | flags);
+    if (fd < 0 && errno == EACCES && S_ISREG(expected.st_mode))
+        fd = openat(parent, name, O_WRONLY | flags);
     if (fd < 0) {
-        int error = errno;
-        report(path, error);
-        /* Ownership can permit chmod even when enumeration is denied. */
-        if (error == EACCES) apply_mode(parent, name, path, -1, st.st_mode);
-        return;
-    }
-    struct stat actual;
-    if (fstat(fd, &actual) < 0) {
         report(path, errno);
-        close(fd);
+        return -1;
+    }
+    if (fstat(fd, actual) < 0) report(path, errno);
+    else if (actual->st_dev != expected.st_dev || actual->st_ino != expected.st_ino ||
+             ((actual->st_mode ^ expected.st_mode) & S_IFMT)) replaced(path);
+    else return fd;
+    close(fd);
+    return -1;
+}
+
+static void apply_mode(int fd, const char *path) {
+    struct stat st;
+    if (fstat(fd, &st) < 0 || fchmod(fd, new_mode(st.st_mode)) < 0) {
+        report(path, errno);
         return;
     }
-    if (actual.st_dev != st.st_dev || actual.st_ino != st.st_ino) {
-        fprintf(stderr, "chmod: %s: directory changed during traversal\n", path);
-        status = 1;
-        close(fd);
+    if (output == QUIET) return;
+    unsigned before = st.st_mode & 07777;
+    if (fstat(fd, &st) < 0) {
+        report(path, errno);
         return;
     }
+    unsigned after = st.st_mode & 07777;
+    if (output == VERBOSE || before != after)
+        printf("%s: %04o -> %04o\n", path, before, after);
+}
+
+static void visit(int parent, const char *name, const char *path, ino_t ino,
+                  const Ancestor *chain, bool require_dir) {
+    bool follow = !recursive || traversal == 'L' || (traversal == 'H' && !chain);
+    struct stat st;
+    int fd = open_verified(parent, name, path, ino, follow, require_dir, &st);
+    if (fd < 0) return;
+    if (!recursive || !S_ISDIR(st.st_mode)) {
+        apply_mode(fd, path);
+        if (close(fd) < 0) report(path, errno);
+        return;
+    }
+    for (const Ancestor *a = chain; a; a = a->parent) {
+        if (a->dev == st.st_dev && a->ino == st.st_ino) {
+            report(path, ELOOP);
+            close(fd);
+            return;
+        }
+    }
+    Ancestor here = { st.st_dev, st.st_ino, chain };
     DIR *dir = fdopendir(fd);
     if (!dir) report(path, errno);
     while (dir) {
@@ -189,26 +225,43 @@ static void visit(int parent, const char *name, const char *path) {
             report(path, ENOMEM);
             continue;
         }
-        visit(fd, child, display);
+        visit(fd, child, display, entry->d_ino, &here, false);
         free(display);
     }
     /* Keep search permission until the last child has been visited. */
-    apply_mode(parent, name, path, fd, actual.st_mode);
+    apply_mode(fd, path);
     if ((dir ? closedir(dir) : close(fd)) < 0) report(path, errno);
 }
 
 int main(int argc, char **argv) {
+    const char *reference = NULL;
     int i = 1;
     while (i < argc && argv[i][0] == '-') {
         if (!strcmp(argv[i], "--")) {
             ++i;
             break;
         }
+        if (!strncmp(argv[i], "--reference=", 12)) {
+            if (reference || !argv[i][12]) {
+                fprintf(stderr, "chmod: expected one nonempty reference path\n");
+                return 1;
+            }
+            reference = argv[i++] + 12;
+            continue;
+        }
+        if (!strcmp(argv[i], "--changes")) {
+            output = CHANGED;
+            ++i;
+            continue;
+        }
         const char *opt = argv[i] + 1;
-        if (*opt != 'R' && *opt != 'v') break; /* e.g. -w */
+        if (!reference && *opt && strchr("rwxXstugo", *opt)) break; /* e.g. -w */
+        if (!*opt) break;
         for (; *opt; ++opt) {
             if (*opt == 'R') recursive = true;
-            else if (*opt == 'v') verbose = true;
+            else if (*opt == 'v') output = VERBOSE;
+            else if (*opt == 'c') output = CHANGED;
+            else if (strchr("HLP", *opt)) traversal = *opt;
             else {
                 fprintf(stderr, "chmod: invalid option: -%c\n", *opt);
                 return 1;
@@ -216,24 +269,46 @@ int main(int argc, char **argv) {
         }
         ++i;
     }
-    if (argc - i < 2) {
-        fprintf(stderr, "Usage: chmod [-Rv] [--] MODE FILE...\n");
+    if (argc - i < (reference ? 1 : 2)) {
+        fprintf(stderr, "Usage: chmod [-R] [-H|-L|-P] [-v|-c|--changes] [--] MODE FILE...\n"
+                        "       chmod [options] --reference=FILE [--] FILE...\n"
+                        "With -R: -H follows operand links only (default), -L all links, -P none.\n");
         return 1;
     }
-    const char *text = argv[i++];
-    changes = calloc(strlen(text) + 1, sizeof(*changes));
-    if (!changes) {
-        report("mode", ENOMEM);
-        return 1;
+    if (reference) {
+        struct stat st;
+        int fd = open_verified(AT_FDCWD, reference, reference, 0, true, false, &st);
+        if (fd < 0) return 1;
+        numeric = st.st_mode & 07777;
+        if (close(fd) < 0) {
+            report(reference, errno);
+            return 1;
+        }
+    } else {
+        const char *text = argv[i++];
+        changes = calloc(strlen(text) + 1, sizeof(*changes));
+        if (!changes) {
+            report("mode", ENOMEM);
+            return 1;
+        }
+        if (!parse_mode(text)) {
+            fprintf(stderr, "chmod: invalid mode: '%s'\n", text);
+            free(changes);
+            return 1;
+        }
+        creation_mask = umask(0);
+        umask(creation_mask);
     }
-    if (!parse_mode(text)) {
-        fprintf(stderr, "chmod: invalid mode: '%s'\n", text);
-        free(changes);
-        return 1;
+    for (; i < argc; ++i) {
+        char *path = argv[i];
+        size_t n = strlen(path);
+        /* A trailing slash would otherwise dereference a link before -P
+         * can inspect it. Retain the directory requirement on open. */
+        bool require_dir = n && path[n - 1] == '/';
+        if (recursive && traversal == 'P')
+            while (n > 1 && path[n - 1] == '/') path[--n] = '\0';
+        visit(AT_FDCWD, path, path, 0, NULL, require_dir);
     }
-    creation_mask = umask(0);
-    umask(creation_mask);
-    for (; i < argc; ++i) visit(AT_FDCWD, argv[i], argv[i]);
     free(changes);
     return status;
 }
