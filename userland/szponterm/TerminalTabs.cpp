@@ -1,6 +1,7 @@
 #include "TerminalTabs.hpp"
 #include <SzpontTerminal/TerminalControls.hpp>
 #include <X11/keysym.h>
+#include <X11/Xlib.h>
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -10,6 +11,7 @@
 
 namespace SzponTerm {
 using namespace SzpontUI;
+using SzpontUI::Window;
 using namespace SzpontTerminal;
 
 static std::string tab_title(const TerminalWidget &tab) {
@@ -52,6 +54,7 @@ TerminalTabs::TerminalTabs(Window &window) : Widget("TerminalTabs"), window_(win
             return;
         }
         reviewed_tab_.reset();
+        sync_attention();
         // DialogPanel dismisses before invoking its confirmation callback.
         // Let the close commit first so a dying PTY never gets a focus-in.
         Application::instance()->set_timeout(0, [weak = weak_from_this(), previous = previous_focus_] {
@@ -108,6 +111,46 @@ void TerminalTabs::sync_window_title() {
     update(tab_bar_rect_);
 }
 
+bool TerminalTabs::viewing(const TerminalWidget *tab) const {
+    return window_.is_focused() && window_.is_visible() && !dialog_->is_visible() &&
+           !tabs_.empty() && tabs_[active_tab_].get() == tab && tab->is_visible();
+}
+
+void TerminalTabs::set_window_attention(bool requested) {
+    if (attention_requested_ == requested) return;
+    auto &backend = X11Backend::instance();
+    auto *display = backend.display();
+    auto *data = static_cast<X11WindowData *>(window_.backend_handle());
+    if (!display || !backend.root_window() || !data || !data->x_win) return;
+    if (!state_atom_) state_atom_ = XInternAtom(display, "_NET_WM_STATE", False);
+    if (!attention_atom_) attention_atom_ = XInternAtom(display, "_NET_WM_STATE_DEMANDS_ATTENTION", False);
+    if (!state_atom_ || !attention_atom_) return;
+
+    XEvent event{};
+    auto &message = event.xclient;
+    message.type = ClientMessage;
+    message.display = display;
+    message.window = data->x_win;
+    message.message_type = state_atom_;
+    message.format = 32;
+    message.data.l[0] = requested ? 1 : 0; // EWMH ADD / REMOVE, never TOGGLE.
+    message.data.l[1] = attention_atom_;
+    message.data.l[3] = 1; // Application, not a pager.
+    if (XSendEvent(display, backend.root_window(), False,
+                   SubstructureRedirectMask | SubstructureNotifyMask, &event)) {
+        attention_requested_ = requested;
+        XFlush(display);
+    }
+}
+
+void TerminalTabs::sync_attention() {
+    if (!tabs_.empty() && viewing(tabs_[active_tab_].get()) && unread_bells_.erase(tabs_[active_tab_].get())) {
+        update(tab_bar_rect_);
+        if (sessions_->is_visible()) refresh_sessions();
+    }
+    set_window_attention(!closing_window_ && !window_.is_focused() && !unread_bells_.empty());
+}
+
 void TerminalTabs::launch_error(const std::string &message) {
     std::fprintf(stderr, "szponterm: %s\n", message.c_str());
     if (closing_window_ || dialog_->is_visible()) return;
@@ -137,6 +180,13 @@ void TerminalTabs::add_tab(const std::vector<std::string> &command, const std::s
 }
 
 void TerminalTabs::attach_tab(Tab tab) {
+    tab->bell.connect([this, view = tab.get()] {
+        if (closing_window_ || view->closing() || view->parent() != this || viewing(view)) return;
+        if (!unread_bells_.insert(view).second) return;
+        update(tab_bar_rect_);
+        if (sessions_->is_visible()) refresh_sessions();
+        sync_attention();
+    });
     tab->error.connect([](int code) { std::fprintf(stderr, "szponterm: terminal error %d\n", code); });
     tab->start_failed.connect([this](const std::string &message) { launch_error(message); });
     tab->title_changed.connect([this](const std::string &) { sync_window_title(); });
@@ -206,6 +256,7 @@ void TerminalTabs::request_close(Tab target, const Review &approved) {
     // Commit only after every live session has passed the same review.
     if (!target) {
         closing_window_ = true;
+        set_window_attention(false);
         pending_.reset();
     }
     for (size_t i = 0; i < sessions.size(); ++i) {
@@ -220,11 +271,13 @@ void TerminalTabs::remove_tab(TerminalWidget *view) {
     if (it == tabs_.end()) return;
     int index = static_cast<int>(it - tabs_.begin());
     bool dismiss = reviewed_tab_.lock() == tabs_[index];
+    unread_bells_.erase(view);
     remove_child(tabs_[index]);
     tabs_.erase(tabs_.begin() + index);
     if (index < first_tab_) --first_tab_;
     tab_hits_.clear();
     if (tabs_.empty()) {
+        set_window_attention(false);
         pending_.reset();
         dialog_->dismiss();
         Application::instance()->quit(0);
@@ -247,6 +300,7 @@ void TerminalTabs::switch_tab(int index) {
         if (closing_window_ || tabs_[active_tab_]->closing()) window_.set_focused_widget(nullptr);
         else tabs_[active_tab_]->restore_input_focus();
     }
+    sync_attention();
     sync_window_title();
     update();
 }
@@ -274,15 +328,20 @@ void TerminalTabs::shortcut(KeyEvent &event, bool application) {
 void TerminalTabs::toggle_sessions() {
     if (sessions_->is_visible()) return hide_sessions();
     if (tabs_.empty() || dialog_->is_visible() || closing_window_) return;
-    std::vector<ListEntry> entries;
-    for (size_t i = 0; i < tabs_.size(); ++i) {
-        std::string label = std::to_string(i + 1) + ". " + tab_title(*tabs_[i]);
-        entries.push_back({std::move(label), {}, {}});
-    }
-    sessions_->set_entries(std::move(entries));
+    refresh_sessions();
     sessions_->set_selected(active_tab_);
     sessions_->set_visible(true);
     sessions_->set_focus();
+}
+
+void TerminalTabs::refresh_sessions() {
+    std::vector<ListEntry> entries;
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        std::string label = std::to_string(i + 1) + ". " + tab_title(*tabs_[i]);
+        if (unread_bells_.count(tabs_[i].get())) label.insert(0, "! ");
+        entries.push_back({std::move(label), {}, {}});
+    }
+    sessions_->set_entries(std::move(entries), sessions_->is_visible());
 }
 
 void TerminalTabs::hide_sessions() {
@@ -384,7 +443,7 @@ void TerminalTabs::on_paint(Painter &painter) {
     };
     draw_util(prev_btn_, "<", first_tab_ > 0);
     draw_util(next_btn_, ">", first_tab_ + tab_hits_.size() < tabs_.size());
-    draw_util(sessions_btn_, "Tabs");
+    draw_util(sessions_btn_, "Tabs", !unread_bells_.empty());
     draw_util(new_tab_btn_, "+");
     draw_util(find_btn_, "Find", tabs_[active_tab_]->search_open());
     draw_util(zoom_out_btn_, "A-");
@@ -404,6 +463,12 @@ void TerminalTabs::on_paint(Painter &painter) {
 
         int end = close_box.is_empty() ? box.right() : close_box.x;
         Rect label{box.x + ui_px(8), box.y, end - box.x - ui_px(10), box.height};
+        if (unread_bells_.count(tab.get())) {
+            int size = ui_px(8);
+            painter.fill_rounded_rect({label.x, box.y + (box.height - size) / 2, size, size}, size / 2, pal.accent);
+            label.x += ui_px(12);
+            label.width -= ui_px(12);
+        }
         painter.push_clip(label);
         painter.draw_text(label, tab_title(*tab), theme.caption_font(), active ? pal.fg : theme.text_secondary(),
                           TextAlignment::Left, VerticalAlignment::Center);

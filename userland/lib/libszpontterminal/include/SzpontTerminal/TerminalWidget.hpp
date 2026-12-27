@@ -40,6 +40,7 @@ public:
     SzpontUI::Signal<int> error;          // errno
     SzpontUI::Signal<const std::string &> start_failed;
     SzpontUI::Signal<> metrics_changed;
+    SzpontUI::Signal<> bell;
     SzpontUI::Signal<SzpontUI::KeyEvent &, bool> shortcut; // application cursor/keypad mode
     void add_menu_action(std::string label, std::function<void()> action);
 

@@ -609,9 +609,11 @@ bool TerminalWidget::commit_start(int code, const std::vector<std::string> &exec
         this->error(error);
     };
     session->on_bell = [this, app] {
+        // Report every BEL: the tab or window can lose focus during a flash.
+        bell();
+        if (bell_timer_ || !is_visible()) return;
         bell_flash_ = true;
         update();
-        if (bell_timer_) app->cancel_timer(bell_timer_);
         bell_timer_ = app->set_timeout(120, [this] {
             bell_timer_ = 0;
             bell_flash_ = false;

@@ -37,7 +37,7 @@ $(TARGET_BIN): $(OBJS) $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) $(LIBC_SO
 		$(CRT0_O) $(CRTI_O) $$($(CC) -print-file-name=crtbegin.o) $(OBJS) $$($(CC) -print-file-name=crtend.o) $(CRTN_O) \
 		-L$(ROOTFS_DIR)/lib -L$(ROOTFS_DIR)/usr/lib -L$(abspath $(SYSROOT_DIR))/usr/lib \
 		-Wl,-rpath-link=$(ROOTFS_DIR)/usr/lib \
-		-lszpontterminal -lszpontui -lstdc++ -lm -lc -o $@
+		-lszpontterminal -lszpontui -lX11 -lstdc++ -lm -lc -o $@
 	@chmod +x $@
 
 $(SYMLINK_BIN): $(TARGET_BIN)

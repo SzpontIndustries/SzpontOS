@@ -1,6 +1,7 @@
 #pragma once
 
 #include <SzpontTerminal/TerminalWidget.hpp>
+#include <set>
 
 namespace SzponTerm {
 
@@ -11,6 +12,7 @@ public:
     void add_tab(const std::vector<std::string> &command = {}, const std::string &title = {});
     void launch_error(const std::string &message);
     void close_window();
+    void sync_attention();
     bool paste_paths(const std::vector<std::string> &paths);
     void arrange(SzpontUI::Rect bounds) override;
 
@@ -25,6 +27,9 @@ private:
     void layout_tabs(bool reveal_active);
     void scroll_tabs(int delta);
     void toggle_sessions();
+    void refresh_sessions();
+    bool viewing(const SzpontTerminal::TerminalWidget *tab) const;
+    void set_window_attention(bool requested);
     void hide_sessions();
     void open_preferences();
     void shortcut(SzpontUI::KeyEvent &event, bool application);
@@ -39,6 +44,9 @@ private:
     SzpontUI::Window &window_;
     SzpontUI::ConnectionId profile_connection_{};
     std::vector<Tab> tabs_;
+    std::set<SzpontTerminal::TerminalWidget *> unread_bells_;
+    bool attention_requested_{};
+    XID state_atom_{}, attention_atom_{};
     std::shared_ptr<SzpontUI::DialogPanel> dialog_{std::make_shared<SzpontUI::DialogPanel>()};
     std::weak_ptr<SzpontTerminal::TerminalWidget> reviewed_tab_;
     std::weak_ptr<SzpontUI::Object> previous_focus_;

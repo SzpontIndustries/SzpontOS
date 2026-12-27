@@ -21,6 +21,8 @@ public:
 
 private:
     void sync_focus() {
+        if (auto *tabs = dynamic_cast<SzponTerm::TerminalTabs *>(root_widget()))
+            tabs->sync_attention();
         if (auto *terminal = dynamic_cast<SzpontTerminal::TerminalWidget *>(focused_widget()))
             terminal->sync_input_focus();
     }
