@@ -84,7 +84,7 @@ inline int read_startup(Startup &entries) {
 enum class View { Apps, Startup, Menu, Defaults };
 struct Snapshot {
     std::vector<SzpontDesktop::XdgApp> apps;
-    XdgRegistry::Version version;
+    XdgRegistry::Versions versions;
     Startup startup;
 };
 
@@ -93,6 +93,8 @@ struct Request {
     View view{};
     std::string mime, account;
     bool discard{};
+    bool overview{};
+    std::vector<std::string> discard_types;
     struct Result;
     Result run();
 };
@@ -107,8 +109,20 @@ inline Request::Result Request::run() {
     auto &data = result.data;
     if (account != environment()) result.error = EAGAIN;
     else if (view == View::Apps) {
-        data.apps = XdgRegistry::scan_applications(mime, data.version, result.error);
-        if (!result.error && !data.version.valid()) result.error = EIO;
+        // Keep the effective handler and its token from the same resolution.
+        // Other rows only need a reset token, even for an orphaned override.
+        auto &version = data.versions[mime];
+        data.apps = XdgRegistry::scan_applications(mime, version, result.error);
+        if (!result.error && !version.valid()) result.error = EIO;
+        if (overview && !result.error) {
+            for (const auto &type : XdgRegistry::document_types()) {
+                if (type == mime) continue;
+                auto &token = data.versions[type];
+                result.error = XdgRegistry::read_version(type, token);
+                if (!result.error && !token.valid()) result.error = EIO;
+                if (result.error) break;
+            }
+        }
     } else if (view == View::Startup) {
         result.error = read_startup(data.startup);
     } else {

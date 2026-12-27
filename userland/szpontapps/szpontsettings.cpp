@@ -1336,6 +1336,34 @@ struct DirectoryRequest {
     }
 };
 
+// The registry's type order is fixed. Update row text in place so a live
+// catalog refresh doesn't clear Ctrl/Shift marks or move the scroll position.
+class MimeList final : public ListBox {
+public:
+    MimeList() : rows_(XdgRegistry::document_types().size()) {
+        set_multiple(true);
+        set_selected(0);
+    }
+    void refresh(const XdgRegistry::Versions &versions, const XdgRegistry::Choices &drafts) {
+        size_t i = 0;
+        for (const auto &mime : XdgRegistry::document_types()) {
+            auto &row = rows_[i++];
+            row.title = type_label(mime);
+            if (row.title != mime) row.title += "  •  " + mime;
+            auto version = versions.find(mime);
+            row.detail = version == versions.end() ? tr("Loading applications…") :
+                tr(version->second.has_local_default() ? "Account choice" : "Inherited");
+            if (auto draft = drafts.find(mime); draft != drafts.end())
+                row.detail += "  →  " + (draft->second.empty() ? tr("Restore inheritance") : tr("Pin: ") + draft->second);
+        }
+        update();
+    }
+private:
+    int item_count() const override { return static_cast<int>(rows_.size()); }
+    const ListEntry &item_at(int i) const override { return rows_[i]; }
+    std::vector<ListEntry> rows_;
+};
+
 class SettingsCenter final : public Widget {
 public:
     explicit SettingsCenter(Window &win, const SettingsJournal &startup) : Widget("SettingsCenter"), window_(win) {
@@ -1383,7 +1411,7 @@ public:
             {Symbol::File, "Default Apps", "Choose how this account opens files and folders",
              "default applications open with mime text editor nano images png jpeg bmp"
              " file manager folders directories inode/directory szponter menedżer plików foldery katalogi"
-             " aplikacje domyślne otwórz za pomocą dokumenty edytor tekstu obrazy"},
+             " aplikacje domyślne otwórz za pomocą dokumenty edytor tekstu obrazy dziedziczenie przypnij inherit pin"},
             {Symbol::Terminal, "Terminal", "Szponterm preferences for this account",
              "szponterm terminal font size palette color cursor blink history scrollback tabs status bar padding spacing shell"
              " sh zsh /etc/shells custom program czcionka rozmiar paleta kolory kursor historia karty pasek stanu powłoka odstępy własny program"},
@@ -1695,7 +1723,7 @@ private:
         if (active_tab_ == apps_tab_ || idx == apps_tab_) set_status({});
         active_tab_ = idx;
         update_actions(idx);
-        refresh_catalog();
+        refresh_catalog(false, false, idx == apps_tab_);
         for (size_t i = 0; i < tab_buttons_.size(); ++i) {
             tab_buttons_[i]->set_active(static_cast<int>(i) == idx);
         }
@@ -1708,7 +1736,8 @@ private:
 
     void update_actions(int idx) {
         defaults_btn_->set_text(idx == apps_tab_ || idx == startup_tab_ ? tr("Reset") : tr("Defaults"));
-        revert_btn_->set_text(idx == apps_tab_ || idx == terminal_tab_ || idx == startup_tab_ ? tr("Reload") : tr("Revert"));
+        revert_btn_->set_text(idx == apps_tab_ ? tr("Discard") :
+            idx == terminal_tab_ || idx == startup_tab_ ? tr("Reload") : tr("Revert"));
     }
 
     void refresh_language() {
@@ -1724,9 +1753,7 @@ private:
         language_->set_options({"C", tr("English"), "Polski"});
         zone_search_->set_placeholder(tr("Search time zones…"));
         filter_zones();
-        std::vector<std::string> types;
-        for (const auto &mime : XdgRegistry::document_types()) types.push_back(type_label(mime));
-        mime_types_->set_options(std::move(types));
+        mime_types_->refresh(app_versions_, app_drafts_);
         std::vector<std::string> times;
         for (int minutes : session_dpms_minutes) times.push_back(power_label(minutes));
         power_timeout_->set_options(std::move(times));
@@ -2481,7 +2508,8 @@ private:
     bool catalog_pending_{}, catalog_closed_{}, catalog_discard_{};
     bool startup_valid_{};
     std::string catalog_error_, catalog_environment_, displayed_mime_;
-    std::map<std::string, SettingsCatalog::Snapshot> app_cache_;
+    XdgRegistry::Versions app_versions_;
+    std::vector<SzpontDesktop::XdgApp> handlers_;
 
     void invalidate_catalog() {
         ++catalog_generation_;
@@ -2505,14 +2533,14 @@ private:
 
     void catalog_failed(int error) {
         catalog_error_ = tr("Read failed: ") + tr(strerror(error)) + tr(". Try again.");
-        if (catalog_view_ == CatalogView::Apps && !app_cache_.count(displayed_mime_))
+        if (catalog_view_ == CatalogView::Apps && displayed_mime_.empty())
             current_app_->set_text(catalog_error_);
         if (catalog_view_ == CatalogView::Startup && startup_entries_.empty())
             startup_source_->set_text(catalog_error_);
         set_status(catalog_error_, true);
     }
 
-    void refresh_catalog(bool discard = false, bool defaults = false) {
+    void refresh_catalog(bool discard = false, bool defaults = false, bool overview = false) {
         if (catalog_closed_ || saving_ || transaction_) return;
         CatalogView view;
         if (defaults) view = CatalogView::Defaults;
@@ -2520,28 +2548,25 @@ private:
         else if (active_tab_ == startup_tab_) view = CatalogView::Startup;
         else if (active_tab_ == desktop_tab_) view = CatalogView::Menu;
         else return;
+        if (view == CatalogView::Apps && discard && mime_types_->selected_indices().empty())
+            return set_status(tr("Select at least one type."), true);
         auto account = SettingsCatalog::environment();
         auto mime = view == CatalogView::Apps ? selected_mime() : std::string{};
         if (account != catalog_environment_) {
             invalidate_catalog();
             catalog_environment_ = account;
-            app_cache_.clear();
+            app_versions_.clear();
             displayed_mime_.clear();
             startup_valid_ = false;
             startup_switch_->set_enabled(false);
         }
         if (view == CatalogView::Apps && displayed_mime_ != mime) {
             invalidate_catalog();
-            displayed_mime_ = mime;
-            if (auto it = app_cache_.find(mime); it != app_cache_.end()) show_apps(it->second);
-            else {
-                current_id_.clear();
-                app_ids_.clear();
-                app_list_->set_entries({});
-                current_app_->set_text(tr("Loading applications…"));
-            }
+            displayed_mime_.clear();
+            handlers_.clear();
+            show_apps();
         }
-        if (catalog_pending_ && view == catalog_view_ && discard == catalog_discard_) return;
+        if (!overview && catalog_pending_ && view == catalog_view_ && discard == catalog_discard_) return;
         catalog_view_ = view;
         if (view == CatalogView::Startup && !startup_valid_ && startup_entries_.empty())
             startup_source_->set_text(tr("Loading applications…"));
@@ -2555,7 +2580,15 @@ private:
         }
         catalog_pending_ = true;
         catalog_discard_ = discard;
-        catalog_worker_->submit({++catalog_generation_, generation_, view, mime, account, discard});
+        SettingsCatalog::Request request{++catalog_generation_, generation_, view, mime, account, discard, false, {}};
+        if (view == CatalogView::Apps) {
+            request.overview = overview || discard || app_versions_.empty();
+            if (discard) {
+                for (int i : mime_types_->selected_indices())
+                    request.discard_types.push_back(XdgRegistry::document_types()[i]);
+            }
+        }
+        catalog_worker_->submit(std::move(request));
     }
 
     void catalog_ready() {
@@ -2568,10 +2601,12 @@ private:
         clear_catalog_error();
         if (result.view == CatalogView::Apps) {
             if (active_tab_ != apps_tab_ || result.mime != selected_mime()) return;
-            if (result.discard) app_drafts_.erase(result.mime);
-            auto &snapshot = app_cache_[result.mime];
-            snapshot = std::move(result.data);
-            show_apps(snapshot);
+            for (const auto &type : result.discard_types) discard_app(type);
+            if (result.discard) set_status(tr("Selected types reloaded."));
+            for (auto &[type, version] : result.data.versions) app_versions_[type] = std::move(version);
+            displayed_mime_ = result.mime;
+            handlers_ = std::move(result.data.apps);
+            show_apps();
         } else if (result.view == CatalogView::Startup) {
             if (active_tab_ != startup_tab_) return;
             if (result.discard) {
@@ -2599,7 +2634,7 @@ private:
 
     void add_catalog_refresh(const std::shared_ptr<SectionCard> &card) {
         auto refresh = button("Refresh");
-        refresh->on_click.connect([this] { refresh_catalog(); });
+        refresh->on_click.connect([this] { refresh_catalog(false, false, true); });
         card->add_full_widget(refresh, 36);
     }
 
@@ -2679,61 +2714,88 @@ private:
         apps_tab_ = static_cast<int>(pages_.size());
         auto page = std::make_shared<TabPage>("DefaultAppsPage");
         auto card = std::make_shared<SectionCard>("Files and folders",
-            "Apply saves all choices. Reset selects the system default for this type.");
-        mime_types_->on_selected.connect([this](int) { set_status({}); refresh_catalog(); });
-        app_list_->on_selected.connect([this](int i) {
-            if (i < 0 || size_t(i) >= app_ids_.size()) return;
-            if (saving_ || active_tab_ != apps_tab_ || displayed_mime_ != selected_mime()) return;
-            if (!app_cache_.count(selected_mime()) || !app_cache_.at(selected_mime()).version.valid())
-                return refresh_catalog();
-            if (catalog_discard_) invalidate_catalog();
-            if (app_ids_[i] == current_id_) {
-                app_drafts_.erase(selected_mime());
-            } else {
-                app_drafts_[selected_mime()] = app_ids_[i];
-            }
-            show_apps(app_cache_.at(selected_mime()));
-            mark_dirty(false);
+            "Ctrl/Shift: reset or discard for multiple types. Apply saves all edits.");
+        mime_types_->on_selected.connect([this](int i) {
+            if (i < 0) return;
+            const auto &marks = mime_types_->selected_indices();
+            mime_index_ = marks.size() == 1 ? *marks.begin() : i;
+            set_status({});
+            show_apps();
+            refresh_catalog();
         });
-        card->add_full_widget(mime_types_, 36);
+        app_list_->on_selected.connect([this](int i) {
+            if (i >= 0 && size_t(i) < handlers_.size()) choose_app(handlers_[i].id);
+        });
+        pin_app_->on_click.connect([this] {
+            if (!handlers_.empty()) choose_app(handlers_.front().id);
+        });
+        card->add_full_widget(mime_types_, 180);
         card->add_full_widget(current_app_, 28);
-        card->add_full_widget(app_list_, 174);
+        card->add_full_widget(pin_app_, 36);
+        card->add_full_widget(app_list_, 144);
         add_catalog_refresh(card);
         page->add_card(card);
         pages_.push_back(page);
     }
 
     const std::string &selected_mime() const {
-        return XdgRegistry::document_types()[mime_types_->selected()];
+        return XdgRegistry::document_types()[mime_index_];
     }
 
-    void show_apps(const SettingsCatalog::Snapshot &list) {
+    void discard_app(const std::string &mime) {
+        app_drafts_.erase(mime);
+        app_base_.erase(mime);
+    }
+
+    void stage_app(const std::string &mime, const std::string &id) {
+        // Only an explicit conflict decision may rebase an existing draft.
+        app_base_.try_emplace(mime, app_versions_.at(mime));
+        app_drafts_[mime] = id;
+    }
+
+    void choose_app(const std::string &id) {
         const auto &mime = selected_mime();
-        const auto &apps = list.apps;
-        const SzpontDesktop::XdgApp missing;
-        const auto &current = apps.empty() ? missing : apps.front();
-        // Live refresh may update the current label, never a pending edit's baseline.
-        if (!app_drafts_.count(mime) && list.version.valid()) app_base_[mime] = list.version;
-        current_id_ = current.id;
-        auto draft = app_drafts_.find(mime);
-        const auto &choice = draft == app_drafts_.end() ? current.id : draft->second;
+        if (saving_ || active_tab_ != apps_tab_ || displayed_mime_ != mime ||
+            mime_types_->selected_indices().size() != 1 || handlers_.empty()) return;
+        if (catalog_discard_) invalidate_catalog();
+        if (id == handlers_.front().id && app_versions_.at(mime).has_local_default()) discard_app(mime);
+        else stage_app(mime, id);
+        show_apps();
+        mark_dirty(false);
+    }
+
+    void show_apps() {
+        mime_types_->refresh(app_versions_, app_drafts_);
+        const auto &mime = selected_mime();
+        const auto &marks = mime_types_->selected_indices();
+        bool single = marks.size() == 1 && marks.count(mime_index_);
+        bool ready = single && displayed_mime_ == mime && app_versions_.count(mime);
+        bool local = ready && app_versions_.at(mime).has_local_default();
+        app_list_->set_enabled(ready && !handlers_.empty());
+        pin_app_->set_enabled(ready && !local && !handlers_.empty());
         current_app_->set_color(current_theme().text_primary());
         current_app_->set_font(current_theme().default_font());
-        current_app_->set_text(current.id.empty() ? tr("No compatible application installed") :
-                               tr("Current: ") + current.name + " (" + current.id + ")");
-        std::vector<ListEntry> entries;
-        app_ids_.clear();
-        int selected = -1;
-        for (const auto &app : apps) {
-            if (app.id == choice) selected = static_cast<int>(entries.size());
-            entries.push_back({app.name, app.id, app.icon});
-            app_ids_.push_back(app.id);
+        if (!ready) {
+            app_list_->set_entries({});
+            current_app_->set_text(single ? tr("Loading applications…") :
+                tr("Selected types: ") + std::to_string(marks.size()) + tr(" — Reset restores inheritance."));
+            return;
         }
+        auto current = handlers_.empty() ? tr("No compatible application installed") :
+            tr("Current: ") + handlers_.front().name + " (" + handlers_.front().id + ")";
+        auto draft = app_drafts_.find(mime);
+        std::vector<ListEntry> entries;
+        int selected = -1;
+        for (const auto &app : handlers_) {
+            if (draft == app_drafts_.end() ? entries.empty() : app.id == draft->second)
+                selected = static_cast<int>(entries.size());
+            entries.push_back({app.name, app.id, app.icon});
+        }
+        if (draft != app_drafts_.end() && !draft->second.empty() && selected < 0)
+            current += "  •  " + draft->second + " — " + tr("Unavailable");
+        current_app_->set_text(current);
         app_list_->set_entries(std::move(entries), true);
-        app_list_->set_enabled(list.version.valid());
         app_list_->set_selected(selected, false);
-        if (draft != app_drafts_.end() && choice.empty()) current_app_->set_text(tr("Pending: system default"));
-        else if (draft != app_drafts_.end() && selected < 0) current_app_->set_text(choice + " — " + tr("Unavailable"));
     }
 
     void filter_zones() {
@@ -2934,11 +2996,13 @@ private:
             return;
         }
         if (active_tab_ == apps_tab_) {
-            if (!app_cache_.count(selected_mime()) || !app_cache_.at(selected_mime()).version.valid())
-                return refresh_catalog();
+            const auto &marks = mime_types_->selected_indices();
+            if (marks.empty()) return set_status(tr("Select at least one type."), true);
+            if (app_versions_.empty()) return refresh_catalog();
             if (catalog_discard_) invalidate_catalog();
-            app_drafts_[selected_mime()] = {};
-            show_apps(app_cache_.at(selected_mime()));
+            for (int i : marks) stage_app(XdgRegistry::document_types()[i], {});
+            show_apps();
+            set_status(tr("Pending: restore inheritance for ") + std::to_string(marks.size()));
             mark_dirty(false);
             return;
         }
@@ -4022,8 +4086,9 @@ private:
                     app_base_[mime] = version;
                     set_status(tr("Draft kept. Apply to overwrite ") + type_label(mime) + ".");
                 }, tr("Use external"), [this, mime] {
-                    app_drafts_.erase(mime);
-                    if (displayed_mime_ == mime) displayed_mime_.clear();
+                    discard_app(mime);
+                    app_versions_.clear();
+                    displayed_mime_.clear();
                     if (active_tab_ == apps_tab_) refresh_catalog();
                     mark_dirty(false);
                     set_status(tr("Using external choice for ") + type_label(mime) + ".");
@@ -4063,12 +4128,12 @@ private:
         app_drafts_.clear();
         startup_drafts_.clear();
         startup_choices_.clear();
-        // Keep the last complete rows on screen until the post-save read
-        // succeeds, but never start a new edit against a pre-save token.
+        // A parent preference can affect every subtype's version.
         if (!tx.draft.apps.empty()) {
             app_base_.clear();
-            for (auto &[mime, snapshot] : app_cache_) snapshot.version = {};
-            if (auto it = app_cache_.find(displayed_mime_); it != app_cache_.end()) show_apps(it->second);
+            app_versions_.clear();
+            displayed_mime_.clear();
+            show_apps();
         }
         if (!tx.draft.startup_drafts.empty()) startup_valid_ = false;
         show_startup_list();
@@ -4336,11 +4401,11 @@ private:
     std::shared_ptr<Switch> startup_switch_{std::make_shared<Switch>("", false)};
     std::shared_ptr<Label> startup_source_{std::make_shared<Label>()}, startup_state_{std::make_shared<Label>()};
     int network_tab_{-1};
-    std::shared_ptr<SegmentedControl> mime_types_{std::make_shared<SegmentedControl>()};
+    std::shared_ptr<MimeList> mime_types_{std::make_shared<MimeList>()};
+    int mime_index_{};
     std::shared_ptr<ListBox> app_list_{std::make_shared<ListBox>()};
     std::shared_ptr<Label> current_app_{std::make_shared<Label>()};
-    std::vector<std::string> app_ids_;
-    std::string current_id_;
+    std::shared_ptr<Button> pin_app_{button("Pin current application to this account")};
     XdgRegistry::Choices app_drafts_;
     XdgRegistry::Versions app_base_;
     bool dirty_{false};
