@@ -23,6 +23,9 @@ constexpr const char *usage =
     "Usage: xdg-open [--list | --query | --reset | --choose | --app ID] [--remember] [--] PATH|file:///PATH ...\n"
     "       xdg-open [--list | --query | --reset | --choose | --app ID] [--remember] --files0-from=FILE\n"
     "       xdg-open [--choose | --app ID] [--remember] +LINE[:COLUMN] [--] PATH|file:///PATH\n"
+    "       xdg-open --show-in-folder [--] PATH|file:///PATH ...\n"
+    "       xdg-open --show-in-folder --files0-from=FILE\n"
+    "  --show-in-folder       Open each distinct containing directory once in the default file manager\n"
     "  --files0-from=FILE     Read NUL-terminated literal paths from FILE (- for stdin)\n"
     "                         At most 4096 paths and 512 KiB including NULs\n"
     "  --line N [--column N]  Same as +LINE[:COLUMN] for one file in SzpontEdit or system nano (UTF-8)\n"
@@ -104,6 +107,7 @@ struct Options {
                 auto &value = arg == "--line" ? position.line : position.column;
                 if (++i == argc || !Position::number(argv[i], value)) return invalid_position();
             }
+            else if (arg == "--show-in-folder" && !folder) folder = true;
             else if (arg == "--remember" && !remember) remember = true;
             else if (mode != Mode::Open) return false;
             else if (arg == "--list") mode = Mode::List;
@@ -116,6 +120,10 @@ struct Options {
                 if (id.size() >= 8 && id.compare(id.size() - 8, 8, ".desktop") == 0) id.resize(id.size() - 8);
                 if (id.empty() || id.front() == '-' || id.find_first_of("/;\r\n") != id.npos) return false;
             } else return false;
+        }
+        if (folder && (position.line || position.column || remember || mode != Mode::Open)) {
+            fputs("xdg-open: --show-in-folder cannot be combined with text positions or application association options\n", stderr);
+            return false;
         }
         if (position.line || position.column) {
             if (!position.line) return invalid_position();
@@ -189,6 +197,15 @@ struct Options {
 struct OpenDocument : Document {
     Position position;
     explicit OpenDocument(Position location) : Document("xdg-open"), position(location) {}
+
+    bool prepare_path(const char *arg, bool containing_folder) {
+        if (!prepare(arg)) return false;
+        if (!containing_folder) return true;
+        if (mime == "inode/directory") return fail("--show-in-folder requires a regular document");
+        folder = true;
+        mime = "inode/directory";
+        return true;
+    }
 
     bool prepare_approved(const DocumentLaunch::File &file, bool containing_folder) {
         approved = true;
@@ -274,12 +291,14 @@ struct Batch {
             }
             types.insert(type);
             if (files && doc.folder) {
-                // Only project to the directory for Exec. Keep validating the
-                // original document through the final handler lookup below.
+                // A folder batch has one Exec operand but every document is a guard.
+                if (i != start) continue;
                 auto grandparent = doc.parent.substr(0, doc.parent.rfind('/'));
                 file_version_t outer{};
-                if (szpont_lversion(grandparent.empty() ? "/" : grandparent.c_str(), &outer))
+                if (szpont_lversion(grandparent.empty() ? "/" : grandparent.c_str(), &outer)) {
+                    doc.fail(strerror(errno));
                     return doc.invalid();
+                }
                 files->push_back({doc.parent, doc.directory, outer});
             } else if (files) {
                 files->push_back({doc.path, doc.version, doc.directory, doc.position.line, doc.position.column});
@@ -359,7 +378,7 @@ int main(int argc, char **argv) {
     std::vector<std::string> types;
     for (size_t i = 0; i < options.operands.size(); ++i) {
         auto &doc = documents.emplace_back(options.position);
-        const bool ready = options.approved.empty() ? doc.prepare(options.operands[i].c_str()) :
+        const bool ready = options.approved.empty() ? doc.prepare_path(options.operands[i].c_str(), options.folder) :
                            doc.prepare_approved(options.approved[i], options.folder);
         if (!ready) return doc.invalid();
         if (doc.position.line && doc.mime != "text/plain" && XdgRegistry::document_parent(doc.mime) != "text/plain") {
@@ -416,8 +435,18 @@ int main(int argc, char **argv) {
 
     // Preserve operand order when different MIME types share one %F/%U.
     std::vector<Batch> batches;
+    std::map<std::tuple<unsigned long, unsigned long, unsigned long>, size_t> folders;
     for (auto &doc : documents) {
         auto &handler = handlers.at(doc.mime);
+        if (doc.folder) {
+            // Match DocumentLaunch::same_object, ignoring unrelated sibling changes.
+            // Keep first-seen order and all aliases, even for a single-path handler.
+            const auto &dir = doc.directory;
+            auto [entry, inserted] = folders.emplace(std::make_tuple(dir.filesystem, dir.inode, dir.generation), batches.size());
+            if (inserted) batches.push_back({&handler, {}});
+            batches[entry->second].documents.push_back(std::move(doc));
+            continue;
+        }
         if (doc.position.line) {
             if (!doc.current()) return doc.invalid();
             const auto format = handler.app.position_format();
@@ -453,7 +482,7 @@ int main(int argc, char **argv) {
     const auto terminal = DesktopConfig::load().terminal;
     if (options.remember) {
         if (int error = publish(batches, mode, choices, versions)) return error;
-    } else if (batches.size() > 1) {
+    } else if (batches.size() > 1 && !options.folder) {
         // Reject a stale selection before launching the first group.
         if (int error = validate_selection(batches, mode)) return error;
     }
@@ -467,7 +496,7 @@ int main(int argc, char **argv) {
             int error = batch.validate(start, count, mode, &files);
             // The first group's re-probe and any E2BIG retries may take time.
             // Recheck the whole approval before committing to the first exec.
-            if (!error && !launched && (options.files0_from || !options.approved.empty()))
+            if (!error && !launched && (options.folder || options.files0_from || !options.approved.empty()))
                 error = current_selection(batches);
             if (!error) {
                 if (app.launch_documents(files, terminal, {}, XdgApp::LaunchMode::Detached) >= 0) {
@@ -475,7 +504,7 @@ int main(int argc, char **argv) {
                     ++launched;
                     continue;
                 }
-                if (errno == E2BIG && count > 1) { limit = count / 2; continue; }
+                if (errno == E2BIG && files.size() > 1) { limit = count / 2; continue; }
                 if (errno == ECANCELED && files.front().line && app.document_receiver() == XdgApp::Receiver::External) {
                     batch.documents[start].fail("document or parent directory changed before launching nano");
                     error = batch.documents[start].invalid();
@@ -487,7 +516,9 @@ int main(int argc, char **argv) {
             }
             if (options.remember) fputs("xdg-open: account defaults already saved\n", stderr);
             if (!launched) return error;
-            fprintf(stderr, "xdg-open: already launched %zu groups; remaining documents not opened\n", launched);
+            if (options.folder)
+                fprintf(stderr, "xdg-open: opened %zu of %zu folders; remaining folders not opened\n", launched, batches.size());
+            else fprintf(stderr, "xdg-open: already launched %zu groups; remaining documents not opened\n", launched);
             return error == DocumentLaunch::stale_result ? DocumentLaunch::partial_stale_result : PartialLaunch;
         }
     }
