@@ -308,15 +308,15 @@ bool ImageViewerWindow::Preset::record(std::string &bytes, bool reading, uint32_
            io.finish() && bytes.size() == record_size;
 }
 
-bool ImageViewerWindow::SessionEdit::record(std::string &bytes, bool reading, uint32_t core, uint32_t &slot) {
+bool ImageViewerWindow::SessionEdit::record(std::string &bytes, bool reading, uint32_t core, uint32_t &slot, size_t bound) {
     BatchExportJournal::Codec io{bytes, reading};
     // Prefer eight steps on either side, using spare slots at either end.
     if (!reading && cursor >= frames.size()) return false;
-    uint8_t count = std::min(limit, frames.size());
-    size_t first = std::min(frames.size() - count, cursor > limit / 2 ? cursor - limit / 2 : 0);
+    uint8_t count = std::min(bound, frames.size());
+    size_t first = std::min(frames.size() - count, cursor > bound / 2 ? cursor - bound / 2 : 0);
     uint8_t position = cursor - first;
     auto expected = core;
-    if (!io.scalar(count) || !count || count > limit || !io.scalar(position) || position >= count ||
+    if (!io.scalar(count) || !count || count > bound || !io.scalar(position) || position >= count ||
         !io.scalar(expected) || expected != core || !io.scalar(slot) ||
         !io.scalar(reference.width) || !io.scalar(reference.height) || !reference.valid()) return false;
     if (reading) {
@@ -964,6 +964,7 @@ struct ImageViewerWindow::Comparison {
 };
 
 void ImageViewerWindow::checkpoint(bool remove) try {
+    if (current_ && current_->collection) return checkpoint_collection(remove);
     if (!current_ || (remove && !current_->recovery)) return;
     auto task = std::make_unique<Checkpoint>();
     if (!current_->recovery) current_->recovery = std::make_shared<Recovery>();
@@ -1162,7 +1163,10 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
             // or explicitly discarded. Clipboard copies still need the guard.
             if (exporting_->wallpaper) { cancel_export(); return false; }
             if (!exporting_->cancelled) exporting_->proceed = [this, copy = exporting_->clipboard] {
-                if (!copy) { checkpoint(true); unsaved_ = false; }
+                if (!copy) {
+                    if (current_ && !current_->collection) checkpoint(true);
+                    unsaved_ = false;
+                }
                 close();
             };
             return false;
@@ -5574,6 +5578,7 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
         session->edit_generation = edit_generation_;
         doc->inspection = std::move(session);
     } else if (mode == OpenMode::Resume) {
+        doc->resumed_draft = std::move(session->draft);
         static_cast<Presentation &>(view_) = session->view;
         doc->resumed_list = session->named;
         doc->report = session->report();
@@ -5683,7 +5688,7 @@ void ImageViewerWindow::receive_render() try {
             failed_ = std::move(task);
         }
         if (failed_) {
-            recovery_error_ = failed_->document ? "Snapshot unconfirmed: " : "Snapshot deletion unconfirmed: ";
+            recovery_error_ = failed_->document || failed_->selection ? "Snapshot unconfirmed: " : "Snapshot deletion unconfirmed: ";
             recovery_error_ += failed_->error == ENOSPC ? "No space or free slot" : strerror(failed_->error);
             recovery_error_ += " · Resume to retry";
         } else recovery_error_.clear();
@@ -5755,7 +5760,11 @@ void ImageViewerWindow::receive_render() try {
                     current_->recovered_unsaved = false;
                     current_->saved_frame = output->frame;
                     unsaved_ = output->edit_generation != edit_generation_ || !(output->frame == painted_.frame());
-                    checkpoint(!unsaved_);
+                    if (!unsaved_ && draft_.pending.erase(current_->position)) {
+                        draft_.exported.insert(current_->position);
+                        checkpoint_collection();
+                    }
+                    if (!current_->collection) checkpoint(!unsaved_);
                     update_title();
                     notice_ = (unsaved_ ? "Earlier PNG synced; newer edits unsaved: " :
                                output->undo.phase ? "PNG replaced · undo in PNG log: " : "Saved PNG copy: ") +
@@ -5893,6 +5902,7 @@ void ImageViewerWindow::receive_render() try {
         navigation_pending_ = false;
         update();
         if (doc.importing) review_import(doc.importing);
+        else if (doc.inspection->draft.record) review_draft(doc.inspection);
         else if (!doc.inspection->missing.empty()) {
             auto session = doc.inspection;
             confirm_->present("Missing images: " + std::to_string(session->missing.size()),
@@ -5910,6 +5920,8 @@ void ImageViewerWindow::receive_render() try {
         job->conflict = true;
         job->error = "File changed before display";
     }
+    if (job->invalid_edit && doc.resumed_draft.record)
+        job->error = "Image geometry incompatible; recovery kept for later";
     if (job->error) {
         worker.preview.reset();
         if (loading_) navigation_pending_ = false;
@@ -5962,8 +5974,13 @@ void ImageViewerWindow::receive_render() try {
                 if (!notice_.empty()) notice_ += " · ";
                 notice_ += "Unreadable images: " + std::to_string(doc.skipped);
             }
-            checkpoint(true);
-            if (changed_dir) collection_dirty_ = false;
+            if (changed_dir || (current_ && !current_->collection)) checkpoint(true);
+            if (changed_dir) {
+                draft_ = std::move(loading_->resumed_draft);
+                collection_dirty_ = !draft_.pending.empty();
+            }
+            if (reapproved && !rebased) draft_.pending.erase(doc.position);
+            if (job->invalid_edit) draft_.pending.erase(doc.position);
             current_file_ = doc.path;
             if (changed_dir) {
                 stop_monitor();
@@ -5993,7 +6010,10 @@ void ImageViewerWindow::receive_render() try {
             if (rebased) {
                 current_->saved_frame = Frame::original(doc.original.oriented_size());
                 unsaved_ = !(job->view.frame() == current_->saved_frame);
-                if (doc.collection) collection_dirty_ = true;
+                if (doc.collection) {
+                    draft_.pending.insert(doc.position);
+                    collection_dirty_ = true;
+                }
                 notice_ = "Edits transferred · save the session or collection to keep them";
             }
             missing_ = false;
@@ -6012,6 +6032,8 @@ void ImageViewerWindow::receive_render() try {
                     entry.parent = current_->source_parent;
                 }
                 current_->collection = std::move(files);
+                draft_.pending.insert(current_->position);
+                draft_.exported.erase(current_->position);
                 collection_dirty_ = true;
             }
             ++edit_generation_;
@@ -6020,10 +6042,14 @@ void ImageViewerWindow::receive_render() try {
             // when Undo takes it back to the original file's orientation.
             unsaved_ = current_->recovered_unsaved || !(job->view.frame() == current_->saved_frame);
         }
+        const bool moved = painted_.fit != job->view.fit || painted_.zoom != job->view.zoom ||
+                           painted_.pan_x != job->view.pan_x || painted_.pan_y != job->view.pan_y;
         painted_ = view_ = job->view;
-        // A restored generation needs only the file/directory barriers; the
-        // writer recognizes that generation and never serializes it again.
-        if (edited || (opened && (doc.detached() || doc.mode == OpenMode::Rebase))) checkpoint(!unsaved_ && !pending_sync_);
+        if (doc.collection) {
+            if (edited || opened || moved) checkpoint();
+        } else if (edited || (opened && (doc.detached() || doc.mode == OpenMode::Rebase))) {
+            checkpoint(!unsaved_ && !pending_sync_);
+        }
         rendered_offset_ = job->offset;
         if (selecting_ && (rendered_bounds_.x != job->bounds.x || rendered_bounds_.y != job->bounds.y ||
                            rendered_bounds_.width != job->bounds.width || rendered_bounds_.height != job->bounds.height))
@@ -6805,6 +6831,7 @@ void ImageViewerWindow::apply_audit() {
         // Replace only metadata. Keep the decoded pixels, history, pan, zoom,
         // dirty state and the independent arrow cursor at their original slots.
         current_->collection = updated;
+        checkpoint_collection();
         current_file_ = current_->path = (*updated)[current_->position].path;
         directory_ = parent_path(current_file_);
         update_title();

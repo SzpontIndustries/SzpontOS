@@ -132,7 +132,15 @@ private:
         file_version_t version{};
         size_t count{}, position{};
     };
+    struct Recovery;
+    struct Draft {
+        std::shared_ptr<Recovery> record;
+        std::set<size_t> pending, exported;
+        // Original positions of rows left for a later recovery, including duplicates.
+        std::shared_ptr<const std::map<size_t, Entry>> deferred;
+    } draft_;
     struct Session {
+        Draft draft;
         NamedList named;
         Presentation view;
         Files files;
@@ -147,7 +155,7 @@ private:
         uint64_t ticket{}, lease{}, profile_generation{}, edit_generation{};
         bool inspected{}, damaged_edits{};
         bool encode(std::string &data, const Files *selection = nullptr) const;
-        bool decode(const std::string &data);
+        bool decode(const std::string &data, bool full = false);
         void inspect(const std::atomic<uint64_t> &generation);
         bool probe(size_t index, const std::string &path, const file_version_t *folder = nullptr);
         int locate(const SzpontUI::FilePicker::OpenFile &choice, bool group);
@@ -256,9 +264,9 @@ private:
     };
     struct PresetWindow;
     void choose_presets();
-    struct Recovery;
     struct View;
     struct Document {
+        Draft resumed_draft;
         std::string path;
         NamedList resumed_list;
         unsigned long clipboard_owner{};
@@ -306,10 +314,11 @@ private:
         std::vector<Frame> frames;
         size_t cursor{};
         static constexpr size_t limit = 17;
+        static constexpr size_t full_limit = 129;
         static constexpr size_t record_size(size_t count) {
             return 2 + 4 + 4 + 8 + count * Frame::encoded_size + 4;
         }
-        bool record(std::string &bytes, bool reading, uint32_t core, uint32_t &slot);
+        bool record(std::string &bytes, bool reading, uint32_t core, uint32_t &slot, size_t bound = limit);
         bool restore(PngSize size, History &history) const;
         bool rebase(PngSize size, History &history) const;
     };
@@ -341,13 +350,15 @@ private:
         int settle();
         int scan(std::string &label);
         ~Recovery();
-        bool acquire(unsigned slot, bool create);
+        bool acquire(unsigned slot, bool create, bool collection = false);
+        int scan_collection(Session &session);
         int remove();
         bool read(Document &doc, bool pixels);
     };
     struct RecoverySearch {
         unsigned slot{};
         std::shared_ptr<Recovery> record;
+        std::shared_ptr<Session> collection;
         int run();
     };
     bool recovery_only_{};
@@ -356,6 +367,10 @@ private:
         std::unique_ptr<Checkpoint> next;
         std::shared_ptr<Recovery> record;
         std::shared_ptr<const Document> document;
+        std::shared_ptr<const Files> selection;
+        bool collection{};
+        int encode_collection(std::string &bytes);
+        int encode_image(std::string &metadata, size_t &pixel_length);
         Session source;
         View view;
         Frame saved_frame;
@@ -372,6 +387,8 @@ private:
     unsigned outstanding_{};
     bool closing_{}, abandon_{}, profile_busy_{};
     void checkpoint(bool remove = false);
+    void checkpoint_collection(bool retire = false);
+    void review_draft(const std::shared_ptr<Session> &session, size_t first = 0);
     std::string recovery_error_;
     struct Worker;
     struct Export;

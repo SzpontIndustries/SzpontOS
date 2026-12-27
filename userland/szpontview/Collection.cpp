@@ -18,6 +18,7 @@ constexpr uint32_t format = 0x31575653; // SVW1, little-endian LP64
 constexpr uint32_t edited_format = 0x32575653; // SVW2
 constexpr uint32_t history_format = 0x33575653; // SVW3
 constexpr size_t max_session = max_bytes + 8 + max_files * 1024; // one bounded branch per slot
+constexpr size_t max_draft = max_bytes + 8 + max_files * 8192;
 
 std::string profile_name() {
     return "szpontview-" + std::to_string(getuid());
@@ -151,14 +152,15 @@ bool ImageViewerWindow::Session::encode(std::string &data, const Files *selectio
         if (!files[i].edit) continue;
         auto edit = *files[i].edit;
         std::string record;
-        if (!edit.record(record, false, crc, i)) return false;
+        if (!edit.record(record, false, crc, i, draft.record ? SessionEdit::full_limit : SessionEdit::limit)) return false;
         data += record;
     }
     return true;
 }
 
-bool ImageViewerWindow::Session::decode(const std::string &data) {
-    if (data.size() < sizeof(uint32_t) || data.size() > max_session) return false;
+bool ImageViewerWindow::Session::decode(const std::string &data, bool full) {
+    if (data.size() < sizeof(uint32_t) || data.size() > (full ? max_draft : max_session)) return false;
+    const auto bound = full ? SessionEdit::full_limit : SessionEdit::limit;
     const bool history = !data.compare(0, 4, "SVW3");
     const bool edited = history || !data.compare(0, 4, "SVW2");
     size_t core = edited ? core_size(data, 0) : data.size();
@@ -210,7 +212,7 @@ bool ImageViewerWindow::Session::decode(const std::string &data) {
         size_t length = Preset::record_size;
         if (history && core < data.size()) {
             const auto states = uint8_t(data[core]);
-            if (!states || states > SessionEdit::limit) { damaged_edits = true; break; }
+            if (!states || states > bound) { damaged_edits = true; break; }
             length = SessionEdit::record_size(states);
         }
         if (length > data.size() - core) { damaged_edits = true; break; }
@@ -219,7 +221,7 @@ bool ImageViewerWindow::Session::decode(const std::string &data) {
         SessionEdit edit;
         uint32_t slot{};
         bool valid;
-        if (history) valid = edit.record(record, true, crc, slot);
+        if (history) valid = edit.record(record, true, crc, slot, bound);
         else {
             Preset legacy;
             valid = legacy.record(record, true, crc, slot);
@@ -992,7 +994,7 @@ std::shared_ptr<const ImageViewerWindow::SessionEdit> ImageViewerWindow::collect
 void ImageViewerWindow::collection_saved() {
     collection_dirty_ = unsaved_ = false;
     current_->saved_frame = painted_.frame();
-    if (!pending_sync_) checkpoint(true);
+    if (current_->collection || !pending_sync_) checkpoint(true);
     update_title();
 }
 
@@ -1234,7 +1236,54 @@ void ImageViewerWindow::review_collection(const std::shared_ptr<Session> &sessio
         });
 } catch (const std::bad_alloc &) { fail("collection", "Not enough memory to review"); }
 
+void ImageViewerWindow::review_draft(const std::shared_ptr<Session> &session, size_t first) try {
+    if (!session_current(session->ticket) || session->edit_generation != edit_generation_ || refresh_blocked()) return;
+    if (!first) {
+        session->skipped = session->missing;
+        for (const auto &change : session->changes) session->skipped.insert(change.index);
+        const auto available = std::count_if(session->draft.pending.begin(), session->draft.pending.end(),
+            [&](size_t i) { return !session->skipped.count(i); });
+        auto summary = std::to_string(available) + " edited · " + std::to_string(session->changes.size()) +
+                       " changed · " + std::to_string(session->missing.size()) + " missing";
+        if (!session->skipped.empty()) summary += "\nKept for later: " + session->files[*session->skipped.begin()].path;
+        if (!available) return (void)fail("No matching edited sources", summary);
+        confirm_->present("Recover verified images?", summary, "Recover all", [this, session] {
+            if (session_current(session->ticket) && session->edit_generation == edit_generation_ && !refresh_blocked())
+                open_reviewed(session);
+        }, "Choose edits", [this, session] { review_draft(session, 1); });
+        return;
+    }
+    for (auto it = session->draft.pending.lower_bound(first - 1); it != session->draft.pending.end(); ++it) {
+        const auto i = *it;
+        if (session->skipped.count(i)) continue;
+        confirm_->present("Recover edits · image " + std::to_string(i + 1),
+            session->files[i].path + "\nSkip keeps this image for later.", "Recover",
+            [this, session, i] { review_draft(session, i + 2); }, "Skip", [this, session, i] {
+                session->skipped.insert(i);
+                review_draft(session, i + 2);
+            });
+        return;
+    }
+    open_reviewed(session);
+} catch (const std::bad_alloc &) { fail("recovery", "Not enough memory to review edits"); }
+
 void ImageViewerWindow::open_reviewed(const std::shared_ptr<Session> &session) {
+    if (session->draft.record) {
+        auto deferred = std::make_shared<std::map<size_t, Entry>>();
+        std::set<size_t> pending;
+        size_t live = 0;
+        for (size_t i = 0; i < session->files.size(); ++i) {
+            if (session->skipped.count(i)) {
+                if (session->draft.pending.count(i)) deferred->emplace(live + deferred->size(), session->files[i]);
+            } else {
+                if (session->draft.pending.count(i)) pending.insert(live);
+                ++live;
+            }
+        }
+        if (pending.empty()) { notice_ = "Collection kept for later · Resume to review"; update(); return; }
+        session->draft.pending.swap(pending);
+        if (!deferred->empty()) session->draft.deferred = deferred;
+    }
     auto files = std::make_shared<Files>();
     files->reserve(session->files.size() - session->skipped.size());
     size_t position = session->active;
@@ -1404,11 +1453,11 @@ ImageViewerWindow::Recovery::~Recovery() {
 }
 
 // The lease lives on a stable sibling, never on the inode replaced by rename.
-bool ImageViewerWindow::Recovery::acquire(unsigned slot, bool create) {
+bool ImageViewerWindow::Recovery::acquire(unsigned slot, bool create, bool collection) {
     root = ProfileIO::profile_directory();
     if (root.empty()) return false;
     root += "/" + profile_name() + "-recovery";
-    leaf = "image-" + std::to_string(slot);
+    leaf = (collection ? "collection-" : "image-") + std::to_string(slot);
     if (root.size() + leaf.size() + 8 >= 256 || (create && !ProfileIO::make_directory(root))) return false;
     directory = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     struct stat st{};
@@ -1535,35 +1584,131 @@ int ImageViewerWindow::Recovery::remove() {
     return settle();
 }
 
-int ImageViewerWindow::Checkpoint::run() {
-    if (work) return work();
-    if (!document) return record->remove();
-    if (record->lock < 0) {
-        for (unsigned slot = 0; slot < slots; ++slot) {
-            Recovery candidate;
-            if (!candidate.acquire(slot, true)) continue;
-            std::swap(candidate.directory, record->directory);
-            std::swap(candidate.lock, record->lock);
-            record->root.swap(candidate.root);
-            record->leaf.swap(candidate.leaf);
-            record->parent = candidate.parent;
-            record->guard = candidate.guard;
-            record->lease = candidate.lease;
-            break;
-        }
-        if (record->lock < 0) return ENOSPC;
+// SVD1 wraps a session with a generation and a bitmap of outstanding edits.
+// Histories inherited from a saved list are part of the view, not dirty rows.
+namespace {
+constexpr size_t bitmap_offset = 4 + sizeof(uint64_t);
+constexpr size_t draft_header = bitmap_offset + max_files / 8;
+}
+
+void ImageViewerWindow::checkpoint_collection(bool retire) try {
+    if (!current_ || !current_->collection) return;
+    if (!draft_.record && (retire || draft_.pending.empty())) {
+        if (retire) draft_ = {};
+        return;
     }
-    auto &r = *record;
-    if (int error = r.settle()) return error;
-    if (!generation || generation == UINT64_MAX) return EOVERFLOW;
-    if (r.newest != Recovery::none && generation <= r.files[r.newest].generation) return 0;
-    source.lease = r.lease;
+    auto task = std::make_unique<Checkpoint>();
+    if (!draft_.record) draft_.record = std::make_shared<Recovery>();
+    task->record = draft_.record;
+    task->collection = true;
+    if (!retire && !draft_.pending.empty()) {
+        task->selection = current_->collection;
+        task->source.draft = draft_;
+        task->source.active = current_->position;
+        task->source.view = painted_;
+    } else if (draft_.deferred) {
+        // Saving or discarding this canvas cannot consume skipped edits.
+        auto remaining = std::make_shared<Files>();
+        for (const auto &row : *draft_.deferred) {
+            task->source.draft.pending.insert(remaining->size());
+            remaining->push_back(row.second);
+        }
+        task->selection = remaining;
+        task->source.draft.record = draft_.record;
+    }
+    enqueue(std::move(task));
+    if (retire) draft_ = {};
+    else if (draft_.pending.empty()) {
+        draft_.record.reset();
+        draft_.deferred.reset();
+    }
+} catch (const std::bad_alloc &) { fail("collection recovery", "Not enough memory for snapshot"); }
+
+int ImageViewerWindow::Checkpoint::encode_collection(std::string &bytes) {
+    const auto &draft = source.draft;
+    const size_t count = selection->size() + (draft.deferred ? draft.deferred->size() : 0);
+    if (!count || count > max_files) return EFBIG;
+    Session merged;
+    merged.view = source.view;
+    merged.lease = source.lease;
+    merged.draft.record = record;
+    merged.files.reserve(count);
+    bytes.assign("SVD1", 4);
+    bytes.append(reinterpret_cast<const char *>(&generation), sizeof generation);
+    bytes.resize(draft_header);
+    size_t live = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const bool deferred = draft.deferred && draft.deferred->count(i);
+        const bool pending = deferred || draft.pending.count(live);
+        if (deferred) merged.files.push_back(draft.deferred->at(i));
+        else {
+            if (live >= selection->size()) return EINVAL;
+            if (live == source.active) merged.active = i;
+            merged.files.push_back((*selection)[live]);
+            if (!pending && draft.exported.count(live)) merged.files.back().edit.reset();
+            ++live;
+        }
+        if (pending) {
+            if (!merged.files.back().edit) return EINVAL;
+            bytes[bitmap_offset + i / 8] |= 1u << (i % 8);
+        }
+    }
+    std::string payload;
+    if (!merged.encode(payload)) return EINVAL;
+    bytes += payload;
+    const auto crc = checksum(bytes, bytes.size());
+    bytes.append(reinterpret_cast<const char *>(&crc), sizeof crc);
+    return 0;
+}
+
+int ImageViewerWindow::Recovery::scan_collection(Session &session) {
+    if (!lease || !attached()) return EAGAIN;
+    bool ambiguous = false;
+    for (int i = 0; i < none; ++i) {
+        auto &artifact = files[i];
+        if (!artifact.version.filesystem) continue;
+        Handle file{openat(directory, name(i).c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
+        struct stat st{};
+        file_version_t version{};
+        if (!private_file(file.fd) || fstat(file.fd, &st) || st.st_size <= off_t(draft_header + 4) ||
+            st.st_size > off_t(draft_header + max_draft + 4)) continue;
+        std::string bytes(st.st_size, 0);
+        if (transfer(file.fd, bytes.data(), bytes.size()) || fversion(file.fd, &version) ||
+            !exact(version, artifact.version) || bytes.compare(0, 4, "SVD1")) continue;
+        uint32_t crc;
+        uint64_t generation;
+        memcpy(&crc, bytes.data() + bytes.size() - 4, 4);
+        memcpy(&generation, bytes.data() + 4, sizeof generation);
+        if (!generation || generation == UINT64_MAX || crc != checksum(bytes, bytes.size() - 4)) continue;
+        Session candidate;
+        if (!candidate.decode(bytes.substr(draft_header, bytes.size() - draft_header - 4), true) ||
+            candidate.lease != lease || candidate.damaged_edits) continue;
+        bool valid = true;
+        for (size_t j = 0; j < max_files; ++j) {
+            if (!(bytes[bitmap_offset + j / 8] & (1u << (j % 8)))) continue;
+            if (j >= candidate.files.size() || !candidate.files[j].edit) { valid = false; break; }
+            candidate.draft.pending.insert(j);
+        }
+        if (!valid || candidate.draft.pending.empty()) continue;
+        artifact.generation = generation;
+        if (newest != none && generation == files[newest].generation) ambiguous = true;
+        if (newest == none || generation > files[newest].generation) {
+            newest = i;
+            ambiguous = false;
+            session = std::move(candidate);
+        }
+    }
+    if (newest == none || ambiguous) return EINVAL;
+    dirty = sync_file = true;
+    return settle();
+}
+
+int ImageViewerWindow::Checkpoint::encode_image(std::string &metadata, size_t &bytes) {
     const auto &image = document->original;
     if (!image.oriented_size().valid()) return EFBIG;
-    std::string metadata;
     if (!source.encode(metadata) || metadata.size() > 8192) return EINVAL;
     Header h{};
-    h.magic = r.lease ? leased_magic : recovery_magic; h.uid = getuid(); h.length = metadata.size();
+    h.magic = record->lease ? leased_magic : recovery_magic; h.uid = getuid(); h.length = metadata.size();
     h.width = image.width; h.height = image.height;
     h.low = generation; h.high = generation >> 32;
     auto frame = [&](const Frame &f, DiskEdit &edit) {
@@ -1581,11 +1726,41 @@ int ImageViewerWindow::Checkpoint::run() {
     h.cursor = view.history.cursor; h.last = view.history.last;
     for (unsigned i = 0; i <= h.last; ++i)
         if (!frame(view.history.states[i], h.frames[i])) return EINVAL;
-    const size_t bytes = h.width * h.height * 4;
+    bytes = h.width * h.height * 4;
     h.pixels_crc = crc32(0, image.rgba.get(), bytes);
     metadata.insert(0, reinterpret_cast<const char *>(&h), sizeof h);
     const auto crc = checksum(metadata, metadata.size());
     metadata.append(reinterpret_cast<const char *>(&crc), sizeof crc);
+    return 0;
+}
+
+int ImageViewerWindow::Checkpoint::run() {
+    if (work) return work();
+    if (!document && !selection) return record->remove();
+    if (record->lock < 0) {
+        for (unsigned slot = 0; slot < slots; ++slot) {
+            Recovery candidate;
+            if (!candidate.acquire(slot, true, collection)) continue;
+            std::swap(candidate.directory, record->directory);
+            std::swap(candidate.lock, record->lock);
+            record->root.swap(candidate.root);
+            record->leaf.swap(candidate.leaf);
+            record->parent = candidate.parent;
+            record->guard = candidate.guard;
+            record->lease = candidate.lease;
+            break;
+        }
+        if (record->lock < 0) return ENOSPC;
+    }
+    auto &r = *record;
+    if (int error = r.settle()) return error;
+    if (collection && !generation) generation = r.newest == Recovery::none ? 1 : r.files[r.newest].generation + 1;
+    if (!generation || generation == UINT64_MAX) return EOVERFLOW;
+    if (r.newest != Recovery::none && generation <= r.files[r.newest].generation) return 0;
+    source.lease = r.lease;
+    std::string metadata;
+    size_t pixel_length = 0;
+    if (int error = collection ? encode_collection(metadata) : encode_image(metadata, pixel_length)) return error;
 
     // The previous winner has passed both barriers. Only older verified
     // generations can now be reclaimed. Never overwrite an occupied name.
@@ -1606,13 +1781,21 @@ int ImageViewerWindow::Checkpoint::run() {
     int fd = openat(r.directory, r.name(stage).c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) return errno;
     int error = transfer(fd, metadata.c_str(), metadata.size());
-    if (!error) error = transfer(fd, static_cast<const unsigned char *>(image.rgba.get()), bytes);
+    if (!error && pixel_length) error = transfer(fd, static_cast<const unsigned char *>(document->original.rgba.get()), pixel_length);
     const bool complete = !error;
     if (complete && fsync(fd)) error = errno;
     auto &staged = r.files[stage];
     bool known = private_file(fd) && !fversion(fd, &staged.version) && staged.version.filesystem;
     if (::close(fd) && !error) error = errno;
-    if (!known || !complete) return error ? error : EIO;
+    if (!known || !complete) {
+        // A short write can itself fill the volume. Release only our own
+        // pinned stage; the previous winner is still the recovery baseline.
+        if (known && collection) {
+            staged.generation = generation;
+            if (!r.commit(stage)) r.settle();
+        }
+        return error ? error : EIO;
+    }
     staged.generation = generation;
     r.newest = stage;
     r.dirty = true;
@@ -1770,9 +1953,10 @@ bool ImageViewerWindow::Recovery::read(Document &doc, bool pixels) {
 }
 
 int ImageViewerWindow::RecoverySearch::run() {
-    for (; slot < slots; ++slot) {
+    for (; slot < 2 * slots; ++slot) {
         auto candidate = std::make_shared<Recovery>();
-        if (candidate->acquire(slot, false)) {
+        if (candidate->acquire(slot % slots, false, slot < slots)) {
+            if (slot < slots) collection = std::make_shared<Session>();
             record = std::move(candidate); // Hold the lease through the GUI handoff.
             break;
         }
@@ -1822,7 +2006,10 @@ void ImageViewerWindow::review_recovery(bool startup, unsigned first, RecoveryWi
 void ImageViewerWindow::inspect_recovery(const std::shared_ptr<RecoverySearch> &search, bool startup) {
     if (!worker_available()) { fail("recovery", "Image worker unavailable"); return; }
     auto label = std::make_shared<std::string>();
-    dispatch([search, label] { return search->record->scan(*label); },
+    dispatch([search, label] {
+        if (search->collection) return search->record->scan_collection(*search->collection);
+        return search->record->scan(*label);
+    },
         [this, search, label, startup, ticket = worker_ticket(), revision = worker_revision()](int error) {
             profile_busy_ = false;
             update();
@@ -1835,7 +2022,26 @@ void ImageViewerWindow::inspect_recovery(const std::shared_ptr<RecoverySearch> &
                                   "Continue", next);
                 return;
             }
-            confirm_->present("Unsaved image · " + std::to_string(search->slot + 1),
+            if (auto session = search->collection) {
+                session->draft.record = search->record;
+                const auto &path = session->files[session->active].path;
+                auto summary = std::to_string(session->draft.pending.size()) + " edited of " +
+                               std::to_string(session->files.size()) + " images\n" + path;
+                confirm_->present("Unsaved collection", summary, "Review", [this, session] {
+                    start_open(session->files[session->active].path, {}, 0, OpenMode::Inspect,
+                               0, 0, {}, nullptr, false, session);
+                }, "More…", [this, session, next, summary] {
+                    confirm_->present("Keep for later or discard all edits?", summary, "Skip", next, "Discard",
+                        [this, session, next] {
+                            dispatch([session] { return session->draft.record->remove(); }, [this, next](int result) {
+                                if (result) fail("recovery", "Cannot remove snapshot; retry Resume");
+                                else next();
+                            });
+                        });
+                });
+                return;
+            }
+            confirm_->present("Unsaved image · " + std::to_string(search->slot % slots + 1),
                 *label + "\nSkip keeps the snapshot for later.", "Recover", [this, record = search->record] {
                     start_open("Recovered image", {}, 0, OpenMode::Recover, 0, 0, {}, nullptr, false, {}, record);
                 }, "Skip", next);
