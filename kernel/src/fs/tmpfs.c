@@ -50,10 +50,15 @@ static void tmpfs_modified(tmpfs_node_t *node) {
     node->times.mtime = node->times.ctime;
 }
 
-static void tmpfs_get_times(vfs_node_t *node, vfs_times_t *times) {
+static void tmpfs_get_metadata(vfs_node_t *node, vfs_metadata_t *out) {
     tmpfs_node_t *file = (tmpfs_node_t *)node;
     spinlock_acquire(&file->lock);
-    *times = file->times;
+    out->times = file->times;
+    out->size = node->length;
+    /* A shorter logical length can still retain the backing buffer. */
+    size_t bytes = node->flags == VFS_TYPE_DIRECTORY ?
+                   file->child_capacity * sizeof(*file->children) : file->capacity;
+    out->blocks = bytes / 512 + (bytes % 512 != 0);
     spinlock_release(&file->lock);
 }
 
@@ -421,6 +426,7 @@ static int tmpfs_symlink_version(vfs_node_t *parent, const char *name, const cha
         return -1;
     }
     memcpy(child->data, target, tlen);
+    child->capacity = tlen;
     child->node.length = tlen - 1;
     child->node.device_data = child->data;
 
@@ -698,7 +704,7 @@ static int tmpfs_dir_link(vfs_node_t *parent, vfs_node_t *source, const char *ne
 }
 
 static vfs_ops_t g_tmpfs_file_ops = {.read = tmpfs_file_read,
-                                     .get_times = tmpfs_get_times, .set_times = tmpfs_set_times,
+                                     .get_metadata = tmpfs_get_metadata, .set_times = tmpfs_set_times,
                                      .version = tmpfs_version,
                                      .write = tmpfs_file_write,
                                      .open = NULL,
@@ -709,7 +715,7 @@ static vfs_ops_t g_tmpfs_file_ops = {.read = tmpfs_file_read,
                                      .truncate = tmpfs_truncate};
 
 static vfs_ops_t g_tmpfs_dir_ops = {.version = tmpfs_version, .stage = tmpfs_stage,
-                                    .get_times = tmpfs_get_times, .set_times = tmpfs_set_times,
+                                    .get_metadata = tmpfs_get_metadata, .set_times = tmpfs_set_times,
                                     .readdir = tmpfs_dir_readdir,
                                     .retain = tmpfs_retain,
                                     .close = tmpfs_release,
@@ -728,7 +734,7 @@ static vfs_ops_t g_tmpfs_dir_ops = {.version = tmpfs_version, .stage = tmpfs_sta
                                     .mknod = tmpfs_dir_mknod};
 
 static vfs_ops_t g_tmpfs_symlink_ops = {.version = tmpfs_version,
-                                        .get_times = tmpfs_get_times,
+                                        .get_metadata = tmpfs_get_metadata,
                                         .set_times = tmpfs_set_times,
                                         .retain = tmpfs_retain,
                                         .close = tmpfs_release,

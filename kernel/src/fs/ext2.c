@@ -1334,10 +1334,13 @@ static int ext2_dir_rename(vfs_node_t *old_parent, const char *old_name,
     return ext2_dir_publish(old_parent, old_name, new_parent, new_name, flags, NULL);
 }
 
-static void ext2_get_times(vfs_node_t *node, vfs_times_t *times) {
+static void ext2_get_metadata(vfs_node_t *node, vfs_metadata_t *out) {
     ext2_node_info_t *info = node->device_data;
     EXT2_GUARD(info->fs);
-    *times = (vfs_times_t){{info->inode.i_atime, 0}, {info->inode.i_mtime, 0}, {info->inode.i_ctime, 0}};
+    out->size = info->inode.i_size;
+    out->blksize = info->fs->block_size;
+    out->blocks = info->inode.i_blocks;
+    out->times = (vfs_times_t){{info->inode.i_atime, 0}, {info->inode.i_mtime, 0}, {info->inode.i_ctime, 0}};
 }
 
 static int ext2_set_times(vfs_node_t *node, const struct timespec_kernel *atime,
@@ -1501,14 +1504,14 @@ static int ext2_remount_readonly(vfs_node_t *root) {
 }
 
 static vfs_ops_t g_ext2_file_ops = {
-    .get_times = ext2_get_times, .set_times = ext2_set_times,
+    .get_metadata = ext2_get_metadata, .set_times = ext2_set_times,
     .version = ext2_version,
     .read = ext2_read, .write = ext2_write, .append = ext2_append, .truncate = ext2_truncate,
     .chmod = ext2_chmod, .chown = ext2_chown, .close = ext2_close, .retain = ext2_retain,
     .fsync = ext2_fsync, .statfs = ext2_statfs,
 };
 static vfs_ops_t g_ext2_dir_ops = {
-    .get_times = ext2_get_times, .set_times = ext2_set_times,
+    .get_metadata = ext2_get_metadata, .set_times = ext2_set_times,
     .version = ext2_version, .stage = ext2_stage, .readdir_checked = ext2_readdir_checked,
     .readdir = ext2_readdir, .finddir = ext2_finddir, .finddir_checked = ext2_finddir_checked, .create = ext2_dir_create,
     .mkdir = ext2_dir_mkdir, .unlink = ext2_dir_unlink, .rmdir = ext2_dir_rmdir,
@@ -1519,7 +1522,7 @@ static vfs_ops_t g_ext2_dir_ops = {
     .remount_readonly = ext2_remount_readonly,
 };
 static vfs_ops_t g_ext2_symlink_ops = {
-    .get_times = ext2_get_times, .set_times = ext2_set_times,
+    .get_metadata = ext2_get_metadata, .set_times = ext2_set_times,
     .version = ext2_version,
     .readlink = ext2_readlink, .close = ext2_close, .retain = ext2_retain, .fsync = ext2_fsync,
 };

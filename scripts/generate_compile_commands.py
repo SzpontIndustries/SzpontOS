@@ -226,9 +226,9 @@ def main():
         # Skip build output, hidden dirs, third-party ports (own build
         # systems; clangd would drown in their generated headers) and the
         # limine host tool (built natively with $CC=cc, not freestanding).
-        if ("/build" in root or "/." in root or "/third_party" in root
-                or "/limine-bin" in root):
-            continue
+        # Prune below the project root; its ancestors may themselves be hidden.
+        dirs[:] = [d for d in dirs if not d.startswith(".")
+                   and d not in ("build", "third_party", "limine-bin")]
 
         for f in files:
             ext = os.path.splitext(f)[1]

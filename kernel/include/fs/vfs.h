@@ -93,6 +93,11 @@ typedef struct vfs_dirent {
 #define S_ISSOCK(m) (((m) & S_IFMT) == S_IFSOCK)
 #endif
 
+typedef struct vfs_metadata {
+    vfs_times_t times;
+    uint64_t size, blksize, blocks; /* Logical bytes, preferred I/O bytes, allocated 512-byte sectors. */
+} vfs_metadata_t;
+
 typedef struct vfs_ops {
     ssize_t (*read)(struct vfs_node *node, off_t offset, size_t size, void *buffer);
     ssize_t (*write)(struct vfs_node *node, off_t offset, size_t size, const void *buffer);
@@ -140,7 +145,7 @@ typedef struct vfs_ops {
     ssize_t (*file_read)(struct file_descriptor *, void *, size_t);
     int (*file_ioctl)(struct file_descriptor *, uint64_t, void *);
     void (*file_release)(struct file_descriptor *);
-    void (*get_times)(struct vfs_node *, vfs_times_t *);
+    void (*get_metadata)(struct vfs_node *, vfs_metadata_t *);
     int (*set_times)(struct vfs_node *, const struct timespec_kernel *, const struct timespec_kernel *);
     /* Called after removing an fd, while its description is still pinned. */
     void (*file_detach)(struct file_descriptor *);
@@ -205,6 +210,7 @@ int vfs_track_mapping(struct process *proc, vfs_node_t *node, uintptr_t start, s
 int vfs_unmap_range(struct process *proc, uintptr_t start, size_t span);
 bool vfs_clone_mappings(struct process *parent, struct process *child);
 void vfs_release_mappings(struct process *proc);
+void vfs_get_metadata(vfs_node_t *node, vfs_metadata_t *out);
 int vfs_statfs(vfs_node_t *node, struct statfs *stats);
 bool vfs_readonly(vfs_node_t *node);
 typedef struct vfs_entry {

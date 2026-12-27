@@ -759,7 +759,12 @@ static int64_t stat_node(vfs_node_t *node, struct stat *buf) {
     kbuf.st_dev = vfs_device_id(node);
     kbuf.st_ino = node->inode;
     kbuf.st_nlink = node->nlink;
-    if (node->ops && node->ops->get_times) node->ops->get_times(node, &kbuf.times);
+    vfs_metadata_t metadata;
+    vfs_get_metadata(node, &metadata);
+    kbuf.times = metadata.times;
+    kbuf.st_size = metadata.size;
+    kbuf.st_blocks = metadata.blocks;
+    kbuf.st_blksize = metadata.blksize;
 
     uint32_t type_flag = S_IFREG;
     if (node->flags == VFS_TYPE_DIRECTORY)
@@ -776,7 +781,6 @@ static int64_t stat_node(vfs_node_t *node, struct stat *buf) {
         type_flag = S_IFSOCK;
 
     kbuf.st_mode = type_flag | (node->permissions & 07777);
-    kbuf.st_size = node->length;
     kbuf.st_uid = node->uid;
     kbuf.st_gid = node->gid;
     kbuf.st_rdev = node->rdev;

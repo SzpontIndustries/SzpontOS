@@ -519,6 +519,21 @@ bool vfs_readonly(vfs_node_t *node) {
     return node && node->mount && (node->mount->info.flags & VFS_MOUNT_RO);
 }
 
+void vfs_get_metadata(vfs_node_t *node, vfs_metadata_t *out) {
+    *out = (vfs_metadata_t){.blksize = PAGE_SIZE};
+    if (node->ops && node->ops->get_metadata) {
+        node->ops->get_metadata(node, out);
+        return;
+    }
+    out->size = node->length;
+    /* Ramfs stores dense payloads. Generated files and device capacities
+     * have no corresponding file data allocation. */
+    const vfs_mount_t *mount = node->mount;
+    if (mount && !strcmp(mount->info.type, "ramfs") &&
+        (node->flags == VFS_TYPE_FILE || node->flags == VFS_TYPE_SYMLINK))
+        out->blocks = out->size / 512 + (out->size % 512 != 0);
+}
+
 int vfs_statfs(vfs_node_t *node, struct statfs *stats) {
     if (!node || !node->mount) return -19;
     vfs_mount_t *mount = node->mount;
