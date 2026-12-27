@@ -909,9 +909,9 @@ void LauncherWindow::toggle_files() {
     if (!action_app_.empty()) return;
     recent_ = false;
     files_ = !files_;
-    layout_controls();
     set_title(files_ ? shell_text("Files", "Pliki") : shell_text("Applications", "Aplikacje"));
     filter();
+    layout_controls(); // Measure the new action label after switching modes.
     search_->set_focus();
 }
 
@@ -995,25 +995,29 @@ void LauncherWindow::finish_search() {
     search_failed_ = documents_->failed;
     std::vector<ListEntry> entries;
     if (!search_failed_) {
-        for (const auto &match : documents_->results)
-            entries.push_back({match.name, match.directory, ":file"});
+        for (const auto &match : documents_->results) {
+            bool folder = match.kind == DocumentSearch::Match::Kind::Directory;
+            entries.push_back({folder ? match.name + '/' : match.name, match.directory, folder ? ":folder" : ":file"});
+        }
     }
     list_->set_entries(std::move(entries));
     update_button();
     update();
 }
 
-void LauncherWindow::open_document(int index, bool folder) {
+void LauncherWindow::open_document(int index, bool open_parent) {
     if (!is_visible() || !documents_ || !documents_->done || search_failed_ ||
         index < 0 || size_t(index) >= documents_->results.size()) return;
     auto job = documents_;
     const auto &match = job->results[index];
     dismiss();
-    if (!match.current()) {
+    if (!match.current(open_parent)) {
         if (on_stale_document) on_stale_document();
         return;
     }
-    if (on_document) on_document({match.path(), match.version, match.parent}, folder);
+    if (match.kind == DocumentSearch::Match::Kind::Directory) {
+        if (on_directory) on_directory(open_parent ? match.directory : match.path());
+    } else if (on_document) on_document({match.path(), match.version, match.parent}, open_parent);
 }
 
 void LauncherWindow::rebuild_index() {
@@ -1132,7 +1136,7 @@ void LauncherWindow::update_button() {
     scope_button_->set_visible(files_);
     mode_->set_enabled(!showing);
     mode_->set_text(files_ ? shell_text("Applications (F6)", "Aplikacje (F6)") : shell_text("Files (F6)", "Pliki (F6)"));
-    search_->set_placeholder(files_ ? shell_text("Search files", "Szukaj plików") : shell_text("Search applications", "Szukaj aplikacji"));
+    search_->set_placeholder(files_ ? shell_text("Search files and folders", "Szukaj plików i katalogów") : shell_text("Search applications", "Szukaj aplikacji"));
     if (recent_) {
         remove_->set_text(shell_text("Remove (Del)", "Usuń (Del)"));
         remove_->set_enabled(index >= 0);
@@ -1147,7 +1151,7 @@ void LauncherWindow::update_button() {
         label += " (F8)";
         if (scope_unsaved_) label += shell_text(" — not saved", " — nie zapisano");
         scope_button_->set_text(label);
-        actions_->set_text(shell_text("Folder (F10)", "Folder (F10)"));
+        actions_->set_text(shell_text("Parent folder (F10)", "Katalog nadrzędny (F10)"));
         actions_->set_enabled(index >= 0);
         return;
     }
@@ -1293,9 +1297,9 @@ void LauncherWindow::on_paint(Painter &painter) {
         if (recent_) message = shell_text("No recent applications", "Brak ostatnio używanych aplikacji");
         if (files_) {
             if (search_failed_) message = shell_text("Search failed", "Wyszukiwanie nie powiodło się");
-            else if (ready) message = shell_text("No matching files", "Nie znaleziono plików");
+            else if (ready) message = shell_text("No matching files or folders", "Nie znaleziono plików ani katalogów");
             else if (debounce_ || documents_) message = shell_text("Searching…", "Wyszukiwanie…");
-            else message = shell_text("Type part of a file name", "Wpisz fragment nazwy pliku");
+            else message = shell_text("Type part of a file or folder name", "Wpisz fragment nazwy pliku lub katalogu");
         }
         painter.draw_text(list_->bounds(), message, theme.default_font(),
                           theme.text_secondary(), TextAlignment::Center);

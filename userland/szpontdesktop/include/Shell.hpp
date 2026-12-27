@@ -155,6 +155,7 @@ public:
     explicit LauncherWindow(AppCatalog apps);
     ~LauncherWindow() override;
     std::function<void(const DocumentLaunch::File &, bool)> on_document;
+    std::function<void(const std::string &)> on_directory;
     std::function<void()> on_stale_document;
     std::function<void()> on_recent;
     std::function<void(std::string)> on_remove_recent, on_launch_recent;
@@ -189,7 +190,7 @@ private:
     void cancel_search();
     void find_documents(std::u32string query);
     void finish_search();
-    void open_document(int index, bool folder);
+    void open_document(int index, bool open_parent);
     bool files_{}, search_failed_{};
     SzpontUI::TimerId debounce_{};
     std::shared_ptr<DocumentSearch> documents_;

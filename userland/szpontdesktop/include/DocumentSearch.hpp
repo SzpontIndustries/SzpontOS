@@ -33,20 +33,27 @@ enum class DocumentScope { Both, Standard, Bookmarks };
 class DocumentSearch {
 public:
     struct Match {
+        enum class Kind { Directory, File };
+        Kind kind;
         std::string directory, name;
         std::u32string key;
         size_t position;
         file_version_t version{}, parent{};
 
-        std::string path() const { return directory + '/' + name; }
+        std::string path() const { return directory == "/" ? directory + name : directory + '/' + name; }
 
-        bool current() const {
-            auto file = path();
+        bool current(bool open_parent = false) const {
+            auto target = path();
+            bool folder = kind == Kind::Directory;
             struct stat st{};
             file_version_t now{}, dir{};
-            return canonical(file) && !lstat(file.c_str(), &st) && S_ISREG(st.st_mode) &&
-                   !access(file.c_str(), R_OK) && !szpont_lversion(file.c_str(), &now) &&
-                   DocumentLaunch::same_object(now, version) && now.changes == version.changes &&
+            // A folder can gain or lose entries without becoming a different object.
+            return canonical(target) && !lstat(target.c_str(), &st) &&
+                   (folder ? S_ISDIR(st.st_mode) : S_ISREG(st.st_mode)) &&
+                   !access(target.c_str(), folder ? R_OK | X_OK : R_OK) &&
+                   (!open_parent || !access(directory.c_str(), R_OK | X_OK)) &&
+                   !szpont_lversion(target.c_str(), &now) && DocumentLaunch::same_object(now, version) &&
+                   (folder || now.changes == version.changes) &&
                    !szpont_lversion(directory.c_str(), &dir) && DocumentLaunch::same_object(dir, parent);
         }
     };
@@ -119,28 +126,26 @@ private:
         }
     }
 
-    void consider(const std::string &dir, const std::string &name, const struct stat &st,
-                  const file_version_t &parent) {
+    void consider(const std::string &dir, const std::string &name, Match::Kind kind,
+                  const file_version_t &parent, ino_t inode, file_version_t version = {}) {
         auto key = search_key(name);
         auto pos = key.find(query_);
         if (pos == key.npos) return;
-        Match match{dir, name, std::move(key), pos};
+        Match match{kind, dir, name, std::move(key), pos, version, parent};
         auto at = std::lower_bound(results.begin(), results.end(), match,
             [](const Match &a, const Match &b) {
                 // Exact names come first, then prefixes and earlier infixes.
                 if (a.position != b.position) return a.position < b.position;
                 if (a.key.size() != b.key.size()) return a.key.size() < b.key.size();
-                return std::tie(a.key, a.directory, a.name) < std::tie(b.key, b.directory, b.name);
+                return std::tie(a.key, a.kind, a.directory, a.name) < std::tie(b.key, b.kind, b.directory, b.name);
             });
         constexpr size_t limit = 50;
         if (at != results.end() && at->directory == dir && at->name == name) return;
         if (results.size() == limit && at == results.end()) return;
-        auto path = match.path();
         // Bind the candidate to the directory actually enumerated, even when
         // the same inode is hard-linked into a replacement directory.
-        match.parent = parent;
-        if (szpont_lversion(path.c_str(), &match.version) || match.version.inode != st.st_ino ||
-            !match.current()) return;
+        if (!version.filesystem && szpont_lversion(match.path().c_str(), &match.version)) return;
+        if (match.version.inode != inode || !match.current()) return;
         results.insert(at, std::move(match));
         if (results.size() > limit) results.pop_back();
     }
@@ -184,7 +189,7 @@ private:
         auto env = getenv("XDG_CONFIG_HOME");
         read_dirs(dirs, (env && *env == '/' ? std::string(env) : home + "/.config") + "/user-dirs.dirs", true);
 
-        // HOME itself contributes loose files only. A disabled XDG directory
+        // HOME contributes immediate entries only. A disabled XDG directory
         // ($HOME/) must not turn into a recursive scan of the entire account.
         add_root(roots, home);
         for (auto &[type, root] : dirs) {
@@ -222,13 +227,23 @@ private:
         while (!cancelled && !pending.empty()) {
             auto dir = std::move(pending.back());
             pending.pop_back();
-            if (!canonical(dir)) continue; // Also reject symlinks in intermediate components.
+            if (dir.size() >= 256) { partial = true; continue; }
+            if (!canonical(dir) || access(dir.c_str(), R_OK | X_OK)) continue;
             int handle = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
             if (handle < 0) continue;
             std::unique_ptr<DIR, decltype(&closedir)> stream(fdopendir(handle), closedir);
             if (!stream) { close(handle); partial = true; continue; }
             file_version_t parent{};
             if (fversion(handle, &parent)) { partial = true; continue; }
+            // Explicit roots (including bookmarks outside HOME) may never be
+            // seen by readdir. Rank their own names using the opened identity.
+            if (dir != home && roots.count(dir)) {
+                auto slash = dir.rfind('/');
+                auto container = dir.substr(0, slash ? slash : 1);
+                file_version_t outer{};
+                if (!szpont_lversion(container.c_str(), &outer))
+                    consider(container, dir.substr(slash + 1), Match::Kind::Directory, outer, parent.inode, parent);
+            }
             while (!cancelled) {
                 auto *entry = readdir(stream.get());
                 if (!entry) break;
@@ -240,8 +255,10 @@ private:
                 // The kernel's version lookup takes a 256-byte pathname.
                 if (path.size() >= 256) { partial = true; continue; }
                 if (lstat(path.c_str(), &st)) continue;
-                if (S_ISREG(st.st_mode)) consider(dir, name, st, parent);
-                else if (S_ISDIR(st.st_mode) && dir != home && !roots.count(path)) {
+                if (S_ISREG(st.st_mode)) consider(dir, name, Match::Kind::File, parent, st.st_ino);
+                else if (S_ISDIR(st.st_mode) && !roots.count(path)) {
+                    consider(dir, name, Match::Kind::Directory, parent, st.st_ino);
+                    if (dir == home) continue;
                     if (pending.size() < 2048) pending.push_back(std::move(path));
                     else partial = true;
                 }
