@@ -979,12 +979,24 @@ search_history(struct history_search *s, int repeat)
 		s->match = -1;
 }
 
+enum completion_kind { ARGUMENT, DIRECTORY, PROGRAM, PATH_PROGRAM };
+
+struct completion {
+	char *word;
+	char quote;
+	enum completion_kind kind;
+	char **names;
+	size_t count, capacity, selected, prefix;
+	int start, inserted;
+};
+
 /* Explicit breaks cancel delayed wrap after the entire graphic. */
 struct display {
 	int cols, rows, cursor_row, cursor_col;
 	int save_origin, resized;
 	const char *prompt;
 	struct history_search search;
+	struct completion menu;
 };
 
 struct layout {
@@ -1081,6 +1093,36 @@ move_cursor(int count, char direction)
 	}
 }
 
+/* Keep the selected name visible, reserving at least one row for input.
+ * Clip each entry at a cell boundary before the terminal's wrap column. */
+static void
+list_candidates(struct layout *l, const struct completion *c, int rows)
+{
+	size_t first = c->selected > (size_t)rows / 2 ? c->selected - rows / 2 : 0;
+	if (first + rows > c->count)
+		first = c->count - rows;
+	if (l->row >= l->bottom)
+		l->row = l->bottom - 1;
+	l->bottom += rows;
+	for (size_t i = first; i < first + rows; i++) {
+		new_row(l);
+		layout_text(l, i == c->selected ? "> " : "  ", l->width > 2 ? 2 : 1, 0);
+		const char *name = c->names[i];
+		int len = strlen(name), end = 0, room = l->width - l->col - 1;
+		while (end < len) {
+			int bytes, width = cell_width(name + end, len - end, &bytes);
+			unsigned char ch = name[end];
+			if (ch < 32 || ch == 127)
+				width = ch == '\t' ? 1 : 2;
+			room -= width < 0 ? 1 : width;
+			if (room < 0)
+				break;
+			end += bytes;
+		}
+		layout_text(l, name, end, 0);
+	}
+}
+
 static void
 redraw(struct display *d, const struct editbuf *b)
 {
@@ -1098,8 +1140,12 @@ redraw(struct display *d, const struct editbuf *b)
 	if (b->pos < b->len && l.col + cell_width(b->data + b->pos, b->len - b->pos, &bytes) > l.width)
 		new_row(&l);
 	int row = l.row, col = l.col;
-	l.top = row >= d->rows ? row - d->rows + 1 : 0;
-	l.bottom = l.top + d->rows;
+	int menu_rows = d->rows / 2;
+	if (menu_rows > 8) menu_rows = 8;
+	if ((size_t)menu_rows > d->menu.count) menu_rows = d->menu.count;
+	int input_rows = d->rows - menu_rows;
+	l.top = row >= input_rows ? row - input_rows + 1 : 0;
+	l.bottom = l.top + input_rows;
 	l.row = l.col = 0;
 	if (d->resized && d->save_origin)
 		term_literal("\0338");
@@ -1121,6 +1167,8 @@ redraw(struct display *d, const struct editbuf *b)
 		layout_text(&l, "': ", 3, 0);
 		layout_text(&l, preview, strlen(preview), 0);
 	}
+	if (menu_rows)
+		list_candidates(&l, &d->menu, menu_rows);
 	term_write(l.bytes, l.used);
 	term_literal("\r");
 	int last = l.row < l.bottom ? l.row : l.bottom - 1;
@@ -1152,16 +1200,6 @@ input_full(struct display *d)
 {
 	notice(d, "sh: input rejected (1 MiB limit or insufficient memory)");
 }
-
-enum completion_kind { ARGUMENT, DIRECTORY, PROGRAM, PATH_PROGRAM };
-
-struct completion {
-	char *word;
-	char quote;
-	enum completion_kind kind;
-	char **names;
-	size_t count, capacity;
-};
 
 /* Decode literal bytes up to the cursor only. Never feed unfinished input
  * to the parser or expander (both may process command substitutions). */
@@ -1348,10 +1386,8 @@ compare_names(const void *a, const void *b)
 }
 
 static void
-list_candidates(struct display *d, struct completion *c)
+sort_candidates(struct completion *c)
 {
-	struct layout l = { .width = d->cols, .bottom = INT_MAX };
-	int stride = 0;
 	qsort(c->names, c->count, sizeof(*c->names), compare_names);
 	size_t distinct = 0;
 	for (size_t i = 0; i < c->count; i++) {
@@ -1360,41 +1396,26 @@ list_candidates(struct display *d, struct completion *c)
 			continue;
 		}
 		c->names[distinct++] = c->names[i];
-		struct layout measure = { .width = INT_MAX };
-		layout_text(&measure, c->names[i], strlen(c->names[i]), 0);
-		if (measure.col + 2 > stride)
-			stride = measure.col + 2;
 	}
 	c->count = distinct;
-	/* Replace the whole input viewport, including rows below the cursor.
-	 * The regular redraw saves a fresh origin below the list. */
-	move_cursor(d->cursor_row, 'A');
-	term_literal("\r\033[J");
-	d->cursor_row = 0;
-	for (size_t i = 0; i < c->count; i++) {
-		int next = l.col + stride;
-		layout_text(&l, c->names[i], strlen(c->names[i]), 0);
-		if (i + 1 == c->count || next + stride > l.width) {
-			if (l.col)
-				new_row(&l);
-		} else {
-			while (l.col < next) {
-				emit(&l, " ", 1);
-				l.col++;
-			}
-		}
-	}
-	term_write(l.bytes, l.used);
 }
 
 static int
-insert_completion(struct editbuf *b, const char *name, size_t len, char q, int unique)
+insert_completion(struct editbuf *b, struct completion *c)
 {
-	char *text = malloc(4 * len + 3);
+	const char *name = c->names[c->selected] + c->prefix;
+	size_t len = strlen(name);
+	char q = c->quote;
+	/* A suffix may overlap only at an encoding boundary. Splitting a
+	 * doubled backslash could unquote a metacharacter in the old tail. */
+	size_t capacity = 4 * len + 3;
+	char *text = calloc(capacity, 2);
 	if (!text)
 		return 0;
+	char *boundary = text + capacity;
 	int n = 0;
 	for (size_t i = 0; i < len; i++) {
+		boundary[n] = 1;
 		char ch = name[i];
 		if (q == '\'' && ch == '\'') {
 			memcpy(text + n, "'\\''", 4);
@@ -1415,71 +1436,100 @@ insert_completion(struct editbuf *b, const char *name, size_t len, char q, int u
 		 * would otherwise move the cursor past an unrelated suffix. */
 		for (int pos = 0; pos < remaining && pos < n;) {
 			pos = next_cluster(tail, pos, remaining);
-			if (pos <= n && !memcmp(text + n - pos, tail, pos))
+			if (pos <= n && boundary[n - pos] && !memcmp(text + n - pos, tail, pos))
 				overlap = pos;
 		}
 	}
-	if (unique && b->pos == b->len) {
+	if ((!len || name[len - 1] != '/') && b->pos == b->len) {
 		if (q)
 			text[n++] = q;
 		text[n++] = ' ';
 	}
-	int ok = edit_insert(b, text, n - overlap, overlap, EDIT_INSERT);
+	int ok = insert_text(b, text, n - overlap);
 	free(text);
+	if (ok) {
+		c->inserted = n - overlap;
+		b->pos += overlap;
+		align_cursor(b);
+	}
 	return ok;
 }
 
-static int
-sh_tab_complete(struct editbuf *b, struct display *d, int repeat)
+/* Previews only splice bytes at the original cursor. The overlap remains
+ * part of the old suffix, and even a pending redo survives cancellation. */
+static void
+remove_preview(struct editbuf *b, struct completion *c)
 {
-	struct completion c = { .word = malloc(b->pos + 1) };
-	int ambiguous = 0;
-	if (!c.word || !completion_context(&c, b))
-		goto done;
-	char *slash = strrchr(c.word, '/');
-	const char *prefix = slash ? slash + 1 : c.word;
+	erase_range(b, c->start, c->start + c->inserted);
+	c->inserted = 0;
+}
+
+static void
+finish_completion(struct editbuf *b, struct display *d, int accept)
+{
+	struct completion *c = &d->menu;
+	int after = b->pos, failed = 0;
+	b->pos = c->start;
+	if (accept && (c->inserted || after != c->start))
+		failed = !record_edit(b, c->start, b->data + c->start,
+		    c->inserted, EDIT_INSERT, after);
+	if (!accept || failed)
+		remove_preview(b, c);
+	else
+		b->pos = after;
+	while (c->count) free(c->names[--c->count]);
+	free(c->names);
+	free(c->word);
+	*c = (struct completion){0};
+	if (failed) {
+		redraw(d, b);
+		input_full(d);
+	}
+}
+
+static int
+collect_candidates(struct completion *c, const struct editbuf *b)
+{
+	c->start = b->pos;
+	c->word = malloc(b->pos + 1);
+	if (!c->word || !completion_context(c, b))
+		return 0;
+	char *slash = strrchr(c->word, '/');
+	const char *prefix = slash ? slash + 1 : c->word;
 	if (slash)
 		*slash = '\0';
-	const char *dir = !slash ? "." : *c.word ? c.word : "/";
-	if (!(c.kind == PATH_PROGRAM ? command_candidates(&c, prefix) :
-	    scan_candidates(&c, dir, prefix)) || !c.count)
-		goto done;
-	/* Keep the first Tab linear even for a large PATH. Duplicate names
-	 * (including builtins also installed on disk) are a single match. */
-	const char *first = c.names[0];
-	size_t len = strlen(prefix), end = strlen(first);
-	for (size_t i = 1; i < c.count; i++) {
-		size_t j = len;
-		while (j < end && first[j] == c.names[i][j]) j++;
-		if (j != end || c.names[i][j])
-			ambiguous = 1;
-		end = j;
-	}
-	/* A common byte prefix can end inside a scalar, or just before a
-	 * different accent, modifier or ZWJ suffix in another candidate. */
-	if (ambiguous && end > len) {
-		for (size_t i = 0; i < c.count && end > len; i++) {
-			int pos = 0, size = strlen(c.names[i]);
-			while ((size_t)pos < end) {
-				int next = next_cluster(c.names[i], pos, size);
-				if ((size_t)next > end) {
-					end = (size_t)pos > len ? (size_t)pos : len;
-					break;
-				}
-				pos = next;
-			}
+	const char *dir = !slash ? "." : *c->word ? c->word : "/";
+	c->prefix = strlen(prefix);
+	if (!(c->kind == PATH_PROGRAM ? command_candidates(c, prefix) :
+	    scan_candidates(c, dir, prefix)) || !c->count)
+		return 0;
+	sort_candidates(c);
+	return 1;
+}
+
+static void
+sh_tab_complete(struct editbuf *b, struct display *d, int reverse)
+{
+	struct completion *c = &d->menu;
+	if (!c->count) {
+		if (!collect_candidates(c, b)) {
+			finish_completion(b, d, 0);
+			return;
 		}
+		c->selected = reverse ? c->count - 1 : 0;
+	} else {
+		remove_preview(b, c);
+		if (reverse)
+			c->selected = c->selected ? c->selected - 1 : c->count - 1;
+		else
+			c->selected = (c->selected + 1) % c->count;
 	}
-	if (!insert_completion(b, first + len, end - len, c.quote,
-	    !ambiguous && first[end - 1] != '/'))
+	if (!insert_completion(b, c)) {
+		finish_completion(b, d, 0);
+		redraw(d, b);
 		input_full(d);
-	else if (ambiguous && repeat)
-		list_candidates(d, &c);
-done:
-	while (c.count) free(c.names[--c.count]);
-	free(c.names);
-	free(c.word);
-	return ambiguous;
+	} else if (c->count == 1)
+		finish_completion(b, d, 1);
 }
 
 static int
@@ -1667,7 +1717,7 @@ receive_paste(struct editbuf *b, struct editbuf *paste, struct display *d,
 	return 1;
 }
 
-enum { KEY_DELETE = 256, KEY_WORD_BACK, KEY_WORD_FORWARD, KEY_KILL_WORD };
+enum { KEY_DELETE = 256, KEY_WORD_BACK, KEY_WORD_FORWARD, KEY_KILL_WORD, KEY_BACKTAB };
 
 static int
 meta_key(unsigned char c)
@@ -1704,6 +1754,7 @@ edit_key(unsigned char c)
 	decoder.used = 0;
 	const char *seq = decoder.seq + 1;
 	if (!strcmp(seq, "[200~")) decoder.pasting = 1;
+	if (!strcmp(seq, "[Z") || !strcmp(seq, "[1;2Z")) return KEY_BACKTAB;
 	if (!strcmp(seq, "[A") || !strcmp(seq, "OA")) return 16;
 	if (!strcmp(seq, "[B") || !strcmp(seq, "OB")) return 14;
 	if (!strcmp(seq, "[C") || !strcmp(seq, "OC")) return 6;
@@ -1729,7 +1780,7 @@ interactive_readline(int fd)
 	int bracketed = paste_terminal();
 	int c_locale = MB_CUR_MAX == 1;
 	int hist, failed = decoder.pasting ? 2 : 0;
-	int result = -1, used = 0, saved_errno, repeat_tab = 0;
+	int result = -1, used = 0, saved_errno;
 	int last_kill = 0;
 	char pending[4];
 
@@ -1763,12 +1814,14 @@ interactive_readline(int fd)
 		if (!decoder.pasting) {
 			struct pollfd pfd = { .fd = fd, .events = POLLIN };
 			/* Give CSI/SS3 and paste framing priority over a lone Esc. */
-			int escape = search->step && decoder.used == 1;
+			int escape = (search->step || d.menu.count) && decoder.used == 1;
 			int ready = poll(&pfd, 1, escape ? 100 : 200);
 			if (ready < 0 && errno != EINTR)
 				break;
 			if (!ready && escape) {
 				decoder.used = 0;
+				if (d.menu.count)
+					finish_completion(&line, &d, 0);
 				search->step = 0;
 				last_kill = 0;
 			}
@@ -1802,8 +1855,6 @@ interactive_readline(int fd)
 			continue;
 		}
 		unsigned char c = bytes[0];
-		if (c != '\t')
-			repeat_tab = 0;
 		if (c == 3) {
 			decoder.used = 0;
 			SET_PENDING_INT;
@@ -1811,9 +1862,11 @@ interactive_readline(int fd)
 		}
 		if ((c & 0xc0) != 0x80)
 			used = 0;
-		if (search->step && decoder.used == 1 && c != '[' && c != 'O' &&
+		if ((search->step || d.menu.count) && decoder.used == 1 && c != '[' && c != 'O' &&
 		    !meta_key(c)) {
 			decoder.used = 0;
+			if (d.menu.count)
+				finish_completion(&line, &d, 0);
 			search->step = 0;
 			last_kill = 0;
 			redraw(&d, &line);
@@ -1823,6 +1876,18 @@ interactive_readline(int fd)
 				continue;
 		}
 		int key = edit_key(c);
+		if (search->step && key == KEY_BACKTAB)
+			key = '\t';
+		/* Wait for the complete sequence: both BackTab and paste start
+		 * with ESC. Clear the menu before any direct echo or draft swap. */
+		if (d.menu.count && (decoder.pasting ||
+		    (key && key != '\t' && key != KEY_BACKTAB))) {
+			finish_completion(&line, &d, key != 7 && key != 16 && key != 14 && key != 18);
+			redraw(&d, &line);
+			oldlen = line.len;
+			if (key == '\r' || key == '\n' || key == 7)
+				continue; /* Accept without submitting, or cancel with Ctrl-G. */
+		}
 		if (b->log && (key < 32 || key >= 256 || key == 127))
 			b->log->typing = 0;
 		if (!key) /* Wait for the full Meta/CSI key before ending a kill. */
@@ -1901,8 +1966,8 @@ interactive_readline(int fd)
 		case '\b': case 127:
 			start = prev_cluster(b->data, start);
 			break;
-		case '\t':
-			repeat_tab = sh_tab_complete(&line, &d, repeat_tab);
+		case '\t': case KEY_BACKTAB:
+			sh_tab_complete(&line, &d, key == KEY_BACKTAB);
 			break;
 		default:
 			if (key < 32 || (!used && !utf8_size(c)))
@@ -1941,7 +2006,10 @@ interactive_readline(int fd)
 	}
 restore:
 	saved_errno = errno;
-	if (search->step) {
+	if (search->step || d.menu.count) {
+		if (d.menu.count)
+			finish_completion(&line, &d, 0);
+		decoder.used = 0;
 		search->step = 0;
 		line.pos = line.len;
 		update_size(fd, &d);
