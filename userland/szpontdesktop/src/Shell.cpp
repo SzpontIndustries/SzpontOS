@@ -1198,6 +1198,9 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     export_button_ = std::make_shared<Button>();
     add_child(export_button_);
     export_button_->on_click.connect([this] { export_collection(); });
+    copy_files_ = std::make_shared<Button>(shell_text("Copy files (Ctrl+C)", "Kopiuj pliki (Ctrl+C)"));
+    add_child(copy_files_);
+    copy_files_->on_click.connect([this] { export_collection(true); });
     mark_->on_click.connect([this] { toggle_document(list_->selected()); });
     pick_->on_click.connect([this] {
         if (reviewing_) return run_review(ReviewAction::Clear);
@@ -2290,13 +2293,17 @@ void LauncherWindow::finish_search() {
 }
 
 static auto marked_file(std::vector<DocumentLaunch::File> &files, const DocumentSearch::Match &match) {
+    const auto path = match.path();
     return std::find_if(files.begin(), files.end(), [&](const auto &file) {
-        return DocumentLaunch::same_object(file.version, match.version);
+        return file.path == path && file.line == match.hit.line && file.column == match.hit.column &&
+               DocumentLaunch::same_object(file.version, match.version);
     });
 }
 
 class LauncherWindow::ExportPreview final : public SzpontUI::Window {
     using Job = SearchCollectionExport;
+    LauncherWindow &owner_;
+    unsigned copy_retries_{};
     std::shared_ptr<Job> job_;
     std::shared_ptr<ListBox> rows_ = std::make_shared<ListBox>();
     std::shared_ptr<Button> absolute_ = std::make_shared<Button>(), base_ = std::make_shared<Button>(),
@@ -2322,18 +2329,25 @@ class LauncherWindow::ExportPreview final : public SzpontUI::Window {
 
 public:
     ExportPreview(LauncherWindow &owner, std::shared_ptr<Job> job)
-        : Window({1, 1}, shell_text("Export document list", "Eksport listy dokumentów")), job_(job) {
+        : Window({1, 1}, job->clipboard ? shell_text("Copy files", "Kopiuj pliki") :
+                 shell_text("Export document list", "Eksport listy dokumentów")), owner_(owner), job_(job) {
         set_visible(false);
         add_child(rows_);
         for (auto &button : {absolute_, base_, paths_, positions_, cancel_, save_}) add_child(button);
+        cancel_->set_text(shell_text("Cancel", "Anuluj"));
+        cancel_->on_click.connect([this] { hide(); });
+        if (job->clipboard) {
+            for (auto &button : {absolute_, base_, paths_, positions_}) button->set_visible(false);
+            save_->on_click.connect([this] { confirm_copy(); });
+            inspect({}, {}, false);
+            return;
+        }
         paths_->set_text(shell_text("Paths only (.files0)", "Same ścieżki (.files0)"));
         positions_->set_text(shell_text("With positions (.positions0)", "Z pozycjami (.positions0)"));
         paths_->on_click.connect([this] { inspect(job_->base, job_->base_version, false); });
         positions_->on_click.connect([this] { inspect(job_->base, job_->base_version, true); });
         absolute_->set_text(shell_text("Absolute paths", "Ścieżki absolutne"));
         base_->set_text(shell_text("Relative to folder…", "Względem katalogu…"));
-        cancel_->set_text(shell_text("Cancel", "Anuluj"));
-        cancel_->on_click.connect([this] { hide(); });
         absolute_->on_click.connect([this] { inspect({}, {}, job_->positions); });
         base_->on_click.connect([this, &owner] {
             auto picker = std::make_shared<FilePicker>(shell_text("Choose base folder", "Wybierz katalog bazowy"),
@@ -2379,10 +2393,61 @@ public:
         job_->done = false;
         rows_->set_entries({});
         for (auto &button : {absolute_, base_, paths_, positions_, save_}) button->set_enabled(false);
-        save_->set_text(shell_text("Save…", "Zapisz…"));
+        save_->set_text(job_->clipboard ? shell_text("Copy files", "Kopiuj pliki") : shell_text("Save…", "Zapisz…"));
         checking_ = !pthread_create(&job_->thread, nullptr, Job::run, job_.get());
         status_ = checking_ ? shell_text("Checking documents…", "Sprawdzanie dokumentów…") :
                               shell_text("Cannot check documents", "Nie można sprawdzić dokumentów");
+        update();
+    }
+
+    void confirm_copy() {
+        if (checking_ || !save_->is_enabled() || !is_visible()) return;
+        copy_retries_ = 0;
+        job_->clipboard->confirmed = true;
+        inspect({}, {}, false);
+    }
+
+    void review_copy() {
+        const auto &copy = *job_->clipboard;
+        if (job_->generation != owner_.search_generation_) return hide();
+        if (job_->result == Job::Result::Failed) {
+            status_ = shell_text("Cannot prepare files. Try a smaller selection.", "Nie można przygotować plików. Zaznacz mniej wyników.");
+            return update();
+        }
+        if (copy.confirmed && !copy.formats.empty()) {
+            // Cover both the validation pass and the delay until the UI poll.
+            if (!copy.epoch || copy.epoch != szpont_tree_epoch()) {
+                if (++copy_retries_ < 4) return inspect({}, {}, false);
+                status_ = shell_text("Files are changing. Retry or cancel.", "Pliki są zmieniane. Ponów lub anuluj.");
+                save_->set_text(shell_text("Retry", "Ponów"));
+                save_->set_enabled(true);
+                return update();
+            }
+            // The backend owns immutable bytes until SelectionClear. Use the
+            // persistent launcher as publisher, never this transient preview.
+            if (X11Backend::instance().copy_data(owner_.backend_handle(), copy.formats)) {
+                owner_.export_status_ = shell_text("Files copied", "Skopiowano pliki");
+                return hide();
+            }
+            status_ = shell_text("Cannot claim clipboard", "Nie można przejąć schowka");
+            save_->set_enabled(true);
+            return update();
+        }
+        std::vector<ListEntry> rows;
+        for (auto group : copy.groups) {
+            const auto &path = job_->files[group.first].path;
+            rows.push_back({display(path.substr(path.rfind('/') + 1)) + shell_text(" · hits: ", " · trafienia: ") +
+                            std::to_string(group.hits), display(path), ":file"});
+        }
+        for (size_t i = 0; i < copy.rejected.size(); ++i)
+            if (copy.rejected[i]) rows.push_back({shell_text("Changed or unavailable", "Zmieniony lub niedostępny"),
+                                                  display(job_->files[i].path), ":file"});
+        rows_->set_entries(std::move(rows));
+        status_ = shell_text("Documents: ", "Dokumenty: ") + std::to_string(copy.groups.size()) +
+                  shell_text(" · hits: ", " · trafienia: ") + std::to_string(job_->files.size() - copy.stale) +
+                  shell_text(" · stale: ", " · nieaktualne: ") + std::to_string(copy.stale);
+        if (copy.stale) save_->set_text(shell_text("Skip stale and copy", "Pomiń nieaktualne i kopiuj"));
+        save_->set_enabled(!copy.groups.empty());
         update();
     }
 
@@ -2390,6 +2455,7 @@ public:
         if (!checking_ || !job_->done) return;
         pthread_join(job_->thread, nullptr);
         checking_ = false;
+        if (job_->clipboard) return review_copy();
         paths_->set_enabled(job_->positions);
         positions_->set_enabled(!job_->positions);
         absolute_->set_enabled(!job_->base.empty());
@@ -2442,7 +2508,7 @@ protected:
         positions_->set_bounds({half + 2 * pad, pad, half, row});
         absolute_->set_bounds({pad, row + 2 * pad, half, row});
         base_->set_bounds({half + 2 * pad, row + 2 * pad, half, row});
-        int top = 2 * row + 3 * pad + ui_px(48);
+        int top = (job_->clipboard ? pad : 2 * row + 3 * pad) + ui_px(48);
         rows_->set_bounds({pad, top, width() - 2 * pad, std::max(0, bottom - pad - top)});
         cancel_->set_bounds({pad, bottom, half, row});
         save_->set_bounds({half + 2 * pad, bottom, half, row});
@@ -2450,10 +2516,11 @@ protected:
     void on_paint(Painter &painter) override {
         auto &theme = current_theme();
         painter.fill_rect({0, 0, width(), height()}, theme.surface());
-        Rect line{ui_px(12), absolute_->bounds().bottom(), width() - ui_px(24), ui_px(24)};
+        Rect line{ui_px(12), job_->clipboard ? ui_px(12) : absolute_->bounds().bottom(), width() - ui_px(24), ui_px(24)};
         painter.push_clip(line);
         std::string format = job_->positions ? "xdg-open --positions0-from · " : "xdg-open --files0-from · ";
-        painter.draw_text(line, format + (job_->base.empty() ? shell_text("Absolute paths", "Ścieżki absolutne") :
+        painter.draw_text(line, job_->clipboard ? shell_text("Copy files (Enter) · Cancel (Esc)", "Kopiuj pliki (Enter) · Anuluj (Esc)") :
+            format + (job_->base.empty() ? shell_text("Absolute paths", "Ścieżki absolutne") :
             shell_text("Base: ", "Baza: ") + display(job_->base)), theme.default_font(), theme.text_primary());
         painter.pop_clip();
         line.y += line.height;
@@ -2461,14 +2528,20 @@ protected:
     }
     void on_key_down(KeyEvent &event) override {
         if (event.keysym() == XK_Escape) hide();
+        else if (job_->clipboard && (event.keysym() == XK_Return || event.keysym() == XK_KP_Enter)) confirm_copy();
         else Window::on_key_down(event);
     }
 };
 
-bool LauncherWindow::can_export() const {
-    if (!files_ || choosing_location_ || browsing_saved_ || debounce_ || pending_search_ ||
+bool LauncherWindow::can_export(bool clipboard) const {
+    if (!files_ || choosing_location_ || browsing_saved_ || reviewing_ || browsing_pins_ || debounce_ || pending_search_ ||
         export_job_ || export_preview_ || !documents_ || !documents_->done || documents_->cancelled) return false;
     if (!marked_.empty()) return true;
+    if (clipboard) {
+        int row = list_->selected();
+        return row >= 0 && size_t(row) < documents_->results.size() &&
+               documents_->results[row].kind != DocumentKind::Directory;
+    }
     return !search_failed_ && !documents_->failed && !documents_->partial && !documents_->has_previous &&
            !documents_->has_next && std::any_of(documents_->results.begin(), documents_->results.end(),
                [](const auto &match) { return match.kind != DocumentKind::Directory; });
@@ -2484,13 +2557,19 @@ std::vector<DocumentLaunch::File> LauncherWindow::export_snapshot() const {
     return files;
 }
 
-void LauncherWindow::export_collection() {
-    if (!is_visible() || !can_export()) return;
-    if (marked_.size() > SearchCollectionExport::max_files) {
+void LauncherWindow::export_collection(bool clipboard) {
+    if (!is_visible() || !can_export(clipboard)) return;
+    if (!clipboard && marked_.size() > SearchCollectionExport::max_files) {
         export_status_ = shell_text("Select at most 512 files", "Zaznacz najwyżej 512 plików");
         return update();
     }
-    auto job = std::make_shared<SearchCollectionExport>(search_generation_, export_snapshot());
+    auto snapshot = clipboard && marked_.empty() ?
+        std::vector<DocumentLaunch::File>{documents_->results[list_->selected()].file()} : export_snapshot();
+    auto job = std::make_shared<SearchCollectionExport>(search_generation_, std::move(snapshot));
+    if (clipboard) {
+        static unsigned long transaction{};
+        job->clipboard.emplace().transaction = ++transaction;
+    }
     export_status_ = nullptr;
     // The shell normally dismisses this popup on FocusOut. Suspend just that
     // notification for our own unmap so the picker can take focus without
@@ -2499,7 +2578,7 @@ void LauncherWindow::export_collection() {
     auto *handle = static_cast<X11WindowData *>(backend_handle());
     XWindowAttributes attrs{};
     if (!handle || !XGetWindowAttributes(backend.display(), handle->x_win, &attrs)) {
-        export_status_ = shell_text("Cannot show save dialog", "Nie można otworzyć okna zapisu");
+        export_status_ = shell_text("Cannot show preview", "Nie można otworzyć podglądu");
         return update();
     }
     XSelectInput(backend.display(), handle->x_win, attrs.your_event_mask & ~FocusChangeMask);
@@ -3016,12 +3095,14 @@ void LauncherWindow::update_button() {
     next_page_->set_visible(filters && !choosing_location_);
     mark_->set_visible(filters && !choosing_location_);
     export_button_->set_visible(filters && !choosing_location_);
+    copy_files_->set_visible(filters && !choosing_location_);
+    copy_files_->set_enabled(can_export(true));
     export_button_->set_enabled(can_export());
     export_button_->set_text(export_job_ ? shell_text("Saving…", "Zapisywanie…") :
         debounce_ || pending_search_ ? shell_text("Searching…", "Szukam…") :
-        !marked_.empty() ? shell_text("Export marked…", "Eksportuj wybór…") :
+        !marked_.empty() ? shell_text("Export…", "Eksportuj…") :
         documents_ && (documents_->partial || documents_->has_next || documents_->has_previous || search_failed_) ?
-            shell_text("Mark files first", "Zaznacz pliki") : shell_text("Export all files…", "Eksportuj wszystkie…"));
+            shell_text("Mark files", "Zaznacz pliki") : shell_text("Export all…", "Eksportuj całość…"));
     pick_->set_enabled(marked_.empty() || !pending_search_);
     if (!marked_.empty())
         pick_->set_text(shell_text("Open selected: ", "Otwórz zaznaczone: ") + std::to_string(marked_.size()) + " (Enter)");
@@ -3102,8 +3183,8 @@ void LauncherWindow::update_button() {
         mark_->set_enabled(hit && hit->kind != DocumentKind::Directory && !pending_search_);
         mark_->set_text(hit && marked_file(marked_, *hit) != marked_.end()
             ? shell_text("Unmark (F1)", "Odznacz (F1)") : shell_text("Mark (F1)", "Zaznacz (F1)"));
-        previous_page_->set_text(shell_text("Previous (F2)", "Wstecz (F2)"));
-        next_page_->set_text(shell_text("Next (F3)", "Dalej (F3)"));
+        previous_page_->set_text("‹ F2");
+        next_page_->set_text("F3 ›");
         auto scope = choosing_location_ && editing_ ? picker_scope_ : scope_;
         std::string label = scope == DocumentScope::Standard ? shell_text("Standard folders", "Katalogi standardowe") :
                             scope == DocumentScope::Bookmarks ? shell_text("Bookmarks", "Zakładki") :
@@ -3431,10 +3512,13 @@ void LauncherWindow::layout_controls() {
     update_button_->set_bounds(pick_->bounds());
     int bottom = pick_->bounds().y - gap;
     if (files_) {
-        int nav = std::min(tab, ui_px(118));
+        int nav = std::min(tab, ui_px(62));
         previous_page_->set_bounds({pad, bottom - row, nav, row});
         next_page_->set_bounds({width() - pad - nav, bottom - row, nav, row});
-        export_button_->set_bounds({pad + nav + gap, bottom - row, width() - 2 * (pad + nav + gap), row});
+        int middle = width() - 2 * (pad + nav + gap) - gap;
+        int copy = middle / 2;
+        export_button_->set_bounds({pad + nav + gap, bottom - row, middle - copy, row});
+        copy_files_->set_bounds({next_page_->bounds().x - gap - copy, bottom - row, copy, row});
         bottom -= row + gap;
         bottom -= ui_px(20);
     }
@@ -3537,6 +3621,8 @@ void LauncherWindow::on_key_down(KeyEvent &event) {
         return;
     }
     if (event.modifiers().ctrl && event.keysym() == XK_r) toggle_review();
+    else if (files_ && list_->is_focused() && event.modifiers().ctrl &&
+             (event.keysym() == XK_c || event.keysym() == XK_C)) export_collection(true);
     else if (files_ && event.modifiers().ctrl && event.keysym() == XK_e) export_collection();
     else if (event.keysym() == XK_F6) toggle_files();
     else if (event.keysym() == XK_F7) toggle_recent();

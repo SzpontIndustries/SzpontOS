@@ -1,13 +1,17 @@
 #pragma once
 
 #include <SzpontUI/Widgets/Controls.hpp>
+#include <SzpontUI/Platform/X11Backend.hpp>
 #include "DocumentLaunch.hpp"
 #include <atomic>
 #include <climits>
 #include <cstdlib>
 #include <fcntl.h>
+#include <map>
+#include <optional>
 #include <pthread.h>
 #include <sys/stat.h>
+#include <tuple>
 #include <unistd.h>
 
 namespace SzpontDesktop {
@@ -25,6 +29,16 @@ struct SearchCollectionExport {
     std::string base;
     file_version_t base_version{};
     std::vector<Entry> entries;
+    struct Clipboard {
+        struct Group { size_t first, hits; };
+        std::vector<Group> groups;
+        std::vector<bool> rejected;
+        size_t stale{};
+        unsigned long transaction{}, epoch{};
+        bool confirmed{};
+        SzpontUI::X11Backend::FileFormats formats;
+    };
+    std::optional<Clipboard> clipboard;
     size_t outside{}, name_only{};
     bool omit_excluded{};
     SzpontUI::FilePicker::SaveTarget target;
@@ -37,7 +51,10 @@ struct SearchCollectionExport {
 
     static void *run(void *arg) {
         auto &job = *static_cast<SearchCollectionExport *>(arg);
-        try { job.result = job.target.path.empty() ? job.inspect() : job.save(); }
+        try {
+            job.result = job.clipboard ? job.prepare_copy() :
+                         job.target.path.empty() ? job.inspect() : job.save();
+        }
         catch (const std::bad_alloc &) { job.result = Result::Failed; }
         job.done = true;
         return nullptr;
@@ -58,6 +75,52 @@ private:
         return absolute(base) && realpath(base.c_str(), resolved) && base == resolved &&
                !lstat(resolved, &st) && S_ISDIR(st.st_mode) && !szpont_lversion(resolved, &now) &&
                DocumentLaunch::same_object(now, base_version);
+    }
+
+    Result prepare_copy() {
+        auto &copy = *clipboard;
+        copy.formats.clear();
+        if (files.empty()) return Result::Failed;
+        copy.rejected.resize(files.size());
+        // An excluded path must never silently rejoin the approved selection.
+        auto validate = [&] {
+            for (size_t i = 0; i < files.size(); ++i) {
+                if (copy.rejected[i]) continue;
+                if (!absolute(files[i].path) || !current(files[i])) {
+                    copy.rejected[i] = true;
+                    ++copy.stale;
+                }
+            }
+        };
+        if (copy.confirmed) {
+            SzpontUI::X11Backend::FileOffer offer;
+            offer.transaction = copy.transaction;
+            for (auto group : copy.groups) {
+                const auto &file = files[group.first];
+                offer.files.push_back({file.path, file.version});
+            }
+            auto formats = SzpontUI::X11Backend::encode_files(offer);
+            auto previous = copy.stale;
+            copy.epoch = szpont_tree_epoch();
+            validate(); // Recheck after encoding, including non-representative hits.
+            if (previous == copy.stale) {
+                if (formats.empty()) return Result::Failed;
+                copy.formats = std::move(formats);
+                return Result::Ready;
+            }
+            copy.confirmed = false;
+        } else validate();
+
+        copy.groups.clear();
+        std::map<std::tuple<unsigned long, unsigned long, unsigned long>, size_t> index;
+        for (size_t i = 0; i < files.size(); ++i) {
+            if (copy.rejected[i]) continue;
+            const auto &v = files[i].version;
+            auto [it, first] = index.emplace(std::make_tuple(v.filesystem, v.inode, v.generation), copy.groups.size());
+            if (first) copy.groups.push_back({i, 0});
+            ++copy.groups[it->second].hits;
+        }
+        return copy.stale ? Result::Stale : Result::Ready;
     }
 
     Result inspect() {

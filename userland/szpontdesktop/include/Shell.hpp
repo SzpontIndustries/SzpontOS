@@ -326,13 +326,13 @@ private:
     void show_results(bool preserve_view);
     void toggle_document(int index);
     std::vector<DocumentLaunch::File> marked_;
-    bool can_export() const;
+    bool can_export(bool clipboard = false) const;
     std::vector<DocumentLaunch::File> export_snapshot() const;
-    void export_collection();
+    void export_collection(bool clipboard = false);
     class ExportPreview;
     void show_export_dialog(SzpontUI::Window &dialog);
     void poll_export();
-    std::shared_ptr<SzpontUI::Button> export_button_;
+    std::shared_ptr<SzpontUI::Button> export_button_, copy_files_;
     std::shared_ptr<ExportPreview> export_preview_;
     std::shared_ptr<SzpontUI::FilePicker> export_picker_;
     std::shared_ptr<SearchCollectionExport> export_job_;
