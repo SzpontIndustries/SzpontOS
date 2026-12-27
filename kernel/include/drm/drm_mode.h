@@ -264,6 +264,9 @@ struct drm_mode_connector_set_property {
     uint32_t connector_id;
 };
 
+#define DRM_MODE_CURSOR_BO   0x01
+#define DRM_MODE_CURSOR_MOVE 0x02
+
 struct drm_mode_cursor {
     uint32_t flags;
     uint32_t crtc_id;

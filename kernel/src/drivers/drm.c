@@ -504,10 +504,9 @@ static int drm_ioctl_get_cap(struct drm_get_cap *user_cap) {
         cap.value = !g_intel;
         break;
     case DRM_CAP_CURSOR_WIDTH:
-        cap.value = 64;
-        break;
     case DRM_CAP_CURSOR_HEIGHT:
-        cap.value = 64;
+        if (!g_virtual || !virtio_gpu_has_cursor()) return -95;
+        cap.value = VIRTIO_GPU_CURSOR_SIZE;
         break;
     case DRM_CAP_ADDFB2_MODIFIERS:
         cap.value = 0;
@@ -1707,17 +1706,43 @@ static int drm_ioctl_obj_set_property(file_descriptor_t *file, void *user) {
     return set_connector_property(file, p.obj_id, p.prop_id, p.value);
 }
 
-static int drm_ioctl_cursor(struct drm_mode_cursor *c) {
-    if (!c)
-        return -22;
-    /* -ENXIO informs Xorg modesetting driver to fall back to software cursor */
-    return -6;
-}
+static int drm_ioctl_cursor(file_descriptor_t *file, void *user, bool cursor2) {
+    struct drm_mode_cursor2 c = {0};
+    if (g_master != file) return -13;
+    size_t size = cursor2 ? sizeof(c) : sizeof(struct drm_mode_cursor);
+    if (!copy_from_user(&c, (uintptr_t)user, size)) return -14;
+    if (!c.flags || (c.flags & ~(DRM_MODE_CURSOR_BO | DRM_MODE_CURSOR_MOVE))) return -22;
+    if (c.crtc_id != g_crtc.crtc_id) return -2;
+    if (!g_virtual || !virtio_gpu_has_cursor()) return -6; /* Xorg: disable HW cursor */
 
-static int drm_ioctl_cursor2(struct drm_mode_cursor2 *c) {
-    if (!c)
-        return -22;
-    return -6;
+    bool update = c.flags & DRM_MODE_CURSOR_BO;
+    bool move = c.flags & DRM_MODE_CURSOR_MOVE;
+    drm_dumb_bo_t *bo = NULL;
+    if (update && c.handle) {
+        if (!g_crtc.mode_valid || !g_crtc.fb_id ||
+            c.width != VIRTIO_GPU_CURSOR_SIZE || c.height != VIRTIO_GPU_CURSOR_SIZE ||
+            (uint32_t)c.hot_x >= c.width || (uint32_t)c.hot_y >= c.height) return -22;
+        spinlock_acquire(&g_drm_lock);
+        bo = client_bo(client(file), c.handle);
+        /* GBM_BO_USE_CURSOR | GBM_BO_USE_WRITE uses a linear dumb BO.
+         * Never interpret a host-rendered Virgl resource as CPU pixels. */
+        if (!bo || !bo->kernel_virt || bo->is_3d || bo->is_direct_vram || bo->is_gem_wrapper ||
+            bo->width != c.width || bo->height != c.height || bo->bpp != 32 ||
+            bo->pitch != c.width * 4 || bo->size < (size_t)bo->pitch * c.height) {
+            spinlock_release(&g_drm_lock);
+            return bo ? -22 : -2;
+        }
+        ++bo->refcount;
+        spinlock_release(&g_drm_lock);
+    }
+    int ret = virtio_gpu_cursor(update, bo ? bo->kernel_virt : NULL, c.hot_x, c.hot_y,
+                                move, c.x, c.y);
+    if (bo) {
+        spinlock_acquire(&g_drm_lock);
+        drm_bo_unref_locked(bo);
+        spinlock_release(&g_drm_lock);
+    }
+    return ret;
 }
 
 #define DRM_MAX_BLOBS 64
@@ -2809,6 +2834,7 @@ static int drm_ioctl_virtgpu_context_init(drm_client_t *c, uintptr_t user) {
 
 static void release_display(file_descriptor_t *file) {
     if (g_master != file) return;
+    if (g_virtual) virtio_gpu_cursor_release();
     g_master = NULL;
     spinlock_acquire(&g_drm_lock);
     clear_crtc();
@@ -2944,10 +2970,8 @@ static int drm_dispatch(file_descriptor_t *file, uint64_t request, void *argp) {
         return drm_ioctl_obj_set_property(file, argp);
 
     case DRM_IOCTL_MODE_CURSOR:
-        return drm_ioctl_cursor((struct drm_mode_cursor *)argp);
-
     case DRM_IOCTL_MODE_CURSOR2:
-        return drm_ioctl_cursor2((struct drm_mode_cursor2 *)argp);
+        return drm_ioctl_cursor(file, argp, request == DRM_IOCTL_MODE_CURSOR2);
 
     case DRM_IOCTL_MODE_ATOMIC:
         return -95; /* Only legacy KMS commits are supported. */
@@ -3061,6 +3085,8 @@ int drm_ioctl(file_descriptor_t *file, uint64_t request, void *argp) {
     case DRM_IOCTL_MODE_GETCONNECTOR:
     case DRM_IOCTL_MODE_GETENCODER:
     case DRM_IOCTL_MODE_GETCRTC:
+    case DRM_IOCTL_MODE_CURSOR:
+    case DRM_IOCTL_MODE_CURSOR2:
     case DRM_IOCTL_MODE_SETCRTC:
     case DRM_IOCTL_MODE_SETPLANE:
     case DRM_IOCTL_MODE_PAGE_FLIP:
@@ -3093,6 +3119,8 @@ int drm_ioctl(file_descriptor_t *file, uint64_t request, void *argp) {
 int drm_render_ioctl(file_descriptor_t *file, uint64_t request, void *argp) {
     switch (request) {
     /* Render nodes explicitly forbid mode setting and master ioctls */
+    case DRM_IOCTL_MODE_CURSOR:
+    case DRM_IOCTL_MODE_CURSOR2:
     case DRM_IOCTL_MODE_SETPROPERTY:
     case DRM_IOCTL_MODE_OBJ_SETPROPERTY:
     case DRM_IOCTL_CRTC_GET_SEQUENCE:

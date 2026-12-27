@@ -48,6 +48,9 @@ enum virtio_gpu_ctrl_type {
     VIRTIO_GPU_CMD_RESOURCE_MAP_BLOB,
     VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB,
 
+    VIRTIO_GPU_CMD_UPDATE_CURSOR = 0x0300,
+    VIRTIO_GPU_CMD_MOVE_CURSOR,
+
     /* Success Responses */
     VIRTIO_GPU_RESP_OK_NODATA = 0x1100,
     VIRTIO_GPU_RESP_OK_DISPLAY_INFO,
@@ -85,6 +88,13 @@ typedef struct __attribute__((packed)) {
     uint8_t  ring_idx;
     uint8_t  padding[3];
 } virtio_gpu_ctrl_hdr_t;
+
+#define VIRTIO_GPU_CURSOR_SIZE 64U
+typedef struct __attribute__((packed)) {
+    virtio_gpu_ctrl_hdr_t hdr;
+    uint32_t scanout_id, x, y, padding;
+    uint32_t resource_id, hot_x, hot_y, padding2;
+} virtio_gpu_update_cursor_t;
 
 typedef struct __attribute__((packed)) {
     uint32_t x;
@@ -247,6 +257,10 @@ typedef struct __attribute__((packed)) {
 /* Public API */
 bool virtio_gpu_init(pci_device_t *pci_dev);
 bool virtio_gpu_is_active(void);
+bool virtio_gpu_has_cursor(void);
+int virtio_gpu_cursor(bool update, const uint32_t *pixels, uint32_t hot_x, uint32_t hot_y,
+                      bool move, int32_t x, int32_t y);
+void virtio_gpu_cursor_release(void);
 bool virtio_gpu_has_virgl(void);
 int virtio_gpu_present(const uint32_t *src, size_t pitch, virtio_gpu_rect_t view,
                        uint32_t ctx_id, uint32_t host_resource, uint64_t expected_generation, uint64_t *generation);

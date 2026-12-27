@@ -54,6 +54,26 @@ static scanout_t g_scanout;
 static uint32_t *g_staging;
 static uint64_t g_wait_sleeps, g_present_count;
 
+/* cursorq has no feature bit. Keep the split ring and two disjoint outbound
+ * commands in one device-lifetime page. The second is only for a late hide. */
+static virtqueue_t g_cursorq;
+static virtqueue_slot_t g_cursor_slots[8];
+static uintptr_t g_cursor_page;
+static volatile uint16_t *g_cursor_notify;
+static bool g_cursor_available;
+static void cursor_reset_locked(void);
+
+static void setup_cursor_queue(void) {
+    int max = virtio_pci_queue_size(&g_transport, 1);
+    if (max < 2) return;
+    uint16_t size = MIN(max, 8);
+    void *ring = dma_alloc_zero(PAGE_SIZE, &g_cursor_page, true);
+    if (!ring || virtqueue_init(&g_cursorq, size, ring, g_cursor_page, PAGE_SIZE / 2, g_cursor_slots) ||
+        virtio_pci_setup_queue(&g_transport, 1, &g_cursorq, &g_cursor_notify)) return;
+    __atomic_store_n(&g_cursor_available, true, __ATOMIC_RELEASE);
+    klog_info("VirtIO-GPU: cursorq ready (%u descriptors)", size);
+}
+
 /* Do not take the GPU/DRM/console locks here: the interrupted command path can
  * hold them while polling. MSI-X does not require the legacy ISR bit to be set,
  * but reading it acknowledges any configuration/legacy status before EOI. */
@@ -158,6 +178,7 @@ static void virtio_gpu_fail_queue(void) {
     /* Recovery only negotiates 2D. All previous context IDs are now lost. */
     __atomic_store_n(&g_has_virgl_3d, false, __ATOMIC_RELEASE);
     virtqueue_break(&g_ctrl_queue);
+    __atomic_store_n(&g_cursor_available, false, __ATOMIC_RELEASE);
     g_dma_quarantined = !virtio_gpu_reset();
 }
 
@@ -480,8 +501,7 @@ bool virtio_gpu_unref_resource(uint32_t id) {
     return ok;
 }
 
-static bool retire_spare(void) {
-    gpu_surface_t *s = &g_spare;
+static bool retire_surface(gpu_surface_t *s) {
     s->ready = false;
     if (s->id && !unref_locked(s->id)) return false;
     size_t pages = DIV_ROUND_UP((size_t)s->width * s->height * 4, PAGE_SIZE);
@@ -491,10 +511,14 @@ static bool retire_spare(void) {
     return true;
 }
 
-static bool map_surface(gpu_surface_t *s, uint32_t id) {
+static bool retire_spare(void) {
+    return retire_surface(&g_spare);
+}
+
+static bool map_surface_format(gpu_surface_t *s, uint32_t id, uint32_t format) {
     virtio_gpu_resource_create_2d_t create = {
         .hdr.type = VIRTIO_GPU_CMD_RESOURCE_CREATE_2D, .resource_id = id,
-        .format = VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM, .width = s->width, .height = s->height
+        .format = format, .width = s->width, .height = s->height
     };
     if (!surface_command(&create, sizeof(create), NULL)) return false;
     s->id = id;
@@ -504,6 +528,10 @@ static bool map_surface(gpu_surface_t *s, uint32_t id) {
     virtio_gpu_mem_entry_t entry = { .addr = s->phys, .length = s->width * s->height * 4 };
     s->ready = surface_command(&attach, sizeof(attach), &entry);
     return s->ready;
+}
+
+static bool map_surface(gpu_surface_t *s, uint32_t id) {
+    return map_surface_format(s, id, VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM);
 }
 
 static int prepare_spare(uint32_t w, uint32_t h) {
@@ -544,6 +572,130 @@ static bool upload_frame(uint32_t id, uint32_t w, uint32_t h) {
         .hdr.type = VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D, .resource_id = id, .r = {0, 0, w, h}
     };
     return surface_command(&transfer, sizeof(transfer), NULL);
+}
+
+/* All cursor state is serialized by the sleepable GPU owner. The guest BO
+ * is only a source snapshot; it is never attached to the host cursor. */
+static gpu_surface_t g_cursor;
+static bool g_cursor_visible;
+static int32_t g_cursor_x, g_cursor_y;
+static uint32_t g_hot_x, g_hot_y;
+
+bool virtio_gpu_has_cursor(void) {
+    return virtio_gpu_is_active() && __atomic_load_n(&g_cursor_available, __ATOMIC_ACQUIRE);
+}
+
+/* Only after acknowledged device reset, outside the failing transaction. */
+static void cursor_reset_locked(void) {
+    __atomic_store_n(&g_cursor_available, false, __ATOMIC_RELEASE);
+    g_cursor_visible = false;
+    g_cursor.id = 0;
+    retire_surface(&g_cursor);
+    if (g_cursor_page) pmm_free_page(g_cursor_page);
+    g_cursor_page = 0;
+}
+
+static bool cursor_submit(virtio_gpu_update_cursor_t cmd, bool emergency, uint16_t *id) {
+    uintptr_t addr = g_cursor_page + PAGE_SIZE / 2 + (emergency ? sizeof(cmd) : 0);
+    memcpy(PHYS_TO_VIRT(addr), &cmd, sizeof(cmd));
+    virtqueue_buffer_t buffer = { addr, sizeof(cmd), false };
+    if (virtqueue_submit(&g_cursorq, &buffer, 1, NULL, id)) return false;
+    virtio_pci_notify(g_cursor_notify, 1);
+    return true;
+}
+
+static bool cursor_send(bool show, bool move) {
+    if (!virtio_gpu_has_cursor()) return false;
+    /* DRM gives the top-left corner; VirtIO positions the hotspot. Preserve
+     * negative edge positions as their 32-bit wire representation. */
+    virtio_gpu_update_cursor_t cmd = {
+        .hdr.type = move ? VIRTIO_GPU_CMD_MOVE_CURSOR : VIRTIO_GPU_CMD_UPDATE_CURSOR,
+        .scanout_id = g_output, .x = (uint32_t)g_cursor_x + g_hot_x,
+        .y = (uint32_t)g_cursor_y + g_hot_y, .resource_id = show ? g_cursor.id : 0,
+        .hot_x = g_hot_x, .hot_y = g_hot_y
+    };
+    uint16_t id;
+    virtqueue_completion_t used;
+    if (cursor_submit(cmd, false, &id) &&
+        !virtqueue_wait_used(&g_cursorq, 1, NULL, 100000000ULL, true, &g_wait_sleeps) &&
+        virtqueue_pop(&g_cursorq, &used) == 1 && used.id == id) {
+        g_cursor_visible = show;
+        return true;
+    }
+    /* Preserve controlq and Virgl contexts. Never reuse a timed-out command;
+     * if the host resumes, a final resource-zero update follows it. */
+    cmd.hdr.type = VIRTIO_GPU_CMD_UPDATE_CURSOR;
+    cmd.resource_id = 0;
+    cursor_submit(cmd, true, &id);
+    virtqueue_break(&g_cursorq);
+    __atomic_store_n(&g_cursor_available, false, __ATOMIC_RELEASE);
+    g_cursor_visible = false;
+    klog_warn("VirtIO-GPU: cursorq failed, switching to software cursor");
+    return false;
+}
+
+static bool cursor_hide(void) {
+    return !g_cursor_visible || cursor_send(false, false);
+}
+
+static void cursor_drop(void) {
+    cursor_hide();
+    if (!g_dma_quarantined && !retire_surface(&g_cursor))
+        __atomic_store_n(&g_cursor_available, false, __ATOMIC_RELEASE);
+}
+
+void virtio_gpu_cursor_release(void) {
+    virtio_gpu_lock();
+    cursor_drop();
+    g_cursor_x = g_cursor_y = 0;
+    g_hot_x = g_hot_y = 0;
+    virtio_gpu_unlock();
+}
+
+static void cursor_replay(void) {
+    if (g_cursor.ready && !g_disabled && !g_disconnected && !cursor_send(true, false))
+        cursor_drop();
+}
+
+int virtio_gpu_cursor(bool update, const uint32_t *pixels, uint32_t hot_x, uint32_t hot_y,
+                      bool move, int32_t x, int32_t y) {
+    const uint32_t side = VIRTIO_GPU_CURSOR_SIZE;
+    const size_t bytes = side * side * sizeof(*pixels);
+    virtio_gpu_lock();
+    if (!virtio_gpu_has_cursor()) goto out;
+    if (move) {
+        g_cursor_x = x;
+        g_cursor_y = y;
+    }
+    if (update && !pixels) {
+        cursor_drop();
+    } else {
+        if (update) {
+            if (!g_cursor.ready) {
+                g_cursor.width = g_cursor.height = side;
+                g_cursor.dma = alloc_dma_zero(bytes, &g_cursor.phys);
+                if (!g_cursor.dma || !map_surface_format(&g_cursor, virtio_gpu_alloc_resource_id(),
+                                                        VIRTIO_GPU_FORMAT_B8G8R8A8_UNORM)) goto fail;
+            }
+            memcpy(g_cursor.dma, pixels, bytes);
+            /* Wait for the controlq transfer fence before publishing on the
+             * independent cursorq, including when replacing a visible image. */
+            if (!upload_frame(g_cursor.id, side, side)) goto fail;
+            g_hot_x = hot_x;
+            g_hot_y = hot_y;
+        }
+        if (g_cursor.ready && !g_disabled && !g_disconnected &&
+            !cursor_send(true, !update && g_cursor_visible)) goto fail;
+    }
+    bool ok = virtio_gpu_has_cursor();
+    virtio_gpu_unlock();
+    return ok ? 0 : -6;
+fail:
+    cursor_drop();
+    __atomic_store_n(&g_cursor_available, false, __ATOMIC_RELEASE);
+out:
+    virtio_gpu_unlock();
+    return -6;
 }
 
 /* The host advertises preferred sizes. Only KMS can change the stride of
@@ -599,6 +751,7 @@ static void check_display_locked(void) {
     if (events & 1U) mmio_write32(g_transport.device + 4, 1U);
     else if (!g_disconnected) return;
     uint32_t old = g_output;
+    cursor_hide();
     if (!query_output(NULL)) {
         virtio_gpu_fail_queue();
         return;
@@ -612,6 +765,7 @@ static void check_display_locked(void) {
         virtio_gpu_set_scanout_t off = { .hdr.type = VIRTIO_GPU_CMD_SET_SCANOUT, .scanout_id = old };
         surface_command(&off, sizeof(off), NULL);
     }
+    cursor_replay();
 }
 
 /* Called only after reset acknowledgement and after the failing transaction
@@ -633,6 +787,7 @@ static bool restart_2d_locked(void) {
 
 static void virtio_gpu_unlock(void) {
     if (g_ctrl_failed && virtio_gpu_is_active()) {
+        if (!g_dma_quarantined) cursor_reset_locked();
         /* A reset destroys Virgl contexts, so never silently replay their IDs. */
         /* Only a subsequent normal presentation replenishes this budget. */
         while (!g_dma_quarantined && g_recovery_attempts < 2 &&
@@ -676,11 +831,19 @@ int virtio_gpu_disable(uint64_t preserve_generation) {
         virtio_gpu_unlock();
         return -5;
     }
+    cursor_hide();
     bool ok = g_disabled || g_disconnected || bind_surface(0, 0, 0);
     if (ok) {
         __atomic_store_n(&g_disabled, true, __ATOMIC_RELEASE);
-        if (!preserve_generation) scanout_invalidate(&g_scanout);
-    } else restore_surface();
+        if (!preserve_generation) {
+            scanout_invalidate(&g_scanout);
+            cursor_drop();
+            g_cursor_x = g_cursor_y = 0;
+        }
+    } else {
+        restore_surface();
+        cursor_replay();
+    }
     virtio_gpu_unlock();
     return ok ? 0 : -5;
 }
@@ -771,7 +934,9 @@ int virtio_gpu_present(const uint32_t *src, size_t pitch, virtio_gpu_rect_t view
     g_staging = next.staging;
     *generation = scanout_replace(&g_scanout, &prepared);
     spinlock_release_irqrestore(&g_virtio_gpu_lock, flags);
+    bool replay_cursor = g_disabled || !expected_generation;
     __atomic_store_n(&g_disabled, false, __ATOMIC_RELEASE);
+    if (replay_cursor) cursor_replay();
     g_recovery_attempts = 0;
     __atomic_fetch_add(&g_present_count, 1, __ATOMIC_RELAXED);
     ret = 0;
@@ -1123,6 +1288,7 @@ bool virtio_gpu_init(pci_device_t *pci_dev) {
         goto fail;
     }
 
+    setup_cursor_queue();
     int irq_vector = virtio_pci_enable_msix(&g_transport, 0, virtio_gpu_interrupt, &g_transport);
     __atomic_store_n(&g_irq_vector, irq_vector, __ATOMIC_RELAXED);
     if (irq_vector >= 0) {
@@ -1260,6 +1426,7 @@ fail:
     g_has_virgl_3d = false;
     g_vgpu_pci = NULL;
     if (virtio_pci_close(&g_transport)) {
+        cursor_reset_locked();
         if (g_fb_virt) pmm_free_pages(g_fb_phys, g_fb_num_pages);
         dma_sg_free(&g_extra_buf);
         if (g_indirect_desc) pmm_free_page(g_indirect_phys);
