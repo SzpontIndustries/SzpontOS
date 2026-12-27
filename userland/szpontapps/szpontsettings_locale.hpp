@@ -11,6 +11,19 @@ struct Message {
 };
 
 inline constexpr Message messages[] = {
+    {"Interrupted draft", "Przerwany szkic"}, {"Restore", "Przywróć"},
+    {"Restore checked sections to review. Unchecked changes will be discarded.", "Przywróć zaznaczone sekcje do przeglądu. Pozostałe zmiany zostaną odrzucone."},
+    {"Discard interrupted draft?", "Odrzucić przerwany szkic?"},
+    {"Review the interrupted draft first.", "Najpierw sprawdź przerwany szkic."},
+    {"Choose version", "Wybierz wersję"}, {"Current → Draft", "Bieżące → Szkic"},
+    {"Before interruption", "Wartość bazowa szkicu"},
+    {"Choose a version for each conflict.", "Wybierz wersję dla każdego konfliktu."},
+    {"Some entries are unavailable and will be skipped.", "Niedostępne wpisy zostaną pominięte."},
+    {"Draft unreadable or unavailable.", "Szkic nieczytelny lub niedostępny."},
+    {"Cannot update recovery draft.", "Nie można zaktualizować szkicu."},
+    {"Restore only stages changes. Apply saves them.", "Przywróć wczytuje szkic. Zastosuj zapisuje zmiany."},
+    {"The draft may reappear next time.", "Szkic może pojawić się przy kolejnym uruchomieniu."},
+    {"Close anyway", "Zamknij mimo to"},
     {"Login repair backups", "Kopie z naprawy przy logowaniu"},
     {"Saved (draft) → Backup. Select fields to recover.", "Zapisane (szkic) → Kopia. Wybierz pola do odzyskania."},
     {"No login backups.", "Brak kopii z logowania."},

@@ -13,6 +13,7 @@
 #include "settings_catalog.hpp"
 #include "settings_backup_journal.hpp"
 #include "settings_restore_points.hpp"
+#include "settings_draft_recovery.hpp"
 #include "settings_regional_recovery.hpp"
 #include "settings_pins_transfer.hpp"
 #include "Config.hpp"
@@ -1550,9 +1551,13 @@ public:
         add_child(scroll_);
 
         defaults_btn_->on_click.connect([this]() { reset_defaults(); });
-        revert_btn_->on_click.connect([this]() { revert_changes(); });
+        revert_btn_->on_click.connect([this]() {
+            if (recovering()) return discard_interrupted();
+            revert_changes();
+            flush_draft();
+        });
         apply_btn_->set_style(ButtonStyle::Primary);
-        apply_btn_->on_click.connect([this]() { apply_all(); });
+        apply_btn_->on_click.connect([this]() { recovering() ? restore_interrupted() : apply_all(); });
         add_child(defaults_btn_);
         add_child(revert_btn_);
         add_child(apply_btn_);
@@ -1590,7 +1595,7 @@ public:
         sync_controls_from_state();
         appearance_connection_ = ThemeManager::instance().appearance_changed.connect([this] {
             const auto &latest = ThemeManager::instance().appearance();
-            if (saving_ || latest == saved_app_) return;
+            if (saving_ || recovering() || latest == saved_app_) return;
             if (dirty_) {
                 set_status(tr("External changes will be merged on Apply."));
                 return;
@@ -1599,7 +1604,9 @@ public:
             sync_appearance();
         });
         refresh_backup();
-        select_tab(backup_log_.filesystem ? presets_tab_ : 0);
+        draft_ready_ = true;
+        if (!draft_store_.open(interrupted_)) set_status(tr("Draft unreadable or unavailable."), true);
+        select_tab(recovering() ? review_tab_ : backup_log_.filesystem ? presets_tab_ : 0);
         if (recovery) set_status(tr(recovery), true);
         // The desktop requests logout via the same WM_DELETE_WINDOW as close.
         window_.set_close_guard([this] {
@@ -1611,12 +1618,22 @@ public:
             }
             if (saving_ || pending_mode_ || mode_dialog_->is_visible()) return false;
             if (discard_ || !has_changes()) {
+                if (!recovering() && draft_saved_ && !draft_store_.save({})) {
+                    discard_ = false;
+                    mode_dialog_->present(tr("Cannot update recovery draft."), tr("The draft may reappear next time."),
+                        tr("Close anyway"), [this] { draft_saved_ = false; discard_ = true; window_.close(); });
+                    return false;
+                }
+                draft_ready_ = false;
+                if (draft_timer_) Application::instance()->cancel_timer(draft_timer_);
+                draft_timer_ = 0;
                 if (picker_ && picker_->is_visible()) picker_->close();
                 shutdown_catalog();
                 wall_preview_->shutdown();
                 backup_preview_->shutdown();
                 return true;
             }
+            flush_draft();
             mode_dialog_->present(tr("Save changes before closing?"),
                 tr("This choice applies to all settings panels."), tr("Save all"), [this] { apply_all(true); },
                 tr("Discard all"), [this] { discard_ = true; window_.close(); });
@@ -1625,6 +1642,7 @@ public:
     }
 
     ~SettingsCenter() override {
+        if (draft_timer_ && Application::instance()) Application::instance()->cancel_timer(draft_timer_);
         shutdown_catalog();
         if (dir_worker_.fd() >= 0 && Application::instance()) Application::instance()->unwatch_fd(dir_worker_.fd());
         if (transaction_ && Application::instance()) Application::instance()->cancel_timer(save_timer_);
@@ -1738,7 +1756,8 @@ protected:
             painter.draw_text({header_rect_.x + ui_px(16), ui_px(10), header_rect_.width - ui_px(150), ui_px(24)},
                               tr(tab_titles_[active_tab_]), theme.title_font(), theme.text_primary());
             painter.draw_text({header_rect_.x + ui_px(16), ui_px(36), header_rect_.width - ui_px(150), ui_px(18)},
-                              tr(tab_subtitles_[active_tab_]), theme.caption_font(), theme.text_secondary());
+                              recovering() ? tr("Restore only stages changes. Apply saves them.") : tr(tab_subtitles_[active_tab_]),
+                              theme.caption_font(), theme.text_secondary());
         }
         if (has_changes()) {
             int pw = ui_px(136), ph = ui_px(24);
@@ -1759,6 +1778,7 @@ protected:
 
 private:
     void mark_dirty(bool appearance = true) {
+        schedule_draft();
         if (appearance && catalog_pending_ && catalog_view_ == CatalogView::Defaults) invalidate_catalog();
         // A delayed widget callback (e.g. paste) can outlive the focus change.
         if (transaction_) ++generation_;
@@ -1817,7 +1837,7 @@ private:
         reload_terminal();
         terminal_.changed.connect([this] { preview_terminal(); mark_dirty(false); });
         terminal_connection_ = TerminalProfiles::instance().changed.connect([this] {
-            if (saving_) return;
+            if (saving_ || recovering()) return;
             if (!terminal_dirty()) reload_terminal();
             else if (!(terminal_.draft() == TerminalProfiles::instance().current()))
                 set_status(tr("Terminal changed elsewhere. Apply to merge changes."));
@@ -1845,6 +1865,7 @@ private:
     }
 
     void select_tab(int idx) {
+        if (recovering() && idx != review_tab_) return set_status(tr("Review the interrupted draft first."), true);
         if (idx < 0 || static_cast<size_t>(idx) >= pages_.size()) return;
         if (browse_index_ >= 0) {
             ++dir_request_;
@@ -1859,7 +1880,7 @@ private:
         for (size_t i = 0; i < tab_buttons_.size(); ++i) {
             tab_buttons_[i]->set_active(static_cast<int>(i) == idx);
         }
-        if (idx == review_tab_) build_review();
+        if (idx == review_tab_) recovering() ? build_interrupted() : build_review();
         scroll_->set_content(pages_[idx]);
         if (idx == region_tab_) refresh_recovery();
         if (idx == presets_tab_) {
@@ -1875,9 +1896,10 @@ private:
     }
 
     void update_actions(int idx) {
+        apply_btn_->set_text(tr(recovering() ? "Restore" : "Apply"));
         defaults_btn_->set_text(idx == review_tab_ ? tr("Select all") : idx == presets_tab_ ? tr("Refresh") :
                                 idx == apps_tab_ || idx == startup_tab_ ? tr("Reset") : tr("Defaults"));
-        revert_btn_->set_text(idx == apps_tab_ ? tr("Discard") :
+        revert_btn_->set_text(recovering() || idx == apps_tab_ ? tr("Discard") :
             idx == terminal_tab_ || idx == startup_tab_ ? tr("Reload") : tr("Revert"));
     }
 
@@ -2332,6 +2354,7 @@ private:
         power_timeout_->on_selected.connect([this](int i) {
             if (i < 0 || size_t(i) >= std::size(session_dpms_minutes)) return;
             pending_region_.dpms_minutes = session_dpms_minutes[i];
+            schedule_draft();
             update(header_rect_);
         });
         power_card->add_full_widget(power_timeout_, 36);
@@ -2340,6 +2363,7 @@ private:
         auto input_card = input_card_ = std::make_shared<SectionCard>("Keyboard & Pointer", "Apply to update X11 and save for this account");
         kbd_repeat_switch_->on_toggled.connect([this](bool on) {
             pending_region_.input.repeat = on;
+            schedule_draft();
             update(header_rect_);
         });
         input_card->add_row("Keyboard Auto-Repeat", "Repeat held keys automatically in X11", kbd_repeat_switch_);
@@ -2347,11 +2371,13 @@ private:
         input_card->add_row("Repeat Rate", rate_label(pending_region_.input), rate_slider_);
         delay_slider_->on_value_changed.connect([this](float v) {
             pending_region_.input.delay_ms = static_cast<int>(v + 0.5f);
+            schedule_draft();
             input_card_->set_detail(delay_slider_.get(), delay_label(pending_region_.input));
             update(header_rect_);
         });
         rate_slider_->on_value_changed.connect([this](float v) {
             pending_region_.input.rate_hz = static_cast<int>(v + 0.5f);
+            schedule_draft();
             input_card_->set_detail(rate_slider_.get(), rate_label(pending_region_.input));
             update(header_rect_);
         });
@@ -2360,6 +2386,7 @@ private:
             int value = static_cast<int>(v + 0.5f);
             if (value == pending_region_.input.acceleration) return;
             pending_region_.input.acceleration = value;
+            schedule_draft();
             set_status(tr("Pointer acceleration: ") + std::to_string(value) + tr("x. Click Apply to save."));
             update(header_rect_);
         });
@@ -2369,6 +2396,7 @@ private:
             int value = static_cast<int>(v + 0.5f);
             if (value == pending_region_.input.threshold) return;
             pending_region_.input.threshold = value;
+            schedule_draft();
             set_status(tr("Pointer threshold: ") + std::to_string(value) + tr(" px. Click Apply to save."));
             update(header_rect_);
         });
@@ -2544,6 +2572,8 @@ private:
                 update(header_rect_);
             } else set_status(tr("Cannot load ") + dirs_path_ + tr(". Retry Revert."), true);
             for (auto &box : dir_boxes_) box->set_enabled(config_base_[DirsFile].readable);
+            if (recovering()) select_tab(review_tab_);
+            else if (reverting && result.ok) flush_draft();
             return;
         }
         if (browse_index_ < 0) return;
@@ -2709,7 +2739,13 @@ private:
     void refresh_catalog(bool discard = false, bool defaults = false, bool overview = false) {
         if (catalog_closed_ || saving_ || transaction_) return;
         CatalogView view;
-        if (defaults) view = CatalogView::Defaults;
+        if (recovering()) {
+            if (dirs_loading_) return;
+            if (!draft_apps_read_ && (interrupted_.count("emulator") || has_prefix("mime:"))) view = CatalogView::Apps;
+            else if (!draft_startup_read_ && has_prefix("start:")) view = CatalogView::Startup;
+            else return;
+            overview = true;
+        } else if (defaults) view = CatalogView::Defaults;
         else if (active_tab_ == apps_tab_) view = CatalogView::Apps;
         else if (active_tab_ == startup_tab_) view = CatalogView::Startup;
         else if (active_tab_ == desktop_tab_) view = CatalogView::Menu;
@@ -2762,6 +2798,25 @@ private:
         auto result = catalog_worker_->take();
         if (catalog_closed_ || !result.id || result.id != catalog_generation_) return;
         catalog_pending_ = catalog_discard_ = false;
+        if (recovering()) {
+            bool ok = !result.error && result.account == SettingsCatalog::environment();
+            if (result.view == CatalogView::Apps) {
+                draft_apps_read_ = true;
+                if (ok) {
+                    emulator_ready_ = result.data.emulator_readable;
+                    emulator_base_ = std::move(result.data.emulator);
+                    app_versions_ = std::move(result.data.versions);
+                    for (auto &issue : result.data.issues) issues_[issue.mime] = std::move(issue);
+                }
+            } else {
+                draft_startup_read_ = true;
+                if (ok) {
+                    startup_valid_ = true;
+                    show_startup_list(&result.data.startup);
+                }
+            }
+            return select_tab(review_tab_);
+        }
         if (saving_ || transaction_ || result.transaction != generation_ || pending_mode_ || mode_dialog_->is_visible()) return;
         if (result.account != SettingsCatalog::environment()) return refresh_catalog();
         if (result.error) return catalog_failed(result.error);
@@ -2806,7 +2861,7 @@ private:
             if (result.view == CatalogView::Defaults) apply_appearance_defaults();
             else refresh_pins(pinned_list_->selected());
         }
-        if (result.discard) mark_dirty(false);
+        if (result.discard) { mark_dirty(false); flush_draft(); }
     }
 
     void add_catalog_refresh(const std::shared_ptr<SectionCard> &card) {
@@ -3252,6 +3307,7 @@ private:
 
 public:
     void open_backup(const std::string &path) {
+        if (recovering()) { deferred_backup_ = path; return; }
         FileSnapshot file;
         if (!file.capture(path, SettingsTransfer::limit) || !file.base.filesystem)
             return set_status(tr("Backup unreadable or too large."), true);
@@ -4544,6 +4600,7 @@ private:
     }
 
     void region_changed() {
+        schedule_draft();
         region_dirty_ = session_difference(&saved_region_, &pending_region_) & (SESSION_LANG | SESSION_LAYOUT | SESSION_ZONE);
         update_recovery_details();
         update();
@@ -4719,6 +4776,7 @@ private:
             pending_region_.input = session_input_defaults();
             pending_region_.dpms_minutes = SESSION_DPMS_DEFAULT;
             sync_display_input();
+            schedule_draft();
             set_status(tr("Screen power and input defaults loaded. Click Apply to save."));
             update();
             return;
@@ -4806,6 +4864,301 @@ private:
         return std::string_view(field.label) == "Screen power" ? Screen : Input;
     }
 
+    SettingsDraft::Store draft_store_;
+    SettingsDraft::Edits interrupted_;
+    TimerId draft_timer_{};
+    bool draft_ready_{}, draft_saved_{};
+    std::string deferred_backup_;
+    struct Candidate {
+        Section section;
+        std::shared_ptr<SegmentedControl> conflict;
+    };
+    std::map<std::string, Candidate> candidates_;
+    ViewerTransfer::Section interrupted_viewer_;
+
+    bool recovering() const { return !interrupted_.empty(); }
+
+    bool draft_apps_read_{}, draft_startup_read_{};
+    bool has_prefix(const std::string &prefix) const {
+        auto it = interrupted_.lower_bound(prefix);
+        return it != interrupted_.end() && it->first.rfind(prefix, 0) == 0;
+    }
+
+    static std::string startup_context(const XdgRegistry::AutostartEntry &entry) {
+        // Detect a replacement command behind an unchanged on/off switch.
+        const auto &app = startup_program(entry);
+        std::string data = app.desktop_file + '\0' + app.exec + '\0' + app.try_exec + '\0' + app.path + '\0' +
+                           std::to_string(app.terminal) + std::to_string(entry.user) + std::to_string(entry.default_enabled);
+        return std::to_string(settings_hash(data.data(), data.size()));
+    }
+
+    static std::string association_base(const XdgRegistry::Version &version) {
+        std::string stored;
+        return version.stored_default(stored) ? stored : "Multiple or invalid defaults";
+    }
+
+    static std::string association_context(const AssociationIssues &issues, const std::string &mime) {
+        auto it = issues.find(mime);
+        if (it == issues.end()) return {};
+        const auto &issue = it->second;
+        return std::to_string(int(issue.issue)) + ':' + issue.stored + ':' + issue.effective;
+    }
+
+    static std::string config_context(const ConfigBase &base, int key) {
+        // Distinguish an absent override from an explicit fallback, and an
+        // unknown boolean spelling from a deliberate "false".
+        if (!base.values[key]) return "absent";
+        return *base.values[key] == base.displayed(key) ? "" : "raw:" + *base.values[key];
+    }
+
+    std::string emulator_value() const {
+        return emulator_base_.records.empty() ? std::string{} : emulator_base_.records.back();
+    }
+
+    std::string emulator_context() const {
+        std::string all;
+        for (const auto &line : emulator_base_.records) all += line + '\0';
+        return std::to_string(settings_hash(all.data(), all.size()));
+    }
+
+    SettingsDraft::Edits draft_edits() const {
+        SettingsDraft::Edits edits;
+        auto base = SettingsPresets::Draft{saved_region_, displayed_app_, saved_terminal_}.fields();
+        auto fields = current_preset().fields();
+        for (size_t i = 0; i < fields.size(); ++i) {
+            if (fields[i].value != base[i].value)
+                edits[fields[i].label] = {base[i].value, fields[i].value, {}};
+        }
+        if (wallpaper_edited_ && wall_copy_->is_checked())
+            edits["copy"] = {"0", "1", pending_app_.wallpaper};
+        for (const auto &[mime, id] : app_drafts_)
+            edits["mime:" + mime] = {association_base(app_base_.at(mime)), id.empty() ? id : id + ".desktop",
+                                     association_context(repairs_, mime)};
+        if (emulator_draft_) edits["emulator"] = {emulator_value(), *emulator_draft_, emulator_context()};
+        for (const auto &[id, enabled] : startup_drafts_)
+            if (auto entry = find_startup(startup_entries_, id))
+                edits["start:" + id] = {std::to_string(entry->active()), std::to_string(enabled), startup_context(*entry)};
+        if (viewer_draft_) edits["viewer"] = {ViewerTransfer::bytes(viewer_draft_->base.values),
+                                             ViewerTransfer::bytes(viewer_draft_->desired), {}};
+        auto configs = config_fields();
+        for (int file = 0; file < FileCount; ++file) {
+            if (!config_base_[file].readable || (file != DirsFile && geteuid())) continue;
+            for (const auto &[key, value] : configs[file]) {
+                auto old = config_base_[file].displayed(key);
+                if (old != value) edits["config:" + std::string(field_names[key])] = {old, value,
+                    config_context(config_base_[file], key)};
+            }
+        }
+        // A RandR trial is not a durable preference. Only the idle timeout
+        // from the Screen section participates in crash recovery.
+        return edits;
+    }
+
+    void flush_draft() {
+        if (!draft_ready_ || recovering() || saving_) return;
+        if (draft_timer_) Application::instance()->cancel_timer(draft_timer_);
+        draft_timer_ = 0;
+        auto edits = draft_edits();
+        if (!draft_store_.save(edits)) set_status(tr("Cannot update recovery draft."), true);
+        draft_saved_ = draft_store_.pending();
+    }
+
+    void schedule_draft() {
+        if (!draft_ready_ || recovering()) return;
+        if (draft_timer_) Application::instance()->cancel_timer(draft_timer_);
+        draft_timer_ = Application::instance()->set_timeout(450, [this] {
+            draft_timer_ = 0;
+            if (saving_) schedule_draft();
+            else flush_draft();
+        });
+    }
+
+    static const char *section_title(Section section) {
+        return section == Look ? "Appearance" : section == Term ? "Terminal" :
+            section == Region ? "Region & Language" : section == Input ? "Keyboard & Pointer" :
+            section == Screen ? "Screen" : section == Startup ? "Startup Apps" :
+            section == Repairs ? "Repair defaults" : section == Apps ? "Default Apps" : section == Folders ? "User Folders" :
+            section == Viewer ? "SzpontView" : section == Services ? "Network" : "Display Manager (/etc/szpontlogin.conf)";
+    }
+
+    void build_interrupted() {
+        auto page = pages_[review_tab_] = std::make_shared<TabPage>("DraftRecovery");
+        review_switches_.clear();
+        candidates_.clear();
+        if (dirs_loading_ || catalog_pending_) {
+            page->add_card(std::make_shared<SectionCard>("Interrupted draft", dirs_loading_ ? "Loading folders…" : "Loading applications…"));
+            return;
+        }
+        auto intro = std::make_shared<SectionCard>("Interrupted draft", "Restore checked sections to review. Unchecked changes will be discarded.");
+        page->add_card(intro);
+        std::map<Section, std::shared_ptr<SectionCard>> cards;
+        size_t known = 0;
+        auto offer = [&](const std::string &key, Section section, std::string label, std::string current,
+                         std::string context = {}) {
+            auto it = interrupted_.find(key);
+            if (it == interrupted_.end()) return;
+            const auto &edit = it->second;
+            ++known;
+            if (current == edit.value) return;
+            bool conflict = edit.base != current || edit.context != context;
+            auto &card = cards[section];
+            if (!card) {
+                card = std::make_shared<SectionCard>(section_title(section), "Current → Draft");
+                auto toggle = review_switches_[section] = std::make_shared<Switch>("", true);
+                card->add_row("Include section", {}, toggle);
+                page->add_card(card);
+            }
+            auto &row = candidates_[key];
+            row.section = section;
+            if (conflict) label = tr("Conflict: ") + label;
+            if (section == Viewer)
+                add_difference(card, label, viewer_label(viewer_base_.values), viewer_label(*interrupted_viewer_));
+            else if (section == Startup || key == "copy")
+                add_difference(card, label, tr(current == "1" ? "On" : "Off"), tr(edit.value == "1" ? "On" : "Off"));
+            else {
+                if (conflict && edit.base != current)
+                    card->add_dynamic_row([base = edit.base] { return std::make_pair(tr("Before interruption"), base.empty() ? "—" : base); });
+                add_difference(card, label, current, edit.value);
+            }
+            if (conflict) {
+                row.conflict = std::make_shared<SegmentedControl>();
+                row.conflict->set_options({tr("Choose version"), tr("Keep mine"), tr("Use external")});
+                row.conflict->set_selected(0, false);
+                card->add_full_widget(row.conflict, 36);
+            }
+        };
+        auto preset = current_preset().fields();
+        for (const auto &field : preset) offer(field.label, field_section(field), tr(field.label), field.value);
+        if (auto it = interrupted_.find("copy"); it != interrupted_.end() && it->second.value == "1")
+            offer("copy", Look, tr("Private wallpaper copy"), "0", interrupted_.count("Wallpaper") ?
+                  interrupted_.at("Wallpaper").value : pending_app_.wallpaper);
+        if (emulator_ready_) offer("emulator", Apps, tr("Default terminal"), emulator_value(), emulator_context());
+        for (const auto &[mime, version] : app_versions_) {
+            auto key = "mime:" + mime;
+            auto it = interrupted_.find(key);
+            if (it == interrupted_.end()) continue;
+            const auto &id = it->second.value;
+            if (!id.empty() && (id.size() <= 8 || id.substr(id.size() - 8) != ".desktop" ||
+                !XdgRegistry::valid_id(id.substr(0, id.size() - 8)))) continue;
+            offer(key, issues_.count(mime) ? Repairs : Apps, mime, association_base(version), association_context(issues_, mime));
+        }
+        for (const auto &entry : startup_entries_) {
+            auto key = "start:" + entry.app.id;
+            auto it = interrupted_.find(key);
+            if (!entry.editable || it == interrupted_.end() || (it->second.value != "0" && it->second.value != "1")) continue;
+            offer(key, Startup, entry.app.id + " · " + startup_program(entry).exec,
+                  std::to_string(entry.active()), startup_context(entry));
+        }
+        if (auto it = interrupted_.find("viewer"); it != interrupted_.end()) {
+            auto data = std::string(ViewerTransfer::header) + it->second.value;
+            std::string_view tail(data);
+            if (ViewerTransfer::consume(tail, interrupted_viewer_) && tail.empty() && interrupted_viewer_ &&
+                ViewerTransfer::capture(viewer_base_)) offer("viewer", Viewer, "SzpontView", ViewerTransfer::bytes(viewer_base_.values));
+        }
+        auto configs = config_fields();
+        for (int file = 0; file < FileCount; ++file) {
+            if (!config_base_[file].readable || (file != DirsFile && geteuid())) continue;
+            for (const auto &[key, value] : configs[file])
+                offer("config:" + std::string(field_names[key]), file == DirsFile ? Folders : file == LoginFile ? Login : Services,
+                      tr(field_names[key]), value, config_context(config_base_[file], key));
+        }
+        if (known != interrupted_.size()) intro->add_row("Some entries are unavailable and will be skipped.", {}, nullptr);
+        else if (candidates_.empty()) intro->add_row("No pending changes.", {}, nullptr);
+    }
+
+    void discard_interrupted() {
+        mode_dialog_->present(tr("Discard interrupted draft?"), tr("This choice applies to all settings panels."),
+            tr("Discard"), [this] { finish_recovery(); });
+    }
+
+    void finish_recovery() {
+        interrupted_.clear();
+        candidates_.clear();
+        select_tab(review_tab_);
+        set_status(has_changes() ? tr("Fields copied to draft. Review changes before applying.") : tr("Changes reverted."));
+        flush_draft();
+        if (!deferred_backup_.empty()) open_backup(deferred_backup_);
+    }
+
+    void restore_interrupted() {
+        if (dirs_loading_ || catalog_pending_) return;
+        unsigned mask = selected_sections();
+        if (!mask) return discard_interrupted();
+        std::map<std::string, std::string> selected;
+        for (const auto &[key, row] : candidates_) {
+            if (!(mask & row.section)) continue;
+            if (row.conflict) {
+                if (row.conflict->selected() == 2) continue;
+                if (row.conflict->selected() != 1) return set_status(tr("Choose a version for each conflict."), true);
+            }
+            selected[key] = interrupted_.at(key).value;
+        }
+        auto fields = current_preset().fields();
+        unsigned changed = 0;
+        for (auto &field : fields) if (selected.count(field.label)) {
+            field.value = selected.at(field.label);
+            changed |= field_section(field);
+        }
+        SettingsPresets::Draft next;
+        if (changed) {
+            if (auto error = decode_preset(SettingsDraft::preset(fields), next)) return set_status(tr(error), true);
+            copy_sections(pending_region_, next.session, changed);
+            sync_region();
+            region_changed();
+            sync_display_input();
+            if (changed & Term) { terminal_.load(next.term); preview_terminal(); }
+            if (changed & Look) { pending_app_ = next.look; sync_appearance(); }
+        }
+        bool copy = selected.count("copy") && interrupted_.at("copy").context == pending_app_.wallpaper;
+        if (copy || selected.count("Wallpaper")) {
+            select_wallpaper(pending_app_.wallpaper, true);
+            wall_copy_->set_checked(copy, false);
+        }
+        if (selected.count("emulator")) emulator_draft_ = selected.at("emulator");
+        for (const auto &[key, value] : selected) {
+            if (key.rfind("mime:", 0) == 0) stage_app(key.substr(5), value.empty() ? value : value.substr(0, value.size() - 8));
+            if (key.rfind("start:", 0) == 0) startup_drafts_[key.substr(6)] = value == "1";
+        }
+        if (selected.count("viewer")) viewer_draft_ = ViewerImport{viewer_base_, *interrupted_viewer_, {}};
+        auto text = [&](int key, const std::shared_ptr<TextBox> &box) {
+            auto it = selected.find("config:" + std::string(field_names[key]));
+            if (it != selected.end()) box->set_text(it->second);
+        };
+        auto toggle = [&](int key, const std::shared_ptr<Switch> &box) {
+            auto it = selected.find("config:" + std::string(field_names[key]));
+            if (it != selected.end()) box->set_checked(it->second == "true", false);
+        };
+        text(Host, hostname_box_); text(Primary, dns1_box_); text(Secondary, dns2_box_);
+        text(Title, login_title_box_); text(Username, login_user_box_);
+        toggle(Network, svc_net_switch_); toggle(Httpd, svc_httpd_switch_); toggle(Sshd, svc_sshd_switch_);
+        toggle(AllowRoot, login_root_switch_);
+        for (int i = 0; i < DirCount; ++i) text(DocumentsDir + i, dir_boxes_[i]);
+        sys_dirty_ = mask & Services;
+        login_dirty_ = mask & Login;
+        mark_dirty((changed & Look) || copy);
+        show_startup_list();
+        show_apps();
+        show_emulators();
+        finish_recovery();
+    }
+
+    static void add_difference(const std::shared_ptr<SectionCard> &card, const std::string &label,
+                               std::string before, std::string after) {
+        if (before.empty()) before = "—";
+        if (after.empty()) after = "—";
+        // Keep long paths and command lines inspectable without splitting UTF-8.
+        std::string text = before + " → " + after;
+        for (size_t pos = 0; pos < text.size();) {
+            size_t end = std::min(pos + 48, text.size());
+            while (end < text.size() && (text[end] & 0xc0) == 0x80) --end;
+            if (end == pos) end = pos + 1;
+            card->add_dynamic_row([label, value = text.substr(pos, end - pos)] {
+                return std::make_pair(label, value);
+            });
+            pos = end;
+        }
+    }
+
     void build_review() {
         auto page = std::make_shared<TabPage>("ReviewPage");
         pages_[review_tab_] = page;
@@ -4814,31 +5167,14 @@ private:
         auto add = [&](Section section, std::string label, std::string before, std::string after) {
             auto &card = cards[section];
             if (!card) {
-                const char *title = section == Look ? "Appearance" : section == Term ? "Terminal" :
-                    section == Region ? "Region & Language" : section == Input ? "Keyboard & Pointer" :
-                    section == Screen ? "Screen" : section == Startup ? "Startup Apps" :
-                    section == Repairs ? "Repair defaults" : section == Apps ? "Default Apps" : section == Folders ? "User Folders" :
-                    section == Viewer ? "SzpontView" : section == Services ? "Network" : "Display Manager (/etc/szpontlogin.conf)";
-                card = std::make_shared<SectionCard>(title, "Saved → Draft");
+                card = std::make_shared<SectionCard>(section_title(section), "Saved → Draft");
                 auto toggle = review_switches_[section] = std::make_shared<Switch>("", true);
                 const char *note = section == Region || section == Folders ? "Sign in again for open apps." :
                     section == Startup || section == Login ? "Takes effect at next login." : "";
                 card->add_row("Include section", note, toggle);
                 page->add_card(card);
             }
-            if (before.empty()) before = "—";
-            if (after.empty()) after = "—";
-            // Keep long paths and command lines inspectable without splitting UTF-8.
-            std::string text = before + " → " + after;
-            for (size_t pos = 0; pos < text.size();) {
-                size_t end = std::min(pos + 48, text.size());
-                while (end < text.size() && (text[end] & 0xc0) == 0x80) --end;
-                if (end == pos) end = pos + 1;
-                card->add_dynamic_row([label, value = text.substr(pos, end - pos)] {
-                    return std::make_pair(label, value);
-                });
-                pos = end;
-            }
+            add_difference(card, label, before, after);
         };
         auto before = SettingsPresets::Draft{saved_region_, displayed_app_, saved_terminal_}.fields();
         auto after = current_preset().fields();
@@ -5047,7 +5383,7 @@ private:
     using StartupChoices = std::map<std::string, StartupConflict>;
     StartupChoices startup_choices_;
 
-    static const auto &startup_program(const StartupEntry &entry) {
+    static const SzpontDesktop::XdgApp &startup_program(const StartupEntry &entry) {
         // A Hidden-only account mask inherits its command from the system file.
         return entry.app.hidden && entry.app.exec.empty() ? entry.system : entry.app;
     }
@@ -6366,10 +6702,12 @@ private:
                 tr("Keep your draft to overwrite on the next Apply,\nor use the external choice for this type only."),
                 tr("Keep mine"), [this, mime, version = tx.conflict_version_] {
                     app_base_[mime] = version;
+                    flush_draft();
                     refresh_review();
                     set_status(tr("Draft kept. Apply to overwrite ") + type_label(mime) + ".");
                 }, tr("Use external"), [this, mime] {
                     discard_app(mime);
+                    flush_draft();
                     app_versions_.clear();
                     displayed_mime_.clear();
                     if (active_tab_ == apps_tab_) refresh_catalog();
@@ -6490,6 +6828,7 @@ private:
             preview_preset();
         }
         set_status(regional ? tr("Saved. Sign in again for open apps.") : tr("Settings applied."));
+        flush_draft();
         update();
         if (tx.journal.error || tx.history_warning) close_after_save_ = false;
         if (close_after_save_) {
@@ -6503,7 +6842,8 @@ private:
     }
 
     void apply_sections(unsigned mask, bool close_after) {
-        if (saving_ || pending_mode_ || mode_dialog_->is_visible()) return;
+        if (saving_ || recovering() || pending_mode_ || mode_dialog_->is_visible()) return;
+        flush_draft();
         applying_ = mask;
         if (!applying_) return set_status(tr("Select a changed section."), true);
         session_choices_ = {};
@@ -6584,7 +6924,7 @@ private:
         }
         if ((applying_ & Viewer) && viewer_draft_) {
             draft.viewer = viewer_draft_;
-            draft.imports.push_back(viewer_draft_->guard);
+            if (!viewer_draft_->guard.source.empty()) draft.imports.push_back(viewer_draft_->guard);
         }
         if (applying_ & Apps) {
             draft.emulator = emulator_draft_;
