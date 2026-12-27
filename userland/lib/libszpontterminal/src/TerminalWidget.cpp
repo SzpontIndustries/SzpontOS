@@ -130,31 +130,71 @@ std::string special_key(uint32_t sym, int modifier, const TerminalSession &sessi
 
 struct TerminalWidget::ExportJob {
     std::weak_ptr<TerminalSession> session;
-    std::string text, path, folder;
-    file_version_t parent{}, target{};
+    std::string text;
+    FilePicker::SaveTarget target;
+    struct stat selected{};
     pthread_t thread{};
-    std::atomic<bool> done{};
-    bool running{}, published{};
+    std::atomic<bool> done{}, cancelled{};
+    bool running{}, confirmed{}, published{}, sync_failed{};
     int error{};
 
     ~ExportJob() { if (running) pthread_join(thread, nullptr); }
 
-    bool same_folder(const file_version_t &id) const {
-        return parent.filesystem == id.filesystem && parent.inode == id.inode && parent.generation == id.generation;
+    static bool same_object(const file_version_t &a, const file_version_t &b) {
+        return a.filesystem && a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
     }
 
-    int stage(int fd, file_version_t &version) const {
+    int check_destination(int directory, const char *leaf) {
+        file_version_t current{};
+        if (szpont_lversion(target.path.c_str(), &current)) {
+            if (errno != ENOENT) return errno;
+            return target.version ? EAGAIN : 0;
+        }
+        if (!target.version || !same_object(*target.version, current) ||
+            current.changes != target.version->changes) return EAGAIN;
+
+        // Check write access without truncating or following the selected name.
+        int fd = openat(directory, leaf, O_WRONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) return errno;
+        struct stat st{};
+        int result = (fstat(fd, &st) || fversion(fd, &current)) ? errno : 0;
+        if (close(fd) && !result) result = errno;
+        if (result) return result;
+        if (!same_object(*target.version, current) || current.changes != target.version->changes) return EAGAIN;
+        if (confirmed && (st.st_uid != selected.st_uid || st.st_gid != selected.st_gid ||
+                          st.st_mode != selected.st_mode || st.st_nlink != selected.st_nlink)) return EAGAIN;
+        if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid() ||
+            (st.st_mode & (S_ISUID | S_ISGID | S_ISVTX))) return EACCES;
+        if (!confirmed) selected = st;
+        return 0;
+    }
+
+    int stage(int fd, file_version_t &version) {
         for (size_t pos = 0; pos < text.size();) {
+            if (cancelled) return ECANCELED;
             ssize_t n = write(fd, text.data() + pos, std::min<size_t>(65536, text.size() - pos));
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return n ? errno : EIO;
             pos += n;
         }
         struct stat st{};
-        if (fversion(fd, &version) || fsync(fd) || fstat(fd, &st)) return errno;
-        if (st.st_nlink != 1 || st.st_size != static_cast<off_t>(text.size())) return EAGAIN;
+        auto inspect = [&]() -> int {
+            if (fstat(fd, &st)) return errno;
+            if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_size != static_cast<off_t>(text.size())) return EAGAIN;
+            if (st.st_uid != geteuid() || (target.version &&
+                (st.st_uid != selected.st_uid || st.st_gid != selected.st_gid))) return EACCES;
+            return 0;
+        };
+        if (int cause = inspect()) return cause;
+        mode_t permissions = target.version ? selected.st_mode & 0777 : st.st_mode & 0600;
+        if (target.version && fchmod(fd, permissions)) return errno;
+        if (fversion(fd, &version)) return errno;
+        if (fsync(fd)) { sync_failed = true; return errno; }
+        if (int cause = inspect()) return cause;
+        if ((st.st_mode & 07777) != permissions) return EAGAIN;
         char buffer[8192];
         for (size_t pos = 0; pos < text.size();) {
+            if (cancelled) return ECANCELED;
             ssize_t n = pread(fd, buffer, std::min(sizeof(buffer), text.size() - pos), pos);
             if (n < 0 && errno == EINTR) continue;
             if (n < 0) return errno;
@@ -165,6 +205,12 @@ struct TerminalWidget::ExportJob {
     }
 
     int save() {
+        if (cancelled) return ECANCELED;
+        const auto &path = target.path;
+        auto slash = path.rfind('/');
+        if (slash == std::string::npos || slash + 1 == path.size()) return EINVAL;
+        auto folder = path.substr(0, slash ? slash : 1);
+        const char *leaf = path.c_str() + slash + 1;
         std::string temp = folder + (folder == "/" ? "" : "/") + ".szponterm-XXXXXXXXXXXX";
         if (temp.size() >= 256 || path.size() >= 256) return ENAMETOOLONG;
         int directory = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
@@ -174,7 +220,12 @@ struct TerminalWidget::ExportJob {
             ~DirectoryGuard() { close(fd); }
         } guard{directory};
         file_version_t current{};
-        if (fversion(directory, &current) || !same_folder(current)) return EAGAIN;
+        if (fversion(directory, &current)) return errno;
+        if (!same_object(target.parent, current)) return EAGAIN;
+        if (int cause = check_destination(directory, leaf)) return cause;
+        // Return to the UI for consent before creating any staging file.
+        if (target.version && !confirmed) return 0;
+        if (cancelled) return ECANCELED;
         int out = -1;
         for (int attempt = 0; attempt < 16; ++attempt) {
             unsigned char random[12];
@@ -197,9 +248,14 @@ struct TerminalWidget::ExportJob {
         auto commit = [&](bool remove) {
             for (int attempt = 0; attempt < 4; ++attempt) {
                 auto epoch = szpont_tree_epoch();
-                if (fversion(directory, &current) || !same_folder(current)) return EAGAIN;
+                if (fversion(directory, &current)) return errno;
+                if (!same_object(target.parent, current)) return EAGAIN;
+                if (!remove) {
+                    if (int cause = check_destination(directory, leaf)) return cause;
+                    if (cancelled) return ECANCELED;
+                }
                 if (!szpont_publish_sibling(temp.c_str(), remove ? nullptr : path.c_str(), &staged,
-                        !remove && target.filesystem ? &target : nullptr, &current, epoch)) return 0;
+                        !remove && target.version ? &*target.version : nullptr, &current, epoch)) return 0;
                 int cause = errno;
                 if (cause != EAGAIN || epoch == szpont_tree_epoch()) return cause;
             }
@@ -254,6 +310,7 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
 }
 
 TerminalWidget::~TerminalWidget() {
+    cancel_export();
     if (starting_ && start_timer_ && Application::instance()) {
         Application::instance()->unwatch_fd(starting_->ready_fd_);
         Application::instance()->cancel_timer(start_timer_);
@@ -268,6 +325,7 @@ void TerminalWidget::request_close(TerminalSession::Activity reviewed) {
     auto session = state_.session;
     if (reviewed.leader <= 1 || session->closing() || reviewed.leader != session->child_pid()) return;
     close_requested_ = true;
+    cancel_export();
     stop_drag();
     session->begin_close(std::move(reviewed));
     cancel_paste();
@@ -552,6 +610,7 @@ bool TerminalWidget::commit_start(int code, const std::vector<std::string> &exec
     start_error_.clear();
     cancel_paste();
     stop_drag();
+    cancel_export();
     state_ = ViewState(session);
     command_ = exec_args;
     custom_title_ = custom_title;
@@ -824,11 +883,11 @@ void TerminalWidget::export_text(TerminalSession::ExportRange range) try {
     bool selection = range == TerminalSession::ExportRange::Selection;
     export_picker_ = std::make_shared<FilePicker>(selection ? "Export selection" : "Export history", true,
         selection ? "selection.txt" : "history.txt", window(), std::vector<FilePicker::Filter>{{"Text", {".txt"}}});
-    export_picker_->on_path.connect([weak = weak_from_this(), job](const std::string &path) {
+    export_picker_->on_save().connect([weak = weak_from_this(), job](const FilePicker::SaveTarget &target) {
         auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
-        if (self && !self->closing() && self->state_.session == job->session.lock()) self->prepare_export(job, path);
+        if (self && !self->closing() && self->state_.session == job->session.lock()) self->prepare_export(job, target);
     });
-    // FilePicker emits on_path just after on_close. Release cancelled snapshots
+    // FilePicker emits on_save just after on_close. Release cancelled snapshots
     // only after that dispatch has finished.
     export_picker_->on_close.connect([weak = weak_from_this()] {
         Application::instance()->set_timeout(0, [weak] {
@@ -841,27 +900,17 @@ void TerminalWidget::export_text(TerminalSession::ExportRange range) try {
     export_notice("Not enough memory for export");
 }
 
-void TerminalWidget::prepare_export(std::shared_ptr<ExportJob> job, const std::string &path) try {
-    job->path = path;
-    auto slash = path.rfind('/');
-    job->folder = slash == std::string::npos ? "." : path.substr(0, slash ? slash : 1);
-    if (szpont_lversion(job->folder.c_str(), &job->parent) || !job->parent.filesystem)
-        return export_notice("Cannot verify export folder");
-    struct stat st{};
-    if (lstat(path.c_str(), &st)) {
-        if (errno != ENOENT) return export_notice("Cannot inspect export destination");
-        return start_export(std::move(job));
-    }
-    if (!S_ISREG(st.st_mode)) return export_notice("Choose a regular file, not a link or device");
-    int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    bool valid = fd >= 0 && !fversion(fd, &job->target) && job->target.filesystem && !fstat(fd, &st) &&
-                 S_ISREG(st.st_mode) && st.st_nlink == 1 && !access(path.c_str(), W_OK);
-    if (fd >= 0) close(fd);
-    if (!valid) return export_notice("Choose a writable document without hard links");
-    exporting_ = std::move(job);
-    confirm_export();
+void TerminalWidget::prepare_export(std::shared_ptr<ExportJob> job, const FilePicker::SaveTarget &target) try {
+    job->target = target;
+    start_export(std::move(job));
 } catch (const std::bad_alloc &) {
     export_notice("Not enough memory for export");
+}
+
+void TerminalWidget::cancel_export() {
+    if (!exporting_) return;
+    exporting_->cancelled = true;
+    if (!exporting_->running) exporting_.reset();
 }
 
 void TerminalWidget::confirm_export() {
@@ -869,13 +918,16 @@ void TerminalWidget::confirm_export() {
     auto job = std::move(exporting_);
     if (closing() || job->session.lock() != state_.session) return;
     cancel_paste();
-    replace_dialog_->present("Replace existing document?", job->path + "\nPrevious contents will be replaced.",
+    replace_dialog_->present("Replace existing document?", job->target.path + "\nPrevious contents will be replaced.",
         "Replace", [this, job] {
-            if (!closing() && job->session.lock() == state_.session) start_export(job);
+            if (closing() || job->session.lock() != state_.session) return;
+            job->confirmed = true;
+            start_export(job);
         });
 }
 
 void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
+    job->done = false;
     int rc = pthread_create(&job->thread, nullptr, [](void *data) -> void * {
         auto &job = *static_cast<ExportJob *>(data);
         try { job.error = job.save(); }
@@ -892,12 +944,23 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
         Application::instance()->cancel_timer(self->export_timer_);
         self->export_timer_ = 0;
         auto job = std::move(self->exporting_);
-        if (self->state_.session != job->session.lock()) return;
-        if (!job->error) self->export_notice("Exported UTF-8: " + job->path);
+        pthread_join(job->thread, nullptr);
+        job->running = false;
+        if (self->closing() || self->state_.session != job->session.lock()) return;
+        if (!job->error && !job->published) {
+            self->exporting_ = std::move(job);
+            return self->confirm_export();
+        }
+        if (!job->error) self->export_notice("Exported UTF-8: " + job->target.path);
         else if (job->published) self->export_notice("File saved, but folder sync failed");
-        else if (job->error == EAGAIN || job->error == EEXIST || job->error == ENOENT)
-            self->export_notice("Export conflict: destination changed; retry");
+        else if (job->error == ECANCELED) self->export_notice("Export cancelled");
         else if (job->error == ENOSPC) self->export_notice("Export failed: no space left");
+        else if (job->sync_failed) self->export_notice("Export failed: file sync failed");
+        else if (job->error == EAGAIN || job->error == EEXIST || job->error == ENOENT ||
+                 job->error == ELOOP || job->error == ENOTDIR || job->error == EISDIR)
+            self->export_notice("Export conflict: destination changed; retry");
+        else if (job->error == EACCES || job->error == EPERM)
+            self->export_notice("Export denied: check permissions, ownership and links");
         else self->export_notice(std::string("Export failed: ") + std::strerror(job->error));
     });
 }

@@ -89,7 +89,8 @@ private:
     void sync_profile_defaults();
     void publish_selection(SzpontUI::X11Backend::Channel channel);
     struct ExportJob;
-    void prepare_export(std::shared_ptr<ExportJob> job, const std::string &path);
+    void prepare_export(std::shared_ptr<ExportJob> job, const SzpontUI::FilePicker::SaveTarget &target);
+    void cancel_export();
     void start_export(std::shared_ptr<ExportJob> job);
     void confirm_export();
     void export_notice(std::string message);
