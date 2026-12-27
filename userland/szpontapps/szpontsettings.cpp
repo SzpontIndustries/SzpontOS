@@ -3157,6 +3157,17 @@ private:
             return true;
         }
 
+        static std::string session_error(int state, int error, bool undo) {
+            if (state == SESSION_CONFLICT)
+                return tr(undo ? "Session rollback conflict. Current profile kept." : "Session profile changed during save.");
+            if (state == SESSION_UNCERTAIN)
+                return tr(undo ? "Cannot confirm session rollback. Check the journal with szpontsettings --status."
+                               : "Cannot confirm session profile publication.");
+            if (state == SESSION_UNSYNCED)
+                return tr(undo ? "Session restored, but directory sync failed: " : "Profile sync: ") + tr(strerror(error));
+            return tr(undo ? "Profile rollback: " : "Profile save: ") + tr(strerror(error));
+        }
+
         bool save_session() {
             const auto &profile = merged_region_;
             old_region_ = session_settings(1);
@@ -3165,23 +3176,30 @@ private:
             undo_.push_back([this] {
                 auto &u = session_update_;
                 int state = session_rollback_profile(&u);
-                if (state == SESSION_UNSYNCED) state = session_sync_profile(&u, &u.base);
+                if (state == SESSION_UNCERTAIN) state = session_rollback_profile(&u);
+                if (state == SESSION_UNSYNCED) state = session_rollback_profile(&u);
                 bool restored = state == SESSION_DURABLE;
-                if (!restored) {
-                    int error = errno;
-                    save_error_ += tr(" Profile rollback: ") + tr(strerror(error)) + ".";
-                }
+                if (!restored) save_error_ += " " + session_error(state, errno, true);
                 // Re-read under the lock: the baseline may itself include edits
                 // merged from another session. Never activate a pending draft.
                 session_update_t disk{};
                 auto current = session_settings(0);
                 if (session_begin_profile(u.home, u.dir, &disk, &current) ||
-                    !session_same_object(&disk.parent, &u.parent)) return false;
+                    !session_same_object(&disk.parent, &u.parent)) {
+                    if (restored) save_error_ += " " + session_error(SESSION_UNCERTAIN, errno, true);
+                    return false;
+                }
                 if (session_same_version(&disk.base, &u.base)) {
-                    if (disk.base.filesystem && session_difference(&current, &draft.saved_region_))
+                    if (disk.original_mode != u.original_mode || strcmp(disk.original, u.original)) {
+                        save_error_ += " " + session_error(SESSION_CONFLICT, EAGAIN, true);
+                        external_region = current;
+                        return false;
+                    }
+                    if (session_difference(&current, &draft.saved_region_))
                         external_region = current;
                     return restored;
                 }
+                if (restored) save_error_ += " " + session_error(SESSION_CONFLICT, EAGAIN, true);
                 if (!disk.base.filesystem || (!session_same_version(&disk.base, &u.published) &&
                                               !session_same_version(&disk.base, &u.staged)))
                     external_region = current;
@@ -3198,13 +3216,11 @@ private:
                 return tx.journal.record(file) ? 0 : EIO;
             };
             auto &u = session_update_;
-            if (session_commit_checked(&u, &profile, record, this) == SESSION_UNSYNCED)
-                u.publication = session_sync_profile(&u, &u.published);
-            if (u.publication != SESSION_DURABLE) {
-                int error = errno;
-                if (u.publication == SESSION_CONFLICT) save_error_ = tr("Session profile changed during save.");
-                else save_error_ = std::string(u.publication == SESSION_UNSYNCED ? tr("Profile sync: ") : tr("Profile save: ")) +
-                                   tr(strerror(error));
+            int state = session_commit_checked(&u, &profile, record, this);
+            if (state == SESSION_UNCERTAIN) state = session_confirm_profile(&u);
+            if (state == SESSION_UNSYNCED) state = session_confirm_profile(&u);
+            if (state != SESSION_DURABLE) {
+                save_error_ = session_error(state, errno, false);
                 return false;
             }
             return true;
@@ -3254,10 +3270,13 @@ private:
                     return false;
                 }
             }
-            if (draft.session && (session_update_.publication != SESSION_DURABLE ||
-                                  !session_matches(&session_update_, &session_update_.published))) {
-                save_error_ = tr("Session profile changed during save.");
-                return false;
+            if (draft.session) {
+                auto &u = session_update_;
+                if (u.publication == SESSION_DURABLE) u.publication = session_check_profile(&u, &u.published);
+                if (u.publication != SESSION_DURABLE) {
+                    save_error_ = session_error(u.publication, errno, false);
+                    return false;
+                }
             }
             return true;
         }
@@ -3340,7 +3359,10 @@ private:
                 for (auto it = undo_.rbegin(); it != undo_.rend(); ++it)
                     if (!(*it)()) restored = false;
                 if (restored && !journal.discard()) restored = false;
-                if (journal.error) save_error_ = tr(journal.error);
+                if (journal.error) {
+                    if (!save_error_.empty()) save_error_ += " ";
+                    save_error_ += tr(journal.error);
+                }
             }
             undo_.clear();
             system_lock_.release();
