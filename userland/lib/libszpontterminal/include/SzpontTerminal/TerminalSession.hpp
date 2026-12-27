@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -203,7 +204,8 @@ private:
     uint64_t text_revision_{}, history_epoch_{}, dropped_rows_{};
     bool begin_spawn(int cols, int rows, const std::string &shell_path,
                      const std::vector<std::string> &args, const std::string &title,
-                     int cell_width, int cell_height, const std::string &directory);
+                     int cell_width, int cell_height, const std::string &directory,
+                     std::optional<file_version_t> approved = {});
     std::optional<int> finish_spawn(bool block);
     void abort_spawn();
     int ready_fd_{-1};

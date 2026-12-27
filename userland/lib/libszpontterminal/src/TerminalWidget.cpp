@@ -598,12 +598,14 @@ bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std:
 }
 
 void TerminalWidget::start_async(const std::vector<std::string> &args, const std::string &title,
-                                 const std::string &directory, std::function<void(bool)> complete) {
-    if (!launch(args, title, directory, complete) && complete) complete(false);
+                                 const std::string &directory, std::function<void(bool)> complete,
+                                 std::optional<file_version_t> approved) {
+    if (!launch(args, title, directory, complete, approved) && complete) complete(false);
 }
 
 bool TerminalWidget::launch(const std::vector<std::string> &exec_args, const std::string &custom_title,
-                            const std::string &directory, std::function<void(bool)> complete) {
+                            const std::string &directory, std::function<void(bool)> complete,
+                            std::optional<file_version_t> approved) {
     auto *app = Application::instance();
     if (!app || mode_ != Mode::Interactive || weak_from_this().expired() || state_.session->alive() || starting_) {
         int code = state_.session->alive() || starting_ ? EBUSY : EINVAL;
@@ -619,7 +621,7 @@ bool TerminalWidget::launch(const std::vector<std::string> &exec_args, const std
 
     starting_ = std::make_shared<TerminalSession>();
     starting_->set_scrollback_limit(profile_.scrollback);
-    if (!starting_->begin_spawn(cols, rows, profile_.shell, exec_args, custom_title, cell_w_, cell_h_, directory))
+    if (!starting_->begin_spawn(cols, rows, profile_.shell, exec_args, custom_title, cell_w_, cell_h_, directory, approved))
         return commit_start(errno, exec_args, custom_title);
     if (!complete) return commit_start(*starting_->finish_spawn(true), exec_args, custom_title);
 
@@ -655,6 +657,7 @@ bool TerminalWidget::commit_start(int code, const std::vector<std::string> &exec
     }
     auto *app = Application::instance();
     start_error_.clear();
+    start_notice_.clear();
     cancel_paste();
     stop_drag();
     cancel_export();
@@ -1303,7 +1306,10 @@ void TerminalWidget::on_paint(Painter &painter) {
     auto pal = current_palette();
     painter.fill_rect({0, 0, width(), height()}, pal.bg);
 
-    paint_terminal(painter, pal);
+    if (start_notice_.empty()) paint_terminal(painter, pal);
+    else painter.draw_text({ui_px(12), 0, width() - ui_px(24), height()}, start_notice_,
+                           current_theme().caption_font(), current_theme().warning(),
+                           TextAlignment::Left, VerticalAlignment::Center);
     paint_scrollbar(painter, pal);
     if (state_.browse) {
         const auto &sess = *state_.session;

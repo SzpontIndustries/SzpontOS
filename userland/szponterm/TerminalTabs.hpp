@@ -10,11 +10,15 @@ namespace SzponTerm {
 struct SessionDirectory {
     std::string path;
     file_version_t identity{};
+    uint64_t id{};
+    std::string name{};
+    bool failed{};
 };
 
 struct WindowLayout {
     std::vector<SessionDirectory> dirs;
     size_t active{};
+    uint64_t id{}, order{};
 };
 
 class TerminalTabs;
@@ -24,6 +28,9 @@ struct Workspace {
     bool save_on_close{}, partial_restore{};
     file_version_t version{};
     std::vector<WindowLayout> closed;
+    uint64_t next_id{1}, next_order{};
+    std::set<uint64_t> used_ids;
+    uint64_t allocate_id(uint64_t requested = 0);
     std::map<TerminalTabs *, std::shared_ptr<SzpontUI::Window>> windows;
     TerminalTabs *create(const std::string &title = {});
     void retire(TerminalTabs *tabs, int status);
@@ -47,6 +54,8 @@ private:
     void start_tab(const std::vector<std::string> &command, const std::string &title,
                    const std::string &directory);
     void restore_next();
+    void retry_tab(Tab tab);
+    void launch_saved(Tab tab, bool fallback);
     void clear_session();
     using Review = std::vector<SzpontTerminal::TerminalSession::Activity>;
     bool begin_session_commit(Review approved);
@@ -62,6 +71,7 @@ private:
     void remember_directory(const Tab &tab);
     void session_notice(const std::string &message);
     Workspace &workspace_;
+    uint64_t window_id_{}, window_order_{};
     bool session_busy() const;
     void restore_layout(WindowLayout layout, const std::string &title);
     void new_window(bool detach);
@@ -69,7 +79,7 @@ private:
     void retire(int status);
     bool retired_{};
     std::vector<SessionDirectory> restore_dirs_;
-    size_t missing_{}, replaced_{}, inaccessible_{}, failed_spawns_{};
+    size_t failed_spawns_{};
     size_t restore_index_{}, restore_active_{};
     std::weak_ptr<SzpontTerminal::TerminalWidget> restored_active_;
     std::string restore_title_;

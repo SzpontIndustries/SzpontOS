@@ -21,7 +21,9 @@ public:
     bool start(const std::vector<std::string> &command = {}, const std::string &title = {},
                const std::string &directory = {});
     void start_async(const std::vector<std::string> &command, const std::string &title,
-                     const std::string &directory, std::function<void(bool)> complete);
+                     const std::string &directory, std::function<void(bool)> complete,
+                     std::optional<file_version_t> approved = {});
+    void set_start_notice(std::string message) { start_notice_ = std::move(message); update(); }
     const std::string &start_error() const { return start_error_; }
     std::string working_directory() const {
         return closing() ? std::string{} : state_.session->working_directory();
@@ -144,11 +146,12 @@ private:
     };
 
     bool launch(const std::vector<std::string> &command, const std::string &title,
-                const std::string &directory, std::function<void(bool)> complete);
+                const std::string &directory, std::function<void(bool)> complete,
+                std::optional<file_version_t> approved = {});
     bool commit_start(int code, const std::vector<std::string> &command, const std::string &title);
     std::shared_ptr<TerminalSession> starting_;
     SzpontUI::TimerId start_timer_{};
-    std::string start_error_;
+    std::string start_error_, start_notice_;
     void stop_events();
     bool cursor_focused() const;
     void sync_blink();

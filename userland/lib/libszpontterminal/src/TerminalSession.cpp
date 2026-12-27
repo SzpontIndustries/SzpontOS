@@ -373,7 +373,7 @@ const char *TerminalSession::spawn_stage() const {
 bool TerminalSession::begin_spawn(int cols, int rows, const std::string &shell_path,
                                   const std::vector<std::string> &exec_args,
                                   const std::string &custom_title, int cell_width, int cell_height,
-                                  const std::string &directory) {
+                                  const std::string &directory, std::optional<file_version_t> approved) {
     detach();
     report_ = {};
     received_ = 0;
@@ -423,9 +423,13 @@ bool TerminalSession::begin_spawn(int cols, int rows, const std::string &shell_p
     char cwd[cwd_capacity];
     // Keep the launch directory available even if the selected path disappears
     // between fchdir and validation in the child.
-    int fallback = preferred >= 0 && current_directory(cwd) ? open_directory(cwd) : -1;
-    if (fallback < 0) fallback = open_directory(getenv("HOME"));
-    if (fallback < 0) fallback = open_directory("/");
+    int preferred_error = errno;
+    int fallback = -1;
+    if (!approved) {
+        if (preferred >= 0 && current_directory(cwd)) fallback = open_directory(cwd);
+        if (fallback < 0) fallback = open_directory(getenv("HOME"));
+        if (fallback < 0) fallback = open_directory("/");
+    }
     pid_t pid = fork();
     if (pid != 0) {
         int saved = errno;
@@ -458,11 +462,33 @@ bool TerminalSession::begin_spawn(int cols, int rows, const std::string &shell_p
         auto enter = [&](int fd) {
             return fd >= 0 && retry_interrupted([&] { return fchdir(fd); }) == 0 && current_directory(cwd);
         };
-        bool positioned = enter(preferred) || current_directory(cwd) || enter(fallback);
+        auto verify = [&](int fd) {
+            file_version_t actual{};
+            if (retry_interrupted([&] { return fversion(fd, &actual); }) < 0) fail(Stage::Directory, errno);
+            if (!actual.filesystem || !actual.generation || actual.filesystem != approved->filesystem ||
+                actual.inode != approved->inode || actual.generation != approved->generation)
+                fail(Stage::Directory, EAGAIN);
+        };
+        auto verify_cwd = [&] {
+            // SzpontOS stores cwd by name. Check both relative resolution and
+            // the absolute path exported to the shell, not just getcwd().
+            for (const char *path : {".", static_cast<const char *>(cwd)}) {
+                int fd = retry_interrupted([&] { return open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC); });
+                if (fd < 0) fail(Stage::Directory, errno);
+                verify(fd);
+                close(fd);
+            }
+        };
+        if (approved) {
+            if (preferred < 0) fail(Stage::Directory, preferred_error);
+            verify(preferred);
+        }
+        bool positioned = enter(preferred) || (!approved && (current_directory(cwd) || enter(fallback)));
         int directory_error = errno;
         if (preferred >= 0) close(preferred);
         if (fallback >= 0) close(fallback);
         if (!positioned) fail(Stage::Directory, directory_error);
+        if (approved) verify_cwd();
         if (setenv("PWD", cwd, 1)) fail(Stage::Environment, errno);
         if (setsid() < 0 || retry_interrupted([&] { return ioctl(slave, TIOCSCTTY, nullptr); }) < 0 ||
             retry_interrupted([&] { return tcsetpgrp(slave, getpid()); }) < 0 ||
@@ -486,6 +512,7 @@ bool TerminalSession::begin_spawn(int cols, int rows, const std::string &shell_p
 
         // Distinguish death during preparation from CLOEXEC. This marker
         // alone never commits a session; execvp can still report an error.
+        if (approved) verify_cwd();
         send({Stage::Attempt, 0});
         execvp(argv[0], argv.data());
         int code = errno;
