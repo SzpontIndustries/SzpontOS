@@ -1033,13 +1033,13 @@ search_history(struct history_search *s, int repeat)
 		s->match = -1;
 }
 
-enum completion_kind { ARGUMENT, DIRECTORY, PROGRAM, PATH_PROGRAM };
+enum completion_kind { ARGUMENT, DIRECTORY, PROGRAM, PATH_PROGRAM, VARIABLE };
 enum { KEY_DELETE = 256, KEY_WORD_BACK, KEY_WORD_FORWARD, KEY_KILL_WORD,
     KEY_BACKTAB, KEY_YANK_POP, KEY_PAGE_UP, KEY_PAGE_DOWN };
 
 struct completion {
 	char *word;
-	char quote;
+	char quote, braced;
 	enum completion_kind kind;
 	char **names;
 	size_t count, capacity, selected, prefix;
@@ -1304,6 +1304,7 @@ completion_context(struct completion *c, const struct editbuf *b)
 {
 	const char *s = b->data;
 	int start = 0, n = 0, redirect = 0, assignment = 0;
+	int varlen = 0;
 	enum completion_kind kind = PROGRAM;
 	char q = 0;
 	for (int i = 0; i < b->pos; i++) {
@@ -1337,7 +1338,7 @@ completion_context(struct completion *c, const struct editbuf *b)
 				c->word[n] = '\0';
 				if (!redirect && kind == PROGRAM && !assignment &&
 				    !(redir && i == start + 1 && is_digit(s[start]))) {
-					kind = !strcmp(c->word, "cd") || !strcmp(c->word, "chdir") ?
+					kind = !varlen && (!strcmp(c->word, "cd") || !strcmp(c->word, "chdir")) ?
 					    DIRECTORY : ARGUMENT;
 				}
 				redirect = 0;
@@ -1355,8 +1356,32 @@ completion_context(struct completion *c, const struct editbuf *b)
 				redirect = 0;
 			}
 			start = i + 1;
-			n = assignment = 0;
+			n = assignment = varlen = 0;
 			continue;
+		} else if (q != '\'' && ch == '$') {
+			/* Recognize syntax before stripping quotes and escapes. Only
+			 * a leading simple reference can supply the directory. */
+			int braced = i + 1 < b->pos && s[i + 1] == '{';
+			int first = i + 1 + braced, end = first;
+			if (end < b->pos && is_name(s[end])) {
+				while (end < b->pos && is_in_name(s[end])) end++;
+			}
+			if (end == b->pos) {
+				memcpy(c->word, s + first, end - first);
+				c->word[end - first] = '\0';
+				c->kind = VARIABLE;
+				c->braced = braced;
+				c->quote = q;
+				return redirect != 2;
+			}
+			if (!n && end > first && (!braced || s[end] == '}')) {
+				varlen = end - first;
+				memcpy(c->word, s + first, varlen);
+				n = varlen;
+				i = end + braced - 1;
+				continue;
+			}
+			varlen = -1;
 		} else if (!q && ch == '=' && !assignment && !redirect &&
 		    kind == PROGRAM && i > start && is_name(s[start])) {
 			int j = start + 1;
@@ -1374,19 +1399,32 @@ completion_context(struct completion *c, const struct editbuf *b)
 	c->kind = redirect || assignment ? ARGUMENT : kind;
 	if (c->kind == PROGRAM && !strchr(c->word, '/'))
 		c->kind = PATH_PROGRAM;
-	if (start + 1 < b->pos && s[start] == '~' && s[start+1] == '/') {
-		const char *home = lookupvar("HOME");
-		if (!home || !*home)
+	if (redirect == 2 || varlen < 0)
+		return 0;
+	const char *value;
+	if (varlen) {
+		if (c->word[varlen] != '/')
 			return 0;
-		size_t len = strlen(home);
-		char *expanded = realloc(c->word, len + n);
-		if (!expanded)
-			return 0;
-		c->word = expanded;
-		memmove(expanded + len, expanded + 1, n);
-		memcpy(expanded, home, len);
-	}
-	return redirect != 2;
+		c->word[varlen] = '\0';
+		value = lookupvar(c->word);
+	} else if (start + 1 < b->pos && s[start] == '~' && s[start+1] == '/') {
+		value = lookupvar("HOME");
+		varlen = 1;
+	} else
+		return 1;
+	if (!value || !*value)
+		return 0;
+	/* Substitute only in the lookup buffer, never in the editable line. */
+	size_t len = strlen(value);
+	char *expanded = malloc(len + n - varlen + 1);
+	if (!expanded)
+		return 0;
+	memcpy(expanded, value, len);
+	expanded[len] = '/';
+	memcpy(expanded + len + 1, c->word + varlen + 1, n - varlen);
+	free(c->word);
+	c->word = expanded;
+	return 1;
 }
 
 static int
@@ -1409,6 +1447,17 @@ add_candidate(struct completion *c, const char *name, size_t len, int dir)
 	copy[len] = '\0';
 	c->names[c->count++] = copy;
 	return 1;
+}
+
+static int
+variable_candidate(const char *name, int len, void *arg)
+{
+	struct completion *c = arg;
+	if (int_pending())
+		return 0;
+	if ((size_t)len < c->prefix || memcmp(name, c->word, c->prefix))
+		return 1;
+	return add_candidate(c, name, len, 0);
 }
 
 static int
@@ -1442,7 +1491,7 @@ scan_candidates(struct completion *c, const char *dir, const char *prefix)
 		int found = stat(path, &st) == 0;
 		int directory = found && S_ISDIR(st.st_mode);
 		if (c->kind == ARGUMENT || (directory && c->kind != PATH_PROGRAM) ||
-		    (c->kind >= PROGRAM && found && S_ISREG(st.st_mode) &&
+		    ((c->kind == PROGRAM || c->kind == PATH_PROGRAM) && found && S_ISREG(st.st_mode) &&
 		    (st.st_mode & 0111) && eaccess(path, X_OK) == 0))
 			ok = add_candidate(c, name, n, directory);
 		free(path);
@@ -1535,6 +1584,11 @@ insert_completion(struct editbuf *b, struct completion *c)
 			text[n++] = ch;
 		}
 	}
+	/* Include the closing brace in overlap matching (e.g. ${HO|ME}). */
+	if (c->braced) {
+		boundary[n] = 1;
+		text[n++] = '}';
+	}
 	/* A suffix of the completion may already be present to the right of
 	 * the cursor (e.g. "rap|.txt" or "dir|/file"). Leave it in place. */
 	const char *tail = b->data + b->pos;
@@ -1548,7 +1602,7 @@ insert_completion(struct editbuf *b, struct completion *c)
 				overlap = pos;
 		}
 	}
-	if ((!len || name[len - 1] != '/') && b->pos == b->len) {
+	if (c->kind != VARIABLE && (!len || name[len - 1] != '/') && b->pos == b->len) {
 		if (q)
 			text[n++] = q;
 		text[n++] = ' ';
@@ -1608,8 +1662,14 @@ collect_candidates(struct completion *c, const struct editbuf *b)
 		*slash = '\0';
 	const char *dir = !slash ? "." : *c->word ? c->word : "/";
 	c->prefix = strlen(prefix);
-	if (!(c->kind == PATH_PROGRAM ? command_candidates(c, prefix) :
-	    scan_candidates(c, dir, prefix)) || !c->count)
+	int ok;
+	if (c->kind == VARIABLE)
+		ok = walkvarnames(variable_candidate, c);
+	else if (c->kind == PATH_PROGRAM)
+		ok = command_candidates(c, prefix);
+	else
+		ok = scan_candidates(c, dir, prefix);
+	if (!ok || !c->count)
 		return 0;
 	sort_candidates(c);
 	return 1;

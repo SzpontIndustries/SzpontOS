@@ -116,6 +116,7 @@ void setvareq(char *, int);
 struct arglist;
 void listsetvar(struct arglist *, int);
 char *lookupvar(const char *);
+int walkvarnames(int (*)(const char *, int, void *), void *);
 char *bltinlookup(const char *, int);
 void bltinsetlocale(void);
 void bltinunsetlocale(void);

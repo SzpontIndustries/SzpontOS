@@ -434,6 +434,20 @@ lookupvar(const char *name)
 	return v->text + v->name_len + 1;
 }
 
+/* Include local and imported variables, skipping non-shell environment keys.
+ * The visitor borrows the name slice and must not change the table. */
+int
+walkvarnames(int (*visit)(const char *, int, void *), void *arg)
+{
+	for (int i = 0; i < VTABSIZE; i++) {
+		for (struct var *v = vartab[i]; v; v = v->next) {
+			if (!(v->flags & VUNSET) && isassignment(v->text) &&
+			    !visit(v->text, v->name_len, arg))
+				return 0;
+		}
+	}
+	return 1;
+}
 
 
 /*
