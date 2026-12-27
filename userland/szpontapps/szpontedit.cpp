@@ -258,8 +258,44 @@ private:
     bool ready_reported_{false};
 };
 
+class EditorTabs final : public Widget {
+public:
+    explicit EditorTabs(EditorWindow &window);
+    bool ready() const { return io_.fd() >= 0; }
+    void shutdown();
+    void add();
+    void open(const std::vector<std::string> &paths, Position position = {},
+              std::unique_ptr<Document> reviewed = {}, bool skip_position = false);
+    void scan();
+    Editor &destination();
+    void approve(Editor &editor);
+    void closed(Editor &editor);
+    void arrange(Rect bounds) override;
+    DocumentIO io_;
+private:
+    void activate(size_t index, bool resume = true);
+    void cycle(bool backwards);
+    bool blocked() const;
+    void dispatch();
+    void accept(std::unique_ptr<FileJob> job);
+    void close_all();
+    EditorWindow &window_;
+    std::vector<std::shared_ptr<Editor>> tabs_;
+    std::deque<std::unique_ptr<FileJob>> arrivals_;
+    std::vector<std::shared_ptr<RecoveryStore>> offered_;
+    std::shared_ptr<Button> previous_{std::make_shared<Button>("<")};
+    std::shared_ptr<Button> next_{std::make_shared<Button>(">")};
+    std::shared_ptr<Button> close_{std::make_shared<Button>("Close")};
+    size_t active_{}, opening_{};
+    unsigned long serial_{}, negotiation_{};
+    std::string open_error_;
+    TimerId retry_{};
+    bool committing_{}, placeholder_{true};
+};
+
 class Editor final : public Widget {
-    enum class Transition { Idle, New, Open, Selected, Close };
+    friend class EditorTabs;
+    enum class Transition { Idle, Close, Window };
     enum class PickerMode { Open, Save, Copy };
     struct PendingTransition {
         Transition action{Transition::Idle};
@@ -267,7 +303,8 @@ class Editor final : public Widget {
     };
 
 public:
-    explicit Editor(EditorWindow &window) : Widget("Editor"), window_(window) {
+    Editor(EditorWindow &window, EditorTabs &tabs, unsigned long id)
+        : Widget("Editor"), window_(window), tabs_(tabs), id_(id), io_(tabs.io_) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
                  new_, open_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, keep_, copy_, query_, previous_, next_,
                  case_, selection_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
@@ -325,8 +362,8 @@ public:
         destination_->on_return_pressed.connect([this](const std::string &) { submit_go(); });
         go_->on_click.connect([this]() { submit_go(); });
         cancel_go_->on_click.connect([this]() { show_go(false); });
-        new_->on_click.connect([this]() { transition(Transition::New); });
-        open_->on_click.connect([this]() { transition(Transition::Open); });
+        new_->on_click.connect([this]() { tabs_.add(); });
+        open_->on_click.connect([this]() { choose_file(PickerMode::Open); });
         recent_->on_click.connect([this]() { show_recent(); });
         recents_->back->on_click.connect([this]() { hide_recent(); });
         recents_->list->on_activated.connect([this](int i) {
@@ -390,18 +427,6 @@ public:
             }
             text_->set_focus();
         });
-        // TextArea consumes Ctrl+Z/Y before window shortcuts. Route these
-        // through the same document history as the toolbar at a merge boundary.
-        X11Backend::instance().set_raw_event_filter([this](const void *native) {
-            const auto &event = *static_cast<const XEvent *>(native);
-            if (!checkpoint_ || event.type != KeyPress || !(event.xkey.state & ControlMask) ||
-                modal() || window_.focused_widget() != text_.get()) return false;
-            auto key = event.xkey;
-            auto sym = XLookupKeysym(&key, 0);
-            if (sym != XK_z && sym != XK_y) return false;
-            history(sym == XK_y || (key.state & ShiftMask));
-            return true;
-        });
         for (auto &area : {text_, alternate_}) {
             area->on_edit.connect([this](const TextArea::Change &change) {
                 buffer_.edit(change);
@@ -425,40 +450,15 @@ public:
                 if (query_->is_visible()) update(count_rect_);
             });
         }
-        window_.set_close_guard([this]() {
-            if (allow_close_) return true;
-            transition(Transition::Close);
-            return false;
-        });
-        if (io_.fd() >= 0) Application::instance()->watch_fd(io_.fd(), [this]() {
-            for (auto &job : io_.take()) {
-                if (allow_close_) break;
-                complete(std::move(job));
-            }
-        });
     }
-
-    bool ready() const { return io_.fd() >= 0; }
 
     void shutdown() {
         if (position_timer_) Application::instance()->cancel_timer(position_timer_);
         if (!allow_close_) remember_position();
-        window_.set_file_drop_handler({});
-        X11Backend::instance().set_raw_event_filter({});
-        window_.editor = nullptr;
-        window_.set_close_guard({});
         stop_monitor();
         cancel_recovery();
-        Application::instance()->unwatch_fd(io_.fd());
         // The display may disconnect without going through the close guard.
         if (!allow_close_ && (!closing_ || revision_ != closing_revision_) && (dirty() || saving_)) publish();
-        io_.stop();
-    }
-
-    void offer_recovery() {
-        auto job = request(Operation::Claim);
-        job->store = std::make_shared<RecoveryStore>();
-        io_.submit(std::move(job));
     }
 
     void recovered(std::shared_ptr<FileJob> item) {
@@ -473,17 +473,17 @@ public:
         dialog_->present(detached ? "File changed — recover a copy?" : "Recover unsaved document?", label,
             detached ? "Restore copy" : "Restore", [this, item, detached]() {
                 if (!current(*item)) return;
-                ++generation_;
-                install(std::move(item->snapshot->document), &item->snapshot->buffer, item->store);
-                status(detached ? "Recovered copy. Use Save as to choose a destination." : "Recovered unsaved document — UTF-8");
-                if (item->generation == initial_generation_ && initial_position_.line && !jump(initial_position_))
+                auto &target = item->op == Operation::Claim ? tabs_.destination() : *this;
+                ++target.generation_;
+                target.install(std::move(item->snapshot->document), &item->snapshot->buffer, item->store);
+                target.status(detached ? "Recovered copy. Use Save as to choose a destination." : "Recovered unsaved document — UTF-8");
+                if (item->op == Operation::Open && item->start_line && !jump({item->start_line, item->start_column}))
                     status(position_error, true);
             },
             "Discard", [this, item]() {
                 if (!current(*item)) return;
                 auto job = request(Operation::Remove);
                 job->store = item->store;
-                job->scan_again = item->op == Operation::Claim;
                 io_.submit(std::move(job));
             });
     }
@@ -509,30 +509,8 @@ public:
         }
     }
 
-    bool drop_files(const std::vector<std::string> &paths) {
-        if (paths.size() != 1 || closing_ || saving_ || modal()) return false;
-        if (!dirty()) {
-            open_file(paths.front());
-            return true;
-        }
-        // Validate with the worker's normal text loader before asking to discard
-        // edits. Reload reads without claiming the other document's recovery slot.
-        selected_check_ = ++generation_;
-        auto job = request(Operation::Reload);
-        job->path = paths.front();
-        status("Checking dropped document…");
-        io_.submit(std::move(job));
-        return true;
-    }
-
-    void open_initial(const std::string &argument, Position position) {
-        if (argument.empty()) return offer_recovery();
-        open_file(argument);
-        initial_generation_ = generation_;
-        initial_position_ = position;
-    }
-
     bool focus_editor() {
+        if (!is_visible() || modal()) return false;
         text_->set_focus();
         return window_.focused_widget() == text_.get();
     }
@@ -571,10 +549,10 @@ public:
             return;
         }
         if (!event.modifiers().ctrl) return;
-        if (key == XK_n || key == XK_N) { transition(Transition::New); event.accept(); }
+        if (key == XK_n || key == XK_N) { tabs_.add(); event.accept(); }
         else if (key == XK_o || key == XK_O) {
             if (event.modifiers().shift) show_recent();
-            else transition(Transition::Open);
+            else choose_file(PickerMode::Open);
             event.accept();
         }
         else if (key == XK_r || key == XK_R) action_reload();
@@ -773,6 +751,7 @@ private:
 
     std::unique_ptr<FileJob> request(Operation op) const {
         auto job = std::make_unique<FileJob>(op, generation_, revision_);
+        job->owner = id_;
         job->base = document_;
         if (op == Operation::Save) {
             job->entry.line = text_->line();
@@ -786,6 +765,14 @@ private:
     }
 
     void complete(std::unique_ptr<FileJob> job) {
+        // A background result must never install a focus scope over another tab.
+        if (!is_visible() && current(*job) &&
+            (job->op == Operation::Compare || job->op == Operation::ListRecent ||
+             job->op == Operation::Forget || job->op == Operation::ClearRecent ||
+             (job->op == Operation::Reload && job->generation == selected_check_))) {
+            deferred_ = std::move(job);
+            return;
+        }
         switch (job->op) {
         case Operation::Remember:
         case Operation::RenameRecent:
@@ -840,15 +827,14 @@ private:
             if (current(*job) && !modal()) {
                 if (job->op == Operation::Reload && job->generation == selected_check_) {
                     if (!job->error.empty()) return status(job->error, true);
-                    selected_path_ = job->path;
-                    selected_changed_ = job->confirm;
-                    selected_document_ = std::make_unique<Document>(std::move(job->document));
-                    status("Buffer kept.");
-                    if (!job->confirm) return transition(Transition::Selected);
+                    auto selected = std::shared_ptr<FileJob>(std::move(job));
+                    auto open = [this, selected]() {
+                        tabs_.open({selected->path}, {}, std::make_unique<Document>(std::move(selected->document)), selected->confirm);
+                    };
+                    status("Recent document checked.");
+                    if (!selected->confirm) return open();
                     return dialog_->present("Document changed or replaced", "Open the current disk version from the start?",
-                        "Open", [this, revision = revision_]() {
-                            if (revision == revision_) transition(Transition::Selected);
-                        });
+                        "Open", open);
                 }
                 opened(*job);
                 if (job->op == Operation::Open) {
@@ -909,7 +895,7 @@ private:
                 closing_ = false;
                 if (current(*job) && job->error.empty()) {
                     allow_close_ = true;
-                    window_.close();
+                    tabs_.closed(*this);
                     return;
                 }
                 if (dirty()) publish();
@@ -920,10 +906,6 @@ private:
                 if (job->error.empty()) status("New edits kept. Window remains open.");
             } else if (job->base != document_) break;
             if (!job->error.empty()) status(job->error, true);
-            else if (job->scan_again && current(*job)) {
-                status("Recovery discarded");
-                offer_recovery();
-            }
             break;
         }
     }
@@ -960,6 +942,7 @@ private:
     }
 
     void finish_close() {
+        ++generation_;
         remember_position();
         closing_ = true;
         closing_revision_ = revision_;
@@ -1118,9 +1101,11 @@ private:
 
     void title() {
         const auto &path = document_->path;
-        std::string name = path.empty() ? "Untitled" : path.substr(path.find_last_of('/') + 1);
+        std::string name = path.empty() ? "Untitled " + std::to_string(id_) : path.substr(path.find_last_of('/') + 1);
         if (observed_.change != DiskChange::Unchanged) name += " [Disk change]";
-        window_.set_title(name + (dirty() ? " • Text Editor" : " — Text Editor"));
+        const bool modified = dirty();
+        tab_->set_text((modified ? "* " : "") + name);
+        if (window_.editor == this) window_.set_title(name + (modified ? " • Text Editor" : " — Text Editor"));
     }
 
     void status(std::string text, bool error = false) {
@@ -1148,16 +1133,8 @@ private:
     }
 
     void perform(Transition action) {
-        switch (action) {
-        case Transition::New:
-            install(Document{});
-            status("New document — UTF-8");
-            break;
-        case Transition::Open: choose_file(PickerMode::Open); break;
-        case Transition::Selected: open_file(selected_path_, false, std::move(selected_document_), selected_changed_); break;
-        case Transition::Close: finish_close(); break;
-        case Transition::Idle: break;
-        }
+        if (action == Transition::Window) tabs_.approve(*this);
+        else if (action == Transition::Close) finish_close();
     }
 
     void transition(Transition action) {
@@ -1168,10 +1145,7 @@ private:
         }
         ++generation_;
         if (!dirty()) return perform(action);
-        const char *prompt = action == Transition::New ? "Save changes before creating a document?" :
-                             action == Transition::Open || action == Transition::Selected ? "Save changes before opening a file?" :
-                                                          "Save changes before closing?";
-        dialog_->present(prompt, document_->sync_pending ? "Folder sync failed. Save again to confirm your changes."
+        dialog_->present("Save changes before closing?", document_->sync_pending ? "Folder sync failed. Save again to confirm your changes."
                                                         : "Discarding will lose your unsaved changes.",
             "Save", [this, action]() { save_document(false, action); },
             "Discard", [this, action, revision = revision_]() {
@@ -1225,7 +1199,13 @@ private:
             return;
         }
         ++generation_;
-        auto reload = [this]() { open_file(document_->path, true); };
+        auto reload = [this]() {
+            remember_position();
+            auto job = request(Operation::Reload);
+            job->path = document_->path;
+            status("Reloading…");
+            io_.submit(std::move(job));
+        };
         if (!dirty()) return reload();
         dialog_->present("Discard changes and reload?",
                          document_->sync_pending ? "Folder sync is unconfirmed. Reloading may\nlose changes. Save again to retry sync."
@@ -1242,30 +1222,9 @@ private:
         picker_->on_path.connect([this, save, after, copy, revision = revision_](const std::string &selected) {
             if (revision != revision_) return status("Document changed. Choose the file again.", true);
             if (save) save_to(selected, after, copy);
-            else open_file(selected);
+            else tabs_.open({selected});
         });
         picker_->show();
-    }
-
-    void open_file(const std::string &path, bool reload = false, std::unique_ptr<Document> reviewed = {},
-                   bool skip_position = false) {
-        remember_position();
-        ++generation_;
-        auto job = request(reload ? Operation::Reload : Operation::Open);
-        job->reviewed = std::move(reviewed);
-        job->skip_position = skip_position;
-        job->path = path;
-        if (!reload) {
-            if (path.empty()) return status("No file selected.", true);
-            if (path.front() != '/') {
-                char cwd[4096];
-                if (!getcwd(cwd, sizeof(cwd))) return status("Current folder unavailable.", true);
-                job->path = std::string(cwd) + "/" + path;
-            }
-            job->store = std::make_shared<RecoveryStore>();
-        }
-        status(reload ? "Reloading…" : "Opening…");
-        io_.submit(std::move(job));
     }
 
     void opened(FileJob &job) {
@@ -1280,8 +1239,8 @@ private:
         }
         install(std::move(job.document));
         status(reload ? "Reloaded — UTF-8" : "UTF-8");
-        if (!reload && job.generation == initial_generation_ && initial_position_.line) {
-            if (!jump(initial_position_)) status(position_error, true);
+        if (!reload && job.start_line) {
+            if (!jump({job.start_line, job.start_column})) status(position_error, true);
         } else if (!reload && !job.entry.path.empty()) {
             text_->set_cursor(job.entry.line, job.entry.column);
         }
@@ -1309,6 +1268,7 @@ private:
         job->path = destination;
         job->buffer = buffer_;
         job->copy = copy;
+        may_confirm_ = destination != document_->path;
         pending_ = {after, revision_};
         saving_ = true;
         status("Saving…");
@@ -1317,6 +1277,7 @@ private:
 
     void saved(std::shared_ptr<FileJob> job) {
         saving_ = false;
+        may_confirm_ = false;
         // Only this save chain owns the continuation. Cancellation, conflict
         // or a failed directory sync must never arm a later unrelated save.
         auto pending = std::exchange(pending_, PendingTransition{});
@@ -1353,10 +1314,8 @@ private:
                 remember_position(job->base->path == document_->path ? Operation::UpdateVersion : Operation::Remember,
                                   job->revision == revision_ ? nullptr : &job->entry);
                 if (pending.action != Transition::Idle && job->revision == revision_ && !dirty()) {
-                    if (pending.action == Transition::Open || pending.action == Transition::Selected) {
-                        retire_session();
-                        status("Saved");
-                    }
+                    if (pending.action == Transition::Window) retire_session();
+                    status("Saved");
                     return perform(pending.action);
                 }
                 if (!dirty()) retire_session();
@@ -1462,6 +1421,10 @@ private:
     }
 
     EditorWindow &window_;
+    EditorTabs &tabs_;
+    const unsigned long id_;
+    unsigned long approved_{}, approved_revision_{};
+    std::shared_ptr<Button> tab_{std::make_shared<Button>()};
     Buffer buffer_;
     std::shared_ptr<Button> format_{std::make_shared<Button>(buffer_.format())};
     std::shared_ptr<Button> bom_{std::make_shared<Button>("Add BOM")};
@@ -1503,18 +1466,15 @@ private:
     std::shared_ptr<FilePicker> picker_;
     Rect status_rect_, notice_rect_, count_rect_;
     bool match_case_{false}, recovery_published_{false};
-    DocumentIO io_;
+    DocumentIO &io_;
     std::shared_ptr<const Document> document_{std::make_shared<Document>()};
-    unsigned long generation_{0}, revision_{0}, initial_generation_{0}, closing_revision_{0};
-    Position initial_position_;
+    unsigned long generation_{0}, revision_{0}, closing_revision_{0};
+    std::unique_ptr<FileJob> deferred_;
     std::unique_ptr<FileJob> repeat_save_;
     PendingTransition pending_;
     unsigned long selected_check_{};
-    bool selected_changed_{};
-    std::string selected_path_;
-    std::unique_ptr<Document> selected_document_;
     TimerId position_timer_{};
-    bool saving_{false}, awaiting_replace_{false}, closing_{false};
+    bool saving_{false}, may_confirm_{false}, awaiting_replace_{false}, closing_{false};
     std::shared_ptr<RecoveryStore> recovery_{std::make_shared<RecoveryStore>()};
     Inspection observed_;
     std::string notice_, parent_, filename_;
@@ -1527,6 +1487,256 @@ private:
     bool error_{false}, allow_close_{false};
     TimerId recovery_timer_{0};
 };
+
+EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(window) {
+    if (!ready()) return;
+    for (auto button : {previous_, next_, close_}) add_child(button);
+    previous_->on_click.connect([this]() { cycle(true); });
+    next_->on_click.connect([this]() { cycle(false); });
+    close_->on_click.connect([this]() {
+        if (!blocked()) window_.editor->transition(Editor::Transition::Close);
+    });
+    add();
+    window_.set_close_guard([this]() {
+        if (tabs_.empty()) return true;
+        if (!committing_ && !window_.editor->modal() && !window_.editor->closing_) {
+            ++negotiation_;
+            close_all();
+        }
+        return false;
+    });
+    window_.set_file_drop_handler([this](const auto &paths) {
+        if (paths.empty() || blocked()) return false;
+        open(paths);
+        return true;
+    });
+    // Handle tab traversal before TextArea or the window focus chain consumes Tab.
+    X11Backend::instance().set_raw_event_filter([this](const void *native) {
+        const auto &event = *static_cast<const XEvent *>(native);
+        auto *editor = window_.editor;
+        if (!editor || event.type != KeyPress || !(event.xkey.state & ControlMask) || editor->modal()) return false;
+        auto key = event.xkey;
+        auto sym = XLookupKeysym(&key, 0);
+        if (sym == XK_Tab || sym == XK_ISO_Left_Tab) cycle(key.state & ShiftMask);
+        else if (sym == XK_t) add();
+        else if (sym == XK_w) editor->transition(Editor::Transition::Close);
+        else if ((sym == XK_z || sym == XK_y) && editor->checkpoint_ && window_.focused_widget() == editor->text_.get())
+            editor->history(sym == XK_y || (key.state & ShiftMask));
+        else return false;
+        return true;
+    });
+    Application::instance()->watch_fd(io_.fd(), [this]() {
+        for (auto &job : io_.take()) {
+            if (!job->owner) {
+                arrivals_.push_back(std::move(job));
+                continue;
+            }
+            auto found = std::find_if(tabs_.begin(), tabs_.end(), [&](auto &tab) { return tab->id_ == job->owner; });
+            if (found == tabs_.end()) continue;
+            auto tab = *found; // The completion may remove its own tab.
+            bool closing = tab->closing_;
+            tab->complete(std::move(job));
+            if (closing && !tab->closing_ && !tab->allow_close_) committing_ = false;
+        }
+        dispatch();
+    });
+}
+
+void EditorTabs::shutdown() {
+    window_.set_file_drop_handler({});
+    window_.set_close_guard({});
+    X11Backend::instance().set_raw_event_filter({});
+    window_.editor = nullptr;
+    if (retry_) Application::instance()->cancel_timer(retry_);
+    Application::instance()->unwatch_fd(io_.fd());
+    for (auto &tab : tabs_) tab->shutdown();
+    io_.stop();
+}
+
+bool EditorTabs::blocked() const {
+    auto *tab = window_.editor;
+    return committing_ || !tab || tab->closing_ || tab->modal() ||
+           (tab->saving_ && (tab->may_confirm_ || tab->pending_.action != Editor::Transition::Idle));
+}
+
+void EditorTabs::add() {
+    if (!tabs_.empty() && blocked()) return;
+    if (!tabs_.empty()) placeholder_ = false;
+    auto tab = std::make_shared<Editor>(window_, *this, ++serial_);
+    tab->tab_->on_click.connect([this, id = serial_]() {
+        if (blocked()) return;
+        for (size_t i = 0; i < tabs_.size(); ++i)
+            if (tabs_[i]->id_ == id) return activate(i);
+    });
+    add_child(tab->tab_);
+    add_child(tab);
+    tabs_.push_back(tab);
+    activate(tabs_.size() - 1);
+    tab->status("New document — UTF-8");
+}
+
+void EditorTabs::cycle(bool backwards) {
+    if (!blocked()) activate((active_ + (backwards ? tabs_.size() - 1 : 1)) % tabs_.size());
+}
+
+void EditorTabs::activate(size_t index, bool resume) {
+    active_ = index;
+    window_.editor = tabs_[index].get();
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        tabs_[i]->set_visible(i == index);
+        tabs_[i]->tab_->set_accent(i == index);
+    }
+    arrange(bounds());
+    auto &tab = *tabs_[index];
+    tab.title();
+    tab.focus_editor();
+    tab.check_disk();
+    if (resume && tab.deferred_) tab.complete(std::move(tab.deferred_));
+    update();
+}
+
+void EditorTabs::arrange(Rect bounds) {
+    Widget::arrange(bounds);
+    if (tabs_.empty()) return;
+    const int row = ThemeManager::instance().control_height(), gap = ui_px(4);
+    const int space = std::max(1, width() - 2 * row - ui_px(68) - 4 * gap);
+    const size_t count = std::min(tabs_.size(), size_t(std::max(1, space / ui_px(128))));
+    const size_t first = std::min(active_ > count / 2 ? active_ - count / 2 : 0, tabs_.size() - count);
+    previous_->set_bounds({gap, gap, row, row});
+    next_->set_bounds({row + 2 * gap + space, gap, row, row});
+    close_->set_bounds({2 * row + 3 * gap + space, gap, ui_px(68), row});
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        auto &button = tabs_[i]->tab_;
+        bool visible = i >= first && i < first + count;
+        button->set_visible(visible);
+        if (visible) {
+            int w = space / int(count);
+            button->set_bounds({row + 2 * gap + int(i - first) * w, gap, std::max(1, w - gap), row});
+        }
+    }
+    tabs_[active_]->arrange({0, row + gap, width(), std::max(0, height() - row - gap)});
+}
+
+void EditorTabs::open(const std::vector<std::string> &paths, Position position,
+                      std::unique_ptr<Document> reviewed, bool skip_position) {
+    for (const auto &path : paths) {
+        auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
+        job->path = path;
+        if (path.empty()) { window_.editor->status("No file selected.", true); continue; }
+        if (path.front() != '/') {
+            char cwd[4096];
+            if (!getcwd(cwd, sizeof(cwd))) { window_.editor->status("Current folder unavailable.", true); continue; }
+            job->path = std::string(cwd) + "/" + path;
+        }
+        job->start_line = position.line;
+        job->start_column = position.column;
+        job->reviewed = std::move(reviewed);
+        job->skip_position = skip_position;
+        job->store = std::make_shared<RecoveryStore>();
+        ++opening_;
+        io_.submit(std::move(job));
+    }
+}
+
+void EditorTabs::scan() {
+    auto job = std::make_unique<FileJob>(Operation::Claim, 0, 0);
+    job->store = std::make_shared<RecoveryStore>();
+    io_.submit(std::move(job));
+}
+
+void EditorTabs::dispatch() {
+    // A recovery prompt owns the window focus scope. Keep subsequent results
+    // in submission order until the prompt (or a picker) releases it.
+    while (!arrivals_.empty() && !tabs_.empty()) {
+        if (blocked() || window_.editor->saving_) {
+            if (!retry_) retry_ = Application::instance()->set_timeout(100, [this]() { retry_ = 0; dispatch(); });
+            return;
+        }
+        auto job = std::move(arrivals_.front());
+        arrivals_.pop_front();
+        bool last = job->op == Operation::Open && --opening_ == 0;
+        accept(std::move(job));
+        if (last && !open_error_.empty()) window_.editor->status(std::exchange(open_error_, {}), true);
+    }
+}
+
+Editor &EditorTabs::destination() {
+    auto &current = *window_.editor;
+    if (!placeholder_ || current.revision_ || current.dirty() || !current.document_->path.empty()) add();
+    placeholder_ = false;
+    return *window_.editor;
+}
+
+void EditorTabs::accept(std::unique_ptr<FileJob> job) {
+    if (job->op == Operation::Claim) {
+        if (!job->snapshot) {
+            offered_.clear();
+            if (!job->recovery_error.empty()) window_.editor->status(job->recovery_error, true);
+            return;
+        }
+        // Keep even skipped sessions locked until this scan is exhausted.
+        offered_.push_back(job->store);
+        for (auto &tab : tabs_) {
+            if (tab->document_->same_identity(job->snapshot->document)) {
+                job->snapshot->document = Document{};
+                job->snapshot->document.recovered = true;
+                break;
+            }
+        }
+        scan();
+    } else {
+        if (!job->error.empty()) {
+            open_error_ = job->error + " " + job->path;
+            std::fprintf(stderr, "SzpontEdit: %s\n", open_error_.c_str());
+            if (!job->snapshot || job->reviewed) return;
+        } else {
+            for (size_t i = 0; i < tabs_.size(); ++i) {
+                if (tabs_[i]->document_->same_identity(job->document)) return activate(i);
+            }
+        }
+    }
+    auto &tab = job->op == Operation::Claim ? *window_.editor : destination();
+    job->owner = tab.id_;
+    if (job->op == Operation::Open) ++tab.generation_;
+    job->generation = tab.generation_;
+    job->revision = tab.revision_;
+    job->base = tab.document_;
+    tab.complete(std::move(job));
+}
+
+// Approval is revision-specific. Do not retire even a discarded buffer until
+// every document has agreed to close; Cancel or a failed save ends the chain.
+void EditorTabs::close_all() {
+    if (window_.editor->saving_) return window_.editor->transition(Editor::Transition::Window);
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        auto &tab = *tabs_[i];
+        if (tab.saving_ || (tab.dirty() && (tab.approved_ != negotiation_ || tab.approved_revision_ != tab.revision_))) {
+            committing_ = false;
+            activate(i, false);
+            tab.transition(Editor::Transition::Window);
+            return;
+        }
+    }
+    committing_ = true;
+    window_.editor->finish_close();
+}
+
+void EditorTabs::approve(Editor &editor) {
+    editor.approved_ = negotiation_;
+    editor.approved_revision_ = editor.revision_;
+    close_all();
+}
+
+void EditorTabs::closed(Editor &editor) {
+    editor.shutdown();
+    remove_child(editor.tab_);
+    remove_child(tabs_[active_]);
+    tabs_.erase(tabs_.begin() + active_);
+    window_.editor = nullptr;
+    if (tabs_.empty()) return window_.close();
+    activate(std::min(active_, tabs_.size() - 1), !committing_);
+    if (committing_) close_all();
+}
 
 void EditorWindow::on_focus_in(Event &) {
     if (editor) editor->check_disk();
@@ -1556,18 +1766,16 @@ int main(int argc, char **argv) {
     if (!X11Backend::instance().display()) return 1;
     auto window = std::make_shared<EditorWindow>();
     window->set_app_id("szpontedit");
-    auto editor = std::make_shared<Editor>(*window);
+    auto editor = std::make_shared<EditorTabs>(*window);
     if (!editor->ready()) {
         std::fprintf(stderr, "SzpontEdit: cannot start document I/O worker\n");
         return 1;
     }
-    window->editor = editor.get();
-    window->set_file_drop_handler([target = editor.get()](const auto &paths) { return target->drop_files(paths); });
     window->set_root_widget(editor);
-    if (argc > file) editor->open_initial(argv[file], position);
+    if (argc > file) editor->open(std::vector<std::string>(argv + file, argv + argc), position);
     window->show();
-    editor->focus_editor();
-    if (argc <= 1) editor->offer_recovery();
+    window->editor->focus_editor();
+    if (argc <= 1) editor->scan();
     int result = app.exec();
     editor->shutdown();
     return result;

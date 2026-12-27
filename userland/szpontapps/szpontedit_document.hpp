@@ -67,6 +67,7 @@ struct Document {
     bool recovered{false};
 
     bool dirty(const Buffer &buffer) const;
+    bool same_identity(const Document &other) const;
     Inspection inspect() const;
     StoreResult save(const Destination &target, const Buffer &buffer, std::string &error);
 };
@@ -129,7 +130,9 @@ struct FileJob {
     std::shared_ptr<RecoveryStore> store;
     std::string path, error;
     Buffer buffer;
-    bool copy{false}, confirm{false}, scan_again{false};
+    unsigned long owner{}; // Zero denotes an unassigned workspace request.
+    size_t start_line{}, start_column{}; // Optional one-based command-line position.
+    bool copy{false}, confirm{false};
     std::unique_ptr<Destination> target;
     Document document;
     std::unique_ptr<Document> reviewed;

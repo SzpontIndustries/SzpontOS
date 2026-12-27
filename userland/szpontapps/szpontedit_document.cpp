@@ -34,6 +34,10 @@ static bool same_generation(const file_version_t &a, const file_version_t &b) {
     return a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
 }
 
+bool Document::same_identity(const Document &other) const {
+    return version.filesystem && same_generation(version, other.version) && same_file(identity, other.identity);
+}
+
 static bool same_version(const file_version_t &a, const file_version_t &b) {
     return same_generation(a, b) && a.changes == b.changes;
 }
@@ -1461,6 +1465,7 @@ DocumentIO::~DocumentIO() {
 void DocumentIO::submit(std::unique_ptr<FileJob> job) {
     pthread_mutex_lock(&mutex_);
     for (auto it = pending_.begin(); it != pending_.end();) {
+        if (!job->owner || (*it)->owner != job->owner) { ++it; continue; }
         auto op = (*it)->op;
         bool obsolete = (op == Operation::Inspect && job->op == Operation::Inspect) ||
             (op == Operation::Compare && job->op == Operation::Compare) ||
@@ -1486,14 +1491,6 @@ void DocumentIO::work() {
         }
         auto job = std::move(pending_.front());
         pending_.pop_front();
-        // A superseded result awaiting GUI dispatch must not lock the
-        // requested snapshot out of the next scan in this same worker.
-        if (job->op == Operation::Open) {
-            for (auto it = done_.begin(); it != done_.end();) {
-                if ((*it)->snapshot && (*it)->generation != job->generation) it = done_.erase(it);
-                else ++it;
-            }
-        }
         pthread_mutex_unlock(&mutex_);
         job->run();
         pthread_mutex_lock(&mutex_);
