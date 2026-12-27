@@ -2089,6 +2089,154 @@ Result batch_rename(Progress &p, const Request &req) {
 }
 } // namespace
 
+Result inspect(Source source, Properties &out) {
+    Properties snapshot{};
+    auto &st = snapshot.metadata;
+    const char *path = source.path.c_str();
+    if (source.version.filesystem) {
+        file_version_t current{};
+        if (szpont_lversion(path, &current)) return fail(errno, "Weryfikacja wpisu");
+        if (!same_object(source.version, current)) return fail(EAGAIN, "Podmieniono wpis");
+        source.version = current;
+    }
+    if (lstat(path, &st)) return fail(errno, "Odczyt właściwości");
+    if (!source.version.filesystem && (source.version.inode != st.st_ino || source.version.generation != st.st_dev))
+        return fail(EAGAIN, "Podmieniono wpis");
+    if (S_ISLNK(st.st_mode)) {
+        char target[4096];
+        auto n = readlink(path, target, sizeof(target));
+        if (n < 0) return fail(errno, "Odczyt dowiązania");
+        if (size_t(n) == sizeof(target)) return fail(ENAMETOOLONG, "Cel dowiązania");
+        snapshot.target.assign(target, n);
+    }
+    if (source.version.filesystem) {
+        auto verified = check(source.path, source.version);
+        if (!verified.ok) return verified;
+    } else if (S_ISLNK(st.st_mode)) {
+        struct stat after{};
+        if (lstat(path, &after)) return fail(errno, "Weryfikacja dowiązania");
+        if (after.st_dev != st.st_dev || after.st_ino != st.st_ino || !S_ISLNK(after.st_mode))
+            return fail(EAGAIN, "Podmieniono dowiązanie");
+    }
+    snapshot.source = std::move(source);
+    out = std::move(snapshot);
+    return ok();
+}
+
+Result change_permissions(Properties &item, mode_t rwx) {
+    const auto &source = item.source;
+    const auto &st = item.metadata;
+    if (!source.version.filesystem || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) || (rwx & ~0777))
+        return fail(ENOTSUP, "Zmiana praw");
+    auto result = check(source.path, source.version);
+    if (!result.ok) return result;
+    // No pathname chmod fallback: even a replacement after the last check
+    // must never redirect the write to another inode.
+    int flags = O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | (S_ISDIR(st.st_mode) ? O_DIRECTORY : 0);
+    int fd = open(source.path.c_str(), flags | O_RDONLY);
+    if (fd < 0 && errno == EACCES && S_ISREG(st.st_mode)) fd = open(source.path.c_str(), flags | O_WRONLY);
+    if (fd < 0) return fail(errno, "Otwarcie do zmiany praw");
+    struct stat actual{};
+    mode_t requested = (st.st_mode & 07000) | rwx;
+    result = check(source.path, source.version, fd);
+    if (result.ok && fstat(fd, &actual)) result = fail(errno, "Odczyt praw");
+    if (result.ok && (actual.st_mode != st.st_mode || actual.st_uid != st.st_uid || actual.st_gid != st.st_gid ||
+                      actual.st_dev != st.st_dev || actual.st_ino != st.st_ino)) result = fail(EAGAIN, "Zmieniono wpis lub prawa");
+    if (result.ok) result = check(source.path, source.version);
+    if (result.ok && fchmod(fd, requested)) result = fail(errno, "Zmiana praw");
+    if (result.ok) {
+        file_version_t after{};
+        if (fstat(fd, &actual) || fversion(fd, &after)) result = fail(errno, "Prawa zapisane, odczyt nieudany");
+        else if (!same_object(source.version, after)) result = fail(EAGAIN, "Po zapisie zmieniła się tożsamość wpisu");
+        else {
+            item.source.version = after;
+            item.metadata = actual;
+            result = check(source.path, after);
+            if (!result.ok) result.detail = "Po zapisie nie potwierdzono wpisu: " + result.detail;
+            else if ((actual.st_mode & 07777) != requested) result = fail(EIO, "Odczytano inne prawa niż żądane");
+        }
+    }
+    finish(fd, result);
+    return result;
+}
+
+namespace {
+struct Measurement {
+    Progress &progress;
+    std::set<std::pair<dev_t, ino_t>> seen;
+    Result result = ok();
+    size_t errors{};
+
+    void skip(const std::string &path, int error) {
+        if (!errors++) result = fail(error, path.c_str());
+    }
+
+    void walk(int parent, const char *name, const std::string &path, const struct stat &expected,
+              const file_version_t *root = nullptr) {
+        if (progress.cancelled()) return;
+        int fd = retry([&] { return openat(parent, name, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC); });
+        if (fd < 0) return skip(path, errno);
+        struct stat st{};
+        file_version_t version{};
+        int error = 0;
+        if (fstat(fd, &st)) error = errno;
+        else if (st.st_dev != expected.st_dev || st.st_ino != expected.st_ino) error = EAGAIN;
+        else if (fversion(fd, &version)) {
+            if ((root && root->filesystem) || (errno != ENOTSUP && errno != ENOSYS)) error = errno;
+        } else if (root && root->filesystem && !same(*root, version)) error = EAGAIN;
+        if (!error && !seen.emplace(st.st_dev, st.st_ino).second) error = ELOOP;
+        DIR *dir = error ? nullptr : fdopendir(fd);
+        if (!dir) {
+            skip(path, error ? error : errno);
+            close(fd);
+            return;
+        }
+        while (!progress.cancelled()) {
+            errno = 0;
+            auto *entry = readdir(dir);
+            if (!entry) {
+                if (errno == EINTR) continue;
+                if (errno) skip(path, errno);
+                break;
+            }
+            const char *leaf = entry->d_name;
+            if (!strcmp(leaf, ".") || !strcmp(leaf, "..")) continue;
+            auto child = path + "/" + leaf;
+            ++progress.total_entries;
+            if (fstatat(fd, leaf, &st, AT_SYMLINK_NOFOLLOW)) skip(child, errno);
+            else if (S_ISDIR(st.st_mode)) {
+                if (!fits(child)) skip(child, ENAMETOOLONG);
+                else walk(fd, leaf, child, st);
+            } else if (S_ISREG(st.st_mode) && seen.emplace(st.st_dev, st.st_ino).second) {
+                if (st.st_size < 0 || size_t(st.st_size) > SIZE_MAX - progress.total_bytes.load()) skip(child, EOVERFLOW);
+                else progress.total_bytes += st.st_size;
+            }
+        }
+        if (!progress.cancelled()) {
+            file_version_t after{};
+            if (version.filesystem && fversion(fd, &after)) skip(path, errno);
+            else if (version.filesystem && !same(version, after)) skip(path, EAGAIN);
+            else if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW)) skip(path, errno);
+            else if (st.st_dev != expected.st_dev || st.st_ino != expected.st_ino) skip(path, EAGAIN);
+        }
+        if (closedir(dir)) skip(path, errno);
+    }
+};
+
+Result measure(Progress &progress, const Request &request) {
+    struct stat st{};
+    if (lstat(request.source.c_str(), &st)) return fail(errno, "Pomiar");
+    if (!S_ISDIR(st.st_mode) || (!request.version.filesystem &&
+        (st.st_dev != request.version.generation || st.st_ino != request.version.inode))) return fail(EAGAIN, "Podmieniono katalog");
+    Measurement scan{progress, {}};
+    scan.walk(AT_FDCWD, request.source.c_str(), request.source, st, &request.version);
+    if (progress.cancelled()) return cancelled();
+    if (!scan.errors && request.version.filesystem) return check(request.source, request.version);
+    if (scan.errors) scan.result.detail = "Błędy: " + std::to_string(scan.errors) + ". Pierwszy: " + scan.result.detail;
+    return scan.result;
+}
+} // namespace
+
 std::string Executor::conflict_name(size_t item) const {
     if (!request_.items.empty()) return request_.items.at(item - 1).target.original;
     const auto &path = request_.sources.at(item - 1).path;
@@ -2137,7 +2285,8 @@ void *Executor::run(void *self) {
     auto &job = *static_cast<Executor *>(self);
     auto &request = job.request_;
     auto &progress = job.progress_;
-    if (request.operation == Operation::Undo) job.result_ = undo_group(progress, request.receipts);
+    if (request.operation == Operation::Measure) job.result_ = measure(progress, request);
+    else if (request.operation == Operation::Undo) job.result_ = undo_group(progress, request.receipts);
     else if (request.operation == Operation::PreviewRename || request.operation == Operation::BatchRename)
         job.result_ = batch_rename(progress, request);
     else if (request.creating()) job.result_ = create_entry(progress, request);

@@ -4,6 +4,7 @@
 #include "XdgApp.hpp"
 #include <SzpontUI/Core/String.hpp>
 #include <SzpontUI/Core/Utf8.hpp>
+#include <SzpontUI/Widgets/CheckBox.hpp>
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <X11/keysym.h>
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <pwd.h>
+#include <grp.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/eventfd.h>
@@ -325,6 +327,21 @@ public:
     std::shared_ptr<Button> open{std::make_shared<Button>("Open")};
 };
 
+static std::vector<ListEntry> wrapped_rows(const std::vector<std::string> &lines, int width) {
+    std::vector<ListEntry> entries;
+    int columns = std::max(8, width / ui_px(12));
+    for (const auto &line : lines) {
+        size_t at = 0;
+        auto chunk = [&] {
+            size_t start = at;
+            for (int i = 0; i < columns && at < line.size(); ++i) at = Utf8::next(line, at);
+            return line.substr(start, at - start);
+        };
+        while (at < line.size()) entries.push_back({chunk(), chunk(), {}});
+    }
+    return entries;
+}
+
 class TrashReport final : public Widget {
 public:
     TrashReport() : Widget("TrashReport") {
@@ -347,18 +364,7 @@ public:
         done->set_bounds({card.x + pad, y, ui_px(120), row});
         discard->set_bounds({card.x + pad + ui_px(128), y, ui_px(160), row});
         retry->set_bounds({card.right() - pad - ui_px(180), y, ui_px(180), row});
-        std::vector<ListEntry> entries;
-        int columns = std::max(8, (w - 4 * pad) / ui_px(12));
-        for (const auto &line : lines) {
-            size_t at = 0;
-            auto chunk = [&] {
-                size_t start = at;
-                for (int i = 0; i < columns && at < line.size(); ++i) at = Utf8::next(line, at);
-                return line.substr(start, at - start);
-            };
-            while (at < line.size()) entries.push_back({chunk(), chunk(), {}});
-        }
-        rows->set_entries(std::move(entries));
+        rows->set_entries(wrapped_rows(lines, w - 4 * pad));
     }
 
     void on_paint(Painter &painter) override {
@@ -377,6 +383,139 @@ public:
     std::shared_ptr<Button> done{std::make_shared<Button>("Close")};
     std::shared_ptr<Button> retry{std::make_shared<Button>("Retry failed")};
     std::shared_ptr<Button> discard{std::make_shared<Button>("Forget undo")};
+};
+
+class PropertyPanel final : public Widget {
+public:
+    PropertyPanel() : Widget("PropertyPanel") {
+        add_child(rows);
+        for (int i = 0; i < 9; ++i) {
+            bits[i] = std::make_shared<CheckBox>(std::string(1, "rwx"[i % 3]));
+            bits[i]->on_toggled.connect([this](bool) { update_apply(); });
+            add_child(bits[i]);
+        }
+        for (auto &button : {open, inspect, stop, apply, done}) add_child(button);
+        apply->set_style(ButtonStyle::Primary);
+        set_visible(false);
+    }
+
+    mode_t permissions() const {
+        mode_t mode = 0;
+        for (int i = 0; i < 9; ++i) if (bits[i]->is_checked()) mode |= 0400 >> i;
+        return mode;
+    }
+
+    void update_apply() {
+        apply->set_enabled(editable && !scanning && permissions() != (item.metadata.st_mode & 0777));
+    }
+
+    void refresh() {
+        const auto &st = item.metadata;
+        auto mode = st.st_mode;
+        const char *type = S_ISDIR(mode) ? "Katalog" : S_ISREG(mode) ? "Plik zwykły" : S_ISLNK(mode) ? "Dowiązanie symboliczne" :
+            S_ISCHR(mode) ? "Urządzenie znakowe" : S_ISBLK(mode) ? "Urządzenie blokowe" : S_ISFIFO(mode) ? "Potok" : "Gniazdo";
+        auto date = [](time_t t) -> std::string {
+            struct tm local{};
+            char text[32];
+            if (localtime_r(&t, &local) && strftime(text, sizeof(text), "%Y-%m-%d %H:%M:%S", &local)) return text;
+            return std::to_string(t);
+        };
+        std::string owner = std::to_string(st.st_uid), group = std::to_string(st.st_gid);
+        if (auto *pw = getpwuid(st.st_uid)) owner += " · " + std::string(pw->pw_name);
+        if (auto *gr = getgrgid(st.st_gid)) group += " · " + std::string(gr->gr_name);
+        char octal[16];
+        snprintf(octal, sizeof(octal), "%04o", unsigned(mode & 07777));
+        std::string rights = "---------";
+        for (int i = 0; i < 9; ++i) {
+            bool enabled = mode & (0400 >> i);
+            if (enabled) rights[i] = "rwx"[i % 3];
+            bits[i]->set_checked(enabled);
+        }
+        lines = {"Lokalizacja: " + item.source.path, std::string("Typ: ") + type + " · Dowiązania: " + std::to_string(st.st_nlink)};
+        if (S_ISLNK(mode)) lines.push_back("Cel: " + item.target);
+        if (!S_ISDIR(mode)) lines.push_back("Rozmiar: " + std::to_string(st.st_size) + " B");
+        lines.push_back("Właściciel: " + owner + "   Grupa: " + group);
+        lines.push_back("Uprawnienia: " + rights + " (" + octal + ")");
+        lines.push_back("Ostatni dostęp: " + date(st.st_atime));
+        lines.push_back("Modyfikacja: " + date(st.st_mtime));
+        lines.push_back("Zmiana metadanych: " + date(st.st_ctime));
+        if (editable) lines.push_back("r: odczyt · w: zapis · x: wykonanie lub wejście do katalogu");
+        else if (S_ISLNK(mode)) lines.push_back("Nie można zmieniać praw dowiązania ani jego celu.");
+        else if (geteuid() && geteuid() != st.st_uid) lines.push_back("Brak praw do edycji: wpis ma innego właściciela.");
+        else if (!item.source.version.filesystem) lines.push_back("Tylko podgląd: system plików nie obsługuje weryfikacji wersji.");
+        else lines.push_back("Tylko podgląd: wpis chroniony lub specjalny.");
+        if (!issue.empty()) lines.insert(lines.begin(), issue);
+        if (!notice.empty()) lines.insert(lines.begin(), notice);
+        arrange(bounds());
+        update();
+    }
+
+    void arrange(Rect bounds) override {
+        Widget::arrange(bounds);
+        if (!is_visible()) return;
+        int pad = ui_px(14), row = ThemeManager::instance().control_height();
+        int w = std::min(width() - 2 * pad, ui_px(menu ? 320 : 700));
+        int h = std::min(height() - 2 * pad, menu ? 3 * row + 6 * pad : ui_px(540));
+        card = {(width() - w) / 2, (height() - h) / 2, w, h};
+        int x = card.x + pad, y = card.bottom() - pad - row, inner = w - 2 * pad;
+        open->set_visible(menu);
+        inspect->set_visible(menu);
+        rows->set_visible(!menu);
+        stop->set_visible(!menu && scanning);
+        apply->set_visible(!menu && editable && !scanning);
+        for (auto &bit : bits) {
+            bit->set_visible(!menu && editable);
+            bit->set_enabled(!scanning);
+        }
+        done->set_bounds({x, y, menu ? inner : ui_px(100), row});
+        if (menu) {
+            open->set_bounds({x, y - 2 * row - pad, inner, row});
+            inspect->set_bounds({x, y - row - pad / 2, inner, row});
+            return;
+        }
+        update_apply();
+        stop->set_bounds({x + ui_px(108), y, ui_px(134), row});
+        apply->set_bounds({x + inner - ui_px(136), y, ui_px(136), row});
+        y -= pad;
+        if (editable) {
+            int cell = (inner - ui_px(108)) / 3;
+            y -= 3 * row;
+            for (int i = 0; i < 9; ++i)
+                bits[i]->set_bounds({x + ui_px(108) + i % 3 * cell, y + i / 3 * row, cell, row});
+        }
+        int top = card.y + ui_px(44) + (S_ISDIR(item.metadata.st_mode) ? ui_px(26) : 0);
+        rows->set_bounds({x, top, inner, std::max(1, y - top)});
+        rows->set_entries(wrapped_rows(lines, inner - 2 * pad));
+    }
+
+    void on_paint(Painter &painter) override {
+        auto &theme = current_theme();
+        painter.fill_rect({0, 0, width(), height()}, Color(0, 0, 0, 112));
+        painter.fill_rounded_rect(card, theme.corner_radius_card(), theme.surface());
+        int x = card.x + ui_px(14), w = card.width - ui_px(28);
+        painter.draw_text({x, card.y + ui_px(6), w, ui_px(36)}, menu ? "Plik" : "Właściwości", theme.title_font(), theme.text_primary());
+        if (menu) return;
+        painter.draw_text({x, card.y + ui_px(40), w, ui_px(26)}, progress, theme.default_font(),
+                          issue.empty() ? theme.text_primary() : theme.danger());
+        const char *labels[] = {"Właściciel", "Grupa", "Pozostali"};
+        if (editable) for (int i = 0; i < 3; ++i) {
+            auto rect = bits[i * 3]->bounds();
+            painter.draw_text({x, rect.y, ui_px(106), rect.height}, labels[i], theme.default_font(), theme.text_primary());
+        }
+    }
+
+    Rect card;
+    FileOperations::Properties item;
+    bool menu{}, editable{}, scanning{};
+    std::string progress, issue, notice;
+    std::vector<std::string> lines;
+    std::shared_ptr<ListBox> rows{std::make_shared<ListBox>()};
+    std::shared_ptr<CheckBox> bits[9];
+    std::shared_ptr<Button> open{std::make_shared<Button>("Otwórz")};
+    std::shared_ptr<Button> inspect{std::make_shared<Button>("Właściwości   Alt+Enter")};
+    std::shared_ptr<Button> stop{std::make_shared<Button>("Anuluj pomiar")};
+    std::shared_ptr<Button> apply{std::make_shared<Button>("Zastosuj prawa")};
+    std::shared_ptr<Button> done{std::make_shared<Button>("Zamknij")};
 };
 
 struct SzponterWindow::Navigation {
@@ -681,14 +820,39 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path, co
     });
     chooser_ = std::make_shared<AppChooser>();
     report_ = std::make_shared<TrashReport>();
+    properties_ = std::make_shared<PropertyPanel>();
     documents_ = std::make_shared<DocumentConflict>();
     for (auto &widget : std::vector<std::shared_ptr<Widget>>{
              back_, forward_, up_, home_btn_, refresh_, new_window_, open_folders_, new_folder_btn_, new_document_btn_, terminal_btn_,
              hidden_btn_, mode_, sort_btn_, direction_btn_, rename_btn_, copy_btn_, duplicate_btn_, cut_btn_, paste_btn_, path_, search_, recursive_btn_, contents_btn_, case_btn_, reveal_btn_, new_folder_name_, create_folder_btn_,
-             cancel_folder_btn_, open_with_btn_, trash_btn_, undo_btn_, restore_btn_, empty_btn_, pin_, unpin_, places_, list_, cancel_operation_, dialog_, chooser_, report_, documents_}) {
+             cancel_folder_btn_, open_with_btn_, trash_btn_, undo_btn_, restore_btn_, empty_btn_, pin_, unpin_, places_, list_, cancel_operation_, file_menu_, dialog_, chooser_, report_, documents_, properties_}) {
         add_child(widget);
     }
 
+    file_menu_->on_click.connect([this] { show_properties(true); });
+    properties_->done->on_click.connect([this] { dismiss_properties(); });
+    properties_->inspect->on_click.connect([this] { show_properties(false); });
+    properties_->open->on_click.connect([this] {
+        FileItem selected;
+        const auto &source = properties_->item.source;
+        dismiss_properties();
+        if (!selected_item(selected) || selected.full_path != source.path || !same_object(selected.version, source.version))
+            return paste_status("Zaznaczony wpis zmienił się.");
+        open_selection(false);
+    });
+    properties_->stop->on_click.connect([this] {
+        executor_.cancel();
+        properties_->stop->set_enabled(false);
+    });
+    properties_->apply->on_click.connect([this] {
+        auto &panel = *properties_;
+        if (!panel.editable || panel.scanning || panel.menu || !panel.is_visible()) return;
+        auto result = FileOperations::change_permissions(panel.item, panel.permissions());
+        panel.notice = result.ok ? "Zapisano i sprawdzono uprawnienia." : result.detail;
+        if (!result.ok && result.conflict) panel.editable = false;
+        panel.refresh();
+        schedule_scan();
+    });
     report_->done->on_click.connect([this] {
         auto pending = std::move(report_->pending);
         report_->set_visible(false);
@@ -2488,6 +2652,73 @@ void SzponterWindow::toggle_hidden() {
     update_filter();
 }
 
+void SzponterWindow::dismiss_properties() {
+    if (properties_->scanning) executor_.cancel();
+    properties_->scanning = false;
+    properties_->set_visible(false);
+    set_focus_scope(nullptr);
+    list_->set_focus();
+    update();
+}
+
+static std::string measurement_text(const FileOperations::Progress &p) {
+    return std::to_string(p.total_entries.load()) + " wpisów · dane plików: " + std::to_string(p.total_bytes.load()) + " B";
+}
+
+void SzponterWindow::show_properties(bool menu) {
+    if (closing_ || request_ || unavailable_ || waiting_ || editing_name() || executor_.active() ||
+        opening_ || queued_open_ || pending_created_.filesystem || dialog_->is_visible() || chooser_->is_visible() || documents_->is_visible() ||
+        report_->is_visible()) return;
+    auto &panel = *properties_;
+    FileItem entry;
+    if (panel.is_visible() && panel.menu) {
+        entry.full_path = panel.item.source.path;
+        entry.version = panel.item.source.version;
+        dismiss_properties();
+    } else if (!selected_item(entry)) return paste_status("Zaznacz jeden wpis.");
+    panel.menu = menu;
+    panel.item = {};
+    panel.progress.clear();
+    panel.issue.clear();
+    panel.notice.clear();
+    panel.item.source = {entry.full_path, entry.version};
+    if (!menu) {
+        auto result = FileOperations::inspect(panel.item.source, panel.item);
+        if (!result.ok) return paste_status(result.detail);
+        const auto &st = panel.item.metadata;
+        panel.editable = entry.version.filesystem && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) &&
+                         (!geteuid() || geteuid() == st.st_uid) && !protected_path(entry.full_path);
+        if (S_ISDIR(st.st_mode)) {
+            start_operation({Operation::Measure, entry.full_path, {}, panel.item.source.version},
+                [this](auto result, auto, bool) {
+                    auto &view = *properties_;
+                    if (!view.scanning) return;
+                    view.scanning = false;
+                    view.progress = std::string(result.ok ? "Razem: " : result.error == ECANCELED ? "Anulowano: " : "Niepełny wynik: ") +
+                                    measurement_text(executor_.progress());
+                    if (!result.ok && result.error != ECANCELED) view.issue = result.detail;
+                    view.refresh();
+                    view.rows->set_focus();
+                });
+            panel.scanning = executor_.active();
+            panel.stop->set_enabled(panel.scanning);
+            if (panel.scanning) panel.progress = "Pomiar…";
+            else panel.issue = error_;
+        }
+    }
+    panel.set_visible(true);
+    set_focus_scope(&panel);
+    if (menu) {
+        panel.open->set_text(in_trash() ? "Przywróć" : "Otwórz");
+        panel.arrange({0, 0, width(), height()});
+        panel.inspect->set_focus();
+    } else {
+        panel.refresh();
+        panel.rows->set_focus();
+    }
+    update();
+}
+
 bool SzponterWindow::selected_item(FileItem &item) const {
     if (selected_.size() != 1) return false;
     const auto &[path, version] = *selected_.begin();
@@ -2714,6 +2945,7 @@ void SzponterWindow::start_operation(FileOperations::Request request, Completion
     operation_request_ = request_serial_;
     completion_ = std::move(completion);
     operation_label_ = operation == Operation::Copy ? "Copy" : operation == Operation::Move ? "Move" :
+                       operation == Operation::Measure ? "Pomiar" :
                        operation == Operation::Duplicate ? "Duplikuj" :
                        operation == Operation::CreateDirectory ? "New folder" :
                        operation == Operation::CreateDocument ? "New document" :
@@ -2738,6 +2970,11 @@ void SzponterWindow::poll_operation() {
     auto phase = p.phase.load();
     if (phase != Phase::Finished) {
         if (closing_) executor_.cancel();
+        if (properties_->scanning) {
+            properties_->progress = std::string(p.cancelled() ? "Anulowanie… " : "Pomiar… ") + measurement_text(p);
+            properties_->update();
+            return;
+        }
         if (conflict_dialog_ && !dialog_->is_visible()) {
             conflict_dialog_ = false;
             if (p.decision == FileOperations::Decision::Waiting) executor_.cancel();
@@ -2794,8 +3031,9 @@ void SzponterWindow::poll_operation() {
     paste_btn_->set_enabled(!unavailable_);
     layout_controls();
     update(status_);
-    if (closing_ && (result.ok || (result.error == ECANCELED && !result.published && !result.cleanup_failed)))
+    if (closing_ && (active_operation_ == Operation::Measure || result.ok || (result.error == ECANCELED && !result.published && !result.cleanup_failed)))
         return close();
+    if (active_operation_ == Operation::Measure) return completion(std::move(result), {}, false);
     closing_ = false;
     bool current = !request_ && operation_request_ == request_serial_ &&
                    operation_navigation_ == navigation_ && current_directory();
@@ -2870,7 +3108,7 @@ void SzponterWindow::copy_selected(bool cut) {
 bool SzponterWindow::receive_drop(const std::vector<std::string> &paths) {
     if (paths.empty() || closing_ || request_ || recursive_ || unavailable_ || current_path_.empty() ||
         waiting_ || cut_owner_ || executor_.active() || editing_name() || pending_created_.filesystem ||
-        dialog_->is_visible() || documents_->is_visible() || chooser_->is_visible() || report_->is_visible())
+        dialog_->is_visible() || documents_->is_visible() || chooser_->is_visible() || report_->is_visible() || properties_->is_visible())
         return false;
 
     auto reject = [this](const std::string &message) {
@@ -3192,6 +3430,7 @@ void SzponterWindow::layout_controls() {
         int width;
     };
     const ToolbarBtn buttons[] = {
+        {file_menu_, ui_px(70)},
         {back_, ui_px(56)},
         {forward_, ui_px(56)},
         {up_, ui_px(48)},
@@ -3261,6 +3500,7 @@ void SzponterWindow::layout_controls() {
     documents_->arrange({0, 0, width(), height()});
     chooser_->arrange({0, 0, width(), height()});
     report_->arrange({0, 0, width(), height()});
+    properties_->arrange({0, 0, width(), height()});
 }
 
 void SzponterWindow::on_resize(ResizeEvent &event) {
@@ -3314,6 +3554,19 @@ void SzponterWindow::on_paint(Painter &painter) {
 void SzponterWindow::on_key_down(KeyEvent &event) {
     auto key = event.keysym();
     auto mods = event.modifiers();
+
+    bool properties_key = mods.alt && !mods.ctrl && (key == XK_Return || key == XK_KP_Enter);
+    if (properties_->is_visible()) {
+        if (key == XK_Escape) dismiss_properties();
+        else if (properties_key && properties_->menu) show_properties(false);
+        event.accept();
+        return;
+    }
+    if (properties_key) {
+        show_properties(false);
+        event.accept();
+        return;
+    }
 
     if (documents_->is_visible()) {
         if (key == XK_Escape) documents_->buttons[0]->on_click();

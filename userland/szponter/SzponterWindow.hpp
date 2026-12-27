@@ -16,6 +16,7 @@ namespace Szponter {
 class AppChooser;
 class DocumentConflict;
 class TrashReport;
+class PropertyPanel;
 
 class FileList : public SzpontUI::ListBox {
 public:
@@ -187,6 +188,8 @@ private:
     void begin_name_edit(NameEdit mode, const std::string &initial = {});
     void finish_name_edit();
     bool selected_item(FileItem &item) const;
+    void show_properties(bool menu);
+    void dismiss_properties();
     void layout_controls();
     void go_up();
     void visit(int direction);
@@ -246,6 +249,8 @@ private:
     std::shared_ptr<AppChooser> chooser_;
     std::shared_ptr<DocumentConflict> documents_;
     std::shared_ptr<TrashReport> report_;
+    std::shared_ptr<SzpontUI::Button> file_menu_{std::make_shared<SzpontUI::Button>("Plik ▾")};
+    std::shared_ptr<PropertyPanel> properties_;
     std::shared_ptr<SzpontUI::Button> create_folder_btn_{std::make_shared<SzpontUI::Button>("Create")};
     std::shared_ptr<SzpontUI::Button> cancel_folder_btn_{std::make_shared<SzpontUI::Button>("Cancel")};
     std::shared_ptr<SzpontUI::DialogPanel> dialog_{std::make_shared<SzpontUI::DialogPanel>()};

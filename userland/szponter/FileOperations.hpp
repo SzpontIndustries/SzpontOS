@@ -6,6 +6,7 @@
 #include <memory>
 #include <atomic>
 #include <pthread.h>
+#include <sys/stat.h>
 
 namespace Szponter::FileOperations {
 
@@ -75,7 +76,15 @@ struct Transfer {
 struct Removal;
 using RemovePlan = std::shared_ptr<Removal>;
 
-enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, CreateDocument, OpenTrash, Trash, Restore, PrepareEmpty, Empty };
+struct Properties {
+    Source source;
+    struct stat metadata{};
+    std::string target;
+};
+Result inspect(Source source, Properties &out);
+Result change_permissions(Properties &item, mode_t rwx);
+
+enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, CreateDocument, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure };
 std::string encode_path(const std::string &path);
 bool decode_path(const std::string &encoded, std::string &path);
 std::string trash_volume(const std::string &root);
