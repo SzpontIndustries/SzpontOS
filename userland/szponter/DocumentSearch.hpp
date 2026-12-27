@@ -1,6 +1,7 @@
 #pragma once
 
 #include "XdgApp.hpp"
+#include "LegacyText.hpp"
 #include <SzpontUI/Core/String.hpp>
 #include <SzpontUI/Core/Utf8.hpp>
 #include <cstring>
@@ -12,9 +13,36 @@ namespace Szponter {
 class DocumentDecoder {
     char bytes_[16384 + 5];
     size_t retained_{};
-    bool first_{true}, wide_{};
+    bool first_{true}, wide_{}, bom_{}, invalid_utf8_{};
+    const SzpontDesktop::LegacyText::CodePage *page_{};
+    size_t sampled_{}, other_{};
+    bool polish_{}, ascii_prefix_{};
+
+    template<class Emit>
+    bool legacy(std::string_view bytes, bool last, Emit emit) {
+        // Apply the XDG Polish evidence test independently to each page.
+        // An ASCII prefix can fill the entire MIME probe; keep looking for
+        // evidence in that case. Always validate every byte through EOF.
+        constexpr std::u32string_view letters = U"ĄĆĘŁŃÓŚŹŻąćęłńóśźż";
+        for (unsigned char byte : bytes) {
+            auto cp = page_->decode(byte);
+            if (!cp) return false;
+            if (sampled_ < 4096 || ascii_prefix_) {
+                ++sampled_;
+                if (cp >= 128) {
+                    if (letters.find(cp) != letters.npos) polish_ = true;
+                    else ++other_;
+                }
+                if (sampled_ == 4096) ascii_prefix_ = !polish_ && !other_;
+            }
+            if (!emit(cp)) return false;
+        }
+        return !last || (polish_ && other_ * 2 < sampled_);
+    }
 
 public:
+    explicit DocumentDecoder(const SzpontDesktop::LegacyText::CodePage *page = nullptr) : page_(page) {}
+    bool may_retry_legacy() const { return invalid_utf8_ && !bom_; }
     char *data() { return bytes_ + retained_; }
     static constexpr size_t block_size = 16384;
 
@@ -30,7 +58,13 @@ public:
             }
             first_ = false;
             wide_ = Utf16::has_bom(bytes);
-            if (bytes.substr(0, 3) == "\xef\xbb\xbf") bytes.remove_prefix(3);
+            bom_ = wide_ || bytes.substr(0, 3) == "\xef\xbb\xbf";
+            if (page_ && bom_) return false;
+            if (!wide_ && bom_) bytes.remove_prefix(3);
+        }
+        if (page_) {
+            retained_ = 0;
+            return legacy(bytes, last, emit);
         }
 
         size_t end = bytes.size();
@@ -47,7 +81,10 @@ public:
         } else {
             if (!last) end = Utf8::previous(bytes, end);
             auto chunk = bytes.substr(0, end);
-            if (bytes.size() - end > 4 || !Utf8::valid(chunk)) return false;
+            if (bytes.size() - end > 4 || !Utf8::valid(chunk)) {
+                invalid_utf8_ = true;
+                return false;
+            }
             for (size_t i = 0; i < end;) {
                 auto cp = SzpontUI::StringUtils::decode_utf8(chunk, i);
                 if (!Utf16::text_scalar(cp) || !emit(cp)) return false;

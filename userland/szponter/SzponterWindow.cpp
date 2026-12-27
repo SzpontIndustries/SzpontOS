@@ -105,12 +105,16 @@ std::string normalize_path(std::string path) {
     return path.empty() ? std::string{"/"} : path;
 }
 
+bool text_mime(std::string_view mime) {
+    return mime == "text/plain" || SzpontDesktop::XdgRegistry::document_parent(mime) == "text/plain";
+}
+
 FileType file_type(const std::string &name, mode_t mode) {
     if (S_ISDIR(mode)) return FileType::Directory;
     if (!S_ISREG(mode)) return FileType::Other;
     if (name.size() >= 8 && lower(name.substr(name.size() - 8)) == ".desktop") return FileType::DesktopApp;
     auto mime = SzpontDesktop::XdgRegistry::document_type(name);
-    if (mime == "text/plain") return FileType::Text;
+    if (text_mime(mime)) return FileType::Text;
     if (!mime.empty()) return FileType::Image;
     if (mode & (S_IXUSR | S_IXGRP | S_IXOTH)) return FileType::Executable;
     return FileType::Other;
@@ -632,7 +636,10 @@ struct SzponterWindow::OpenJob {
                 }
             }
             auto mime = document_mime(item);
-            if (mime.empty()) { fail(i, "Unsupported document"); continue; }
+            if (mime.empty() || (item.match_line && !text_mime(mime))) {
+                fail(i, "Unsupported document");
+                continue;
+            }
             auto &handler = handlers[mime];
             if (++handler.count == 1) {
                 handler.apps = Registry::scan_applications(mime, versions[mime], handler.error);
@@ -1635,22 +1642,30 @@ struct SzponterWindow::Search {
         return false;
     }
 
-    bool read_text(int fd, FileItem &item) {
-        DocumentDecoder decoder;
+    struct Match {
+        size_t line{}, column{};
+        std::string excerpt;
+    };
+
+    enum class ScanResult { Valid, Invalid, RetryLegacy, Interrupted };
+
+    ScanResult scan_text(int fd, size_t size, Match &hit,
+                         const SzpontDesktop::LegacyText::CodePage *page = nullptr) {
+        DocumentDecoder decoder(page);
         EditorColumn editor;
         uint32_t recent[max_query + context];
         size_t columns[max_query + context];
         const size_t capacity = query.size() + context;
-        size_t remaining = item.size, line = 1, column = 0, matched = 0, shown = 0;
+        size_t remaining = size, line = 1, column = 0, matched = 0, shown = 0;
         bool cr = false;
         auto append = [&](uint32_t cp) {
-            item.excerpt += Utf8::encode(cp == '\t' || cp == '\f' ? ' ' : cp);
+            hit.excerpt += Utf8::encode(cp == '\t' || cp == '\f' ? ' ' : cp);
             ++shown;
         };
         while (remaining && !cancelled) {
-            ssize_t n = read(fd, decoder.data(), std::min(remaining, decoder.block_size));
+            ssize_t n = pread(fd, decoder.data(), std::min(remaining, decoder.block_size), size - remaining);
             if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) { incomplete = true; return false; }
+            if (n <= 0) { incomplete = true; return ScanResult::Interrupted; }
             remaining -= n;
             if (!decoder.consume(n, !remaining, [&](uint32_t cp) {
                 if (cp == '\r' || cp == '\n') {
@@ -1661,26 +1676,59 @@ struct SzponterWindow::Search {
                     return true;
                 }
                 cr = false;
-                if (item.match_line) {
+                if (hit.line) {
                     // Continue validating to EOF: a binary tail invalidates a text hit.
-                    if (line == item.match_line && shown < preview) append(cp);
+                    if (line == hit.line && shown < preview) append(cp);
                     return true;
                 }
                 columns[column % capacity] = editor.push(cp);
                 recent[column++ % capacity] = cp;
                 matched = advance(matched, cp);
                 if (matched != query.size()) return true;
-                item.match_line = line;
+                hit.line = line;
                 size_t start = column - query.size();
-                item.match_column = columns[start % capacity];
+                hit.column = columns[start % capacity];
                 size_t before = query.size() < preview ? std::min(context, preview - query.size()) : 0;
                 start -= std::min(start, before);
-                if (start) item.excerpt = "…";
+                if (start) hit.excerpt = "…";
                 for (; start < column && shown < preview; ++start) append(recent[start % capacity]);
                 return true;
-            })) return false;
+            })) return decoder.may_retry_legacy() ? ScanResult::RetryLegacy : ScanResult::Invalid;
         }
-        return !cancelled && item.match_line;
+        return cancelled ? ScanResult::Interrupted : ScanResult::Valid;
+    }
+
+    bool read_text(int fd, FileItem &item) {
+        namespace Legacy = SzpontDesktop::LegacyText;
+        Match hit;
+        auto result = scan_text(fd, item.size, hit);
+        if (result == ScanResult::RetryLegacy) {
+            if (cancelled || item.type != FileType::Text || !text_mime(document_mime(item))) return false;
+            // Replay the same descriptor with fresh KMP, CRLF and column state.
+            // Never publish a partial Unicode hit or mix pages within a match.
+            hit = {};
+            for (auto page : {&Legacy::windows1250, &Legacy::iso88592}) {
+                Match candidate;
+                auto status = scan_text(fd, item.size, candidate, page);
+                if (status == ScanResult::Interrupted) return false;
+                if (status != ScanResult::Valid || !candidate.line) continue;
+                auto position = std::tie(candidate.line, candidate.column);
+                auto best = std::tie(hit.line, hit.column);
+                const char *label = page == &Legacy::windows1250 ? "Windows-1250" : "ISO-8859-2";
+                if (!hit.line || position < best) {
+                    hit = std::move(candidate);
+                    item.match_encoding = label;
+                } else if (position == best) {
+                    item.match_encoding += " / ";
+                    item.match_encoding += label;
+                }
+            }
+        } else if (result != ScanResult::Valid) return false;
+        if (cancelled || !hit.line) return false;
+        item.match_line = hit.line;
+        item.match_column = hit.column;
+        item.excerpt = std::move(hit.excerpt);
+        return true;
     }
 
     bool content_matches(int parent, FileItem &item) {
@@ -1696,8 +1744,9 @@ struct SzponterWindow::Search {
         if (!cancelled && valid) valid = unchanged() && !szpont_lversion(item.full_path.c_str(), &version) &&
                                          same_version(version, item.version);
         if (::close(fd) || !valid) { incomplete = true; return false; }
-        if (found) item.type = FileType::Text;
-        return found;
+        if (!found || cancelled) return false;
+        item.type = FileType::Text;
+        return true;
     }
 
     void walk(const std::string &path, const file_version_t &expected, size_t depth, int parent = AT_FDCWD) {
@@ -2508,6 +2557,7 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
         if (recursive_) detail = entry.full_path.substr(current_path_ == "/" ? 1 : current_path_.size() + 1);
         if (entry.match_line) detail = "Line " + std::to_string(entry.match_line) + ":" +
             std::to_string(entry.match_column) + ": " + entry.excerpt + "  —  " + detail;
+        if (!entry.match_encoding.empty()) detail = "Import as " + entry.match_encoding + " · " + detail;
         rows.push_back({entry.name, detail, icon});
         visible_.push_back(i);
     }

@@ -57,6 +57,7 @@ struct FileItem {
     ino_t target_inode{};
     size_t match_line{}, match_column{};
     std::string excerpt{};
+    std::string match_encoding{};
     timespec modified{};
     file_version_t parent{};
 };
