@@ -6,6 +6,10 @@
 
 #include <drivers/serial.h>
 #include <arch/x86_64/io.h>
+#include <arch/x86_64/idt.h>
+#include <arch/x86_64/pic.h>
+#include <drivers/ioapic.h>
+#include <sched/waitqueue.h>
 
 #define UART_FIFO_SIZE 16
 #define UART_TX_TIMEOUT 100000
@@ -89,13 +93,37 @@ void serial_write(const char *buf, size_t len) {
     }
 }
 
-bool serial_received(void) {
-    return (inb(COM1_PORT + 5) & 1) != 0;
+static wait_queue_t rx_wait;
+
+static void serial_irq(interrupt_frame_t *frame) {
+    (void)frame;
+    /* Deassert IRQ4 until the receiver has drained the FIFO. Signal delivery
+     * takes the process lock and must run outside the interrupt handler. */
+    outb(COM1_PORT + 1, 0);
+    wait_queue_wake_one(&rx_wait);
 }
 
-char serial_getc(void) {
-    while (!serial_received()) {
-        __asm__ volatile("pause");
-    }
-    return (char)inb(COM1_PORT);
+bool serial_enable_rx(void) {
+    if (!g_serial_initialized || inb(COM1_PORT + 5) == 0xff) return false;
+    wait_queue_init(&rx_wait);
+    isr_register_handler(IRQ4, serial_irq);
+    if (!ioapic_is_active()) pic_clear_mask(4);
+    ioapic_map_irq(4, IRQ4, lapic_get_id(), false, false);
+    outb(COM1_PORT + 2, 0x01); /* Interrupt on one byte, preserve queued input. */
+    return true;
+}
+
+int serial_try_getc(void) {
+    return (inb(COM1_PORT + 5) & 1) ? (int)inb(COM1_PORT) : -1;
+}
+
+void serial_wait_input(void) {
+    wait_node_t node;
+    wait_queue_prepare(&rx_wait, &node, NULL);
+    outb(COM1_PORT + 1, 1);
+    if (inb(COM1_PORT + 5) & 1)
+        wait_queue_cancel(&rx_wait, &node);
+    else
+        wait_queue_commit_timeout(&rx_wait, &node, 20, true); /* Unrouted IRQ fallback */
+    outb(COM1_PORT + 1, 0);
 }

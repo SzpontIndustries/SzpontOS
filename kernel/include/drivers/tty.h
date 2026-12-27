@@ -90,6 +90,7 @@ typedef struct winsize {
 struct vfs_node;
 
 void tty_init(void);
+void tty_start_serial(void);
 void tty_flush(void);
 void tty_register_poll_node(struct vfs_node *node);
 void tty_notify_input(void);

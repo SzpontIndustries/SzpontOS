@@ -9,7 +9,8 @@ void serial_init(void);
 void serial_putc(char c);
 void serial_puts(const char *str);
 void serial_write(const char *buf, size_t len);
-bool serial_received(void);
-char serial_getc(void);
+bool serial_enable_rx(void);
+int serial_try_getc(void);
+void serial_wait_input(void);
 
 #endif /* SZPONTOS_DRIVERS_SERIAL_H */

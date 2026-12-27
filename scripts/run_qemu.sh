@@ -152,5 +152,5 @@ exec $QEMU_CMD \
     -display "$DISPLAY_OPT" \
     -boot d \
     -cdrom "$ISO_PATH" \
-    -serial stdio \
+    -chardev stdio,id=console,signal=off -serial chardev:console \
     "${EXTRA_FLAGS[@]}"

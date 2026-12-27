@@ -306,6 +306,7 @@ void _start(void) {
         klog_warn("Could not spawn /bin/init, attempting /bin/sh...");
         init_proc = elf_spawn("/bin/sh", "sh");
     }
+    tty_start_serial();
     usb_start_worker();
     virtio_gpu_start_worker();
 

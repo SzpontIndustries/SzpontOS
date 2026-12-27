@@ -20,7 +20,6 @@
 #include <arch/x86_64/pic.h>
 #include <arch/x86_64/pit.h>
 #include <drivers/framebuffer.h>
-#include <drivers/serial.h>
 #include <sched/process.h>
 #include <sched/sched.h>
 #include <kernel/signal.h>
@@ -1314,11 +1313,6 @@ failed:
 }
 
 bool keyboard_has_char(void) {
-    while (!tty_serial_separate() && serial_received()) {
-        char c = serial_getc();
-        keyboard_push_char(c);
-    }
-
     keyboard_poll_hardware();
 
     uint64_t flags;

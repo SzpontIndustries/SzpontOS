@@ -27,6 +27,9 @@ typedef struct {
     char line[TTY_LINE_BUF_SIZE];
     size_t len, pos;
     bool ready;
+    uint8_t rx[TTY_LINE_BUF_SIZE];
+    size_t head, tail;
+    bool discard_line;
 } tty_state_t;
 
 static tty_state_t console, serial;
@@ -133,33 +136,134 @@ void tty_notify_input(void) {
     }
 }
 
-static void flush_line(tty_state_t *tty) {
-    uint64_t flags;
-    spinlock_acquire_irqsave(&g_tty_lock, &flags);
+static void reset_line(tty_state_t *tty) {
     memset(tty->line, 0, sizeof(tty->line));
     tty->len = 0;
     tty->pos = 0;
     tty->ready = false;
-    spinlock_release_irqrestore(&g_tty_lock, flags);
+}
+
+static void flush_input_locked(tty_state_t *tty) {
+    tty->head = tty->tail;
+    tty->discard_line = false;
+    reset_line(tty);
+    if ((tty == &serial) == tty_serial_separate()) {
+        for (int i = 0; i < 16 && serial_try_getc() >= 0; ++i) {}
+    }
 }
 
 void tty_flush(void) {
-    flush_line(&console);
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_tty_lock, &flags);
+    flush_input_locked(&console);
+    spinlock_release_irqrestore(&g_tty_lock, flags);
+}
+
+/* Classify each byte exactly once, under the termios settings at receipt.
+ * Until a serial login claims COM1 it belongs to the text console. */
+static bool receive_key(bool from_uart, uint8_t c) {
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_tty_lock, &flags);
+    if (from_uart) {
+        int key = serial_try_getc();
+        if (key < 0) {
+            spinlock_release_irqrestore(&g_tty_lock, flags);
+            return false;
+        }
+        c = (uint8_t)key;
+    }
+    tty_state_t *tty = from_uart && tty_serial_separate() ? &serial : &console;
+    uint32_t mode = tty->termios.c_lflag;
+    int sig = 0;
+    if (c && (mode & TTY_LFLAG_ISIG) && (tty == &serial || !fb_is_graphics_mode())) {
+        if (c == tty->termios.c_cc[TTY_VINTR]) sig = SIGINT;
+        else if (c == tty->termios.c_cc[TTY_VQUIT]) sig = SIGQUIT;
+        else if (c == tty->termios.c_cc[TTY_VSUSP]) sig = SIGTSTP;
+    }
+    pid_t group = tty_foreground(tty == &serial);
+    if (!sig) {
+        size_t next = (tty->head + 1) % sizeof(tty->rx);
+        if (next != tty->tail) {
+            tty->rx[tty->head] = c;
+            tty->head = next;
+        }
+    } else if (!(mode & TTY_LFLAG_NOFLSH)) {
+        tty->tail = tty->head;
+        /* Only the reader mutates the canonical buffer. */
+        tty->discard_line = true;
+    }
+    spinlock_release_irqrestore(&g_tty_lock, flags);
+    if (sig) {
+        if (group > 1) process_signal_pgrp(group, sig);
+        if (mode & TTY_LFLAG_ECHO) {
+            char echo[] = {'^', c == 127 ? '?' : (char)(c ^ 0x40), '\n', 0};
+            if (c < 32 || c == 127) tty_echo_str(tty, echo);
+            else tty_echo_char(tty, c);
+        }
+    }
+    return true;
+}
+
+static void serial_receiver(void) {
+    for (;;) {
+        /* Drain one FIFO burst before walking the poll registrations. */
+        int received = 0;
+        while (received < 16 && receive_key(true, 0)) ++received;
+        if (received) tty_notify_input();
+        if (received == 16) continue;
+        serial_wait_input();
+    }
+}
+
+void tty_start_serial(void) {
+    if (serial_enable_rx() && !thread_create(process_get_by_pid(0), serial_receiver, false))
+        klog_error("TTY: cannot start COM1 receiver");
 }
 
 static bool input_available(tty_state_t *tty) {
-    return tty == &serial ? serial_received() : keyboard_has_char();
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_tty_lock, &flags);
+    bool queued = tty->head != tty->tail;
+    spinlock_release_irqrestore(&g_tty_lock, flags);
+    return queued || (tty == &console && keyboard_has_char());
+}
+
+static bool interrupted(void) {
+    thread_t *t = sched_get_current_thread();
+    return process_exit_pending() || (t && t->process &&
+        ((t->process->pending_signals | t->thread_pending) & ~t->blocked_signals));
+}
+
+static int dequeue_key(tty_state_t *tty, bool consume) {
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_tty_lock, &flags);
+    if (tty->discard_line) {
+        reset_line(tty);
+        tty->discard_line = false;
+    }
+    int c = -1;
+    if (consume && tty->head != tty->tail) {
+        c = tty->rx[tty->tail];
+        tty->tail = (tty->tail + 1) % sizeof(tty->rx);
+    }
+    spinlock_release_irqrestore(&g_tty_lock, flags);
+    return c;
 }
 
 static int tty_get_raw_key(tty_state_t *tty) {
     while (1) {
-        if (process_exit_pending()) return -4;
-        if (input_available(tty)) return (unsigned char)(tty == &serial ? serial_getc() : keyboard_getc());
+        if (interrupted()) return -4;
+        int key = dequeue_key(tty, true);
+        if (key >= 0) return key;
+        if (tty == &console && keyboard_has_char()) {
+            receive_key(false, (uint8_t)keyboard_getc());
+            continue;
+        }
         thread_t *curr = sched_get_current_thread();
         if (curr) {
             wait_node_t wn;
             wait_queue_prepare(&g_tty_waitq, &wn, NULL);
-            if (input_available(tty)) {
+            if (input_available(tty) || interrupted()) {
                 wait_queue_cancel(&g_tty_waitq, &wn);
                 continue;
             }
@@ -195,6 +299,7 @@ ssize_t tty_read(void *buffer, size_t count, bool uart) {
     }
 
     char *buf = (char *)buffer;
+    dequeue_key(tty, false);
 
     /* Raw Mode (ICANON disabled) */
     if (!(tty->termios.c_lflag & TTY_LFLAG_ICANON)) {
@@ -203,23 +308,6 @@ ssize_t tty_read(void *buffer, size_t count, bool uart) {
             int key = tty_get_raw_key(tty);
             if (key < 0) return nread ? (ssize_t)nread : key;
             char c = (char)key;
-
-            /* Check Signals if ISIG enabled (suppressed in graphics mode) */
-            if ((tty->termios.c_lflag & TTY_LFLAG_ISIG) && (uart || !fb_is_graphics_mode())) {
-                int sig = 0;
-                if (c == (char)tty->termios.c_cc[TTY_VINTR]) {
-                    sig = SIGINT;
-                } else if (c == (char)tty->termios.c_cc[TTY_VSUSP]) {
-                    sig = SIGTSTP;
-                } else if (c == (char)tty->termios.c_cc[TTY_VQUIT]) {
-                    sig = SIGQUIT;
-                }
-
-                if (sig != 0) {
-                    if (tty->foreground > 1) process_signal_pgrp(tty->foreground, sig);
-                    continue;
-                }
-            }
 
             /* ICRNL / INLCR / IGNCR Input Transformations */
             if (c == '\r') {
@@ -253,32 +341,6 @@ ssize_t tty_read(void *buffer, size_t count, bool uart) {
         int key = tty_get_raw_key(tty);
         if (key < 0) return key;
         char c = (char)key;
-
-        /* Signal checks (suppressed in graphics mode) */
-        if ((tty->termios.c_lflag & TTY_LFLAG_ISIG) && (uart || !fb_is_graphics_mode())) {
-            int sig = 0;
-            const char *echo_str = NULL;
-            if (c == (char)tty->termios.c_cc[TTY_VINTR]) { /* Ctrl+C */
-                sig = SIGINT;
-                echo_str = "^C\n";
-                tty->len = 0;
-                tty->pos = 0;
-            } else if (c == (char)tty->termios.c_cc[TTY_VSUSP]) { /* Ctrl+Z */
-                sig = SIGTSTP;
-                echo_str = "^Z\n";
-            } else if (c == (char)tty->termios.c_cc[TTY_VQUIT]) { /* Ctrl+\ */
-                sig = SIGQUIT;
-                echo_str = "^\\\n";
-            }
-
-            if (sig != 0) {
-                if (tty->foreground > 1) process_signal_pgrp(tty->foreground, sig);
-                if (echo_str && (tty->termios.c_lflag & TTY_LFLAG_ECHO)) {
-                    tty_echo_str(tty, echo_str);
-                }
-                continue;
-            }
-        }
 
         /* EOF (Ctrl+D) */
         if (c == (char)tty->termios.c_cc[TTY_VEOF]) {
@@ -403,13 +465,19 @@ int tty_ioctl(uint64_t request, void *arg, bool uart) {
 
     case 0x5402: /* TCSETS */
     case 0x5403: /* TCSETSW */
-    case 0x5404: /* TCSETSF */
+    case 0x5404: { /* TCSETSF */
+        termios_t term;
+        uint64_t flags;
         if (!arg)
             return -1;
-        if (!tty_get_user(&tty->termios, arg, sizeof(termios_t)))
+        if (!tty_get_user(&term, arg, sizeof(term)))
             return -14; /* -EFAULT */
-        if (request == 0x5404) flush_line(tty);
+        spinlock_acquire_irqsave(&g_tty_lock, &flags);
+        tty->termios = term;
+        if (request == 0x5404) flush_input_locked(tty);
+        spinlock_release_irqrestore(&g_tty_lock, flags);
         return 0;
+    }
 
     case 0x5413: { /* TIOCGWINSZ */
         if (!arg)
@@ -437,7 +505,7 @@ int tty_ioctl(uint64_t request, void *arg, bool uart) {
         pid_t sid;
         int rc = process_console_session(uart, &sid, 0);
         if (rc) return rc;
-        pid_t value = request == 0x5429 ? sid : tty->foreground;
+        pid_t value = request == 0x5429 ? sid : tty_foreground(uart);
         return copy_to_user((uintptr_t)arg, &value, sizeof(value)) ? 0 : -14;
     }
 
@@ -446,7 +514,7 @@ int tty_ioctl(uint64_t request, void *arg, bool uart) {
         if (!copy_from_user(&pgrp, (uintptr_t)arg, sizeof(pgrp))) return -14;
         if (pgrp <= 0) return -22;
         int rc = process_console_session(uart, &sid, pgrp);
-        if (!rc) tty->foreground = pgrp;
+        if (!rc) __atomic_store_n(&tty->foreground, pgrp, __ATOMIC_RELEASE);
         return rc;
     }
 
@@ -454,10 +522,10 @@ int tty_ioctl(uint64_t request, void *arg, bool uart) {
         process_t *curr = sched_get_current_process();
         int rc = process_console_acquire(vfs_lookup(uart ? "/dev/serial" : "/dev/console"));
         if (!rc) {
-            if (uart && !curr->euid) __atomic_store_n(&separate_serial, true, __ATOMIC_RELEASE);
             if (curr->pgid > 1) {
-                tty->foreground = curr->pgid;
+                __atomic_store_n(&tty->foreground, curr->pgid, __ATOMIC_RELEASE);
             }
+            if (uart && !curr->euid) __atomic_store_n(&separate_serial, true, __ATOMIC_RELEASE);
         }
         return rc;
     }
@@ -572,10 +640,11 @@ int tty_ioctl(uint64_t request, void *arg, bool uart) {
     case 0x540B: { /* TCFLSH */
         int queue = (int)(uintptr_t)arg;
         if (queue == 0 /* TCIFLUSH */ || queue == 2 /* TCIOFLUSH */) {
-            flush_line(tty);
-            if (uart) {
-                for (int i = 0; i < 16 && serial_received(); ++i) (void)serial_getc();
-            } else {
+            uint64_t flags;
+            spinlock_acquire_irqsave(&g_tty_lock, &flags);
+            flush_input_locked(tty);
+            spinlock_release_irqrestore(&g_tty_lock, flags);
+            if (!uart) {
                 keyboard_flush();
                 keyboard_raw_flush();
             }
@@ -599,7 +668,7 @@ int tty_ioctl(uint64_t request, void *arg, bool uart) {
 }
 
 pid_t tty_foreground(bool uart) {
-    return uart ? serial.foreground : console.foreground;
+    return __atomic_load_n(uart ? &serial.foreground : &console.foreground, __ATOMIC_ACQUIRE);
 }
 
 bool tty_has_input(bool uart) {
@@ -608,8 +677,10 @@ bool tty_has_input(bool uart) {
         return keyboard_has_raw_scancode();
     if (tty == &console && g_kbd_mode == 4)
         return false; /* K_OFF */
-    if (tty->len > tty->pos || tty->ready)
-        return true;
-    return input_available(tty);
+    uint64_t flags;
+    spinlock_acquire_irqsave(&g_tty_lock, &flags);
+    bool buffered = !tty->discard_line && (tty->len > tty->pos || tty->ready);
+    spinlock_release_irqrestore(&g_tty_lock, flags);
+    return buffered || input_available(tty);
 }
 
