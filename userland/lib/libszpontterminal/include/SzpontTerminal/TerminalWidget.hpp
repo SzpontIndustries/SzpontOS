@@ -97,7 +97,7 @@ private:
     void cancel_export();
     void start_export(std::shared_ptr<ExportJob> job);
     void confirm_export();
-    void export_notice(std::string message);
+    void show_notice(std::string message);
     std::shared_ptr<SzpontUI::FilePicker> export_picker_;
     std::shared_ptr<SzpontUI::DialogPanel> replace_dialog_;
     std::shared_ptr<ExportJob> exporting_;
@@ -128,12 +128,13 @@ private:
         std::optional<PasteReview> review;
         std::optional<HistoryBrowse> browse;
         bool requesting_paste{};
+        bool opening_link{};
         uint64_t search_revision{};
         SzpontUI::TimerId search_timer{};
         bool search_pending{}, reveal_match{}, select_latest{};
         int search_steps{};
         std::string displayed_title;
-        std::string export_message;
+        std::string notice_message;
         SzpontUI::TimerId notice_timer{};
         std::optional<TerminalSession::SearchIndex> search;
         int active_match{-1};

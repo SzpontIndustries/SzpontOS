@@ -1,4 +1,5 @@
 #include <SzpontTerminal/TerminalWidget.hpp>
+#include "../../../szpontdesktop/include/DocumentLaunch.hpp"
 #include <SzpontUI/Core/String.hpp>
 #include <SzpontUI/Font/FontDatabase.hpp>
 #include <SzpontUI/Font/GlyphCache.hpp>
@@ -7,6 +8,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <climits>
+#include <cstdlib>
 #include <cstdio>
 #include <cerrno>
 #include <cstring>
@@ -905,22 +908,22 @@ void TerminalWidget::publish_selection(X11Backend::Channel channel) {
     }
 }
 
-void TerminalWidget::export_notice(std::string message) {
+void TerminalWidget::show_notice(std::string message) {
     if (state_.notice_timer) Application::instance()->cancel_timer(state_.notice_timer);
     state_.notice_timer = 0;
-    state_.export_message = std::move(message);
+    state_.notice_message = std::move(message);
     update();
 }
 
 void TerminalWidget::export_text(TerminalSession::ExportRange range) try {
     if (!window() || mode_ != Mode::Interactive || closing() || state_.review) return;
     if (exporting_ || replace_dialog_->is_visible() || (export_picker_ && export_picker_->is_visible()))
-        return export_notice("Export already in progress");
+        return show_notice("Export already in progress");
     menu_open_ = false;
-    if (state_.session->frame_) return export_notice("Screen updating; retry export");
+    if (state_.session->frame_) return show_notice("Screen updating; retry export");
     auto text = state_.session->export_snapshot(range);
-    if (!text) return export_notice("Export exceeds SzpontEdit's 2 MiB limit; select less text");
-    if (text->empty()) return export_notice("No text to export");
+    if (!text) return show_notice("Export exceeds SzpontEdit's 2 MiB limit; select less text");
+    if (text->empty()) return show_notice("No text to export");
     auto job = std::make_shared<ExportJob>();
     job->session = state_.session;
     job->text = std::move(*text);
@@ -941,14 +944,14 @@ void TerminalWidget::export_text(TerminalSession::ExportRange range) try {
     });
     export_picker_->show();
 } catch (const std::bad_alloc &) {
-    export_notice("Not enough memory for export");
+    show_notice("Not enough memory for export");
 }
 
 void TerminalWidget::prepare_export(std::shared_ptr<ExportJob> job, const FilePicker::SaveTarget &target) try {
     job->target = target;
     start_export(std::move(job));
 } catch (const std::bad_alloc &) {
-    export_notice("Not enough memory for export");
+    show_notice("Not enough memory for export");
 }
 
 void TerminalWidget::cancel_export() {
@@ -979,7 +982,7 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
         job.done.store(true);
         return nullptr;
     }, job.get());
-    if (rc) return export_notice("Cannot start export worker");
+    if (rc) return show_notice("Cannot start export worker");
     job->running = true;
     exporting_ = std::move(job);
     export_timer_ = Application::instance()->set_interval(80, [weak = weak_from_this()] {
@@ -995,17 +998,17 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
             self->exporting_ = std::move(job);
             return self->confirm_export();
         }
-        if (!job->error) self->export_notice("Exported UTF-8: " + job->target.path);
-        else if (job->published) self->export_notice("File saved, but folder sync failed");
-        else if (job->error == ECANCELED) self->export_notice("Export cancelled");
-        else if (job->error == ENOSPC) self->export_notice("Export failed: no space left");
-        else if (job->sync_failed) self->export_notice("Export failed: file sync failed");
+        if (!job->error) self->show_notice("Exported UTF-8: " + job->target.path);
+        else if (job->published) self->show_notice("File saved, but folder sync failed");
+        else if (job->error == ECANCELED) self->show_notice("Export cancelled");
+        else if (job->error == ENOSPC) self->show_notice("Export failed: no space left");
+        else if (job->sync_failed) self->show_notice("Export failed: file sync failed");
         else if (job->error == EAGAIN || job->error == EEXIST || job->error == ENOENT ||
                  job->error == ELOOP || job->error == ENOTDIR || job->error == EISDIR)
-            self->export_notice("Export conflict: destination changed; retry");
+            self->show_notice("Export conflict: destination changed; retry");
         else if (job->error == EACCES || job->error == EPERM)
-            self->export_notice("Export denied: check permissions, ownership and links");
-        else self->export_notice(std::string("Export failed: ") + std::strerror(job->error));
+            self->show_notice("Export denied: check permissions, ownership and links");
+        else self->show_notice(std::string("Export failed: ") + std::strerror(job->error));
     });
 }
 
@@ -1335,11 +1338,11 @@ void TerminalWidget::on_paint(Painter &painter) {
         painter.draw_text(bar, (link->path.empty() ? link->address : link->path) + "  ·  " + hint, current_theme().caption_font(), pal.accent,
                           TextAlignment::Left, VerticalAlignment::Center);
     } else if (profile_.status_bar) paint_status_bar(painter, pal);
-    if (!state_.export_message.empty()) {
+    if (!state_.notice_message.empty()) {
         const auto &theme = current_theme();
         Rect bar{0, height() - ui_px(28), width(), ui_px(28)};
         painter.fill_rect(bar, theme.surface());
-        painter.draw_text(bar, state_.export_message, theme.caption_font(), theme.text_primary(),
+        painter.draw_text(bar, state_.notice_message, theme.caption_font(), theme.text_primary(),
                           TextAlignment::Center, VerticalAlignment::Center);
         // Start the notice lifetime only when its own tab is painted.
         if (!state_.notice_timer) {
@@ -1348,7 +1351,7 @@ void TerminalWidget::on_paint(Painter &painter) {
                 if (!self || self->state_.session != session.lock()) return;
                 self->state_.notice_timer = 0;
                 if (!self->is_visible()) return;
-                self->state_.export_message.clear();
+                self->state_.notice_message.clear();
                 self->update();
             });
         }
@@ -1615,34 +1618,109 @@ Link TerminalWidget::link_at(Point pos) const {
     return sess.path_at({sess.visible_first_line() + y, x});
 }
 
-void TerminalWidget::open_link(const Hyperlink &link) {
-    if (link.path.empty() || link.path.front() != '/') return show_toast("Only local documents can be opened");
-    struct stat st{};
-    if (stat(link.path.c_str(), &st) || !S_ISREG(st.st_mode) || access(link.path.c_str(), R_OK))
-        return show_toast("Document unavailable");
-    auto *app = Application::instance();
-    if (!app || closing()) return;
-    pid_t pid = fork();
-    if (pid < 0) return show_toast("Cannot start xdg-open");
-    if (!pid) {
+namespace {
+namespace Launch = SzpontDesktop::DocumentLaunch;
+
+struct LinkJob {
+    std::string path;
+    std::vector<std::string> args;
+    pthread_t thread{};
+    bool running{};
+    std::atomic<bool> ready{};
+    const char *error{};
+    pid_t pid{};
+    TimerId timer{};
+
+    ~LinkJob() { if (running) pthread_join(thread, nullptr); }
+
+    const char *prepare() {
+        char absolute[PATH_MAX];
+        if (!realpath(path.c_str(), absolute)) return "Document unavailable";
+        Launch::File file{absolute};
+        auto parent = file.path.substr(0, file.path.rfind('/'));
+        // The approved form of xdg-open requires a nonempty parent and a
+        // path shorter than 256 bytes. Never downgrade to a path-only launch.
+        if (parent.empty() || file.path.size() >= 256) return "Unsupported document path";
+        if (szpont_lversion(parent.c_str(), &file.parent) || szpont_lversion(absolute, &file.version))
+            return "Document unavailable";
+
+        struct stat st{};
+        bool readable = !lstat(absolute, &st) && S_ISREG(st.st_mode) && !access(absolute, R_OK);
+        file_version_t current{}, directory{};
+        if (!realpath(path.c_str(), absolute) || file.path != absolute ||
+            szpont_lversion(absolute, &current) || !Launch::same_object(file.version, current) ||
+            file.version.changes != current.changes || szpont_lversion(parent.c_str(), &directory) ||
+            !Launch::same_object(file.parent, directory)) return "Document or folder changed";
+        if (!readable) return "Not a readable regular file";
+        args = {Launch::opener, "--", file.path};
+        return Launch::attach(args, {file}) ? nullptr : "Cannot prepare document request";
+    }
+
+    void launch() {
+        char *argv[] = {args[0].data(), args[1].data(), args[2].data(), args[3].data(), nullptr};
+        pid = fork();
+        if (pid < 0) error = "Cannot start xdg-open";
+        if (pid != 0) return;
         setsid();
-        char program[] = "xdg-open", separator[] = "--";
-        char *argv[] = {program, separator, const_cast<char *>(link.path.c_str()), nullptr};
-        execv("/usr/bin/xdg-open", argv);
+        execv(Launch::opener, argv);
         _exit(127);
     }
-    // Reap only the opener, even if its tab closes before MIME resolution.
-    auto timer = std::make_shared<TimerId>();
-    *timer = app->set_interval(100, [app, timer, pid, weak = weak_from_this()] {
+
+    bool reap() {
         int status{};
         pid_t result = waitpid(pid, &status, WNOHANG);
-        if (!result || (result < 0 && errno == EINTR)) return;
-        app->cancel_timer(*timer);
-        if (result > 0 && status != 0) {
-            if (auto self = std::static_pointer_cast<TerminalWidget>(weak.lock()))
-                self->show_toast("Cannot open document");
+        if (!result || (result < 0 && errno == EINTR)) return false;
+        if (result < 0 || !WIFEXITED(status)) error = "Document launcher failed";
+        else switch (WEXITSTATUS(status)) {
+        case 0: break;
+        case Launch::stale_result: error = "Document or folder changed"; break;
+        case 2: error = "Unsupported or unreadable document"; break;
+        case 3: error = "No associated application"; break;
+        case 6: error = "Application association changed"; break;
+        case 127: error = "Cannot start xdg-open"; break;
+        default: error = "Cannot launch application"; break;
+        }
+        return true;
+    }
+};
+} // namespace
+
+void TerminalWidget::open_link(const Hyperlink &link) try {
+    auto *app = Application::instance();
+    if (!app || closing()) return;
+    if (link.path.empty() || link.path.front() != '/' || link.path.find('\0') != std::string::npos)
+        return show_notice("Only local documents can be opened");
+    if (state_.opening_link) return show_notice("Already opening a document");
+    auto job = std::make_shared<LinkJob>();
+    job->path = link.path;
+    if (pthread_create(&job->thread, nullptr, [](void *data) -> void * {
+        auto &job = *static_cast<LinkJob *>(data);
+        try { job.error = job.prepare(); }
+        catch (const std::bad_alloc &) { job.error = "Not enough memory to open document"; }
+        job.ready.store(true);
+        return nullptr;
+    }, job.get())) return show_notice("Cannot start document check");
+    job->running = true;
+    // The application owns cleanup even after the originating tab disappears.
+    job->timer = app->set_interval(50, [app, job, weak = weak_from_this(), session = std::weak_ptr(state_.session)] {
+        if (!job->ready.load()) return;
+        auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
+        bool active = self && !self->closing() && self->state_.session == session.lock();
+        if (job->running) {
+            pthread_join(job->thread, nullptr);
+            job->running = false;
+            if (active && !job->error) job->launch();
+        }
+        if (job->pid > 0 && !job->reap()) return;
+        app->cancel_timer(job->timer);
+        if (active) {
+            self->state_.opening_link = false;
+            if (job->error) self->show_notice(std::string(job->error) + ": " + job->path);
         }
     });
+    state_.opening_link = true;
+} catch (const std::bad_alloc &) {
+    show_notice("Not enough memory to open document");
 }
 
 void TerminalWidget::report_mouse(MouseEvent &event, int code, bool release, size_t repeat) {
