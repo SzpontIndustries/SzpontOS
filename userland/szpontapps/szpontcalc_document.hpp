@@ -3,6 +3,7 @@
  */
 #pragma once
 
+#include "szpontcalc_merge.hpp"
 #include <SzpontUI/Widgets/Controls.hpp>
 #include <cerrno>
 #include <fcntl.h>
@@ -15,6 +16,14 @@ using Target = SzpontUI::FilePicker::SaveTarget;
 constexpr size_t max_bytes = 1024 * 1024;
 constexpr size_t max_rows = 4096;
 constexpr char header[] = "SzpontCalc 1";
+
+// The original local worksheet stays intact until the preview is accepted.
+// Rebuild the plan from its operands on recovery, never from a newer file.
+struct MergeReview {
+    file_version_t parent, version;
+    Expressions disk;
+    std::string decisions; // one L(ocal), D(isk) or B(oth) per resolved conflict
+};
 
 struct Descriptor {
     int fd;

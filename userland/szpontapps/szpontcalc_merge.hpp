@@ -47,10 +47,11 @@ inline std::vector<Edit> edits(const Expressions &base, const Expressions &side)
         }
         // Pair changed rows positionally before treating surplus rows as
         // insertions. Editing the last row must not hide a competing append.
-        if (i - a <= j - b) {
-            for (; a < i; ++a, ++b) changes.push_back({a, a + 1, {side[b]}});
-        }
-        if (a != i || b != j) changes.push_back({a, i, Expressions(side.begin() + b, side.begin() + j)});
+        for (; a < i && b < j; ++a, ++b) changes.push_back({a, a + 1, {side[b]}});
+        // Keep adjacent deletions independent: the other side may have
+        // edited just one of them, or inserted between two deleted rows.
+        for (; a < i; ++a) changes.push_back({a, a + 1, {}});
+        if (b != j) changes.push_back({i, i, Expressions(side.begin() + b, side.begin() + j)});
     }
     return changes;
 }
@@ -59,6 +60,8 @@ struct Fragment {
     size_t first, end;
     Expressions local, disk;
     bool conflict;
+    // How many source rows this fragment consumed, before any resolution.
+    size_t local_count, disk_count;
 };
 using Merge = std::vector<Fragment>;
 
@@ -68,47 +71,35 @@ inline Merge merge(const Expressions &base, const Expressions &local, const Expr
     size_t l = 0, r = 0, cursor = 0;
     auto unchanged = [&](size_t end) {
         if (cursor < end)
-            plan.push_back({cursor, end, Expressions(base.begin() + cursor, base.begin() + end), {}, false});
+            plan.push_back({cursor, end, Expressions(base.begin() + cursor, base.begin() + end), {}, false,
+                            end - cursor, end - cursor});
         cursor = end;
     };
     while (l < left.size() || r < right.size()) {
         auto first = std::min(l < left.size() ? left[l].first : base.size(),
                               r < right.size() ? right[r].first : base.size());
         unchanged(first);
-        // Insertions at either boundary are independent of a replacement.
-        // Only insertions at the very same gap compete with each other.
-        auto insertion = [first](const auto &changes, size_t pos) {
-            return pos < changes.size() && changes[pos].end == first;
-        };
-        bool gap = insertion(left, l) || insertion(right, r);
+        // Each edit occupies exactly one gap or one row. Consume gaps first.
+        bool gap = (l < left.size() && left[l].end == first) ||
+                   (r < right.size() && right[r].end == first);
         size_t end = gap ? first : first + 1;
-        size_t a = l, b = r;
-        auto extend = [&](const auto &changes, size_t &pos) {
-            if (gap) { if (insertion(changes, pos)) ++pos; return; }
-            while (pos < changes.size() && changes[pos].first < end)
-                end = std::max(end, changes[pos++].end);
-        };
-        do {
-            extend(left, l);
-            extend(right, r);
-        } while (l < left.size() && left[l].first < end);
-
-        auto render = [&](const auto &changes, size_t from, size_t to) {
-            Expressions rows;
-            size_t at = first;
-            for (; from < to; ++from) {
-                const auto &edit = changes[from];
-                rows.insert(rows.end(), base.begin() + at, base.begin() + edit.first);
-                rows.insert(rows.end(), edit.replacement.begin(), edit.replacement.end());
-                at = edit.end;
+        bool mine = l < left.size() && left[l].first == first && left[l].end == end;
+        bool theirs = r < right.size() && right[r].first == first && right[r].end == end;
+        Fragment part{first, end, {}, {}, false, mine ? left[l].replacement.size() : end - first,
+                      theirs ? right[r].replacement.size() : end - first};
+        if (mine) part.local = std::move(left[l++].replacement);
+        if (theirs) {
+            auto &rows = right[r++].replacement;
+            if (!mine) part.local = std::move(rows);
+            else if (first == base.size()) {
+                // Independent history events, even when the expression repeats.
+                part.local.insert(part.local.end(), rows.begin(), rows.end());
+            } else if (part.local != rows) {
+                part.disk = std::move(rows);
+                part.conflict = true;
             }
-            rows.insert(rows.end(), base.begin() + at, base.begin() + end);
-            return rows;
-        };
-        auto mine = render(left, a, l), theirs = render(right, b, r);
-        bool conflict = a != l && b != r && mine != theirs;
-        if (a == l) mine = std::move(theirs);
-        plan.push_back({first, end, std::move(mine), std::move(theirs), conflict});
+        }
+        plan.push_back(std::move(part));
         cursor = end;
     }
     unchanged(base.size());

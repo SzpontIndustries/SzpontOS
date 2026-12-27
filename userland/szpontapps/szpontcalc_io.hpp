@@ -11,6 +11,27 @@
 
 namespace CalcDocument {
 
+// Called on the ordered worker. Resolve against the immutable plan so the
+// user can revisit decisions without realigning or re-reading the file.
+template<class Calculate>
+bool render_merge(const Merge &plan, const std::string &decisions, Snapshot &out, Calculate calculate) {
+    size_t index = 0;
+    auto append = [&](const Expressions &rows) {
+        for (const auto &expression : rows) {
+            std::string result;
+            if (!calculate(expression, result) || !out.append(expression, std::move(result))) return false;
+        }
+        return true;
+    };
+    for (const auto &part : plan) {
+        if (part.conflict && index >= decisions.size()) return false;
+        char choice = part.conflict ? decisions[index++] : 'L';
+        if (choice != 'D' && !append(part.local)) return false;
+        if (choice != 'L' && !append(part.disk)) return false;
+    }
+    return index == decisions.size();
+}
+
 // Only the worker touches the active lease. Completions run on the UI thread,
 // outside the queue lock, and may enqueue another operation.
 class Executor {

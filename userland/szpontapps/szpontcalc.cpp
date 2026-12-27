@@ -441,7 +441,7 @@ private:
         });
     }
 
-    bool unsaved() const { return dirty_ || sheet_.edited || sheet_.pending_sync; }
+    bool unsaved() const { return dirty_ || sheet_.edited || sheet_.pending_sync || sheet_.review; }
 
     void checkpoint() {
         sheet_.input = input_->text();
@@ -590,7 +590,11 @@ private:
         review_->set_entries({});
         candidates_.clear();
         plan_.clear();
-        resolving_ = false;
+        preview_.reset();
+        if (sheet_.review) {
+            sheet_.review.reset();
+            checkpoint();
+        }
         external_ = {};
         arrange(bounds());
         input_->set_focus();
@@ -612,6 +616,7 @@ private:
             if (!probe.acquire(file, snapshot)) continue;
             auto label = snapshot.target.path.empty() ? "Untitled" : snapshot.target.path;
             auto detail = std::to_string(snapshot.records.size()) + " rows";
+            if (snapshot.review) detail += " · merge in progress";
             if (snapshot.pending_sync) detail += " · retry Save";
             if (!snapshot.input.empty()) detail += " · " + snapshot.input;
             else if (!snapshot.records.empty()) detail += " · " + snapshot.records.back().expression;
@@ -639,10 +644,26 @@ private:
                 if (!Expression(row.expression).evaluate(value) || format_result(value) != row.result)
                     return [this] { report("Invalid draft calculation. Draft kept."); };
             }
+            CalcDocument::Merge plan;
+            if (copy) snapshot.review.reset();
+            if (snapshot.review) {
+                plan = CalcDocument::merge(*snapshot.base, snapshot.expressions(), snapshot.review->disk);
+                auto count = std::count_if(plan.begin(), plan.end(), [](const auto &p) { return p.conflict; });
+                if (snapshot.review->decisions.size() > static_cast<size_t>(count))
+                    return [this] { report("Invalid merge decisions. Use Save copy."); };
+            }
             if (!draft.discard()) return [this] { removal_failed(); };
             draft = std::move(lease);
-            return [this, snapshot = std::move(snapshot), copy]() mutable {
+            return [this, snapshot = std::move(snapshot), copy, plan = std::move(plan)]() mutable {
                 display_sheet(std::move(snapshot), true);
+                if (sheet_.review) {
+                    changed_ = notified_ = true;
+                    plan_ = std::move(plan);
+                    part_ = 0;
+                    for (size_t skip = sheet_.review->decisions.size(); skip; ++part_)
+                        if (plan_[part_].conflict) --skip;
+                    return next_conflict();
+                }
                 if (copy) save(true, {}, true);
             };
         }, true);
@@ -678,11 +699,12 @@ private:
             entries.push_back({"Cannot load external worksheet", error, {}});
             external_ = {};
         } else {
-            for (size_t i = 0; i < std::max(sheet_.records.size(), disk.size()); ++i) {
-                std::string local = i < sheet_.records.size() ? sheet_.records[i].expression + " = " +
-                                    sheet_.records[i].result : "(absent)";
-                std::string other = i < disk.size() ? disk[i] : "(absent)";
-                if (local == other) continue;
+            auto difference = [&](size_t i, size_t j) {
+                bool has_local = i < sheet_.records.size(), has_disk = j < disk.size();
+                std::string local = has_local ? sheet_.records[i].expression + " = " +
+                                                sheet_.records[i].result : "(absent)";
+                std::string other = has_disk ? disk[j] : "(absent)";
+                if (local == other) return;
                 // Keep the first changed token visible even for long expressions.
                 size_t prefix = 0;
                 while (prefix < std::min(local.size(), other.size()) && local[prefix] == other[prefix]) ++prefix;
@@ -690,7 +712,25 @@ private:
                     local = "…" + local.substr(prefix - 12);
                     other = "…" + other.substr(prefix - 12);
                 }
-                entries.push_back({std::to_string(i + 1) + " · Local: " + local, "Disk: " + other, {}});
+                entries.push_back({(has_local ? "Local " + std::to_string(i + 1) : "Local") + ": " + local,
+                                   (has_disk ? "Disk " + std::to_string(j + 1) : "Disk") + ": " + other, {}});
+            };
+            // Walk the same alignment as the preview. A deletion must not
+            // make every following calculation look like a replacement.
+            size_t local = 0, remote = 0;
+            auto group = [&](size_t left, size_t right) {
+                for (size_t n = 0; n < std::max(left, right); ++n)
+                    difference(n < left ? local + n : sheet_.records.size(), n < right ? remote + n : disk.size());
+                local += left;
+                remote += right;
+            };
+            if (!sheet_.base) group(sheet_.records.size(), disk.size());
+            else for (const auto &part : plan_) {
+                if (part.first == sheet_.base->size() && part.local_count && part.disk_count) {
+                    entries.push_back({"Concurrent appends", "Keep local rows followed by disk rows", {}});
+                    group(part.local_count, 0);
+                    group(0, part.disk_count);
+                } else group(part.local_count, part.disk_count);
             }
             if (entries.empty()) entries.push_back({"All calculation rows match.", "File identity or formatting changed.", {}});
         }
@@ -698,14 +738,16 @@ private:
         auto conflicts = std::count_if(plan_.begin(), plan_.end(), [](const auto &part) { return part.conflict; });
         auto title = !sheet_.base ? "External change · no base, save a copy" :
                      "External change · " + std::to_string(conflicts) + " conflicts";
-        show_review(std::move(entries), title, "Save copy…", "Reload…", conflicts ? "Resolve…" : "Merge");
+        show_review(std::move(entries), title, "Save copy…", "Reload…", conflicts ? "Resolve…" : "Preview…");
         actions_[1]->set_enabled(external_.target.version.has_value());
         actions_[2]->set_enabled(external_.target.version && sheet_.base);
     }
 
     void next_conflict() {
+        checkpoint();
+        compared_generation_ = generation_;
         while (part_ < plan_.size() && !plan_[part_].conflict) ++part_;
-        if (part_ == plan_.size()) return apply_merge();
+        if (part_ == plan_.size()) return preview_merge();
         const auto &part = plan_[part_];
         std::vector<ListEntry> entries;
         for (size_t i = part.first; i < part.end; ++i)
@@ -725,33 +767,59 @@ private:
         add("Disk", part.disk, part.local);
         bool gap = part.first == part.end;
         show_review(std::move(entries), std::string(gap ? "Insert at row " : "Conflict at row ") +
-                    std::to_string(part.first + 1), "Use local", "Use disk", gap ? "Local + disk" : "Use base");
+                    std::to_string(part.first + 1), "Use local", "Use disk", "Keep both");
+        actions_[2]->set_enabled(!part.local.empty() && !part.disk.empty());
+        actions_[3]->set_text("Cancel");
+    }
+
+    void preview_merge() {
+        const auto &state = *sheet_.review;
+        Worksheet next;
+        next.target = {sheet_.target.path, state.parent, state.version};
+        next.base = state.disk;
+        next.edited = sheet_.edited;
+        next.input = sheet_.input;
+        command([this, next = std::move(next), plan = plan_, decisions = state.decisions]
+                (CalcDocument::Draft &) mutable -> Action {
+            bool valid = CalcDocument::render_merge(plan, decisions, next, [](const auto &expression, auto &result) {
+                double value;
+                if (!Expression(expression).evaluate(value)) return false;
+                result = format_result(value);
+                return true;
+            });
+            std::vector<ListEntry> entries;
+            if (valid) {
+                for (const auto &row : next.records)
+                    entries.push_back({std::to_string(entries.size() + 1) + " · " + row.expression, "= " + row.result, {}});
+                if (entries.empty()) entries.push_back({"Empty worksheet", "All calculations removed", {}});
+                if (next.edited) entries.push_back({"Unfinished input (kept)", next.input, {}});
+            } else entries.push_back({"Invalid or oversized merge", "Revise choices or save a local copy.", {}});
+            return [this, valid, next = std::move(next), entries = std::move(entries)]() mutable {
+                preview_ = std::move(next);
+                show_review(std::move(entries), "Merge preview · " + std::to_string(preview_->records.size()) + " rows",
+                            "Apply", "Revise…", "Save local…");
+                actions_[0]->set_enabled(valid);
+                actions_[1]->set_enabled(!sheet_.review->decisions.empty());
+                actions_[3]->set_text("Cancel");
+            };
+        }, true);
     }
 
     void apply_merge() {
-        Worksheet next;
-        next.target = external_.target;
-        next.base = std::move(external_.base);
-        next.edited = sheet_.edited;
-        next.input = sheet_.input;
-        auto plan = std::move(plan_);
-        end_review();
-        command([this, next = std::move(next), plan = std::move(plan)](CalcDocument::Draft &) mutable -> Action {
-            for (const auto &part : plan) {
-                for (const auto &expression : part.local) {
-                    double value;
-                    if (!Expression(expression).evaluate(value) || !next.append(expression, format_result(value)))
-                        return [this] { report("Invalid or oversized merge. Local worksheet kept."); };
-                }
-            }
-            if (!CalcDocument::current(next.target)) return [this] { compare(); };
-            return [this, next = std::move(next)]() mutable {
+        command([this, next = std::move(*preview_)](CalcDocument::Draft &draft) mutable -> Action {
+            // Keep the accepted result even if another writer raced the preview.
+            bool stored = draft.store(next);
+            bool stale = !CalcDocument::current(next.target);
+            return [this, next = std::move(next), stored, stale]() mutable {
+                sheet_.review.reset();
+                end_review();
                 auto local = std::move(sheet_);
                 previous_dirty_ = dirty_;
                 display_sheet(std::move(next), true);
                 previous_ = std::move(local);
                 arrange(bounds());
-                checkpoint();
+                if (!stored) checkpoint();
+                if (stale) compare();
             };
         }, true);
     }
@@ -763,13 +831,19 @@ private:
             end_review();
             return compare();
         }
-        if (resolving_) {
-            auto &part = plan_[part_];
-            if (index == 1) part.local = std::move(part.disk);
+        if (preview_) {
+            if (index == 0) return apply_merge();
             if (index == 2) {
-                if (part.first == part.end) part.local.insert(part.local.end(), part.disk.begin(), part.disk.end());
-                else part.local.assign(sheet_.base->begin() + part.first, sheet_.base->begin() + part.end);
+                end_review();
+                return save(true, {}, true);
             }
+            preview_.reset();
+            sheet_.review->decisions.clear();
+            part_ = 0;
+            return next_conflict();
+        }
+        if (sheet_.review) {
+            sheet_.review->decisions += "LDB"[index];
             ++part_;
             return next_conflict();
         }
@@ -808,7 +882,8 @@ private:
                     install(std::move(next), external_change_ != 0);
                 });
         } else if (sheet_.base && external_.target.version) {
-            resolving_ = true;
+            sheet_.review = CalcDocument::MergeReview{external_.target.parent, *external_.target.version,
+                                                       std::move(*external_.base), {}};
             part_ = 0;
             next_conflict();
         }
@@ -1012,7 +1087,8 @@ private:
     Worksheet external_;
     CalcDocument::Merge plan_;
     size_t part_{};
-    bool resolving_{}, previous_dirty_{};
+    bool previous_dirty_{};
+    std::optional<Worksheet> preview_;
     std::optional<Worksheet> previous_;
     size_t external_change_{};
     uint64_t generation_{}, compared_generation_{};
