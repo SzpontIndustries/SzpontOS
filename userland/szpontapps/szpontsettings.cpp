@@ -140,6 +140,7 @@ constexpr const char *field_names[] = {"hostname", "Primary DNS", "Secondary DNS
                                        "Documents", "Downloads", "Desktop", "Pictures", "Music", "Videos"};
 constexpr int DirCount = FieldCount - DocumentsDir;
 namespace FoldersTransfer = SettingsTransfer::Directories;
+namespace ShellTransfer = SettingsTransfer::Shell;
 constexpr auto &dir_names = FoldersTransfer::names;
 static_assert(std::size(dir_names) == DirCount && std::size(field_names) == FieldCount);
 std::string dir_key(int key) { return std::string("XDG_") + dir_names[key - DocumentsDir] + "_DIR"; }
@@ -3114,6 +3115,13 @@ private:
     std::vector<std::string> replacement_ids_;
     std::shared_ptr<Button> replace_pin_, skip_pin_, reset_pin_, refresh_import_pins_;
     std::shared_ptr<Button> cancel_import_;
+    std::shared_ptr<Switch> export_shell_{std::make_shared<Switch>("", true)};
+    std::shared_ptr<Switch> include_shell_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<Label> shell_summary_{std::make_shared<Label>()};
+    std::shared_ptr<SegmentedControl> shell_target_{std::make_shared<SegmentedControl>()};
+    std::string backup_shell_;
+    std::vector<ShellTransfer::Program> local_shells_;
+    static constexpr auto shell_changed = "Shell changed or unavailable. Import the backup again.";
     std::shared_ptr<Switch> export_wallpaper_{std::make_shared<Switch>("", true)};
     std::shared_ptr<Switch> include_wallpaper_{std::make_shared<Switch>("", false)};
     std::shared_ptr<WallpaperPreviewWidget> backup_preview_{std::make_shared<WallpaperPreviewWidget>()};
@@ -3127,6 +3135,7 @@ private:
         std::string value, source;
         file_version_t version;
         FileSnapshot profile;
+        std::optional<ShellTransfer::Program> shell{};
     };
     std::map<size_t, ImportField> imported_fields_;
     std::map<std::string, ImportField> imported_apps_;
@@ -3189,8 +3198,8 @@ private:
                               std::optional<FoldersTransfer::Locations> *dirs = nullptr,
                               SettingsTransfer::Wallpaper::Snapshot *image = nullptr,
                               SettingsTransfer::Startup::Choices *startup = nullptr,
-                              SettingsPins::Preview *preview = nullptr) const {
-        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup) : draft.decode(bytes))
+                              SettingsPins::Preview *preview = nullptr, std::string *shell = nullptr) const {
+        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell) : draft.decode(bytes))
             return error;
         if (portable) {
             auto pins = draft.look;
@@ -3221,7 +3230,8 @@ public:
         WallpaperSource source;
         SettingsTransfer::Startup::Choices startup;
         SettingsPins::Preview pins;
-        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins))
+        std::string shell;
+        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell))
             return set_status(tr(error), true);
         if (!preview.read(choices)) return set_status(tr(profile_changed), true);
         auto profiles = backup_profiles_;
@@ -3238,8 +3248,9 @@ public:
             // sections have their own immutable snapshots and file.base still
             // guards the complete original backup through Apply.
             check.look.wallpaper = "/-";
-            file.data = SettingsTransfer::encode(check);
+            file.data = SettingsTransfer::encode(check, {}, {}, {}, {}, {}, false);
         }
+        reset_shell_preview(std::move(shell));
         include_wallpaper_->set_checked(!source.destination.empty(), false);
         backup_preview_->set_embedded(source);
         backup_profiles_ = std::move(profiles);
@@ -3396,7 +3407,7 @@ private:
             }
             std::string bytes;
             if (target) bytes = SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_},
-                                                         choices, screen, dirs, image, startup);
+                                                         choices, screen, dirs, image, startup, export_shell_->is_checked());
             std::string().swap(image);
             SettingsPresets::Draft check;
             validation_error = decode_preset(target ? bytes : journal.bytes, check, true);
@@ -3426,8 +3437,47 @@ private:
         picker_->show();
     }
 
+    void reset_shell_preview(std::string name) {
+        backup_shell_ = std::move(name);
+        include_shell_->set_checked(false, false);
+        local_shells_.clear();
+        if (!backup_shell_.empty()) local_shells_ = ShellTransfer::available();
+        int selected = 0;
+        for (size_t i = 0; i < local_shells_.size(); ++i)
+            if (ShellTransfer::id(local_shells_[i].path) == backup_shell_) selected = int(i + 1);
+        update_shell_preview(selected);
+    }
+
+    void update_shell_preview(int selected) {
+        std::vector<std::string> options{tr("Keep current shell")};
+        bool found = false;
+        for (const auto &program : local_shells_) {
+            options.push_back(program.path);
+            if (ShellTransfer::id(program.path) == backup_shell_) found = true;
+        }
+        shell_target_->set_options(std::move(options));
+        shell_target_->set_selected(selected, false);
+        include_shell_->set_enabled(!local_shells_.empty());
+        shell_target_->set_enabled(!local_shells_.empty() && include_shell_->is_checked());
+        shell_summary_->set_text(backup_shell_.empty() ? tr("No shell preference in backup.") :
+            tr("Shell in backup") + ": " + backup_shell_ + (found ? "" : " — " + tr("Unavailable")) +
+            "   ·   " + tr("Current shell") + ": " + terminal_.draft().shell);
+    }
+
+    const ShellTransfer::Program *selected_shell() const {
+        int index = shell_target_->selected();
+        if (!portable_ || !include_shell_->is_checked() || index <= 0 || size_t(index) > local_shells_.size())
+            return nullptr;
+        return &local_shells_[index - 1];
+    }
+
     const char *selected_draft(SettingsPresets::Draft &next) const {
         if (auto error = decode_preset(preset_file_.data, next, portable_)) return error;
+        if (portable_ && !sections_[SettingsPresets::Terminal]->is_checked()) next.term = terminal_.draft();
+        if (auto program = selected_shell()) {
+            if (!program->matches()) return shell_changed;
+            next.term.shell = program->path;
+        }
         auto look = sections_[SettingsPresets::Look]->is_checked() ? next.look : pending_app_;
         const auto &source = backup_preview_->source();
         if (source.embedded && include_wallpaper_->is_checked() && sections_[SettingsPresets::Look]->is_checked())
@@ -3719,6 +3769,7 @@ private:
 
     void preview_preset() {
         stage_preset_->set_enabled(false);
+        update_shell_preview(shell_target_->selected());
         preview_pins();
         include_wallpaper_->set_enabled(!backup_preview_->source().destination.empty() &&
                                         sections_[SettingsPresets::Look]->is_checked());
@@ -3747,10 +3798,24 @@ private:
                 rows.push_back({row.target, pin_preview_.available.at(row.target).path, {}});
         }
         auto before = current.fields(), after = next.fields();
+        // A replaced executable can have the same path as the staged shell.
+        // Allow approving the fresh snapshot after re-opening the backup.
+        if (auto program = selected_shell(); program && current.term.shell == program->path &&
+            current.term.shell != saved_terminal_.shell) {
+            auto old = imported_fields_.find(before.size() - 1);
+            if (old != imported_fields_.end() && old->second.shell &&
+                (!session_same_version(&old->second.shell->version, &program->version) ||
+                 !session_same_version(&old->second.version, &preset_file_.base) ||
+                 !session_same_version(&old->second.profile.base, &backup_profiles_[1].base)))
+                rows.push_back({tr("Shell (new tabs)"), program->path, {}});
+        }
         for (size_t i = 0; i < before.size(); ++i) {
             const auto &field = after[i];
-            if ((field.section != SettingsPresets::Look && !sections_[field.section]->is_checked()) ||
-                before[i].value == field.value) continue;
+            // selected_draft already merges the independently selected parts
+            // of Appearance and the portable Terminal profile.
+            if (before[i].value == field.value) continue;
+            if (field.section != SettingsPresets::Look && !(portable_ && field.section == SettingsPresets::Terminal) &&
+                !sections_[field.section]->is_checked()) continue;
             auto from = before[i].value.empty() ? "—" : before[i].value;
             auto to = field.value.empty() ? "—" : field.value;
             if (from.size() + to.size() > 52) {
@@ -3766,6 +3831,7 @@ private:
 
     void select_preset(const SettingsPresets::Store *store) {
         portable_ = false;
+        reset_shell_preview({});
         pin_preview_ = {};
         local_pins_.reset();
         backup_preview_->set_embedded({});
@@ -3973,7 +4039,7 @@ private:
             wallpaper_edited_ = same_image ? edited : pending_app_.wallpaper != displayed_app_.wallpaper;
             mark_dirty();
         }
-        if (sections_[Terminal]->is_checked()) {
+        if (sections_[Terminal]->is_checked() || selected_shell()) {
             terminal_.load(next.term);
             preview_terminal();
         }
@@ -3987,6 +4053,11 @@ private:
                 imported_fields_[i] = {after[i].value, preset_file_.path, preset_file_.base, profile};
             }
         }
+        // The final field in SzpontPreset/1 is the shell. Retain its exact
+        // local executable even when the preview is closed before Apply.
+        if (auto program = selected_shell(); program && next.term.shell != saved_terminal_.shell)
+            imported_fields_[after.size() - 1] = {program->path, preset_file_.path, preset_file_.base,
+                                                  backup_profiles_[1], *program};
         mark_dirty(false);
         preview_preset();
         set_status(tr("Sections loaded. Click Apply to save all drafts."));
@@ -3998,6 +4069,7 @@ private:
         auto backup = std::make_shared<SectionCard>("Settings backup", "Export saved settings without custom wallpaper paths or shell commands.");
         backup->add_row("Export document associations", "Desktop IDs and inheritance only", export_mime_);
         backup->add_row("Export startup apps", "Application IDs and login preferences only", export_startup_);
+        backup->add_row("Export shell preference", "Only sh and zsh identifiers", export_shell_);
         backup->add_row("Export display mode", "First active screen with a confirmed mode", export_screen_);
         backup->add_row("Export user folders", "Only locations relative to HOME", export_dirs_);
         backup->add_row("Export custom wallpaper", "Include the original PNG or JPEG (up to 32 MiB)", export_wallpaper_);
@@ -4052,6 +4124,11 @@ private:
             sections_[i]->on_toggled.connect([this](bool) { preview_preset(); });
             compare->add_row(SettingsPresets::sections[i], i == SettingsPresets::Input ? "Screen power" : "", sections_[i]);
         }
+        compare->add_full_widget(shell_summary_, 32);
+        include_shell_->on_toggled.connect([this](bool) { preview_preset(); });
+        compare->add_row("Include shell preference", "Choose a local shell for new tabs", include_shell_);
+        shell_target_->on_selected.connect([this](int) { preview_preset(); });
+        compare->add_full_widget(shell_target_, 38);
         desktop_section_->on_toggled.connect([this](bool) { preview_preset(); });
         compare->add_row("Desktop", "Taskbar and pinned applications", desktop_section_);
         pin_mode_->on_selected.connect([this](int) { preview_preset(); });
@@ -5280,6 +5357,10 @@ private:
         // used for publication rather than a fresh lookup of the pathname.
         bool reviewed_profile(const std::string &path, const file_version_t &base) {
             for (const auto &field : draft.imports) {
+                if (field.profile.path == path && field.shell && !field.shell->matches()) {
+                    save_error_ = tr(shell_changed);
+                    return false;
+                }
                 if (field.profile.path == path && !session_same_version(&field.profile.base, &base)) {
                     save_error_ = tr(profile_changed);
                     return false;
@@ -5350,6 +5431,10 @@ private:
                 if (!guard.entries_match(published)) return conflict_startup(id);
             }
             for (const auto &field : draft.imports) {
+                if (field.shell && (!field.shell->matches() || (published && published_terminal.shell != field.shell->path))) {
+                    save_error_ = tr(shell_changed);
+                    return false;
+                }
                 if (!settings_matches(field.source.c_str(), &field.version)) {
                     save_error_ = tr(backup_changed);
                     return false;
