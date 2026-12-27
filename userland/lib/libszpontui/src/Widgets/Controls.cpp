@@ -901,10 +901,16 @@ struct CollectionIssue {
 };
 
 struct DocumentPreview {
+    struct Match {
+        size_t line, column; // One-based scalar coordinates, independent of file encoding.
+        std::string before, text, after;
+    };
     enum class Encoding { Auto, Windows, Latin2 };
     std::string format;
     std::vector<std::string> lines;
     Encoding alternative{Encoding::Auto};
+    std::vector<Match> matches{};
+    bool truncated{};
 
     static const char *name(Encoding encoding) {
         return encoding == Encoding::Windows ? "Windows-1250" : "ISO-8859-2";
@@ -1653,6 +1659,7 @@ struct PickerIO {
     // KMP state crosses read boundaries. Retain only the current pattern
     // and a short lead-in, even for a document consisting of one long line.
     struct LiteralSearch {
+        DocumentPreview *index{};
         std::u32string pattern, ring;
         std::vector<size_t> fallback;
         bool sensitive{}, cr{}, complete{};
@@ -1675,6 +1682,8 @@ struct PickerIO {
         }
 
         void reset() {
+            // A late invalid UTF-8 sequence can force a full legacy replay.
+            if (index) *index = {};
             matched = column = hit = 0;
             line = 1;
             cr = complete = false;
@@ -1688,23 +1697,56 @@ struct PickerIO {
             } else excerpt += Utf8::encode(cp == '\t' ? ' ' : cp);
         }
 
+        void record() {
+            // Bound both the number of hits and the cost of dense, overlapping
+            // matches of a long pattern. Continue decoding to verify the format.
+            if (index->matches.size() == 1024) {
+                index->truncated = true;
+                complete = true;
+                return;
+            }
+            size_t start = column - pattern.size();
+            auto &item = index->matches.emplace_back();
+            item.line = line;
+            item.column = start + 1;
+            if (column > ring.size()) item.before = "…";
+            for (size_t i = column - std::min(column, ring.size()); i < start; ++i)
+                item.before += Utf8::encode(ring[i % ring.size()]);
+            for (size_t i = start; i < column && i < start + 48; ++i)
+                item.text += Utf8::encode(ring[i % ring.size()]);
+            if (pattern.size() > 48) item.text += "…";
+        }
+
         void feed(unsigned cp) {
             if (complete) return;
             if (cp == '\r' || cp == '\n') {
-                if (hit) complete = true;
+                if (hit && !index) complete = true;
                 if (!cr || cp != '\n') ++line;
                 cr = cp == '\r';
                 matched = column = 0;
                 return;
             }
             cr = false;
-            if (hit) return append(cp);
-            ring[column++ % ring.size()] = cp;
+            if (hit && !index) return append(cp);
+            unsigned display = cp == '\t' ? ' ' : cp;
+            if (index && hit) {
+                // At most one hit ends per scalar, so only the last 20 can
+                // still need trailing context, including across block edges.
+                for (auto it = index->matches.rbegin(); it != index->matches.rend(); ++it) {
+                    if (it->line != line || column - (it->column - 1 + pattern.size()) >= 20) break;
+                    it->after += Utf8::encode(display);
+                }
+            }
+            ring[column++ % ring.size()] = display;
             char32_t key = sensitive ? cp : towlower(cp);
             while (matched && key != pattern[matched]) matched = fallback[matched - 1];
             if (key == pattern[matched]) ++matched;
             if (matched != pattern.size()) return;
             hit = line;
+            if (index) {
+                matched = fallback[matched - 1];
+                return record();
+            }
             if (column > ring.size()) excerpt = "…";
             for (size_t i = column - std::min(column, ring.size()); i < column && !complete; ++i)
                 append(ring[i % ring.size()]);
@@ -1783,7 +1825,11 @@ struct PickerIO {
                 carry = block.size() - used;
                 if (carry) std::memmove(buffer, block.data() + used, carry);
             }
-            if (!invalid_utf8) return match.hit != 0;
+            if (!invalid_utf8) {
+                if (match.index) match.index->format = page != Encoding::Auto ? DocumentPreview::name(page) :
+                    wide ? (le ? "UTF-16 LE" : "UTF-16 BE") : "UTF-8";
+                return match.hit != 0;
+            }
             page = probe.choose();
         }
     }
@@ -1999,23 +2045,36 @@ struct PickerIO {
     int read_preview(Job &job) {
         if (int error = validate(job)) return error;
         const auto &id = *job.checked;
+        SearchBudget budget;
+        if (job.by_content) {
+            if (job.filter_query.empty() || job.filter_query.size() > 4096 || !Utf8::valid(job.filter_query))
+                return EINVAL;
+            budget.literal.compile(job);
+            budget.literal.index = &job.preview;
+        }
         int input;
         do { input = open(job.target.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC); }
         while (input < 0 && errno == EINTR && generation == job.generation);
         if (input < 0) return errno;
+        struct CloseInput {
+            int fd;
+            ~CloseInput() { ::close(fd); }
+        } closer{input};
         char sample[8192];
         size_t used = 0;
         int error = check_file_fd(input, id);
-        while (!error && used < sizeof(sample) && generation == job.generation) {
+        if (!error && job.by_content && !scan_text(job, budget, input, id.size))
+            error = job.skipped ? EIO : EAGAIN;
+        while (!error && !job.by_content && used < sizeof(sample) && generation == job.generation) {
             ssize_t count = read(input, sample + used, std::min<size_t>(2048, sizeof(sample) - used));
             if (!count) break;
             if (count > 0) used += count;
             else if (errno != EINTR) error = errno;
         }
         if (!error) error = check_file_fd(input, id);
-        ::close(input);
         if (generation != job.generation) return ECANCELED;
-        if (!error) job.preview = DocumentPreview::decode({sample, used}, id.size > static_cast<off_t>(used), job.encoding);
+        if (!error && !job.by_content)
+            job.preview = DocumentPreview::decode({sample, used}, id.size > static_cast<off_t>(used), job.encoding);
         if (generation != job.generation) return ECANCELED;
         if (int changed = validate(job)) return changed;
         return error;
@@ -2217,7 +2276,7 @@ bool FilePicker::Filter::matches_extension(std::string_view folded_name) const {
 template<class Control>
 struct FilePicker::NavigationInput : Control {
     void on_key_down(KeyEvent &event) override {
-        if (event.keysym() == XK_F5) return;
+        if (event.keysym() == XK_F3 || event.keysym() == XK_F5) return;
         if (event.modifiers().alt && (event.keysym() == XK_Left || event.keysym() == XK_Right ||
             event.keysym() == XK_Up || event.keysym() == XK_Home)) return;
         Control::on_key_down(event);
@@ -2376,6 +2435,7 @@ struct FilePicker::Content : Widget {
     std::optional<CollectedDocument> replacement, preview_target;
     DocumentPreview preview;
     uint64_t preview_generation{};
+    size_t current_match{}, requested_match{};
     int preview_ticks{};
 
     void clear_preview() {
@@ -2383,6 +2443,7 @@ struct FilePicker::Content : Widget {
         preview_generation = 0;
         preview_target.reset();
         preview = {};
+        current_match = requested_match = 0;
         preview_encoding->set_visible(false);
         update();
     }
@@ -2425,11 +2486,26 @@ struct FilePicker::Content : Widget {
         job->parent = doc.approved.parent;
         job->checked = doc.approved.file;
         job->review_only = same && !preview.format.empty();
+        if (!job->review_only && !replacement && row->location && by_content() && tree_search()) {
+            job->by_content = true;
+            job->filter_query = search->text();
+            job->match_case = match_case->is_checked();
+        }
         preview_target = std::move(doc);
         io->request(std::move(job));
         preview_generation = io->generation;
         preview_ticks = 0;
         update();
+    }
+
+    bool move_match(bool backwards) {
+        size_t count = preview.matches.size();
+        if (!count || busy || searching || filter_pending) return false;
+        requested_match = (requested_match + (backwards ? count - 1 : 1)) % count;
+        // Coalesce repeated keys behind one revision check. Only advance the
+        // visible cursor when that check returns for this preview generation.
+        sync_preview(true);
+        return true;
     }
 
     Viewport viewport() const {
@@ -3163,7 +3239,7 @@ struct FilePicker::Content : Widget {
             } else if (!searching) selection_conflict();
         }
         restore_viewport(job);
-        sync_preview();
+        sync_preview(!preview.matches.empty());
         files->update();
     }
 
@@ -3223,7 +3299,9 @@ struct FilePicker::Content : Widget {
     void project_current(bool background = false, std::optional<RecentDocument> repaired = {}) {
         if (!io || !files->snapshot.rows) return;
         cancel_rename();
-        clear_preview();
+        // Keep the cursor through periodic reconciliations of the same search.
+        // Selection changes, watch events and new queries invalidate it directly.
+        if (!background || preview.matches.empty()) clear_preview();
         if (showing_recent) {
             reset_recent();
             auto job = std::make_unique<PickerIO::Job>();
@@ -3846,8 +3924,11 @@ struct FilePicker::Content : Widget {
                 selection_conflict();
                 dirty = true;
                 if (showing_recent) project_current();
-            } else if (job->error) preview = {PickerIO::document_error(job->error), {}};
-            else if (!job->review_only) preview = std::move(job->preview);
+            } else if (job->error) {
+                current_match = requested_match = 0;
+                preview = {PickerIO::document_error(job->error), {}};
+            } else if (!job->review_only) preview = std::move(job->preview);
+            else current_match = requested_match;
             bool ambiguous = preview.alternative != DocumentPreview::Encoding::Auto;
             if (ambiguous) preview_encoding->set_text(std::string("Try ") + DocumentPreview::name(preview.alternative));
             preview_encoding->set_visible(ambiguous);
@@ -4159,7 +4240,29 @@ struct FilePicker::Content : Widget {
                 line.y += line.height;
             };
             if (!preview_target) draw("Select a file to preview", true);
-            else {
+            else if (!preview.matches.empty()) {
+                const auto &hit = preview.matches[current_match];
+                draw(std::to_string(current_match + 1) + "/" + std::to_string(preview.matches.size()) +
+                     (preview.truncated ? "+" : "") + " · Line " + std::to_string(hit.line) +
+                     ":" + std::to_string(hit.column));
+                // Shape each span independently so the highlight uses the same
+                // advances as the displayed text, not byte or scalar counts.
+                auto font = theme.caption_font();
+                int before = painter.measure_text(hit.before, font).width;
+                int marked = std::max(1, painter.measure_text(hit.text, font).width);
+                int x = line.x + std::min(before, std::max(0, (line.width - marked) / 2));
+                painter.push_clip(line);
+                painter.draw_text({x - before, line.y, before, line.height}, hit.before, font, theme.text_primary());
+                Rect highlight{x, line.y, marked, line.height};
+                painter.fill_rect(highlight, theme.accent());
+                painter.draw_text(highlight, hit.text, font, theme.accent_text());
+                painter.draw_text({x + marked, line.y, line.width, line.height}, hit.after, font, theme.text_primary());
+                painter.pop_clip();
+                line.y += line.height;
+                draw("F3 next · Shift+F3 previous", true);
+                draw(preview.format + (preview.truncated ? " · Partial index" : ""), true);
+                draw(preview_target->path.substr(preview_target->path.rfind('/') + 1), true);
+            } else {
                 const auto &id = preview_target->approved.file;
                 draw(preview_target->path.substr(preview_target->path.rfind('/') + 1));
                 draw((preview.format.empty() ? "Reading…" : preview.format) + " · " + std::to_string(id.size) + " B", true);
@@ -4301,6 +4404,11 @@ bool FilePicker::begin_rename() {
 }
 
 void FilePicker::on_key_down(KeyEvent &event) {
+    if (event.keysym() == XK_F3 && !event.modifiers().ctrl && !event.modifiers().alt &&
+        content_->move_match(event.modifiers().shift)) {
+        event.accept();
+        return;
+    }
     if (event.keysym() == XK_F5 && content_->io &&
         (!content_->view_error.empty() || !content_->recent_error.empty())) {
         bool recent = !content_->recent_error.empty();
