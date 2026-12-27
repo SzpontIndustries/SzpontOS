@@ -1622,11 +1622,13 @@ void SessionMenu::activate_history(int index) {
     if (index == 1) clipboard_.set_collecting(!clipboard_.collecting());
     else if (index == 2) clipboard_.clear_history();
     else if (index == 3 && !clipboard_.history().empty()) removing_ = !removing_;
-    else if (index >= 4) {
-        if (removing_) clipboard_.remove(index - 4);
+    else if (index == 4 && index < first_history_entry_) clipboard_.retry_preference();
+    else if (index >= first_history_entry_) {
+        const auto entry = index - first_history_entry_;
+        if (removing_) clipboard_.remove(entry);
         else {
             dismiss();
-            if (on_copy) on_copy(index - 4);
+            if (on_copy) on_copy(entry);
             return;
         }
     }
@@ -1658,6 +1660,7 @@ void SessionMenu::open(Rect area, int right_x) {
     const char *status = clipboard_.collecting() ? shell_text("Collecting", "Zbieranie włączone")
                                                  : shell_text("Paused", "Zbieranie wstrzymane");
     const char *detail = "";
+    const char *retry = nullptr;
     switch (clipboard_.preference()) {
     case ClipboardManager::Preference::Ready: break;
     case ClipboardManager::Preference::Saving:
@@ -1665,9 +1668,19 @@ void SessionMenu::open(Rect area, int right_x) {
         break;
     case ClipboardManager::Preference::ReadError:
         detail = shell_text("Could not load preference", "Nie udało się odczytać ustawienia");
+        retry = shell_text("Save paused state", "Zapisz wyłączenie historii");
         break;
     case ClipboardManager::Preference::SaveError:
-        detail = shell_text("Could not confirm save", "Nie potwierdzono zapisu");
+        detail = shell_text("Save failed", "Błąd zapisu");
+        retry = shell_text("Retry saving", "Ponów zapis");
+        break;
+    case ClipboardManager::Preference::Indeterminate:
+        detail = shell_text("Save unconfirmed", "Zapis niepotwierdzony");
+        retry = shell_text("Verify and retry saving", "Sprawdź i ponów zapis");
+        break;
+    case ClipboardManager::Preference::PublishedUnsynced:
+        detail = shell_text("Sync failed", "Błąd synchronizacji");
+        retry = shell_text("Retry synchronization", "Ponów synchronizację");
         break;
     }
     std::vector<ListEntry> rows;
@@ -1681,6 +1694,8 @@ void SessionMenu::open(Rect area, int right_x) {
         if (entries.empty()) rows.push_back({shell_text("History is empty", "Historia jest pusta"), {}, {}});
         else rows.push_back({removing_ ? shell_text("Done removing", "Zakończ usuwanie")
                                       : shell_text("Remove an entry…", "Usuń wpis…"), {}, {}});
+        if (retry) rows.push_back({retry, detail, {}});
+        first_history_entry_ = static_cast<int>(rows.size());
         for (const auto &text : entries) {
             std::string action = removing_ ? shell_text("Remove: ", "Usuń: ") : shell_text("Copy: ", "Kopiuj: ");
             rows.push_back({action + clipboard_preview(text), {}, {}});
@@ -1734,8 +1749,8 @@ void SessionMenu::on_paint(Painter &painter) {
 }
 
 void SessionMenu::on_key_down(KeyEvent &event) {
-    if (event.keysym() == XK_Delete && browsing_ && choices_->selected() >= 4) {
-        clipboard_.remove(choices_->selected() - 4);
+    if (event.keysym() == XK_Delete && browsing_ && choices_->selected() >= first_history_entry_) {
+        clipboard_.remove(choices_->selected() - first_history_entry_);
         refresh_history();
         event.accept();
     }

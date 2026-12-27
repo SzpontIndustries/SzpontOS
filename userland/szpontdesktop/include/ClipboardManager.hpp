@@ -4,6 +4,7 @@
 #include <SzpontUI/Platform/X11Backend.hpp>
 #include <X11/Xlib.h>
 #include <atomic>
+#include <optional>
 #include <pthread.h>
 
 namespace SzpontDesktop {
@@ -17,10 +18,11 @@ public:
     bool handle_event(const XEvent &event);
     void shutdown();
     bool available() const { return window_ != None; }
-    bool collecting() const { return collecting_; }
-    enum class Preference { Ready, Saving, ReadError, SaveError };
+    bool collecting() const { return decision_.value_or(loaded_.value_or(false)); }
+    enum class Preference { Ready, Saving, ReadError, SaveError, Indeterminate, PublishedUnsynced };
     Preference preference() const { return preference_; }
     void set_collecting(bool enabled);
+    void retry_preference();
     const std::vector<std::string> &history() const { return history_; }
     void clear_history();
     void remove(size_t index);
@@ -36,7 +38,14 @@ private:
     void cancel_history();
     void remember(const std::string &text);
     void load_preference();
-    bool save_preference(bool enabled) const;
+    struct Transaction {
+        Preference state{Preference::SaveError};
+        std::optional<bool> published;
+    };
+    Transaction save_preference(bool enabled, bool verify_only) const;
+    bool pending_sync() const;
+    void queue_preference();
+    void join_preference();
     void poll_preference();
     void finish_preference();
 
@@ -51,12 +60,13 @@ private:
     SzpontUI::X11Backend::ClipboardWatch watch_{};
     uint64_t reading_{};
     Window publisher_{};
-    bool collecting_{};
+    std::optional<bool> loaded_, decision_;
+    Transaction transaction_, worker_result_;
     Preference preference_{Preference::Ready};
     std::string profile_, directory_;
     SzpontUI::TimerId save_timer_{};
     pthread_t writer_{};
-    bool writing_{}, saving_value_{}, saved_{};
+    bool writing_{}, saving_value_{}, verify_only_{};
     std::atomic<bool> done_{};
     std::vector<Atom> text_targets_;
     std::vector<std::string> history_;

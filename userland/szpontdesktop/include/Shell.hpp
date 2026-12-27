@@ -266,6 +266,7 @@ private:
     SzpontUI::Rect area_{};
     int right_x_{};
     bool browsing_{}, removing_{};
+    int first_history_entry_{4};
     void activate_history(int index);
     std::shared_ptr<SzpontUI::ListBox> choices_;
 };
