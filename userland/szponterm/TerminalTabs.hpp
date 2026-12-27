@@ -1,6 +1,7 @@
 #pragma once
 
 #include <SzpontTerminal/TerminalWidget.hpp>
+#include "ClosedTabHistory.hpp"
 #include <cstdio>
 #include <map>
 #include <optional>
@@ -71,12 +72,12 @@ public:
 
 private:
     using Tab = std::shared_ptr<SzpontTerminal::TerminalWidget>;
-    struct ClosedTab {
-        SessionDirectory directory;
-        int position;
-    };
     using HistoryEntry = std::shared_ptr<const ClosedTab>;
-    std::vector<HistoryEntry> closed_tabs_;
+    std::optional<ClosedTabHistory> closed_tabs_; // menu snapshot only
+    file_version_t history_version_{};
+    std::map<const SzpontTerminal::TerminalWidget *, uint64_t> closing_generation_;
+    void show_history();
+    void select_history(int index);
     void reopen_tab(HistoryEntry entry = {}, std::string replacement = {});
     void forget_closed(const HistoryEntry &entry);
     void start_tab(const std::vector<std::string> &command, const std::string &title,
@@ -87,7 +88,7 @@ private:
     void launch_saved(Tab tab, std::string error = {});
     void clear_session();
     using Review = std::vector<SzpontTerminal::TerminalSession::Activity>;
-    bool begin_session_commit(Review approved);
+    bool begin_session_commit(Review approved, uint64_t close_generation);
     struct SessionWrite;
     using Job = std::shared_ptr<SessionWrite>;
     void run_session_job(Job job);
@@ -136,7 +137,7 @@ private:
     std::weak_ptr<SzpontTerminal::TerminalWidget> restored_active_;
     void attach_tab(Tab tab, bool shell);
     Tab pending_;
-    void request_close(Tab target, const Review &approved = {}, bool committed = false);
+    void request_close(Tab target, const Review &approved = {}, bool committed = false, uint64_t close_generation = 0);
     void remove_tab(SzpontTerminal::TerminalWidget *view);
     void switch_tab(int index);
     void move_active(int destination);

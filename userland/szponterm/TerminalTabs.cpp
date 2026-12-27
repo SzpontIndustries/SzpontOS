@@ -71,7 +71,9 @@ std::string prepare_directory(SessionDirectory &dir) {
     }
 }
 
-std::string session_path(bool sets) {
+enum class ProfileKind { Automatic, Sets, History };
+
+std::string session_path(ProfileKind kind) {
     const char *state = getenv("XDG_STATE_HOME");
     const char *home = getenv("HOME");
     std::string dir;
@@ -82,7 +84,7 @@ std::string session_path(bool sets) {
     struct stat st{};
     if (dir.size() + 24 >= 256 || !ProfileIO::make_directory(dir) || lstat(dir.c_str(), &st) ||
         !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077)) return {};
-    return dir + (sets ? "/sets" : "/session");
+    return dir + (kind == ProfileKind::History ? "/history" : kind == ProfileKind::Sets ? "/sets" : "/session");
 }
 
 // SZT2 adds three little-endian u64s after each NUL-terminated SZT1 path.
@@ -174,7 +176,7 @@ using Id = uint64_t;
 
 bool read_session(file_version_t &version, Layouts &layouts) {
     std::string data;
-    return read_private(session_path(false), version, data, max_profile) &&
+    return read_private(session_path(ProfileKind::Automatic), version, data, max_profile) &&
            (!version.filesystem || decode_layout(data, layouts));
 }
 
@@ -193,7 +195,7 @@ struct Catalog {
 
     bool read(file_version_t &version) {
         std::string data;
-        if (!read_private(session_path(true), version, data, max_catalog)) return false;
+        if (!read_private(session_path(ProfileKind::Sets), version, data, max_catalog)) return false;
         if (!version.filesystem) return true;
         return decode(data);
     }
@@ -477,11 +479,11 @@ bool version_at(const std::string &path, file_version_t &current) {
 // Only the directory identity survives our own creates and renames. For each
 // mutation also bind its current revision and the namespace epoch in the kernel.
 struct Profile {
-    bool sets;
+    ProfileKind kind;
     std::string path, parent, journal;
     file_version_t directory{};
 
-    explicit Profile(bool named) : sets(named), path(session_path(named)),
+    explicit Profile(ProfileKind type) : kind(type), path(session_path(type)),
         parent(path.substr(0, path.rfind('/'))), journal(path + ".pending") {}
 
     bool pin() {
@@ -494,20 +496,37 @@ struct Profile {
     }
 
     bool change(const std::string &from, const char *to, const file_version_t &source,
-                const file_version_t *dest = nullptr, const file_version_t *intent = nullptr) const {
+                const file_version_t *dest = nullptr, const file_version_t *intent = nullptr,
+                const file_version_t *base = nullptr) const {
         for (int attempt = 0; attempt < 3; ++attempt) {
             auto epoch = szpont_tree_epoch();
             file_version_t dir{}, record{};
             if (!epoch || szpont_lversion(parent.c_str(), &dir) || dir.filesystem != directory.filesystem ||
                 dir.inode != directory.inode || dir.generation != directory.generation) return false;
             if (intent && (!version_at(journal, record) || !same_version(record, *intent))) return false;
+            // Bind the history read/modify/write to the same namespace epoch
+            // as journal installation, including when the profile was absent.
+            if (base) {
+                if (!version_at(path, record)) return false;
+                if (!same_version(record, *base)) {
+                    errno = EAGAIN;
+                    return false;
+                }
+            }
             if (!szpont_publish_sibling(from.c_str(), to, &source, dest, &dir, epoch)) return true;
             if (errno != EAGAIN) break;
         }
         return false;
     }
 
-    size_t limit() const { return sets ? max_catalog : max_profile; }
+    size_t limit() const {
+        if (kind == ProfileKind::History) return ClosedTabHistory::limit;
+        return kind == ProfileKind::Sets ? max_catalog : max_profile;
+    }
+    const char *tag() const {
+        if (kind == ProfileKind::History) return "SZJ1H";
+        return kind == ProfileKind::Sets ? "SZJ1C" : "SZJ1A";
+    }
 };
 
 bool stage_file(const Profile &profile, std::string &temp, const std::string &data, file_version_t &staged) {
@@ -528,7 +547,7 @@ bool stage_file(const Profile &profile, std::string &temp, const std::string &da
 }
 
 // SZJ1: profile tag, six mkstemp characters, three LE64 version tuples,
-// exact SZT4/SZS1 bytes and a checksum covering the header as well as the data.
+// exact profile bytes and a checksum covering the header as well as the data.
 uint64_t checksum(const std::string &bytes) {
     uint64_t hash = 14695981039346656037ULL;
     for (unsigned char c : bytes) hash = (hash ^ c) * 1099511628211ULL;
@@ -541,7 +560,7 @@ struct Intent {
     file_version_t base{}, staged{};
 
     std::string encode(const Profile &profile) const {
-        std::string bytes = profile.sets ? "SZJ1C" : "SZJ1A";
+        std::string bytes = profile.tag();
         bytes.append(temp, temp.size() - 6, 6);
         auto put = [&](uint64_t value) {
             for (unsigned shift = 0; shift < 64; shift += 8) bytes.push_back(char(value >> shift));
@@ -554,7 +573,7 @@ struct Intent {
     }
 
     bool decode(const Profile &profile, std::string &bytes) {
-        if (bytes.size() < overhead || bytes.compare(0, 5, profile.sets ? "SZJ1C" : "SZJ1A")) return false;
+        if (bytes.size() < overhead || bytes.compare(0, 5, profile.tag())) return false;
         auto suffix = bytes.substr(5, 6);
         if (suffix.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos)
             return false;
@@ -577,7 +596,8 @@ struct Intent {
                                                   : !same_version(base, {}))) return false;
         data = bytes.substr(pos);
         if (data.size() > profile.limit()) return false;
-        if (profile.sets) return Catalog{}.decode(data);
+        if (profile.kind == ProfileKind::History) return ClosedTabHistory{}.decode(data);
+        if (profile.kind == ProfileKind::Sets) return Catalog{}.decode(data);
         Layouts check;
         return !data.compare(0, 4, "SZT4") && decode_layout(data, check);
     }
@@ -638,7 +658,8 @@ Publication publish_profile(Profile &profile, Intent &intent, bool &race) {
         return Publication::Failed;
     }
     // No replace: an older writer must be resolved before taking its slot.
-    if (!profile.change(pending, profile.journal.c_str(), record)) {
+    auto base = profile.kind == ProfileKind::History ? &intent.base : nullptr;
+    if (!profile.change(pending, profile.journal.c_str(), record, nullptr, nullptr, base)) {
         bool contention = errno == EAGAIN || errno == EEXIST;
         // Only removing our still-unpublished record proves we can discard its data.
         if (profile.change(pending, nullptr, record)) {
@@ -648,6 +669,64 @@ Publication publish_profile(Profile &profile, Intent &intent, bool &race) {
         }
     }
     return Publication::Unknown;
+}
+
+bool read_history(Profile &profile, ClosedTabHistory &history, file_version_t &version) {
+    std::string data;
+    return recover_profile(profile) && read_private(profile.path, version, data, profile.limit()) &&
+           profile.pin() && (!version.filesystem || history.decode(data));
+}
+
+enum class HistoryEdit { Add, Remove, Clear, Disable, Enable };
+
+// Retry only a proven lost journal race. Once installed, another reader may
+// finish the operation and even remove the new entry before we return.
+bool edit_history(HistoryEdit edit, uint64_t generation, const ClosedTab *entry = nullptr) {
+    Profile profile(ProfileKind::History);
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        ClosedTabHistory history;
+        Intent intent;
+        if (!read_history(profile, history, intent.base)) return false;
+        auto &entries = history.entries;
+        if (edit == HistoryEdit::Add) {
+            if (!history.enabled || history.generation != generation) return true;
+            if (!entry || history.last_id == UINT64_MAX) return false;
+            if (entries.size() == ClosedTabHistory::capacity) entries.erase(entries.begin());
+            entries.push_back(*entry);
+            entries.back().id = ++history.last_id;
+        } else if (edit == HistoryEdit::Remove) {
+            if (!entry) return false;
+            if (history.generation != generation) return true;
+            auto it = std::find_if(entries.begin(), entries.end(), [&](const auto &e) { return e.id == entry->id; });
+            if (it == entries.end()) return true;
+            entries.erase(it);
+        } else {
+            if (edit == HistoryEdit::Enable) {
+                if (history.enabled) return true;
+                if (generation != history.generation) return false;
+                history.enabled = true;
+            } else if (edit == HistoryEdit::Disable) history.enabled = false;
+            if (history.generation == UINT64_MAX) return false;
+            ++history.generation;
+            entries.clear();
+        }
+        intent.data = history.encode();
+        bool race = false;
+        auto result = publish_profile(profile, intent, race);
+        if (race) continue;
+        if (result != Publication::Unknown) return false;
+        ClosedTabHistory latest;
+        file_version_t version{};
+        if (!read_history(profile, latest, version) || !version.filesystem ||
+            same_version(version, intent.base) || !sync_parent_directory(profile.path)) return false;
+        if (same_version(version, intent.staged)) return latest.encode() == intent.data;
+        // A later publication must descend from our guarded journal.
+        if (latest.generation < history.generation || latest.last_id < history.last_id) return false;
+        if (edit == HistoryEdit::Remove)
+            return std::none_of(latest.entries.begin(), latest.entries.end(), [&](const auto &e) { return e.id == entry->id; });
+        return true;
+    }
+    return false;
 }
 } // namespace
 
@@ -670,6 +749,7 @@ struct TerminalTabs::SessionWrite {
     Intent intent;
     Layouts baseline, layouts, candidate;
     Review approved;
+    uint64_t close_generation{};
     std::string title;
     pthread_t thread{};
     Publication result{Publication::Failed};
@@ -761,7 +841,7 @@ struct TerminalTabs::SessionWrite {
     }
 
     void publish() {
-        Profile profile(edit != Edit::Automatic);
+        Profile profile(edit == Edit::Automatic ? ProfileKind::Automatic : ProfileKind::Sets);
         // Rebuild from the immutable local snapshot on each CAS race. Never
         // treat a previous merge candidate as a fresh set of local edits.
         for (int attempt = 0; attempt < 3; ++attempt) {
@@ -828,17 +908,17 @@ struct TerminalTabs::SessionWrite {
     void execute() {
         recovery_failed = false;
         if (task == Task::Sync || task == Task::Verify) {
-            Profile profile(edit != Edit::Automatic);
+            Profile profile(edit == Edit::Automatic ? ProfileKind::Automatic : ProfileKind::Sets);
             return verify_publication(profile);
         }
         if (edit != Edit::List && task == Task::Publish) return publish();
         if (!disk_only) {
             if (edit == Edit::List || startup || !key.empty()) {
-                Profile sets(true);
+                Profile sets(ProfileKind::Sets);
                 if (!recover(sets)) return;
             }
             if (edit != Edit::List && (startup || key.empty())) {
-                Profile automatic(false);
+                Profile automatic(ProfileKind::Automatic);
                 if (!recover(automatic)) return;
             }
         }
@@ -972,7 +1052,7 @@ void TerminalTabs::session_result(Job job) {
     }
     if (stay_open_) return;
     auto proceed = [this, job] {
-        if (!job->layouts.empty()) request_close(nullptr, job->approved, true);
+        if (!job->layouts.empty()) request_close(nullptr, job->approved, true, job->close_generation);
     };
     auto retry = [this, job] { run_session_job(job); };
     switch (job->result) {
@@ -1041,7 +1121,7 @@ private:
         // ListBox already activates a click on the current selection.
         int before = selected();
         ListBox::on_mouse_down(event);
-        if (selected() != before) activate_selection();
+        if (is_visible() && selected() != before) activate_selection();
     }
     void on_mouse_wheel(MouseEvent &event) override {
         // Even a one-row menu must not skip every other session.
@@ -1057,14 +1137,16 @@ private:
 
 TerminalTabs::TerminalTabs(Window &window, Workspace &workspace)
     : Widget("TerminalTabs"), workspace_(workspace), window_order_(workspace.next_order++), window_(window) {
-    sessions_ = std::make_shared<SessionMenu>([this] { menu_job_.reset(); });
+    sessions_ = std::make_shared<SessionMenu>([this] { menu_job_.reset(); closed_tabs_.reset(); });
     sessions_->on_activated.connect([this](int index) {
         if (sessions_->is_visible() && menu_job_ && !dialog_->is_visible() && !closing_window_)
             return select_set(index);
         // Every mutation of tabs_ dismisses the menu via switch_tab.
         if (!sessions_->is_visible() || dialog_->is_visible() || closing_window_ || index < 0) return;
+        if (closed_tabs_) return select_history(index);
         if (index < static_cast<int>(tabs_.size())) switch_tab(index);
-        else if (index == static_cast<int>(tabs_.size()) && !closed_tabs_.empty()) reopen_tab();
+        else if (index == static_cast<int>(tabs_.size())) reopen_tab();
+        else if (index == static_cast<int>(tabs_.size()) + 1) show_history();
     });
     name_input_->set_visible(false);
     name_input_->set_placeholder("Automatic title");
@@ -1670,7 +1752,7 @@ WindowLayout TerminalTabs::snapshot(bool &incomplete) {
     return {std::move(dirs), active, window_id_, window_order_};
 }
 
-bool TerminalTabs::begin_session_commit(Review approved) {
+bool TerminalTabs::begin_session_commit(Review approved, uint64_t close_generation) {
     if (set_ || workspace_.isolated || !workspace_.save_on_close) return false;
     auto layout = snapshot(workspace_.partial_restore);
     auto &dirs = layout.dirs;
@@ -1714,9 +1796,10 @@ bool TerminalTabs::begin_session_commit(Review approved) {
         return a.order < b.order;
     });
     job->approved = std::move(approved);
+    job->close_generation = close_generation;
     if (workspace_.partial_restore) {
         dialog_->present("Incomplete session restore", "Keep the original layout or save these tabs?\nCancel returns to the terminal.",
-            "Keep Disk", [this, job] { request_close(nullptr, job->approved, true); },
+            "Keep Disk", [this, job] { request_close(nullptr, job->approved, true, job->close_generation); },
             "Save Tabs", [this, job] { run_session_job(job); });
     } else run_session_job(job);
     return true;
@@ -1729,18 +1812,72 @@ void TerminalTabs::add_tab(const std::vector<std::string> &command, const std::s
     start_tab(command, title, {directory});
 }
 
+void TerminalTabs::show_history() {
+    if (closing_window_ || tabs_.empty() || dialog_->is_visible() || session_busy()) return;
+    cancel_drag();
+    hide_sessions();
+    Profile profile(ProfileKind::History);
+    ClosedTabHistory history;
+    if (!read_history(profile, history, history_version_))
+        return session_notice("Cannot read private tab history.");
+    std::vector<ListEntry> rows;
+    for (auto it = history.entries.rbegin(); it != history.entries.rend(); ++it) {
+        auto path = valid_name(it->path) ? it->path : "[Non-text folder name]";
+        rows.push_back({std::move(path), "Tab " + std::to_string(it->position + 1), {}});
+    }
+    if (history.enabled) {
+        rows.push_back({"Clear closed tabs…", std::to_string(history.entries.size()), {}});
+        rows.push_back({"Disable history and clear…", {}, {}});
+    } else rows.push_back({"Enable closed tab history…", "Off", {}});
+    menu_job_.reset();
+    closed_tabs_ = std::move(history);
+    layout_tabs(false);
+    sessions_->set_entries(std::move(rows));
+    sessions_->set_selected(0);
+    sessions_->set_visible(true);
+    sessions_->set_focus();
+}
+
+void TerminalTabs::select_history(int index) {
+    auto history = std::move(*closed_tabs_);
+    hide_sessions();
+    if (session_busy() || index < 0) return;
+    int count = int(history.entries.size());
+    if (index < count) {
+        auto entry = std::make_shared<ClosedTab>(std::move(history.entries[count - 1 - index]));
+        dialog_->present("Closed tab " + std::to_string(entry->position + 1),
+            valid_name(entry->path) ? entry->path : "[Non-text folder name]", "Reopen",
+            [this, entry] { reopen_tab(entry); }, "Forget tab", [this, entry] { forget_closed(entry); });
+        return;
+    }
+    if (index > count + int(history.enabled)) return;
+    bool enable = !history.enabled, disable = index > count;
+    auto edit = enable ? HistoryEdit::Enable : disable ? HistoryEdit::Disable : HistoryEdit::Clear;
+    dialog_->present(enable ? "Enable closed tab history?" : disable ? "Disable closed tab history?" : "Clear closed tabs?",
+        enable ? "Remember folders and tab positions across sessions." : "Remove all closed tabs from history in every window.",
+        enable ? "Enable" : disable ? "Disable" : "Clear", [this, edit, generation = history.generation] {
+            if (!edit_history(edit, generation)) session_notice("Could not confirm the history change. Reopen history to check.");
+        });
+}
+
 void TerminalTabs::forget_closed(const HistoryEntry &entry) {
-    auto it = std::find(closed_tabs_.begin(), closed_tabs_.end(), entry);
-    if (it != closed_tabs_.end()) closed_tabs_.erase(it);
+    if (!edit_history(HistoryEdit::Remove, entry->generation, entry.get()))
+        session_notice("Could not confirm removal from closed tab history.");
 }
 
 void TerminalTabs::reopen_tab(HistoryEntry entry, std::string replacement) {
     if (closing_window_ || dialog_->is_visible() || session_busy()) return;
     cancel_drag();
     hide_sessions();
-    if (closed_tabs_.empty()) return session_notice("No recently closed tabs in this window.");
-    if (!entry) entry = closed_tabs_.back();
-    else if (std::find(closed_tabs_.begin(), closed_tabs_.end(), entry) == closed_tabs_.end())
+    Profile profile(ProfileKind::History);
+    ClosedTabHistory history;
+    file_version_t version{};
+    if (!read_history(profile, history, version)) return session_notice("Cannot read private tab history.");
+    if (!history.enabled) return session_notice("Closed tab history is disabled.");
+    if (history.entries.empty()) return session_notice("No recently closed tabs.");
+    if (!entry) entry = std::make_shared<ClosedTab>(history.entries.back());
+    else if (entry->generation != history.generation ||
+             std::none_of(history.entries.begin(), history.entries.end(), [&](const auto &e) { return e.id == entry->id; }))
         return session_notice("This tab is no longer in the closed tab history.");
 
     size_t total = 0;
@@ -1750,7 +1887,7 @@ void TerminalTabs::reopen_tab(HistoryEntry entry, std::string replacement) {
         for (const auto &layout : workspace_.closed) total += layout.dirs.size();
     if (total >= max_tabs) return session_notice("Cannot reopen tab: the session limit is 128 tabs.");
 
-    auto dir = entry->directory;
+    SessionDirectory dir{entry->path, entry->identity};
     std::string error;
     if (!replacement.empty()) {
         dir.path = std::move(replacement);
@@ -1788,7 +1925,6 @@ void TerminalTabs::start_tab(const std::vector<std::string> &command, const std:
             if (reopening) {
                 // Other PTYs may have completed their close while this one started.
                 self->forget_closed(reopening);
-                if (!directory.name.empty()) self->names_[tab.get()] = std::move(directory.name);
                 self->shell_dirs_[tab.get()] = std::move(directory);
             }
             self->attach_tab(std::move(tab), shell || self->workspace_.isolated);
@@ -1839,6 +1975,7 @@ void TerminalTabs::attach_tab(Tab tab, bool shell) {
     };
     action("New Tab", [](TerminalTabs &t) { t.add_tab(); });
     action("Reopen Closed Tab  Ctrl+Shift+T", [](TerminalTabs &t) { t.reopen_tab(); });
+    action("Closed Tab History…", [](TerminalTabs &t) { t.show_history(); });
     action("New Tab in Folder…  Ctrl+Shift+Y", [](TerminalTabs &t) { t.choose_directory(); });
     action("Retry Failed Tab…  Ctrl+Shift+R", [weak = std::weak_ptr<TerminalWidget>(tab)](TerminalTabs &t) {
         if (auto target = weak.lock()) t.retry_tab(target);
@@ -1894,6 +2031,11 @@ void TerminalTabs::adopt_tab(Tab tab, bool shell) {
             auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
             if (self && !self->closing_window_ && !self->tabs_.empty())
                 self->remember_directory(self->tabs_[self->active_tab_]);
+            if (self && self->closed_tabs_ && self->sessions_->is_visible()) {
+                file_version_t current{};
+                if (!version_at(session_path(ProfileKind::History), current) || !same_version(current, self->history_version_))
+                    self->hide_sessions();
+            }
         });
     }
     add_child(tab);
@@ -1930,7 +2072,7 @@ bool TerminalTabs::paste_paths(const std::vector<std::string> &paths) {
     return tab->paste_paths(paths);
 }
 
-void TerminalTabs::request_close(Tab target, const Review &approved, bool committed) {
+void TerminalTabs::request_close(Tab target, const Review &approved, bool committed, uint64_t close_generation) {
     if (closing_window_ || dialog_->is_visible() || write_) return;
     if (target && target == pending_) return;
     bool whole_window = !target || std::all_of(tabs_.begin(), tabs_.end(), [&](const Tab &t) {
@@ -1969,24 +2111,38 @@ void TerminalTabs::request_close(Tab target, const Review &approved, bool commit
         auto title = target ? "Close this tab?" : "Close all terminal tabs?";
         dialog_->present(title, "Commands may still be running.\nClosing can lose unsaved work.",
             target ? "Close Tab" : "Close All",
-            [this, single = bool(target), weak = reviewed_tab_, review = std::move(current), committed] {
+            [this, single = bool(target), weak = reviewed_tab_, review = std::move(current), committed, close_generation] {
                 auto tab = weak.lock();
                 if (single && (!tab || tab->parent() != this)) return;
-                request_close(tab, review, committed);
+                request_close(tab, review, committed, close_generation);
             });
         return;
+    }
+    // Only an explicit tab close enters history, including the last tab.
+    // Carry its generation through session publication and PTY teardown so
+    // a concurrent clear or disable wins even over a delayed completion.
+    if (target && !committed && shell_dirs_.count(target.get())) {
+        Profile profile(ProfileKind::History);
+        ClosedTabHistory history;
+        file_version_t version{};
+        if (!read_history(profile, history, version))
+            std::fprintf(stderr, "szponterm: cannot read closed tab history\n");
+        else if (history.enabled) close_generation = history.generation;
     }
     // Commit only after every live session has passed the same review.
     if (whole_window && !sessions.empty()) {
         // Re-enter this review after publication: foreground jobs may have
         // changed while the worker or a conflict dialog held the snapshot.
-        if (!committed && begin_session_commit(current)) return;
+        if (!committed && begin_session_commit(current, close_generation)) return;
         closing_window_ = true;
         set_window_attention(false);
         pending_.reset();
     }
     for (size_t i = 0; i < sessions.size(); ++i) {
-        if (!whole_window) remember_directory(sessions[i]);
+        if (close_generation && sessions.size() == 1) {
+            remember_directory(sessions[i]);
+            closing_generation_[sessions[i].get()] = close_generation;
+        }
         // A reaped child will never send another process_exited signal.
         auto shell = shell_dirs_.find(sessions[i].get());
         if (sessions[i]->finished() || (shell != shell_dirs_.end() && shell->second.failed))
@@ -2005,13 +2161,15 @@ void TerminalTabs::remove_tab(TerminalWidget *view) {
     auto shell = shell_dirs_.find(view);
     // Detachment transfers the directory before removal. Commit only completed
     // closes, in removal order, so undoing in reverse also restores positions.
-    if (!closing_window_ && shell != shell_dirs_.end() && !shell->second.failed) {
-        constexpr size_t history_limit = 32;
-        auto dir = std::move(shell->second);
-        auto name = names_.find(view);
-        dir.name = name == names_.end() ? std::string{} : name->second;
-        if (closed_tabs_.size() == history_limit) closed_tabs_.erase(closed_tabs_.begin());
-        closed_tabs_.push_back(std::make_shared<ClosedTab>(ClosedTab{std::move(dir), index}));
+    auto generation = closing_generation_.extract(view);
+    if (generation && shell != shell_dirs_.end() && !shell->second.failed) {
+        const auto &dir = shell->second;
+        if (dir.identity.filesystem && dir.identity.generation && !dir.path.empty() && dir.path.front() == '/' &&
+            dir.path.size() <= max_directory && dir.path.find('\0') == std::string::npos && size_t(index) < max_tabs) {
+            ClosedTab entry{dir.path, dir.identity, index, generation.mapped()};
+            if (!edit_history(HistoryEdit::Add, entry.generation, &entry))
+                std::fprintf(stderr, "szponterm: cannot save closed tab history\n");
+        }
     }
     names_.erase(view);
     retry_options_.erase(view);
@@ -2035,6 +2193,7 @@ void TerminalTabs::remove_tab(TerminalWidget *view) {
 
 void TerminalTabs::switch_tab(int index) {
     cancel_drag();
+    closed_tabs_.reset();
     sessions_->set_visible(false);
     active_tab_ = std::clamp(index, 0, static_cast<int>(tabs_.size()) - 1);
     for (size_t i = 0; i < tabs_.size(); ++i) {
@@ -2101,18 +2260,20 @@ void TerminalTabs::toggle_sessions() {
 }
 
 void TerminalTabs::refresh_sessions() {
-    if (menu_job_) return;
+    if (menu_job_ || closed_tabs_) return;
     std::vector<ListEntry> entries;
     for (size_t i = 0; i < tabs_.size(); ++i) {
         std::string label = std::to_string(i + 1) + ". " + tab_title(*tabs_[i]);
         if (unread_bells_.count(tabs_[i].get())) label.insert(0, "! ");
         entries.push_back({std::move(label), {}, {}});
     }
-    if (!closed_tabs_.empty()) entries.push_back({"Reopen Closed Tab  Ctrl+Shift+T", {}, {}});
+    entries.push_back({"Reopen Closed Tab  Ctrl+Shift+T", {}, {}});
+    entries.push_back({"Closed Tab History…", {}, {}});
     sessions_->set_entries(std::move(entries), sessions_->is_visible());
 }
 
 void TerminalTabs::hide_sessions() {
+    closed_tabs_.reset();
     if (!sessions_->is_visible()) return;
     sessions_->set_visible(false);
     if (!tabs_.empty() && !tabs_[active_tab_]->closing()) tabs_[active_tab_]->restore_input_focus();
@@ -2135,7 +2296,8 @@ void TerminalTabs::layout_tabs(bool reveal_active) {
     const int count = static_cast<int>(tabs_.size());
     const int row = ThemeManager::instance().control_height() + ui_px(4);
     const int top = tab_bar_rect_.bottom();
-    const int items = !menu_job_ ? count + !closed_tabs_.empty() :
+    const int items = closed_tabs_ ? int(closed_tabs_->entries.size()) + 1 + int(closed_tabs_->enabled) :
+                      !menu_job_ ? count + 2 :
                       menu_job_->key.empty() ? int(menu_job_->catalog.sets.size()) + 2 : 3;
     const int rows = std::min({items, 12, std::max(1, (height() - top) / row)});
     const int menu_w = std::min(width(), ui_px(340));
