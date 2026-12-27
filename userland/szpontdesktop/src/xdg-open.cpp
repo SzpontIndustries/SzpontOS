@@ -50,12 +50,14 @@ constexpr const char *usage =
     "                         Preserve --positions0-from records; open eligible entries even if others fail.\n"
     "                         Cannot be combined with --remember or a single +LINE position.\n"
     "  --review-report=FILE   Show original indices, outcomes, escaped operands and saved positions\n"
+    "    --index=N --replace-with=PATH  Preview a literal path for one pending record (no links)\n"
+    "    --apply              Save this correction without launching; then use --retry-report\n"
     "  --retry-report=FILE    Retry failures with current defaults or --app ID, updating FILE\n"
     "  --relocate-base=DIR    With --review-report, preview a new root without writing or launching.\n"
     "                         With --retry-report, save and retry matching records under DIR.\n"
     "                         Rooted reports only; no links in records. Copies require explicit approval.\n"
     "  --index=N              Restrict retry to this original 1-based index (repeatable)\n"
-    "  --accept-changed       Accept changed documents or bases only for explicitly indexed retries\n"
+    "  --accept-changed       Approve changed documents or directories for indexed retries or repairs\n"
     "  --line N [--column N]  Same as +LINE[:COLUMN] for one file in SzpontEdit or system nano (UTF-8)\n"
     "                         Lines and character columns start at 1; column defaults to 1\n"
     "  --list       List compatible applications per MIME type (* = default)\n"
@@ -264,7 +266,7 @@ struct Options {
         if (positioned_list && (position.line || position.column || folder ||
                                 mode == Mode::List || mode == Mode::Query || mode == Mode::Reset)) return false;
         if (retry_unknown && !resume && !failures.retry) return false;
-        bool correction = review_state && (failures.relocate || replacement);
+        bool correction = (review_state && (failures.relocate || replacement)) || (failures.inspect && replacement);
         if (replacement && (!correction || failures.relocate || failures.indices.size() != 1)) return false;
         if (apply && !correction) return false;
         if (failures.relocate && !failures.retry && !failures.inspect && !correction) return false;
@@ -403,6 +405,7 @@ struct Options {
 };
 
 struct OpenDocument : Document {
+    std::string source_mime;
     const OpenCollectionRoot *root{};
     const std::string *mapped_record{};
     bool check_access{};
@@ -485,6 +488,7 @@ struct OpenDocument : Document {
         else if (options.files0_from && arg.find(':') < arg.find('/')) {
             if (!prepare(("./" + arg).c_str())) return false;
         } else if (!prepare(arg.c_str())) return false;
+        if (options.failures.name) source_mime = mime;
         if (!options.folder) return true;
         if (mime == "inode/directory") return fail("--show-in-folder requires a regular document");
         folder = true;
@@ -506,6 +510,8 @@ struct OpenDocument : Document {
         return probe(mime) && (!mime.empty() || fail("unsupported or unreadable document"));
     }
 };
+
+#include "OpenReportRepair.hpp"
 
 struct Handler {
     XdgApp app;
@@ -913,8 +919,9 @@ int main(int argc, char **argv) {
                     review.failure = Conflict;
                 continue;
             }
-            if (report.retry && report.rooted) collection = report.retry_root(i);
+            if (report.retry && (report.rooted || !report.items[i].mapped.empty())) collection = report.retry_root(i);
             else if (!report.base_ok) collection = nullptr;
+            else report.identity = collection->version();
             if (!collection || !collection->current()) {
                 report.mark(i, report.BaseChanged);
                 review.failure = DocumentError;
@@ -927,14 +934,20 @@ int main(int argc, char **argv) {
         auto &doc = documents.emplace_back(location);
         doc.input_index = i;
         errno = 0;
-        bool ready = options.approved.empty() ? doc.prepare_path(options.operands[i], options, collection) :
+        const bool repaired = report.retry && !report.relocate && !report.items[i].replacement.empty();
+        const auto &record = repaired ? report.items[i].replacement : options.operands[i];
+        bool ready = options.approved.empty() ? doc.prepare_path(record, options, collection) :
                            doc.prepare_approved(options.approved[i], options.folder);
         if (report.name) {
             if (DocumentLaunch::same_object(report.report_file, doc.version)) {
                 report.mark(i, report.Recognition);
                 ready = doc.fail("report cannot be opened as an input document");
+            } else if (repaired && ready && doc.source_mime != report.items[i].mime) {
+                report.mark(i, report.Changed);
+                ready = doc.fail("repaired document type changed");
             } else if (doc.mapped_record) ready = report.capture_mapped(i, *collection, doc, ready, errno);
             else ready = report.capture(i, doc, ready, errno);
+            if (ready) report.items[i].mime = doc.source_mime;
         }
         if (options.remaining0 && options.report.aliases(doc.version)) {
             doc.fail("--remaining0 would overwrite an input document; no groups launched");

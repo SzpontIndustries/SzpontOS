@@ -34,14 +34,18 @@ class OpenDispatchJournal {
         return true;
     }
 
-    bool write_all(std::string_view bytes) {
+    bool write_bytes(std::string_view bytes) {
         while (!bytes.empty()) {
             ssize_t n = write(fd, bytes.data(), bytes.size());
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return false;
             bytes.remove_prefix(n);
         }
-        return sync(fd) && !fversion(fd, &held);
+        return true;
+    }
+
+    bool write_all(std::string_view bytes) {
+        return write_bytes(bytes) && sync(fd) && !fversion(fd, &held);
     }
 
     bool directory(const char *name) {
@@ -173,6 +177,39 @@ public:
         if (fstat(fd, &st) || (st.st_size != static_cast<off_t>(end) && (ftruncate(fd, end) || !sync(fd)))) return false;
         end += bytes.size();
         return write_all(bytes) && attached();
+    }
+
+    // Terminal operation for a review edit. Copy only complete frames, then
+    // compare both file versions in the rename, including against non-locking writers.
+    template<class Prepare, class Validate>
+    bool publish_edit(Prepare prepare, Validate validate) {
+        OpenDispatchJournal staged;
+        std::string temp = path.substr(0, path.rfind('/') + 1) + ".xdg-edit.XXXXXX";
+        staged.fd = mkstemp(temp.data());
+        if (staged.fd < 0) return false;
+        auto stage = [&]() {
+            if (flock(staged.fd, LOCK_EX | LOCK_NB) || lseek(fd, 0, SEEK_SET) != 0) return false;
+            char buffer[16384];
+            for (size_t at = 0; at < end;) {
+                ssize_t n = read(fd, buffer, end - at < sizeof(buffer) ? end - at : sizeof(buffer));
+                if (n < 0 && errno == EINTR) continue;
+                if (n <= 0 || !staged.write_bytes({buffer, static_cast<size_t>(n)})) return false;
+                at += n;
+            }
+            // Staging can itself change the candidate's parent directory.
+            Writer edit;
+            if (!attached() || !prepare(edit)) return false;
+            auto bytes = frame(edit);
+            return bytes.size() <= capacity - end && staged.write_all(bytes) && validate() && attached() &&
+                   !szpont_publish_file(temp.c_str(), path.c_str(), 0, &staged.held, &held);
+        };
+        if (!stage()) {
+            if (!fversion(staged.fd, &staged.held))
+                szpont_publish_file(temp.c_str(), nullptr, 0, &staged.held, nullptr);
+            return false;
+        }
+        staged.path = path;
+        return sync(dir) && staged.attached();
     }
 
     bool discard() const {

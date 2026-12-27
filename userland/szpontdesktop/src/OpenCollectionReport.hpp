@@ -17,7 +17,7 @@ struct OpenCollectionReport {
     struct Item {
         Reason reason{Unsent};
         Position position;
-        std::string path, mapped;
+        std::string path, mapped, replacement, mime;
         file_version_t file{}, parent{}, base{};
         bool uncertain{}, dirty{}, remapped{};
     };
@@ -89,19 +89,37 @@ struct OpenCollectionReport {
             }
         }
         if (!in.word(count) || count > items.size() || (plan && count != items.size())) return false;
+        // A correction changes only the effective lookup, never the plan or delivery state.
+        if (!plan && !count && !in.data.empty()) {
+            std::string tag;
+            size_t index;
+            if (!in.text(tag, 32) || tag != "repair/1" || !in.word(index) || !index || index > items.size()) return false;
+            auto &item = items[index - 1];
+            OpenCollectionRoot syntax;
+            if (historical(item) || !in.text(item.path) || item.path.front() != '/' ||
+                !syntax.valid_record(std::string_view(item.path).substr(1)) || !in.text(item.mime) ||
+                !in.version(item.parent) || !in.version(item.file)) return false;
+            auto slash = item.path.rfind('/');
+            item.mapped = item.path.substr(0, slash ? slash : 1);
+            item.replacement = item.path.substr(slash + 1);
+            item.base = item.parent;
+            return true;
+        }
         std::vector<size_t> updated;
         updated.reserve(count);
         size_t previous = 0;
         for (size_t n = 0; n < count; ++n) {
             size_t index, reason, uncertain, path;
             if (!in.word(index) || index <= previous || index > items.size() || !in.word(reason) || reason > Delivered ||
-                !in.word(uncertain) || uncertain > 1 || !in.word(path) || path > 1) return false;
+                !in.word(uncertain) || uncertain > 1 || !in.word(path) || path > 2) return false;
             auto &item = items[index - 1];
             if (item.reason == Delivered) return false;
             item.reason = static_cast<Reason>(reason);
             item.uncertain = uncertain || item.reason == Unknown;
             item.path.clear();
-            if ((path && (!in.text(item.path) || item.path.front() != '/')) || !token(in, item.file) ||
+            // Legacy records carry only a path flag. Flag 2 also saves the probed MIME.
+            if ((path && (!in.text(item.path) || item.path.front() != '/')) ||
+                (path == 2 && !in.text(item.mime)) || !token(in, item.file) ||
                 !token(in, item.parent) || !token(in, item.base)) return false;
             updated.push_back(index);
             previous = index;
@@ -123,6 +141,7 @@ struct OpenCollectionReport {
                 if (item.reason == Delivered || !item.base.filesystem || !item.file.filesystem ||
                     !item.parent.filesystem || item.path.empty()) return false;
                 item.mapped = destination;
+                item.replacement.clear();
                 previous = index;
             }
         }
@@ -162,8 +181,9 @@ struct OpenCollectionReport {
             auto &item = items[i];
             if (created && !item.dirty) continue;
             out.word(i + 1); out.word(item.reason); out.word(item.uncertain);
-            out.word(!item.path.empty());
+            out.word(item.path.empty() ? 0 : item.mime.empty() ? 1 : 2);
             if (!item.path.empty()) out.text(item.path);
+            if (!item.path.empty() && !item.mime.empty()) out.text(item.mime);
             out.version(item.file); out.version(item.parent); out.version(item.base);
         }
         if (mappings) {
@@ -196,7 +216,7 @@ struct OpenCollectionReport {
     int start(Options &options) {
         if (retry || inspect) {
             if (szpont_lversion(name, &report_file) ||
-                !journal.load(name, retry, [&](Reader &in, bool plan) { return decode(in, plan, options); }) || !attached()) {
+                !journal.load(name, retry || options.apply, [&](Reader &in, bool plan) { return decode(in, plan, options); }) || !attached()) {
                 fputs("xdg-open: invalid, inaccessible or busy collection report\n", stderr);
                 return DocumentError;
             }
@@ -204,6 +224,7 @@ struct OpenCollectionReport {
             if ((!indices.empty() && *indices.rbegin() > items.size()) || (folder && options.mode != Mode::Open))
                 return Usage;
             options.folder = folder;
+            if (options.replacement) return repair(options.operands, options.replacement, options.apply);
             if (relocate) {
                 if (!rooted) {
                     fputs("xdg-open: relocation requires a collection report with --base-directory\n", stderr);
@@ -291,6 +312,7 @@ struct OpenCollectionReport {
     const OpenCollectionRoot *retry_root(size_t i);
     static const char *conflict(const Item &, const file_version_t &, const file_version_t &, const file_version_t &);
     int preview(const std::vector<std::string> &args) const;
+    int repair(const std::vector<std::string> &args, const std::string &path, bool apply);
     bool capture_mapped(size_t i, const OpenCollectionRoot &root, const Document &doc, bool ready, int error);
 
     bool capture(size_t i, const Document &doc, bool ready, int error) {
