@@ -94,15 +94,22 @@ private:
     struct Session {
         Presentation view;
         Files files;
-        size_t active{}, skipped{}, cursor{};
-        std::string first_skipped;
-        std::vector<std::pair<size_t, bool>> changes;
-        uint64_t ticket{}, lease{};
+        size_t active{}, cursor{}, repaired{};
+        std::set<size_t> missing, skipped;
+        struct Match {
+            size_t index;
+            Entry candidate;
+            bool replaced, changed;
+        };
+        std::vector<Match> changes;
+        uint64_t ticket{}, lease{}, profile_generation{}, edit_generation{};
         bool inspected{};
         bool encode(std::string &data, const Files *selection = nullptr) const;
         bool decode(const std::string &data);
         void inspect(const std::atomic<uint64_t> &generation);
-        void skip(size_t index);
+        bool probe(size_t index, const std::string &path, const file_version_t *folder = nullptr);
+        int locate(const SzpontUI::FilePicker::OpenFile &choice, bool group);
+        void accept(Match &match);
         std::string report() const;
     };
     struct ProfileVersion {
@@ -113,7 +120,7 @@ private:
     struct ProfileTask {
         enum class Action { Read, Save, Clear, Verify, Sync } action{Action::Read};
         uint64_t generation{}, ticket{}, revision{};
-        bool resume{}, startup{}, clear{};
+        bool resume{}, startup{}, clear{}, repair{};
         std::shared_ptr<const Files> selection;
         std::shared_ptr<Session> session = std::make_shared<Session>();
         std::shared_ptr<const ProfileVersion> base;
@@ -136,6 +143,8 @@ private:
     uint64_t worker_revision() const;
     void save_collection(bool clear);
     void review_collection(const std::shared_ptr<Session> &session);
+    void choose_repair(const std::shared_ptr<Session> &session, bool group);
+    void open_reviewed(const std::shared_ptr<Session> &session);
     bool session_current(uint64_t ticket) const;
     struct Resize {
         PngSize size; // EXIF-normalized axes; manual transforms are applied afterwards.

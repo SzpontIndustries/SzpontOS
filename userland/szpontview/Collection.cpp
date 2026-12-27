@@ -174,6 +174,19 @@ int ImageViewerWindow::ProfileTask::run() {
         return EIO;
     }
     if (!(observed == *base)) return EEXIST;
+    if (repair) {
+        // Repeat on a write retry, never after a possible publication. Skipped
+        // slots keep their original records and are not part of the approval.
+        for (size_t i = 0; i < session->files.size(); ++i) {
+            if (session->skipped.count(i)) continue;
+            const auto &entry = session->files[i];
+            Snapshot named;
+            if (!named.lookup(entry.path) || !entry.accepts(named)) {
+                message = "Image or folder changed: " + entry.path;
+                return ENOENT;
+            }
+        }
+    }
     auto &bytes = candidate->bytes;
     // If allocation fails after rename, retry through observation too.
     action = Action::Verify;
@@ -238,6 +251,10 @@ void ImageViewerWindow::finish_profile(const std::shared_ptr<ProfileTask> &task,
         catch (const std::bad_alloc &) { error = ENOMEM; }
     }
     if (error) {
+        if (task->repair && error == ENOENT && task->action == Action::Save) {
+            fail("collection", task->message + " · Resume to review again");
+            return;
+        }
         pending_profile_ = task;
         if (error == EEXIST) {
             profile_base_.reset();
@@ -248,6 +265,12 @@ void ImageViewerWindow::finish_profile(const std::shared_ptr<ProfileTask> &task,
         return;
     }
     profile_base_ = task->candidate;
+    if (task->repair) {
+        if (current && !refresh_blocked() && task->session->edit_generation == edit_generation_)
+            open_reviewed(task->session);
+        else if (!closing_) notice_ = "Repaired list saved · Resume to open";
+        return;
+    }
     if (current && !closing_) {
         status_.clear();
         notice_ = task->clear ? "Saved collection cleared" : "Collection and view saved · image edits are not included";
@@ -332,13 +355,35 @@ void ImageViewerWindow::resume_collection(bool startup) {
     read_profile(true, startup);
 }
 
-void ImageViewerWindow::Session::skip(size_t index) {
-    if (!skipped++) first_skipped = files[index].path;
-    files[index].path.clear();
+std::string ImageViewerWindow::Session::report() const {
+    std::string result = repaired ? "Repaired and saved: " + std::to_string(repaired) : "";
+    if (!skipped.empty()) {
+        if (!result.empty()) result += " · ";
+        result += "Skipped " + std::to_string(skipped.size()) + ": " + files[*skipped.begin()].path;
+    }
+    return result;
 }
 
-std::string ImageViewerWindow::Session::report() const {
-    return skipped ? "Skipped " + std::to_string(skipped) + ": " + first_skipped : "";
+namespace {
+std::string folder_of(const std::string &path) {
+    return path.substr(0, std::max<size_t>(1, path.rfind('/')));
+}
+} // namespace
+
+bool ImageViewerWindow::Session::probe(size_t index, const std::string &path, const file_version_t *folder) {
+    Snapshot named, parent;
+    struct stat st{};
+    if (path.empty() || path.front() != '/' || path.size() > max_path || stat(path.c_str(), &st) ||
+        !S_ISREG(st.st_mode) || !parent.lookup(folder_of(path), true) || (folder && !parent.matches_token(*folder)) ||
+        !named.lookup(path) || !S_ISREG(named.info.st_mode) || !named.token().inode || !parent.token().inode) return false;
+    auto &entry = files[index];
+    const bool replaced = !named.matches_token(entry.version) || !parent.matches_token(entry.parent);
+    const bool changed = replaced || entry.version.changes != named.version.changes ||
+                         (entry.pinned.info.st_mode && !entry.pinned.matches(named));
+    Entry candidate{{path, named.token(), parent.token()}, named};
+    if (folder || changed) changes.push_back({index, std::move(candidate), replaced, changed});
+    else entry = std::move(candidate);
+    return true;
 }
 
 // Runs on the decoder thread. No pixels (including thumbnails) are requested
@@ -347,47 +392,150 @@ void ImageViewerWindow::Session::inspect(const std::atomic<uint64_t> &generation
     if (inspected) return; // A canvas resize can resubmit the same document.
     for (size_t i = 0; i < files.size(); ++i) {
         if (generation != ticket) return;
-        auto &entry = files[i];
-        Snapshot named, parent;
-        auto slash = entry.path.rfind('/');
-        struct stat st{};
-        if (stat(entry.path.c_str(), &st) || !S_ISREG(st.st_mode) || !named.lookup(entry.path) ||
-            !S_ISREG(named.info.st_mode) || !parent.lookup(entry.path.substr(0, slash ? slash : 1), true)) {
-            skip(i);
-            continue;
-        }
-        const bool replaced = !named.matches_token(entry.version) || !parent.matches_token(entry.parent);
-        if (replaced || entry.version.changes != named.version.changes ||
-            (entry.pinned.info.st_mode && !entry.pinned.matches(named))) changes.emplace_back(i, replaced);
-        entry.version = named.token();
-        entry.parent = parent.token();
-        entry.pinned = named;
+        if (!probe(i, files[i].path)) missing.insert(i);
     }
     inspected = true;
 }
 
+// A picker file anchors the destination directory. Only direct siblings
+// from the same saved directory participate; never do a global prefix swap.
+int ImageViewerWindow::Session::locate(const FilePicker::OpenFile &choice, bool group) {
+    if (choice.path.empty() || choice.path.front() != '/' || !choice.parent.inode) return EINVAL;
+    const auto first = *missing.begin();
+    const auto source = folder_of(files[first].path);
+    auto destination = folder_of(choice.path);
+    if (destination != "/") destination += '/';
+    Snapshot anchor;
+    if (!anchor.lookup(choice.path) || !S_ISREG(anchor.info.st_mode) || !anchor.matches_choice(choice)) return EIO;
+    for (auto i : missing) {
+        const auto &old = files[i].path;
+        if (folder_of(old) != source) continue;
+        const auto path = group ? destination + old.substr(old.rfind('/') + 1) : choice.path;
+        if (probe(i, path, &choice.parent) && path == choice.path && !changes.back().candidate.pinned.matches(anchor))
+            return EIO;
+        if (!group) break;
+    }
+    Snapshot after;
+    if (!after.lookup(choice.path) || !after.matches(anchor) || !after.matches_choice(choice)) return EIO;
+    return 0;
+}
+
+void ImageViewerWindow::Session::accept(Match &match) {
+    repaired += missing.erase(match.index);
+    files[match.index] = std::move(match.candidate);
+}
+
+void ImageViewerWindow::choose_repair(const std::shared_ptr<Session> &session, bool group) try {
+    if (refresh_blocked() || profile_busy_ || !session_current(session->ticket)) return;
+    const auto &old = session->files[*session->missing.begin()].path;
+    picker_ = std::make_shared<FilePicker>(group ? "Choose any file in the new folder" : "Locate " + filename_only(old),
+                                          false, "", this);
+    picker_->set_multiple(true); // on_paths supplies the verified file and folder tokens.
+    picker_->on_paths.connect([this, session, group](const Collection &choices) {
+        if (choices.size() != 1) { fail("collection", "Select one file · Resume to retry"); return; }
+        if (refresh_blocked() || profile_busy_ || !session_current(session->ticket) ||
+            session->profile_generation != profile_generation_ || session->edit_generation != edit_generation_) return;
+        try {
+            dispatch([session, group, choice = choices.front()] { return session->locate(choice, group); },
+                [this, session, revision = worker_revision()](int error) {
+                    profile_busy_ = false;
+                    update();
+                    if (refresh_blocked() || !session_current(session->ticket) || revision != worker_revision()) return;
+                    if (error) { fail("collection", "Cannot verify selection · Resume to retry"); return; }
+                    auto count = session->changes.size();
+                    auto changed = std::count_if(session->changes.begin(), session->changes.end(),
+                                                 [](const auto &match) { return match.changed; });
+                    if (!count) {
+                        confirm_->present("No matching images", "Check the folder or locate a renamed file.",
+                                          "Try again", [this, session] { review_collection(session); });
+                        return;
+                    }
+                    auto summary = std::to_string(count) + " found · " + std::to_string(changed) +
+                        " changed/replaced · " + std::to_string(session->missing.size() - count) + " missing";
+                    confirm_->present("Repair saved paths?", summary + "\n" + session->changes.front().candidate.path,
+                        changed ? "Approve all" : "Use matches", [this, session] {
+                            for (auto &match : session->changes) session->accept(match);
+                            session->changes.clear();
+                            review_collection(session);
+                        }, "Review each", [this, session] { review_collection(session); });
+                });
+            profile_busy_ = true;
+            update();
+        } catch (const std::bad_alloc &) { fail("collection", "Not enough memory to check paths"); }
+    });
+    picker_->show();
+} catch (const std::bad_alloc &) { fail("collection", "Not enough memory to locate images"); }
+
 void ImageViewerWindow::review_collection(const std::shared_ptr<Session> &session) try {
-    if (!session_current(session->ticket)) return;
+    if (!session_current(session->ticket) || session->profile_generation != profile_generation_ ||
+        session->edit_generation != edit_generation_ || refresh_blocked() || profile_busy_) return;
     if (session->cursor < session->changes.size()) {
-        auto [index, replaced] = session->changes[session->cursor++];
-        confirm_->present(replaced ? "Image or folder replaced" : "Saved image changed",
-            session->files[index].path + "\nInclude this version in the collection?", "Include",
-            [this, session] { review_collection(session); }, "Skip",
-            [this, session, index] { session->skip(index); review_collection(session); });
+        auto &match = session->changes[session->cursor];
+        confirm_->present(match.replaced ? "Image or folder replaced" : match.changed ? "Saved image changed" : "Moved image",
+            session->files[match.index].path + "\nUse: " + match.candidate.path, "Include",
+            [this, session] { session->accept(session->changes[session->cursor++]); review_collection(session); }, "Skip",
+            [this, session, index = match.index] {
+                ++session->cursor;
+                session->missing.erase(index);
+                session->skipped.insert(index);
+                review_collection(session);
+            });
         return;
     }
-    auto files = std::make_shared<Files>(std::move(session->files));
+    session->cursor = 0;
+    session->changes.clear();
+    if (!session->missing.empty()) {
+        const auto &path = session->files[*session->missing.begin()].path;
+        confirm_->present("Missing images: " + std::to_string(session->missing.size()),
+            path + "\nFind this file or match names in a new folder.", "Locate", [this, session] {
+                confirm_->present("Locate missing image", session->files[*session->missing.begin()].path +
+                    "\nFor a folder, select any file inside it.", "New folder", [this, session] { choose_repair(session, true); },
+                    "One file", [this, session] { choose_repair(session, false); });
+            }, "Skip…", [this, session] {
+                confirm_->present("Skip missing images?", session->files[*session->missing.begin()].path +
+                    "\nSkipped paths stay in the saved list.", "Skip one", [this, session] {
+                        session->skipped.insert(session->missing.extract(session->missing.begin()));
+                        review_collection(session);
+                    }, "Skip all", [this, session] {
+                        session->skipped.merge(session->missing);
+                        review_collection(session);
+                    });
+            });
+        return;
+    }
+    if (!session->repaired) return open_reviewed(session);
+    confirm_->present("Save repaired collection?", std::to_string(session->repaired) + " repaired · " +
+        std::to_string(session->skipped.size()) + " skipped\nSkipped paths stay in the saved list.", "Save & open",
+        [this, session] {
+            if (refresh_blocked() || profile_busy_ || !profile_base_ || !session_current(session->ticket) ||
+                session->profile_generation != profile_generation_ || session->edit_generation != edit_generation_) return;
+            try {
+                auto task = std::make_shared<ProfileTask>();
+                task->action = ProfileTask::Action::Save;
+                task->repair = true;
+                task->base = profile_base_;
+                task->ticket = session->ticket;
+                task->revision = worker_revision();
+                session->lease = 0; // New profile publication nonce.
+                task->session = session;
+                submit_profile(task);
+            } catch (const std::bad_alloc &) { fail("collection", "Not enough memory to save repairs"); }
+        });
+} catch (const std::bad_alloc &) { fail("collection", "Not enough memory to review"); }
+
+void ImageViewerWindow::open_reviewed(const std::shared_ptr<Session> &session) {
+    auto files = std::make_shared<Files>();
+    files->reserve(session->files.size() - session->skipped.size());
     size_t position = session->active;
-    if (session->skipped) {
-        if ((*files)[position].path.empty()) session->view = {};
-        auto skipped = [](const Entry &entry) { return entry.path.empty(); };
-        position -= std::count_if(files->begin(), files->begin() + position, skipped);
-        files->erase(std::remove_if(files->begin(), files->end(), skipped), files->end());
+    for (size_t i = 0; i < session->files.size(); ++i) {
+        if (!session->skipped.count(i)) files->push_back(std::move(session->files[i]));
+        else if (i < session->active) --position;
+        else if (i == session->active) session->view = {};
     }
     if (files->empty()) { status_ = session->report(); update(); return; }
     if (position == files->size()) position = 0;
     start_open((*files)[position].path, files, position, OpenMode::Resume, files->size(), 0, {}, nullptr, true, session);
-} catch (const std::bad_alloc &) { fail("collection", "Not enough memory to review"); }
+}
 
 namespace {
 constexpr unsigned slots = 32;

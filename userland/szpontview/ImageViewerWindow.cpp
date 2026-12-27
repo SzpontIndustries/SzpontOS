@@ -2088,6 +2088,8 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
     view_.pan_x = view_.pan_y = 0;
     if (mode == OpenMode::Inspect) {
         session->ticket = worker_->generation.load();
+        session->profile_generation = profile_generation_;
+        session->edit_generation = edit_generation_;
         doc->inspection = std::move(session);
     } else if (mode == OpenMode::Resume) {
         static_cast<Presentation &>(view_) = session->view;
