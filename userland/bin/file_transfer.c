@@ -25,7 +25,8 @@ struct Entry {
     struct stat st;
     Version original, copy, folder, dest;
     mode_t dest_mode;
-    bool skip, started, published, removed, completed, uncertain;
+    bool skip, started, published, removed, completed, uncertain, is_backup;
+    Entry *backup;
     Binding input, output;
     Entry *parent, *child, *next, *previous, *owner;
 };
@@ -37,7 +38,8 @@ typedef struct {
 
 static struct {
     const char *name;
-    bool move, recursive, preserve;
+    bool move, recursive, preserve, backup, numbered;
+    const Entry *failed;
     char policy;
     mode_t mask;
 } opt;
@@ -112,6 +114,7 @@ static void release(Entry *e) {
     while (e) {
         Entry *next = e->next;
         release(e->child);
+        free(e->backup);
         free(e);
         e = next;
     }
@@ -160,6 +163,7 @@ static int snapshot(Entry *e, Version destination, Version parent) {
     for (Entry *c = e->child; !error && c; c = c->next) {
         error = inspect(c);
         if (!error) error = snapshot(c, destination, parent);
+        if (error && !opt.failed) opt.failed = c;
     }
     return error ? error : verify(e->src, -1, e->original);
 }
@@ -170,8 +174,11 @@ static int finalize(Entry *e, int fd) {
     if (error) return error;
     if (RETRY(fstat(fd, &st))) return errno;
     if (S_ISREG(st.st_mode) && st.st_size != e->st.st_size) return EIO;
-    mode_t mode = e->st.st_mode & (opt.preserve ? 07777 : (0777 & ~opt.mask));
-    if (opt.preserve && (st.st_uid != e->st.st_uid || st.st_gid != e->st.st_gid)) {
+    /* A backup belongs to the caller. Never transplant set-id bits or
+     * expose the old document to a different group. */
+    bool preserve = opt.preserve && !e->is_backup;
+    mode_t mode = e->is_backup ? 0600 : e->st.st_mode & (preserve ? 07777 : (0777 & ~opt.mask));
+    if (preserve && (st.st_uid != e->st.st_uid || st.st_gid != e->st.st_gid)) {
         if (!geteuid()) {
             if (RETRY(fchown(fd, e->st.st_uid, e->st.st_gid))) return errno;
             ++e->copy.changes;
@@ -181,7 +188,7 @@ static int finalize(Entry *e, int fd) {
         if (RETRY(fchmod(fd, mode))) return errno;
         ++e->copy.changes;
     }
-    if (opt.preserve) {
+    if (preserve) {
         struct timespec times[] = {e->st.st_atim, e->st.st_mtim};
         if (RETRY(futimens(fd, times))) return errno;
         ++e->copy.changes;
@@ -238,7 +245,7 @@ static int copy_bytes(Entry *e) {
             ++e->copy.changes;
         }
     }
-    if (!error && opt.move) error = compare_bytes(in, out, e->st.st_size);
+    if (!error && (opt.move || e->is_backup)) error = compare_bytes(in, out, e->st.st_size);
     if (!error) error = verify(NULL, in, e->original);
     error = finish(in, error);
     if (!error) error = finalize(e, out);
@@ -292,7 +299,10 @@ static int stage(Entry *e, Entry **last) {
         error = append(c->tmp, leaf(c->src));
         if (!error) error = verify(e->tmp, -1, e->copy);
         if (!error) error = stage(c, last);
-        if (error) return error;
+        if (error) {
+            if (!opt.failed) opt.failed = c;
+            return error;
+        }
     }
     int fd = RETRY(open(e->tmp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
     if (fd < 0) return errno;
@@ -401,6 +411,7 @@ static int publish(Entry *root, Entry *last, int fd) {
         if (error) return error;
         if (!identical(root->folder, now) || !identical(bound, now)) return EAGAIN;
         error = validate(last, false);
+        if (!error && root->backup) error = verify(root->backup->dst, -1, root->backup->copy);
         if (!last && S_ISDIR(root->st.st_mode)) error = check_ancestors(root);
         if (error) return error;
         int rc;
@@ -427,6 +438,8 @@ static int publish(Entry *root, Entry *last, int fd) {
     return EAGAIN;
 }
 
+static int save_backup(Entry *e, int fd);
+
 static int copy_tree(Entry *root, int fd, Entry **last) {
     int error = EEXIST;
     for (unsigned attempt = 0; attempt < 100; ++attempt) {
@@ -440,6 +453,7 @@ static int copy_tree(Entry *root, int fd, Entry **last) {
         if (*last || (error != EEXIST && error != ELOOP)) break;
     }
     if (!error && RETRY(fsync(fd))) error = errno;
+    if (!error && root->backup) error = save_backup(root, fd);
     if (!error) error = publish(root, *last, fd);
     if (error) {
         /* A late I/O error may already have moved the staging name. Only
@@ -449,6 +463,19 @@ static int copy_tree(Entry *root, int fd, Entry **last) {
         return error;
     }
     return RETRY(fsync(fd)) ? errno : 0;
+}
+
+/* Publish a private, independent copy with the no-replace tree guard.
+ * Keep it on late failures, including a failed parent sync. A rename that
+ * falls back to EXDEV must reuse the already published backup. */
+static int save_backup(Entry *e, int fd) {
+    Entry *b = e->backup, *last = NULL;
+    if (b->completed) return 0;
+    b->started = true;
+    int error = copy_tree(b, fd, &last);
+    b->completed = !error;
+    if (error) opt.failed = b;
+    return error;
 }
 
 static int sync_parent(const char *path) {
@@ -506,6 +533,7 @@ static int execute_entry(Entry *e) {
     if (RETRY(fversion(fd, &parent))) return finish(fd, errno);
     if (!identical(parent, e->folder)) return finish(fd, EAGAIN);
     if (opt.move && parent.filesystem == e->original.filesystem) {
+        if (e->backup && (error = save_backup(e, fd))) return finish(fd, error);
         error = publish(e, NULL, fd);
         if (error != EXDEV) {
             if (!error && RETRY(fsync(fd))) error = errno;
@@ -530,6 +558,7 @@ static int transfer(Entry *e) {
     if (e->skip) return 0;
     e->started = true;
     int error = execute_entry(e);
+    if (error && !opt.failed) opt.failed = e;
     e->completed = !error;
     return error;
 }
@@ -656,12 +685,62 @@ static int prepare(Entry *e, Entry *tree, Binding **index) {
     for (Entry *c = e->child; c; c = c->next) {
         c->folder = e->dest;
         error = prepare(c, tree, index);
-        if (error) return error;
+        if (error) {
+            if (!opt.failed) opt.failed = c;
+            return error;
+        }
     }
     return 0;
 }
 
-static int approve(Entry *e) {
+/* A currently absent name may be the destination of a later operand or
+ * merge child. Match by parent identity so aliases cannot hide it. */
+static bool reserved(const Entry *other, Version folder, const char *name) {
+    return identical(other->folder, folder) &&
+           (!strcmp(leaf(other->dst), name) ||
+            (other->backup && other->backup->dst[0] && !strcmp(leaf(other->backup->dst), name)));
+}
+
+static int plan_backup(Entry *e, Operation *plan, int count) {
+    Entry *b = calloc(1, sizeof(*b));
+    if (!b) return ENOMEM;
+    e->backup = b;
+    b->is_backup = true;
+    b->folder = e->folder;
+    b->original = e->dest;
+    strcpy(b->src, e->dst);
+    if (RETRY(lstat(b->src, &b->st))) return errno;
+    if (!S_ISREG(b->st.st_mode) || b->st.st_ino != b->original.inode) return EAGAIN;
+    if (RETRY(access(b->src, R_OK))) return errno;
+
+    for (unsigned n = opt.numbered ? 1 : 0;; ++n) {
+        char name[128];
+        int len = n ? snprintf(name, sizeof(name), "%s.~%u~", leaf(e->dst), n)
+                    : snprintf(name, sizeof(name), "%s~", leaf(e->dst));
+        if (len < 0 || (size_t)len >= sizeof(name)) return ENAMETOOLONG;
+        strcpy(b->dst, e->dst);
+        parent_path(b->dst);
+        int error = append(b->dst, name);
+        if (error) return error;
+        Version occupied;
+        if (RETRY(szpont_lversion(b->dst, &occupied))) {
+            if (errno != ENOENT) return errno;
+            bool taken = false;
+            if (e->parent) {
+                for (Entry *c = e->parent->child; c && !taken; c = c->next)
+                    if (c != e) taken = reserved(c, b->folder, name);
+            } else {
+                for (int i = 0; i < count && !taken; ++i)
+                    if (&plan[i].root != e) taken = reserved(&plan[i].root, b->folder, name);
+            }
+            if (!taken) return 0;
+        }
+        if (n == (unsigned)-1) return EEXIST;
+    }
+}
+
+static int approve(Entry *e, Operation *plan, int count) {
+    opt.failed = e;
     bool merge_dir = e->dest.filesystem && S_ISDIR(e->st.st_mode) && !opt.move;
     if (e->dest.filesystem && !merge_dir) {
         bool accept;
@@ -670,6 +749,10 @@ static int approve(Entry *e) {
         if (!accept) { e->skip = true; return 0; }
         if (S_ISDIR(e->st.st_mode)) return EEXIST;
         if (!S_ISREG(e->dest_mode) || !S_ISREG(e->st.st_mode)) return ENOTSUP;
+        if (opt.backup) {
+            error = plan_backup(e, plan, count);
+            if (error) return error;
+        }
     }
     Path folder;
     if (opt.move) {
@@ -683,7 +766,7 @@ static int approve(Entry *e) {
         return RETRY(access(folder, W_OK | X_OK)) ? errno : 0;
     }
     for (Entry *c = e->child; c; c = c->next) {
-        int error = approve(c);
+        int error = approve(c, plan, count);
         if (error) return error;
     }
     return 0;
@@ -691,7 +774,14 @@ static int approve(Entry *e) {
 
 static int validate_plan(Entry *e) {
     if (e->skip) return 0;
+    opt.failed = e;
     int error = recheck(e);
+    if (!error && e->backup) {
+        opt.failed = e->backup;
+        error = recheck(e->backup);
+        if (error) return error;
+        opt.failed = e;
+    }
     if (!error && S_ISREG(e->st.st_mode) && (!opt.move || e->folder.filesystem != e->original.filesystem)
         && RETRY(access(e->src, R_OK))) return errno;
     for (Entry *c = e->child; !error && c; c = c->next) error = validate_plan(c);
@@ -718,6 +808,12 @@ static bool removed_child(const Entry *e) {
 }
 
 static void report(const Entry *e) {
+    if (e->backup && e->backup->started) {
+        const Entry *b = e->backup;
+        const char *status = b->completed ? "saved" : b->published ? "durability not confirmed" :
+                             b->uncertain ? "publication uncertain" : "not published";
+        fprintf(stderr, "%s: backup '%s': %s\n", opt.name, b->dst, status);
+    }
     const char *state;
     if (e->skip) state = "skipped";
     else if (!e->started) state = "not started";
@@ -735,15 +831,22 @@ static void report(const Entry *e) {
 
 int file_transfer(int argc, char **argv, bool move) {
     opt.policy = 0;
+    opt.backup = opt.numbered = false;
+    opt.failed = NULL;
     opt.name = move ? "mv" : "cp";
     opt.move = opt.recursive = opt.preserve = move;
     int first = 1;
     for (; first < argc && argv[first][0] == '-' && argv[first][1]; ++first) {
         if (!strcmp(argv[first], "--")) { ++first; break; }
+        if (!strcmp(argv[first], "--backup=numbered")) {
+            opt.backup = opt.numbered = true;
+            continue;
+        }
         for (const char *p = argv[first] + 1; *p; ++p) {
             switch (*p) {
             case 'R': case 'r': opt.recursive = true; break;
             case 'p': opt.preserve = true; break;
+            case 'b': opt.backup = true; break;
             case 'i': case 'f': case 'n': opt.policy = *p; break;
             default: goto usage;
             }
@@ -783,7 +886,7 @@ int file_transfer(int argc, char **argv, bool move) {
         if (error) goto rejected;
     }
     for (i = 0; i < count; ++i) {
-        error = approve(&plan[i].root);
+        error = approve(&plan[i].root, plan, count);
         if (error) goto rejected;
     }
     /* Prompts may have blocked indefinitely. Check the entire batch again
@@ -792,23 +895,30 @@ int file_transfer(int argc, char **argv, bool move) {
         error = validate_plan(&plan[i].root);
         if (error) goto rejected;
     }
+    opt.failed = NULL;
     for (i = 0; i < count; ++i) {
-        Entry *e = &plan[i].root;
-        error = transfer(e);
+        error = transfer(&plan[i].root);
         if (!error) continue;
+        const Entry *e = opt.failed;
         fprintf(stderr, "%s: transfer stopped at '%s' -> '%s': %s\n", opt.name, e->src, e->dst, reason(error));
         for (int j = 0; j < count; ++j) report(&plan[j].root);
         break;
     }
     goto done;
 rejected:
-    fprintf(stderr, "%s: planning '%s' -> '%s': %s; nothing changed\n", opt.name, argv[first + i],
-            plan[i].root.dst[0] ? plan[i].root.dst : target, reason(error));
+    fprintf(stderr, "%s: planning '%s' -> '%s': %s; nothing changed\n", opt.name,
+            opt.failed ? opt.failed->src : argv[first + i],
+            opt.failed ? opt.failed->dst : plan[i].root.dst[0] ? plan[i].root.dst : target, reason(error));
 done:
-    for (int j = 0; j < count; ++j) release(plan[j].root.child);
+    for (int j = 0; j < count; ++j) {
+        release(plan[j].root.child);
+        free(plan[j].root.backup);
+    }
     free(plan);
     return error ? 1 : 0;
 usage:
-    fprintf(stderr, "usage: %s [-Rrp] [-i|-f|-n] [--] source ... destination\n", opt.name);
+    fprintf(stderr, "usage: %s [-Rrp] [-i|-f|-n] [-b|--backup=numbered] [--] source ... destination\n"
+                    "  -b saves replaced files as name~ or the first free name.~N~;\n"
+                    "  --backup=numbered always uses name.~N~. Skipped files have no backup.\n", opt.name);
     return 2;
 }
