@@ -71,10 +71,10 @@ inline int identify(int fd, file_version_t &id) {
     return 0;
 }
 
-inline bool inspect(const std::string &name, file_version_t &now, bool legacy = false) {
+inline bool inspect(const std::string &name, file_version_t &now, bool canonical_only = false) {
     const char *path = name.c_str();
     if (access(path, R_OK | X_OK)) return false;
-    if (legacy) {
+    if (canonical_only) {
         char *canonical = realpath(path, nullptr);
         if (!canonical) return false;
         bool exact = name == canonical;
@@ -87,9 +87,9 @@ inline bool inspect(const std::string &name, file_version_t &now, bool legacy = 
     return !close(fd) && !error && usable(now);
 }
 
-inline bool confirm(const Directory &entry) {
+inline bool confirm(const Directory &entry, bool canonical_only = false) {
     file_version_t now{};
-    return inspect(entry.path, now) && entry.matches(now);
+    return inspect(entry.path, now, canonical_only) && entry.matches(now);
 }
 
 inline void remember(Views &views, const Directory &key, View view) {

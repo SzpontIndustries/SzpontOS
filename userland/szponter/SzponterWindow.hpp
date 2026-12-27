@@ -79,6 +79,11 @@ public:
     void finish_close();
     std::function<void()> navigated, activated, toggle_restore, selection_changed;
     std::function<void(const Session::Directory &, Session::View)> view_changed;
+    std::function<bool(const Session::Publication &)> reserve_repair;
+    std::function<void(const Session::Publication *, const Session::Workspace *)> finish_repair;
+    void apply_repair(const Session::Location &before, const Session::Location &after);
+    bool repair_ready() const { return !request_ && !closing_ && !editing_name() && !executor_.active(); }
+    void reload_places() { refresh_bookmarks(); }
     ~SzponterWindow() override;
     std::function<int(const std::string &, const file_version_t *)> open_window;
     void navigate_to(const std::string &path);
@@ -106,6 +111,12 @@ private:
     std::vector<std::pair<std::string, std::string>> user_places_;
     enum class Route { Open, Bookmark, History, Refresh, Parent, Initial, Restore };
     struct BookmarkEdit;
+    struct Repair;
+    std::shared_ptr<Repair> repair_;
+    SzpontUI::Button repair_action_{"Repair places and session…"};
+    void review_places(const std::string &preferred = {});
+    void render_repair(size_t index);
+    void repair_action(int action);
     std::unique_ptr<BookmarkEdit> bookmark_edit_;
     SzpontUI::TimerId bookmark_timer_{};
     SzpontUI::DirectoryBookmarks::Bookmarks bookmarks_;

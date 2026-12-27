@@ -115,7 +115,11 @@ public:
         auto id = ++next_id_;
         active_ = id;
         windows_.emplace(id, window);
-        if (saved) locations_[id] = *saved;
+        if (saved) {
+            locations_[id] = *saved;
+            saved_ids_.resize(profile_.workspace.windows.size());
+            saved_ids_[saved - profile_.workspace.windows.data()] = id;
+        }
         else if (expected && Session::valid(path) && Session::usable(*expected))
             locations_[id].history.push_back({path, *expected});
         window->activated = [this, id] {
@@ -144,6 +148,31 @@ public:
             return open(target, identity);
         };
         window->session_close = [this, id](auto action) { handle_close(id, action); };
+        window->reserve_repair = [this](const Session::Publication &base) {
+            if (repairing_ || job_ || !closing_.empty() || !pending_.empty() ||
+                last_ != ProfileSave::Saved || publication_.active() ||
+                !Session::same(publication_.parent, base.parent) || !Session::same(publication_.seen, base.seen))
+                return false;
+            for (auto &[key, live] : windows_) if (!live->repair_ready()) return false;
+            return repairing_ = true;
+        };
+        window->finish_repair = [this](const Session::Publication *revision, const Session::Workspace *space) {
+            repairing_ = false;
+            if (revision && space) {
+                publication_ = *revision;
+                for (size_t i = 0; i < saved_ids_.size() && i < space->windows.size(); ++i) {
+                    auto key = saved_ids_[i];
+                    auto live = windows_.find(key);
+                    if (live != windows_.end())
+                        live->second->apply_repair(profile_.workspace.windows[i], space->windows[i]);
+                    else if (locations_.count(key)) locations_[key] = space->windows[i];
+                }
+                profile_.workspace = *space;
+                changed_ = true;
+                if (!closing_.empty() && closing_.size() == windows_.size()) capture(true);
+            }
+            for (auto &[key, live] : windows_) live->reload_places();
+        };
         window->start(path, expected, saved);
         window->show();
         window->focus_files();
@@ -198,7 +227,7 @@ private:
     }
 
     void advance_close() {
-        if (grace_ || deciding_) return;
+        if (grace_ || deciding_ || repairing_) return;
         for (auto id : closing_) if (!windows_.at(id)->drained()) return;
         if (closing_.size() == windows_.size() && !leave_) {
             flush(true);
@@ -243,6 +272,7 @@ private:
         changed_ = false;
         if (!owns_session_ || !profile_.restore) return;
         Session::Workspace space;
+        std::vector<unsigned long> ids;
         auto active = exiting ? before_close_ : active_;
         // Closed windows with unresolved history remain recoverable. Reserve
         // their slots before applying the ordinary active-window preference.
@@ -261,11 +291,16 @@ private:
             if (id == active && !location.pending() && reserved + space.windows.size() >= Session::max_windows) continue;
             if (id == active) space.active = space.windows.size();
             space.windows.push_back(location);
+            ids.push_back(id);
         }
-        if (!space.windows.empty()) pending_.workspace = std::move(space);
+        if (!space.windows.empty()) {
+            pending_.workspace = std::move(space);
+            pending_ids_ = std::move(ids);
+        }
     }
 
     void flush(bool exiting) {
+        if (repairing_) return;
         if (!exiting) capture(false);
         if (job_) {
             if (!job_->done) return;
@@ -273,8 +308,11 @@ private:
             last_ = job_->result;
             publication_ = std::move(job_->publication);
             if (last_ == ProfileSave::Saved) {
+                if (!saving_ids_.empty()) saved_ids_ = std::move(saving_ids_);
+                if (job_->loaded.workspace.windows.empty()) saved_ids_.clear();
                 committed(job_->loaded);
             } else {
+                if (pending_.workspace.windows.empty()) pending_ids_ = std::move(saving_ids_);
                 if (pending_.empty()) retry_ = 16;
                 job_->changes.merge(std::move(pending_));
                 pending_ = std::move(job_->changes);
@@ -295,6 +333,8 @@ private:
     }
 
     void start_save() {
+        saving_ids_.clear();
+        if (!pending_.workspace.windows.empty()) saving_ids_ = std::move(pending_ids_);
         job_ = std::make_unique<Session::Job>();
         job_->changes = std::move(pending_);
         job_->publication = std::move(publication_);
@@ -308,6 +348,8 @@ private:
     Session::Profile profile_;
     Session::Changes pending_;
     Session::Publication publication_;
+    bool repairing_{};
+    std::vector<unsigned long> saved_ids_, saving_ids_, pending_ids_;
     ProfileSave last_{ProfileSave::Saved};
     std::unique_ptr<Session::Job> job_;
     bool changed_{}, owns_session_{};

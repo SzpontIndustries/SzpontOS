@@ -1111,13 +1111,38 @@ struct SzponterWindow::OpenJob {
     }
 };
 
+struct SzponterWindow::Repair {
+    enum Stage { Survey, Map, Apply } stage{Survey};
+    struct Row {
+        Session::Directory old, target;
+        size_t window{}, index{};
+        bool bookmark{}, tree{}, enabled{}, checked{};
+        std::string label, status;
+    };
+    std::vector<Row> rows;
+    std::string preferred, root;
+    Session::Directory destination;
+    Session::Publication revision;
+    Session::Profile profile;
+    file_version_t marks_version{};
+    bool saved_session{};
+    void survey(const DirectoryBookmarks::Bookmarks &marks);
+    void map();
+    void execute(DirectoryBookmarks::Job &job);
+    void transfer(DirectoryBookmarks::Job &job);
+};
+
 struct SzponterWindow::BookmarkEdit : DirectoryBookmarks::Job {
+    std::shared_ptr<Repair> repair;
     pthread_t thread{};
     std::atomic<bool> done{};
 
     static void *run(void *arg) {
         auto &edit = *static_cast<BookmarkEdit *>(arg);
-        try { edit.execute(); }
+        try {
+            if (edit.repair) edit.repair->execute(edit);
+            else edit.execute();
+        }
         catch (const std::bad_alloc &) { edit.loaded = false; edit.error = "Out of memory"; }
         edit.done = true;
         return nullptr;
@@ -1151,10 +1176,11 @@ public:
         p.fill_rect({0, 0, width(), height()}, Color(0, 0, 0, 112));
         p.fill_rounded_rect(card, theme.corner_radius_card(), theme.surface());
         p.draw_text({card.x + ui_px(12), card.y + ui_px(8), card.width - ui_px(24), ui_px(32)},
-                    "Unavailable locations — saved history", theme.title_font(), theme.text_primary());
+                    title, theme.title_font(), theme.text_primary());
     }
 
     Rect card;
+    std::string title;
     std::vector<size_t> indices;
     std::shared_ptr<ListBox> rows{std::make_shared<ListBox>()};
     std::shared_ptr<Button> retry{std::make_shared<Button>("Retry")};
@@ -1257,11 +1283,14 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     session_panel_ = std::make_shared<SessionPanel>();
     locations_panel_ = std::make_shared<UnavailableLocations>();
     locations_action_.on_click.connect([this] { show_locations(); });
-    locations_panel_->retry->on_click.connect([this] { repair_location(false); });
-    locations_panel_->replace->on_click.connect([this] { repair_location(true); });
-    locations_panel_->forget->on_click.connect([this] { forget_location(); });
+    repair_action_.on_click.connect([this] { review_places(selected_bookmark()); });
+    locations_panel_->retry->on_click.connect([this] { if (repair_) repair_action(0); else repair_location(false); });
+    locations_panel_->replace->on_click.connect([this] { if (repair_) repair_action(1); else repair_location(true); });
+    locations_panel_->forget->on_click.connect([this] { if (repair_) repair_action(2); else forget_location(); });
+    locations_panel_->rows->on_activated.connect([this](int) { if (repair_) repair_action(repair_->stage == Repair::Map ? 0 : 1); });
     locations_panel_->done->on_click.connect([this] {
         locations_panel_->set_visible(false);
+        repair_.reset();
         set_focus_scope(nullptr);
         focus_files();
     });
@@ -1282,6 +1311,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         X11Backend::instance().cancel_pastes(this);
         if (menu_->is_visible()) menu_->dismiss();
         locations_panel_->set_visible(false);
+        repair_.reset();
         if (properties_->is_visible()) dismiss_properties();
         if (documents_->is_visible()) documents_->buttons[0]->on_click();
         dialog_->dismiss();
@@ -1693,10 +1723,16 @@ Session::Location SzponterWindow::location() const {
     return result;
 }
 
+#include "BookmarkRepair.inc"
+
 void SzponterWindow::show_locations() {
     if (closing_ || request_ || executor_.active() || waiting_ || editing_name()) return;
     auto saved = location();
     auto &panel = *locations_panel_;
+    panel.title = "Unavailable locations — saved history";
+    panel.retry->set_text("Retry");
+    panel.replace->set_text("Review repairs…");
+    panel.forget->set_text("Forget…");
     panel.indices.clear();
     std::vector<ListEntry> rows;
     for (size_t i = 0; i < saved.history.size(); ++i) {
@@ -1725,21 +1761,7 @@ void SzponterWindow::repair_location(bool replace) {
     if (saved.index >= saved.history.size() || !saved.history[saved.index].deferred) return;
     panel.done->on_click();
     if (!replace) return restore_window(std::move(saved));
-    manifest_picker_ = std::make_shared<FilePicker>("Restore location", false, current_path_, this);
-    manifest_picker_->choose_directory().connect([this, saved, serial = request_serial_]
-                                                (const std::string &path, file_version_t id) mutable {
-        if (closing_ || request_ || serial != request_serial_ || dialog_->is_visible()) return;
-        if (!Session::valid(path) || !Session::usable(id)) return paste_status("Cannot save this directory.");
-        auto &entry = saved.history[saved.index];
-        auto message = FileOperations::encode_path(entry.path) + " → " + FileOperations::encode_path(path);
-        if (!entry.matches(id)) entry.selection.clear();
-        entry.path = path;
-        entry.identity = id;
-        dialog_->present("Accept new directory identity?", message, "Replace location", [this, saved, serial] {
-            if (!closing_ && !request_ && serial == request_serial_) restore_window(saved);
-        });
-    });
-    manifest_picker_->show();
+    review_places(saved.history[saved.index].path);
 }
 
 void SzponterWindow::forget_location() {
@@ -1848,7 +1870,8 @@ std::string SzponterWindow::selected_bookmark() const {
 }
 
 void SzponterWindow::refresh_bookmarks() {
-    if (!closing_ && !bookmark_edit_) start_bookmarks(std::make_unique<BookmarkEdit>());
+    if (!closing_ && !bookmark_edit_ && !repair_ && !dialog_->is_visible() &&
+        !(manifest_picker_ && manifest_picker_->is_visible())) start_bookmarks(std::make_unique<BookmarkEdit>());
 }
 
 void SzponterWindow::rebuild_places(const std::string &selected) {
@@ -1898,8 +1921,7 @@ void SzponterWindow::open_place(int index) {
     size_t row = index - shortcuts_.size();
     if (row >= bookmarks_.size()) return;
     const auto &entry = bookmarks_[row];
-    if (!entry.identity.filesystem)
-        return paste_status("Unverified bookmark. Open the folder manually and use Rebind (Ctrl+Shift+B).");
+    if (entry.state != DirectoryBookmarks::State::Available) return review_places(entry.path);
     load_directory(entry.path, Route::Bookmark);
     request_->identity = entry.identity;
     request_->opened = true;
@@ -1922,8 +1944,9 @@ void SzponterWindow::edit_bookmark(bool remove) {
     auto mark = std::find(bookmarks_.begin(), bookmarks_.end(), path);
     if (mark != bookmarks_.end()) {
         if (!remove && same_object(mark->identity, directory_)) return;
+        if (!remove) return review_places(path);
         edit->previous = mark->identity;
-        edit->operation = remove ? BookmarkOperation::Remove : BookmarkOperation::Rebind;
+        edit->operation = BookmarkOperation::Remove;
     } else edit->operation = BookmarkOperation::Add;
     edit->path = std::move(path);
     edit->displayed = directory_;
@@ -1938,7 +1961,10 @@ void SzponterWindow::start_bookmarks(std::unique_ptr<BookmarkEdit> edit) {
         if (!rc) rc = pthread_create(&edit->thread, &attr, BookmarkEdit::run, edit.get());
         pthread_attr_destroy(&attr);
     }
-    if (rc) return paste_status("Cannot start bookmark update.");
+    if (rc) {
+        if (edit->repair && edit->repair->stage == Repair::Apply) finish_repair(nullptr, nullptr);
+        return paste_status("Cannot start bookmark update.");
+    }
     bookmark_edit_ = std::move(edit);
     bookmark_state();
     bookmark_timer_ = Application::instance()->set_interval(60, [this] {
@@ -1947,12 +1973,28 @@ void SzponterWindow::start_bookmarks(std::unique_ptr<BookmarkEdit> edit) {
         bookmark_timer_ = 0;
         auto completed = std::move(bookmark_edit_);
         pthread_join(completed->thread, nullptr);
+        auto plan = completed->repair;
         if (completed->loaded && completed->entries != bookmarks_) {
             auto selected = selected_bookmark();
+            if (plan && plan->stage == Repair::Apply)
+                for (auto &row : plan->rows) if (row.bookmark && row.checked && row.old.path == selected) {
+                    selected = row.target.path;
+                    break;
+                }
             bookmarks_ = std::move(completed->entries);
             rebuild_places(selected);
         }
         bookmark_state();
+        if (plan && plan->stage == Repair::Apply) {
+            finish_repair(plan->saved_session ? &plan->revision : nullptr,
+                          plan->saved_session ? &plan->profile.workspace : nullptr);
+            if (completed->error.empty()) paste_status("Selected locations repaired.");
+        } else if (plan && completed->error.empty() && !closing_ && !dialog_->is_visible()) {
+            repair_ = plan;
+            size_t index = 0;
+            while (index < plan->rows.size() && plan->rows[index].old.path != plan->preferred) ++index;
+            render_repair(index < plan->rows.size() ? index : 0);
+        }
         if (!completed->error.empty()) paste_status(completed->error);
     });
 }
@@ -3361,11 +3403,11 @@ void SzponterWindow::finish_navigation(Scan &scan) {
         if (path_->text() == next->input) path_->set_text(current_path_);
         if (next->route == Route::Restore || next->route == Route::History) {
             restore_location();
-            error_ = "Folder unavailable or changed. More → Unavailable locations → Choose folder…";
+            error_ = "Folder unavailable or changed. More → Repair places and session…";
         } else if (next->route == Route::Bookmark) {
             navigation_state(); // Keep the failed bookmark selected for retry or removal.
-            refresh_bookmarks();
-            error_ = "Bookmark unavailable or changed. Open manually to rebind (Ctrl+Shift+B) — " + target;
+            review_places(target);
+            error_ = "Bookmark unavailable or changed. More → Repair places and session — " + target;
         } else {
             restore_location();
             error_ = (same_dir ? "Could not refresh \"" : "Could not open \"") + target + "\": " + strerror(scan.error);
@@ -5168,6 +5210,7 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
         add(home_btn_.get());
         restore_windows_.set_text(profile_.restore ? "Restore windows: On" : "Restore windows: Off");
         add(&restore_windows_);
+        add(&repair_action_);
         if (location().pending()) add(&locations_action_);
     }
     menu_selection_ = selected_;
@@ -5493,8 +5536,7 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
         }
         if (key == XK_b || key == XK_B) {
             if (mods.shift && !mods.alt) {
-                if (std::find(bookmarks_.begin(), bookmarks_.end(), current_path_) != bookmarks_.end())
-                    edit_bookmark(false);
+                review_places(selected_bookmark().empty() ? current_path_ : selected_bookmark());
                 event.accept(); return;
             }
             places_->set_focus();
