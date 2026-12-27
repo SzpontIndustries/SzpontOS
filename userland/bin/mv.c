@@ -35,7 +35,8 @@ typedef struct Binding Binding;
 struct Binding {
     Version *version;
     const char *path;
-    const Entry *source_tree;
+    Entry *source_tree;
+    Entry *regular;
     Binding *next;
 };
 struct Entry {
@@ -53,6 +54,9 @@ struct Entry {
     Binding input, output;
     Entry *parent, *child, *next, *previous, *owner;
     Entry *space_next, *link_next, *stage_root;
+    Entry *batch, *batch_next, *anchor, *alias_next;
+    unsigned operand_index;
+    bool copy_links;
 };
 
 typedef struct {
@@ -64,7 +68,7 @@ typedef struct {
 static struct {
     const char *name;
     bool inspecting;
-    bool backup, numbered, dry_run, guarded;
+    bool backup, numbered, dry_run, guarded, index_renames;
     Path base_path;
     Version base;
 
@@ -476,7 +480,7 @@ static int copy_bytes(Entry *e) {
     return finish(out, error);
 }
 
-static int create(Entry *e, Entry *previous) {
+static int create(Entry *e) {
     if (S_ISDIR(e->st.st_mode)) {
         if (RETRY(szpont_stage(e->tmp, NULL, &e->copy))) return errno;
         return 0;
@@ -492,20 +496,6 @@ static int create(Entry *e, Entry *previous) {
         if (RETRY(szpont_stage(e->tmp, linktext, &e->copy))) return errno;
         return 0;
     }
-    if (e->st.st_nlink > 1) {
-        for (Entry *p = previous; p; p = p->previous) {
-            if (!identical(p->original, e->original)) continue;
-            int error = verify(p->tmp, -1, p->owner->copy);
-            if (error) return error;
-            if (!RETRY(link(p->tmp, e->tmp))) {
-                e->owner = p->owner;
-                ++e->owner->copy.changes;
-                return verify(e->tmp, -1, e->owner->copy);
-            }
-            if (errno != ENOTSUP && errno != EPERM && errno != ENOSYS && errno != EMLINK) return errno;
-            break;
-        }
-    }
     return copy_bytes(e);
 }
 
@@ -520,7 +510,7 @@ static int stage(Entry *e, Entry **last) {
             error = verify(p->tmp, -1, p->copy);
     }
     if (error) return error;
-    error = create(e, *last);
+    error = create(e);
     if (e->owner->copy.filesystem) {
         if (*last) ++e->parent->copy.changes;
         e->previous = *last;
@@ -574,8 +564,11 @@ static int check_names(Entry *root, Entry *last, bool published) {
     if (!error) error = bound_parent(root->dst, root->folder, &now);
     if (!error) error = bound_parent(root->src, root->source_folder, &now);
     if (opt.guarded) {
-        for (Entry *p = root->parent; !error && p; p = p->parent)
-            error = check_source(p);
+        for (Entry *p = root->parent; !error && p; p = p->parent) {
+            Version expected = p->original;
+            if (published && !last && p == root->parent) ++expected.changes;
+            error = verify(p->src, -1, expected);
+        }
     }
     if (!error && root->backup) error = verify(root->backup->dst, -1, root->backup->copy);
     if (!error && last) error = validate(last, published);
@@ -717,12 +710,14 @@ static int publish(Entry *root, Entry *last, int fd) {
         if (!identical(root->folder, now)) return EAGAIN;
         int error = check_names(root, last, false);
         if (!error && !last && S_ISDIR(root->st.st_mode)) error = check_ancestors(root);
-        if (!error && !last && opt.guarded) error = check_descendants(root, false);
+        if (!error && !last && root->child) error = check_descendants(root, false);
         if (error) return error;
         if (epoch != szpont_tree_epoch()) continue;
         int rc;
         if (!root->dest.filesystem)
             rc = szpont_publish_tree(from, root->dst, source, &now, epoch);
+        else if (sibling && root->st.st_nlink > 1)
+            rc = szpont_publish_link(from, root->dst, source, &root->dest, &now, epoch);
         else if (sibling)
             rc = szpont_publish_sibling(from, root->dst, source, &root->dest, &now, epoch);
         else
@@ -837,8 +832,42 @@ static int capacity(Operation *plan, int count, Entry *fallback);
 static int journal_move(Entry *root);
 
 static bool merging(const Entry *e) {
-    return e->dest.filesystem && S_ISDIR(e->st.st_mode) &&
-           (e->folder.filesystem != e->original.filesystem);
+    return e->dest.filesystem && S_ISDIR(e->st.st_mode);
+}
+
+/* The guarded cross-directory overwrite syscall accepts only single-link
+ * files. Stage a new reference beside the destination for this case. */
+static bool local_link(const Entry *e) {
+    return !e->is_backup && S_ISREG(e->st.st_mode) && e->st.st_nlink > 1 && e->dest.filesystem &&
+           e->folder.filesystem == e->original.filesystem && !identical(e->folder, e->source_folder);
+}
+
+static int transfer(Entry *e);
+
+static int rename_merge(Entry *e) {
+    bool retained = false;
+    for (Entry *c = e->child; c; c = c->next) {
+        int error = check_source(e);
+        if (!error) error = transfer(c);
+        if (error) return error;
+        if (c->removal == REMOVAL_SYNCED) {
+            ++e->original.changes;
+            e->removal = PARTIAL;
+        } else retained = true;
+    }
+    e->durability = DURABLE;
+    if (retained) return 0;
+    unsigned long epoch = szpont_tree_epoch();
+    Version parent, dest;
+    int error = bound_parent(e->src, e->source_folder, &parent);
+    if (!error) error = check_route(e);
+    if (!error && RETRY(szpont_lversion(e->dst, &dest))) error = errno;
+    if (error || !identical(dest, e->dest)) return error ? error : EAGAIN;
+    if (szpont_publish_tree(e->src, NULL, &e->original, &parent, epoch)) return errno;
+    e->removal = REMOVED;
+    error = sync_parent(e->src, parent);
+    if (!error) e->removal = REMOVAL_SYNCED;
+    return error;
 }
 
 static int close_publication(Entry *e, Entry *last, int fd, int error) {
@@ -851,6 +880,14 @@ static int close_publication(Entry *e, Entry *last, int fd, int error) {
 static int execute_entry(Entry *e) {
     int error = recheck(e);
     if (error) return error;
+    if (merging(e) && e->folder.filesystem == e->original.filesystem) return rename_merge(e);
+    if (local_link(e)) {
+        error = journal_move(e);
+        /* One link and one source unlink changed the surviving inode. */
+        if (!error) for (Entry *p = e->alias_next; p && p != e; p = p->alias_next)
+            p->original.changes += 2;
+        return error;
+    }
     Path folder;
     strcpy(folder, e->dst);
     parent_path(folder);
@@ -866,7 +903,7 @@ static int execute_entry(Entry *e) {
         /* A driver may still decline a same-volume rename. */
         e->copy = (Version){0};
         /* The fallback needs write access inside the tree, unlike rename. */
-        error = opt.guarded ? check_descendants(e, true) : snapshot(e, e->dest, parent, false);
+        error = opt.guarded || e->child ? check_descendants(e, true) : snapshot(e, e->dest, parent, false);
         if (!error) error = capacity(NULL, 0, e);
     }
     error = finish(fd, error);
@@ -961,7 +998,7 @@ static int check_paths(Operation *plan, int i) {
         if (i != j) {
             if (overlaps(a->target, b->target) || overlaps(a->root.dst, b->root.dst))
                 return conflict(a->root.dst, b->root.dst);
-            if (identical(a->root.original, b->root.original) || overlaps(a->source, b->source) ||
+            if (overlaps(a->source, b->source) ||
                 overlaps(a->root.src, b->root.src)) return conflict(a->root.src, b->root.src);
         }
         if (overlaps(a->source, b->target) || overlaps(a->root.src, b->root.dst))
@@ -972,17 +1009,38 @@ static int check_paths(Operation *plan, int i) {
     return 0;
 }
 
-/* Paths alone cannot detect a hard link in a directory being merged.
- * Multiple links within one input tree are intentional and staged together. */
+/* Connected cross-device operands need one removal barrier and journal,
+ * even when two groups are connected only through a third directory. */
+static Entry *batch_head(Entry *e) {
+    while (e->batch != e) {
+        e->batch = e->batch->batch;
+        e = e->batch;
+    }
+    return e;
+}
+
 enum { BUCKETS = 1024 };
-static int bind_name(Binding **index, Binding *item, Version *v, const char *path, const Entry *tree) {
+static int bind_name(Binding **index, Binding *item, Version *v, const char *path, Entry *tree, Entry *regular) {
     Binding **head = &index[(v->filesystem ^ v->inode) % BUCKETS];
     for (Binding *b = *head; b; b = b->next) {
         if (!identical(*b->version, *v)) continue;
-        if (tree && tree == b->source_tree) return 0;
+        if (tree && b->source_tree && regular && b->regular && strcmp(path, b->path)) {
+            if (v->changes != b->version->changes) return EAGAIN;
+            regular->alias_next = b->regular->alias_next;
+            b->regular->alias_next = regular;
+            if (tree->folder.filesystem != tree->original.filesystem) {
+                Entry *a = batch_head(tree), *other = batch_head(b->source_tree);
+                if (a != other) {
+                    if (a->operand_index < other->operand_index) other->batch = a;
+                    else a->batch = other;
+                }
+            }
+            return 0;
+        }
         return conflict(path, b->path);
     }
-    *item = (Binding){v, path, tree, *head};
+    if (regular) regular->alias_next = regular;
+    *item = (Binding){v, path, tree, regular, *head};
     *head = item;
     return 0;
 }
@@ -991,7 +1049,8 @@ static int bind_name(Binding **index, Binding *item, Version *v, const char *pat
  * points. A new subtree is covered by its root's no-replace guard. */
 static int prepare(Entry *e, Entry *tree, Binding **index) {
     int error = check_route(e);
-    if (!error) error = bind_name(index, &e->input, &e->original, e->src, tree);
+    if (!e->parent) e->batch = e;
+    if (!error) error = bind_name(index, &e->input, &e->original, e->src, tree, S_ISREG(e->st.st_mode) ? e : NULL);
     if (error) return error;
     bool directory = S_ISDIR(e->st.st_mode);
     if (e->folder.filesystem) {
@@ -1017,7 +1076,7 @@ static int prepare(Entry *e, Entry *tree, Binding **index) {
                 e->reclaim_blocks = st.st_blocks;
             }
             if (directory != S_ISDIR(st.st_mode)) return directory ? ENOTDIR : EISDIR;
-            error = bind_name(index, &e->output, &e->dest, e->dst, NULL);
+            error = bind_name(index, &e->output, &e->dest, e->dst, NULL, NULL);
             if (error) return error;
         }
         error = recheck(e);
@@ -1026,11 +1085,10 @@ static int prepare(Entry *e, Entry *tree, Binding **index) {
     if (!e->parent && directory) {
         bool rename = e->folder.filesystem == e->original.filesystem;
         if (rename) {
-            if (e->dest.filesystem) return 0;
             error = check_ancestors(e);
             /* A direct rename also moves every nested name, including a
              * redirected list or a hard link to another selected source. */
-            if (error || !opt.guarded) return error;
+            if (error || (!opt.guarded && !opt.index_renames && !merging(e))) return error;
         }
         error = snapshot(e, e->dest, e->folder, rename);
         if (error) return error;
@@ -1134,7 +1192,7 @@ static int validate_plan(Entry *e) {
         if (error) return error;
         opt.failed = e;
     }
-    if (!error && opt.guarded && e->folder.filesystem == e->original.filesystem)
+    if (!error && !merging(e) && e->folder.filesystem == e->original.filesystem)
         return check_descendants(e, false);
     if (!error && S_ISREG(e->st.st_mode) && (e->folder.filesystem != e->original.filesystem)
         && RETRY(access(e->src, R_OK))) return errno;
@@ -1197,23 +1255,29 @@ static int volume_for(Volume **list, Version folder, const char *path, Volume **
     return finish(fd, 0);
 }
 
+/* Rebuild the same first-name index from the manifest on every replay.
+ * The publication root selects the volume, not the identity of the group. */
+static Entry *index_link(Entry **links, Entry *e, Entry *root) {
+    e->stage_root = root;
+    if (e->skip || e->is_backup || e->copy_links || !S_ISREG(e->st.st_mode) || e->st.st_nlink < 2)
+        return NULL;
+    Entry **head = &links[e->original.inode % BUCKETS];
+    for (Entry *p = *head; p; p = p->link_next)
+        if (p->stage_root->folder.filesystem == root->folder.filesystem && identical(p->original, e->original))
+            return p;
+    e->link_next = *head;
+    *head = e;
+    return NULL;
+}
+
 static int queue_space(Volume *v, Entry *e, Entry *root, Entry **links) {
+    e->stage_root = root; /* NULL denotes a direct rename. */
     if (S_ISREG(e->st.st_mode) && root) {
         if (e->st.st_size < 0) { opt.failed = e; return EIO; }
-        if (e->st.st_nlink > 1) {
-            Entry **head = &links[e->original.inode % BUCKETS];
-            for (Entry *p = *head; p; p = p->link_next) {
-                if (!identical(p->original, e->original)) continue;
-                if (p->stage_root == root) {
-                    return 0;
-                }
-            }
-            e->link_next = *head;
-            *head = e;
-        }
-        v->logical = add_size(v->logical, rounded(e->st.st_size, v->unit));
+        e->copy_links = v->copy_links;
+        e->anchor = index_link(links, e, root);
+        if (!e->anchor) v->logical = add_size(v->logical, rounded(e->st.st_size, v->unit));
     }
-    e->stage_root = root; /* NULL denotes a direct rename. */
     e->space_next = NULL;
     if (v->last) v->last->space_next = e;
     else v->first = e;
@@ -1235,10 +1299,16 @@ static int plan_space(Volume **list, Entry *e, Entry **links, bool fallback) {
     Volume *v = NULL;
     int error = volume_for(list, merge_dir ? e->dest : e->folder, path, &v);
     if (error) return error;
+    if (!e->skip && !merge_dir) {
+        if (e->backup && e->backup->publication == UNPUBLISHED)
+            error = queue_space(v, e->backup, e->backup, links);
+        if (!error) error = queue_space(v, e, rename ? NULL : e, links);
+        if (error) return error;
+    }
     if (opt.dry_run) {
         DisplayPath src, dst, backup;
-        const char *action = e->skip ? "skip" : merge_dir ? "merge" : rename ? "rename" :
-                             "copy then remove";
+        const char *action = e->skip ? "skip" : merge_dir ? "merge" :
+                             local_link(e) || e->anchor ? "link then remove" : rename ? "rename" : "copy then remove";
         printf("%s: %s '%s' -> '%s' (volume %lu)%s\n", opt.name, action, display(src, e->src), display(dst, e->dst),
                (unsigned long)v->folder.filesystem, !e->dest.filesystem || merge_dir ? "" :
                e->skip ? " [exists]" :
@@ -1253,11 +1323,7 @@ static int plan_space(Volume **list, Entry *e, Entry **links, bool fallback) {
         }
         return 0;
     }
-    if (e->backup && e->backup->publication == UNPUBLISHED) {
-        error = queue_space(v, e->backup, e->backup, links);
-        if (error) return error;
-    }
-    return queue_space(v, e, rename ? NULL : e, links);
+    return 0;
 }
 
 static int measure_file(Volume *v, Entry *e, bool probe, uint64_t *minimum, uint64_t *estimate) {
@@ -1290,7 +1356,7 @@ static int check_volume(Volume *v) {
     TransferPeak total = {0}, peak = {0};
     uint64_t released = 0, removed = 0;
     for (Entry *e = v->first; e; e = e->space_next) {
-        if (e->stage_root) {
+        if (e->stage_root && !e->anchor) {
             uint64_t minimum = 0, estimate = v->dense && S_ISDIR(e->st.st_mode) ? 0 : v->unit;
             if (S_ISREG(e->st.st_mode)) {
                 int error = measure_file(v, e, probe, &minimum, &estimate);
@@ -1344,8 +1410,12 @@ static int capacity(Operation *plan, int count, Entry *fallback) {
     Entry *links[BUCKETS] = {0};
     int error = 0;
     if (fallback) error = plan_space(&list, fallback, links, true);
-    for (int i = 0; !error && i < count; ++i)
-        if (!plan[i].invalid) error = plan_space(&list, &plan[i].root, links, false);
+    for (int i = 0; !error && i < count; ++i) {
+        Entry *head = &plan[i].root;
+        if (plan[i].invalid || head->batch != head) continue;
+        for (Entry *p = head; p && !error; p = p->batch_next)
+            error = plan_space(&list, p, links, false);
+    }
     if (!error) {
         for (Volume *v = list; v; v = v->next) {
             int rc = check_volume(v);
@@ -1409,13 +1479,15 @@ typedef struct {
     Path src, dst, tmp;
     struct stat st;
     Version original, folder, source_folder, dest, saved_backup;
-    uint32_t parent, root, backup, skip;
+    uint32_t parent, root, backup, flags;
 } MoveRecord;
+
+enum { MOVE_SKIP = 1, MOVE_COPY_LINKS = 2 };
 
 enum MoveStep {
     CREATED, READY, PUBLISHING, COMMITTED, UNLINKING, UNLINKED,
     DISCARDING, DISCARDED, ABORTING, CANCELLED, CHECKED,
-    OWNER_INTENT, MODE_INTENT, TIMES_INTENT
+    OWNER_INTENT, MODE_INTENT, TIMES_INTENT, LINKING
 };
 typedef struct {
     Version version;
@@ -1529,11 +1601,11 @@ static int save_plan(Journal *j, Entry *e, unsigned parent, unsigned root, bool 
     if (root == UINT32_MAX) root = i;
     MoveRecord r = {.st = e->st, .original = e->original, .folder = e->folder,
                     .source_folder = e->source_folder, .dest = e->dest, .parent = parent,
-                    .root = root, .backup = e->is_backup, .skip = skip || e->skip};
+                    .root = root, .backup = e->is_backup, .flags = (skip || e->skip) ? MOVE_SKIP : 0};
     strcpy(r.src, e->src);
     strcpy(r.dst, e->dst);
     if (e->is_backup && e->publication == PUBLISHED) r.saved_backup = e->copy;
-    if (!r.skip && !merging(e) && !r.saved_backup.filesystem) {
+    if (!r.flags && !merging(e) && !r.saved_backup.filesystem) {
         if (root == i) {
             char name[48];
             snprintf(name, sizeof(name), ".szp-%s-%u", j->id, i);
@@ -1548,10 +1620,11 @@ static int save_plan(Journal *j, Entry *e, unsigned parent, unsigned root, bool 
         if (error) return error;
         strcpy(e->tmp, r.tmp);
     }
+    if (e->copy_links) r.flags |= MOVE_COPY_LINKS;
     j->checksum = digest(j->checksum, &r, sizeof(r));
     error = journal_io(j->fd, &r, sizeof(r), true);
     for (Entry *c = e->child; !error && c; c = c->next)
-        error = save_plan(j, c, i, merging(e) ? UINT32_MAX : root, r.skip);
+        error = save_plan(j, c, i, merging(e) ? UINT32_MAX : root, r.flags & MOVE_SKIP);
     return error;
 }
 
@@ -1586,15 +1659,17 @@ static int publish_draft(Journal *j, const char *draft, int error) {
 }
 
 static int start_plan(Journal *j, Entry *root) {
-    MoveHeader h = {.magic = MOVE_MAGIC, .format = opt.guarded ? 2 : 1, .record_size = sizeof(MoveRecord),
-                    .uid = geteuid(), .count = node_count(root), .mask = opt.mask};
+    MoveHeader h = {.magic = MOVE_MAGIC, .format = opt.guarded ? 4 : 3, .record_size = sizeof(MoveRecord),
+                    .uid = geteuid(), .mask = opt.mask};
+    for (Entry *p = root; p; p = p->batch_next) h.count += node_count(p);
     if (h.count > MOVE_LIMIT) return E2BIG;
     Path draft;
     int error = journal_draft(j, &h.id, draft);
     if (error) return error;
     j->checksum = digest(MOVE_MAGIC, &h, sizeof(h));
     error = journal_io(j->fd, &h, sizeof(h), true);
-    if (!error) error = save_plan(j, root, UINT32_MAX, UINT32_MAX, false);
+    for (Entry *p = root; !error && p; p = p->batch_next)
+        error = save_plan(j, p, UINT32_MAX, UINT32_MAX, false);
     if (!error) error = journal_io(j->fd, &j->checksum, sizeof(j->checksum), true);
     return publish_draft(j, draft, error);
 }
@@ -1608,7 +1683,7 @@ static bool safe_path(const char *p) {
 static int restore_node(Journal *j, unsigned i, MoveRecord *r) {
     if (!safe_path(r->src) || !safe_path(r->dst) || (r->tmp[0] && !safe_path(r->tmp)) ||
         r->root > i || (r->parent != UINT32_MAX && r->parent >= i) ||
-        !r->original.filesystem || r->backup > 1 || r->skip > 1 ||
+        !r->original.filesystem || r->backup > 1 || (r->flags & ~(MOVE_SKIP | MOVE_COPY_LINKS)) ||
         (r->backup && i + 1 == j->count)) return EINVAL;
     MoveNode *n = &j->nodes[i];
     Entry *e = &n->e;
@@ -1623,7 +1698,8 @@ static int restore_node(Journal *j, unsigned i, MoveRecord *r) {
     e->folder = r->folder;
     e->dest = r->dest;
     e->is_backup = r->backup;
-    e->skip = n->keep = r->skip;
+    e->skip = n->keep = r->flags & MOVE_SKIP;
+    e->copy_links = r->flags & MOVE_COPY_LINKS;
     strcpy(e->src, r->src);
     strcpy(e->dst, r->dst);
     strcpy(e->tmp, r->tmp);
@@ -1666,14 +1742,28 @@ static int apply_event(Journal *j, MoveEvent ev) {
         if (parent) ++parent->changes;
         break;
     case READY:
-        if (!e->copy.filesystem && parent) ++parent->changes;
-        if (S_ISREG(e->st.st_mode) && e->st.st_nlink > 1)
+        if (j->pending) {
+            if (j->intent.step != LINKING || j->intent.index != i) return EINVAL;
+            Version prior = local_link(e) ? e->original : e->anchor->copy;
+            if (!identical(prior, ev.version) || ev.version.changes != prior.changes + 1) return EINVAL;
+            if (local_link(e)) e->original = ev.version;
+            else e->owner = e->anchor;
+            j->pending = false;
+        } else if (S_ISREG(e->st.st_mode) && !e->copy.filesystem) {
+            /* Legacy journals recorded intra-tree links with READY alone. */
             for (Entry *p = e->previous; p; p = p->previous)
                 if (identical(p->owner->copy, ev.version)) { e->owner = p->owner; break; }
+            if (e->owner == e) return EINVAL;
+        }
+        if (!e->copy.filesystem && parent) ++parent->changes;
         e->owner->copy = ev.version;
         n->ready = true;
         n->metadata = 0;
         break;
+    case LINKING:
+        if ((!local_link(e) && (!e->anchor || !e->anchor->copy.filesystem)) || e->copy.filesystem || n->ready)
+            return EINVAL;
+        /* fall through */
     case PUBLISHING:
     case UNLINKING:
     case DISCARDING:
@@ -1692,10 +1782,14 @@ static int apply_event(Journal *j, MoveEvent ev) {
     case UNLINKED:
         if (!j->pending || j->intent.step != UNLINKING || j->intent.index != i) return EINVAL;
         e->removal = REMOVAL_SYNCED;
+        if (identical(e->copy, e->original)) ++e->copy.changes;
         if (e->parent) ++e->parent->original.changes;
         if (S_ISREG(e->st.st_mode) && e->st.st_nlink > 1)
-            for (unsigned k = 0; k < i; ++k)
-                if (identical(j->nodes[k].e.original, e->original)) ++j->nodes[k].e.original.changes;
+            for (unsigned k = 0; k < j->count; ++k) {
+                Entry *alias = &j->nodes[k].e;
+                if (alias->removal != REMOVAL_SYNCED && !alias->is_backup && identical(alias->original, e->original))
+                    ++alias->original.changes;
+            }
         j->irreversible = true;
         j->pending = false;
         break;
@@ -1703,6 +1797,7 @@ static int apply_event(Journal *j, MoveEvent ev) {
         if (!j->pending || j->intent.step != DISCARDING || j->intent.index != i) return EINVAL;
         if (parent) ++parent->changes;
         if (e->owner != e) ++e->owner->copy.changes;
+        if (identical(e->copy, e->original)) ++e->original.changes;
         e->owner = e;
         e->copy = (Version){0};
         e->publication = UNPUBLISHED;
@@ -1765,7 +1860,7 @@ static int load_plan(Journal *j) {
     int error = journal_io(j->fd, &h, sizeof(h), false);
     if (error) return error;
     snprintf(j->id, sizeof(j->id), "%016lx", (unsigned long)h.id);
-    if (h.magic != MOVE_MAGIC || (h.format != 1 && h.format != 2) || h.record_size != sizeof(MoveRecord) ||
+    if (h.magic != MOVE_MAGIC || !h.format || h.format > 4 || h.record_size != sizeof(MoveRecord) ||
         h.uid != geteuid() || !h.count || h.count > MOVE_LIMIT || strcmp(j->id, leaf(j->path)))
         return EINVAL;
     uint64_t size = sizeof(h) + h.count * sizeof(MoveRecord) + sizeof(uint64_t);
@@ -1775,13 +1870,16 @@ static int load_plan(Journal *j) {
     if (!j->nodes) return ENOMEM;
     j->checksum = digest(MOVE_MAGIC, &h, sizeof(h));
     opt.mask = h.mask;
+    Entry *links[BUCKETS] = {0};
     for (unsigned i = 0; i < j->count; ++i) {
         MoveRecord r;
         error = journal_io(j->fd, &r, sizeof(r), false);
         if (error) return error;
         j->checksum = digest(j->checksum, &r, sizeof(r));
         if ((error = restore_node(j, i, &r))) return error;
-        if (r.skip)
+        Entry *e = &j->nodes[i].e;
+        e->anchor = index_link(links, e, &j->nodes[r.root].e);
+        if (e->skip)
             for (unsigned k = r.parent; k != UINT32_MAX; k = j->nodes[k].parent) j->nodes[k].keep = true;
     }
     for (unsigned i = j->count; i-- > 0;) {
@@ -1791,9 +1889,9 @@ static int load_plan(Journal *j) {
     uint64_t checksum;
     error = journal_io(j->fd, &checksum, sizeof(checksum), false);
     if (error || checksum != j->checksum) return EIO;
-    /* Format 2 retains list-mode route checks on resume. The first record
+    /* Even formats retain list-mode route checks on resume. The first record
      * (possibly a backup) always lives directly under the selected base. */
-    if (h.format == 2) {
+    if (!(h.format & 1)) {
         Entry *first = &j->nodes[0].e;
         if (!first->folder.filesystem || first->parent) return EINVAL;
         if (opt.guarded && !identical(opt.base, first->folder)) return EAGAIN;
@@ -1801,7 +1899,7 @@ static int load_plan(Journal *j) {
         strcpy(opt.base_path, first->dst);
         parent_path(opt.base_path);
     }
-    opt.guarded = h.format == 2;
+    opt.guarded = !(h.format & 1);
     while (size < (uint64_t)st.st_size) {
         MoveEvent ev;
         error = journal_io(j->fd, &ev, sizeof(ev), false);
@@ -1820,6 +1918,12 @@ static const char *discard_path(Entry *e) {
     return e->is_backup && e->publication == PUBLISHED ? e->dst : e->tmp;
 }
 
+static const char *anchor_path(const Entry *e) {
+    if (local_link(e)) return e->src;
+    Entry *a = e->anchor;
+    return a->stage_root->publication == PUBLISHED ? a->dst : a->tmp;
+}
+
 /* A durable intent spans exactly one namespace operation. Resolve its two
  * possible outcomes before making any new change. A missing name alone is
  * never evidence that this process removed or published it. */
@@ -1836,6 +1940,18 @@ static int settle(Journal *j) {
     int error = bound_parent(path, parent, &now);
     if (error) return error;
     bool unchanged = now.changes == parent.changes;
+    if (j->intent.step == LINKING) {
+        Version linked = local_link(e) ? e->original : e->anchor->copy;
+        if (!unchanged) {
+            if (now.changes != parent.changes + 1) return EAGAIN;
+            ++linked.changes;
+        }
+        error = verify(anchor_path(e), -1, linked);
+        if (!error) error = unchanged ? absent(path) : verify(path, -1, linked);
+        if (error || epoch != szpont_tree_epoch()) return error ? error : EAGAIN;
+        if (!unchanged && !opt.inspecting && (error = sync_parent(path, parent))) return error;
+        return log_step(j, i, unchanged ? CANCELLED : READY, linked);
+    }
     Entry *last = &j->nodes[n->end-1].e;
     if (rename) {
         error = check_names(e, last, true);
@@ -1963,6 +2079,21 @@ static int remove_node(Journal *j, unsigned i, bool source) {
     return settle(j);
 }
 
+static int stage_link(Journal *j, unsigned i) {
+    MoveNode *n = &j->nodes[i];
+    Entry *e = &n->e;
+    Version parent, expected = e->parent ? *output_parent(n, i) : e->folder;
+    int error = bound_parent(e->tmp, expected, &parent);
+    if (error || (e->parent && parent.changes != expected.changes)) return error ? error : EAGAIN;
+    if ((error = log_step(j, i, LINKING, parent))) return error;
+    if ((error = check_move(j))) return error;
+    /* Never retry an ambiguous link: the parent and both names must agree
+     * on exactly one new reference, including after a crash before READY. */
+    int failure = link(anchor_path(e), e->tmp) ? errno : 0;
+    if ((error = settle(j))) return error;
+    return n->ready ? 0 : failure ? failure : EIO;
+}
+
 static int stage_node(Journal *j, unsigned i) {
     MoveNode *n = &j->nodes[i];
     Entry *e = &n->e;
@@ -1974,6 +2105,7 @@ static int stage_node(Journal *j, unsigned i) {
         if (error) return error;
     }
     if (!e->copy.filesystem) {
+        if (e->anchor || local_link(e)) return stage_link(j, i);
         if (e->parent) {
             Version now, expected = *output_parent(n, i);
             error = bound_parent(e->tmp, expected, &now);
@@ -1981,7 +2113,7 @@ static int stage_node(Journal *j, unsigned i) {
         }
         writing = j;
         j->current = i;
-        error = create(e, e->previous);
+        error = create(e);
         writing = NULL;
         if (error) return error;
         /* Regular files are registered by copy_bytes before the first write. */
@@ -2021,8 +2153,11 @@ static int publish_node(Journal *j, unsigned i) {
     unsigned long epoch = szpont_tree_epoch();
     error = check_move(j);
     if (error) return error;
-    int rc = e->dest.filesystem ? szpont_publish_sibling(e->tmp, e->dst, &e->copy, &e->dest, &parent, epoch)
-                                : szpont_publish_tree(e->tmp, e->dst, &e->copy, &parent, epoch);
+    Version *copy = &e->owner->copy;
+    int rc;
+    if (!e->dest.filesystem) rc = szpont_publish_tree(e->tmp, e->dst, copy, &parent, epoch);
+    else if (e->owner != e || local_link(e)) rc = szpont_publish_link(e->tmp, e->dst, copy, &e->dest, &parent, epoch);
+    else rc = szpont_publish_sibling(e->tmp, e->dst, copy, &e->dest, &parent, epoch);
     if (rc) return errno;
     error = settle(j);
     return error ? error : e->publication == PUBLISHED ? 0 : EIO;
@@ -2117,20 +2252,28 @@ static unsigned move_status(Journal *j, Entry *e, unsigned i, bool complete) {
 
 static int journal_move(Entry *root) {
     Journal j;
+    Version base = opt.base;
+    Path base_path;
+    strcpy(base_path, opt.base_path);
     int error = journal_directory(&j, true);
-    if (!error && (overlaps(root->src, j.dir) || overlaps(root->dst, j.dir))) error = EINVAL;
+    for (Entry *p = root; !error && p; p = p->batch_next)
+        if (overlaps(p->src, j.dir) || overlaps(p->dst, j.dir)) error = EINVAL;
     if (!error) error = start_plan(&j, root);
+    if (!error && opt.guarded && root->parent) opt.base = root->folder;
     if (!error) error = load_plan(&j);
-    if (!error && j.count != node_count(root)) error = EINVAL;
+    if (!error && j.count != j.current) error = EINVAL;
     if (!error) {
         error = run_plan(&j, false);
-        move_status(&j, root, 0, !error);
+        unsigned i = 0;
+        for (Entry *p = root; p; p = p->batch_next) i = move_status(&j, p, i, !error);
     }
     if (error && j.fd >= 0 && absent(j.path) == EAGAIN) {
         DisplayPath src, dst;
         fprintf(stderr, "mv: pending %s: '%s' -> '%s'; use mv --resume %s\n", j.id,
                 display(src, root->src), display(dst, root->dst), j.id);
     }
+    opt.base = base;
+    strcpy(opt.base_path, base_path);
     return journal_close(&j, error);
 }
 
@@ -2195,7 +2338,6 @@ static int inspect_move(Journal *j) {
     int conflict = settle(j);
     if (conflict) printf("namespace conflict: %s\n", reason(conflict));
     Volume *list = NULL;
-    Entry *links[BUCKETS] = {0};
     int space = 0;
     for (unsigned i = 0; i < j->count; ++i) {
         MoveNode *n = &j->nodes[i];
@@ -2221,17 +2363,7 @@ static int inspect_move(Journal *j) {
             conflict = error;
         }
         if (j->aborting || published || !e->tmp[0] || e->skip) continue;
-        /* create() reuses earlier regular files within one staged tree,
-         * including links which were already prepared before interruption. */
-        if (S_ISREG(e->st.st_mode) && e->st.st_nlink > 1) {
-            Entry **bucket = &links[e->original.inode % BUCKETS];
-            Entry *p = *bucket;
-            while (p && (p->stage_root != root || !identical(p->original, e->original))) p = p->link_next;
-            if (p) continue;
-            e->stage_root = root;
-            e->link_next = *bucket;
-            *bucket = e;
-        }
+        if (e->anchor || local_link(e)) continue;
         if (n->ready || (e->copy.filesystem && S_ISDIR(e->st.st_mode))) continue;
         int rc = remaining_entry(&list, e, root);
         if (rc) space = rc;
@@ -2450,7 +2582,7 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
     Binding *index[BUCKETS] = {0};
     Binding input_list;
     if (manifest.filesystem)
-        bind_name(index, &input_list, &manifest, list_file, NULL);
+        bind_name(index, &input_list, &manifest, list_file, NULL, NULL);
     bool conflicts = false;
     /* Keep phase barriers across operands, including a full recheck after
      * interactive prompts. Previews can continue with independent operands. */
@@ -2461,10 +2593,18 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
             opt.failed = NULL;
             switch (phase) {
             case PATHS:
+                e->operand_index = i;
                 error = operand(&plan[i], sources[i], dst, into, base);
                 if (!error) error = check_paths(plan, i);
                 if (!error) error = protect_path(e, journal);
                 if (!error) error = protect_path(e, list_pathname);
+                /* An overwrite in another operand can target an alias inside
+                 * an otherwise opaque same-volume directory rename. */
+                if (!error && count > 1 && !opt.index_renames && e->original.filesystem == base.filesystem) {
+                    Version existing;
+                    if (!RETRY(szpont_lversion(e->dst, &existing))) opt.index_renames = true;
+                    else if (errno != ENOENT) error = errno;
+                }
                 break;
             case PREPARE: error = prepare(e, e, index); break;
             case APPROVE: error = approve(e, plan, count); break;
@@ -2479,6 +2619,17 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
             if (!opt.dry_run) goto done;
             conflicts = plan[i].invalid = true;
         }
+    }
+    for (int i = count; i-- > 0;) {
+        /* A failed preview may have indexed only part of an operand. */
+        if (conflicts) {
+            plan[i].root.batch = &plan[i].root;
+            continue;
+        }
+        Entry *e = &plan[i].root, *head = batch_head(e);
+        if (head == e) continue;
+        e->batch_next = head->batch_next;
+        head->batch_next = e;
     }
     error = capacity(plan, count, NULL);
     if (error) {
@@ -2497,7 +2648,12 @@ static int run_transfer(int argc, char **argv, TransferList *list) {
     if (opt.dry_run) { error = conflicts ? EINVAL : 0; goto done; }
     opt.failed = NULL;
     for (int i = 0; i < count; ++i) {
-        error = transfer(&plan[i].root);
+        Entry *head = &plan[i].root;
+        if (head->batch != head) continue;
+        if (head->batch_next) {
+            error = journal_move(head);
+            if (error) opt.failed = head;
+        } else error = transfer(head);
         if (!error) continue;
         const Entry *e = opt.failed;
         DisplayPath src, dest;
