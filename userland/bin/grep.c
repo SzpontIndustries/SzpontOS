@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <limits.h>
 #include <locale.h>
 #include <regex.h>
@@ -48,6 +49,13 @@ static void usage(void) {
                     "            [pattern] [file ...]\n"
                     "  --files0-from=FILE  Read literal NUL-terminated paths instead of file operands\n"
                     "                      (- for stdin; cannot share stdin with -f -)\n"
+                    "  --include=GLOB      Search matching files\n"
+                    "  --exclude=GLOB      Skip matching files\n"
+                    "  --exclude-dir=GLOB  Skip matching directories and their contents\n"
+                    "  --exclude-from=FILE Add exclusions from nonempty UTF-8 lines (- for stdin)\n"
+                    "  Repeatable, case-sensitive globs match names (with /: supplied path).\n"
+                    "  Last matching file rule wins; unmatched files are searched unless the\n"
+                    "  first file rule is --include. Max 4096 rules, 4096 bytes each, 1 MiB total.\n"
                     "  --encoding=NAME  Input: auto (default; detect UTF BOM), UTF-8, UTF-16LE,\n"
                     "                   UTF-16BE, Windows-1250 (cp1250), ISO-8859-2 (latin2)\n"
                     "                   Patterns and decoded output use UTF-8\n"
@@ -638,7 +646,10 @@ enum { MAX_DEPTH = 64 };
 static struct { dev_t dev; ino_t ino; } ancestors[MAX_DEPTH];
 static char path[PATH_MAX];
 
+#include "grep_filters.h"
+
 static void search(int parent, const char *name, size_t depth) {
+    if (!depth && excluded_parent(path)) return;
     bool follow = !depth || opt.follow;
     struct stat st;
     int rc;
@@ -650,6 +661,7 @@ static void search(int parent, const char *name, size_t depth) {
         return;
     }
     bool directory = S_ISDIR(st.st_mode);
+    if (filtered(path, directory)) return;
     if (directory && (!opt.recursive || depth == MAX_DEPTH)) {
         fprintf(stderr, "grep: %s: %s\n", path, opt.recursive ? "directory depth limit exceeded" : "is a directory");
         failed = true;
@@ -801,6 +813,11 @@ int main(int argc, char **argv) {
             usage();
             return 0;
         }
+        if (arg[1] == '-') {
+            int parsed = queue_filter(arg, argc, argv, &i);
+            if (parsed < 0) return 2;
+            if (parsed) continue;
+        }
         if (!strcmp(arg, "--column")) {
             opt.column = true;
             continue;
@@ -921,6 +938,16 @@ int main(int argc, char **argv) {
         fprintf(stderr, "grep: -f - and --files0-from=- cannot share standard input\n");
         return 2;
     }
+    if (stdin_filters) {
+        bool stdin_data = !files_from && !opt.recursive && i == argc;
+        for (int j = i; j < argc; ++j)
+            if (!strcmp(argv[j], "-")) stdin_data = true;
+        if (stdin_patterns || stdin_data || (files_from && !strcmp(files_from, "-"))) {
+            fprintf(stderr, "grep: --exclude-from=- cannot share standard input\n");
+            return 2;
+        }
+    }
+    if (!load_filters()) return 2;
     if (stdin_patterns && !load_patterns("-")) return 2;
     if (opt.quiet) opt.list = LIST_NONE;
     if (opt.count || opt.list || opt.quiet) opt.only = opt.column = false;
@@ -953,6 +980,7 @@ int main(int argc, char **argv) {
         free(patterns[j].text);
     }
     free(patterns);
+    for (size_t j = 0; j < rule_count; ++j) free(rules[j].glob);
     if (!output_failed && (fflush(stdout) == EOF || ferror(stdout))) report("stdout");
     if (opt.quiet && found) return 0;
     return failed ? 2 : !found;
