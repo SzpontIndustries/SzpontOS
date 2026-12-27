@@ -37,7 +37,12 @@ public:
     void redo();
     // Alt+Up/Down moves logical lines; add Shift to duplicate in that direction.
     // Ctrl+D duplicates below, Ctrl+Shift+K deletes.
-    enum class LineAction { MoveUp, MoveDown, Duplicate, Delete, DuplicateUp };
+    // Ctrl+Alt+Up/Down sorts selected logical lines ascending/descending.
+    // Ctrl+Shift+D keeps the first occurrence of each byte-identical line.
+    enum class LineAction {
+        MoveUp, MoveDown, Duplicate, Delete, DuplicateUp,
+        SortAscending, SortDescending, RemoveDuplicates
+    };
     void edit_lines(LineAction action);
     bool copy();
     void cut();
@@ -117,6 +122,7 @@ private:
                const Match *matches = nullptr, size_t count = 0);
     void commit_edit(size_t from, size_t to, std::string contents, bool line_indent = false,
                      std::string_view input = {}, const Match *matches = nullptr, size_t count = 0);
+    void order_lines(LineAction action, size_t first, size_t last);
     void indent(bool remove);
     void insert_newline();
     void replace_selection(std::string_view contents);

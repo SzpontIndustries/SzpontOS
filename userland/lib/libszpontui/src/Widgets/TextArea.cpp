@@ -6,6 +6,8 @@
 #include <SzpontUI/Core/Utf8.hpp>
 #include <X11/keysym.h>
 #include <algorithm>
+#include <cstdlib>
+#include <unordered_set>
 
 namespace SzpontUI {
 
@@ -921,10 +923,116 @@ void TextArea::on_mouse_wheel(MouseEvent &event) {
     else update();
 }
 
+// X11 initializes LC_CTYPE only. Read the account's collation category once
+// per command without changing the process-wide locale of other UI clients.
+static bool polish_collation() {
+    for (auto name : {"LC_ALL", "LC_COLLATE", "LANG"}) {
+        const char *value = std::getenv(name);
+        if (value && *value) return std::string_view(value) == "pl_PL.UTF-8";
+    }
+    return false;
+}
+
+static int compare_polish_lines(std::string_view a, std::string_view b) {
+    // Match libc's Polish primary weights and lower-before-upper tie break.
+    // search_unit composes decomposed accents without rewriting the document.
+    auto weight = [](std::string_view text, size_t &pos, bool &upper) {
+        auto cp = search_unit(text, pos, true);
+        upper = cp >= 'A' && cp <= 'Z';
+        if (upper) cp += 'a' - 'A';
+        if (cp == 'l' && pos < text.size()) {
+            size_t next = pos;
+            auto mark = StringUtils::decode_utf8(text, next);
+            if (mark == 0x0335 || mark == 0x0337 || mark == 0x0338) {
+                pos = next;
+                return 4u * 'l' + 1;
+            }
+        }
+        if (cp >= 128 && cp <= 0x17f) {
+            constexpr std::u32string_view letters = U"ąĄćĆęĘłŁńŃóÓśŚźŹżŻ";
+            const auto index = letters.find(cp);
+            if (index != letters.npos) {
+                upper = index % 2;
+                return 4u * "acelnoszz"[index / 2] + (index / 2 == 8 ? 2 : 1);
+            }
+        }
+        return 4u * cp;
+    };
+    size_t i = 0, j = 0;
+    int secondary = 0;
+    while (i < a.size() && j < b.size()) {
+        bool upper_a, upper_b;
+        auto x = weight(a, i, upper_a), y = weight(b, j, upper_b);
+        if (x != y) return x < y ? -1 : 1;
+        if (!secondary) secondary = upper_a - upper_b;
+    }
+    if (i < a.size()) return 1;
+    if (j < b.size()) return -1;
+    return secondary;
+}
+
+void TextArea::order_lines(LineAction action, size_t first, size_t last) {
+    if (first == last) return;
+    const size_t start = lines_[first], end = line_end(last);
+    const bool terminated = last + 1 < lines_.size();
+    auto body = [&](size_t row) {
+        return std::string_view(text_).substr(lines_[row], line_end(row) - lines_[row]);
+    };
+    std::vector<uint32_t> order;
+    order.reserve(last - first + 1);
+    const bool unique = action == LineAction::RemoveDuplicates;
+    if (unique) {
+        std::unordered_set<std::string_view> seen;
+        for (size_t row = first; row <= last; ++row)
+            if (seen.insert(body(row)).second) order.push_back(row);
+        if (order.size() == last - first + 1) return;
+    } else {
+        for (size_t row = first; row <= last; ++row) order.push_back(row);
+        const bool polish = polish_collation();
+        std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            const int cmp = polish ? compare_polish_lines(body(a), body(b)) : body(a).compare(body(b));
+            if (!cmp) return a < b;
+            return action == LineAction::SortAscending ? cmp < 0 : cmp > 0;
+        });
+    }
+
+    // As for MoveUp/Down, gaps between replacement ranges carry the original
+    // separator tags. Skip a duplicate together with its own break. At EOF
+    // an unterminated duplicate consumes the preceding break instead.
+    const size_t to = end + (unique && terminated && order.back() != last);
+    std::vector<Match> bodies;
+    bodies.reserve(order.size() + 1);
+    std::string result;
+    result.reserve(to - start);
+    size_t from = start;
+    for (size_t i = 0; i < order.size(); ++i) {
+        size_t stop = line_end(unique ? order[i] : first + i);
+        if (!terminated && i + 1 == order.size()) stop = end;
+        bodies.push_back({static_cast<uint32_t>(from), static_cast<uint32_t>(stop)});
+        result += body(order[i]);
+        if (stop < to) result += '\n';
+        from = stop + 1;
+    }
+    if (from < to) bodies.push_back({static_cast<uint32_t>(from), static_cast<uint32_t>(to)});
+    if (text_.compare(start, to - start, result) == 0) return;
+
+    // Keep the transformed block selected in the original direction. Include
+    // a selected trailing LF even when it lies just beyond the splice.
+    size_t finish = start + result.size() + (std::max(anchor_, cursor_) > to);
+    if (to == end && terminated && body(order.back()).empty()) finish = start + result.size() + 1;
+    Selection after{start, finish, false};
+    if (anchor_ > cursor_) std::swap(after.anchor, after.cursor);
+    record({start, text_.substr(start, to - start), std::move(result),
+            {anchor_, cursor_, upstream_}, after, false}, {}, bodies.data(), bodies.size());
+}
+
 void TextArea::edit_lines(LineAction action) {
+    if (!is_enabled()) return;
     const size_t low = std::min(anchor_, cursor_), high = std::max(anchor_, cursor_);
     const size_t first = row_at(lines_, low);
     const size_t last = row_at(lines_, low == high ? high : high - 1);
+    if (action == LineAction::SortAscending || action == LineAction::SortDescending ||
+        action == LineAction::RemoveDuplicates) return order_lines(action, first, last);
     const size_t start = lines_[first], end = line_end(last);
     const bool terminated = last + 1 < lines_.size();
     const Selection original{anchor_, cursor_, upstream_};
@@ -1048,11 +1156,13 @@ void TextArea::on_key_down(KeyEvent &event) {
     const auto key = event.keysym();
     const bool ctrl = event.modifiers().ctrl, shift = event.modifiers().shift;
     const bool alt = event.modifiers().alt, meta = event.modifiers().meta;
-    if (alt && !meta && !ctrl && (key == XK_Up || key == XK_Down)) {
+    if (ctrl && alt && !meta && !shift && (key == XK_Up || key == XK_Down)) {
+        edit_lines(key == XK_Up ? LineAction::SortAscending : LineAction::SortDescending);
+    } else if (alt && !meta && !ctrl && (key == XK_Up || key == XK_Down)) {
         if (shift) edit_lines(key == XK_Up ? LineAction::DuplicateUp : LineAction::Duplicate);
         else edit_lines(key == XK_Up ? LineAction::MoveUp : LineAction::MoveDown);
-    } else if (ctrl && !alt && !meta && !shift && (key == XK_d || key == XK_D)) {
-        edit_lines(LineAction::Duplicate);
+    } else if (ctrl && !alt && !meta && (key == XK_d || key == XK_D)) {
+        edit_lines(shift ? LineAction::RemoveDuplicates : LineAction::Duplicate);
     } else if (ctrl && !alt && !meta && shift && (key == XK_k || key == XK_K)) {
         edit_lines(LineAction::Delete);
     } else if (key == XK_Tab || key == XK_ISO_Left_Tab || key == XK_KP_Tab) {
