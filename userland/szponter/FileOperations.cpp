@@ -659,6 +659,7 @@ Result publish_copy(Progress &progress, const std::string &src, const std::strin
         r.source_retained = !r.ok && !r.partial && !r.published;
     }
     r.published = true;
+    r.created = tree.front().staged;
     if (expected.replace.filesystem) {
         progress.irreversible = true;
         auto &journal = progress.journal;
@@ -1490,6 +1491,8 @@ Result validate_group(Progress &progress, Request &request, std::set<std::string
         if (!v.filesystem || !identities.emplace(v.filesystem, v.inode, v.generation).second)
             return fail(EINVAL, "invalid or repeated source");
         auto parent = parent_of(path);
+        if (request.operation == Operation::Duplicate && (parent != request.destination || reserved_trash_path(path)))
+            return fail(EINVAL, "invalid duplicate source");
         if (parents.insert(parent).second) {
             result = directories(parent, guard);
             if (!result.ok) return result;
@@ -1502,12 +1505,34 @@ Result validate_group(Progress &progress, Request &request, std::set<std::string
     return ok();
 }
 
+// Derive every candidate from the original component, even after a publication race.
+std::string duplicate_name(const std::string &name, bool folder, unsigned number, size_t limit) {
+    auto dot = name.find_last_of('.');
+    if (folder || !dot || dot == name.size() - 1) dot = std::string::npos;
+    auto stem = name.substr(0, dot);
+    auto extension = dot == std::string::npos ? std::string{} : name.substr(dot);
+    // Ctrl+D selects the copy, so another Ctrl+D should continue the same series.
+    auto marker = stem.rfind(" (kopia");
+    if (marker != std::string::npos && marker && stem.back() == ')') {
+        auto tail = stem.substr(marker + 7, stem.size() - marker - 8);
+        if (tail.empty() || (tail.size() > 1 && tail.front() == ' ' && tail.find_first_not_of("0123456789", 1) == std::string::npos))
+            stem.resize(marker);
+    }
+    auto suffix = (number == 1 ? " (kopia)" : " (kopia " + std::to_string(number) + ")") + extension;
+    if (suffix.size() >= limit) return {};
+    auto end = std::min(stem.size(), limit - suffix.size());
+    while (end && end < stem.size() && (stem[end] & 0xc0) == 0x80) --end;
+    return end ? stem.substr(0, end) + suffix : std::string{};
+}
+
 Result transfer_one(Progress &p, const Request &request, const Source &source, const std::string &target,
                     bool protect_target, file_version_t &merge_folder, const MergeCursor *merge = nullptr) {
     const auto folder = parent_of(target);
     const auto prefix = target.substr(0, target.find_last_of('/') + 1);
     const auto name = target.substr(prefix.size());
     auto destination = target;
+    const bool duplicate = request.operation == Operation::Duplicate;
+    bool folder_copy = false;
     unsigned suffix = 0;
     bool changed = false;
     while (!p.stop) {
@@ -1527,7 +1552,11 @@ Result transfer_one(Progress &p, const Request &request, const Source &source, c
         struct stat existing{}, incoming{};
         bool exists = !retry([&] { return lstat(destination.c_str(), &existing); });
         if (!exists && errno != ENOENT) return fail(errno, "inspect destination");
-        if (exists && !suffix) {
+        if (duplicate && !suffix) {
+            // The initial target is the source itself. Only KeepBoth is valid.
+            if (!exists) return fail(EAGAIN, "source disappeared");
+            folder_copy = S_ISDIR(existing.st_mode);
+        } else if (exists && !suffix) {
             Conflict conflict{};
             if (retry([&] { return lstat(source.path.c_str(), &incoming); })) return fail(errno, "inspect source");
             const bool folders = request.operation == Operation::Copy && S_ISDIR(existing.st_mode) &&
@@ -1585,7 +1614,9 @@ Result transfer_one(Progress &p, const Request &request, const Source &source, c
             }
         }
         if (exists && !accepted.filesystem) {
-            destination = prefix + "(" + std::to_string(++suffix) + ") " + name;
+            if (++suffix > 9999) return fail(EEXIST, "no free copy name");
+            destination = prefix + (duplicate ? duplicate_name(name, folder_copy, suffix,
+                std::min<size_t>(127, 255 - prefix.size())) : "(" + std::to_string(suffix) + ") " + name);
             if (!fits(destination)) return fail(ENAMETOOLONG, "alternate name");
             changed = false;
             continue;
@@ -1770,6 +1801,7 @@ Result transfer_group(Progress &p, Request &request) {
     auto summary = validate_group(p, request, paths, unavailable);
     if (!summary.ok) return summary;
     const bool moving = request.operation == Operation::Move;
+    const bool duplicating = request.operation == Operation::Duplicate;
     const auto prefix = request.destination == "/" ? "/" : request.destination + "/";
     size_t done = 0, skipped = 0, failed = 0;
     for (const auto &source : request.sources) {
@@ -1792,6 +1824,7 @@ Result transfer_group(Progress &p, Request &request) {
             continue;
         }
         summary.published |= r.published;
+        if (duplicating && r.published) summary.duplicates.push_back({prefix + r.published_name, r.created});
         if (r.published && summary.published_name.empty()) summary.published_name = r.published_name;
         if (r.published && !r.source_retained) summary.published_paths.push_back(source.path);
         if (r.merged && !r.ok) {
@@ -1811,7 +1844,8 @@ Result transfer_group(Progress &p, Request &request) {
         }
         if (p.stop && !r.published && !r.cleanup_failed) break;
         ++failed;
-        summary.report.push_back(source.path + ": " + (r.partial ? "published, source partly removed; " :
+        summary.report.push_back(source.path + (duplicating && r.published ? " → " + prefix + r.published_name : "") +
+            ": " + (r.partial ? "published, source partly removed; " :
             r.sync_failed && r.source_retained ? "published, sync failed, source retained; " :
             r.source_retained ? "published, source retained; " : r.published ? "published, durability uncertain; " : "") + r.detail);
         if (!summary.error || r.published || r.cleanup_failed) summary.error = r.error;
@@ -1824,7 +1858,8 @@ Result transfer_group(Progress &p, Request &request) {
         summary.report.push_back("Not processed: " + std::to_string(remaining));
     summary.partial = summary.published && !summary.ok;
     if (!summary.ok && p.stop && !summary.error) summary.error = ECANCELED;
-    summary.detail = std::string(p.stop && !summary.ok ? "Cancelled. " : "") + (moving ? "Moved " : "Copied ") +
+    summary.detail = std::string(p.stop && !summary.ok ? "Cancelled. " : "") +
+        (duplicating ? "Duplicated " : moving ? "Moved " : "Copied ") +
         std::to_string(done) + "/" + std::to_string(request.sources.size()) + ", skipped " + std::to_string(skipped) +
         ", failed " + std::to_string(failed);
     return summary;
@@ -1881,6 +1916,7 @@ void *Executor::run(void *self) {
     auto &progress = job.progress_;
     if (request.operation == Operation::Undo) job.result_ = undo_group(progress, request.receipts);
     else if (request.creating()) job.result_ = create_entry(progress, request);
+    else if (request.operation == Operation::Duplicate && request.sources.empty()) job.result_ = fail(EINVAL, "empty selection");
     else if (!request.items.empty()) job.result_ = trash_group(progress, request);
     else if (!request.sources.empty()) job.result_ = transfer_group(progress, request);
     else if (request.operation == Operation::Copy || request.operation == Operation::Move)

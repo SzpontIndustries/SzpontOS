@@ -666,7 +666,7 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path, co
     documents_ = std::make_shared<DocumentConflict>();
     for (auto &widget : std::vector<std::shared_ptr<Widget>>{
              back_, forward_, up_, home_btn_, refresh_, new_window_, open_folders_, new_folder_btn_, new_document_btn_, terminal_btn_,
-             hidden_btn_, mode_, sort_btn_, direction_btn_, rename_btn_, copy_btn_, cut_btn_, paste_btn_, path_, search_, recursive_btn_, contents_btn_, case_btn_, reveal_btn_, new_folder_name_, create_folder_btn_,
+             hidden_btn_, mode_, sort_btn_, direction_btn_, rename_btn_, copy_btn_, duplicate_btn_, cut_btn_, paste_btn_, path_, search_, recursive_btn_, contents_btn_, case_btn_, reveal_btn_, new_folder_name_, create_folder_btn_,
              cancel_folder_btn_, open_with_btn_, trash_btn_, undo_btn_, restore_btn_, empty_btn_, pin_, unpin_, places_, list_, cancel_operation_, dialog_, chooser_, report_, documents_}) {
         add_child(widget);
     }
@@ -787,6 +787,7 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path, co
     });
     rename_btn_->on_click.connect([this]() { begin_name_edit(NameEdit::Rename); });
     copy_btn_->on_click.connect([this]() { copy_selected(false); });
+    duplicate_btn_->on_click.connect([this] { duplicate_selected(); });
     cut_btn_->on_click.connect([this]() { copy_selected(true); });
     paste_btn_->on_click.connect([this]() { paste_clipboard(); });
     trash_btn_->on_click.connect([this] { prompt_delete_selected(); });
@@ -1579,7 +1580,7 @@ void SzponterWindow::stop_search() {
 void SzponterWindow::toggle_search() {
     if (!recursive_) {
         if (request_ || unavailable_ || current_path_.empty() || protected_path(current_path_) ||
-            executor_.active() || pending_created_.filesystem || waiting_ || editing_name()) return;
+            executor_.active() || pending_created_.filesystem || !pending_duplicates_.empty() || waiting_ || editing_name()) return;
         if (scan_ || batch_timer_) dirty_ = true;
         local_files_.swap(files_);
         recursive_ = true;
@@ -1712,6 +1713,7 @@ void SzponterWindow::stop_monitor() {
     stop_watch();
     pending_select_.clear();
     pending_created_ = {};
+    pending_duplicates_.clear();
     dirty_ = false;
 }
 
@@ -1782,7 +1784,7 @@ void SzponterWindow::unavailable() {
         set_file_drop_handler({});
         waiting_ = false;
         X11Backend::instance().cancel_pastes(this);
-        for (auto &button : {paste_btn_, new_folder_btn_, new_document_btn_, terminal_btn_, rename_btn_, copy_btn_, cut_btn_, open_with_btn_})
+        for (auto &button : {paste_btn_, new_folder_btn_, new_document_btn_, terminal_btn_, rename_btn_, copy_btn_, duplicate_btn_, cut_btn_, open_with_btn_})
             button->set_enabled(false);
         if (editing_name()) end_name_edit();
         if (!conflict_dialog_ && dialog_->is_visible()) dialog_->dismiss();
@@ -1889,6 +1891,7 @@ void SzponterWindow::scan_slice() {
         else {
             pending_select_.clear();
             pending_created_ = {};
+            pending_duplicates_.clear();
             checks_ = 8;
         }
         if (dirty_) {
@@ -1977,11 +1980,28 @@ void SzponterWindow::apply_scan(Scan &scan, bool preserve_view) {
     }
     checks_ = 0;
     if (unavailable_) {
-        for (auto &button : {paste_btn_, new_folder_btn_, new_document_btn_, terminal_btn_, rename_btn_, copy_btn_, cut_btn_, open_with_btn_})
+        for (auto &button : {paste_btn_, new_folder_btn_, new_document_btn_, terminal_btn_, rename_btn_, copy_btn_, duplicate_btn_, cut_btn_, open_with_btn_})
             button->set_enabled(true);
     }
     unavailable_ = false;
     bookmark_state();
+    if (!pending_duplicates_.empty()) {
+        // Clearing a filter can synchronously rebuild the old selection.
+        std::map<std::string, file_version_t> copies;
+        std::string first;
+        for (const auto &entry : files_) {
+            auto copy = pending_duplicates_.find(entry.full_path);
+            if (copy == pending_duplicates_.end() || !same_object(copy->second, entry.version) || !still_present(entry)) continue;
+            reveal_name(entry.name);
+            copies.emplace(entry.full_path, entry.version);
+            if (first.empty()) first = entry.full_path;
+        }
+        selected_.swap(copies);
+        anchor_ = cursor_ = first;
+        pending_duplicates_.clear();
+        // Never fall back to selecting the first row if all copies disappeared.
+        return update_filter({}, selected_.empty(), top);
+    }
     if (!pending_select_.empty()) {
         restore = std::move(pending_select_);
         pending_select_.clear();
@@ -2467,6 +2487,7 @@ void SzponterWindow::refresh_operation(std::string message, const std::string &s
     if (request_) { dirty_ = true; return; }
     pending_select_ = select;
     pending_created_ = created;
+    pending_duplicates_.clear();
     if (!select.empty() && !created.filesystem) reveal_name(select);
     schedule_scan();
     error_ = std::move(message);
@@ -2644,6 +2665,7 @@ void SzponterWindow::start_operation(FileOperations::Request request, Completion
     operation_request_ = request_serial_;
     completion_ = std::move(completion);
     operation_label_ = operation == Operation::Copy ? "Copy" : operation == Operation::Move ? "Move" :
+                       operation == Operation::Duplicate ? "Duplikuj" :
                        operation == Operation::CreateDirectory ? "New folder" :
                        operation == Operation::CreateDocument ? "New document" :
                        operation == Operation::Rename ? "Rename" :
@@ -2734,6 +2756,22 @@ void SzponterWindow::poll_operation() {
     completion(std::move(result), std::move(plan), current);
 }
 
+void SzponterWindow::duplicate_selected() {
+    if (recursive_ || request_ || unavailable_ || waiting_ || executor_.active() || editing_name() ||
+        dialog_->is_visible() || chooser_->is_visible() || protected_path(current_path_)) return;
+    if (selected_.empty()) return paste_status("Select a file or folder first.");
+    FileOperations::Request batch{Operation::Duplicate, {}, current_path_, {}, directory_};
+    for (auto index : visible_) {
+        const auto &item = files_[index];
+        auto selected = selected_.find(item.full_path);
+        if (selected == selected_.end()) continue;
+        if (protected_path(item.full_path)) return paste_status("Cannot duplicate Trash.");
+        batch.sources.push_back({item.full_path, selected->second});
+    }
+    if (batch.sources.size() != selected_.size()) return refresh_operation("Selection changed. Please select again.");
+    start_transfer_group(std::move(batch));
+}
+
 void SzponterWindow::copy_selected(bool cut) {
     if (recursive_ && cut) return;
     if (cut_owner_) return;
@@ -2805,8 +2843,10 @@ void SzponterWindow::start_transfer_group(FileOperations::Request request) {
 }
 
 void SzponterWindow::finish_transfer(FileOperations::Result result, bool current) {
-    if (current) refresh_operation(result.detail, result.published_name);
-    else {
+    if (current) {
+        refresh_operation(result.detail, result.duplicates.empty() ? result.published_name : std::string{});
+        for (auto &copy : result.duplicates) pending_duplicates_.emplace(std::move(copy.path), copy.version);
+    } else {
         if (request_ && result.published) request_->rescan = true;
         paste_status(result.detail);
     }
@@ -3069,7 +3109,8 @@ void SzponterWindow::layout_controls() {
     restore_btn_->set_visible(trash);
     undo_btn_->set_enabled(!undo_history_.empty() && !executor_.active() && !editing_name());
     empty_btn_->set_visible(trash);
-    for (auto &button : {new_folder_btn_, new_document_btn_, rename_btn_, cut_btn_, paste_btn_, trash_btn_})
+    duplicate_btn_->set_enabled(!unavailable_ && !executor_.active() && !editing_name());
+    for (auto &button : {new_folder_btn_, new_document_btn_, rename_btn_, duplicate_btn_, cut_btn_, paste_btn_, trash_btn_})
         button->set_visible(!recursive_ && !protected_path(current_path_));
     mode_->set_visible(!recursive_);
     recursive_btn_->set_visible(!protected_path(current_path_));
@@ -3101,6 +3142,7 @@ void SzponterWindow::layout_controls() {
         {direction_btn_, ui_px(112)},
         {rename_btn_, ui_px(72)},
         {copy_btn_, ui_px(62)},
+        {duplicate_btn_, ui_px(138)},
         {cut_btn_, ui_px(56)},
         {paste_btn_, ui_px(68)},
         {trash_btn_, ui_px(64)},
@@ -3289,7 +3331,13 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
             event.accept();
             return;
         }
-        if (key == XK_d || key == XK_D) { edit_bookmark(false); event.accept(); return; }
+        if (!mods.alt && (key == XK_d || key == XK_D)) {
+            if (mods.shift) edit_bookmark(false);
+            else if (!editing_name() && focused_widget() != path_.get() && focused_widget() != search_.get())
+                duplicate_selected();
+            else return;
+            event.accept(); return;
+        }
         if (key == XK_b || key == XK_B) {
             places_->set_focus();
             if (!bookmarks_.empty() && selected_bookmark().empty()) {

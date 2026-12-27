@@ -124,6 +124,7 @@ private:
     std::unique_ptr<Scan> scan_;
     std::string pending_select_;
     file_version_t pending_created_{};
+    std::map<std::string, file_version_t> pending_duplicates_;
     unsigned long created_open_id_{};
     void apply_scan(Scan &scan, bool preserve_view);
     void stop_monitor();
@@ -175,6 +176,7 @@ private:
     bool in_trash() const { return !trash_for(current_path_).empty(); }
     bool protected_path(const std::string &path) const;
     void copy_selected(bool cut);
+    void duplicate_selected();
     bool receive_drop(const std::vector<std::string> &paths);
     void start_transfer_group(FileOperations::Request request);
     void finish_transfer(FileOperations::Result result, bool current);
@@ -205,7 +207,7 @@ private:
     size_t hidden_count_{0};
 
     std::shared_ptr<SzpontUI::ListBox> places_{std::make_shared<SzpontUI::ListBox>()};
-    std::shared_ptr<SzpontUI::Button> pin_{std::make_shared<SzpontUI::Button>("Pin  Ctrl+D")};
+    std::shared_ptr<SzpontUI::Button> pin_{std::make_shared<SzpontUI::Button>("Pin  Ctrl+⇧D")};
     std::shared_ptr<SzpontUI::Button> unpin_{std::make_shared<SzpontUI::Button>("Unpin")};
     std::shared_ptr<FileList> list_{std::make_shared<FileList>()};
     std::shared_ptr<SzpontUI::TextBox> path_{std::make_shared<SzpontUI::TextBox>()};
@@ -231,6 +233,7 @@ private:
     std::shared_ptr<SzpontUI::Button> direction_btn_{std::make_shared<SzpontUI::Button>("Ascending")};
     std::shared_ptr<SzpontUI::Button> rename_btn_{std::make_shared<SzpontUI::Button>("Rename")};
     std::shared_ptr<SzpontUI::Button> copy_btn_{std::make_shared<SzpontUI::Button>("Copy")};
+    std::shared_ptr<SzpontUI::Button> duplicate_btn_{std::make_shared<SzpontUI::Button>("Duplikuj  Ctrl+D")};
     std::shared_ptr<SzpontUI::Button> cut_btn_{std::make_shared<SzpontUI::Button>("Cut")};
     std::shared_ptr<SzpontUI::Button> paste_btn_{std::make_shared<SzpontUI::Button>("Paste")};
     std::shared_ptr<SzpontUI::Button> trash_btn_{std::make_shared<SzpontUI::Button>("Trash")};
