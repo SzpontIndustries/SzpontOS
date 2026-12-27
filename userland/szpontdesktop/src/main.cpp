@@ -33,6 +33,35 @@ namespace {
 using namespace SzpontUI;
 using namespace SzpontDesktop;
 
+// Keep the shared lock through X11 verification: a writer may already have
+// installed a new keymap while its session.conf is still being staged.
+struct SessionProfile {
+    int directory{-1};
+    session_settings_t settings{};
+    bool rejected{}, busy{};
+
+    SessionProfile(const SessionProfile &) = delete;
+    SessionProfile &operator=(const SessionProfile &) = delete;
+    ~SessionProfile() { if (directory >= 0) close(directory); }
+
+    SessionProfile() {
+        const char *home = getenv("HOME");
+        directory = session_lock_profile(home, LOCK_SH);
+        int error = errno;
+        if (directory >= 0) {
+            session_update_t update;
+            if (!session_begin_profile(home, directory, &update, &settings)) {
+                if (update.base.filesystem) return;
+                error = ENOENT;
+            } else error = errno;
+        }
+        busy = error == EAGAIN || error == EINTR || error == EBUSY;
+        if (busy) return;
+        rejected = error != ENOENT;
+        settings = session_system_settings();
+    }
+};
+
 // Xorg owns the idle clock and wakes the output on real input. Both timers
 // are server-wide, so snapshot them once, before applying any account policy.
 class ScreenPower {
@@ -69,7 +98,7 @@ class ScreenPower {
     int applied_{-1};
 
 public:
-    enum class Result { Applied, Unsupported, Failed };
+    enum class Result { Applied, Unsupported, Failed, RestoreFailed };
 
     Result apply(Display *display, int minutes) {
         if (minutes == applied_) return Result::Applied;
@@ -80,6 +109,8 @@ public:
             if (!original_.read(display)) return Result::Failed;
             captured_ = true;
         }
+        Policy before = original_;
+        if (applied_ >= 0 && !before.read(display)) return Result::Failed;
         Policy desired = original_;
         // Prevent the independent core saver from blanking earlier (or at
         // all for Never). Schedule only Off, without intermediate stages.
@@ -88,7 +119,10 @@ public:
         desired.off = static_cast<CARD16>(minutes * 60);
         desired.enabled = minutes != 0;
         if (!desired.install(display)) {
-            restore(display);
+            if (!before.install(display)) {
+                applied_ = -1;
+                return Result::RestoreFailed;
+            }
             return Result::Failed;
         }
         applied_ = minutes;
@@ -399,8 +433,8 @@ struct CatalogScan {
 
 class DesktopSession {
 public:
-    DesktopSession(Application &app, X11Backend &backend)
-        : app_(app), backend_(backend), clipboard_(app, backend), size_(backend.screen_size()), defaults_(DesktopConfig::load()),
+    DesktopSession(Application &app, X11Backend &backend, const session_settings_t &baseline)
+        : app_(app), active_(baseline), backend_(backend), clipboard_(app, backend), size_(backend.screen_size()), defaults_(DesktopConfig::load()),
           wm_(backend.display(), backend.screen(), backend.root_window()),
           wallpaper_(backend.display(), backend.root_window(), backend.screen()),
           panel_(wm_), launcher_(apps_), session_(clipboard_), remaining_(wm_) {}
@@ -628,7 +662,7 @@ public:
             }
             drain(30);
         }
-        if (!apply_input(session_input_defaults()))
+        if (!apply_input(session_system_settings()))
             fputs("[szpontdesktop] Cannot reset X11 input on logout.\n", stderr);
         power_.restore(backend_.display());
     }
@@ -727,9 +761,13 @@ private:
         }
     }
 
-    bool apply_input(session_input_t input) {
+    bool apply_input(const session_settings_t &profile) {
+        // Changing the keymap may reset both the repeat switch and XKB timings.
+        const char *layout = session_layout(&profile);
+        bool mapped = backend_.keyboard_layout() == layout || backend_.set_keyboard_layout(layout);
+        const auto &input = profile.input;
         return backend_.set_input_controls({input.repeat != 0, input.acceleration, 1, input.threshold,
-                                            input.delay_ms, session_repeat_interval(input)});
+                                            input.delay_ms, session_repeat_interval(input)}) && mapped;
     }
 
     void refresh_session() {
@@ -739,58 +777,49 @@ private:
             refresh_pending_ = true;
             return;
         }
-        auto profile = session_settings(1);
-        const char *home = getenv("HOME");
-        // Do not replay a stale notification between another window's
-        // verified server change and its profile rename.
-        int directory = session_lock_profile(home, LOCK_SH);
-        refresh_pending_ = directory < 0 && errno == EAGAIN;
+        SessionProfile candidate;
+        refresh_pending_ = candidate.busy;
         if (refresh_pending_) return;
-        // X11 controls are server-wide. Always install this account's values,
-        // including defaults for an absent, invalid or region-only profile.
-        if (directory < 0 || session_read_profile(home, &profile)) {
-            if (errno != ENOENT)
-                panel_.report("Cannot read profile. Using input and power defaults.",
-                              "Błąd odczytu profilu. Domyślne ustawienia wejścia i zasilania.");
-        } else if (export_session_settings(&profile) || load_session_settings()) {
-            panel_.report("Cannot refresh region. Sign in again.",
-                          "Błąd zmiany regionu. Zaloguj się ponownie.");
-        } else {
-            if (set_shell_language(getenv("LANG"))) {
-                panel_.translate();
-                refresh_shell();
-                if (install_prompt_ && install_prompt_->is_visible()) request_installer();
-                invalidate_catalog();
-            }
-            panel_.update_time();
+        const auto &profile = candidate.settings;
+        bool input = apply_input(profile);
+        bool region = input && !activate_session_settings(&profile);
+        using Result = ScreenPower::Result;
+        auto power = region ? power_.apply(backend_.display(), profile.dpms_minutes) : Result::Failed;
+        if (power == Result::Failed || power == Result::RestoreFailed) {
+            // Settings can install the candidate before notifying us. The live
+            // server is therefore not a snapshot of our last committed profile.
+            bool restored = apply_input(active_);
+            if (input && activate_session_settings(&active_)) restored = false;
+            if (!restored || power == Result::RestoreFailed)
+                panel_.report("Cannot restore session settings. Sign in again.",
+                              "Nie udało się przywrócić ustawień sesji. Zaloguj się ponownie.");
+            else if (!input)
+                panel_.report("X11 input failed. Previous session settings restored.",
+                              "Błąd wejścia X11. Przywrócono poprzednie ustawienia sesji.");
+            else if (!region)
+                panel_.report("Region change failed. Previous session settings restored.",
+                              "Błąd zmiany regionu. Przywrócono poprzednie ustawienia sesji.");
+            else
+                panel_.report("X11 power change failed. Previous session settings restored.",
+                              "Błąd zasilania ekranu X11. Przywrócono poprzednie ustawienia sesji.");
+            return;
         }
 
-        auto current = backend_.keyboard_layout();
-        bool change_map = current != session_layout(&profile);
-        X11Backend::InputControls before{};
-        bool snapshot = change_map && backend_.input_controls(before);
-        // Map installation may reset both the repeat switch and XKB timings.
-        bool mapped = !change_map || (snapshot && backend_.set_keyboard_layout(session_layout(&profile)));
-        if (!mapped || !apply_input(profile.input)) {
-            bool restored = true;
-            if (snapshot) {
-                restored = backend_.keyboard_layout() == current || backend_.set_keyboard_layout(current);
-                restored = backend_.set_input_controls(before) && restored;
-            }
-            if (!current.empty()) setenv("XKB_DEFAULT_LAYOUT", current.c_str(), 1);
-            if (!restored) panel_.report("Cannot restore X11 input. Sign in again.",
-                                         "Nie udało się przywrócić ustawień X11. Zaloguj się ponownie.");
-            else panel_.report("Cannot apply X11 input profile. Check keyboard and pointer settings.",
-                               "Błąd profilu X11. Sprawdź ustawienia klawiatury i myszy.");
+        bool language_changed = strcmp(active_.lang, profile.lang) != 0;
+        active_ = profile;
+        if (set_shell_language(getenv("LANG"))) {
+            panel_.translate();
+            refresh_shell();
+            if (install_prompt_ && install_prompt_->is_visible()) request_installer();
         }
-        if (directory >= 0) close(directory);
-        auto result = power_.apply(backend_.display(), profile.dpms_minutes);
-        if (result == ScreenPower::Result::Unsupported)
+        if (language_changed) invalidate_catalog();
+        panel_.update_time();
+        if (candidate.rejected)
+            panel_.report("Account profile rejected. Using system settings.",
+                          "Odrzucono profil konta. Zastosowano ustawienia systemowe.");
+        else if (power == Result::Unsupported)
             panel_.report("Screen power control unavailable: X11 lacks DPMS support.",
                           "Brak obsługi DPMS w X11. Sterowanie zasilaniem ekranu niedostępne.");
-        else if (result == ScreenPower::Result::Failed)
-            panel_.report("Cannot apply screen power settings in X11.",
-                          "Nie można zastosować ustawień zasilania ekranu w X11.");
     }
 
     Size root_size() const {
@@ -1277,6 +1306,7 @@ private:
     }
 
     Application &app_;
+    session_settings_t active_;
     std::vector<pid_t> openers_;
     ScreenPower power_;
     Atom region_atom_{};
@@ -1331,14 +1361,23 @@ private:
 } // namespace
 
 int main(int argc, char **argv) {
-    session_settings_t profile;
-    if (!session_read_profile(getenv("HOME"), &profile) && export_session_settings(&profile)) return 1;
-    if (load_session_settings()) return 1;
-    SzpontDesktop::set_shell_language(getenv("LANG"));
     if (argc >= 2 && std::string(argv[1]) == "--launch-file") {
         if (argc != 3 && argc != 4) {
             fprintf(stderr, "Usage: szpontdesktop --launch-file ENTRY.desktop [DOCUMENT]\n");
             return 2;
+        }
+        // This entry point has no event loop to retry a concurrent save.
+        for (int attempt = 0; ; ++attempt) {
+            if (attempt) usleep(20000);
+            SessionProfile profile;
+            if (!profile.busy) {
+                if (activate_session_settings(&profile.settings)) return 1;
+                break;
+            }
+            if (attempt == 50) {
+                fputs("[szpontdesktop] Session settings are busy. Try again.\n", stderr);
+                return 1;
+            }
         }
         auto app = SzpontDesktop::XdgRegistry::load_entry(argv[2]);
         auto config = SzpontDesktop::DesktopConfig::load();
@@ -1346,6 +1385,11 @@ int main(int argc, char **argv) {
         perror(argv[2]);
         return 1;
     }
+    // Start from a known account-independent environment. The desktop applies
+    // the account profile through refresh_session once X11 is available.
+    auto baseline = session_system_settings();
+    if (activate_session_settings(&baseline)) return 1;
+    SzpontDesktop::set_shell_language(getenv("LANG"));
     setpgid(0, 0);
     signal(SIGINT, SIG_IGN);
     signal(SIGQUIT, SIG_IGN);
@@ -1360,7 +1404,7 @@ int main(int argc, char **argv) {
     SzpontUI::Application app(argc, argv);
     auto &backend = SzpontUI::X11Backend::instance();
     if (!backend.display()) return 1;
-    DesktopSession session(app, backend);
+    DesktopSession session(app, backend, baseline);
     if (!session.initialize()) {
         fputs("[szpontdesktop] Could not claim the X11 root window.\n", stderr);
         return 1;
