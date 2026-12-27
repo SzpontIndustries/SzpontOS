@@ -535,12 +535,21 @@ Destination::Destination(const std::string &name) : path(name), state(load_file(
 
 namespace Utf16 = SzpontDesktop::Utf16;
 
+static void prefer_common_ending(Buffer &out) {
+    size_t counts[128]{};
+    for (char tag : out.endings) ++counts[unsigned(tag)];
+    // Most frequent ending, first occurrence breaks ties.
+    auto most = *std::max_element(counts, counts + 128);
+    for (char tag : out.endings) {
+        if (counts[unsigned(tag)] == most) { out.preferred = tag; break; }
+    }
+}
+
 static Buffer normalize_lines(std::string_view bytes, Encoding encoding = Encoding::Utf8) {
     Buffer out;
     out.encoding = encoding;
     constexpr char lf = Buffer::lf, cr = Buffer::cr, crlf = Buffer::crlf;
     out.text.reserve(bytes.size());
-    size_t counts[128]{};
     for (size_t i = 0; i < bytes.size(); ++i) {
         char c = bytes[i];
         if (c != '\r' && c != '\n') {
@@ -554,13 +563,8 @@ static Buffer normalize_lines(std::string_view bytes, Encoding encoding = Encodi
         }
         out.text += '\n';
         out.endings += tag;
-        ++counts[unsigned(tag)];
     }
-    // Most frequent ending, first occurrence breaks ties.
-    auto most = *std::max_element(counts, counts + 128);
-    for (char tag : out.endings) {
-        if (counts[unsigned(tag)] == most) { out.preferred = tag; break; }
-    }
+    prefer_common_ending(out);
     return out;
 }
 
@@ -1707,7 +1711,6 @@ bool SessionStore::acquire() {
 namespace {
 constexpr std::string_view legacy_magic = "SZEDTAB1", prior_magic = "SZEDTAB2", session_magic = "SZEDTAB3";
 constexpr std::string_view tab_magic = "SZEDVIEW";
-constexpr size_t session_limit = 512;
 struct ViewRecord { size_t length, line, column, flags; };
 struct SelectionRecord { size_t anchor, cursor, top, first_column; };
 constexpr size_t tab_header = tab_magic.size() + sizeof(ViewRecord) + sizeof(SessionBase) + sizeof(SelectionRecord);
@@ -2956,6 +2959,54 @@ size_t page_offset(const PageMark &at, std::string_view text, PreviewPosition ta
     return text.npos;
 }
 
+void trim_page(Buffer &page, size_t first, size_t last) {
+    page.text.resize(last);
+    page.endings.resize(std::count(page.text.begin(), page.text.end(), '\n'));
+    page.endings.erase(0, std::count(page.text.begin(), page.text.begin() + first, '\n'));
+    page.text.erase(0, first);
+}
+
+// Logical offsets count normalized UTF-8 bytes, even for a selection spanning
+// several pages of UTF-16. Only the worker's private sparse index can grow.
+void edit_range(FileJob &job) {
+    const size_t first = job.anchor, end = job.cursor;
+    if (end <= first || end - first > SzpontUI::max_text_bytes) {
+        job.error = "Select a non-empty range up to 2 MiB, or use Export.";
+        return;
+    }
+    Document source = *job.base;
+    PageReader reader(source);
+    auto at = reader.pages.first;
+    if (at.logical > first) at = {};
+    for (const auto &mark : reader.pages.index) {
+        if (mark.logical > first) break;
+        if (mark.logical > at.logical) at = mark;
+    }
+    auto &out = job.buffer;
+    out.encoding = source.baseline.encoding;
+    out.preferred = source.baseline.preferred;
+    out.text.reserve(end - first);
+    while (at.logical < end) {
+        if (job.cancelled->load()) return;
+        if (at.offset >= reader.size) { job.error = stale_preview; return; }
+        Buffer page;
+        PageMark next;
+        if (!reader.read(at, page, next, job.error)) return;
+        if (next.logical > first) {
+            trim_page(page, std::max(first, at.logical) - at.logical, std::min(end, next.logical) - at.logical);
+            out.text += page.text;
+            out.endings += page.endings;
+        }
+        at = next;
+    }
+    prefer_common_ending(out);
+    // Preserve a literal interior U+FEFF if it becomes the first character.
+    if (out.encoding == Encoding::Utf8 && out.text.compare(0, 3, "\xef\xbb\xbf") == 0)
+        out.encoding = Encoding::Utf8Bom;
+    if (!out.valid_edit(job.error)) return;
+    if (!reader.valid() || source.inspect().change != DiskChange::Unchanged) job.error = stale_preview;
+}
+
 // Reproduce the stream for read-back verification rather than retaining the
 // output or trusting a checksum. Both passes use the same pinned source.
 bool stream_range(PageReader &reader, RangeExport &range, int fd, bool verify,
@@ -2980,10 +3031,7 @@ bool stream_range(PageReader &reader, RangeExport &range, int fd, bool verify,
             size_t first = position(at) < range.first ? page_offset(at, page.text, range.first) : 0;
             size_t last = final ? page_offset(at, page.text, range.end) : page.text.size();
             if (first == page.text.npos || last == page.text.npos || first > last) break;
-            page.text.resize(last);
-            page.endings.resize(std::count(page.text.begin(), page.text.end(), '\n'));
-            page.endings.erase(0, std::count(page.text.begin(), page.text.begin() + first, '\n'));
-            page.text.erase(0, first);
+            trim_page(page, first, last);
             if (range.utf8) page.encoding = Encoding::Utf8;
             if (!total && page.encoding == Encoding::Utf8 && page.text.compare(0, 3, "\xef\xbb\xbf") == 0)
                 page.encoding = Encoding::Utf8Bom;
@@ -3254,6 +3302,10 @@ void FileJob::run() {
         if (!with_profile_lock(path, [&](const Directory &dir, const file_version_t &lease) {
                 return recover_profile(dir, path, lease, profile);
             }, false)) failed_profile(path.c_str());
+        break;
+    case Operation::EditRange:
+        if (!base || !base->preview || !cancelled) { error = "No active preview."; break; }
+        edit_range(*this);
         break;
     case Operation::Page:
         if (!base || !base->preview) { error = "No active preview."; break; }

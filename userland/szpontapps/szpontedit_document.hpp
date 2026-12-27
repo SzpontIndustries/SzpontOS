@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 
 namespace SzpontEdit {
+inline constexpr size_t session_limit = 512;
 
 enum class FileResult { Ok, Missing, Unavailable, TooLarge, Changed };
 enum class StoreResult { Rejected, Unrepresentable, NotPublished, Conflict, InspectPending, SyncPending, SyncedEarlier, Saved };
@@ -298,7 +299,7 @@ struct SearchTask {
     virtual void run() = 0;
 };
 
-enum class Operation { Page, Export, SearchTabs, RecoverProfile, LoadPreferences, SavePreferences, ResetPreferences,
+enum class Operation { Page, EditRange, Export, SearchTabs, RecoverProfile, LoadPreferences, SavePreferences, ResetPreferences,
                        ListVersions, ClearVersions,
                        CompareDocument, ApplyDocument,
                        LoadSession, ResolveSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,

@@ -686,7 +686,7 @@ public:
     explicit EditorTabs(EditorWindow &window);
     bool ready() const { return io_.fd() >= 0; }
     void shutdown();
-    void add();
+    void add(std::optional<Buffer> fragment = {});
     void choose_source(Editor &target);
     void search_tabs(Editor &editor, bool preview);
     Editor *source(unsigned long id) const;
@@ -884,7 +884,10 @@ public:
         copy_->set_visible(false);
         compare_->set_visible(false);
         compare_->on_click.connect([this]() { compare(); });
-        pair_->on_click.connect([this]() { tabs_.choose_source(*this); });
+        pair_->on_click.connect([this]() {
+            if (document_->preview) edit_fragment();
+            else tabs_.choose_source(*this);
+        });
         review_->apply->on_click.connect([this]() { apply_changes(true); });
         review_->group->on_click.connect([this]() { apply_changes(false); });
         review_->keep->on_click.connect([this]() { end_review(); });
@@ -1201,9 +1204,10 @@ public:
         if (modal() || closing_) return;
         if (document_->preview && key == XK_F7) {
             if (!saving_) {
-                auto here = preview_position(text_->view_state().cursor);
-                if (mark_ == here) mark_.reset();
-                else mark_ = here;
+                auto cursor = text_->view_state().cursor;
+                auto logical = document_->preview->first.logical + cursor;
+                if (mark_ && mark_->logical == logical) mark_.reset();
+                else mark_ = SelectionMark{preview_position(cursor), logical};
                 preview_status();
             }
             event.accept();
@@ -1664,7 +1668,7 @@ private:
             recovery_review_ = 0;
         // A background result must never install a focus scope over another tab.
         if (!is_visible() && current(*job) &&
-            (job->preview_encoding || job->op == Operation::Compare || job->op == Operation::CompareDocument ||
+            (job->preview_encoding || job->op == Operation::EditRange || job->op == Operation::Compare || job->op == Operation::CompareDocument ||
              job->op == Operation::ApplyDocument || job->op == Operation::ListRecent || job->op == Operation::ListVersions ||
              job->op == Operation::Forget || job->op == Operation::ClearRecent ||
              (job->op == Operation::Reload && job->generation == selected_check_))) {
@@ -1694,14 +1698,19 @@ private:
             if (job->result == StoreResult::Saved && pending.action != Transition::Idle) perform(pending.action);
             break;
         }
+        case Operation::EditRange:
         case Operation::Page: {
             if (job->cancelled != page_cancel_) break;
             page_cancel_.reset();
             if (!current(*job) || closing_ || saving_) break;
             if (!job->error.empty()) { check_disk(); return status(job->error, true); }
-            if (job->document.inspect().change != DiskChange::Unchanged) {
+            if (job->base->inspect().change != DiskChange::Unchanged) {
                 check_disk();
                 return status("Source changed. Reload (Ctrl+R) before continuing.", true);
+            }
+            if (job->op == Operation::EditRange) {
+                preview_status();
+                return tabs_.add(std::move(job->buffer));
             }
             document_ = std::make_shared<Document>(std::move(job->document));
             buffer_ = document_->baseline;
@@ -2124,9 +2133,10 @@ private:
             text_->set_search({}, match_case_);
         }
         if (preview != was_preview) {
-            for (auto &button : {pair_, versions_, indent_, utf8_, bom_, le_, be_, windows_, iso_, lf_, crlf_, cr_,
+            for (auto &button : {versions_, indent_, utf8_, bom_, le_, be_, windows_, iso_, lf_, crlf_, cr_,
                                  regex_, selection_, all_tabs_, replace_, replace_all_}) button->set_enabled(!preview);
             replacement_->set_enabled(!preview);
+            pair_->set_text(preview ? "Edit copy (Ctrl+E)" : "Compare (Shift+F7)");
             save_->set_text(preview ? "Copy" : "Save");
             save_as_->set_text(preview ? "Export…" : "Save as");
             undo_->set_text(preview ? "‹ Page" : "Undo");
@@ -2391,7 +2401,7 @@ private:
             if (saving_) return;
             cancel_page();
             auto view = text_->view_state();
-            auto first = mark_.value_or(preview_position(view.anchor));
+            auto first = mark_ ? mark_->position : preview_position(view.anchor);
             auto last = preview_position(view.cursor);
             if (last < first) std::swap(first, last);
             show_go(true, true);
@@ -2569,7 +2579,30 @@ private:
     void preview_status() {
         const auto &p = *document_->preview;
         status("Read-only · Page " + std::to_string(p.first.number+1) + " · " + encoding_name(buffer_.encoding) +
-               (mark_ ? " · Mark " + coordinates(*mark_) : " · F7 mark") + " · Ctrl+Shift+S export · Ctrl+PgUp/PgDn");
+               (mark_ ? " · Mark " + coordinates(mark_->position) : " · F7 mark") +
+               " · Ctrl+E edit selection or page · Ctrl+Shift+S export · Ctrl+PgUp/PgDn");
+    }
+
+    void edit_fragment() {
+        if (!document_->preview || saving_ || closing_ || modal()) return;
+        if (observed_.change != DiskChange::Unchanged) return status("Source changed. Reload (Ctrl+R).", true);
+        const auto &page = *document_->preview;
+        auto view = text_->view_state();
+        size_t first = mark_ ? mark_->logical : page.first.logical + view.anchor;
+        size_t end = page.first.logical + view.cursor;
+        if (first == end) {
+            first = page.first.logical;
+            end = page.next.logical; // A search hit may have appended a lookahead page.
+        }
+        if (first > end) std::swap(first, end);
+        cancel_page();
+        ++generation_;
+        auto job = request(Operation::EditRange);
+        job->anchor = first;
+        job->cursor = end;
+        job->cancelled = page_cancel_ = std::make_shared<std::atomic_bool>(false);
+        status("Preparing editable copy… · Esc to cancel");
+        io_.submit(std::move(job));
     }
 
     void cancel_page() {
@@ -2747,7 +2780,8 @@ private:
     std::shared_ptr<Button> tab_{std::make_shared<Button>()};
     Buffer buffer_;
     bool range_input_{};
-    std::optional<PreviewPosition> mark_;
+    struct SelectionMark { PreviewPosition position; size_t logical; };
+    std::optional<SelectionMark> mark_;
     std::shared_ptr<RangeExport> exporting_;
     TimerId export_timer_{};
     std::shared_ptr<std::atomic_bool> page_cancel_;
@@ -3244,7 +3278,8 @@ bool EditorTabs::shortcut(XKeyEvent key) {
         editor->page(sym == XK_Page_Up);
         return true;
     }
-    if (sym == XK_s && (key.state & Mod1Mask) && !(key.state & ShiftMask)) save_all();
+    if (editor->document_->preview && sym == XK_e && !(key.state & (Mod1Mask | ShiftMask))) editor->edit_fragment();
+    else if (sym == XK_s && (key.state & Mod1Mask) && !(key.state & ShiftMask)) save_all();
     else if (sym == XK_Tab || sym == XK_ISO_Left_Tab) cycle(key.state & ShiftMask);
     else if (sym == XK_t && (key.state & ShiftMask)) reopen_last();
     else if (sym == XK_t) add();
@@ -3353,8 +3388,10 @@ bool EditorTabs::blocked() const {
                              tab->pending_.action == Editor::Transition::Window));
 }
 
-void EditorTabs::add() {
+void EditorTabs::add(std::optional<Buffer> fragment) {
     if (!tabs_.empty() && blocked()) return;
+    if (fragment && tabs_.size() >= session_limit)
+        return window_.editor->status("Tab limit reached. Close a tab and retry.", true);
     if (!tabs_.empty()) placeholder_ = false;
     auto tab = std::make_shared<Editor>(window_, *this, ++serial_);
     tab->refresh_defaults(saving_preferences_);
@@ -3367,7 +3404,13 @@ void EditorTabs::add() {
     add_child(tab);
     tabs_.push_back(tab);
     activate(tabs_.size() - 1);
-    tab->status("New document — " + tab->buffer_.format());
+    if (!fragment) return tab->status("New document — " + tab->buffer_.format());
+    // Keep the fresh tab's empty baseline, save destination and recovery lease.
+    tab->buffer_ = std::move(*fragment);
+    tab->text_->set_text(tab->buffer_.text); // Fires changed() like a manual edit.
+    tab->cancel_recovery();
+    tab->publish();
+    tab->status("Unsaved copy — " + tab->buffer_.format() + " · Ctrl+S to choose a file");
 }
 
 Editor *EditorTabs::source(unsigned long id) const {
