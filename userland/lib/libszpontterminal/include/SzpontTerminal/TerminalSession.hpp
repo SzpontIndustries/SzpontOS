@@ -154,6 +154,7 @@ public:
     bool app_keypad() const { return app_keypad_; }
     bool app_cursor() const { return app_cursor_; }
     bool bracketed_paste() const { return bracketed_paste_; }
+    int modify_other_keys() const { return modify_other_keys_; }
     int mouse_tracking() const { return mouse_tracking_; }
     bool sgr_mouse() const { return sgr_mouse_; }
     const std::string &title() const { return frame_ ? frame_->title : title_; }
@@ -391,6 +392,7 @@ private:
     bool alt_screen_{false};
     bool alt_scroll_{false};
     bool bracketed_paste_{false};
+    int modify_other_keys_{};
     bool focus_reporting_{};
     bool input_focused_{};
     int mouse_tracking_{0};
@@ -405,7 +407,7 @@ private:
     int csi_args_[max_csi_fields]{};
     bool csi_sub_[max_csi_fields]{};
     int csi_argc_{0};
-    bool csi_private_{false};
+    char csi_prefix_{};
     char csi_intermediate_{};
     char intermediate_{};
     bool osc_{}, dcs_{}, oversized_{};

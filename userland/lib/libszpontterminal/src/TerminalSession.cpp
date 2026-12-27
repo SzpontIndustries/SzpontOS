@@ -306,6 +306,7 @@ void TerminalSession::reset_terminal(bool preserve_history) {
     for (int x = 0; x < 256; ++x) tabs_[x] = x % 8 == 0;
     app_cursor_ = false;
     bracketed_paste_ = false;
+    modify_other_keys_ = 0;
     focus_reporting_ = false;
     mouse_tracking_ = 0;
     sgr_mouse_ = false;
@@ -1662,17 +1663,30 @@ void TerminalSession::handle_sgr() {
 }
 
 void TerminalSession::handle_csi(char final_char) {
-    if (final_char != 'm' || csi_private_ || csi_intermediate_) {
+    if (final_char != 'm' || csi_prefix_ || csi_intermediate_) {
         for (int i = 0; i < csi_argc_; ++i) {
             if (csi_sub_[i]) return;
             if (csi_args_[i] < 0) csi_args_[i] = 0;
         }
     }
+    if (csi_prefix_ == '>') { // XTMODKEYS and the older disable control
+        if (final_char == 'm' && !csi_argc_) set_input_mode(modify_other_keys_, 0);
+        if (csi_args_[0] != 4) return;
+        if (csi_argc_ == 1 && (final_char == 'm' || final_char == 'n'))
+            set_input_mode(modify_other_keys_, 0);
+        else if (final_char == 'm' && csi_argc_ == 2 && csi_args_[1] <= 2)
+            set_input_mode(modify_other_keys_, csi_args_[1]);
+        return;
+    }
+    if (csi_intermediate_ == '!') {
+        if (final_char == 'p' && !csi_argc_) set_input_mode(modify_other_keys_, 0); // DECSTR
+        return;
+    }
     int arg1 = (csi_argc_ > 0 && csi_args_[0] > 0) ? csi_args_[0] : 1;
     int arg2 = (csi_argc_ > 1 && csi_args_[1] > 0) ? csi_args_[1] : 1;
 
     auto &c = screen_.cursor;
-    if (csi_private_) {
+    if (csi_prefix_ == '?') {
         if (csi_intermediate_ == '$') {
             if (final_char != 'p' || csi_argc_ != 1) return;
             // DECRQM reports live modes even while DEC 2026 holds a frame.
@@ -1694,6 +1708,11 @@ void TerminalSession::handle_csi(char final_char) {
             case 2026: expire_update(); status = frame_ ? 1 : 2; break;
             }
             enqueue_input("\033[?" + std::to_string(mode) + ";" + std::to_string(status) + "$y", false, true);
+            return;
+        }
+        if (final_char == 'm' && csi_argc_ == 1 && csi_args_[0] == 4) {
+            // XTQMODKEYS: the application can replay this reply to restore the level.
+            enqueue_input("\033[>4;" + std::to_string(modify_other_keys_) + "m", false, true);
             return;
         }
         if (final_char != 'h' && final_char != 'l') return;
@@ -2238,7 +2257,7 @@ void TerminalSession::put_byte(uint8_t byte) {
             state_ = State::Csi;
             csi_argc_ = 0;
             csi_args_[0] = csi_args_[1] = 0;
-            csi_private_ = false;
+            csi_prefix_ = 0;
             csi_intermediate_ = 0;
             break;
         case ']': case 'P': case 'X': case '^': case '_':
@@ -2274,9 +2293,9 @@ void TerminalSession::put_byte(uint8_t byte) {
             return;
         } else if (csi_intermediate_) {
             state_ = State::IgnoreCsi;
-        } else if (byte == '?' && !csi_private_ && !csi_argc_) {
-            csi_private_ = true;
-        } else if ((byte == ' ' && !csi_private_) || (byte == '$' && csi_private_)) {
+        } else if ((byte == '?' || byte == '>') && !csi_prefix_ && !csi_argc_) {
+            csi_prefix_ = byte;
+        } else if (((byte == ' ' || byte == '!') && !csi_prefix_) || (byte == '$' && csi_prefix_ == '?')) {
             csi_intermediate_ = byte;
         } else if (byte >= '0' && byte <= '9') {
             if (!csi_argc_) csi_argc_ = 1;

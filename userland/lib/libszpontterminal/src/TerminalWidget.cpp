@@ -73,7 +73,46 @@ int mouse_button(MouseButton button) {
     return button == MouseButton::Middle ? 1 : button == MouseButton::Right ? 2 : 0;
 }
 
-std::string special_key(uint32_t sym, int modifier, const TerminalSession &session) {
+int control_byte(uint32_t sym) {
+    if (sym >= 'a' && sym <= 'z') return sym - 'a' + 1;
+    if (sym >= '@' && sym <= '_') return sym - '@';
+    if (sym == ' ') return 0;
+    if (sym == '6') return 30;
+    if (sym == '/') return 31;
+    return -1;
+}
+
+std::string modified_key(uint32_t sym, int modifier, std::string_view text, int level) {
+    if (!level || modifier == 1 || !sym) return {};
+    uint32_t code;
+    switch (sym) {
+    case XK_Return: case XK_KP_Enter: code = 13; break;
+    case XK_Tab: case XK_ISO_Left_Tab: code = 9; break;
+    case XK_BackSpace:
+        if (level == 1) return {};
+        code = 127;
+        break;
+    case XK_Escape: code = 27; break;
+    default:
+        // Shift normally selects the printable XKB level. At level 1,
+        // keep conventional Ctrl bytes (including NUL and SIGINT) too.
+        if (modifier == 2 && (level == 1 || sym != XK_space)) return {};
+        if (level == 1 && modifier == 5 && control_byte(sym) >= 0) return {};
+
+        // XIM may already have folded Ctrl+letter to a C0 byte. Recover
+        // the printable symbol, never the physical X keycode.
+        size_t offset = 0;
+        code = StringUtils::decode_utf8(text, offset);
+        if (offset != text.size()) return {};
+        if (code < 32 || (code >= 127 && code < 160)) {
+            if (sym >= 32 && sym <= 126) code = sym;
+            else return {};
+        }
+    }
+    return "\033[27;" + std::to_string(modifier) + ";" + std::to_string(code) + "~";
+}
+
+std::string special_key(uint32_t sym, int modifier, const TerminalSession &session, std::string_view text) {
     auto final = [modifier](char letter, bool application) {
         if (modifier != 1) return "\033[1;" + std::to_string(modifier) + letter;
         return std::string(application ? "\033O" : "\033[") + letter;
@@ -120,10 +159,15 @@ std::string special_key(uint32_t sym, int modifier, const TerminalSession &sessi
     case XK_Delete: case XK_KP_Delete: return tilde(3);
     case XK_Page_Up: case XK_KP_Page_Up: return tilde(5);
     case XK_Page_Down: case XK_KP_Page_Down: return tilde(6);
-    case XK_ISO_Left_Tab: return "\033[Z";
-    case XK_Tab: if (modifier == 2) return "\033[Z"; break;
+    case XK_ISO_Left_Tab:
+        if (!session.modify_other_keys()) return "\033[Z";
+        modifier = 1 + ((modifier - 1) | 1);
+        [[fallthrough]];
+    case XK_Tab:
+        if (modifier == 2 && session.modify_other_keys() < 2) return "\033[Z";
+        break;
     }
-    return {};
+    return modified_key(sym, modifier, text, session.modify_other_keys());
 }
 
 } // namespace
@@ -2039,10 +2083,10 @@ bool TerminalWidget::extend_keyboard(uint32_t sym) {
     return true;
 }
 
-bool TerminalWidget::send_special_key(uint32_t sym, KeyModifiers mods) {
+bool TerminalWidget::send_special_key(uint32_t sym, KeyModifiers mods, std::string_view text) {
     auto &sess = *state_.session;
     const int modifier = 1 + mods.shift + 2 * mods.alt + 4 * mods.ctrl;
-    auto seq = special_key(sym, modifier, sess);
+    auto seq = special_key(sym, modifier, sess, text);
     if (seq.empty()) return false;
     stop_drag();
     sess.selection() = {};
@@ -2142,7 +2186,8 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     }
 
     if (!sess.accepts_input()) return;
-    if (send_special_key(sym, event.modifiers())) {
+    // The backend removes XKB-consumed modifiers; AltGr text is not Alt input.
+    if (send_special_key(sym, event.modifiers(), event.text())) {
         event.accept();
         return;
     }
@@ -2152,14 +2197,7 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     else if (sym == XK_Tab) seq = "\t";
     else if (sym == XK_Escape) seq = "\033";
     else if (ctrl) {
-        if (sym >= 'a' && sym <= 'z') seq = std::string(1, static_cast<char>(sym - 'a' + 1));
-        else if (sym >= 'A' && sym <= 'Z') seq = std::string(1, static_cast<char>(sym - 'A' + 1));
-        else if (sym == ' ' || sym == '@') seq = std::string(1, '\0');
-        else if (sym == '[') seq = std::string(1, 0x1B);
-        else if (sym == '\\') seq = std::string(1, 0x1C);
-        else if (sym == ']') seq = std::string(1, 0x1D);
-        else if (sym == '^' || sym == '6') seq = "\036";
-        else if (sym == '_' || sym == '/') seq = "\037";
+        if (int byte = control_byte(sym); byte >= 0) seq.push_back(static_cast<char>(byte));
     } else {
         seq = event.text();
     }
