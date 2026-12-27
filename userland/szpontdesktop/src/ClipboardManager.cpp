@@ -363,9 +363,21 @@ const ClipboardManager::Entry *ClipboardManager::find(Id id) const {
 
 bool ClipboardManager::edit_pins(PinAction action, Id id, const std::string &name) try {
     if (!window_ || draining_ || pin_job_) return false;
+    if (pin_draft_ && action != PinAction::Retry && action != PinAction::Discard) return false;
     auto job = std::make_shared<ClipboardPins>();
     job->directory = directory_;
-    if (action != PinAction::Reload) {
+    if (action == PinAction::Retry) {
+        if (!pin_draft_) return false;
+        auto *review = pin_review();
+        job->saving = true;
+        job->retry = review || pin_draft_->retry;
+        job->base = review ? pin_draft_->reviewed : pin_draft_->base;
+        job->entries = review ? review->selected() : pin_draft_->entries;
+        if (!ClipboardPins::fits(job->entries)) {
+            pin_state_ = PinState::Full;
+            return false;
+        }
+    } else if (action != PinAction::Reload && action != PinAction::Discard) {
         job->saving = true;
         job->base = pins_;
         auto &list = job->entries;
@@ -407,9 +419,10 @@ void ClipboardManager::poll_pins() {
     auto job = std::move(pin_job_);
     pin_state_ = job->result;
     if (pin_state_ == PinState::Ready || pin_state_ == PinState::Unsynced) {
+        pin_draft_.reset();
         pins_ = std::move(job->entries);
         for (auto &entry : pins_) if (!entry.id) entry.id = next_id_++;
-    }
+    } else if (job->saving && (job->review_ready || !pin_draft_)) pin_draft_ = std::move(job);
     if (on_history_changed) on_history_changed();
 }
 
@@ -509,6 +522,7 @@ void ClipboardManager::release_selection() {
     history_.clear();
     pins_.clear();
     pin_job_.reset();
+    pin_draft_.reset();
     cancel();
     backend_.discard_snapshot(publisher_);
     backend_.discard_snapshot(window_);

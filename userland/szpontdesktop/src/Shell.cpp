@@ -3684,7 +3684,9 @@ void SessionMenu::document_status(bool saving, std::string path) {
 
 bool SessionMenu::back() {
     if (!browsing_) return false;
-    if (editing_pin_) {
+    if (discard_pins_) discard_pins_ = false;
+    else if (reviewing_pins_) reviewing_pins_ = false;
+    else if (editing_pin_) {
         editing_pin_ = 0;
         filter_->set_text(std::move(saved_query_));
     } else if (confirm_clear_) confirm_clear_ = false;
@@ -3703,7 +3705,7 @@ bool SessionMenu::back() {
 void SessionMenu::reset_history_panel() {
     clipboard_.reset_selection();
     browsing_ = removing_ = combining_ = false;
-    managing_pins_ = confirm_clear_ = false;
+    managing_pins_ = confirm_clear_ = reviewing_pins_ = discard_pins_ = false;
     editing_pin_ = 0;
     saved_query_.clear();
     filter_->clear();
@@ -3732,7 +3734,7 @@ void SessionMenu::refresh_history() {
 
 void SessionMenu::edit_pin(size_t id) {
     auto *entry = clipboard_.find(id);
-    if (!entry || clipboard_.pin_state() == ClipboardManager::PinState::Busy) return;
+    if (!entry || clipboard_.pending_pins() || clipboard_.pin_state() == ClipboardManager::PinState::Busy) return;
     editing_pin_ = id;
     saved_query_ = filter_->text();
     filter_->set_text(entry->name);
@@ -3745,8 +3747,34 @@ void SessionMenu::activate_history(int index) {
     using Action = ClipboardManager::PinAction;
     if (index < 0) return;
     if (index == 0) { back(); return; }
+    if (reviewing_pins_) {
+        auto *review = clipboard_.pin_review();
+        if (discard_pins_ || index == 1) {
+            if (index == 1 && clipboard_.edit_pins(discard_pins_ ? Action::Discard : Action::Retry)) {
+                discard_pins_ = false;
+                back();
+                choices_->set_selected(5);
+                return;
+            }
+        } else if (index == 2) {
+            discard_pins_ = true;
+            choices_->set_selected(0);
+        } else if (review) {
+            int offset = index - 3 - int(review->order_conflict);
+            if (offset < 0) review->reorder(!review->local_order);
+            else if (size_t(offset) < review->rows.size()) {
+                auto &row = review->rows[offset];
+                row.keep = !row.keep;
+            }
+        }
+        return refresh_history();
+    }
     if (confirm_clear_) {
-        if (index == 1 && clipboard_.edit_pins(Action::Clear)) back();
+        if (index == 1 && clipboard_.edit_pins(Action::Clear)) {
+            managing_pins_ = false;
+            back();
+            choices_->set_selected(5);
+        }
         else refresh_history();
         return;
     }
@@ -3790,7 +3818,13 @@ void SessionMenu::activate_history(int index) {
     } else if (combining_ && index == 8) clipboard_.reset_selection();
     else if (!combining_ && index == 5) {
         removing_ = false;
-        managing_pins_ = !managing_pins_;
+        if (clipboard_.pending_pins()) {
+            if (clipboard_.pin_state() == ClipboardManager::PinState::Busy) return;
+            managing_pins_ = false;
+            reviewing_pins_ = true;
+            choices_->set_selected(0);
+            choices_->set_focus();
+        } else managing_pins_ = !managing_pins_;
     } else if (managing_pins_ && index == 6) clipboard_.edit_pins(Action::Reload);
     else if (managing_pins_ && index == 7 && index < first_history_entry_ && !clipboard_.pins().empty() &&
              clipboard_.pin_state() != ClipboardManager::PinState::Busy) {
@@ -3868,7 +3902,7 @@ void SessionMenu::open(Rect area, int right_x) {
     visible_ids_.clear();
     const auto &pins = clipboard_.pins();
     const bool has_entries = !clipboard_.history().empty() || !pins.empty();
-    filter_->set_visible(browsing_ && !confirm_clear_ && (editing_pin_ || has_entries));
+    filter_->set_visible(browsing_ && !confirm_clear_ && !reviewing_pins_ && (editing_pin_ || has_entries));
     using PinState = ClipboardManager::PinState;
     const char *pin_detail = "";
     switch (clipboard_.pin_state()) {
@@ -3877,10 +3911,44 @@ void SessionMenu::open(Rect area, int right_x) {
     case PinState::Invalid: pin_detail = shell_text("Check name or expired entry", "Sprawdź nazwę lub wygasły wpis"); break;
     case PinState::Full: pin_detail = shell_text("Limit: 32 pins, 1 MiB", "Limit: 32 wpisy, 1 MiB"); break;
     case PinState::Failed: pin_detail = shell_text("Pin storage error", "Błąd magazynu przypięć"); break;
-    case PinState::Conflict: pin_detail = shell_text("Pins changed — reload", "Przypięcia zmienione — odśwież"); break;
+    case PinState::Conflict: pin_detail = shell_text("Profile changed", "Profil zmieniony"); break;
     case PinState::Unsynced: pin_detail = shell_text("Sync failed", "Błąd synchronizacji"); break;
     }
-    if (confirm_clear_) {
+    if (discard_pins_) {
+        rows.push_back({shell_text("‹ Cancel", "‹ Anuluj"), {}, {}});
+        rows.push_back({shell_text("Discard my changes and reload pins", "Porzuć moje zmiany i odczytaj przypięcia"), {}, {}});
+        first_history_entry_ = rows.size();
+    } else if (reviewing_pins_) {
+        auto *review = clipboard_.pin_review();
+        rows.push_back({shell_text("‹ Cancel — keep draft", "‹ Anuluj — zachowaj szkic"), pin_detail, {}});
+        size_t count = 0, bytes = 0;
+        if (review) for (const auto &row : review->rows) if (row.keep) {
+            ++count;
+            bytes += row.entry.text.size();
+        }
+        bool full = count > ClipboardPins::max_count || bytes > ClipboardPins::max_bytes;
+        rows.push_back({review ? shell_text("Save checked pins", "Zapisz zaznaczone przypięcia") :
+                                 shell_text("Retry saving draft", "Ponów zapis szkicu"),
+                        !review ? "" : full ? shell_text("Limit: 32 pins, 1 MiB", "Limit: 32 wpisy, 1 MiB") :
+                        std::to_string(count) + " · " + std::to_string(bytes) + " B", {}});
+        rows.push_back({shell_text("Discard draft…", "Porzuć szkic…"), {}, {}});
+        if (review && review->order_conflict)
+            rows.push_back({shell_text("Switch order", "Zmień kolejność"), review->local_order ?
+                shell_text("Local", "Lokalna") : shell_text("Disk", "Z dysku"), {}});
+        if (review) for (const auto &row : review->rows) {
+            using Origin = ClipboardPinMerge::Origin;
+            std::string label = row.keep ? "[x] " : "[ ] ";
+            switch (row.origin) {
+            case Origin::Shared: break;
+            case Origin::Local: label += shell_text("Mine: ", "Moje: "); break;
+            case Origin::Disk: label += shell_text("Disk: ", "Dysk: "); break;
+            case Origin::DeletedHere: label += shell_text("Deleted here: ", "Usunięto tu: "); break;
+            case Origin::DeletedElsewhere: label += shell_text("Deleted on disk: ", "Usunięto na dysku: "); break;
+            }
+            rows.push_back({label + clipboard_preview(row.entry.name), clipboard_preview(row.entry.text), {}});
+        }
+        first_history_entry_ = rows.size();
+    } else if (confirm_clear_) {
         rows.push_back({shell_text("‹ Cancel", "‹ Anuluj"), {}, {}});
         rows.push_back({shell_text("Permanently delete all pins", "Trwale usuń wszystkie przypięcia"), pin_detail, {}});
         first_history_entry_ = rows.size();
@@ -3943,9 +4011,10 @@ void SessionMenu::open(Rect area, int right_x) {
                             std::to_string(selection.size()) + ")", {}, {}});
         }
         if (!combining_) {
-            rows.push_back({managing_pins_ ? shell_text("Done managing pins", "Zakończ zarządzanie przypięciami")
+            rows.push_back({clipboard_.pending_pins() ? shell_text("Review pin changes…", "Przejrzyj zmiany przypięć…") :
+                            managing_pins_ ? shell_text("Done managing pins", "Zakończ zarządzanie przypięciami")
                                             : shell_text("Pin or edit…", "Przypnij lub edytuj…"), pin_detail, {}});
-            if (managing_pins_) {
+            if (managing_pins_ && !clipboard_.pending_pins()) {
                 rows.push_back({shell_text("Reload pins", "Odśwież przypięcia"), {}, {}});
                 if (!pins.empty()) rows.push_back({shell_text("Clear pins…", "Wyczyść przypięcia…"), {}, {}});
             }

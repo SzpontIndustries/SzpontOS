@@ -415,7 +415,7 @@ private:
     SzpontUI::Rect area_{};
     int right_x_{};
     bool browsing_{}, removing_{}, combining_{};
-    bool managing_pins_{}, confirm_clear_{};
+    bool managing_pins_{}, confirm_clear_{}, reviewing_pins_{}, discard_pins_{};
     size_t editing_pin_{};
     std::string saved_query_;
     void edit_pin(size_t id);

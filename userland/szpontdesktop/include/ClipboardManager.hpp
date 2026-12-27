@@ -39,7 +39,11 @@ public:
     PinState pin_state() const { return pin_state_; }
     const auto &pins() const { return pins_; }
     const Entry *find(Id id) const;
-    enum class PinAction { Reload, Name, Earlier, Later, DeletePin, Clear };
+    enum class PinAction { Reload, Name, Earlier, Later, DeletePin, Clear, Retry, Discard };
+    bool pending_pins() const { return bool(pin_draft_); }
+    ClipboardPinMerge *pin_review() {
+        return pin_draft_ && pin_draft_->review_ready ? &pin_draft_->merge : nullptr;
+    }
     bool edit_pins(PinAction action, Id id = 0, const std::string &name = {});
     enum class Separator { Line, Space, Comma, Empty };
     enum class Result { Empty, Ready, Missing, TooLarge };
@@ -106,7 +110,7 @@ private:
     bool readable_{}, initial_{true}, draining_{}, conflict_{};
     std::vector<Atom> text_targets_;
     static constexpr size_t max_item = ClipboardPins::max_item;
-    std::shared_ptr<ClipboardPins> pin_job_;
+    std::shared_ptr<ClipboardPins> pin_job_, pin_draft_;
     ClipboardPins::List pins_;
     PinState pin_state_{PinState::Busy};
     void poll_pins();

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ClipboardPinMerge.hpp"
 #include <SzpontUI/Core/Utf8.hpp>
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <atomic>
@@ -7,14 +8,6 @@
 #include <unistd.h>
 
 namespace SzpontDesktop {
-
-struct ClipboardEntry {
-    size_t id{}; // Session-local, never serialized.
-    std::string text, name{};
-    bool operator==(const ClipboardEntry &other) const {
-        return name == other.name && text == other.text;
-    }
-};
 
 struct ClipboardPins {
     using List = std::vector<ClipboardEntry>;
@@ -36,8 +29,9 @@ struct ClipboardPins {
 
     std::string directory;
     uid_t uid{geteuid()};
-    List base, entries;
-    bool saving{};
+    List base, entries, reviewed;
+    ClipboardPinMerge merge;
+    bool saving{}, retry{}, review_ready{};
     std::atomic<bool> done{};
     State result{State::Failed};
 
@@ -52,14 +46,34 @@ struct ClipboardPins {
             if (status == ProfileRead::Loaded || status == ProfileRead::Missing) result = State::Ready;
             return;
         }
-        List installed;
+        for (auto &entry : entries) if (!entry.key) {
+            uint64_t key;
+            if (getentropy(&key, sizeof(key))) return;
+            entry.key = key | (uint64_t(1) << 63);
+        }
+        List installed, candidate;
         std::string error;
-        auto status = ProfileIO::publish_profile(profile, base, installed, decode, [this](FILE *file) {
-            auto data = encode(entries);
+        auto status = ProfileIO::update_profile(profile, installed, decode, [&](const List &current) {
+            if (current == base) candidate = entries;
+            else {
+                merge.compare(base, entries, current, retry);
+                candidate = merge.selected();
+                // A reviewed decision only authorizes the snapshot shown to the user.
+                if (retry || merge.conflict || !fits(candidate)) {
+                    reviewed = current;
+                    review_ready = true;
+                    return ProfileSave::Conflict;
+                }
+            }
+            return ProfileSave::Saved;
+        }, [&](FILE *file) {
+            auto data = encode(candidate);
             return fwrite(data.data(), 1, data.size(), file) == data.size();
-        }, error, "Clipboard pins changed");
+        }, error);
         if (status == ProfileSave::Conflict) result = State::Conflict;
-        else if (installed == entries) {
+        else if (installed == candidate) {
+            if (status == ProfileSave::Saved || status == ProfileSave::PublishedUnsynced)
+                entries = std::move(candidate);
             if (status == ProfileSave::Saved) result = State::Ready;
             if (status == ProfileSave::PublishedUnsynced) result = State::Unsynced;
         }
@@ -75,13 +89,15 @@ private:
     }
 
     static std::string encode(const List &list) {
-        std::string data = "SZCP1";
+        std::string data = "SZCP2";
         auto put = [&](uint32_t n) {
             for (int i = 0; i < 4; ++i) data += static_cast<char>(n >> (8 * i));
         };
         put(geteuid());
         put(list.size());
         for (const auto &entry : list) {
+            put(entry.key);
+            put(entry.key >> 32);
             put(entry.name.size());
             put(entry.text.size());
             data += entry.name;
@@ -95,7 +111,7 @@ private:
         struct stat st{};
         if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
             (st.st_mode & 0077) || st.st_size < 17 ||
-            size_t(st.st_size) > 17 + max_bytes + max_count * (8 + max_name)) return false;
+            size_t(st.st_size) > 17 + max_bytes + max_count * (16 + max_name)) return false;
         std::string data(st.st_size, '\0');
         for (size_t pos = 0; pos < data.size();) {
             auto n = read(fd, data.data() + pos, data.size() - pos);
@@ -109,15 +125,23 @@ private:
             return value;
         };
         size_t end = data.size() - 4, pos = 13, count = get(9);
-        if (data.compare(0, 5, "SZCP1") || get(5) != geteuid() || count > max_count ||
+        bool legacy = !data.compare(0, 5, "SZCP1");
+        if ((!legacy && data.compare(0, 5, "SZCP2")) || get(5) != geteuid() || count > max_count ||
             get(end) != checksum(std::string_view(data.data(), end))) return false;
         List list;
         while (count--) {
-            if (end - pos < 8) return false;
+            if (end - pos < (legacy ? 8u : 16u)) return false;
+            // Readers of the same v1 snapshot must agree even for duplicate pins.
+            uint64_t key = (uint64_t(get(end)) << 8) | (list.size() + 1);
+            if (!legacy) {
+                key = get(pos) | (uint64_t(get(pos + 4)) << 32);
+                pos += 8;
+            }
+            if (!key || ClipboardPinMerge::position(list, key) >= 0) return false;
             size_t name = get(pos), text = get(pos + 4);
             pos += 8;
             if (name > max_name || !text || text > max_item || name + text > end - pos) return false;
-            ClipboardEntry entry{0, data.substr(pos + name, text), data.substr(pos, name)};
+            ClipboardEntry entry{0, data.substr(pos + name, text), data.substr(pos, name), key};
             if (!valid_name(entry.name) || entry.text.find('\0') != entry.text.npos ||
                 !SzpontUI::Utf8::valid(entry.text)) return false;
             list.push_back(std::move(entry));
