@@ -413,6 +413,7 @@ struct PickerIdentity {
 };
 
 struct BookmarkJob : DirectoryBookmarks::Job {
+    std::optional<file_version_t> history_version;
     std::optional<PickerBookmarkRepair::Repair> repair;
     PickerBookmarkRepair::Labels labels;
     PickerLocations::Places locations, original;
@@ -753,6 +754,9 @@ ProfileRead open_recent(PickerJournal &journal, RecentProfile &current) {
     });
 }
 
+struct RecentRelocation;
+bool merge_recent(RecentProfile &, const RecentRelocation &, bool);
+
 struct RecentEdit {
     using Kind = PickerJournal::Kind;
     static constexpr Kind Add = PickerJournal::Add, Remove = PickerJournal::Remove, Clear = PickerJournal::Clear,
@@ -766,6 +770,7 @@ struct RecentEdit {
     // the exact entry observed before the location picker was opened.
     std::shared_ptr<const RecentDocument> original{};
     bool confirmed{};
+    std::shared_ptr<const RecentRelocation> batch{};
 
     bool barrier() const { return kind == Clear || kind == Disable; }
 
@@ -793,6 +798,8 @@ struct RecentEdit {
             if (current.enabled) return {ProfileSave::Saved};
             current.enabled = true;
             ++current.epoch;
+        } else if (batch) {
+            if (!merge_recent(current, *batch, kind == Remove)) return {ProfileSave::Saved};
         } else if (original) {
             auto &entries = current.entries;
             auto slot = std::find(entries.begin(), entries.end(), *original);
@@ -935,6 +942,7 @@ struct CollectionIssue {
 #include "PickerCollections.hpp"
 #include "PickerCollectionMerge.hpp"
 #include "CollectionRelocation.hpp"
+#include "RecentRelocation.hpp"
 
 struct DocumentPreview {
     struct Match {
@@ -1164,6 +1172,10 @@ struct PickerIO {
         std::optional<uint64_t> recent_epoch;
         uint64_t displayed_epoch{};
         std::optional<RecentDocument> repaired;
+        std::optional<RecentRelocation> history_review;
+        std::shared_ptr<const RecentRelocation> submitted_history;
+        bool pruning{};
+        file_version_t history_version{};
         bool review_only{};
         bool open_after_collect{};
         SaveChoice save_choice{SaveChoice::Inspect};
@@ -1410,7 +1422,7 @@ struct PickerIO {
         pthread_mutex_unlock(&mutex);
     }
 
-    bool read_recent(RecentProfile &data) {
+    bool read_recent(RecentProfile &data, file_version_t *version = nullptr) {
         recent_epoch.reset();
         if (temporary) {
             data.enabled = false;
@@ -1421,6 +1433,7 @@ struct PickerIO {
         try {
             PickerJournal journal(profile, recent_name);
             auto state = open_recent(journal, data);
+            if (version) *version = journal.version;
             ok = state == ProfileRead::Loaded || state == ProfileRead::Missing;
             result = ok ? PickerSaveResult{ProfileSave::Saved} : picker_read_error(state);
             if (ok && data.enabled) recent_epoch = data.epoch;
@@ -1508,7 +1521,7 @@ struct PickerIO {
             pthread_mutex_unlock(&mutex);
             if (resolved) return;
             if (withdraw && !edits.empty() && !edits.back().handed_off &&
-                edits.back().kind == RecentEdit::Add && !edits.back().original) {
+                edits.back().kind == RecentEdit::Add && !edits.back().original && !edits.back().batch) {
                 edits.pop_back();
                 // The cancelled open no longer needs a retry. Refresh the policy
                 // instead of leaving its error attached to the next selection.
@@ -1574,6 +1587,9 @@ struct PickerIO {
             if (bookmarks && (!done || bookmarks->operation != BookmarkJob::Operation::Load)) {
                 try {
                     if (profile.attached()) {
+                        file_version_t version{};
+                        if (!szpont_lversion((profile.directory + "/" + recent_name + ".conf").c_str(), &version) || errno == ENOENT)
+                            bookmarks->history_version = version;
                         bookmarks->locations = PickerLocations::load(parent_dir(profile.directory), home, bookmarks->watch);
                         if (bookmarks->repair)
                             bookmarks->repair->apply(*bookmarks, [&] { return profile.attached(); });
@@ -2283,8 +2299,13 @@ struct PickerIO {
 
     int load_recent(Job &job) {
         RecentProfile data;
-        if (!read_recent(data)) return EIO;
+        if (!read_recent(data, &job.history_version)) return EIO;
         job.remember = data.enabled;
+        if (job.submitted_history && data.enabled) {
+            job.failure = job.displayed_epoch == data.epoch ? job.submitted_history->outcome(data, job.pruning) :
+                          "History reset elsewhere. Review again.";
+        }
+        if (!data.enabled || job.displayed_epoch != data.epoch) job.history_review.reset();
         if (job.repaired && (job.displayed_epoch != data.epoch || !data.enabled ||
             std::find(data.entries.begin(), data.entries.end(), *job.repaired) == data.entries.end())) {
             job.failure = "History or document changed. Locate again.";
@@ -2300,10 +2321,30 @@ struct PickerIO {
             auto row = std::make_shared<PickerSnapshot::Row>();
             row->recent = std::make_shared<RecentDocument>(item);
             bool valid = preview_recent(item, *row);
+            if (job.history_review) {
+                if (valid) continue;
+                job.history_review->originals.push_back(item);
+            }
             if (job.repaired && item == *job.repaired) job.selected = int(job.snapshot.results.size());
             row->entry = {std::move(name), (!valid ? "Unavailable or replaced · " : row->changed ? "Changed · " : "") +
                           parent_dir(item.path), ":file"};
             job.snapshot.results.push_back(std::move(row));
+        }
+        if (job.history_review) {
+            auto &review = *job.history_review;
+            if (review.originals.empty()) {
+                job.failure = "No unavailable documents in this view.";
+            } else if (!review.move.destination.empty()) {
+                int error = review.scan(data, read_document, [&] { return generation != job.generation; });
+                if (error == ECANCELED) return error;
+                if (error) {
+                    review.move = {};
+                    job.failure = "Cannot verify the move. Choose the folders again.";
+                } else {
+                    for (size_t i = 0; i < review.originals.size(); ++i)
+                        job.snapshot.results[i] = review.row(i);
+                }
+            }
         }
         return 0;
     }
@@ -2447,6 +2488,14 @@ struct PickerIO {
             }
         } else if (job.expected) {
             job.checked = job.expected->identity;
+            if (job.action == Action::Open && job.expected->recent && job.expected->recent->path != target) {
+                // A relocated result must still be a direct, unambiguous file.
+                auto epoch = szpont_tree_epoch();
+                DocumentVersion now;
+                if (CollectionRelocation::directories(parent_dir(target)) || read_document(target, now, false) ||
+                    now.file.multiple || !(now.parent == job.parent) || !now.file.same_revision(*job.checked) ||
+                    epoch != szpont_tree_epoch()) return EAGAIN;
+            }
             if (int error = validate(job)) return error;
             if (job.action == Action::Browse) {
                 if (int error = scan(job)) return error;
@@ -2490,6 +2539,10 @@ struct PickerIO {
 bool RecentDocument::revalidate() const {
     DocumentVersion now;
     return recordable() && !PickerIO::read_document(path, now) && *this == capture(path, now.file, now.parent);
+}
+
+bool merge_recent(RecentProfile &current, const RecentRelocation &review, bool remove) {
+    return review.merge(current, remove, PickerIO::read_document);
 }
 
 } // namespace
@@ -2596,6 +2649,14 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<Button> forget{std::make_shared<Button>("Remove entry")};
     std::shared_ptr<Button> clear_recent{std::make_shared<Button>("Clear history")};
     std::shared_ptr<Button> review{std::make_shared<Button>("Use current version")};
+    std::shared_ptr<Button> repair_history{std::make_shared<Button>("Repair…")};
+    std::shared_ptr<TextBox> history_base{std::make_shared<NavigationInput<TextBox>>()};
+    std::shared_ptr<Button> choose_base{std::make_shared<Button>("New folder…")};
+    std::shared_ptr<Button> apply_history{std::make_shared<Button>("Apply")};
+    std::shared_ptr<Button> prune_history{std::make_shared<Button>("Remove stale")};
+    std::optional<RecentRelocation> history_review;
+    file_version_t history_version{};
+    bool confirm_prune{};
     std::shared_ptr<FilePicker> locator;
     std::shared_ptr<DialogPanel> bookmark_review{std::make_shared<DialogPanel>()};
     bool locating_bookmark{};
@@ -2847,6 +2908,22 @@ struct FilePicker::Content : Widget {
             add_child(forget);
             add_child(clear_recent);
             add_child(review);
+            add_child(repair_history);
+            add_child(history_base);
+            history_base->set_placeholder("Original base folder");
+            history_base->on_text_changed.connect([this](const std::string &) {
+                if (history_review) history_controls();
+            });
+            for (auto &control : {choose_base, apply_history, prune_history}) add_child(control);
+            repair_history->on_click.connect([this] {
+                if (busy || !showing_recent) return;
+                if (history_review) history_review.reset();
+                else history_review.emplace();
+                project_current();
+            });
+            choose_base->on_click.connect([this] { choose_history_base(); });
+            apply_history->on_click.connect([this] { publish_history(false); });
+            prune_history->on_click.connect([this] { publish_history(true); });
             add_child(remember);
             recent->set_enabled(false);
             recent->on_click.connect([this] {
@@ -2865,6 +2942,15 @@ struct FilePicker::Content : Widget {
             review->on_click.connect([this] {
                 int i = files->selected();
                 auto row = files->choice(i);
+                if (history_review && !busy && row && row->location) {
+                    auto &proposal = history_review->move.rows[i];
+                    proposal.selected = !proposal.selected;
+                    files->snapshot.results[i] = history_review->row(i);
+                    review->set_text(proposal.selected ? "Exclude" : "Include");
+                    history_controls();
+                    files->update();
+                    return;
+                }
                 if (!showing_recent || busy || !row || !row->recent || focus != row) return;
                 if (!row->location) return locate_document(row->recent);
                 if (!row->changed) return;
@@ -3118,6 +3204,10 @@ struct FilePicker::Content : Widget {
                 forget->set_enabled(true);
                 review->set_text(row->location ? "Use current version" : "Locate document…");
                 review->set_enabled(row->changed || !row->location);
+                if (history_review && row->location) {
+                    review->set_text(history_review->move.rows[index].selected ? "Exclude" : "Include");
+                    review->set_enabled(true);
+                }
                 if (!files->can_mark(index)) {
                     clear_choices();
                     selection.reset();
@@ -3180,6 +3270,9 @@ struct FilePicker::Content : Widget {
     }
 
     void recent_controls(bool visible) {
+        if (!visible) history_review.reset();
+        repair_history->set_visible(visible);
+        history_controls();
         sync_search_mode();
         for (auto &control : {forget, clear_recent, review}) control->set_visible(visible);
         remember->set_visible(visible);
@@ -3191,6 +3284,65 @@ struct FilePicker::Content : Widget {
         recursive->set_enabled(!visible);
         path->set_enabled(!visible);
         recent->set_text(visible ? "Return to folder" : "Recent documents");
+    }
+
+    void history_controls() {
+        bool active = history_review.has_value();
+        confirm_prune = false;
+        repair_history->set_text(active ? "Back to history" : "Repair…");
+        search->set_visible(!active);
+        for (auto &control : {recursive, match_case, content_search}) control->set_visible(!active);
+        history_base->set_visible(active);
+        for (auto &control : {choose_base, apply_history, prune_history}) control->set_visible(active);
+        if (!active) return;
+        const auto &plan = *history_review;
+        size_t selected = 0, stale = 0;
+        for (size_t i = 0; i < plan.originals.size(); ++i) {
+            if (plan.unresolved(i)) ++stale;
+            else if (plan.move.rows[i].selected) ++selected;
+        }
+        choose_base->set_enabled(!plan.originals.empty());
+        apply_history->set_text("Apply " + std::to_string(selected));
+        apply_history->set_enabled(selected != 0 && history_base->text() == plan.move.source);
+        prune_history->set_text("Remove stale " + std::to_string(stale));
+        prune_history->set_enabled(stale != 0);
+    }
+
+    void choose_history_base() {
+        if (!history_review || busy || (locator && locator->is_visible())) return;
+        auto source = history_base->text();
+        while (source.size() > 1 && source.back() == '/') source.pop_back();
+        if (!CollectionRelocation::safe(source)) {
+            status = "Enter the absolute original folder.";
+            return update();
+        }
+        locator = std::make_shared<FilePicker>("New location of " + source, false, directory, &picker);
+        std::weak_ptr<Content> owner = std::static_pointer_cast<Content>(shared_from_this());
+        locator->choose_directory().connect([owner, source, epoch = displayed_epoch](const std::string &path, file_version_t id) {
+            auto self = owner.lock();
+            if (!self || !self->io || !self->history_review || self->busy || self->displayed_epoch != epoch) return;
+            auto job = std::make_unique<PickerIO::Job>();
+            auto &move = job->history_review.emplace().move;
+            move.source = source;
+            move.destination = path;
+            move.folder = {id, {}, S_IFDIR};
+            self->project_recent(std::move(job));
+        });
+        locator->show();
+    }
+
+    void publish_history(bool remove) {
+        if (!history_review || busy || !showing_recent) return;
+        if (remove && !confirm_prune) {
+            confirm_prune = true;
+            prune_history->set_text("Confirm removal");
+            status = "Remove all shown entries without a verified destination?";
+            return update();
+        }
+        RecentEdit edit{remove ? RecentEdit::Remove : RecentEdit::Add, {}};
+        edit.batch = std::make_shared<RecentRelocation>(std::move(*history_review));
+        history_review.reset();
+        edit_recent(std::move(edit));
     }
 
     void show_recent(bool visible) {
@@ -3246,7 +3398,10 @@ struct FilePicker::Content : Widget {
             owner->io->edit_recent(std::move(edit));
             owner->search->set_text({});
             owner->query.clear();
-            owner->project_current(false, std::move(candidate));
+            owner->history_review.reset();
+            auto job = std::make_unique<PickerIO::Job>();
+            job->repaired = std::move(candidate);
+            owner->project_recent(std::move(job));
         }
         picker.close();
     }
@@ -3254,8 +3409,11 @@ struct FilePicker::Content : Widget {
     void edit_recent(RecentEdit edit) {
         if (!io || !showing_recent || busy) return;
         edit.epoch = displayed_epoch;
+        auto job = std::make_unique<PickerIO::Job>();
+        job->submitted_history = edit.batch;
+        job->pruning = edit.kind == RecentEdit::Remove;
         io->edit_recent(std::move(edit));
-        project_current();
+        project_recent(std::move(job));
     }
 
     void reset_recent() {
@@ -4028,25 +4186,32 @@ struct FilePicker::Content : Widget {
         project_current();
     }
 
-    void project_current(bool background = false, std::optional<RecentDocument> repaired = {}) {
+    void project_recent(std::unique_ptr<PickerIO::Job> job) {
+        if (!io || closing->phase != Phase::Browsing || !showing_recent) return;
+        clear_preview();
+        reset_recent();
+        job->action = active = Action::Recent;
+        if (history_review) {
+            history_review.emplace();
+            if (!job->history_review) job->history_review.emplace();
+        }
+        history_controls();
+        repair_history->set_enabled(false);
+        job->displayed_epoch = displayed_epoch;
+        busy = true;
+        projection(*job, false);
+        search_info = "Loading recent documents…";
+        io->request(std::move(job));
+        update();
+    }
+
+    void project_current(bool background = false) {
         if (!io || closing->phase != Phase::Browsing || !files->snapshot.rows) return;
         cancel_rename();
+        if (showing_recent) return project_recent(std::make_unique<PickerIO::Job>());
         // Keep the cursor through periodic reconciliations of the same search.
         // Selection changes, watch events and new queries invalidate it directly.
         if (!background || preview.matches.empty()) clear_preview();
-        if (showing_recent) {
-            reset_recent();
-            auto job = std::make_unique<PickerIO::Job>();
-            job->action = active = Action::Recent;
-            job->repaired = std::move(repaired);
-            job->displayed_epoch = displayed_epoch;
-            busy = true;
-            projection(*job, false);
-            search_info = "Loading recent documents…";
-            io->request(std::move(job));
-            update();
-            return;
-        }
         ++revision;
         // An outstanding confirmation belongs to the old projection too.
         if (busy && (active == Action::Open || active == Action::Save || checking_collection() ||
@@ -4330,6 +4495,8 @@ struct FilePicker::Content : Widget {
 
     void receive_bookmarks(BookmarkJob &job) {
         bookmark_busy = false;
+        if (showing_recent && !busy && job.history_version && !picker_revision(*job.history_version, history_version) &&
+            (!locator || !locator->is_visible())) project_current();
         drop_location_watch();
         location_watch = std::exchange(job.watch.fd, -1);
         if (location_watch >= 0) Application::instance()->watch_fd(location_watch, [weak = weak_from_this()] {
@@ -5020,6 +5187,15 @@ struct FilePicker::Content : Widget {
         }
         if (job->action == Action::Recent) {
             busy = false;
+            history_version = job->history_version;
+            history_review = std::move(job->history_review);
+            if (job->error) history_review.reset();
+            if (history_review) {
+                const auto &source = history_review->move.source;
+                history_base->set_text(source.empty() ? history_review->common_base() : source);
+            }
+            history_controls();
+            repair_history->set_enabled(!job->error && job->remember);
             if (!job->error) displayed_epoch = job->displayed_epoch;
             // Allow opting out even while a previous edit is awaiting retry.
             remember->set_enabled(!job->error || (!recent_error.empty() && job->remember));
@@ -5030,6 +5206,8 @@ struct FilePicker::Content : Widget {
             if (!job->error) files->snapshot.results.swap(job->snapshot.results);
             search_info = !job->remember ? "History is off." : files->item_count() ?
                 "Select a document to preview it." : "No matching recent documents.";
+            if (history_review) search_info = history_review->move.rows.empty() ?
+                "Check the old base above, then choose the new folder." : "Include repairs or open a verified file.";
             if (!job->error && job->repaired) {
                 if (job->selected >= 0) files->set_selected(job->selected, true);
                 else search_info = "History updated. Document hidden by filters.";
@@ -5329,6 +5507,10 @@ struct FilePicker::Content : Widget {
             }
         }
         search->set_bounds({gap, filter_y, split - gap * 2, row});
+        history_base->set_bounds(search->bounds());
+        choose_base->set_bounds(content_search->bounds());
+        apply_history->set_bounds(match_case->bounds());
+        prune_history->set_bounds(recursive->bounds());
         if (!filters.empty()) {
             if (!save) { filter_y += row + gap; split = gap; }
             types->set_bounds({split, filter_y, width() - split - gap, row});
@@ -5367,7 +5549,8 @@ struct FilePicker::Content : Widget {
         int sidebar = width() / 3;
         set_list->set_bounds({gap, top, sidebar, list_height});
         recent->set_bounds({gap, sort_y, sidebar, row});
-        review->set_bounds({sidebar + gap * 2, sort_y, width() - sidebar - gap * 3, row});
+        review->set_bounds({sidebar + gap * 2, sort_y, width() - sidebar - gap * 4 - toggle, row});
+        repair_history->set_bounds({width() - gap - toggle, sort_y, toggle, row});
         forget->set_bounds({gap, toolbar, ui_px(144), row});
         clear_recent->set_bounds({gap * 2 + ui_px(144), toolbar, ui_px(144), row});
         remember->set_bounds({gap * 3 + ui_px(288), toolbar, width() - gap * 5 - ui_px(288) - toggle, row});
@@ -5396,6 +5579,8 @@ struct FilePicker::Content : Widget {
             painter.draw_text({ui_px(12), old_base->bounds().y, ui_px(76), old_base->height()}, "Old base",
                               theme.caption_font(), theme.text_secondary());
         auto heading = reviewing_move() ? relocation->source + " → " + relocation->destination :
+                       history_review ? (history_review->move.destination.empty() ? std::string("Unavailable documents") :
+                           history_review->move.source + " → " + history_review->move.destination) :
                        collected->is_visible() ? "Opening order · " + std::to_string(collection.size()) :
                        (files->multiple_ ? std::to_string(files->marks_.size()) + " selected · " : "") +
                        (showing_recent ? "Recent documents" : directory);
