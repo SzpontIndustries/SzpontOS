@@ -22,6 +22,7 @@
 #include <utility>
 #include <atomic>
 #include <cstring>
+#include <string_view>
 #include <cstdio>
 #include <cerrno>
 #include <cstdlib>
@@ -41,33 +42,107 @@ using namespace SzpontDesktop;
 // Keep the shared lock through X11 verification: a writer may already have
 // installed a new keymap while its session.conf is still being staged.
 struct SessionProfile {
-    int directory{-1};
+    const bool system_only{session_system_only() != 0};
+    std::string home;
+    const uint64_t generation;
+    int directory{-1}, fd{-1}, notify{-1};
+    std::atomic<bool> done{false};
     session_settings_t settings{};
-    bool rejected{}, busy{};
+    bool rejected{}, busy{}, account{};
 
     SessionProfile(const SessionProfile &) = delete;
     SessionProfile &operator=(const SessionProfile &) = delete;
-    ~SessionProfile() { if (directory >= 0) close(directory); }
+    ~SessionProfile() {
+        if (directory >= 0) close(directory);
+        if (fd >= 0) close(fd);
+        if (notify >= 0) close(notify);
+    }
 
-    SessionProfile() {
-        if (session_system_only()) {
+    explicit SessionProfile(uint64_t revision) : generation(revision) {
+        if (!system_only) {
+            if (const char *path = getenv("HOME")) home = path;
+        }
+    }
+
+    void load() {
+        if (system_only) {
             settings = session_system_settings();
             return;
         }
-        const char *home = getenv("HOME");
-        directory = session_lock_profile(home, LOCK_SH);
+        directory = session_lock_profile(home.c_str(), LOCK_SH);
         int error = errno;
         if (directory >= 0) {
+            // A crashed Settings writer drops its lock but its transaction
+            // may still roll back. Only the rename to .committed is final.
+            struct stat st{};
+            if (!lstat((home + "/.config/szpontos/.settings.journal").c_str(), &st) || errno != ENOENT) {
+                busy = true;
+                return;
+            }
             session_update_t update;
-            if (!session_begin_profile(home, directory, &update, &settings)) {
-                if (update.base.filesystem) return;
+            if (!session_begin_profile(home.c_str(), directory, &update, &settings)) {
+                account = update.base.filesystem != 0;
+                if (account) return;
                 error = ENOENT;
-            } else error = errno;
+            } else error = errno == ENOENT ? EAGAIN : errno;
         }
         busy = error == EAGAIN || error == EINTR || error == EBUSY;
         if (busy) return;
         rejected = error != ENOENT;
         settings = session_system_settings();
+    }
+
+    void watch() {
+        if (system_only) return;
+        notify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+        if (notify < 0) return;
+        constexpr auto mask = IN_ONLYDIR | IN_DONT_FOLLOW | IN_CREATE | IN_DELETE | IN_MOVE |
+                              IN_MODIFY | IN_CLOSE_WRITE | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF;
+        inotify_add_watch(notify, "/etc", mask);
+        // Session settings always live under HOME, independent of XDG_CONFIG_HOME.
+        if (home.empty() || home.front() != '/' || home.size() > 200) return;
+        std::string path = home;
+        for (auto suffix : {"", "/.config", "/szpontos"}) {
+            path += suffix;
+            if (inotify_add_watch(notify, path.c_str(), mask) < 0) break;
+        }
+    }
+
+    static bool invalidated(int watch_fd) {
+        if (watch_fd < 0) return false;
+        char buffer[4096];
+        for (int batch = 0; batch < 4; ++batch) {
+            auto n = read(watch_fd, buffer, sizeof(buffer));
+            if (n <= 0) return !n || errno != EAGAIN;
+            for (ssize_t pos = 0; pos < n;) {
+                inotify_event event;
+                if (size_t(n - pos) < sizeof(event)) return true;
+                std::memcpy(&event, buffer + pos, sizeof(event));
+                pos += sizeof(event);
+                if (!event.len || event.len > size_t(n - pos) ||
+                    (event.mask & (IN_Q_OVERFLOW | IN_IGNORED | IN_UNMOUNT | IN_DELETE_SELF | IN_MOVE_SELF)))
+                    return true;
+                std::string_view name(buffer + pos, strnlen(buffer + pos, event.len));
+                if (name.empty() || name == ".config" || name == "szpontos" || name == "session.conf" ||
+                    name == ".settings.journal" || name == "environment" || name == "localtime") return true;
+                pos += event.len;
+            }
+        }
+        return true;
+    }
+
+    static void *run(void *arg) {
+        std::unique_ptr<std::shared_ptr<SessionProfile>> owner(static_cast<std::shared_ptr<SessionProfile> *>(arg));
+        auto &job = **owner;
+        try {
+            job.watch();
+            job.load();
+        } catch (const std::bad_alloc &) {
+            job.busy = true;
+        }
+        job.done = true;
+        while (eventfd_write(job.fd, 1) < 0 && errno == EINTR) {}
+        return nullptr;
     }
 };
 
@@ -311,6 +386,9 @@ public:
         if (pin_job_) app_.unwatch_fd(pin_job_->fd);
         clipboard_.on_history_changed = {};
         app_.cancel_timer(maintenance_);
+        app_.cancel_timer(session_timer_);
+        close_session_watch();
+        if (session_job_) app_.unwatch_fd(session_job_->fd);
         app_.cancel_timer(scan_timer_);
         stop_startup();
         app_.cancel_timer(config_timer_);
@@ -475,7 +553,7 @@ public:
             if (event.type == ClientMessage && event.xclient.window == backend_.root_window() &&
                 event.xclient.message_type == region_atom_ && event.xclient.format == 32) {
                 // The event is only an invalidation: never trust settings from another X client.
-                refresh_session();
+                if (!system_only_) invalidate_session();
                 return true;
             }
             if (event.type == ConfigureNotify && event.xconfigure.window == backend_.root_window()) {
@@ -544,13 +622,16 @@ public:
             pins_pending_ = true;
             poll_pins(); // Resume the account journal even without a new click.
         }
+        refresh_pending_ = true;
         refresh_session();
-        if (!scan_timer_) start_scan();
         maintenance_ = app_.set_interval(1000, [this]() {
             // Release the X window outside the close / on_paths signal stack.
             if (picker_ && !picker_->is_visible()) picker_.reset();
             history_.poll();
             poll_pins();
+            if (session_job_ && session_job_->done) complete_session();
+            if (!system_only_ && session_ticks_ < 5) ++session_ticks_;
+            if (!scan_) poll_session();
             if (config_scan_ && config_scan_->done) complete_config();
             if (!config_scan_ && !config_timer_ && ++config_ticks_ >= 5) start_config();
             // A withdrawn frame or a missed RandR notification must also abort the trial.
@@ -564,7 +645,6 @@ public:
                 if (retry_scan_ || (fallback_ticks_ && !--fallback_ticks_)) start_scan();
                 else if (startup_due()) start_scan(!menu_ready_);
             }
-            if (refresh_pending_) refresh_session();
             panel_.update_time();
             reap();
         });
@@ -753,6 +833,12 @@ private:
     }
 
     void start_scan(bool include_menu = true) {
+        // The catalog reads getenv() while resolving localized names. Never
+        // change the process environment during that snapshot.
+        if (session_job_) {
+            retry_scan_ |= include_menu;
+            return;
+        }
         bool startup = startup_due();
         scan_ = CatalogScan::start(include_menu, startup);
         retry_scan_ = include_menu && !scan_;
@@ -762,7 +848,6 @@ private:
 
     void complete_scan() {
         if (!scan_ || !scan_->done) return;
-        if (refresh_pending_) refresh_session();
         if (scan_->result && !scan_->cancelled) {
             close_catalog_watch();
             notify_fd_ = scan_->notify;
@@ -777,6 +862,7 @@ private:
         }
         auto job = std::move(scan_);
         app_.unwatch_fd(job->fd);
+        poll_session();
         if (job->cancelled) return invalidate_catalog();
         if (job->include_menu && !job->result) {
             retry_scan_ = true;
@@ -820,16 +906,63 @@ private:
                                             input.delay_ms, session_repeat_interval(input)}) && mapped;
     }
 
+    void close_session_watch() {
+        if (session_fd_ < 0) return;
+        app_.unwatch_fd(session_fd_);
+        close(session_fd_);
+        session_fd_ = -1;
+    }
+
+    void invalidate_session() {
+        ++session_generation_;
+        refresh_pending_ = true;
+        close_session_watch();
+        if (session_job_ || session_timer_) return;
+        session_timer_ = app_.set_timeout(150, [this] {
+            session_timer_ = 0;
+            if (!scan_) refresh_session();
+        });
+    }
+
+    void poll_session() {
+        if (!session_job_ && !session_timer_ && (refresh_pending_ || session_ticks_ >= 5)) refresh_session();
+    }
+
     void refresh_session() {
-        // The catalog reader uses getenv() for localized names. Finish its
-        // snapshot before changing LANG, then discard it if the language changed.
-        if (scan_ && !scan_->done) {
-            refresh_pending_ = true;
-            return;
-        }
-        SessionProfile candidate;
-        refresh_pending_ = candidate.busy;
+        session_ticks_ = 0;
+        auto job = std::make_shared<SessionProfile>(session_generation_);
+        job->fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (!start_worker(job)) return;
+        session_job_ = std::move(job);
+        app_.watch_fd(session_job_->fd, [this] { complete_session(); });
+    }
+
+    void complete_session() {
+        if (!session_job_ || !session_job_->done) return;
+        auto job = std::move(session_job_);
+        app_.unwatch_fd(job->fd);
+        // A watch and the worker can become readable in the same poll turn.
+        if (job->generation != session_generation_ || SessionProfile::invalidated(session_fd_) ||
+            SessionProfile::invalidated(job->notify)) return invalidate_session();
+        close_session_watch();
+        session_fd_ = std::exchange(job->notify, -1);
+        if (session_fd_ >= 0) app_.watch_fd(session_fd_, [this] {
+            if (SessionProfile::invalidated(session_fd_)) invalidate_session();
+        });
+        refresh_pending_ = job->busy;
         if (refresh_pending_) return;
+
+        // A missing account record is not a committed reset. At login the
+        // baseline environment still needs its first X11 activation.
+        if (!session_applied_ || (!job->rejected && (job->account || !account_active_))) {
+            if (!session_applied_ || session_difference(&active_, &job->settings)) apply_session(*job);
+            else account_active_ = job->account;
+        }
+        job.reset();
+        if (!scan_timer_ && (!menu_ready_ || retry_scan_)) start_scan();
+    }
+
+    void apply_session(const SessionProfile &candidate) {
         const auto &profile = candidate.settings;
         bool input = apply_input(profile);
         bool region = input && !activate_session_settings(&profile);
@@ -857,6 +990,8 @@ private:
 
         bool language_changed = strcmp(active_.lang, profile.lang) != 0;
         active_ = profile;
+        session_applied_ = true;
+        account_active_ = candidate.account;
         if (set_shell_language(getenv("LANG"))) {
             panel_.translate();
             refresh_shell();
@@ -1578,6 +1713,13 @@ private:
     std::vector<pid_t> openers_;
     ScreenPower power_;
     Atom region_atom_{};
+    const bool system_only_{session_system_only() != 0};
+    bool session_applied_{}, account_active_{};
+    int session_fd_{-1};
+    unsigned session_ticks_{};
+    uint64_t session_generation_{};
+    TimerId session_timer_{};
+    std::shared_ptr<SessionProfile> session_job_;
     bool refresh_pending_{};
     Atom display_atom_{};
     DisplayRecovery recovery_{};
@@ -1670,7 +1812,8 @@ int main(int argc, char **argv) {
         // This entry point has no event loop to retry a concurrent save.
         for (int attempt = 0; ; ++attempt) {
             if (attempt) usleep(20000);
-            SessionProfile profile;
+            SessionProfile profile(0);
+            profile.load();
             if (!profile.busy) {
                 if (activate_session_settings(&profile.settings)) return 1;
                 break;
