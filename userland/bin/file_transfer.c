@@ -24,11 +24,14 @@ struct Binding {
 struct Entry {
     Path src, dst, tmp;
     struct stat st;
-    Version original, copy, folder, dest;
+    Version original, copy, folder, source_folder, dest;
     mode_t dest_mode;
     uint64_t reclaim_blocks;
     bool reclaim_inode;
-    bool skip, started, published, removed, completed, uncertain, is_backup;
+    bool skip, started, is_backup;
+    enum { UNPUBLISHED, AMBIGUOUS, PUBLISHED } publication;
+    enum { UNSYNCED, DURABLE } durability;
+    enum { RETAINED, PARTIAL, REMOVAL_UNKNOWN, REMOVED, REMOVAL_SYNCED } removal;
     Entry *backup;
     Binding input, output;
     Entry *parent, *child, *next, *previous, *owner;
@@ -405,56 +408,123 @@ static int stage(Entry *e, Entry **last) {
     return finish(fd, finalize(e, fd));
 }
 
+static int absent(const char *path) {
+    Version now;
+    if (!RETRY(szpont_lversion(path, &now))) return EAGAIN;
+    return errno == ENOENT ? 0 : errno;
+}
+
+static int bound_parent(const char *path, Version expected, Version *now) {
+    Path folder;
+    strcpy(folder, path);
+    parent_path(folder);
+    int error = directory_version(folder, now);
+    if (error) return error;
+    return identical(*now, expected) ? 0 : EAGAIN;
+}
+
 static int validate(Entry *last, bool published) {
     for (Entry *e = last; e; e = e->previous) {
-        int error = verify(e->src, -1, e->original);
+        int error = e->removal >= REMOVED ? absent(e->src) : verify(e->src, -1, e->original);
         if (!error) error = verify(published ? e->dst : e->tmp, -1, e->owner->copy);
         if (error) return error;
     }
     return 0;
 }
 
-static int erase(Entry *last, Entry *source) {
-    int result = 0;
-    Path folder;
-    if (source) {
-        strcpy(folder, source->dst);
-        parent_path(folder);
+/* A staged rename preserves the inode version. A direct move uses copy as
+ * its expected post-rename version (including a possible '..' edit). */
+static int check_names(Entry *root, Entry *last, bool published) {
+    Version now;
+    int error = bound_parent(root->dst, root->folder, &now);
+    if (!error) error = bound_parent(root->src, root->source_folder, &now);
+    if (!error && root->backup) error = verify(root->backup->dst, -1, root->backup->copy);
+    if (!error && last) error = validate(last, published);
+    if (!error && published) {
+        error = absent(last ? root->tmp : root->src);
+        if (!error && !last) error = verify(root->dst, -1, root->copy);
+    } else if (!error) {
+        if (!last) error = verify(root->src, -1, root->original);
+        if (!error) error = root->dest.filesystem ? verify(root->dst, -1, root->dest) : absent(root->dst);
     }
+    return error;
+}
+
+/* Never replay an interrupted mutation. Only a coherent snapshot can prove
+ * either that the old names survived or that the rename took effect. */
+static int reconcile(Entry *root, Entry *last, int failure) {
+    int error = EAGAIN;
+    for (int pass = 0; pass < 8; ++pass) {
+        unsigned long epoch = szpont_tree_epoch();
+        error = check_names(root, last, true);
+        bool unchanged = failure && error && !check_names(root, last, false);
+        if (epoch != szpont_tree_epoch() || error == EINTR || error == EIO) continue;
+        if (!error) {
+            root->publication = PUBLISHED;
+            if (!last) root->removal = REMOVED;
+            return 0;
+        }
+        if (unchanged) {
+            root->publication = UNPUBLISHED;
+            return failure;
+        }
+        break;
+    }
+    root->publication = AMBIGUOUS;
+    return error ? error : EAGAIN;
+}
+
+static int erase(Entry *last, Entry *root, bool source) {
+    if (source && (root->publication != PUBLISHED || root->durability != DURABLE)) return EIO;
+    unsigned long validated = 0;
     for (Entry *e = last; e; e = e->previous) {
+        const char *path = source ? e->src : e->tmp;
         Version *v = source ? &e->original : &e->owner->copy;
-        Version *parent = !e->previous ? NULL : source ? &e->parent->original : &e->parent->copy;
+        Version outer;
+        Version *parent = e == root ? &outer : source ? &e->parent->original : &e->parent->copy;
         int error = EAGAIN;
         for (int i = 0; i < 8; ++i) {
-            unsigned long epoch = source ? szpont_tree_epoch() : 0;
-            if (source) {
-                Version bound;
-                error = directory_version(folder, &bound);
-                if (error) break;
-                if (!identical(bound, source->folder)) return EAGAIN;
-                error = e == last ? validate(last, true) : verify(e->dst, -1, e->owner->copy);
-                if (error) break;
+            unsigned long epoch = szpont_tree_epoch();
+            error = bound_parent(source ? root->src : root->tmp,
+                                 source ? root->source_folder : root->folder, &outer);
+            /* Only our own unlink may separate two checks of the full tree. */
+            if (!error && source && (!validated || epoch != validated)) {
+                error = reconcile(root, last, 0);
+                if (!error && epoch != szpont_tree_epoch()) {
+                    error = EAGAIN;
+                    continue;
+                }
             }
-            if (!RETRY(szpont_publish_tree(source ? e->src : e->tmp, NULL, v, parent, epoch))) {
-                if (source) e->removed = true;
-                error = 0;
+            if (error) break;
+            if (!szpont_publish_tree(path, NULL, v, parent, epoch)) {
+                validated = epoch + 1;
                 break;
             }
             error = errno;
+            if (error == EIO || error == EINTR) {
+                Version after;
+                unsigned long observed = szpont_tree_epoch();
+                if (!bound_parent(path, *parent, &after) && after.changes == parent->changes + 1 &&
+                    !absent(path) && observed == szpont_tree_epoch()) {
+                    validated = 0;
+                    error = 0;
+                } else if (source && verify(path, -1, *v)) root->removal = REMOVAL_UNKNOWN;
+                break;
+            }
             if (error != EAGAIN || !epoch || epoch == szpont_tree_epoch()) break;
         }
-        if (error) {
-            if (source) return error;
-            result = error;
-            continue;
+        if (error) return error;
+        if (source) {
+            root->removal = PARTIAL;
+            e->removal = REMOVED;
         }
-        if (parent) ++parent->changes;
+        ++parent->changes;
         if (!source && e != e->owner) ++v->changes;
         if (source && S_ISREG(e->st.st_mode) && e->st.st_nlink > 1)
             for (Entry *p = e->previous; p; p = p->previous)
                 if (identical(p->original, *v)) ++p->original.changes;
     }
-    return result;
+    return 0;
 }
 
 static int confirm(const char *path, bool *accept) {
@@ -496,40 +566,35 @@ static int check_ancestors(const Entry *root) {
 static int publish(Entry *root, Entry *last, int fd) {
     const char *from = last ? root->tmp : root->src;
     Version *source = last ? &root->copy : &root->original;
-    Path folder;
-    strcpy(folder, root->dst);
-    parent_path(folder);
+    bool sibling = last || identical(root->source_folder, root->folder);
+    if (!last) {
+        root->copy = root->original;
+        if (!sibling && S_ISDIR(root->st.st_mode)) {
+            struct statfs fs;
+            if (RETRY(fstatfs(fd, &fs))) return errno;
+            if (fs.f_type == 0xef53) ++root->copy.changes; /* Ext2 updates '..'. */
+        }
+    }
     for (int pass = 0; pass < 8; ++pass) {
         unsigned long epoch = szpont_tree_epoch();
-        Version now, bound;
+        Version now;
         if (RETRY(fversion(fd, &now))) return errno;
-        int error = directory_version(folder, &bound);
+        if (!identical(root->folder, now)) return EAGAIN;
+        int error = check_names(root, last, false);
+        if (!error && !last && S_ISDIR(root->st.st_mode)) error = check_ancestors(root);
         if (error) return error;
-        if (!identical(root->folder, now) || !identical(bound, now)) return EAGAIN;
-        error = validate(last, false);
-        if (!error && root->backup) error = verify(root->backup->dst, -1, root->backup->copy);
-        if (!last && S_ISDIR(root->st.st_mode)) error = check_ancestors(root);
-        if (error) return error;
+        if (epoch != szpont_tree_epoch()) continue;
         int rc;
         if (!root->dest.filesystem)
-            rc = RETRY(szpont_publish_tree(from, root->dst, source, &now, epoch));
-        else if (last)
-            rc = RETRY(szpont_publish_sibling(from, root->dst, source, &root->dest, &now, epoch));
+            rc = szpont_publish_tree(from, root->dst, source, &now, epoch);
+        else if (sibling)
+            rc = szpont_publish_sibling(from, root->dst, source, &root->dest, &now, epoch);
         else
-            rc = RETRY(szpont_publish_file(from, root->dst, 0, source, &root->dest));
-        if (!rc) {
-            root->published = true;
-            root->removed = !last;
-            return 0;
-        }
-        error = errno;
-        if (error != EXDEV && !RETRY(szpont_lversion(root->dst, &bound)) && identical(bound, *source)) {
-            root->published = true;
-            root->removed = !last && RETRY(szpont_lversion(from, &bound)) && errno == ENOENT;
-            return error;
-        }
-        if (error == EIO) root->uncertain = true;
-        if (error != EAGAIN || epoch == szpont_tree_epoch()) return error;
+            rc = szpont_publish_file(from, root->dst, 0, source, &root->dest);
+        error = rc ? errno : 0;
+        int result = reconcile(root, last, error);
+        if (result == EAGAIN && root->publication == UNPUBLISHED && epoch != szpont_tree_epoch()) continue;
+        return result;
     }
     return EAGAIN;
 }
@@ -542,6 +607,7 @@ static int copy_tree(Entry *root, int fd, Entry **last) {
         char name[64];
         snprintf(name, sizeof(name), ".szp-%d-%u", (int)getpid(), attempt);
         if (!strcmp(name, leaf(root->dst))) continue;
+        if (root->backup && root->backup->tmp[0] && !strcmp(name, leaf(root->backup->tmp))) continue;
         strcpy(root->tmp, root->dst);
         parent_path(root->tmp);
         error = append(root->tmp, name);
@@ -554,11 +620,46 @@ static int copy_tree(Entry *root, int fd, Entry **last) {
     if (error) {
         /* A late I/O error may already have moved the staging name. Only
          * remove matching temporary entries, never the published path. */
-        if (*last && !root->published && erase(*last, NULL))
+        if (*last && (root->publication == AMBIGUOUS || erase(*last, root, false)))
             fprintf(stderr, "%s: check temporary path '%s'\n", opt.name, root->tmp);
         return error;
     }
-    return RETRY(fsync(fd)) ? errno : 0;
+    return 0;
+}
+
+static int sync_parent(const char *path, Version expected) {
+    Path folder;
+    strcpy(folder, path);
+    parent_path(folder);
+    int fd = RETRY(open(folder, O_RDONLY | O_DIRECTORY));
+    if (fd < 0) return errno;
+    Version now;
+    if (RETRY(fversion(fd, &now))) return finish(fd, errno);
+    if (!identical(now, expected)) return finish(fd, EAGAIN);
+    return finish(fd, fsync(fd) ? errno : 0);
+}
+
+/* Retry only the durability barrier, with fresh descriptors. Never retry
+ * close on a possibly recycled descriptor or repeat the rename/backup. */
+static int sync_publication(Entry *root, Entry *last) {
+    int error = EIO;
+    for (int pass = 0; pass < 3; ++pass) {
+        error = reconcile(root, last, 0);
+        if (error) return error;
+        if (root->durability != DURABLE) error = sync_parent(root->dst, root->folder);
+        if (!error && root->removal == REMOVED &&
+            (last || !identical(root->folder, root->source_folder)))
+            error = sync_parent(root->src, root->source_folder);
+        int check = reconcile(root, last, 0);
+        if (check) return check;
+        if (!error) {
+            root->durability = DURABLE;
+            if (root->removal == REMOVED) root->removal = REMOVAL_SYNCED;
+            return 0;
+        }
+        if (error != EIO && error != EINTR) break;
+    }
+    return error;
 }
 
 /* Publish a private, independent copy with the no-replace tree guard.
@@ -566,21 +667,15 @@ static int copy_tree(Entry *root, int fd, Entry **last) {
  * falls back to EXDEV must reuse the already published backup. */
 static int save_backup(Entry *e, int fd) {
     Entry *b = e->backup, *last = NULL;
-    if (b->completed) return 0;
-    b->started = true;
-    int error = copy_tree(b, fd, &last);
-    b->completed = !error;
+    int error = 0;
+    if (!b->started) {
+        b->started = true;
+        error = copy_tree(b, fd, &last);
+    } else if (b->publication == PUBLISHED) last = b;
+    else error = EAGAIN;
+    if (!error) error = sync_publication(b, last);
     if (error) opt.failed = b;
     return error;
-}
-
-static int sync_parent(const char *path) {
-    Path folder;
-    strcpy(folder, path);
-    parent_path(folder);
-    int fd = RETRY(open(folder, O_RDONLY | O_DIRECTORY));
-    if (fd < 0) return errno;
-    return finish(fd, RETRY(fsync(fd)) ? errno : 0);
 }
 
 static int transfer(Entry *e);
@@ -608,6 +703,8 @@ static int recheck(Entry *e) {
     strcpy(folder, e->dst);
     parent_path(folder);
     Version now;
+    error = bound_parent(e->src, e->source_folder, &now);
+    if (error) return error;
     error = directory_version(folder, &now);
     if (error) return error;
     /* Earlier siblings may legitimately have changed the directory counter. */
@@ -618,6 +715,13 @@ static int recheck(Entry *e) {
 }
 
 static int capacity(Operation *plan, int count, Entry *fallback);
+
+static int close_publication(Entry *e, Entry *last, int fd, int error) {
+    error = finish(fd, error);
+    if (e->publication != PUBLISHED) return error;
+    /* A late close error requires the same fresh, checked barrier. */
+    return sync_publication(e, last);
+}
 
 static int execute_entry(Entry *e) {
     int error = recheck(e);
@@ -633,22 +737,23 @@ static int execute_entry(Entry *e) {
     if (opt.move && parent.filesystem == e->original.filesystem) {
         if (e->backup && (error = save_backup(e, fd))) return finish(fd, error);
         error = publish(e, NULL, fd);
-        if (error != EXDEV) {
-            if (!error && RETRY(fsync(fd))) error = errno;
-            error = finish(fd, error);
-            return error ? error : sync_parent(e->src);
-        }
+        if (error != EXDEV || e->publication != UNPUBLISHED) return close_publication(e, NULL, fd, error);
         /* A driver may still decline a same-volume rename. */
+        e->copy = (Version){0};
         error = snapshot(e, e->dest, parent);
         if (!error) error = capacity(NULL, 0, e);
     }
-    if (!error && S_ISDIR(e->st.st_mode) && e->dest.filesystem) return finish(fd, merge(e, e->dest));
+    if (!error && S_ISDIR(e->st.st_mode) && e->dest.filesystem) {
+        error = finish(fd, merge(e, e->dest));
+        if (!error) e->durability = DURABLE;
+        return error;
+    }
     Entry *last = NULL;
     if (!error) error = copy_tree(e, fd, &last);
-    error = finish(fd, error);
+    error = close_publication(e, last, fd, error);
     if (!error && opt.move) {
-        error = erase(last, e);
-        if (!error) error = sync_parent(e->src);
+        error = erase(last, e, true);
+        if (!error) error = sync_publication(e, last);
     }
     return error;
 }
@@ -658,7 +763,6 @@ static int transfer(Entry *e) {
     e->started = true;
     int error = execute_entry(e);
     if (error && !opt.failed) opt.failed = e;
-    e->completed = !error;
     return error;
 }
 
@@ -761,6 +865,14 @@ static int prepare(Entry *e, Entry *tree, Binding **index) {
     if (error) return error;
     bool directory = S_ISDIR(e->st.st_mode);
     if (e->folder.filesystem) {
+        if (e->parent) e->source_folder = e->parent->original;
+        else {
+            Path folder;
+            strcpy(folder, e->src);
+            parent_path(folder);
+            error = directory_version(folder, &e->source_folder);
+            if (error) return error;
+        }
         if (RETRY(szpont_lversion(e->dst, &e->dest))) {
             if (errno != ENOENT) return errno;
             e->dest = (Version){0};
@@ -810,7 +922,7 @@ static int plan_backup(Entry *e, Operation *plan, int count) {
     if (!b) return ENOMEM;
     e->backup = b;
     b->is_backup = true;
-    b->folder = e->folder;
+    b->source_folder = b->folder = e->folder;
     b->original = e->dest;
     strcpy(b->src, e->dst);
     if (RETRY(lstat(b->src, &b->st))) return errno;
@@ -996,7 +1108,7 @@ static int plan_space(Volume **list, Entry *e, Entry **links, bool fallback) {
         }
         return 0;
     }
-    if (e->backup && !e->backup->completed) {
+    if (e->backup && e->backup->publication == UNPUBLISHED) {
         error = queue_space(v, e->backup, e->backup, links);
         if (error) return error;
     }
@@ -1108,30 +1220,34 @@ static const char *reason(int error) {
     }
 }
 
-static bool removed_child(const Entry *e) {
-    for (const Entry *c = e->child; c; c = c->next)
-        if (c->removed || removed_child(c)) return true;
-    return false;
-}
-
 static void report(const Entry *e) {
     if (e->backup && e->backup->started) {
         const Entry *b = e->backup;
-        const char *status = b->completed ? "saved" : b->published ? "durability not confirmed" :
-                             b->uncertain ? "publication uncertain" : "not published";
+        const char *status = b->publication == AMBIGUOUS ? "publication uncertain" :
+                             b->publication == UNPUBLISHED ? "not published" :
+                             b->durability == DURABLE ? "saved" : "published; durability not confirmed";
         fprintf(stderr, "%s: backup '%s': %s\n", opt.name, b->dst, status);
     }
     const char *state;
     if (e->skip) state = "skipped";
     else if (!e->started) state = "not started";
-    else if (e->uncertain) state = "publication uncertain; check both paths";
-    else if (e->removed) state = e->completed ? "moved" : "moved; durability not confirmed";
-    else if (e->published && opt.move)
-        state = removed_child(e) ? "published; source partly removed" : "published; source removal not completed";
-    else if (e->published) state = e->completed ? "copied" : "published; durability not confirmed";
+    else if (e->publication == AMBIGUOUS) {
+        if (e->removal == PARTIAL) state = "publication uncertain; source partly removed";
+        else if (e->removal == REMOVED) state = "publication uncertain; source removed";
+        else state = "publication uncertain; check both paths";
+    }
+    else if (e->publication == PUBLISHED) {
+        if (e->removal == REMOVAL_SYNCED) state = "moved";
+        else if (e->removal == REMOVED) state = "moved; durability not confirmed";
+        else if (e->removal == PARTIAL) state = "published; source partly removed";
+        else if (e->removal == REMOVAL_UNKNOWN) state = "published; source removal uncertain";
+        else if (e->durability != DURABLE) state = opt.move ? "published; durability not confirmed; source retained" :
+                                                            "published; durability not confirmed";
+        else state = opt.move ? "published; source removal not completed" : "copied";
+    }
     else if (!opt.move && e->dest.filesystem && S_ISDIR(e->st.st_mode)) {
         for (const Entry *c = e->child; c; c = c->next) report(c);
-        state = e->completed ? "merge completed" : "merge incomplete";
+        state = e->durability == DURABLE ? "merge completed" : "merge incomplete";
     } else state = "not published";
     fprintf(stderr, "%s: '%s' -> '%s': %s\n", opt.name, e->src, e->dst, state);
 }
