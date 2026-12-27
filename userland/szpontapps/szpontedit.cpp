@@ -10,6 +10,7 @@
 #include "szpontedit_save_batch.hpp"
 #include "szpontedit_file_list.hpp"
 #include "szpontedit_collection_export.hpp"
+#include "szpontedit_clipboard.hpp"
 #include "szpontedit_session_relocation.hpp"
 #include "../szpontdesktop/include/DocumentLaunch.hpp"
 #ifdef __szpontos__
@@ -993,6 +994,7 @@ public:
     void open_comparison(const FilePicker::OpenFile &target, const FilePicker::OpenFile &source);
     void review_collection(FileList selection);
     bool collecting() const { return collection_->is_visible(); }
+    bool reviewing_clipboard() const { return clipboard_->is_visible(); }
     void scan();
     void restore(bool startup = false, bool explicit_files = false);
     void repair_paths();
@@ -1015,6 +1017,14 @@ public:
     void arrange(Rect bounds) override;
     DocumentIO io_;
 private:
+    std::shared_ptr<Button> clipboard_button_{std::make_shared<Button>("Open clipboard…")};
+    std::shared_ptr<ClipboardPanel> clipboard_{std::make_shared<ClipboardPanel>()};
+    std::shared_ptr<ClipboardScan> clipboard_scan_;
+    bool ready_for_file_list();
+    void open_clipboard();
+    void finish_clipboard(ClipboardScan &scan);
+    void close_clipboard(bool accept);
+    bool activate_clipboard(const FilePicker::OpenFile &file);
     std::shared_ptr<Button> export_tabs_{std::make_shared<Button>("Export list…")};
     std::shared_ptr<CollectionPanel> collection_{std::make_shared<CollectionPanel>()};
     bool collection_saves_{};
@@ -1119,6 +1129,7 @@ private:
     struct QueuedOpen {
         std::unique_ptr<FileJob> job;
         std::vector<Position> positions;
+        bool clipboard{};
     };
     std::deque<QueuedOpen> queued_opens_;
     // Only one picked read is in flight, including any encoding retry.
@@ -2004,7 +2015,7 @@ private:
     }
 
     bool modal() const {
-        return tabs_.repairing() || tabs_.reviewing_batch() || tabs_.collecting() || cleanup_panel_->is_visible() || recents_->is_visible() || review_->is_visible() ||
+        return tabs_.reviewing_clipboard() || tabs_.repairing() || tabs_.reviewing_batch() || tabs_.collecting() || cleanup_panel_->is_visible() || recents_->is_visible() || review_->is_visible() ||
                dialog_->is_visible() || (picker_ && picker_->is_visible());
     }
 
@@ -3893,7 +3904,10 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
         job->relocations = repair_->items;
         io_.submit(std::move(job));
     });
-    for (auto button : {previous_, next_, close_, save_all_, export_tabs_, skip_, stop_}) add_child(button);
+    for (auto button : {previous_, next_, close_, save_all_, export_tabs_, clipboard_button_, skip_, stop_}) add_child(button);
+    clipboard_button_->on_click.connect([this]() { open_clipboard(); });
+    clipboard_->cancel->on_click.connect([this]() { close_clipboard(false); });
+    clipboard_->open->on_click.connect([this]() { close_clipboard(true); });
     export_tabs_->on_click.connect([this]() { show_collection(); });
     collection_->back->on_click.connect([this]() { cancel_collection(); });
     collection_->base->on_click.connect([this]() { pick_collection(false); });
@@ -4028,7 +4042,8 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
                 continue;
             }
             if (job->op == Operation::SearchTabs) {
-                finish_search(std::static_pointer_cast<TabSearch>(job->search));
+                if (auto scan = std::dynamic_pointer_cast<ClipboardScan>(job->search)) finish_clipboard(*scan);
+                else finish_search(std::static_pointer_cast<TabSearch>(job->search));
                 continue;
             }
             if (job->op == Operation::LoadPreferences && !job->profile_job) {
@@ -4216,6 +4231,11 @@ void EditorTabs::review_profile(bool closing) {
 }
 
 bool EditorTabs::shortcut(XKeyEvent key) {
+    if (reviewing_clipboard()) {
+        if (XLookupKeysym(&key, 0) != XK_Escape) return false;
+        close_clipboard(false);
+        return true;
+    }
     if (repairing()) {
         if (XLookupKeysym(&key, 0) != XK_Escape) return false;
         finish_repair(false);
@@ -4239,6 +4259,10 @@ bool EditorTabs::shortcut(XKeyEvent key) {
         return true;
     }
     const bool ctrl = key.state & ControlMask;
+    if (ctrl && (key.state & Mod1Mask) && !(key.state & ShiftMask) && XLookupKeysym(&key, 0) == XK_o) {
+        open_clipboard();
+        return true;
+    }
     if (!ctrl && !(key.state & Mod1Mask) && XLookupKeysym(&key, 0) == XK_F4 && !editor->positions_.empty()) {
         const size_t count = editor->positions_.size();
         editor->visit_position((editor->position_index_ + (key.state & ShiftMask ? count - 1 : 1)) % count);
@@ -4448,6 +4472,8 @@ bool EditorTabs::drain_events() {
 }
 
 void EditorTabs::shutdown() {
+    if (clipboard_scan_) clipboard_scan_->cancelled = true;
+    X11Backend::instance().cancel_pastes(clipboard_.get());
     if (!tabs_.empty()) checkpoint();
     window_.set_file_drop_handler({});
     window_.set_close_guard({});
@@ -4576,7 +4602,7 @@ void EditorTabs::arrange(Rect bounds) {
     const int row = ThemeManager::instance().control_height(), gap = ui_px(4);
     const int action = ui_px(batch_ == Batch::Idle ? 178 : 96);
     const int extra = ui_px(58) + gap;
-    const int list_action = export_tabs_->is_visible() ? ui_px(110) + gap : 0;
+    const int list_action = export_tabs_->is_visible() ? ui_px(110 + 144) + 2 * gap : 0;
     const int controls = action + gap + list_action + (skip_->is_visible() ? extra : 0) + (stop_->is_visible() ? extra : 0);
     const int space = std::max(1, width() - 2 * row - ui_px(68) - 4 * gap - controls);
     const size_t count = std::min(tabs_.size(), size_t(std::max(1, space / ui_px(128))));
@@ -4586,7 +4612,10 @@ void EditorTabs::arrange(Rect bounds) {
     int x = 2 * row + 3 * gap + space;
     save_all_->set_bounds({x, gap, action, row});
     x += action + gap;
-    if (list_action) export_tabs_->set_bounds({x, gap, list_action - gap, row});
+    if (list_action) {
+        export_tabs_->set_bounds({x, gap, ui_px(110), row});
+        clipboard_button_->set_bounds({x + ui_px(110) + gap, gap, ui_px(144), row});
+    }
     x += list_action;
     for (auto button : {skip_, stop_}) {
         if (!button->is_visible()) continue;
@@ -4619,17 +4648,106 @@ void EditorTabs::arrange(Rect bounds) {
     }
     tabs_[active_]->arrange({0, row + gap, width(), std::max(0, bottom - row - gap)});
     if (collecting()) collection_->arrange({0, 0, width(), height()});
+    if (reviewing_clipboard()) clipboard_->arrange({0, 0, width(), height()});
     if (reviewing_batch()) batch_review_->arrange({0, 0, width(), height()});
     if (repairing()) repair_->arrange({0, 0, width(), height()});
 }
 
-void EditorTabs::show_collection() {
-    if (blocked() || batch_ != Batch::Idle || restoring_) return;
+bool EditorTabs::ready_for_file_list() {
+    if (blocked() || batch_ != Batch::Idle || restoring_) return false;
     for (const auto &tab : tabs_) {
         if (tab->saving_ || tab->closing_ || tab->page_cancel_ ||
-            (tab->interactive_ && tab->interactive_->first == tab->generation_))
-            return window_.editor->status("Wait for pending document operations before exporting.", true);
+            (tab->interactive_ && tab->interactive_->first == tab->generation_)) {
+            window_.editor->status("Wait for pending document operations.", true);
+            return false;
+        }
     }
+    return true;
+}
+
+void EditorTabs::open_clipboard() {
+    if (!ready_for_file_list()) return;
+    add_child(clipboard_);
+    clipboard_->set_visible(true);
+    clipboard_->show("Reading clipboard…");
+    arrange(bounds());
+    window_.set_focus_scope(clipboard_.get());
+    clipboard_->list->set_focus();
+    // Read only the standard file offers, never acknowledge a cut transaction.
+    X11Backend::instance().paste_data(window_.backend_handle(),
+        {"application/x-szponter-file-v1", "x-special/gnome-copied-files", "text/uri-list"},
+        [this](auto data) {
+            if (!reviewing_clipboard() || window_.closed) return;
+            if (!data) return clipboard_->show("No file list available. Copy files in Szponter first.");
+            clipboard_->show("Checking clipboard documents…");
+            clipboard_scan_ = std::make_shared<ClipboardScan>();
+            clipboard_scan_->data = std::move(*data);
+            for (const auto &tab : tabs_) clipboard_scan_->live.push_back(tab->document_->version);
+            auto job = std::make_unique<FileJob>(Operation::SearchTabs, 0, 0);
+            job->search = clipboard_scan_;
+            io_.submit(std::move(job));
+        }, clipboard_.get());
+}
+
+void EditorTabs::finish_clipboard(ClipboardScan &scan) {
+    if (clipboard_scan_.get() != &scan || !reviewing_clipboard()) return;
+    for (auto &entry : scan.entries) {
+        if (!entry.problem.empty()) continue;
+        for (const auto &tab : tabs_) {
+            const auto &doc = *tab->document_;
+            if (SzpontDesktop::DocumentLaunch::same_object(doc.version, entry.file.version)) {
+                entry.note = tab->dirty() ? "Already open · Local edits" : "Already open";
+                break;
+            }
+            if (doc.path == entry.file.path) entry.problem = "Replaced · Local buffer kept";
+        }
+    }
+    clipboard_->show(std::move(scan.message), std::move(scan.entries));
+    clipboard_scan_.reset();
+}
+
+void EditorTabs::close_clipboard(bool accept) {
+    if (!reviewing_clipboard()) return;
+    if (accept) {
+        if (clipboard_->order.empty() || clipboard_->order.size() > session_limit) return;
+        for (auto index : clipboard_->order) {
+            auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
+            job->picked = std::move(clipboard_->entries[index].file);
+            queued_opens_.push_back({std::move(job), {}, true});
+        }
+    }
+    clipboard_->set_visible(false);
+    X11Backend::instance().cancel_pastes(clipboard_.get());
+    if (clipboard_scan_) clipboard_scan_->cancelled = true;
+    clipboard_scan_.reset();
+    window_.set_focus_scope(nullptr);
+    remove_child(clipboard_);
+    clipboard_->show({});
+    window_.editor->focus_editor();
+    update();
+    dispatch();
+}
+
+// Resolve again at dispatch: earlier items can open aliases, and a recovery
+// or encoding prompt may have delayed this item since the review.
+bool EditorTabs::activate_clipboard(const FilePicker::OpenFile &file) {
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        auto &doc = *tabs_[i]->document_;
+        if (SzpontDesktop::DocumentLaunch::same_object(doc.version, file.version)) {
+            if (ClipboardScan::current(file)) activate(i);
+            else failed_opens_.push_back({"File or folder changed or unavailable", display_path(file.path), ":file"});
+            return true;
+        }
+        if (doc.path == file.path) {
+            failed_opens_.push_back({"Document replaced. Local buffer kept.", display_path(file.path), ":file"});
+            return true;
+        }
+    }
+    return false;
+}
+
+void EditorTabs::show_collection() {
+    if (!ready_for_file_list()) return;
     add_child(collection_);
     collection_->set_visible(true);
     arrange(bounds());
@@ -5149,6 +5267,7 @@ void EditorTabs::advance_restore() {
 
 void EditorTabs::save_controls() {
     export_tabs_->set_visible(batch_ == Batch::Idle);
+    clipboard_button_->set_visible(batch_ == Batch::Idle);
     skip_->set_visible(batch_ == Batch::Paused);
     stop_->set_visible(batch_ != Batch::Idle && !stopping_);
     save_all_->set_text(batch_ == Batch::Idle ? "Save All (Ctrl+Alt+S)" : stopping_ ? "Stopping…" :
@@ -5536,9 +5655,10 @@ void EditorTabs::dispatch() {
                 failed_opens_.clear();
                 return;
             }
-            auto [job, positions] = std::move(queued_opens_.front());
+            auto [job, positions, clipboard] = std::move(queued_opens_.front());
             queued_opens_.pop_front();
             reading_positions_ = std::move(positions);
+            if (clipboard && activate_clipboard(*job->picked)) continue;
             if (route_positions(*job)) continue;
             job->store = std::make_shared<RecoveryStore>();
             reading_selection_ = true;
