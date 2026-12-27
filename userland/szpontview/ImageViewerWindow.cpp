@@ -299,6 +299,15 @@ template<class Codec> bool ImageViewerWindow::Frame::transfer(Codec &io) {
     return true;
 }
 
+bool ImageViewerWindow::Preset::record(std::string &bytes, bool reading, uint32_t core, uint32_t &slot) {
+    // Bind every record to the checksummed versions, order and publication
+    // nonce of this exact session. Never adapt a saved crop as a preset.
+    BatchExportJournal::Codec io{bytes, reading};
+    auto expected = core;
+    return io.scalar(expected) && expected == core && io.scalar(slot) && transfer(io) &&
+           io.finish() && bytes.size() == record_size;
+}
+
 bool ImageViewerWindow::Export::transfer(std::string &bytes, bool reading) {
     BatchExportJournal::Codec io{bytes, reading};
     const bool history = reading ? journal.slot >= SingleExportJournal::first_undo : undo.phase != ExportUndoJournal::None;
@@ -683,7 +692,7 @@ struct ImageViewerWindow::Worker {
         Point offset{};
         const char *error{};
         size_t tile_position{};
-        bool thumbnail{}, validate{}, unchanged{}, conflict{}, opening{}, restoring{}, probe{};
+        bool thumbnail{}, validate{}, unchanged{}, conflict{}, opening{}, restoring{}, probe{}, invalid_edit{};
         // A pair is published as one revision, never two independent panes.
         std::unique_ptr<Job> peer;
         size_t budget{};
@@ -1013,7 +1022,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     button("Clear list", [this] {
         stop_slides();
         if (!closing_ && !profile_busy_ && !refresh_blocked())
-            confirm_->present("Clear saved collection?", "Forget the saved list and view. Images stay on disk.",
+            confirm_->present("Clear saved collection?", "Forget the saved list, view and edits. Images stay on disk.",
                               "Clear", [this] { save_collection(true); });
     });
     button("Presets…", [this] { choose_presets(); });
@@ -1096,7 +1105,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
             return false;
         }
         if (pending_profile_) { resolve_profile(true); return false; }
-        if (!needs_resolution()) {
+        if (!needs_resolution() && !collection_dirty_) {
             if (failed_ && !abandon_) {
                 confirm_->present("Recovery storage not confirmed", recovery_error_, "Retry",
                     [this] { closing_ = true; retry_recovery(); }, "Close anyway", [this] { abandon_ = true; close(); });
@@ -1110,7 +1119,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         }
         cancel_paste();
         cancel_open();
-        confirm_discard([this] { checkpoint(true); unsaved_ = false; close(); });
+        confirm_discard([this] { checkpoint(true); collection_dirty_ = unsaved_ = false; close(); });
         return false;
     });
     on_close.connect([this] {
@@ -3951,6 +3960,11 @@ void ImageViewerWindow::confirm_discard(std::function<void()> proceed) {
     stop_slides();
     cropping_ = selecting_ = false;
     if (pending_sync_) return resolve_sync(std::move(proceed));
+    if (collection_dirty_) {
+        confirm_->present("Leave unsaved collection edits?", "Discard changes across the list, or save to Resume and stay here.",
+                          "Discard", std::move(proceed), "Save list", [this] { save_collection(false); });
+        return;
+    }
     auto save = [this, proceed]() mutable { choose_export(std::move(proceed)); };
     confirm_->present("Discard unsaved changes?", "Save the current image as a PNG copy before continuing?",
                       "Discard", std::move(proceed), "Save PNG", std::move(save));
@@ -4851,7 +4865,16 @@ void ImageViewerWindow::Worker::render(Job &job) {
         job.budget -= pixel_bytes(original);
     }
     const auto base = Frame::original(original.oriented_size());
-    if (job.opening && !job.restoring) job.view.history.states[0] = base;
+    if (job.opening && !job.restoring) {
+        job.view.history.states[0] = base;
+        auto &doc = *job.document;
+        if (!job.comparing && doc.collection) {
+            const auto &edit = (*doc.collection)[doc.position].edit;
+            if (edit && edit->reference == original.oriented_size() && edit->frame.valid(original.oriented_size())) {
+                job.view.history.push(edit->frame);
+            } else if (edit) job.invalid_edit = true;
+        }
+    }
     if (job.pixels_only) return;
     const auto frame = job.view.frame();
     if (!frame.valid(original.oriented_size())) {
@@ -5071,7 +5094,8 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
         (resize_options_ && resize_options_->is_visible())) return false;
     // All file opens (arrows, thumbnails, reloads, drops and picker) pass here.
     // Keep the dirty state until a replacement actually reaches the canvas.
-    if (needs_resolution() && !owner && !approved && !loading_) {
+    const bool within = current_ && collection && (collection == current_->collection || mode == OpenMode::Reapprove);
+    if ((pending_sync_ || (!within && (unsaved_ || collection_dirty_))) && !owner && !approved && !loading_) {
         confirm_discard([this, input, collection, position, mode, remaining, session, recovery, pinned = required != nullptr,
                          snapshot = required ? *required : Snapshot{}, ticket = worker_->generation.load()] {
             if (ticket == worker_->generation)
@@ -5479,11 +5503,18 @@ void ImageViewerWindow::receive_render() try {
             changed_dir = !current_ || (doc.collection != current_->collection && !reapproved) ||
                           (!doc.collection && directory != directory_);
             if (!doc.report.empty()) notice_ = doc.report;
+            if (job->invalid_edit) {
+                auto files = std::make_shared<Files>(*doc.collection);
+                (*files)[doc.position].edit.reset();
+                loading_->collection = std::move(files);
+                notice_ = "Ignored edits: normalized image dimensions differ";
+            }
             if (doc.skipped) {
                 if (!notice_.empty()) notice_ += " · ";
                 notice_ += "Unreadable images: " + std::to_string(doc.skipped);
             }
             checkpoint(true);
+            if (changed_dir) collection_dirty_ = false;
             current_file_ = doc.path;
             if (changed_dir) {
                 stop_monitor();
@@ -5497,10 +5528,10 @@ void ImageViewerWindow::receive_render() try {
             directory_ = doc.detached() ? std::string{} : std::move(directory);
             if (changed_dir || doc.mode == OpenMode::Resume) opened_list_ = doc.resumed_list;
             current_ = std::move(loading_);
+            current_->resized = std::move(job->resized);
             if (doc.restored) {
                 current_->recovered_unsaved = true;
                 edit_generation_ = doc.restored_generation;
-                current_->resized = std::move(job->resized);
             } else {
                 ++edit_generation_;
                 if (!doc.clipboard_owner) current_->saved_frame = job->view.frame();
@@ -5515,6 +5546,13 @@ void ImageViewerWindow::receive_render() try {
             status_.clear();
             update_title();
         } else if (edited) {
+            if (current_->collection) {
+                // Published worker snapshots (audit, export, profile save) are immutable.
+                auto files = std::make_shared<Files>(*current_->collection);
+                (*files)[current_->position].edit = collection_edit(job->view.frame());
+                current_->collection = std::move(files);
+                collection_dirty_ = true;
+            }
             ++edit_generation_;
             current_->resized = std::move(job->resized);
             // A recovered copy has no durable baseline of its own yet, even
@@ -5614,7 +5652,8 @@ void ImageViewerWindow::resolve_conflict(const Document &doc) {
         fail(path, "Skipped changed image");
     };
     confirm_->present(replaced ? "Image or folder replaced" : "Image changed",
-                      doc.path + (replaced ? "\nLoad this replacement?" : "\nLoad the newer version?"),
+                      doc.path + (files && (*files)[position].edit ? "\nReload without the previous edits?" :
+                                  replaced ? "\nLoad this replacement?" : "\nLoad the newer version?"),
                       "Reload", std::move(reload), "Skip", std::move(skip));
 }
 
@@ -6085,7 +6124,7 @@ void ImageViewerWindow::run_tree(const std::shared_ptr<Relocation> &job, bool pu
                 }
                 const auto target = session.named.slot < 0 ? std::string("Resume list") : session.named.name;
                 confirm_->present("Replace " + target + "?", summary + "\nSave " + std::to_string(session.files.size()) +
-                    (job->saved ? " entries. Unmatched paths stay unchanged." : " open entries and view, without edits."),
+                    (job->saved ? " entries. Unmatched paths stay unchanged." : " open entries, view and edits."),
                     "Save matches", [this, job] { run_tree(job, true); },
                     "Change folders", [this, job] { choose_tree(job->saved); });
                 return;
@@ -6111,12 +6150,7 @@ void ImageViewerWindow::run_tree(const std::shared_ptr<Relocation> &job, bool pu
                 current_->source_parent = active.parent;
             }
             current_->collection = files;
-            if (moved && unsaved_) {
-                // Recovery ignores writes at the previous generation, even if
-                // the source path changed while the pixel history stayed put.
-                ++edit_generation_;
-                checkpoint();
-            }
+            collection_saved();
             drop_watch();
             for (auto it = problems_.begin(); it != problems_.end();) {
                 if (!session.skipped.count(*it)) it = problems_.erase(it);
@@ -6381,7 +6415,7 @@ void ImageViewerWindow::cancel_transform() {
 void ImageViewerWindow::update_title() {
     set_title("SzpontView - " + (current_->restored ? std::string("Recovered copy") :
               current_->clipboard_owner ? "Clipboard" : filename_only(current_file_)) +
-              (unsaved_ ? " (unsaved)" : "") + (!pending_sync_ ? "" : pending_sync_->outcome == Export::Unknown ?
+              (collection_dirty_ ? " (unsaved list edits)" : unsaved_ ? " (unsaved)" : "") + (!pending_sync_ ? "" : pending_sync_->outcome == Export::Unknown ?
               " (PNG export unresolved)" : " (PNG sync pending)"));
 }
 
@@ -6948,7 +6982,7 @@ void ImageViewerWindow::on_key_down(KeyEvent &event) {
     if (event.modifiers().ctrl && (sym == XK_v || sym == XK_V)) {
         if (loading_ || exporting_ || transforming() || (resize_options_ && resize_options_->is_visible())) return;
         cancel_paste();
-        if (needs_resolution()) confirm_discard([this] { paste_image(); });
+        if (needs_resolution() || collection_dirty_) confirm_discard([this] { paste_image(); });
         else paste_image();
         return;
     }

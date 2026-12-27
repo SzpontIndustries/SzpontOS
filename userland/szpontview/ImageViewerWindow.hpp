@@ -67,9 +67,11 @@ private:
         bool matches(const Snapshot &other) const;
         file_version_t token() const;
     } displayed_, observed_, folder_;
+    struct Preset;
     struct Entry : SzpontUI::FilePicker::OpenFile {
         Snapshot pinned{};
         std::shared_ptr<PortableCollection> base{};
+        std::shared_ptr<const Preset> edit{};
         bool accepts(const Snapshot &named) const;
         enum State { Valid, Missing, Changed };
         State audit(Snapshot &named) const;
@@ -143,7 +145,7 @@ private:
         };
         std::vector<Match> changes;
         uint64_t ticket{}, lease{}, profile_generation{}, edit_generation{};
-        bool inspected{};
+        bool inspected{}, damaged_edits{};
         bool encode(std::string &data, const Files *selection = nullptr) const;
         bool decode(const std::string &data);
         void inspect(const std::atomic<uint64_t> &generation);
@@ -163,7 +165,7 @@ private:
         Library operation{Library::Legacy};
         std::vector<NamedList> catalog;
         unsigned unreadable{};
-        bool conflict{}, folder_selection{};
+        bool conflict{}, folder_selection{}, saves_canvas{};
         int scan();
         enum class Action { Read, Save, Clear, Verify, Sync } action{Action::Read};
         uint64_t generation{}, ticket{}, revision{};
@@ -233,6 +235,10 @@ private:
     struct Preset {
         PngSize reference;
         Frame frame;
+        // SVW2: core checksum, slot, normalized size, frame flags, grid,
+        // fixed-point source window, crop and independent record checksum.
+        static constexpr size_t record_size = 4 + 4 + 8 + 1 + 8 + 32 + 16 + 4;
+        bool record(std::string &bytes, bool reading, uint32_t core, uint32_t &slot);
         Frame resolve(PngSize source) const;
         std::string description() const;
         template<class Codec> bool transfer(Codec &io) {
@@ -412,7 +418,9 @@ private:
     void paint_strip(SzpontUI::Painter &painter);
     void select_tile(size_t position);
     std::shared_ptr<Document> current_, loading_;
-    bool unsaved_{}, pasting_{};
+    bool unsaved_{}, pasting_{}, collection_dirty_{};
+    std::shared_ptr<const Preset> collection_edit(const Frame &frame) const;
+    void collection_saved();
     size_t collection_cursor_{};
     bool deferred_sync_{false};
     bool index_pending_{false};

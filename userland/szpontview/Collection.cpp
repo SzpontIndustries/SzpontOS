@@ -15,6 +15,8 @@ using namespace SzpontUI;
 namespace {
 constexpr size_t max_bytes = 512 * 1024, max_files = 4096, max_path = 4095;
 constexpr uint32_t format = 0x31575653; // SVW1, little-endian LP64
+constexpr uint32_t edited_format = 0x32575653; // SVW2
+constexpr size_t max_session = 1 << 20; // bounded space for SVW1's list plus all SVW2 records
 
 std::string profile_name() {
     return "szpontview-" + std::to_string(getuid());
@@ -40,7 +42,7 @@ bool load_bytes(int fd, std::string &bytes, bool named = false) {
         return false;
     // Retain the version of malformed slots for confirmed removal, without
     // allocating an unbounded payload or treating them as free space.
-    if (!st.st_size || st.st_size > off_t(max_bytes + (named ? name_limit + 9 : 0))) return named;
+    if (!st.st_size || st.st_size > off_t(max_session + (named ? name_limit + 9 : 0))) return named;
     bytes.resize(st.st_size);
     for (size_t pos = 0; pos < bytes.size();) {
         ssize_t n = read(fd, bytes.data() + pos, bytes.size() - pos);
@@ -55,22 +57,37 @@ uint32_t checksum(const std::string &bytes, size_t length) {
     return crc32(0, reinterpret_cast<const Bytef *>(bytes.data()), length);
 }
 
-// Names are data, never filesystem components. A zero-length name with an
-// empty SVW1 session is a versioned tombstone, published just like a save.
+// SVC2 places the name + list checksum BEFORE the optional edit records.
+// Even a torn final record must not invalidate the approved paths or name.
+size_t core_size(const std::string &bytes, size_t start) {
+    uint32_t size;
+    if (bytes.size() - start < 8 || bytes.compare(start, 4, "SVW2")) return 0;
+    memcpy(&size, bytes.data() + start + 4, 4);
+    return size >= 8 && size <= bytes.size() - start ? size : 0;
+}
+
 void wrap(std::string &bytes, const std::string &name) {
-    bytes.insert(0, "SVC1" + std::string(1, char(name.size())) + name);
-    auto crc = checksum(bytes, bytes.size());
-    bytes.append(reinterpret_cast<const char *>(&crc), sizeof crc);
+    size_t core = core_size(bytes, 0);
+    bytes.insert(0, (core ? "SVC2" : "SVC1") + std::string(1, char(name.size())) + name);
+    size_t end = core ? 5 + name.size() + core : bytes.size();
+    auto crc = checksum(bytes, end);
+    bytes.insert(end, reinterpret_cast<const char *>(&crc), sizeof crc);
 }
 
 bool unwrap(const std::string &bytes, std::string &name, std::string &payload) {
-    if (bytes.size() < 9 || bytes.compare(0, 4, "SVC1")) return false;
+    bool edited = !bytes.compare(0, 4, "SVC2");
+    if (bytes.size() < 9 || (!edited && bytes.compare(0, 4, "SVC1"))) return false;
     size_t length = uint8_t(bytes[4]);
+    if (length > name_limit || length + 9 > bytes.size()) return false;
+    size_t core = edited ? core_size(bytes, 5 + length) : bytes.size() - length - 9;
+    if (!core || core > bytes.size() - length - 9) return false;
+    size_t end = 5 + length + core;
     uint32_t crc;
-    memcpy(&crc, bytes.data() + bytes.size() - 4, 4);
-    if (length > name_limit || length + 9 > bytes.size() || crc != checksum(bytes, bytes.size() - 4)) return false;
+    memcpy(&crc, bytes.data() + end, 4);
+    if (crc != checksum(bytes, end)) return false;
     name.assign(bytes, 5, length);
-    payload.assign(bytes, 5 + length, bytes.size() - length - 9);
+    payload.assign(bytes, 5 + length, core);
+    payload.append(bytes, end + 4);
     return name.empty() || valid_name(name);
 }
 
@@ -94,7 +111,11 @@ bool ImageViewerWindow::Session::encode(std::string &data, const Files *selectio
         data.append(reinterpret_cast<const char *>(&value), sizeof value);
     };
     auto token = [&](file_version_t v) { put(v.filesystem); put(v.inode); put(v.generation); put(v.changes); };
-    put(format); put(nonce); put(uint32_t(files.size())); put(uint32_t(active));
+    uint32_t edits = std::count_if(files.begin(), files.end(), [](const Entry &e) { return bool(e.edit); });
+    data.clear();
+    put(edits ? edited_format : format);
+    if (edits) { put(uint32_t{}); put(edits); }
+    put(nonce); put(uint32_t(files.size())); put(uint32_t(active));
     put(uint8_t(view.fit)); put(view.zoom); put(view.pan_x); put(view.pan_y);
     std::string cwd;
     for (const auto &entry : files) {
@@ -116,15 +137,30 @@ bool ImageViewerWindow::Session::encode(std::string &data, const Files *selectio
         token(entry.version); token(entry.parent);
         put(st.st_mode); put(st.st_size); put(st.st_mtime); put(st.st_mtim.tv_nsec);
         put(st.st_ctime); put(st.st_ctim.tv_nsec);
-        if (data.size() > max_bytes - sizeof(uint32_t)) return false;
+        if (data.size() > max_bytes + (edits ? 8 : 0) - sizeof(uint32_t)) return false;
     }
-    put(checksum(data, data.size()));
+    if (edits) {
+        uint32_t size = data.size() + 4;
+        memcpy(data.data() + 4, &size, 4);
+    }
+    const auto crc = checksum(data, data.size());
+    put(crc);
+    for (uint32_t i = 0; i < files.size(); ++i) {
+        if (!files[i].edit) continue;
+        auto edit = *files[i].edit;
+        std::string record;
+        if (!edit.record(record, false, crc, i)) return false;
+        data += record;
+    }
     return true;
 }
 
 bool ImageViewerWindow::Session::decode(const std::string &data) {
-    if (data.size() < sizeof(uint32_t) || data.size() > max_bytes) return false;
-    size_t pos = 0, end = data.size() - sizeof(uint32_t);
+    if (data.size() < sizeof(uint32_t) || data.size() > max_session) return false;
+    const bool edited = !data.compare(0, 4, "SVW2");
+    size_t core = edited ? core_size(data, 0) : data.size();
+    if (!core || core > max_bytes + (edited ? 8 : 0)) return false;
+    size_t pos = 0, end = core - sizeof(uint32_t);
     uint32_t crc;
     memcpy(&crc, data.data() + end, sizeof crc);
     if (crc != checksum(data, end)) return false;
@@ -137,15 +173,17 @@ bool ImageViewerWindow::Session::decode(const std::string &data) {
     auto token = [&](file_version_t &v) {
         return get(v.filesystem) && get(v.inode) && get(v.generation) && get(v.changes) && v.inode;
     };
-    uint32_t magic, count, index;
+    uint32_t magic, count, index, size, edits{};
     uint64_t nonce;
     uint8_t fit;
-    if (!get(magic) || magic != format || !get(nonce) || !get(count) || count > max_files ||
+    if (!get(magic) || magic != (edited ? edited_format : format) ||
+        (edited && (!get(size) || size != core || !get(edits))) || !get(nonce) || !get(count) || count > max_files ||
         !get(index) || index >= std::max(count, 1u) || !get(fit) || fit > 1 || !get(view.zoom) ||
         !get(view.pan_x) || !get(view.pan_y) || !valid_view(view.zoom, view.pan_x, view.pan_y)) return false;
     lease = nonce;
     active = index;
     view.fit = fit;
+    files.clear();
     files.resize(count);
     for (auto &entry : files) {
         uint32_t length;
@@ -163,7 +201,20 @@ bool ImageViewerWindow::Session::decode(const std::string &data) {
             st.st_ino = entry.version.inode;
         }
     }
-    return pos == end;
+    if (pos != end) return false;
+    damaged_edits = edits > count || data.size() - core != size_t(edits) * Preset::record_size;
+    for (uint32_t n = 0; n < std::min(edits, count) && data.size() - core >= Preset::record_size; ++n) {
+        auto record = data.substr(core, Preset::record_size);
+        core += Preset::record_size;
+        Preset edit;
+        uint32_t slot{};
+        if (!edit.record(record, true, crc, slot) || slot >= count || files[slot].edit) {
+            damaged_edits = true;
+            continue;
+        }
+        files[slot].edit = std::make_shared<Preset>(edit);
+    }
+    return true;
 }
 
 bool ImageViewerWindow::ProfileVersion::operator==(const ProfileVersion &other) const {
@@ -563,12 +614,14 @@ void ImageViewerWindow::finish_profile(const std::shared_ptr<ProfileTask> &task,
         else if (!closing_) notice_ = named ? "Repaired list saved · use Collections to open" : "Repaired list saved · Resume to open";
         return;
     }
+    if (task->saves_canvas && current && current_ && task->session->edit_generation == edit_generation_)
+        collection_saved();
     if (current && !closing_) {
         status_.clear();
         if (named) {
             notice_ = task->session->named.name + (task->clear ? " · Collection deleted; images kept" :
-                task->operation == Library::Rename ? " · Collection renamed" : " · Saved list and view only, not edits");
-        } else notice_ = task->clear ? "Saved collection cleared" : "Collection and view saved · image edits are not included";
+                task->operation == Library::Rename ? " · Collection renamed" : " · List, view and edits saved");
+        } else notice_ = task->clear ? "Saved collection cleared" : "Collection, view and edits saved";
     }
 }
 
@@ -585,7 +638,7 @@ void ImageViewerWindow::resolve_profile(bool closing) {
     std::string detail = profile_error_;
     if (!conflict && !sync && !verify && !pending_profile_->clear &&
         (!session_current(pending_profile_->ticket) || pending_profile_->revision != worker_revision()))
-        detail += "\nRetry saves the previous list and view, not the current image.";
+        detail += "\nRetry saves the earlier list, view and edits.";
     confirm_->present(title, detail, retry,
         [this, closing, conflict, named] {
             if (conflict) {
@@ -796,7 +849,7 @@ struct ImageViewerWindow::LibraryWindow : Window {
         place(hint, 12, 275, 516);
         hint->set_text(unreadable ? std::to_string(unreadable) + " inaccessible slots · reopen to refresh" :
             rows.empty() ? "No collections yet. Enter a name to save the current list." :
-            "Save new and Update store order and view, not image edits.");
+            "Save new and Update store order, view and image edits.");
         auto button = [&](const char *title, int x, int y, int w, Library op) {
             auto control = std::make_shared<Button>(title);
             control->on_click.connect([this, op] { choose(op); });
@@ -882,7 +935,7 @@ struct ImageViewerWindow::LibraryWindow : Window {
         if (op == Library::Remove)
             viewer.confirm_->present("Delete collection?", label(row) + "\nImages stay on disk.", "Delete", apply);
         else if (op == Library::Update)
-            viewer.confirm_->present("Replace saved list and view?", label(row) + "\nOnly the current list is kept, without edits.",
+            viewer.confirm_->present("Replace saved collection?", label(row) + "\nSave the current list, view and edits.",
                                      "Update", apply);
         else apply();
     }
@@ -905,6 +958,19 @@ void ImageViewerWindow::browse_collections() try {
     submit_profile(task);
 } catch (const std::bad_alloc &) { fail("Collections", "Not enough memory to load collections"); }
 
+std::shared_ptr<const ImageViewerWindow::Preset> ImageViewerWindow::collection_edit(const Frame &frame) const {
+    auto size = current_->original.oriented_size();
+    if (frame == Frame::original(size)) return {};
+    return std::make_shared<Preset>(Preset{size, frame});
+}
+
+void ImageViewerWindow::collection_saved() {
+    collection_dirty_ = unsaved_ = false;
+    current_->saved_frame = painted_.frame();
+    if (!pending_sync_) checkpoint(true);
+    update_title();
+}
+
 void ImageViewerWindow::save_collection(bool clear, Library operation, NamedList named) try {
     if (closing_ || refresh_blocked() || profile_busy_ || !worker_available()) return;
     if (pending_profile_) { resolve_profile(false); return; }
@@ -923,7 +989,9 @@ void ImageViewerWindow::save_collection(bool clear, Library operation, NamedList
         task->resume = true;
     } else if (!clear && operation != Library::Rename) {
         if (!current_ || current_->detached()) { fail("collection", "Open an image from disk first"); return; }
+        task->saves_canvas = true;
         session.view = view_;
+        session.edit_generation = edit_generation_;
         if (current_->collection) {
             if (current_->collection->size() > max_files) { fail("collection", "Too many images"); return; }
             task->selection = current_->collection;
@@ -943,6 +1011,7 @@ void ImageViewerWindow::save_collection(bool clear, Library operation, NamedList
                 }
                 if (session.active == session.files.size()) { fail(directory_, "Current image missing from folder"); return; }
             } else session.files.push_back({{current_file_, displayed_.token(), parent}, displayed_});
+            session.files[session.active].edit = collection_edit(painted_.frame());
         }
     }
     // A fresh nonce even for an empty list makes a clear visible to stale windows.
@@ -957,6 +1026,10 @@ void ImageViewerWindow::resume_collection(bool startup) {
 
 std::string ImageViewerWindow::Session::report() const {
     std::string result = named.name;
+    if (damaged_edits) {
+        if (!result.empty()) result += " · ";
+        result += "Damaged image edits ignored";
+    }
     if (repaired) {
         if (!result.empty()) result += " · ";
         result += (named.slot == temporary_selection ? "Located for this open: " : "Repaired and saved: ") +
@@ -982,10 +1055,13 @@ bool ImageViewerWindow::Session::probe(size_t index, const std::string &path, co
         !S_ISREG(st.st_mode) || !parent.lookup(folder_of(path), true) || (folder && !parent.matches_token(*folder)) ||
         !named.lookup(path) || !S_ISREG(named.info.st_mode) || !named.token().inode || !parent.token().inode) return false;
     auto &entry = files[index];
-    const bool replaced = !named.matches_token(entry.version) || !parent.matches_token(entry.parent);
-    const bool changed = replaced || entry.version.changes != named.version.changes ||
-                         (entry.pinned.info.st_mode && !entry.pinned.matches(named));
+    const bool same_image = named.matches_token(entry.version);
+    const bool approved = same_image && entry.version.changes == named.version.changes &&
+                          (!entry.pinned.info.st_mode || entry.pinned.matches(named));
+    const bool replaced = !same_image || !parent.matches_token(entry.parent);
+    const bool changed = replaced || !approved;
     Entry candidate{{path, named.token(), parent.token()}, named};
+    if (approved) candidate.edit = entry.edit;
     if (folder || changed) changes.push_back({index, std::move(candidate), replaced, changed});
     else entry = std::move(candidate);
     return true;
@@ -1077,7 +1153,8 @@ void ImageViewerWindow::review_collection(const std::shared_ptr<Session> &sessio
     if (session->cursor < session->changes.size()) {
         auto &match = session->changes[session->cursor];
         confirm_->present(match.replaced ? "Image or folder replaced" : match.changed ? "Saved image changed" : "Moved image",
-            session->files[match.index].path + "\nUse: " + match.candidate.path, "Include",
+            session->files[match.index].path + "\nUse: " + match.candidate.path +
+                (session->files[match.index].edit && !match.candidate.edit ? "\nInclude without previous edits?" : ""), "Include",
             [this, session] { session->accept(session->changes[session->cursor++]); review_collection(session); }, "Skip",
             [this, session, index = match.index] {
                 ++session->cursor;
