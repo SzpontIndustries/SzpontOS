@@ -881,6 +881,8 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     : Window({480, 520}, shell_text("Applications", "Aplikacje")), history_(std::make_shared<Button>()),
       remove_(std::make_shared<Button>()), pick_(std::make_shared<Button>()),
       mode_(std::make_shared<Button>()), scope_button_(std::make_shared<Button>()),
+      kind_button_(std::make_shared<Button>()), location_button_(std::make_shared<Button>()),
+      clear_filters_(std::make_shared<Button>()),
       scope_(ProfileIO::read_profile<DocumentScope>(scope_profile(), DocumentScope::Both, load_scope)),
       apps_(std::move(apps)),
       actions_(std::make_shared<Button>()),
@@ -892,6 +894,12 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     add_child(mode_);
     add_child(scope_button_);
     scope_button_->on_click.connect([this] { cycle_scope(); });
+    add_child(kind_button_);
+    add_child(location_button_);
+    add_child(clear_filters_);
+    kind_button_->on_click.connect([this] { cycle_kind(); });
+    location_button_->on_click.connect([this] { toggle_locations(); });
+    clear_filters_->on_click.connect([this] { cycle_scope(true); });
     add_child(history_);
     add_child(remove_);
     add_child(pick_);
@@ -932,6 +940,7 @@ LauncherWindow::~LauncherWindow() { cancel_search(); }
 
 void LauncherWindow::toggle_files() {
     if (!action_app_.empty()) return;
+    choosing_location_ = false;
     recent_ = false;
     files_ = !files_;
     set_title(files_ ? shell_text("Files", "Pliki") : shell_text("Applications", "Aplikacje"));
@@ -940,9 +949,34 @@ void LauncherWindow::toggle_files() {
     search_->set_focus();
 }
 
-void LauncherWindow::cycle_scope() {
+void LauncherWindow::toggle_locations() {
+    choosing_location_ = !choosing_location_;
+    filter();
+    if (!choosing_location_) search_->set_focus();
+}
+
+void LauncherWindow::cycle_kind() {
+    kind_ = kind_ == DocumentKind::Any ? DocumentKind::Text :
+            kind_ == DocumentKind::Text ? DocumentKind::Image :
+            kind_ == DocumentKind::Image ? DocumentKind::Directory : DocumentKind::Any;
+    if (choosing_location_) { update_button(); return; }
+    filter();
+    search_->set_focus();
+}
+
+void LauncherWindow::cycle_scope(bool reset) {
     if (!files_) return;
-    scope_ = scope_ == DocumentScope::Both ? DocumentScope::Standard :
+    location_.clear();
+    if (reset) {
+        choosing_location_ = false;
+        kind_ = DocumentKind::Any;
+        if (scope_ == DocumentScope::Both && !scope_unsaved_) {
+            filter();
+            search_->set_focus();
+            return;
+        }
+    }
+    scope_ = reset ? DocumentScope::Both : scope_ == DocumentScope::Both ? DocumentScope::Standard :
              scope_ == DocumentScope::Standard ? DocumentScope::Bookmarks : DocumentScope::Both;
     const char *value = scope_ == DocumentScope::Standard ? "standard" :
                         scope_ == DocumentScope::Bookmarks ? "bookmarks" : "both";
@@ -953,11 +987,12 @@ void LauncherWindow::cycle_scope() {
         [value](FILE *out) { return fprintf(out, "scope=%s\n", value) >= 0; }, error);
     scope_unsaved_ = status != ProfileSave::Saved;
     filter();
-    search_->set_focus();
+    if (!choosing_location_) search_->set_focus();
 }
 
 void LauncherWindow::toggle_recent() {
     if (!action_app_.empty()) return;
+    choosing_location_ = false;
     files_ = false;
     layout_controls();
     recent_ = !recent_;
@@ -988,6 +1023,7 @@ void LauncherWindow::remove_recent(bool all) {
 }
 
 void LauncherWindow::cancel_search() {
+    ++search_generation_;
     auto *app = Application::instance();
     if (debounce_ && app) app->cancel_timer(debounce_);
     debounce_ = 0;
@@ -1002,13 +1038,19 @@ void LauncherWindow::cancel_search() {
 void LauncherWindow::find_documents(std::u32string query) {
     visible_apps_.clear();
     list_->set_entries({});
-    if (!query.empty()) {
-        debounce_ = Application::instance()->set_timeout(140, [this, query = std::move(query)] {
-            debounce_ = 0;
-            documents_ = DocumentSearch::start(query, scope_);
-            if (documents_) Application::instance()->watch_fd(documents_->fd, [this] { finish_search(); });
-            else { search_failed_ = true; update(); }
-        });
+    if (choosing_location_ || !query.empty()) {
+        if (choosing_location_) query.clear();
+        DocumentFilters filters{scope_, kind_, location_};
+        debounce_ = Application::instance()->set_timeout(choosing_location_ ? 1 : 140,
+            [this, generation = search_generation_, query = std::move(query), filters = std::move(filters)] {
+                if (generation != search_generation_) return;
+                debounce_ = 0;
+                documents_ = DocumentSearch::start(query, filters);
+                if (!documents_) { search_failed_ = true; update(); return; }
+                Application::instance()->watch_fd(documents_->fd, [this, generation] {
+                    if (generation == search_generation_) finish_search();
+                });
+            });
     }
     update_button();
     update();
@@ -1019,13 +1061,25 @@ void LauncherWindow::finish_search() {
     Application::instance()->unwatch_fd(documents_->fd);
     search_failed_ = documents_->failed;
     std::vector<ListEntry> entries;
-    if (!search_failed_) {
+    int selected = 0;
+    if (choosing_location_ && !search_failed_) {
+        entries.push_back({shell_text("All locations", "Wszystkie lokalizacje"), {}, ":folder"});
+        for (const auto &path : documents_->locations) {
+            if (path == location_) selected = int(entries.size());
+            entries.push_back({path.substr(path.rfind('/') + 1), path, ":folder"});
+        }
+    } else if (!search_failed_) {
         for (const auto &match : documents_->results) {
             bool folder = match.kind == DocumentSearch::Match::Kind::Directory;
             entries.push_back({folder ? match.name + '/' : match.name, match.directory, folder ? ":folder" : ":file"});
         }
     }
     list_->set_entries(std::move(entries));
+    if (choosing_location_ && !search_failed_) {
+        list_->set_selected(selected);
+        list_->set_visible(true);
+        list_->set_focus();
+    }
     update_button();
     update();
 }
@@ -1158,6 +1212,10 @@ void LauncherWindow::update_button() {
     search_->set_visible(!recent_);
     remove_->set_visible(recent_);
     scope_button_->set_visible(files_);
+    kind_button_->set_visible(files_);
+    location_button_->set_visible(files_);
+    clear_filters_->set_visible(files_);
+    search_->set_enabled(!choosing_location_ && !showing);
     mode_->set_enabled(!showing);
     mode_->set_text(files_ ? shell_text("Applications (F6)", "Aplikacje (F6)") : shell_text("Files (F6)", "Pliki (F6)"));
     search_->set_placeholder(files_ ? shell_text("Search files and folders", "Szukaj plików i katalogów") : shell_text("Search applications", "Szukaj aplikacji"));
@@ -1171,11 +1229,20 @@ void LauncherWindow::update_button() {
     if (files_) {
         std::string label = scope_ == DocumentScope::Standard ? shell_text("Standard folders", "Katalogi standardowe") :
                             scope_ == DocumentScope::Bookmarks ? shell_text("Bookmarks", "Zakładki") :
-                            shell_text("Standard folders + bookmarks", "Katalogi standardowe + zakładki");
+                            shell_text("Folders + bookmarks", "Katalogi + zakładki");
         label += " (F8)";
-        if (scope_unsaved_) label += shell_text(" — not saved", " — nie zapisano");
+        if (scope_unsaved_) label += shell_text(" — unsaved", " — niezapisane");
         scope_button_->set_text(label);
-        actions_->set_text(shell_text("Parent folder (F10)", "Katalog nadrzędny (F10)"));
+        kind_button_->set_text(kind_ == DocumentKind::Text ? shell_text("Text (F9)", "Teksty (F9)") :
+                               kind_ == DocumentKind::Image ? shell_text("Images (F9)", "Obrazy (F9)") :
+                               kind_ == DocumentKind::Directory ? shell_text("Folders (F9)", "Katalogi (F9)") :
+                               shell_text("All types (F9)", "Każdy typ (F9)"));
+        location_button_->set_text(choosing_location_ ? shell_text("Back (F5)", "Wstecz (F5)") :
+            location_.empty() ? shell_text("All locations (F5)", "Wszystkie lokalizacje (F5)") :
+            "F5: " + location_.substr(location_.rfind('/') + 1));
+        clear_filters_->set_text(shell_text("Reset (F4)", "Wyczyść (F4)"));
+        actions_->set_text(choosing_location_ ? shell_text("Select (F10)", "Wybierz (F10)") :
+                           shell_text("Parent folder (F10)", "Katalog nadrzędny (F10)"));
         actions_->set_enabled(index >= 0);
         return;
     }
@@ -1199,6 +1266,7 @@ void LauncherWindow::show_actions(const XdgApp &app, const std::string *restore_
 }
 
 bool LauncherWindow::back() {
+    if (choosing_location_) { toggle_locations(); return true; }
     if (recent_) { toggle_recent(); return true; }
     if (action_app_.empty()) return false;
     auto id = action_app_;
@@ -1212,6 +1280,7 @@ bool LauncherWindow::back() {
 
 void LauncherWindow::toggle_actions() {
     if (recent_) return;
+    if (choosing_location_) return launch(list_->selected());
     if (files_) return open_document(list_->selected(), true);
     if (back()) return;
     int index = list_->selected();
@@ -1222,6 +1291,13 @@ void LauncherWindow::toggle_actions() {
 
 void LauncherWindow::launch(int index) {
     if (!is_visible()) return;
+    if (choosing_location_) {
+        if (!documents_ || !documents_->done || search_failed_ || index < 0 ||
+            size_t(index) > documents_->locations.size()) return;
+        location_ = index ? documents_->locations[index - 1] : std::string{};
+        toggle_locations();
+        return;
+    }
     if (files_) return open_document(index, false);
     if (!action_app_.empty()) {
         if (index < 0 || size_t(index) >= action_ids_.size()) return;
@@ -1270,6 +1346,9 @@ void LauncherWindow::open(Rect area, int anchor_center_x) {
 
 void LauncherWindow::dismiss() {
     cancel_search();
+    choosing_location_ = false;
+    location_.clear();
+    kind_ = DocumentKind::Any;
     if (files_) list_->set_entries({});
     recent_ = false;
     files_ = false;
@@ -1296,7 +1375,12 @@ void LauncherWindow::layout_controls() {
     actions_->set_bounds({width() - pad - button, y, button, row});
     y += row + pad;
     if (files_) {
-        scope_button_->set_bounds({pad, y, width() - 2 * pad, row});
+        int left = width() - 3 * pad - tab;
+        scope_button_->set_bounds({pad, y, left, row});
+        kind_button_->set_bounds({width() - pad - tab, y, tab, row});
+        y += row + pad;
+        location_button_->set_bounds({pad, y, left, row});
+        clear_filters_->set_bounds({width() - pad - tab, y, tab, row});
         y += row + pad;
     }
     pick_->set_bounds({pad, height() - pad - row, width() - 2 * pad, row});
@@ -1323,6 +1407,7 @@ void LauncherWindow::on_paint(Painter &painter) {
         if (recent_) message = shell_text("No recent applications", "Brak ostatnio używanych aplikacji");
         if (files_) {
             if (search_failed_) message = shell_text("Search failed", "Wyszukiwanie nie powiodło się");
+            else if (choosing_location_) message = shell_text("Loading locations…", "Wczytywanie lokalizacji…");
             else if (ready) message = shell_text("No matching files or folders", "Nie znaleziono plików ani katalogów");
             else if (debounce_ || documents_) message = shell_text("Searching…", "Wyszukiwanie…");
             else message = shell_text("Type part of a file or folder name", "Wpisz fragment nazwy pliku lub katalogu");
@@ -1335,7 +1420,10 @@ void LauncherWindow::on_paint(Painter &painter) {
 void LauncherWindow::on_key_down(KeyEvent &event) {
     if (event.keysym() == XK_F6) toggle_files();
     else if (event.keysym() == XK_F7) toggle_recent();
+    else if (files_ && event.keysym() == XK_F4) cycle_scope(true);
+    else if (files_ && event.keysym() == XK_F5) toggle_locations();
     else if (files_ && event.keysym() == XK_F8) cycle_scope();
+    else if (files_ && event.keysym() == XK_F9) cycle_kind();
     else if (recent_ && event.keysym() == XK_Delete) remove_recent(event.modifiers().ctrl);
     else if (event.keysym() == XK_F10 || event.keysym() == XK_Menu) toggle_actions();
     else if (event.keysym() == XK_Escape) { if (!back()) dismiss(); }

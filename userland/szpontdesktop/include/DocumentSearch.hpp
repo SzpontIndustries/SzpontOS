@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DocumentLaunch.hpp"
+#include "XdgApp.hpp"
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <algorithm>
 #include <atomic>
@@ -27,13 +28,20 @@ namespace SzpontDesktop {
 std::u32string search_key(std::string_view text);
 
 enum class DocumentScope { Both, Standard, Bookmarks };
+enum class DocumentKind { Any, Directory, File, Text, Image };
+
+struct DocumentFilters {
+    DocumentScope scope;
+    DocumentKind kind;
+    std::string location;
+};
 
 // A job owns its wakeup descriptor and never refers back to the popup. Only
 // the worker writes results; the UI reads them after acquiring done.
 class DocumentSearch {
 public:
     struct Match {
-        enum class Kind { Directory, File };
+        using Kind = DocumentKind;
         Kind kind;
         std::string directory, name;
         std::u32string key;
@@ -62,13 +70,15 @@ public:
     std::atomic<bool> cancelled{false}, done{false};
     bool failed{}, partial{};
     std::vector<Match> results;
+    std::vector<std::string> locations;
+
+    DocumentSearch(std::u32string query, DocumentFilters filters)
+        : filters_(std::move(filters)), query_(std::move(query)) {}
 
     ~DocumentSearch() { if (fd >= 0) close(fd); }
 
-    static std::shared_ptr<DocumentSearch> start(std::u32string query, DocumentScope scope) {
-        auto job = std::make_shared<DocumentSearch>();
-        job->scope_ = scope;
-        job->query_ = std::move(query);
+    static std::shared_ptr<DocumentSearch> start(std::u32string query, DocumentFilters filters) {
+        auto job = std::make_shared<DocumentSearch>(std::move(query), std::move(filters));
         pthread_attr_t attr;
         if (job->fd < 0 || pthread_attr_init(&attr)) return {};
         pthread_t thread;
@@ -82,8 +92,8 @@ public:
     }
 
 private:
-    DocumentScope scope_{};
-    std::u32string query_;
+    const DocumentFilters filters_;
+    const std::u32string query_;
 
     static void *run(void *arg) {
         std::unique_ptr<std::shared_ptr<DocumentSearch>> owner(static_cast<std::shared_ptr<DocumentSearch> *>(arg));
@@ -128,10 +138,25 @@ private:
 
     void consider(const std::string &dir, const std::string &name, Match::Kind kind,
                   const file_version_t &parent, ino_t inode, file_version_t version = {}) {
+        const auto wanted = filters_.kind;
+        if (wanted != DocumentKind::Any && (kind == DocumentKind::Directory) != (wanted == DocumentKind::Directory))
+            return;
         auto key = search_key(name);
         auto pos = key.find(query_);
         if (pos == key.npos) return;
         Match match{kind, dir, name, std::move(key), pos, version, parent};
+        if (wanted == DocumentKind::Text || wanted == DocumentKind::Image) {
+            // Pin the version before probing; current() verifies it again after the read.
+            auto path = match.path();
+            if (szpont_lversion(path.c_str(), &match.version) || match.version.inode != inode) return;
+            int error;
+            auto mime = XdgRegistry::document_type(name, path, error);
+            if (error) { partial = true; return; }
+            if (mime == "text/plain" || XdgRegistry::document_parent(mime) == "text/plain")
+                match.kind = DocumentKind::Text;
+            else if (mime.compare(0, 6, "image/") == 0) match.kind = DocumentKind::Image;
+            if (match.kind != wanted) return;
+        }
         auto at = std::lower_bound(results.begin(), results.end(), match,
             [](const Match &a, const Match &b) {
                 // Exact names come first, then prefixes and earlier infixes.
@@ -165,10 +190,10 @@ private:
             pos += n;
         }
         if (data.find_first_of("\r\0", 0, 2) != data.npos) return false;
-        for (size_t pos = 0; pos < data.size();) {
+        for (size_t pos = 0, rows = 0; pos < data.size(); ++rows) {
             auto end = data.find('\n', pos);
-            if (end == data.npos || end - pos >= 256 || data[pos] != '/' ||
-                paths.size() == limit || !paths.emplace(data, pos, end - pos).second) return false;
+            if (end == data.npos || end - pos >= 256 || data[pos] != '/' || rows == limit) return false;
+            paths.emplace(data, pos, end - pos);
             pos = end + 1;
         }
         return true;
@@ -207,11 +232,11 @@ private:
         std::string home = env && *env == '/' ? env : "";
         while (home.size() > 1 && home.back() == '/') home.pop_back();
         Paths roots;
-        if (scope_ != DocumentScope::Bookmarks) {
+        if (filters_.scope != DocumentScope::Bookmarks) {
             if (home.empty()) partial = true;
             else standard_roots(roots, home);
         }
-        if (!cancelled && scope_ != DocumentScope::Standard) {
+        if (!cancelled && filters_.scope != DocumentScope::Standard) {
             using namespace SzpontUI;
             ProfileRead state;
             auto pins = ProfileIO::read_profile<Paths>("bookmarks-" + std::to_string(geteuid()),
@@ -220,6 +245,21 @@ private:
             for (const auto &pin : pins) add_root(roots, pin);
         }
         if (roots.empty() && partial) { failed = true; return; }
+        // An empty query lists selectable roots only, without walking their contents.
+        if (query_.empty()) {
+            for (const auto &root : roots) {
+                if (cancelled) return;
+                struct stat st{};
+                if (root.size() < 256 && canonical(root) && !lstat(root.c_str(), &st) &&
+                    S_ISDIR(st.st_mode) && !access(root.c_str(), R_OK | X_OK)) locations.push_back(root);
+            }
+            return;
+        }
+        if (!filters_.location.empty()) {
+            // A removed bookmark or remapped XDG folder must never widen the search.
+            if (!roots.count(filters_.location)) { failed = true; return; }
+            roots = {filters_.location};
+        }
         // Schedule each explicit root once, even when its parent cannot be listed.
         // Recursive traversal stops at these boundaries, including loose-file HOME.
         std::vector<std::string> pending(roots.begin(), roots.end());
@@ -228,9 +268,15 @@ private:
             auto dir = std::move(pending.back());
             pending.pop_back();
             if (dir.size() >= 256) { partial = true; continue; }
-            if (!canonical(dir) || access(dir.c_str(), R_OK | X_OK)) continue;
+            if (!canonical(dir) || access(dir.c_str(), R_OK | X_OK)) {
+                if (dir == filters_.location) failed = true;
+                continue;
+            }
             int handle = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
-            if (handle < 0) continue;
+            if (handle < 0) {
+                if (dir == filters_.location) failed = true;
+                continue;
+            }
             std::unique_ptr<DIR, decltype(&closedir)> stream(fdopendir(handle), closedir);
             if (!stream) { close(handle); partial = true; continue; }
             file_version_t parent{};
