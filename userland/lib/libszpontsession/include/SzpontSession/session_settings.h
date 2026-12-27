@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <SzpontSession/zone_catalog.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -41,7 +42,7 @@ static inline int session_dpms_index(int minutes) {
 
 /* Owned execve entries survive clearenv() and never alias a parent's environment. */
 typedef struct {
-    char lang[32], zone[32], layout[32];
+    char lang[32], zone[52], layout[32];
     session_input_t input;
     int dpms_minutes;
 } session_settings_t;
@@ -106,8 +107,7 @@ static inline int session_setting(session_settings_t *s, const char *key, const 
     if (!strcmp(key, "LANG") && (!strcmp(value, "C.UTF-8") || !strcmp(value, "pl_PL.UTF-8") ||
                                  !strcmp(value, "en_US.UTF-8")))
         snprintf(s->lang, sizeof(s->lang), "LANG=%s", value);
-    else if (!strcmp(key, "TZ") && (!strcmp(value, "UTC") || !strcmp(value, "Europe/Warsaw") ||
-                                    !strcmp(value, ":/etc/localtime")))
+    else if (!strcmp(key, "TZ") && (!strcmp(value, ":/etc/localtime") ? zone_system_available() : zone_available("", value)))
         snprintf(s->zone, sizeof(s->zone), "TZ=%s", value);
     else if (!strcmp(key, "XKB_DEFAULT_LAYOUT") && (!strcmp(value, "us") || !strcmp(value, "pl")))
         snprintf(s->layout, sizeof(s->layout), "XKB_DEFAULT_LAYOUT=%s", value);

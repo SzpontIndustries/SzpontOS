@@ -1,4 +1,5 @@
 /* Live installer command-line interface. */
+#include <SzpontSession/zone_catalog.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -722,7 +723,7 @@ static void usage(FILE *stream) {
                     "Use a whole disk from --list for /dev/sdX, e.g. /dev/nvme0n1. Repeat that exact path for --confirm-erase.\n"
                     "Default profile: cli. Desktop requires the full ISO.\n"
                     "Plan, preflight, deploy or install: --language C.UTF-8|en_US.UTF-8|pl_PL.UTF-8\n"
-                    "  --keyboard us|pl --timezone UTC|Europe/Warsaw --hostname NAME\n"
+                    "  --keyboard us|pl --timezone IANA_NAME --hostname NAME (see --list-timezones)\n"
                     "--interactive prompts for a profile unless you specify --profile.\n"
                     "--verify-source: verify live system files and UEFI boot assets without a disk.\n"
                     "--inspect: inspect existing installation metadata with a read-only Ext2 mount.\n"
@@ -753,6 +754,14 @@ static void usage(FILE *stream) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--list-timezones")) {
+        size_t count;
+        zone_record_t *zones = zone_catalog_load("", &count);
+        if (!zones) { fputs("Cannot read time zone catalog.\n", stderr); return 1; }
+        for (size_t i = 0; i < count; ++i) puts(zones[i].name);
+        free(zones);
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "--repair-boot")) return existing_system(argv[2], false);
     if (argc == 5 && !strcmp(argv[1], "--reinstall") && !strcmp(argv[2], "--disk") &&
         !strcmp(argv[4], "--keep-home")) return existing_system(argv[3], true);

@@ -115,7 +115,7 @@ typedef struct {
     uint8_t source_digest[32];
     unsigned count;
     /* Manifest indices below 32768, generated Xorg outputs above them. */
-    uint16_t entries[RUNTIME_MANIFEST_MAX + RUNTIME_XORG_COUNT];
+    uint16_t entries[RUNTIME_MANIFEST_MAX + RUNTIME_XORG_COUNT + 1];
     install_config_t regional;
 } install_runtime_plan_t;
 

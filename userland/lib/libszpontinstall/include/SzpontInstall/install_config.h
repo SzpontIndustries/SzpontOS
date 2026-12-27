@@ -14,7 +14,6 @@ install_config_t install_config_defaults(void);
 const char *install_config_error(const install_config_t *config);
 extern const char *const install_languages[];
 extern const char *const install_keyboards[];
-extern const char *const install_timezones[];
 
 #ifdef __cplusplus
 }

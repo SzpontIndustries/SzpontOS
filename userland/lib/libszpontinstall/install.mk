@@ -16,7 +16,7 @@ INSTALL_BIOS_SYS := $(if $(filter $(ROOT_DIR),$(CURDIR)),,$(ROOT_DIR)/)limine-bi
 $(ENGINE_DIR)/install_gpt.o $(ENGINE_DIR)/install_fat32.o: $(INSTALL_BIOS_SYS)
 $(ENGINE_DIR)/install_fat32.o: USER_CFLAGS += -Wa,-I$(ROOT_DIR)
 
-$(ENGINE_DIR)/%.o: $(FRAMEWORK_DIR)/libszpontinstall/src/%.c $(FRAMEWORK_DIR)/libszpontinstall/install.mk | $(INSTALL_HEADERS) $(ACCOUNT_HEADERS)
+$(ENGINE_DIR)/%.o: $(FRAMEWORK_DIR)/libszpontinstall/src/%.c $(FRAMEWORK_DIR)/libszpontinstall/install.mk | $(INSTALL_HEADERS) $(ACCOUNT_HEADERS) $(SESSION_HEADERS)
 	@mkdir -p $(@D)
 	@echo "  [CC]  $<"
 	@$(CC) $(filter-out -MMD,$(USER_CFLAGS)) -MD -isystem $(SYSROOT_DIR)/usr/include -MF $(@:.o=.d) -c $< -o $@

@@ -1722,7 +1722,8 @@ private:
         wall_preset_seg_->set_options({tr("Theme Auto"), tr("Szpont Dark"), tr("Szpont Light"), tr("Classic")});
         taskbar_align_seg_->set_options({tr("Center"), tr("Left")});
         language_->set_options({"C", tr("English"), "Polski"});
-        timezone_->set_options({"System", "UTC", tr("Warsaw")});
+        zone_search_->set_placeholder(tr("Search time zones…"));
+        filter_zones();
         std::vector<std::string> types;
         for (const auto &mime : XdgRegistry::document_types()) types.push_back(type_label(mime));
         mime_types_->set_options(std::move(types));
@@ -2735,6 +2736,23 @@ private:
         else if (draft != app_drafts_.end() && selected < 0) current_app_->set_text(choice + " — " + tr("Unavailable"));
     }
 
+    void filter_zones() {
+        auto query = lower_str(trim(zone_search_->text()));
+        std::replace(query.begin(), query.end(), ' ', '_');
+        std::vector<ListEntry> rows;
+        filtered_zones_.clear();
+        int selected = -1;
+        for (const auto &name : zones_) {
+            bool system = name == ":/etc/localtime";
+            if (!system && lower_str(name).find(query) == std::string::npos) continue;
+            if (name == pending_region_.zone + 3) selected = static_cast<int>(rows.size());
+            filtered_zones_.push_back(name);
+            rows.push_back({system ? tr("System uses /etc/localtime") : name, {}, {}});
+        }
+        timezone_->set_entries(std::move(rows));
+        timezone_->set_selected(selected, false);
+    }
+
     void build_region_tab() {
         region_tab_ = static_cast<int>(pages_.size());
         auto page = std::make_shared<TabPage>("RegionPage");
@@ -2745,11 +2763,23 @@ private:
             region_changed();
         });
         card->add_row("Language (UTF-8)", "C, en_US or pl_PL", language_);
+        size_t count;
+        zone_record_t *catalog = zone_catalog_load("", &count);
+        zones_.emplace_back(":/etc/localtime");
+        for (size_t i = 0; i < count; ++i) zones_.emplace_back(catalog[i].name);
+        free(catalog);
+        zone_search_->on_text_changed.connect([this](const std::string &) { filter_zones(); });
         timezone_->on_selected.connect([this](int i) {
-            session_setting(&pending_region_, "TZ", i == 2 ? "Europe/Warsaw" : i == 1 ? "UTC" : ":/etc/localtime");
+            if (i < 0 || (size_t)i >= filtered_zones_.size()) return;
+            if (!session_setting(&pending_region_, "TZ", filtered_zones_[i].c_str())) {
+                filter_zones();
+                set_status(tr("Time zone unavailable"));
+                return;
+            }
             region_changed();
         });
-        card->add_row("Time zone", "System uses /etc/localtime", timezone_);
+        card->add_row("Time zone", "System uses /etc/localtime", zone_search_);
+        card->add_full_widget(timezone_, 158);
         keyboard_->set_options({"US", "PL"});
         keyboard_->on_selected.connect([this](int i) {
             session_setting(&pending_region_, "XKB_DEFAULT_LAYOUT", i ? "pl" : "us");
@@ -2801,8 +2831,8 @@ private:
     void sync_region() {
         language_->set_selected(!strcmp(pending_region_.lang, "LANG=pl_PL.UTF-8") ? 2 :
                                 !strcmp(pending_region_.lang, "LANG=en_US.UTF-8") ? 1 : 0, false);
-        timezone_->set_selected(!strcmp(pending_region_.zone, "TZ=Europe/Warsaw") ? 2 :
-                                !strcmp(pending_region_.zone, "TZ=UTC") ? 1 : 0, false);
+        zone_search_->set_text("");
+        filter_zones();
         keyboard_->set_selected(!strcmp(session_layout(&pending_region_), "pl"), false);
         region_dirty_ = false;
     }
@@ -4283,7 +4313,9 @@ private:
     session_choices_t session_choices_{};
     unsigned session_conflicts_{};
     std::shared_ptr<SegmentedControl> language_{std::make_shared<SegmentedControl>()};
-    std::shared_ptr<SegmentedControl> timezone_{std::make_shared<SegmentedControl>()};
+    std::vector<std::string> zones_, filtered_zones_;
+    std::shared_ptr<TextBox> zone_search_{std::make_shared<TextBox>()};
+    std::shared_ptr<ListBox> timezone_{std::make_shared<ListBox>()};
     std::shared_ptr<SegmentedControl> keyboard_{std::make_shared<SegmentedControl>()};
     bool region_dirty_{false};
     int region_tab_{-1};

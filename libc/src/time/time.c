@@ -1,5 +1,6 @@
 #include <time.h>
 #include <sys/time.h>
+#include <sys/stat.h>
 #include <sys/timeb.h>
 #include <utime.h>
 #include <sys/sysinfo.h>
@@ -117,12 +118,16 @@ static long jan1(long year) {
     return 365 * y + floor_div(y, 4) - floor_div(y, 100) + floor_div(y, 400) - 719162;
 }
 
+static int month_start(long year, int month) {
+    static const int start[] = {0,31,59,90,120,151,181,212,243,273,304,334,365};
+    return start[month] + (month > 1 && leap_year(year));
+}
+
 static time_t wall_seconds(const struct tm *tm) {
-    static const int start[] = {0,31,59,90,120,151,181,212,243,273,304,334};
     long carry = floor_div(tm->tm_mon, 12);
     long y = (long)tm->tm_year + 1900 + carry;
     int month = tm->tm_mon - carry * 12;
-    long days = jan1(y) + start[month] + (month > 1 && leap_year(y)) + tm->tm_mday - 1;
+    long days = jan1(y) + month_start(y, month) + tm->tm_mday - 1;
     return ((days * 24 + tm->tm_hour) * 60 + tm->tm_min) * 60 + tm->tm_sec;
 }
 
@@ -172,14 +177,120 @@ struct tm *gmtime(const time_t *timep) {
 
 typedef struct { int offset, dst; const char *name; } zone_type_t;
 typedef struct {
+    int month, week, day, julian, seconds;
+} zone_rule_t;
+typedef struct {
     const unsigned char *times, *indices, *types;
     const char *names;
     unsigned count, width;
-    int eu_rules;
+    char abbr[2][32];
+    int offset[2];
+    zone_rule_t start, end;
 } zone_t;
 
+/* The TZif footer uses POSIX signs (seconds west), unlike ttinfo. */
+static int zone_number(const char **cursor, int max, int *out) {
+    const char *p = *cursor;
+    int n = 0;
+    while (*p >= '0' && *p <= '9') {
+        n = n * 10 + *p++ - '0';
+        if (n > max) return 0;
+    }
+    if (p == *cursor) return 0;
+    *cursor = p;
+    *out = n;
+    return 1;
+}
+
+static int zone_hms(const char **cursor, int max, int *out) {
+    const char *p = *cursor;
+    int sign = *p == '-' ? -1 : 1, h, m = 0, s = 0;
+    if (*p == '-' || *p == '+') ++p;
+    if (!zone_number(&p, max, &h)) return 0;
+    if (*p == ':') {
+        ++p;
+        if (!zone_number(&p, 59, &m)) return 0;
+        if (*p == ':') {
+            ++p;
+            if (!zone_number(&p, 59, &s)) return 0;
+        }
+    }
+    *cursor = p;
+    *out = sign * (h * 3600 + m * 60 + s);
+    return 1;
+}
+
+static int zone_abbr(const char **cursor, char *out) {
+    const char *p = *cursor;
+    int quoted = *p == '<';
+    if (quoted) ++p;
+    const char *start = p;
+    while ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+           (quoted && ((*p >= '0' && *p <= '9') || *p == '+' || *p == '-'))) ++p;
+    if (p - start < 3 || p - start >= 32 || (quoted && *p != '>')) return 0;
+    memcpy(out, start, p - start);
+    *cursor = p + quoted;
+    return 1;
+}
+
+static int zone_rule(const char **cursor, zone_rule_t *r) {
+    const char *p = *cursor;
+    if (*p++ != ',') return 0;
+    if (*p == 'M') {
+        ++p;
+        if (!zone_number(&p, 12, &r->month) || !r->month || *p++ != '.' ||
+            !zone_number(&p, 5, &r->week) || !r->week || *p++ != '.' ||
+            !zone_number(&p, 6, &r->day)) return 0;
+    } else {
+        r->julian = *p == 'J';
+        if (r->julian) ++p;
+        if (!zone_number(&p, 365, &r->day) || r->day < r->julian) return 0;
+    }
+    r->seconds = 7200;
+    if (*p == '/') {
+        ++p;
+        if (!zone_hms(&p, 167, &r->seconds)) return 0;
+    }
+    *cursor = p;
+    return 1;
+}
+
+static int zone_footer(zone_t *z, const unsigned char *data, size_t n) {
+    char text[256];
+    if (n < 2 || n - 2 >= sizeof(text) || data[0] != '\n' || data[n-1] != '\n' ||
+        memchr(data + 1, 0, n - 2)) return 0;
+    if (n == 2) return 1;
+    memcpy(text, data + 1, n - 2);
+    text[n-2] = 0;
+    const char *p = text;
+    if (!zone_abbr(&p, z->abbr[0]) || !zone_hms(&p, 24, &z->offset[0])) return 0;
+    z->offset[0] = -z->offset[0];
+    if (!*p) return 1;
+    if (!zone_abbr(&p, z->abbr[1])) return 0;
+    z->offset[1] = z->offset[0] + 3600;
+    if (*p != ',') {
+        if (!zone_hms(&p, 24, &z->offset[1])) return 0;
+        z->offset[1] = -z->offset[1];
+    }
+    return zone_rule(&p, &z->start) && zone_rule(&p, &z->end) && !*p;
+}
+
+static time_t rule_time(long year, const zone_rule_t *r, int previous_offset) {
+    long day = jan1(year);
+    if (r->month) {
+        int start = month_start(year, r->month - 1);
+        int next = month_start(year, r->month);
+        int weekday = ((day + start + 4) % 7 + 7) % 7;
+        int date = start + (r->day - weekday + 7) % 7 + 7 * (r->week - 1);
+        day += date >= next ? date - 7 : date;
+    } else {
+        day += r->day - r->julian + (r->julian && r->day >= 60 && leap_year(year));
+    }
+    return day * 86400 + r->seconds - previous_offset;
+}
+
 static pthread_mutex_t zone_lock = PTHREAD_MUTEX_INITIALIZER;
-static unsigned char zone_data[16384];
+static unsigned char zone_data[16384 + 1];
 static char zone_path[256];
 static zone_t zone;
 
@@ -219,12 +330,27 @@ static zone_t parse_zone(const unsigned char *p, size_t size) {
             int offset = (int32_t)be32(type);
             if (offset < -89999 || offset > 93599 || type[4] > 1 || type[5] >= chars) return invalid;
         }
-        /* Recurrence in the IANA Warsaw file beyond the last explicit transition. */
-        static const char eu[] = "\nCET-1CEST,M3.5.0,M10.5.0/3\n";
-        z.eu_rules = size - length == sizeof(eu) - 1 && !memcmp(p + length, eu, sizeof(eu) - 1);
+        if (width == 8 && (!p[4] || !zone_footer(&z, p + length, size - length))) return invalid;
+        if (width == 4 && length != size) return invalid;
         return z;
     }
     return invalid;
+}
+
+static int open_zone(char *path) {
+    if (!strcmp(path, "/etc/localtime")) return open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    int fd = open("/usr/share/zoneinfo", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    char *part = path + sizeof("/usr/share/zoneinfo/") - 1;
+    while (fd >= 0) {
+        char *slash = strchr(part, '/');
+        if (slash) *slash = 0;
+        int next = *part ? openat(fd, part, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (slash ? O_DIRECTORY : 0)) : -1;
+        close(fd);
+        if (!slash) return next;
+        part = slash + 1;
+        fd = next;
+    }
+    return -1;
 }
 
 static void load_zone(int force) {
@@ -233,15 +359,18 @@ static void load_zone(int force) {
     char path[sizeof(zone_path)];
     if (!name || !strcmp(name, "/etc/localtime")) strcpy(path, "/etc/localtime");
     else if (!*name || !strcmp(name, "UTC") || !strcmp(name, "UTC0") || !strcmp(name, "GMT") ||
-             *name == '/' || strstr(name, "..") || strlen(name) >= sizeof(path) - sizeof("/usr/share/zoneinfo/"))
+             *name == '/' || strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_+-/") != strlen(name) ||
+             strlen(name) >= sizeof(path) - sizeof("/usr/share/zoneinfo/"))
         strcpy(path, "UTC");
     else snprintf(path, sizeof(path), "/usr/share/zoneinfo/%s", name);
     if (!force && !strcmp(zone_path, path)) return;
     strcpy(zone_path, path);
     zone = (zone_t){0};
     if (*path != '/') return;
-    int fd = open(path, O_RDONLY);
+    int fd = open_zone(path);
     if (fd < 0) return;
+    struct stat st;
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); return; }
     size_t used = 0;
     while (used < sizeof(zone_data)) {
         ssize_t n = read(fd, zone_data + used, sizeof(zone_data) - used);
@@ -271,15 +400,23 @@ static zone_type_t zone_at(time_t t) {
         if (transition(&zone, mid) <= t) lo = mid + 1;
         else hi = mid;
     }
-    if (zone.eu_rules && lo == zone.count) {
-        struct tm utc;
-        if (!gmtime_r(&t, &utc)) return (zone_type_t){0};
-        long y = (long)utc.tm_year + 1900;
-        long march = jan1(y) + 89 + leap_year(y), october = march + 214;
-        /* Last Sundays of March and October at 01:00 UTC. */
-        long start = march - (march + 4) % 7, end = october - (october + 4) % 7;
-        int dst = t >= start * 86400 + 3600 && t < end * 86400 + 3600;
-        return (zone_type_t){3600 + 3600 * dst, dst, dst ? "CEST" : "CET"};
+    if (*zone.abbr[0] && (!zone.count || t > transition(&zone, zone.count - 1))) {
+        int dst = 0;
+        if (*zone.abbr[1]) {
+            struct tm utc;
+            if (!gmtime_r(&t, &utc)) return (zone_type_t){0};
+            long year = (long)utc.tm_year + 1900;
+            /* Signed and extended transition hours can cross a year boundary.
+             * Take the most recent event, including southern summer seasons. */
+            time_t last = INT64_MIN;
+            for (long y = year - 1; y <= year + 1; ++y) {
+                time_t start = rule_time(y, &zone.start, zone.offset[0]);
+                time_t end = rule_time(y, &zone.end, zone.offset[1]);
+                if (start <= t && start > last) { last = start; dst = 1; }
+                if (end <= t && end > last) { last = end; dst = 0; }
+            }
+        }
+        return (zone_type_t){zone.offset[dst], dst, zone.abbr[dst]};
     }
     const unsigned char *type = zone.types + 6 * (lo ? zone.indices[lo - 1] : 0);
     return (zone_type_t){(int32_t)be32(type), type[4], zone.names + type[5]};

@@ -1,3 +1,4 @@
+#include <SzpontSession/zone_catalog.h>
 #include <stdio.h>
 #include <inttypes.h>
 #include <stdlib.h>
@@ -151,7 +152,7 @@ int install_interactive(const install_profile_t *preset, void (*warning)(const c
     struct { const char *label; char *value; size_t capacity; } fields[] = {
         {"Language (C.UTF-8, en_US.UTF-8, pl_PL.UTF-8)", config.language, sizeof(config.language)},
         {"Keyboard (us, pl)", config.keyboard, sizeof(config.keyboard)},
-        {"Time zone (UTC, Europe/Warsaw)", config.timezone, sizeof(config.timezone)},
+        {"IANA time zone (? or ?City to list)", config.timezone, sizeof(config.timezone)},
         {"Computer name", config.hostname, sizeof(config.hostname)}
     };
     for (unsigned i = 0; i < sizeof(fields) / sizeof(*fields); ++i) {
@@ -162,6 +163,16 @@ int install_interactive(const install_profile_t *preset, void (*warning)(const c
             puts("Invalid input. Installation cancelled.");
             free(devices);
             return 1;
+        }
+        if (fields[i].value == config.timezone && *value == '?') {
+            size_t count;
+            zone_record_t *zones = zone_catalog_load("", &count);
+            if (!zones) { puts("Cannot read time zone catalog."); free(devices); return 1; }
+            for (size_t j = 0; j < count; ++j)
+                if (!value[1] || strcasestr(zones[j].name, value + 1)) puts(zones[j].name);
+            free(zones);
+            --i;
+            continue;
         }
         if (*value) strcpy(fields[i].value, value);
     }

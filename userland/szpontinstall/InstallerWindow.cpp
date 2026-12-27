@@ -1,3 +1,4 @@
+#include <SzpontSession/zone_catalog.h>
 #include "install_gui_widgets.h"
 #include <SzpontSession/install_session.h>
 #include <cstdio>
@@ -16,6 +17,24 @@ class InstallerWindow final : public Window {
     install_config_t config = install_config_defaults();
     install_account_t saved_account{};
     std::shared_ptr<ListBox> choices[3];
+    std::vector<std::string> zones, matches;
+    std::shared_ptr<TextBox> zone_search = std::make_shared<TextBox>();
+
+    void filter_zones(std::string query) {
+        std::replace(query.begin(), query.end(), ' ', '_');
+        std::vector<ListEntry> rows;
+        matches.clear();
+        int selected = 0;
+        for (const auto &name : zones) {
+            if (!query.empty() && !strcasestr(name.c_str(), query.c_str())) continue;
+            if (name == config.timezone) selected = static_cast<int>(matches.size());
+            matches.push_back(name);
+            rows.push_back({name, {}, {}});
+        }
+        choices[Zone - Language]->set_entries(std::move(rows));
+        choices[Zone - Language]->set_selected(selected);
+    }
+
     std::shared_ptr<TextBox> hostname = std::make_shared<TextBox>();
     bool fullscreen;
     bool power_requested = false;
@@ -75,6 +94,7 @@ class InstallerWindow final : public Window {
         partitions->set_visible(page == Select);
         for (int i = 0; i < 3; ++i) choices[i]->set_visible(page == Language + i);
         hostname->set_visible(page == Host);
+        zone_search->set_visible(page == Zone);
         profiles->set_visible(page == Profile);
         repair->set_visible(page == Welcome);
         reinstall->set_visible(page == Welcome);
@@ -112,6 +132,7 @@ class InstallerWindow final : public Window {
         power->set_text(existing() ? "Restart" : "Power off");
         power->set_visible(verified_disk() || (page == Finished && progress.success && (fullscreen || existing())));
         if (page >= Language && page <= Zone) set_focused_widget(choices[page - Language].get());
+        if (page == Zone) set_focused_widget(zone_search.get());
         if (page == Host) set_focused_widget(hostname.get());
         if (page == Profile) set_focused_widget(profiles.get());
         if (page == Select) set_focused_widget(disks.get());
@@ -384,7 +405,10 @@ class InstallerWindow final : public Window {
             if (index < 0) return notice("Select an option to continue.");
             if (page == Language) strcpy(config.language, install_languages[index]);
             if (page == Keyboard) strcpy(config.keyboard, install_keyboards[index]);
-            if (page == Zone) strcpy(config.timezone, install_timezones[index]);
+            if (page == Zone) {
+                strcpy(config.timezone, matches.at(index).c_str());
+                if (auto error = install_config_error(&config)) return notice(error);
+            }
         }
         if (page == Host) {
             const auto &name = hostname->text();
@@ -669,18 +693,31 @@ public:
         if (fullscreen) set_override_redirect(true);
         else backend.set_window_size_hints(backend_handle(), {0, 0}, {1, 1}, {ui_px(720), ui_px(500)});
         set_position({(screen.width - width()) / 2, (screen.height - height()) / 2});
-        const char *const *options[] = {install_languages, install_keyboards, install_timezones};
+        const char *const *options[] = {install_languages, install_keyboards};
         const char *descriptions[][3] = {{"System default", "English (United States)", "Polski"},
-                                         {"English (US)", "Polish (programmer)"},
-                                         {"Coordinated Universal Time", "Central European time with daylight saving"}};
+                                         {"English (US)", "Polish (programmer)"}};
         for (int i = 0; i < 3; ++i) {
             choices[i] = std::make_shared<ListBox>();
             std::vector<ListEntry> rows;
-            for (int j = 0; options[i][j]; ++j) rows.push_back({options[i][j], descriptions[i][j], {}});
-            choices[i]->set_entries(std::move(rows));
-            choices[i]->set_selected(0);
+            if (i == Zone - Language) {
+                size_t count;
+                zone_record_t *catalog = zone_catalog_load("", &count);
+                if (catalog) zones.emplace_back("UTC");
+                for (size_t j = 0; j < count; ++j)
+                    if (strcmp(catalog[j].name, "UTC")) zones.emplace_back(catalog[j].name);
+                free(catalog);
+                filter_zones({});
+            } else {
+                for (int j = 0; options[i][j]; ++j) rows.push_back({options[i][j], descriptions[i][j], {}});
+                choices[i]->set_entries(std::move(rows));
+                choices[i]->set_selected(0);
+            }
             add_child(choices[i]);
         }
+        add_child(zone_search);
+        zone_search->set_placeholder("Search by region or city");
+        zone_search->on_text_changed.connect([this](const std::string &query) { filter_zones(query); });
+        zone_search->on_return_pressed.connect([this](const std::string &) { advance(); });
         hostname->set_text(config.hostname);
         hostname->on_return_pressed.connect([this](const std::string &) { advance(); });
         for (auto &w : std::vector<std::shared_ptr<Widget>>{hostname, disks, partitions, profiles, replace, refresh, root_size, separate_home,
@@ -808,6 +845,8 @@ public:
         profiles->set_bounds({body.x, y, body.width, tile_height});
         hostname->set_bounds({body.x, y, body.width, ui_px(42)});
         for (auto &list : choices) list->set_bounds({body.x, y, body.width, list_h});
+        zone_search->set_bounds({body.x, y, body.width, ui_px(36)});
+        choices[Zone - Language]->set_bounds({body.x, y + ui_px(42), body.width, list_h});
         replace->set_bounds({body.right() - ui_px(230), tile_y - ui_px(34), ui_px(230), ui_px(30)});
         refresh->set_bounds({body.right() - ui_px(130), body.y + ui_px(2), ui_px(130), ui_px(34)});
         confirmation->set_bounds({body.x, body.bottom() - ui_px(46), body.width, ui_px(42)});

@@ -219,21 +219,58 @@ def assemble_manifest(records):
     return struct.pack('<8sII', b'SZDEP001', count, zlib.crc32(records)) + records
 
 
-def install_regional_assets(root):
-    from zoneinfo import TZPATH, ZoneInfo
+def install_zone_catalog(root):
+    import re
+    from importlib import resources
+    from zoneinfo import TZPATH, ZoneInfo, available_timezones
 
-    for name in ('UTC', 'Europe/Warsaw'):
-        source = next((Path(base) / name for base in TZPATH if (Path(base) / name).is_file()), None)
-        if not source:
-            raise RuntimeError(f'Missing tzdata for {name}; install tzdata or set PYTHONTZPATH')
-        data = source.read_bytes()
-        ZoneInfo.from_file(io.BytesIO(data), key=name)
-        if len(data) > 4096:
-            raise RuntimeError(f'{name}: TZif exceeds reserved block')
-        dest = root / 'usr/share/zoneinfo' / name
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-        dest.chmod(0o644)
+    names = available_timezones() - {'localtime', 'posixrules'}
+    required = {'UTC', 'Europe/Warsaw', 'Europe/London', 'America/New_York',
+                'Asia/Kolkata', 'Australia/Sydney'}
+    if not required <= names or len(names) > 4096:
+        raise RuntimeError('Incomplete IANA database; install tzdata or set PYTHONTZPATH')
+    records = bytearray()
+    target = root / 'usr/share/zoneinfo'
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+        tree = Path(tmp) / 'zoneinfo'
+        for name in sorted(names):
+            if not re.fullmatch(r'[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*', name) or len(name) >= 48:
+                raise RuntimeError(f'Invalid zone name: {name}')
+            for base in map(Path, TZPATH):
+                source = base / name
+                if not source.is_file():
+                    continue
+                if not source.resolve().is_relative_to(base.resolve()):
+                    raise RuntimeError(f'Zone alias escapes tzdata: {name}')
+                break
+            else:
+                source = resources.files('tzdata.zoneinfo').joinpath(*name.split('/'))
+            data = source.read_bytes()
+            if not 44 <= len(data) <= 16384:
+                raise RuntimeError(f'Unsupported TZif size: {name}')
+            ZoneInfo.from_file(io.BytesIO(data), key=name)
+            dest = tree / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+            records.extend(struct.pack('<48sI', name.encode('ascii'), zlib.crc32(data)))
+        (tree / 'zones.idx').write_bytes(struct.pack('<4sI', b'TZ01', zlib.crc32(records)) + records)
+        for path in [tree, *tree.rglob('*')]:
+            path.chmod(0o755 if path.is_dir() else 0o644)
+            os.utime(path, (0, 0))
+        if target.exists():
+            shutil.rmtree(target)
+        tree.rename(target)
+
+
+def install_regional_assets(root):
+    install_zone_catalog(root)
+    # The live session also supports the system profile. Disk deployment
+    # regenerates this file from the selected zone, never from the live clock.
+    with tempfile.TemporaryDirectory(dir=root / 'etc') as tmp:
+        local = Path(tmp) / 'localtime'
+        shutil.copy2(root / 'usr/share/zoneinfo/UTC', local)
+        local.replace(root / 'etc/localtime')
     for name, accel, shadow in (('xorg.conf', b'glamor', b'false'), ('xorg-sw.conf', b'none', b'true')):
         data = (root / 'etc/X11' / name).read_bytes()
         if len(data) >= 4096 or data.count(b'Option "XkbLayout" "us"') != 1:
@@ -406,6 +443,8 @@ def create_initramfs(source_dir, output_file, *, kernel, efi, cli=False, test_na
 
     with tarfile.open(output_file, "w", format=tarfile.USTAR_FORMAT) as tar:
         for root, dirs, files in os.walk(source_dir):
+            dirs.sort()
+            files.sort()
             for d in dirs:
                 full_path = os.path.join(root, d)
                 arcname = os.path.relpath(full_path, source_dir)
