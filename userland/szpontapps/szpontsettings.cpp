@@ -1341,6 +1341,35 @@ struct DirectoryRequest {
 
 // The registry's type order is fixed. Update row text in place so a live
 // catalog refresh doesn't clear Ctrl/Shift marks or move the scroll position.
+using AssociationIssues = std::map<std::string, XdgRegistry::DefaultAudit>;
+
+std::string issue_reason(XdgRegistry::DefaultIssue issue) {
+    using Issue = XdgRegistry::DefaultIssue;
+    switch (issue) {
+    case Issue::Ambiguous: return tr("Multiple defaults");
+    case Issue::MissingDesktop: return tr("Missing .desktop file");
+    case Issue::InvalidDesktop: return tr("Invalid .desktop file");
+    case Issue::Hidden: return tr("Hidden application");
+    case Issue::ProgramUnavailable: return tr("Program unavailable");
+    case Issue::UnsupportedMime: return tr("Incompatible file type");
+    case Issue::Removed: return tr("Association explicitly removed");
+    case Issue::InvalidValue: return tr("Invalid desktop ID");
+    }
+    return tr("Unavailable");
+}
+
+std::string stored_label(const XdgRegistry::DefaultAudit &issue) {
+    if (issue.stored.empty()) return tr("Empty value");
+    // Malformed lists can span the whole profile. Bound the review layout.
+    auto text = issue.stored.substr(0, 512);
+    if (text.size() < issue.stored.size()) {
+        while (!text.empty() && (issue.stored[text.size()] & 0xc0) == 0x80) text.pop_back();
+        text += "…";
+    }
+    for (char &c : text) if (static_cast<unsigned char>(c) < 32 || c == 127) c = ' ';
+    return text;
+}
+
 class MimeList final : public ListBox {
 public:
     MimeList() : rows_(XdgRegistry::document_types().size()) {
@@ -1415,6 +1444,7 @@ public:
              " język strefa czasowa czas zegar warszawa klawiatura układ klawiatury polski"},
             {Symbol::File, "Default Apps", "Choose how this account opens files and folders",
              "default applications open with mime text editor nano images png jpeg bmp terminal emulator szponterm xterm"
+             " repair audit broken associations naprawa diagnostyka skojarzenia .desktop"
              " file manager folders directories inode/directory szponter menedżer plików foldery katalogi"
              " aplikacje domyślne otwórz za pomocą dokumenty edytor tekstu obrazy dziedziczenie przypnij inherit pin"},
             {Symbol::Terminal, "Terminal", "Szponterm preferences for this account",
@@ -1786,7 +1816,7 @@ private:
         zone_search_->set_placeholder(tr("Search time zones…"));
         filter_zones();
         show_emulators();
-        mime_types_->refresh(app_versions_, app_drafts_);
+        show_apps();
         std::vector<std::string> times;
         for (int minutes : session_dpms_minutes) times.push_back(power_label(minutes));
         power_timeout_->set_options(std::move(times));
@@ -2590,6 +2620,7 @@ private:
             invalidate_catalog();
             catalog_environment_ = account;
             app_versions_.clear();
+            issues_.clear();
             displayed_mime_.clear();
             startup_valid_ = false;
             startup_switch_->set_enabled(false);
@@ -2642,7 +2673,11 @@ private:
             show_emulators();
             for (const auto &type : result.discard_types) discard_app(type);
             if (result.discard) set_status(tr("Selected types reloaded."));
-            for (auto &[type, version] : result.data.versions) app_versions_[type] = std::move(version);
+            for (auto &[type, version] : result.data.versions) {
+                app_versions_[type] = std::move(version);
+                issues_.erase(type);
+            }
+            for (auto &issue : result.data.issues) issues_[issue.mime] = std::move(issue);
             displayed_mime_ = result.mime;
             handlers_ = std::move(result.data.apps);
             show_apps();
@@ -2787,6 +2822,31 @@ private:
         refresh_catalog();
     }
 
+    AssociationIssues issues_, repairs_;
+    std::shared_ptr<ListBox> issue_list_{std::make_shared<ListBox>()};
+    std::shared_ptr<Button> inherit_app_{button("Restore inheritance for selected broken defaults")};
+    std::shared_ptr<Button> review_repairs_{button("Preview repairs")};
+
+    void show_issues() {
+        std::vector<ListEntry> rows;
+        int selected = -1;
+        for (const auto &[mime, issue] : issues_) {
+            if (mime == selected_mime() && mime_types_->selected_indices().size() == 1)
+                selected = static_cast<int>(rows.size());
+            auto title = mime + " • " + issue_reason(issue.issue);
+            auto detail = stored_label(issue) + "  →  " + tr("Opens with: ") +
+                (issue.effective.empty() ? tr("No compatible application installed") : issue.effective);
+            if (repairs_.count(mime)) title = tr("Pending: ") + title;
+            rows.push_back({title, detail, {}});
+        }
+        if (rows.empty()) rows.push_back({app_versions_.empty() ? tr("Loading applications…") :
+                                         tr("No broken local defaults."), {}, {}});
+        issue_list_->set_entries(std::move(rows), true);
+        issue_list_->set_selected(selected, false);
+        issue_list_->set_enabled(!issues_.empty());
+        review_repairs_->set_enabled(!repairs_.empty());
+    }
+
     void build_apps_tab() {
         apps_tab_ = static_cast<int>(pages_.size());
         auto page = std::make_shared<TabPage>("DefaultAppsPage");
@@ -2798,6 +2858,28 @@ private:
         terminal->add_full_widget(emulator_list_, 144);
         terminal->add_full_widget(discard_emulator_, 36);
         page->add_card(terminal);
+        auto diagnostics = std::make_shared<SectionCard>("Broken local defaults",
+            "Select a problem, then restore inheritance or choose an app below.");
+        issue_list_->on_selected.connect([this](int i) {
+            if (saving_ || i < 0 || size_t(i) >= issues_.size()) return;
+            const auto &types = XdgRegistry::document_types();
+            auto it = std::find(types.begin(), types.end(), std::next(issues_.begin(), i)->first);
+            if (it == types.end()) return;
+            editing_emulator_ = false;
+            mime_index_ = static_cast<int>(it - types.begin());
+            mime_types_->set_selected(mime_index_, false);
+            show_apps();
+            refresh_catalog();
+        });
+        review_repairs_->on_click.connect([this] {
+            if (saving_ || repairs_.empty()) return;
+            select_tab(review_tab_);
+            for (auto &[section, toggle] : review_switches_) toggle->set_checked(section == Repairs, false);
+        });
+        diagnostics->add_full_widget(issue_list_, 144);
+        diagnostics->add_full_widget(inherit_app_, 36);
+        diagnostics->add_full_widget(review_repairs_, 36);
+        page->add_card(diagnostics);
         auto card = std::make_shared<SectionCard>("Files and folders",
             "Ctrl/Shift: reset or discard for multiple types. Apply saves all edits.");
         mime_types_->on_activated.connect([this](int) { editing_emulator_ = false; });
@@ -2816,6 +2898,17 @@ private:
         pin_app_->on_click.connect([this] {
             if (!handlers_.empty()) choose_app(handlers_.front().id);
         });
+        inherit_app_->on_click.connect([this] {
+            if (saving_ || active_tab_ != apps_tab_) return;
+            editing_emulator_ = false;
+            if (catalog_discard_) invalidate_catalog();
+            for (int i : mime_types_->selected_indices()) {
+                const auto &type = XdgRegistry::document_types()[i];
+                if (issues_.count(type)) stage_app(type, {});
+            }
+            show_apps();
+            mark_dirty(false);
+        });
         card->add_full_widget(mime_types_, 180);
         card->add_full_widget(current_app_, 28);
         card->add_full_widget(pin_app_, 36);
@@ -2830,15 +2923,18 @@ private:
     }
 
     void discard_app(const std::string &mime) {
+        repairs_.erase(mime);
         app_drafts_.erase(mime);
         app_base_.erase(mime);
     }
 
     void stage_app(const std::string &mime, const std::string &id) {
         std::string stored;
-        if (app_versions_.at(mime).stored_default(stored) && stored == id) return discard_app(mime);
+        if (!issues_.count(mime) && app_versions_.at(mime).stored_default(stored) &&
+            stored == (id.empty() ? id : id + ".desktop")) return discard_app(mime);
         // Only an explicit conflict decision may rebase an existing draft.
-        app_base_.try_emplace(mime, app_versions_.at(mime));
+        if (app_base_.try_emplace(mime, app_versions_.at(mime)).second && issues_.count(mime))
+            repairs_.emplace(mime, issues_.at(mime));
         app_drafts_[mime] = id;
     }
 
@@ -2848,19 +2944,23 @@ private:
         if (saving_ || active_tab_ != apps_tab_ || displayed_mime_ != mime ||
             mime_types_->selected_indices().size() != 1 || handlers_.empty()) return;
         if (catalog_discard_) invalidate_catalog();
-        if (id == handlers_.front().id && app_versions_.at(mime).has_local_default()) discard_app(mime);
+        if (!issues_.count(mime) && id == handlers_.front().id && app_versions_.at(mime).has_local_default()) discard_app(mime);
         else stage_app(mime, id);
         show_apps();
         mark_dirty(false);
     }
 
     void show_apps() {
+        show_issues();
         mime_types_->refresh(app_versions_, app_drafts_);
         const auto &mime = selected_mime();
         const auto &marks = mime_types_->selected_indices();
         bool single = marks.size() == 1 && marks.count(mime_index_);
         bool ready = single && displayed_mime_ == mime && app_versions_.count(mime);
-        bool local = ready && app_versions_.at(mime).has_local_default();
+        bool local = ready && !issues_.count(mime) && app_versions_.at(mime).has_local_default();
+        inherit_app_->set_enabled(std::any_of(marks.begin(), marks.end(), [this](int i) {
+            return issues_.count(XdgRegistry::document_types()[i]);
+        }));
         app_list_->set_enabled(ready && !handlers_.empty());
         pin_app_->set_enabled(ready && !local && !handlers_.empty());
         current_app_->set_color(current_theme().text_primary());
@@ -2877,7 +2977,7 @@ private:
         std::vector<ListEntry> entries;
         int selected = -1;
         for (const auto &app : handlers_) {
-            if (draft == app_drafts_.end() ? entries.empty() : app.id == draft->second)
+            if (draft == app_drafts_.end() ? entries.empty() && !issues_.count(mime) : app.id == draft->second)
                 selected = static_cast<int>(entries.size());
             entries.push_back({app.name, app.id, app.icon});
         }
@@ -3543,7 +3643,7 @@ private:
 
     enum Section : unsigned {
         Look = 1, Term = 2, Region = 4, Input = 8, Screen = 16, Startup = 32,
-        Apps = 64, Folders = 128, Services = 256, Login = 512
+        Apps = 64, Folders = 128, Services = 256, Login = 512, Repairs = 1024
     };
     int review_tab_{-1};
     unsigned applying_{};
@@ -3601,7 +3701,7 @@ private:
                 const char *title = section == Look ? "Appearance" : section == Term ? "Terminal" :
                     section == Region ? "Region & Language" : section == Input ? "Keyboard & Pointer" :
                     section == Screen ? "Screen" : section == Startup ? "Startup Apps" :
-                    section == Apps ? "Default Apps" : section == Folders ? "User Folders" :
+                    section == Repairs ? "Repair defaults" : section == Apps ? "Default Apps" : section == Folders ? "User Folders" :
                     section == Services ? "Network" : "Display Manager (/etc/szpontlogin.conf)";
                 card = std::make_shared<SectionCard>(title, "Saved → Draft");
                 auto toggle = review_switches_[section] = std::make_shared<Switch>("", true);
@@ -3649,6 +3749,13 @@ private:
             add(Startup, id, base ? tr(base->active() ? "On" : "Off") : tr("(missing)"), tr(enabled ? "On" : "Off"));
         }
         for (auto &[mime, id] : app_drafts_) {
+            if (auto it = repairs_.find(mime); it != repairs_.end()) {
+                const auto &issue = it->second;
+                auto before = stored_label(issue) + " (" + issue_reason(issue.issue) + "; " + tr("Opens with: ") +
+                    (issue.effective.empty() ? tr("No compatible application installed") : issue.effective) + ")";
+                add(Repairs, mime, before, id.empty() ? tr("Inherited") : id + ".desktop");
+                continue;
+            }
             std::string old;
             if (!app_base_.at(mime).stored_default(old)) old = tr("Multiple or invalid defaults");
             add(Apps, mime, old.empty() ? tr("Inherited") : old, id.empty() ? tr("Inherited") : id);
@@ -3700,10 +3807,10 @@ private:
             startup_choices_.clear();
             show_startup_list();
         }
-        if (mask & Apps) {
-            app_drafts_.clear();
-            app_base_.clear();
-            emulator_draft_.reset();
+        if (mask & (Apps | Repairs)) {
+            for (const auto &mime : XdgRegistry::document_types())
+                if (mask & (repairs_.count(mime) ? Repairs : Apps)) discard_app(mime);
+            if (mask & Apps) emulator_draft_.reset();
             show_apps();
             show_emulators();
         }
@@ -3895,6 +4002,7 @@ private:
             StartupChoices startup_choices;
             std::string dirs_path, selector_base;
             std::vector<ImportField> imports;
+            AssociationIssues repairs;
         };
         const Draft draft;
         explicit Transaction(Draft d) : draft(std::move(d)) {}
@@ -3998,6 +4106,17 @@ private:
         bool save_apps() {
             if (draft.apps.empty()) return true;
             using UpdateStatus = XdgRegistry::UpdateStatus;
+            // Use the registry's read-only repair path. Publish all edits once
+            // through the journal hook, with the original per-MIME CAS tokens.
+            for (const auto &[mime, expected] : draft.repairs) {
+                XdgRegistry::Audit current;
+                auto check = XdgRegistry::repair_defaults({mime}, draft.apps.at(mime), true, current);
+                if (check.error || current.size() != 1 || current.front().issue != expected.issue ||
+                    current.front().stored != expected.stored || current.front().effective != expected.effective) {
+                    save_error_ = mime + ": " + tr("Repair out of date. Discard this type and review again.");
+                    return false;
+                }
+            }
             FileSnapshot before;
             auto result = XdgRegistry::update_defaults(draft.apps, draft.versions,
                 [&](const std::string &path, const file_version_t &staged) {
@@ -4005,6 +4124,10 @@ private:
                     return !cancelled && before.capture(path) && journal.record(before) ? 0 : EIO;
                 });
             if (result.status == UpdateStatus::Conflict) {
+                if (draft.repairs.count(result.mime)) {
+                    save_error_ = result.mime + ": " + tr("Repair out of date. Discard this type and review again.");
+                    return false;
+                }
                 app_conflict_ = result.mime;
                 conflict_version_ = std::move(result.current);
                 save_error_ = type_label(app_conflict_) + tr(" changed elsewhere.");
@@ -4963,9 +5086,9 @@ private:
         }
         // A parent preference can affect every subtype's version.
         if (!tx.draft.apps.empty()) {
-            app_drafts_.clear();
-            app_base_.clear();
+            for (const auto &[mime, id] : tx.draft.apps) discard_app(mime);
             app_versions_.clear();
+            issues_.clear();
             displayed_mime_.clear();
             show_apps();
         }
@@ -5042,7 +5165,7 @@ private:
             (applying_ & Look) && dirty_, applying_, saved_region_, session, pending_region_,
             terminal_.draft(), saved_terminal_, appearance_draft(), saved_app_,
             {}, {}, {}, desktop_path_, emulator_base_, {}, {}, {}, {},
-            (applying_ & Folders) && dirs_dirty() ? dirs_path_ : std::string{}, selector_base_, {}};
+            (applying_ & Folders) && dirs_dirty() ? dirs_path_ : std::string{}, selector_base_, {}, {}};
         if (!imported_fields_.empty()) {
             auto fields = current_preset().fields();
             auto saved = SettingsPresets::Draft{saved_region_, displayed_app_, saved_terminal_}.fields();
@@ -5050,10 +5173,13 @@ private:
                 if ((applying_ & field_section(fields[i])) && fields[i].value == field.value &&
                     fields[i].value != saved[i].value) draft.imports.push_back(field);
         }
-        if (applying_ & Apps) {
-            draft.apps = app_drafts_;
-            draft.versions = app_base_;
-            draft.emulator = emulator_draft_;
+        if (applying_ & Apps) draft.emulator = emulator_draft_;
+        for (const auto &[mime, id] : app_drafts_) {
+            bool repair = repairs_.count(mime);
+            if (!(applying_ & (repair ? Repairs : Apps))) continue;
+            draft.apps.emplace(mime, id);
+            draft.versions.emplace(mime, app_base_.at(mime));
+            if (repair) draft.repairs.emplace(mime, repairs_.at(mime));
         }
         if (applying_ & Startup) {
             draft.startup = startup_entries_;

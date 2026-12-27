@@ -91,6 +91,7 @@ struct Snapshot {
     bool emulator_readable{};
     std::vector<SzpontDesktop::XdgApp> apps;
     XdgRegistry::Versions versions;
+    XdgRegistry::Audit issues;
     Startup startup;
 };
 
@@ -124,6 +125,20 @@ inline Request::Result Request::run() {
             file.capture(desktop_path, SzpontDesktop::TerminalChoice::limit) &&
             (!file.base.filesystem || (file.original.st_uid == geteuid() && !(file.original.st_mode & 0022))) &&
             data.emulator.parse(file.data);
+        // Bracket the audit with profile versions so a concurrent xdg-mime
+        // edit cannot pair an old diagnosis with a newer write token.
+        const auto path = XdgRegistry::defaults_path();
+        file_version_t profile{};
+        if (szpont_lversion(path.c_str(), &profile) && errno != ENOENT) {
+            result.error = errno;
+            return result;
+        }
+        auto audit = XdgRegistry::audit_defaults(overview ? XdgRegistry::document_types() :
+                                                std::vector<std::string>{mime}, data.issues);
+        if (audit.error) {
+            result.error = audit.error;
+            return result;
+        }
         // Keep the effective handler and its token from the same resolution.
         // Other rows only need a reset token, even for an orphaned override.
         auto &version = data.versions[mime];
@@ -138,6 +153,7 @@ inline Request::Result Request::run() {
                 if (result.error) break;
             }
         }
+        if (!result.error && !settings_matches(path.c_str(), &profile)) result.error = EAGAIN;
     } else if (view == View::Startup) {
         result.error = read_startup(data.startup);
     } else {
