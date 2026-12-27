@@ -2,7 +2,11 @@
 #include <SzpontTerminal/TerminalControls.hpp>
 #include <X11/keysym.h>
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cstdio>
+#include <pthread.h>
+#include <unistd.h>
 
 namespace SzponTerm {
 using namespace SzpontUI;
@@ -328,32 +332,49 @@ void TerminalTabs::on_mouse_down(MouseEvent &event) {
     }
 }
 
-void TerminalTabs::open_preferences() {
-    if (prefs_win_ && prefs_win_->is_visible()) {
-        prefs_win_->show();
-        return;
+namespace {
+// Only the worker accesses the result and merge state between start and join.
+struct PreferenceSave {
+    const TerminalProfile draft, base;
+    TerminalMerge merge;
+    TerminalProfile published;
+    ProfileSave result{ProfileSave::Failed};
+    std::string error;
+    std::atomic<bool> done{false};
+
+    PreferenceSave(const TerminalProfile &local, const TerminalProfile &saved) : draft(local), base(saved) {}
+
+    void run() {
+        result = ProfileSave::Failed;
+        for (int attempt = 0; ; ++attempt) {
+            if (!TerminalProfiles::prepare_disk(draft, base, merge, error)) break;
+            // ProfileIO takes a nonblocking exclusive lock. Back off only on
+            // contention, and revalidate all reviewed choices on each retry.
+            errno = 0;
+            result = TerminalProfiles::publish(draft, base, error, merge, {}, published);
+            if (result != ProfileSave::Failed || (errno != EAGAIN && errno != EWOULDBLOCK) || attempt >= 40) break;
+            usleep(50000);
+        }
+        done = true;
     }
+};
+} // namespace
 
-    prefs_win_ = std::make_shared<Window>(Size{ui_px(540), ui_px(520)}, "SzponTerm Preferences");
-    prefs_win_->set_app_id("szponterm");
-    prefs_win_->set_close_guard([this]() {
-        if (prefs_win_) prefs_win_->hide();
-        update();
-        return false;
-    });
-
+void TerminalTabs::open_preferences() {
+    if (closing_window_) return;
     class PrefsRoot final : public Widget {
     public:
         explicit PrefsRoot(std::function<void()> close) : Widget("TermPrefs"), close_(close) {
             reload();
             connection_ = TerminalProfiles::instance().changed.connect([this] {
-                if (!saving_ && !dialog_->is_visible() && controls_.draft() == saved_) reload();
+                if (!timer_ && !dialog_->is_visible() && error_.empty() && controls_.draft() == saved_) reload();
             });
-            reload_btn_->on_click.connect([this] { reload(); });
+            reload_btn_->on_click.connect([this] { if (!timer_) reload(); });
             cancel_btn_->on_click.connect(close);
             save_btn_->set_style(ButtonStyle::Primary);
             save_btn_->on_click.connect([this] {
-                merge_ = {};
+                if (timer_ || dialog_->is_visible()) return;
+                job_ = std::make_unique<PreferenceSave>(controls_.draft(), saved_);
                 save();
             });
             for (const auto &row : controls_.rows()) add_child(row.control);
@@ -365,22 +386,75 @@ void TerminalTabs::open_preferences() {
 
         ~PrefsRoot() override {
             TerminalProfiles::instance().changed.disconnect(connection_);
+            // Closing the panel only hides it. At application teardown drain
+            // the worker before releasing its snapshots or exiting libc.
+            if (timer_) {
+                if (auto app = Application::instance()) app->cancel_timer(timer_);
+                pthread_join(worker_, nullptr);
+            }
+        }
+
+        bool resume_on_open() const { return timer_ || unseen_result_; }
+        void opened() {
+            unseen_result_ = false;
+            if (!timer_ && job_ && job_->merge.conflicted() && !dialog_->is_visible()) resolve();
+        }
+
+    private:
+        void set_busy(bool busy) {
+            for (const auto &row : controls_.rows()) row.control->set_enabled(!busy);
+            reload_btn_->set_enabled(!busy);
+            save_btn_->set_enabled(!busy);
+            cancel_btn_->set_text(busy ? "Hide" : "Cancel");
+            if (busy) cancel_btn_->set_focus();
+            update();
         }
 
         void save() {
-            auto &manager = TerminalProfiles::instance();
-            saving_ = true;
-            auto result = manager.save(controls_.draft(), saved_, error_, merge_);
-            saving_ = false;
-            if (merge_.conflicted()) {
-                error_.clear();
-                merge_.resolve(*dialog_, [this] { save(); });
-            } else if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) {
-                saved_ = manager.current();
-                controls_.load(saved_);
-                if (result == ProfileSave::Saved) close_();
+            if (timer_) return;
+            job_->done = false;
+            if (pthread_create(&worker_, nullptr, [](void *data) -> void * {
+                    static_cast<PreferenceSave *>(data)->run();
+                    return nullptr;
+                }, job_.get())) {
+                error_ = "Could not start save worker. Retry saving.";
+                job_.reset();
+                update();
+                return;
             }
-            update();
+            error_.clear();
+            timer_ = Application::instance()->set_interval(25, [weak = weak_from_this()] {
+                auto self = std::dynamic_pointer_cast<PrefsRoot>(weak.lock());
+                if (self && self->timer_ && self->job_->done) self->finish();
+            });
+            set_busy(true);
+        }
+
+        void resolve() {
+            job_->merge.resolve(*dialog_, [this] { save(); });
+        }
+
+        void finish() {
+            Application::instance()->cancel_timer(timer_);
+            pthread_join(worker_, nullptr);
+            auto result = job_->result;
+            if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) {
+                // A newer Settings publication may already have reached the
+                // watcher. Refresh from the current path rather than regress it.
+                TerminalProfiles::instance().refresh();
+                saved_ = job_->published;
+                controls_.load(saved_);
+            }
+            timer_ = 0;
+            set_busy(false);
+            unseen_result_ = !window()->is_visible() && result != ProfileSave::Saved;
+            if (job_->merge.conflicted()) {
+                if (!unseen_result_) resolve();
+                return;
+            }
+            error_ = std::move(job_->error);
+            job_.reset();
+            if (result == ProfileSave::Saved) close_();
         }
 
         void reload() {
@@ -425,15 +499,18 @@ void TerminalTabs::open_preferences() {
                                   TextAlignment::Left, VerticalAlignment::Center);
             }
             painter.draw_text({pad, save_btn_->pos().y - ui_px(28), width() - 2 * pad, ui_px(24)},
-                              error_, theme.caption_font(), theme.danger());
+                              timer_ ? "Saving preferences…" : error_, theme.caption_font(),
+                              timer_ ? theme.text_primary() : theme.danger());
         }
 
     private:
         TerminalControls controls_;
         TerminalProfile saved_;
-        TerminalMerge merge_;
+        std::unique_ptr<PreferenceSave> job_;
+        pthread_t worker_{};
+        TimerId timer_{};
+        bool unseen_result_{};
         ConnectionId connection_{};
-        bool saving_{};
         std::function<void()> close_;
         std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
         std::string error_;
@@ -442,7 +519,23 @@ void TerminalTabs::open_preferences() {
         std::shared_ptr<Button> save_btn_{std::make_shared<Button>("Save")};
     };
 
-    prefs_win_->set_root_widget(std::make_shared<PrefsRoot>([this] { prefs_win_->hide(); }));
+    if (prefs_win_) {
+        auto *root = static_cast<PrefsRoot *>(prefs_win_->root_widget());
+        if (prefs_win_->is_visible() || root->resume_on_open()) {
+            bool reopening = !prefs_win_->is_visible();
+            prefs_win_->show();
+            if (reopening) root->opened();
+            return;
+        }
+    }
+    prefs_win_ = std::make_shared<Window>(Size{ui_px(540), ui_px(520)}, "SzponTerm Preferences");
+    prefs_win_->set_app_id("szponterm");
+    auto hide = [this] {
+        prefs_win_->hide();
+        update();
+    };
+    prefs_win_->set_close_guard([hide] { hide(); return false; });
+    prefs_win_->set_root_widget(std::make_shared<PrefsRoot>(hide));
     prefs_win_->show();
 }
 
