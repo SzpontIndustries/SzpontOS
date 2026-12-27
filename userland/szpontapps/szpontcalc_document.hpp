@@ -1,0 +1,150 @@
+/* SzpontCalc worksheet storage
+ * (C) Copyright by Szpont Industries. All rights reserved.
+ */
+#pragma once
+
+#include <SzpontUI/Widgets/Controls.hpp>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace CalcDocument {
+using Target = SzpontUI::FilePicker::SaveTarget;
+constexpr size_t max_bytes = 1024 * 1024;
+constexpr size_t max_rows = 4096;
+constexpr char header[] = "SzpontCalc 1";
+
+struct Descriptor {
+    int fd;
+    explicit Descriptor(int value) : fd(value) {}
+    Descriptor(const Descriptor &) = delete;
+    Descriptor &operator=(const Descriptor &) = delete;
+    ~Descriptor() { if (fd >= 0) close(fd); }
+};
+
+inline std::string folder(const std::string &path) {
+    auto slash = path.rfind('/');
+    return slash == std::string::npos ? "." : path.substr(0, slash ? slash : 1);
+}
+
+inline bool same(const file_version_t &a, const file_version_t &b) {
+    return a.filesystem && a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
+}
+
+inline bool current(const Target &target) {
+    file_version_t parent{}, file{};
+    return target.version && !szpont_lversion(folder(target.path).c_str(), &parent) && same(parent, target.parent) &&
+           !szpont_lversion(target.path.c_str(), &file) && same(file, *target.version) &&
+           file.changes == target.version->changes;
+}
+
+inline std::string failure(int code) {
+    switch (code) {
+    case ENOSPC: return "No space left. Free space or use Save As.";
+    case EACCES: case EPERM: case EROFS: return "Permission denied or read-only file.";
+    case EEXIST: case ENOENT: case EAGAIN: return "File or folder changed. Check the path.";
+    default: return "Worksheet I/O failed (error " + std::to_string(code) + ").";
+    }
+}
+
+// Picker targets already carry the approved versions. Capture them here for argv.
+inline std::string read_sheet(Target &target, std::string &bytes) {
+    if (!target.version) {
+        file_version_t version{};
+        if (szpont_lversion(folder(target.path).c_str(), &target.parent) ||
+            szpont_lversion(target.path.c_str(), &version)) return failure(errno);
+        target.version = version;
+    }
+    struct stat st{};
+    if (lstat(target.path.c_str(), &st)) return failure(errno);
+    if (!S_ISREG(st.st_mode)) return "Choose a regular worksheet file.";
+    Descriptor file(open(target.path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    file_version_t opened{};
+    if (file.fd < 0 || fversion(file.fd, &opened) || fstat(file.fd, &st)) return failure(errno);
+    if (!S_ISREG(st.st_mode) || !same(opened, *target.version) || opened.changes != target.version->changes)
+        return failure(EAGAIN);
+    if (st.st_size < 0 || st.st_size > static_cast<off_t>(max_bytes)) return "Worksheet exceeds 1 MiB.";
+    bytes.resize(st.st_size);
+    for (size_t pos = 0; pos < bytes.size();) {
+        auto n = read(file.fd, bytes.data() + pos, bytes.size() - pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return failure(n ? errno : EIO);
+        pos += n;
+    }
+    return current(target) ? std::string{} : failure(EAGAIN);
+}
+
+inline int stage(int fd, const std::string &bytes, const struct stat *original, file_version_t &version) {
+    for (size_t pos = 0; pos < bytes.size();) {
+        auto n = write(fd, bytes.data() + pos, bytes.size() - pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return n ? errno : ENOSPC;
+        pos += n;
+    }
+    struct stat st{};
+    if (fstat(fd, &st)) return errno;
+    if (original) {
+        if (original->st_uid != st.st_uid || original->st_gid != st.st_gid) return EPERM;
+        if (fchmod(fd, original->st_mode & 0777)) return errno;
+    }
+    if (fversion(fd, &version) || fsync(fd) || fstat(fd, &st)) return errno;
+    if (st.st_nlink != 1 || st.st_size != static_cast<off_t>(bytes.size()) ||
+        (original && (st.st_mode & 07777) != (original->st_mode & 0777))) return EIO;
+    char buffer[8192];
+    for (size_t pos = 0; pos < bytes.size();) {
+        auto n = pread(fd, buffer, sizeof(buffer), pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return errno;
+        if (!n || bytes.compare(pos, n, buffer, n)) return EIO;
+        pos += n;
+    }
+    return 0;
+}
+
+inline std::string save_sheet(Target &target, const std::string &bytes) {
+    const auto dir = folder(target.path);
+    Descriptor parent(open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    file_version_t id{};
+    if (parent.fd < 0 || fversion(parent.fd, &id)) return failure(errno);
+    if (!same(id, target.parent)) return failure(EAGAIN);
+    struct stat original{};
+    if (target.version) {
+        if (!current(target)) return "File changed. Reopen it or use Save As.";
+        if (lstat(target.path.c_str(), &original) || access(target.path.c_str(), W_OK)) return failure(errno);
+        if (!S_ISREG(original.st_mode) || original.st_nlink != 1 || !(original.st_mode & 0222) ||
+            (original.st_mode & 07000)) return "Protected or linked file. Use Save As.";
+    }
+    unsigned long nonce;
+    if (getentropy(&nonce, sizeof(nonce))) return failure(errno);
+    const auto leaf = ".szpontcalc-" + std::to_string(nonce);
+    const auto temporary = (dir == "/" ? dir : dir + "/") + leaf;
+    int fd = openat(parent.fd, leaf.c_str(), O_CREAT | O_EXCL | O_NOFOLLOW | O_RDWR | O_CLOEXEC, 0600);
+    if (fd < 0) return failure(errno);
+    file_version_t staged{};
+    int error = stage(fd, bytes, target.version ? &original : nullptr, staged);
+    if (error) fversion(fd, &staged);
+    if (close(fd) && !error) error = errno;
+
+    // Creating the sibling changes the directory counter. Refresh only that
+    // counter, retaining the approved folder identity and destination version.
+    auto publish = [&](const char *path, const file_version_t *expected) -> int {
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            auto epoch = szpont_tree_epoch();
+            if (fversion(parent.fd, &id)) return errno;
+            if (!same(id, target.parent)) return EAGAIN;
+            if (!szpont_publish_sibling(temporary.c_str(), path, &staged, expected, &id, epoch)) return 0;
+            if (errno != EAGAIN) return errno;
+        }
+        return EAGAIN;
+    };
+    if (!error) error = publish(target.path.c_str(), target.version ? &*target.version : nullptr);
+    if (error) {
+        if (staged.filesystem) publish(nullptr, nullptr);
+        return failure(error);
+    }
+    target.version = staged;
+    if (fsync(parent.fd)) return "Published, folder sync failed. Retry Save.";
+    return current(target) ? std::string{} : failure(EAGAIN);
+}
+} // namespace CalcDocument
