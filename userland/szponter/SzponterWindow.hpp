@@ -146,6 +146,8 @@ private:
     void confirm_trash_selection(bool restore);
     void prompt_trash_action(bool empty);
     void run_trash_action(FileOperations::Request request);
+    void undo_trash();
+    std::vector<std::vector<FileOperations::TrashItem>> trash_history_;
     void refresh_trashes(bool initial = false);
     std::string trash_for(const std::string &path) const;
     bool in_trash() const { return !trash_for(current_path_).empty(); }
@@ -205,6 +207,7 @@ private:
     std::shared_ptr<SzpontUI::Button> cut_btn_{std::make_shared<SzpontUI::Button>("Cut")};
     std::shared_ptr<SzpontUI::Button> paste_btn_{std::make_shared<SzpontUI::Button>("Paste")};
     std::shared_ptr<SzpontUI::Button> trash_btn_{std::make_shared<SzpontUI::Button>("Trash")};
+    std::shared_ptr<SzpontUI::Button> undo_btn_{std::make_shared<SzpontUI::Button>("Cofnij  Ctrl+Z")};
     std::shared_ptr<SzpontUI::Button> restore_btn_{std::make_shared<SzpontUI::Button>("Restore")};
     std::shared_ptr<SzpontUI::Button> empty_btn_{std::make_shared<SzpontUI::Button>("Empty Trash")};
     std::shared_ptr<SzpontUI::Button> open_with_btn_{std::make_shared<SzpontUI::Button>("Open with…  F3")};

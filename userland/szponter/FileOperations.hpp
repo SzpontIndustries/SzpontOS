@@ -34,6 +34,8 @@ struct RestoreTarget {
 struct TrashItem {
     Source source;
     RestoreTarget target{};
+    // Only undo receipts pin both private directories at publication time.
+    file_version_t files{}, info{};
 };
 
 struct Result {
@@ -47,6 +49,8 @@ struct Result {
     bool cleanup_failed{false};
     std::vector<std::string> published_paths{};
     std::vector<TrashItem> retry_items{};
+    std::vector<TrashItem> undo_items{};
+    file_version_t emptied{};
     std::vector<std::string> report{};
     file_version_t created{};
     std::string published_name{};
@@ -101,6 +105,7 @@ struct Request {
     std::vector<TrashItem> items{};
     std::string name{}; // Single component relative to destination for creation.
     bool snapshot_sources{}; // URI-only copies: pin all versions before the first transfer.
+    bool undoing() const { return operation == Operation::Restore && !items.empty() && items.front().files.filesystem; }
     bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::CreateDocument; }
 };
 

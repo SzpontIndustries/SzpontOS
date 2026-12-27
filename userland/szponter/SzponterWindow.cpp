@@ -657,7 +657,7 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     for (auto &widget : std::vector<std::shared_ptr<Widget>>{
              back_, forward_, up_, home_btn_, refresh_, new_folder_btn_, new_document_btn_, terminal_btn_,
              hidden_btn_, mode_, rename_btn_, copy_btn_, cut_btn_, paste_btn_, path_, search_, recursive_btn_, contents_btn_, case_btn_, reveal_btn_, new_folder_name_, create_folder_btn_,
-             cancel_folder_btn_, open_with_btn_, trash_btn_, restore_btn_, empty_btn_, pin_, unpin_, places_, list_, cancel_operation_, dialog_, chooser_, report_, documents_}) {
+             cancel_folder_btn_, open_with_btn_, trash_btn_, undo_btn_, restore_btn_, empty_btn_, pin_, unpin_, places_, list_, cancel_operation_, dialog_, chooser_, report_, documents_}) {
         add_child(widget);
     }
 
@@ -769,6 +769,7 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     cut_btn_->on_click.connect([this]() { copy_selected(true); });
     paste_btn_->on_click.connect([this]() { paste_clipboard(); });
     trash_btn_->on_click.connect([this] { prompt_delete_selected(); });
+    undo_btn_->on_click.connect([this] { undo_trash(); });
     restore_btn_->on_click.connect([this] { prompt_trash_action(false); });
     empty_btn_->on_click.connect([this] { prompt_trash_action(true); });
     open_with_btn_->on_click.connect([this]() { open_selection(true); });
@@ -2435,7 +2436,7 @@ void SzponterWindow::poll_operation() {
                    operation_navigation_ == navigation_ && current_directory();
     // Batch reports belong to their snapshot, independent of the active view.
     // Suppress stale confirmations for single operations after navigation.
-    if (!current && result.ok && result.report.empty()) return;
+    if (!current && result.ok && result.report.empty() && !result.emptied.filesystem) return;
     completion(std::move(result), std::move(plan), current);
 }
 
@@ -2673,6 +2674,7 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     report_->lines = std::move(result.report);
     report_->pending = std::move(retry);
     report_->pending.items = std::move(result.retry_items);
+    report_->retry->set_text(report_->pending.undoing() ? "Retry remaining" : "Retry failed");
     report_->retry->set_visible(!report_->pending.items.empty());
     report_->arrange({0, 0, width(), height()});
     report_->set_visible(true);
@@ -2681,13 +2683,45 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     update();
 }
 
+void SzponterWindow::undo_trash() {
+    if (executor_.active() || waiting_ || closing_ || editing_name() || dialog_->is_visible() ||
+        report_->is_visible() || documents_->is_visible() || chooser_->is_visible()) return;
+    if (trash_history_.empty()) return paste_status("Nothing to undo.");
+    // Keep the group until the worker returns, including on start failure.
+    FileOperations::Request request{Operation::Restore, {}, {}};
+    request.items = trash_history_.back();
+    run_trash_action(std::move(request));
+}
+
 void SzponterWindow::run_trash_action(FileOperations::Request request) {
     auto operation = request.operation;
     auto root = request.destination;
     auto directory = request.directory;
-    start_operation(std::move(request), [this, operation, root, directory](auto result, auto, bool current) {
+    bool undo = request.undoing();
+    start_operation(std::move(request), [this, operation, root, directory, undo](auto result, auto, bool current) {
         std::string message;
-        if (operation == Operation::Trash) refresh_trashes();
+        if (operation == Operation::Trash) {
+            if (!result.undo_items.empty()) {
+                if (trash_history_.size() >= 32) trash_history_.erase(trash_history_.begin());
+                trash_history_.push_back(std::move(result.undo_items));
+            }
+            refresh_trashes();
+        } else if (undo) {
+            if (result.retry_items.empty()) trash_history_.pop_back();
+            else trash_history_.back() = result.retry_items;
+        } else if (result.emptied.filesystem || !result.published_paths.empty()) {
+            // Explicit Restore and Empty can consume entries in older groups.
+            std::set<std::string> restored(result.published_paths.begin(), result.published_paths.end());
+            for (auto &group : trash_history_) {
+                group.erase(std::remove_if(group.begin(), group.end(), [&](const auto &item) {
+                    return same_object(item.files, directory) &&
+                           (result.emptied.filesystem || restored.count(item.source.path));
+                }), group.end());
+            }
+            trash_history_.erase(std::remove_if(trash_history_.begin(), trash_history_.end(),
+                [](const auto &group) { return group.empty(); }), trash_history_.end());
+        }
+        undo_btn_->set_enabled(!trash_history_.empty() && !editing_name());
         if (!result.report.empty()) {
             if (request_) request_->rescan = true;
             schedule_scan();
@@ -2715,6 +2749,7 @@ void SzponterWindow::layout_controls() {
 
     bool trash = in_trash();
     restore_btn_->set_visible(trash);
+    undo_btn_->set_enabled(!trash_history_.empty() && !executor_.active() && !editing_name());
     empty_btn_->set_visible(trash);
     for (auto &button : {new_folder_btn_, new_document_btn_, rename_btn_, cut_btn_, paste_btn_, trash_btn_})
         button->set_visible(!recursive_ && !protected_path(current_path_));
@@ -2747,6 +2782,7 @@ void SzponterWindow::layout_controls() {
         {cut_btn_, ui_px(56)},
         {paste_btn_, ui_px(68)},
         {trash_btn_, ui_px(64)},
+        {undo_btn_, ui_px(120)},
         {restore_btn_, ui_px(84)},
         {empty_btn_, ui_px(112)},
         {open_with_btn_, ui_px(134)},
@@ -2925,6 +2961,12 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
     }
 
     if (mods.ctrl) {
+        if (!mods.shift && !mods.alt && (key == XK_z || key == XK_Z) && !editing_name() &&
+            focused_widget() != path_.get() && focused_widget() != search_.get()) {
+            undo_trash();
+            event.accept();
+            return;
+        }
         if (key == XK_d || key == XK_D) { edit_bookmark(false); event.accept(); return; }
         if (key == XK_b || key == XK_B) {
             places_->set_focus();
