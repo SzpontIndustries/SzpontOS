@@ -10,12 +10,60 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-static bool all, summary, human, one_fs, apparent;
+static bool all, human, one_fs, apparent, count_links, show_total, nul;
+static uint64_t max_depth = UINT64_MAX, threshold, grand_total;
+static bool upper_limit;
 static int status;
 
-static void report(const char *path, int error) {
-    fprintf(stderr, "du: %s: %s\n", path, strerror(error));
+typedef struct frame {
+    struct frame *parent;
+    DIR *dir;
+    dev_t dev;
+    ino_t ino;
+    uint64_t total, depth;
+    char *path;
+    bool incomplete;
+} Frame;
+
+static void report(Frame *frame, const char *path, int error) {
+    fprintf(stderr, "du: %s: %s (incomplete measurement)\n", path, strerror(error));
+    if (frame) frame->incomplete = true;
     status = 1;
+}
+
+/* Depth is decimal only. Thresholds use bytes, K/KiB (binary), KB (decimal),
+ * and the corresponding larger units. A negative threshold is inclusive. */
+static bool parse_limit(const char *s, bool size) {
+    bool negative = size && *s == '-';
+    if (negative) s++;
+    if (*s < '0' || *s > '9') return false;
+    uint64_t value = 0;
+    do {
+        unsigned digit = *s++ - '0';
+        if (value > (UINT64_MAX - digit) / 10) return false;
+        value = value * 10 + digit;
+    } while (*s >= '0' && *s <= '9');
+    if (!size) {
+        if (*s) return false;
+        max_depth = value;
+        return true;
+    }
+    if (*s && strcmp(s, "B")) {
+        static const char units[] = "KMGTPE";
+        const char *unit = strchr(units, *s == 'k' ? 'K' : *s);
+        if (!unit) return false;
+        s++;
+        unsigned base = 1024;
+        if (!strcmp(s, "B")) base = 1000;
+        else if (*s && strcmp(s, "iB")) return false;
+        for (const char *p = units; p <= unit; p++) {
+            if (value > UINT64_MAX / base) return false;
+            value *= base;
+        }
+    }
+    threshold = value;
+    upper_limit = negative;
+    return true;
 }
 
 static void *allocate(size_t size) {
@@ -67,10 +115,9 @@ static bool duplicate(const struct stat *st) {
 }
 
 /* Round only for display, never before adding a child to its parent. */
-static void display(const char *path, uint64_t bytes) {
+static int print_size(uint64_t bytes) {
     if (!human) {
-        printf("%lu\t%s\n", (unsigned long)(bytes / 1024 + (bytes % 1024 != 0)), path);
-        return;
+        return printf("%lu\t", (unsigned long)(bytes / 1024 + (bytes % 1024 != 0)));
     }
     static const char units[] = "BKMGTPE";
     uint64_t scale = 1;
@@ -81,39 +128,43 @@ static void display(const char *path, uint64_t bytes) {
     }
     unsigned whole = bytes / scale;
     uint64_t rem = bytes % scale;
-    if (!unit) printf("%u\t%s\n", whole, path);
-    else if (whole < 10) {
+    if (!unit) return printf("%u\t", whole);
+    if (whole < 10) {
         unsigned tenth = (rem * 10 + scale - 1) / scale;
-        printf("%u.%u%c\t%s\n", whole + tenth / 10, tenth % 10, units[unit], path);
-    } else if (whole == 1023 && rem) {
-        printf("1.0%c\t%s\n", units[unit + 1], path);
-    } else printf("%u%c\t%s\n", whole + (rem != 0), units[unit], path);
+        return printf("%u.%u%c\t", whole + tenth / 10, tenth % 10, units[unit]);
+    }
+    if (whole == 1023 && rem) return printf("1.0%c\t", units[unit + 1]);
+    return printf("%u%c\t", whole + (rem != 0), units[unit]);
 }
 
-typedef struct frame {
-    struct frame *parent;
-    DIR *dir;
-    dev_t dev;
-    ino_t ino;
-    uint64_t total;
-    char *path;
-} Frame;
+static void output_error(void) {
+    fprintf(stderr, "du: standard output: %s\n", strerror(errno ? errno : EIO));
+    exit(1);
+}
+
+static void display(const char *path, uint64_t bytes) {
+    size_t len = strlen(path);
+    errno = 0;
+    if (print_size(bytes) < 0 || fwrite(path, 1, len, stdout) != len ||
+        fputc(nul ? '\0' : '\n', stdout) == EOF || ferror(stdout)) output_error();
+}
 
 static void finish(Frame *parent, char *path, uint64_t bytes, bool directory) {
-    if (!parent || (!summary && (directory || all))) display(path, bytes);
-    if (parent) {
-        if (UINT64_MAX - parent->total < bytes) {
-            report(parent->path, EOVERFLOW);
-            parent->total = UINT64_MAX;
-        } else parent->total += bytes;
+    if (parent || show_total) {
+        uint64_t *sum = parent ? &parent->total : &grand_total;
+        if (UINT64_MAX - *sum < bytes)
+            report(parent, parent ? parent->path : "total", EOVERFLOW);
+        else *sum += bytes;
     }
+    if ((!parent || (parent->depth < max_depth && (directory || all))) &&
+        (upper_limit ? bytes <= threshold : bytes >= threshold)) display(path, bytes);
     free(path);
 }
 
 static char *pathname(Frame *parent, const char *name) {
     size_t prefix = parent ? strlen(parent->path) : 0, len = strlen(name);
     if (prefix > SIZE_MAX - len - 2) {
-        report(name, ENAMETOOLONG);
+        report(parent, name, ENAMETOOLONG);
         return NULL;
     }
     char *path = allocate(prefix + len + 2);
@@ -132,12 +183,13 @@ static Frame *visit(Frame *parent, const char *name) {
     if (!path) return parent;
     struct stat st;
     if (fstatat(at, name, &st, AT_SYMLINK_NOFOLLOW) < 0) {
-        report(path, errno);
+        report(parent, path, errno);
         free(path);
         return parent;
     }
     bool directory = S_ISDIR(st.st_mode);
-    if ((one_fs && parent && parent->dev != st.st_dev) || (!directory && duplicate(&st))) {
+    if ((one_fs && parent && parent->dev != st.st_dev) ||
+        (!directory && !count_links && duplicate(&st))) {
         free(path);
         return parent;
     }
@@ -145,12 +197,17 @@ static Frame *visit(Frame *parent, const char *name) {
     if (apparent) {
         /* Directory records and device capacities are not document data. */
         if (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode)) {
-            if (st.st_size < 0) report(path, EOVERFLOW);
-            else bytes = st.st_size;
+            if (st.st_size < 0) {
+                report(parent, path, EOVERFLOW);
+                free(path);
+                return parent;
+            }
+            bytes = st.st_size;
         }
     } else if ((uint64_t)st.st_blocks > UINT64_MAX / 512) {
-        report(path, EOVERFLOW);
-        bytes = UINT64_MAX;
+        report(parent, path, EOVERFLOW);
+        free(path);
+        return parent;
     } else bytes = (uint64_t)st.st_blocks * 512;
     if (!directory) {
         finish(parent, path, bytes, false);
@@ -158,7 +215,7 @@ static Frame *visit(Frame *parent, const char *name) {
     }
     for (Frame *p = parent; p && st.st_ino; p = p->parent) {
         if (p->ino == st.st_ino && p->dev == st.st_dev) {
-            report(path, ELOOP);
+            report(parent, path, ELOOP);
             free(path);
             return parent;
         }
@@ -166,13 +223,14 @@ static Frame *visit(Frame *parent, const char *name) {
     int fd = openat(at, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     DIR *dir = fd < 0 ? NULL : fdopendir(fd);
     if (!dir) {
-        report(path, fd < 0 ? errno : ENOMEM);
+        report(parent, path, fd < 0 ? errno : ENOMEM);
         if (fd >= 0) close(fd);
-        finish(parent, path, bytes, true);
+        free(path);
         return parent;
     }
     Frame *frame = allocate(sizeof(*frame));
-    *frame = (Frame){parent, dir, st.st_dev, st.st_ino, bytes, path};
+    *frame = (Frame){.parent = parent, .dir = dir, .dev = st.st_dev, .ino = st.st_ino,
+                     .total = bytes, .depth = parent ? parent->depth + 1 : 0, .path = path};
     return frame;
 }
 
@@ -186,41 +244,77 @@ static void walk(const char *operand) {
                 frame = visit(frame, entry->d_name);
             continue;
         }
-        if (errno) report(frame->path, errno);
-        if (closedir(frame->dir) < 0) report(frame->path, errno);
+        if (errno) report(frame, frame->path, errno);
+        if (closedir(frame->dir) < 0) report(frame, frame->path, errno);
         Frame *parent = frame->parent;
-        finish(parent, frame->path, frame->total, true);
+        if (frame->incomplete) {
+            if (parent) parent->incomplete = true;
+            free(frame->path);
+        } else finish(parent, frame->path, frame->total, true);
         free(frame);
         frame = parent;
     }
 }
 
 int main(int argc, char **argv) {
-    bool options = true;
+    bool options = true, summary = false, depth_set = false;
     int operands = 0;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
         if (!options || arg[0] != '-' || !arg[1]) argv[operands++] = argv[i];
         else if (!strcmp(arg, "--")) options = false;
         else if (!strcmp(arg, "--apparent-size")) apparent = true;
-        else while (*++arg) {
-            switch (*arg) {
-            case 'a': all = true; break;
-            case 's': summary = true; break;
-            case 'h': human = true; break;
-            case 'k': human = false; break;
-            case 'x': one_fs = true; break;
-            default: goto usage;
+        else if (!strcmp(arg, "--count-links")) count_links = true;
+        else if (!strcmp(arg, "--total")) show_total = true;
+        else if (!strcmp(arg, "--null")) nul = true;
+        else {
+            bool size;
+            if (arg[1] == '-') {
+                const char *eq = strchr(arg, '=');
+                size_t len = eq ? (size_t)(eq - arg) : strlen(arg);
+                if (len == strlen("--threshold") && !strncmp(arg, "--threshold", len)) size = true;
+                else if (len == strlen("--max-depth") && !strncmp(arg, "--max-depth", len)) size = false;
+                else goto usage;
+                arg = eq ? eq + 1 : NULL;
+            } else {
+                while (*++arg && *arg != 'd' && *arg != 't') {
+                    switch (*arg) {
+                    case 'a': all = true; break;
+                    case 's': summary = true; break;
+                    case 'c': show_total = true; break;
+                    case 'l': count_links = true; break;
+                    case '0': nul = true; break;
+                    case 'h': human = true; break;
+                    case 'k': human = false; break;
+                    case 'x': one_fs = true; break;
+                    default: goto usage;
+                    }
+                }
+                if (!*arg) continue;
+                size = *arg == 't';
+                arg = arg[1] ? arg + 1 : NULL;
             }
+            if (!arg) {
+                if (++i == argc) goto usage;
+                arg = argv[i];
+            }
+            if (!parse_limit(arg, size)) goto usage;
+            if (!size) depth_set = true;
         }
     }
-    if (all && summary) goto usage;
+    if (summary && (all || (depth_set && max_depth))) goto usage;
+    if (summary) max_depth = 0;
     if (!operands) walk(".");
     for (int i = 0; i < operands; i++) walk(argv[i]);
     free(links);
-    if (fflush(stdout) || ferror(stdout)) return 1;
+    if (show_total && !status) display("total", grand_total);
+    errno = 0;
+    if (fflush(stdout) || ferror(stdout) || fclose(stdout)) output_error();
     return status;
 usage:
-    fprintf(stderr, "Usage: du [-a|-s] [-hkx] [--apparent-size] [--] [FILE...]\n");
+    fprintf(stderr, "Usage: du [-a|-s] [-hkx] [--apparent-size] [-0|--null] [-c|--total]\n"
+                    "          [-l|--count-links] [-d N|--max-depth=N] [-t SIZE|--threshold=SIZE]\n"
+                    "          [--] [FILE...]\n"
+                    "SIZE: minimum bytes, or -SIZE for a maximum (K/KiB=1024, KB=1000).\n");
     return 1;
 }
