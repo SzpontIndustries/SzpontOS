@@ -837,7 +837,8 @@ void PanelWindow::GroupMenu::on_paint(Painter &painter) {
 }
 
 LauncherWindow::LauncherWindow(AppCatalog apps)
-    : Window({480, 520}, shell_text("Applications", "Aplikacje")), mode_(std::make_shared<Button>()), apps_(std::move(apps)),
+    : Window({480, 520}, shell_text("Applications", "Aplikacje")), history_(std::make_shared<Button>()),
+      remove_(std::make_shared<Button>()), mode_(std::make_shared<Button>()), apps_(std::move(apps)),
       actions_(std::make_shared<Button>()),
       search_(std::make_shared<TextBox>()), list_(std::make_shared<ListBox>()) {
     rebuild_index();
@@ -845,11 +846,15 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     set_visible(false);
     add_child(search_);
     add_child(mode_);
+    add_child(history_);
+    add_child(remove_);
+    history_->on_click.connect([this] { toggle_recent(); });
+    remove_->on_click.connect([this] { remove_recent(false); });
     set_close_guard([this] { dismiss(); return false; });
     mode_->on_click.connect([this] { toggle_files(); });
     add_child(actions_);
     add_child(list_);
-    actions_->on_click.connect([this] { toggle_actions(); });
+    actions_->on_click.connect([this] { if (recent_) remove_recent(true); else toggle_actions(); });
     search_->on_text_changed.connect([this](const std::string &) { if (action_app_.empty()) filter(); });
     search_->on_return_pressed.connect([this](const std::string &) { launch(list_->selected()); });
     list_->on_selected.connect([this](int) { update_button(); update(); });
@@ -879,10 +884,41 @@ LauncherWindow::~LauncherWindow() { cancel_search(); }
 
 void LauncherWindow::toggle_files() {
     if (!action_app_.empty()) return;
+    recent_ = false;
     files_ = !files_;
     set_title(files_ ? shell_text("Files", "Pliki") : shell_text("Applications", "Aplikacje"));
-    search_->set_focus();
     filter();
+    search_->set_focus();
+}
+
+void LauncherWindow::toggle_recent() {
+    if (!action_app_.empty()) return;
+    files_ = false;
+    recent_ = !recent_;
+    set_title(recent_ ? shell_text("Recent applications", "Ostatnie aplikacje") : shell_text("Applications", "Aplikacje"));
+    filter();
+    if (recent_) {
+        list_->set_focus();
+        if (on_recent) on_recent();
+    } else search_->set_focus();
+}
+
+void LauncherWindow::set_recent(const std::vector<std::string> &ids) {
+    if (ids == recent_ids_) return;
+    recent_ids_ = ids;
+    if (!recent_) return;
+    int index = list_->selected();
+    std::string id;
+    if (index >= 0 && size_t(index) < visible_apps_.size()) id = (*apps_)[visible_apps_[index]].id;
+    filter(visible_apps_.empty() ? nullptr : &id);
+}
+
+void LauncherWindow::remove_recent(bool all) {
+    if (!recent_ || !on_remove_recent) return;
+    int index = list_->selected();
+    if (!all && (index < 0 || size_t(index) >= visible_apps_.size())) return;
+    on_remove_recent(all ? std::string{} : (*apps_)[visible_apps_[index]].id);
+    list_->set_focus();
 }
 
 void LauncherWindow::cancel_search() {
@@ -970,13 +1006,13 @@ void LauncherWindow::set_apps(AppCatalog apps) {
         dismiss();
         return;
     }
-    if (is_visible()) filter(&id);
+    if (is_visible()) filter(recent_ && visible_apps_.empty() ? nullptr : &id);
     else visible_apps_.clear(); // open() rebuilds the list on demand.
 }
 
 void LauncherWindow::filter(const std::string *restore_id) {
     cancel_search();
-    const auto query = search_key(search_->text());
+    const auto query = recent_ ? std::u32string{} : search_key(search_->text());
     if (files_) return find_documents(query);
     std::vector<std::u32string_view> terms;
     for (size_t start = 0; start < query.size();) {
@@ -993,8 +1029,13 @@ void LauncherWindow::filter(const std::string *restore_id) {
         std::array<size_t, 1 + std::tuple_size_v<SearchFields>> rank{};
     };
     std::vector<Match> matches;
-    matches.reserve(search_index_.size());
-    for (size_t i = 0; i < search_index_.size(); ++i) {
+    matches.reserve(recent_ ? recent_ids_.size() : search_index_.size());
+    if (recent_) {
+        for (const auto &id : recent_ids_) {
+            if (auto *app = catalog_entry(apps_, id))
+                matches.push_back({size_t(app - apps_->data())});
+        }
+    } else for (size_t i = 0; i < search_index_.size(); ++i) {
         const auto &fields = search_index_[i];
         Match match{i};
         bool found = true;
@@ -1034,9 +1075,20 @@ void LauncherWindow::filter(const std::string *restore_id) {
 void LauncherWindow::update_button() {
     int index = list_->selected();
     bool showing = !action_app_.empty();
+    history_->set_enabled(!showing);
+    history_->set_text(recent_ ? shell_text("Apps (F7)", "Aplikacje (F7)") : shell_text("Recent (F7)", "Ostatnie (F7)"));
+    search_->set_visible(!recent_);
+    remove_->set_visible(recent_);
     mode_->set_enabled(!showing);
     mode_->set_text(files_ ? shell_text("Applications (F6)", "Aplikacje (F6)") : shell_text("Files (F6)", "Pliki (F6)"));
     search_->set_placeholder(files_ ? shell_text("Search files", "Szukaj plików") : shell_text("Search applications", "Szukaj aplikacji"));
+    if (recent_) {
+        remove_->set_text(shell_text("Remove (Del)", "Usuń (Del)"));
+        remove_->set_enabled(index >= 0);
+        actions_->set_text(shell_text("Clear all", "Wyczyść"));
+        actions_->set_enabled(!recent_ids_.empty());
+        return;
+    }
     if (files_) {
         actions_->set_text(shell_text("Folder (F10)", "Folder (F10)"));
         actions_->set_enabled(index >= 0);
@@ -1062,6 +1114,7 @@ void LauncherWindow::show_actions(const XdgApp &app, const std::string *restore_
 }
 
 bool LauncherWindow::back() {
+    if (recent_) { toggle_recent(); return true; }
     if (action_app_.empty()) return false;
     auto id = action_app_;
     action_app_.clear();
@@ -1073,6 +1126,7 @@ bool LauncherWindow::back() {
 }
 
 void LauncherWindow::toggle_actions() {
+    if (recent_) return;
     if (files_) return open_document(list_->selected(), true);
     if (back()) return;
     int index = list_->selected();
@@ -1093,13 +1147,16 @@ void LauncherWindow::launch(int index) {
     }
     if (index < 0 || static_cast<size_t>(index) >= visible_apps_.size()) return;
     const auto &app = (*apps_)[visible_apps_[index]];
+    bool recent = recent_;
     dismiss();
-    if (on_launch) on_launch(app);
+    if (recent && on_launch_recent) on_launch_recent(app.id);
+    else if (on_launch) on_launch(app);
 }
 
 void LauncherWindow::open(Rect area, int anchor_center_x) {
     const char *placeholder = shell_text("Search applications", "Szukaj aplikacji");
-    set_title(files_ ? shell_text("Files", "Pliki") : shell_text("Applications", "Aplikacje"));
+    set_title(recent_ ? shell_text("Recent applications", "Ostatnie aplikacje") :
+              files_ ? shell_text("Files", "Pliki") : shell_text("Applications", "Aplikacje"));
     update_button();
     int w = std::min(area.width - ui_px(24), std::max(ui_px(466),
                      text_width(placeholder, current_theme().default_font()) + ui_px(64)));
@@ -1126,6 +1183,7 @@ void LauncherWindow::open(Rect area, int anchor_center_x) {
 void LauncherWindow::dismiss() {
     cancel_search();
     if (files_) list_->set_entries({});
+    recent_ = false;
     files_ = false;
     if (is_visible()) hide();
     action_app_.clear();
@@ -1137,9 +1195,12 @@ void LauncherWindow::on_resize(ResizeEvent &event) {
     Window::on_resize(event);
     int pad = ui_px(14), row = ThemeManager::instance().control_height();
     int button = std::min(width() / 2, std::max(ui_px(134), actions_->measure({}).width));
-    mode_->set_bounds({width() - pad - ui_px(166), pad, ui_px(166), row});
+    int tab = std::min((width() - 3 * pad) / 2, ui_px(142));
+    mode_->set_bounds({width() - pad - tab, pad, tab, row});
+    history_->set_bounds({width() - 2 * pad - 2 * tab, pad, tab, row});
     int y = pad * 2 + row;
     search_->set_bounds({pad, y, width() - 3 * pad - button, row});
+    remove_->set_bounds(search_->bounds());
     actions_->set_bounds({width() - pad - button, y, button, row});
     list_->set_bounds({pad, y + row + pad, width() - 2 * pad, height() - 2 * pad - y - row});
 }
@@ -1153,13 +1214,15 @@ void LauncherWindow::on_paint(Painter &painter) {
     painter.draw_rounded_rect(area, r, theme.control_border(), 1);
     const bool ready = documents_ && documents_->done;
     const char *heading = files_ ? shell_text("Files", "Pliki") : shell_text("Applications", "Aplikacje");
+    if (recent_) heading = shell_text("Recent", "Ostatnie");
     if (ready && documents_->partial) heading = shell_text("Files (partial results)", "Pliki (część wyników)");
-    painter.draw_text({ui_px(14), ui_px(14), width() - ui_px(208), mode_->height()}, heading,
+    painter.draw_text({ui_px(14), ui_px(14), std::max(0, history_->bounds().x - ui_px(20)), mode_->height()}, heading,
                       theme.title_font(), theme.text_primary());
     bool empty = files_ ? list_->selected() < 0 : visible_apps_.empty() && action_ids_.empty();
     list_->set_visible(!empty);
     if (empty) {
         const char *message = shell_text("No applications match your search", "Nie znaleziono pasujących aplikacji");
+        if (recent_) message = shell_text("No recent applications", "Brak ostatnio używanych aplikacji");
         if (files_) {
             if (search_failed_) message = shell_text("Search failed", "Wyszukiwanie nie powiodło się");
             else if (ready) message = shell_text("No matching files", "Nie znaleziono plików");
@@ -1173,6 +1236,8 @@ void LauncherWindow::on_paint(Painter &painter) {
 
 void LauncherWindow::on_key_down(KeyEvent &event) {
     if (event.keysym() == XK_F6) toggle_files();
+    else if (event.keysym() == XK_F7) toggle_recent();
+    else if (recent_ && event.keysym() == XK_Delete) remove_recent(event.modifiers().ctrl);
     else if (event.keysym() == XK_F10 || event.keysym() == XK_Menu) toggle_actions();
     else if (event.keysym() == XK_Escape) { if (!back()) dismiss(); }
     else if (event.keysym() == XK_Left) back();

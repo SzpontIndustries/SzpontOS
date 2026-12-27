@@ -155,6 +155,9 @@ public:
     ~LauncherWindow() override;
     std::function<void(const std::string &, bool)> on_document;
     std::function<void()> on_stale_document;
+    std::function<void()> on_recent;
+    std::function<void(std::string)> on_remove_recent, on_launch_recent;
+    void set_recent(const std::vector<std::string> &ids);
     void set_apps(AppCatalog apps);
     void open(SzpontUI::Rect area, int anchor_center_x = -1);
     void dismiss();
@@ -173,6 +176,11 @@ private:
     std::vector<SearchFields> search_index_;
     void rebuild_index();
     void toggle_files();
+    void toggle_recent();
+    void remove_recent(bool all);
+    bool recent_{};
+    std::vector<std::string> recent_ids_;
+    std::shared_ptr<SzpontUI::Button> history_, remove_;
     void cancel_search();
     void find_documents(std::u32string query);
     void finish_search();

@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include "Config.hpp"
 #include "ClipboardManager.hpp"
+#include "LaunchHistory.hpp"
 #include "Shell.hpp"
 #include "Wallpaper.hpp"
 #include "WindowManager.hpp"
@@ -405,6 +406,7 @@ public:
           panel_(wm_), launcher_(apps_), session_(clipboard_), remaining_(wm_) {}
 
     ~DesktopSession() {
+        if (history_.fd >= 0) app_.unwatch_fd(history_.fd);
         clipboard_.on_history_changed = {};
         app_.cancel_timer(maintenance_);
         app_.cancel_timer(scan_timer_);
@@ -462,6 +464,32 @@ public:
             }
         };
         launcher_.on_launch = [this](const XdgApp &app) { launch(app); };
+        history_.changed = [this](const auto &ids, ProfileSave status) {
+            launcher_.set_recent(ids);
+            if (status == ProfileSave::PublishedUnsynced)
+                panel_.report("History updated, disk sync failed", "Nie potwierdzono zapisu historii na dysku");
+            else if (status != ProfileSave::Saved)
+                panel_.report("Cannot update application history", "Nie można zaktualizować historii aplikacji");
+        };
+        if (history_.fd >= 0) app_.watch_fd(history_.fd, [this] { history_.poll(); });
+        history_.refresh();
+        launcher_.on_recent = [this] {
+            history_.refresh();
+            invalidate_catalog(); // TryExec and previously missing roots may have changed.
+        };
+        launcher_.on_remove_recent = [this](std::string id) {
+            if (id.empty()) recent_launches_.clear();
+            else recent_launches_.erase(std::remove(recent_launches_.begin(), recent_launches_.end(), id),
+                                        recent_launches_.end());
+            history_.edit(id, true);
+        };
+        launcher_.on_launch_recent = [this](std::string id) {
+            panel_.set_launcher_active(false);
+            // Recheck precedence as well as the file: a new Hidden override can
+            // mask a still-valid system entry before inotify has been drained.
+            recent_launches_.push_back(std::move(id));
+            invalidate_catalog();
+        };
         launcher_.on_stale_document = [this] {
             panel_.set_launcher_active(false);
             panel_.report("File changed or unavailable. Search again.", "Plik zmieniony lub niedostępny. Wyszukaj ponownie.");
@@ -557,6 +585,7 @@ public:
         refresh_session();
         if (!scan_timer_) start_scan();
         maintenance_ = app_.set_interval(1000, [this]() {
+            history_.poll();
             // A withdrawn frame or a missed RandR notification must also abort the trial.
             if (trial_owner_ || recovery_.pending || settling_ || ++display_ticks_ >= 5) display_changed();
             if (scan_ && scan_->done) complete_scan();
@@ -577,6 +606,7 @@ public:
     }
 
     void finish() {
+        history_.finish();
         clipboard_.shutdown();
         end_trial(false);
         reap();
@@ -675,6 +705,14 @@ private:
         apps_ = std::move(job->result);
         launcher_.set_apps(apps_);
         refresh_panel();
+        if (logout_ == Logout::Idle) {
+            for (const auto &id : recent_launches_) {
+                auto app = std::find_if(apps_->begin(), apps_->end(), [&](const auto &item) { return item.id == id; });
+                if (app != apps_->end()) launch(*app);
+                else panel_.report("Application no longer available", "Aplikacja nie jest już dostępna");
+            }
+        }
+        recent_launches_.clear();
         if (!autostarted_) {
             // A locked profile or a cancelled logout can defer the first launch.
             if (refresh_pending_ || logout_ != Logout::Idle) {
@@ -682,6 +720,8 @@ private:
                 return;
             }
             autostarted_ = true;
+            for (const auto &id : early_shortcuts_) launch(id);
+            early_shortcuts_.clear();
             for (const auto &command : config_.autostart) launch(command, false);
             for (const auto &app : job->autostart) launch(app, false);
         }
@@ -1092,6 +1132,7 @@ private:
         if (pid > 0) {
             children_.push_back(pid);
             wm_.expect_launch(startup, pid, app.id);
+            if (interactive && !app.desktop_file.empty()) history_.edit(app.id, false);
             return;
         }
         const int error = errno;
@@ -1106,6 +1147,12 @@ private:
     }
 
     void launch(const std::string &id, bool interactive = true) {
+        // Resolve shortcuts pressed during startup against the first menu
+        // snapshot rather than treating them as unregistered commands.
+        if (interactive && !autostarted_ && logout_ == Logout::Idle) {
+            early_shortcuts_.push_back(id);
+            return;
+        }
         if (const auto *app = XdgRegistry::find_by_id(*apps_, id)) {
             if (id != "szponterm" || config_.terminal == XdgApp::default_terminal) {
                 launch(*app, interactive);
@@ -1148,6 +1195,8 @@ private:
         end_trial(false);
         if (logout_ != Logout::Idle) return show_remaining(true);
         logout_action_ = action;
+        early_shortcuts_.clear();
+        recent_launches_.clear();
         launcher_.dismiss();
         session_.dismiss();
         panel_.set_launcher_active(false);
@@ -1263,6 +1312,8 @@ private:
     WallpaperManager wallpaper_;
     PanelWindow panel_;
     LauncherWindow launcher_;
+    LaunchHistory history_;
+    std::vector<std::string> recent_launches_, early_shortcuts_;
     SessionMenu session_;
     LogoutWindow remaining_;
     std::unique_ptr<SzpontUI::Window> install_prompt_;
