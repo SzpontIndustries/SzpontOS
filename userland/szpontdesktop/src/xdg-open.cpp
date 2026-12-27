@@ -1,4 +1,5 @@
 #include "Config.hpp"
+#include "OpenRemainder.hpp"
 #include "XdgApp.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -31,6 +32,9 @@ constexpr const char *usage =
     "  --show-in-folder       Open each distinct containing directory once in the default file manager\n"
     "  --files0-from=FILE     Read NUL-terminated literal paths from FILE (- for stdin)\n"
     "                         At most 4096 paths and 512 KiB including NULs\n"
+    "  --remaining0=FILE      After launch attempts, save pending paths for --files0-from in input order\n"
+    "                         Same limits; empty on success. Excludes unselected and stale documents.\n"
+    "                         Retry from the same directory; repeat --show-in-folder if needed.\n"
     "  --line N [--column N]  Same as +LINE[:COLUMN] for one file in SzpontEdit or system nano (UTF-8)\n"
     "                         Lines and character columns start at 1; column defaults to 1\n"
     "  --list       List compatible applications per MIME type (* = default)\n"
@@ -74,6 +78,8 @@ struct Options {
     bool remember{};
     std::string id;
     const char *files0_from{};
+    const char *remaining0{};
+    OpenRemainder report;
     std::vector<std::string> operands;
     std::vector<DocumentLaunch::File> approved;
     bool folder{};
@@ -100,6 +106,7 @@ struct Options {
             return true;
         }
         constexpr std::string_view files_prefix = "--files0-from=";
+        constexpr std::string_view remaining_prefix = "--remaining0=";
         bool options = true;
         for (int i = 1; i < argc; ++i) {
             std::string_view arg(argv[i]);
@@ -107,6 +114,14 @@ struct Options {
                 if (!position.parse(arg)) return invalid_position();
             } else if (!options || arg.empty() || arg.front() != '-') operands.push_back(argv[i]);
             else if (arg == "--") options = false;
+            else if (arg == "--remaining0" || arg.substr(0, remaining_prefix.size()) == remaining_prefix) {
+                if (remaining0) return false;
+                if (arg == "--remaining0") {
+                    if (++i == argc) return false;
+                    remaining0 = argv[i];
+                } else remaining0 = argv[i] + remaining_prefix.size();
+                if (!*remaining0 || !strcmp(remaining0, "-")) return false;
+            }
             else if (arg == "--files0-from" || arg.substr(0, files_prefix.size()) == files_prefix) {
                 if (files0_from) return false;
                 if (arg == "--files0-from") {
@@ -148,9 +163,12 @@ struct Options {
                 if (id.empty() || id.front() == '-' || id.find_first_of("/;\r\n") != id.npos) return false;
             } else return false;
         }
+        if (remaining0 && mode != Mode::Open && mode != Mode::Choose && mode != Mode::App) return false;
         if (review || filtering()) {
             if (folder || remember || position.line || position.column ||
                 (review && mode != Mode::Open && mode != Mode::Choose && mode != Mode::App)) return false;
+        }
+        if (review || filtering() || remaining0) {
             size_t remaining = max_bytes;
             for (const auto &arg : operands) {
                 if (operands.size() > max_paths || arg.size() >= remaining) {
@@ -180,6 +198,18 @@ struct Options {
     }
 
     bool read_paths(int fd) {
+        if (remaining0) {
+            struct stat st{};
+            file_version_t input{};
+            if (fstat(fd, &st) || (S_ISREG(st.st_mode) && fversion(fd, &input))) {
+                perror("xdg-open: --remaining0: cannot check input list");
+                return false;
+            }
+            if (report.aliases(input)) {
+                fputs("xdg-open: --remaining0 would overwrite the input list\n", stderr);
+                return false;
+            }
+        }
         size_t total = 0;
         char buffer[8192];
         std::string path;
@@ -232,6 +262,7 @@ struct Options {
 
 struct OpenDocument : Document {
     Position position;
+    size_t input_index{};
     explicit OpenDocument(Position location) : Document("xdg-open"), position(location) {}
 
     bool recheck_type() const {
@@ -378,6 +409,7 @@ struct Review {
 struct Batch {
     const Handler *handler;
     std::vector<OpenDocument> documents;
+    size_t handed_off{};
 
     int validate(size_t start, size_t count, Mode mode, std::vector<DocumentLaunch::File> *files = nullptr,
                  size_t *rejected = nullptr) const {
@@ -424,6 +456,40 @@ struct Batch {
         return 0;
     }
 };
+
+int finish(const Options &options, const std::vector<Batch> &batches, size_t launched, int status) {
+    if (!options.remaining0) return status;
+    // Only selected documents entered the batches. Each successful exec owns
+    // its entire prefix, including every guard behind a single folder argument.
+    std::vector<const OpenDocument *> pending(options.operands.size());
+    for (const auto &batch : batches)
+        for (size_t i = batch.handed_off; i < batch.documents.size(); ++i) {
+            const auto &doc = batch.documents[i];
+            pending[doc.input_index] = &doc;
+        }
+    std::string bytes;
+    size_t count = 0;
+    for (const auto *doc : pending) {
+        if (!doc) continue;
+        // A path-only retry must not silently approve a replacement document.
+        if (!doc->current()) {
+            fprintf(stderr, "xdg-open: --remaining0: omitting stale document: %s\n", printable(doc->path).c_str());
+            continue;
+        }
+        bytes.append(options.files0_from ? options.operands[doc->input_index] : doc->operand).push_back('\0');
+        ++count;
+    }
+    const char *stage;
+    if (int error = options.report.save(bytes, stage)) {
+        fprintf(stderr, "xdg-open: --remaining0=%s: %s: %s; %zu groups already launched; "
+                        "do not retry from an unverified report\n",
+                printable(options.remaining0).c_str(), stage, strerror(error), launched);
+        return status ? status : DocumentError;
+    }
+    if (status) fprintf(stderr, "xdg-open: --remaining0=%s: saved %zu pending documents; %zu groups already launched\n",
+                        printable(options.remaining0).c_str(), count, launched);
+    return status;
+}
 
 int filter_paths(const Options &options, const std::vector<OpenDocument> &documents,
                  const std::map<std::string, Handler> &handlers, const XdgRegistry::Versions &versions) {
@@ -508,9 +574,16 @@ int main(int argc, char **argv) {
         fputs(usage, stderr);
         return Usage;
     }
+    if (options.remaining0) {
+        if (int error = options.report.prepare(options.remaining0)) {
+            fprintf(stderr, "xdg-open: --remaining0=%s: unsafe or inaccessible report destination: %s; no groups launched\n",
+                    printable(options.remaining0).c_str(), strerror(error));
+            return DocumentError;
+        }
+    }
     if (options.files0_from) {
         if (!options.load_paths()) return DocumentError;
-        if (options.operands.empty() && !options.review) return 0;
+        if (options.operands.empty() && !options.review) return finish(options, {}, 0, 0);
     }
     Review review;
     if (options.review && !review.connect()) return AssociationError;
@@ -522,8 +595,17 @@ int main(int argc, char **argv) {
     std::vector<std::string> types;
     for (size_t i = 0; i < options.operands.size(); ++i) {
         auto &doc = documents.emplace_back(options.position);
+        doc.input_index = i;
         const bool ready = options.approved.empty() ? doc.prepare_path(options.operands[i], options.folder, options.files0_from != nullptr) :
                            doc.prepare_approved(options.approved[i], options.folder);
+        if (options.remaining0 && options.report.aliases(doc.version)) {
+            doc.fail("--remaining0 would overwrite an input document; no groups launched");
+            return DocumentError;
+        }
+        if (options.remaining0 && ready && !options.files0_from && doc.operand.size() >= PATH_MAX) {
+            doc.fail("path too long for --remaining0");
+            return DocumentError;
+        }
         if (options.review && !ready) {
             ++review.errors;
             review.failure = DocumentError;
@@ -653,7 +735,7 @@ int main(int argc, char **argv) {
         batch->documents.push_back(std::move(doc));
     }
     if (mode == Mode::Reset) return publish(batches, mode, choices, versions);
-    if (batches.empty()) return review.failure;
+    if (batches.empty()) return finish(options, batches, 0, review.failure);
     // Check the same DISPLAY and XAUTHORITY that execvp will inherit. A stale
     // DISPLAY would otherwise only fail after the exec status pipe closed.
     const char *display = getenv("DISPLAY");
@@ -678,7 +760,8 @@ int main(int argc, char **argv) {
     for (auto &batch : batches) {
         const auto &app = batch.handler->app;
         size_t limit = batch.documents.size();
-        for (size_t start = 0; start < batch.documents.size();) {
+        while (batch.handed_off < batch.documents.size()) {
+            const size_t start = batch.handed_off;
             size_t count = std::min(limit, batch.documents.size() - start);
             std::vector<DocumentLaunch::File> files;
             size_t rejected = batch.documents.size();
@@ -698,7 +781,7 @@ int main(int argc, char **argv) {
                 error = current_selection(batches);
             if (!error) {
                 if (app.launch_documents(files, terminal, {}, XdgApp::LaunchMode::Detached) >= 0) {
-                    start += count;
+                    batch.handed_off += count;
                     ++launched;
                     continue;
                 }
@@ -713,12 +796,13 @@ int main(int argc, char **argv) {
                 }
             }
             if (options.remember) fputs("xdg-open: account defaults already saved\n", stderr);
-            if (!launched) return error;
+            if (!launched) return finish(options, batches, launched, error);
             if (options.folder)
                 fprintf(stderr, "xdg-open: opened %zu of %zu folders; remaining folders not opened\n", launched, batches.size());
             else fprintf(stderr, "xdg-open: already launched %zu groups; remaining documents not opened\n", launched);
-            return error == DocumentLaunch::stale_result ? DocumentLaunch::partial_stale_result : PartialLaunch;
+            return finish(options, batches, launched,
+                          error == DocumentLaunch::stale_result ? DocumentLaunch::partial_stale_result : PartialLaunch);
         }
     }
-    return launched && review.failure ? PartialLaunch : review.failure;
+    return finish(options, batches, launched, launched && review.failure ? PartialLaunch : review.failure);
 }
