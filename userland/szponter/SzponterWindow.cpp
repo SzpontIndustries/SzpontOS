@@ -578,6 +578,7 @@ struct SzponterWindow::Navigation {
     std::string target, search, input, select;
     Session::Location saved;
     std::unique_ptr<FileItem> reveal;
+    std::unique_ptr<FileOperations::Request> tree;
     file_version_t identity{};
     bool opened{}, rescan{};
     Route route{Route::Open};
@@ -972,7 +973,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
              back_, forward_, up_, refresh_, path_, search_, recursive_btn_, new_folder_btn_, new_document_btn_,
              contents_btn_, case_btn_, reveal_btn_, restore_btn_, empty_btn_, copy_btn_, cut_btn_, paste_btn_,
              rename_btn_, trash_btn_, undo_btn_, mode_, sort_btn_, direction_btn_, more_, new_folder_name_,
-             create_folder_btn_, cancel_folder_btn_, link_mode_, link_preview_, template_list_, pin_, unpin_, places_, list_, cancel_operation_, hint_, menu_,
+             create_folder_btn_, cancel_folder_btn_, folder_mode_, link_mode_, link_preview_, template_list_, pin_, unpin_, places_, list_, cancel_operation_, hint_, menu_,
              dialog_, chooser_, report_, documents_, properties_}) add_child(widget);
 
     more_->on_click.connect([this] {
@@ -1014,6 +1015,8 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         list_->set_focus();
         if (pending.operation == Operation::PreviewRename && selected_.size() > 1 && current_path_ == pending.destination &&
             same_object(directory_, pending.directory)) begin_name_edit(NameEdit::Rename, pending.name);
+        if (pending.operation == Operation::DirectoryTree && current_path_ == pending.destination &&
+            same_object(directory_, pending.directory)) begin_name_edit(NameEdit::DirectoryTree, pending.name);
         update();
     });
     report_->redirect->on_click.connect([this] {
@@ -1036,7 +1039,12 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         report_->pending = {};
         if (!request.resume.empty()) return resume_transfer(std::move(request));
         report_->done->on_click();
-        if (request.operation == Operation::PreviewRename) {
+        if (request.operation == Operation::DirectoryTree) {
+            if (request.levels.empty() || request_ || recursive_ || unavailable_ || current_path_ != request.destination ||
+                !same_object(directory_, request.directory) || request.trash_root != trash_root_)
+                return paste_status("Katalog bazowy uległ zmianie. Ponów podgląd.");
+            run_directory_tree(std::move(request));
+        } else if (request.operation == Operation::PreviewRename) {
             if (request_ || recursive_ || unavailable_ || executor_.active() || current_path_ != request.destination ||
                 !same_version(directory_, request.directory)) return refresh_operation("Katalog uległ zmianie. Ponów podgląd.");
             request.operation = Operation::BatchRename;
@@ -1136,6 +1144,10 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     new_window_->on_click.connect([this] { open_windows(false); });
     open_folders_->on_click.connect([this] { open_windows(true); });
     new_folder_btn_->on_click.connect([this]() { begin_name_edit(NameEdit::Folder); });
+    folder_mode_->on_click.connect([this] {
+        begin_name_edit(name_edit_ == NameEdit::Folder ? NameEdit::DirectoryTree : NameEdit::Folder,
+                        new_folder_name_->text());
+    });
     new_document_btn_->on_click.connect([this]() { begin_document(); });
     template_list_->set_visible(false);
     template_list_->on_selected.connect([this](int index) {
@@ -1668,11 +1680,13 @@ struct SzponterWindow::Scan {
     bool skipped{};
 
     Scan() = default; // Snapshot of published recursive matches.
-    Scan(const std::string &path, std::string root, bool nofollow = false, int parent = AT_FDCWD)
+    Scan(const std::string &path, std::string root, bool nofollow = false, int parent = AT_FDCWD,
+         const FileOperations::Request *tree = nullptr)
         : target(path), trash(std::move(root)) {
-        if (nofollow) {
+        if (nofollow || tree) {
             auto leaf = parent == AT_FDCWD ? target : target.substr(target.find_last_of('/') + 1);
-            int fd = openat(parent, leaf.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            int fd = tree ? FileOperations::open_directory_tree(*tree) :
+                            openat(parent, leaf.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (fd < 0) { error = errno; return; }
             dir = fdopendir(fd);
             if (!dir) { error = errno; ::close(fd); return; }
@@ -2555,7 +2569,7 @@ void SzponterWindow::begin_navigation(int delay) {
         auto &next = *request_;
         next.candidate = watch_directory(next.target);
         bool replay = next.route == Route::Restore || next.route == Route::History;
-        scan_ = std::make_unique<Scan>(next.target, trash_for(next.target), replay);
+        scan_ = std::make_unique<Scan>(next.target, trash_for(next.target), replay, AT_FDCWD, next.tree.get());
         if (replay && !scan_->error && access(next.target.c_str(), R_OK | X_OK)) scan_->error = errno;
         scan_->generation = generation;
         scan_->navigation = navigation;
@@ -2573,6 +2587,10 @@ void SzponterWindow::finish_navigation(Scan &scan) {
     auto next = std::move(request_);
     const auto &target = next->target;
     bool same_dir = current_path_ == target;
+    if (!scan.error && next->tree) {
+        int fd = FileOperations::open_directory_tree(*next->tree);
+        if (fd < 0 || ::close(fd)) scan.error = errno;
+    }
     if (!scan.error && next->reveal) {
         auto &item = *next->reveal;
         if (!OpenJob::present(item) || std::none_of(scan.entries.begin(), scan.entries.end(), [&](const auto &entry) {
@@ -3268,9 +3286,10 @@ void SzponterWindow::begin_name_edit(NameEdit mode, const std::string &initial) 
     name_edit_ = mode;
     error_.clear();
     new_folder_name_->set_placeholder(mode == NameEdit::Document ? "Nazwa dokumentu, np. Notatki.txt" :
+                                      mode == NameEdit::DirectoryTree ? "Projekty/Łódź/Dokumenty" :
                                       mode == NameEdit::Folder ? "New folder name" : "New name");
     new_folder_name_->set_text(text);
-    create_folder_btn_->set_text(mode == NameEdit::BatchRename ? "Podgląd" : mode == NameEdit::Rename ? "Rename" :
+    create_folder_btn_->set_text(mode == NameEdit::BatchRename || mode == NameEdit::DirectoryTree ? "Podgląd" : mode == NameEdit::Rename ? "Rename" :
                                  mode == NameEdit::Paste ? "Paste" : "Create");
     new_folder_name_->set_visible(true);
     create_folder_btn_->set_visible(true);
@@ -3299,6 +3318,15 @@ void SzponterWindow::finish_name_edit() {
         return paste_status("Operation cancelled: active folder changed.");
     }
     std::string name = trim(new_folder_name_->text());
+    if (name_edit_ == NameEdit::DirectoryTree) {
+        if (name.empty() || !Utf8::valid(name)) return paste_status("Podaj względną ścieżkę w UTF-8.");
+        FileOperations::Request tree{Operation::DirectoryTree, {}, current_path_, {}, edit_target_.directory};
+        tree.name = std::move(name);
+        tree.trash_root = trash_root_;
+        run_directory_tree(std::move(tree));
+        if (executor_.active()) end_name_edit();
+        return;
+    }
     if (name_edit_ == NameEdit::BatchRename) {
         auto batch = std::move(rename_batch_);
         batch.name = std::move(name);
@@ -3372,6 +3400,28 @@ void SzponterWindow::finish_name_edit() {
         if (mode == NameEdit::Document && result.ok && id == open_id_) created_open_id_ = id;
     });
     if (executor_.active()) end_name_edit();
+}
+
+void SzponterWindow::run_directory_tree(FileOperations::Request request) {
+    cancel_open();
+    auto job = request;
+    start_operation(std::move(job), [this, request = std::move(request)](auto result, auto, bool current) mutable {
+        const bool preview = request.levels.empty();
+        current = current && !recursive_ && current_path_ == request.destination && same_object(directory_, request.directory);
+        if (preview && !current) return;
+        if (!preview && result.ok && current) {
+            load_directory((request.destination == "/" ? "" : request.destination) + "/" + request.name);
+            request_->identity = result.created;
+            request_->opened = true;
+            request.levels = std::move(result.levels);
+            request_->tree = std::make_unique<FileOperations::Request>(std::move(request));
+            return;
+        }
+        if (result.report.empty()) result.report.push_back(request.name);
+        if (!current) return show_report(std::move(result));
+        request.levels = std::move(result.levels);
+        show_report(std::move(result), std::move(request));
+    });
 }
 
 SzponterWindow::~SzponterWindow() {
@@ -3475,6 +3525,7 @@ void SzponterWindow::launch_operation(FileOperations::Request request, Completio
                        operation == Operation::Duplicate ? "Duplikuj" :
                        operation == Operation::FindDuplicates ? "Duplikaty" :
                        operation == Operation::CreateDirectory ? "New folder" :
+                       operation == Operation::DirectoryTree ? "Hierarchia katalogów" :
                        operation == Operation::ScanTemplates ? "Szablony" :
                        operation == Operation::CreateDocument ? "New document" :
                        operation == Operation::CreateLink ? "Create link" :
@@ -4043,12 +4094,17 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     bool undo = report_->pending.operation == Operation::Undo;
     bool history = report_->pending.operation == Operation::History;
     bool preview = report_->pending.operation == Operation::PreviewRename;
-    report_->done->set_text(preview ? "Edytuj" : "Close");
+    bool tree = report_->pending.operation == Operation::DirectoryTree;
+    report_->done->set_text(preview || tree ? "Edytuj" : "Close");
     const char *resume = !result.ok ? "Recheck" : result.recovery_review ? "Review conflicts" : "Resume";
     if (result.rename_recovery) resume = result.ok ? "Dokończ" : "Sprawdź ponownie";
     if (result.trash_recovery && !report_->recheck) resume = "Retry pending";
     report_->retry->set_text(recovery ? resume : history ? "Undo selected" : preview ? "Zmień nazwy" : transfer || undo ? "Retry remaining" : "Retry failed");
     report_->retry->set_visible(recovery || history || transfer || undo || !report_->pending.items.empty() || (preview && !report_->pending.rename_targets.empty()));
+    if (tree) {
+        report_->retry->set_text(result.ok ? "Utwórz i otwórz" : "Wznów");
+        report_->retry->set_visible(!report_->pending.levels.empty());
+    }
     report_->discard->set_text(result.trash_recovery ? "Stop pending" : recovery ? "Discard record" : "Forget undo");
     report_->discard->set_visible((recovery && !result.rename_recovery && (!result.trash_recovery || !report_->recheck)) || undo || history);
     report_->folder->set_text("");
@@ -4325,6 +4381,8 @@ void SzponterWindow::layout_controls() {
     else group(true, {copy_btn_});
     group(true, {undo_btn_});
     bool linking = name_edit_ == NameEdit::Link;
+    bool folder = name_edit_ == NameEdit::Folder || name_edit_ == NameEdit::DirectoryTree;
+    folder_mode_->set_visible(folder);
     link_mode_->set_visible(linking);
     link_preview_->set_visible(linking);
     template_list_->set_visible(name_edit_ == NameEdit::Document);
@@ -4333,6 +4391,11 @@ void SzponterWindow::layout_controls() {
         new_folder_name_->set_bounds({pad, y, w-2*(btn+gap), row});
         create_folder_btn_->set_bounds({right-2*btn-gap, y, btn, row});
         cancel_folder_btn_->set_bounds({right-btn, y, btn, row});
+        if (folder) {
+            y += step;
+            folder_mode_->set_text(name_edit_ == NameEdit::Folder ? "Hierarchia…" : "Pojedynczy folder");
+            folder_mode_->set_bounds({pad, y, std::min(w, ui_px(180)), row});
+        }
         if (name_edit_ == NameEdit::Document) {
             int lines = std::min<int>(templates_.size() + 1, height() - y >= 7 * step ? 4 : 2);
             int h = lines * (ThemeManager::instance().control_height() + ui_px(4));
@@ -4390,6 +4453,8 @@ void SzponterWindow::on_paint(Painter &painter) {
                "Looking up applications…  Esc to cancel";
     } else if (!error_.empty()) {
         text = error_;
+    } else if (name_edit_ == NameEdit::DirectoryTree) {
+        text = "Ścieżka względna · Oddziel katalogi znakiem / · Enter: pokaż plan";
     } else if (name_edit_ == NameEdit::Document) {
         text = templates_.empty() ? "Brak dostępnych szablonów · Wpisz nazwę pustego dokumentu" :
             "Wybierz szablon lub pusty dokument · Ctrl+N: lista · Enter: edytuj nazwę";

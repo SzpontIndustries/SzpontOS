@@ -3593,12 +3593,14 @@ int Executor::start(Request request) {
 
 void Executor::cancel() {
     // A failed conditional publish reopens the gate for another epoch pass.
-    if (!creating() || !request_.document_template.file.path.empty()) progress_.stop = true;
+    if (!creating() || request_.operation == Operation::DirectoryTree || !request_.document_template.file.path.empty()) progress_.stop = true;
     Gate expected = Gate::Open;
     progress_.gate.compare_exchange_strong(expected, Gate::Cancelled);
 }
 
 namespace {
+#include "DirectoryTreeCreation.inc"
+
 Result execute(Progress &progress, Request &request) {
     Result result;
     progress.journal.clear();
@@ -3612,6 +3614,7 @@ Result execute(Progress &progress, Request &request) {
         result = plan_rename(progress, request);
     else if (request.operation == Operation::CreateLink) result = create_link(progress, request);
     else if (request.operation == Operation::LocateLink) result = locate_link(progress, request);
+    else if (request.operation == Operation::DirectoryTree) result = directory_tree(progress, request);
     else if (request.creating()) result = create_entry(progress, request);
     else if (request.operation == Operation::Duplicate && request.sources.empty()) result = fail(EINVAL, "empty selection");
     else if (!request.sources.empty()) result = transfer_group(progress, request);
@@ -3635,6 +3638,27 @@ Result execute(Progress &progress, Request &request) {
 #include "UndoJournal.inc"
 #include "RenameJournal.inc"
 } // namespace
+
+int open_directory_tree(const Request &request) {
+    if (request.operation != Operation::DirectoryTree || request.levels.empty() ||
+        request.destination.empty() || request.destination.front() != '/') {
+        errno = EINVAL;
+        return -1;
+    }
+    for (const auto &level : request.levels) {
+        if (!tree_component(level.name) || !level.identity.filesystem || level.needs_sync) {
+            errno = EINVAL;
+            return -1;
+        }
+    }
+    int fd;
+    file_version_t version{};
+    auto r = tree_parent(request, request.levels, request.levels.size(), fd, version);
+    if (r.ok) return fd;
+    if (fd >= 0) close(fd);
+    errno = r.error;
+    return -1;
+}
 
 void *Executor::run(void *self) {
     auto &job = *static_cast<Executor *>(self);

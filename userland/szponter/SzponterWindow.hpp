@@ -187,7 +187,7 @@ private:
     void show_apps(std::shared_ptr<OpenJob> job);
     void open_terminal();
     void toggle_hidden();
-    enum class NameEdit { Inactive, Folder, Document, Link, Rename, BatchRename, Paste };
+    enum class NameEdit { Inactive, Folder, DirectoryTree, Document, Link, Rename, BatchRename, Paste };
     void locate_link(const FileItem &item, bool enter);
     void update_link_preview();
     FileOperations::Request rename_batch_{};
@@ -226,6 +226,7 @@ private:
     void paste_clipboard(const std::string &name = {});
     void begin_name_edit(NameEdit mode, const std::string &initial = {});
     void finish_name_edit();
+    void run_directory_tree(FileOperations::Request request);
     bool selected_item(FileItem &item) const;
     void show_properties();
     void run_properties(bool apply);
@@ -271,6 +272,7 @@ private:
     SzpontUI::Button open_action_{"Open  Enter"}, inspect_{"Properties  Alt+Enter"};
     SzpontUI::Button create_link_{"Create symbolic link…"}, locate_target_{"Show link target in folder"};
     std::shared_ptr<SzpontUI::Button> link_mode_{std::make_shared<SzpontUI::Button>("Relative")};
+    std::shared_ptr<SzpontUI::Button> folder_mode_{std::make_shared<SzpontUI::Button>("Hierarchia")};
     std::shared_ptr<SzpontUI::ListBox> link_preview_{std::make_shared<SzpontUI::ListBox>()};
     std::shared_ptr<SzpontUI::ListBox> template_list_{std::make_shared<SzpontUI::ListBox>()};
     bool absolute_link_{};

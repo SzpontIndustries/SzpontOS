@@ -15,6 +15,12 @@ struct Source {
     file_version_t version{};
 };
 
+struct DirectoryLevel {
+    std::string name;
+    file_version_t identity{}; // Empty until a missing component is published.
+    bool created{}, needs_sync{};
+};
+
 struct DuplicateFile {
     Source file;
     file_version_t parent{};
@@ -135,6 +141,7 @@ struct Result {
     std::vector<PropertyEntry> properties{};
     std::vector<DocumentTemplate> templates{};
     std::vector<DuplicateGroup> duplicates{};
+    std::vector<DirectoryLevel> levels{};
 };
 
 struct Transfer {
@@ -148,7 +155,7 @@ using RemovePlan = std::shared_ptr<Removal>;
 
 Result inspect(Source source, Properties &out);
 
-enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates, FindDuplicates, ResumeTrash, StopTrash };
+enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, DirectoryTree, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates, FindDuplicates, ResumeTrash, StopTrash };
 std::string encode_path(const std::string &path);
 bool decode_path(const std::string &encoded, std::string &path);
 std::string trash_volume(const std::string &root);
@@ -198,7 +205,7 @@ struct Request {
     RemovePlan plan{};
     std::vector<Source> sources{};
     std::vector<TrashItem> items{};
-    std::string name{}; // Single component relative to destination for creation.
+    std::string name{}; // Single component except for DirectoryTree.
     bool snapshot_sources{}; // URI-only copies: pin all versions before the first transfer.
     std::vector<std::string> rename_targets{}; // Frozen, ordered paths from PreviewRename.
     std::string trash_root{};
@@ -214,8 +221,13 @@ struct Request {
     Source keeper{}; // Rechecked inside the epoch of a single Trash publication.
     // Ordered with sources on admission. Recovery uses the journal's pinned parents.
     std::vector<file_version_t> source_parents{};
-    bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::CreateDocument || operation == Operation::CreateLink; }
+    std::vector<DirectoryLevel> levels{}; // DirectoryTree: empty for preview, frozen plan for execution.
+    bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::DirectoryTree ||
+                                  operation == Operation::CreateDocument || operation == Operation::CreateLink; }
 };
+
+// Reopen a completed plan for navigation. Caller owns the returned descriptor.
+int open_directory_tree(const Request &request);
 
 // One joinable job per window. Request data and results change hands at start/join.
 class Executor {
