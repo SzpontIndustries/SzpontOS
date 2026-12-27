@@ -6,11 +6,14 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fcntl.h>
 #include <map>
 #include <string>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 namespace {
@@ -32,6 +35,7 @@ int canonicalize(int argc, char **argv) {
 
 using Settings = std::map<std::string, std::string>;
 using std::string;
+constexpr size_t journalLimit = 16 * 1024 * 1024;
 
 struct Descriptor {
     int fd;
@@ -128,7 +132,7 @@ struct Profile {
     std::map<string, Entry> entries;
 
     bool load(const string &file, const string &home, bool journal = false) {
-        const size_t limit = journal ? 131072 : 65536;
+        const size_t limit = journal ? journalLimit : 65536;
         Descriptor input{open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
         if (input.fd < 0) return errno == ENOENT || problem(file, errno);
         struct stat st{};
@@ -314,12 +318,15 @@ bool contains(const string &root, const string &path) {
     return root == "/" || root == path || !path.compare(0, root.size() + 1, root + '/');
 }
 
-// The journal is immutable. The tree's location and the version installed at
-// user-dirs.dirs are the two commit points, so no phase flag can lag a rename.
+#include "UserDirectoryCopyJournal.hpp"
+
+// The tree's location and the version installed at user-dirs.dirs are the
+// two commit points, so no phase flag can lag a rename.
 struct Migration {
     string name, from, to, tmp;
     Settings suffixes;
     bool legacy{};
+    CopyJournal copy;
     file_version_t tree{}, sourceParent{}, targetParent{}, account{}, configDir{}, before{}, after{};
 
     bool report(const char *state, bool tsv) const {
@@ -334,11 +341,12 @@ struct Migration {
     }
 
     string encode() const {
-        string text = "xdg-user-dirs-move-v2\n" + name + '\n' + from + '\n' + to + '\n' + tmp + '\n';
+        string text = (copy.active ? "xdg-user-dirs-move-v3\n" : "xdg-user-dirs-move-v2\n") + name + '\n' + from + '\n' + to + '\n' + tmp + '\n';
         for (auto v : {tree, sourceParent, targetParent, account, configDir, before, after})
             for (auto n : {v.filesystem, v.inode, v.generation, v.changes}) text += std::to_string(n) + '\n';
         text += std::to_string(suffixes.size()) + '\n';
         for (const auto &[key, suffix] : suffixes) text += key + '\t' + suffix + '\n';
+        if (copy.active) copy.append(text);
         return text;
     }
 
@@ -353,7 +361,8 @@ struct Migration {
         };
         auto magic = line();
         legacy = magic == "xdg-user-dirs-move-v1";
-        if (!legacy && magic != "xdg-user-dirs-move-v2") return false;
+        copy.active = magic == "xdg-user-dirs-move-v3";
+        if (!legacy && !copy.active && magic != "xdg-user-dirs-move-v2") return false;
         name = line(); from = line(); to = line(); tmp = line();
         auto prefix = config + "/.user-dirs.";
         if (!absolute(tmp) || tmp.size() != prefix.size() + 6 || tmp.compare(0, prefix.size(), prefix) ||
@@ -371,7 +380,7 @@ struct Migration {
         if (legacy) suffixes[name] = "";
         else {
             auto count = line();
-            while (pos < text.size()) {
+            while (pos < text.size() && count != std::to_string(suffixes.size())) {
                 auto row = line();
                 auto tab = row.find('\t');
                 if (tab == string::npos || !name_ok(row.substr(0, tab))) return false;
@@ -382,9 +391,12 @@ struct Migration {
             }
             if (count != std::to_string(suffixes.size()) || !suffixes.count(name) || !suffixes.at(name).empty()) return false;
         }
+        if (copy.active && !copy.decode(text, pos, from, to, tree, targetParent)) return false;
         return pos == text.size() && !same(before, after, false);
     }
 };
+
+#include "UserDirectoryMigration.hpp"
 
 bool migrate(const string &home, const string &config, int dir, const string &journal,
              Profile &profile, const Request &request) {
@@ -455,7 +467,13 @@ bool migrate(const string &home, const string &config, int dir, const string &jo
     };
     if (!bind(home, root.fd, m.account) || !bind(config, dir, m.configDir) ||
         !bind(src, left.fd, m.sourceParent) || !bind(dst, right.fd, m.targetParent)) return false;
-    if (m.sourceParent.filesystem != m.targetParent.filesystem) return problem(m.to, EXDEV);
+    if (m.sourceParent.filesystem != m.targetParent.filesystem) {
+        if (!request.move && !m.copy.active) return problem(journal, EINVAL);
+        if (flock(root.fd, LOCK_EX | LOCK_NB)) return problem(journal, errno);
+        return migrate_copy(m, request, profile, record, home, config, journal, root.fd, dir,
+                            left.fd, right.fd, committed);
+    }
+    if (m.copy.active) return problem(journal, EINVAL);
 
     bool moved = false;
     struct stat st{};
@@ -710,8 +728,8 @@ int main(int argc, char **argv) {
         if (help && update) puts("  --inspect, --list  Show locations and their state without writing\n"
                                  "  --force            Also recreate missing custom directories under HOME\n"
                                  "  --set NAME PATH    Set one location without moving files; HOME disables it\n"
-                                 "  --move NAME PATH   Rename the directory to an unused path on the same filesystem\n"
-                                 "  --dry-run, --preview  List every affected assignment without writing\n"
+                                 "  --move NAME PATH   Move to an unused path, verifying copies across volumes\n"
+                                 "  --dry-run, --preview  List assignments and cross-volume resource needs without writing\n"
                                  "  --status           Inspect a pending move (idle, prepared, moved, committed or conflict)\n"
                                  "  --tsv              Preview/status records: state TAB PHASE [TAB NAME], then change TAB NAME TAB OLD TAB NEW\n"
                                  "  --resume           Finish the pending move recorded in $HOME/.xdg-user-dirs.move\n"
