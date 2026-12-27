@@ -1611,9 +1611,160 @@ static auto marked_file(std::vector<DocumentLaunch::File> &files, const Document
     });
 }
 
+class LauncherWindow::ExportPreview final : public SzpontUI::Window {
+    using Job = SearchCollectionExport;
+    std::shared_ptr<Job> job_;
+    std::shared_ptr<ListBox> rows_ = std::make_shared<ListBox>();
+    std::shared_ptr<Button> absolute_ = std::make_shared<Button>(), base_ = std::make_shared<Button>(),
+                            cancel_ = std::make_shared<Button>(), save_ = std::make_shared<Button>();
+    bool checking_{};
+    std::string status_;
+
+    static std::string display(const std::string &path) {
+        std::string text;
+        for (unsigned char c : path) {
+            if (c < 32 || c == 127) {
+                char escaped[5];
+                snprintf(escaped, sizeof(escaped), "\\x%02X", unsigned(c));
+                text += escaped;
+            } else {
+                if (c == '\\') text += '\\';
+                text += char(c);
+            }
+        }
+        return text;
+    }
+
+public:
+    ExportPreview(LauncherWindow &owner, std::shared_ptr<Job> job)
+        : Window({1, 1}, shell_text("Export document list", "Eksport listy dokumentów")), job_(job) {
+        set_visible(false);
+        add_child(rows_);
+        for (auto &button : {absolute_, base_, cancel_, save_}) add_child(button);
+        absolute_->set_text(shell_text("Absolute paths", "Ścieżki absolutne"));
+        base_->set_text(shell_text("Relative to folder…", "Względem katalogu…"));
+        cancel_->set_text(shell_text("Cancel", "Anuluj"));
+        cancel_->on_click.connect([this] { hide(); });
+        absolute_->on_click.connect([this] { inspect({}, {}); });
+        base_->on_click.connect([this, &owner] {
+            auto picker = std::make_shared<FilePicker>(shell_text("Choose base folder", "Wybierz katalog bazowy"),
+                                                       false, job_->base);
+            picker->choose_directory().connect([this](const std::string &path, file_version_t version) {
+                if (!path.empty()) inspect(path, version);
+            });
+            owner.export_picker_ = picker;
+            hide();
+            owner.show_export_dialog(*picker);
+        });
+        save_->on_click.connect([this, &owner, job] {
+            if (checking_ || job->result != Job::Result::Ready) return;
+            job->omit_outside = job->outside != 0;
+            auto picker = std::make_shared<FilePicker>(title(), true, "documents.files0");
+            picker->set_save_extension(".files0");
+            picker->on_save().connect([&owner, job](const FilePicker::SaveTarget &target) {
+                if (job->generation != owner.search_generation_ || owner.export_job_) return;
+                job->target = target;
+                job->done = false;
+                if (pthread_create(&job->thread, nullptr, Job::run, job.get()))
+                    owner.export_status_ = shell_text("Cannot start export", "Nie można rozpocząć eksportu");
+                else owner.export_job_ = job;
+            });
+            owner.export_picker_ = picker;
+            hide();
+            owner.show_export_dialog(*picker);
+        });
+        inspect({}, {});
+    }
+
+    ~ExportPreview() override {
+        if (checking_) pthread_join(job_->thread, nullptr);
+    }
+
+    void inspect(const std::string &path, file_version_t version) {
+        if (checking_) return;
+        job_->base = path;
+        job_->base_version = version;
+        job_->done = false;
+        rows_->set_entries({});
+        for (auto &button : {absolute_, base_, save_}) button->set_enabled(false);
+        save_->set_text(shell_text("Save…", "Zapisz…"));
+        checking_ = !pthread_create(&job_->thread, nullptr, Job::run, job_.get());
+        status_ = checking_ ? shell_text("Checking documents…", "Sprawdzanie dokumentów…") :
+                              shell_text("Cannot check documents", "Nie można sprawdzić dokumentów");
+        update();
+    }
+
+    void poll() {
+        if (!checking_ || !job_->done) return;
+        pthread_join(job_->thread, nullptr);
+        checking_ = false;
+        absolute_->set_enabled(!job_->base.empty());
+        base_->set_enabled(true);
+        std::vector<ListEntry> rows;
+        for (size_t i = 0; i < job_->entries.size(); ++i) {
+            const auto &entry = job_->entries[i];
+            std::string label;
+            switch (entry.state) {
+            case Job::State::Included: label = display(entry.record); break;
+            case Job::State::Outside: label = shell_text("Outside base folder", "Poza katalogiem bazowym"); break;
+            case Job::State::Changed: label = shell_text("Changed or unavailable", "Zmieniony lub niedostępny"); break;
+            case Job::State::Alias: label = shell_text("Duplicate file identity", "Ten sam plik pod kilkoma nazwami"); break;
+            }
+            rows.push_back({label, display(job_->files[i].path), ":file"});
+        }
+        rows_->set_entries(std::move(rows));
+        switch (job_->result) {
+        case Job::Result::Ready: {
+            auto inside = job_->files.size() - job_->outside;
+            status_ = shell_text("To save: ", "Do zapisu: ") + std::to_string(inside);
+            if (job_->outside) {
+                status_ += shell_text(" · outside: ", " · poza bazą: ") + std::to_string(job_->outside);
+                save_->set_text(shell_text("Skip outside and save…", "Pomiń spoza bazy i zapisz…"));
+            }
+            save_->set_enabled(inside != 0);
+            break;
+        }
+        case Job::Result::BaseChanged: status_ = shell_text("Choose the base folder again", "Wybierz bazę ponownie"); break;
+        case Job::Result::Stale: status_ = shell_text("Files changed; search again", "Pliki zmienione, wyszukaj ponownie"); break;
+        case Job::Result::Alias: status_ = shell_text("Select one name per file", "Wybierz jedną nazwę dla każdego pliku"); break;
+        case Job::Result::TooLarge: status_ = shell_text("List exceeds 512 KiB", "Lista przekracza 512 KiB"); break;
+        default: status_ = shell_text("Cannot check documents", "Nie można sprawdzić dokumentów"); break;
+        }
+        update();
+    }
+
+protected:
+    void on_resize(ResizeEvent &event) override {
+        Window::on_resize(event);
+        int pad = ui_px(12), row = ThemeManager::instance().control_height();
+        int half = (width() - 3 * pad) / 2, bottom = height() - pad - row;
+        absolute_->set_bounds({pad, pad, half, row});
+        base_->set_bounds({half + 2 * pad, pad, half, row});
+        int top = row + 2 * pad + ui_px(48);
+        rows_->set_bounds({pad, top, width() - 2 * pad, std::max(0, bottom - pad - top)});
+        cancel_->set_bounds({pad, bottom, half, row});
+        save_->set_bounds({half + 2 * pad, bottom, half, row});
+    }
+    void on_paint(Painter &painter) override {
+        auto &theme = current_theme();
+        painter.fill_rect({0, 0, width(), height()}, theme.surface());
+        Rect line{ui_px(12), absolute_->bounds().bottom(), width() - ui_px(24), ui_px(24)};
+        painter.push_clip(line);
+        painter.draw_text(line, job_->base.empty() ? shell_text("Absolute paths", "Ścieżki absolutne") :
+            shell_text("Base: ", "Baza: ") + display(job_->base), theme.default_font(), theme.text_primary());
+        painter.pop_clip();
+        line.y += line.height;
+        painter.draw_text(line, status_, theme.caption_font(), theme.text_secondary());
+    }
+    void on_key_down(KeyEvent &event) override {
+        if (event.keysym() == XK_Escape) hide();
+        else Window::on_key_down(event);
+    }
+};
+
 bool LauncherWindow::can_export() const {
     if (!files_ || choosing_location_ || browsing_saved_ || debounce_ || pending_search_ ||
-        export_job_ || export_picker_ || !documents_ || !documents_->done || documents_->cancelled) return false;
+        export_job_ || export_preview_ || !documents_ || !documents_->done || documents_->cancelled) return false;
     if (!marked_.empty()) return true;
     return !search_failed_ && !documents_->failed && !documents_->partial && !documents_->has_previous &&
            !documents_->has_next && std::any_of(documents_->results.begin(), documents_->results.end(),
@@ -1630,22 +1781,10 @@ void LauncherWindow::export_collection() {
     job->generation = search_generation_;
     job->files = marked_; // Includes off-page approvals in marking order.
     if (job->files.empty()) {
+        // Keep distinct names until we know which ones are inside the base.
         for (const auto &match : documents_->results)
-            if (match.kind != DocumentKind::Directory && marked_file(job->files, match) == job->files.end())
-                job->files.push_back(match.file());
+            if (match.kind != DocumentKind::Directory) job->files.push_back(match.file());
     }
-    auto title = marked_.empty() ? shell_text("Export all matching files", "Eksportuj wszystkie pasujące pliki") :
-                                  shell_text("Export selected files", "Eksportuj zaznaczone pliki");
-    export_picker_ = std::make_shared<FilePicker>(title, true, "documents.files0");
-    export_picker_->set_save_extension(".files0");
-    export_picker_->set_override_redirect(true);
-    export_picker_->on_save().connect([this, job](const FilePicker::SaveTarget &target) {
-        if (job->generation != search_generation_ || export_job_) return;
-        job->target = target;
-        if (pthread_create(&job->thread, nullptr, SearchCollectionExport::run, job.get()))
-            export_status_ = shell_text("Cannot start export", "Nie można rozpocząć eksportu");
-        else export_job_ = job;
-    });
     export_status_ = nullptr;
     // The shell normally dismisses this popup on FocusOut. Suspend just that
     // notification for our own unmap so the picker can take focus without
@@ -1654,20 +1793,25 @@ void LauncherWindow::export_collection() {
     auto *handle = static_cast<X11WindowData *>(backend_handle());
     XWindowAttributes attrs{};
     if (!handle || !XGetWindowAttributes(backend.display(), handle->x_win, &attrs)) {
-        export_picker_.reset();
         export_status_ = shell_text("Cannot show save dialog", "Nie można otworzyć okna zapisu");
         return update();
     }
     XSelectInput(backend.display(), handle->x_win, attrs.your_event_mask & ~FocusChangeMask);
     hide();
     XSelectInput(backend.display(), handle->x_win, attrs.your_event_mask);
-    auto screen = backend.screen_size();
-    Size size{std::min(screen.width, ui_px(720)), std::min(screen.height, ui_px(552))};
-    export_picker_->resize(size);
-    export_picker_->set_position({(screen.width - size.width) / 2, (screen.height - size.height) / 2});
-    export_picker_->show();
-    focus_popup(*export_picker_);
+    export_preview_ = std::make_shared<ExportPreview>(*this, job);
+    show_export_dialog(*export_preview_);
     export_timer_ = Application::instance()->set_interval(30, [this] { poll_export(); });
+}
+
+void LauncherWindow::show_export_dialog(SzpontUI::Window &dialog) {
+    auto screen = X11Backend::instance().screen_size();
+    Size size{std::min(screen.width, ui_px(720)), std::min(screen.height, ui_px(552))};
+    dialog.set_override_redirect(true);
+    dialog.resize(size);
+    dialog.set_position({(screen.width - size.width) / 2, (screen.height - size.height) / 2});
+    dialog.show();
+    focus_popup(dialog);
 }
 
 void LauncherWindow::poll_export() {
@@ -1675,6 +1819,11 @@ void LauncherWindow::poll_export() {
     if (export_picker_) {
         if (export_picker_->is_visible()) return;
         export_picker_.reset();
+        if (!export_job_ && !export_status_) show_export_dialog(*export_preview_);
+    }
+    if (export_preview_) {
+        if (export_preview_->is_visible()) return export_preview_->poll();
+        export_preview_.reset();
         update_button();
         show();
         list_->set_focus();
@@ -1693,7 +1842,11 @@ void LauncherWindow::poll_export() {
         case Result::Saved: export_status_ = shell_text("List saved", "Zapisano listę"); break;
         case Result::Unsynced: export_status_ = shell_text("Published; sync unconfirmed", "Zapisano bez potwierdzenia synchronizacji"); break;
         case Result::Conflict: export_status_ = shell_text("Check destination and retry", "Sprawdź cel i ponów"); break;
+        case Result::BaseChanged: export_status_ = shell_text("Base folder changed", "Zmieniono katalog bazowy"); break;
         case Result::Stale: export_status_ = shell_text("File changed; search again", "Plik zmieniony, wyszukaj ponownie"); break;
+        case Result::Ready:
+        case Result::Alias:
+        case Result::TooLarge:
         case Result::Failed: export_status_ = shell_text("Save failed; retry", "Błąd zapisu, ponów"); break;
         }
     }
@@ -2190,6 +2343,10 @@ void LauncherWindow::open(Rect area, int anchor_center_x) {
         if (export_picker_->is_visible()) focus_popup(*export_picker_);
         return;
     }
+    if (export_preview_) {
+        if (export_preview_->is_visible()) focus_popup(*export_preview_);
+        return;
+    }
     if (index_collation_ != shell_collation) set_apps(apps_);
     const char *placeholder = shell_text("Search applications", "Szukaj aplikacji");
     set_title(recent_ ? shell_text("Recent applications", "Ostatnie aplikacje") :
@@ -2220,8 +2377,9 @@ void LauncherWindow::open(Rect area, int anchor_center_x) {
 
 void LauncherWindow::dismiss() {
     reviewing_ = false;
-    if (export_picker_) {
+    if (export_preview_) {
         export_picker_.reset();
+        export_preview_.reset();
         if (!export_job_) {
             Application::instance()->cancel_timer(export_timer_);
             export_timer_ = 0;

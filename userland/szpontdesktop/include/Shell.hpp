@@ -259,8 +259,11 @@ private:
     std::vector<DocumentLaunch::File> marked_;
     bool can_export() const;
     void export_collection();
+    class ExportPreview;
+    void show_export_dialog(SzpontUI::Window &dialog);
     void poll_export();
     std::shared_ptr<SzpontUI::Button> export_button_;
+    std::shared_ptr<ExportPreview> export_preview_;
     std::shared_ptr<SzpontUI::FilePicker> export_picker_;
     std::shared_ptr<SearchCollectionExport> export_job_;
     SzpontUI::TimerId export_timer_{};

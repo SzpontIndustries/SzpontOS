@@ -16,9 +16,16 @@ namespace SzpontDesktop {
 struct SearchCollectionExport {
     // SzpontEdit's tab limit and the Szponter/xdg-open stream limit.
     static constexpr size_t max_files = 512, max_bytes = 512 * 1024;
-    enum class Result { Saved, Unsynced, Stale, Conflict, Failed };
+    enum class Result { Ready, Saved, Unsynced, Stale, BaseChanged, Alias, TooLarge, Conflict, Failed };
+    enum class State { Included, Outside, Changed, Alias };
+    struct Entry { State state; std::string record; };
     uint64_t generation{};
     std::vector<DocumentLaunch::File> files;
+    std::string base;
+    file_version_t base_version{};
+    std::vector<Entry> entries;
+    size_t outside{};
+    bool omit_outside{};
     SzpontUI::FilePicker::SaveTarget target;
     pthread_t thread{};
     std::atomic<bool> done{};
@@ -26,13 +33,64 @@ struct SearchCollectionExport {
 
     static void *run(void *arg) {
         auto &job = *static_cast<SearchCollectionExport *>(arg);
-        try { job.result = job.save(); }
+        try { job.result = job.target.path.empty() ? job.inspect() : job.save(); }
         catch (const std::bad_alloc &) { job.result = Result::Failed; }
         job.done = true;
         return nullptr;
     }
 
 private:
+    static bool absolute(const std::string &path) {
+        return !path.empty() && path.front() == '/' && path.size() < PATH_MAX &&
+               path.find('\0') == std::string::npos;
+    }
+
+    bool attached() const {
+        if (base.empty()) return !base_version.filesystem;
+        char resolved[PATH_MAX];
+        struct stat st{};
+        file_version_t now{};
+        // The temporary sibling may itself change the base's entry count.
+        return absolute(base) && realpath(base.c_str(), resolved) && base == resolved &&
+               !lstat(resolved, &st) && S_ISDIR(st.st_mode) && !szpont_lversion(resolved, &now) &&
+               DocumentLaunch::same_object(now, base_version);
+    }
+
+    Result inspect() {
+        entries.clear();
+        outside = 0;
+        omit_outside = false;
+        if (!attached()) return Result::BaseChanged;
+        if (files.empty() || files.size() > max_files) return Result::Failed;
+        auto prefix = base.empty() || base == "/" ? base : base + '/';
+        Result status = Result::Ready;
+        size_t bytes = 0;
+        for (const auto &file : files) {
+            if (!absolute(file.path) || !current(file)) {
+                entries.push_back({State::Changed, {}});
+                status = Result::Stale;
+                continue;
+            }
+            // realpath equality rejects dot components and symlink spellings.
+            if (file.path.compare(0, prefix.size(), prefix)) {
+                entries.push_back({State::Outside, {}});
+                ++outside;
+                continue;
+            }
+            Entry entry{State::Included, file.path.substr(prefix.size())};
+            bytes += entry.record.size() + 1;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                if (entries[i].state == State::Outside || entries[i].state == State::Changed) continue;
+                if (file.path == files[i].path || DocumentLaunch::same_object(file.version, files[i].version)) {
+                    entry.state = entries[i].state = State::Alias;
+                    if (status == Result::Ready) status = Result::Alias;
+                }
+            }
+            entries.push_back(std::move(entry));
+        }
+        return status == Result::Ready && bytes > max_bytes ? Result::TooLarge : status;
+    }
+
     static bool current(const DocumentLaunch::File &file) {
         char resolved[PATH_MAX];
         struct stat st{};
@@ -69,7 +127,9 @@ private:
             if (!epoch || fversion(dir, &held) || !DocumentLaunch::same_object(held, target.parent))
                 return Result::Conflict;
             // Repeat the entire check on a namespace race, never just the rename.
-            for (const auto &file : files) if (!current(file)) return Result::Stale;
+            if (!attached()) return Result::BaseChanged;
+            for (size_t i = 0; i < files.size(); ++i)
+                if (entries[i].state == State::Included && !current(files[i])) return Result::Stale;
             if (!szpont_publish_sibling(temp, target.path.c_str(), &staged,
                     target.version ? &*target.version : nullptr, &held, epoch))
                 return sync(dir) ? Result::Saved : Result::Unsynced;
@@ -80,22 +140,28 @@ private:
     }
 
     Result save() const {
-        if (files.empty() || files.size() > max_files || target.path.empty() || target.path.front() != '/' ||
-            target.path.find('\0') != std::string::npos) return Result::Failed;
+        if (result != Result::Ready || entries.size() != files.size() || !absolute(target.path)) return Result::Failed;
+        if (!attached()) return Result::BaseChanged;
+        auto slash = target.path.rfind('/');
+        auto leaf = std::string_view(target.path).substr(slash + 1);
         std::string bytes;
-        for (const auto &file : files) {
-            if (file.path.empty() || file.path.front() != '/' || file.path.size() >= PATH_MAX ||
-                file.path.find('\0') != std::string::npos || file.path.size() >= max_bytes - bytes.size())
-                return Result::Failed;
-            if (file.path == target.path || (target.version && DocumentLaunch::same_object(file.version, *target.version)))
+        for (size_t i = 0; i < files.size(); ++i) {
+            const auto &file = files[i];
+            const auto &entry = entries[i];
+            if (file.path == target.path || (target.version && DocumentLaunch::same_object(file.version, *target.version)) ||
+                (DocumentLaunch::same_object(file.parent, target.parent) &&
+                 std::string_view(file.path).substr(file.path.rfind('/') + 1) == leaf))
                 return Result::Conflict;
-            bytes.append(file.path).push_back('\0');
+            if (entry.state == State::Outside && omit_outside) continue;
+            if (entry.state != State::Included || entry.record.empty() || entry.record.size() >= max_bytes - bytes.size())
+                return Result::Failed;
+            bytes.append(entry.record).push_back('\0');
         }
+        if (bytes.empty()) return Result::Failed;
         if (target.conflict()) return Result::Conflict;
         struct stat st{};
         if (target.version && (lstat(target.path.c_str(), &st) || !S_ISREG(st.st_mode) || access(target.path.c_str(), W_OK)))
             return Result::Failed;
-        auto slash = target.path.rfind('/');
         auto folder = target.path.substr(0, slash ? slash : 1);
         auto temp = target.path.substr(0, slash + 1) + ".sz-search-XXXXXX";
         int dir = open(folder.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
