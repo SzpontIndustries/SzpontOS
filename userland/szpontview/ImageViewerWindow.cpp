@@ -329,11 +329,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         }
         if (!unsaved_) return true;
         cancel_paste();
-        if (loading_) {
-            ++worker_->generation;
-            loading_.reset();
-            view_ = painted_;
-        }
+        cancel_open();
         confirm_discard([this] { unsaved_ = false; close(); });
         return false;
     });
@@ -376,16 +372,18 @@ void ImageViewerWindow::stop_worker() {
 }
 
 void ImageViewerWindow::choose_file() {
-    if (confirm_->is_visible() || exporting_) return;
+    if (confirm_->is_visible() || exporting_ || worker_->stopping) return;
     cancel_paste();
+    cancel_open();
     if (picker_ && picker_->is_visible()) picker_->close();
     std::vector<FilePicker::Filter> filters{
         {"Images", {std::begin(image_extensions), std::end(image_extensions)}}
     };
     picker_ = std::make_shared<FilePicker>("Open Images", false, current_file_, this, std::move(filters));
     picker_->set_multiple(true);
-    picker_->on_paths.connect([this](const Collection &files) {
-        try { open_selection(std::make_shared<Collection>(files)); }
+    picker_->on_paths.connect([this, ticket = worker_->generation.load()](const Collection &files) {
+        if (worker_->stopping || ticket != worker_->generation || files.empty()) return;
+        try { open_selection(std::make_shared<const Collection>(files), OpenMode::Selection); }
         catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory for image collection"); }
     });
     picker_->show();
@@ -873,21 +871,12 @@ std::shared_ptr<const ImageViewerWindow::Collection> ImageViewerWindow::Worker::
         File file(path);
         Snapshot snap;
         if (!snap.capture(file.fd) || !S_ISREG(snap.info.st_mode)) continue;
-        // Preserve the original approval even if the new bytes are not an image.
-        // Never probe a changed revision to decide whether to keep its slot.
-        if (!snap.matches_choice(entry)) {
-            if (snap.matches_identity(entry)) images->push_back({std::move(path), entry.version, entry.parent});
-            continue;
-        }
         if (snap.info.st_size < 8 || snap.info.st_size > (32 << 20)) continue;
         unsigned char header[8];
         ssize_t n;
         do { n = read(file.fd, header, sizeof(header)); } while (n < 0 && errno == EINTR);
         Snapshot after;
-        if (!after.capture(file.fd) || !snap.matches(after)) {
-            if (has_choice(entry)) images->push_back({std::move(path), entry.version, entry.parent});
-            continue;
-        }
+        if (!after.capture(file.fd) || !snap.matches(after)) continue;
         if (n != sizeof(header) || (memcmp(header, "\x89PNG\r\n\x1a\n", 8) &&
             memcmp(header, "\xff\xd8\xff", 3) && memcmp(header, "BM", 2))) continue;
         const auto &v = snap.version;
@@ -901,7 +890,9 @@ std::shared_ptr<const ImageViewerWindow::Collection> ImageViewerWindow::Worker::
 
 bool ImageViewerWindow::Worker::decode_collection(Job &job) {
     auto &doc = *job.document;
-    if (doc.mode == OpenMode::Selection) {
+    // Only CLI/drop paths need discovery. Picker records are already ordered
+    // and approved; even distinct names for one inode have separate slots.
+    if (doc.mode == OpenMode::Paths) {
         auto images = Index::selection(*doc.collection, generation, job.generation);
         if (!images) return false;
         doc.collection = std::move(images);
@@ -918,6 +909,7 @@ bool ImageViewerWindow::Worker::decode_collection(Job &job) {
         bool decoded = decode(job);
         if (job.conflict) return false;
         if (decoded) return true;
+        ++doc.skipped;
         --doc.remaining;
         doc.position = (doc.position + (doc.mode == OpenMode::Previous ? images.size() - 1 : 1)) % images.size();
     }
@@ -1125,21 +1117,37 @@ bool ImageViewerWindow::open_files(const std::vector<std::string> &paths) try {
     auto files = std::make_shared<Collection>();
     files->reserve(paths.size());
     for (const auto &path : paths) files->push_back({path, {}, {}});
-    return open_selection(std::move(files));
+    return open_selection(std::move(files), OpenMode::Paths);
 } catch (const std::bad_alloc &) {
     return fail(paths.front(), "Not enough memory to confirm opening images");
 }
 
-bool ImageViewerWindow::open_selection(std::shared_ptr<const Collection> files) {
+bool ImageViewerWindow::open_selection(std::shared_ptr<const Collection> files, OpenMode mode) {
     if (files->empty() || exporting_ || confirm_->is_visible()) return false;
-    auto open = [this, files] {
-        return start_open(files->front().path, files, 0,
-                          files->size() == 1 ? OpenMode::Exact : OpenMode::Selection);
+    auto open = [this, files, mode, ticket = worker_->generation.load()] {
+        if (worker_->stopping || ticket != worker_->generation) return false;
+        if (files->size() == 1) return start_open(files->front().path, files, 0);
+        return start_open(files->front().path, files, 0, mode, files->size());
     };
     if (!unsaved_) return open();
     if (loading_ || pasting_) return false;
     confirm_discard(open);
     return true;
+}
+
+void ImageViewerWindow::cancel_open() {
+    if (!loading_) return;
+    ++worker_->generation;
+    notice_ = loading_->clipboard_owner ? "Paste cancelled" : "Open cancelled";
+    loading_.reset();
+    navigation_pending_ = false;
+    navigation_cursor_.clear();
+    view_ = painted_;
+    if (current_) {
+        collection_cursor_ = current_->position;
+        request_render();
+    }
+    update();
 }
 
 bool ImageViewerWindow::open_image(const std::string &input) {
@@ -1152,7 +1160,7 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
                                    size_t position, OpenMode mode, size_t remaining,
                                    unsigned long owner, std::string png, const Snapshot *required) try {
     if (!worker_ || !worker_->started || worker_->stopping) return fail(input, "Image worker unavailable");
-    if (!owner && mode != OpenMode::Selection && (input.empty() || input.find('\0') != std::string::npos))
+    if (!owner && mode != OpenMode::Paths && (input.empty() || input.find('\0') != std::string::npos))
         return fail(input, "Invalid path");
     if (exporting_ || confirm_->is_visible()) return false;
     cancel_paste();
@@ -1177,7 +1185,7 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
     doc->position = position;
     doc->mode = mode;
     doc->remaining = remaining;
-    if (owner || mode == OpenMode::Selection || doc->path != current_file_) view_ = {};
+    if (owner || mode == OpenMode::Paths || mode == OpenMode::Selection || doc->path != current_file_) view_ = {};
     loading_ = std::move(doc);
     status_.clear();
     update();
@@ -1349,6 +1357,7 @@ void ImageViewerWindow::receive_render() try {
             std::string directory = slash ? doc.path.substr(0, slash) : "/";
             auto title = doc.clipboard_owner ? "SzpontView - Clipboard (unsaved)" : "SzpontView - " + filename_only(doc.path);
             changed_dir = directory != directory_ || !current_ || doc.collection != current_->collection;
+            if (doc.skipped) notice_ = "Skipped unavailable images: " + std::to_string(doc.skipped);
             current_file_ = doc.path;
             if (changed_dir) {
                 stop_monitor();
@@ -1432,7 +1441,7 @@ void ImageViewerWindow::resolve_conflict(const Document &doc) {
         if (files && current_ && files == current_->collection) {
             // The next arrow starts beyond this slot; leave the canvas intact.
             collection_cursor_ = position;
-        } else if (!current_ && files && remaining > 1) {
+        } else if (files && remaining > 1) {
             // No frame from this selection has been committed yet.
             size_t next = (position + 1) % files->size();
             start_open((*files)[next].path, files, next, OpenMode::Next, remaining - 1);
@@ -1449,7 +1458,8 @@ void ImageViewerWindow::navigate(bool forward) try {
     if ((loading_ && loading_->clipboard_owner) || (!loading_ && current_ && current_->clipboard_owner)) return;
     // During selection the worker owns the provisional path and collection.
     // Queue input until both can be committed with the first good frame.
-    if (loading_ && (loading_->mode == OpenMode::Selection || !current_ || loading_->collection != current_->collection)) {
+    if (loading_ && (loading_->mode == OpenMode::Paths || loading_->mode == OpenMode::Selection ||
+                     !current_ || loading_->collection != current_->collection)) {
         navigation_pending_ = true;
         navigation_forward_ = forward;
         return;
@@ -1899,15 +1909,7 @@ void ImageViewerWindow::on_key_down(KeyEvent &event) {
     uint32_t sym = event.keysym();
     if (confirm_->is_visible()) return;
     if (sym == XK_Escape && pasting_) { cancel_paste(); return; }
-    if (sym == XK_Escape && loading_ && loading_->clipboard_owner) {
-        ++worker_->generation;
-        loading_.reset();
-        view_ = painted_;
-        notice_ = "Paste cancelled";
-        update();
-        if (current_) request_render();
-        return;
-    }
+    if (sym == XK_Escape && loading_) { cancel_open(); return; }
     if (sym == XK_Escape && exporting_) { cancel_export(); return; }
     if (event.modifiers().ctrl && (sym == XK_c || sym == XK_C)) { copy_image(); return; }
     if (event.modifiers().ctrl && (sym == XK_v || sym == XK_V)) {

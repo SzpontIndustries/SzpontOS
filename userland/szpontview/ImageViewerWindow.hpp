@@ -55,7 +55,7 @@ private:
     bool missing_{false};
 
     using Collection = std::vector<SzpontUI::FilePicker::OpenFile>;
-    enum class OpenMode { Exact, Selection, Next, Previous };
+    enum class OpenMode { Exact, Paths, Selection, Next, Previous };
     struct Document {
         std::string path;
         unsigned long clipboard_owner{};
@@ -66,6 +66,7 @@ private:
         size_t position{};
         OpenMode mode{OpenMode::Exact};
         size_t remaining{};
+        size_t skipped{};
         Snapshot expected;
         bool require_version{};
         bool matches_path() const;
@@ -140,7 +141,8 @@ private:
     void paste_image();
     void cancel_paste();
     void confirm_discard(std::function<void()> proceed);
-    bool open_selection(std::shared_ptr<const Collection> files);
+    bool open_selection(std::shared_ptr<const Collection> files, OpenMode mode);
+    void cancel_open();
     void choose_file();
     bool open_image(const std::string &path);
     bool start_open(const std::string &path, std::shared_ptr<const Collection> collection,
