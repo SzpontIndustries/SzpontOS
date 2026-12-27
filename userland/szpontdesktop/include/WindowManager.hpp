@@ -18,6 +18,7 @@
 namespace SzpontDesktop {
 
 class WindowPlacementStore;
+enum class PlacementSave { Confirmed, Publishing, Recovering, AwaitingSync, Busy, Failed };
 
 enum class Placement { Floating, Left, Right, TopLeft, TopRight, BottomLeft, BottomRight,
                        Horizontal, Vertical, Maximized };
@@ -133,6 +134,10 @@ public:
     SzpontUI::Rect workarea() const { return workarea_; }
     void request_logout();
     bool flush_placements();
+    PlacementSave placement_status() const;
+    bool pause_placements();
+    void resume_placements();
+    void abandon_placements();
     bool client_changes_pending() const;
     void cancel_logout();
     uint64_t client_revision() const { return client_revision_; }
@@ -264,6 +269,7 @@ private:
     std::unordered_map<Window, Panel> panels_;
     DesktopConfig config_;
     std::unique_ptr<WindowPlacementStore> placements_;
+    bool placement_review_{};
     uint64_t placement_timer_{};
     std::vector<std::unique_ptr<ClientWindow>> clients_;
     std::vector<ClientWindow *> stacking_; // Root children, bottom to top, including iconic frames.

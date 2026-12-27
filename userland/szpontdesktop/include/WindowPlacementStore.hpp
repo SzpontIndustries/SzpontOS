@@ -39,6 +39,7 @@ public:
         auto journal = ProfileIO::read_profile<Journal>(pending_name, {}, load_journal, &state);
         if (!readable(state)) return;
         job_.recover = !journal.edits.empty();
+        if (!job_.recover) job_.state = PlacementSave::Confirmed;
         for (const auto &row : journal.edits)
             if (applicable(journal, job_.base, row)) put(records_, row);
     }
@@ -59,7 +60,8 @@ public:
 
     // Called by the desktop timer. The worker owns only its frozen batch;
     // it never follows ClientWindow pointers or uses the display connection.
-    bool flush(bool final = false) {
+    bool flush(bool final = false, bool collect_only = false) {
+        if (job_.abandoned) return false;
         const auto now = Clock::now();
         if (running_) {
             if (!job_.done || !collect()) return false;
@@ -67,21 +69,41 @@ public:
             else backoff(now, final);
         }
         if (pending_.empty() && !job_.recover) return true;
+        if (collect_only) return false;
         if (failures_ && now < retry_ && (!final || now < final_retry_) && pending_.empty()) return false;
         freeze();
         job_.done = false;
-        if (pthread_create(&thread_, nullptr, [](void *arg) -> void * {
-            auto &job = *static_cast<Job *>(arg);
+        auto owner = new (std::nothrow) std::shared_ptr<Job>(storage_);
+        if (!owner || pthread_create(&thread_, nullptr, [](void *arg) -> void * {
+            std::unique_ptr<std::shared_ptr<Job>> owner(static_cast<std::shared_ptr<Job> *>(arg));
+            auto &job = **owner;
             attempt(job);
             job.done = true;
             return nullptr;
-        }, &job_)) {
+        }, owner)) {
+            delete owner;
+            job_.state = PlacementSave::Failed;
             backoff(now, final);
         } else running_ = true;
         return false;
     }
 
+    PlacementSave status() const {
+        auto state = job_.state.load();
+        return state == PlacementSave::Confirmed && !pending_.empty() ? PlacementSave::Publishing : state;
+    }
+
+    void retry_now() { failures_ = 0; }
+
+    // Never join a stalled profile writer or start another publication after
+    // explicit consent to leave. The worker owns its frozen data until return.
+    void abandon() {
+        job_.abandoned = true;
+        if (running_) pthread_detach(thread_);
+    }
+
     bool finish() {
+        if (job_.abandoned) return false;
         if (running_ && !collect()) return false;
         if (pending_.empty() && !job_.recover) return true;
         freeze();
@@ -100,11 +122,13 @@ private:
     struct Job {
         const std::string home = getenv("HOME") ? getenv("HOME") : "";
         const std::string directory = SzpontUI::ProfileIO::profile_directory();
-        List base, edit_base, edits;
+        List base, edit_base, edits, unconfirmed;
         bool recover{true};
-        std::atomic<bool> done{};
+        std::atomic<bool> done{}, abandoned{};
+        std::atomic<PlacementSave> state{PlacementSave::Recovering};
     };
-    Job job_;
+    std::shared_ptr<Job> storage_ = std::make_shared<Job>();
+    Job &job_ = *storage_;
     pthread_t thread_{};
     List records_, pending_, pending_base_;
     using Clock = std::chrono::steady_clock;
@@ -134,7 +158,11 @@ private:
     }
 
     static void attempt(Job &job) {
+        job.state = job.edits.empty() ? PlacementSave::Recovering : PlacementSave::Publishing;
         try { publish(job); } catch (const std::bad_alloc &) { /* retain the batch for retry */ }
+        if (!job.recover) job.state = PlacementSave::Confirmed;
+        else if (job.state != PlacementSave::Busy && job.state != PlacementSave::AwaitingSync)
+            job.state = PlacementSave::Failed;
     }
 
     void backoff(Clock::time_point now, bool final) {
@@ -173,12 +201,16 @@ private:
 
     // ProfileFile acquires a blocking flock. Defer busy profiles to the next
     // timer tick rather than queuing a joinable worker behind a stalled writer.
-    static bool lock_available(const Job &job, const char *profile) {
+    static bool lock_available(Job &job, const char *profile) {
         const auto path = job.directory + "/." + profile + ".lock";
         int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (fd < 0) return errno == ENOENT;
         struct stat st{};
-        bool available = !fstat(fd, &st) && S_ISREG(st.st_mode) && !flock(fd, LOCK_EX | LOCK_NB);
+        bool available = !fstat(fd, &st) && S_ISREG(st.st_mode);
+        if (available && flock(fd, LOCK_EX | LOCK_NB)) {
+            available = false;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) job.state = PlacementSave::Busy;
+        }
         close(fd);
         return available;
     }
@@ -303,26 +335,28 @@ private:
                same_object(parent, named) && !szpont_lversion(path.c_str(), &named) && same_version(named, version);
     }
 
-    static bool install(const Job &job, SzpontUI::ProfileIO::ProfileFile &file,
+    static bool install(Job &job, SzpontUI::ProfileIO::ProfileFile &file,
                         const std::string &path, const std::string &data) {
         using namespace SzpontUI;
+        if (job.abandoned) return false;
         std::string error;
         file_version_t staged{}, named{};
         auto result = file.publish([&](FILE *out) {
             return fwrite(data.data(), 1, data.size(), out) == data.size();
         }, [&](const std::string &target, int fd) {
-            return target == path && attached(job) && !fversion(fd, &staged);
+            return !job.abandoned && target == path && attached(job) && !fversion(fd, &staged);
         }, error, [&](int fd, const std::string &) {
             std::string actual;
             return read_data(fd, actual, data.size()) && actual == data;
         });
+        if (result == ProfileSave::PublishedUnsynced) job.state = PlacementSave::AwaitingSync;
         if (result != ProfileSave::Saved) return false;
         return attached(job) && !szpont_lversion(path.c_str(), &named) && same_version(staged, named);
     }
 
     static void publish(Job &job) {
         using namespace SzpontUI;
-        if (!attached(job) || !lock_available(job, pending_name)) return;
+        if (job.abandoned || !attached(job) || !lock_available(job, pending_name)) return;
         // Always lock the log first. Checkpoint new edits even when the main
         // profile is unreadable, then hold this lock through acknowledgement.
         ProfileIO::ProfileFile log(pending_name);
@@ -335,24 +369,41 @@ private:
         });
         if (!readable(state)) return;
         auto snapshot = encode(journal);
+        List submitted;
         for (const auto &edit : job.edits) {
-            if (!lookup(journal.edits, edit.app, edit.slot)) {
-                set_base(journal.base, edit, lookup(job.edit_base, edit.app, edit.slot));
+            const auto *base = lookup(job.edit_base, edit.app, edit.slot);
+            if (const auto *logged_edit = lookup(journal.edits, edit.app, edit.slot)) {
+                // Another session may have checkpointed this slot while we
+                // waited for the lock. Only supersede a value we actually saw.
+                auto *previous = lookup(job.unconfirmed, edit.app, edit.slot);
+                if (!(base && *logged_edit == *base) && !(previous && *logged_edit == *previous)) continue;
+            } else {
+                set_base(journal.base, edit, base);
                 put(journal.attempted, edit);
             }
             put(journal.edits, edit);
+            put(submitted, edit);
         }
         const auto checkpoint = encode(journal);
         if (checkpoint != snapshot) {
             List decoded;
             decode(encode(journal.edits), decoded);
             if (decoded != journal.edits) return;
-            if (!install(job, log, log_path, checkpoint)) return;
-        } else if (state == ProfileRead::Loaded && !confirm(job, log_path, logged)) return;
+            if (!install(job, log, log_path, checkpoint)) {
+                // The rename may already be visible. A later local edit can
+                // build on this checkpoint even before its fsync succeeds.
+                if (job.state == PlacementSave::AwaitingSync) job.unconfirmed = std::move(submitted);
+                return;
+            }
+        } else if (state == ProfileRead::Loaded && !confirm(job, log_path, logged)) {
+            job.state = PlacementSave::AwaitingSync;
+            return;
+        }
         job.edits.clear();
         job.edit_base.clear();
+        job.unconfirmed.clear();
 
-        if (!lock_available(job, name)) return;
+        if (job.abandoned || !lock_available(job, name)) return;
         ProfileIO::ProfileFile file(name);
         if (file.open_locked(true) != ProfileRead::Loaded || !attached(job)) return;
         const auto path = job.directory + "/window-placement.conf";
@@ -381,15 +432,20 @@ private:
             // ProfileFile's compare-and-swap uses the last snapshot as its
             // expected version. Re-open after each journal replacement.
             if (intent != checkpoint && !replace_log(job, log, log_path, checkpoint, intent)) return;
+            job.state = PlacementSave::Publishing;
             if (!install(job, file, path, encode(merged))) return;
-        } else if (state == ProfileRead::Loaded && !confirm(job, path, version)) return;
+        } else if (state == ProfileRead::Loaded && !confirm(job, path, version)) {
+            job.state = PlacementSave::AwaitingSync;
+            return;
+        }
         job.base = std::move(merged);
+        if (job.abandoned) return;
         if (!journal.edits.empty() && !replace_log(job, log, log_path,
                 next.edits.empty() ? checkpoint : encode(next), encode(Journal{}))) return;
         job.recover = false;
     }
 
-    static bool replace_log(const Job &job, SzpontUI::ProfileIO::ProfileFile &log, const std::string &path,
+    static bool replace_log(Job &job, SzpontUI::ProfileIO::ProfileFile &log, const std::string &path,
                             const std::string &expected, const std::string &replacement) {
         auto state = log.snapshot([&](int fd, const std::string &target) {
             std::string data;

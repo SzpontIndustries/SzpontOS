@@ -9,6 +9,7 @@
 #include "LaunchHistory.hpp"
 #include "DisplayProfile.hpp"
 #include "Shell.hpp"
+#include "PlacementExitDialog.hpp"
 #include "Wallpaper.hpp"
 #include "WindowManager.hpp"
 #include "XdgApp.hpp"
@@ -1389,6 +1390,7 @@ private:
         if (launcher_.is_visible()) launcher_.open(workarea_, panel_.launcher_anchor_x());
         if (session_.is_visible()) session_.open(workarea_, panel_.panel_right_x());
         if (remaining_.is_visible()) remaining_.present(workarea_, false);
+        if (logout_ == Logout::PlacementDecision) show_placement_dialog(false);
     }
 
     void refresh_panel() {
@@ -1694,7 +1696,7 @@ private:
         app_.watch_fd(pin_job_->fd, [this] { poll_pins(); });
     }
 
-    enum class Logout { Idle, Waiting, Decision };
+    enum class Logout { Idle, Waiting, Decision, Saving, PlacementDecision, LeaveUnconfirmed };
 
     void logout(SessionMenu::Action action = SessionMenu::Action::Logout) {
         end_trial(false);
@@ -1720,6 +1722,41 @@ private:
         fputs("[szpontdesktop] Timed out confirming window placement save on logout.\n", stderr);
     }
 
+    void show_placement_dialog(bool focus) {
+        using Choice = PlacementExitDialog::Choice;
+        Size size{std::min(workarea_.width, ui_px(560)), std::min(workarea_.height, ui_px(184))};
+        if (!placement_prompt_) {
+            placement_prompt_ = std::make_unique<SzpontUI::Window>(size, "Window layout");
+            placement_prompt_->set_visible(false);
+            placement_prompt_->set_override_redirect(true);
+            placement_dialog_ = std::make_shared<PlacementExitDialog>();
+            placement_prompt_->set_root_widget(placement_dialog_);
+            placement_prompt_->set_close_guard([this] { cancel_logout(); return false; });
+            placement_dialog_->choose = [this](Choice choice) {
+                if (logout_ != Logout::PlacementDecision) return;
+                if (choice == Choice::Return) return cancel_logout();
+                placement_prompt_->hide();
+                if (choice == Choice::Retry) {
+                    wm_.resume_placements();
+                    placement_deadline_.reset();
+                    logout_ = Logout::Saving;
+                } else logout_ = Logout::LeaveUnconfirmed;
+                // Recheck X11 withdrawals and new clients before acting on consent.
+                schedule_review();
+            };
+        }
+        placement_prompt_->set_title(shell_text("Window layout", "Układ okien"));
+        if (placement_prompt_->size() != size) placement_prompt_->resize(size);
+        placement_prompt_->set_position({workarea_.x + (workarea_.width - size.width) / 2,
+                                         workarea_.y + (workarea_.height - size.height) / 2});
+        placement_dialog_->present(wm_.placement_status(), logout_action_, install_after_logout_);
+        if (!placement_prompt_->is_visible()) {
+            placement_prompt_->show();
+            placement_dialog_->focus_default();
+        }
+        if (focus) focus_popup(*placement_prompt_);
+    }
+
     void schedule_review(int delay = 0) {
         // Drain the current X event batch first: withdrawal and mapping a
         // replacement window can happen together (including a modal picker).
@@ -1730,12 +1767,29 @@ private:
             reap();
             if (wm_.clients().empty()) XSync(backend_.display(), False);
             if (wm_.client_changes_pending()) return schedule_review();
+            if ((logout_ == Logout::PlacementDecision || logout_ == Logout::LeaveUnconfirmed) &&
+                (decision_revision_ != wm_.client_revision() || !wm_.clients().empty())) {
+                placement_prompt_->hide();
+                wm_.resume_placements();
+                placement_deadline_.reset();
+                logout_ = Logout::Saving;
+                if (install_after_logout_) return cancel_logout();
+            }
             if (wm_.clients().empty()) {
+                if (logout_ == Logout::PlacementDecision) return;
+                app_.cancel_timer(deadline_);
+                if (remaining_.is_visible()) remaining_.hide();
                 const auto now = std::chrono::steady_clock::now();
                 if (!placement_deadline_) placement_deadline_ = now + std::chrono::seconds(2);
-                if (!wm_.flush_placements()) {
-                    if (now < *placement_deadline_) return schedule_review(25);
-                    report_placement_timeout();
+                if (logout_ == Logout::LeaveUnconfirmed) {
+                    wm_.abandon_placements();
+                } else if (now < *placement_deadline_) {
+                    logout_ = Logout::Saving;
+                    if (!wm_.flush_placements()) return schedule_review(25);
+                } else if (wm_.pause_placements()) {
+                    logout_ = Logout::PlacementDecision;
+                    decision_revision_ = wm_.client_revision();
+                    return show_placement_dialog(true);
                 }
                 if (install_after_logout_) return app_.quit(INSTALL_SESSION_START);
                 if (logout_action_ == SessionMenu::Action::Restart) return app_.quit(SESSION_CONFIRM_RESTART);
@@ -1744,6 +1798,7 @@ private:
             }
             placement_deadline_.reset();
             if (install_after_logout_) return cancel_logout();
+            if (logout_ == Logout::Saving) wait_for_clients();
             wm_.request_logout();
             if (logout_ == Logout::Decision) remaining_.present(workarea_, false);
         });
@@ -1753,10 +1808,14 @@ private:
         logout_ = Logout::Waiting;
         if (remaining_.is_visible()) remaining_.hide();
         restore_focus();
-        deadline_ = app_.set_timeout(2500, [this] { show_remaining(false); });
+        deadline_ = app_.set_timeout(2500, [this] {
+            if (logout_ == Logout::Waiting) show_remaining(false);
+        });
     }
 
     void show_remaining(bool focus) {
+        if (logout_ == Logout::PlacementDecision) return show_placement_dialog(focus);
+        if (logout_ == Logout::Saving || logout_ == Logout::LeaveUnconfirmed) return;
         app_.cancel_timer(deadline_);
         if (logout_ != Logout::Decision) decision_revision_ = wm_.client_revision();
         logout_ = Logout::Decision;
@@ -1768,6 +1827,8 @@ private:
         app_.cancel_timer(review_timer_);
         review_timer_ = 0;
         placement_deadline_.reset();
+        if (placement_prompt_ && placement_prompt_->is_visible()) placement_prompt_->hide();
+        wm_.resume_placements();
         install_after_logout_ = false;
         logout_ = Logout::Idle;
         logout_action_ = SessionMenu::Action::Logout;
@@ -1898,6 +1959,8 @@ private:
     std::vector<std::string> recent_launches_, early_shortcuts_;
     SessionMenu session_;
     LogoutWindow remaining_;
+    std::unique_ptr<SzpontUI::Window> placement_prompt_;
+    std::shared_ptr<PlacementExitDialog> placement_dialog_;
     std::unique_ptr<SzpontUI::Window> install_prompt_;
     std::shared_ptr<DialogPanel> install_dialog_;
     Rect workarea_;

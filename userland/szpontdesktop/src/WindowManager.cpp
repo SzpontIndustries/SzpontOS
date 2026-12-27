@@ -468,7 +468,9 @@ bool WindowManager::initialize() {
 
     placements_ = std::make_unique<WindowPlacementStore>();
     if (auto *app = SzpontUI::Application::instance())
-        placement_timer_ = app->set_interval(750, [this] { placements_->flush(); });
+        placement_timer_ = app->set_interval(750, [this] {
+            if (!placement_review_) placements_->flush();
+        });
 
     Window root, parent, *children = nullptr;
     unsigned int count = 0;
@@ -2548,6 +2550,26 @@ void WindowManager::resolve_close(uint64_t serial, RecoveryAction action) {
 
 bool WindowManager::flush_placements() {
     return !placements_ || placements_->flush(true);
+}
+
+PlacementSave WindowManager::placement_status() const {
+    return placements_->status();
+}
+
+bool WindowManager::pause_placements() {
+    // Collect a result crossing the deadline without launching another write.
+    placement_review_ = !placements_->flush(true, true);
+    return placement_review_;
+}
+
+void WindowManager::resume_placements() {
+    placement_review_ = false;
+    placements_->retry_now();
+}
+
+void WindowManager::abandon_placements() {
+    placement_review_ = true;
+    placements_->abandon();
 }
 
 void WindowManager::request_logout() {
