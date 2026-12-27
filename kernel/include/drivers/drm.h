@@ -35,6 +35,8 @@ typedef struct drm_dumb_bo {
     bool allocated;
     bool is_direct_vram;
     bool is_3d;
+    unsigned pending_jobs;
+    int job_error;
     bool is_gem_wrapper;
     uint32_t hw_res_handle;
     uint64_t i915_gtt_offset;
@@ -94,9 +96,10 @@ typedef struct drm_event_queue {
 #define DRM_MAX_SYNCOBJS 64
 typedef struct drm_syncobj {
     struct drm_sync_export *exports;
-    uint64_t generation;
+    struct drm_fence *fence;
+    struct drm_syncobj *next, **prev;
+    struct drm_capture *captures;
     size_t refs;
-    bool signaled;
 } drm_syncobj_t;
 
 void drm_init(void);

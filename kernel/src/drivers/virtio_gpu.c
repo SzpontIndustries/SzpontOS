@@ -1272,15 +1272,17 @@ int virtio_gpu_submit_3d(uint32_t ctx_id, const void *cmd_buf, size_t size, uint
     memset(&cmd, 0, sizeof(cmd));
     cmd.hdr.type = VIRTIO_GPU_CMD_SUBMIT_3D;
     cmd.hdr.ctx_id = ctx_id;
-    if (fence_id > 0) {
-        cmd.hdr.flags = VIRTIO_GPU_FLAG_FENCE;
-        cmd.hdr.fence_id = fence_id;
-    }
+    cmd.hdr.flags = VIRTIO_GPU_FLAG_FENCE;
+    cmd.hdr.fence_id = fence_id;
     cmd.size = (uint32_t)size;
 
     virtio_gpu_ctrl_hdr_t resp;
     virtio_gpu_lock();
-    bool ok = virtio_gpu_has_virgl() && virtio_gpu_send_command(&cmd, sizeof(cmd), cmd_buf, size, &resp, sizeof(resp));
+    /* Only the matching fenced OK response retires a Virgl batch. A reset
+     * may restore 2D, but can never complete a lost 3D submission. */
+    bool ok = virtio_gpu_has_virgl() &&
+              virtio_gpu_send_command(&cmd, sizeof(cmd), cmd_buf, size, &resp, sizeof(resp)) &&
+              virtio_gpu_fenced_response(&resp, &cmd.hdr);
     virtio_gpu_unlock();
 
     return ok ? 0 : -5;

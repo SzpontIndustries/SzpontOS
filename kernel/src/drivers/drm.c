@@ -71,6 +71,7 @@ static drm_dumb_bo_t g_dumb_buffers[DRM_MAX_DUMB_BUFFERS];
 static drm_fb_t g_framebuffers[DRM_MAX_FBS];
 
 static wait_queue_t g_sync_wait;
+static wait_queue_t g_exec_wait;
 static uint32_t g_next_syncobj_handle = 1;
 
 /* Serializes KMS writers across sleepable device transactions. Lock order:
@@ -315,6 +316,7 @@ void drm_init(void) {
     wait_queue_init(&g_work);
     wait_queue_init(&g_modeset);
     wait_queue_init(&g_sync_wait);
+    wait_queue_init(&g_exec_wait);
     spinlock_acquire(&g_drm_lock);
     memset(g_dumb_buffers, 0, sizeof(g_dumb_buffers));
     memset(g_framebuffers, 0, sizeof(g_framebuffers));
@@ -451,7 +453,7 @@ static int drm_ioctl_version(struct drm_version *user_ver) {
         date = "20201103";
     } else if (virtio_gpu_is_active()) {
         ver.version_major = 0;
-        ver.version_minor = 0; /* Important: 0 avoids fence FD path in Mesa virgl */
+        ver.version_minor = virtio_gpu_has_virgl() ? 1 : 0;
         ver.version_patchlevel = 0;
         name = "virtio_gpu";
         desc = "SzpontOS VirtIO-GPU DRM Driver";
@@ -722,9 +724,27 @@ static drm_dumb_bo_t *pin_crtc_fb(file_descriptor_t *file, const drm_fb_t *fb, c
     return bo;
 }
 
+/* A PRIME importer can have a different client lock from the producer.
+ * The caller pins the BO through a framebuffer or a serialized handle. */
+static int virgl_drain_bo(drm_dumb_bo_t *bo) {
+    spinlock_acquire(&g_drm_lock);
+    while (bo->pending_jobs) {
+        wait_node_t waiter;
+        wait_queue_prepare(&g_sync_wait, &waiter, NULL);
+        spinlock_release(&g_drm_lock);
+        wait_queue_commit_timeout(&g_sync_wait, &waiter, 0, false);
+        spinlock_acquire(&g_drm_lock);
+    }
+    int ret = bo->job_error;
+    spinlock_release(&g_drm_lock);
+    return ret;
+}
+
 static int present_virgl(drm_client_t *c, drm_dumb_bo_t *bo, size_t stride, virtio_gpu_rect_t view,
                          const virtio_gpu_rect_t *damage, uint64_t expected, uint64_t *generation) {
     if (!g_virtual || !virtio_gpu_has_virgl() || !bo->hw_res_handle) return -5;
+    int drained = virgl_drain_bo(bo);
+    if (drained) return drained;
     virgl_lock(c);
     /* A pinned FB can outlive GEM_CLOSE. Borrow the attachment only for
      * readback, keeping handle changes serialized through device completion. */
@@ -2266,17 +2286,68 @@ static int drm_ioctl_prime_fd_to_handle(file_descriptor_t *file, struct drm_prim
  * Syncobj Subsystem
  * ============================================================================== */
 
-/* g_drm_lock protects slots, references, state and the exact poll sources.
- * A shared fd owns one reference regardless of dup/fork. A sync_file holds
- * only the completed fence: this backend has no pending GPU fences. */
+/* g_drm_lock protects references and links. A binary syncobj is a replaceable
+ * slot; a sync_file and a started wait retain the operation itself. */
+typedef struct drm_fence {
+    uint64_t id;
+    size_t refs;
+    int status; /* pending = 0, complete = 1, failed = negative errno */
+    drm_syncobj_t *objects;
+    struct drm_sync_export *exports;
+} drm_fence_t;
+
+static drm_fence_t g_signaled = { .refs = 1, .status = 1 };
+
+typedef struct drm_capture {
+    drm_fence_t *fence;
+    struct drm_capture *next;
+} drm_capture_t;
+
 typedef struct drm_sync_export {
     vfs_node_t node;
     drm_syncobj_t *obj;
+    drm_fence_t *fence;
     struct drm_sync_export *next;
 } drm_sync_export_t;
 
+static void fence_put(drm_fence_t *f) {
+    if (f && !--f->refs) kfree(f);
+}
+
+static void sync_notify(drm_sync_export_t *e, int status) {
+    for (; e; e = e->next)
+        vfs_poll_notify(&e->node, POLLIN | POLLRDNORM | (status < 0 ? POLLERR : 0));
+}
+
+static void sync_replace(drm_syncobj_t *obj, drm_fence_t *f) {
+    if (obj->fence == f) return;
+    if (obj->fence) {
+        *obj->prev = obj->next;
+        if (obj->next) obj->next->prev = obj->prev;
+        fence_put(obj->fence);
+    }
+    obj->fence = f;
+    if (!f) return;
+    ++f->refs;
+    obj->next = f->objects;
+    obj->prev = &f->objects;
+    if (obj->next) obj->next->prev = &obj->next;
+    f->objects = obj;
+    /* Bind empty-slot waits now, even if RESET wins the wakeup race. */
+    while (obj->captures) {
+        drm_capture_t *capture = obj->captures;
+        obj->captures = capture->next;
+        capture->fence = f;
+        ++f->refs;
+    }
+    if (f->status) sync_notify(obj->exports, f->status);
+}
+
 static void sync_put(drm_syncobj_t *obj) {
-    if (!--obj->refs) kfree(obj);
+    if (!--obj->refs) {
+        sync_replace(obj, NULL);
+        kfree(obj);
+    }
 }
 
 static drm_syncobj_t *sync_lookup(drm_client_t *c, uint32_t id) {
@@ -2305,10 +2376,9 @@ static int drm_ioctl_syncobj_create(drm_client_t *c, uintptr_t user) {
     if (req.flags & ~DRM_SYNCOBJ_CREATE_SIGNALED) return -22;
     drm_syncobj_t *obj = kzalloc(sizeof(*obj));
     if (!obj) return -12;
-    obj->signaled = req.flags & DRM_SYNCOBJ_CREATE_SIGNALED;
-    obj->generation = obj->signaled ? 1 : 0;
     spinlock_acquire(&g_drm_lock);
     int ret = sync_install(c, obj, &req.handle, user, &req, sizeof(req));
+    if (!ret && req.flags) sync_replace(obj, &g_signaled);
     spinlock_release(&g_drm_lock);
     if (ret) kfree(obj);
     return ret;
@@ -2330,14 +2400,6 @@ static int drm_ioctl_syncobj_destroy(drm_client_t *c, uintptr_t user) {
     }
     spinlock_release(&g_drm_lock);
     return -2;
-}
-
-static void sync_signal(drm_syncobj_t *obj) {
-    if (obj->signaled) return;
-    obj->signaled = true;
-    ++obj->generation;
-    for (drm_sync_export_t *e = obj->exports; e; e = e->next)
-        vfs_poll_notify(&e->node, POLLIN | POLLRDNORM);
 }
 
 static int sync_copy_ids(uint32_t *ids, uintptr_t user, uint32_t count) {
@@ -2362,19 +2424,32 @@ static int drm_ioctl_syncobj_array(drm_client_t *c, uintptr_t user, bool signal)
             return -2;
         }
     }
-    for (uint32_t i = 0; i < req.count_handles; ++i) {
-        if (signal) sync_signal(objects[i]);
-        else objects[i]->signaled = false;
-    }
+    for (uint32_t i = 0; i < req.count_handles; ++i)
+        sync_replace(objects[i], signal ? &g_signaled : NULL);
     spinlock_release(&g_drm_lock);
     if (signal) wait_queue_wake_all(&g_sync_wait);
+    return 0;
+}
+
+static int sync_sleep(file_descriptor_t *file, uint64_t ms, bool finite) {
+    process_t *proc = sched_get_current_process();
+    thread_t *thread = sched_get_current_thread();
+    if (!client_open(proc, file)) return -9;
+    if (process_exit_pending() || ((proc->pending_signals | thread->thread_pending) &
+                                  ~thread->blocked_signals)) return -4;
+    wait_node_t waiter;
+    wait_queue_prepare(&g_sync_wait, &waiter, NULL);
+    spinlock_release(&g_drm_lock);
+    wait_queue_commit_timeout(&g_sync_wait, &waiter, ms, finite);
+    spinlock_acquire(&g_drm_lock);
     return 0;
 }
 
 static int drm_ioctl_syncobj_wait(file_descriptor_t *file, uintptr_t user, size_t size) {
     struct drm_syncobj_wait req = {0};
     uint32_t ids[DRM_MAX_SYNCOBJS];
-    uint64_t generations[DRM_MAX_SYNCOBJS];
+    drm_capture_t captures[DRM_MAX_SYNCOBJS] = {0};
+    drm_syncobj_t *objects[DRM_MAX_SYNCOBJS];
     if (!copy_from_user(&req, user, size)) return -14;
     if (req.pad || (req.flags & ~(DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL |
                                   DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT))) return -22;
@@ -2382,38 +2457,50 @@ static int drm_ioctl_syncobj_wait(file_descriptor_t *file, uintptr_t user, size_
     if (ret) return ret;
     drm_client_t *c = client(file);
     process_t *proc = sched_get_current_process();
-    thread_t *thread = sched_get_current_thread();
     bool all = req.flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
     bool finite = req.timeout_nsec >= 0 && req.timeout_nsec != 0x7fffffffffffffffLL;
-    bool initial = true;
-    /* The ioctl pins the client. Never carry an object pointer across sleep;
-     * destroy wakes us and a new handle cannot inherit the old wait. */
     spinlock_acquire(&g_drm_lock);
-    for (;;) {
+    uint32_t count = 0;
+    for (; count < req.count_handles; ++count) {
+        drm_syncobj_t *obj = sync_lookup(c, ids[count]);
+        if (!obj) { ret = -2; break; }
+        objects[count] = obj;
+        ++obj->refs;
+        if (obj->fence) {
+            captures[count].fence = obj->fence;
+            ++obj->fence->refs;
+        } else {
+            captures[count].next = obj->captures;
+            obj->captures = &captures[count];
+        }
+    }
+    while (!ret) {
         if (!client_open(proc, file)) { ret = -9; break; }
         uint32_t ready = 0;
         for (uint32_t i = 0; i < req.count_handles; ++i) {
-            drm_syncobj_t *obj = sync_lookup(c, ids[i]);
-            if (!obj) { ret = -2; break; }
-            /* Latch completion even if RESET runs before we get scheduled. */
-            if (initial) generations[i] = obj->generation - (uint64_t)obj->signaled;
-            if (obj->generation != generations[i]) {
+            drm_fence_t *f = captures[i].fence;
+            if (!f && sync_lookup(c, ids[i]) != objects[i]) { ret = -2; break; }
+            if (f && f->status) {
+                if (f->status < 0) { ret = f->status; break; }
                 if (!ready) req.first_signaled = i;
                 ++ready;
+                if (!all) break;
             }
         }
         if (ret || (all ? ready == req.count_handles : ready != 0)) break;
-        initial = false;
         uint64_t now = rtc_get_monotonic_ns();
         if (finite && now >= (uint64_t)req.timeout_nsec) { ret = -62; break; }
-        if (process_exit_pending() || ((proc->pending_signals | thread->thread_pending) &
-                                      ~thread->blocked_signals)) { ret = -4; break; }
         uint64_t ms = finite ? ((uint64_t)req.timeout_nsec - now + 999999) / 1000000 : 0;
-        wait_node_t waiter;
-        wait_queue_prepare(&g_sync_wait, &waiter, NULL);
-        spinlock_release(&g_drm_lock);
-        wait_queue_commit_timeout(&g_sync_wait, &waiter, ms, finite);
-        spinlock_acquire(&g_drm_lock);
+        ret = sync_sleep(file, ms, finite);
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        if (captures[i].fence) fence_put(captures[i].fence);
+        else {
+            drm_capture_t **link = &objects[i]->captures;
+            while (*link != &captures[i]) link = &(*link)->next;
+            *link = captures[i].next;
+        }
+        sync_put(objects[i]);
     }
     spinlock_release(&g_drm_lock);
     if (!ret && !copy_to_user(user, &req, size)) return -14;
@@ -2423,34 +2510,34 @@ static int drm_ioctl_syncobj_wait(file_descriptor_t *file, uintptr_t user, size_
 static short sync_poll(file_descriptor_t *file, short events) {
     drm_sync_export_t *e = file->node->device_data;
     spinlock_acquire(&g_drm_lock);
-    bool ready = !e->obj || e->obj->signaled;
+    drm_fence_t *f = e->obj ? e->obj->fence : e->fence;
+    int status = f ? f->status : 0;
     spinlock_release(&g_drm_lock);
-    return ready ? events & (POLLIN | POLLRDNORM) : 0;
+    return status ? (events & (POLLIN | POLLRDNORM)) | (status < 0 ? POLLERR : 0) : 0;
 }
 
 static int sync_close(vfs_node_t *node) {
     drm_sync_export_t *e = node->device_data;
-    if (e->obj) {
-        spinlock_acquire(&g_drm_lock);
-        drm_sync_export_t **link = &e->obj->exports;
-        while (*link != e) link = &(*link)->next;
-        *link = e->next;
-        sync_put(e->obj);
-        spinlock_release(&g_drm_lock);
-    }
+    spinlock_acquire(&g_drm_lock);
+    drm_sync_export_t **link = e->obj ? &e->obj->exports : &e->fence->exports;
+    while (*link != e) link = &(*link)->next;
+    *link = e->next;
+    if (e->obj) sync_put(e->obj);
+    else fence_put(e->fence);
+    spinlock_release(&g_drm_lock);
     kfree(e);
     return 0;
 }
 
-static vfs_ops_t g_syncfile_ops = { .close = sync_close, .poll = sync_poll };
-static vfs_ops_t g_syncobj_ops = { .close = sync_close, .poll = sync_poll };
+static void sync_detach(file_descriptor_t *file) {
+    vfs_poll_notify(file->node, 0);
+}
 
-static int drm_ioctl_syncobj_handle_to_fd(drm_client_t *c, uintptr_t user, size_t size) {
-    struct drm_syncobj_handle req = {0};
-    if (!copy_from_user(&req, user, size)) return -14;
-    if (req.pad || req.point || (req.flags & ~DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE))
-        return -22;
-    bool snapshot = req.flags != 0;
+static vfs_ops_t g_syncfile_ops = { .close = sync_close, .poll = sync_poll, .file_detach = sync_detach };
+static vfs_ops_t g_syncobj_ops = { .close = sync_close, .poll = sync_poll, .file_detach = sync_detach };
+
+static int sync_export(drm_client_t *c, uint32_t handle, bool snapshot, drm_fence_t *f,
+                       uintptr_t user, void *req, size_t size, int32_t *number) {
     drm_sync_export_t *e = kzalloc(sizeof(*e));
     file_descriptor_t *fd = kzalloc(sizeof(*fd));
     if (!e || !fd) {
@@ -2467,14 +2554,20 @@ static int drm_ioctl_syncobj_handle_to_fd(drm_client_t *c, uintptr_t user, size_
     fd->flags = O_RDONLY;
     fd->refcount = 1;
     spinlock_acquire(&g_drm_lock);
-    drm_syncobj_t *obj = sync_lookup(c, req.handle);
-    if (!obj || (snapshot && !obj->signaled)) {
+    drm_syncobj_t *obj = f ? NULL : sync_lookup(c, handle);
+    if (snapshot && obj) f = obj->fence;
+    if ((!obj && !f) || (snapshot && !f)) {
         spinlock_release(&g_drm_lock);
         kfree(fd);
         kfree(e);
         return obj ? -22 : -2;
     }
-    if (!snapshot) {
+    if (snapshot) {
+        ++f->refs;
+        e->fence = f;
+        e->next = f->exports;
+        f->exports = e;
+    } else {
         ++obj->refs;
         e->obj = obj;
         e->next = obj->exports;
@@ -2483,16 +2576,24 @@ static int drm_ioctl_syncobj_handle_to_fd(drm_client_t *c, uintptr_t user, size_
     spinlock_release(&g_drm_lock);
     process_t *proc = sched_get_current_process();
     /* Never expose a descriptor that may have to be revoked after EFAULT. */
-    for (req.fd = 0; req.fd < MAX_FD; ++req.fd) {
-        if (__atomic_load_n(&proc->fds[req.fd], __ATOMIC_ACQUIRE)) continue;
-        if (!copy_to_user(user, &req, size)) {
+    for (*number = 0; *number < MAX_FD; ++*number) {
+        if (__atomic_load_n(&proc->fds[*number], __ATOMIC_ACQUIRE)) continue;
+        if (!copy_to_user(user, req, size)) {
             fd_release(fd);
             return -14;
         }
-        if (fd_install_at(proc, req.fd, fd, true)) return 0;
+        if (fd_install_at(proc, *number, fd, true)) return 0;
     }
     fd_release(fd);
     return -24;
+}
+
+static int drm_ioctl_syncobj_handle_to_fd(drm_client_t *c, uintptr_t user, size_t size) {
+    struct drm_syncobj_handle req = {0};
+    if (!copy_from_user(&req, user, size)) return -14;
+    if (req.pad || req.point || (req.flags & ~DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE))
+        return -22;
+    return sync_export(c, req.handle, req.flags != 0, NULL, user, &req, size, &req.fd);
 }
 
 static int drm_ioctl_syncobj_fd_to_handle(drm_client_t *c, uintptr_t user, size_t size) {
@@ -2512,7 +2613,7 @@ static int drm_ioctl_syncobj_fd_to_handle(drm_client_t *c, uintptr_t user, size_
             if (!obj) ret = -2;
             else if (!copy_to_user(user, &req, size)) ret = -14;
             else {
-                sync_signal(obj);
+                sync_replace(obj, e->fence);
                 ret = 0;
             }
         } else {
@@ -2750,61 +2851,240 @@ static int drm_ioctl_virtgpu_transfer(drm_client_t *c, uintptr_t user, bool uplo
         if (upload) virtio_gpu_flush(args.box.x, args.box.y, args.box.w, args.box.h);
         return 0;
     }
+    int drained = virgl_drain_bo(bo);
+    if (drained) return drained;
     virtio_gpu_box_t box = {args.box.x, args.box.y, args.box.z, args.box.w, args.box.h,
                             args.box.d ? args.box.d : 1};
     return (upload ? virtio_gpu_transfer_to_host_3d : virtio_gpu_transfer_from_host_3d)(
         c->ctx_id, bo->hw_res_handle, args.offset, args.level, args.stride, args.layer_stride, &box);
 }
 
-static int drm_ioctl_virtgpu_execbuffer(drm_client_t *c, struct drm_virtgpu_execbuffer *user_exbuf) {
-    if (!user_exbuf)
-        return -22;
+typedef struct virgl_job {
+    struct virgl_job *next;
+    drm_client_t *client;
+    drm_fence_t *fence;
+    uint64_t buffers;
+    size_t size;
+    void *command;
+} virgl_job_t;
 
-    struct drm_virtgpu_execbuffer exbuf;
-    if (!copy_from_user(&exbuf, (uintptr_t)user_exbuf, sizeof(exbuf)))
-        return -14;
+static virgl_job_t *g_exec_head, **g_exec_tail = &g_exec_head;
 
-    if (exbuf.size == 0 || exbuf.command == 0)
-        return -22;
-
-    if (exbuf.size > (512 * 1024) || (exbuf.size & 3) || exbuf.flags || exbuf.ring_idx ||
-        exbuf.num_in_syncobjs || exbuf.num_out_syncobjs || exbuf.num_bo_handles > DRM_MAX_DUMB_BUFFERS)
-        return -22;
-
-    uint32_t handles[DRM_MAX_DUMB_BUFFERS];
-    if (exbuf.num_bo_handles && !copy_from_user(handles, exbuf.bo_handles,
-                                                exbuf.num_bo_handles * sizeof(*handles))) return -14;
-    /* Only creation and successful PRIME attachment publish 3D handles.
-     * virgl_lock keeps all those handle references live through the fence. */
+/* The submitter hands off client ownership with the job. This keeps every
+ * attachment and the context alive through DMA, including on last close.
+ * No dependency waits or KMS operations may run on this worker. */
+static int virgl_execute(virgl_job_t *job) {
+    drm_fence_t *f = job->fence;
+    int ret = virtio_gpu_submit_3d(job->client->ctx_id, job->command, job->size, f->id);
     spinlock_acquire(&g_drm_lock);
-    uint64_t seen = 0;
-    _Static_assert(DRM_MAX_DUMB_BUFFERS <= 64, "BO slot bitmap");
-    for (uint32_t i = 0; i < exbuf.num_bo_handles; ++i) {
-        drm_dumb_bo_t *bo = client_bo(c, handles[i]);
-        if (!bo || !bo->is_3d || !bo->hw_res_handle || (seen & (1ULL << (bo - g_dumb_buffers)))) {
-            spinlock_release(&g_drm_lock);
-            return bo ? -22 : -2;
-        }
-        seen |= 1ULL << (bo - g_dumb_buffers);
+    for (unsigned i = 0; i < DRM_MAX_DUMB_BUFFERS; ++i) {
+        if (!(job->buffers & (1ULL << i))) continue;
+        --g_dumb_buffers[i].pending_jobs;
+        if (ret) g_dumb_buffers[i].job_error = ret;
     }
+    f->status = ret ? ret : 1;
+    sync_notify(f->exports, f->status);
+    for (drm_syncobj_t *obj = f->objects; obj; obj = obj->next)
+        sync_notify(obj->exports, f->status);
+    fence_put(f);
     spinlock_release(&g_drm_lock);
-
-    void *kcmd = kmalloc(exbuf.size);
-    if (!kcmd)
-        return -12; /* ENOMEM */
-
-    if (!copy_from_user(kcmd, (uintptr_t)exbuf.command, exbuf.size)) {
-        kfree(kcmd);
-        return -14; /* EFAULT */
-    }
-
-    int ret = ensure_context(c, 0);
-    if (!ret) ret = virtio_gpu_submit_3d(c->ctx_id, kcmd, exbuf.size, virtio_gpu_alloc_fence_id());
-    kfree(kcmd);
+    virgl_unlock(job->client);
+    wait_queue_wake_all(&g_sync_wait);
+    kfree(job->command);
+    kfree(job);
     return ret;
 }
 
-static int drm_ioctl_virtgpu_wait(drm_client_t *c, struct drm_virtgpu_3d_wait *user_args) {
+static void virgl_worker(void) {
+    for (;;) {
+        spinlock_acquire(&g_drm_lock);
+        virgl_job_t *job = g_exec_head;
+        if (!job) {
+            wait_node_t waiter;
+            wait_queue_prepare(&g_exec_wait, &waiter, NULL);
+            spinlock_release(&g_drm_lock);
+            wait_queue_commit_timeout(&g_exec_wait, &waiter, 0, false);
+            continue;
+        }
+        g_exec_head = job->next;
+        if (!g_exec_head) g_exec_tail = &g_exec_head;
+        spinlock_release(&g_drm_lock);
+        virgl_execute(job);
+    }
+}
+
+static int virgl_start_worker(void) {
+    static bool starting;
+    static thread_t *worker;
+    while (__atomic_test_and_set(&starting, __ATOMIC_ACQUIRE)) thread_sleep(1);
+    if (!worker) worker = thread_create(process_get_by_pid(0), virgl_worker, false);
+    int ret = worker ? 0 : -12;
+    __atomic_clear(&starting, __ATOMIC_RELEASE);
+    return ret;
+}
+
+typedef struct {
+    drm_syncobj_t *obj;
+    drm_fence_t *dependency;
+    bool reset;
+} virgl_sync_t;
+
+static int virgl_sync_array(drm_client_t *c, virgl_sync_t *slots, uintptr_t base,
+                            uint32_t count, uint32_t stride, bool input) {
+    for (uint32_t i = 0; i < count; ++i) {
+        struct drm_virtgpu_execbuffer_syncobj entry;
+        uint64_t offset = (uint64_t)i * stride;
+        if (base + offset < base || !copy_from_user(&entry, base + offset, sizeof(entry))) return -14;
+        if (entry.point || (entry.flags & ~(input ? VIRTGPU_EXECBUF_SYNCOBJ_FLAGS : 0))) return -22;
+        spinlock_acquire(&g_drm_lock);
+        drm_syncobj_t *obj = sync_lookup(c, entry.handle);
+        if (obj) {
+            ++obj->refs;
+            slots[i].obj = obj;
+            slots[i].reset = entry.flags & VIRTGPU_EXECBUF_SYNCOBJ_RESET;
+            if (input && obj->fence) {
+                slots[i].dependency = obj->fence;
+                ++obj->fence->refs;
+            }
+        }
+        spinlock_release(&g_drm_lock);
+        if (!obj) return -2;
+        if (input && !slots[i].dependency) return -22;
+    }
+    return 0;
+}
+
+static int virgl_dependencies(file_descriptor_t *file, struct drm_virtgpu_execbuffer *req,
+                              virgl_sync_t *slots) {
+    drm_client_t *c = client(file);
+    int ret = virgl_sync_array(c, slots, req->in_syncobjs, req->num_in_syncobjs, req->syncobj_stride, true);
+    if (!ret && req->num_out_syncobjs)
+        ret = virgl_sync_array(c, slots + req->num_in_syncobjs, req->out_syncobjs,
+                               req->num_out_syncobjs, req->syncobj_stride, false);
+    if (ret) return ret;
+    drm_fence_t *in = NULL;
+    if (req->flags & VIRTGPU_EXECBUF_FENCE_FD_IN) {
+        file_descriptor_t *fd = fd_get(sched_get_current_process(), req->fence_fd);
+        if (!fd) return -9;
+        if (fd->node && fd->node->ops == &g_syncfile_ops) {
+            drm_sync_export_t *e = fd->node->device_data;
+            spinlock_acquire(&g_drm_lock);
+            in = e->fence;
+            ++in->refs;
+            spinlock_release(&g_drm_lock);
+        }
+        fd_release(fd);
+        if (!in) return -22;
+    }
+    /* No client, KMS or control-queue ownership while waiting. */
+    spinlock_acquire(&g_drm_lock);
+    for (uint32_t i = 0; !ret && i <= req->num_in_syncobjs; ++i) {
+        drm_fence_t *f = i == req->num_in_syncobjs ? in : slots[i].dependency;
+        if (!f) continue;
+        while (!ret && !f->status) ret = sync_sleep(file, 0, false);
+        if (!ret && f->status < 0) ret = f->status;
+    }
+    fence_put(in);
+    spinlock_release(&g_drm_lock);
+    return ret;
+}
+
+static int virgl_buffers(virgl_job_t *job, uint32_t *handles, uint32_t count) {
+    spinlock_acquire(&g_drm_lock);
+    _Static_assert(DRM_MAX_DUMB_BUFFERS <= 64, "BO slot bitmap");
+    for (uint32_t i = 0; i < count; ++i) {
+        drm_dumb_bo_t *bo = client_bo(job->client, handles[i]);
+        if (!bo || !bo->is_3d || !bo->hw_res_handle || (job->buffers & (1ULL << (bo - g_dumb_buffers)))) {
+            spinlock_release(&g_drm_lock);
+            return bo ? -22 : -2;
+        }
+        job->buffers |= 1ULL << (bo - g_dumb_buffers);
+    }
+    spinlock_release(&g_drm_lock);
+
+    return 0;
+}
+
+static int drm_ioctl_virtgpu_execbuffer(file_descriptor_t *file, uintptr_t user) {
+    struct drm_virtgpu_execbuffer req;
+    if (!copy_from_user(&req, user, sizeof(req))) return -14;
+    if (!req.size || !req.command || req.size > 512 * 1024 || (req.size & 3) ||
+        (req.flags & ~(VIRTGPU_EXECBUF_FENCE_FD_IN | VIRTGPU_EXECBUF_FENCE_FD_OUT)) || req.ring_idx ||
+        req.num_bo_handles > DRM_MAX_DUMB_BUFFERS || req.num_in_syncobjs > DRM_MAX_SYNCOBJS ||
+        req.num_out_syncobjs > DRM_MAX_SYNCOBJS) return -22;
+    uint32_t count = req.num_in_syncobjs + req.num_out_syncobjs;
+    if (count && req.syncobj_stride < sizeof(struct drm_virtgpu_execbuffer_syncobj)) return -22;
+    uint32_t handles[DRM_MAX_DUMB_BUFFERS];
+    if (req.num_bo_handles && !copy_from_user(handles, req.bo_handles, req.num_bo_handles * sizeof(*handles)))
+        return -14;
+
+    drm_client_t *c = client(file);
+    bool output = req.flags & VIRTGPU_EXECBUF_FENCE_FD_OUT;
+    bool async = output || req.num_out_syncobjs;
+    virgl_job_t *job = kzalloc(sizeof(*job));
+    if (!job) return -12;
+    job->client = c;
+    job->size = req.size;
+    job->command = kmalloc(req.size);
+    job->fence = kzalloc(sizeof(*job->fence));
+    virgl_sync_t *slots = count ? kzalloc(count * sizeof(*slots)) : NULL;
+    int ret = -12;
+    if (!job->command || !job->fence || (count && !slots)) goto fail;
+    job->fence->refs = 1;
+    if (!copy_from_user(job->command, req.command, req.size)) { ret = -14; goto fail; }
+    if (count || (req.flags & VIRTGPU_EXECBUF_FENCE_FD_IN)) {
+        ret = virgl_dependencies(file, &req, slots);
+        if (ret) goto cleanup;
+    }
+
+    virgl_lock(c);
+    ret = virgl_buffers(job, handles, req.num_bo_handles);
+    if (!ret) ret = ensure_context(c, 0);
+    if (!ret && async) ret = virgl_start_worker();
+    if (!ret) {
+        job->fence->id = virtio_gpu_alloc_fence_id();
+        /* Last fallible step. Once an fd escapes we must retire its fence. */
+        if (output) ret = sync_export(c, 0, true, job->fence, user, &req, sizeof(req), &req.fence_fd);
+    }
+    if (ret) virgl_unlock(c);
+cleanup:
+    spinlock_acquire(&g_drm_lock);
+    for (uint32_t i = 0; i < count; ++i) {
+        virgl_sync_t *s = &slots[i];
+        if (!s->obj) continue;
+        if (!ret) {
+            if (i >= req.num_in_syncobjs) sync_replace(s->obj, job->fence);
+            else if (s->reset && s->obj->fence == s->dependency) sync_replace(s->obj, NULL);
+        }
+        fence_put(s->dependency);
+        sync_put(s->obj);
+    }
+    if (!ret) {
+        for (unsigned i = 0; i < DRM_MAX_DUMB_BUFFERS; ++i) {
+            if (!(job->buffers & (1ULL << i))) continue;
+            if (!g_dumb_buffers[i].pending_jobs++) g_dumb_buffers[i].job_error = 0;
+        }
+        if (async) {
+            *g_exec_tail = job;
+            g_exec_tail = &job->next;
+        }
+    }
+    spinlock_release(&g_drm_lock);
+    if (!ret) {
+        kfree(slots);
+        if (!async) return virgl_execute(job);
+        wait_queue_wake_one(&g_exec_wait);
+        return 0;
+    }
+fail:
+    kfree(slots);
+    kfree(job->fence);
+    kfree(job->command);
+    kfree(job);
+    return ret;
+}
+
+static int drm_ioctl_virtgpu_wait(file_descriptor_t *file, struct drm_virtgpu_3d_wait *user_args) {
     if (!user_args)
         return -22;
 
@@ -2816,8 +3096,15 @@ static int drm_ioctl_virtgpu_wait(drm_client_t *c, struct drm_virtgpu_3d_wait *u
         return -22;
 
     spinlock_acquire(&g_drm_lock);
-    drm_dumb_bo_t *bo = client_bo(c, args.handle);
-    int ret = !bo ? -2 : (bo->is_3d && !virtio_gpu_has_virgl() ? -5 : 0);
+    int ret = 0;
+    while (!ret) {
+        drm_dumb_bo_t *bo = client_bo(client(file), args.handle);
+        if (!bo) ret = -2;
+        else if (bo->is_3d && !virtio_gpu_has_virgl()) ret = -5;
+        else if (!bo->pending_jobs) { ret = bo->job_error; break; }
+        else if (args.flags & VIRTGPU_WAIT_NOWAIT) ret = -16;
+        else ret = sync_sleep(file, 0, false);
+    }
     spinlock_release(&g_drm_lock);
     return ret;
 }
@@ -3064,10 +3351,10 @@ static int drm_dispatch(file_descriptor_t *file, uint64_t request, void *argp) {
         return drm_ioctl_virtgpu_transfer(client(file), (uintptr_t)argp, request == DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST);
 
     case DRM_IOCTL_VIRTGPU_EXECBUFFER:
-        return drm_ioctl_virtgpu_execbuffer(client(file), argp);
+        return drm_ioctl_virtgpu_execbuffer(file, (uintptr_t)argp);
 
     case DRM_IOCTL_VIRTGPU_WAIT:
-        return drm_ioctl_virtgpu_wait(client(file), argp);
+        return drm_ioctl_virtgpu_wait(file, argp);
 
     case DRM_IOCTL_VIRTGPU_GET_CAPS:
         return drm_ioctl_virtgpu_get_caps((struct drm_virtgpu_get_caps *)argp);
@@ -3113,8 +3400,7 @@ int drm_ioctl(file_descriptor_t *file, uint64_t request, void *argp) {
     case DRM_IOCTL_VIRTGPU_CONTEXT_INIT:
     case DRM_IOCTL_VIRTGPU_RESOURCE_CREATE:
     case DRM_IOCTL_VIRTGPU_TRANSFER_TO_HOST:
-    case DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST:
-    case DRM_IOCTL_VIRTGPU_EXECBUFFER: {
+    case DRM_IOCTL_VIRTGPU_TRANSFER_FROM_HOST: {
         virgl_lock(c);
         int result = drm_dispatch(file, request, argp);
         virgl_unlock(c);
@@ -3206,8 +3492,7 @@ int drm_mmap(void *addr, size_t length, int prot, int flags, off_t offset, void 
 
 void drm_release(file_descriptor_t *file) {
     kms_lock();
-    /* All syscall pins (including sleeping readers) are gone. The only
-     * remaining external client pointer can be on the KMS pending list. */
+    /* All syscall pins are gone. Remove KMS work before draining Virgl. */
     drm_client_t *c = __atomic_exchange_n(&file->private_data, NULL, __ATOMIC_ACQ_REL);
     if (c && c->reserved) {
         drm_client_t **link = &g_pending;
@@ -3222,6 +3507,8 @@ void drm_release(file_descriptor_t *file) {
     spinlock_release(&g_drm_lock);
     kms_unlock();
     if (c) {
+        /* A queued job owns virgl_busy until its last access to c. */
+        virgl_lock(c);
         /* CTX_DESTROY releases this file's attachments, not the resources
          * still referenced by dma-bufs or other clients. */
         if (c->ctx_id && virtio_gpu_has_virgl() && virtio_gpu_destroy_context(c->ctx_id))

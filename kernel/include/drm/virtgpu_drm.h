@@ -35,6 +35,15 @@ struct drm_virtgpu_map {
     uint32_t pad;
 };
 
+#define VIRTGPU_EXECBUF_SYNCOBJ_RESET 0x01
+#define VIRTGPU_EXECBUF_SYNCOBJ_FLAGS VIRTGPU_EXECBUF_SYNCOBJ_RESET
+
+struct drm_virtgpu_execbuffer_syncobj {
+    uint32_t handle;
+    uint32_t flags;
+    uint64_t point;
+};
+
 struct drm_virtgpu_execbuffer {
     uint32_t flags;
     uint32_t size;
