@@ -80,15 +80,14 @@ bool valid_name(const std::string &name) {
            std::none_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; });
 }
 
-bool read_profile(bool sets, file_version_t &version, std::string &data, size_t limit) {
+bool read_private(const std::string &path, file_version_t &version, std::string &data, size_t limit) {
     version = {};
-    auto path = session_path(sets);
     if (path.empty()) return false;
     int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return errno == ENOENT;
     struct stat st{};
     bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
-              !(st.st_mode & 077) && !fversion(fd, &version);
+              !(st.st_mode & 077) && !fversion(fd, &version) && version.filesystem && version.generation;
     while (ok) {
         char buf[1024];
         auto n = read(fd, buf, sizeof(buf));
@@ -98,7 +97,8 @@ bool read_profile(bool sets, file_version_t &version, std::string &data, size_t 
         else data.append(buf, n);
     }
     file_version_t after{};
-    ok = ok && !fversion(fd, &after) && !std::memcmp(&after, &version, sizeof(version));
+    ok = ok && data.size() == size_t(st.st_size) && !fversion(fd, &after) &&
+         !std::memcmp(&after, &version, sizeof(version));
     close(fd);
     return ok;
 }
@@ -159,11 +159,12 @@ using Id = uint64_t;
 
 bool read_session(file_version_t &version, Layouts &layouts) {
     std::string data;
-    return read_profile(false, version, data, max_profile) &&
+    return read_private(session_path(false), version, data, max_profile) &&
            (!version.filesystem || decode_layout(data, layouts));
 }
 
 constexpr size_t max_sets = 32;
+constexpr size_t max_catalog = 69 + max_sets * (max_profile + 69);
 bool valid_set(const std::string &name) {
     return !name.empty() && name.size() <= 64 && name.front() != ' ' && name.back() != ' ' && valid_name(name);
 }
@@ -177,8 +178,12 @@ struct Catalog {
 
     bool read(file_version_t &version) {
         std::string data;
-        if (!read_profile(true, version, data, 69 + max_sets * (max_profile + 69))) return false;
+        if (!read_private(session_path(true), version, data, max_catalog)) return false;
         if (!version.filesystem) return true;
+        return decode(data);
+    }
+
+    bool decode(const std::string &data) {
         if (data.compare(0, 4, "SZS1")) return false;
         size_t pos = 4;
         auto name = [&](std::string &out) {
@@ -447,13 +452,52 @@ bool encode_layout(Layouts &layouts, std::string &data) {
     return data.size() <= max_profile;
 }
 
-Publication publish_profile(bool sets, const file_version_t &base, const std::string &data,
-                            file_version_t &staged, bool &version_race) {
-    auto path = session_path(sets);
-    if (path.empty()) return Publication::Failed;
-    std::string temp = path + ".XXXXXX";
+bool version_at(const std::string &path, file_version_t &current) {
+    if (path.empty()) return false;
+    if (!szpont_lversion(path.c_str(), &current)) return true;
+    current = {};
+    return errno == ENOENT;
+}
+
+// Only the directory identity survives our own creates and renames. For each
+// mutation also bind its current revision and the namespace epoch in the kernel.
+struct Profile {
+    bool sets;
+    std::string path, parent, journal;
+    file_version_t directory{};
+
+    explicit Profile(bool named) : sets(named), path(session_path(named)),
+        parent(path.substr(0, path.rfind('/'))), journal(path + ".pending") {}
+
+    bool pin() {
+        file_version_t now{};
+        if (path.empty() || szpont_lversion(parent.c_str(), &now) || !now.filesystem || !now.generation) return false;
+        now.changes = 0;
+        if (directory.filesystem && !same_version(directory, now)) return false;
+        directory = now;
+        return true;
+    }
+
+    bool change(const std::string &from, const char *to, const file_version_t &source,
+                const file_version_t *dest = nullptr, const file_version_t *intent = nullptr) const {
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            auto epoch = szpont_tree_epoch();
+            file_version_t dir{}, record{};
+            if (!epoch || szpont_lversion(parent.c_str(), &dir) || dir.filesystem != directory.filesystem ||
+                dir.inode != directory.inode || dir.generation != directory.generation) return false;
+            if (intent && (!version_at(journal, record) || !same_version(record, *intent))) return false;
+            if (!szpont_publish_sibling(from.c_str(), to, &source, dest, &dir, epoch)) return true;
+            if (errno != EAGAIN) break;
+        }
+        return false;
+    }
+
+    size_t limit() const { return sets ? max_catalog : max_profile; }
+};
+
+bool stage_file(const Profile &profile, std::string &temp, const std::string &data, file_version_t &staged) {
     int fd = mkstemp(temp.data());
-    if (fd < 0) return Publication::Failed;
+    if (fd < 0) return false;
     size_t offset = 0;
     while (offset < data.size()) {
         auto n = write(fd, data.data() + offset, data.size() - offset);
@@ -464,14 +508,131 @@ Publication publish_profile(bool sets, const file_version_t &base, const std::st
     bool known = !fversion(fd, &staged);
     bool ok = known && offset == data.size() && !fsync(fd);
     if (close(fd)) ok = false;
-    // The kernel checks both versions under the rename lock.
-    if (!ok || szpont_publish_file(temp.c_str(), path.c_str(), base.filesystem ? 0 : RENAME_NOREPLACE,
-                                   &staged, base.filesystem ? &base : nullptr)) {
-        version_race = ok && (errno == EAGAIN || errno == EEXIST);
-        if (known) szpont_publish_file(temp.c_str(), nullptr, 0, &staged, nullptr);
-        return ok ? Publication::Unknown : Publication::Failed;
+    if (!ok && known) profile.change(temp, nullptr, staged);
+    return ok;
+}
+
+// SZJ1: profile tag, six mkstemp characters, three LE64 version tuples,
+// exact SZT4/SZS1 bytes and a checksum covering the header as well as the data.
+uint64_t checksum(const std::string &bytes) {
+    uint64_t hash = 14695981039346656037ULL;
+    for (unsigned char c : bytes) hash = (hash ^ c) * 1099511628211ULL;
+    return hash;
+}
+
+struct Intent {
+    static constexpr size_t overhead = 5 + 6 + 3 * 32 + 8;
+    std::string temp, data;
+    file_version_t base{}, staged{};
+
+    std::string encode(const Profile &profile) const {
+        std::string bytes = profile.sets ? "SZJ1C" : "SZJ1A";
+        bytes.append(temp, temp.size() - 6, 6);
+        auto put = [&](uint64_t value) {
+            for (unsigned shift = 0; shift < 64; shift += 8) bytes.push_back(char(value >> shift));
+        };
+        for (auto v : {profile.directory, base, staged})
+            for (auto field : {v.filesystem, v.inode, v.generation, v.changes}) put(field);
+        bytes += data;
+        put(checksum(bytes));
+        return bytes;
     }
-    return sync_parent_directory(path) ? Publication::Saved : Publication::Unsynced;
+
+    bool decode(const Profile &profile, std::string &bytes) {
+        if (bytes.size() < overhead || bytes.compare(0, 5, profile.sets ? "SZJ1C" : "SZJ1A")) return false;
+        auto suffix = bytes.substr(5, 6);
+        if (suffix.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string::npos)
+            return false;
+        temp = profile.path + "." + suffix;
+        size_t pos = bytes.size() - 8;
+        auto get = [&] {
+            uint64_t value = 0;
+            for (unsigned shift = 0; shift < 64; shift += 8)
+                value |= uint64_t(static_cast<unsigned char>(bytes[pos++])) << shift;
+            return value;
+        };
+        auto expected = get();
+        bytes.resize(bytes.size() - 8);
+        if (checksum(bytes) != expected) return false;
+        pos = 11;
+        file_version_t directory{};
+        for (auto v : {&directory, &base, &staged}) *v = {get(), get(), get(), get()};
+        if (!same_version(directory, profile.directory) || staged.filesystem != directory.filesystem ||
+            !staged.generation || (base.filesystem ? base.filesystem != directory.filesystem || !base.generation
+                                                  : !same_version(base, {}))) return false;
+        data = bytes.substr(pos);
+        if (data.size() > profile.limit()) return false;
+        if (profile.sets) return Catalog{}.decode(data);
+        Layouts check;
+        return !data.compare(0, 4, "SZT4") && decode_layout(data, check);
+    }
+};
+
+bool matches_file(const Profile &profile, const std::string &path, const Intent &intent) {
+    file_version_t version{};
+    std::string bytes;
+    return read_private(path, version, bytes, profile.limit()) &&
+           same_version(version, intent.staged) && bytes == intent.data;
+}
+
+// Concurrent readers may help complete the same transaction. Never infer
+// ownership from a filename, or replay over anything except the recorded base.
+bool recover_profile(Profile &profile) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        std::string bytes;
+        file_version_t record{}, current{}, temp{};
+        if (!profile.pin() || !read_private(profile.journal, record, bytes, profile.limit() + Intent::overhead)) return false;
+        if (!record.filesystem) return true;
+        Intent intent;
+        if (!intent.decode(profile, bytes) || !version_at(profile.path, current)) return false;
+        if (same_version(current, intent.base)) {
+            if (!version_at(intent.temp, temp)) return false;
+            if (same_version(temp, intent.staged)) {
+                if (!matches_file(profile, intent.temp, intent)) continue;
+                if (!sync_parent_directory(profile.path)) return false;
+                // Even a failed rename may have committed. Inspect both names again.
+                profile.change(intent.temp, profile.path.c_str(), intent.staged,
+                               current.filesystem ? &current : nullptr, &record);
+                continue;
+            }
+            // Missing/reused staging name: keep the original profile intact.
+        } else if (same_version(current, intent.staged) && !matches_file(profile, profile.path, intent)) {
+            continue;
+        }
+        // A different generation supersedes this transaction. Only retire the
+        // exact journal we read, after the winning directory entry is durable.
+        if (!sync_parent_directory(profile.path) || !profile.pin()) return false;
+        file_version_t confirmed{};
+        if (!version_at(profile.path, confirmed)) return false;
+        if (!same_version(confirmed, current)) continue;
+        if (!same_version(current, intent.base) && !same_version(current, intent.staged) &&
+            matches_file(profile, intent.temp, intent))
+            profile.change(intent.temp, nullptr, intent.staged, nullptr, &record);
+        if (profile.change(profile.journal, nullptr, record)) return sync_parent_directory(profile.path);
+    }
+    return false;
+}
+
+Publication publish_profile(Profile &profile, Intent &intent, bool &race) {
+    intent.temp = profile.path + ".XXXXXX";
+    if (!stage_file(profile, intent.temp, intent.data, intent.staged)) return Publication::Failed;
+    auto pending = profile.journal + ".XXXXXX";
+    file_version_t record{};
+    if (!stage_file(profile, pending, intent.encode(profile), record)) {
+        profile.change(intent.temp, nullptr, intent.staged);
+        return Publication::Failed;
+    }
+    // No replace: an older writer must be resolved before taking its slot.
+    if (!profile.change(pending, profile.journal.c_str(), record)) {
+        bool contention = errno == EAGAIN || errno == EEXIST;
+        // Only removing our still-unpublished record proves we can discard its data.
+        if (profile.change(pending, nullptr, record)) {
+            profile.change(intent.temp, nullptr, intent.staged);
+            race = contention;
+            return Publication::Failed;
+        }
+    }
+    return Publication::Unknown;
 }
 } // namespace
 
@@ -490,57 +651,49 @@ struct TerminalTabs::SessionWrite {
     Catalog catalog;
     std::string key, destination, encoded;
     bool startup{}, named_restore{};
-    file_version_t version{}, observed{}, staged{};
+    file_version_t version{}, observed{}, directory{};
+    Intent intent;
     Layouts baseline, layouts, candidate;
     Review approved;
     std::string title;
     pthread_t thread{};
     Publication result{Publication::Failed};
-    bool replace{}, needs_merge{}, unreadable{}, merged{}, version_race{};
+    bool replace{}, needs_merge{}, unreadable{}, merged{}, recovery_failed{}, disk_only{};
     std::string conflict, detail;
     std::vector<bool> choices;
     std::atomic<bool> done{false};
 
-    bool target_version(file_version_t &current) const {
-        auto path = session_path(edit != Edit::Automatic);
-        if (path.empty()) return false;
-        if (!szpont_lversion(path.c_str(), &current)) return true;
-        current = {};
-        return errno == ENOENT;
+    bool recover(Profile &profile) {
+        profile.directory = directory;
+        recovery_failed = !recover_profile(profile);
+        if (!recovery_failed) directory = profile.directory;
+        return !recovery_failed;
     }
 
-    void sync() {
-        task = Task::Sync;
-        auto path = session_path(edit != Edit::Automatic);
+    void verify_publication(Profile &profile) {
+        profile.directory = directory;
+        bool resolved = recover_profile(profile);
         file_version_t current{};
-        result = Publication::Unsynced;
-        if (path.empty() || !sync_parent_directory(path) || !target_version(current)) return;
-        if (same_version(current, staged)) result = Publication::Saved;
-        else {
-            conflict = "Another layout superseded this save.";
-            result = Publication::Conflict;
+        if (!profile.pin() || !version_at(profile.path, current)) return;
+        if (same_version(current, intent.staged)) {
+            if (!matches_file(profile, profile.path, intent)) return;
+            task = Task::Sync;
+            result = resolved && sync_parent_directory(profile.path) ? Publication::Saved : Publication::Unsynced;
+            return;
         }
-    }
-
-    bool verify_publication() {
-        task = Task::Verify;
-        file_version_t current{};
-        if (!target_version(current)) return false;
-        if (same_version(current, staged)) {
-            sync();
-            return false;
+        if (!resolved) return;
+        if (task != Task::Sync && same_version(current, observed)) {
+            task = Task::Publish;
+            result = Publication::Failed;
+            return;
         }
-        task = Task::Publish;
-        result = Publication::Failed;
-        if (same_version(current, observed)) return false;
-        if (version_race) return true;
         // An intervening writer may already have merged our staged file.
         // Do not replay this snapshot over that writer's later edits.
         choices.clear();
         observed = current;
-        conflict = "Layout changed after a write error.";
+        task = Task::Sync;
+        conflict = "Another layout superseded this save.";
         result = Publication::Conflict;
-        return false;
     }
 
     bool prepare_catalog(std::string &data) {
@@ -593,9 +746,12 @@ struct TerminalTabs::SessionWrite {
     }
 
     void publish() {
+        Profile profile(edit != Edit::Automatic);
         // Rebuild from the immutable local snapshot on each CAS race. Never
         // treat a previous merge candidate as a fresh set of local edits.
         for (int attempt = 0; attempt < 3; ++attempt) {
+            result = Publication::Failed;
+            if (!recover(profile)) return;
             file_version_t current{};
             candidate.clear();
             detail.clear();
@@ -603,7 +759,7 @@ struct TerminalTabs::SessionWrite {
             std::string data;
             if (edit != Edit::Automatic) {
                 if (!prepare_catalog(data)) return;
-            } else if (!target_version(current)) return;
+            } else if (!version_at(profile.path, current)) return;
             else if (replace || layouts.empty()) {
                 if (!same_version(current, version)) {
                     observed = current;
@@ -636,38 +792,62 @@ struct TerminalTabs::SessionWrite {
                 }
                 merged = true;
             }
-            staged = {};
             if (edit == Edit::Automatic && !encode_layout(candidate, data)) {
                 result = Publication::Failed;
                 return;
             }
-            result = publish_profile(edit != Edit::Automatic, observed, data, staged, version_race);
-            if (result != Publication::Unknown) return;
-            // An I/O error can be returned after the rename committed.
-            // Resolve by generation before allowing another publication.
-            if (!verify_publication()) return;
+            intent = {{}, std::move(data), observed, {}};
+            bool race = false;
+            result = publish_profile(profile, intent, race);
+            if (race) continue;
+            if (result == Publication::Unknown) {
+                task = Task::Verify;
+                verify_publication(profile);
+            }
+            return;
         }
         conflict = "Session keeps changing. Retry the merge.";
         result = Publication::Conflict;
     }
 
     void execute() {
+        recovery_failed = false;
+        if (task == Task::Sync || task == Task::Verify) {
+            Profile profile(edit != Edit::Automatic);
+            return verify_publication(profile);
+        }
+        if (edit != Edit::List && task == Task::Publish) return publish();
+        if (!disk_only) {
+            if (edit == Edit::List || startup || !key.empty()) {
+                Profile sets(true);
+                if (!recover(sets)) return;
+            }
+            if (edit != Edit::List && (startup || key.empty())) {
+                Profile automatic(false);
+                if (!recover(automatic)) return;
+            }
+        }
         if (edit == Edit::List) {
             if (catalog.read(version)) result = Publication::Saved;
             return;
         }
         if (task == Task::Restore && (startup || !key.empty())) {
             file_version_t catalog_version{};
-            if (!catalog.read(catalog_version)) {
+            Catalog latest;
+            if (!latest.read(catalog_version)) {
                 // A broken set index must not prevent a normal terminal
                 // launch or turn an empty fallback into a saved session.
                 named_restore = true;
                 return;
             }
-            if (key.empty()) key = catalog.startup;
+            if (key.empty()) key = latest.startup;
             if (!key.empty()) {
                 named_restore = true;
-                encoded = catalog.payload(key);
+                if (!encoded.empty() && encoded != latest.payload(key)) {
+                    result = Publication::Conflict;
+                    return;
+                }
+                encoded = latest.payload(key);
                 if (decode_layout(encoded, layouts)) result = Publication::Saved;
                 return;
             }
@@ -677,9 +857,6 @@ struct TerminalTabs::SessionWrite {
                 result = Publication::Saved;
             return;
         }
-        if (task == Task::Sync) return sync();
-        if (task == Task::Verify && !verify_publication()) return;
-        publish();
     }
 
     static void *run(void *arg) {
@@ -728,6 +905,21 @@ void TerminalTabs::finish_session_write() {
 
 void TerminalTabs::session_result(Job job) {
     using Task = SessionWrite::Task;
+    if (job->recovery_failed) {
+        if (stay_open_) return;
+        if (tabs_.empty()) {
+            add_child(dialog_);
+            dialog_->arrange({0, 0, width(), height()});
+        }
+        bool reading = job->task == Task::Restore || job->edit == SessionWrite::Edit::List;
+        dialog_->present("Session recovery pending", "Check disk space and permissions.\nRetry verifies the interrupted save.",
+            "Retry", [this, job] { run_session_job(job); }, reading ? "Open Disk" : "Keep Disk", [this, job, reading] {
+                if (!reading) return;
+                job->disk_only = true;
+                run_session_job(job);
+            });
+        return;
+    }
     if (job->edit != SessionWrite::Edit::Automatic) return set_result(job);
     if (job->task == Task::Restore) {
         if (!stay_open_) apply_restore(job);
@@ -748,7 +940,8 @@ void TerminalTabs::session_result(Job job) {
 
     bool clearing = job->layouts.empty();
     if (job->result == Publication::Saved || job->result == Publication::Unsynced) {
-        workspace_.version = job->staged;
+        workspace_.version = job->intent.staged;
+        workspace_.directory = job->directory;
         workspace_.baseline = job->layouts;
         workspace_.needs_merge = job->merged;
         workspace_.unreadable = false;
@@ -873,7 +1066,13 @@ TerminalTabs::TerminalTabs(Window &window, Workspace &workspace)
         submit_set_ = {};
         editing_.reset();
         if (tabs_.empty()) {
-            retire(1);
+            // Confirmation callbacks run after dismissal. A recovery retry
+            // reuses this empty window and must not start a fallback shell.
+            Application::instance()->set_timeout(0, [weak = weak_from_this()] {
+                auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
+                if (self && self->tabs_.empty() && !self->write_ && !self->pending_ && !self->dialog_->is_visible())
+                    self->retire(1);
+            });
             return;
         }
         reviewed_tab_.reset();
@@ -1041,7 +1240,7 @@ bool TerminalTabs::session_busy() const {
 }
 
 void TerminalTabs::restore_session(const std::string &title, const std::string &set, bool startup) {
-    if (closing_window_ || dialog_->is_visible() || session_busy()) return;
+    if (workspace_.isolated || closing_window_ || dialog_->is_visible() || session_busy()) return;
     hide_sessions();
     auto job = std::make_shared<SessionWrite>();
     job->task = SessionWrite::Task::Restore;
@@ -1052,6 +1251,11 @@ void TerminalTabs::restore_session(const std::string &title, const std::string &
 }
 
 void TerminalTabs::apply_restore(Job job) {
+    if (job->result == Publication::Conflict) {
+        dialog_->present("Session set conflict", "The reviewed set changed. Reopen the list to review.",
+                         "Reload", [this] { manage_sets(); });
+        return;
+    }
     bool loaded = job->result == Publication::Saved;
     // Manual opens are copies. Never rebind a running window or its
     // automatic save target, even when only some new windows can start.
@@ -1072,10 +1276,11 @@ void TerminalTabs::apply_restore(Job job) {
     } else {
         // An unreadable profile is never an approved replacement target.
         workspace_.version = loaded ? job->version : file_version_t{};
+        workspace_.directory = job->directory;
         workspace_.baseline = job->layouts;
         workspace_.needs_merge = false;
         workspace_.unreadable = !loaded;
-        workspace_.save_on_close = true;
+        workspace_.save_on_close = !job->disk_only;
         if (!loaded || job->layouts.empty()) return add_tab({}, job->title);
     }
     // Reserve the complete layout before launching any PTY. A new tab in a
@@ -1190,7 +1395,7 @@ void TerminalTabs::launch_saved(Tab tab, bool fallback) {
 }
 
 void TerminalTabs::clear_session() {
-    if (closing_window_ || dialog_->is_visible() || session_busy()) return;
+    if (workspace_.isolated || closing_window_ || dialog_->is_visible() || session_busy()) return;
     hide_sessions();
     auto job = std::make_shared<SessionWrite>();
     job->task = SessionWrite::Task::InspectClear;
@@ -1262,9 +1467,12 @@ void TerminalTabs::select_set(int index) {
     for (auto &layout : job->layouts) count += layout.dirs.size();
     dialog_->present(job->key, std::to_string(job->layouts.size()) + " new windows, " + std::to_string(count) +
         " tabs.\nChanges are saved only on request.", "Open", [this, job] {
-            // Open exactly the snapshot reviewed, not a later replacement.
-            job->named_restore = true;
-            apply_restore(job);
+            // Recovery may have completed a rename or deletion during review.
+            // Recheck the reviewed bytes before creating any windows or PTYs.
+            job->edit = SessionWrite::Edit::Automatic;
+            job->task = SessionWrite::Task::Restore;
+            job->layouts.clear();
+            run_session_job(job);
         }, "Manage", [this, job] { show_sets(job); });
 }
 
@@ -1437,6 +1645,7 @@ bool TerminalTabs::begin_session_commit(Review approved) {
     }
     auto job = std::make_shared<SessionWrite>();
     job->version = workspace_.version;
+    job->directory = workspace_.directory;
     job->baseline = workspace_.baseline;
     job->needs_merge = workspace_.needs_merge;
     job->unreadable = workspace_.unreadable;

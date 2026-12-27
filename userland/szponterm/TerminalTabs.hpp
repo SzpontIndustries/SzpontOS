@@ -40,7 +40,7 @@ struct Workspace {
     SzpontUI::Size size;
     bool isolated{}; // Command and explicit-directory launches never own the account session.
     bool save_on_close{}, partial_restore{};
-    file_version_t version{};
+    file_version_t version{}, directory{};
     // Last local snapshot corresponding to version. Remote-only tabs need
     // not have live PTYs when the user stays open after a merged save.
     std::vector<WindowLayout> baseline, closed;
