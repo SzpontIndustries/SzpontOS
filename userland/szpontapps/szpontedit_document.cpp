@@ -3,6 +3,7 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 #include "szpontedit_document.hpp"
+#include "LegacyText.hpp"
 #include "XdgApp.hpp"
 
 #include <SzpontUI/Core/FileSync.hpp>
@@ -546,31 +547,10 @@ static Buffer normalize_lines(std::string_view bytes, Encoding encoding = Encodi
     return out;
 }
 
-namespace {
-// Indexed by byte - 0x80. Undefined Windows bytes have no Unicode mapping.
-struct CodePage {
-    char32_t scalar[128]{};
-    unsigned char reverse[0x2123]{};
+namespace LegacyText = SzpontDesktop::LegacyText;
 
-    constexpr explicit CodePage(bool windows) {
-        constexpr char32_t cp[] = U"€\0‚\0„…†‡\0‰Š‹ŚŤŽŹ\0‘’“”•–—\0™š›śťžź"
-                                  U"\u00a0ˇ˘Ł¤Ą¦§¨©Ş«¬\u00ad®Ż°±˛ł´µ¶·¸ąş»Ľ˝ľż";
-        constexpr char32_t iso[] = U"\u00a0Ą˘Ł¤ĽŚ§¨ŠŞŤŹ\u00adŽŻ°ą˛ł´ľśˇ¸šşťź˝žż";
-        constexpr char32_t common[] = U"ŔÁÂĂÄĹĆÇČÉĘËĚÍÎĎĐŃŇÓÔŐÖ×ŘŮÚŰÜÝŢß"
-                                      U"ŕáâăäĺćçčéęëěíîďđńňóôőö÷řůúűüýţ˙";
-        static_assert(sizeof(cp) == 65 * sizeof(char32_t) && sizeof(common) == sizeof(cp) &&
-                      sizeof(iso) == 33 * sizeof(char32_t));
-        for (unsigned i = 0; i < 128; ++i) {
-            scalar[i] = i >= 64 ? common[i - 64] : windows ? cp[i] : i < 32 ? i + 128 : iso[i - 32];
-            if (scalar[i]) reverse[scalar[i]] = i + 128;
-        }
-    }
-};
-
-const CodePage &code_page(Encoding kind) {
-    static constexpr CodePage windows(true), iso(false);
-    return kind == Encoding::Windows1250 ? windows : iso;
-}
+static const LegacyText::CodePage &code_page(Encoding kind) {
+    return kind == Encoding::Windows1250 ? LegacyText::windows1250 : LegacyText::iso88592;
 }
 
 const char *encoding_name(Encoding encoding) {
@@ -596,13 +576,10 @@ bool Buffer::decode(std::string_view bytes, Encoding interpretation) {
         const auto &page = code_page(kind);
         decoded.reserve(bytes.size());
         for (unsigned char byte : bytes) {
-            if (!byte) return false;
-            if (byte < 128) decoded += char(byte);
-            else {
-                auto c = page.scalar[byte - 128];
-                if (!c) return false;
-                decoded += SzpontUI::Utf8::encode(c);
-            }
+            auto c = page.decode(byte);
+            if (!c) return false;
+            if (c < 128) decoded += char(c);
+            else decoded += SzpontUI::Utf8::encode(c);
         }
         bytes = decoded;
     } else if (Utf16::has_bom(bytes)) {
@@ -846,7 +823,7 @@ bool Buffer::serialize(std::string &bytes, std::string &error, bool *unrepresent
                 while (more--) c = (c << 6) | (source[i++] & 63);
             }
             if (page) {
-                unsigned byte = c < 128 ? c : c < sizeof(page->reverse) ? page->reverse[c] : 0;
+                unsigned byte = page->encode(c);
                 if (!byte) {
                     if (unrepresentable) *unrepresentable = true;
                     char message[96];

@@ -1,4 +1,5 @@
 #include "XdgApp.hpp"
+#include "LegacyText.hpp"
 #include <SzpontUI/Platform/X11Backend.hpp>
 #include <algorithm>
 #include <cctype>
@@ -142,27 +143,47 @@ static bool bmp_header(const unsigned char *p, size_t n, size_t file_size) {
 
 static constexpr size_t probe_limit = 4096;
 
-static bool utf8_text(const unsigned char *p, size_t n) {
+enum class Utf8Probe { Text, Control, Invalid };
+
+static Utf8Probe utf8_text(const unsigned char *p, size_t n) {
     size_t i = n >= 3 && !memcmp(p, "\xef\xbb\xbf", 3) ? 3 : 0;
     // Use up to three lookahead bytes only to finish the last sampled character.
     while (i < n && i < probe_limit) {
         unsigned c = p[i++];
         if (c < 0x80) {
-            if (c == 0x7f || (c < 0x20 && c != '\t' && c != '\n' && c != '\r' && c != '\f')) return false;
+            if (!Utf16::text_scalar(c)) return Utf8Probe::Control;
             continue;
         }
-        if (c < 0xc2 || c > 0xf4) return false;
+        if (c < 0xc2 || c > 0xf4) return Utf8Probe::Invalid;
         unsigned extra = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
-        if (n - i < extra) return false;
+        if (n - i < extra) return Utf8Probe::Invalid;
         unsigned code = c & (0x3f >> extra);
         for (unsigned j = 0; j < extra; ++j) {
-            if ((p[i] & 0xc0) != 0x80) return false;
+            if ((p[i] & 0xc0) != 0x80) return Utf8Probe::Invalid;
             code = (code << 6) | (p[i++] & 0x3f);
         }
-        if (code < 0xa0 || (extra == 2 && code < 0x800) || (extra == 3 && code < 0x10000) ||
-            (code >= 0xd800 && code <= 0xdfff) || code > 0x10ffff) return false;
+        if ((extra == 2 && code < 0x800) || (extra == 3 && code < 0x10000) ||
+            (code >= 0xd800 && code <= 0xdfff) || code > 0x10ffff) return Utf8Probe::Invalid;
+        if (code < 0xa0) return Utf8Probe::Control;
     }
-    return true;
+    return Utf8Probe::Text;
+}
+
+// Most arbitrary high bytes have a mapping. Require positive evidence of
+// Polish text, and reject samples dominated by unrelated high bytes. Check
+// each page independently: a byte cannot change interpretation mid-sample.
+static bool polish_text(std::string_view sample, const LegacyText::CodePage &page) {
+    constexpr std::u32string_view letters = U"ĄĆĘŁŃÓŚŹŻąćęłńóśźż";
+    bool polish = false;
+    size_t other = 0;
+    for (unsigned char byte : sample) {
+        auto c = page.decode(byte);
+        if (!c) return false;
+        if (c < 128) continue;
+        if (letters.find(c) != letters.npos) polish = true;
+        else ++other;
+    }
+    return polish && other * 2 < sample.size();
 }
 
 static int observed_error(int error) {
@@ -180,7 +201,7 @@ static int verify_read(int fd, const std::string &path, const struct stat &opene
     return 0;
 }
 
-static std::string probe_document(const std::string &path, bool desktop_entry, int &error) {
+static std::string probe_document(const std::string &path, bool desktop_entry, bool text_name, int &error) {
     struct stat before{}, opened{};
     int rc;
     do rc = stat(path.c_str(), &before); while (rc < 0 && errno == EINTR);
@@ -217,7 +238,14 @@ static std::string probe_document(const std::string &path, bool desktop_entry, i
         if ((size & 1) || !Utf16::read_text(sample, probe_limit, [](unsigned) { return true; })) return {};
         return "text/plain";
     }
-    if (utf8_text(buf, n)) return "text/plain";
+    auto utf8 = utf8_text(buf, n);
+    if (utf8 == Utf8Probe::Text) return "text/plain";
+    if (!text_name || utf8 == Utf8Probe::Control || sample.substr(0, 3) == "\xef\xbb\xbf") return {};
+    // Only classify the MIME family. SzpontEdit previews the full document
+    // and asks for an interpretation before claiming any recovery data.
+    sample = sample.substr(0, probe_limit);
+    if (polish_text(sample, LegacyText::windows1250) || polish_text(sample, LegacyText::iso88592))
+        return "text/plain";
     return {};
 }
 
@@ -264,31 +292,36 @@ std::string XdgRegistry::document_type(const std::string &name, const std::strin
     return document_type(name, probe_path, error);
 }
 
-std::string XdgRegistry::document_type(const std::string &name, const std::string &probe_path, int &error) {
-    error = 0;
-    auto dot = name.find_last_of('.');
-    auto ext = dot == std::string::npos ? std::string{} : name.substr(dot);
-    for (char &c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-    if (!probe_path.empty()) {
-        auto detected = probe_document(probe_path, ext == ".desktop", error);
-        if (detected != "text/plain") return detected;
-    } else {
-        if (ext == ".desktop") return {};
-        if (ext == ".png") return "image/png";
-        if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
-        if (ext == ".bmp") return "image/bmp";
-    }
+static std::string named_text_type(const std::string &name, const std::string &ext) {
     for (const auto &format : text_formats) {
         if (!format.filename.empty() && format.filename == name) return format.mime;
         for (auto suffix : format.extensions) if (!suffix.empty() && suffix == ext) return format.mime;
     }
-    if (!probe_path.empty() || ext == ".txt" || ext == ".log" || ext == ".ini" || ext == ".conf" ||
+    if (ext == ".txt" || ext == ".log" || ext == ".ini" || ext == ".conf" ||
         ext == ".cfg" || ext == ".rc" || ext == ".dirs" || ext == ".defaults" || ext == ".list" || ext == ".ld" ||
         ext == ".profile" || ext == ".shrc" || ext == ".bashrc" || ext == ".zshrc" ||
         is_known_text_name(name)) {
         return "text/plain";
     }
     return {};
+}
+
+std::string XdgRegistry::document_type(const std::string &name, const std::string &probe_path, int &error) {
+    error = 0;
+    auto dot = name.find_last_of('.');
+    auto ext = dot == std::string::npos ? std::string{} : name.substr(dot);
+    for (char &c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (probe_path.empty()) {
+        if (ext == ".desktop") return {};
+        if (ext == ".png") return "image/png";
+        if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
+        if (ext == ".bmp") return "image/bmp";
+        return named_text_type(name, ext);
+    }
+    auto named = named_text_type(name, ext);
+    auto detected = probe_document(probe_path, ext == ".desktop", !named.empty(), error);
+    if (detected == "text/plain" && !named.empty()) return named;
+    return detected;
 }
 
 static bool enabled(const std::string &value) {
