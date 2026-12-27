@@ -102,9 +102,12 @@ bool ImageViewerWindow::Snapshot::matches(const Snapshot &other) const {
            info.st_ctime == other.info.st_ctime && info.st_ctim.tv_nsec == other.info.st_ctim.tv_nsec;
 }
 
-bool ImageViewerWindow::Snapshot::matches_choice(const FilePicker::OpenFile &file) const {
-    // Command-line and dropped paths have no picker identity.
-    if (!file.parent.filesystem && !file.parent.inode && !file.parent.generation) return true;
+static bool has_choice(const FilePicker::OpenFile &file) {
+    return file.parent.filesystem || file.parent.inode || file.parent.generation;
+}
+
+bool ImageViewerWindow::Snapshot::matches_identity(const FilePicker::OpenFile &file) const {
+    if (!has_choice(file)) return true; // CLI and XDND paths
     auto matches_token = [](const Snapshot &snapshot, const file_version_t &token) {
         if (!token.filesystem)
             return token.inode == snapshot.info.st_ino && token.generation == snapshot.info.st_dev;
@@ -113,8 +116,19 @@ bool ImageViewerWindow::Snapshot::matches_choice(const FilePicker::OpenFile &fil
     };
     Snapshot parent;
     auto slash = file.path.rfind('/');
-    return matches_token(*this, file.version) && parent.lookup(file.path.substr(0, slash ? slash : 1), true) &&
+    return matches_token(*this, file.version) &&
+           parent.lookup(slash == std::string::npos ? "." : file.path.substr(0, slash ? slash : 1), true) &&
            matches_token(parent, file.parent);
+}
+
+bool ImageViewerWindow::Snapshot::matches_choice(const FilePicker::OpenFile &file) const {
+    return matches_identity(file) && (!has_choice(file) || version.changes == file.version.changes);
+}
+
+bool ImageViewerWindow::Document::matches_path() const {
+    Snapshot named;
+    return named.lookup(path) && expected.matches(named) &&
+           (!collection || named.matches_choice((*collection)[position]));
 }
 
 struct ImageViewerWindow::Export {
@@ -159,7 +173,8 @@ struct ImageViewerWindow::Worker {
         BitmapSurface surface;
         Point offset{};
         const char *error{};
-        bool thumbnail{}, validate{}, unchanged{};
+        size_t tile_position{};
+        bool thumbnail{}, validate{}, unchanged{}, conflict{};
     };
     pthread_t thread{};
     pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -752,11 +767,22 @@ std::shared_ptr<const ImageViewerWindow::Collection> ImageViewerWindow::Worker::
         if (stat(path.c_str(), &st) || !S_ISREG(st.st_mode)) continue;
         File file(path);
         Snapshot snap;
-        if (!snap.capture(file.fd) || !S_ISREG(snap.info.st_mode) ||
-            snap.info.st_size < 8 || snap.info.st_size > (32 << 20) || !snap.matches_choice(entry)) continue;
+        if (!snap.capture(file.fd) || !S_ISREG(snap.info.st_mode)) continue;
+        // Preserve the original approval even if the new bytes are not an image.
+        // Never probe a changed revision to decide whether to keep its slot.
+        if (!snap.matches_choice(entry)) {
+            if (snap.matches_identity(entry)) images->push_back({std::move(path), entry.version, entry.parent});
+            continue;
+        }
+        if (snap.info.st_size < 8 || snap.info.st_size > (32 << 20)) continue;
         unsigned char header[8];
         ssize_t n;
         do { n = read(file.fd, header, sizeof(header)); } while (n < 0 && errno == EINTR);
+        Snapshot after;
+        if (!after.capture(file.fd) || !snap.matches(after)) {
+            if (has_choice(entry)) images->push_back({std::move(path), entry.version, entry.parent});
+            continue;
+        }
         if (n != sizeof(header) || (memcmp(header, "\x89PNG\r\n\x1a\n", 8) &&
             memcmp(header, "\xff\xd8\xff", 3) && memcmp(header, "BM", 2))) continue;
         const auto &v = snap.version;
@@ -783,9 +809,11 @@ bool ImageViewerWindow::Worker::decode_collection(Job &job) {
     while (doc.remaining) {
         if (obsolete(job)) return false;
         doc.path = images[doc.position].path;
-        --doc.remaining;
         job.error = nullptr;
-        if (decode(job)) return true;
+        bool decoded = decode(job);
+        if (job.conflict) return false;
+        if (decoded) return true;
+        --doc.remaining;
         doc.position = (doc.position + (doc.mode == OpenMode::Previous ? images.size() - 1 : 1)) % images.size();
     }
     if (!job.error) job.error = "No readable PNG, JPEG or BMP in selection";
@@ -806,9 +834,16 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
     File file(path);
     Snapshot before, after, named;
     if (!before.capture(file.fd)) return fail("Cannot read image");
-    if (doc.require_version && !before.matches(doc.expected)) return fail("Selected image changed");
-    if (doc.collection && !before.matches_choice((*doc.collection)[doc.position]))
-        return fail("Selected image or folder was replaced");
+    auto changed = [&] {
+        job.conflict = true;
+        return fail("Selected image changed");
+    };
+    if (doc.collection && !before.matches_choice((*doc.collection)[doc.position])) {
+        if (!before.matches_identity((*doc.collection)[doc.position]))
+            return fail("Selected image or folder was replaced");
+        return changed();
+    }
+    if (doc.require_version && !before.matches(doc.expected)) return changed();
     if (st.st_dev != before.info.st_dev || st.st_ino != before.info.st_ino)
         return fail("File changed before reading");
     if (!S_ISREG(before.info.st_mode)) return fail("Not a regular file");
@@ -829,18 +864,20 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
         ssize_t n = read(file.fd, bytes.data() + pos, std::min(size - pos, 65536));
         if (n < 0 && errno == EINTR) continue;
         if (n < 0) return fail("Cannot read image");
-        if (!n) return fail("Unexpected end of file");
+        if (!n) return after.capture(file.fd) && !before.matches(after) ? changed() : fail("Unexpected end of file");
         pos += static_cast<int>(n);
     }
     auto stable = [&] {
-        return after.capture(file.fd) && before.matches(after) && named.lookup(path) && before.matches(named);
+        return after.capture(file.fd) && before.matches(after) && named.lookup(path) && before.matches(named) &&
+               (!doc.collection || named.matches_choice((*doc.collection)[doc.position]));
     };
-    if (!stable()) return fail("File changed while reading");
-    if (!decode_pixels(job, bytes)) return false;
+    if (!stable()) return changed();
+    bool decoded = decode_pixels(job, bytes);
     if (!stable()) {
         doc.original = {};
-        return fail("File changed during decoding");
+        return changed();
     }
+    if (!decoded) return false;
     doc.expected = before;
     return true;
 }
@@ -1001,6 +1038,8 @@ bool ImageViewerWindow::open_selection(std::shared_ptr<const Collection> files) 
 }
 
 bool ImageViewerWindow::open_image(const std::string &input) {
+    if (current_ && current_->single_choice && current_->single_choice->front().path == input)
+        return start_open(input, current_->single_choice, 0);
     return start_open(input, nullptr, 0);
 }
 
@@ -1177,19 +1216,10 @@ void ImageViewerWindow::receive_render() try {
     const auto &doc = *job->document;
     // A queued result may have outlived a rename or an atomic replacement.
     // A view-only request, however, can always use the last good original.
-    Snapshot named;
     if (loading_ && doc.clipboard_owner && !job->error &&
         !X11Backend::instance().selection_current(doc.clipboard_owner)) job->error = "Clipboard changed";
-    if (loading_ && !doc.clipboard_owner && !job->error && (!named.lookup(doc.path) || !doc.expected.matches(named))) {
-        if (doc.remaining) {
-            const auto &images = *doc.collection;
-            bool back = doc.mode == OpenMode::Previous;
-            size_t next = (doc.position + (back ? images.size() - 1 : 1)) % images.size();
-            bool queued = navigation_pending_;
-            if (start_open(images[next].path, doc.collection, next, back ? OpenMode::Previous : OpenMode::Next,
-                           doc.remaining)) navigation_pending_ = queued;
-            return;
-        }
+    if (loading_ && !doc.clipboard_owner && !job->error && !doc.matches_path()) {
+        job->conflict = true;
         job->error = "File changed before display";
     }
     if (job->error) {
@@ -1199,13 +1229,17 @@ void ImageViewerWindow::receive_render() try {
         view_ = painted_;
         is_dragging_ = false;
         fail(doc.clipboard_owner ? "Clipboard" : doc.path, job->error);
+        if (job->conflict) resolve_conflict(doc);
     } else {
         bool changed_dir = false;
         const bool opened = bool(loading_);
         if (loading_) {
             // A single explicit open keeps normal folder navigation after validation.
             if (doc.mode == OpenMode::Exact && doc.collection && doc.collection->size() == 1 &&
-                (!current_ || current_->collection != doc.collection)) loading_->collection.reset();
+                (!current_ || current_->collection != doc.collection)) {
+                if (has_choice(doc.collection->front())) loading_->single_choice = doc.collection;
+                loading_->collection.reset();
+            }
             auto slash = doc.path.rfind('/');
             std::string directory = slash ? doc.path.substr(0, slash) : "/";
             auto title = doc.clipboard_owner ? "SzpontView - Clipboard (unsaved)" : "SzpontView - " + filename_only(doc.path);
@@ -1260,6 +1294,49 @@ void ImageViewerWindow::receive_render() try {
     loading_.reset();
     view_ = painted_;
     fail(current_file_, "Not enough memory to display image");
+}
+
+void ImageViewerWindow::resolve_conflict(const Document &doc) {
+    invalidate_strip();
+    layout_strip(false);
+    if (exporting_ || confirm_->is_visible() || worker_->stopping) return;
+    const auto files = doc.collection;
+    const auto position = doc.position;
+    Snapshot latest;
+    if (!latest.lookup(doc.path) || !S_ISREG(latest.info.st_mode) ||
+        (files && !latest.matches_identity((*files)[position]))) {
+        fail(doc.path, "Image or folder replaced; reopen with Open");
+        return;
+    }
+    // Pin the revision offered by this dialog. A second write while it is
+    // visible must trigger a new decision, even on filesystems without tokens.
+    auto reload = [this, files, position, path = doc.path, latest] {
+        try {
+            auto approved = files;
+            if (files && has_choice((*files)[position])) {
+                auto updated = std::make_shared<Collection>(*files);
+                (*updated)[position].version.changes = latest.version.changes;
+                approved = std::move(updated);
+            }
+            start_open(path, approved, position, OpenMode::Exact, 0, 0, {}, &latest);
+        } catch (const std::bad_alloc &) {
+            fail(path, "Not enough memory to reload image");
+        }
+    };
+    auto skip = [this, files, position, remaining = doc.remaining, path = doc.path] {
+        if (files && current_ && files == current_->collection) {
+            // The next arrow starts beyond this slot; leave the canvas intact.
+            collection_cursor_ = position;
+        } else if (!current_ && files && remaining > 1) {
+            // No frame from this selection has been committed yet.
+            size_t next = (position + 1) % files->size();
+            start_open((*files)[next].path, files, next, OpenMode::Next, remaining - 1);
+            return;
+        }
+        fail(path, "Skipped changed image");
+    };
+    confirm_->present("Image changed", filename_only(doc.path) + "\nLoad the newer version?",
+                      "Reload", std::move(reload), "Skip", std::move(skip));
 }
 
 void ImageViewerWindow::navigate(bool forward) try {
@@ -1421,7 +1498,8 @@ void ImageViewerWindow::synchronize(bool notified) try {
     // Remember even a failed revision to avoid decoding a corrupt file every tick.
     observed_ = now;
     missing_ = false;
-    start_open(current_file_, current_->collection, current_->position);
+    start_open(current_file_, current_->collection ? current_->collection : current_->single_choice,
+               current_->position);
 } catch (const std::bad_alloc &) {
     drop_watch();
     fail(directory_, "Not enough memory to refresh folder");
@@ -1534,8 +1612,13 @@ void ImageViewerWindow::request_tile() try {
     job->generation = worker.generation.load();
     job->canvas = {0, 0, std::min(192, tile_width_ - ui_px(12)), std::min(128, ui_px(60))};
     job->document = std::make_shared<Document>();
-    job->document->collection = current_->collection;
-    job->document->position = first_tile_ + (it - strip_.begin());
+    job->tile_position = first_tile_ + (it - strip_.begin());
+    if (current_->single_choice && it->path == current_file_) {
+        job->document->collection = current_->single_choice;
+    } else {
+        job->document->collection = current_->collection;
+        job->document->position = job->tile_position;
+    }
     job->document->path = it->path;
     job->validate = it->ready;
     job->document->expected = it->version;
@@ -1559,12 +1642,13 @@ void ImageViewerWindow::receive_tile() {
     if (!job || worker.stale(*job)) return;
     tile_pending_ = false;
     const auto &doc = *job->document;
-    size_t slot = doc.position - first_tile_;
+    size_t slot = job->tile_position - first_tile_;
     if (slot < strip_.size() && strip_[slot].path == doc.path) {
         auto &tile = strip_[slot];
-        if (!job->unchanged) {
-            tile.version = job->validate ? Snapshot{} : doc.expected;
-            tile.surface = job->error ? BitmapSurface{} : std::move(job->surface);
+        bool valid = !job->error && doc.matches_path();
+        if (!valid || !job->unchanged) {
+            tile.version = valid ? doc.expected : Snapshot{};
+            tile.surface = valid ? std::move(job->surface) : BitmapSurface{};
             tile.ready = true;
             update();
         }
@@ -1579,7 +1663,9 @@ void ImageViewerWindow::select_tile(size_t position) {
     const size_t slot = position - first_tile_;
     const Snapshot *required = slot < strip_.size() && strip_[slot].surface.pixman_image()
                                ? &strip_[slot].version : nullptr;
-    if (start_open(path, current_->collection, position, OpenMode::Exact, 0, 0, {}, required)) {
+    const bool single = current_->single_choice && path == current_file_;
+    if (start_open(path, single ? current_->single_choice : current_->collection,
+                   single ? 0 : position, OpenMode::Exact, 0, 0, {}, required)) {
         if (current_->collection) collection_cursor_ = position;
         else navigation_cursor_ = path;
     }
@@ -1728,6 +1814,11 @@ void ImageViewerWindow::on_key_down(KeyEvent &event) {
     }
     if (event.modifiers().ctrl && (sym == XK_s || sym == XK_S)) { if (!exporting_) choose_export(); return; }
     if (event.modifiers().ctrl && sym == XK_o) { choose_file(); return; }
+    if (sym == XK_F5 && current_ && !current_->clipboard_owner && !loading_ && !pasting_ && !exporting_) {
+        start_open(current_file_, current_->collection ? current_->collection : current_->single_choice,
+                   current_->position);
+        return;
+    }
     if (!strip_.empty()) {
         const size_t last = image_count() - 1;
         if (sym == XK_Home) { select_tile(0); return; }

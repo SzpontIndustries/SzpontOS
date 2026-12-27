@@ -46,6 +46,7 @@ private:
         bool capture(int fd);
         bool lookup(const std::string &path, bool directory = false);
         bool same_object(const Snapshot &other) const;
+        bool matches_identity(const SzpontUI::FilePicker::OpenFile &file) const;
         bool matches_choice(const SzpontUI::FilePicker::OpenFile &file) const;
         bool matches(const Snapshot &other) const;
     } displayed_, observed_, folder_;
@@ -60,11 +61,14 @@ private:
         unsigned long clipboard_owner{};
         std::string png;
         std::shared_ptr<const Collection> collection;
+        // A single picker choice still uses ordinary folder navigation.
+        std::shared_ptr<const Collection> single_choice;
         size_t position{};
         OpenMode mode{OpenMode::Exact};
         size_t remaining{};
         Snapshot expected;
         bool require_version{};
+        bool matches_path() const;
         ImagePixels original;
     };
     struct View {
@@ -141,6 +145,7 @@ private:
                     size_t position, OpenMode mode = OpenMode::Exact, size_t remaining = 0,
                     unsigned long owner = 0, std::string png = {}, const Snapshot *required = nullptr);
     void navigate(bool forward);
+    void resolve_conflict(const Document &doc);
     void request_index();
     void stop_monitor();
     void drop_watch();
