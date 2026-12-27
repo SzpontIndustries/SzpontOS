@@ -61,10 +61,11 @@
 #include "cd.h"
 #include "builtins.h"
 #include "user_directories.h"
+#include "directory_bookmarks.h"
 
 static int cdlogical(char *);
-static int cdphysical(char *);
-static int docd(char *, int, int);
+static int cdphysical(char *, struct bookmark *, int);
+static int docd(char *, int, int, struct bookmark *);
 static char *getcomponent(char **);
 static char *findcwd(char *);
 static void updatepwd(char *);
@@ -72,6 +73,132 @@ static char *getpwd(void);
 static char *getpwd2(void);
 
 static char *curdir = NULL;	/* current working directory */
+
+enum bookmark_action { BM_LIST, BM_GO, BM_SAVE, BM_REBIND, BM_RENAME, BM_REMOVE };
+
+static const char *
+bookmark_edit(struct bookmark_list *list, enum bookmark_action action,
+    const char *name, const char *newname, const char *cwd)
+{
+	struct bookmark *b = bookmark_find(list, name);
+	if (action == BM_SAVE) {
+		if (b)
+			return "bookmark exists; use cd -B rebind NAME to replace it";
+		if (list->count == BOOKMARK_LIMIT)
+			return "bookmark limit reached";
+		b = &list->entries[list->count++];
+	} else if (!b)
+		return "unknown bookmark";
+	if (action == BM_REMOVE) {
+		struct bookmark *last = &list->entries[--list->count];
+		memmove(b, b + 1, (last - b) * sizeof(*b));
+	} else if (action == BM_RENAME) {
+		if (bookmark_find(list, newname))
+			return "bookmark name already taken";
+		memset(b->name, 0, sizeof(b->name));
+		strcpy(b->name, newname);
+	} else {
+		memset(b, 0, sizeof(*b));
+		strcpy(b->name, name);
+		strcpy(b->path, cwd);
+		if (bookmark_location(b, ".", 0) || bookmark_location(b, cwd, 0))
+			return "cannot verify current directory; retry with -P";
+	}
+	return NULL;
+}
+
+static int
+bookmark_cmd(char **args, int phys, int getcwderr)
+{
+	const char *op = *args ? *args++ : "list";
+	const char *name = *args ? *args++ : NULL;
+	const char *newname = *args ? *args++ : NULL;
+	const char *config = bltinlookup("XDG_CONFIG_HOME", 1);
+	const char *cwd = NULL, *problem = NULL;
+	struct bookmark_list *list = stalloc(sizeof(*list));
+	file_version_t old = {0};
+	struct stat st;
+	char root[256], base[256];
+	enum bookmark_action action;
+	int dir = -1, rc;
+
+	if (!strcmp(op, "list")) action = BM_LIST;
+	else if (!strcmp(op, "go")) action = BM_GO;
+	else if (!strcmp(op, "save")) action = BM_SAVE;
+	else if (!strcmp(op, "rebind")) action = BM_REBIND;
+	else if (!strcmp(op, "rename")) action = BM_RENAME;
+	else if (!strcmp(op, "remove")) action = BM_REMOVE;
+	else goto usage;
+	if (*args || (name != NULL) != (action != BM_LIST) ||
+	    (newname != NULL) != (action == BM_RENAME))
+		goto usage;
+	if ((name && !bookmark_text(name, sizeof(list->entries[0].name))) ||
+	    (newname && !bookmark_text(newname, sizeof(list->entries[0].name))))
+		error("invalid bookmark name (1-127 bytes, no control characters)");
+	if (action == BM_SAVE || action == BM_REBIND) {
+		cwd = phys ? getpwd2() : getpwd();
+		if (!cwd || !bookmark_path(cwd))
+			error("invalid or too long working directory");
+	}
+	if (config && *config == '/')
+		rc = snprintf(root, sizeof(root), "%s", config);
+	else {
+		const char *home = bltinlookup("HOME", 1);
+		if (!home || *home != '/')
+			error("HOME must be an absolute path");
+		rc = snprintf(root, sizeof(root), "%s/.config", home);
+	}
+	if ((size_t)rc >= sizeof(root) || (size_t)snprintf(base, sizeof(base),
+	    "%s/szpont-sh-%u", root, (unsigned)geteuid()) > sizeof(base) - sizeof("/.cd-12345678"))
+		error("bookmark configuration path too long");
+
+	/* No shell allocation, output or nonlocal error while holding descriptors. */
+	INTOFF;
+	if (action == BM_SAVE && ((mkdir(root, 0700) && errno != EEXIST) ||
+	    (mkdir(base, 0700) && errno != EEXIST)))
+		problem = strerror(errno);
+	else if ((dir = open(base, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)) < 0) {
+		if (errno != ENOENT || action == BM_SAVE)
+			problem = strerror(errno);
+		else if (action != BM_LIST)
+			problem = "unknown bookmark";
+		else
+			list->count = 0;
+	} else if (fstat(dir, &st) || !S_ISDIR(st.st_mode) || st.st_uid != geteuid() ||
+	    (st.st_mode & 077))
+		problem = "unsafe bookmark directory";
+	else {
+		problem = bookmark_read(dir, list, &old);
+		if (!problem && action != BM_LIST && action != BM_GO) {
+			problem = bookmark_edit(list, action, name, newname, cwd);
+			if (!problem)
+				problem = bookmark_write(dir, base, list, &old);
+		}
+	}
+	if (dir >= 0)
+		close(dir);
+	INTON;
+	if (problem)
+		error("%s: %s", base, problem);
+	if (action == BM_LIST) {
+		for (size_t i = 0; i < list->count; i++) {
+			struct bookmark *b = &list->entries[i];
+			INTOFF;
+			problem = bookmark_location(b, b->path, 0);
+			INTON;
+			out1fmt("%s\t%s\t%s\n", b->name, problem ? problem : "ready", b->path);
+		}
+	} else if (action == BM_GO) {
+		struct bookmark *b = bookmark_find(list, name);
+		if (!b)
+			error("%s: unknown bookmark (list with cd -B)", name);
+		rc = docd(b->path, 0, phys, b);
+		return getcwderr ? rc : 0;
+	}
+	return 0;
+usage:
+	error("usage: cd [-LP] -B [list | save NAME | go NAME | rename NAME NEW | remove NAME | rebind NAME]");
+}
 
 int
 cdcmd(int argc __unused, char **argv __unused)
@@ -81,11 +208,11 @@ cdcmd(int argc __unused, char **argv __unused)
 	char *p;
 	struct stat statb;
 	int ch, phys, print = 0, getcwderr = 0;
-	int rc, xdg = 0;
+	int rc, xdg = 0, bookmarks = 0;
 	int errno1 = ENOENT;
 
 	phys = Pflag;
-	while ((ch = nextopt("eLPX")) != '\0') {
+	while ((ch = nextopt("eLPXB")) != '\0') {
 		switch (ch) {
 		case 'e':
 			getcwderr = 1;
@@ -99,9 +226,16 @@ cdcmd(int argc __unused, char **argv __unused)
 		case 'X':
 			xdg = 1;
 			break;
+		case 'B':
+			bookmarks = 1;
+			break;
 		}
 	}
 
+	if (bookmarks && xdg)
+		error("-B and -X are mutually exclusive");
+	if (bookmarks)
+		return bookmark_cmd(argptr, phys, getcwderr);
 	if (*argptr != NULL && argptr[1] != NULL)
 		error("too many arguments");
 
@@ -139,7 +273,7 @@ cdcmd(int argc __unused, char **argv __unused)
 				else
 					print = strcmp(p, dest);
 			}
-			rc = docd(p, print, phys);
+			rc = docd(p, print, phys, NULL);
 			if (rc >= 0)
 				return getcwderr ? rc : 0;
 			if (errno != ENOENT)
@@ -157,14 +291,15 @@ cdcmd(int argc __unused, char **argv __unused)
  * directory name if "print" is nonzero.
  */
 static int
-docd(char *dest, int print, int phys)
+docd(char *dest, int print, int phys, struct bookmark *bookmark)
 {
 	int rc;
 
 	TRACE(("docd(\"%s\", %d, %d) called\n", dest, print, phys));
 
 	/* If logical cd fails, fall back to physical. */
-	if ((phys || (rc = cdlogical(dest)) < 0) && (rc = cdphysical(dest)) < 0)
+	if ((bookmark || phys || (rc = cdlogical(dest)) < 0) &&
+	    (rc = cdphysical(dest, bookmark, phys)) < 0)
 		return (-1);
 
 	if (print && iflag && curdir) {
@@ -234,17 +369,24 @@ cdlogical(char *dest)
 }
 
 static int
-cdphysical(char *dest)
+cdphysical(char *dest, struct bookmark *bookmark, int phys)
 {
 	char *p;
 	int rc = 0;
 
 	INTOFF;
-	if (chdir(dest) < 0) {
+	if (bookmark) {
+		const char *problem = bookmark_location(bookmark, dest, 1);
+		if (problem) {
+			INTON;
+			error("%s: %s: %s; use cd -B rebind NAME in the new directory",
+			    bookmark->name, dest, problem);
+		}
+	} else if (chdir(dest) < 0) {
 		INTON;
 		return (-1);
 	}
-	p = findcwd(NULL);
+	p = bookmark && !phys ? dest : findcwd(NULL);
 	if (p == NULL) {
 		warning("warning: failed to get name of current directory");
 		rc = 1;
