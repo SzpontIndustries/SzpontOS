@@ -215,7 +215,7 @@ sethistsize(const char *hs)
 		else
 			histsize = atoi(hs);
 		history(hist, &he, H_SETSIZE, histsize);
-		history(hist, &he, H_SETUNIQUE, 1);
+		history(hist, &he, H_SETUNIQUE, 0);
 	}
 }
 
@@ -307,7 +307,7 @@ histcmd(int argc __unused, char **argv __unused)
 	struct jmploc loc, *previous = handler;
 	char *volatile editfile = NULL;
 
-	if (sh_history_count() < 2)
+	if (sh_history_previous_count() < 1)
 		error("no previous history entry");
 	if (active >= MAXHISTLOOPS)
 		error("called recursively too many times");
@@ -516,7 +516,7 @@ not_fcnumber(const char *s)
 static int
 str_to_event(const char *str, int last)
 {
-	int newest = sh_history_count() - 2; /* exclude fc itself */
+	int newest = sh_history_previous_count() - 1;
 	const char *s = str + (*str == '-' || *str == '+');
 	if (is_number(s)) {
 		long number = strtol(s, NULL, 10);

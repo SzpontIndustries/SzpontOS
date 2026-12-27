@@ -47,6 +47,7 @@ void setterm(const char *);
 int sh_edit_command(const char *, char [SH_INPUT_LIMIT + 2]);
 int sh_bind(int, char **);
 int sh_history_count(void);
+int sh_history_previous_count(void);
 const char *sh_history_entry(int);
 void sh_history_add(const char *);
 void sh_history_sync(int);

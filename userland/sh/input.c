@@ -34,6 +34,7 @@
 
 #include <stdio.h>	/* defines BUFSIZ */
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <errno.h>
 #include <ctype.h>
 #include <unistd.h>
@@ -143,8 +144,15 @@ struct editbuf {
 	struct edit_log *log;
 };
 
+enum history_policy {
+	HIST_SPACE = 1, HIST_DUPS = 2, HIST_ERASE = 4
+};
+
 struct history_list {
 	char *items[SH_HIST_MAX];
+	/* Pending operations retain the policy in force at submission. */
+	unsigned char policy[SH_HIST_MAX];
+	int staged_count;
 	int count;
 	size_t bytes;
 	int libedit;
@@ -153,7 +161,7 @@ struct history_list {
 static struct history_list history_list;
 #define s_history history_list.items
 #define s_history_count history_list.count
-static int history_limit;
+static int history_limit, history_current;
 /* Failed writes stay bound to their original absolute HISTFILE, even
  * across a temporary change of HOME, cwd or history settings. */
 struct history_delta {
@@ -162,7 +170,7 @@ struct history_delta {
 	char path[256];
 	file_version_t parent, staged;
 	char tmp[256];
-	int staged_count, sync_dir, limit, warned;
+	int sync_dir, limit, warned;
 	struct history_list entries;
 };
 static struct history_delta *pending;
@@ -179,27 +187,60 @@ history_clear(struct history_list *h)
 	while (h->count)
 		free(h->items[--h->count]);
 	h->bytes = 0;
+	h->staged_count = 0;
 }
 
 static void
-history_drop(struct history_list *h)
+history_remove(struct history_list *h, int index)
 {
-	h->bytes -= strlen(h->items[0]) + 1;
-	free(h->items[0]);
-	memmove(h->items, h->items + 1, --h->count * sizeof(*h->items));
+	h->bytes -= strlen(h->items[index]) + 1;
+	free(h->items[index]);
+	int tail = --h->count - index;
+	memmove(h->items + index, h->items + index + 1, tail * sizeof(*h->items));
+	memmove(h->policy + index, h->policy + index + 1, tail);
+	if (index < h->staged_count)
+		h->staged_count--;
+}
+
+/* Compact before applying the size limit. Superseded pending operations
+ * no longer belong to the prefix an uncertain publication can acknowledge. */
+static void
+history_erase(struct history_list *h, const char *cmd)
+{
+	int keep = 0, staged = 0;
+	for (int i = 0; i < h->count; i++) {
+		if (!strcmp(h->items[i], cmd)) {
+			h->bytes -= strlen(h->items[i]) + 1;
+			free(h->items[i]);
+			continue;
+		}
+		if (i < h->staged_count)
+			staged++;
+		h->items[keep] = h->items[i];
+		h->policy[keep++] = h->policy[i];
+	}
+	h->count = keep;
+	h->staged_count = staged;
 }
 
 static int
-history_append(struct history_list *h, const char *cmd)
+history_duplicate(const struct history_list *h, const char *cmd)
 {
-	if (h->count && !strcmp(h->items[h->count - 1], cmd))
-		return 0;
+	return h->count && !strcmp(h->items[h->count - 1], cmd);
+}
+
+static int
+history_append(struct history_list *h, const char *cmd, int policy)
+{
 	char *copy = strdup(cmd);
 	if (!copy)
 		return -1;
 	size_t n = strlen(cmd) + 1;
+	if (policy & HIST_ERASE)
+		history_erase(h, copy);
 	while (h->count >= history_limit || h->bytes + n > SH_HIST_BYTES)
-		history_drop(h);
+		history_remove(h, 0);
+	h->policy[h->count] = policy;
 	h->items[h->count++] = copy;
 	h->bytes += n;
 	return 1;
@@ -257,7 +298,7 @@ edit_decode(struct history_list *h, char *p, char *end)
 			out--;
 		*out = 0;
 		if (out - start > SH_INPUT_LIMIT || !valid_text(start, out - start) ||
-		    (out != start && history_append(h, start) < 0))
+		    (out != start && history_append(h, start, 0) < 0))
 			return 0;
 	}
 	return 1;
@@ -335,7 +376,7 @@ history_load(int dir, const char *path, struct history_list *h, file_version_t *
 		char *end = memchr(data + i, 0, size - i);
 		if (!end || end == data + i || end - (data + i) > SH_INPUT_LIMIT ||
 		    ++records > SH_HIST_MAX || !valid_text(data + i, end - (data + i)) ||
-		    history_append(h, data + i) < 0) {
+		    history_append(h, data + i, 0) < 0) {
 			ok = 0;
 			break;
 		}
@@ -388,10 +429,8 @@ history_publish(int dir, struct history_delta *d, const char *dest,
 static void
 history_published(struct history_delta *d)
 {
-	while (d->staged_count > 0) {
-		history_drop(&d->entries);
-		d->staged_count--;
-	}
+	while (d->entries.staged_count > 0)
+		history_remove(&d->entries, 0);
 	d->staged = (file_version_t){0};
 	d->sync_dir = 1;
 }
@@ -421,7 +460,7 @@ history_resolve(int dir, struct history_delta *d)
 	if (history_publish(dir, d, NULL, &d->staged, NULL))
 		return 0;
 	d->staged = (file_version_t){0};
-	d->staged_count = 0;
+	d->entries.staged_count = 0;
 	return 1;
 }
 
@@ -456,7 +495,7 @@ history_replace(int dir, struct history_delta *d, const struct history_list *h,
 		return 0;
 	}
 	d->staged = staged;
-	d->staged_count = d->entries.count;
+	d->entries.staged_count = d->entries.count;
 	if (history_publish(dir, d, d->path, &staged, old->filesystem ? old : NULL))
 		return history_resolve(dir, d) && !d->entries.count;
 	history_published(d);
@@ -513,10 +552,21 @@ history_sync(struct history_delta *delta, int refresh)
 	if (!history_load(dir, path, &latest, &version))
 		goto out;
 	if (delta && delta->entries.count) {
-		for (int i = 0; i < delta->entries.count; i++)
-			if (history_append(&latest, delta->entries.items[i]) < 0)
+		for (int i = 0; i < delta->entries.count;) {
+			const char *cmd = delta->entries.items[i];
+			int policy = delta->entries.policy[i];
+			/* Another tab may have appended this command since PS1. */
+			if ((policy & HIST_DUPS) && !(policy & HIST_ERASE) &&
+			    history_duplicate(&latest, cmd)) {
+				/* A later retry must not revive a rejected operation. */
+				history_remove(&delta->entries, i);
+				continue;
+			}
+			if (history_append(&latest, cmd, policy) < 0)
 				goto out;
-		if (!history_replace(dir, delta, &latest, &version))
+			i++;
+		}
+		if (delta->entries.count && !history_replace(dir, delta, &latest, &version))
 			goto out;
 	}
 	/* Keep fc's view stable until the next top-level prompt. */
@@ -595,12 +645,13 @@ sh_history_sync(int refresh)
 	uid_t owner = geteuid();
 	if (owner != history_owner || strcmp(path, history_path)) {
 		history_clear(&history_list);
+		history_current = 0;
 		history_parent = (file_version_t){0};
 		history_owner = owner;
 		strcpy(history_path, path);
 	}
 	while (s_history_count > history_limit)
-		history_drop(&history_list);
+		history_remove(&history_list, 0);
 	if (privileged || getuid() != owner)
 		return;
 	int handled = 0;
@@ -624,21 +675,105 @@ sh_history_count(void)
 	return s_history_count;
 }
 
+int
+sh_history_previous_count(void)
+{
+	/* A filtered fc invocation did not occupy the newest slot. */
+	return s_history_count - history_current;
+}
+
 const char *
 sh_history_entry(int index)
 {
 	return s_history[index];
 }
 
+static int
+history_control(void)
+{
+	static const struct {
+		const char *name;
+		int flags;
+	} controls[] = {
+		{ "ignorespace", HIST_SPACE },
+		{ "ignoredups", HIST_DUPS },
+		{ "ignoreboth", HIST_SPACE | HIST_DUPS },
+		{ "erasedups", HIST_ERASE }
+	};
+	int policy = 0;
+	const char *p = lookupvar("HISTCONTROL");
+	while (p && *p) {
+		size_t n = strcspn(p, ":");
+		for (size_t i = 0; i < sizeof(controls) / sizeof(*controls); i++)
+			if (strlen(controls[i].name) == n && !memcmp(p, controls[i].name, n))
+				policy |= controls[i].flags;
+		p += n;
+		if (*p)
+			p++;
+	}
+	return policy;
+}
+
+/* Match the complete, untrimmed submission. Preserve fnmatch escapes and
+ * the colons inside POSIX character classes. A bare & means ignoredups. */
+static int
+history_ignored(const char *cmd, int *policy)
+{
+	const char *ignore = lookupvar("HISTIGNORE");
+	if ((*policy & HIST_SPACE) && cmd[0] == ' ')
+		return 1;
+	if (ignore && *ignore) {
+		char *patterns = strdup(ignore);
+		if (!patterns)
+			return 1; /* Never record a command we could not check. */
+		char *start = patterns, *p = patterns;
+		for (;;) {
+			if (*p == '\\' && p[1]) {
+				p += 2;
+				continue;
+			}
+			if (p[0] == '[' && p[1] == ':') {
+				char *end = p + 2 + strspn(p + 2, "abcdefghijklmnopqrstuvwxyz");
+				if (end[0] == ':' && end[1] == ']') {
+					p = end + 2;
+					continue;
+				}
+			}
+			if (*p && *p != ':') {
+				p++;
+				continue;
+			}
+			int last = !*p;
+			*p = '\0';
+			if (!strcmp(start, "&"))
+				*policy |= HIST_DUPS;
+			else if (*start && !fnmatch(start, cmd, 0)) {
+				free(patterns);
+				return 1;
+			}
+			if (last)
+				break;
+			start = ++p;
+		}
+		free(patterns);
+	}
+	return (*policy & HIST_DUPS) && history_duplicate(&history_list, cmd);
+}
+
 void
 sh_history_add(const char *cmd)
 {
 	size_t len = strlen(cmd);
+	history_current = 0;
 	if (!history_limit || !len || len > SH_INPUT_LIMIT || !valid_text(cmd, len))
 		return;
 	INTOFF;
-	/* A local duplicate need not be adjacent on disk after another tab wrote. */
-	history_append(&history_list, cmd);
+	int policy = history_control();
+	if (history_ignored(cmd, &policy)) {
+		INTON;
+		return;
+	}
+	history_current = history_append(&history_list, cmd, policy) > 0;
 	if (history_path[0] && rootshell) {
 		struct history_delta **slot = history_pending();
 		if (!*slot) {
@@ -650,12 +785,7 @@ sh_history_add(const char *cmd)
 			}
 		}
 		struct history_delta *d = *slot;
-		int before = d ? d->entries.count : 0;
-		int added = d ? history_append(&d->entries, cmd) : -1;
-		if (added >= 0) {
-			/* Retention may evict part of an unconfirmed prefix. */
-			int dropped = before + added - d->entries.count;
-			d->staged_count = d->staged_count > dropped ? d->staged_count - dropped : 0;
+		if (d && history_append(&d->entries, cmd, policy) > 0) {
 			history_retry(slot, 1, 0, 0);
 		} else {
 			if (*slot && !(*slot)->entries.count && !(*slot)->sync_dir) {
@@ -722,6 +852,7 @@ sh_history_finish(int accepted)
 	if (command_from_parser && command.len && command.data[command.len - 1] == '\n')
 		command.data[--command.len] = 0;
 	command_from_parser = 0;
+	history_current = 0;
 	if (accepted && command.len && !command_overflow &&
 	    command.data[strspn(command.data, " \t\n")])
 		sh_history_add(command.data);
