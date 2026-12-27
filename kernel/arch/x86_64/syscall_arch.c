@@ -19,9 +19,14 @@ void syscall_arch_init(void) {
 
     /* 2. Configure STAR MSR
      * Bits [47:32] = Kernel CS (0x08), Kernel SS = 0x10
-     * Bits [63:48] = User CS base for sysret (0x10 -> User SS = 0x18 | 3, User CS = 0x20 | 3)
+     * Bits [63:48] = User selector base for SYSRET. Include the RPL=3 bits:
+     *   SYSRET loads SS = base + 8, CS = base + 16 (RPL3).
+     * On AMD the RPL bits of the SS selector are not forced to 3 by SYSRET,
+     * so a base of 0x10 would produce SS=0x18 (RPL0 selector) and the next
+     * interrupt return (IRETQ) would fault with #GP on selector 0x18.
+     * 0x13 yields SS=0x1B and CS=0x23 on all CPUs.
      */
-    uint64_t star = ((uint64_t)0x0010 << 48) | ((uint64_t)0x0008 << 32);
+    uint64_t star = ((uint64_t)0x0013 << 48) | ((uint64_t)0x0008 << 32);
     wrmsr(MSR_STAR, star);
 
     /* 3. Configure LSTAR with syscall_entry handler */
