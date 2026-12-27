@@ -44,6 +44,7 @@
 #include <sys/file.h>
 #include <poll.h>
 #include <limits.h>
+#include <locale.h>
 #include <wchar.h>
 
 /*
@@ -600,15 +601,68 @@ term_write(const void *buf, size_t n)
 
 #define term_literal(s) term_write(s, sizeof(s) - 1)
 
-/* Input is validated UTF-8. A terminal graphic owns all following
- * zero-width marks, but never crosses a control or line break. */
 static int
-cell_width(const char *s, int n)
+regional(wchar_t c)
 {
-	if ((unsigned char)*s < 128)
-		return *s >= ' ' && *s != 127 ? 1 : -1;
-	wchar_t wc;
-	return mbtowc(&wc, s, n) > 0 ? wcwidth(wc) : -1;
+	return c >= 0x1f1e6 && c <= 0x1f1ff;
+}
+
+static int
+pictograph(wchar_t c)
+{
+	return (c >= 0x1f000 && c <= 0x1faff && !regional(c)) ||
+	    (c >= 0x2190 && c <= 0x2bff) || c == 0xa9 || c == 0xae ||
+	    c == 0x203c || c == 0x2049 || c == 0x2122 || c == 0x2139 ||
+	    c == 0x3030 || c == 0x303d || c == 0x3297 || c == 0x3299;
+}
+
+static int
+modifier(wchar_t c)
+{
+	return c >= 0x1f3fb && c <= 0x1f3ff;
+}
+
+static int
+scalar_width(wchar_t c)
+{
+	if (c == 0x200d || (c >= 0xe0020 && c <= 0xe007f))
+		return 0;
+	return wcwidth(c);
+}
+
+/* Match Szponterm's graphic: one base, optional suffixes and at most two
+ * cells. Keep offsets in the original string, even for invisible marks.
+ * Bound decoding by n as prompts need not be valid UTF-8. */
+static int
+cell_width(const char *s, int n, int *bytes)
+{
+	wchar_t base = (unsigned char)*s;
+	int used = base < 128 ? 1 : mbtowc(&base, s, n);
+	if (used <= 0) {
+		*bytes = 1;
+		return -1;
+	}
+	int width = base < 128 ? (base >= ' ' && base != 127 ? 1 : -1) : scalar_width(base);
+	int pair = regional(base), emoji = pictograph(base), join = 0;
+	int key = base == '#' || base == '*' || (base >= '0' && base <= '9');
+	while (width >= 0 && used < n && (unsigned char)s[used] >= 128) {
+		wchar_t c;
+		int size = mbtowc(&c, s + used, n - used);
+		if (size <= 0)
+			break;
+		int wide = (pair && regional(c)) || (join && pictograph(c)) ||
+		    (emoji && modifier(c)) || (key && c == 0x20e3) ||
+		    ((key || emoji) && c == 0xfe0f);
+		if (wide)
+			width = 2;
+		else if (scalar_width(c) != 0)
+			break;
+		pair = 0;
+		join = emoji && c == 0x200d;
+		used += size;
+	}
+	*bytes = used;
+	return width;
 }
 
 static int
@@ -619,48 +673,43 @@ prev_scalar(const char *line, int pos)
 }
 
 static int
-next_scalar(const char *line, int pos)
+next_char(const char *s, int pos, int len)
 {
-	do { pos++; } while ((line[pos] & 0xc0) == 0x80);
-	return pos;
+	int bytes;
+	cell_width(s + pos, len - pos, &bytes);
+	return pos + bytes;
 }
 
 static int
 prev_char(const char *s, int pos)
 {
-	int start = prev_scalar(s, pos);
-	while (start && cell_width(s + start, pos - start) == 0) {
-		int base = prev_scalar(s, start);
-		if (cell_width(s + base, start - base) < 0)
+	/* Find an unambiguous start, then resolve joiners and flag parity
+	 * forwards. pos may be a splice point inside the new graphic. */
+	int start = pos;
+	do {
+		start = prev_scalar(s, start);
+		wchar_t c;
+		if (!start || (unsigned char)s[start] < 128 ||
+		    mbtowc(&c, s + start, pos - start) <= 0)
 			break;
-		pos = start;
-		start = base;
+		if (scalar_width(c) && !modifier(c) && !regional(c) &&
+		    !(pictograph(c) && start >= 3 && !memcmp(s + start - 3, "\xe2\x80\x8d", 3)))
+			break;
+	} while (start);
+	for (;;) {
+		int end = next_char(s, start, pos);
+		if (end >= pos)
+			return start;
+		start = end;
 	}
-	return start;
-}
-
-static int
-next_char(const char *s, int pos)
-{
-	int end = next_scalar(s, pos);
-	if (cell_width(s + pos, end - pos) >= 0) {
-		while ((unsigned char)s[end] >= 128) {
-			int next = next_scalar(s, end);
-			if (cell_width(s + end, next - end) != 0)
-				break;
-			end = next;
-		}
-	}
-	return end;
 }
 
 /* Inserting a base or deleting a newline may join two old units. */
 static void
 align_cursor(struct editbuf *b)
 {
-	if (b->pos && b->pos < b->len &&
-	    cell_width(b->data + b->pos, b->len - b->pos) == 0)
-		b->pos = next_char(b->data, prev_char(b->data, b->pos));
+	if (b->pos && b->pos < b->len && (unsigned char)b->data[b->pos] >= 128)
+		b->pos = next_char(b->data, prev_char(b->data, b->pos), b->len);
 }
 
 /* Record only inserted or removed bytes. Cursor positions can differ from
@@ -739,6 +788,7 @@ edit_insert(struct editbuf *b, const char *text, int n, int overlap,
 	if (n)
 		insert_text(b, text, n); /* already reserved */
 	b->pos += overlap;
+	align_cursor(b);
 	return 1;
 }
 
@@ -765,6 +815,7 @@ replay_edit(struct editbuf *b, int redo)
 		insert_text(b, s->text.data, s->text.len);
 	}
 	b->pos = redo ? s->after : s->before;
+	align_cursor(b);
 	log->applied += redo ? 1 : -1;
 }
 
@@ -773,17 +824,21 @@ replay_edit(struct editbuf *b, int redo)
 static int
 word_boundary(const struct editbuf *b, int forward, int whitespace_only)
 {
-	int pos = b->pos, in_word = 0;
-	while (forward ? pos < b->len : pos > 0) {
-		int at = forward ? pos : prev_char(b->data, pos);
-		unsigned char c = b->data[at];
-		if (whitespace_only ? !isspace(c) : (c >= 128 || isalnum(c)))
-			in_word = 1;
-		else if (in_word)
+	/* Remember the last word start for backwards motion. Repeated reverse
+	 * scans would recount an entire run of regional indicators per flag. */
+	int pos = forward ? b->pos : 0, limit = forward ? b->len : b->pos;
+	int start = 0, in_word = 0;
+	while (pos < limit) {
+		unsigned char c = b->data[pos];
+		int word = whitespace_only ? !isspace(c) : (c >= 128 || isalnum(c));
+		if (word && !in_word)
+			start = pos;
+		if (forward && !word && in_word)
 			break;
-		pos = forward ? next_char(b->data, at) : at;
+		in_word = word;
+		pos = next_char(b->data, pos, limit);
 	}
-	return pos;
+	return forward ? pos : start;
 }
 
 /* Consecutive kills form one yank in source order, but each remains a
@@ -804,6 +859,7 @@ delete_range(struct editbuf *b, int start, int end, struct editbuf *cut,
 		insert_text(cut, b->data + start, n);
 	}
 	erase_range(b, start, end);
+	align_cursor(b);
 	return 1;
 }
 
@@ -905,17 +961,17 @@ layout_text(struct layout *l, const char *s, int len, int prompt)
 				emit(l, &visible, 1);
 				i++;
 			} else {
-				int end = next_char(s, i);
-				int width = cell_width(s + i, end - i);
+				int bytes;
+				int width = cell_width(s + i, len - i, &bytes);
 				if (width < 0) {
 					emit(l, "?", 1);
 					width = 1;
-				} else {
+				} else if (width) {
 					if (l->col + width > l->width)
 						new_row(l);
-					emit(l, s + i, end - i);
+					emit(l, s + i, bytes);
 				}
-				i = end;
+				i += bytes;
 				l->col += width - 1;
 			}
 			if (++l->col < l->width)
@@ -948,7 +1004,8 @@ redraw(struct display *d, const struct editbuf *b)
 	int plen = strlen(prompt);
 	layout_text(&l, prompt, plen, 1);
 	layout_text(&l, b->data, b->pos, 0);
-	if (b->pos < b->len && l.col + cell_width(b->data + b->pos, b->len - b->pos) > l.width)
+	int bytes;
+	if (b->pos < b->len && l.col + cell_width(b->data + b->pos, b->len - b->pos, &bytes) > l.width)
 		new_row(&l);
 	int row = l.row, col = l.col;
 	l.top = row >= d->rows ? row - d->rows + 1 : 0;
@@ -1260,7 +1317,7 @@ insert_completion(struct editbuf *b, const char *name, size_t len, char q, int u
 	if ((!q && strchr(" \t\n;|&()<>\"'", *tail)) || (q && *tail == q))
 		overlap = 0;
 	while (overlap && memcmp(text + n - overlap, tail, overlap))
-		overlap--;
+		overlap = prev_scalar(tail, overlap);
 	if (unique && b->pos == b->len) {
 		if (q)
 			text[n++] = q;
@@ -1297,7 +1354,21 @@ sh_tab_complete(struct editbuf *b, struct display *d, int repeat)
 			ambiguous = 1;
 		end = j;
 	}
-	while (end > len && (first[end] & 0xc0) == 0x80) end--;
+	/* A common byte prefix can end inside a scalar, or just before a
+	 * different accent, modifier or ZWJ suffix in another candidate. */
+	if (ambiguous && end > len) {
+		for (size_t i = 0; i < c.count && end > len; i++) {
+			int pos = 0, size = strlen(c.names[i]);
+			while ((size_t)pos < end) {
+				int next = next_char(c.names[i], pos, size);
+				if ((size_t)next > end) {
+					end = (size_t)pos > len ? (size_t)pos : len;
+					break;
+				}
+				pos = next;
+			}
+		}
+	}
 	if (!insert_completion(b, first + len, end - len, c.quote,
 	    !ambiguous && first[end - 1] != '/'))
 		input_full(d);
@@ -1366,6 +1437,7 @@ recall(struct editbuf *b, struct editbuf *draft, int *index, int step,
 		*b = copy;
 	}
 	*index = target;
+	align_cursor(b);
 }
 
 /* Consume search controls before the normal editor can submit a line.
@@ -1554,6 +1626,7 @@ interactive_readline(int fd)
 	struct display d = { .cols = 80, .rows = 24, .prompt = getprompt(NULL) };
 	struct history_search *search = &d.search;
 	int bracketed = paste_terminal();
+	int c_locale = MB_CUR_MAX == 1;
 	int hist, failed = decoder.pasting ? 2 : 0;
 	int result = -1, used = 0, saved_errno, repeat_tab = 0;
 	int last_kill = 0;
@@ -1572,6 +1645,10 @@ interactive_readline(int fd)
 	hist = s_history_count;
 	if (!reserve(&line, 0) || tcsetattr(fd, TCSANOW, &raw) < 0)
 		goto done;
+	/* The terminal always speaks UTF-8, even when the parser uses C. */
+	if (c_locale)
+		setlocale(LC_CTYPE, "C.UTF-8");
+	d.save_origin = bracketed;
 	if (bracketed)
 		term_literal("\033[?2004h");
 	update_size(fd, &d);
@@ -1613,7 +1690,6 @@ interactive_readline(int fd)
 			last_kill = 0;
 			for (int i = 0; i < n; i++) {
 				if (receive_paste(b, &paste, &d, &failed, bytes[i])) {
-					align_cursor(b);
 					if (search->step && oldlen != b->len)
 						search_history(search, 0);
 					update_size(fd, &d);
@@ -1681,7 +1757,7 @@ interactive_readline(int fd)
 			}
 			/* FALLTHROUGH */
 		case KEY_DELETE:
-			if (end < b->len) end = next_char(b->data, end);
+			if (end < b->len) end = next_char(b->data, end, b->len);
 			break;
 		case 1: b->pos = 0; break;
 		case 5: b->pos = b->len; break;
@@ -1689,7 +1765,7 @@ interactive_readline(int fd)
 			if (b->pos) b->pos = prev_char(b->data, b->pos);
 			break;
 		case 6:
-			if (b->pos < b->len) b->pos = next_char(b->data, b->pos);
+			if (b->pos < b->len) b->pos = next_char(b->data, b->pos, b->len);
 			break;
 		case KEY_WORD_BACK: case KEY_WORD_FORWARD:
 			b->pos = word_boundary(b, key == KEY_WORD_FORWARD, 0);
@@ -1737,9 +1813,11 @@ interactive_readline(int fd)
 				input_full(&d);
 				break;
 			}
-			if (!search->step && line.pos == line.len &&
-			    cell_width(pending, len) == 1 && d.cursor_col + 1 < d.cols - 1) {
-				/* Ordinary typing should not repaint a large paste. */
+			int size;
+			if (!search->step && start == oldlen && d.cursor_col + 1 < d.cols &&
+			    cell_width(pending, len, &size) == 1 &&
+			    (len == 1 || prev_char(line.data, line.len) == start)) {
+				/* Only a new, independent cell can bypass layout. */
 				term_write(pending, len);
 				d.cursor_col++;
 				continue;
@@ -1752,7 +1830,6 @@ interactive_readline(int fd)
 			}
 			last_kill = cut != NULL;
 		}
-		align_cursor(b);
 		if (search->step && oldlen != b->len)
 			search_history(search, 0);
 		redraw(&d, &line);
@@ -1771,6 +1848,8 @@ restore:
 		term_literal("^C");
 	if (bracketed)
 		term_literal("\033[?2004l");
+	if (c_locale)
+		setlocale(LC_CTYPE, "C");
 	while (tcsetattr(fd, TCSANOW, &orig) < 0) {
 		if (errno != EINTR) {
 			saved_errno = errno;
