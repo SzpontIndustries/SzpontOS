@@ -444,7 +444,8 @@ struct PickerIdentity {
         return 0;
     }
 
-    int read(const std::string &name, int directory_fd = -1, bool follow_link = true) {
+    int read(const std::string &name, int directory_fd = -1, bool follow_link = true,
+             struct stat *metadata = nullptr) {
         if (name.size() >= 256) return ENAMETOOLONG;
         const char *path = name.c_str();
         struct stat st{};
@@ -461,6 +462,7 @@ struct PickerIdentity {
         }
         type = st.st_mode & S_IFMT;
         if (!S_ISDIR(type) && !S_ISREG(type)) return EINVAL;
+        if (metadata) *metadata = st;
         if (directory_fd >= 0 || !symlink) return version(path, directory_fd, st, object);
         int fd;
         do { fd = open(path, O_PATH | O_NONBLOCK | O_CLOEXEC); } while (fd < 0 && errno == EINTR);
@@ -481,6 +483,8 @@ struct PickerSnapshot {
         std::string key;
         PickerIdentity identity;
         std::shared_ptr<const Location> location{};
+        off_t size{};
+        timespec modified{};
     };
     using Rows = std::vector<Row>;
     using Choice = std::shared_ptr<const Row>;
@@ -493,8 +497,11 @@ struct PickerSnapshot {
 
 struct PickerIO {
     enum class Action { Initial, Browse, Open, Save, Refresh, Create, Filter, Search };
+    enum class Sort { Name, Modified, Size };
     struct Job {
         Action action;
+        Sort sort{Sort::Name};
+        bool descending{};
         uint64_t generation;
         std::string target, initial_name, folder_name;
         std::string save_extension;
@@ -507,6 +514,7 @@ struct PickerIO {
         std::optional<PickerSnapshot::Row> expected, restore;
         std::vector<PickerSnapshot::Choice> choices;
         bool track_renames{};
+        std::map<std::string_view, int> by_name;
         std::map<std::pair<unsigned long, unsigned long>, int> unique_files;
         std::vector<FilePicker::OpenFile> paths;
         std::vector<size_t> failed;
@@ -520,6 +528,27 @@ struct PickerIO {
         std::unique_ptr<Job> next_retired;
         int error{};
         bool accepted{};
+
+        bool precedes(const PickerSnapshot::Row &a, const PickerSnapshot::Row &b) const {
+            if (a.entry.icon != b.entry.icon) return a.entry.icon == ":folder";
+            const auto &left = descending ? b : a;
+            const auto &right = descending ? a : b;
+            if (sort == Sort::Size && left.size != right.size) return left.size < right.size;
+            if (sort == Sort::Modified) {
+                if (left.modified.tv_sec != right.modified.tv_sec)
+                    return left.modified.tv_sec < right.modified.tv_sec;
+                if (left.modified.tv_nsec != right.modified.tv_nsec)
+                    return left.modified.tv_nsec < right.modified.tv_nsec;
+            }
+            if (left.entry.title != right.entry.title) return left.entry.title < right.entry.title;
+            return left.entry.detail < right.entry.detail;
+        }
+
+        void sort_results() {
+            std::sort(snapshot.results.begin(), snapshot.results.end(), [this](const auto &a, const auto &b) {
+                return precedes(*a, *b);
+            });
+        }
     };
 
     int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -702,7 +731,7 @@ struct PickerIO {
         // makes this whole snapshot stale, so the UI only needs readiness.
         job.watch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
         if (job.watch >= 0 && inotify_add_watch(job.watch, target.c_str(),
-                IN_CREATE | IN_DELETE | IN_MOVE | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF) < 0) {
+                IN_CREATE | IN_DELETE | IN_MOVE | IN_ATTRIB | IN_CLOSE_WRITE | IN_DELETE_SELF | IN_MOVE_SELF) < 0) {
             ::close(job.watch);
             job.watch = -1;
         }
@@ -720,23 +749,17 @@ struct PickerIO {
             std::string name(entry->d_name);
             if (name.empty() || name == "." || name == "..") continue;
             PickerIdentity identity;
-            if (int error = identity.read(join_path(target, name))) {
+            struct stat metadata{};
+            if (int error = identity.read(join_path(target, name), -1, true, &metadata)) {
                 if (error == ENOENT || error == ELOOP || error == EACCES || error == EPERM ||
                     error == ENOTDIR || error == ENAMETOOLONG || error == EINVAL) continue;
                 return error;
             }
             bool folder = S_ISDIR(identity.type);
             auto key = folder ? std::string{} : picker_key(name);
-            rows.push_back({{std::move(name), {}, folder ? ":folder" : ":file"}, std::move(key), identity});
+            rows.push_back({{std::move(name), {}, folder ? ":folder" : ":file"}, std::move(key), identity,
+                            {}, metadata.st_size, metadata.st_mtim});
         }
-        struct Cancelled {};
-        try {
-            std::sort(rows.begin(), rows.end(), [&](const auto &a, const auto &b) {
-                if (generation != job.generation) throw Cancelled{};
-                if (a.entry.icon != b.entry.icon) return a.entry.icon == ":folder";
-                return a.entry.title < b.entry.title;
-            });
-        } catch (const Cancelled &) { return ECANCELED; }
 
         // Resolve the name again while the original directory is still pinned.
         if (int error = check_folder(target, before, true)) return error;
@@ -771,6 +794,9 @@ struct PickerIO {
                 batch->generation = job.generation;
                 batch->partial = true;
                 batch->snapshot.results = results;
+                batch->sort = job.sort;
+                batch->descending = job.descending;
+                batch->sort_results();
                 budget.published = results.size();
                 publish(std::move(batch));
             }
@@ -802,12 +828,13 @@ struct PickerIO {
             if (key.find(job.filter_query) == std::string::npos ||
                 (job.filter && !job.filter->matches_extension(key))) continue;
             PickerIdentity identity;
-            if (identity.read(child)) { job.skipped = true; continue; }
+            if (identity.read(child, -1, true, &st)) { job.skipped = true; continue; }
             if (!S_ISREG(identity.type)) continue;
             auto relative = depth ? path.substr(job.target == "/" ? 1 : job.target.size() + 1) : ".";
             auto location = std::make_shared<PickerSnapshot::Location>(PickerSnapshot::Location{std::move(child), parent});
             results.push_back(std::make_shared<PickerSnapshot::Row>(PickerSnapshot::Row{
-                {std::move(name), std::move(relative), ":file"}, {}, identity, std::move(location)}));
+                {std::move(name), std::move(relative), ":file"}, {}, identity, std::move(location),
+                st.st_size, st.st_mtim}));
         }
         job.limited = true;
         return 0;
@@ -817,7 +844,7 @@ struct PickerIO {
         const auto &rows = *job.snapshot.rows;
         auto &visible = job.snapshot.visible;
         visible.reserve(rows.size());
-        int aliases = 0, candidate = -1;
+        int aliases = 0;
         bool exact = false;
         for (size_t i = 0; i < rows.size(); ++i) {
             if (generation != job.generation) return ECANCELED;
@@ -832,24 +859,37 @@ struct PickerIO {
                     ++aliases;
                     if (!exact) {
                         job.matched = static_cast<int>(i);
-                        candidate = show ? static_cast<int>(visible.size()) : -1;
                     }
                     if (same_name) exact = true;
                 } else if (same_name) job.lost_selection = true;
             }
-            if (!show) continue;
-            if (folder) ++job.folders;
+            if (show) visible.push_back(i);
+        }
+        // Only reorder the projection. The immutable scan is shared with the
+        // live list and may still be referenced by selected entries.
+        struct Cancelled {};
+        try {
+            std::sort(visible.begin(), visible.end(), [&](size_t a, size_t b) {
+                if (generation != job.generation) throw Cancelled{};
+                return job.precedes(rows[a], rows[b]);
+            });
+        } catch (const Cancelled &) { return ECANCELED; }
+        for (size_t i = 0; i < visible.size(); ++i) {
+            if (generation != job.generation) return ECANCELED;
+            const auto &row = rows[visible[i]];
+            if (int(visible[i]) == job.matched) job.selected = int(i);
+            if (job.track_renames) job.by_name.emplace(row.entry.title, int(i));
+            if (S_ISDIR(row.identity.type)) ++job.folders;
             else if (job.track_renames && !row.identity.multiple) {
                 const auto &id = row.identity.link.inode ? row.identity.link : row.identity.object;
-                auto inserted = job.unique_files.emplace(std::make_pair(id.filesystem, id.inode), int(visible.size()));
+                auto inserted = job.unique_files.emplace(std::make_pair(id.filesystem, id.inode), int(i));
                 if (!inserted.second) inserted.first->second = -1;
             }
-            visible.push_back(i);
         }
         // A sole remaining hard link may just be the survivor of an unlink.
         if (job.restore && !exact && (aliases != 1 || job.restore->identity.multiple ||
                                       rows[job.matched].identity.multiple)) job.lost_selection = true;
-        if (!job.lost_selection) job.selected = candidate;
+        if (job.lost_selection) job.selected = -1;
         return 0;
     }
 
@@ -897,7 +937,9 @@ struct PickerIO {
             SearchBudget budget;
             int root = open_folder(job.target);
             if (root < 0) return errno;
-            return search_tree(job, budget, job.target, root, 0);
+            int error = search_tree(job, budget, job.target, root, 0);
+            job.sort_results();
+            return error;
         }
         if (job.action == Action::Filter) return filter_files(job);
         if (job.rescan) {
@@ -1023,6 +1065,9 @@ struct FilePicker::Content : Widget {
     std::string query;
     std::shared_ptr<TextBox> search{std::make_shared<NavigationInput<TextBox>>()};
     std::shared_ptr<SegmentedControl> types{std::make_shared<NavigationInput<SegmentedControl>>()};
+    std::shared_ptr<SegmentedControl> order{std::make_shared<NavigationInput<SegmentedControl>>()};
+    std::shared_ptr<Button> direction{std::make_shared<Button>("Ascending")};
+    bool descending{};
     std::string directory;
     std::string status;
     std::shared_ptr<TextBox> path{std::make_shared<NavigationInput<TextBox>>()};
@@ -1079,6 +1124,15 @@ struct FilePicker::Content : Widget {
           apply(std::make_shared<Button>(save ? "Save" : "Open")) {
         add_child(path);
         add_child(search);
+        order->set_options({"Name", "Modified", "Size"});
+        order->on_selected.connect([this](int) { reorder(); });
+        direction->on_click.connect([this] {
+            descending = !descending;
+            direction->set_text(descending ? "Descending" : "Ascending");
+            reorder();
+        });
+        add_child(order);
+        add_child(direction);
         if (!save) {
             add_child(recursive);
             recursive->on_toggled.connect([this](bool) { schedule_filter(); });
@@ -1199,6 +1253,9 @@ struct FilePicker::Content : Widget {
         std::map<std::string_view, int> paths;
         for (size_t i = 0; i < snapshot.results.size(); ++i)
             paths.emplace(snapshot.results[i]->location->path, int(i));
+        // A failed submission still refers to the current local projection.
+        if (!projection && !snapshot.visible.empty())
+            for (int i : files->marks_) paths.emplace(files->row_at(i).entry.title, i);
         auto find = [&](const Choice &old) {
             if (!old) return -1;
             if (old->location) {
@@ -1207,18 +1264,11 @@ struct FilePicker::Content : Widget {
                 auto &row = files->row_at(it->second);
                 return row.location->parent == old->location->parent && row.identity == old->identity ? it->second : -1;
             }
-            // Local rows are already sorted (folders first). Only follow a
-            // rename if neither side could be a surviving hard-link alias.
-            auto &visible = snapshot.visible;
-            auto it = std::lower_bound(visible.begin(), visible.end(), *old, [&](size_t i, const auto &key) {
-                auto &entry = (*snapshot.rows)[i].entry;
-                if (entry.icon != key.entry.icon) return entry.icon == ":folder";
-                return entry.title < key.entry.title;
-            });
-            if (it != visible.end()) {
-                auto &row = (*snapshot.rows)[*it];
-                if (row.entry.title == old->entry.title) return row.identity == old->identity ? int(it - visible.begin()) : -1;
-            }
+            const auto &names = projection ? projection->by_name : paths;
+            auto it = names.find(old->entry.title);
+            if (it != names.end())
+                return files->row_at(it->second).identity == old->identity ? it->second : -1;
+            // Only follow a rename if neither side could be a hard-link alias.
             if (!projection || old->identity.multiple) return -1;
             auto &id = old->identity.link.inode ? old->identity.link : old->identity.object;
             auto match = projection->unique_files.find({id.filesystem, id.inode});
@@ -1317,14 +1367,23 @@ struct FilePicker::Content : Widget {
 
     void projection(PickerIO::Job &job, bool preserve_view) {
         job.revision = revision;
+        job.sort = static_cast<PickerIO::Sort>(order->selected());
+        job.descending = descending;
         job.recursive = tree_search();
         job.filter_query = query;
         job.hidden = hidden->is_checked();
         job.restore = selection;
-        job.track_renames = !choices.empty();
+        job.track_renames = focus || !choices.empty();
         job.preserve_view = preserve_view;
         auto type = static_cast<size_t>(types->selected());
         if (type < filters.size()) job.filter = filters[type];
+    }
+
+    void reorder() {
+        if (!files->snapshot.rows) return;
+        if (!choices.empty() && files->selected_ >= 0) focus = files->choice(files->selected_);
+        pending_first = 0;
+        project_current();
     }
 
     void schedule_filter() {
@@ -1363,7 +1422,7 @@ struct FilePicker::Content : Widget {
             filter_pending = false;
             searching = true;
             search_info = "Searching…";
-            projection(*job, background);
+            projection(*job, background || pending_first.has_value());
         } else {
             job->action = Action::Filter;
             job->snapshot.rows = files->snapshot.rows;
@@ -1810,8 +1869,12 @@ struct FilePicker::Content : Widget {
         search->set_bounds({gap, filter_y, split - gap * 2 - subfolders, row});
         if (!save) recursive->set_bounds({split - subfolders, filter_y, subfolders - gap, row});
         if (!filters.empty()) types->set_bounds({split, filter_y, width() - split - gap, row});
-        int top = filter_y + row + ui_px(28), list_height = height() - top - row - gap * 2;
+        int sort_y = filter_y + row + gap;
+        int top = sort_y + row + ui_px(28), list_height = height() - top - row - gap * 2;
         int sidebar = width() / 3;
+        int dir_width = ui_px(120);
+        order->set_bounds({sidebar + gap * 2, sort_y, width() - sidebar - gap * 4 - dir_width, row});
+        direction->set_bounds({width() - gap - dir_width, sort_y, dir_width, row});
         places->set_bounds({gap, top, sidebar, list_height});
         files->set_bounds({sidebar + gap * 2, top, width() - sidebar - gap * 3, list_height});
         cancel->set_bounds({width() - button * 2 - gap * 2, height() - row - gap, button, row});
@@ -1837,7 +1900,7 @@ FilePicker::FilePicker(std::string title, bool save, const std::string &initial,
 
 FilePicker::FilePicker(std::string title, bool save, const std::string &initial, Window *parent,
                        std::vector<Filter> filters)
-    : Window({ui_px(720), ui_px(506)}, std::move(title)),
+    : Window({ui_px(720), ui_px(552)}, std::move(title)),
       content_(std::make_shared<Content>(*this, save, std::move(filters))) {
     set_root_widget(content_);
     on_close.connect([this] { content_->stop(); });

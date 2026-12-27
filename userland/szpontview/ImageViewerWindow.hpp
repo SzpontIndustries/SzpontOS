@@ -44,13 +44,14 @@ private:
         bool capture(int fd);
         bool lookup(const std::string &path, bool directory = false);
         bool same_object(const Snapshot &other) const;
+        bool matches_choice(const SzpontUI::FilePicker::OpenFile &file) const;
         bool matches(const Snapshot &other) const;
     } displayed_, observed_, folder_;
     int watch_fd_{-1};
     SzpontUI::TimerId poll_timer_{}, refresh_timer_{};
     bool missing_{false};
 
-    using Collection = std::vector<std::string>;
+    using Collection = std::vector<SzpontUI::FilePicker::OpenFile>;
     enum class OpenMode { Exact, Selection, Next, Previous };
     struct Document {
         std::string path;
@@ -108,7 +109,7 @@ private:
     void paste_image();
     void cancel_paste();
     void confirm_discard(std::function<void()> proceed);
-    bool open_confirmed(const Collection &paths);
+    bool open_selection(std::shared_ptr<const Collection> files);
     void choose_file();
     bool open_image(const std::string &path);
     bool start_open(const std::string &path, std::shared_ptr<const Collection> collection,

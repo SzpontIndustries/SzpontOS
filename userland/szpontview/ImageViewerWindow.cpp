@@ -102,6 +102,21 @@ bool ImageViewerWindow::Snapshot::matches(const Snapshot &other) const {
            info.st_ctime == other.info.st_ctime && info.st_ctim.tv_nsec == other.info.st_ctim.tv_nsec;
 }
 
+bool ImageViewerWindow::Snapshot::matches_choice(const FilePicker::OpenFile &file) const {
+    // Command-line and dropped paths have no picker identity.
+    if (!file.parent.filesystem && !file.parent.inode && !file.parent.generation) return true;
+    auto matches_token = [](const Snapshot &snapshot, const file_version_t &token) {
+        if (!token.filesystem)
+            return token.inode == snapshot.info.st_ino && token.generation == snapshot.info.st_dev;
+        return token.filesystem == snapshot.version.filesystem && token.inode == snapshot.version.inode &&
+               token.generation == snapshot.version.generation;
+    };
+    Snapshot parent;
+    auto slash = file.path.rfind('/');
+    return matches_token(*this, file.version) && parent.lookup(file.path.substr(0, slash ? slash : 1), true) &&
+           matches_token(parent, file.parent);
+}
+
 struct ImageViewerWindow::Export {
     std::shared_ptr<const Document> document;
     bool clipboard{};
@@ -309,7 +324,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     worker_ = std::make_unique<Worker>();
     if (worker_->started) {
         Application::instance()->watch_fd(worker_->fd, [this] { receive_render(); });
-        set_file_drop_handler([this](const Collection &paths) {
+        set_file_drop_handler([this](const std::vector<std::string> &paths) {
             if (worker_->stopping || confirm_->is_visible() ||
                 (picker_ && picker_->is_visible())) return false;
             return open_files(paths);
@@ -339,9 +354,11 @@ void ImageViewerWindow::choose_file() {
     std::vector<FilePicker::Filter> filters{
         {"Images", {std::begin(image_extensions), std::end(image_extensions)}}
     };
-    picker_ = std::make_shared<FilePicker>("Open Image", false, current_file_, this, std::move(filters));
-    picker_->on_path.connect([this](const std::string &path) {
-        open_files({path});
+    picker_ = std::make_shared<FilePicker>("Open Images", false, current_file_, this, std::move(filters));
+    picker_->set_multiple(true);
+    picker_->on_paths.connect([this](const Collection &files) {
+        try { open_selection(std::make_shared<Collection>(files)); }
+        catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory for image collection"); }
     });
     picker_->show();
 }
@@ -693,7 +710,8 @@ std::shared_ptr<const ImageViewerWindow::Collection> ImageViewerWindow::Worker::
     auto images = std::make_shared<Collection>();
     std::set<std::string> paths;
     std::set<std::tuple<uint64_t, uint64_t, uint64_t>> objects;
-    for (const auto &input_path : input) {
+    for (const auto &entry : input) {
+        const auto &input_path = entry.path;
         if (generation.load() != ticket) return {};
         if (input_path.empty() || input_path.find('\0') != std::string::npos) continue;
         auto path = input_path.find('/') == std::string::npos ? "./" + input_path : input_path;
@@ -703,7 +721,7 @@ std::shared_ptr<const ImageViewerWindow::Collection> ImageViewerWindow::Worker::
         File file(path);
         Snapshot snap;
         if (!snap.capture(file.fd) || !S_ISREG(snap.info.st_mode) ||
-            snap.info.st_size < 8 || snap.info.st_size > (32 << 20)) continue;
+            snap.info.st_size < 8 || snap.info.st_size > (32 << 20) || !snap.matches_choice(entry)) continue;
         unsigned char header[8];
         ssize_t n;
         do { n = read(file.fd, header, sizeof(header)); } while (n < 0 && errno == EINTR);
@@ -713,7 +731,7 @@ std::shared_ptr<const ImageViewerWindow::Collection> ImageViewerWindow::Worker::
         if (v.filesystem && !objects.emplace(v.filesystem, v.inode, v.generation).second) continue;
         if (!v.filesystem && snap.info.st_ino &&
             !objects.emplace(snap.info.st_dev, snap.info.st_ino, 0).second) continue;
-        images->push_back(std::move(path));
+        images->push_back({std::move(path), entry.version, entry.parent});
     }
     return images;
 }
@@ -732,7 +750,7 @@ bool ImageViewerWindow::Worker::decode_collection(Job &job) {
     const auto &images = *doc.collection;
     while (doc.remaining) {
         if (obsolete(job)) return false;
-        doc.path = images[doc.position];
+        doc.path = images[doc.position].path;
         --doc.remaining;
         job.error = nullptr;
         if (decode(job)) return true;
@@ -756,6 +774,8 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
     File file(path);
     Snapshot before, after, named;
     if (!before.capture(file.fd)) return fail("Cannot read image");
+    if (doc.collection && !before.matches_choice((*doc.collection)[doc.position]))
+        return fail("Selected image or folder was replaced");
     if (st.st_dev != before.info.st_dev || st.st_ino != before.info.st_ino)
         return fail("File changed before reading");
     if (!S_ISREG(before.info.st_mode)) return fail("Not a regular file");
@@ -895,23 +915,26 @@ void ImageViewerWindow::Worker::render(Job &job) {
     }
 }
 
-bool ImageViewerWindow::open_files(const Collection &paths) try {
-    if (paths.empty() || exporting_ || confirm_->is_visible()) return false;
-    if (unsaved_) {
-        if (loading_ || pasting_) return false;
-        confirm_discard([this, paths] { open_confirmed(paths); });
-        return true;
-    }
-    return open_confirmed(paths);
+bool ImageViewerWindow::open_files(const std::vector<std::string> &paths) try {
+    if (paths.empty()) return false;
+    auto files = std::make_shared<Collection>();
+    files->reserve(paths.size());
+    for (const auto &path : paths) files->push_back({path, {}, {}});
+    return open_selection(std::move(files));
 } catch (const std::bad_alloc &) {
     return fail(paths.front(), "Not enough memory to confirm opening images");
 }
 
-bool ImageViewerWindow::open_confirmed(const Collection &paths) try {
-    if (paths.size() == 1) return open_image(paths.front());
-    return start_open(paths.front(), std::make_shared<Collection>(paths), 0, OpenMode::Selection);
-} catch (const std::bad_alloc &) {
-    return fail(paths.front(), "Not enough memory for image collection");
+bool ImageViewerWindow::open_selection(std::shared_ptr<const Collection> files) {
+    if (files->empty() || exporting_ || confirm_->is_visible()) return false;
+    auto open = [this, files] {
+        return start_open(files->front().path, files, 0,
+                          files->size() == 1 ? OpenMode::Exact : OpenMode::Selection);
+    };
+    if (!unsaved_) return open();
+    if (loading_ || pasting_) return false;
+    confirm_discard(open);
+    return true;
 }
 
 bool ImageViewerWindow::open_image(const std::string &input) {
@@ -1089,7 +1112,7 @@ void ImageViewerWindow::receive_render() try {
             bool back = doc.mode == OpenMode::Previous;
             size_t next = (doc.position + (back ? images.size() - 1 : 1)) % images.size();
             bool queued = navigation_pending_;
-            if (start_open(images[next], doc.collection, next, back ? OpenMode::Previous : OpenMode::Next,
+            if (start_open(images[next].path, doc.collection, next, back ? OpenMode::Previous : OpenMode::Next,
                            doc.remaining)) navigation_pending_ = queued;
             return;
         }
@@ -1105,6 +1128,9 @@ void ImageViewerWindow::receive_render() try {
     } else {
         bool changed_dir = false;
         if (loading_) {
+            // A single explicit open keeps normal folder navigation after validation.
+            if (doc.mode == OpenMode::Exact && doc.collection && doc.collection->size() == 1 &&
+                (!current_ || current_->collection != doc.collection)) loading_->collection.reset();
             auto slash = doc.path.rfind('/');
             std::string directory = slash ? doc.path.substr(0, slash) : "/";
             auto title = doc.clipboard_owner ? "SzpontView - Clipboard (unsaved)" : "SzpontView - " + filename_only(doc.path);
@@ -1168,7 +1194,7 @@ void ImageViewerWindow::navigate(bool forward) try {
         size_t distance = forward ? current_->position + images.size() - collection_cursor_
                                   : collection_cursor_ + images.size() - current_->position;
         size_t remaining = distance % images.size();
-        start_open(images[collection_cursor_], current_->collection, collection_cursor_,
+        start_open(images[collection_cursor_].path, current_->collection, collection_cursor_,
                    forward ? OpenMode::Next : OpenMode::Previous, remaining ? remaining : 1);
         return;
     }
