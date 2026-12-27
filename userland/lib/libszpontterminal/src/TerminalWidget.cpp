@@ -179,12 +179,15 @@ struct TerminalWidget::ExportJob {
     std::weak_ptr<TerminalSession> session;
     std::string text;
     FilePicker::SaveTarget target;
-    file_version_t published_version{};
+    enum class Outcome { Unpublished, Published, SyncPending, Ambiguous };
+    Outcome outcome{Outcome::Unpublished};
+    std::string folder, temp;
+    file_version_t staged{};
     struct stat selected{};
     pthread_t thread{};
     std::atomic<bool> done{}, cancelled{};
-    bool running{}, confirmed{}, published{}, sync_failed{}, sync_conflict{};
-    int error{};
+    bool running{}, confirmed{}, sync_failed{};
+    int error{}, publication_error{};
 
     ~ExportJob() { if (running) pthread_join(thread, nullptr); }
 
@@ -257,37 +260,57 @@ struct TerminalWidget::ExportJob {
         ~DirectoryGuard() { close(fd); }
     };
 
-    int retry_sync() {
-        sync_conflict = false;
-        auto binding_error = [this](int cause) {
-            sync_conflict = cause == EAGAIN || cause == ENOENT || cause == ELOOP ||
-                            cause == ENOTDIR || cause == EISDIR;
-            return cause;
-        };
-        auto slash = target.path.rfind('/');
-        auto folder = target.path.substr(0, slash ? slash : 1);
-        int directory = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (directory < 0) return binding_error(errno);
-        DirectoryGuard guard{directory};
-        file_version_t pinned{};
-        if (fversion(directory, &pinned)) return errno;
-        if (!same_object(target.parent, pinned)) return binding_error(EAGAIN);
+    static bool matches(const file_version_t &a, const file_version_t &b) {
+        return same_object(a, b) && a.changes == b.changes;
+    }
 
-        // Check the path binding on both sides of the barrier. Sibling edits
-        // may advance the directory revision without replacing the parent.
-        auto verify = [&]() -> int {
-            file_version_t parent{}, document{};
-            if (szpont_lversion(folder.c_str(), &parent)) return errno;
-            if (!same_object(pinned, parent)) return EAGAIN;
-            if (szpont_lversion(target.path.c_str(), &document)) return errno;
-            if (!same_object(published_version, document) ||
-                published_version.changes != document.changes) return EAGAIN;
+    // Only an unchanged pair of names proves a failed rename. Once publication
+    // is known, even a later reversal must never authorize staging cleanup.
+    int inspect(int directory, bool cleanup) {
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            auto epoch = szpont_tree_epoch();
+            file_version_t pinned{}, parent{}, document{}, source{};
+            if (fversion(directory, &pinned) || szpont_lversion(folder.c_str(), &parent)) return errno;
+            if (!same_object(target.parent, pinned) || !same_object(pinned, parent)) return EAGAIN;
+            bool exists = !szpont_lversion(target.path.c_str(), &document);
+            if (!exists && errno != ENOENT) return errno;
+            bool temporary = !szpont_lversion(temp.c_str(), &source);
+            if (!temporary && errno != ENOENT) return errno;
+            if (epoch != szpont_tree_epoch()) continue;
+            if (exists && matches(staged, document) && !temporary) {
+                outcome = Outcome::SyncPending;
+                return 0;
+            }
+            bool original = target.version ? exists && matches(*target.version, document) : !exists;
+            if (outcome != Outcome::Ambiguous || !original || !temporary || !matches(staged, source))
+                return EAGAIN;
+            if (cleanup && szpont_publish_sibling(temp.c_str(), nullptr, &staged, nullptr, &pinned, epoch)) {
+                if (errno == EAGAIN) continue;
+                return errno;
+            }
+            outcome = Outcome::Unpublished;
             return 0;
-        };
-        if (int cause = verify()) return binding_error(cause);
+        }
+        return EAGAIN;
+    }
+
+    int synchronize(int directory) {
+        if (int cause = inspect(directory, false)) return cause;
         int result = fsync(directory) ? errno : 0;
-        if (int cause = verify()) return binding_error(cause);
+        if (int cause = inspect(directory, false)) return cause;
+        if (!result) outcome = Outcome::Published;
         return result;
+    }
+
+    int recover() {
+        int directory = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (directory < 0) return errno;
+        DirectoryGuard guard{directory};
+        if (outcome == Outcome::Ambiguous) {
+            if (int cause = inspect(directory, true)) return cause;
+            if (outcome == Outcome::Unpublished) return publication_error;
+        }
+        return synchronize(directory);
     }
 
     int save() {
@@ -295,9 +318,9 @@ struct TerminalWidget::ExportJob {
         const auto &path = target.path;
         auto slash = path.rfind('/');
         if (slash == std::string::npos || slash + 1 == path.size()) return EINVAL;
-        auto folder = path.substr(0, slash ? slash : 1);
+        folder = path.substr(0, slash ? slash : 1);
         const char *leaf = path.c_str() + slash + 1;
-        std::string temp = folder + (folder == "/" ? "" : "/") + ".szponterm-XXXXXXXXXXXX";
+        temp = folder + (folder == "/" ? "" : "/") + ".szponterm-XXXXXXXXXXXX";
         if (temp.size() >= 256 || path.size() >= 256) return ENAMETOOLONG;
         int directory = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (directory < 0) return errno;
@@ -322,38 +345,36 @@ struct TerminalWidget::ExportJob {
             if (errno != EEXIST) return errno;
         }
         if (out < 0) return EEXIST;
-        file_version_t staged{};
         int result = stage(out, staged);
         if (result && !staged.filesystem) fversion(out, &staged);
         if (close(out) && !result) result = errno;
 
-        // Retry unrelated tree changes, never refresh the approved destination.
-        auto commit = [&](bool remove) {
-            for (int attempt = 0; attempt < 4; ++attempt) {
-                auto epoch = szpont_tree_epoch();
-                if (fversion(directory, &current)) return errno;
-                if (!same_object(target.parent, current)) return EAGAIN;
-                if (!remove) {
-                    if (int cause = check_destination(directory, leaf)) return cause;
-                    if (cancelled) return ECANCELED;
-                }
-                if (!szpont_publish_sibling(temp.c_str(), remove ? nullptr : path.c_str(), &staged,
-                        !remove && target.version ? &*target.version : nullptr, &current, epoch)) return 0;
-                int cause = errno;
-                if (cause != EAGAIN || epoch == szpont_tree_epoch()) return cause;
+        for (int attempt = 0; !result && attempt < 4; ++attempt) {
+            auto epoch = szpont_tree_epoch();
+            if (fversion(directory, &current)) result = errno;
+            else if (!same_object(target.parent, current)) result = EAGAIN;
+            else result = check_destination(directory, leaf);
+            if (cancelled) result = ECANCELED;
+            if (result) break;
+            if (!szpont_publish_sibling(temp.c_str(), path.c_str(), &staged,
+                    target.version ? &*target.version : nullptr, &current, epoch)) {
+                outcome = Outcome::SyncPending;
+                return synchronize(directory);
             }
-            return EAGAIN;
-        };
-        if (!result) result = commit(false);
-        if (result) {
-            if (staged.filesystem) commit(true);
-            return result;
+            publication_error = errno;
+            outcome = Outcome::Ambiguous;
+            bool retry = publication_error == EAGAIN && attempt < 3 && epoch != szpont_tree_epoch();
+            if (int cause = inspect(directory, !retry)) return cause;
+            if (outcome == Outcome::SyncPending) return synchronize(directory);
+            if (!retry) return publication_error;
         }
-        // Sibling publication preserves the source version. Never adopt a
-        // replacement observed by looking up the destination after commit.
-        published_version = staged;
-        published = true;
-        return fsync(directory) ? errno : 0;
+        // No publication was attempted, or the last one provably failed.
+        for (int attempt = 0; staged.filesystem && attempt < 4; ++attempt) {
+            auto epoch = szpont_tree_epoch();
+            if (fversion(directory, &current) || !same_object(target.parent, current)) break;
+            if (!szpont_publish_sibling(temp.c_str(), nullptr, &staged, nullptr, &current, epoch) || errno != EAGAIN) break;
+        }
+        return result;
     }
 };
 
@@ -408,8 +429,8 @@ TerminalWidget::~TerminalWidget() {
 }
 
 void TerminalWidget::request_close(TerminalSession::Activity reviewed) {
-    if (pending_sync_) return review_export_sync();
-    if (exporting_ && exporting_->running) return show_notice("Wait for export before closing");
+    if (unresolved_export_) return review_export();
+    if (export_pending()) return show_notice("Finish or cancel export before closing");
     auto session = state_.session;
     if (reviewed.leader <= 1 || session->closing() || reviewed.leader != session->child_pid()) return;
     close_requested_ = true;
@@ -628,7 +649,7 @@ std::string TerminalWidget::exit_label() const {
 
 void TerminalWidget::restart() {
     if (!finished() || closing() || starting_) return;
-    if (pending_sync_) return review_export_sync();
+    if (unresolved_export_) return review_export();
     start_async(command_, custom_title_, {}, [this](bool ok) {
         if (!ok) show_toast("Restart failed: " + start_error_);
     });
@@ -651,7 +672,7 @@ bool TerminalWidget::launch(const std::vector<std::string> &exec_args, const std
     auto *app = Application::instance();
     if (!app || mode_ != Mode::Interactive || weak_from_this().expired() || state_.session->alive() || starting_ || export_pending()) {
         int code = state_.session->alive() || starting_ || export_pending() ? EBUSY : EINVAL;
-        if (pending_sync_) review_export_sync();
+        if (unresolved_export_) review_export();
         start_error_ = std::strerror(code);
         error(code);
         errno = code;
@@ -963,7 +984,7 @@ void TerminalWidget::show_notice(std::string message) {
 
 void TerminalWidget::export_text(TerminalSession::ExportRange range) try {
     if (!window() || mode_ != Mode::Interactive || closing() || starting_ || state_.review) return;
-    if (pending_sync_) return review_export_sync();
+    if (unresolved_export_) return review_export();
     if (exporting_ || replace_dialog_->is_visible() || (export_picker_ && export_picker_->is_visible()))
         return show_notice("Export already in progress");
     menu_open_ = false;
@@ -1002,9 +1023,15 @@ void TerminalWidget::prepare_export(std::shared_ptr<ExportJob> job, const FilePi
 }
 
 void TerminalWidget::cancel_export() {
-    if (!exporting_) return;
-    exporting_->cancelled = true;
-    if (!exporting_->running) exporting_.reset();
+    if (exporting_) {
+        exporting_->cancelled = true;
+        // A worker may already have crossed the rename boundary. Its result
+        // must still be collected before releasing the recovery context.
+        if (exporting_->running) return;
+        exporting_.reset();
+    }
+    // Dismissing recovery abandons only the review, never either file.
+    unresolved_export_.reset();
 }
 
 void TerminalWidget::confirm_export() {
@@ -1020,21 +1047,23 @@ void TerminalWidget::confirm_export() {
         });
 }
 
-void TerminalWidget::review_export_sync() {
-    if (!pending_sync_ || !is_visible() || !window() || replace_dialog_->is_visible()) return;
+void TerminalWidget::review_export() {
+    if (!unresolved_export_ || !is_visible() || !window() || replace_dialog_->is_visible()) return;
     menu_open_ = false;
-    if (exporting_) return show_notice("Syncing export folder…");
+    if (exporting_) return show_notice("Checking export…");
     cancel_paste();
-    auto job = pending_sync_;
-    replace_dialog_->present(job->sync_conflict ? "Export conflict" : "Export saved; durability unconfirmed",
-        (job->sync_conflict ? std::string("File or folder changed. Durability unconfirmed.")
-                            : std::string("Folder sync failed: ") + std::strerror(job->error)) + "\n" + job->target.path,
-        "Retry sync", [this, job] {
-            if (pending_sync_ == job && !exporting_) start_export(job);
-        }, "Dismiss", [this, job] {
-            if (pending_sync_ != job || exporting_) return;
-            pending_sync_.reset();
-            show_notice("Warning dismissed; export durability unconfirmed");
+    auto job = unresolved_export_;
+    bool ambiguous = job->outcome == ExportJob::Outcome::Ambiguous;
+    std::string detail = job->error == EAGAIN ? "File or folder changed" : std::strerror(job->error);
+    if (ambiguous) detail += ". Dismiss leaves files untouched.";
+    replace_dialog_->present(ambiguous ? "Export publication unknown" : "Export saved; durability unconfirmed",
+        detail + "\n" + job->target.path + (ambiguous ? "\nTemporary: " + job->temp : ""),
+        ambiguous ? "Recheck" : "Retry sync", [this, job] {
+            if (unresolved_export_ == job && !exporting_) start_export(job);
+        }, "Dismiss", [this, job, ambiguous] {
+            if (unresolved_export_ != job || exporting_) return;
+            cancel_export();
+            show_notice(ambiguous ? "Export outcome unknown; files left untouched" : "Warning dismissed; export durability unconfirmed");
         });
 }
 
@@ -1042,7 +1071,7 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
     job->done = false;
     int rc = pthread_create(&job->thread, nullptr, [](void *data) -> void * {
         auto &job = *static_cast<ExportJob *>(data);
-        try { job.error = job.published ? job.retry_sync() : job.save(); }
+        try { job.error = job.outcome == ExportJob::Outcome::Unpublished ? job.save() : job.recover(); }
         catch (const std::bad_alloc &) { job.error = ENOMEM; }
         job.done.store(true);
         return nullptr;
@@ -1050,7 +1079,7 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
     if (rc) return show_notice("Cannot start export worker");
     job->running = true;
     exporting_ = std::move(job);
-    if (pending_sync_) show_notice("Syncing export folder…");
+    if (unresolved_export_) show_notice("Checking export…");
     export_timer_ = Application::instance()->set_interval(80, [weak = weak_from_this()] {
         auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
         if (!self || !self->exporting_ || !self->exporting_->done.load()) return;
@@ -1059,18 +1088,18 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
         auto job = std::move(self->exporting_);
         pthread_join(job->thread, nullptr);
         job->running = false;
-        if (job->published && job->error) {
-            std::string().swap(job->text);
-            self->pending_sync_ = std::move(job);
+        if (job->outcome == ExportJob::Outcome::Ambiguous || job->outcome == ExportJob::Outcome::SyncPending) {
+            self->unresolved_export_ = std::move(job);
             self->show_notice({});
-            return self->review_export_sync();
+            return self->review_export();
         }
-        if (self->pending_sync_ == job) {
-            self->pending_sync_.reset();
-            return self->show_notice("Export folder synced: " + job->target.path);
+        if (self->unresolved_export_ == job) {
+            self->unresolved_export_.reset();
+            if (job->outcome == ExportJob::Outcome::Published)
+                return self->show_notice("Export folder synced: " + job->target.path);
         }
         if (self->closing() || self->state_.session != job->session.lock()) return;
-        if (!job->error && !job->published) {
+        if (!job->error && job->outcome == ExportJob::Outcome::Unpublished) {
             self->exporting_ = std::move(job);
             return self->confirm_export();
         }
@@ -1416,16 +1445,16 @@ void TerminalWidget::on_paint(Painter &painter) {
         painter.draw_text(bar, (link->path.empty() ? link->address : link->path) + "  ·  " + hint, current_theme().caption_font(), pal.accent,
                           TextAlignment::Left, VerticalAlignment::Center);
     } else if (profile_.status_bar) paint_status_bar(painter, pal);
-    if (!state_.notice_message.empty() || pending_sync_) {
+    if (!state_.notice_message.empty() || unresolved_export_) {
         const auto &theme = current_theme();
         Rect bar{0, height() - ui_px(28), width(), ui_px(28)};
         painter.fill_rect(bar, theme.surface());
-        auto message = state_.notice_message.empty() ? "Export durability unconfirmed — Ctrl+Shift+H to review"
+        auto message = state_.notice_message.empty() ? "Unresolved export — Ctrl+Shift+H to review"
                                                      : state_.notice_message.c_str();
         painter.draw_text(bar, message, theme.caption_font(), theme.text_primary(),
                           TextAlignment::Center, VerticalAlignment::Center);
         // Start the notice lifetime only when its own tab is painted.
-        if (!state_.notice_timer && !state_.notice_message.empty() && !(pending_sync_ && exporting_)) {
+        if (!state_.notice_timer && !state_.notice_message.empty() && !(unresolved_export_ && exporting_)) {
             state_.notice_timer = Application::instance()->set_timeout(5000, [weak = weak_from_this(), session = std::weak_ptr(state_.session)] {
                 auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
                 if (!self || self->state_.session != session.lock()) return;
@@ -2377,7 +2406,7 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
 }
 
 void TerminalWidget::restore_input_focus() {
-    if (pending_sync_) review_export_sync();
+    if (unresolved_export_) review_export();
     confirm_export();
     if (replace_dialog_ && replace_dialog_->is_visible()) return;
     focus_input();

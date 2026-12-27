@@ -54,7 +54,7 @@ public:
     void copy_selection();
     void export_text(TerminalSession::ExportRange range);
     bool export_pending() const {
-        return exporting_ || pending_sync_ || (replace_dialog_ && replace_dialog_->is_visible()) ||
+        return exporting_ || unresolved_export_ || (replace_dialog_ && replace_dialog_->is_visible()) ||
                (export_picker_ && export_picker_->is_visible());
     }
     void paste_clipboard();
@@ -99,13 +99,13 @@ private:
     void cancel_export();
     void start_export(std::shared_ptr<ExportJob> job);
     void confirm_export();
-    void review_export_sync();
+    void review_export();
     void focus_input();
     void show_notice(std::string message);
     std::shared_ptr<SzpontUI::FilePicker> export_picker_;
     std::shared_ptr<SzpontUI::DialogPanel> replace_dialog_;
     std::shared_ptr<ExportJob> exporting_;
-    std::shared_ptr<ExportJob> pending_sync_;
+    std::shared_ptr<ExportJob> unresolved_export_;
     SzpontUI::TimerId export_timer_{};
     void request_paste(SzpontUI::X11Backend::Channel channel);
     bool prepare_paste(std::string text, uint64_t epoch, pid_t group);
