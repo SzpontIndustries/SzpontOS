@@ -120,6 +120,7 @@ struct PngProof {
     uint32_t checksum{};
     int measure(int fd, const std::atomic<bool> &cancelled);
     int verify(int fd, const std::atomic<bool> &cancelled) const;
+    int verify_png(int fd, const std::atomic<bool> &cancelled, PngSize expected) const;
     int copy(int input, int output, const std::atomic<bool> &cancelled, file_version_t &staged) const;
 };
 

@@ -285,6 +285,23 @@ int PngProof::verify(int fd, const std::atomic<bool> &cancelled) const {
     return actual.checksum == checksum ? 0 : EIO;
 }
 
+int PngProof::verify_png(int fd, const std::atomic<bool> &cancelled, PngSize expected) const {
+    if (!expected.valid() || length <= 0 || uint64_t(length) > expected.png_bound()) return EIO;
+    unsigned char header[24] = {137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R'};
+    big_endian(header + 16, expected.width);
+    big_endian(header + 20, expected.height);
+    unsigned char actual[sizeof header];
+    for (size_t at = 0; at < sizeof actual;) {
+        if (cancelled) return ECANCELED;
+        auto n = pread(fd, actual + at, sizeof actual - at, at);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return n ? errno : EIO;
+        at += n;
+    }
+    if (memcmp(actual, header, sizeof header)) return EIO;
+    return verify(fd, cancelled);
+}
+
 int PngProof::measure(int fd, const std::atomic<bool> &cancelled) {
     struct stat st{};
     if (fd < 0) return EBADF;
@@ -329,7 +346,7 @@ int encode_png(int fd, const ImagePixels &image, Orientation transform, PngRegio
     if (int error = write_png(writer, image, transform, region)) return error;
     if (fversion(fd, &staged) || fsync(fd)) return errno;
     PngProof encoded{writer.length, uint32_t(writer.checksum)};
-    if (int error = encoded.verify(fd, cancelled)) return error;
+    if (int error = encoded.verify_png(fd, cancelled, region.size)) return error;
     if (proof) *proof = encoded;
     return 0;
 }

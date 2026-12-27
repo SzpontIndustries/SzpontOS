@@ -1344,12 +1344,65 @@ public:
 // window can navigate or edit without changing the frozen selection or pixels.
 struct ImageViewerWindow::BatchWindow final : Window {
     using Failure = BatchExportJournal::Failure;
+    // SPB3 stores the reference grid and its exact fixed-point edges, before
+    // manual orientation. A resize in the viewer never forces a batch size.
+    struct Recipe {
+        PngSize reference;
+        SourceWindow window;
+        Orientation transform;
+
+        bool transfer(BatchExportJournal::Codec &io) {
+            uint8_t bits = transform.transpose | (transform.flip_x << 1) | (transform.flip_y << 2);
+            if (!io.scalar(bits) || bits > 7 || !io.scalar(reference.width) || !io.scalar(reference.height) ||
+                !io.scalar(window.left) || !io.scalar(window.top) || !io.scalar(window.right) ||
+                !io.scalar(window.bottom) || !window.fits(reference)) return false;
+            if (io.reading) transform = {bool(bits & 1), bool(bits & 2), bool(bits & 4)};
+            return true;
+        }
+
+        PngRegion crop(PngSize image) const {
+            // Round outwards to cover every intersecting pixel, including
+            // subpixel crops on tiny images. Valid edges map into [0, side].
+            auto edge = [](int64_t value, int from, int to, bool upper) {
+                int64_t denominator = from * SourceWindow::unit;
+                return int((value * to + (upper ? denominator - 1 : 0)) / denominator);
+            };
+            int x = edge(window.left, reference.width, image.width, false);
+            int y = edge(window.top, reference.height, image.height, false);
+            return {x, y, {edge(window.right, reference.width, image.width, true) - x,
+                           edge(window.bottom, reference.height, image.height, true) - y}};
+        }
+
+        std::string description() const {
+            const char *operations[] = {"No rotation", "Transpose", "Flip X", "90° CW",
+                                        "Flip Y", "90° CCW", "180°", "Transpose + flip X/Y"};
+            std::string text = operations[transform.transpose | (transform.flip_x << 1) | (transform.flip_y << 2)];
+            if (window == SourceWindow::full(reference)) return text + " · full image";
+            auto percent = [](int64_t value, int side) {
+                auto n = (value * 10000 + side * SourceWindow::unit / 2) / (side * SourceWindow::unit);
+                return std::to_string(n / 100) + "." + std::to_string(100 + n % 100).substr(1) + "%";
+            };
+            return text + " · source X " + percent(window.left, reference.width) + "–" + percent(window.right, reference.width) +
+                " · Y " + percent(window.top, reference.height) + "–" + percent(window.bottom, reference.height);
+        }
+    };
+    std::optional<Recipe> recipe;
+    PngRegion crop_for(PngSize image) const {
+        return recipe ? recipe->crop(image) : PngRegion{0, 0, image};
+    }
+    PngSize output_size(PngSize image) const {
+        if (!image.valid()) return {};
+        auto crop = crop_for(image);
+        if (!crop.fits(image)) return {};
+        return crop.size.oriented(recipe ? recipe->transform : Orientation{}).fit_inside(longest);
+    }
     struct Row {
         enum State : uint8_t { Unpublished, Staged, Sync, Saved } state{};
         Failure failure{};
         std::string path, temporary, result;
         file_version_t staged{};
         PngProof proof;
+        PngSize source;
         bool ready{}, conflict{};
     };
     BatchExportJournal journal;
@@ -1377,7 +1430,9 @@ struct ImageViewerWindow::BatchWindow final : Window {
     std::shared_ptr<Export> active;
     std::shared_ptr<TextBox> destination = std::make_shared<TextBox>();
     std::shared_ptr<TextBox> limit = std::make_shared<TextBox>();
-    std::shared_ptr<CheckBox> copies = std::make_shared<CheckBox>("Keep both (number copies); off: skip conflicts", true);
+    std::shared_ptr<CheckBox> copies = std::make_shared<CheckBox>("Keep both; off: skip conflicts", true);
+    std::shared_ptr<CheckBox> edits = std::make_shared<CheckBox>("Apply current crop and orientation");
+    std::shared_ptr<Label> parameters = std::make_shared<Label>();
     std::shared_ptr<CheckBox> pixels = std::make_shared<CheckBox>("Nearest (pixel art)");
     std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
     std::shared_ptr<ProgressBar> progress = std::make_shared<ProgressBar>();
@@ -1395,7 +1450,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
     std::unique_ptr<Worker> worker = std::make_unique<Worker>();
 
     BatchWindow(ImageViewerWindow &viewer, Files files, const std::string &initial, int selected)
-        : Window({ui_px(704), ui_px(566)}, "Batch PNG — originals from disk"), owner(viewer), initial_selection(selected), choices(std::move(files)) {
+        : Window({ui_px(704), ui_px(566)}, "Batch PNG"), owner(viewer), initial_selection(selected), choices(std::move(files)) {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int w, int h = 32) {
             add_child(widget);
@@ -1407,8 +1462,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
         place(std::make_shared<Label>("Max edge (px, blank = original)"), 14, 48, 258);
         place(limit, 278, 48, 108);
         place(pixels, 406, 48, 280);
-        place(copies, 14, 84, 676);
-        place(list, 14, 122, 676, 166);
+        place(copies, 14, 84, 306);
+        place(edits, 324, 84, 366);
+        place(parameters, 14, 116, 676, 26);
+        place(list, 14, 146, 676, 142);
+        edits->on_toggled.connect([this](bool) { if (!active && !started && !preview) describe_mode(); });
         place(capacity, 14, 290, 676, 26);
         place(log_capacity, 14, 316, 676, 26);
         place(recheck, 208, 472, 148);
@@ -1551,6 +1609,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         destination->set_enabled(editable && !started);
         limit->set_enabled(editable && !started);
         pixels->set_enabled(editable && !started);
+        edits->set_enabled(editable && !started);
         copies->set_enabled(editable);
         cancel->set_text(active ? "Cancel" : "Close");
         back->set_enabled(!active && !blocked && (!started || preview));
@@ -1560,7 +1619,12 @@ struct ImageViewerWindow::BatchWindow final : Window {
                          started ? "Verify batch" : "Preview selected");
         update();
     }
+    void describe_mode() {
+        parameters->set_text(edits->is_checked() ? "Preview captures the current image’s applied crop, rotation and flips." :
+                                                  "Disk originals · no manual crop, rotation or flips");
+    }
     void select_sources(int selected) {
+        describe_mode();
         capacity->set_text("");
         log_capacity->set_text("");
         preview = false;
@@ -1570,7 +1634,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         list->set_multiple(true);
         list->set_entries(std::move(items));
         list->set_selected(selected);
-        message->set_text("Ctrl / Shift to select. Uses disk originals without unsaved edits.");
+        message->set_text("Ctrl / Shift to select. Max edge applies after cropping.");
         controls();
     }
     void submit(std::shared_ptr<Export> job) {
@@ -1628,7 +1692,9 @@ struct ImageViewerWindow::BatchWindow final : Window {
         File png(published ? row.path : row.temporary, O_NOFOLLOW);
         if (!published) evidence.outcome = Export::Unknown;
         Snapshot checked;
-        if (row.proof.verify(png.fd, task.cancelled) || !checked.capture(png.fd) ||
+        int error = row.source.valid() ? row.proof.verify_png(png.fd, task.cancelled, output_size(row.source)) :
+                                         row.proof.verify(png.fd, task.cancelled);
+        if (error || !checked.capture(png.fd) ||
             !checked.matches_token(row.staged) || checked.version.changes != row.staged.changes ||
             evidence.reconcile(0, true) || published != (evidence.outcome == Export::Published))
             return reject("PNG changed or unreadable");
@@ -1733,17 +1799,21 @@ struct ImageViewerWindow::BatchWindow final : Window {
     } catch (const std::bad_alloc &) { message->set_text("Not enough memory for the result collection"); }
     bool transfer(std::string &bytes, bool reading) {
         BatchExportJournal::Codec io{bytes, reading};
-        uint32_t magic = 0x32425053, count = rows.size(); // SPB2; still accept SPB1
-        uint8_t flags = keep | (nearest << 1);
-        if (!io.scalar(magic) || (magic != 0x31425053 && magic != 0x32425053) || !io.scalar(count) || !count || count > 4096 ||
-            !io.scalar(flags) || flags > 3 || !io.scalar(longest) || longest < 0 || longest > PngSize::max_side ||
+        constexpr uint32_t spb1 = 0x31425053, spb2 = 0x32425053, spb3 = 0x33425053;
+        uint32_t magic = spb3, count = rows.size();
+        uint8_t flags = keep | (nearest << 1) | (recipe.has_value() << 2);
+        if (!io.scalar(magic) || (magic != spb1 && magic != spb2 && magic != spb3) || !io.scalar(count) || !count || count > 4096 ||
+            !io.scalar(flags) || flags > (magic == spb3 ? 7 : 3) || !io.scalar(longest) || longest < 0 || longest > PngSize::max_side ||
             !io.path(folder) || folder.empty() || !io.token(parent) || !parent.filesystem) return false;
         if (reading) {
+            recipe.reset();
+            if (flags & 4) recipe.emplace();
             keep = flags & 1;
             nearest = flags & 2;
             sources = std::make_shared<Files>(count);
             rows.resize(count);
         }
+        if (recipe && !recipe->transfer(io)) return false;
         std::set<std::string> names;
         for (size_t i = 0; i < count; ++i) {
             auto &entry = (*sources)[i];
@@ -1754,7 +1824,15 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 !io.scalar(st.st_ctime) || !io.scalar(st.st_ctim.tv_nsec) || !io.path(row.path) ||
                 !io.scalar(row.state) || row.state > Row::Saved || !io.path(row.temporary) || !io.token(row.staged) ||
                 !io.scalar(row.proof.length) || !io.scalar(row.proof.checksum)) return false;
-            if (magic == 0x32425053 && (!io.scalar(row.failure) || row.failure > Failure::Unsynced)) return false;
+            if (magic != spb1 && (!io.scalar(row.failure) || row.failure > Failure::Unsynced)) return false;
+            if (magic == spb3) {
+                if (!io.scalar(row.source.width) || !io.scalar(row.source.height)) return false;
+                // Legacy stages have a proof but no measured dimensions.
+                if (!(row.source == PngSize{})) {
+                    auto size = output_size(row.source);
+                    if (!size.valid() || (row.state != Row::Unpublished && uint64_t(row.proof.length) > size.png_bound())) return false;
+                } else if (recipe && row.state != Row::Unpublished) return false;
+            }
             if (!row.path.empty() && (parent_path(row.path) != folder || row.path.size() < 5 ||
                 row.path.compare(row.path.size() - 4, 4, ".png") || !names.insert(row.path).second ||
                 !S_ISREG(st.st_mode) || !has_choice(entry))) return false;
@@ -1787,6 +1865,18 @@ struct ImageViewerWindow::BatchWindow final : Window {
             }
             if (!longest && !limit->text().empty()) return message->set_text("Leave blank for original size");
             nearest = pixels->is_checked();
+            recipe.reset();
+            if (edits->is_checked()) {
+                if (!owner.current_ || owner.loading_ || owner.pasting_ || owner.transforming() || owner.cropping_)
+                    return message->set_text("Open an image and finish applying edits before previewing.");
+                auto frame = owner.painted_.frame();
+                auto reference = owner.current_->original.oriented_size();
+                if (!frame.valid(reference)) return message->set_text("Invalid reference image or crop");
+                auto window = frame.resize.source;
+                if (frame.crop) window = window.subset(*frame.crop, frame.resize.size);
+                if (!window.fits(reference)) return message->set_text("Crop too small for relative export");
+                recipe = Recipe{reference, window, frame.transform};
+            }
             parent = {};
             sources = std::make_shared<Files>();
             for (size_t i = 0; i < choices.size(); ++i)
@@ -1886,8 +1976,23 @@ struct ImageViewerWindow::BatchWindow final : Window {
             input.document->collection = sources;
             input.document->position = i;
             input.document->path = (*sources)[i].path;
-            if (!engine.decode(input)) size = {};
-            disk.png(size.fit_inside(longest));
+            auto &row = rows[i];
+            if (!engine.decode(input)) {
+                if (task.cancelled) return ECANCELED;
+                row.ready = false;
+                row.conflict = input.conflict;
+                row.result = input.error ? input.error : "Cannot measure image";
+                continue;
+            }
+            auto result = output_size(size);
+            if (!result.valid() || (row.source.valid() && !(row.source == size))) {
+                row.ready = false;
+                row.conflict = row.source.valid();
+                row.result = row.conflict ? "Source dimensions changed" : "Unsupported crop or dimensions";
+                continue;
+            }
+            row.source = size;
+            disk.png(result);
             journal_bytes += folder.size() + (folder == "/" ? 0 : 1) + 24;
         }
         disk.journal(journal_bytes, journal.size());
@@ -1959,16 +2064,27 @@ struct ImageViewerWindow::BatchWindow final : Window {
             output.conflict = input.error;
             return input.conflict ? EAGAIN : EIO;
         }
-        auto size = doc.original.oriented_size().fit_inside(longest);
-        if (!(size == doc.original.oriented_size())) {
+        auto source = doc.original.oriented_size();
+        if (!(source == rows[cursor].source)) return EAGAIN;
+        auto result = output_size(source);
+        if (!result.valid()) return EINVAL;
+        auto transform = recipe ? recipe->transform : Orientation{};
+        auto crop = crop_for(source);
+        auto size = result.oriented(transform.inverse());
+        if (!(size == crop.size)) {
             ImagePixels scaled;
             if (int error = resample(doc.original, size, nearest, scaled, engine.generation, input.generation,
-                                     SourceWindow::full(doc.original.oriented_size())))
+                                     SourceWindow::full(source).subset(crop, source)))
                 return error;
             doc.original = std::move(scaled);
+            output.frame = Frame::original(size);
+        } else {
+            output.frame = Frame::original(source);
+            if (!(crop.size == source)) output.frame.crop = crop;
         }
         output.document = input.document;
-        output.frame = Frame::original(size);
+        output.frame.transform = transform;
+        if (!(output.frame.region().size == result)) return EINVAL;
         output.target = {rows[cursor].path, parent, std::nullopt};
         output.before_publish = [this, &output] {
             auto &row = rows[cursor];
@@ -2023,6 +2139,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
             if (operation == Operation::Forget || rows.empty()) {
                 rows.clear();
                 sources.reset();
+                recipe.reset();
+                edits->set_checked(false);
                 started = recorded = false;
                 progress->set_value(0);
                 select_sources(initial_selection);
@@ -2033,6 +2151,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
             destination->set_text(folder);
             limit->set_text(longest ? std::to_string(longest) : "");
             pixels->set_checked(nearest);
+            edits->set_checked(recipe.has_value());
             copies->set_checked(keep);
             return report(false);
         }
@@ -2074,6 +2193,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
     }
     void report(bool stopped) {
         running = false;
+        if (recipe) parameters->set_text(recipe->description());
+        else describe_mode();
         capacity->set_text(preview ? estimate : "");
         log_capacity->set_text(preview ? log_estimate : "");
         size_t saved = 0, pending = 0, sync = 0, unfinished = 0;
@@ -2090,7 +2211,12 @@ struct ImageViewerWindow::BatchWindow final : Window {
             if (row.ready) ++pending;
             auto reason = row.failure == Failure::Clear ? std::string{} :
                 std::string(BatchExportJournal::describe(row.failure)) + " · ";
-            items.push_back({reason + row.result + "   " + row.path.substr(row.path.rfind('/') + 1), (*sources)[i].path, {}});
+            std::string dimensions;
+            auto size = output_size(row.source);
+            if (size.valid()) dimensions = " · " + std::to_string(size.width) + "×" + std::to_string(size.height);
+            if (row.state != Row::Unpublished) dimensions += " · " + std::to_string(row.proof.length) + " B";
+            else if (size.valid()) dimensions += " · ≤" + std::to_string(size.png_bound()) + " B";
+            items.push_back({reason + row.result + dimensions + "   " + row.path.substr(row.path.rfind('/') + 1), (*sources)[i].path, {}});
         }
         list->set_multiple(started);
         list->set_entries(std::move(items));
