@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 #include <X11/Xlib.h>
+#include <X11/extensions/sync.h>
 #include "Config.hpp"
 
 namespace SzpontDesktop {
@@ -98,6 +99,9 @@ struct ClientWindow {
     bool attention{false};
     CloseRequest logout_request{CloseRequest::Pending};
     CloseWatch close_watch;
+    XSyncCounter sync_counter{None};
+    uint64_t sync_serial{};
+    bool sync_supported{};
 };
 
 class WindowManager {
@@ -215,6 +219,11 @@ private:
     SzpontUI::Rect restored_geometry(const ClientWindow &window) const;
     void configure_requested(ClientWindow &window, unsigned mask, SzpontUI::Rect request, int gravity);
     void notify_geometry(const ClientWindow &window);
+    void read_sync_counter(ClientWindow &window);
+    void release_sync();
+    void resume_resize(bool failed);
+    void resize_drag(SzpontUI::Rect target, bool final = false);
+    void request_sync(ClientWindow &window, bool final);
     void move(ClientWindow &window, SzpontUI::Point origin);
     void focus_previous();
     void start_drag(ClientWindow &window, const XButtonEvent &event, bool resize);
@@ -287,12 +296,18 @@ private:
         SzpontUI::Point start, edges, key_delta;
         unsigned button{};
         bool keyboard{};
+        Time time{};
+        XSyncAlarm alarm{};
+        uint64_t timer{};
+        std::optional<SzpontUI::Rect> pending{};
     } drag_;
     bool negotiating_{false};
     uint64_t client_revision_{};
     uint64_t close_serial_{};
     uint32_t last_ping_time_{};
     bool shape_{false};
+    bool sync_{false};
+    int sync_event_base_{0};
     bool super_pressed_{false};
     bool super_alone_{false};
     Time desktop_key_release_{};

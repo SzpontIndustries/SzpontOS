@@ -4,6 +4,7 @@
  */
 #include "WindowManager.hpp"
 #include "RoundedShape.hpp"
+#include <SzpontUI/App/Application.hpp>
 #include <SzpontUI/Gfx/Artwork.hpp>
 #include <SzpontUI/Theme/Theme.hpp>
 #include <X11/Xatom.h>
@@ -11,6 +12,7 @@
 #include <X11/cursorfont.h>
 #include <X11/Xutil.h>
 #include <X11/extensions/shape.h>
+#include <X11/extensions/sync.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -255,6 +257,12 @@ bool WindowManager::initialize() {
     }
     int event_base = 0, error_base = 0;
     shape_ = XShapeQueryExtension(display_, &event_base, &error_base);
+    int sync_error = 0;
+    sync_ = XSyncQueryExtension(display_, &sync_event_base_, &sync_error);
+    if (sync_) {
+        int major = 0, minor = 0;
+        sync_ = XSyncInitialize(display_, &major, &minor);
+    }
     check_window_ = XCreateSimpleWindow(display_, root_, -1, -1, 1, 1, 0, 0, 0);
     // This unmapped root child bounds the managed stack below shell surfaces.
     XLowerWindow(display_, check_window_);
@@ -282,8 +290,12 @@ bool WindowManager::initialize() {
                               "_NET_WM_STATE_ABOVE", "_NET_WM_STATE_BELOW",
                               "_NET_WM_WINDOW_TYPE", "_NET_WM_ALLOWED_ACTIONS",
                               "_NET_WM_STATE_SKIP_TASKBAR", "_NET_WM_STATE_SKIP_PAGER",
-                              "_NET_CLOSE_WINDOW", "_NET_WM_NAME", "_NET_WM_PING"}) {
+                               "_NET_CLOSE_WINDOW", "_NET_WM_NAME", "_NET_WM_PING"}) {
         supported.push_back(atom(item));
+    }
+    if (sync_) {
+        supported.push_back(atom("_NET_WM_SYNC_REQUEST"));
+        supported.push_back(atom("_NET_WM_SYNC_REQUEST_COUNTER"));
     }
     for (auto type : window_types) supported.push_back(atom(type.name));
     for (auto action : window_actions) supported.push_back(atom(action.name));
@@ -633,6 +645,95 @@ void WindowManager::read_protocols(ClientWindow &window) {
     auto protocols = read_atoms(window.client, atom("WM_PROTOCOLS"));
     window.supports_delete = std::find(protocols.begin(), protocols.end(), atom("WM_DELETE_WINDOW")) != protocols.end();
     if (!window.supports_delete) window.close_watch = {};
+    window.sync_supported = sync_ &&
+        std::find(protocols.begin(), protocols.end(), atom("_NET_WM_SYNC_REQUEST")) != protocols.end();
+    read_sync_counter(window);
+}
+
+static uint64_t sync_value(XSyncValue value) {
+    return (uint64_t(XSyncValueHigh32(value)) << 32) | XSyncValueLow32(value);
+}
+
+void WindowManager::read_sync_counter(ClientWindow &window) {
+    uint32_t id = 0;
+    if (window.sync_supported) {
+        Atom type = None;
+        int format = 0;
+        unsigned long count = 0, remaining = 0;
+        unsigned char *data = nullptr;
+        // The optional second counter is for extended frame timing. Use the
+        // first (basic EWMH) counter and leave data.l[4] zero.
+        if (XGetWindowProperty(display_, window.client, atom("_NET_WM_SYNC_REQUEST_COUNTER"),
+                               0, 2, False, XA_CARDINAL, &type, &format, &count, &remaining, &data) == Success &&
+            type == XA_CARDINAL && format == 32 && count && !remaining && data)
+            id = *reinterpret_cast<unsigned long *>(data);
+        if (data) XFree(data);
+    }
+    if (id == window.sync_counter) return;
+    XSyncValue value{};
+    if (id && (!XSyncQueryCounter(display_, id, &value) || XSyncValueIsNegative(value))) id = None;
+    window.sync_counter = id;
+    if (id) window.sync_serial = std::max(window.sync_serial, sync_value(value));
+    if (drag_.window == &window) resume_resize(false);
+}
+
+void WindowManager::release_sync() {
+    if (drag_.alarm) XSyncDestroyAlarm(display_, drag_.alarm);
+    if (drag_.timer) SzpontUI::Application::instance()->cancel_timer(drag_.timer);
+    drag_.alarm = None;
+    drag_.timer = 0;
+}
+
+void WindowManager::resume_resize(bool failed) {
+    release_sync();
+    if (failed) drag_.window->sync_counter = None;
+    if (drag_.pending) {
+        const auto target = *drag_.pending;
+        drag_.pending.reset();
+        resize_drag(target);
+    }
+}
+
+void WindowManager::request_sync(ClientWindow &window, bool final) {
+    if (!window.sync_counter || window.sync_serial >= INT64_MAX) return;
+    const uint64_t serial = ++window.sync_serial;
+    if (!final) {
+        auto *app = SzpontUI::Application::instance();
+        if (!app) return;
+        XSyncAlarmAttributes attributes{};
+        attributes.trigger.counter = window.sync_counter;
+        attributes.trigger.value_type = XSyncAbsolute;
+        XSyncIntsToValue(&attributes.trigger.wait_value, uint32_t(serial), serial >> 32);
+        attributes.trigger.test_type = XSyncPositiveComparison;
+        attributes.events = True;
+        // Zero delta makes this a one-shot alarm even if the counter jumps.
+        drag_.alarm = XSyncCreateAlarm(display_, XSyncCACounter | XSyncCAValueType | XSyncCAValue |
+                                       XSyncCATestType | XSyncCADelta | XSyncCAEvents, &attributes);
+        if (!drag_.alarm) { window.sync_counter = None; return; }
+        drag_.timer = app->set_timeout(250, [this] { resume_resize(true); });
+    }
+    XEvent request{};
+    request.xclient = {ClientMessage, 0, True, display_, window.client, atom("WM_PROTOCOLS"), 32, {}};
+    request.xclient.data.l[0] = atom("_NET_WM_SYNC_REQUEST");
+    request.xclient.data.l[1] = drag_.time;
+    request.xclient.data.l[2] = uint32_t(serial);
+    request.xclient.data.l[3] = serial >> 32;
+    if (!XSendEvent(display_, window.client, False, NoEventMask, &request)) {
+        release_sync();
+        window.sync_counter = None;
+    }
+}
+
+void WindowManager::resize_drag(Rect target, bool final) {
+    auto &window = *drag_.window;
+    if (drag_.alarm) {
+        drag_.pending = target;
+        return;
+    }
+    if (target == window.geometry) return;
+    if (target.size() != window.geometry.size()) request_sync(window, final);
+    configure(window, target);
+    save_floating(window);
 }
 
 unsigned WindowManager::capabilities(const ClientWindow &window) const {
@@ -2330,7 +2431,10 @@ bool WindowManager::send_delete(ClientWindow &window, Time timestamp, bool *ping
 }
 
 void WindowManager::remove(ClientWindow &window, bool destroyed) {
-    if (drag_.window == &window) finish_drag(false);
+    if (drag_.window == &window) {
+        drag_.pending.reset();
+        finish_drag(false);
+    }
     auto *owner = window.owner;
     // DestroyWindow can queue UnmapNotify before DestroyNotify.
     if (!destroyed) destroyed = !attached_to_frame(window);
@@ -2445,13 +2549,18 @@ void WindowManager::finish_drag(bool cancel) {
     auto &window = *drag_.window;
     XUngrabPointer(display_, CurrentTime);
     XUngrabKeyboard(display_, CurrentTime);
+    release_sync();
     if (cancel) {
         const bool changed = window.placement != drag_.placement;
         window.placement = drag_.placement;
         window.saved = drag_.saved;
         window.saved_extents = drag_.saved_extents;
+        if (drag_.before.size() != window.geometry.size()) request_sync(window, true);
         configure(window, drag_.before);
         if (changed) publish_state(window);
+    } else if (drag_.pending) {
+        // Commit the last snapped target without extending the input grab.
+        resize_drag(*drag_.pending, true);
     }
     drag_ = {};
 }
@@ -2468,8 +2577,7 @@ void WindowManager::update_drag(Point delta) {
     bounds.height += edges.y * delta.y;
     if (edges.x < 0) bounds.x += delta.x;
     if (edges.y < 0) bounds.y += delta.y;
-    configure(window, constrain(window, bounds, edges));
-    save_floating(window);
+    resize_drag(constrain(window, bounds, edges));
 }
 
 void WindowManager::drag_key(KeySym key, unsigned state) {
@@ -2486,7 +2594,7 @@ void WindowManager::drag_key(KeySym key, unsigned state) {
 
     if (!drag_.keyboard) {
         drag_.keyboard = true;
-        drag_.origin = drag_.window->geometry;
+        drag_.origin = drag_.pending.value_or(drag_.window->geometry);
     }
     const int step = state & ControlMask ? 1 : ui_px(state & ShiftMask ? 32 : 8);
     const Size inc = drag_.edges == Point{} ? Size{1, 1} : drag_.window->hints.increment;
@@ -2502,7 +2610,7 @@ void WindowManager::drag_key(KeySym key, unsigned state) {
     update_drag(delta);
     // Rebase on the accepted result. Reversing at a workarea or hint limit
     // must not require undoing a long sequence of clamped key repeats.
-    const auto &actual = drag_.window->geometry;
+    const auto actual = drag_.pending.value_or(drag_.window->geometry);
     if (actual.pos() != drag_.origin.pos() || actual.size() != drag_.origin.size()) {
         drag_.origin = actual;
         delta = {};
@@ -2555,6 +2663,19 @@ void WindowManager::moveresize_window(ClientWindow &window, const long *data) {
 }
 
 bool WindowManager::handle_event(const XEvent &event) {
+    if (sync_ && event.type == sync_event_base_ + XSyncAlarmNotify) {
+        XSyncAlarmNotifyEvent alarm{};
+        std::memcpy(&alarm, &event, sizeof(alarm));
+        if (alarm.send_event || !drag_.alarm || alarm.alarm != drag_.alarm) return false;
+        const auto serial = drag_.window->sync_serial;
+        const auto counter = sync_value(alarm.counter_value);
+        if (alarm.state == XSyncAlarmDestroyed) drag_.alarm = None;
+        const bool failed = !drag_.alarm || sync_value(alarm.alarm_value) != serial ||
+                            counter < serial || counter > INT64_MAX;
+        if (!failed) drag_.window->sync_serial = counter;
+        resume_resize(failed);
+        return true;
+    }
     if (!event.xany.send_event && (event.type == KeyPress || event.type == ButtonPress)) {
         uint32_t stamp = event.type == KeyPress ? event.xkey.time : event.xbutton.time;
         if (stamp && (!last_action_ || later(stamp, last_action_))) last_action_ = stamp;
@@ -2723,6 +2844,10 @@ bool WindowManager::handle_event(const XEvent &event) {
             }
             if (auto *window = find(event.xproperty.window)) {
                 if (event.xproperty.window != window->client) break;
+                if (sync_ && property.atom == atom("_NET_WM_SYNC_REQUEST_COUNTER")) {
+                    read_sync_counter(*window);
+                    return true;
+                }
                 if (event.xproperty.atom == atom("WM_PROTOCOLS")) {
                     read_protocols(*window);
                     refresh_actions(*window);
@@ -2955,12 +3080,14 @@ bool WindowManager::handle_event(const XEvent &event) {
         }
         case MotionNotify: {
             if (!drag_.window) break;
+            drag_.time = event.xmotion.time;
             if (!drag_.keyboard) update_drag(Point{event.xmotion.x_root, event.xmotion.y_root} - drag_.start);
             return true;
         }
         case ButtonRelease: {
             if (!drag_.window) break;
             if (drag_.button && event.xbutton.button != drag_.button) return true;
+            drag_.time = event.xbutton.time;
             auto &window = *drag_.window;
             const bool snap = !drag_.keyboard && drag_.edges == Point{};
             if (!drag_.keyboard) update_drag(Point{event.xbutton.x_root, event.xbutton.y_root} - drag_.start);
@@ -2990,6 +3117,7 @@ bool WindowManager::handle_event(const XEvent &event) {
                 return true;
             }
             if (drag_.window) {
+                drag_.time = event.xkey.time;
                 if (event.type == KeyPress) drag_key(key, event.xkey.state);
                 return true;
             }
