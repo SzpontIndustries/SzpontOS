@@ -1,4 +1,5 @@
 #include "ImageViewerWindow.hpp"
+#include "CollectionInput.hpp"
 #include "DocumentHandoff.hpp"
 #include "ViewerPreferencesJournal.hpp"
 #include "SingleExportJournal.hpp"
@@ -374,6 +375,21 @@ struct ImageViewerWindow::Audit {
     }
 };
 
+struct ImageViewerWindow::Import {
+    CollectionInput input;
+    Collection approved;
+    std::vector<Snapshot> pins;
+    std::vector<size_t> issues;
+    size_t cursor{};
+    // Reserve the SVW1 session header and checksum, then account for
+    // absolute names and both tokens plus stat fields in Session::encode.
+    static constexpr size_t header = 4 * sizeof(uint32_t) + sizeof(uint64_t) + sizeof(uint8_t) +
+                                     sizeof(float) + 2 * sizeof(double);
+    static constexpr size_t per_file = sizeof(uint32_t) + 8 * sizeof(uint64_t) + sizeof(mode_t) +
+                                       sizeof(off_t) + 2 * (sizeof(time_t) + sizeof(long));
+    size_t remaining = CollectionInput::max_bytes - header;
+};
+
 // Independent, replaceable render and directory requests. The worker
 // owns no Window references. Only it populates a new document's original;
 // after the first handoff that surface is immutable.
@@ -403,7 +419,7 @@ struct ImageViewerWindow::Worker {
         Point offset{};
         const char *error{};
         size_t tile_position{};
-        bool thumbnail{}, validate{}, unchanged{}, conflict{}, opening{}, restoring{};
+        bool thumbnail{}, validate{}, unchanged{}, conflict{}, opening{}, restoring{}, probe{};
         // A pair is published as one revision, never two independent panes.
         std::unique_ptr<Job> peer;
         size_t budget{};
@@ -434,6 +450,7 @@ struct ImageViewerWindow::Worker {
     bool decode(Job &job);
     bool decode_pixels(Job &job, std::string &encoded);
     bool decode_collection(Job &job);
+    void inspect_import(Job &job, Import &list);
     void render(Job &job);
     int save(Export &job);
     int compose(Export &job, ImagePixels &canvas);
@@ -2887,7 +2904,7 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
     const bool approved = doc.collection && has_choice((*doc.collection)[doc.position]);
     struct stat st{};
     if (stat(path.c_str(), &st)) return approved && doc.require_version ? changed() : fail("Cannot read image");
-    if (!S_ISREG(st.st_mode)) return approved ? changed() : fail("Not a regular file");
+    if (!S_ISREG(st.st_mode)) return approved ? changed() : fail(S_ISDIR(st.st_mode) ? "Directory, not an image" : "Not a regular file");
     File file(path);
     Snapshot before, after, named;
     Snapshot parent;
@@ -2958,6 +2975,7 @@ bool ImageViewerWindow::Worker::decode_pixels(Job &job, std::string &encoded) {
     std::unique_ptr<unsigned char, decltype(&stbi_image_free)> data(
         stbi_load_from_memory(bytes, size, &decoded_w, &decoded_h, &channels, 4), stbi_image_free);
     if (!data || decoded_w != w || decoded_h != h) return fail("Corrupt image or decoder memory limit");
+    if (job.probe) return true;
     std::string().swap(encoded);
     if (obsolete(job)) return false;
     // Normalize once during the decoder-to-document copy. View geometry and
@@ -3010,7 +3028,48 @@ static size_t pixel_bytes(const ImagePixels &pixels) {
     return size_t(pixels.width) * pixels.height * 4;
 }
 
+void ImageViewerWindow::Worker::inspect_import(Job &job, Import &list) {
+    // Resize requests may replace a render revision. Keep completed probes
+    // on the document; only the worker touches these until publication.
+    auto &records = list.input.records;
+    list.approved.reserve(records.size());
+    list.pins.reserve(records.size());
+    for (; list.cursor < records.size(); ++list.cursor) {
+        if (stale(job)) return;
+        auto &record = records[list.cursor];
+        if (record.error.empty()) {
+            Job probe;
+            probe.generation = job.generation;
+            probe.probe = true;
+            probe.document = std::make_shared<Document>();
+            auto &doc = *probe.document;
+            doc.path = record.path;
+            if (!absolute(doc.path)) record.error = "Cannot resolve path within 4095 bytes";
+            else if (!decode(probe)) {
+                if (obsolete(job)) return;
+                record.error = probe.error ? probe.error : "Cannot verify image";
+            } else {
+                FilePicker::OpenFile file{doc.path, doc.expected.token(), doc.source_parent};
+                const size_t cost = Import::per_file + doc.path.size();
+                if (!file.parent.inode || !file.version.inode || !doc.expected.matches_choice(file))
+                    record.error = "Cannot verify image or parent folder";
+                else if (cost > list.remaining) record.error = "Saved collection exceeds 512 KiB";
+                else {
+                    list.approved.push_back(std::move(file));
+                    list.pins.push_back(doc.expected);
+                    list.remaining -= cost;
+                    continue;
+                }
+            }
+        }
+        list.issues.push_back(list.cursor);
+        std::fprintf(stderr, "SzpontView: --files0-from: record %zu: %s\n",
+                     list.cursor + 1, record.error.c_str());
+    }
+}
+
 void ImageViewerWindow::Worker::render(Job &job) {
+    if (job.document->importing) return inspect_import(job, *job.document->importing);
     if (job.peer) {
         auto &peer = *job.peer;
         render(peer);
@@ -3137,10 +3196,58 @@ void ImageViewerWindow::Worker::render(Job &job) {
     }
 }
 
-bool ImageViewerWindow::open_approved(const Collection &files) try {
+bool ImageViewerWindow::open_files0(CollectionInput input) try {
+    if (!worker_available()) return fail("collection", "Image worker unavailable");
+    if (closing_ || current_ || loading_) return false;
+    auto doc = std::make_shared<Document>();
+    doc->path = "--files0-from";
+    doc->importing = std::make_shared<Import>();
+    doc->importing->input = std::move(input);
+    ++worker_->generation;
+    loading_ = std::move(doc);
+    update();
+    return request_render();
+} catch (const std::bad_alloc &) {
+    return fail("collection", "Not enough memory to check image list");
+}
+
+void ImageViewerWindow::review_import(const std::shared_ptr<Import> &list, size_t issue) {
+    if (closing_ || confirm_->is_visible()) return;
+    auto accept = [this, list, ticket = worker_ticket()] {
+        if (session_current(ticket) && !list->approved.empty()) open_approved(list->approved, &list->pins);
+    };
+    if (list->issues.empty()) return accept();
+    const size_t index = list->issues[issue];
+    const auto &record = list->input.records[index];
+    std::string label;
+    for (unsigned char c : record.path) {
+        if (c == '\n') label += "\\n";
+        else if (c == '\\') label += "\\\\";
+        else if (c < 32 || c == 127) label += '?';
+        else label += c;
+    }
+    std::function<void()> next;
+    if (list->issues.size() > 1) next = [this, list, issue] {
+        review_import(list, (issue + 1) % list->issues.size());
+    };
+    confirm_->present(std::to_string(list->approved.size()) + " valid · Issue " + std::to_string(issue + 1) +
+                      "/" + std::to_string(list->issues.size()),
+                      "#" + std::to_string(index + 1) + ": " + record.error + "\n" + label,
+                      list->approved.empty() ? "Close" : "Open valid", accept, "Next issue", next);
+}
+
+bool ImageViewerWindow::open_approved(const Collection &files) {
+    return open_approved(files, nullptr);
+}
+
+bool ImageViewerWindow::open_approved(const Collection &files, const std::vector<Snapshot> *pins) try {
     auto selection = std::make_shared<Files>();
     selection->reserve(files.size());
-    for (const auto &file : files) selection->push_back({file, {}});
+    for (size_t i = 0; i < files.size(); ++i)
+        selection->push_back({files[i], pins ? (*pins)[i] : Snapshot{}});
+    // Imported records already have full snapshots. Keep even one slot as
+    // a collection and never repin it to the name after the review dialog.
+    if (pins && !files.empty()) return start_open(files.front().path, selection, 0, OpenMode::Next, files.size());
     return open_selection(selection, OpenMode::Selection);
 } catch (const std::bad_alloc &) {
     return fail(current_file_, "Not enough memory for image collection");
@@ -3525,12 +3632,13 @@ void ImageViewerWindow::receive_render() try {
         stop_slides();
         return;
     }
-    if (doc.inspection && !job->error) {
+    if ((doc.inspection || doc.importing) && !job->error) {
         loading_.reset();
         view_ = painted_;
         navigation_pending_ = false;
         update();
-        review_collection(doc.inspection);
+        if (doc.importing) review_import(doc.importing);
+        else review_collection(doc.inspection);
         return;
     }
     // A queued result may have outlived a rename or an atomic replacement.
@@ -3697,7 +3805,7 @@ void ImageViewerWindow::resolve_conflict(const Document &doc) {
             }
             const bool active = files && current_ && files == current_->collection;
             if (active) collection_cursor_ = position;
-            const bool initial = files && !active && remaining > 1;
+            const bool initial = files && !active && remaining > 0;
             start_open(path, approved, position, active ? OpenMode::Reapprove : initial ? OpenMode::Next : OpenMode::Exact,
                        initial ? remaining : 0, 0, {}, &latest);
         } catch (const std::bad_alloc &) {
@@ -4679,6 +4787,7 @@ void ImageViewerWindow::on_paint(Painter &painter) {
     if (comparison_) return paint_comparison(painter);
 
     std::string caption = pasting_ ? "Receiving PNG…" : loading_ ? (loading_->clipboard_owner ? "Decoding PNG…" :
+                                     loading_->importing ? "Checking image list… Esc to cancel" :
                                      loading_->inspection ? "Checking saved collection…" :
                                      loading_->mode != OpenMode::Exact ? "Loading images…" :
                                      "Loading " + filename_only(loading_->path)) :

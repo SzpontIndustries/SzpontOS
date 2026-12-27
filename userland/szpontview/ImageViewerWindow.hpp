@@ -16,6 +16,8 @@
 
 namespace SzpontView {
 
+struct CollectionInput;
+
 class ImageViewerWindow : public SzpontUI::Window {
 public:
     ImageViewerWindow(int width = 920, int height = 620);
@@ -24,6 +26,7 @@ public:
     bool open_files(const std::vector<std::string> &paths);
     using Collection = std::vector<SzpontUI::FilePicker::OpenFile>;
     bool open_approved(const Collection &files);
+    bool open_files0(CollectionInput input);
     // Explicit launches keep their document; create a recovery window only
     // when the worker actually finds an abandoned image.
     using RecoveryWindow = std::function<ImageViewerWindow *()>;
@@ -68,6 +71,9 @@ private:
         bool accepts(const Snapshot &named) const;
     };
     using Files = std::vector<Entry>;
+    struct Import;
+    void review_import(const std::shared_ptr<Import> &input, size_t issue = 0);
+    bool open_approved(const Collection &files, const std::vector<Snapshot> *pins);
     struct Audit;
     std::unique_ptr<Audit> completed_;
     std::map<int, std::string> watches_;
@@ -209,6 +215,7 @@ private:
         size_t remaining{};
         size_t skipped{};
         std::shared_ptr<Session> inspection;
+        std::shared_ptr<Import> importing;
         std::string report;
         Snapshot expected;
         file_version_t source_parent{};
