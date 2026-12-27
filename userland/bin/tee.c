@@ -19,7 +19,8 @@ typedef struct {
     int fd, dir;
     bool failed, ready;
     struct stat file, parent;
-    char *temp, *record, *pending;
+    char *temp, *record, *pending, *copy;
+    bool abandoning;
     unsigned long nonce;
     file_version_t directory, target, draft, journal;
 } Output;
@@ -45,13 +46,19 @@ static bool same_regular(const struct stat *a, const struct stat *b) {
     return S_ISREG(a->st_mode) && S_ISREG(b->st_mode) && same(a, b);
 }
 
+static int check_leaf(const char *leaf) {
+    if (!*leaf || strchr(leaf, '/') || !strcmp(leaf, ".") || !strcmp(leaf, "..")) return EINVAL;
+    if (strlen(leaf) > NAME_MAX) return ENAMETOOLONG;
+    if (!strncmp(leaf, ".tee-ready-", 11) || !strncmp(leaf, ".tee-log-", 9)) return EINVAL;
+    return 0;
+}
+
 /* Bind both the destination snapshot and exclusive creation to this directory. */
 static int open_parent(Output *out) {
     const char *slash = strrchr(out->path, '/');
     out->leaf = slash ? slash + 1 : out->path;
-    if (!*out->leaf || !strcmp(out->leaf, ".") || !strcmp(out->leaf, "..")) return EINVAL;
-    if (strlen(out->leaf) > NAME_MAX) return ENAMETOOLONG;
-    if (!strncmp(out->leaf, ".tee-ready-", 11) || !strncmp(out->leaf, ".tee-log-", 9)) return EINVAL;
+    int error = check_leaf(out->leaf);
+    if (error) return error;
     size_t prefix = out->leaf - out->path;
     out->temp = malloc(3 * (prefix + 32));
     if (!out->temp) return ENOMEM;
@@ -123,6 +130,7 @@ static void prepare(Output *out, bool complete) {
 static void release(Output *out) {
     if (out->dir >= 0 && close(out->dir)) fail(out, "close directory", errno);
     free(out->temp);
+    free(out->copy);
 }
 
 static void send_bytes(Output *out, const char *buf, size_t size) {
@@ -139,13 +147,15 @@ static void send_bytes(Output *out, const char *buf, size_t size) {
 }
 
 static int usage(void) {
-    fprintf(stderr, "Usage: tee [-ai] [--] [FILE ...]\n       tee --atomic [-i] [--inspect | --resume] [--] FILE ...\n");
+    fprintf(stderr, "Usage: tee [-ai] [--] [FILE ...]\n       tee --atomic [-i] [--inspect | --resume] [--] FILE ...\n"
+                    "       tee --atomic --save-as [--] FILE NEW_NAME (same directory, no overwrite)\n"
+                    "       tee --atomic --discard [--] FILE\n");
     return 2;
 }
 
 int main(int argc, char **argv) {
     bool append = false, ignore = false, atomic = false, options = true;
-    bool inspect = false, resume = false;
+    bool inspect = false, resume = false, save_as = false, abandon = false;
     int count = 0;
     for (int i = 1; i < argc; ++i) {
         char *arg = argv[i];
@@ -154,13 +164,17 @@ int main(int argc, char **argv) {
         else if (!strcmp(arg, "--atomic")) atomic = true;
         else if (!strcmp(arg, "--inspect")) inspect = true;
         else if (!strcmp(arg, "--resume")) resume = true;
+        else if (!strcmp(arg, "--save-as")) save_as = true;
+        else if (!strcmp(arg, "--discard")) abandon = true;
         else for (char *p = arg + 1; *p; ++p) {
             if (*p == 'a') append = true;
             else if (*p == 'i') ignore = true;
             else return usage();
         }
     }
-    if ((inspect || resume) && (!atomic || (inspect && resume))) return usage();
+    int actions = inspect + resume + save_as + abandon;
+    if (actions > 1 || (actions && !atomic) || (save_as && (count != 2 || !*argv[1])) ||
+        (abandon && count != 1)) return usage();
     if (atomic && (append || !count)) return usage();
     struct sigaction action = {.sa_handler = interrupt};
     if (signal(SIGPIPE, SIG_IGN) == SIG_ERR || signal(SIGXFSZ, SIG_IGN) == SIG_ERR ||
@@ -171,12 +185,14 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (inspect || resume) {
+    if (actions) {
+        const char *choice = save_as ? argv[1] : abandon ? "" : NULL;
+        if (save_as) count = 1;
         for (int i = 0; i < count && !interrupted; ++i) {
             Output out = {.path = argv[i], .fd = -1, .dir = -1};
             int error = recovery_path(&out);
             if (error) fail(&out, "cannot open parent", error);
-            else recover(&out, resume);
+            else recover(&out, !inspect, choice);
             release(&out);
         }
         return interrupted ? 128 + interrupted : status;
