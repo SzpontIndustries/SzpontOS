@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <cstdio>
 #include <map>
 #include <memory>
 #include <string>
@@ -125,7 +126,9 @@ public:
         Versions before, after;
     };
     static int read_version(const std::string &mime, Version &version);
-    static Result update_defaults(const Choices &choices, const Versions &base);
+    using BeforeDefaults = std::function<int(const std::string &, const file_version_t &)>;
+    static std::string defaults_path();
+    static Result update_defaults(const Choices &choices, const Versions &base, const BeforeDefaults &before = {});
     static Result rollback_defaults(const Result &published);
     static const std::vector<std::string> &document_types();
     static std::string document_type(const std::string &name, const std::string &probe_path = {});
@@ -156,7 +159,8 @@ public:
     static bool reset_default(const std::string &mime_type);
     static const XdgApp *find_by_id(const std::vector<XdgApp> &apps, const std::string &id);
 private:
-    static Result transact(const Choices &choices, const Versions &base, const Versions *restore);
+    static Result transact(const Choices &choices, const Versions &base, const Versions *restore,
+                           const BeforeDefaults &before = {});
     static std::vector<XdgApp> resolve(const std::string &mime, Version *version, int *error,
                                        const std::string *user_data = nullptr);
 };

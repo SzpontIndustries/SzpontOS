@@ -106,7 +106,7 @@ bool read_file_lines(const std::string &path, std::vector<std::string> &lines) {
 
 bool replace_text(const std::string &path, const std::string &content, mode_t mode,
                   const file_version_t &expected, file_version_t &published) {
-    std::string temp = path + ".XXXXXX";
+    std::string temp = path.substr(0, path.rfind('/') + 1) + ".settings-XXXXXX";
     int fd = mkstemp(temp.data());
     if (fd < 0) return false;
     size_t done = 0;
@@ -142,12 +142,12 @@ struct FileSnapshot {
         return session_same_object(&expected, &now) && expected.changes == now.changes;
     }
 
-    bool capture(const std::string &name) {
+    bool capture(const std::string &name, off_t limit = 4 * 1024 * 1024) {
         path = name;
         int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) return errno == ENOENT && matches(base);
         bool ok = !fversion(fd, &base) && !fstat(fd, &original) && S_ISREG(original.st_mode) && original.st_size >= 0 &&
-                  original.st_size <= 4 * 1024 * 1024;
+                  original.st_size <= limit;
         if (ok) {
             data.resize(original.st_size);
             size_t done = 0;
@@ -168,6 +168,8 @@ struct FileSnapshot {
                sync_parent_directory(path);
     }
 };
+
+#include "szpontsettings_recovery.hpp"
 
 std::string unquote(std::string s) {
     s = trim(s);
@@ -1022,7 +1024,7 @@ private:
 
 class SettingsCenter final : public Widget {
 public:
-    explicit SettingsCenter(Window &win) : Widget("SettingsCenter"), window_(win) {
+    explicit SettingsCenter(Window &win, const char *recovery) : Widget("SettingsCenter"), window_(win) {
         // Load profiles & desktop defaults
         load_appearance(ThemeManager::instance().read_appearance());
         saved_region_ = session_settings(1);
@@ -1129,6 +1131,7 @@ public:
             sync_appearance();
         });
         select_tab(0);
+        if (recovery) set_status(tr(recovery), true);
         // The desktop requests logout via the same WM_DELETE_WINDOW as close.
         window_.set_close_guard([this] {
             if (pending_mode_ && decision_ == Decision::Pending) {
@@ -2438,6 +2441,7 @@ private:
         const Draft draft;
         explicit Transaction(Draft d) : draft(std::move(d)) {}
         ProfileLock session_lock_, system_lock_;
+        SettingsJournal journal;
         ConfigState config_pending_;
         std::optional<ConfigConflict> config_conflict_;
         session_choices_t session_choices_{};
@@ -2475,7 +2479,12 @@ private:
         bool save_apps() {
             if (draft.apps.empty()) return true;
             using UpdateStatus = XdgRegistry::UpdateStatus;
-            auto result = XdgRegistry::update_defaults(draft.apps, draft.versions);
+            FileSnapshot before;
+            auto result = XdgRegistry::update_defaults(draft.apps, draft.versions,
+                [&](const std::string &path, const file_version_t &staged) {
+                    before.published = staged;
+                    return !cancelled && before.capture(path) && journal.record(before) ? 0 : EIO;
+                });
             if (result.status == UpdateStatus::Conflict) {
                 app_conflict_ = result.mime;
                 conflict_version_ = std::move(result.current);
@@ -2489,10 +2498,8 @@ private:
             if (result.status == UpdateStatus::Unchanged) return true;
             bool synced = result.status == UpdateStatus::Published;
             if (!synced) save_error_ = tr("Default apps sync failed.");
-            undo_.push_back([published = std::move(result)] {
-                auto undo = XdgRegistry::rollback_defaults(published);
-                return undo.status == UpdateStatus::Published || undo.status == UpdateStatus::Unchanged;
-            });
+            profiles.emplace_back(before.path, before.published);
+            undo_.push_back([file = std::move(before)] { return file.restore(); });
             return synced;
         }
 
@@ -2633,7 +2640,13 @@ private:
                 }
                 return restored;
             });
-            if (session_commit_profile(&session_update_, &profile)) {
+            auto record = [](void *context, const file_version_t *staged) {
+                auto &tx = *static_cast<Transaction *>(context);
+                FileSnapshot file;
+                file.published = *staged;
+                return !tx.cancelled && file.capture(tx.session_update_.path) && tx.journal.record(file) ? 0 : EIO;
+            };
+            if (session_commit_checked(&session_update_, &profile, record, this)) {
                 int error = errno;
                 save_error_ = std::string(session_update_.published.filesystem ? tr("Profile sync: ") : tr("Profile save: ")) +
                               tr(strerror(error));
@@ -2646,7 +2659,8 @@ private:
             FileSnapshot before;
             auto capture = [&](const std::string &path, int staged) {
                 return before.capture(path) && !fversion(staged, &before.published) &&
-                       !cancelled && (terminal || !draft.wallpaper || draft.wallpaper->matches());
+                       !cancelled && (terminal || !draft.wallpaper || draft.wallpaper->matches()) &&
+                       journal.record(before);
             };
             auto result = terminal
                 ? TerminalProfiles::publish(draft.terminal_draft, draft.saved_terminal_, save_error_, terminal_merge_,
@@ -2758,18 +2772,21 @@ private:
         }
 
         void run() {
-            if (prepare() && (draft.mode.empty() || handoff(Phase::Preview))) {
+            if (journal.begin(false) && prepare() && (draft.mode.empty() || handoff(Phase::Preview))) {
                 phase = Phase::Writing;
-                committed = publish() && handoff(Phase::Published) && verify();
+                committed = publish() && handoff(Phase::Published) && verify() && !cancelled && journal.commit();
             }
             if (!committed) {
                 phase = Phase::Undoing;
                 for (auto it = undo_.rbegin(); it != undo_.rend(); ++it)
                     if (!(*it)()) restored = false;
+                if (restored && !journal.discard()) restored = false;
+                if (journal.error) save_error_ = tr(journal.error);
             }
             undo_.clear();
             system_lock_.release();
             session_lock_.release();
+            journal.release();
             if (committed && draft.startup_visible) startup = XdgRegistry::autostart_entries();
             if (committed && !draft.visible_mime.empty()) apps.emplace(draft.visible_mime);
             phase = Phase::Done;
@@ -2946,6 +2963,7 @@ private:
                 if (tx.draft.session) X11Backend::instance().notify_session_settings();
                 set_status(tr("Previous settings saved. New edits are still pending."));
             } else report_failure(tx, stale);
+            if (tx.committed && tx.journal.error) set_status(tr(tx.journal.error), true);
         }
     }
 
@@ -3036,6 +3054,7 @@ private:
         saving_ = false;
         set_status(regional ? tr("Saved. Sign in again for open apps.") : tr("Settings applied."));
         update();
+        if (tx.journal.error) close_after_save_ = false;
         if (close_after_save_) {
             close_after_save_ = false;
             window_.close();
@@ -3284,11 +3303,23 @@ private:
 } // namespace
 
 int main(int argc, char **argv) {
+    SettingsJournal startup;
+    bool ready = startup.begin(true);
     Application app(argc, argv);
     if (!X11Backend::instance().display()) return 1;
+    if (!ready) {
+        startup.release();
+        polish_ui = uses_polish(session_settings(1));
+        auto error = std::make_shared<Window>(Size{ui_px(730), ui_px(100)}, tr("System Settings"));
+        error->set_app_id("szpontsettings");
+        error->set_root_widget(std::make_shared<Label>(tr(startup.error)));
+        error->show();
+        return app.exec();
+    }
     auto window = std::make_shared<Window>(Size{ui_px(860), ui_px(600)}, "System Settings");
     window->set_app_id("szpontsettings");
-    auto root = std::make_shared<SettingsCenter>(*window);
+    auto root = std::make_shared<SettingsCenter>(*window, startup.notice);
+    startup.release();
     window->set_root_widget(root);
     auto stats_timer = app.set_interval(2000, [root]() { root->refresh_live_stats(); });
     window->show();

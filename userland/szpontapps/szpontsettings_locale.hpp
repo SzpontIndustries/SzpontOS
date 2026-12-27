@@ -11,6 +11,13 @@ struct Message {
 };
 
 inline constexpr Message messages[] = {
+    {"Settings journal I/O failed. Check disk space and permissions.", "Błąd dziennika ustawień. Sprawdź miejsce na dysku i uprawnienia."},
+    {"Invalid settings journal. Recovery data retained.", "Nieprawidłowy dziennik ustawień. Zachowano dane odzyskiwania."},
+    {"Settings busy. Retry after the other save finishes.", "Trwa zapis w innym oknie. Spróbuj ponownie po jego zakończeniu."},
+    {"Restart Settings to recover the previous save.", "Uruchom ponownie Ustawienia, aby odzyskać poprzedni zapis."},
+    {"Settings committed. Journal sync failed; restart Settings.", "Zatwierdzono zmiany. Błąd synchronizacji dziennika. Uruchom ponownie Ustawienia."},
+    {"Recovery conflict. Newer settings were kept.", "Konflikt odzyskiwania. Zachowano nowsze ustawienia."},
+    {"Interrupted settings save rolled back.", "Cofnięto przerwany zapis ustawień."},
     {"BG", "Tło"},
     {"Surface", "Panel"},
     {"Active", "Aktywny"},

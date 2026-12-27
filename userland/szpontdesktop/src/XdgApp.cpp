@@ -1049,7 +1049,7 @@ static void replace_association(std::string &data, const std::string &mime, cons
 
 static int publish_list(int dir, const std::string &config, const std::string &filename,
                         const file_version_t &original, const std::string &data,
-                        const std::function<int()> &validate) {
+                        const std::function<int()> &validate, const XdgRegistry::BeforeDefaults &before) {
     if (data.size() > 4 * 1024 * 1024) return EFBIG;
     auto path = config + "/" + filename;
     auto temp = config + "/.mimeapps-XXXXXX";
@@ -1066,6 +1066,7 @@ static int publish_list(int dir, const std::string &config, const std::string &f
     file_version_t staged{}, parent{};
     if (fversion(fd, &staged) && !error) error = errno;
     if (close(fd) && !error) error = errno;
+    if (!error && before) error = before(path, staged);
     // Recheck inherited preferences inside the publication epoch. The
     // destination version separately guards the entire file we merged.
     for (int attempt = 0; !error && attempt < 3; ++attempt) {
@@ -1191,7 +1192,8 @@ int XdgRegistry::update_autostart(const AutostartEntry &entry, bool enable, std:
     return error;
 }
 
-XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions &base, const Versions *restore) {
+XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions &base, const Versions *restore,
+                                          const BeforeDefaults &on_staged) {
     Result result;
     if (choices.empty()) {
         result.status = UpdateStatus::Unchanged;
@@ -1272,7 +1274,7 @@ XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions
             }
             return 0;
         };
-        if (int error = publish_list(dir.fd, config, filename, snapshot, data, validate))
+        if (int error = publish_list(dir.fd, config, filename, snapshot, data, validate, on_staged))
             return publication_error(error, conflict);
         result.status = UpdateStatus::Published;
         if (fsync(dir.fd)) result.error = errno;
@@ -1290,8 +1292,13 @@ XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions
     return result;
 }
 
-XdgRegistry::Result XdgRegistry::update_defaults(const Choices &choices, const Versions &base) {
-    return transact(choices, base, nullptr);
+std::string XdgRegistry::defaults_path() {
+    return config_directory() + "/" + mime_profiles().front();
+}
+
+XdgRegistry::Result XdgRegistry::update_defaults(const Choices &choices, const Versions &base,
+                                                 const BeforeDefaults &before) {
+    return transact(choices, base, nullptr, before);
 }
 
 XdgRegistry::Result XdgRegistry::rollback_defaults(const Result &published) {

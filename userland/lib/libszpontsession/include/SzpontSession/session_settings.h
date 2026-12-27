@@ -329,8 +329,11 @@ static inline int session_publish(const session_update_t *u, const char *from, c
     return -1;
 }
 
-static inline int session_replace(const session_update_t *u, const char *data, size_t len,
-                                  const file_version_t *target, file_version_t *result) {
+typedef int (*session_before_publish_t)(void *, const file_version_t *);
+
+static inline int session_replace_checked(const session_update_t *u, const char *data, size_t len,
+                                          const file_version_t *target, file_version_t *result,
+                                          session_before_publish_t before, void *context) {
     if (session_attached(u)) return -1;
     char temp[256];
     strcpy(temp, u->path);
@@ -358,6 +361,7 @@ static inline int session_replace(const session_update_t *u, const char *data, s
     int known = !SESSION_RETRY(fversion(fd, &staged));
     if (!known && !error) error = errno;
     if (close(fd) && !error) error = errno;
+    if (!error && before) error = before(context, &staged);
     if (!error && session_publish(u, temp, &staged, target)) error = errno;
     if (error) {
         if (known) session_publish(u, temp, &staged, NULL);
@@ -368,7 +372,13 @@ static inline int session_replace(const session_update_t *u, const char *data, s
     return SESSION_RETRY(fsync(u->dir));
 }
 
-static inline int session_commit_profile(session_update_t *update, const session_settings_t *s) {
+static inline int session_replace(const session_update_t *u, const char *data, size_t len,
+                                  const file_version_t *target, file_version_t *result) {
+    return session_replace_checked(u, data, len, target, result, NULL, NULL);
+}
+
+static inline int session_commit_checked(session_update_t *update, const session_settings_t *s,
+                                         session_before_publish_t before, void *context) {
     char data[256], check[256];
     session_settings_t parsed;
     int n = snprintf(data, sizeof(data), "%s\n%s\n%s\nKEYBOARD_REPEAT=%d\nPOINTER_ACCEL=%d\nPOINTER_THRESHOLD=%d\n"
@@ -379,7 +389,11 @@ static inline int session_commit_profile(session_update_t *update, const session
         errno = EINVAL;
         return -1;
     }
-    return session_replace(update, data, n, &update->base, &update->published);
+    return session_replace_checked(update, data, n, &update->base, &update->published, before, context);
+}
+
+static inline int session_commit_profile(session_update_t *update, const session_settings_t *s) {
+    return session_commit_checked(update, s, NULL, NULL);
 }
 
 static inline int session_rollback_profile(session_update_t *u) {
