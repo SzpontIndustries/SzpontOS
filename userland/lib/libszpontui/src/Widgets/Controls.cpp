@@ -864,8 +864,9 @@ struct DocumentPreview {
 };
 
 struct PickerIO {
-    enum class Action { Initial, Browse, Open, Save, Refresh, Create, Filter, Search, SortSearch, Recent,
+    enum class Action { Initial, Browse, Open, Save, Refresh, Create, Rename, Filter, Search, SortSearch, Recent,
                         Collect, VerifyCollection, Preview };
+    enum class Publication { Unpublished, Uncertain, Published, SyncFailed };
     enum class Sort { Name, Modified, Size, Type };
     struct Job {
         Action action;
@@ -880,6 +881,7 @@ struct PickerIO {
         PickerIdentity parent;
         std::optional<PickerIdentity> checked, rescan;
         bool hidden{}, created{};
+        Publication publication{Publication::Unpublished};
         int watch{-1};
         ~Job() { if (watch >= 0) ::close(watch); }
         PickerSnapshot snapshot;
@@ -1149,13 +1151,77 @@ struct PickerIO {
         return 0;
     }
 
-    int create(Job &job) {
+    static int validate_name(const Job &job) {
         const auto &name = job.folder_name;
         if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos ||
             std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; }))
             return EINVAL;
+        if (name.size() >= 128 || join_path(job.target, name).size() >= 256) return ENAMETOOLONG;
+        return 0;
+    }
+
+    int rename_entry(Job &job) {
+        if (int error = validate_name(job)) return error;
+        const auto &source = job.expected->identity;
+        if (!source.object.filesystem || !job.parent.object.filesystem || source.link.inode || job.parent.link.inode)
+            return ENOTSUP;
+        const auto from = join_path(job.target, job.expected->entry.title);
+        const auto to = join_path(job.target, job.folder_name);
+        if (from == to) return EEXIST;
+        int fd = open_folder(job.target);
+        if (fd < 0) return errno;
+        bool attempted = false;
+        auto publish = [&]() -> int {
+            auto epoch = szpont_tree_epoch();
+            PickerIdentity parent, entry;
+            if (int error = parent.read(job.target, fd, false)) return error;
+            if (!parent.same_revision(job.parent)) return EAGAIN;
+            if (int error = entry.read(from, -1, false)) return error;
+            if (!entry.same_revision(source)) return EAGAIN;
+            struct stat st{};
+            if (!lstat(to.c_str(), &st)) return EEXIST;
+            if (errno != ENOENT) return errno;
+            if (generation != job.generation) return ECANCELED;
+            attempted = true;
+            if (szpont_publish_tree(from.c_str(), to.c_str(), &source.object, &job.parent.object, epoch))
+                return errno;
+            return 0;
+        };
+        int error = publish();
+        // A late driver error may follow the directory edit. Observe both
+        // names in one stable epoch; never replay the publication syscall.
+        if (attempted && (!error || error == EIO || error == EINTR)) {
+            job.publication = Publication::Uncertain;
+            for (int pass = 0; pass < 4; ++pass) {
+                auto epoch = szpont_tree_epoch();
+                PickerIdentity old_entry, new_entry;
+                int before = old_entry.read(from, -1, false);
+                int after = new_entry.read(to, -1, false);
+                if (check_folder(job.target, job.parent) || epoch != szpont_tree_epoch()) continue;
+                if (before == ENOENT && !after && new_entry.same_revision(source)) {
+                    job.publication = Publication::Published;
+                    error = 0;
+                    break;
+                }
+                if (error && !before && old_entry.same_revision(source) && after == ENOENT) {
+                    job.publication = Publication::Unpublished;
+                    break;
+                }
+            }
+            if (job.publication != Publication::Unpublished) {
+                int rc;
+                do { rc = fsync(fd); } while (rc && errno == EINTR);
+                if (rc && job.publication == Publication::Published) job.publication = Publication::SyncFailed;
+            }
+        }
+        if (::close(fd) && job.publication == Publication::Published) job.publication = Publication::SyncFailed;
+        return error;
+    }
+
+    int create(Job &job) {
+        if (int error = validate_name(job)) return error;
+        const auto &name = job.folder_name;
         auto child = join_path(job.target, name);
-        if (name.size() >= 128 || child.size() >= 256) return ENAMETOOLONG;
         int parent = open_folder(job.target);
         if (parent < 0) return errno;
         PickerIdentity id;
@@ -1495,6 +1561,7 @@ struct PickerIO {
     }
 
     int execute(Job &job) {
+        if (job.action == Action::Rename) return rename_entry(job);
         if (job.action == Action::Preview) return job.review_only ? validate(job) : read_preview(job);
         if (job.action == Action::Recent) return load_recent(job);
         if (job.action == Action::VerifyCollection) return verify_collection(job);
@@ -1718,6 +1785,10 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<Button> remove{std::make_shared<Button>("Remove bookmark")};
     std::shared_ptr<TextBox> folder_name{std::make_shared<NavigationInput<TextBox>>()};
     std::shared_ptr<Button> create{std::make_shared<Button>("Create folder")};
+    std::shared_ptr<Button> rename_button{std::make_shared<Button>("Rename (F2)")};
+    std::shared_ptr<TextBox> new_name{std::make_shared<NavigationInput<TextBox>>()};
+    PickerSnapshot::Choice renaming;
+    PickerIdentity rename_parent;
     std::shared_ptr<Switch> hidden{std::make_shared<Switch>("Show hidden")};
     std::shared_ptr<Switch> recursive{std::make_shared<Switch>("Subfolders")};
     std::shared_ptr<Button> cancel{std::make_shared<Button>("Cancel")};
@@ -1951,10 +2022,21 @@ struct FilePicker::Content : Widget {
         update_buttons();
         add_child(folder_name);
         add_child(create);
+        add_child(new_name);
+        new_name->set_visible(false);
+        add_child(rename_button);
+        rename_button->on_click.connect([this] {
+            if (renaming) commit_rename();
+            else picker.begin_rename();
+        });
+        new_name->on_return_pressed.connect([this](const std::string &) { commit_rename(); });
         add_child(hidden);
         folder_name->set_placeholder("New folder name");
         create->set_enabled(false);
-        create->on_click.connect([this] { make_folder(); });
+        create->on_click.connect([this] {
+            if (renaming) cancel_rename();
+            else make_folder();
+        });
         folder_name->on_return_pressed.connect([this](const std::string &) { make_folder(); });
         hidden->on_toggled.connect([this](bool checked) {
             change_view("hidden", checked ? "1" : "0");
@@ -2006,6 +2088,7 @@ struct FilePicker::Content : Widget {
             else submit();
         });
         path->on_text_changed.connect([this](const std::string &text) {
+            cancel_rename();
             cancel_replacement();
             clear_preview();
             ++revision;
@@ -2020,6 +2103,7 @@ struct FilePicker::Content : Widget {
         });
         up->on_click.connect([this] { go_up(); });
         files->on_selected.connect([this](int index) {
+            cancel_rename();
             cancel_replacement();
             clear_preview();
             ++revision;
@@ -2076,6 +2160,7 @@ struct FilePicker::Content : Widget {
         direction->set_visible(!visible);
         folder_name->set_visible(!visible);
         create->set_visible(!visible);
+        rename_button->set_visible(!visible);
         recursive->set_enabled(!visible);
         path->set_enabled(!visible);
         recent->set_text(visible ? "Return to folder" : "Recent documents");
@@ -2083,6 +2168,7 @@ struct FilePicker::Content : Widget {
 
     void show_recent(bool visible) {
         if (!io || !files->snapshot.rows) return;
+        cancel_rename();
         if (collected->is_visible()) show_collection(false);
         if (visible) remember_position();
         showing_recent = visible;
@@ -2136,6 +2222,7 @@ struct FilePicker::Content : Widget {
     }
 
     void show_collection(bool visible) {
+        cancel_rename();
         bool multiple = files->multiple_;
         visible = visible && multiple && !collection.empty();
         files->set_visible(!visible);
@@ -2195,6 +2282,7 @@ struct FilePicker::Content : Widget {
     }
 
     void collect_selection(bool open_after = false) {
+        if (renaming) return;
         if (!io || checking_collection() || (busy && active != Action::Refresh)) return;
         if (filter_pending || (searching && !files->item_count()) || conflict) return;
         if (choices.empty() && selection && S_ISDIR(selection->identity.type)) {
@@ -2375,6 +2463,18 @@ struct FilePicker::Content : Widget {
         filter_pending = false;
         if (job.error) { status = std::strerror(job.error); return; }
         files->snapshot.visible.swap(job.snapshot.visible);
+        if (job.publication != PickerIO::Publication::Unpublished) {
+            // Only the exact new directory entry qualifies, never another
+            // hard link or a replacement that appeared during the scan.
+            auto row = files->choice(job.selected);
+            if (row && row->entry.title == job.restore->entry.title &&
+                row->identity.same_revision(job.restore->identity)) {
+                files->set_selected(job.selected, true);
+            } else selection_conflict();
+            if (job.publication == PickerIO::Publication::SyncFailed)
+                status = "Renamed, but folder sync failed.";
+            return;
+        }
         // A refresh may follow a rename, but must not silently approve
         // new contents of a selected replacement target.
         if (job.lost_selection || (job.matched >= 0 && S_ISREG(job.restore->identity.type) &&
@@ -2500,6 +2600,7 @@ struct FilePicker::Content : Widget {
 
     void project_current(bool background = false) {
         if (!io || !files->snapshot.rows) return;
+        cancel_rename();
         clear_preview();
         if (showing_recent) {
             reset_recent();
@@ -2714,7 +2815,7 @@ struct FilePicker::Content : Widget {
             io->request(std::move(retry));
             return;
         }
-        if (!io || busy || filter_pending || searching || directory.empty()) return;
+        if (!io || busy || renaming || filter_pending || searching || directory.empty()) return;
         // Coalesce event bursts and periodically reconcile missed notifications.
         if (!dirty && ++ticks < (watch < 0 ? 8 : 60)) {
             sync_preview(++preview_ticks >= 8);
@@ -2773,6 +2874,7 @@ struct FilePicker::Content : Widget {
     void request(Action action, std::string target, int destination = -1, bool from_list = false,
                  bool open_after_collect = false) {
         if (!io) return;
+        cancel_rename();
         if (action == Action::Browse || action == Action::Create) {
             if (collected->is_visible()) show_collection(false);
             cancel_replacement();
@@ -2830,7 +2932,58 @@ struct FilePicker::Content : Widget {
         request(Action::Create, directory);
     }
 
+    void cancel_rename() {
+        if (!renaming) return;
+        renaming.reset();
+        new_name->set_visible(false);
+        folder_name->set_visible(true);
+        create->set_text("Create folder");
+        rename_button->set_text("Rename (F2)");
+        status.clear();
+        update();
+    }
+
+    void commit_rename() {
+        if (!io || !renaming || busy) return;
+        if (files->choice(files->selected()) != renaming) {
+            cancel_rename();
+            status = "Selection changed. Choose the item again.";
+            return;
+        }
+        auto job = std::make_unique<PickerIO::Job>();
+        job->target = directory;
+        job->parent = rename_parent;
+        job->expected = *renaming;
+        job->folder_name = new_name->text();
+        if (int error = PickerIO::validate_name(*job)) {
+            status = error == ENAMETOOLONG ? "Name or path too long." : "Enter a single file or folder name.";
+            new_name->set_focus();
+            update();
+            return;
+        }
+        if (job->folder_name == renaming->entry.title) {
+            cancel_rename();
+            files->set_focus();
+            return;
+        }
+        job->action = active = Action::Rename;
+        cancel_rename();
+        clear_preview();
+        clear_choices();
+        selection.reset();
+        files->set_selected(-1);
+        files->set_focus();
+        path->set_text(join_path(directory, draft));
+        conflict = busy = dirty = true;
+        refresh_error = false;
+        job->revision = ++revision;
+        status = "Renaming…";
+        io->request(std::move(job));
+        update();
+    }
+
     void submit() {
+        if (renaming || (busy && active == Action::Rename)) return;
         if (busy && active == Action::Save) return;
         if (replacement && preview_toggle->is_checked() && preview.format.empty()) return;
         if (files->multiple_) {
@@ -2922,6 +3075,73 @@ struct FilePicker::Content : Widget {
         if (first >= 0) show_collection(true);
     }
 
+    // Refreshes carry only a selection hint, never mutation arguments.
+    std::unique_ptr<PickerIO::Job> rename_refresh(PickerIO::Job &job) {
+        auto scan = std::make_unique<PickerIO::Job>();
+        scan->action = active = Action::Refresh;
+        scan->target = directory;
+        scan->parent = job.parent;
+        projection(*scan, false);
+        scan->publication = job.publication;
+        scan->restore = std::move(job.restore);
+        busy = true;
+        return scan;
+    }
+
+    void receive_rename(PickerIO::Job &job) {
+        using Publication = PickerIO::Publication;
+        busy = false;
+        if (job.target != directory || !(job.parent == files->snapshot.folder)) return;
+        if (job.publication == Publication::Uncertain) {
+            status = "Rename uncertain. Check both names.";
+        } else if (job.publication == Publication::Unpublished) {
+            switch (job.error) {
+                case EEXIST: status = "Name already in use."; break;
+                case EINVAL: status = "Enter a single file or folder name."; break;
+                case ENAMETOOLONG: status = "Name or path too long."; break;
+                case ENOTSUP: status = "Rename requires versioned, non-link entries."; break;
+                case EACCES: case EPERM: status = "Permission denied."; break;
+                case EROFS: status = "Read-only file system."; break;
+                case ENOENT: case ELOOP: case ENOTDIR: case EAGAIN:
+                    status = "Item or folder changed. Select again."; break;
+                default: status = std::strerror(job.error); break;
+            }
+        } else {
+            status = job.publication == Publication::SyncFailed ? "Renamed, but folder sync failed." : "";
+            if (job.revision != revision) {
+                // A newer query or sort takes precedence over revealing the item.
+                filter_pending = false;
+                request(Action::Refresh, directory);
+                return;
+            }
+            // Reveal a renamed file even if its suffix, prefix or search
+            // match changed. These temporary overrides do not edit preferences.
+            auto key = picker_key(job.folder_name);
+            if (key.front() == '.') hidden->set_checked(true);
+            if (S_ISREG(job.expected->identity.type)) {
+                if (key.find(query) == key.npos) {
+                    query.clear();
+                    search->set_text({});
+                }
+                auto type = static_cast<size_t>(types->selected());
+                if (type < filters.size() && !filters[type].matches_extension(key)) {
+                    types->set_selected(int(filters.size()));
+                    active_filter = "all";
+                }
+            }
+            // Only a read-only refresh is eligible for retry after this point.
+            job.restore = std::move(job.expected);
+            job.restore->entry.title = std::move(job.folder_name);
+            pending_view.reset();
+            files->snapshot.visible.clear();
+            files->update();
+            dirty = filter_pending = false;
+            io->request(rename_refresh(job));
+            return;
+        }
+        if (filter_pending) project_current();
+    }
+
     void receive() {
         if (!io) return;
         std::unique_ptr<BookmarkJob> marks;
@@ -2932,6 +3152,12 @@ struct FilePicker::Content : Widget {
         if (!job) return;
         if (job->generation != io->generation) {
             io->retire(std::move(job));
+            return;
+        }
+        if (job->action == Action::Rename) {
+            receive_rename(*job);
+            io->retire(std::move(job));
+            update();
             return;
         }
         if (job->action == Action::Preview) {
@@ -3033,6 +3259,11 @@ struct FilePicker::Content : Widget {
             if (refreshing) {
                 drop_watch();
                 if (job->error == EAGAIN && !job->conflict) {
+                    if (job->publication != PickerIO::Publication::Unpublished && job->revision == revision) {
+                        retry = rename_refresh(*job);
+                        io->retire(std::move(job));
+                        return;
+                    }
                     dirty = true;
                     if (filter_pending) project_current();
                     io->retire(std::move(job));
@@ -3041,6 +3272,8 @@ struct FilePicker::Content : Widget {
                 if ((selection || replacement || !choices.empty()) &&
                     (job->conflict || job->error == ENOENT || job->error == ENOTDIR))
                     selection_conflict();
+                if (job->publication == PickerIO::Publication::Published)
+                    status = "Renamed, but cannot refresh folder.";
             }
             if (refreshing && !status.empty() && !refresh_error) {
                 if (filter_pending) project_current();
@@ -3152,7 +3385,9 @@ struct FilePicker::Content : Widget {
         path->set_bounds({gap, row + gap * 2, width() - gap * 2, row});
         int toolbar = row * 2 + gap * 3;
         int toggle = ui_px(154), action = ui_px(124);
-        folder_name->set_bounds({gap, toolbar, width() - gap * 4 - toggle - action, row});
+        folder_name->set_bounds({gap, toolbar, width() - gap * 5 - toggle - action * 2, row});
+        new_name->set_bounds(folder_name->bounds());
+        rename_button->set_bounds({folder_name->bounds().right() + gap, toolbar, action, row});
         create->set_bounds({width() - gap * 2 - toggle - action, toolbar, action, row});
         hidden->set_bounds({width() - gap - toggle, toolbar, toggle, row});
         int filter_y = toolbar + row + gap;
@@ -3308,7 +3543,47 @@ void FilePicker::set_multiple(bool enabled) {
     content_->show_collection(false);
 }
 
+bool FilePicker::begin_rename() {
+    auto &c = *content_;
+    if (!c.io || c.busy || c.filter_pending || c.searching || c.showing_recent || c.collected->is_visible())
+        return false;
+    int index = c.files->selected();
+    auto row = c.files->choice(index);
+    if (!row || row->location || c.files->marks_.size() > 1 ||
+        (!c.files->marks_.empty() && !c.files->marks_.count(index))) {
+        c.status = "Select one item in the current folder.";
+        c.update();
+        return false;
+    }
+    if (!c.renaming) {
+        c.cancel_replacement();
+        c.clear_preview();
+        c.renaming = row;
+        c.rename_parent = c.files->snapshot.folder;
+        c.folder_name->set_visible(false);
+        c.new_name->set_text(row->entry.title);
+        c.new_name->set_visible(true);
+        c.rename_button->set_text("Apply name");
+        c.create->set_text("Cancel edit");
+        c.status = "Enter to rename · Esc to cancel";
+        c.update();
+    }
+    c.new_name->set_focus();
+    return true;
+}
+
 void FilePicker::on_key_down(KeyEvent &event) {
+    if (event.keysym() == XK_F2) {
+        begin_rename();
+        event.accept();
+        return;
+    }
+    if (event.keysym() == XK_Escape && content_->renaming) {
+        content_->cancel_rename();
+        content_->files->set_focus();
+        event.accept();
+        return;
+    }
     if (event.modifiers().ctrl && (event.keysym() == XK_f || event.keysym() == XK_F)) {
         content_->search->set_focus();
         event.accept();

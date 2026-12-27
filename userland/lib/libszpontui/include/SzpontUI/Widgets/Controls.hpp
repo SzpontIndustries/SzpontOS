@@ -133,6 +133,10 @@ public:
     Signal<const SaveTarget &> &on_save();
     Signal<const std::string &> on_path;
 
+    // Start the same inline edit as F2. Returns false without a single
+    // eligible selection in the current directory. Enter commits, Esc cancels.
+    bool begin_rename();
+
 protected:
     void on_key_down(KeyEvent &event) override;
 
