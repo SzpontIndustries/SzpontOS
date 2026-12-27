@@ -262,7 +262,7 @@ public:
     LoginView(SzpontUI::Window &window, LoginConfig config, LoginLanguage language, const char *system_layout)
         : Widget("Login"), window_(window), config_(std::move(config)), tr(language), system_layout_(system_layout) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 theme_, power_, installer_, accounts_, password_, layout_, sign_in_, restart_, power_off_, leave_, console_, dialog_}) {
+                 theme_, power_, installer_, accounts_, password_, layout_, system_only_, sign_in_, restart_, power_off_, leave_, console_, dialog_}) {
             add_child(item);
         }
 
@@ -330,7 +330,7 @@ public:
         const int gutter = std::clamp(width() / 22, 18, 68);
         const bool wide = width() >= 980 && height() >= 500;
         const int card_width = std::min(width() - gutter * 2, 418);
-        const int card_height = std::min(height() - 150, 423);
+        const int card_height = std::min(height() - 150, 457);
         int card_x = wide ? std::min(width() - card_width - gutter, width() * 7 / 10 - card_width / 2)
                           : (width() - card_width) / 2;
         int card_y = wide ? (height() - card_height) / 2 : (height() - card_height) / 2 + 25;
@@ -338,11 +338,13 @@ public:
         int inner_x = card_.x + 24;
         int inner_width = card_.width - 48;
         int input_height = ThemeManager::instance().control_height() + 4;
-        const int form_y = card_.bottom() - input_height * 2 - 60;
-        accounts_->set_bounds({inner_x, card_.y + 136, inner_width, form_y - card_.y - 145});
+        const int form_y = card_.bottom() - input_height * 2 - 94;
+        const int list_y = card_.y + (card_height < 390 ? 82 : 136);
+        accounts_->set_bounds({inner_x, list_y, inner_width, form_y - list_y - 9});
         password_->set_bounds({inner_x, form_y, inner_width - 92, input_height});
         layout_->set_bounds({inner_x + inner_width - 84, form_y, 84, input_height});
-        sign_in_->set_bounds({inner_x, form_y + input_height + 10, inner_width, input_height});
+        system_only_->set_bounds({inner_x, form_y + input_height + 10, inner_width, 24});
+        sign_in_->set_bounds({inner_x, form_y + input_height + 44, inner_width, input_height});
         console_->set_bounds({inner_x, form_y + input_height + 10, inner_width, input_height});
         theme_->set_bounds({gutter, height() - 55, 140, 35});
         installer_->set_bounds({width() / 2 - 100, height() - 55, 200, 35});
@@ -421,6 +423,7 @@ public:
 
     void install() {
         if (!installer_->is_visible() || busy() || dialog_->is_visible() || restart_->is_visible()) return;
+        system_only_->set_checked(false);
         password_->clear();
         session_ = fork();
         if (!session_) {
@@ -445,6 +448,7 @@ public:
         }
         if (dialog_->is_visible()) { dialog_->dismiss(); return; }
         if (restart_->is_visible()) { power_->on_click(); return; }
+        system_only_->set_checked(false);
         password_->clear();
         if (!users_.empty()) password_->set_focus();
     }
@@ -491,13 +495,13 @@ protected:
                           config_.title, theme.title_font(), theme.text_primary());
         painter.draw_text({avatar.right() + 12, avatar.y + 26, card_.right() - avatar.right() - 34, 22},
                           config_.session_name, theme.caption_font(), theme.text_secondary());
-        if (!users_.empty()) {
+        if (!users_.empty() && (users_.size() == 1 || card_.height >= 390)) {
             painter.draw_text({card_.x + 24, card_.y + 83, card_.width - 48, 30},
                               users_[selected_].display_name, theme.title_font(), theme.text_primary());
             painter.draw_text({card_.x + 24, card_.y + 113, card_.width - 48, 20},
                               users_.size() > 1 ? tr("Choose an account", "Wybierz konto") : users_[selected_].username,
                               theme.caption_font(), theme.text_secondary());
-        } else {
+        } else if (users_.empty()) {
             painter.draw_text({card_.x + 24, card_.y + 93, card_.width - 48, 28},
                               tr("No accounts are available", "Brak dostępnych kont"), theme.title_font(), theme.text_primary());
         }
@@ -570,6 +574,8 @@ private:
         accounts_->set_entries(std::move(list));
         accounts_->set_selected(static_cast<int>(selected_));
         accounts_->set_visible(users_.size() > 1);
+        system_only_->set_checked(false);
+        system_only_->set_visible(!users_.empty());
         password_->set_visible(!users_.empty());
         sign_in_->set_visible(!users_.empty());
         console_->set_visible(users_.empty());
@@ -579,6 +585,7 @@ private:
         if (busy() || index < 0 || static_cast<size_t>(index) >= users_.size() || selected_ == static_cast<size_t>(index))
             return;
         selected_ = static_cast<size_t>(index);
+        system_only_->set_checked(false);
         password_->clear();
         set_status({});
         update(card_);
@@ -599,6 +606,9 @@ private:
 
     void sign_in() {
         if (busy() || users_.empty() || console_requested_ || dialog_->is_visible() || restart_->is_visible()) return;
+        // Consume the choice for this attempt, including pipe/fork failures.
+        const bool system_only = system_only_->is_checked();
+        system_only_->set_checked(false);
         int reply[2];
         if (pipe2(reply, O_CLOEXEC | O_NONBLOCK) != 0) return restore_form(Phase::Failed);
         const int connection = ConnectionNumber(X11Backend::instance().display());
@@ -606,7 +616,7 @@ private:
         if (session_ == 0) {
             close(reply[0]);
             close(connection);
-            start_session(reply[1]);
+            start_session(reply[1], system_only);
         }
         close(reply[1]);
         if (session_ < 0) {
@@ -627,7 +637,7 @@ private:
         if (n != sizeof(message)) _exit(125);
     }
 
-    [[noreturn]] void start_session(int reply) {
+    [[noreturn]] void start_session(int reply, bool system_only) {
         auto fail = [reply](Reply reason) {
             send_reply(reply, reason);
             _exit(125);
@@ -649,7 +659,7 @@ private:
             (account->pw_uid == 0 ? !config_.allow_root : account->pw_uid < config_.min_uid) ||
             session_parent(&runtime)) fail(Reply::Failed);
         send_reply(reply, Reply::Preparing);
-        int prepared = prepare_login_session(account, &runtime, true, installer_->is_visible());
+        int prepared = prepare_login_session_with_profile(account, &runtime, true, installer_->is_visible(), system_only);
         close(lock);
         if (recover_profile(prepared)) fail(Reply::Failed);
 
@@ -799,6 +809,8 @@ private:
     bool console_requested_{false};
     std::shared_ptr<ListBox> accounts_{std::make_shared<ListBox>()};
     std::shared_ptr<TextBox> password_{std::make_shared<TextBox>()};
+    std::shared_ptr<CheckBox> system_only_{std::make_shared<CheckBox>(
+        tr("Use system settings for this session only", "Ustawienia systemowe tylko na tę sesję"))};
     std::shared_ptr<Button> sign_in_{std::make_shared<Button>(tr("Sign in", "Zaloguj się"))};
     std::shared_ptr<Button> restart_{std::make_shared<Button>(tr("Restart", "Uruchom ponownie"))};
     std::shared_ptr<Button> power_off_{std::make_shared<Button>(tr("Power off", "Wyłącz"))};

@@ -275,8 +275,8 @@ static inline int handoff_authority(const session_parent_t *parent, const char *
 
 /* Called only in the process about to exec. The CLI already owns its tty;
  * the desktop must detach from the display manager's controlling terminal. */
-static inline int prepare_login_session(const struct passwd *pw, const session_parent_t *parent,
-                                        bool desktop, bool live) {
+static inline int prepare_login_session_with_profile(const struct passwd *pw, const session_parent_t *parent,
+                                                     bool desktop, bool live, bool system_only) {
     if (!pw || !pw->pw_name || !*pw->pw_name || !pw->pw_dir || *pw->pw_dir != '/' ||
         !pw->pw_shell || *pw->pw_shell != '/' || (!live && !login_home_valid(pw))) {
         errno = EACCES;
@@ -334,9 +334,17 @@ static inline int prepare_login_session(const struct passwd *pw, const session_p
     if (desktop && (access(authority, R_OK) || setenv("XAUTHORITY", authority, 1) ||
                     setenv("XDG_CURRENT_DESKTOP", "SzpontOS", 1) ||
                     (live && setenv("SZPONT_LIVE_INSTALLER", "1", 1)))) return -1;
+    /* Skip even journal recovery for a one-off login. Its private config
+     * lives under the verified runtime and is removed with the session. */
+    if (system_only) return settings_system_session();
     /* Only profile errors may be retried, after the complete credential,
      * runtime and environment handoff. Never repeat setsid or handoff. */
     return settings_login(pw->pw_dir, desktop);
+}
+
+static inline int prepare_login_session(const struct passwd *pw, const session_parent_t *parent,
+                                        bool desktop, bool live) {
+    return prepare_login_session_with_profile(pw, parent, desktop, live, false);
 }
 
 #ifdef __cplusplus
