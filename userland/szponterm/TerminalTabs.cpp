@@ -2391,7 +2391,9 @@ struct PreferenceSave {
             // ProfileIO takes a nonblocking exclusive lock. Back off only on
             // contention, and revalidate all reviewed choices on each retry.
             errno = 0;
-            result = TerminalProfiles::publish(draft, base, error, merge, {}, published);
+            result = merge.awaiting_confirmation()
+                ? TerminalProfiles::recover(merge, error, published)
+                : TerminalProfiles::publish(draft, base, error, merge, {}, published);
             if (result != ProfileSave::Failed || (errno != EAGAIN && errno != EWOULDBLOCK) || attempt >= 40) break;
             usleep(50000);
         }
@@ -2415,8 +2417,9 @@ void TerminalTabs::open_preferences() {
             save_btn_->set_style(ButtonStyle::Primary);
             save_btn_->on_click.connect([this] {
                 if (timer_ || dialog_->is_visible()) return;
-                if (!job_ || !(job_->draft == controls_.draft()))
+                if (!job_ || (!job_->merge.awaiting_confirmation() && !(job_->draft == controls_.draft())))
                     job_ = std::make_unique<PreferenceSave>(controls_.draft(), saved_);
+                if (job_->merge.conflicted()) return resolve();
                 save();
             });
             for (const auto &row : controls_.rows()) add_child(row.control);
@@ -2438,6 +2441,7 @@ void TerminalTabs::open_preferences() {
 
         bool defer_exit() {
             if (!job_) return false;
+            if (!timer_ && job_->merge.awaiting_confirmation()) return false;
             if (!timer_) {
                 set_busy(false);
                 window()->show();
@@ -2458,7 +2462,7 @@ void TerminalTabs::open_preferences() {
             for (const auto &row : controls_.rows()) row.control->set_enabled(loaded_ && !busy && !pending);
             reload_btn_->set_enabled(!busy);
             save_btn_->set_enabled(loaded_ && !busy);
-            save_btn_->set_text(pending ? "Retry" : "Save");
+            save_btn_->set_text(pending ? (job_->merge.conflicted() ? "Review" : "Retry") : "Save");
             cancel_btn_->set_text(busy ? "Hide" : retiring_() ? "Close" : job_ ? "Hide" : "Cancel");
             if (busy) cancel_btn_->set_focus();
             update();
@@ -2502,7 +2506,7 @@ void TerminalTabs::open_preferences() {
             }
             timer_ = 0;
             error_ = std::move(job_->error);
-            if (result == ProfileSave::Indeterminate)
+            if (result == ProfileSave::Indeterminate && error_.empty())
                 error_ = "Save unconfirmed. Retry to check the profile or reload from disk.";
             if (result == ProfileSave::Saved) job_.reset();
             set_busy(false);
@@ -2513,17 +2517,26 @@ void TerminalTabs::open_preferences() {
 
         void reload() {
             ProfileRead state;
-            auto disk = TerminalProfiles::instance().read(&state);
+            TerminalMerge recovery;
+            std::string warning;
+            auto disk = TerminalProfiles::instance().read(&state, recovery, warning);
             if (state == ProfileRead::Unreadable || state == ProfileRead::Conflict) {
+                loaded_ = false;
                 error_ = "Cannot read terminal.conf. Retry loading.";
                 set_busy(false);
                 return;
             }
             job_.reset();
-            loaded_ = true;
             saved_ = std::move(disk);
             controls_.load(saved_);
-            error_.clear();
+            error_ = std::move(warning);
+            if (recovery.awaiting_confirmation()) {
+                // The controls show the current disk snapshot. Retry uses only
+                // the verified intent, including any field decisions reviewed.
+                job_ = std::make_unique<PreferenceSave>(saved_, saved_);
+                job_->merge = std::move(recovery);
+            }
+            loaded_ = job_ || error_.empty();
             set_busy(false);
         }
 

@@ -6,6 +6,7 @@
 #include <set>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "TerminalProfileJournal.hpp"
 
 namespace SzpontTerminal {
 using namespace SzpontUI;
@@ -163,6 +164,14 @@ TerminalProfile TerminalProfiles::read() const {
 }
 
 TerminalProfile TerminalProfiles::read(ProfileRead *status) const {
+    TerminalMerge merge;
+    std::string error;
+    return read(status, merge, error);
+}
+
+TerminalProfile TerminalProfiles::read(ProfileRead *status, TerminalMerge &merge, std::string &error) const {
+    TerminalProfile published;
+    recover(merge, error, published);
     return read_profile("terminal", profile_, load_terminal, status);
 }
 
@@ -279,6 +288,20 @@ ProfileSave TerminalProfiles::save(const TerminalProfile &draft, const TerminalP
 
 ProfileSave TerminalProfiles::publish(const TerminalProfile &draft, const TerminalProfile &base,
                                       std::string &error, TerminalMerge &merge, Stage stage, TerminalProfile &published) {
+    const bool retry = !stage && merge.awaiting_confirmation();
+    return transact(draft, base, error, merge, std::move(stage), published, retry);
+}
+
+ProfileSave TerminalProfiles::recover(TerminalMerge &merge, std::string &error, TerminalProfile &published) {
+    if (!merge.awaiting_confirmation() && !TerminalProfileJournal::possible(profile_directory())) {
+        error.clear();
+        return ProfileSave::Saved;
+    }
+    return transact({}, {}, error, merge, {}, published, true);
+}
+
+ProfileSave TerminalProfiles::transact(TerminalProfile draft, TerminalProfile base, std::string &error,
+                                       TerminalMerge &merge, Stage stage, TerminalProfile &published, bool recovery) {
     merge.pending_ = 0;
     auto &pending = merge.publication_;
     const auto dir = profile_directory();
@@ -301,9 +324,82 @@ ProfileSave TerminalProfiles::publish(const TerminalProfile &draft, const Termin
         return pending ? ProfileSave::Indeterminate : ProfileSave::Failed;
     }
 
-    // A retry must not replay the staging hook or rename. If another writer
-    // won, merge the user's original delta, never the previous merged output.
-    if (pending && same_version(observed, pending->staged)) {
+    TerminalProfileJournal journal(dir, parent);
+    TerminalProfile confirmed;
+    if (!stage && !journal.load(confirmed)) {
+        error = "Invalid terminal save record. Check .terminal.intent and reload.";
+        return ProfileSave::Indeterminate;
+    }
+    if (journal.active() && (!recovery || (pending && !same_version(pending->staged, journal.staged())))) {
+        error = "Another terminal save is pending. Reload preferences.";
+        return ProfileSave::Conflict;
+    }
+    auto finish = [&](ProfileSave result, bool discard = false) {
+        if (result == ProfileSave::Saved && journal.active() && !journal.clear(discard)) {
+            error = "Profile saved. Retry to finish journal cleanup.";
+            return ProfileSave::PublishedUnsynced;
+        }
+        if (result == ProfileSave::Saved) pending.reset();
+        return result;
+    };
+    if (recovery) {
+        if (!journal.active() && !pending) {
+            error.clear();
+            return ProfileSave::Saved;
+        }
+        TerminalProfile candidate;
+        auto placement = journal.active() ? journal.draft(candidate) : ProfileRead::Missing;
+        if (placement == ProfileRead::Unreadable) {
+            error = "Cannot verify the staged terminal profile. Reload preferences.";
+            return ProfileSave::Indeterminate;
+        }
+        if (placement == ProfileRead::Missing) {
+            // Rename consumed the staging name. Another process may already
+            // have confirmed it, or Settings may have superseded it since.
+            auto expected = journal.active() ? journal.staged() : pending->staged;
+            if (!same_version(observed, expected)) {
+                if (journal.active() && !journal.clear()) {
+                    error = "Cannot retire the previous terminal save. Retry loading.";
+                    return ProfileSave::Indeterminate;
+                }
+                error = "Terminal save superseded. Reload to use the latest profile.";
+                return ProfileSave::Conflict;
+            }
+            if (pending && !(current == pending->candidate)) {
+                error = "Unexpected terminal profile contents. Reload before saving.";
+                return ProfileSave::Indeterminate;
+            }
+            published = current;
+            if (!pending) pending = TerminalMerge::Publication{current, current, confirmed, dir, parent, observed};
+            return finish(confirm(dir, parent, observed, error));
+        }
+
+        // Only a still-named, version-matched stage proves that the rename
+        // never happened. Merge its delta against the actual pre-save disk.
+        draft = candidate;
+        base = confirmed;
+        pending = TerminalMerge::Publication{candidate, draft, base, dir, parent, journal.staged()};
+        if (!merge_disk(draft, base, current, merge, error))
+            return merge.conflicted() ? ProfileSave::Conflict : ProfileSave::Failed;
+        if (current == merge.merged_ && (state != ProfileRead::Missing || !journal.original(observed))) {
+            published = current;
+            auto result = state == ProfileRead::Missing ? ProfileSave::Saved : confirm(dir, parent, observed, error);
+            return finish(result, true);
+        }
+        if (journal.original(observed) && current == base && merge.merged_ == candidate) {
+            if (!journal.install()) {
+                error = "Cannot verify terminal publication. Retry loading.";
+                return ProfileSave::Indeterminate;
+            }
+            published = candidate;
+            return finish(confirm(dir, parent, journal.staged(), error));
+        }
+        // A different disk snapshot requires a new, atomically substituted
+        // intent. Keep the old one until its replacement is durable.
+    }
+
+    // Settings supplies its own staging hook and owns its rollback journal.
+    if (stage && pending && same_version(observed, pending->staged)) {
         if (!(current == pending->candidate)) {
             error = "Unexpected terminal profile contents. Reload before saving.";
             return ProfileSave::Indeterminate;
@@ -318,8 +414,8 @@ ProfileSave TerminalProfiles::publish(const TerminalProfile &draft, const Termin
         }
     }
     bool recovering = pending.has_value();
-    pending.reset();
-    if (!merge_disk(draft, base, current, merge, error))
+    if (!recovery) pending.reset();
+    if (!recovery && !merge_disk(draft, base, current, merge, error))
         return merge.conflicted() ? ProfileSave::Conflict : ProfileSave::Failed;
     if (state == ProfileRead::Loaded && current == merge.merged_ && (recovering || !stage)) {
         published = current;
@@ -341,14 +437,25 @@ ProfileSave TerminalProfiles::publish(const TerminalProfile &draft, const Termin
                     profile.shell.c_str()) >= 0;
     };
     TerminalMerge::Publication attempt{{}, draft, base, dir, parent, {}};
-    auto result = file.publish(write, stage, error, [&](int fd, const std::string &) {
+    auto result = file.publish(write, stage, error, [&](int fd, const std::string &temp) {
         file_version_t named{};
         return !szpont_lversion(dir.c_str(), &named) && same_object(parent, named) &&
                !fversion(fd, &attempt.staged) && load_terminal(fd, attempt.candidate) &&
-               attempt.candidate == merge.merged_;
+               attempt.candidate == merge.merged_ &&
+               (stage || journal.store(current, observed, attempt.staged, temp));
     });
     if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) published = attempt.candidate;
-    if (result == ProfileSave::PublishedUnsynced || result == ProfileSave::Indeterminate)
+    if (journal.active() && same_version(journal.staged(), attempt.staged)) {
+        // ProfileFile removes its temporary file on a definite pre-commit
+        // failure. Leave the editor's draft editable for a fresh attempt.
+        if (result == ProfileSave::Failed && !recovery && journal.clear()) {
+            pending.reset();
+            return result;
+        }
+        pending = attempt;
+        return finish(result);
+    }
+    if (stage && (result == ProfileSave::PublishedUnsynced || result == ProfileSave::Indeterminate))
         pending = std::move(attempt);
     return result;
 }
