@@ -2,6 +2,8 @@
 #include <SzpontTerminal/TerminalControls.hpp>
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <SzpontUI/Core/Utf8.hpp>
+#include <SzpontUI/Core/TextLimits.hpp>
+#include <SzpontUI/Core/String.hpp>
 #include <X11/keysym.h>
 #include <X11/Xlib.h>
 #include <algorithm>
@@ -1411,14 +1413,131 @@ private:
     std::function<void()> dismissed_;
 };
 
+struct TerminalTabs::Transcript {
+    struct Source {
+        std::weak_ptr<TerminalWidget> view;
+        std::string header;
+    };
+    std::vector<Source> sources;
+    std::vector<size_t> order;
+    bool history{}, preview{};
+    int rows() const { return preview ? 2 + int(order.size()) : 3 + int(sources.size()); }
+};
+
+void TerminalTabs::choose_transcript() try {
+    if (tabs_.empty() || closing_window_ || dialog_->is_visible()) return;
+    cancel_drag();
+    hide_sessions();
+    auto draft = std::make_shared<Transcript>();
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        const auto &panes = tabs_[i].panes;
+        for (size_t j = 0; j < panes.size(); ++j) {
+            const auto &view = panes[j].view;
+            if (!view->transcript_source()) continue;
+            auto header = "=== Tab " + std::to_string(i + 1) + " / Pane " + std::to_string(j + 1);
+            auto title = tab_title(*view);
+            bool safe = !title.empty() && valid_name(title);
+            for (size_t pos = 0; safe && pos < title.size();) {
+                auto cp = StringUtils::decode_utf8(title, pos);
+                safe = !(cp >= 0x80 && cp <= 0x9f) && cp != 0x2028 && cp != 0x2029;
+            }
+            if (safe) header += " — " + title;
+            draft->sources.push_back({view, header + " ==="});
+        }
+    }
+    if (draft->sources.empty()) return session_notice("No running terminals to export");
+    transcript_ = std::move(draft);
+    show_transcript(3);
+} catch (const std::bad_alloc &) {
+    hide_sessions();
+    session_notice("Not enough memory for transcript");
+}
+
+void TerminalTabs::show_transcript(int selected) {
+    const auto &draft = *transcript_;
+    std::vector<ListEntry> rows;
+    std::string range = draft.history ? "Full history" : "Visible rows";
+    if (draft.preview) {
+        rows.push_back({"Save UTF-8 transcript…", range, {}});
+        rows.push_back({"Back to selection", "Click header to move up", {}});
+        for (auto index : draft.order) rows.push_back({draft.sources[index].header, {}, {}});
+    } else {
+        rows.push_back({draft.order.empty() ? "Choose panes below in export order" : "Preview headers and order…",
+                        std::to_string(draft.order.size()) + " selected", {}});
+        rows.push_back({"Range: " + range, "Click to switch", {}});
+        rows.push_back({draft.order.empty() ? "Select all panes" : "Clear selection", "Select in export order", {}});
+        for (size_t i = 0; i < draft.sources.size(); ++i) {
+            auto it = std::find(draft.order.begin(), draft.order.end(), i);
+            auto mark = it == draft.order.end() ? "[ ] " : "[" + std::to_string(it - draft.order.begin() + 1) + "] ";
+            rows.push_back({mark + draft.sources[i].header, {}, {}});
+        }
+    }
+    layout_tabs(false);
+    sessions_->set_entries(std::move(rows), sessions_->is_visible());
+    sessions_->set_selected(selected);
+    sessions_->set_visible(true);
+    sessions_->set_focus();
+}
+
+void TerminalTabs::select_transcript(int index) try {
+    auto draft = transcript_;
+    if (index >= draft->rows()) return;
+    auto &order = draft->order;
+    if (!draft->preview) {
+        if (index == 0) {
+            if (order.empty()) return show_transcript(3);
+            draft->preview = true;
+        } else if (index == 1) draft->history = !draft->history;
+        else if (index == 2) {
+            if (order.empty()) {
+                for (size_t i = 0; i < draft->sources.size(); ++i) order.push_back(i);
+            } else order.clear();
+        } else {
+            size_t source = index - 3;
+            auto it = std::find(order.begin(), order.end(), source);
+            if (it == order.end()) order.push_back(source);
+            else order.erase(it);
+        }
+        return show_transcript(index);
+    }
+    if (index == 1) {
+        draft->preview = false;
+        return show_transcript(0);
+    }
+    if (index >= 2) {
+        if (index > 2) std::swap(order[index - 2], order[index - 3]);
+        return show_transcript(std::max(2, index - 1));
+    }
+
+    hide_sessions();
+    // Capture every source in one UI dispatch, before opening the picker.
+    std::string document;
+    for (auto i : order) {
+        const auto &source = draft->sources[i];
+        auto view = source.view.lock();
+        if (!view || view->parent() != this) return session_notice("Pane closed or moved; select again");
+        const auto extra = source.header.size() + (document.empty() ? 1 : 3);
+        if (extra > max_text_bytes - document.size()) return session_notice("Transcript exceeds 2 MiB");
+        if (!document.empty()) document += "\n\n";
+        document += source.header;
+        document += '\n';
+        if (auto error = view->append_transcript(document, draft->history)) return session_notice(error);
+    }
+    current()->export_transcript(std::move(document));
+} catch (const std::bad_alloc &) {
+    hide_sessions();
+    session_notice("Not enough memory for transcript");
+}
+
 TerminalTabs::TerminalTabs(Window &window, Workspace &workspace)
     : Widget("TerminalTabs"), workspace_(workspace), window_order_(workspace.next_order++), window_(window) {
-    sessions_ = std::make_shared<SessionMenu>([this] { menu_job_.reset(); closed_tabs_.reset(); });
+    sessions_ = std::make_shared<SessionMenu>([this] { menu_job_.reset(); closed_tabs_.reset(); transcript_.reset(); });
     sessions_->on_activated.connect([this](int index) {
         if (sessions_->is_visible() && menu_job_ && !dialog_->is_visible() && !closing_window_)
             return select_set(index);
         // Every mutation of tabs_ dismisses the menu via switch_tab.
         if (!sessions_->is_visible() || dialog_->is_visible() || closing_window_ || index < 0) return;
+        if (transcript_) return select_transcript(index);
         if (closed_tabs_) return select_history(index);
         if (index < static_cast<int>(tabs_.size())) switch_tab(index);
         else if (index == static_cast<int>(tabs_.size())) reopen_tab();
@@ -3100,6 +3219,7 @@ void TerminalTabs::attach_tab(Tab tab, bool shell, bool background) {
     action("New Window  Ctrl+Shift+O", [](TerminalTabs &t) { t.new_window(false); });
     action("Detach Tab  Ctrl+Shift+D", [](TerminalTabs &t) { t.new_window(true); });
     action("All Tabs  Ctrl+Shift+L", [](TerminalTabs &t) { t.toggle_sessions(); });
+    action("Export Tabs and Panes…  Ctrl+Shift+U", [](TerminalTabs &t) { t.choose_transcript(); });
     action("Rename Tab  Ctrl+Shift+N", [weak = std::weak_ptr<TerminalWidget>(tab)](TerminalTabs &t) {
         if (auto target = weak.lock()) t.rename_tab(target);
     });
@@ -3418,6 +3538,7 @@ void TerminalTabs::remove_tab(TerminalWidget *view) {
 
 void TerminalTabs::switch_tab(int index) {
     cancel_drag();
+    transcript_.reset();
     closed_tabs_.reset();
     sessions_->set_visible(false);
     active_tab_ = std::clamp(index, 0, static_cast<int>(tabs_.size()) - 1);
@@ -3465,6 +3586,7 @@ void TerminalTabs::shortcut(KeyEvent &event, bool application) {
         else if (sym == XK_Page_Up) move_active(active_tab_ - 1);
         else if (sym == XK_Page_Down) move_active(active_tab_ + 1);
         else if (sym == XK_L || sym == XK_l) toggle_sessions();
+        else if (sym == XK_U || sym == XK_u) choose_transcript();
         else if ((sym == XK_J || sym == XK_j) && !workspace_.isolated) manage_sets();
         else if (sym == XK_W || sym == XK_w) request_close(current());
         else if (sym == XK_P || sym == XK_p) open_preferences();
@@ -3492,7 +3614,7 @@ void TerminalTabs::toggle_sessions() {
 }
 
 void TerminalTabs::refresh_sessions() {
-    if (menu_job_ || closed_tabs_) return;
+    if (menu_job_ || closed_tabs_ || transcript_) return;
     std::vector<ListEntry> entries;
     for (size_t i = 0; i < tabs_.size(); ++i) {
         std::string label = std::to_string(i + 1) + ". " + tab_title(*tabs_[i].selected);
@@ -3506,6 +3628,7 @@ void TerminalTabs::refresh_sessions() {
 }
 
 void TerminalTabs::hide_sessions() {
+    transcript_.reset();
     closed_tabs_.reset();
     if (!sessions_->is_visible()) return;
     sessions_->set_visible(false);
@@ -3516,7 +3639,9 @@ void TerminalTabs::hide_sessions() {
 void TerminalTabs::on_key_down(KeyEvent &event) {
     if (!sessions_->is_visible()) return;
     if (event.keysym() == XK_Escape) {
+        bool cancelled = bool(transcript_);
         hide_sessions();
+        if (cancelled && !tabs_.empty()) current()->notify_transcript_cancelled();
         event.accept();
     } else shortcut(event, false);
 }
@@ -3529,11 +3654,12 @@ void TerminalTabs::layout_tabs(bool reveal_active) {
     const int count = static_cast<int>(tabs_.size());
     const int row = ThemeManager::instance().control_height() + ui_px(4);
     const int top = tab_bar_rect_.bottom();
-    const int items = closed_tabs_ ? int(closed_tabs_->entries.size()) + (closed_tabs_->entries.empty() ? 1 : 3) + int(closed_tabs_->enabled) :
+    const int items = transcript_ ? transcript_->rows() :
+                      closed_tabs_ ? int(closed_tabs_->entries.size()) + (closed_tabs_->entries.empty() ? 1 : 3) + int(closed_tabs_->enabled) :
                       !menu_job_ ? count + 2 :
                       menu_job_->key.empty() ? int(menu_job_->catalog.sets.size()) + 3 : 4;
     const int rows = std::min({items, 12, std::max(1, (height() - top) / row)});
-    const int menu_w = std::min(width(), ui_px(closed_tabs_ ? 620 : 340));
+    const int menu_w = std::min(width(), ui_px(closed_tabs_ || transcript_ ? 620 : 340));
     sessions_->arrange({width() - menu_w, top, menu_w, std::min(height() - top, rows * row)});
     if (!count || tab_bar_rect_.is_empty()) return;
 

@@ -236,6 +236,10 @@ struct TerminalWidget::ExportJob {
     ExportFormat format;
     unsigned unsupported{};
     bool encoded{};
+    bool transcript{};
+    bool belongs_to(const TerminalWidget &widget) const {
+        return transcript || session.lock() == widget.state_.session;
+    }
     bool append{}, alternate{}, copy_only{};
     AppendDocument document;
     std::string snapshot;
@@ -845,7 +849,16 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
         add_menu_action("Review unfinished exports…", [this] { find_export(false); });
         replace_dialog_ = std::make_shared<DialogPanel>();
         add_child(replace_dialog_);
-        replace_dialog_->on_dismissed.connect([this] { if (is_visible()) focus_input(); });
+        replace_dialog_->on_dismissed.connect([this] {
+            if (is_visible()) focus_input();
+            if (auto job = std::move(transcript_replace_)) {
+                // The Replace callback runs after dismissal.
+                Application::instance()->set_timeout(0, [weak = weak_from_this(), job] {
+                    auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
+                    if (self && !job->confirmed) self->notify_transcript_cancelled();
+                });
+            }
+        });
         auto &profiles = TerminalProfiles::instance();
         profile_ = profiles.current();
         term_conn_ = profiles.changed.connect([this] { apply_profile(TerminalProfiles::instance().current()); });
@@ -1639,6 +1652,36 @@ void TerminalWidget::export_text(TerminalSession::ExportRange range) {
     begin_export(range);
 }
 
+const char *TerminalWidget::append_transcript(std::string &document, bool history) const {
+    const auto &session = *state_.session;
+    if (!transcript_source()) return "Terminal ended; select the panes again";
+    if (session.frame_) return "Screen updating; retry export";
+    if (document.size() > max_text_bytes) return "Transcript exceeds 2 MiB";
+    const int first = session.visible_first_line();
+    const int last = first + session.rows() - 1;
+    const auto remaining = max_text_bytes - document.size();
+    auto text = history ? session.export_snapshot(TerminalSession::ExportRange::History) :
+        session.extract_range({{first, 0}, {last, session.cols() - 1}}, remaining);
+    if (!text || text->size() > remaining) return "Transcript exceeds 2 MiB; select fewer panes or visible rows";
+    document += *text;
+    return nullptr;
+}
+
+void TerminalWidget::export_transcript(std::string document) try {
+    if (!window() || closing() || starting_ || export_pending() || state_.review || links_ || bookmarks_)
+        return show_notice("Finish the current operation before exporting");
+    if (document.size() > max_text_bytes || !Utf8::valid(document)) return show_notice("Invalid or oversized transcript");
+    cancel_paste();
+    auto job = std::make_shared<ExportJob>();
+    // No source session (even a weak one) is needed past the capture boundary.
+    job->transcript = job->encoded = true;
+    job->kind = ExportJob::Kind::History;
+    job->text = std::move(document);
+    pick_destination(std::move(job));
+} catch (const std::bad_alloc &) {
+    show_notice("Not enough memory for export");
+}
+
 // Command output uses shell markers rather than a screen range.
 void TerminalWidget::begin_export(std::optional<TerminalSession::ExportRange> range) try {
     if (links_ || bookmarks_) return;
@@ -1834,9 +1877,9 @@ void TerminalWidget::pick_export(std::optional<TerminalSession::ExportRange> ran
 }
 
 void TerminalWidget::pick_destination(std::shared_ptr<ExportJob> job) try {
-    if (closing() || job->session.lock() != state_.session || exporting_) return;
+    if (closing() || !job->belongs_to(*this) || exporting_) return;
     using Kind = ExportJob::Kind;
-    auto name = job->kind == Kind::Command ? "output.txt" : job->kind == Kind::Matches ? "matches.txt" :
+    auto name = job->transcript ? "session.txt" : job->kind == Kind::Command ? "output.txt" : job->kind == Kind::Matches ? "matches.txt" :
                 job->kind == Kind::Selection ? "selection.txt" : "history.txt";
     export_picker_ = std::make_shared<FilePicker>(job->append ? "Append to one text document" :
         job->copy_only ? "Save a new copy" : "Export text", !job->append, job->append ? "" : name, window(),
@@ -1853,7 +1896,7 @@ void TerminalWidget::pick_destination(std::shared_ptr<ExportJob> job) try {
         });
     } else export_picker_->on_save().connect([weak = weak_from_this(), job](const FilePicker::SaveTarget &target) {
         auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
-        if (!self || self->closing() || self->state_.session != job->session.lock()) return;
+        if (!self || self->closing() || !job->belongs_to(*self)) return;
         try {
             if (job->copy_only && target.version) {
                 self->replace_dialog_->present("Copy already exists", "Choose a new name to keep both documents.",
@@ -1863,7 +1906,7 @@ void TerminalWidget::pick_destination(std::shared_ptr<ExportJob> job) try {
                 return;
             }
             job->target = target;
-            if (job->copy_only) return self->start_export(job);
+            if (job->copy_only || job->transcript) return self->start_export(job);
             self->exporting_ = job;
             self->confirm_export();
         } catch (const std::bad_alloc &) {
@@ -1872,10 +1915,11 @@ void TerminalWidget::pick_destination(std::shared_ptr<ExportJob> job) try {
     });
     // FilePicker emits on_save just after on_close. Release cancelled snapshots
     // only after that dispatch has finished.
-    export_picker_->on_close.connect([weak = weak_from_this()] {
-        Application::instance()->set_timeout(0, [weak] {
+    export_picker_->on_close.connect([weak = weak_from_this(), job] {
+        Application::instance()->set_timeout(0, [weak, job] {
             auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
             if (self && self->export_picker_ && !self->export_picker_->is_visible()) self->export_picker_.reset();
+            if (self && job->transcript && job->target.path.empty()) self->notify_transcript_cancelled();
         });
     });
     export_picker_->show();
@@ -1980,8 +2024,19 @@ void TerminalWidget::cancel_export() {
 void TerminalWidget::confirm_export() {
     if (!exporting_ || exporting_->running || !is_visible() || !window()) return;
     auto job = std::move(exporting_);
-    if (closing() || job->session.lock() != state_.session) return;
+    if (closing() || !job->belongs_to(*this)) return;
     cancel_paste();
+    if (job->transcript && job->synced) {
+        Hyperlink link;
+        link.path = job->target.path;
+        link.version = job->staged;
+        link.parent = job->target.parent;
+        link.line = link.column = 1;
+        replace_dialog_->present("Transcript saved", job->target.path +
+            (job->error ? "\nJournal cleanup failed" : job->history_error ? "\nRecent exports update failed" : ""),
+            "Open in editor", [this, link] { open_link(link, false, true); });
+        return;
+    }
     if (job->append) return review_append(job);
     if (!job->encoded) {
         if (!job->error) return choose_export_format(job);
@@ -2002,9 +2057,10 @@ void TerminalWidget::confirm_export() {
             });
         return;
     }
+    if (job->transcript) transcript_replace_ = job;
     replace_dialog_->present("Replace existing document?", job->format.label() + " · Previous contents will be replaced.\n" + job->target.path,
         "Replace", [this, job] {
-            if (closing() || job->session.lock() != state_.session) return;
+            if (closing() || !job->belongs_to(*this)) return;
             job->confirmed = true;
             start_export(job);
         });
@@ -2048,6 +2104,7 @@ void TerminalWidget::review_export() {
 
 void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
     job->done = false;
+    job->cancelled = false;
     int rc = pthread_create(&job->thread, nullptr, [](void *data) -> void * {
         auto &job = *static_cast<ExportJob *>(data);
         try {
@@ -2061,6 +2118,8 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
     if (rc) return show_notice("Cannot start export worker");
     job->running = true;
     exporting_ = std::move(job);
+    if (exporting_->transcript && exporting_->action == ExportJob::Action::Save)
+        show_notice("Saving transcript… Esc to cancel");
     if (exporting_->action != ExportJob::Action::Save && exporting_->action != ExportJob::Action::Discover &&
         exporting_->action != ExportJob::Action::Recent)
         show_notice("Checking export…");
@@ -2072,6 +2131,7 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
         auto job = std::move(self->exporting_);
         pthread_join(job->thread, nullptr);
         job->running = false;
+        if (job->transcript) self->show_notice({});
         using Action = ExportJob::Action;
         if (job->action == Action::Recent) return self->present_recent(std::move(job));
         if (job->action == Action::Discover) {
@@ -2089,6 +2149,10 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
         }
         if (job->synced) {
             self->menu_open_ = false;
+            if (job->transcript) {
+                self->exporting_ = std::move(job);
+                return self->confirm_export();
+            }
             return self->show_notice((job->error ? "Export synced; journal cleanup failed: " :
                 job->history_error ? "Export saved; recent exports update failed: " :
                 (job->append ? "Appended " : "Exported ") + job->format.label() + ": ") + job->target.path);
@@ -2099,7 +2163,9 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
             self->show_notice({});
             return self->review_export();
         }
-        if (self->closing() || self->state_.session != job->session.lock()) return;
+        if (self->closing() || !job->belongs_to(*self)) return;
+        if (job->transcript && job->cancelled && !job->error && job->outcome == ExportJob::Outcome::Unpublished)
+            return self->notify_transcript_cancelled();
         if ((job->append && (job->error == EAGAIN || job->error == ENOENT || job->error == ELOOP ||
                              job->error == ENOTDIR || job->error == EISDIR || job->error == EINVAL)) ||
             (!job->error && job->outcome == ExportJob::Outcome::Unpublished) ||
@@ -3930,6 +3996,12 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
         return search_review_key(event.keysym());
     }
     if (replace_dialog_->is_visible()) { event.accept(); return; }
+    if (event.keysym() == XK_Escape && exporting_ && exporting_->transcript && exporting_->running &&
+        exporting_->action == ExportJob::Action::Save) {
+        event.accept();
+        exporting_->cancelled = true;
+        return show_notice("Checking transcript publication…");
+    }
     reset_blink();
     const uint32_t sym = event.keysym();
     const bool ctrl = event.modifiers().ctrl;

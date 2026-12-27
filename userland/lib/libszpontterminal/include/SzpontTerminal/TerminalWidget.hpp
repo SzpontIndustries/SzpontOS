@@ -53,6 +53,10 @@ public:
     void reset_zoom();
     void copy_selection();
     void export_text(TerminalSession::ExportRange range);
+    bool transcript_source() const { return !closing() && !starting_ && state_.session->alive(); }
+    const char *append_transcript(std::string &document, bool history) const;
+    void export_transcript(std::string document);
+    void notify_transcript_cancelled() { show_notice("Transcript export cancelled"); }
     bool export_pending() const {
         return search_review_ || exporting_ || unresolved_export_ || (replace_dialog_ && replace_dialog_->is_visible()) ||
                (export_picker_ && export_picker_->is_visible());
@@ -121,6 +125,7 @@ private:
     std::shared_ptr<SzpontUI::FilePicker> export_picker_;
     std::shared_ptr<SzpontUI::DialogPanel> replace_dialog_;
     std::shared_ptr<ExportJob> exporting_;
+    std::shared_ptr<ExportJob> transcript_replace_;
     std::shared_ptr<ExportJob> unresolved_export_;
     std::shared_ptr<ExportJob> recent_menu_;
     void recent_exports();

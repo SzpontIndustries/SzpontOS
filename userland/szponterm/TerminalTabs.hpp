@@ -187,6 +187,11 @@ private:
     void layout_tabs(bool reveal_active);
     void scroll_tabs(int delta);
     void toggle_sessions();
+    struct Transcript;
+    std::shared_ptr<Transcript> transcript_;
+    void choose_transcript();
+    void show_transcript(int selected);
+    void select_transcript(int index);
     void refresh_sessions();
     bool viewing(const SzpontTerminal::TerminalWidget *tab) const;
     void set_window_attention(bool requested);
