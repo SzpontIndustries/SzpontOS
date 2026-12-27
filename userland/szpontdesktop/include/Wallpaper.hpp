@@ -14,7 +14,7 @@ public:
 private:
     struct Worker;
     struct Upload;
-    void receive();
+    void receive(bool immediate = false);
     void upload_rows();
 
     Display *display_;

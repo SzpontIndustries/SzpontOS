@@ -185,6 +185,7 @@ struct WallpaperManager::Worker {
         uint64_t generation{};
         Size size;
         std::string path, fallback;
+        Revision installed{};
     };
     pthread_t thread{};
     pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -220,8 +221,8 @@ struct WallpaperManager::Worker {
         pthread_mutex_destroy(&mutex);
     }
 
-    void submit(Size size, const std::string &path, std::string fallback) {
-        auto request = std::make_unique<Request>(Request{0, size, path, std::move(fallback)});
+    void submit(Size size, const std::string &path, std::string fallback, Revision installed) {
+        auto request = std::make_unique<Request>(Request{0, size, path, std::move(fallback), installed});
         pthread_mutex_lock(&mutex);
         request->generation = ++generation;
         pending.swap(request);
@@ -300,6 +301,13 @@ struct WallpaperManager::Worker {
                 changed |= monitor.events();
                 changed |= monitor.arm();
                 File source(job->path);
+                // The first watch is armed after the initial paint. Reuse it only
+                // if the path still identifies the exact version we displayed.
+                if (job->installed.version.filesystem) {
+                    observed = job->installed;
+                    job->installed = {};
+                    if (source.revision.matches(observed)) continue;
+                }
                 if (!changed && source.revision.matches(observed)) continue;
                 observed = source.revision;
                 // Never supersede a newer UI request while handling a file event.
@@ -394,7 +402,7 @@ WallpaperManager::~WallpaperManager() {
 void WallpaperManager::apply(Size size, const std::string &path) {
     auto fallback = default_wallpaper();
     const auto &resolved = path.empty() || path == "auto" ? fallback : path;
-    if (size == size_ && resolved == path_) return;
+    if (size == size_ && resolved == path_ && (pixmap_ != None || upload_)) return;
     upload_.reset();
     if (pixmap_ == None) {
         XSetWindowBackground(display_, root_, current_theme().background().to_argb() & 0xffffff);
@@ -402,15 +410,38 @@ void WallpaperManager::apply(Size size, const std::string &path) {
     }
     size_ = size;
     path_ = resolved;
-    if (!valid_size(size) || !worker_->started) {
+    if (!valid_size(size)) {
         ++worker_->generation;
         return;
     }
-    worker_->submit(size, path_, pixmap_ == None && path_ != fallback ? fallback : std::string{});
+    // At startup there is no previous pixmap and the UI loop isn't running
+    // yet. Paint the bundled image before mapping the shell. Keep custom
+    // paths (potentially removable media) on the worker when available.
+    Revision installed;
+    if (pixmap_ == None || !worker_->started) {
+        const auto &initial = worker_->started ? fallback : path_;
+        Worker::Request job{++worker_->generation, size, initial, {}};
+        try {
+            File file(initial);
+            bool read_error = false;
+            auto frame = worker_->decode(job, file, read_error);
+            if (frame && file.revision.matches(File(initial).revision)) {
+                pthread_mutex_lock(&worker_->mutex);
+                worker_->ready.swap(frame);
+                pthread_mutex_unlock(&worker_->mutex);
+                receive(true);
+                if (pixmap_ != None && initial == path_) installed = file.revision;
+            }
+        } catch (const std::bad_alloc &) {
+            fputs("[szpontdesktop] Insufficient memory for initial wallpaper.\n", stderr);
+        }
+    }
+    if (worker_->started)
+        worker_->submit(size, path_, pixmap_ == None && path_ != fallback ? fallback : std::string{}, installed);
 }
 
-void WallpaperManager::receive() {
-    drain(worker_->done);
+void WallpaperManager::receive(bool immediate) {
+    if (!immediate) drain(worker_->done);
     pthread_mutex_lock(&worker_->mutex);
     auto frame = std::move(worker_->ready);
     pthread_mutex_unlock(&worker_->mutex);
@@ -434,7 +465,11 @@ void WallpaperManager::receive() {
         if (!image->data) return;
     }
     upload_ = std::move(u);
-    upload_->timer = Application::instance()->set_interval(1, [this] { upload_rows(); });
+    if (immediate) {
+        while (upload_) upload_rows();
+    } else {
+        upload_->timer = Application::instance()->set_interval(1, [this] { upload_rows(); });
+    }
 }
 
 void WallpaperManager::upload_rows() {
