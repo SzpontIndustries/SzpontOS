@@ -495,6 +495,18 @@ load_error:
     return RENDER_FAILED;
 }
 
+/* Check the peer on every new socket before transmitting the cookie. */
+static int authenticated_display(xcb_connection_t **conn) {
+    xauth_record_t record;
+    if (read_authority(authority, geteuid(), getegid(), &record)) return UNSAFE;
+    int fd = connect_display();
+    if (fd < 0) return FAILED;
+    if (!server_peer(fd)) { close(fd); return UNSAFE; }
+    xcb_auth_info_t auth = {18, "MIT-MAGIC-COOKIE-1", 16, (char *)record.bytes + record.length - 16};
+    *conn = xcb_connect_to_fd(fd, &auth);
+    return *conn && !xcb_connection_has_error(*conn) && xcb_get_setup(*conn)->roots_len ? READY : UNSAFE;
+}
+
 /* Xorg can enable local access if it cannot load -auth. Require an explicit
  * SetupFailed without credentials. Pin the second socket to the same child
  * before allowing libxcb to transmit the private cookie. */
@@ -515,16 +527,9 @@ static int probe_display(enum profile profile, int report, bool render) {
     }
     close(fd);
     if (reply[0] != 0 || reply[2] != 11 || reply[3]) return UNSAFE;
-    xauth_record_t record;
-    if (read_authority(authority, geteuid(), getegid(), &record)) return UNSAFE;
-    fd = connect_display();
-    if (fd < 0) return FAILED;
-    if (!server_peer(fd)) { close(fd); return UNSAFE; }
-    xcb_auth_info_t auth = {18, "MIT-MAGIC-COOKIE-1", 16, (char *)record.bytes + record.length - 16};
-    xcb_connection_t *conn = xcb_connect_to_fd(fd, &auth);
-    bool ok = conn && !xcb_connection_has_error(conn) && xcb_get_setup(conn)->roots_len;
-    int result = ok ? READY : UNSAFE;
-    if (ok) result = render ? probe_mesa(conn, profile, report) : probe_shadow(conn, report);
+    xcb_connection_t *conn = NULL;
+    int result = authenticated_display(&conn);
+    if (result == READY) result = render ? probe_mesa(conn, profile, report) : probe_shadow(conn, report);
     if (conn) xcb_disconnect(conn);
     if (result == READY) progress(report, COMPLETE);
     return result;
@@ -539,7 +544,7 @@ static enum startup server_state(void) {
 
 static int server_lost(enum profile profile) {
     if (stopping) return finish(0);
-    fputs("[startx] X server exited unexpectedly after display verification.\n", stderr);
+    fputs("[startx] X server lost after display verification.\n", stderr);
     return finish(profile == SHADOW ? SESSION_SHADOW_LOST : SESSION_ACCEL_LOST);
 }
 
@@ -679,6 +684,115 @@ static enum startup launch_server(const char *bin, const char *display, enum pro
     return await_display(profile, false);
 }
 
+enum { PING_INTERVAL = 2, PING_TIMEOUT = 5, PING_FAILURES = 3 };
+
+/* Keep even the X11 handshake and flush out of the supervisor. GetInputFocus
+ * needs a server round trip, but neither touches scanout nor wakes DPMS. */
+static int monitor_display(int report) {
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGHUP, SIG_DFL);
+    signal(SIGPIPE, SIG_IGN);
+    xcb_connection_t *conn = NULL;
+    int result = authenticated_display(&conn);
+    while (result == READY) {
+        xcb_get_input_focus_cookie_t request = xcb_get_input_focus(conn);
+        xcb_get_input_focus_reply_t *reply = xcb_get_input_focus_reply(conn, request, NULL);
+        if (!reply || xcb_connection_has_error(conn)) result = FAILED;
+        free(reply);
+        if (result != READY) break;
+        progress(report, COMPLETE);
+        sleep(PING_INTERVAL);
+    }
+    if (conn) xcb_disconnect(conn);
+    return result;
+}
+
+enum session_end { SUPERVISOR_STOP, CLIENT_EXIT, SERVER_LOST };
+
+/* Only clear PIDs after reaping them: finish must still stop a hung Xorg. */
+static enum session_end supervise_display(int *status) {
+    enum session_end ended = SUPERVISOR_STOP;
+    pid_t probe = -1;
+    int report = -1, failures = 0;
+    int64_t deadline = 0;
+    bool timed_out = false;
+    while (!stopping) {
+        pid_t done = waitpid(-1, status, WNOHANG);
+        if (done < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (done == g_client_pid) {
+            g_client_pid = -1;
+            ended = CLIENT_EXIT;
+            break;
+        }
+        if (done == g_server_pid) {
+            g_server_pid = -1;
+            fputs("[startx] Xorg process exited.\n", stderr);
+            ended = SERVER_LOST;
+            break;
+        }
+        struct timespec ts;
+        if (clock_gettime(CLOCK_MONOTONIC, &ts)) break;
+        int64_t now = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+        if (probe > 0) {
+            unsigned char beats[64];
+            /* Consume late replies before evaluating the deadline, including
+             * when startx itself was delayed by a busy machine. */
+            ssize_t n;
+            do n = read(report, beats, sizeof(beats)); while (n < 0 && errno == EINTR);
+            if (n > 0) {
+                failures = 0;
+                deadline = now + (PING_INTERVAL + PING_TIMEOUT) * 1000;
+            }
+            if (done == probe) {
+                close(report);
+                probe = -1;
+                if (timed_out || WIFEXITED(*status)) {
+                    fprintf(stderr, "[startx] Xorg %s (%d/%d).\n",
+                            timed_out ? "reply timed out" : "probe connection lost",
+                            ++failures, PING_FAILURES);
+                } else {
+                    fputs("[startx] Monitor interrupted; restarting probe.\n", stderr);
+                }
+                deadline = now + PING_INTERVAL * 1000;
+                continue;
+            }
+            if (!timed_out && now >= deadline) {
+                kill(probe, SIGKILL);
+                timed_out = true;
+            }
+        } else if (failures >= PING_FAILURES) {
+            /* Drain pending client exits (logout, rotation, installer) first. */
+            if (done) continue;
+            ended = SERVER_LOST;
+            break;
+        } else if (now >= deadline) {
+            int pipefd[2];
+            if (!pipe2(pipefd, O_NONBLOCK | O_CLOEXEC)) {
+                probe = fork();
+                if (!probe) {
+                    close(pipefd[0]);
+                    _exit(monitor_display(pipefd[1]));
+                }
+                close(pipefd[1]);
+                if (probe > 0) report = pipefd[0];
+                else close(pipefd[0]);
+            }
+            /* Local resource pressure is not evidence of an Xorg hang. */
+            timed_out = false;
+            deadline = now + (probe > 0 ? PING_TIMEOUT : PING_INTERVAL) * 1000;
+        }
+        if (!done) usleep(100000);
+    }
+    if (probe > 0) {
+        close(report);
+        stop_child(probe);
+    }
+    return ended;
+}
+
 static void print_banner(void) {
     printf(COLOR_CYAN "========================================================\n" COLOR_RESET);
     printf(COLOR_BOLD "  SzpontOS startx — Szpont Experience Session Launcher\n" COLOR_RESET);
@@ -799,17 +913,13 @@ int main(int argc, char *argv[]) {
     setpgid(g_client_pid, g_client_pid);
 
     /* PID 1 drains the terminal scope before creating another display. */
-    while (!stopping) {
-        int status;
-        pid_t done = waitpid(-1, &status, 0);
-        if (done < 0 && errno == EINTR) continue;
-        if (done < 0) break;
-        if (done == g_server_pid) {
-            g_server_pid = -1;
+    int status;
+    enum session_end ended = supervise_display(&status);
+    if (!stopping) {
+        if (ended == SERVER_LOST) {
             return argc == 1 ? server_lost(profile) : finish(1);
         }
-        if (done == g_client_pid) {
-            g_client_pid = -1;
+        if (ended == CLIENT_EXIT) {
             if (argc == 1) {
                 int code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
                 if (stopping) return finish(0);
