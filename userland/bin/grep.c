@@ -22,7 +22,8 @@
 #include "grep_encoding.h"
 
 static struct {
-    bool ignore_case, invert, number, count, list, quiet, whole, word;
+    bool ignore_case, invert, number, count, quiet, whole, word, null_names;
+    enum { LIST_NONE, LIST_MATCH, LIST_WITHOUT } list;
     Encoding encoding;
     enum { BINARY_REPORT, BINARY_TEXT, BINARY_SKIP } binary;
     bool recursive, follow, color, multiple, only, context;
@@ -42,8 +43,11 @@ static Pattern *patterns;
 static size_t npatterns, capacity;
 
 static void usage(void) {
-    fprintf(stderr, "Usage: grep [-ivnclqxwHhoaI] [-rR] [-EF] [-A N] [-B N] [-C N] [-m N]\n"
-                    "            [--encoding=NAME] [-e pattern] [-f file] [pattern] [file ...]\n"
+    fprintf(stderr, "Usage: grep [-ivnclLZqxwHhoaI] [-rR] [-EF] [-A N] [-B N] [-C N] [-m N]\n"
+                    "            [--encoding=NAME] [--files0-from=FILE] [-e pattern] [-f file]\n"
+                    "            [pattern] [file ...]\n"
+                    "  --files0-from=FILE  Read literal NUL-terminated paths instead of file operands\n"
+                    "                      (- for stdin; cannot share stdin with -f -)\n"
                     "  --encoding=NAME  Input: auto (default; detect UTF BOM), UTF-8, UTF-16LE,\n"
                     "                   UTF-16BE, Windows-1250 (cp1250), ISO-8859-2 (latin2)\n"
                     "                   Patterns and decoded output use UTF-8\n"
@@ -69,7 +73,9 @@ static void usage(void) {
                     "  -H  Always print filename prefixes\n"
                     "  -h  Suppress filename prefixes\n"
                     "  -c  Count selected lines per file\n"
-                    "  -l  List files with selected lines\n"
+                    "  -l, --files-with-matches     List files with selected lines\n"
+                    "  -L, --files-without-match    List files without selected lines\n"
+                    "  -Z, --null  Write NUL after each filename instead of its usual separator\n"
                     "  -q  Stop silently at the first selected line\n");
 }
 
@@ -488,8 +494,16 @@ static bool remember(History *h, const char *line, size_t len) {
     return true;
 }
 
+static bool emit_name(const char *name, char sep) {
+    size_t len = strlen(name);
+    return fwrite(name, 1, len, stdout) == len &&
+           fputc(opt.null_names ? '\0' : sep, stdout) != EOF && !ferror(stdout);
+}
+
 static bool emit(const char *prefix, size_t number, char sep, const char *text, size_t len) {
-    if (prefix && printf(opt.color ? "\033[35m%s\033[0m%c" : "%s%c", prefix, sep) < 0) return false;
+    if (prefix && opt.color) {
+        if (printf("\033[35m%s\033[0m%c", prefix, sep) < 0) return false;
+    } else if (prefix && !emit_name(prefix, sep)) return false;
     if (opt.number && printf(opt.color ? "\033[32m%zu\033[0m%c" : "%zu%c", number, sep) < 0) return false;
     return fwrite(text, 1, len, stdout) == len && fputc('\n', stdout) != EOF && !ferror(stdout);
 }
@@ -528,13 +542,10 @@ static void grep_file(Input *file, const char *name, bool nested) {
             }
             continue;
         }
+        ++count;
+        if (opt.list) break;
         found = true;
         if (opt.quiet) break;
-        if (opt.list) {
-            if (printf("%s\n", name) < 0) goto write_error;
-            break;
-        }
-        ++count;
         if (opt.count) continue;
         if (file->binary) {
             fprintf(stderr, "grep: %s: binary file matches\n", name);
@@ -564,8 +575,13 @@ static void grep_file(Input *file, const char *name, bool nested) {
         last = number;
         trailing = opt.after;
     }
-    if (opt.count && !opt.list && !opt.quiet) {
-        if (prefix && printf("%s:", name) < 0) goto write_error;
+    /* Only clean exhaustion can establish absence; errors jump to done. */
+    if (opt.list) {
+        if (opt.list != (count ? LIST_MATCH : LIST_WITHOUT)) goto done;
+        found = true;
+        if (!emit_name(name, '\n')) goto write_error;
+    } else if (opt.count && !opt.quiet) {
+        if (prefix && !emit_name(name, ':')) goto write_error;
         if (printf("%zu\n", count) < 0) goto write_error;
     }
     goto done;
@@ -676,6 +692,50 @@ static void search(int parent, const char *name, size_t depth) {
     if (closedir(dir) < 0) report(path);
 }
 
+static void search_list(const char *source) {
+    bool from_stdin = !strcmp(source, "-");
+    Input list = {.fd = STDIN_FILENO};
+    if (from_stdin) source = "(standard input)";
+    else {
+        do list.fd = open(source, O_RDONLY); while (list.fd < 0 && errno == EINTR);
+        if (list.fd < 0) {
+            report(source);
+            return;
+        }
+    }
+
+    size_t len = 0, record = 1;
+    while (!stopped()) {
+        int rc = available(&list, 1);
+        if (rc <= 0) {
+            if (rc < 0) report(source);
+            else if (len) {
+                fprintf(stderr, "grep: %s: record %zu: missing terminating NUL\n", source, record);
+                failed = true;
+            }
+            break;
+        }
+        char c = list.data[list.pos++];
+        if (c) {
+            /* Saturate and drain oversized records without searching a prefix. */
+            if (len < sizeof(path)) path[len++] = c;
+            continue;
+        }
+        if (!len || len == sizeof(path)) {
+            fprintf(stderr, "grep: %s: record %zu: %s\n", source, record,
+                    len ? "path too long" : "empty file name");
+            failed = true;
+        } else {
+            path[len] = '\0';
+            /* Even a single '-' is a literal filename in the list. */
+            search(AT_FDCWD, path, 0);
+        }
+        ++record;
+        len = 0;
+    }
+    if (!from_stdin && close(list.fd) < 0) report(source);
+}
+
 static bool parse_count(const char *text, size_t *result) {
     size_t n = 0;
     if (!*text) return false;
@@ -692,6 +752,8 @@ int main(int argc, char **argv) {
     setlocale(LC_CTYPE, "");
     bool explicit_before = false, explicit_after = false;
     bool explicit_patterns = false; /* An empty -f file supplies zero patterns. */
+    bool stdin_patterns = false;
+    const char *files_from = NULL;
     int i = 1;
     while (i < argc && argv[i][0] == '-' && argv[i][1]) {
         char *arg = argv[i++];
@@ -699,6 +761,23 @@ int main(int argc, char **argv) {
         if (!strcmp(arg, "--help")) {
             usage();
             return 0;
+        }
+        if (!strcmp(arg, "--null")) {
+            opt.null_names = true;
+            continue;
+        }
+        if (!strcmp(arg, "--files-without-match") || !strcmp(arg, "--files-with-matches")) {
+            opt.list = !strcmp(arg, "--files-without-match") ? LIST_WITHOUT : LIST_MATCH;
+            continue;
+        }
+        if (!strncmp(arg, "--files0-from=", 14) || !strcmp(arg, "--files0-from")) {
+            const char *value = arg[13] ? arg + 14 : i < argc ? argv[i++] : "";
+            if (files_from || !*value) {
+                fprintf(stderr, "grep: --files0-from requires exactly one nonempty list file\n");
+                return 2;
+            }
+            files_from = value;
+            continue;
         }
         if (!strncmp(arg, "--encoding=", 11) || !strcmp(arg, "--encoding")) {
             const char *name = arg[10] ? arg + 11 : i < argc ? argv[i++] : "";
@@ -729,7 +808,9 @@ int main(int argc, char **argv) {
             case 'n': opt.number = true; break;
             case 'o': opt.only = true; break;
             case 'c': opt.count = true; break;
-            case 'l': opt.list = true; break;
+            case 'l': opt.list = LIST_MATCH; break;
+            case 'L': opt.list = LIST_WITHOUT; break;
+            case 'Z': opt.null_names = true; break;
             case 'q': opt.quiet = true; break;
             case 'x': opt.whole = true; break;
             case 'H': case 'h': opt.prefix = *arg; break;
@@ -771,6 +852,7 @@ int main(int argc, char **argv) {
                 }
                 explicit_patterns = true;
                 if (option == 'e') add_patterns(value);
+                else if (!strcmp(value, "-")) stdin_patterns = true;
                 else if (!load_patterns(value)) return 2;
                 break;
             }
@@ -788,15 +870,26 @@ int main(int argc, char **argv) {
         }
         add_patterns(argv[i++]);
     }
+    if (files_from && i < argc) {
+        fprintf(stderr, "grep: cannot combine --files0-from with file operands\n");
+        return 2;
+    }
+    if (stdin_patterns && files_from && !strcmp(files_from, "-")) {
+        fprintf(stderr, "grep: -f - and --files0-from=- cannot share standard input\n");
+        return 2;
+    }
+    if (stdin_patterns && !load_patterns("-")) return 2;
+    if (opt.quiet) opt.list = LIST_NONE;
     if (opt.count || opt.list || opt.quiet) opt.only = false;
     if (opt.only || opt.count || opt.list || opt.quiet) opt.before = opt.after = 0;
     if ((opt.word || opt.ignore_case) && MB_CUR_MAX == 1) setlocale(LC_CTYPE, "C.UTF-8");
     if (!compile_patterns()) return 2;
     if (!opt.limit) return 1;
     signal(SIGPIPE, SIG_IGN);
-    opt.color = isatty(STDOUT_FILENO);
-    opt.multiple = argc - i > 1;
-    do {
+    opt.color = !opt.null_names && isatty(STDOUT_FILENO);
+    opt.multiple = files_from || argc - i > 1;
+    if (files_from) search_list(files_from);
+    else do {
         const char *operand = i < argc ? argv[i] : (opt.recursive ? "." : "-");
         if (!strcmp(operand, "-")) grep_file(&standard_input, "(standard input)", false);
         else if (strlen(operand) >= sizeof(path)) {
