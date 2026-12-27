@@ -272,7 +272,7 @@ bool X11Backend::initialize() {
         "x-special/gnome-copied-files", "text/uri-list", "application/x-szponter-file-v1",
         "application/x-kde-cutselection",
         "XdndAware", "XdndEnter", "XdndPosition", "XdndStatus", "XdndLeave", "XdndDrop",
-        "XdndFinished", "XdndSelection", "XdndTypeList", "XdndActionCopy", png_format
+        "XdndFinished", "XdndSelection", "XdndTypeList", "XdndActionCopy", png_format, "COMPOUND_TEXT"
     };
     constexpr int atom_count = sizeof(atom_names) / sizeof(atom_names[0]);
     Atom atoms[atom_count] = {};
@@ -305,6 +305,7 @@ bool X11Backend::initialize() {
     szponter_files_ = atoms[20];
     kde_cut_ = atoms[21];
     png_ = atoms[32];
+    compound_text_ = atoms[33];
     xdnd_ = {atoms[22], atoms[23], atoms[24], atoms[25], atoms[26], atoms[27],
              atoms[28], atoms[29], atoms[30], atoms[31]};
 
@@ -1174,7 +1175,7 @@ bool X11Backend::copy_text(void *handle, const std::string &text) {
 
 bool X11Backend::copy_text(void *handle, const std::string &text, Channel channel) {
     auto *data = static_cast<X11WindowData *>(handle);
-    if (!data || text.size() > clipboard_limit || !publish(
+    if (!dpy_ || !data || text.size() > clipboard_limit || !publish(
             channel == Channel::Primary ? XA_PRIMARY : clipboard_, data->x_win, text_formats(text))) return false;
     if (channel == Channel::Clipboard) save_targets_ = {utf8_};
     return true;
@@ -1186,6 +1187,57 @@ bool X11Backend::adopt_snapshot(XID manager, XID source, XID requestor, XID time
 
 void X11Backend::discard_snapshot(XID manager) {
     if (manager && clipboard_offer_.publisher == manager) release_selection(clipboard_);
+}
+
+X11Backend::PasteResult X11Backend::decode_text(XID type, std::string bytes) const try {
+    if (bytes.size() > clipboard_limit) return std::nullopt;
+    if (type == compound_text_) {
+        // A clipboard selection is one string, not a NUL-separated Xlib list.
+        if (bytes.empty()) return bytes;
+        if (bytes.find('\0') != bytes.npos) return std::nullopt;
+        XTextProperty property{reinterpret_cast<unsigned char *>(bytes.data()), type, 8, bytes.size()};
+        char **list = nullptr;
+        int count = 0;
+        int status = Xutf8TextPropertyToTextList(dpy_, &property, &list, &count);
+        std::unique_ptr<char *, decltype(&XFreeStringList)> strings(list, XFreeStringList);
+        if (status != Success || count != 1 || !list || !list[0]) return std::nullopt;
+        std::string_view decoded(list[0]);
+        // Xlib can pass an incomplete escape sequence through as literal text.
+        if (decoded.size() > clipboard_limit || decoded.find('\033') != decoded.npos || !Utf8::valid(decoded))
+            return std::nullopt;
+        return std::string(decoded);
+    }
+    if (type == XA_STRING) {
+        std::string utf8;
+        for (unsigned char c : bytes) {
+            if (utf8.size() + (c < 128 ? 1 : 2) > clipboard_limit) return std::nullopt;
+            if (c < 128) utf8 += static_cast<char>(c);
+            else utf8 += Utf8::encode(c);
+        }
+        bytes = std::move(utf8);
+    }
+    if (!Utf8::valid(bytes)) return std::nullopt;
+    return bytes;
+} catch (const std::bad_alloc &) {
+    return std::nullopt;
+}
+
+X11Backend::Snapshot X11Backend::compound_format(const Snapshot &text) const try {
+    if (!compound_text_) return {};
+    char *input = const_cast<char *>(text->c_str()); // Xlib's list parameter predates const.
+    XTextProperty property{};
+    int status = Xutf8TextListToTextProperty(dpy_, &input, 1, XCompoundTextStyle, &property);
+    std::unique_ptr<unsigned char, decltype(&XFree)> value(property.value, XFree);
+    if (status != Success || !value || property.encoding != compound_text_ || property.format != 8 ||
+        property.nitems > clipboard_limit) return {};
+    std::string bytes(reinterpret_cast<const char *>(value.get()), property.nitems);
+    value.reset();
+    // Some converters silently truncate or substitute even on Success.
+    auto decoded = decode_text(compound_text_, bytes);
+    if (!decoded || *decoded != *text) return {};
+    return bytes == *text ? text : std::make_shared<const std::string>(std::move(bytes));
+} catch (const std::bad_alloc &) {
+    return {};
 }
 
 X11Backend::ClipboardSnapshot X11Backend::text_formats(std::string text) const {
@@ -1205,6 +1257,7 @@ X11Backend::ClipboardSnapshot X11Backend::text_formats(std::string text) const {
     }
     ClipboardSnapshot formats{{utf8_, snapshot}, {mime_utf8_, snapshot}, {plain_, snapshot}, {text_atom_, snapshot}};
     if (latin) formats[XA_STRING] = std::move(latin);
+    if (auto compound = compound_format(snapshot)) formats[compound_text_] = std::move(compound);
     return formats;
 }
 
@@ -1262,6 +1315,7 @@ bool X11Backend::copy_data(void *handle, const std::map<std::string, std::string
         if (name.empty() || name.find('\0') != std::string::npos || bytes.size() > remaining) return false;
         Atom type = XInternAtom(dpy_, name.c_str(), False);
         if (!type || type == targets_ || type == incr_) return false;
+        if (type == compound_text_ && !decode_text(type, bytes)) return false;
         if (type == png_ && !png_signature(bytes)) return false;
         snapshots[type] = std::make_shared<const std::string>(bytes);
         remaining -= bytes.size();
@@ -1305,7 +1359,7 @@ void X11Backend::end_cut(void *handle, Window_X11 owner, bool published, const F
 }
 
 X11Backend::Preferences X11Backend::text_preferences() const {
-    return {{utf8_, {}}, {mime_utf8_, {}}, {plain_, {}}, {text_atom_, {}}, {XA_STRING, {}}};
+    return {{utf8_, {}}, {mime_utf8_, {}}, {plain_, {}}, {compound_text_, {}}, {text_atom_, {}}, {XA_STRING, {}}};
 }
 
 namespace {
@@ -1725,8 +1779,13 @@ void X11Backend::request_data(XID selection, XID window, Preferences choices, Se
     if (!owner || (source && owner != source)) return fail();
     const auto &local = offer(selection);
     if (!saving && owner == local.owner) {
-        for (const auto &[atom, name] : choices)
-            if (local.formats.count(atom)) return callback(SelectionData{owner, name, *local.formats.at(atom)});
+        for (const auto &[atom, name] : choices) {
+            auto entry = local.formats.find(atom);
+            if (entry == local.formats.end()) continue;
+            if (!text && atom != text_atom_) return callback(SelectionData{owner, name, *entry->second});
+            auto decoded = decode_text(atom, *entry->second);
+            if (decoded) return callback(SelectionData{owner, name, std::move(*decoded)});
+        }
         return callback(std::nullopt);
     }
     if (incoming_.size() >= transfer_limit) return fail();
@@ -1947,6 +2006,10 @@ void X11Backend::receive_property(Window_X11 id) {
         if (p.type != XA_ATOM || p.format != 32 || !p.count) return finish_paste(id);
         auto atoms = reinterpret_cast<const Atom *>(p.data);
         auto offered = [&](Atom type) { return std::find(atoms, atoms + p.count, type) != atoms + p.count; };
+        if (in.text && !in.saving) {
+            in.preferences.erase(std::remove_if(in.preferences.begin(), in.preferences.end(),
+                [&](const auto &choice) { return !offered(choice.first); }), in.preferences.end());
+        }
         if (in.saving) {
             if (offered(kde_cut_)) return finish_paste(id);
             const bool files = offered(gnome_files_) || offered(uri_list_) || offered(szponter_files_);
@@ -1981,7 +2044,7 @@ void X11Backend::receive_property(Window_X11 id) {
         in.incremental = true;
         return;
     }
-    const bool compatible = in.target == text_atom_ ? (p.type == utf8_ || p.type == XA_STRING) :
+    const bool compatible = in.target == text_atom_ ? (p.type == utf8_ || p.type == compound_text_ || p.type == XA_STRING) :
                             p.type == in.target;
     if (!compatible || (in.type && in.type != p.type) || p.format != 8 ||
         p.count > chunk_size(dpy_) ||
@@ -2003,17 +2066,9 @@ void X11Backend::receive_property(Window_X11 id) {
         std::string_view action(in.bytes);
         if (take_line(action) != "copy") return finish_paste(id);
     }
-    if (in.text && p.type == XA_STRING) {
-        std::string utf8;
-        for (unsigned char c : in.bytes) {
-            if (c < 128) utf8 += static_cast<char>(c);
-            else utf8 += Utf8::encode(c);
-            if (utf8.size() > clipboard_limit) return finish_paste(id);
-        }
-        in.bytes = std::move(utf8);
-    }
-    // INCR chunk boundaries need not be Unicode character boundaries.
-    if (in.text && !Utf8::valid(in.bytes)) return finish_paste(id);
+    // INCR can split a character or a COMPOUND_TEXT charset designation.
+    if (in.text || in.target == text_atom_)
+        return finish_paste(id, decode_text(in.type, std::move(in.bytes)));
     finish_paste(id, std::move(in.bytes));
 }
 
@@ -2065,10 +2120,16 @@ bool X11Backend::clipboard_event(const XEvent &event) {
         auto &in = it->second;
         if (in.incremental || s.selection != in.selection || s.target != in.target ||
             XGetSelectionOwner(dpy_, in.selection) != in.owner) finish_paste(s.requestor);
-        else if (!s.property && in.text && !in.saving && in.target == targets_) {
-            // Older owners may implement UTF8_STRING without TARGETS.
-            in.target = utf8_;
-            XConvertSelection(dpy_, in.selection, utf8_, clipboard_data_, s.requestor, CurrentTime);
+        else if (!s.property && in.text && !in.saving) {
+            // Older owners may omit TARGETS. Try each candidate at most once,
+            // under the same deadline, even if an advertised conversion fails.
+            if (in.target != targets_) in.preferences.erase(in.preferences.begin());
+            if (in.preferences.empty() || Clock::now() >= in.deadline) {
+                finish_paste(s.requestor);
+                return true;
+            }
+            in.target = in.preferences.front().first;
+            XConvertSelection(dpy_, in.selection, in.target, clipboard_data_, s.requestor, CurrentTime);
             XFlush(dpy_);
         } else if (s.property == clipboard_data_) receive_property(s.requestor);
         else finish_paste(s.requestor);
@@ -2144,8 +2205,16 @@ bool X11Backend::clipboard_event(const XEvent &event) {
             return true;
         }
         if (!published.formats.count(target)) return false;
+        Atom type = target;
         auto bytes = published.formats.at(target);
-        Atom type = target == text_atom_ ? utf8_ : target;
+        if (target == text_atom_) {
+            type = utf8_;
+            auto compound = published.formats.find(compound_text_);
+            if (compound != published.formats.end()) {
+                type = compound_text_;
+                bytes = compound->second;
+            }
+        }
         unsigned long length = bytes->size();
         if (length <= chunk_size(dpy_)) {
             XChangeProperty(dpy_, r.requestor, destination, type, 8, PropModeReplace,
@@ -2193,7 +2262,6 @@ bool X11Backend::clipboard_event(const XEvent &event) {
                     reply.xselection.property = r.property;
                 }
             }
-            if (pairs.data) XFree(pairs.data);
         } else if (owner_ok && r.target != multiple_ && convert(r.target, property)) {
             reply.xselection.property = property;
         }

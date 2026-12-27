@@ -208,7 +208,7 @@ private:
     XID display_atom_{};
     unsigned long clipboard_{0}, utf8_{0}, targets_{0}, clipboard_data_{0}, incr_{0};
     unsigned long multiple_{0}, timestamp_{0}, timestamp_property_{0}, atom_pair_{0};
-    unsigned long mime_utf8_{0}, plain_{0}, text_atom_{0};
+    unsigned long mime_utf8_{0}, plain_{0}, text_atom_{0}, compound_text_{0};
     using Clock = std::chrono::steady_clock;
     using Snapshot = std::shared_ptr<const std::string>;
     struct Offer {
@@ -249,6 +249,8 @@ private:
     XID gnome_files_{}, uri_list_{}, szponter_files_{}, kde_cut_{}, png_{};
     bool file_copy(const ClipboardSnapshot &formats) const;
     ClipboardSnapshot text_formats(std::string text) const;
+    Snapshot compound_format(const Snapshot &text) const;
+    PasteResult decode_text(XID type, std::string bytes) const;
     bool publish(XID selection, XID publisher, ClipboardSnapshot formats,
                  XID source = 0, XID requestor = 0, XID time = 0);
     using Preferences = std::vector<std::pair<XID, std::string>>;
