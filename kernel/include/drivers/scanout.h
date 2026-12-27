@@ -43,6 +43,11 @@ uint64_t scanout_replace(scanout_t *s, const scanout_t *prepared);
  * src describes the whole source image with pitch pixels per row. */
 bool scanout_blit(scanout_t *s, const uint32_t *src, size_t pitch,
                   size_t x, size_t y, size_t width, size_t height);
+/* A nonzero generation requires an exact, unclipped update of that surface. */
+bool scanout_blit_generation(scanout_t *s, const uint32_t *src, size_t pitch,
+                             size_t x, size_t y, size_t width, size_t height, uint64_t expected);
+/* Stop producers and return the stable CPU image without releasing DMA. */
+const uint32_t *scanout_freeze(scanout_t *s);
 bool scanout_damage(scanout_t *s, size_t x, size_t y, size_t width, size_t height);
 bool scanout_pending(scanout_t *s);
 /* One consumer. Copies only captured damage to DMA. Concurrent writes remain

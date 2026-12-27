@@ -100,6 +100,7 @@ typedef struct drm_syncobj {
 } drm_syncobj_t;
 
 void drm_init(void);
+void drm_backend_lost(void);
 int drm_ioctl(file_descriptor_t *file, uint64_t request, void *argp);
 int drm_render_ioctl(file_descriptor_t *file, uint64_t request, void *argp);
 int drm_mmap(void *addr, size_t length, int prot, int flags, off_t offset, void **out_vaddr);

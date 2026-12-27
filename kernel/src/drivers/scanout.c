@@ -103,11 +103,17 @@ bool scanout_damage(scanout_t *s, size_t x, size_t y, size_t w, size_t h) {
 
 bool scanout_blit(scanout_t *s, const uint32_t *src, size_t pitch,
                   size_t x, size_t y, size_t w, size_t h) {
+    return scanout_blit_generation(s, src, pitch, x, y, w, h, 0);
+}
+
+bool scanout_blit_generation(scanout_t *s, const uint32_t *src, size_t pitch,
+                             size_t x, size_t y, size_t w, size_t h, uint64_t expected) {
     if (!src || !s) return false;
     uint64_t flags;
     spinlock_acquire_irqsave(&s->lock, &flags);
     uint64_t generation = s->generation;
-    bool valid = clip(s, x, y, &w, &h);
+    bool valid = (!expected || (expected == generation && x < s->width && y < s->height &&
+                                w <= s->width - x && h <= s->height - y)) && clip(s, x, y, &w, &h);
     spinlock_release_irqrestore(&s->lock, flags);
     if (!valid || pitch < x + w ||
         y + h - 1 > (UINT64_MAX / sizeof(uint32_t) - x - w) / pitch) return false;
@@ -115,7 +121,7 @@ bool scanout_blit(scanout_t *s, const uint32_t *src, size_t pitch,
     if ((uintptr_t)src > UINT64_MAX - extent) return false;
     for (size_t row = y; row < y + h; ++row) {
         spinlock_acquire_irqsave(&s->lock, &flags);
-        if (generation != s->generation) {
+        if (!s->staging || generation != s->generation) {
             spinlock_release_irqrestore(&s->lock, flags);
             return false;
         }
@@ -128,10 +134,19 @@ bool scanout_blit(scanout_t *s, const uint32_t *src, size_t pitch,
     return true;
 }
 
+const uint32_t *scanout_freeze(scanout_t *s) {
+    uint64_t flags;
+    spinlock_acquire_irqsave(&s->lock, &flags);
+    const uint32_t *image = s->staging;
+    s->staging = NULL;
+    spinlock_release_irqrestore(&s->lock, flags);
+    return image;
+}
+
 bool scanout_pending(scanout_t *s) {
     uint64_t flags;
     spinlock_acquire_irqsave(&s->lock, &flags);
-    bool pending = s->dirty && !s->in_flight;
+    bool pending = s->staging && s->dirty && !s->in_flight;
     spinlock_release_irqrestore(&s->lock, flags);
     return pending;
 }
@@ -144,7 +159,7 @@ bool scanout_begin_present(scanout_t *s, scanout_rect_t *rect, uint64_t *token) 
     if (!s || !rect) return false;
     uint64_t flags;
     spinlock_acquire_irqsave(&s->lock, &flags);
-    if (!s->dirty || s->in_flight) {
+    if (!s->staging || !s->dirty || s->in_flight) {
         spinlock_release_irqrestore(&s->lock, flags);
         return false;
     }
@@ -159,7 +174,7 @@ bool scanout_begin_present(scanout_t *s, scanout_rect_t *rect, uint64_t *token) 
     for (size_t row = rect->y; row < (size_t)rect->y + rect->height; ++row) {
         spinlock_acquire_irqsave(&s->lock, &flags);
         /* A replacement can have a smaller stride and a different allocation. */
-        if (generation != s->generation || !s->in_flight || present != s->in_flight_present) {
+        if (!s->staging || generation != s->generation || !s->in_flight || present != s->in_flight_present) {
             spinlock_release_irqrestore(&s->lock, flags);
             return false;
         }

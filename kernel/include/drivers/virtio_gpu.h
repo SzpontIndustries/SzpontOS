@@ -263,7 +263,9 @@ uint64_t virtio_gpu_get_present_count(void);
 /* Boot-only, after PID 1 and sched_init, before sched_start. */
 bool virtio_gpu_start_worker(void);
 void virtio_gpu_flush(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
-void virtio_gpu_blit(const uint32_t *src, size_t pitch_pixels, size_t dst_x, size_t dst_y, size_t w, size_t h);
+bool virtio_gpu_blit(const uint32_t *src, size_t pitch_pixels, size_t dst_x, size_t dst_y, size_t w, size_t h);
+bool virtio_gpu_blit_generation(const uint32_t *src, size_t pitch_pixels, size_t dst_x, size_t dst_y,
+                                size_t w, size_t h, uint64_t generation);
 
 /* 3D / Virgl API */
 bool virtio_gpu_has_context_init(void);

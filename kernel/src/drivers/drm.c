@@ -21,14 +21,6 @@
 #include <kernel/kprint.h>
 #include <kernel/spinlock.h>
 
-static inline void drm_blit_to_screen(const uint32_t *src, size_t pitch_pixels, size_t dst_x, size_t dst_y, size_t w, size_t h) {
-    if (virtio_gpu_is_active()) {
-        virtio_gpu_blit(src, pitch_pixels, dst_x, dst_y, w, h);
-    } else {
-        fb_blit_from_buffer(src, pitch_pixels, dst_x, dst_y, w, h);
-    }
-}
-
 typedef struct {
     uint64_t target, data;
     uint32_t type;
@@ -118,6 +110,7 @@ static struct drm_mode_modeinfo g_modes[1 + sizeof(virtual_sizes) / sizeof(virtu
 static uint32_t g_mode_count;
 static uint64_t g_generation;
 static bool g_virtual;
+static bool g_shadow_view;
 static const uint32_t dpms_id = 4;
 static uint64_t g_dpms = DRM_MODE_DPMS_ON;
 static file_descriptor_t *g_master;
@@ -125,6 +118,21 @@ static bool g_drm_initialized = false;
 static uint32_t g_next_bo_handle = 1;
 static uint32_t g_next_fb_id = 100;
 static int drm_bo_unref_locked(drm_dumb_bo_t *bo);
+
+static int drm_blit_to_screen(const uint32_t *src, size_t pitch, size_t x, size_t y, size_t w, size_t h) {
+    if (g_virtual) {
+        if (!g_generation || !virtio_gpu_blit_generation(src, pitch, x, y, w, h, g_generation)) return -5;
+    } else {
+        if (!framebuffer_is_available()) return -5;
+        fb_blit_from_buffer(src, pitch, x, y, w, h);
+    }
+    return 0;
+}
+
+static bool dpms_available(void) {
+    /* A detached virtual output can still resume once on the fixed panel. */
+    return g_virtual || g_intel || (g_shadow_view && g_dpms == DRM_MODE_DPMS_OFF);
+}
 
 /* One open description owns the context and its attachments. Serialize
  * handle removal with submissions across sleeping GPU commands. Lock order:
@@ -245,9 +253,12 @@ static void drm_setup_default_mode(void) {
  * ShadowFB damage, but future probes and commits must use the fixed panel. */
 static void refresh_backend(void) {
     if (!(g_virtual && !virtio_gpu_is_active()) && !(g_intel && !i915_is_active())) return;
+    /* Keep the committed source viewport until the next modeset. The fixed
+     * panel clips the copy; its size need not fit inside the old BO. */
+    g_shadow_view = g_virtual && g_crtc.mode_valid && g_crtc.fb_id && framebuffer_is_available();
     g_virtual = false;
     g_intel = false;
-    g_dpms = DRM_MODE_DPMS_ON;
+    if (!g_shadow_view) g_dpms = DRM_MODE_DPMS_ON;
     g_generation = 0;
     g_mode_count = 0;
     if (framebuffer_is_available()) {
@@ -257,9 +268,15 @@ static void refresh_backend(void) {
     } else {
         g_connector.connection = DRM_MODE_DISCONNECTED;
     }
-    if (g_crtc.mode_valid && g_mode_count) g_crtc.mode = g_modes[0];
-    else g_crtc.mode_valid = false;
+    if (!g_mode_count) g_crtc.mode_valid = false;
+    else if (g_crtc.mode_valid && !g_shadow_view) g_crtc.mode = g_modes[0];
     reset_timeline();
+}
+
+void drm_backend_lost(void) {
+    kms_lock();
+    if (g_drm_initialized) refresh_backend();
+    kms_unlock();
 }
 
 void drm_init(void) {
@@ -554,7 +571,7 @@ static int drm_ioctl_get_resources(struct drm_mode_card_res *user_res) {
 
 static int connector_properties(uint32_t *count, uintptr_t ids, uintptr_t values) {
     uint32_t capacity = *count;
-    *count = g_virtual || g_intel;
+    *count = dpms_available();
     if (*count && capacity && (!copy_to_user(ids, &dpms_id, sizeof(dpms_id)) ||
                                !copy_to_user(values, &g_dpms, sizeof(g_dpms)))) return -14;
     return 0;
@@ -636,6 +653,7 @@ static int drm_ioctl_get_crtc(struct drm_mode_crtc *user_crtc) {
 }
 
 static void clear_crtc(void) {
+    g_shadow_view = false;
     g_crtc.fb_id = g_crtc.x = g_crtc.y = 0;
     g_crtc.mode_valid = false;
     g_crtc.mode = (struct drm_mode_modeinfo){0};
@@ -656,7 +674,8 @@ static int disable_crtc(void) {
 static bool viewport_valid(const drm_fb_t *fb, const drm_dumb_bo_t *bo, const drm_crtc_state_t *state) {
     return state->mode_valid && drm_bo_matches_fb(fb, bo) && state->x <= fb->width && state->y <= fb->height &&
            state->mode.hdisplay <= fb->width - state->x && state->mode.vdisplay <= fb->height - state->y &&
-           (g_virtual || (!state->x && !state->y));
+           (g_virtual || (g_shadow_view && state->x == g_crtc.x && state->y == g_crtc.y) ||
+            (!state->x && !state->y));
 }
 
 /* KMS ownership spans validation, device completion and publication. RMFB
@@ -709,14 +728,16 @@ static int commit_crtc(file_descriptor_t *file, const drm_crtc_state_t *state, b
          * plane itself always scans driver-owned memory, even on rollback. */
         dma_pending = !was_wedged && dev->bcs.wedged &&
                       __atomic_load_n(&dev->bcs.reading, __ATOMIC_ACQUIRE) == bo->i915_gtt_offset;
-    } else if (!framebuffer_is_available() || w > fb_get_width() || h > fb_get_height()) {
+    } else if (!framebuffer_is_available() || (!(flip && g_shadow_view) &&
+               (state->x || state->y || w > fb_get_width() || h > fb_get_height()))) {
         ret = -5;
     } else if (!bo->is_direct_vram) {
-        drm_blit_to_screen(src, stride, 0, 0, w, h);
+        ret = drm_blit_to_screen(src, stride, 0, 0, w, h);
     }
     spinlock_acquire(&g_drm_lock);
     if (!ret) {
         g_crtc = *state;
+        if (!flip) g_shadow_view = false;
         g_dpms = DRM_MODE_DPMS_ON;
         g_generation = generation;
         g_master = file;
@@ -1175,7 +1196,7 @@ static int drm_ioctl_dirty_fb(file_descriptor_t *file, struct drm_mode_fb_dirty_
     if (g_intel) {
         ret = i915_damage(bo->i915_gtt_offset, fb->pitch, left, top, right - left, bottom - top);
     } else if (!bo->is_direct_vram) {
-        drm_blit_to_screen(src, stride, left - g_crtc.x, top - g_crtc.y, right - left, bottom - top);
+        ret = drm_blit_to_screen(src, stride, left - g_crtc.x, top - g_crtc.y, right - left, bottom - top);
     }
     spinlock_acquire(&g_drm_lock);
     drm_bo_unref_locked(bo);
@@ -1321,7 +1342,7 @@ static uint64_t service_timeline(void) {
         retire_flip();
         /* A latch timeout can retire the pipe while the worker sleeps.
          * Cancel the old epoch before servicing any more of its events. */
-        if (g_intel && !i915_is_active()) refresh_backend();
+        refresh_backend();
     }
     for (drm_client_t **link = &g_pending; *link;) {
         drm_client_t *c = *link;
@@ -1652,7 +1673,7 @@ static int drm_ioctl_obj_get_properties(struct drm_mode_obj_get_properties *user
 
 static int set_connector_property(file_descriptor_t *file, uint32_t connector, uint32_t id, uint64_t value) {
     if (connector != g_connector.connector_id || id != dpms_id) return -2;
-    if (!g_virtual && !g_intel) return -95;
+    if (!dpms_available()) return -95;
     if (value != DRM_MODE_DPMS_ON && value != DRM_MODE_DPMS_OFF) return -22;
     if (value == g_dpms) return 0;
     if (!g_crtc.mode_valid || !g_crtc.fb_id) return -22;
@@ -1837,7 +1858,7 @@ static int drm_ioctl_get_property(struct drm_mode_get_property *user) {
     };
     struct drm_mode_get_property p;
     if (!copy_from_user(&p, (uintptr_t)user, sizeof(p))) return -14;
-    if (p.prop_id != dpms_id || (!g_virtual && !g_intel)) return -2;
+    if (p.prop_id != dpms_id || !dpms_available()) return -2;
     if ((p.count_values >= 2 && !copy_to_user(p.values_ptr, values, sizeof(values))) ||
         (p.count_enum_blobs >= 2 && !copy_to_user(p.enum_blob_ptr, states, sizeof(states)))) return -14;
     p.flags = DRM_MODE_PROP_ENUM;
@@ -3064,6 +3085,7 @@ int drm_ioctl(file_descriptor_t *file, uint64_t request, void *argp) {
     bool property = request == DRM_IOCTL_MODE_SETPROPERTY || request == DRM_IOCTL_MODE_OBJ_SETPROPERTY;
     int ret = (property || (display && g_master)) && g_master != file ? -13 : drm_dispatch(file, request, argp);
     if (display && !ret && !g_master) g_master = file;
+    if (g_virtual && !virtio_gpu_is_active()) refresh_backend();
     kms_unlock();
     return ret;
 }

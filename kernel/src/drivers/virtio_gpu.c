@@ -4,6 +4,7 @@
  */
 
 #include <drivers/virtio_gpu.h>
+#include <drivers/drm.h>
 #include <drivers/framebuffer.h>
 #include <drivers/pci.h>
 #include <drivers/dma.h>
@@ -19,7 +20,9 @@
 #include <kernel/string.h>
 
 static bool g_virtio_gpu_active = false;
-static spinlock_t g_virtio_gpu_lock = SPINLOCK_INIT; /* published geometry only */
+static spinlock_t g_virtio_gpu_lock = SPINLOCK_INIT; /* geometry and producer admission */
+static bool g_retiring;
+static unsigned g_producers;
 static void (*g_fallback)(const uint32_t *, size_t, size_t, size_t, size_t, size_t);
 /* A single sleepable owner covers the control ring, scratch buffers and
  * DMA consumer. Console producers only acquire the short staging row lock. */
@@ -299,7 +302,13 @@ static bool virtio_gpu_send_batch_xfer_and_flush(const virtio_gpu_transfer_to_ho
     virtio_gpu_ctrl_hdr_t *flush_resp = (virtio_gpu_ctrl_hdr_t *)(g_resp_buf + 256);
     /* A fenced response, not just a used descriptor, establishes that the
      * host has finished accessing this snapshot. It may now be overwritten. */
-    return virtio_gpu_fenced_response(xfer_resp, &xfer->hdr) && virtio_gpu_fenced_response(flush_resp, &flush->hdr);
+    if (virtio_gpu_fenced_response(xfer_resp, &xfer->hdr) &&
+        virtio_gpu_fenced_response(flush_resp, &flush->hdr)) return true;
+    /* Only a fenced device error permits an in-place retry. */
+    if (!(xfer_resp->flags & VIRTIO_GPU_FLAG_FENCE) || xfer_resp->fence_id != xfer->hdr.fence_id ||
+        !(flush_resp->flags & VIRTIO_GPU_FLAG_FENCE) || flush_resp->fence_id != flush->hdr.fence_id)
+        virtio_gpu_fail_queue();
+    return false;
 }
 
 static bool virtio_gpu_flush_sync(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
@@ -347,17 +356,22 @@ void virtio_gpu_flush(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
 
 static bool virtio_gpu_present_pending(void) {
     scanout_rect_t rect;
-    uint64_t token = 0;
-    if (!virtio_gpu_is_active() || g_ctrl_failed || !scanout_begin_present(&g_scanout, &rect, &token)) return false;
-    if (!virtio_gpu_flush_sync(rect.x, rect.y, rect.width, rect.height)) {
-        if (!g_ctrl_failed) virtio_gpu_fail_queue();
-        if (!g_dma_quarantined) scanout_present_complete(&g_scanout, token, SCANOUT_PRESENT_ERROR);
-        return false;
+    uint64_t token;
+    if (!virtio_gpu_is_active() || g_ctrl_failed || g_disabled || g_disconnected) return false;
+    for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        if (!scanout_begin_present(&g_scanout, &rect, &token)) return false;
+        if (virtio_gpu_flush_sync(rect.x, rect.y, rect.width, rect.height)) {
+            scanout_present_complete(&g_scanout, token, SCANOUT_PRESENT_OK);
+            g_recovery_attempts = 0;
+            __atomic_fetch_add(&g_present_count, 1, __ATOMIC_RELAXED);
+            return true;
+        }
+        if (attempt || g_ctrl_queue.broken) virtio_gpu_fail_queue();
+        if (g_dma_quarantined) return false;
+        scanout_present_complete(&g_scanout, token, SCANOUT_PRESENT_ERROR);
+        if (g_ctrl_failed) break;
     }
-    scanout_present_complete(&g_scanout, token, SCANOUT_PRESENT_OK);
-    g_recovery_attempts = 0;
-    __atomic_fetch_add(&g_present_count, 1, __ATOMIC_RELAXED);
-    return true;
+    return false;
 }
 
 static void virtio_gpu_present_worker(void) {
@@ -365,12 +379,16 @@ static void virtio_gpu_present_worker(void) {
         wait_node_t waiter;
         wait_queue_prepare(&g_present_wq, &waiter, NULL);
         if (!virtio_gpu_is_active()) {
-            wait_queue_commit_timeout(&g_present_wq, &waiter, 0, false);
-            continue;
+            wait_queue_cancel(&g_present_wq, &waiter);
+            /* Never take KMS ownership under the control queue lock. */
+            drm_backend_lost();
+            thread_exit(0);
+            return;
         }
         /* Configuration interrupts may be suppressed or share the queue
          * vector. Poll events even on an idle or DPMS-disabled desktop. */
-        if (__atomic_load_n(&g_disabled, __ATOMIC_ACQUIRE) || !scanout_pending(&g_scanout))
+        if (__atomic_load_n(&g_disabled, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&g_disconnected, __ATOMIC_ACQUIRE) || !scanout_pending(&g_scanout))
             wait_queue_commit_timeout(&g_present_wq, &waiter, 250, true);
         else wait_queue_cancel(&g_present_wq, &waiter);
         virtio_gpu_lock();
@@ -394,26 +412,35 @@ bool virtio_gpu_start_worker(void) {
     return true;
 }
 
-void virtio_gpu_blit(const uint32_t *src, size_t pitch_pixels, size_t dst_x, size_t dst_y, size_t w, size_t h) {
-    if (!virtio_gpu_is_active() || !src)
-        return;
+bool virtio_gpu_blit(const uint32_t *src, size_t pitch_pixels, size_t dst_x, size_t dst_y, size_t w, size_t h) {
+    return virtio_gpu_blit_generation(src, pitch_pixels, dst_x, dst_y, w, h, 0);
+}
+
+bool virtio_gpu_blit_generation(const uint32_t *src, size_t pitch_pixels, size_t dst_x, size_t dst_y,
+                                size_t w, size_t h, uint64_t generation) {
+    if (!virtio_gpu_is_active() || !src || __atomic_load_n(&g_disabled, __ATOMIC_ACQUIRE)) return false;
 
     if (__atomic_load_n(&g_deferred_present, __ATOMIC_ACQUIRE)) {
-        if (scanout_blit(&g_scanout, src, pitch_pixels, dst_x, dst_y, w, h))
+        uint64_t flags;
+        spinlock_acquire_irqsave(&g_virtio_gpu_lock, &flags);
+        bool admitted = !g_retiring;
+        if (admitted) __atomic_add_fetch(&g_producers, 1, __ATOMIC_RELAXED);
+        spinlock_release_irqrestore(&g_virtio_gpu_lock, flags);
+        if (!admitted) return false;
+        bool copied = scanout_blit_generation(&g_scanout, src, pitch_pixels, dst_x, dst_y, w, h, generation);
+        __atomic_sub_fetch(&g_producers, 1, __ATOMIC_RELEASE);
+        if (copied && !__atomic_load_n(&g_disconnected, __ATOMIC_ACQUIRE))
             wait_queue_wake_one(&g_present_wq);
-        return;
+        return copied;
     }
 
     /* Early boot or no scheduler worker: console callbacks cannot sleep. */
-    if (__atomic_test_and_set(&g_queue_owned, __ATOMIC_ACQUIRE)) return;
-    if (!g_disabled && dst_x < g_screen_width && dst_y < g_screen_height) {
-        w = MIN(w, g_screen_width - dst_x);
-        h = MIN(h, g_screen_height - dst_y);
-        for (size_t row = dst_y; row < dst_y + h; ++row)
-            memcpy(g_fb_virt + row * g_screen_width + dst_x, src + row * pitch_pixels + dst_x, w * 4);
-        if (w && h && !virtio_gpu_flush_sync(dst_x, dst_y, w, h) && !g_ctrl_failed) virtio_gpu_fail_queue();
-    }
+    if (__atomic_test_and_set(&g_queue_owned, __ATOMIC_ACQUIRE)) return false;
+    bool ok = !g_disabled && !g_disconnected &&
+              scanout_blit_generation(&g_scanout, src, pitch_pixels, dst_x, dst_y, w, h, generation) &&
+              virtio_gpu_present_pending();
     virtio_gpu_unlock();
+    return ok;
 }
 
 bool virtio_gpu_is_active(void) {
@@ -535,10 +562,27 @@ static bool query_output(virtio_gpu_rect_t *preferred) {
     if (output >= count || !info.pmodes[output].enabled) {
         for (output = 0; output < count && !info.pmodes[output].enabled; ++output) {}
     }
-    g_disconnected = output == count;
+    __atomic_store_n(&g_disconnected, output == count, __ATOMIC_RELEASE);
     if (!g_disconnected) g_output = output;
     if (preferred) *preferred = g_disconnected ? (virtio_gpu_rect_t){0} : info.pmodes[output].r;
     return true;
+}
+
+/* Queue ownership fixes the generation. A reset or reconnect loses host
+ * contents, while producers may already have advanced beyond the last DMA
+ * snapshot. Leave writes racing this copy dirty for the next worker pass. */
+static bool replay_surface_locked(void) {
+    if (!scanout_damage(&g_scanout, 0, 0, g_screen_width, g_screen_height)) return false;
+    if (g_disabled || g_disconnected) return true;
+    scanout_rect_t frame;
+    uint64_t token;
+    if (!scanout_begin_present(&g_scanout, &frame, &token)) return false;
+    bool ok = upload_frame(g_scanout_id, frame.width, frame.height) &&
+              bind_surface(g_scanout_id, frame.width, frame.height);
+    if (!g_dma_quarantined)
+        scanout_present_complete(&g_scanout, token, ok ? SCANOUT_PRESENT_OK : SCANOUT_PRESENT_ERROR);
+    if (ok) __atomic_fetch_add(&g_present_count, 1, __ATOMIC_RELAXED);
+    return ok;
 }
 
 static void check_display_locked(void) {
@@ -560,8 +604,7 @@ static void check_display_locked(void) {
         return;
     }
     if (g_disabled || g_disconnected) return;
-    if (!upload_frame(g_scanout_id, g_screen_width, g_screen_height) ||
-        !bind_surface(g_scanout_id, g_screen_width, g_screen_height)) {
+    if (!replay_surface_locked()) {
         virtio_gpu_fail_queue();
         return;
     }
@@ -585,26 +628,35 @@ static bool restart_2d_locked(void) {
     if (virtio_pci_start(&g_transport)) return false;
     if (!query_output(NULL)) return false;
     gpu_surface_t front = { .width = g_screen_width, .height = g_screen_height, .phys = g_fb_phys };
-    return map_surface(&front, g_scanout_id) &&
-           upload_frame(g_scanout_id, g_screen_width, g_screen_height) &&
-           (g_disabled || g_disconnected || bind_surface(g_scanout_id, g_screen_width, g_screen_height));
+    return map_surface(&front, g_scanout_id) && replay_surface_locked();
 }
 
 static void virtio_gpu_unlock(void) {
     if (g_ctrl_failed && virtio_gpu_is_active()) {
         /* A reset destroys Virgl contexts, so never silently replay their IDs. */
-        bool recovered = false;
-        if (!g_dma_quarantined && g_recovery_attempts < 2 &&
-            g_deferred_present && interrupts_enabled()) {
+        /* Only a subsequent normal presentation replenishes this budget. */
+        while (!g_dma_quarantined && g_recovery_attempts < 2 &&
+               g_deferred_present && interrupts_enabled()) {
             ++g_recovery_attempts;
-            recovered = restart_2d_locked();
+            if (restart_2d_locked()) break;
+            virtio_gpu_fail_queue();
         }
-        if (!recovered) {
-            if (!g_ctrl_failed) virtio_gpu_fail_queue();
-            __atomic_store_n(&g_has_virgl_3d, false, __ATOMIC_RELEASE);
-            if (!g_disabled && g_fallback)
-                g_fallback(g_fb_virt, g_screen_width, 0, 0, g_screen_width, g_screen_height);
+        if (g_ctrl_failed) {
+            /* Close admission first. Deferred copies never need queue ownership,
+             * so the retiring consumer can let an entire DIRTYFB finish before
+             * freezing the fallback image, without blocking console writers. */
+            uint64_t flags;
+            spinlock_acquire_irqsave(&g_virtio_gpu_lock, &flags);
+            g_retiring = true;
+            spinlock_release_irqrestore(&g_virtio_gpu_lock, flags);
+            if (g_deferred_present && interrupts_enabled()) {
+                while (__atomic_load_n(&g_producers, __ATOMIC_ACQUIRE)) thread_sleep(1);
+            }
+            const uint32_t *image = scanout_freeze(&g_scanout);
+            if (!g_disabled && g_fallback && image)
+                g_fallback(image, g_screen_width, 0, 0, g_screen_width, g_screen_height);
             __atomic_store_n(&g_virtio_gpu_active, false, __ATOMIC_RELEASE);
+            if (g_deferred_present) wait_queue_wake_one(&g_present_wq);
         }
     }
     __atomic_clear(&g_queue_owned, __ATOMIC_RELEASE);
