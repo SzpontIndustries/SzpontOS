@@ -77,6 +77,12 @@ struct Document {
 struct Recovery {
     Document document;
     Buffer buffer;
+    // Only present for a divergent version of the original file in its
+    // original directory. Never advance the snapshot baseline on claim.
+    std::unique_ptr<Document> disk;
+    std::string detached_path;
+
+    void detach();
 };
 
 class RecoveryStore {

@@ -1039,10 +1039,17 @@ bool RecentEntry::matches(const Document &doc) const {
 
 // A matching name alone permits rescue as a copy, never an in-place save.
 static int match_base(const Document &doc, const Document &disk) {
-    if (!doc.parent.filesystem || !disk.version.filesystem || !same_generation(doc.parent, disk.parent) ||
-        !same_file(doc.identity, disk.identity) || !same_generation(doc.version, disk.version)) return 0;
+    if (doc.path != disk.path || !doc.parent.filesystem || !same_generation(doc.parent, disk.parent) ||
+        !doc.same_identity(disk)) return 0;
     return same_version(doc.version, disk.version) && same_metadata(doc.identity, disk.identity) &&
            doc.saved == disk.saved ? 2 : 1;
+}
+
+void Recovery::detach() {
+    disk.reset();
+    detached_path = std::move(document.path);
+    document = Document{};
+    document.recovered = true;
 }
 
 bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *requested) {
@@ -1135,6 +1142,24 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
         sequence_ = 0;
         return recovery_error(error, "session check", EAGAIN);
     }
+    if (item.document.path.empty()) return true;
+
+    // Open already decoded the requested file. A session scan has only
+    // the saved path, so obtain an independent, stable disk image here.
+    Document loaded;
+    if (!requested) {
+        loaded.path = item.document.path;
+        if (load_file(loaded.path, loaded.saved, loaded.identity, loaded.version, loaded.parent) != FileResult::Ok ||
+            !loaded.baseline.decode(loaded.saved)) {
+            item.detach();
+            return true;
+        }
+    }
+    const auto &disk = requested ? *requested : loaded;
+    int match = match_base(item.document, disk);
+    if (!match || disk.inspect().change != DiskChange::Unchanged) item.detach();
+    else if (match == 1) item.disk = requested ? std::make_unique<Document>(disk)
+                                               : std::make_unique<Document>(std::move(loaded));
     return true;
 }
 
@@ -1492,6 +1517,7 @@ void FileJob::run() {
     case Operation::Merge:
         if (!reviewed || path != base->path || path != reviewed->path ||
             !same_generation(base->parent, reviewed->parent) ||
+            (base->recovered && !base->same_identity(*reviewed)) ||
             metadata_conflict(reviewed->identity, base->identity) != Conflict::None) {
             error = "File identity or permissions changed. Save a copy.";
             break;
@@ -1521,7 +1547,9 @@ void FileJob::run() {
         } else if (!document.baseline.decode(document.saved))
             error = "Expected UTF-8 or BOM-marked UTF-16 text within the 2 MiB editor limit.";
         if (error.empty() && op == Operation::Compare) {
+            reviewed.reset(); // The fresh image now owns the review version.
             if (!same_generation(base->parent, document.parent)) error = "Original folder changed. Save a copy.";
+            else if (base->recovered && !base->same_identity(document)) error = "Original file replaced. Save a copy.";
             else if (!compare_text(*this)) {
                 fragments.clear();
                 error = "Comparison exceeds line or complexity limits. Save a copy.";
@@ -1555,8 +1583,10 @@ void FileJob::run() {
             if (!error.empty()) document.version = {};
             snapshot = std::make_unique<Recovery>();
             if (!store->claim(*snapshot, recovery_error, &document)) snapshot.reset();
-            if (error.empty() && document.inspect().change != DiskChange::Unchanged)
+            if (error.empty() && document.inspect().change != DiskChange::Unchanged) {
                 error = "File changed while opening. Try again.";
+                if (snapshot && !snapshot->document.path.empty()) snapshot->detach();
+            }
         }
         break;
     }
@@ -1588,7 +1618,8 @@ void FileJob::run() {
         if (!target) {
             normalize_path(path);
             target = std::make_unique<Destination>(path);
-            if (copy && (path == base->path || target->state != FileResult::Missing)) {
+            if ((copy || (base->recovered && path != base->path)) &&
+                (path == base->path || target->state != FileResult::Missing)) {
                 error = "Choose a new filename for the copy.";
                 break;
             }
@@ -1602,6 +1633,7 @@ void FileJob::run() {
             // version. save() checks the fresh target and publish checks it
             // again under the filesystem lock.
             if (path != base->path || path != reviewed->path || !same_generation(base->parent, reviewed->parent) ||
+                (base->recovered && !base->same_identity(*reviewed)) ||
                 metadata_conflict(reviewed->identity, base->identity) != Conflict::None ||
                 target->state != FileResult::Ok || !same_version(target->version, reviewed->version)) {
                 result = StoreResult::Conflict;
@@ -1618,23 +1650,12 @@ void FileJob::run() {
     case Operation::Claim: {
         snapshot = std::make_unique<Recovery>();
         if (!store->claim(*snapshot, recovery_error)) snapshot.reset();
-        else {
-            path = snapshot->document.path;
-            if (!path.empty() && load_file(path, document.saved, document.identity, document.version,
-                                            document.parent) != FileResult::Ok) document.version = {};
-        }
+        else path = snapshot->detached_path.empty() ? snapshot->document.path : snapshot->detached_path;
         break;
     }
     case Operation::Remove:
         store->remove(error);
         break;
-    }
-    if (snapshot && !snapshot->document.path.empty()) {
-        auto &doc = snapshot->document;
-        if (match_base(doc, document) != 2 || doc.inspect().change != DiskChange::Unchanged) {
-            doc = Document{};
-            doc.recovered = true;
-        }
     }
 }
 

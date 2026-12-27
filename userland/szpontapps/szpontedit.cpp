@@ -384,6 +384,8 @@ public:
             if (!current(*item)) return status("Buffer changed. Compare again (F7).", true);
             ++generation_;
             auto job = request(Operation::Merge);
+            if (document_->recovered) recovery_review_ = generation_;
+            job->watch_serial = watch_serial_;
             job->path = item->path;
             job->reviewed = std::make_unique<Document>(std::move(item->document));
             job->buffer = std::move(item->buffer);
@@ -515,12 +517,15 @@ public:
             if (!item->recovery_error.empty() && !error_) status(item->recovery_error, true);
             return;
         }
-        const bool detached = !item->path.empty() && item->snapshot->document.path.empty();
+        const bool detached = !item->snapshot->detached_path.empty();
+        const bool divergent = bool(item->snapshot->disk);
         auto label = item->path.empty() ? "Untitled" : item->path;
-        label += item->op == Operation::Open && item->error.empty()
+        label += divergent ? "\nCompare restores your edits as Local for merging."
+            : item->op == Operation::Open && item->error.empty()
             ? "\nCancel keeps the disk version and snapshot." : "\nCancel keeps the snapshot for later.";
-        dialog_->present(detached ? "File changed — recover a copy?" : "Recover unsaved document?", label,
-            detached ? "Restore copy" : "Restore", [this, item, detached]() {
+        dialog_->present(divergent ? "Recover edits — disk changed" :
+                         detached ? "File changed — recover a copy?" : "Recover unsaved document?", label,
+            divergent ? "Compare" : detached ? "Restore copy" : "Restore", [this, item, detached]() {
                 if (!current(*item)) return;
                 auto &target = item->op == Operation::Claim ? tabs_.destination() : *this;
                 ++target.generation_;
@@ -530,6 +535,9 @@ public:
                 target.status(detached ? "Recovered copy. Use Save as to choose a destination." : "Recovered unsaved document — " + target.buffer_.format());
                 if (item->op == Operation::Open && item->start_line && !jump({item->start_line, item->start_column}))
                     status(position_error, true);
+                // Install first: Escape, failed verification and undo must all
+                // retain the recovered text and its original session lease.
+                if (item->snapshot->disk) target.compare(std::move(item->snapshot->disk));
             },
             "Discard", [this, item]() {
                 if (!current(*item)) return;
@@ -844,6 +852,8 @@ private:
     }
 
     void complete(std::unique_ptr<FileJob> job) {
+        if ((job->op == Operation::Compare || job->op == Operation::Merge) && job->generation == recovery_review_)
+            recovery_review_ = 0;
         // A background result must never install a focus scope over another tab.
         if (!is_visible() && current(*job) &&
             (job->op == Operation::Compare || job->op == Operation::ListRecent ||
@@ -881,6 +891,11 @@ private:
                 check_disk();
                 return status(job->error, true);
             }
+            // A notification may have arrived after the worker's final read.
+            if ((watch_fd_ >= 0 && !drain_events()) || job->watch_serial != watch_serial_) {
+                check_disk();
+                return status("Disk changed during merge. Review again (F7).", true);
+            }
             ++generation_;
             document_ = std::make_shared<Document>(std::move(job->document));
             monitor_document();
@@ -895,6 +910,7 @@ private:
                 cancel_recovery();
                 publish();
             }
+            tabs_.checkpoint();
             status(dirty() ? "Merged. Save to publish changes." : "Merged. Buffer matches disk.");
             break;
         case Operation::Compare:
@@ -1241,11 +1257,13 @@ private:
             });
     }
 
-    void compare() {
+    void compare(std::unique_ptr<Document> expected = {}) {
         if (saving_ || closing_ || modal() || document_->path.empty()) return;
         go_error_.clear();
         ++generation_;
         auto job = request(Operation::Compare);
+        if (document_->recovered) recovery_review_ = generation_;
+        job->reviewed = std::move(expected);
         job->path = document_->path;
         job->buffer = buffer_;
         status("Comparing base, local buffer and disk…");
@@ -1580,6 +1598,8 @@ private:
     std::shared_ptr<const Document> document_{std::make_shared<Document>()};
     unsigned long generation_{0}, revision_{0}, closing_revision_{0};
     std::unique_ptr<FileJob> deferred_;
+    // Hold queued session prompts until the recovered tab's review is ready.
+    unsigned long recovery_review_{};
     std::unique_ptr<FileJob> repeat_save_;
     PendingTransition pending_;
     unsigned long selected_check_{};
@@ -1673,6 +1693,7 @@ void EditorTabs::shutdown() {
 bool EditorTabs::blocked() const {
     auto *tab = window_.editor;
     return committing_ || !tab || tab->closing_ || tab->modal() ||
+           (tab->recovery_review_ && tab->recovery_review_ == tab->generation_) ||
            (tab->saving_ && (tab->may_confirm_ || tab->pending_.action == Editor::Transition::Close ||
                              tab->pending_.action == Editor::Transition::Window));
 }
@@ -2113,8 +2134,7 @@ void EditorTabs::accept(std::unique_ptr<FileJob> job) {
         offered_.push_back(job->store);
         for (auto &tab : tabs_) {
             if (tab->document_->same_identity(job->snapshot->document)) {
-                job->snapshot->document = Document{};
-                job->snapshot->document.recovered = true;
+                job->snapshot->detach();
                 break;
             }
         }
