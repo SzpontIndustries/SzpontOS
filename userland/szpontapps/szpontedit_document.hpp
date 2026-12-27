@@ -95,12 +95,22 @@ struct EditorPreferences {
     int idle_seconds() const { return delays[autosave]; }
 };
 
+enum class RecoveryState { Ready, Unpublished, InspectPending, SyncPending, Conflict };
+
+struct ProfileWrite {
+    RecoveryState state{RecoveryState::Ready};
+    file_version_t folder{}, previous{}, staged{}, published{};
+    std::string temporary, bytes;
+    bool attempted{}, sync_file{};
+};
+
 struct Publication {
     Destination target;
     std::string temporary, contents;
     struct stat written;
     file_version_t staged;
     Buffer submitted;
+    std::optional<ProfileWrite> archive{};
 };
 
 struct Document {
@@ -158,10 +168,9 @@ struct SavedVersion {
 };
 
 struct FileJob;
-enum class RecoveryState { Ready, Unpublished, InspectPending, SyncPending, Conflict };
 class RecoveryStore {
 public:
-    static bool stage_version(const Destination &target, const Document &successor, Encoding previous);
+    static bool stage_version(const Destination &target, const Document &successor, Encoding previous, ProfileWrite &write);
     static bool versions(FileJob &job);
     RecoveryStore() = default;
     RecoveryStore(const RecoveryStore &) = delete;
@@ -300,10 +309,14 @@ struct FileJob {
     RecoveryState recovery_state{RecoveryState::Ready};
     RecentEntry entry;
     std::vector<RecentEntry> recent;
+    std::optional<std::vector<RecentEntry>> clear_selection;
     std::vector<SavedVersion> versions;
     file_version_t archive{};
     bool damaged_archive{}, version_preview{};
     EditorPreferences previous_preferences, preferences;
+    ProfileWrite profile;
+    bool profile_job{}, discard_profile{};
+    EditorPreferences merged_preferences;
     std::shared_ptr<SessionStore> session;
     std::vector<SessionTab> layout;
     std::optional<SessionTab> view;

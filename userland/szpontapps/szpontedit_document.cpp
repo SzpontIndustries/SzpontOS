@@ -378,6 +378,17 @@ StoreResult reconcile(const Directory &dir, const Publication &attempt, std::str
     return StoreResult::NotPublished;
 }
 
+std::string profile_error(const char *name, RecoveryState state, int cause) {
+    std::string message(name);
+    message += state == RecoveryState::Conflict ? ": changed elsewhere" :
+               state == RecoveryState::InspectPending ? ": publication uncertain" :
+               state == RecoveryState::SyncPending ? ": folder sync pending" : ": not saved";
+    if (cause == ENOSPC) message += " (ENOSPC: disk full)";
+    if (cause == EACCES || cause == EPERM) message += " (EACCES: permission denied)";
+    if (cause == EIO) message += " (EIO: I/O error)";
+    return message;
+}
+
 StoreResult store_file(const Directory &dir, const Destination &target, const std::string &contents,
                        const Buffer &buffer, Document &doc, std::string &error) {
     const auto &path = target.path;
@@ -466,8 +477,14 @@ StoreResult store_file(const Directory &dir, const Destination &target, const st
         next.version = staged;
         next.parent = target.parent;
         next.parent_info.capture(dir.fd);
-        if (!RecoveryStore::stage_version(target, next, doc.path == path ? doc.baseline.encoding : Encoding::Utf8)) {
-            error = "Cannot preserve previous version. Check space or Versions (F9), or Save as a new file.";
+        ProfileWrite archive;
+        if (!RecoveryStore::stage_version(target, next, doc.path == path ? doc.baseline.encoding : Encoding::Utf8, archive)) {
+            error = profile_error("Versions", archive.state, errno) + ". Retry Save or use Save as.";
+            if (archive.folder.filesystem) {
+                doc.unresolved = std::make_shared<Publication>(Publication{target, temporary, contents, written,
+                                                                           staged, buffer, std::move(archive)});
+                return StoreResult::InspectPending;
+            }
             ok = false;
         }
     }
@@ -887,6 +904,32 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
         return unsupported ? StoreResult::Unrepresentable : StoreResult::Rejected;
     Directory dir(folder(target.path));
     if (unresolved && target.path == unresolved->target.path) {
+        if (unresolved->archive) {
+            // The archive edge points at this exact successor inode. Do not
+            // restage the document or publish it before the archive barrier.
+            auto pending = std::make_shared<Publication>(*unresolved);
+            unresolved = pending;
+            const auto &original = pending->target;
+            if (!dir.valid() || !same_generation(dir.id, original.parent) || target.state != FileResult::Ok ||
+                !same_version(target.version, original.version) || target.before != original.before ||
+                !same_metadata(target.expected, original.expected)) {
+                error = "Destination changed while archiving. Save a copy.";
+                return StoreResult::InspectPending;
+            }
+            Document next;
+            next.identity = pending->written;
+            next.version = pending->staged;
+            next.parent = original.parent;
+            next.parent_info.capture(dir.fd);
+            next.saved = pending->contents;
+            if (!RecoveryStore::stage_version(original, next, path == target.path ? baseline.encoding : Encoding::Utf8,
+                                               *pending->archive)) {
+                error = profile_error("Versions", pending->archive->state, errno) + ". Retry Save or use Save as.";
+                return StoreResult::InspectPending;
+            }
+            pending->archive.reset();
+            dir.publish(pending->temporary, target.path.c_str(), pending->staged, &original.version);
+        }
         auto result = reconcile(dir, *unresolved, error);
         if (result == StoreResult::InspectPending) return result;
         auto attempt = std::move(unresolved);
@@ -901,7 +944,17 @@ StoreResult Document::save(const Destination &target, const Buffer &buffer, std:
         recovered = false;
         sync_pending = publication_barrier = true;
         // Never publish a second revision as a side effect of inspection.
-        if (target.state != FileResult::Ok || !same_version(target.version, version)) return result;
+        if (target.state != FileResult::Ok || !same_version(target.version, version)) {
+            if (attempt->target.state == FileResult::Ok && same_version(target.version, attempt->target.version)) {
+                result = sync_document(dir, error);
+                sync_pending = publication_barrier = result == StoreResult::SyncPending;
+                if (!sync_pending && text != saved) {
+                    error = "Earlier revision synced. Save again to write newer edits.";
+                    return StoreResult::SyncedEarlier;
+                }
+            }
+            return result;
+        }
         error.clear();
     }
     if (!dir.valid() || !same_generation(dir.id, target.parent) ||
@@ -1180,35 +1233,126 @@ bool read_recent(int fd, std::vector<RecentEntry> &items, file_version_t &expect
     return true;
 }
 
-bool write_checked(const Directory &dir, const std::string &name, std::string &bytes,
-                   file_version_t &expected, const file_version_t &lease) {
-    auto sum = fingerprint(bytes);
-    bytes.append(reinterpret_cast<const char *>(&sum), sizeof(sum));
-    std::string stage;
-    int fd = dir.temporary(stage, ("." + name + "-").c_str());
-    if (fd < 0) return false;
-    bool ok = private_file(fd);
-    for (size_t pos = 0; ok && pos < bytes.size();) {
-        auto n = write(fd, bytes.data() + pos, bytes.size() - pos);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) ok = false;
-        else pos += n;
+// Inspect both names in one stable directory snapshot, even after a successful
+// rename. A matching checksum alone does not identify our publication.
+bool inspect_profile(const Directory &dir, const std::string &path, const file_version_t &lease, ProfileWrite &p) {
+    p.state = RecoveryState::InspectPending;
+    file_version_t start{}, end{}, target{}, source{}, locked{};
+    auto lookup = [](const std::string &name, file_version_t &v) {
+        if (!szpont_lversion(name.c_str(), &v)) return true;
+        if (errno != ENOENT) return false;
+        v = {};
+        return true;
+    };
+    if (fversion(dir.fd, &start) || !lookup(path, target) || !lookup(p.temporary, source)) return false;
+    bool published = !source.filesystem && same_version(target, p.staged);
+    bool staged = same_version(source, p.staged);
+    bool exact = false;
+    if (published || staged) {
+        int fd = open((published ? path : p.temporary).c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) return false;
+        std::string bytes;
+        file_version_t observed{};
+        bool ok = read_manifest(fd, observed, p.bytes.size(), 0, bytes);
+        close(fd);
+        if (!ok) return false;
+        exact = same_version(observed, p.staged) && bytes == p.bytes;
     }
-    file_version_t staged{};
-    if (ok && fsync(fd)) ok = false;
-    if (fversion(fd, &staged)) ok = false;
-    if (close(fd)) ok = false;
-    auto path = dir.path + "/" + name;
-    auto lock = path + ".lock";
-    if (!ok || !dir.publish(stage, path.c_str(), staged,
-                            expected.filesystem ? &expected : nullptr, &lock, &lease)) {
-        if (staged.filesystem) dir.publish(stage, nullptr, staged);
+    if (!dir.valid() || !dir.private_folder() || szpont_lversion((path + ".lock").c_str(), &locked) ||
+        !same_version(locked, lease) || fversion(dir.fd, &end) || !same_version(start, end)) return false;
+    if (published && exact) {
+        p.published = target;
+        p.state = RecoveryState::SyncPending;
+    } else if (staged && exact && !p.published.filesystem && same_version(target, p.previous)) {
+        p.state = RecoveryState::Unpublished;
+    } else if (!same_version(target, p.previous) || source.filesystem || p.published.filesystem) {
+        p.state = RecoveryState::Conflict;
+        // Only a still-attached, verified stage permits rebasing an operation.
+        if (staged && exact && !p.published.filesystem && dir.publish(p.temporary, nullptr, p.staged)) {
+            p.staged = {};
+            p.attempted = false;
+        }
+        errno = EAGAIN;
+        return false;
+    } else return false;
+    return true;
+}
+
+bool resume_profile(const Directory &dir, const std::string &name, const file_version_t &lease, ProfileWrite &p) {
+    const auto path = dir.path + "/" + name;
+    const auto lock = path + ".lock";
+    if (!same_generation(p.folder, dir.id) || (p.state == RecoveryState::Conflict && !p.staged.filesystem)) {
+        p.state = RecoveryState::Conflict;
+        errno = EAGAIN;
         return false;
     }
-    file_version_t published{};
-    if (szpont_lversion(path.c_str(), &published) || !same_generation(staged, published)) return false;
-    expected = published;
-    return fsync(dir.fd) == 0;
+    if (!p.staged.filesystem) {
+        p.state = RecoveryState::Unpublished;
+        int fd = dir.temporary(p.temporary, ("." + name + "-").c_str());
+        if (fd < 0) return false;
+        bool ok = private_file(fd);
+        for (size_t pos = 0; ok && pos < p.bytes.size();) {
+            auto n = write(fd, p.bytes.data() + pos, p.bytes.size() - pos);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) ok = false;
+            else pos += n;
+        }
+        int cause = ok ? 0 : errno;
+        if (fversion(fd, &p.staged)) {
+            if (ok) cause = errno;
+            ok = false;
+        }
+        if (ok && fsync(fd)) {
+            cause = errno;
+            p.sync_file = true;
+        }
+        if (close(fd)) {
+            if (!cause) cause = errno;
+            ok = false;
+        }
+        if (!ok || !p.staged.filesystem) {
+            if (p.staged.filesystem) dir.publish(p.temporary, nullptr, p.staged);
+            p.staged = {};
+            p.sync_file = false;
+            errno = cause ? cause : EIO;
+            return false;
+        }
+        if (p.sync_file) { errno = cause; return false; }
+    } else if (!inspect_profile(dir, path, lease, p)) return false;
+    if (!p.published.filesystem) {
+        if (p.sync_file) {
+            int fd = open(p.temporary.c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            if (fd < 0) return false;
+            file_version_t observed{};
+            bool ok = private_file(fd) && !fversion(fd, &observed) && same_version(observed, p.staged) && !fsync(fd);
+            int cause = errno;
+            if (close(fd) && ok) return false;
+            if (!ok) { errno = cause; return false; }
+            p.sync_file = false;
+        }
+        p.attempted = true;
+        bool renamed = dir.publish(p.temporary, path.c_str(), p.staged,
+                                   p.previous.filesystem ? &p.previous : nullptr, &lock, &lease);
+        int cause = renamed ? 0 : errno;
+        if (!inspect_profile(dir, path, lease, p) || !p.published.filesystem) {
+            if (cause) errno = cause;
+            return false;
+        }
+    }
+    if (fsync(dir.fd)) return false;
+    p.state = RecoveryState::Ready;
+    return true;
+}
+
+bool publish_profile(const Directory &dir, const std::string &name, std::string &bytes,
+                     const file_version_t &expected, const file_version_t &lease, ProfileWrite &p) {
+    p = {};
+    p.folder = dir.id;
+    p.previous = expected;
+    p.bytes = std::move(bytes);
+    auto sum = fingerprint(p.bytes);
+    p.bytes.append(reinterpret_cast<const char *>(&sum), sizeof(sum));
+    return resume_profile(dir, name, lease, p);
 }
 
 bool private_path(std::string &path) {
@@ -1226,7 +1370,8 @@ bool with_profile_lock(const std::string &name, Transaction transaction) {
     std::string path;
     if (!private_path(path)) return false;
     Directory dir(path);
-    if (!dir.valid() || !dir.private_folder()) return false;
+    if (!dir.valid()) return false;
+    if (!dir.private_folder()) { errno = EACCES; return false; }
     // Lock a stable sibling, not the inode replaced on each publication.
     auto sibling = name + ".lock";
     int lock = openat(dir.fd, sibling.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
@@ -1235,7 +1380,9 @@ bool with_profile_lock(const std::string &name, Transaction transaction) {
     bool ok = private_file(lock) && !flock(lock, LOCK_EX) && !fversion(lock, &lease) &&
               dir.valid() && dir.private_folder() && attached(path + "/" + sibling, lease) &&
               transaction(dir, lease);
+    int cause = errno;
     close(lock);
+    errno = cause;
     return ok;
 }
 
@@ -1243,12 +1390,21 @@ bool preferences_operation(FileJob &job) {
     return with_profile_lock("preferences", [&](const Directory &dir, const file_version_t &lease) {
         constexpr std::string_view magic = "SZEDPRF1";
         file_version_t expected{};
+        auto &p = job.profile;
+        if (p.folder.filesystem) {
+            if (resume_profile(dir, "preferences", lease, p)) return true;
+            if (p.state != RecoveryState::Conflict || p.attempted || !same_generation(p.folder, dir.id)) return false;
+            p = {};
+        }
         EditorPreferences disk;
         int fd = openat(dir.fd, "preferences", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (fd >= 0) {
             std::string bytes;
+            errno = 0;
             bool valid = read_checked(fd, expected, magic, 5, bytes);
+            int cause = errno;
             close(fd);
+            if (!valid && cause) { errno = cause; return false; }
             std::string_view fields(bytes);
             if (valid) fields.remove_prefix(magic.size());
             if (valid && (fields.size() == 4 || (fields.size() == 5 && fields[4] >= '0' &&
@@ -1282,9 +1438,9 @@ bool preferences_operation(FileJob &job) {
         if (!merge(&EditorPreferences::wrap) || !merge(&EditorPreferences::numbers) ||
             !merge(&EditorPreferences::encoding) || !merge(&EditorPreferences::ending) ||
             !merge(&EditorPreferences::autosave)) {
-            job.preferences = disk;
-            job.error = "Defaults changed elsewhere. Reloaded; try again.";
-            return true;
+            p.state = RecoveryState::Conflict;
+            job.error = "Defaults changed elsewhere. Local changes kept.";
+            return false;
         }
         std::string bytes(magic);
         bytes += char('0' + merged.wrap);
@@ -1292,9 +1448,8 @@ bool preferences_operation(FileJob &job) {
         bytes += char('0' + int(merged.encoding));
         bytes += merged.ending;
         bytes += char('0' + merged.autosave);
-        if (!write_checked(dir, "preferences", bytes, expected, lease)) return false;
-        job.preferences = merged;
-        return true;
+        job.merged_preferences = merged;
+        return publish_profile(dir, "preferences", bytes, expected, lease, p);
     });
 }
 
@@ -1302,6 +1457,13 @@ bool recent_operation(FileJob &job) {
     return with_profile_lock("recent", [&](const Directory &dir, const file_version_t &lease) {
         file_version_t expected{};
         auto &items = job.recent;
+        auto &p = job.profile;
+        if (p.folder.filesystem) {
+            if (resume_profile(dir, "recent", lease, p)) return true;
+            if (p.state != RecoveryState::Conflict || p.attempted || !same_generation(p.folder, dir.id)) return false;
+            p = {};
+        }
+        items.clear();
         int fd = openat(dir.fd, "recent", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (fd >= 0) {
             bool ok = read_recent(fd, items, expected);
@@ -1327,9 +1489,23 @@ bool recent_operation(FileJob &job) {
                 return item.path == moved.path;
             }), items.end());
             items.insert(items.begin(), std::move(moved));
-        } else if (job.op == Operation::ClearRecent) items.clear();
-        else if (job.op == Operation::Forget) {
+        } else if (job.op == Operation::ClearRecent) {
+            // Clear only the rows the user approved, including on rebase.
+            if (!job.clear_selection) job.clear_selection = items;
+            const auto &selected = *job.clear_selection;
+            items.erase(std::remove_if(items.begin(), items.end(), [&](const auto &item) {
+                return std::any_of(selected.begin(), selected.end(), [&](const auto &row) {
+                    return row.path == item.path && same_version(row.version, item.version) &&
+                           same_generation(row.parent, item.parent) && row.fingerprint == item.fingerprint &&
+                           row.line == item.line && row.column == item.column;
+                });
+            }), items.end());
+        } else if (job.op == Operation::Forget) {
             if (it == items.end()) return true;
+            if (!same_version(it->version, entry.version) || it->fingerprint != entry.fingerprint) {
+                p.state = RecoveryState::Conflict;
+                return false;
+            }
             items.erase(it);
         } else if (job.op == Operation::UpdatePosition) {
             // Closing an older window must not undo a removal or replacement.
@@ -1341,7 +1517,9 @@ bool recent_operation(FileJob &job) {
             // A normal save updates an existing entry. Only opening or choosing
             // a new destination can add a path after the user cleared history.
             if (job.op == Operation::UpdateVersion && it == items.end()) return true;
-            if (!valid_name(entry.path) || job.base->inspect().change != DiskChange::Unchanged) return false;
+            if (!valid_name(entry.path)) return false;
+            auto change = job.base->inspect().change;
+            if (change != DiskChange::Unchanged) return change != DiskChange::Unavailable;
             entry.version = job.base->version;
             entry.parent = job.base->parent;
             entry.fingerprint = fingerprint(job.base->saved);
@@ -1355,7 +1533,7 @@ bool recent_operation(FileJob &job) {
             bytes.append(reinterpret_cast<const char *>(&r), sizeof(r));
             bytes += item.path;
         }
-        return write_checked(dir, "recent", bytes, expected, lease);
+        return publish_profile(dir, "recent", bytes, expected, lease, p);
     });
 }
 
@@ -1509,8 +1687,15 @@ struct VersionArchive {
     bool load(const Directory &dir) {
         int fd = openat(dir.fd, "versions", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) return errno == ENOENT;
+        errno = 0;
         bool ok = read_checked(fd, expected, archive_magic, archive_limit, storage);
+        int cause = errno;
         close(fd);
+        if (!ok && cause) {
+            // An I/O failure must never authorize resetting a damaged archive.
+            expected = {};
+            errno = cause;
+        }
         if (!ok) return false;
         std::string_view rest(storage);
         rest.remove_prefix(archive_magic.size());
@@ -1534,7 +1719,7 @@ struct VersionArchive {
         return true;
     }
 
-    bool write(const Directory &dir, const file_version_t &lease) {
+    bool write(const Directory &dir, const file_version_t &lease, ProfileWrite &p) {
         std::string bytes(archive_magic);
         size_t count = 0;
         for (const auto &e : entries) {
@@ -1546,15 +1731,20 @@ struct VersionArchive {
             bytes += e.path;
             bytes += e.data;
         }
-        return write_checked(dir, "versions", bytes, expected, lease);
+        return publish_profile(dir, "versions", bytes, expected, lease, p);
     }
 };
 }
 
-bool RecoveryStore::stage_version(const Destination &target, const Document &successor, Encoding previous) {
+bool RecoveryStore::stage_version(const Destination &target, const Document &successor, Encoding previous, ProfileWrite &p) {
     if (!valid_name(target.path) || target.before.size() > SzpontUI::max_text_bytes) return false;
     return with_profile_lock("versions", [&](const Directory &dir, const file_version_t &lease) {
         VersionArchive archive;
+        if (p.folder.filesystem) {
+            if (resume_profile(dir, "versions", lease, p)) return true;
+            if (p.state != RecoveryState::Conflict || !same_generation(p.folder, dir.id)) return false;
+            if (!p.attempted) p = {};
+        }
         if (!archive.load(dir)) return false;
         Document prior;
         prior.identity = target.expected;
@@ -1564,13 +1754,26 @@ bool RecoveryStore::stage_version(const Destination &target, const Document &suc
         prior.saved = target.before;
         VersionHeader h{SessionBase::capture(prior), SessionBase::capture(successor), time(nullptr),
                         target.path.size(), target.before.size()};
+        if (p.attempted) {
+            // A different editor may already have appended another edge to
+            // our published archive. Never roll that archive back.
+            for (const auto &e : archive.entries) {
+                if (e.path != target.path || !follows(e.header.after, h.after) ||
+                    !follows(e.header.before, h.before) || e.data != target.before) continue;
+                p.state = RecoveryState::SyncPending;
+                if (fsync(dir.fd)) return false;
+                p.state = RecoveryState::Ready;
+                return true;
+            }
+            return false;
+        }
         size_t count = 1;
         auto &items = archive.entries;
         items.erase(std::remove_if(items.begin(), items.end(), [&](const auto &e) {
             return e.path == target.path && ++count > document_count;
         }), items.end());
         items.insert(items.begin(), VersionArchive::Entry{h, target.path, target.before, previous});
-        return archive.write(dir, lease);
+        return archive.write(dir, lease, p);
     });
 }
 
@@ -1578,16 +1781,20 @@ bool RecoveryStore::versions(FileJob &job) {
     if (!job.base || !valid_name(job.base->path)) return false;
     return with_profile_lock("versions", [&](const Directory &dir, const file_version_t &lease) {
         VersionArchive archive;
+        if (job.profile.folder.filesystem) return resume_profile(dir, "versions", lease, job.profile);
         bool valid = archive.load(dir);
         if (job.op == Operation::ClearVersions) {
-            if (!job.archive.filesystem || !same_version(archive.expected, job.archive) || valid == job.damaged_archive)
+            if (!valid && !archive.expected.filesystem) return false;
+            if (!job.archive.filesystem || !same_version(archive.expected, job.archive) || valid == job.damaged_archive) {
+                job.profile.state = RecoveryState::Conflict;
                 return false;
+            }
             auto &items = archive.entries;
             if (!valid) items.clear();
             else items.erase(std::remove_if(items.begin(), items.end(), [&](const auto &e) {
                 return e.path == job.base->path;
             }), items.end());
-            return archive.write(dir, lease);
+            return archive.write(dir, lease, job.profile);
         }
         job.archive = archive.expected;
         if (!valid) {
@@ -1698,7 +1905,12 @@ bool SessionStore::save(const std::vector<SessionTab> &tabs) {
         auto sum = fingerprint(std::string_view(bytes).substr(start));
         bytes.append(reinterpret_cast<const char *>(&sum), sizeof(sum));
     }
-    return write_checked(*directory_, name_, bytes, expected_, lease_);
+    ProfileWrite write;
+    bool saved = publish_profile(*directory_, name_, bytes, expected_, lease_, write);
+    if (write.published.filesystem) expected_ = write.published;
+    else if (write.state == RecoveryState::Unpublished && write.staged.filesystem)
+        directory_->publish(write.temporary, nullptr, write.staged);
+    return saved;
 }
 
 bool RecentEntry::matches(const Document &doc) const {
@@ -2447,14 +2659,49 @@ static std::string sample(std::string_view bytes, Encoding encoding) {
     return preview.empty() ? "(empty)" : preview;
 }
 
+static void discard_stage(const char *name, const ProfileWrite &profile) {
+    if (!profile.staged.filesystem || profile.published.filesystem) return;
+    with_profile_lock(name, [&](const Directory &dir, const file_version_t &lease) {
+        auto lock = dir.path + "/" + name + ".lock";
+        return same_generation(dir.id, profile.folder) &&
+               dir.publish(profile.temporary, nullptr, profile.staged, nullptr, &lock, &lease);
+    });
+}
+
+static void discard_archiving(const Publication &pending) {
+    Directory dir(folder(pending.target.path));
+    if (same_generation(dir.id, pending.target.parent))
+        dir.publish(pending.temporary, nullptr, pending.staged);
+    discard_stage("versions", *pending.archive);
+}
+
 void FileJob::run() {
+    if (discard_profile) {
+        if (op == Operation::Remove) return discard_archiving(*base->unresolved);
+        const bool defaults = op == Operation::SavePreferences || op == Operation::ResetPreferences;
+        const char *name = defaults ? "preferences" : op == Operation::ClearVersions ? "versions" : "recent";
+        discard_stage(name, profile);
+        if (defaults) {
+            FileJob reload(Operation::LoadPreferences, 0, 0);
+            preferences = preferences_operation(reload) ? reload.preferences : previous_preferences;
+        }
+        return;
+    }
+    auto failed_profile = [&](const char *name) {
+        if (profile.state == RecoveryState::Ready) profile.state = RecoveryState::Unpublished;
+        if (error.empty()) {
+            if (op == Operation::LoadPreferences || op == Operation::ListVersions || op == Operation::ListRecent)
+                error = std::string(name) + ": cannot read profile. " + std::strerror(errno ? errno : EIO);
+            else error = profile_error(name, profile.state, errno);
+        }
+    };
     switch (op) {
     case Operation::SearchTabs:
         search->run();
         break;
     case Operation::ListVersions:
     case Operation::ClearVersions:
-        if (!RecoveryStore::versions(*this)) error = "Version history changed or unavailable. Check your private folder.";
+        if (!RecoveryStore::versions(*this)) failed_profile("Versions");
         break;
     case Operation::ApplyDocument:
         if (!transfer(*this) && error.empty()) error = "Cannot apply the selected changes.";
@@ -2462,10 +2709,8 @@ void FileJob::run() {
     case Operation::LoadPreferences:
     case Operation::SavePreferences:
     case Operation::ResetPreferences:
-        if (!preferences_operation(*this)) {
-            preferences = previous_preferences;
-            if (error.empty()) error = "Editor defaults unavailable. Check your private folder.";
-        }
+        if (!preferences_operation(*this)) failed_profile("Defaults");
+        else if (op != Operation::LoadPreferences) preferences = merged_preferences;
         break;
     case Operation::LoadSession:
         if (!session->load(layout)) error = "Cannot read saved session.";
@@ -2484,7 +2729,7 @@ void FileJob::run() {
     case Operation::RenameRecent:
     case Operation::UpdateVersion:
     case Operation::UpdatePosition:
-        if (!recent_operation(*this)) error = "Recent documents unavailable. Check your private folder.";
+        if (!recent_operation(*this)) failed_profile("Recent documents");
         break;
     case Operation::Merge:
         if (!reviewed || path != base->path || path != reviewed->path ||
@@ -2723,6 +2968,8 @@ void FileJob::run() {
             }
         } else document = *base;
         result = document.save(*target, buffer, error);
+        if (result == StoreResult::Saved && base->unresolved && base->unresolved->archive &&
+            path != base->unresolved->target.path) discard_archiving(*base->unresolved);
         break;
     case Operation::Publish:
         store->publish(*base, buffer, error);

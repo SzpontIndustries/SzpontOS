@@ -693,6 +693,9 @@ public:
     void invalidate_source(unsigned long id);
     const EditorPreferences &preferences() const { return preferences_; }
     void save_preferences(EditorPreferences value, bool reset = false);
+    void submit_profile(std::unique_ptr<FileJob> job);
+    void review_profile(bool closing = false);
+    void drain_profile(Editor &editor);
     bool autosave_ready() const {
         return !saving_preferences_ && batch_ == Batch::Idle && !restoring_ && !blocked();
     }
@@ -732,6 +735,14 @@ private:
     std::shared_ptr<Button> dismiss_{std::make_shared<Button>("Dismiss")};
     EditorPreferences preferences_;
     bool saving_preferences_{};
+    struct ProfileQueue {
+        bool active{};
+        std::deque<std::unique_ptr<FileJob>> jobs;
+    } defaults_queue_, history_queue_, archive_queue_;
+    ProfileQueue &profile_queue(Operation op);
+    void advance_profile(ProfileQueue &queue);
+    void finish_profile(std::unique_ptr<FileJob> job);
+    unsigned long waiting_profile_{};
     void loaded(FileJob &job);
     void advance_restore();
     std::shared_ptr<SessionStore> session_{std::make_shared<SessionStore>()};
@@ -947,7 +958,7 @@ public:
             auto job = request(Operation::Forget);
             job->entry = recents_->items[index];
             hide_recent();
-            io_.submit(std::move(job));
+            tabs_.submit_profile(std::move(job));
         });
         recents_->clear->on_click.connect([this]() {
             if (auto item = recents_->versions) {
@@ -959,13 +970,17 @@ public:
                         auto job = request(Operation::ClearVersions);
                         job->archive = item->archive;
                         job->damaged_archive = item->damaged_archive;
-                        io_.submit(std::move(job));
+                        tabs_.submit_profile(std::move(job));
                     });
                 return;
             }
             hide_recent();
-            dialog_->present("Clear recent documents?", "This removes all saved positions. Files will be kept.",
-                "Clear history", [this]() { io_.submit(request(Operation::ClearRecent)); });
+            dialog_->present("Clear recent documents?", "Remove the listed positions? Files will be kept.",
+                "Clear history", [this, entries = recents_->items]() {
+                    auto job = request(Operation::ClearRecent);
+                    job->clear_selection = entries;
+                    tabs_.submit_profile(std::move(job));
+                });
         });
         reload_->on_click.connect([this]() { action_reload(); });
         keep_->on_click.connect([this]() {
@@ -1171,6 +1186,7 @@ public:
             return;
         }
         if (modal() || closing_) return;
+        if (key == XK_F10) { tabs_.review_profile(); event.accept(); return; }
         if (key == XK_F7) {
             if (event.modifiers().shift) tabs_.choose_source(*this);
             else compare();
@@ -1560,7 +1576,7 @@ private:
         job->entry.path = document_->path;
         job->entry.line = submitted ? submitted->line : text_->line();
         job->entry.column = submitted ? submitted->column : text_->column();
-        io_.submit(std::move(job));
+        tabs_.submit_profile(std::move(job));
     }
 
     std::unique_ptr<FileJob> request(Operation op) {
@@ -1779,7 +1795,7 @@ private:
             recent->entry.path = job->base->path;
             recent->entry.version = job->base->version;
             recent->entry.parent = job->base->parent;
-            io_.submit(std::move(recent));
+            tabs_.submit_profile(std::move(recent));
             break;
         }
         case Operation::Save:
@@ -1880,10 +1896,11 @@ private:
     void finish_close() {
         ++generation_;
         tabs_.invalidate_source(id_);
+        if (position_timer_) Application::instance()->cancel_timer(std::exchange(position_timer_, 0));
         remember_position();
         closing_ = true;
         closing_revision_ = revision_;
-        retire_session();
+        tabs_.drain_profile(*this);
     }
 
     bool dirty() const { return document_->dirty(buffer_); }
@@ -2804,15 +2821,8 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
                 if (!job->error.empty()) window_.editor->status(job->error, true);
                 continue;
             }
-            if (job->op == Operation::SavePreferences || job->op == Operation::ResetPreferences) {
-                preferences_ = job->preferences;
-                saving_preferences_ = false;
-                for (auto &tab : tabs_) tab->refresh_defaults(false);
-                if (window_.editor) {
-                    if (!job->error.empty()) window_.editor->status(job->error, true);
-                    else if (window_.editor->default_wrap_->is_visible())
-                        window_.editor->status("Account defaults saved.");
-                }
+            if (job->profile_job) {
+                finish_profile(std::move(job));
                 continue;
             }
             if (job->op == Operation::SaveSession || job->op == Operation::ClearSession) {
@@ -2844,7 +2854,91 @@ void EditorTabs::save_preferences(EditorPreferences value, bool reset) {
     saving_preferences_ = true;
     preferences_ = value;
     for (auto &tab : tabs_) tab->refresh_defaults(true);
-    io_.submit(std::move(job));
+    submit_profile(std::move(job));
+}
+
+EditorTabs::ProfileQueue &EditorTabs::profile_queue(Operation op) {
+    if (op == Operation::SavePreferences || op == Operation::ResetPreferences) return defaults_queue_;
+    return op == Operation::ClearVersions ? archive_queue_ : history_queue_;
+}
+
+void EditorTabs::advance_profile(ProfileQueue &queue) {
+    if (queue.active || queue.jobs.empty() || !queue.jobs.front()->error.empty()) return;
+    queue.active = true;
+    io_.submit(std::move(queue.jobs.front()));
+    queue.jobs.pop_front();
+}
+
+void EditorTabs::submit_profile(std::unique_ptr<FileJob> job) {
+    job->profile_job = true;
+    auto &queue = profile_queue(job->op);
+    // While a write is blocked only the latest adjacent cursor update matters.
+    if (job->op == Operation::UpdatePosition && !queue.jobs.empty()) {
+        auto &last = *queue.jobs.back();
+        if (last.op == job->op && last.base == job->base && last.error.empty()) queue.jobs.pop_back();
+    }
+    queue.jobs.push_back(std::move(job));
+    advance_profile(queue);
+}
+
+void EditorTabs::finish_profile(std::unique_ptr<FileJob> job) {
+    auto &queue = profile_queue(job->op);
+    queue.active = false;
+    auto *editor = window_.editor;
+    if (!job->error.empty()) {
+        if (editor) editor->status(job->error + " F10: retry or discard.", true);
+        queue.jobs.push_front(std::move(job));
+    } else if (&queue == &defaults_queue_) {
+        preferences_ = job->preferences;
+        saving_preferences_ = false;
+        for (auto &tab : tabs_) tab->refresh_defaults(false);
+        if (editor) editor->status(job->discard_profile ? "Local defaults discarded." : "Account defaults saved.");
+    } else if (!job->discard_profile) {
+        if (auto *owner = source(job->owner)) owner->complete(std::move(job));
+    } else if (editor) editor->status("Pending operation discarded.");
+    advance_profile(queue);
+    if (waiting_profile_ && editor && editor->id_ == waiting_profile_) drain_profile(*editor);
+}
+
+void EditorTabs::drain_profile(Editor &editor) {
+    waiting_profile_ = editor.id_;
+    for (auto *queue : {&defaults_queue_, &history_queue_, &archive_queue_})
+        if (queue->active) return;
+    waiting_profile_ = 0;
+    if (editor.revision_ != editor.closing_revision_) {
+        committing_ = editor.closing_ = false;
+        return editor.status("New edits kept. Window remains open.");
+    }
+    if (!defaults_queue_.jobs.empty() || !history_queue_.jobs.empty() || !archive_queue_.jobs.empty())
+        return review_profile(true);
+    editor.retire_session();
+}
+
+void EditorTabs::review_profile(bool closing) {
+    auto *editor = window_.editor;
+    if (!editor) return;
+    bool window_close = committing_;
+    if (closing) committing_ = editor->closing_ = false; // Cancel keeps both queues and buffer.
+    for (auto *queue : {&defaults_queue_, &history_queue_, &archive_queue_}) {
+        if (queue->active || queue->jobs.empty()) continue;
+        auto &job = *queue->jobs.front();
+        auto resolve = [this, queue, closing, window_close, editor](bool discard) {
+            auto &pending = *queue->jobs.front();
+            pending.error.clear();
+            pending.discard_profile = discard;
+            if (closing && editor == window_.editor && editor->revision_ == editor->closing_revision_) {
+                committing_ = window_close;
+                editor->closing_ = true;
+                waiting_profile_ = editor->id_;
+            }
+            advance_profile(*queue);
+        };
+        editor->dialog_->present("Pending account change", job.error +
+            "\nDiscard stops retries. Already published data may remain on disk.",
+            "Retry", [resolve]() { resolve(false); }, "Discard", [resolve]() { resolve(true); });
+        return;
+    }
+    editor->status("No pending profile errors.");
 }
 
 bool EditorTabs::shortcut(XKeyEvent key) {
@@ -3641,6 +3735,11 @@ void EditorTabs::approve(Editor &editor) {
 }
 
 void EditorTabs::closed(Editor &editor) {
+    if (editor.document_->unresolved && editor.document_->unresolved->archive) {
+        auto cleanup = editor.request(Operation::Remove);
+        cleanup->discard_profile = true;
+        io_.submit(std::move(cleanup));
+    }
     const bool remember = !committing_ && !editor.document_->path.empty();
     if (remember) {
         constexpr size_t limit = 16;
