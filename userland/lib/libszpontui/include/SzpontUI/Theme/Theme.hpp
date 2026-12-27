@@ -3,6 +3,7 @@
 #include <SzpontUI/Core/Color.hpp>
 #include <SzpontUI/Font/Font.hpp>
 #include <memory>
+#include <functional>
 #include <vector>
 #include <SzpontUI/Core/Signal.hpp>
 
@@ -62,6 +63,22 @@ bool operator==(const Appearance &a, const Appearance &b);
 
 enum class ProfileSave { Failed, Conflict, PublishedUnsynced, Saved };
 
+using BeforePublish = std::function<bool(const std::string &, int)>;
+
+class AppearanceMerge {
+public:
+    struct Conflict {
+        std::string field, local, external;
+        bool keep_local{};
+    };
+    Conflict conflict;
+    void resolve(bool keep_local);
+    bool merge(const Appearance &base, const Appearance &draft, const Appearance &disk, Appearance &out);
+
+private:
+    std::vector<Conflict> choices_;
+};
+
 struct ThemeInfo {
     std::string id;
     std::string name;
@@ -96,6 +113,11 @@ public:
     bool save_appearance(const Appearance &appearance, std::string &error);
     ProfileSave save_appearance(const Appearance &appearance, const Appearance &expected,
                                 std::string &error);
+    ProfileSave save_appearance(const Appearance &draft, const Appearance &base, AppearanceMerge &merge,
+                                std::string &error, const BeforePublish &before);
+    // Run a short read-modify-write operation under the profile lock.
+    ProfileSave update_appearance(const std::function<bool(Appearance &)> &edit, std::string &error,
+                                  const BeforePublish &before = {});
 
 private:
     ThemeManager();

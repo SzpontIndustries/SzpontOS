@@ -12,6 +12,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <map>
+#include <optional>
 #include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
@@ -376,12 +377,73 @@ void ThemeManager::refresh_profile(bool check_file) {
     if (update_app) configuration_changed({});
 }
 
+void AppearanceMerge::resolve(bool keep_local) {
+    conflict.keep_local = keep_local;
+    choices_.push_back(conflict);
+    conflict = {};
+}
+
+namespace {
+using Pins = std::optional<std::string>;
+Pins pins(const Appearance &a) {
+    return a.has_pinned_apps ? Pins(a.pinned_apps) : std::nullopt;
+}
+
+std::string describe(int value) { return std::to_string(value); }
+std::string describe(const std::string &value) { return value.empty() ? "(inherited)" : value; }
+std::string describe(const Pins &value) {
+    if (!value) return "(inherited)";
+    return value->empty() ? "(none)" : "Pinned: " + *value;
+}
+}
+
+bool AppearanceMerge::merge(const Appearance &base, const Appearance &draft,
+                            const Appearance &disk, Appearance &out) {
+    conflict = {};
+    auto choose = [&](const char *field, const auto &old, const auto &mine, const auto &theirs) {
+        if (mine == old || mine == theirs) return theirs;
+        if (theirs == old) return mine;
+        // A previous answer only covers the exact pair shown in the dialog.
+        Conflict next{field, describe(mine), describe(theirs)};
+        for (const auto &choice : choices_) {
+            if (choice.field == field && choice.local == next.local && choice.external == next.external)
+                return choice.keep_local ? mine : theirs;
+        }
+        if (conflict.field.empty()) conflict = std::move(next);
+        return theirs;
+    };
+    out.theme = choose("Theme", base.theme, draft.theme, disk.theme);
+    out.scale = choose("Scale", base.scale, draft.scale, disk.scale);
+    out.accent = choose("Accent", base.accent, draft.accent, disk.accent);
+    out.wallpaper = choose("Wallpaper", base.wallpaper, draft.wallpaper, disk.wallpaper);
+    out.taskbar_align = choose("Taskbar alignment", base.taskbar_align, draft.taskbar_align, disk.taskbar_align);
+    out.panel_height = choose("Panel height", base.panel_height, draft.panel_height, disk.panel_height);
+    out.window_radius = choose("Window radius", base.window_radius, draft.window_radius, disk.window_radius);
+    out.border_width = choose("Border width", base.border_width, draft.border_width, disk.border_width);
+    auto list = choose("Pinned applications", pins(base), pins(draft), pins(disk));
+    out.has_pinned_apps = list.has_value();
+    out.pinned_apps = list.value_or("");
+    return conflict.field.empty();
+}
+
 bool ThemeManager::save_appearance(const Appearance &appearance, std::string &error) {
     return save_appearance(appearance, appearance_, error) == ProfileSave::Saved;
 }
 
 ProfileSave ThemeManager::save_appearance(const Appearance &appearance, const Appearance &expected,
                                           std::string &error) {
+    AppearanceMerge merge;
+    return save_appearance(appearance, expected, merge, error, {});
+}
+
+ProfileSave ThemeManager::save_appearance(const Appearance &draft, const Appearance &base,
+                                          AppearanceMerge &merge, std::string &error, const BeforePublish &before) {
+    return update_appearance([&](Appearance &disk) {
+        return merge.merge(base, draft, disk, disk);
+    }, error, before);
+}
+
+static ProfileSave validate_appearance(const Appearance &appearance, std::string &error) {
     ThemeDefinition definition;
     const bool built_in = appearance.theme == "dark" || appearance.theme == "light";
     if (!valid_id(appearance.theme) || !valid_scale(appearance.scale) ||
@@ -397,10 +459,32 @@ ProfileSave ThemeManager::save_appearance(const Appearance &appearance, const Ap
             return ProfileSave::Failed;
         }
     }
-    Appearance published = appearance;
-    if (!published.has_pinned_apps) published.pinned_apps.clear();
-    auto result = publish_profile("appearance", expected, published, load_appearance,
+    if (!valid_accent(appearance.accent) ||
+        (appearance.taskbar_align != "left" && appearance.taskbar_align != "center") ||
+        (appearance.panel_height != 0 && (appearance.panel_height < 28 || appearance.panel_height > 64)) ||
+        appearance.window_radius < -1 || appearance.window_radius > 24 ||
+        appearance.border_width < -1 || appearance.border_width > 4) {
+        error = "An appearance setting is invalid.";
+        return ProfileSave::Failed;
+    }
+    return ProfileSave::Saved;
+}
+
+ProfileSave ThemeManager::update_appearance(const std::function<bool(Appearance &)> &edit,
+                                            std::string &error, const BeforePublish &before) {
+    Appearance published;
+    auto result = update_profile("appearance", published, load_appearance,
+        [&](const Appearance &current) {
+            published = current;
+            if (!edit(published)) {
+                error = "Conflicting appearance changes.";
+                return ProfileSave::Conflict;
+            }
+            if (!published.has_pinned_apps) published.pinned_apps.clear();
+            return validate_appearance(published, error);
+        },
         [&](FILE *file) {
+            const auto &appearance = published;
             const char *align = appearance.taskbar_align == "left" ? "left" : "center";
             bool ok = fprintf(file, "theme=%s\nscale=%d\nwallpaper=%s\ntaskbar_align=%s\n",
                          appearance.theme.c_str(), appearance.scale,
@@ -416,7 +500,7 @@ ProfileSave ThemeManager::save_appearance(const Appearance &appearance, const Ap
             if (ok && appearance.border_width >= 0 && appearance.border_width <= 4)
                 ok = fprintf(file, "border_width=%d\n", appearance.border_width) >= 0;
             return ok;
-        }, error, "Appearance changed elsewhere. Revert first.");
+        }, error, before);
     if (result == ProfileSave::Failed || result == ProfileSave::Conflict) return result;
 
     const bool accent_changed = appearance_.accent != published.accent;

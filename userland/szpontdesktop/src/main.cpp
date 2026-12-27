@@ -839,20 +839,23 @@ private:
 
     void pin_app(const std::string &id, bool pin) {
         auto &theme = ThemeManager::instance();
-        auto settings = theme.read_appearance();
-        auto current = defaults_;
-        current.apply(settings);
-        auto &ids = current.pinned_apps;
-        if (pin && std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
-        if (!pin) ids.erase(std::remove(ids.begin(), ids.end(), id), ids.end());
-        settings.has_pinned_apps = true;
-        settings.pinned_apps.clear();
-        for (const auto &entry : ids) {
-            if (!settings.pinned_apps.empty()) settings.pinned_apps += ",";
-            settings.pinned_apps += entry;
-        }
         std::string error;
-        if (!theme.save_appearance(settings, error)) panel_.report(error, "Nie udało się zapisać ustawień paska zadań");
+        auto result = theme.update_appearance([&](Appearance &settings) {
+            auto current = defaults_;
+            current.apply(settings);
+            auto &ids = current.pinned_apps;
+            if (pin && std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+            if (!pin) ids.erase(std::remove(ids.begin(), ids.end(), id), ids.end());
+            settings.has_pinned_apps = true;
+            settings.pinned_apps.clear();
+            for (const auto &entry : ids) {
+                if (!settings.pinned_apps.empty()) settings.pinned_apps += ",";
+                settings.pinned_apps += entry;
+            }
+            return true;
+        }, error);
+        if (result == ProfileSave::PublishedUnsynced) panel_.report(error, "Zastosowano, ale zapis na dysku nie został potwierdzony");
+        else if (result != ProfileSave::Saved) panel_.report(error, "Nie udało się zapisać ustawień paska zadań");
         else panel_.report(pin ? "Pinned to taskbar" : "Unpinned from taskbar",
                            pin ? "Przypięto do paska zadań" : "Odpięto od paska zadań");
     }

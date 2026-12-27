@@ -806,7 +806,7 @@ public:
             const auto &latest = ThemeManager::instance().appearance();
             if (saving_ || latest == saved_app_) return;
             if (dirty_) {
-                set_status("Appearance changed elsewhere. Revert first.", true);
+                set_status("External changes will be merged on Apply.");
                 return;
             }
             load_appearance(latest);
@@ -2018,23 +2018,26 @@ private:
         return true;
     }
 
-    bool save_terminal() {
+    bool save_ui_profile(bool terminal) {
         FileSnapshot before;
-        auto result = TerminalProfiles::instance().save(terminal_.draft(), saved_terminal_, save_error_,
-            terminal_merge_, [&](const std::string &path, int staged) {
-                return before.capture(path) && !fstat(staged, &before.published);
-            });
+        auto capture = [&](const std::string &path, int staged) {
+            return before.capture(path) && !fstat(staged, &before.published);
+        };
+        auto result = terminal
+            ? TerminalProfiles::instance().save(terminal_.draft(), saved_terminal_, save_error_, terminal_merge_, capture)
+            : ThemeManager::instance().save_appearance(appearance_draft(), saved_app_, appearance_merge_, save_error_, capture);
         if (result != ProfileSave::Saved && result != ProfileSave::PublishedUnsynced) return false;
-        undo_.push_back([file = std::move(before)] {
-            // Serialize the identity check and restore with other terminal writers.
-            auto lock = ProfileIO::profile_directory() + "/.terminal.lock";
-            int fd = open(lock.c_str(), O_RDWR | O_CLOEXEC);
+        // Use the directory of the snapshot, even if the environment changes.
+        auto lock = before.path.substr(0, before.path.rfind('/')) + (terminal ? "/.terminal.lock" : "/.appearance.lock");
+        undo_.push_back([file = std::move(before), lock] {
+            int fd = open(lock.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW);
             if (fd < 0) return false;
             bool restored = !flock(fd, LOCK_EX) && file.restore();
             close(fd);
             return restored;
         });
-        if (result == ProfileSave::PublishedUnsynced) save_error_ = "Cannot sync terminal settings.";
+        if (result == ProfileSave::PublishedUnsynced)
+            save_error_ = terminal ? "Cannot sync terminal settings." : "Cannot sync appearance settings.";
         return result == ProfileSave::Saved;
     }
 
@@ -2042,17 +2045,16 @@ private:
         terminal_merge_.resolve(*mode_dialog_, [this, close_after] { continue_apply(close_after); });
     }
 
-    template<class Save>
-    bool save_profile(const std::string &name, Save save) {
-        FileSnapshot before;
-        auto dir = ProfileIO::profile_directory();
-        if (dir.empty() || !before.capture(dir + "/" + name + ".conf")) {
-            save_error_ = "Cannot read " + name + " profile.";
-            return false;
-        }
-        auto result = save();
-        if (result != ProfileSave::Saved && result != ProfileSave::PublishedUnsynced) return false;
-        return remember_write(std::move(before)) && result == ProfileSave::Saved;
+    void resolve_appearance(bool close_after) {
+        const auto &c = appearance_merge_.conflict;
+        mode_dialog_->present("Conflict: " + c.field, "Local: " + c.local + "\nExternal: " + c.external,
+            "Keep mine", [this, close_after] {
+                appearance_merge_.resolve(true);
+                continue_apply(close_after);
+            }, "Use external", [this, close_after] {
+                appearance_merge_.resolve(false);
+                continue_apply(close_after);
+            });
     }
 
     // Keep drafts and baselines intact until every writer (including the WM)
@@ -2061,10 +2063,8 @@ private:
         saving_ = true;
         save_error_.clear();
         if (!prepare_session() || !save_system_configs(save_error_) || !save_apps()) return false;
-        if (terminal_dirty() && !save_terminal()) return false;
-        if (dirty_ && !save_profile("appearance", [this] {
-            return ThemeManager::instance().save_appearance(pending_app_, saved_app_, save_error_);
-        })) return false;
+        if (terminal_dirty() && !save_ui_profile(true)) return false;
+        if (dirty_ && !save_ui_profile(false)) return false;
         return session_lock_.fd < 0 || save_session();
     }
 
@@ -2080,6 +2080,7 @@ private:
         set_status(restored ? save_error_ : save_error_ + " Rollback incomplete.", true);
         if (session_conflicts_) resolve_session(close_after);
         else if (restored && terminal_merge_.conflicted()) resolve_terminal(close_after);
+        else if (restored && !appearance_merge_.conflict.field.empty()) resolve_appearance(close_after);
         else if (!app_conflict_.empty()) {
             auto mime = app_conflict_;
             app_conflict_.clear();
@@ -2134,10 +2135,17 @@ private:
         if (saving_ || pending_mode_ || mode_dialog_->is_visible()) return;
         session_choices_ = {};
         terminal_merge_ = {};
+        appearance_merge_ = {};
         continue_apply(close_after);
     }
 
     void continue_apply(bool close_after) {
+        Appearance preview;
+        if (dirty_ && !appearance_merge_.merge(saved_app_, appearance_draft(),
+                                               ThemeManager::instance().read_appearance(), preview)) {
+            resolve_appearance(close_after);
+            return;
+        }
         if (terminal_dirty() && !TerminalProfiles::instance().prepare(
                 terminal_.draft(), saved_terminal_, terminal_merge_, save_error_)) {
             set_status(save_error_, true);
@@ -2169,6 +2177,19 @@ private:
         if (pending_app_.panel_height < 34) pending_app_.panel_height = 48;
         if (pending_app_.window_radius < 0) pending_app_.window_radius = 8;
         if (pending_app_.border_width < 0) pending_app_.border_width = 1;
+        displayed_app_ = pending_app_;
+    }
+
+    Appearance appearance_draft() const {
+        // A displayed fallback is not an override when editing another field.
+        auto draft = pending_app_;
+        if (draft.wallpaper == displayed_app_.wallpaper) draft.wallpaper = saved_app_.wallpaper;
+        if (draft.taskbar_align == displayed_app_.taskbar_align) draft.taskbar_align = saved_app_.taskbar_align;
+        if (draft.panel_height == displayed_app_.panel_height) draft.panel_height = saved_app_.panel_height;
+        if (draft.window_radius == displayed_app_.window_radius) draft.window_radius = saved_app_.window_radius;
+        if (draft.border_width == displayed_app_.border_width) draft.border_width = saved_app_.border_width;
+        if (!draft.has_pinned_apps) draft.pinned_apps.clear();
+        return draft;
     }
 
     void load_desktop_defaults(Appearance &out) {
@@ -2210,7 +2231,8 @@ private:
     bool batch_mode_{false}, close_after_save_{false}, discard_{false};
     std::string mode_key_, save_error_;
     std::vector<std::function<bool()>> undo_;
-    Appearance pending_app_, saved_app_;
+    Appearance pending_app_, saved_app_, displayed_app_;
+    AppearanceMerge appearance_merge_;
     ConnectionId appearance_connection_{};
     bool syncing_appearance_{false}, saving_{false};
     TerminalControls terminal_;

@@ -31,9 +31,9 @@ Profile read_profile(const std::string &name, const Profile &fallback, Load load
 
 // Compare and publish under one lock. Signal subscribers may take a shared
 // lock themselves, so return the published snapshot before notifying them.
-template<typename Profile, typename Load, typename Write>
-ProfileSave publish_profile(const std::string &name, const Profile &expected, Profile &published,
-                            Load load, Write write, std::string &error, const char *conflict) {
+template<typename Profile, typename Load, typename Prepare, typename Write>
+ProfileSave update_profile(const std::string &name, Profile &published, Load load, Prepare prepare,
+                           Write write, std::string &error, const BeforePublish &before = {}) {
     auto dir = profile_directory();
     if (name.empty() || name.find('/') != std::string::npos || !make_directory(dir)) {
         error = "The profile folder is unavailable or read-only.";
@@ -53,10 +53,10 @@ ProfileSave publish_profile(const std::string &name, const Profile &expected, Pr
         error = "Cannot read a valid " + name + ".conf.";
         return ProfileSave::Failed;
     }
-    if (!(current == expected)) {
+    auto result = prepare(current);
+    if (result != ProfileSave::Saved) {
         close(lock);
-        error = conflict;
-        return ProfileSave::Conflict;
+        return result;
     }
 
     auto temp = base + "-XXXXXX";
@@ -65,6 +65,7 @@ ProfileSave publish_profile(const std::string &name, const Profile &expected, Pr
     if (fd >= 0) {
         if (FILE *file = fdopen(fd, "w")) {
             ok = write(file) && fflush(file) == 0 && !ferror(file) && fsync(fd) == 0;
+            if (ok && before) ok = before(target, fd);
             ok = fclose(file) == 0 && ok;
         } else {
             close(fd);
@@ -89,6 +90,16 @@ ProfileSave publish_profile(const std::string &name, const Profile &expected, Pr
     close(lock);
     error.clear();
     return ProfileSave::Saved;
+}
+
+template<typename Profile, typename Load, typename Write>
+ProfileSave publish_profile(const std::string &name, const Profile &expected, Profile &published,
+                            Load load, Write write, std::string &error, const char *conflict) {
+    return update_profile(name, published, load, [&](const Profile &current) {
+        if (current == expected) return ProfileSave::Saved;
+        error = conflict;
+        return ProfileSave::Conflict;
+    }, write, error);
 }
 
 } // namespace SzpontUI::ProfileIO
