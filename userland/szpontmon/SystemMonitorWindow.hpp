@@ -16,6 +16,8 @@ struct ProcessInfo {
     pid_t pid{0};
     pid_t ppid{-1};
     pid_t sid{-1}, pgid{-1}, tpgid{-1};
+    auto job() const { return std::make_tuple(sid, tty, pgid); }
+    bool has_job() const { return sid > 0 && pgid > 0; }
     uint32_t tty{}; // stat field 7; zero means no controlling terminal.
     std::string uid, credentials, start_ticks;
     uint64_t cpu_ticks{}, sampled_ms{};
@@ -55,11 +57,12 @@ protected:
 
 private:
     struct Family {
-        size_t parent{SIZE_MAX}, depth{}, descendants{};
+        size_t parent{SIZE_MAX}, depth{}, descendants{}, branch_size{};
         std::vector<size_t> children;
         size_t memory_kb{};
         double cpu{};
         bool collapsed{};
+        bool job_anchor{}; // The process kept visible when its job is folded.
     };
     struct Snapshot {
         SystemStats stats;
@@ -74,6 +77,8 @@ private:
         bool complete{};
     } snapshot_;
     std::vector<size_t> filtered_processes_;
+    size_t sid_prefix_{}; // Length of the exact SID qualifier in the search box.
+    bool text_filter_{};
     std::deque<float> cpu_history_; // last 30 values for sparkline
 
     uint64_t prev_cpu_work_{0};
