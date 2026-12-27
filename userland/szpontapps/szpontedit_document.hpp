@@ -430,6 +430,8 @@ struct FileJob {
     std::unique_ptr<Destination> target;
     std::optional<SzpontUI::FilePicker::SaveTarget> selection;
     std::optional<SzpontUI::FilePicker::OpenFile> picked;
+    // Bound to this Open, including any encoding-preview resubmission.
+    std::optional<SzpontUI::FilePicker::OpenFile> compare_source;
     Document document;
     std::optional<Encoding> interpretation;
     bool preview_encoding{};

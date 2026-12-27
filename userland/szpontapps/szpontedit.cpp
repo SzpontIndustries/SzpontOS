@@ -936,6 +936,7 @@ public:
     void reopen_last(unsigned long id = 0);
     const SessionTab *recent_view(const RecentEntry &item) const;
     void open_selected(const std::vector<FilePicker::OpenFile> &files, Position position = {});
+    void open_comparison(const FilePicker::OpenFile &target, const FilePicker::OpenFile &source);
     void review_collection(FileList selection);
     bool collecting() const { return collection_->is_visible(); }
     void scan();
@@ -2323,6 +2324,8 @@ private:
                 }
                 opened(*job);
                 if (job->op == Operation::Open) {
+                    if (job->compare_source && job->error.empty())
+                        return compare_document(0, &*job->compare_source);
                     if (!job->error.empty() && (job->reviewed || dirty())) break;
                     // Installing the disk buffer may advance the revision. Bind
                     // both prompt actions to that exact buffer, even on failure.
@@ -4385,6 +4388,14 @@ void EditorTabs::review_collection(FileList selection) {
     panel.open->set_visible(count != 0);
 }
 
+void EditorTabs::open_comparison(const FilePicker::OpenFile &target, const FilePicker::OpenFile &source) {
+    auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
+    job->picked = target;
+    job->compare_source = source;
+    queued_opens_.push_back(std::move(job));
+    dispatch();
+}
+
 void EditorTabs::open_selected(const std::vector<FilePicker::OpenFile> &files, Position position) {
     for (const auto &file : files) {
         auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
@@ -5258,7 +5269,8 @@ public:
     }
 
     bool start(const std::vector<std::string> &paths, Position position,
-               FileList selection = {}) {
+               FileList selection = {}, bool compare = false) {
+        if (compare) return create(nullptr, {}, &selection, true);
         if (!selection.files.empty() || !selection.problems.empty()) return create(nullptr, position, &selection);
         if (paths.empty()) return create(nullptr, {});
         bool opened = false;
@@ -5270,7 +5282,7 @@ public:
 
 private:
     bool create(const std::string *path, Position position,
-                FileList *selection = nullptr) {
+                FileList *selection = nullptr, bool compare = false) {
         auto window = std::make_shared<EditorWindow>();
         auto tabs = std::make_shared<EditorTabs>(*window);
         if (!window->backend_handle() || !tabs->ready()) {
@@ -5299,7 +5311,8 @@ private:
             });
         });
         if (selection || path) tabs->restore(false, true);
-        if (selection && !selection->problems.empty()) tabs->review_collection(std::move(*selection));
+        if (compare) tabs->open_comparison(selection->files[0], selection->files[1]);
+        else if (selection && !selection->problems.empty()) tabs->review_collection(std::move(*selection));
         else if (selection) tabs->open_selected(selection->files, position);
         else if (path) tabs->open(*path, position);
         else tabs->restore(true);
@@ -5339,13 +5352,46 @@ int main(int argc, char **argv) {
             file = argc;
         }
     }
-    const bool positioned = file < argc && argv[file][0] == '+';
+    const bool compare = file < argc && std::string_view(argv[file]) == "--compare";
+    if (compare) ++file;
+    const bool positioned = !compare && file < argc && argv[file][0] == '+';
     const int location = file;
     if (positioned) ++file;
     const bool separator = file < argc && std::strcmp(argv[file], "--") == 0;
     if (separator) ++file;
+    if (compare && (argc - file != 2 || !*argv[file] || !*argv[file + 1])) {
+        std::fprintf(stderr, "Usage: szpontedit --compare [--] editable-file source-file\n");
+        return 2;
+    }
     if (approved && (!separator || !Launch::decode(argc, argv, file, "/usr/bin/szpontedit", selection.files))) {
         std::fprintf(stderr, "SzpontEdit: invalid document launch metadata\n");
+        return 2;
+    }
+    if (compare && !approved) {
+        // Pin both CLI operands before either asynchronous read starts.
+        for (int i = file; i < argc; ++i) {
+            FilePicker::OpenFile input{argv[i], {}, {}};
+            if (input.path.front() != '/') {
+                char cwd[PATH_MAX];
+                if (!getcwd(cwd, sizeof(cwd))) {
+                    std::fprintf(stderr, "SzpontEdit: current directory unavailable\n");
+                    return 1;
+                }
+                input.path = std::string(cwd) + "/" + input.path;
+            }
+            auto slash = input.path.rfind('/');
+            struct stat st{};
+            if (szpont_lversion(input.path.substr(0, slash ? slash : 1).c_str(), &input.parent) ||
+                szpont_lversion(input.path.c_str(), &input.version) || lstat(input.path.c_str(), &st) ||
+                !S_ISREG(st.st_mode) || access(input.path.c_str(), R_OK)) {
+                std::fprintf(stderr, "SzpontEdit: expected a readable regular file: %s\n", display_path(input.path).c_str());
+                return 1;
+            }
+            selection.files.push_back(std::move(input));
+        }
+    }
+    if (compare && Launch::same_object(selection.files[0].version, selection.files[1].version)) {
+        std::fprintf(stderr, "SzpontEdit: select two different documents\n");
         return 2;
     }
     if (positioned && (argc - file != 1 || !*argv[file] || !parse_position(argv[location] + 1, position))) {
@@ -5355,6 +5401,6 @@ int main(int argc, char **argv) {
     Application app(argc, argv);
     if (!X11Backend::instance().display()) return 1;
     EditorSession session(app);
-    if (!session.start(std::vector<std::string>(argv + file, argv + argc), position, std::move(selection))) return 1;
+    if (!session.start(std::vector<std::string>(argv + file, argv + argc), position, std::move(selection), compare)) return 1;
     return app.exec();
 }

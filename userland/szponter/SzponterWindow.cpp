@@ -896,7 +896,7 @@ struct SzponterWindow::OpenJob {
     pthread_t thread{};
     int event{-1};
     std::atomic<bool> cancelled{};
-    bool choose{};
+    bool choose{}, compare{};
     Registry::Result result;
 
     static bool present(const FileItem &item) {
@@ -961,6 +961,34 @@ struct SzponterWindow::OpenJob {
             else if (handler.apps.empty()) fail(i, "No available application for " + mime);
             else types[i] = mime;
         }
+    }
+
+    void launch_comparison() {
+        std::vector<Document> pair;
+        for (const auto &item : items) {
+            if (cancelled) return;
+            auto reject = [&](const char *reason) { failures.push_back(item.full_path + ": " + reason); };
+            if (item.is_symlink || !S_ISREG(item.mode))
+                return reject("Select regular text documents, not links or folders.");
+            if (access(item.full_path.c_str(), R_OK)) return reject(strerror(errno));
+            file_version_t parent{};
+            auto folder = normalize_path(item.full_path.substr(0, item.full_path.rfind('/')));
+            if (!item.version.filesystem || !present(item) || !directory_version(folder, parent) ||
+                !(item.match_line ? same_version(item.parent, parent) : same_object(item.parent, parent)))
+                return reject("File or folder changed. Refresh and select again.");
+            if (!text_mime(document_mime(item))) return reject("Expected a text document.");
+            pair.push_back({item.full_path, item.version, item.parent});
+        }
+        if (same_object(pair[0].version, pair[1].version)) {
+            failures.push_back("Select two different documents.");
+            return;
+        }
+        std::vector<std::string> args{"/usr/bin/szpontedit", "--compare", "--", pair[0].path, pair[1].path};
+        if (cancelled) return;
+        if (!directory_matches(cwd, directory)) failures.push_back("Folder replaced. Select again.");
+        else if (!SzpontDesktop::DocumentLaunch::attach(args, pair) || App::launch_command(std::move(args), cwd) < 0)
+            failures.push_back(std::string("Cannot start SzpontEdit: ") + strerror(errno));
+        else opened = 2;
     }
 
     void launch() {
@@ -1099,6 +1127,7 @@ struct SzponterWindow::OpenJob {
     void work() {
         // An accepted preference write survives navigation; only its UI result expires.
         if (step == Step::Save) result = Registry::update_defaults(choices, versions);
+        else if (compare) launch_comparison();
         else if (step == Step::Resolve) resolve();
         else launch();
     }
@@ -1642,6 +1671,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     restore_btn_->on_click.connect([this] { prompt_trash_action(false); });
     empty_btn_->on_click.connect([this] { prompt_trash_action(true); });
     open_with_btn_->on_click.connect([this]() { open_selection(true); });
+    compare_action_.on_click.connect([this]() { open_selection(false, true); });
     chooser_->cancel->on_click.connect([this]() {
         cancel_open();
     });
@@ -3218,8 +3248,11 @@ std::string SzponterWindow::replace_entries(std::vector<FileItem> &entries, bool
                 match = old.version.filesystem && id.old_count == 1 && id.new_count == 1 ? id.candidate : nullptr;
             }
             if (!match) continue;
-            if (selected_.count(old.full_path) && (!recursive_ || (old.full_path == match->full_path &&
-                same_version(old.version, match->version) && same_object(old.parent, match->parent))))
+            // A background refresh must not silently approve new bytes for
+            // a multi-document action, even in an ordinary directory.
+            if (selected_.count(old.full_path) && ((!recursive_ && selected_.size() == 1) ||
+                (old.full_path == match->full_path && same_version(old.version, match->version) &&
+                 same_object(old.parent, match->parent))))
                 kept[match->full_path] = match->version;
             if (old.full_path == cursor_) cursor = match->full_path;
             if (old.full_path == anchor_) anchor = match->full_path;
@@ -3680,8 +3713,10 @@ void SzponterWindow::open_windows(bool selected) {
     if (!failure.empty()) paste_status(failure);
 }
 
-void SzponterWindow::open_selection(bool choose) {
+void SzponterWindow::open_selection(bool choose, bool compare) {
     if (request_ || executor_.creating() || pending_created_.filesystem) return;
+    if (compare && (in_trash() || selected_.size() != 2))
+        return paste_status("Select two text documents outside Trash. The first row is editable.");
     if (in_trash()) return prompt_trash_action(false);
     std::vector<FileItem> items;
     for (auto row : visible_) {
@@ -3693,8 +3728,9 @@ void SzponterWindow::open_selection(bool choose) {
         items.back().version = item.match_line && !same_version(item.version, selected->second)
             ? file_version_t{} : selected->second;
     }
+    if (compare && items.size() != 2) return paste_status("Select exactly two visible text documents.");
     if (items.empty()) return paste_status("Select text documents or supported images.");
-    begin_open(std::move(items), choose);
+    begin_open(std::move(items), choose, compare);
 }
 
 void SzponterWindow::cancel_open() {
@@ -3711,7 +3747,7 @@ void SzponterWindow::cancel_open() {
     }
 }
 
-void SzponterWindow::begin_open(std::vector<FileItem> items, bool choose) {
+void SzponterWindow::begin_open(std::vector<FileItem> items, bool choose, bool compare) {
     cancel_open();
     auto job = std::make_shared<OpenJob>();
     job->id = open_id_;
@@ -3720,6 +3756,8 @@ void SzponterWindow::begin_open(std::vector<FileItem> items, bool choose) {
     job->cwd = current_path_;
     job->items = std::move(items);
     job->choose = choose;
+    job->compare = compare;
+    if (compare) job->step = OpenJob::Step::Launch;
     error_.clear();
     queue_open(std::move(job));
 }
@@ -5157,6 +5195,7 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
         if (!trash) {
             add(&open_action_);
             add(open_with_btn_.get());
+            if (selected_.size() == 2) add(&compare_action_);
             FileItem entry;
             if (selected_item(entry)) {
                 create_link_.set_enabled(!executor_.active());
@@ -5599,6 +5638,7 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
         if (key == XK_F3) { open_selection(true); event.accept(); return; }
         if (key == XK_F4) { open_terminal(); event.accept(); return; }
         if (key == XK_F5) { load_directory(current_path_, Route::Refresh); event.accept(); return; }
+        if (key == XK_F7) { open_selection(false, true); event.accept(); return; }
     }
 
     Window::on_key_down(event);

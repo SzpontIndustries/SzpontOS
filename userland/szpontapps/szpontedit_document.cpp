@@ -4536,7 +4536,7 @@ void FileJob::run() {
         document.path = path;
         auto state = load_file(path, document.saved, document.identity, document.version, document.parent,
                                picked ? &*picked : nullptr, &document.parent_info);
-        bool large = state == FileResult::TooLarge && document.identity.st_size > off_t(SzpontUI::max_text_bytes) &&
+        bool large = !compare_source && state == FileResult::TooLarge && document.identity.st_size > off_t(SzpontUI::max_text_bytes) &&
                      (op == Operation::Open || op == Operation::Reload);
         if (state == FileResult::TooLarge && !large) error = "The file exceeds the 2 MiB editor limit.";
         else if (state == FileResult::Missing) error = "The file no longer exists.";
@@ -4695,7 +4695,9 @@ void FileJob::run() {
                 }
             }
             if (!error.empty()) document.version = {};
-            if (!snapshot && !large) {
+            // Compare the selected disk images. Leave unrelated recovery drafts
+            // unclaimed for a normal open instead of replacing either image.
+            if (!snapshot && !large && !compare_source) {
                 snapshot = std::make_unique<Recovery>();
                 if (!store->claim(*snapshot, recovery_error, &document, picked || reopen,
                                   view ? &view->base : nullptr)) snapshot.reset();

@@ -213,12 +213,12 @@ private:
     bool unavailable_{false}, dirty_{false};
     void open_item(const FileItem &item);
     void open_windows(bool selected);
-    void open_selection(bool choose);
+    void open_selection(bool choose, bool compare = false);
     struct OpenJob;
     std::shared_ptr<OpenJob> opening_, queued_open_, choosing_;
     unsigned long open_id_{};
     int open_event_{-1};
-    void begin_open(std::vector<FileItem> items, bool choose);
+    void begin_open(std::vector<FileItem> items, bool choose, bool compare = false);
     void queue_open(std::shared_ptr<OpenJob> job);
     void finish_open();
     void cancel_open();
@@ -327,6 +327,7 @@ private:
     SzpontUI::Button restore_windows_{"Restore windows on startup"};
     std::shared_ptr<SzpontUI::Button> duplicate_btn_{std::make_shared<SzpontUI::Button>("Duplicate  Ctrl+D")};
     std::shared_ptr<SzpontUI::Button> open_with_btn_{std::make_shared<SzpontUI::Button>("Open with…  F3")};
+    SzpontUI::Button compare_action_{"Compare (edit first)  F7"};
     std::shared_ptr<AppChooser> chooser_;
     std::shared_ptr<DocumentConflict> documents_;
     std::shared_ptr<TrashReport> report_;
