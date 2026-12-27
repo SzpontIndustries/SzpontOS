@@ -348,6 +348,8 @@ private:
     unsigned png_count_{};
     void scan_png();
     void review_png(unsigned first = 0);
+    void review_backup(std::shared_ptr<Export> job, int error);
+    void restore_backup(std::shared_ptr<Export> job, std::optional<SzpontUI::FilePicker::SaveTarget> copy = {});
     void recover_png(std::shared_ptr<Export> job, std::optional<SzpontUI::FilePicker::SaveTarget> copy = {});
     struct SheetWindow;
     std::shared_ptr<SzpontUI::Window> sheet_window_;

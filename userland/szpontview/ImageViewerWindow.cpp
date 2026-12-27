@@ -2,7 +2,7 @@
 #include "CollectionInput.hpp"
 #include "DocumentHandoff.hpp"
 #include "ViewerPreferencesJournal.hpp"
-#include "SingleExportJournal.hpp"
+#include "ExportUndoJournal.hpp"
 #include "ExportCapacity.hpp"
 #include <cstdio>
 #include <cerrno>
@@ -206,6 +206,10 @@ struct ImageViewerWindow::Export {
     file_version_t staged{};
     PngProof proof;
     SingleExportJournal journal;
+    ExportUndoJournal undo;
+    bool backup_valid{};
+    int finish(SingleExportJournal::Profile &lock);
+    int protect(std::unique_ptr<SingleExportJournal::Profile> &lock, const std::string &bytes);
     PngSize original;
     uint64_t lease{};
     std::shared_ptr<Recovery> snapshot;
@@ -214,7 +218,7 @@ struct ImageViewerWindow::Export {
     bool transfer(std::string &bytes, bool reading);
     bool transfer_sheet(BatchExportJournal::Codec &io);
     int check_sources();
-    int resume();
+    int resume(SingleExportJournal::Profile &lock);
     bool verified(int fd) const;
     int reconcile(int cause = EIO, bool inspect_only = false);
 };
@@ -255,8 +259,9 @@ int ImageViewerWindow::Export::check_sources() {
 
 bool ImageViewerWindow::Export::transfer(std::string &bytes, bool reading) {
     BatchExportJournal::Codec io{bytes, reading};
-    const bool is_sheet = reading ? journal.slot >= SingleExportJournal::first_sheet : bool(sheet);
-    const uint32_t expected = is_sheet ? 0x31534853 : 0x31565053; // SHS1 / SPV1
+    const bool history = reading ? journal.slot >= SingleExportJournal::first_undo : undo.phase != ExportUndoJournal::None;
+    const bool is_sheet = reading ? !history && journal.slot >= SingleExportJournal::first_sheet : bool(sheet);
+    const uint32_t expected = history ? 0x31555653 : is_sheet ? 0x31534853 : 0x31565053; // SVU1 / SHS1 / SPV1
     constexpr uint32_t plan_magic = 0x32534853; // SHS2: pinned recipe, no staged bytes yet
     uint32_t magic = recipe ? plan_magic : expected;
     auto previous = target.version.value_or(file_version_t{});
@@ -277,7 +282,7 @@ bool ImageViewerWindow::Export::transfer(std::string &bytes, bool reading) {
         !io.scalar(flags) || flags > 31 || !io.scalar(resize.size.width) || !io.scalar(resize.size.height) ||
         !io.scalar(src.left) || !io.scalar(src.top) || !io.scalar(src.right) || !io.scalar(src.bottom) ||
         !io.scalar(crop.x) || !io.scalar(crop.y) || !io.scalar(crop.size.width) || !io.scalar(crop.size.height) ||
-        (is_sheet && !transfer_sheet(io)) || !io.finish()) return false;
+        (is_sheet && !transfer_sheet(io)) || (history && (!previous.filesystem || !undo.transfer(io))) || !io.finish()) return false;
     if (reading) {
         if (previous.filesystem) target.version = previous;
         folder = parent_path(target.path);
@@ -346,6 +351,48 @@ bool ImageViewerWindow::Export::verified(int fd) const {
     Snapshot file;
     return fd >= 0 && !proof.verify(fd, cancelled) && file.capture(fd) && file.matches_token(staged) &&
            file.version.changes == staged.changes;
+}
+
+int ImageViewerWindow::Export::protect(std::unique_ptr<SingleExportJournal::Profile> &lock, const std::string &bytes) {
+    if (int error = undo.capacity()) return error;
+    int error = journal.create(lock, bytes, checkpoint_unchanged, false, true);
+    if (error) {
+        if (!lock && error == ENOSPC) conflict = "PNG history full; delete a backup in PNG log";
+        return error;
+    }
+    // The preparing record can never authorize a rename. Only promote it
+    // after the private copy has passed readback and the directory barrier.
+    File input(target.path, O_NOFOLLOW);
+    file_version_t now{};
+    if (input.fd < 0 || fversion(input.fd, &now) || !ExportUndoJournal::same(now, *target.version)) error = EAGAIN;
+    else error = undo.prepare(journal.slot, input.fd, *target.version, cancelled);
+    if (error) {
+        undo.discard(journal);
+        checkpoint_unchanged = true;
+        return error;
+    }
+    std::string ready;
+    if (!transfer(ready, false)) {
+        undo.discard(journal);
+        checkpoint_unchanged = true;
+        return EINVAL;
+    }
+    return record_stage(*lock, ready);
+}
+
+int ImageViewerWindow::Export::finish(SingleExportJournal::Profile &lock) {
+    if (!undo.phase) {
+        journal.retire();
+        return 0;
+    }
+    if (undo.phase == ExportUndoJournal::Complete || undo.phase == ExportUndoJournal::Restored)
+        return sync_parent_directory(SingleExportJournal::path(journal.slot)) ? 0 : EIO;
+    auto prior = undo.phase;
+    undo.phase = prior == ExportUndoJournal::Restoring ? ExportUndoJournal::Restored : ExportUndoJournal::Complete;
+    std::string bytes;
+    int error = transfer(bytes, false) ? record_stage(lock, bytes) : EINVAL;
+    if (error && checkpoint_unchanged) undo.phase = prior;
+    return error;
 }
 
 static constexpr uint32_t watch_mask = IN_ONLYDIR | IN_CREATE | IN_DELETE | IN_MOVE | IN_ATTRIB |
@@ -937,7 +984,9 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         stop_slides();
         if (checking_png_ || refresh_blocked() || !worker_available()) return;
         if (pending_sync_) return resolve_sync({});
-        review_png();
+        confirm_->present("PNG log", "Review replacements and their backups, or resume other exports.",
+            "Replacements", [this] { review_png(SingleExportJournal::first_undo); },
+            "Other exports", [this] { review_png(); });
     });
     recovery_button_ = controls_.back();
     button("Open with…", [this] { choose_transfer(false); });
@@ -2672,12 +2721,26 @@ void ImageViewerWindow::review_png(unsigned first) {
     auto job = std::make_shared<Export>();
     dispatch([job, first] {
         auto &record = job->journal;
-        for (unsigned i = first; i < SingleExportJournal::slots; ++i) {
+        auto end = first < SingleExportJournal::first_undo ? SingleExportJournal::first_undo : SingleExportJournal::slots;
+        for (unsigned i = first; i < end; ++i) {
             if (!SingleExportJournal::present(i)) continue;
             record.slot = i;
             SingleExportJournal::Profile lock(SingleExportJournal::name(i));
             std::string bytes;
-            if (!record.load(lock, bytes) || !job->transfer(bytes, true)) return EIO;
+            if (!record.load(lock, bytes) || !job->transfer(bytes, true)) {
+                job->undo = {};
+                return EIO;
+            }
+            if (job->undo.phase) {
+                File backup(ExportUndoJournal::path(i), O_NOFOLLOW);
+                // A crash after syncing the payload but before promoting the
+                // intent leaves only its length and CRC in the record.
+                if (job->undo.phase == ExportUndoJournal::Preparing && backup.fd >= 0)
+                    fversion(backup.fd, &job->undo.payload);
+                job->backup_valid = job->undo.verified(backup.fd, job->cancelled) && job->undo.current(i);
+                if (!job->backup_valid && job->undo.phase == ExportUndoJournal::Preparing) job->undo.payload = {};
+                if (!job->backup_valid || job->undo.phase == ExportUndoJournal::Preparing) return EIO;
+            }
             if (job->recipe) {
                 job->rebuilding = true;
                 job->conflict = job->target.conflict();
@@ -2700,11 +2763,16 @@ void ImageViewerWindow::review_png(unsigned first) {
         update();
         if (refresh_blocked()) return;
         if (error == ENOENT) {
-            notice_ = first ? "End of PNG log" : "No interrupted PNG exports";
+            notice_ = first == SingleExportJournal::first_undo ? "No PNG replacements" :
+                      first ? "End of PNG log" : "No interrupted PNG exports";
             scan_png();
             return;
         }
-        auto next = [this, job] { review_png(job->journal.slot + 1); };
+        if (job->journal.slot >= SingleExportJournal::first_undo) return review_backup(job, error);
+        auto next = [this, job] {
+            if (job->journal.slot + 1 == SingleExportJournal::first_undo) { notice_ = "End of PNG log"; update(); }
+            else review_png(job->journal.slot + 1);
+        };
         if (job->recipe || (error && error != EAGAIN)) {
             auto forget = [this, job] {
                 confirm_->present("Forget PNG record?", "Only the record will be removed. Image files and snapshots stay on disk.",
@@ -2752,7 +2820,7 @@ void ImageViewerWindow::review_png(unsigned first) {
                     picker_->show();
                 }, "Next", next);
         };
-        if (error) return options();
+        if (error || (!job->sheet && job->target.version && job->outcome != Export::Published)) return options();
         bool installed = job->outcome == Export::Published;
         std::string description = job->target.path;
         if (job->sheet) description += "\n" + std::to_string(job->sheet->size()) + " images · " +
@@ -2767,8 +2835,120 @@ void ImageViewerWindow::review_png(unsigned first) {
     update();
 }
 
+void ImageViewerWindow::review_backup(std::shared_ptr<Export> job, int error) {
+    using Undo = ExportUndoJournal;
+    auto next = [this, job] { review_png(job->journal.slot + 1); };
+    if (!job->undo.phase || !job->journal.version.filesystem) {
+        confirm_->present("Unreadable PNG history", "Files kept.", "Next", next);
+        return;
+    }
+    auto remove = [this, job] {
+        confirm_->present("Delete this backup?", job->target.path + "\nRemove backup, record and any unpublished stage. Keep the destination.",
+            "Delete", [this, job] {
+                checking_png_ = true;
+                dispatch([job] {
+                    SingleExportJournal::Profile lock(SingleExportJournal::name(job->journal.slot));
+                    if (lock.open_locked(true) != ProfileRead::Loaded || !job->journal.current()) return EIO;
+                    if (job->undo.phase != Undo::Complete && job->undo.phase != Undo::Restored) {
+                        // Never remove a recreated stage or follow a moved folder.
+                        auto epoch = szpont_tree_epoch();
+                        Snapshot parent;
+                        file_version_t named{};
+                        if (parent.lookup(job->folder, true) && parent.matches_token(job->target.parent) &&
+                            !szpont_lversion(job->temporary.c_str(), &named) && Undo::same(named, job->staged)) {
+                            if (szpont_publish_sibling(job->temporary.c_str(), nullptr, &job->staged, nullptr,
+                                                       &parent.version, epoch) || !sync_parent_directory(job->temporary)) return EIO;
+                        }
+                    }
+                    return job->undo.discard(job->journal);
+                }, [this](int failure) {
+                    checking_png_ = false;
+                    if (failure) fail("PNG history", "Backup removal not confirmed");
+                    else notice_ = "PNG backup deleted";
+                    scan_png();
+                });
+            });
+    };
+    auto save_as = [this, job] {
+        picker_ = std::make_shared<FilePicker>("Save previous image", true, "Previous.png", this,
+            std::vector<FilePicker::Filter>{{"PNG", {".png"}}});
+        picker_->set_save_extension(".png");
+        picker_->on_save().connect([this, job](const auto &target) {
+            if (target.version || target.path == job->target.path || target.path == job->temporary)
+                return (void)fail(target.path, "Choose an unused name for recovery");
+            restore_backup(job, target);
+        });
+        picker_->show();
+    };
+    auto options = [this, job, remove, save_as] {
+        confirm_->present("Previous version", job->target.path + "\n" + std::to_string(job->undo.previous.length) +
+            " bytes · save to an unused name", "Save as…", save_as, "Delete…", remove);
+    };
+    auto phase = job->undo.phase;
+    bool published = job->outcome == Export::Published;
+    std::string title = phase == Undo::Preparing ? "Backup preparation interrupted" :
+                        phase == Undo::Restored ? "Undo completed" : phase == Undo::Complete ? "PNG replaced" :
+                        phase == Undo::Restoring ? (published ? "Undo · sync pending" : "Undo prepared") :
+                        published ? "PNG published · sync pending" : "Replacement prepared";
+    std::string detail = job->target.path;
+    if (!job->backup_valid) {
+        confirm_->present(title, detail + "\nBackup missing or damaged.", "Next", next, "Delete…", remove);
+        return;
+    }
+    if (error || phase == Undo::Restored || (phase == Undo::Complete && !published)) {
+        if (phase != Undo::Preparing && phase != Undo::Restored) detail += "\nImage or folder changed. Direct recovery blocked.";
+        confirm_->present(title, detail, "Backup…", options, "Next", next);
+        return;
+    }
+    confirm_->present(title, detail, "Actions…", [this, job, phase, published, options] {
+        bool complete = phase == Undo::Complete;
+        confirm_->present(complete ? "Undo replacement?" : published ? "Finish synchronization?" : "Finish publication?",
+            job->target.path + (complete ? "\nRestore the previous image over this export?" :
+                published ? "\nVerify and sync without rewriting." : "\nReplace only the previously approved version?"),
+            complete ? "Restore" : published ? "Sync" : "Finish", [this, job, complete] {
+                if (complete) restore_backup(job);
+                else recover_png(job);
+            }, "Backup…", options);
+    }, "Next", next);
+}
+
+void ImageViewerWindow::restore_backup(std::shared_ptr<Export> job, std::optional<FilePicker::SaveTarget> copy) {
+    checking_png_ = true;
+    dispatch([this, job, copy] {
+        if (!job->journal.current() || !job->undo.current(job->journal.slot)) return EAGAIN;
+        File input(ExportUndoJournal::path(job->journal.slot), O_NOFOLLOW);
+        if (!job->undo.verified(input.fd, job->cancelled)) return EIO;
+        Export output;
+        output.generation = worker_->generation.load();
+        output.copy_fd = input.fd;
+        output.proof = job->undo.previous;
+        output.original = job->original;
+        output.frame = job->frame;
+        if (copy) output.target = *copy;
+        else {
+            File installed(job->target.path, O_NOFOLLOW);
+            if (job->undo.phase != ExportUndoJournal::Complete || !job->verified(installed.fd)) return EAGAIN;
+            // Reuse the exact exported token, never a fresh picker snapshot.
+            // save() checkpoints the restore stage in this same locked slot.
+            output.target = {job->target.path, job->target.parent, job->staged};
+            output.confirmed = true;
+            output.journal = job->journal;
+            output.undo = job->undo;
+            output.undo.phase = ExportUndoJournal::Restoring;
+        }
+        return worker_->save(output);
+    }, [this, job, copy](int error) {
+        checking_png_ = false;
+        const auto &path = copy ? copy->path : job->target.path;
+        if (error) fail(path, error == ENOSPC ? "No space for recovery" : "Recovery unconfirmed; check PNG log");
+        else notice_ = "Previous image restored: " + filename_only(path);
+        scan_png();
+        update();
+    });
+}
+
 void ImageViewerWindow::recover_png(std::shared_ptr<Export> job, std::optional<FilePicker::SaveTarget> copy) {
-    job->snapshot = current_ && !job->sheet ? current_->recovery : nullptr;
+    job->snapshot = current_ && !job->sheet && job->undo.phase != ExportUndoJournal::Restoring ? current_->recovery : nullptr;
     dispatch([this, job, copy] {
         // Only an exact checkpoint may become the saved baseline. A newer
         // generation, even in the same slot, remains independently recoverable.
@@ -2783,7 +2963,7 @@ void ImageViewerWindow::recover_png(std::shared_ptr<Export> job, std::optional<F
         }
         SingleExportJournal::Profile lock(SingleExportJournal::name(job->journal.slot));
         if (lock.open_locked(true) != ProfileRead::Loaded || !job->journal.current()) return EAGAIN;
-        if (!copy) return job->resume();
+        if (!copy) return job->resume(lock);
         File input(job->outcome == Export::Published ? job->target.path : job->temporary, O_NOFOLLOW);
         if (!job->verified(input.fd)) return EIO;
         Export output;
@@ -2813,7 +2993,8 @@ void ImageViewerWindow::recover_png(std::shared_ptr<Export> job, std::optional<F
                 checkpoint(true);
                 update_title();
             }
-            notice_ = "PNG confirmed: " + filename_only(copy ? copy->path : job->target.path);
+            notice_ = (job->undo.phase == ExportUndoJournal::Restored ? "Previous image restored: " : "PNG confirmed: ") +
+                      filename_only(copy ? copy->path : job->target.path);
         }
         update();
     });
@@ -3069,7 +3250,7 @@ int ImageViewerWindow::Export::reconcile(int cause, bool inspect_only) {
 
 // Called under the slot lock. A published file never enters the rename path,
 // even if the original image or its checkpoint no longer exists.
-int ImageViewerWindow::Export::resume() {
+int ImageViewerWindow::Export::resume(SingleExportJournal::Profile &lock) {
     conflict = "PNG recovery record changed";
     if (!journal.current()) return EAGAIN;
     if (int error = reconcile(0, true)) return error;
@@ -3079,6 +3260,12 @@ int ImageViewerWindow::Export::resume() {
     conflict = "PNG missing, damaged or changed";
     if (!verified(png.fd)) return EIO;
     if (!installed) {
+        if (target.version && !sheet) {
+            conflict = "Replacement requires a verified backup";
+            if (undo.phase != ExportUndoJournal::Prepared && undo.phase != ExportUndoJournal::Restoring) return EAGAIN;
+            File backup(ExportUndoJournal::path(journal.slot), O_NOFOLLOW);
+            if (!undo.verified(backup.fd, cancelled)) return EIO;
+        }
         // A previous profile commit may have stopped at its directory barrier.
         if (!sync_parent_directory(SingleExportJournal::path(journal.slot))) return EIO;
         auto epoch = szpont_tree_epoch();
@@ -3086,16 +3273,14 @@ int ImageViewerWindow::Export::resume() {
         if (int error = check_sources()) return error;
         conflict = "PNG destination or folder changed";
         if (!directory || !parent.capture(directory->fd) || !parent.matches_token(target.parent) ||
-            !journal.current() || (target.version && access(target.path.c_str(), W_OK))) return EAGAIN;
+            !journal.current() || (undo.phase && !undo.current(journal.slot)) ||
+            (target.version && access(target.path.c_str(), W_OK))) return EAGAIN;
         if (szpont_publish_sibling(temporary.c_str(), target.path.c_str(), &staged,
                                    target.version ? &*target.version : nullptr, &parent.version, epoch)) return errno;
         outcome = Published;
     }
     if (int error = reconcile()) return error;
-    // The image is durable. A failed record cleanup can at worst offer
-    // another verification; it must not turn into an impossible sync retry.
-    journal.retire();
-    return 0;
+    return finish(lock);
 }
 
 int ImageViewerWindow::Worker::compose(Export &job, ImagePixels &canvas) {
@@ -3147,7 +3332,13 @@ int ImageViewerWindow::Worker::save(Export &job) {
         if (!journaled) return job.reconcile();
         lock = std::make_unique<SingleExportJournal::Profile>(SingleExportJournal::name(job.journal.slot));
         if (lock->open_locked(true) != ProfileRead::Loaded) return EIO;
-        return job.resume();
+        return job.resume(*lock);
+    }
+    const bool restoring = job.undo.phase == ExportUndoJournal::Restoring;
+    if (restoring) {
+        lock = std::make_unique<SingleExportJournal::Profile>(SingleExportJournal::name(job.journal.slot));
+        if (lock->open_locked(true) != ProfileRead::Loaded || !job.journal.current() ||
+            !job.undo.current(job.journal.slot)) return EAGAIN;
     }
     if (job.copy_fd < 0 && !job.rebuilding) {
         job.original = job.document->original.oriented_size();
@@ -3190,7 +3381,28 @@ int ImageViewerWindow::Worker::save(Export &job) {
             if (current.same_object(entry.pinned) || current.matches_token(entry.version)) return EACCES;
         // Return to X11 for consent before staging. On resubmission we run
         // the same checks against the original selection, never a new one.
-        if (!job.confirmed && !job.sheet) return 0;
+        if (journaled && !job.sheet && !restoring) {
+            if (current.info.st_size <= 0 || current.info.st_size > ExportUndoJournal::limit) {
+                job.conflict = "Cannot back up empty files or files over 80 MiB";
+                return EFBIG;
+            }
+            job.undo.previous.length = current.info.st_size;
+            if (int error = job.undo.capacity()) {
+                if (error == ENOSPC) job.conflict = "Not enough space for the previous image in PNG history";
+                return error;
+            }
+            if (!job.confirmed) {
+                ExportCapacity disk(folder);
+                disk.png(region.size);
+                disk.journal(2048, 0);
+                disk.journal(current.info.st_size, current.info.st_size);
+                job.space_preview = "\nKeep previous version in PNG log · " +
+                    std::to_string(current.info.st_size) + " bytes\n" + disk.sheet_preview();
+                return 0;
+            }
+            if (int error = job.undo.previous.measure(file.fd, job.cancelled)) return error;
+            job.undo.phase = ExportUndoJournal::Preparing;
+        }
     }
     if (cancelled()) return ECANCELED;
     ImagePixels canvas;
@@ -3238,8 +3450,13 @@ int ImageViewerWindow::Worker::save(Export &job) {
         std::string bytes;
         job.recipe = false;
         if (!job.transfer(bytes, false)) return abandon(EINVAL);
-        int failure = job.sheet ? job.record_stage(*lock, bytes) :
+        int failure = job.sheet || restoring ? job.record_stage(*lock, bytes) :
+            job.undo.phase ? job.protect(lock, bytes) :
             job.journal.create(lock, bytes, job.checkpoint_unchanged, false);
+        if (failure && job.undo.phase == ExportUndoJournal::Preparing) {
+            if (!job.conflict && failure == ENOSPC) job.conflict = "No space for PNG backup; original kept";
+            return abandon(failure);
+        }
         if (failure && job.checkpoint_unchanged) return abandon(failure);
         if (failure) {
             job.outcome = Export::Unknown;
@@ -3255,7 +3472,8 @@ int ImageViewerWindow::Worker::save(Export &job) {
         if (!journaled) return job.before_publish ? reason : abandon(reason);
         // Keep cancellation available through the last source check. Never
         // unlink a stage while a durable intent may still refer to it.
-        if (reason == ECANCELED && !job.journal.retire()) return abandon(reason);
+        if (reason == ECANCELED && !restoring &&
+            !(job.undo.phase ? job.undo.discard(job.journal) : job.journal.retire())) return abandon(reason);
         job.outcome = Export::Unknown;
         return reason;
     };
@@ -3263,6 +3481,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
     try {
         if (!parent.capture(directory.fd) || !parent.same_object(selected_parent) ||
             (journaled && !job.journal.current()) ||
+            (job.undo.phase && !job.undo.current(job.journal.slot)) ||
             (job.document && !job.sheet && !job.document->detached() && !job.detached && !job.document->matches_path())) return stop(EAGAIN);
         if (job.sheet) {
             if (int failure = job.check_sources()) return stop(failure);
@@ -3285,8 +3504,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
     if (!journaled) return job.reconcile(cause);
     if (rc) return cause;
     if (int failure = job.reconcile()) return failure;
-    job.journal.retire();
-    return 0;
+    return job.finish(*lock);
 }
 
 std::string ImageViewerWindow::filename_only(const std::string &path) const {
@@ -4214,7 +4432,8 @@ void ImageViewerWindow::receive_render() try {
                     unsaved_ = output->edit_generation != edit_generation_ || !(output->frame == painted_.frame());
                     checkpoint(!unsaved_);
                     update_title();
-                    notice_ = (unsaved_ ? "Earlier PNG synced; newer edits unsaved: " : "Saved PNG copy: ") +
+                    notice_ = (unsaved_ ? "Earlier PNG synced; newer edits unsaved: " :
+                               output->undo.phase ? "PNG replaced · undo in PNG log: " : "Saved PNG copy: ") +
                               filename_only(output->target.path);
                     succeeded = true;
                 }
@@ -4222,7 +4441,7 @@ void ImageViewerWindow::receive_render() try {
             else if (!output->error && (output->target.version || output->sheet) && !output->confirmed) {
                 confirm_->present(output->target.version ? "Replace existing PNG?" : "Save 1 sheet PNG? Est. / free",
                                   output->sheet ? output->space_preview : filename_only(output->target.path) +
-                                  "\nThe previous contents will be replaced.", output->target.version ? "Replace" : "Save", [this, output] {
+                                  output->space_preview, output->target.version ? "Replace" : "Save", [this, output] {
                     if (worker_->stopping || exporting_) return;
                     if (output->generation != worker_->generation || output->document != current_ ||
                         (!output->rebuilding && !(output->frame == painted_.frame())) ||
@@ -5667,7 +5886,7 @@ void ImageViewerWindow::on_paint(Painter &painter) {
         exporting_->clipboard ? "Copying PNG… (Esc to cancel)" : "Saving PNG copy… (Esc to cancel)";
     if (caption.empty()) caption = recovery_error_;
     if (caption.empty() && checking_png_) caption = "Checking PNG recovery…";
-    if (caption.empty() && png_count_ && notice_.empty()) caption = "Interrupted PNG export · open PNG log to recover";
+    if (caption.empty() && png_count_ && notice_.empty()) caption = "PNG log · replacement history and export recovery";
     if (caption.empty() && profile_busy_) caption = "Processing saved collection…";
     if (caption.empty()) caption = defaults_error_;
     if (caption.empty()) caption = notice_;

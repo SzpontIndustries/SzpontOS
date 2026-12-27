@@ -280,8 +280,15 @@ int write_png(Writer &writer, const ImagePixels &image, Orientation transform, P
 } // namespace
 
 int PngProof::verify(int fd, const std::atomic<bool> &cancelled) const {
+    PngProof actual{length};
+    if (int error = actual.measure(fd, cancelled)) return error;
+    return actual.checksum == checksum ? 0 : EIO;
+}
+
+int PngProof::measure(int fd, const std::atomic<bool> &cancelled) {
     struct stat st{};
-    if (fd < 0 || fstat(fd, &st)) return errno;
+    if (fd < 0) return EBADF;
+    if (fstat(fd, &st)) return errno;
     if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_size != length || length <= 0) return EAGAIN;
     unsigned char bytes[16384];
     uLong crc = 0;
@@ -293,7 +300,8 @@ int PngProof::verify(int fd, const std::atomic<bool> &cancelled) const {
         crc = crc32(crc, bytes, n);
         pos += n;
     }
-    return crc == checksum ? 0 : EIO;
+    checksum = crc;
+    return 0;
 }
 
 int PngProof::copy(int input, int output, const std::atomic<bool> &cancelled, file_version_t &staged) const {

@@ -4,17 +4,17 @@
 
 namespace SzpontView {
 
-// A slot is immutable from publication of the intent until retirement. Hold
+// Each checkpoint replaces an exact slot version under its profile lock. Hold
 // the profile lock only during worker operations, never across a UI prompt.
 struct SingleExportJournal {
     using Profile = SzpontUI::ProfileIO::ProfileFile;
     // Independent quotas, with a single cursor for the PNG log.
-    static constexpr unsigned first_sheet = 32, slots = 2 * first_sheet;
+    static constexpr unsigned first_sheet = 32, first_undo = 64, slots = 96;
     unsigned slot{slots};
     file_version_t version{};
 
     static std::string name(unsigned i) {
-        return (i < first_sheet ? "szpontview-png-" : "szpontview-sheet-") +
+        return (i < first_sheet ? "szpontview-png-" : i < first_undo ? "szpontview-sheet-" : "szpontview-undo-") +
                std::to_string(getuid()) + "-" + std::to_string(i % first_sheet);
     }
     static std::string path(unsigned i) {
@@ -26,7 +26,7 @@ struct SingleExportJournal {
     }
     bool read_record(int fd, file_version_t &v, std::string &bytes) const {
         struct stat st{};
-        const off_t limit = slot < first_sheet ? 2048 : (24 << 20);
+        const off_t limit = slot >= first_sheet && slot < first_undo ? (24 << 20) : 2048;
         if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid() ||
             st.st_nlink != 1 || (st.st_mode & 0077) || st.st_size < 8 || st.st_size > limit ||
             fversion(fd, &v) || !v.filesystem) return false;
@@ -39,25 +39,28 @@ struct SingleExportJournal {
         }
         return true;
     }
-    int create(std::unique_ptr<Profile> &lock, const std::string &bytes, bool &unchanged, bool sheet) {
+    int create(std::unique_ptr<Profile> &lock, const std::string &bytes, bool &unchanged, bool sheet, bool undo = false) {
         using namespace SzpontUI;
         unchanged = true;
-        unsigned first = sheet ? first_sheet : 0;
+        unsigned first = undo ? first_undo : sheet ? first_sheet : 0;
         for (unsigned i = first; i < first + first_sheet; ++i) {
             if (present(i)) continue;
             lock = std::make_unique<Profile>(name(i));
-            if (lock->open_locked(true) != ProfileRead::Loaded) return EACCES;
+            if (lock->open_locked(true) != ProfileRead::Loaded) return errno == ENOSPC ? ENOSPC : EACCES;
             if (lock->snapshot([](int, const std::string &) { return true; }) != ProfileRead::Missing) continue;
             slot = i;
             std::string error;
+            int cause = 0;
             auto result = lock->publish([&](FILE *out) {
-                return fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size();
+                if (fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size() && !fflush(out) && !ferror(out)) return true;
+                cause = errno;
+                return false;
             }, {}, error, [&](int fd, const std::string &) {
                 std::string check;
                 return read_record(fd, version, check) && check == bytes;
             });
             unchanged = result == ProfileSave::Failed;
-            return result == ProfileSave::Saved ? 0 : errno == ENOSPC ? ENOSPC : EIO;
+            return result == ProfileSave::Saved ? 0 : cause ? cause : errno == ENOSPC ? ENOSPC : EIO;
         }
         return ENOSPC;
     }

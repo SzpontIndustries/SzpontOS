@@ -118,6 +118,7 @@ int resample(const ImagePixels &source, PngSize size, bool nearest, ImagePixels 
 struct PngProof {
     int64_t length{};
     uint32_t checksum{};
+    int measure(int fd, const std::atomic<bool> &cancelled);
     int verify(int fd, const std::atomic<bool> &cancelled) const;
     int copy(int input, int output, const std::atomic<bool> &cancelled, file_version_t &staged) const;
 };
