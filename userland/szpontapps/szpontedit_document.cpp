@@ -3406,10 +3406,7 @@ Inspection Document::follow_move(const Document &source, const file_version_t &d
 }
 
 // Show the first non-ASCII passage rather than an identical ASCII header.
-static std::string sample(std::string_view bytes, Encoding encoding) {
-    Buffer decoded;
-    if (!decoded.decode(bytes, encoding)) return {};
-    const auto &text = decoded.text;
+static std::string text_sample(const std::string &text) {
     auto it = std::find_if(text.begin(), text.end(), [](unsigned char c) { return c >= 128; });
     size_t start = it == text.end() ? 0 : size_t(it - text.begin());
     start = start > 6 ? start - 6 : 0;
@@ -3420,6 +3417,45 @@ static std::string sample(std::string_view bytes, Encoding encoding) {
         preview += c < 32 || c == 127 ? ' ' : char(c);
     }
     return preview.empty() ? "(empty)" : preview;
+}
+
+static std::string sample(std::string_view bytes, Encoding encoding) {
+    Buffer decoded;
+    return decoded.decode(bytes, encoding) ? text_sample(decoded.text) : std::string{};
+}
+
+// Validate the complete output, including the retained parts of the target.
+// Only the splice and its two separator slices go into TextArea history.
+static void prepare_insertion(FileJob &job) {
+    auto &source = job.document.baseline;
+    auto &target = job.buffer;
+    const auto first = std::min(job.anchor, job.cursor), last = std::max(job.anchor, job.cursor);
+    if (last > target.text.size() || target.text.size() - (last - first) > SzpontUI::max_text_bytes - source.text.size()) {
+        job.error = "Insertion would exceed the 2 MiB editor limit.";
+        return;
+    }
+    const auto begin = target.text.begin() + first, end = target.text.begin() + last;
+    size_t line = std::count(target.text.begin(), begin, '\n');
+    size_t removed = std::count(begin, end, '\n');
+    auto &edit = job.insertion.replacement;
+    edit.metadata.before = target.endings.substr(line, removed);
+    if (edit.metadata.before == source.endings && target.text.compare(first, last - first, source.text) == 0) {
+        job.error = "Selection already matches the file. No changes made.";
+        return;
+    }
+    target.text.replace(first, last - first, source.text);
+    target.endings.replace(line, removed, source.endings);
+    std::string bytes;
+    bool unsupported;
+    if (!target.serialize(bytes, job.error, &unsupported)) {
+        if (unsupported) job.error += " Switch the target to UTF-8 and retry.";
+        return;
+    }
+    job.insertion.ranges.push_back({uint32_t(first), uint32_t(last)});
+    edit.text = std::move(source.text);
+    edit.lengths.push_back(uint32_t(edit.text.size()));
+    edit.metadata.after = std::move(source.endings);
+    target = {};
 }
 
 static void discard_stage(const char *name, const ProfileWrite &profile) {
@@ -4150,8 +4186,10 @@ void FileJob::run() {
         [[fallthrough]];
     case Operation::Open:
     case Operation::Compare:
+    case Operation::InsertDocument:
     case Operation::Reload: {
-        if (op == Operation::Open || op == Operation::CompareDocument) {
+        const bool inserting = op == Operation::InsertDocument;
+        if (op == Operation::Open || op == Operation::CompareDocument || inserting) {
             if (picked) path = picked->path;
             normalize_path(path);
         }
@@ -4166,7 +4204,7 @@ void FileJob::run() {
         else if (state == FileResult::Changed || document.inspect().change != DiskChange::Unchanged)
             error = picked ? "File or folder changed. Select it again." : "File changed while reading. Try again.";
         else if (previewed && match_base(*previewed, document) != 2)
-            error = "File changed since the encoding preview. Open it again.";
+            error = "File changed since the preview. Select it again.";
         else if (reviewed && !view && match_base(*reviewed, document) != 2)
             error = reopen ? "File or folder changed again. Open it again to review the new version."
                            : "Disk changed again. Review again (F7).";
@@ -4199,7 +4237,11 @@ void FileJob::run() {
                 if (!reader.read({}, document.baseline, pages.next, error, this)) break;
                 if (document.inspect().change != DiskChange::Unchanged) error = stale_preview;
             } else if (preview_encoding || !document.baseline.decode(document.saved, input)) {
-                if (preview_encoding || (!interpretation && (op == Operation::Open || op == Operation::CompareDocument ||
+                if (inserting && (Utf16::has_bom(document.saved) || document.saved.compare(0, 3, "\xef\xbb\xbf") == 0)) {
+                    error = "Invalid or oversized Unicode document.";
+                    break;
+                }
+                if (preview_encoding || (!interpretation && (inserting || op == Operation::Open || op == Operation::CompareDocument ||
                                                             (op == Operation::Reload && !entry.path.empty())))) {
                     windows_preview = sample(document.saved, Encoding::Windows1250);
                     iso_preview = sample(document.saved, Encoding::Iso88592);
@@ -4211,6 +4253,20 @@ void FileJob::run() {
         }
         if (previewed && !error.empty()) break;
         previewed.reset();
+        if (inserting && error.empty()) {
+            if (document.baseline.text.empty()) error = "Empty document. Nothing to insert.";
+            else if (confirm) prepare_insertion(*this);
+            else {
+                insert_preview = text_sample(document.baseline.text);
+                // Valid BOM-less UTF-8 can also be a legacy byte stream.
+                if (document.baseline.encoding == Encoding::Utf8 &&
+                    std::any_of(document.saved.begin(), document.saved.end(), [](unsigned char c) { return c >= 128; })) {
+                    windows_preview = sample(document.saved, Encoding::Windows1250);
+                    iso_preview = sample(document.saved, Encoding::Iso88592);
+                }
+            }
+            if (document.inspect().change != DiskChange::Unchanged) error = "Source changed. Select it again.";
+        }
         if (error.empty() && op == Operation::CompareDocument) {
             if (patch) {
                 if (!patch->parse(*this) && error.empty()) error = "Invalid, mismatched or oversized unified diff.";

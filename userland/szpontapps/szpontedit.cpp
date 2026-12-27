@@ -973,7 +973,7 @@ private:
 class Editor final : public Widget {
     friend class EditorTabs;
     enum class Transition { Idle, Close, Window, Batch };
-    enum class PickerMode { Open, Save, Copy, Compare, Patch, Locate, LocateRecent };
+    enum class PickerMode { Open, Insert, Save, Copy, Compare, Patch, Locate, LocateRecent };
     struct PendingTransition {
         Transition action{Transition::Idle};
         unsigned long revision{0};
@@ -983,7 +983,7 @@ public:
     Editor(EditorWindow &window, EditorTabs &tabs, unsigned long id)
         : Widget("Editor"), window_(window), tabs_(tabs), id_(id), io_(tabs.io_) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 new_, open_, pair_, versions_, reload_, save_, save_as_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_, default_wrap_, default_numbers_,
+                 new_, open_, insert_, pair_, versions_, reload_, save_, save_as_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_, default_wrap_, default_numbers_,
                  default_encoding_, default_ending_, autosave_, reset_defaults_, keep_, copy_, locate_, query_, previous_, next_,
                   case_, regex_, selection_, all_tabs_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
                  compare_, format_, utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, recent_, text_, alternate_, review_, recents_, cleanup_panel_, dialog_}) add_child(item);
@@ -1096,6 +1096,7 @@ public:
         cancel_go_->on_click.connect([this]() { show_go(false); });
         new_->on_click.connect([this]() { tabs_.add(); });
         open_->on_click.connect([this]() { choose_file(PickerMode::Open); });
+        insert_->on_click.connect([this]() { choose_file(PickerMode::Insert); });
         recent_->on_click.connect([this]() { show_recent(); });
         versions_->on_click.connect([this]() { show_versions(); });
         recents_->back->on_click.connect([this]() { hide_recent(); });
@@ -1497,6 +1498,7 @@ public:
         }
         if (!event.modifiers().ctrl) return;
         if (key == XK_n || key == XK_N) { tabs_.add(); event.accept(); }
+        else if (key == XK_i || key == XK_I) { choose_file(PickerMode::Insert); event.accept(); }
         else if ((key == XK_l || key == XK_L) && event.modifiers().shift && !document_->path.empty()) {
             choose_file(PickerMode::Locate);
             event.accept();
@@ -1525,9 +1527,9 @@ public:
         int pad = ui_px(12), gap = ThemeManager::instance().spacing();
         int row = ThemeManager::instance().control_height();
         int left = pad, top = pad;
-        for (auto &button : {new_, open_, recent_, pair_, versions_, reload_, save_, save_as_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_}) {
+        for (auto &button : {new_, open_, insert_, recent_, pair_, versions_, reload_, save_, save_as_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_}) {
             int w = button == recent_ || button == pair_ || button == mark_button_ || button == marks_button_ ? ui_px(142) :
-                    button == defaults_ || button == versions_ || button == cleanup_ ? ui_px(114) :
+                    button == defaults_ || button == versions_ || button == cleanup_ || button == insert_ ? ui_px(114) :
                     button == save_as_ || button == wrap_ || button == numbers_ || button == indent_ ? ui_px(90) : ui_px(62);
             if (left + w > width() - pad && left > pad) { left = pad; top += row + gap; }
             button->set_bounds({left, top, w, row});
@@ -1740,12 +1742,12 @@ private:
         else if (recovery_published_ && !saving_ && !closing_) retire_session();
     }
 
-    bool apply_layout(LayoutEdit edit) {
+    bool apply_layout(LayoutEdit edit, bool preserve_selection = true) {
         if (query_->is_visible()) show_search(false);
         text_->set_match_index([ranges = std::move(edit.ranges)](const auto &, size_t, size_t, auto &hits) mutable {
             hits = std::move(ranges);
         });
-        bool applied = text_->apply_replacement(std::move(edit.replacement), true);
+        bool applied = text_->apply_replacement(std::move(edit.replacement), preserve_selection);
         text_->set_search({}, match_case_);
         return applied;
     }
@@ -1904,7 +1906,7 @@ private:
     std::unique_ptr<FileJob> request(Operation op) {
         // An idle save must not supersede a pending user operation before
         // its review, picker or confirmation has reached the UI.
-        if (op == Operation::Compare || op == Operation::Merge || op == Operation::CompareDocument ||
+        if (op == Operation::Compare || op == Operation::Merge || op == Operation::CompareDocument || op == Operation::InsertDocument ||
             op == Operation::Reload || op == Operation::ListVersions || op == Operation::ListRecent ||
             op == Operation::ListArchive || op == Operation::ReadVersion || op == Operation::RestoreVersion ||
             op == Operation::Forget || op == Operation::ClearRecent || op == Operation::SetHistory || op == Operation::FollowRename)
@@ -1943,6 +1945,54 @@ private:
         else dialog_->present(title, message, "Windows-1250", windows, "ISO-8859-2", iso);
     }
 
+    bool insertion_current(const FileJob &job) const {
+        auto view = text_->view_state();
+        return job.owner == id_ && window_.editor == this && current(job) && !closing_ && !saving_ &&
+               !document_->preview && !document_->unresolved && view.anchor == job.anchor && view.cursor == job.cursor;
+    }
+
+    void finish_insertion(std::shared_ptr<FileJob> job) {
+        if (job->generation != generation_ || closing_) return;
+        if (!insertion_current(*job) || modal())
+            return status("Target or selection changed. Insert again (Ctrl+I).", true);
+        if (!job->error.empty()) return status(job->error, true);
+        if (job->document.inspect().change != DiskChange::Unchanged)
+            return status("Source changed. Select it again (Ctrl+I).", true);
+        if (job->confirm) {
+            // Single current match collapses the caret after the inserted text;
+            // history retains the original selection, including its direction.
+            if (!apply_layout(std::move(job->insertion), false)) return status("Cannot insert. Buffer kept.", true);
+            autosave_paused_ = true;
+            cancel_autosave();
+            focus_editor();
+            return status("Inserted document. Ctrl+Z to undo. Save manually.");
+        }
+        auto submit = [this](std::unique_ptr<FileJob> next) {
+            if (!insertion_current(*next)) return status("Target changed. Insert again (Ctrl+I).", true);
+            interactive_ = {generation_, next->op};
+            status("Verifying insertion…");
+            io_.submit(std::move(next));
+        };
+        auto legacy = [this, job, submit]() { choose_encoding(job, submit); };
+        if (job->preview_encoding) return legacy();
+        auto apply = [this, job, submit]() {
+            job->confirm = true;
+            job->buffer = buffer_;
+            job->previewed = std::make_unique<Document>(std::move(job->document));
+            job->document = {};
+            submit(std::make_unique<FileJob>(std::move(*job)));
+        };
+        const auto &source = job->document.baseline;
+        auto title = "Insert: " + display_path(job->path.substr(job->path.rfind('/') + 1));
+        auto message = source.format() + " → " + encoding_name(buffer_.encoding) + " · " +
+                       std::to_string(source.text.size()) + " UTF-8 bytes\n" + job->insert_preview;
+        auto action = job->anchor == job->cursor ? "Insert" : "Replace selection";
+        status("Review the source before inserting.");
+        if (!job->interpretation && (!job->windows_preview.empty() || !job->iso_preview.empty()))
+            dialog_->present(title, message, action, apply, "Read as…", legacy);
+        else dialog_->present(title, message, action, apply);
+    }
+
     void complete(std::unique_ptr<FileJob> job) {
         if (interactive_ && interactive_->first == job->generation && interactive_->second == job->op)
             interactive_.reset();
@@ -1958,7 +2008,7 @@ private:
             deferred_ = std::move(job);
             return;
         }
-        if (job->preview_encoding && job->error.empty()) {
+        if (job->op != Operation::InsertDocument && job->preview_encoding && job->error.empty()) {
             if (!current(*job) || modal() || saving_ || closing_) return;
             return choose_encoding(std::move(job), [this](std::unique_ptr<FileJob> chosen) {
                 if (current(*chosen)) {
@@ -1968,6 +2018,8 @@ private:
             });
         }
         switch (job->op) {
+        case Operation::InsertDocument:
+            return finish_insertion(std::move(job));
         case Operation::Export: {
             if (export_timer_) Application::instance()->cancel_timer(std::exchange(export_timer_, 0));
             exporting_.reset();
@@ -2493,7 +2545,7 @@ private:
             text_->set_search({}, match_case_);
         }
         if (preview != was_preview) {
-            for (auto &button : {versions_, indent_, cleanup_, utf8_, bom_, le_, be_, windows_, iso_, lf_, crlf_, cr_,
+            for (auto &button : {insert_, versions_, indent_, cleanup_, utf8_, bom_, le_, be_, windows_, iso_, lf_, crlf_, cr_,
                                  regex_, selection_, all_tabs_, replace_, replace_all_}) button->set_enabled(!preview);
             replacement_->set_enabled(!preview);
             pair_->set_text(preview ? "Edit copy (Ctrl+E)" : "Compare (Shift+F7)");
@@ -2679,10 +2731,12 @@ private:
                      std::optional<RecentEntry> recent = {}, unsigned long observed = 0) {
         if (saving_ || closing_ || modal()) return;
         if (document_->preview && mode != PickerMode::Open && mode != PickerMode::Copy && mode != PickerMode::Locate && !recent) return;
+        if (mode == PickerMode::Insert && document_->unresolved) return pending_notice();
         cancel_page();
         ++generation_;
         const bool copy = mode == PickerMode::Copy, save = mode == PickerMode::Save || copy;
         const char *caption = mode == PickerMode::LocateRecent ? "Locate recent document" :
+                              mode == PickerMode::Insert ? "Insert document at selection" :
                               mode == PickerMode::Locate ? "Locate moved document" :
                               mode == PickerMode::Patch ? "Review unified diff" :
                               mode == PickerMode::Compare ? "Compare with one document" :
@@ -2691,10 +2745,23 @@ private:
         picker_ = std::make_shared<FilePicker>(caption, save, recent ? recent->path : copy ? document_->path + ".copy" : document_->path, &window_);
         if (!save) {
             picker_->set_multiple(true);
-            picker_->on_paths.connect([this, mode, recent, observed, generation = generation_, revision = revision_](const auto &files) {
+            picker_->on_paths.connect([this, mode, recent, observed, generation = generation_, revision = revision_,
+                                       view = text_->view_state()](const auto &files) {
                 if (mode == PickerMode::Open) return tabs_.open_selected(files);
                 if (files.size() != 1) return status("Select exactly one document.", true);
                 if (generation != generation_ || revision != revision_) return status("Document changed. Choose again.", true);
+                if (mode == PickerMode::Insert) {
+                    auto job = request(Operation::InsertDocument);
+                    job->anchor = view.anchor;
+                    job->cursor = view.cursor;
+                    if (!insertion_current(*job)) {
+                        interactive_.reset();
+                        return status("Target changed. Insert again (Ctrl+I).", true);
+                    }
+                    job->picked = files.front();
+                    status("Reading document to insert…");
+                    return io_.submit(std::move(job));
+                }
                 if (recent) return check_recent(*recent, observed, &files.front());
                 if (mode == PickerMode::Locate) {
                     reset_move();
@@ -3226,6 +3293,7 @@ private:
     std::shared_ptr<Button> cr_{std::make_shared<Button>("All to CR")};
     std::shared_ptr<Button> new_{std::make_shared<Button>("New")};
     std::shared_ptr<Button> open_{std::make_shared<Button>("Open")};
+    std::shared_ptr<Button> insert_{std::make_shared<Button>("Insert (Ctrl+I)")};
     std::shared_ptr<Button> recent_{std::make_shared<Button>("Recent (Ctrl+Shift+O)")};
     std::shared_ptr<RecentPanel> recents_{std::make_shared<RecentPanel>()};
     std::shared_ptr<Button> reload_{std::make_shared<Button>("Reload")};

@@ -372,7 +372,7 @@ struct SearchTask {
 
 enum class Operation { Page, EditRange, Export, SearchTabs, RecoverProfile, LoadPreferences, SavePreferences, ResetPreferences,
                        ListVersions, ListArchive, ReadVersion, RestoreVersion, ClearVersions,
-                       CompareDocument, ApplyDocument,
+                       CompareDocument, ApplyDocument, InsertDocument,
                        LoadSession, ResolveSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
                        ListRecent, RefreshRecent, SetHistory, Forget, ClearRecent, Remember, RenameRecent, UpdateVersion, UpdatePosition,
                        RememberClosed, ConsumeClosed };
@@ -407,6 +407,8 @@ struct FileJob {
     std::optional<Encoding> interpretation;
     bool preview_encoding{};
     std::string windows_preview, iso_preview;
+    std::string insert_preview;
+    LayoutEdit insertion;
     std::unique_ptr<Document> previewed;
     std::unique_ptr<Document> reviewed;
     std::vector<ChangeFragment> fragments;
