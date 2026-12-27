@@ -4,12 +4,33 @@
 #pragma once
 
 #include "szpontcalc_relocation.hpp"
+#include "szpontcalc_text_transfer.hpp"
 #include <deque>
 #include <functional>
 #include <pthread.h>
 #include <sys/eventfd.h>
 
 namespace CalcDocument {
+
+// Export never adopts the published version as a worksheet or draft binding.
+inline std::string export_text(Target &dest, const Target &sheet, const std::vector<Record> &rows,
+                               bool tsv, bool &published) {
+    published = false;
+    if (rows.empty()) return "Select calculations first.";
+    if (auto home = std::getenv("HOME"); home && *home == '/') {
+        file_version_t recovery{};
+        auto path = std::string(home) + "/.szpontcalc-recovery";
+        if (!szpont_lversion(path.c_str(), &recovery) && same(recovery, dest.parent))
+            return "Choose a destination outside the recovery folder.";
+    }
+    if (sheet.version && (dest.path == sheet.path || (dest.version && same(*dest.version, *sheet.version)) ||
+        (same(dest.parent, sheet.parent) && dest.path.substr(dest.path.rfind('/') + 1) ==
+                                           sheet.path.substr(sheet.path.rfind('/') + 1))))
+        return "Choose a destination other than the current worksheet.";
+    auto error = save_sheet(dest, encode_text(rows, tsv), published);
+    if (published && !error.empty()) error = confirm_sync(dest);
+    return error;
+}
 
 enum class BindingResult { Stale, Failed, RetrySync, Ready };
 

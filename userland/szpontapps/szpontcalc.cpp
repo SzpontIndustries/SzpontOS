@@ -219,6 +219,15 @@ protected:
     }
 };
 
+class ReviewList final : public ListBox {
+public:
+    std::optional<CalcDocument::TextTransfer> transfer;
+private:
+    bool can_mark(int i) const override {
+        return !transfer || (static_cast<size_t>(i) < transfer->rows.size() && !transfer->rows[i].result.empty());
+    }
+};
+
 class Calculator final : public Widget {
     using Action = CalcDocument::Executor::Completion;
 public:
@@ -252,7 +261,7 @@ public:
             button->on_click.connect([this, symbol]() { press(symbol); });
         }
         keys_.back()->set_style(ButtonStyle::Primary);
-        for (auto label : {"New", "Open…", "Save", "Save As…", "Drafts", "Unmerge"}) {
+        for (auto label : {"New", "Open…", "Save", "Save As…", "Drafts", "Unmerge", "Import…", "Export…"}) {
             tools_.push_back(std::make_shared<Button>(label));
             add_child(tools_.back());
         }
@@ -271,6 +280,9 @@ public:
                 checkpoint();
             });
         });
+        tools_[6]->on_click.connect([this] { import_text(); });
+        tools_[7]->on_click.connect([this] { select_export(); });
+        review_->on_selected.connect([this](int) { if (review_->transfer) transfer_heading(); });
         for (auto label : {"Edit", "Insert", "Delete", "Up", "Down", "Undo", "Redo"}) {
             row_tools_.push_back(std::make_shared<Button>(label));
             add_child(row_tools_.back());
@@ -356,7 +368,7 @@ public:
             return;
         }
         tools_[5]->set_visible(previous_.has_value());
-        int count = 5 + tools_[5]->is_visible();
+        int count = 7 + tools_[5]->is_visible();
         int tool_width = (width() - 2 * pad - (count - 1) * gap) / count;
         int column = 0;
         for (auto &tool : tools_) {
@@ -411,6 +423,8 @@ protected:
         case XK_y: case XK_Y: replay(true); break;
         case XK_n: case XK_N: replace(false); break;
         case XK_o: case XK_O: replace(true); break;
+        case XK_i: case XK_I: import_text(); break;
+        case XK_e: case XK_E: select_export(); break;
         case XK_s: case XK_S: save(event.modifiers().shift); break;
         default: return;
         }
@@ -453,7 +467,7 @@ private:
     void check_disk() {
         if (closed_ || !sheet_.target.version) return;
         watch_.tick();
-        if (checking_ || busy() || locating_ || !candidates_.empty() || !watch_.take()) return;
+        if (checking_ || busy() || locating_ || review_->transfer || !candidates_.empty() || !watch_.take()) return;
         checking_ = true;
         io_.submit([this, path = sheet_.target.path, operation = operation_](CalcDocument::Draft &) {
             auto state = CalcDocument::observe(path);
@@ -462,7 +476,7 @@ private:
                 if (closed_) return;
                 // A publication or switch may have run behind the probe. Only
                 // compare against the binding installed by its completion.
-                if (operation != operation_ || busy() || !candidates_.empty())
+                if (operation != operation_ || busy() || review_->transfer || !candidates_.empty())
                     return watch_.request();
                 if (observed_ && state.equivalent(*observed_)) return;
                 if (observed_ && state.parent.filesystem && !CalcDocument::same(state.parent, observed_->parent))
@@ -677,6 +691,8 @@ private:
     }
 
     void end_review() {
+        review_->set_multiple(false);
+        review_->transfer.reset();
         locating_ = false;
         locations_.clear();
         stale_ = false;
@@ -1111,9 +1127,136 @@ private:
         }, true);
     }
 
+    void transfer_heading() {
+        auto count = review_->selected_indices().size();
+        heading_ = std::string(review_->transfer->source.version ? "Import" : "Export") + " · " +
+                   std::to_string(count) + " selected · Ctrl/Shift to select · Ctrl+A all valid";
+        actions_[0]->set_enabled(count != 0);
+        actions_[1]->set_enabled(count != 0);
+        update();
+    }
+
+    void show_transfer(CalcDocument::TextTransfer data) {
+        bool importing = data.source.version.has_value();
+        auto entries = std::move(data.entries);
+        review_->transfer = std::move(data);
+        review_->set_multiple(true);
+        show_review(std::move(entries), {}, importing ? "Append" : "Export TXT…",
+                    importing ? "Replace…" : "Export TSV…", "Clear selection");
+        if (!importing) review_->set_selected(static_cast<int>(selected_row().value_or(0)));
+        transfer_heading();
+    }
+
+    void import_text() {
+        if (busy() || review_->is_visible()) return;
+        if (sheet_.edited) return report("Finish or cancel the current input first.");
+        picker_ = std::make_shared<FilePicker>("Import calculations", false, "", window(),
+            std::vector<FilePicker::Filter>{{"UTF-8 text", {"txt", "tsv"}}});
+        picker_->set_multiple(true);
+        picker_->on_paths.connect([this](const auto &files) {
+            if (files.size() != 1) return report("Choose one text file.");
+            command([this, file = files.front()](CalcDocument::Draft &) mutable -> Action {
+                CalcDocument::TextTransfer data;
+                data.source = {file.path, file.parent, file.version};
+                auto error = CalcDocument::preview_text(data, [](const auto &text, auto &result) -> std::string {
+                    Expression parser(text);
+                    double value;
+                    if (!parser.evaluate(value)) return parser.error();
+                    result = format_result(value);
+                    return {};
+                }, [](const std::string &text) {
+                    const char *end = nullptr;
+                    double value;
+                    return decimal(text.c_str(), end, value) && !*end;
+                });
+                if (!error.empty()) return [this, error] { report(error); };
+                return [this, data = std::move(data)]() mutable { show_transfer(std::move(data)); };
+            }, true);
+        });
+        picker_->show();
+    }
+
+    void apply_import(std::vector<CalcDocument::Record> rows, bool replace) {
+        // Prepare the single history entry off the live sheet. Only expose it
+        // once the corresponding recovery snapshot has been published.
+        command([this, source = review_->transfer->source, next = sheet_, history = edits_,
+                 before = selected_row().value_or(0), rows = std::move(rows), replace]
+                (CalcDocument::Draft &draft) mutable -> Action {
+            size_t count = next.records.size();
+            size_t last = (replace ? 0 : count) + rows.size() - 1;
+            if (!history.replace(next, replace ? 0 : count, replace ? count : 0, std::move(rows), before, last))
+                return [this] { dialog_->present("Worksheet limit", "Select fewer calculations.", "OK", {}); };
+            next.input = next.records.back().result;
+            auto status = CalcDocument::commit_binding(draft, next, source, true);
+            return [this, status, next = std::move(next), history = std::move(history), last]() mutable {
+                using CalcDocument::BindingResult;
+                if (status == BindingResult::Stale || status == BindingResult::Failed)
+                    return dialog_->present("Import cancelled", status == BindingResult::Stale ?
+                        "Source changed. Reopen the text file." : "Cannot store the recovery draft. Retry.", "OK", {});
+                end_review();
+                sheet_ = std::move(next);
+                edits_ = std::move(history);
+                dirty_ = edits_.dirty();
+                ++generation_;
+                checkpoint_pending_ = false;
+                draft_failed_ = status == BindingResult::RetrySync;
+                result_ = sheet_.input;
+                input_->set_text(result_);
+                error_.clear();
+                refresh_history(last);
+            };
+        }, true);
+    }
+
+    void select_export() {
+        if (busy() || review_->is_visible()) return;
+        if (sheet_.records.empty()) return report("No calculations to export.");
+        CalcDocument::TextTransfer data;
+        for (const auto &row : sheet_.records) data.add(data.rows.size() + 1, row);
+        show_transfer(std::move(data));
+    }
+
+    void export_selection(std::vector<CalcDocument::Record> rows, bool tsv) {
+        std::string extension = tsv ? "tsv" : "txt";
+        picker_ = std::make_shared<FilePicker>("Export calculations", true, "", window(),
+            std::vector<FilePicker::Filter>{{tsv ? "Tab-separated values" : "UTF-8 text", {extension}}});
+        picker_->set_save_extension(extension);
+        picker_->on_save().connect([this, rows = std::move(rows), tsv](const auto &target) {
+            command([this, dest = target, sheet = sheet_.target, rows, tsv](CalcDocument::Draft &) mutable {
+                bool published;
+                auto error = CalcDocument::export_text(dest, sheet, rows, tsv, published);
+                return [this, error, published, count = rows.size()] {
+                    if (!error.empty()) return dialog_->present("Export not confirmed", published ?
+                        "File published. Check the destination before retrying export." : error, "OK", {});
+                    end_review();
+                    dialog_->present("Export complete", std::to_string(count) + " calculations exported.", "OK", {});
+                };
+            }, true);
+        });
+        picker_->show();
+    }
+
+    void transfer_action(int index) {
+        if (index == 2) {
+            review_->set_selected(-1);
+            review_->set_focus();
+            return transfer_heading();
+        }
+        std::vector<CalcDocument::Record> rows;
+        for (int i : review_->selected_indices()) rows.push_back(review_->transfer->rows[i]);
+        if (rows.empty()) return;
+        if (!review_->transfer->source.version) return export_selection(std::move(rows), index == 1);
+        if (!index) return apply_import(std::move(rows), false);
+        auto message = "Replace all worksheet rows with " + std::to_string(rows.size()) + " selected calculations?";
+        dialog_->present("Replace calculations?", message, "Replace", [this, rows = std::move(rows)]() mutable {
+            apply_import(std::move(rows), true);
+        });
+    }
+
     void review_action(int index) {
         if (busy()) return;
         if (index == 3) return end_review();
+        if (review_->transfer) return transfer_action(index);
         if (locating_) {
             if (index == 1) return choose_location();
             if (index == 2) return save(true, {}, true);
@@ -1432,7 +1575,7 @@ private:
     CalcDocument::RowHistory edits_;
     std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
     std::shared_ptr<FilePicker> picker_;
-    std::shared_ptr<ListBox> review_{std::make_shared<ListBox>()};
+    std::shared_ptr<ReviewList> review_{std::make_shared<ReviewList>()};
     std::vector<std::shared_ptr<Button>> actions_;
     std::vector<CalcDocument::Target> candidates_;
     std::vector<CalcDocument::Target> locations_;
