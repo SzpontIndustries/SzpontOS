@@ -356,8 +356,10 @@ static int usage(void) {
                     "       rm --trash-list\n"
                     "       rm --trash-contents [--ids0]\n"
                     "       rm --trash-restore ID [DIRECTORY]\n"
-                    "       rm --trash-restore [--dry-run] [-v] --ids0-from=FILE [DIRECTORY]\n"
+                    "       rm --trash-restore [--dry-run] [--skip-conflicts] [-v] --ids0-from=FILE [DIRECTORY]\n"
                     "       --ids0 writes NUL-terminated IDs; use FILE=- for stdin (up to 4096 IDs).\n"
+                    "       --skip-conflicts leaves occupied and competing names in Trash.\n"
+                    "       Nested targets require separate restores, parent first.\n"
                     "       rm --trash-resume ID... | rm --trash-rollback ID...\n"
                     "Rollback cancels reservations; published moves are only synced.\n");
     return 1;
@@ -375,11 +377,12 @@ int main(int argc, char **argv) {
         if ((argc == 3 || argc == 4) && valid_id(argv[2]))
             return trash_restore(argv[2], argc == 4 ? argv[3] : NULL);
         const char *file = NULL, *destination = NULL;
-        bool preview = false, options = true;
+        bool preview = false, skip_conflicts = false, options = true;
         for (int i = 2; i < argc; ++i) {
             const char *arg = argv[i];
             if (options && !strcmp(arg, "--")) options = false;
             else if (options && !strcmp(arg, "--dry-run")) preview = true;
+            else if (options && !strcmp(arg, "--skip-conflicts")) skip_conflicts = true;
             else if (options && (!strcmp(arg, "-v") || !strcmp(arg, "--verbose"))) verbose = true;
             else if (options && !strncmp(arg, "--ids0-from=", 12)) {
                 if (file || !arg[12]) return usage();
@@ -387,7 +390,7 @@ int main(int argc, char **argv) {
             } else if (!destination && (!options || *arg != '-')) destination = arg;
             else return usage();
         }
-        return file ? trash_restore_batch(file, destination, preview) : usage();
+        return file ? trash_restore_batch(file, destination, preview, skip_conflicts) : usage();
     }
     if (argc > 1 && (!strcmp(argv[1], "--trash-resume") || !strcmp(argv[1], "--trash-rollback"))) {
         if (argc < 3) return usage();

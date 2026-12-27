@@ -294,8 +294,10 @@ static int plan_restore(journal_t *j, trash_move_t *m, const char *home, const e
 /* One no-replace rename for the entire tree, followed by a distinct guarded
  * unlink. On replay only the exact moved inode can authorize cleanup. */
 enum restore_action { PROBE_NEW, PROBE_CURRENT, SAVE_RESTORE, MOVE_PAYLOAD, CLEAN_RECORD };
+enum restore_state { PAYLOAD_PENDING, NAME_OCCUPIED, CLEANUP_PENDING, RECORD_REMOVED };
 
-static int restore_step(journal_t *j, trash_move_t *m, enum restore_action action) {
+static int restore_step(journal_t *j, trash_move_t *m, enum restore_action action,
+                        enum restore_state *state) {
     trash_t *t = &m->trash;
     file_version_t moved = m->intent.source;
     if (m->intent.directory && (moved.filesystem >> 63)) ++moved.changes;
@@ -319,7 +321,9 @@ static int restore_step(journal_t *j, trash_move_t *m, enum restore_action actio
         if (!error) error = slot(m->record.path, &m->record.version, &record);
         if (!error) {
             error = slot(m->src.path, &moved, &target);
-            if (payload && target) return EEXIST;
+            /* A foreign target is a name conflict only while the verified
+             * payload and sidecar are still in Trash. Never adopt it on replay. */
+            if (payload && target && error == EAGAIN) error = 0;
         }
         if (!error && (payload || target)) {
             struct stat st;
@@ -333,7 +337,12 @@ static int restore_step(journal_t *j, trash_move_t *m, enum restore_action actio
         }
         if (error) return error;
         if (epoch != szpont_tree_epoch()) continue;
+        if (payload && record && target) {
+            if (state) *state = NAME_OCCUPIED;
+            return EEXIST;
+        }
         if (payload == target || (payload && !record)) return EAGAIN;
+        if (state) *state = payload ? PAYLOAD_PENDING : record ? CLEANUP_PENDING : RECORD_REMOVED;
         if (action == CLEAN_RECORD) {
             if (!target) return EAGAIN;
             if (!record) return 0;
@@ -359,13 +368,13 @@ static int finish_restore(journal_t *j, trash_move_t *m, bool fresh, bool batch)
     int error = pin_directory(&m->trash.files, &files);
     if (!error) error = pin_directory(&m->parent, &parent);
     if (!error) error = pin_directory(&m->trash.info, &info);
-    if (!error && fresh) error = restore_step(j, m, SAVE_RESTORE);
+    if (!error && fresh) error = restore_step(j, m, SAVE_RESTORE, NULL);
     if (!error && fsync(j->fd)) error = errno;
-    if (!error) error = restore_step(j, m, MOVE_PAYLOAD);
+    if (!error) error = restore_step(j, m, MOVE_PAYLOAD, NULL);
     if (parent >= 0 && fsync(parent) && !error) error = errno;
     if (files >= 0 && fsync(files) && !error) error = errno;
     if (!error) error = reopen_move(m);
-    if (!error) error = restore_step(j, m, CLEAN_RECORD);
+    if (!error) error = restore_step(j, m, CLEAN_RECORD, NULL);
     if (info >= 0 && fsync(info) && !error) error = errno;
     if (info >= 0 && close(info) && !error) error = errno;
     if (parent >= 0 && close(parent) && !error) error = errno;
