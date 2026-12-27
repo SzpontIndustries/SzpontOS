@@ -184,41 +184,154 @@ static inline int session_parse_profile(char *data, session_settings_t *out) {
     return 0;
 }
 
-static inline int session_read_profile(const char *home, session_settings_t *out) {
-    char path[256], data[256];
-    if (session_profile_path(home, path, 0)) return -1;
-    strcat(path, "/session.conf");
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    if (fd < 0) return -1;
-    struct stat st;
-    int valid = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() && !(st.st_mode & 0022) &&
-                st.st_size > 0 && st.st_size < (off_t)sizeof(data) && read(fd, data, sizeof(data)) == st.st_size;
-    if (close(fd)) return -1;
-    if (valid && !memchr(data, 0, st.st_size)) {
-        data[st.st_size] = 0;
-        if (!session_parse_profile(data, out)) return 0;
-    }
-    errno = EINVAL;
+#define SESSION_RETRY(call) ({ int rc_; do { rc_ = (call); } while (rc_ < 0 && errno == EINTR); rc_; })
+
+typedef struct {
+    int dir; /* borrowed from the lock owner */
+    char home[201], path[256], original[256];
+    file_version_t parent, base, published;
+} session_update_t;
+
+static inline int session_same_object(const file_version_t *a, const file_version_t *b) {
+    return a->filesystem && a->filesystem == b->filesystem && a->inode == b->inode && a->generation == b->generation;
+}
+
+static inline int session_attached(const session_update_t *u) {
+    char dir[256];
+    file_version_t now;
+    if (session_profile_path(u->home, dir, 0) || SESSION_RETRY(szpont_lversion(dir, &now))) return -1;
+    if (session_same_object(&u->parent, &now)) return 0;
+    errno = EAGAIN;
     return -1;
 }
 
-typedef struct { char path[256], temporary[256]; } session_update_t;
+static inline int session_matches(const session_update_t *u, const file_version_t *expected) {
+    file_version_t now;
+    if (session_attached(u)) return 0;
+    if (SESSION_RETRY(szpont_lversion(u->path, &now))) return !expected->filesystem && errno == ENOENT;
+    return session_same_object(expected, &now) && expected->changes == now.changes;
+}
+
+/* Missing is an explicit create-only baseline. Keep the exact bytes for undo,
+ * including legacy profiles without input fields. */
+static inline int session_begin_profile(const char *home, int dir, session_update_t *u, session_settings_t *out) {
+    memset(u, 0, sizeof(*u));
+    u->dir = dir;
+    if (session_profile_path(home, u->path, 0) || SESSION_RETRY(fversion(dir, &u->parent))) return -1;
+    strcpy(u->home, home);
+    strcat(u->path, "/session.conf");
+    if (session_attached(u)) return -1;
+    int fd = SESSION_RETRY(openat(dir, "session.conf", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
+    if (fd < 0) {
+        if (errno != ENOENT) return -1;
+        if (session_matches(u, &u->base)) return 0;
+        errno = EAGAIN;
+        return -1;
+    }
+    struct stat st;
+    int error = 0;
+    if (SESSION_RETRY(fversion(fd, &u->base)) || SESSION_RETRY(fstat(fd, &st))) error = errno;
+    else if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 0022) ||
+             st.st_size <= 0 || st.st_size >= (off_t)sizeof(u->original)) error = EINVAL;
+    for (size_t pos = 0; !error && pos < (size_t)st.st_size;) {
+        ssize_t n = read(fd, u->original + pos, st.st_size - pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { error = n ? errno : EIO; break; }
+        pos += n;
+    }
+    if (close(fd) && !error) error = errno;
+    if (!error && !session_matches(u, &u->base)) error = EAGAIN;
+    char data[256];
+    if (!error && (memchr(u->original, 0, st.st_size) || session_parse_profile(strcpy(data, u->original), out)))
+        error = EINVAL;
+    if (!error) return 0;
+    errno = error;
+    return -1;
+}
+
+static inline int session_read_profile(const char *home, session_settings_t *out) {
+    char path[256];
+    if (session_profile_path(home, path, 0)) return -1;
+    int dir = SESSION_RETRY(open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (dir < 0) return -1;
+    session_update_t u;
+    int error = session_begin_profile(home, dir, &u, out) ? errno : u.base.filesystem ? 0 : ENOENT;
+    close(dir);
+    if (!error) return 0;
+    errno = error;
+    return -1;
+}
 
 /* The directory inode remains stable across atomic replacements. Hold the
  * descriptor from the initial read through X11 verification and rename. */
 static inline int session_lock_profile(const char *home, int operation) {
     char path[256];
     if (session_profile_path(home, path, operation == LOCK_EX)) return -1;
-    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-    if (fd < 0 || !flock(fd, operation | LOCK_NB)) return fd;
+    int fd = SESSION_RETRY(open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+    if (fd < 0 || !SESSION_RETRY(flock(fd, operation | LOCK_NB))) return fd;
     int error = errno;
     close(fd);
     errno = error;
     return -1;
 }
 
-/* Finish all fallible data writes before changing the running X server. */
-static inline int session_stage_profile(const char *home, const session_settings_t *s, session_update_t *update) {
+/* Only the directory change counter may advance while staging sibling files.
+ * The kernel verifies both file versions, parent and epoch under its rename lock. */
+static inline int session_publish(const session_update_t *u, const char *from, const file_version_t *source,
+                                  const file_version_t *target) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        unsigned long epoch = szpont_tree_epoch();
+        file_version_t parent;
+        if (session_attached(u) || SESSION_RETRY(fversion(u->dir, &parent))) return -1;
+        if (!session_same_object(&parent, &u->parent)) break;
+        if (!SESSION_RETRY(szpont_publish_sibling(from, target ? u->path : NULL, source,
+                target && target->filesystem ? target : NULL, &parent, epoch))) return 0;
+        if (errno != EAGAIN || epoch == szpont_tree_epoch()) return -1;
+    }
+    errno = EAGAIN;
+    return -1;
+}
+
+static inline int session_replace(const session_update_t *u, const char *data, size_t len,
+                                  const file_version_t *target, file_version_t *result) {
+    if (session_attached(u)) return -1;
+    char temp[256];
+    strcpy(temp, u->path);
+    char *leaf = strrchr(temp, '/') + 1;
+    int fd = -1;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        unsigned char random[16];
+        if (SESSION_RETRY(getentropy(random, sizeof(random)))) return -1;
+        char *suffix = strcpy(leaf, ".session-") + sizeof(".session-") - 1;
+        for (unsigned i = 0; i < sizeof(random); ++i) suffix[i] = "0123456789abcdef"[random[i] & 15];
+        suffix[sizeof(random)] = 0;
+        fd = SESSION_RETRY(openat(u->dir, leaf, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+        if (fd >= 0 || errno != EEXIST) break;
+    }
+    if (fd < 0) return -1;
+    int error = 0;
+    for (size_t pos = 0; pos < len;) {
+        ssize_t n = write(fd, data + pos, len - pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { error = n ? errno : EIO; break; }
+        pos += n;
+    }
+    if (!error && SESSION_RETRY(fsync(fd))) error = errno;
+    file_version_t staged;
+    int known = !SESSION_RETRY(fversion(fd, &staged));
+    if (!known && !error) error = errno;
+    if (close(fd) && !error) error = errno;
+    if (!error && session_publish(u, temp, &staged, target)) error = errno;
+    if (error) {
+        if (known) session_publish(u, temp, &staged, NULL);
+        errno = error;
+        return -1;
+    }
+    *result = staged; /* Rename preserves this version. Never adopt a later writer's inode. */
+    return SESSION_RETRY(fsync(u->dir));
+}
+
+static inline int session_commit_profile(session_update_t *update, const session_settings_t *s) {
     char data[256], check[256];
     session_settings_t parsed;
     int n = snprintf(data, sizeof(data), "%s\n%s\n%s\nKEYBOARD_REPEAT=%d\nPOINTER_ACCEL=%d\nPOINTER_THRESHOLD=%d\n",
@@ -227,28 +340,18 @@ static inline int session_stage_profile(const char *home, const session_settings
         errno = EINVAL;
         return -1;
     }
-    if (session_profile_path(home, update->path, 1)) return -1;
-    strcat(update->path, "/session.conf");
-    strcpy(update->temporary, update->path);
-    strcat(update->temporary, ".XXXXXX");
-    int fd = mkstemp(update->temporary);
-    if (fd < 0) return -1;
-    ssize_t written = write(fd, data, n);
-    int error = written < 0 ? errno : written != n ? ENOSPC : fsync(fd) ? errno : 0;
-    if (close(fd) && !error) error = errno;
-    if (!error) return 0;
-    unlink(update->temporary);
-    errno = error;
-    return -1;
+    return session_replace(update, data, n, &update->base, &update->published);
 }
 
-static inline int session_commit_profile(const session_update_t *update) {
-    if (!rename(update->temporary, update->path)) return 0;
-    int error = errno;
-    unlink(update->temporary);
-    errno = error;
-    return -1;
+static inline int session_rollback_profile(session_update_t *u) {
+    if (!u->published.filesystem) return 0;
+    if (u->base.filesystem)
+        return session_replace(u, u->original, strlen(u->original), &u->published, &u->base);
+    if (session_publish(u, u->path, &u->published, NULL)) return -1;
+    return SESSION_RETRY(fsync(u->dir));
 }
+
+#undef SESSION_RETRY
 
 static inline int export_session_settings(const session_settings_t *s) {
     if (setenv("LANG", s->lang + sizeof("LANG=") - 1, 1) ||

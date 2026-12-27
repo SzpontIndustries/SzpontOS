@@ -1900,6 +1900,7 @@ private:
         }
         ~ProfileLock() { release(); }
     } session_lock_;
+    session_update_t session_update_{};
 
     bool prepare_session() {
         session_conflicts_ = 0;
@@ -1912,7 +1913,7 @@ private:
         }
 
         auto profile = session_settings(0);
-        if (session_read_profile(home, &profile) && errno != ENOENT) {
+        if (session_begin_profile(home, session_lock_.fd, &session_update_, &profile)) {
             save_error_ = std::string("Cannot read profile: ") + strerror(errno);
             session_lock_.release();
             return false;
@@ -1960,45 +1961,58 @@ private:
         auto &backend = X11Backend::instance();
         const auto &profile = merged_region_;
         const auto &input = profile.input;
-        session_update_t update;
-        if (session_stage_profile(getenv("HOME"), &profile, &update)) {
-            save_error_ = std::string("Profile: ") + strerror(errno);
-            return false;
-        }
         X11Backend::InputControls before{};
         auto layout = backend.keyboard_layout();
         const char *next = session_layout(&profile);
         bool change_layout = layout != next;
-        FileSnapshot previous;
-        // Rename preserves the staged inode. Obtain its identity before any
-        // X11 change so even a failure immediately after publication is undoable.
-        if (!previous.capture(update.path) || lstat(update.temporary, &previous.published) ||
-            layout.empty() || !backend.input_controls(before)) {
-            unlink(update.temporary);
+        if (layout.empty() || !backend.input_controls(before)) {
             save_error_ = "Cannot read current input settings.";
             return false;
         }
-        undo_.push_back([change_layout, layout, before] {
+        // Register before commit: directory fsync can fail after a successful rename.
+        undo_.push_back([this, layout, before, old = session_settings(1)] {
+            auto &u = session_update_;
+            bool restored = !session_rollback_profile(&u);
+            if (!restored) {
+                int error = errno;
+                save_error_ += std::string(" Profile rollback: ") + strerror(error) + ".";
+            }
+            bool external = !session_matches(&u, &u.base);
+            if (!external && !u.published.filesystem) return restored;
+
+            auto region = old;
+            auto controls = before;
+            auto keyboard = layout;
+            if (external) {
+                // A newer profile (or our own publication if undo failed) wins.
+                auto current = session_settings(0);
+                if (!session_read_profile(u.home, &current) || errno == ENOENT) {
+                    region = current;
+                    keyboard = session_layout(&region);
+                    controls = {region.input.repeat != 0, region.input.acceleration, 1, region.input.threshold};
+                } else restored = false;
+            }
             auto &backend = X11Backend::instance();
-            bool restored = !change_layout || backend.keyboard_layout() == layout || backend.set_keyboard_layout(layout);
-            return backend.set_input_controls(before) && restored;
+            bool mapped = backend.keyboard_layout() == keyboard || backend.set_keyboard_layout(keyboard);
+            // XKB map installation can reset repeat; always restore controls last.
+            bool applied = backend.set_input_controls(controls);
+            bool activated = !export_session_settings(&region) && !load_session_settings();
+            if (external) backend.notify_session_settings();
+            return restored && mapped && applied && activated;
         });
+        if (session_commit_profile(&session_update_, &profile)) {
+            int error = errno;
+            save_error_ = std::string(session_update_.published.filesystem ? "Profile sync: " : "Profile save: ") +
+                          strerror(error);
+            return false;
+        }
         if ((change_layout && !backend.set_keyboard_layout(next)) ||
             !backend.set_input_controls({input.repeat != 0, input.acceleration, 1, input.threshold})) {
-            unlink(update.temporary);
             save_error_ = "X11 rejected settings.";
             return false;
         }
-        if (session_commit_profile(&update)) {
-            save_error_ = std::string("Profile: ") + strerror(errno);
-            return false;
-        }
-        undo_.push_back([file = std::move(previous)] { return file.restore(); });
-        undo_.push_back([old = session_settings(1)] {
-            return !export_session_settings(&old) && !load_session_settings();
-        });
-        if (fsync(session_lock_.fd) || export_session_settings(&profile) || load_session_settings()) {
-            save_error_ = "Cannot sync or activate session settings.";
+        if (export_session_settings(&profile) || load_session_settings()) {
+            save_error_ = "Cannot activate session settings.";
             return false;
         }
         return true;
@@ -2085,6 +2099,11 @@ private:
     }
 
     void finish_save() {
+        if (session_lock_.fd >= 0 && !session_matches(&session_update_, &session_update_.published)) {
+            save_error_ = "Session profile changed during save.";
+            rollback_save();
+            return;
+        }
         undo_.clear();
         session_lock_.release();
         bool regional = region_dirty_;
