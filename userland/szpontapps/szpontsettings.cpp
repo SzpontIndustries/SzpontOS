@@ -21,7 +21,9 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <signal.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -593,37 +595,196 @@ protected:
     }
 };
 
+// Keep the selection's identity across resizes, including while another image
+// is being decoded. A replacement must be explicitly selected again.
+struct WallpaperSource {
+    std::string path;
+    struct stat selected{};
+
+    bool matches() const {
+        struct stat now{};
+        if (!S_ISREG(selected.st_mode)) return false;
+        int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) return false;
+        bool ok = !fstat(fd, &now);
+        close(fd);
+        return ok && S_ISREG(now.st_mode) && now.st_dev == selected.st_dev && now.st_ino == selected.st_ino &&
+               now.st_size == selected.st_size && now.st_mtime == selected.st_mtime &&
+               now.st_mtim.tv_nsec == selected.st_mtim.tv_nsec && now.st_ctime == selected.st_ctime &&
+               now.st_ctim.tv_nsec == selected.st_ctim.tv_nsec;
+    }
+};
+
+// One decoder, one replaceable request and one result. Only the UI thread
+// touches Application, theme state and widgets.
+class WallpaperDecoder {
+public:
+    struct Request {
+        uint64_t id{};
+        WallpaperSource source;
+        Size size;
+    };
+    struct Result {
+        uint64_t id{};
+        std::unique_ptr<BitmapSurface> image;
+    };
+
+    WallpaperDecoder() {
+        if (fd_ >= 0 && pthread_create(&thread_, nullptr, [](void *arg) -> void * {
+                static_cast<WallpaperDecoder *>(arg)->run();
+                return nullptr;
+            }, this)) {
+            close(fd_);
+            fd_ = -1;
+        }
+    }
+
+    ~WallpaperDecoder() {
+        if (fd_ >= 0) {
+            stop();
+            pthread_join(thread_, nullptr);
+            close(fd_);
+        }
+        pthread_cond_destroy(&wake_);
+        pthread_mutex_destroy(&mutex_);
+    }
+
+    int fd() const { return fd_; }
+
+    void stop() {
+        pthread_mutex_lock(&mutex_);
+        stopping_ = true;
+        pthread_cond_signal(&wake_);
+        pthread_mutex_unlock(&mutex_);
+    }
+
+    void submit(Request request) {
+        pthread_mutex_lock(&mutex_);
+        pending_ = std::move(request);
+        pthread_cond_signal(&wake_);
+        pthread_mutex_unlock(&mutex_);
+    }
+
+    Result take() {
+        uint64_t count;
+        while (read(fd_, &count, sizeof(count)) < 0 && errno == EINTR) {}
+        pthread_mutex_lock(&mutex_);
+        Result result = std::move(ready_);
+        ready_ = {};
+        pthread_mutex_unlock(&mutex_);
+        return result;
+    }
+
+private:
+    void run() {
+        pthread_mutex_lock(&mutex_);
+        for (;;) {
+            while (!stopping_ && !pending_.id) pthread_cond_wait(&wake_, &mutex_);
+            if (stopping_) break;
+            Request job = std::move(pending_);
+            pending_ = {};
+            pthread_mutex_unlock(&mutex_);
+
+            Result result{job.id, nullptr};
+            if (job.source.matches()) {
+                result.image = load_artwork(job.source.path, job.size, true);
+                if (!job.source.matches()) result.image.reset();
+            }
+
+            pthread_mutex_lock(&mutex_);
+            if (stopping_ || pending_.id) continue;
+            ready_ = std::move(result);
+            pthread_mutex_unlock(&mutex_);
+            uint64_t one = 1;
+            while (write(fd_, &one, sizeof(one)) < 0 && errno == EINTR) {}
+            pthread_mutex_lock(&mutex_);
+        }
+        pthread_mutex_unlock(&mutex_);
+    }
+
+    int fd_{eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
+    pthread_t thread_{};
+    pthread_mutex_t mutex_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t wake_ = PTHREAD_COND_INITIALIZER;
+    bool stopping_{};
+    Request pending_;
+    Result ready_;
+};
+
 class WallpaperPreviewWidget final : public Widget {
 public:
-    WallpaperPreviewWidget() : Widget("WallpaperPreview") {}
-
-    void set_path(const std::string &path) {
-        std::string resolved = (path.empty() || path == "auto") ? default_wallpaper() : path;
-        if (path == path_ && resolved == resolved_path_ && image_) return;
-        path_ = path;
-        reload();
-        update();
+    WallpaperPreviewWidget() : Widget("WallpaperPreview") {
+        theme_connection_ = ThemeManager::instance().changed.connect([this] {
+            if (closed_ || source_.path.empty()) return;
+            if (path_ == "auto" && theme_ == ThemeManager::instance().active_id() &&
+                source_.path != default_wallpaper()) {
+                set_path(path_, theme_);
+            } else if (!(thumbnail() == requested_)) {
+                request(true);
+            }
+        });
+        Application::instance()->watch_fd(decoder_.fd(), [this] {
+            auto result = decoder_.take();
+            if (!result.id || result.id != generation_) return;
+            pending_ = false;
+            image_ = source_.matches() ? std::move(result.image) : nullptr;
+            update();
+        });
     }
+
+    ~WallpaperPreviewWidget() override { shutdown(); }
+
+    void shutdown() {
+        if (closed_) return;
+        closed_ = true;
+        ++generation_;
+        ThemeManager::instance().changed.disconnect(theme_connection_);
+        if (auto *app = Application::instance()) {
+            app->cancel_timer(resize_timer_);
+            app->unwatch_fd(decoder_.fd());
+        }
+        decoder_.stop();
+    }
+
+    void set_path(const std::string &path, const std::string &theme) {
+        if (closed_) return;
+        path_ = path;
+        theme_ = theme;
+        source_ = {};
+        source_.path = path;
+        if (path.empty() || path == "auto") {
+            source_.path = theme == ThemeManager::instance().active_id() ? default_wallpaper() :
+                theme == "light" ? "/usr/share/artwork/szpont-light.png" : "/usr/share/artwork/szpont-dark.png";
+        }
+        image_.reset();
+        if (stat(source_.path.c_str(), &source_.selected)) source_.selected = {};
+        request(false);
+    }
+
+    bool valid() {
+        if (!image_) return false;
+        if (source_.matches()) return true;
+        image_.reset();
+        update();
+        return false;
+    }
+
+    bool validating() const { return pending_ && !image_; }
 
 protected:
     void on_resize(ResizeEvent &event) override {
         Widget::on_resize(event);
-        reload();
+        if (!closed_ && !source_.path.empty() && !(thumbnail() == requested_)) request(true);
     }
 
     void on_paint(Painter &painter) override {
         auto &theme = current_theme();
         Rect frame{0, 0, width(), height()};
         painter.fill_rounded_rect(frame, theme.corner_radius_input(), theme.control_bg());
-        int thumb_w = std::min(ui_px(176), std::max(ui_px(90), width() * 42 / 100));
-        int thumb_h = std::max(ui_px(54), height() - ui_px(12));
-        Rect thumb{ui_px(6), (height() - thumb_h) / 2, thumb_w, thumb_h};
-        std::string resolved = (path_.empty() || path_ == "auto") ? default_wallpaper() : path_;
-        if (!image_ || resolved != resolved_path_ ||
-            image_->width() != thumb.width || image_->height() != thumb.height) {
-            reload(thumb.size());
-        }
-        if (image_) {
+        auto size = thumbnail();
+        Rect thumb{ui_px(6), (height() - size.height) / 2, size.width, size.height};
+        const auto &resolved = source_.path;
+        if (image_ && image_->width() == size.width && image_->height() == size.height) {
             painter.draw_bitmap(thumb.pos(), *image_);
         } else {
             painter.fill_rounded_rect(thumb, ui_px(6), theme.background());
@@ -636,21 +797,44 @@ protected:
         painter.draw_text({tx, ui_px(14), tw, ui_px(22)},
                           (path_.empty() || path_ == "auto") ? "Theme Default (" + base + ")" : base,
                           theme.default_font(), theme.text_primary());
-        painter.draw_text({tx, ui_px(38), tw, ui_px(18)}, resolved,
-                          theme.caption_font(), theme.text_secondary());
+        painter.draw_text({tx, ui_px(38), tw, ui_px(18)},
+                          pending_ ? "Loading wallpaper…" : image_ ? resolved : "Invalid or changed image",
+                          theme.caption_font(), pending_ || image_ ? theme.text_secondary() : theme.danger());
         painter.draw_rounded_rect(frame, theme.corner_radius_input(), theme.surface_border(), 1);
     }
 
 private:
-    void reload(Size sz = {160, 90}) {
-        std::string resolved = (path_.empty() || path_ == "auto") ? default_wallpaper() : path_;
-        resolved_path_ = resolved;
-        if (sz.width <= 0 || sz.height <= 0) sz = {160, 90};
-        image_ = load_artwork(resolved, sz, true);
+    Size thumbnail() const {
+        return {std::clamp(width() * 42 / 100, ui_px(90), ui_px(176)),
+                std::max(ui_px(54), height() - ui_px(12))};
     }
 
-    std::string path_{"auto"};
-    std::string resolved_path_;
+    void request(bool resize) {
+        ++generation_;
+        requested_ = thumbnail();
+        auto *app = Application::instance();
+        app->cancel_timer(resize_timer_);
+        resize_timer_ = 0;
+        pending_ = decoder_.fd() >= 0 && S_ISREG(source_.selected.st_mode);
+        if (pending_) {
+            auto submit = [this] {
+                resize_timer_ = 0;
+                decoder_.submit({generation_, source_, requested_});
+            };
+            if (resize) resize_timer_ = app->set_timeout(120, submit);
+            else submit();
+        }
+        update();
+    }
+
+    WallpaperDecoder decoder_;
+    WallpaperSource source_;
+    uint64_t generation_{};
+    TimerId resize_timer_{};
+    ConnectionId theme_connection_{};
+    Size requested_;
+    bool pending_{}, closed_{};
+    std::string path_{"auto"}, theme_;
     std::unique_ptr<BitmapSurface> image_;
 };
 
@@ -827,6 +1011,7 @@ public:
             if (saving_ || pending_mode_ || mode_dialog_->is_visible()) return false;
             if (discard_ || !has_changes()) {
                 if (picker_ && picker_->is_visible()) picker_->close();
+                wall_preview_->shutdown();
                 return true;
             }
             mode_dialog_->present("Save changes before closing?",
@@ -1052,7 +1237,8 @@ private:
         theme_listbox_->on_selected.connect([this](int index) {
             if (index >= 0 && static_cast<size_t>(index) < themes_list_.size()) {
                 pending_app_.theme = themes_list_[index].id;
-                mark_dirty();
+                if (pending_app_.wallpaper == "auto") select_wallpaper("auto");
+                else mark_dirty();
             }
         });
         theme_card->add_full_widget(theme_listbox_, 86);
@@ -1089,9 +1275,7 @@ private:
                 "/usr/share/artwork/szpont-light.png",
                 "/usr/share/artwork/wallpaper.jpg"
             };
-            pending_app_.wallpaper = paths[std::clamp(idx, 0, 3)];
-            wall_preview_->set_path(pending_app_.wallpaper);
-            mark_dirty();
+            select_wallpaper(paths[std::clamp(idx, 0, 3)]);
         });
         wall_card->add_row("Preset Artwork", "Quickly switch between built-in wallpapers", wall_preset_seg_);
 
@@ -1100,14 +1284,7 @@ private:
                 "Choose wallpaper", false,
                 pending_app_.wallpaper == "auto" ? "/usr/share/artwork" : pending_app_.wallpaper, &window_);
             picker_->on_path.connect([this](const std::string &path) {
-                if (!load_artwork(path, {64, 36}, true)) {
-                    set_status("Select a readable PNG or JPEG image.", true);
-                } else {
-                    pending_app_.wallpaper = path;
-                    wall_preview_->set_path(path);
-                    set_status("Wallpaper selected. Click Apply to update desktop.");
-                    mark_dirty();
-                }
+                select_wallpaper(path);
             });
             picker_->show();
         });
@@ -1747,6 +1924,14 @@ private:
         sys_dirty_ = false;
     }
 
+    void select_wallpaper(const std::string &path) {
+        pending_app_.wallpaper = path;
+        wallpaper_edited_ = true;
+        wall_preview_->set_path(path, pending_app_.theme);
+        set_status({});
+        mark_dirty();
+    }
+
     void sync_appearance() {
         syncing_appearance_ = true;
         int theme_idx = 0;
@@ -1774,7 +1959,8 @@ private:
         else if (pending_app_.wallpaper == "/usr/share/artwork/szpont-light.png") wp_idx = 2;
         else if (pending_app_.wallpaper == "/usr/share/artwork/wallpaper.jpg") wp_idx = 3;
         if (wp_idx >= 0) wall_preset_seg_->set_selected(wp_idx, false);
-        wall_preview_->set_path(pending_app_.wallpaper);
+        wallpaper_edited_ = false;
+        wall_preview_->set_path(pending_app_.wallpaper, pending_app_.theme);
 
         taskbar_align_seg_->set_selected(pending_app_.taskbar_align == "left" ? 1 : 0, false);
         panel_height_slider_->set_value(static_cast<float>(std::clamp(pending_app_.panel_height, 34, 64)));
@@ -1846,6 +2032,7 @@ private:
         pending_app_.window_radius = 8;
         pending_app_.border_width = 1;
         sync_appearance();
+        wallpaper_edited_ = true;
         mark_dirty();
         set_status("Defaults loaded. Click Apply to save.");
     }
@@ -2146,7 +2333,8 @@ private:
     bool save_ui_profile(bool terminal) {
         FileSnapshot before;
         auto capture = [&](const std::string &path, int staged) {
-            return before.capture(path) && !fstat(staged, &before.published);
+            return before.capture(path) && !fstat(staged, &before.published) &&
+                   (terminal || !wallpaper_edited_ || wall_preview_->valid());
         };
         auto result = terminal
             ? TerminalProfiles::instance().save(terminal_.draft(), saved_terminal_, save_error_, terminal_merge_, capture)
@@ -2267,6 +2455,11 @@ private:
     }
 
     void continue_apply(bool close_after) {
+        if (wallpaper_edited_ && !wall_preview_->valid()) {
+            set_status(wall_preview_->validating() ? "Checking wallpaper. Please try again shortly."
+                                                   : "Wallpaper invalid or changed. Select a readable PNG or JPEG.", true);
+            return;
+        }
         Appearance preview;
         if (dirty_ && !appearance_merge_.merge(saved_app_, appearance_draft(),
                                                ThemeManager::instance().read_appearance(), preview)) {
@@ -2388,6 +2581,7 @@ private:
     std::shared_ptr<SegmentedControl> accent_seg_{std::make_shared<SegmentedControl>()};
     std::shared_ptr<SegmentedControl> scale_seg_{std::make_shared<SegmentedControl>()};
     std::shared_ptr<WallpaperPreviewWidget> wall_preview_;
+    bool wallpaper_edited_{};
     std::shared_ptr<SegmentedControl> wall_preset_seg_{std::make_shared<SegmentedControl>()};
     std::shared_ptr<Button> browse_wall_btn_{std::make_shared<Button>("Browse…")};
     std::shared_ptr<FilePicker> picker_;
@@ -2465,10 +2659,11 @@ int main(int argc, char **argv) {
     window->set_app_id("szpontsettings");
     auto root = std::make_shared<SettingsCenter>(*window);
     window->set_root_widget(root);
-    app.set_interval(2000, [root]() { root->refresh_live_stats(); });
+    auto stats_timer = app.set_interval(2000, [root]() { root->refresh_live_stats(); });
     window->show();
     window->focus_next();
     int result = app.exec();
+    app.cancel_timer(stats_timer);
     X11Backend::instance().on_display_reply = {};
     X11Backend::instance().on_display_change = {};
     return result;
