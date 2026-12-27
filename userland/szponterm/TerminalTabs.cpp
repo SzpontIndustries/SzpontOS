@@ -1,4 +1,5 @@
 #include "TerminalTabs.hpp"
+#include "SessionRestoreJournal.hpp"
 #include <SzpontTerminal/TerminalControls.hpp>
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <SzpontUI/Core/Utf8.hpp>
@@ -18,6 +19,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <unistd.h>
 
 namespace SzponTerm {
@@ -75,7 +77,7 @@ std::string prepare_directory(SessionDirectory &dir) {
     }
 }
 
-enum class ProfileKind { Automatic, Sets, History };
+enum class ProfileKind { Automatic, Sets, History, Restore };
 
 std::string session_path(ProfileKind kind) {
     const char *state = getenv("XDG_STATE_HOME");
@@ -88,6 +90,7 @@ std::string session_path(ProfileKind kind) {
     struct stat st{};
     if (dir.size() + 24 >= 256 || !ProfileIO::make_directory(dir) || lstat(dir.c_str(), &st) ||
         !S_ISDIR(st.st_mode) || st.st_uid != geteuid() || (st.st_mode & 077)) return {};
+    if (kind == ProfileKind::Restore) return dir + "/restore";
     return dir + (kind == ProfileKind::History ? "/history" : kind == ProfileKind::Sets ? "/sets" : "/session");
 }
 
@@ -815,6 +818,130 @@ bool read_history(Profile &profile, ClosedTabHistory &history, file_version_t &v
 
 } // namespace
 
+using Journal = SessionRestoreJournal;
+using PaneState = Journal::State;
+using WindowState = Journal::WindowState;
+
+// SZT1–3 had no IDs. Their coordinates are stable within the exact source
+// revision. Newer profiles already guarantee global uniqueness.
+static void identify_layout(Layouts &layouts) {
+    uint64_t next = 1;
+    for (auto &w : layouts) {
+        if (!w.id) w.id = next++;
+        for (auto &d : w.dirs) if (!d.id) d.id = next++;
+    }
+}
+
+struct RestoreOperation {
+    Profile file{ProfileKind::Restore};
+    file_version_t revision{};
+    Journal log;
+    int guard{-1};
+    std::shared_ptr<SessionSet> group;
+    bool bound{}, dirty{}, dispatching{};
+
+    ~RestoreOperation() { if (guard >= 0) close(guard); }
+
+    // Keep a separate inode locked through atomic replacements. The kernel
+    // releases this lease on exit/crash; neither a recycled PID nor a past
+    // confirmation can prove that a PTY is still alive.
+    bool acquire() {
+        if (!file.pin()) return false;
+        guard = open((file.path + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        struct stat st{};
+        if (guard < 0 || fstat(guard, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+            (st.st_mode & 077) || flock(guard, LOCK_EX | LOCK_NB)) return false;
+        std::string bytes;
+        if (!read_private(file.path, revision, bytes, Journal::limit(max_profile) + 8) || !file.pin()) return false;
+        if (!revision.filesystem) return true;
+        if (bytes.size() < 8) return false;
+        uint64_t sum = 0;
+        for (unsigned i = 0; i < 8; ++i) sum |= uint64_t(uint8_t(bytes[bytes.size()-8+i])) << (8*i);
+        bytes.resize(bytes.size() - 8);
+        Layouts original;
+        if (checksum(bytes) != sum || !log.decode(bytes, max_profile) || (!log.key.empty() && !valid_set(log.key)) ||
+            !decode_layout(log.source, original) || original.size() != log.windows.size()) return false;
+        identify_layout(original);
+        for (size_t i = 0; i < original.size(); ++i) {
+            auto &w = log.windows[i];
+            auto &layout = original[i];
+            if (w.id != layout.id || w.panes.size() != layout.dirs.size()) return false;
+            uint64_t tab = 0;
+            for (size_t j = 0; j < w.panes.size(); ++j) {
+                if (layout.dirs[j].slot.first()) tab = layout.dirs[j].id;
+                if (w.panes[j].id != layout.dirs[j].id || w.panes[j].tab != tab) return false;
+            }
+        }
+        return true;
+    }
+
+    bool checkpoint() {
+        dirty = true;
+        std::string bytes = log.encode();
+        auto sum = checksum(bytes);
+        for (unsigned i = 0; i < 8; ++i) bytes.push_back(char(sum >> (8*i)));
+        auto temp = file.path + ".XXXXXX";
+        file_version_t staged{};
+        if (!file.pin() || !stage_file(file, temp, bytes, staged)) return false;
+        if (!file.change(temp, file.path.c_str(), staged, revision.filesystem ? &revision : nullptr)) {
+            file.change(temp, nullptr, staged);
+            return false;
+        }
+        revision = staged;
+        dirty = !sync_parent_directory(file.path);
+        return !dirty;
+    }
+
+    bool erase() {
+        if (revision.filesystem && !file.change(file.path, nullptr, revision)) return false;
+        revision = {};
+        return sync_parent_directory(file.path);
+    }
+
+    bool matches_disk() const {
+        file_version_t version{};
+        if (log.key.empty()) {
+            std::string data;
+            return read_private(session_path(ProfileKind::Automatic), version, data, max_profile) && data == log.source;
+        }
+        Catalog catalog;
+        return catalog.read(version) && catalog.payload(log.key) == log.source;
+    }
+
+    Journal plan(const std::string &key, const std::string &source, const RestorePlan &restore) const {
+        Journal next;
+        next.key = key;
+        next.source = source;
+        for (auto &layout : restore.windows) {
+            Journal::Window window;
+            window.id = layout.id;
+            uint64_t tab = 0;
+            for (auto &dir : layout.dirs) {
+                if (dir.slot.first()) tab = dir.id;
+                Journal::Pane pane;
+                pane.id = dir.id;
+                pane.tab = tab;
+                if (dir.identity.filesystem && dir.identity.generation) {
+                    pane.folder = dir.path;
+                    pane.identity = dir.identity;
+                }
+                if (dir.failed) {
+                    pane.state = PaneState::Skipped;
+                    for (auto &row : restore.repairs) {
+                        if (restore.windows[row.window].dirs[row.tab].id != dir.id) continue;
+                        pane.detail = row.error.empty() ? row.reason : row.error;
+                        if (!row.error.empty() || row.target.path.empty()) pane.state = PaneState::Rejected;
+                        break;
+                    }
+                }
+                window.panes.push_back(std::move(pane));
+            }
+            next.windows.push_back(std::move(window));
+        }
+        return next;
+    }
+};
+
 enum class HistoryEdit { Capture, Inspect, PlanRepair, Repair, Reopen, Check, Add, Claim, Failed, Remove, Clear, Disable, Enable };
 
 static std::string closed_problem(const ClosedTab &entry, size_t *selected = nullptr) {
@@ -1051,6 +1178,8 @@ struct TerminalTabs::SessionWrite {
     Intent intent;
     Layouts baseline, layouts, candidate;
     RestorePlan restore;
+    std::shared_ptr<RestoreOperation> operation;
+    bool reviewing_restore{}, restart{}, resume{}, interrupted{}, recovery_only{};
     std::shared_ptr<HistoryOperation> closed_repair;
     Review approved;
     uint64_t close_generation{};
@@ -1275,7 +1404,7 @@ struct TerminalTabs::SessionWrite {
                 named_restore = true;
                 return;
             }
-            if (key.empty()) key = latest.startup;
+            if (key.empty() && !interrupted) key = latest.startup;
             if (!key.empty()) {
                 named_restore = true;
                 if (!encoded.empty() && encoded != latest.payload(key)) {
@@ -1287,7 +1416,12 @@ struct TerminalTabs::SessionWrite {
                 return;
             }
         }
-        if (task == Task::Restore || task == Task::InspectClear) {
+        if (task == Task::Restore) {
+            if (read_private(session_path(ProfileKind::Automatic), version, encoded, max_profile) &&
+                (!version.filesystem || decode_layout(encoded, layouts))) result = Publication::Saved;
+            return;
+        }
+        if (task == Task::InspectClear) {
             if (read_session(version, layouts) || (task == Task::InspectClear && version.filesystem))
                 result = Publication::Saved;
             return;
@@ -1297,8 +1431,10 @@ struct TerminalTabs::SessionWrite {
     static void *run(void *arg) {
         auto &job = *static_cast<SessionWrite *>(arg);
         job.execute();
-        if (job.task == Task::Restore && job.result == Publication::Saved && !job.restore.approved)
+        if (job.task == Task::Restore && job.result == Publication::Saved && !job.restore.approved) {
+            if (!job.restore.joining) identify_layout(job.layouts);
             job.restore.inspect(job.layouts);
+        }
         job.done = true;
         return nullptr;
     }
@@ -1939,6 +2075,128 @@ void TerminalTabs::restore_session(const std::string &title, const std::string &
     job->startup = startup;
     job->encoded = merge_payload;
     job->restore.joining = !merge_payload.empty();
+    if (!job->restore.joining) return recover_restore(job);
+    run_session_job(job);
+}
+
+void TerminalTabs::recover_restore(Job job) {
+    auto op = workspace_.restore;
+    if (!op) {
+        op = std::make_shared<RestoreOperation>();
+        if (!op->acquire()) {
+            add_child(dialog_);
+            dialog_->arrange({0, 0, width(), height()});
+            dialog_->present("Restore unavailable", "Another terminal owns recovery or its journal cannot be read.\nNo saved layout will be replaced.",
+                "Retry", [this, job] { recover_restore(job); }, tabs_.empty() ? "New shell" : "Back",
+                [this, job] { if (tabs_.empty()) add_tab({}, job->title); });
+            return;
+        }
+    }
+    job->interrupted = op->revision.filesystem || op->bound;
+    if (job->interrupted) {
+        // An interrupted manual open may differ from the startup choice.
+        job->key = op->log.key;
+        job->encoded.clear();
+    } else if (job->recovery_only) return session_notice("There is no interrupted restore.");
+    job->operation = op;
+    run_session_job(job);
+}
+
+void TerminalTabs::review_restore(Job job) {
+    auto op = job->operation;
+    const auto &log = op->log;
+    bool available = job->result == Publication::Saved && !job->layouts.empty();
+    bool changed = !available || job->encoded != log.source;
+    std::vector<ListEntry> entries{
+        {"Resume missing and ended panes", changed ? "Revision changed · restart required" : "Keep running PTYs", {}},
+        {"Repair locations…", changed ? "Review the new set first" : "Map missing folders before retry", {}},
+        {"Start over", available ? "Use current saved locations" : "Set unavailable", {}},
+        {"Abandon restore", "Keep open terminals and the saved layout", {}},
+        {"Set: " + (log.key.empty() ? std::string("Last session") : log.key), changed ? "Changed or unavailable" : "Interrupted", {}}
+    };
+    Layouts original;
+    if (!decode_layout(log.source, original)) return launch_error("Cannot read the original restore layout.");
+    size_t done = 0, uncertain = 0, missing = 0;
+    for (size_t i = 0; i < log.windows.size(); ++i) {
+        auto &w = log.windows[i];
+        auto label = "Window " + std::to_string(i+1);
+        TerminalTabs *owner = nullptr;
+        for (auto &[t, window] : workspace_.windows)
+            if (t->restore_operation_.lock() == op && t->restore_window_ == w.id && !t->closing_window_) owner = t;
+        entries.push_back({label, owner ? "Open" : w.state == WindowState::Creating ? "Uncertain" :
+                           w.state == WindowState::Failed ? "Creation failed" : "Missing", {}});
+        size_t tab = 0, pane = 0;
+        for (size_t j = 0; j < w.panes.size(); ++j) {
+            auto &p = w.panes[j];
+            auto &source = original[i].dirs[j];
+            if (p.id == p.tab) { ++tab; pane = 0; }
+            bool live = false;
+            if (owner) for (const auto &[view, dir] : owner->shell_dirs_)
+                if (dir.id == p.id && !dir.failed && view->transcript_source()) live = true;
+            std::string state;
+            if (live) { ++done; state = "Complete · running"; }
+            else if (p.state == PaneState::Starting) { ++uncertain; state = "Uncertain · retry"; }
+            else {
+                ++missing;
+                switch (p.state) {
+                case PaneState::Confirmed: state = "Confirmed · no longer running"; break;
+                case PaneState::Skipped: state = "Skipped"; break;
+                case PaneState::Rejected: state = "Directory rejected"; break;
+                case PaneState::Failed: state = "PTY failed"; break;
+                case PaneState::Ended: state = "Ended"; break;
+                default: state = "Missing"; break;
+                }
+            }
+            auto slot = "  Tab " + std::to_string(tab) + " · Pane " + std::to_string(++pane);
+            if (original[i].active == j) slot += " · Active";
+            if (!source.name.empty()) slot += " · " + source.name;
+            entries.push_back({slot, state, {}});
+            if (!p.detail.empty()) entries.push_back({"    " + p.detail, {}, {}});
+            const auto &folder = p.folder.empty() ? source.path : p.folder;
+            if (valid_name(folder)) entries.push_back({"    " + folder, {}, {}});
+        }
+    }
+    entries.insert(entries.begin()+5, {std::to_string(done) + " running · " + std::to_string(uncertain) +
+                   " uncertain · " + std::to_string(missing) + " missing", {}, {}});
+    job->reviewing_restore = true;
+    review_directories(job);
+    repairs_->set_entries(std::move(entries));
+    repairs_->set_selected(changed ? 2 : 0);
+}
+
+void TerminalTabs::repair_restore(Job job) {
+    auto &op = *job->operation;
+    auto source = job->layouts;
+    // Apply only approved mappings belonging to this exact source. Inspect
+    // them again, including the directory generation, after a reboot.
+    if (!job->restart) for (auto &w : source) for (auto &d : w.dirs) {
+        auto *p = op.log.find(w.id, d.id);
+        if (p && !p->folder.empty()) { d.path = p->folder; d.identity = p->identity; }
+    }
+    job->restore = {};
+    auto &plan = job->restore;
+    plan.inspect(source);
+    auto live = [&](size_t w, size_t t) {
+        for (auto &[owner, window] : workspace_.windows) {
+            if (owner->restore_operation_.lock() != job->operation || owner->restore_window_ != source[w].id) continue;
+            for (auto &[view, dir] : owner->shell_dirs_)
+                if (dir.id == source[w].dirs[t].id && !dir.failed && view->transcript_source()) return true;
+        }
+        return false;
+    };
+    plan.repairs.erase(std::remove_if(plan.repairs.begin(), plan.repairs.end(), [&](const auto &row) {
+        return live(row.window, row.tab);
+    }), plan.repairs.end());
+    if (!job->resume && !job->restart) {
+        for (size_t w = 0; w < source.size(); ++w) for (size_t t = 0; t < source[w].dirs.size(); ++t) {
+            auto &dir = plan.windows[w].dirs[t];
+            if (dir.failed || live(w, t)) continue;
+            plan.repairs.push_back({w, t, "Available", dir, {}, true});
+            dir.failed = true;
+        }
+    }
+    if (!plan.repairs.empty()) return review_directories(job);
+    plan.approve();
     run_session_job(job);
 }
 
@@ -1954,18 +2212,24 @@ void TerminalTabs::review_directories(Job job, int selected) {
     if (!dialog_->is_visible()) {
         add_child(dialog_);
         dialog_->arrange({0, 0, width(), height()});
-        dialog_->present(job->closed_repair ? "Repair closed tabs" : joining ? "Merge into this window" :
+        dialog_->present(job->reviewing_restore ? "Interrupted restore" : job->closed_repair ? "Repair closed tabs" : joining ? "Merge into this window" :
                          importing ? "Import session set" : "Unavailable directories", "", "Cancel", {});
     }
     repair_job_ = job;
+    if (job->reviewing_restore) {
+        repairs_->arrange({0, 0, width(), height()});
+        repairs_->set_visible(true);
+        repairs_->set_focus();
+        return;
+    }
     const auto &plan = job->restore;
     size_t count = std::count_if(plan.repairs.begin(), plan.repairs.end(),
                                  [](const auto &row) { return row.selected; });
     std::vector<ListEntry> entries{
-        {"Map folder prefix…", std::to_string(plan.repairs.size()) + " unavailable tabs", {}},
+        {"Map folder prefix…", std::to_string(plan.repairs.size()) + " panes to review", {}},
         {"Open session", std::to_string(count) + " mapped, " +
             std::to_string(plan.repairs.size() - count) + " Retry", {}},
-        {"Cancel restore", plan.base.empty() ? "" : "Enter on a tab toggles its mapping", {}}
+        {job->operation ? "Pause restore" : "Cancel restore", plan.base.empty() ? "Enter on a pane maps its folder" : "Enter on a pane toggles its mapping", {}}
     };
     repair_rows_.clear();
     if (job->closed_repair) {
@@ -2006,7 +2270,7 @@ void TerminalTabs::review_directories(Job job, int selected) {
     };
     for (size_t i = 0; i < plan.repairs.size(); ++i) {
         const auto &row = plan.repairs[i];
-        const auto &window = (importing || joining || job->closed_repair ? plan.windows : job->layouts)[row.window];
+        const auto &window = (importing || joining || job->closed_repair || job->operation ? plan.windows : job->layouts)[row.window];
         const auto &dir = window.dirs[row.tab];
         size_t tab = 0, pane = 0;
         for (size_t j = 0; j <= row.tab; ++j) {
@@ -2021,7 +2285,7 @@ void TerminalTabs::review_directories(Job job, int selected) {
         if (!dir.slot.path.empty()) slot += " · Pane " + std::to_string(pane);
         if (importing && window.active == row.tab) slot += " · Active";
         if (!dir.name.empty()) slot += " · " + dir.name;
-        bool mapped = joining || importing || !plan.base.empty();
+        bool mapped = joining || importing || !plan.base.empty() || !row.target.path.empty();
         if (mapped) slot.insert(0, row.selected ? "[x] " : importing || row.error.empty() ? "[ ] " : "Retry · ");
         auto status = mapped && !row.error.empty() ? row.error : row.reason;
         if (job->closed_repair && mapped && row.error.empty()) {
@@ -2048,6 +2312,41 @@ void TerminalTabs::select_repair(int index) {
     auto job = repair_job_;
     if (!job || index < 0) return;
     auto &plan = job->restore;
+    if (job->reviewing_restore) {
+        if (index > 3) return;
+        auto op = job->operation;
+        bool available = job->result == Publication::Saved && !job->layouts.empty();
+        bool changed = !available || op->log.source != job->encoded;
+        if (index < 2 && changed) return;
+        if (index == 2 && !available) return;
+        dialog_->dismiss();
+        job->reviewing_restore = false;
+        if (index == 3) {
+            dialog_->present("Abandon interrupted restore?", "Open terminals stay open. The saved layout is kept.", "Abandon",
+                [this, job, op] {
+                    if (session_busy() || (op->bound && workspace_.restore != op))
+                        return launch_error("Restore activity changed. Reopen recovery to review.");
+                    if (!op->erase()) return launch_error("Cannot remove the reviewed restore journal.");
+                    if (workspace_.restore == op) workspace_.restore.reset();
+                    if (tabs_.empty()) add_tab({}, job->title);
+                }, "Back", [this, job] { review_restore(job); });
+            return;
+        }
+        job->restart = index == 2;
+        job->resume = index == 0;
+        if (job->restart) {
+            if (changed && op->bound) {
+                for (auto &[owner, window] : workspace_.windows) if (owner->restore_operation_.lock() == op)
+                    return launch_error("Close the old restore windows or abandon that operation first.");
+                workspace_.restore.reset();
+                op->bound = false;
+                op->group.reset();
+            }
+            return dialog_->present("Start over?", "Use the current saved layout and discard folder mappings.\nRunning panes will be kept.",
+                "Start over", [this, job] { repair_restore(job); }, "Back", [this, job] { review_restore(job); });
+        }
+        return repair_restore(job);
+    }
     if (plan.joining) {
         if (index >= 3) {
             if (size_t(index - 3) >= repair_rows_.size()) return;
@@ -2082,9 +2381,14 @@ void TerminalTabs::select_repair(int index) {
         return edit_import(job, index);
     }
     if (index >= 3) {
-        if (plan.base.empty()) return;
         if (size_t(index - 3) >= repair_rows_.size()) return;
         size_t slot = repair_rows_[index - 3];
+        if (job->operation && (plan.base.empty() || !plan.repairs[slot].error.empty())) {
+            if (plan.repairs[slot].target.path.empty()) plan.repairs[slot].error = plan.repairs[slot].reason;
+            dialog_->dismiss();
+            return edit_import(job, index);
+        }
+        if (plan.base.empty()) return;
         if (!plan.repairs[slot].error.empty()) return;
         plan.repairs[slot].selected = !plan.repairs[slot].selected;
         return review_directories(job, index);
@@ -2093,6 +2397,7 @@ void TerminalTabs::select_repair(int index) {
             [](const auto &row) { return row.selected; })) return;
     dialog_->dismiss();
     if (index == 0) return prompt_prefix(job, false);
+    if (index == 2 && job->operation && tabs_.empty()) return add_tab({}, job->title);
     if (job->closed_repair) {
         if (index == 2) return show_history();
         auto save = job->closed_repair;
@@ -2134,7 +2439,7 @@ void TerminalTabs::prompt_prefix(Job job, bool destination) {
         if (!destination) {
             if (std::none_of(plan.repairs.begin(), plan.repairs.end(), [&](const auto &row) {
                 if (plan.joining && row.error.empty()) return false;
-                const auto &source = (job->closed_repair ? plan.windows : job->layouts)[row.window].dirs[row.tab].path;
+                const auto &source = (job->closed_repair || job->operation ? plan.windows : job->layouts)[row.window].dirs[row.tab].path;
                 return clean_path(source) && under_prefix(source, path);
             })) return invalid("No unavailable tabs match this folder prefix.");
             plan.prefix = path;
@@ -2170,8 +2475,16 @@ void TerminalTabs::apply_restore(Job job) {
         if (!loaded) return session_notice("Cannot read the saved set.");
         return review_merge(job, !job->restore.approved);
     }
-    if (loaded && !job->restore.approved && !job->restore.repairs.empty())
+    if (!job->restore.approved && job->interrupted)
+        return review_restore(job);
+    if (loaded && !job->restore.approved && !job->restore.repairs.empty()) {
+        auto op = job->operation;
+        op->log = op->plan(job->key, job->encoded, job->restore);
+        if (!op->matches_disk() || !op->checkpoint())
+            return launch_error("Cannot checkpoint the folder review. Reopen the saved layout.");
         return review_directories(job);
+    }
+    if (job->operation && job->operation->bound) return start_restore(job);
     // Manual opens are copies. Never rebind a running window or its
     // automatic save target, even when only some new windows can start.
     std::shared_ptr<SessionSet> group;
@@ -2198,26 +2511,80 @@ void TerminalTabs::apply_restore(Job job) {
         workspace_.save_on_close = !job->disk_only;
         if (!loaded || job->layouts.empty()) return add_tab({}, job->title);
     }
-    // Reserve the complete layout before launching any PTY. A new tab in a
-    // faster window must not take the ID of a slot still waiting to start.
-    LayoutIds &pool = group ? static_cast<LayoutIds &>(*group) : workspace_.ids;
-    for (auto &layout : job->restore.windows) {
-        layout.id = pool.allocate_id(layout.id);
-        for (auto &dir : layout.dirs) dir.id = pool.allocate_id(dir.id);
+    job->operation->group = group;
+    start_restore(job);
+}
+
+void TerminalTabs::start_restore(Job job) {
+    auto op = job->operation;
+    auto group = op->group;
+    if (session_busy() || closing_window_) return launch_error("Finish other terminal operations before resuming.");
+    if (!op->bound && workspace_.restore && workspace_.restore != op) return launch_error("Another restore is active.");
+    if (op->bound && workspace_.restore != op) return launch_error("Restore already finished. Reopen the session.");
+    std::map<uint64_t, TerminalTabs *> owners;
+    for (auto &[owner, window] : workspace_.windows) if (owner->restore_operation_.lock() == op) {
+        if (owner->closing_window_ || !owner->checking_history_.empty()) return launch_error("Wait for closing panes before resuming.");
+        for (auto &view : owner->all_panes()) if (view->closing() || view->export_pending())
+            return launch_error("Finish closing or exporting panes before resuming.");
+        owners[owner->restore_window_] = owner;
     }
-    bool reuse = tabs_.empty();
-    for (auto &layout : job->restore.windows) {
-        auto *dest = reuse ? this : workspace_.create();
-        reuse = false;
-        if (!dest) {
-            if (group) group->incomplete = true;
-            else workspace_.partial_restore = true;
-            session_notice("Cannot create all windows. Saved layout retained.");
-            break;
+    auto next = op->plan(job->key, job->encoded, job->restore);
+    for (auto &window : next.windows) {
+        auto *owner = owners[window.id];
+        if (!owner) continue;
+        for (auto &pane : window.panes) for (const auto &[view, saved] : owner->shell_dirs_) {
+            if (saved.id != pane.id || saved.failed || !view->transcript_source()) continue;
+            if (auto *old = op->log.find(window.id, pane.id)) pane = *old;
+            pane.state = PaneState::Confirmed;
+            pane.detail.clear();
         }
-        dest->set_ = group;
-        dest->restore_layout(std::move(layout), dest == this ? job->title : std::string{});
     }
+    auto previous = std::move(op->log);
+    op->log = std::move(next);
+    if (!op->matches_disk() || !op->checkpoint()) {
+        op->log = std::move(previous);
+        if (!group) workspace_.partial_restore = true;
+        return launch_error("Saved layout changed or restore journal could not be synced. Reopen to review.");
+    }
+    workspace_.restore = op;
+    if (group) group->incomplete = true;
+    else workspace_.partial_restore = true;
+    // Reserve every ID before any window can create an unrelated tab.
+    LayoutIds &pool = group ? static_cast<LayoutIds &>(*group) : workspace_.ids;
+    if (!op->bound) for (auto &layout : job->restore.windows) {
+        pool.used_ids.insert(layout.id);
+        for (auto &dir : layout.dirs) pool.used_ids.insert(dir.id);
+    }
+    workspace_.next_order = std::max<uint64_t>(workspace_.next_order, op->log.windows.size());
+    op->bound = op->dispatching = true;
+    bool reuse = tabs_.empty();
+    bool failed = false;
+    for (size_t i = 0; i < op->log.windows.size(); ++i) {
+        auto &window = op->log.windows[i];
+        auto &layout = job->restore.windows[i];
+        auto *dest = owners[layout.id];
+        if (!dest) {
+            window.state = WindowState::Creating;
+            if (!op->checkpoint()) { failed = true; break; }
+            dest = reuse ? this : workspace_.create();
+            reuse = false;
+        }
+        if (!dest) {
+            window.state = WindowState::Failed;
+            op->checkpoint();
+            failed = true;
+            continue;
+        }
+        window.state = WindowState::Open;
+        dest->set_ = group;
+        dest->restore_operation_ = op;
+        dest->restore_window_ = layout.id;
+        dest->window_order_ = i;
+        dest->resume_layout(std::move(layout), dest == this ? job->title : std::string{});
+    }
+    op->dispatching = false;
+    if (!op->checkpoint() || failed) launch_error("Incomplete restore. Check disk space and use Resume interrupted restore.");
+    settle_restore();
 }
 
 void TerminalTabs::review_merge(Job job, bool initial) {
@@ -2321,16 +2688,59 @@ void TerminalTabs::retry_merge() {
     review_merge(job, true);
 }
 
-void TerminalTabs::restore_layout(WindowLayout layout, const std::string &title) {
+void TerminalTabs::resume_layout(WindowLayout layout, const std::string &title) {
     if (!window_id_) window_id_ = layout.id;
+    auto op = restore_operation_.lock();
+    auto old = std::move(tabs_);
+    tabs_.clear();
+    std::map<uint64_t, Tab> known;
+    for (auto &tab : old) for (auto &pane : tab.panes) {
+        auto saved = shell_dirs_.find(pane.view.get());
+        if (saved != shell_dirs_.end() && op->log.find(layout.id, saved->second.id))
+            known[saved->second.id] = pane.view;
+    }
     for (auto &dir : layout.dirs) {
-        // A skipped path may have reappeared during review. Require explicit Retry.
-        std::string error = dir.failed ? "Directory not approved during restore" : "";
-        restore_dirs_.push_back({std::move(dir), {{}, title, std::move(error), true}});
+        auto *pane = op->log.find(layout.id, dir.id);
+        auto view = known[dir.id];
+        auto error = dir.failed ? pane->detail : std::string{};
+        if (dir.failed && error.empty()) error = "Directory not approved during restore";
+        restore_dirs_.push_back({dir, {{}, title, std::move(error), true}, view});
     }
     failed_spawns_ = restore_index_ = 0;
     restore_active_ = layout.active;
     restored_active_.reset();
+    // Rebuild saved tab trees before dispatch. Keep unrelated tabs and every
+    // surviving widget (including its PTY and scrollback) in the same window.
+    for (auto &request : restore_dirs_) {
+        auto &dir = request.directory;
+        auto view = request.existing;
+        if (!view) view = std::make_shared<TerminalWidget>();
+        bool live = request.existing && !shell_dirs_.at(view.get()).failed && view->transcript_source();
+        if (!live) {
+            shell_dirs_[view.get()] = dir;
+            shell_dirs_[view.get()].failed = true;
+            if (!request.existing && !dir.name.empty()) names_[view.get()] = dir.name;
+            retry_options_[view.get()] = request.options;
+        } else shell_dirs_.at(view.get()).slot = dir.slot;
+        if (request.existing) adopt_tab(view, true);
+        else attach_tab(view, true);
+        request.existing = view;
+    }
+    for (auto &tab : old) {
+        tab.panes.erase(std::remove_if(tab.panes.begin(), tab.panes.end(), [&](const auto &p) {
+            auto dir = shell_dirs_.find(p.view.get());
+            return dir != shell_dirs_.end() && op->log.find(layout.id, dir->second.id);
+        }), tab.panes.end());
+        if (tab.panes.empty()) continue;
+        tab.collapse();
+        tabs_.push_back(std::move(tab));
+    }
+    auto selected = restore_dirs_[restore_active_].existing;
+    for (size_t i = 0; i < tabs_.size(); ++i) if (tabs_[i].contains(selected.get())) {
+        tabs_[i].select(selected);
+        switch_tab(int(i));
+        break;
+    }
     restore_next();
 }
 
@@ -2353,9 +2763,18 @@ void TerminalTabs::open_directories(const std::vector<std::string> &paths,
 void TerminalTabs::restore_next() {
     if (closing_window_ || dialog_->is_visible() || pending_ || restore_dirs_.empty()) return;
     if (merging_) return merge_next();
-    if (restore_index_ < restore_dirs_.size()) {
-        auto tab = std::make_shared<TerminalWidget>();
+    const bool restoring = bool(restore_dirs_.front().existing);
+    if (close_after_spawn_ && restoring) restore_index_ = restore_dirs_.size();
+    while (restore_index_ < restore_dirs_.size()) {
         auto &request = restore_dirs_[restore_index_++];
+        if (auto view = request.existing) {
+            if (!shell_dirs_.at(view.get()).failed) continue;
+            if (request.options.error.empty()) return launch_saved(view);
+            ++failed_spawns_;
+            view->set_start_notice("Ctrl+Shift+R: Retry  ·  " + request.options.error + ": " + request.directory.path);
+            continue;
+        }
+        auto tab = std::make_shared<TerminalWidget>();
         auto &dir = request.directory;
         auto error = std::move(request.options.error);
         retry_options_[tab.get()] = std::move(request.options);
@@ -2368,6 +2787,16 @@ void TerminalTabs::restore_next() {
         return launch_saved(tab, std::move(error));
     }
     restore_dirs_.clear();
+    if (restoring) {
+        settle_restore();
+        if (!close_after_spawn_ && failed_spawns_)
+            session_notice(std::to_string(failed_spawns_) + " panes need attention.\nUse Resume interrupted restore or Ctrl+Shift+R on a Retry pane.");
+        if (close_after_spawn_) {
+            close_after_spawn_ = false;
+            close_window();
+        }
+        return;
+    }
     auto selected = restored_active_.lock();
     auto it = std::find_if(tabs_.begin(), tabs_.end(), [&](const auto &t) { return t.contains(selected.get()); });
     if (it != tabs_.end()) it->select(selected);
@@ -2379,6 +2808,43 @@ void TerminalTabs::restore_next() {
         close_after_spawn_ = false;
         close_window();
     }
+}
+
+void TerminalTabs::settle_restore() {
+    auto op = workspace_.restore;
+    if (!op || !op->bound || op->dispatching) return;
+    for (auto &[owner, window] : workspace_.windows)
+        if (owner->restore_operation_.lock() == op && (owner->pending_ || !owner->restore_dirs_.empty() || owner->close_after_spawn_)) return;
+    for (auto &w : op->log.windows) {
+        TerminalTabs *owner = nullptr;
+        for (auto &[t, window] : workspace_.windows)
+            if (t->restore_operation_.lock() == op && t->restore_window_ == w.id && !t->closing_window_) owner = t;
+        if (!owner) return;
+        for (auto &p : w.panes) {
+            bool live = false;
+            for (auto &[view, dir] : owner->shell_dirs_)
+                if (dir.id == p.id && !dir.failed && view->transcript_source()) live = true;
+            if (!live || p.state != PaneState::Confirmed) return;
+        }
+    }
+    if ((op->dirty && !op->checkpoint()) || !op->erase()) {
+        launch_error("Restored terminals are running, but recovery could not be finalized. Retry from the restore review.");
+        return;
+    }
+    if (op->group) op->group->incomplete = false;
+    else workspace_.partial_restore = false;
+    workspace_.restore.reset();
+}
+
+void TerminalTabs::restore_ended(const TerminalWidget *view) {
+    auto op = restore_operation_.lock();
+    auto dir = shell_dirs_.find(view);
+    if (!op || workspace_.restore != op || dir == shell_dirs_.end()) return;
+    auto *p = op->log.find(restore_window_, dir->second.id);
+    if (!p || p->state != PaneState::Confirmed) return;
+    p->state = PaneState::Ended;
+    p->detail = view->closing() || closing_window_ ? "Closed" : "Shell exited";
+    if (!op->checkpoint()) std::fprintf(stderr, "szponterm: could not checkpoint ended pane\n");
 }
 
 void TerminalTabs::retry_tab(Tab tab) {
@@ -2419,12 +2885,31 @@ void TerminalTabs::launch_saved(Tab tab, std::string error) {
     if (it == shell_dirs_.end() || !it->second.failed || pending_ || closing_window_) return;
     auto &saved = it->second;
     if (error.empty()) error = prepare_directory(saved);
+    auto op = restore_operation_.lock();
+    auto *pane = op && workspace_.restore == op ? op->log.find(restore_window_, saved.id) : nullptr;
+    bool rejected = !error.empty();
+    if (pane && !rejected) {
+        if (restore_dirs_.empty() && !op->matches_disk())
+            return launch_error("Saved layout changed. Review the interrupted restore before retrying.");
+        pane->state = PaneState::Starting;
+        pane->folder = saved.path;
+        pane->identity = saved.identity;
+        pane->detail.clear();
+        if (!op->checkpoint()) error = "Cannot sync restore journal";
+    }
     pending_ = tab;
-    auto complete = [weak = weak_from_this(), error](bool ok) {
+    auto complete = [weak = weak_from_this(), error, rejected, op](bool ok) {
         auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
         if (!self || !self->pending_) return;
         auto view = std::move(self->pending_);
         auto &dir = self->shell_dirs_.at(view.get());
+        auto *pane = op && self->workspace_.restore == op ? op->log.find(self->restore_window_, dir.id) : nullptr;
+        if (pane) {
+            pane->state = ok ? PaneState::Confirmed : rejected ? PaneState::Rejected : PaneState::Failed;
+            pane->detail = ok ? std::string{} : error.empty() ? view->start_error() : error;
+            if (!valid_name(pane->detail)) pane->detail = "PTY startup failed";
+            if (!op->checkpoint()) std::fprintf(stderr, "szponterm: cannot sync restore progress\n");
+        }
         if (ok) {
             dir.failed = false;
             if (self->workspace_.isolated || self->retry_options_.at(view.get()).command.empty()) self->remember_directory(view);
@@ -2441,6 +2926,7 @@ void TerminalTabs::launch_saved(Tab tab, std::string error) {
             view->set_start_notice("Ctrl+Shift+R: Retry  ·  " + options.error + ": " + dir.path);
         }
         self->sync_window_title();
+        if (pane && self->restore_dirs_.empty()) self->settle_restore();
         // Even a synchronous failure must unwind before the next slot.
         Application::instance()->set_timeout(0, [weak] {
             auto owner = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
@@ -2543,7 +3029,7 @@ void TerminalTabs::select_set(int index) {
             job->edit = SessionWrite::Edit::Automatic;
             job->task = SessionWrite::Task::Restore;
             job->layouts.clear();
-            run_session_job(job);
+            recover_restore(job);
         }, "Manage", [this, job] { show_sets(job); });
 }
 
@@ -2782,6 +3268,7 @@ WindowLayout TerminalTabs::snapshot(bool &incomplete) {
 
 bool TerminalTabs::begin_session_commit(Review approved, uint64_t close_generation) {
     if (set_ || workspace_.isolated || !workspace_.save_on_close) return false;
+    if (workspace_.partial_restore) return false;
     auto layout = snapshot(workspace_.partial_restore);
     auto &dirs = layout.dirs;
     auto active = layout.active;
@@ -2834,9 +3321,8 @@ bool TerminalTabs::begin_session_commit(Review approved, uint64_t close_generati
     job->approved = std::move(approved);
     job->close_generation = close_generation;
     if (workspace_.partial_restore) {
-        dialog_->present("Incomplete session restore", "Keep the original layout or save these tabs?\nCancel returns to the terminal.",
-            "Keep Disk", [this, job] { request_close(nullptr, job->approved, true, job->close_generation); },
-            "Save Tabs", [this, job] { run_session_job(job); });
+        dialog_->present("Incomplete session restore", "The saved layout will be kept. Cancel returns to the terminal.",
+            "Keep Disk", [this, job] { request_close(nullptr, job->approved, true, job->close_generation); });
     } else run_session_job(job);
     return true;
 }
@@ -3320,6 +3806,7 @@ void TerminalTabs::attach_tab(Tab tab, bool shell, bool background) {
     tab->process_exited.connect([owner, view = tab.get()](int) {
         auto *self = owner();
         if (!self) return;
+        self->restore_ended(view);
         if (self->dragged_.lock().get() == view) self->cancel_drag();
         if (view->closing()) return self->remove_tab(view);
         if (self->reviewed_tab_.lock().get() == view) self->dialog_->dismiss();
@@ -3369,6 +3856,13 @@ void TerminalTabs::attach_tab(Tab tab, bool shell, bool background) {
     });
     if (!workspace_.isolated) {
         action("Session Sets  Ctrl+Shift+J", [](TerminalTabs &t) { t.manage_sets(); });
+        action("Resume interrupted restore…", [](TerminalTabs &t) {
+            if (t.closing_window_ || t.dialog_->is_visible() || t.session_busy()) return;
+            auto job = std::make_shared<SessionWrite>();
+            job->task = SessionWrite::Task::Restore;
+            job->recovery_only = true;
+            t.recover_restore(job);
+        });
         action("Review Failed Merge…", [](TerminalTabs &t) { t.retry_merge(); });
         action("Open Last Session", [](TerminalTabs &t) { t.restore_session(); });
         action("Clear Last Session…", [](TerminalTabs &t) { t.clear_session(); });
@@ -3417,6 +3911,7 @@ void TerminalTabs::choose_pane_target() {
 void TerminalTabs::move_pane(PaneTarget target) {
     hide_sessions();
     if (tabs_.empty() || closing_window_ || dialog_->is_visible()) return;
+    if (partial_restore() && workspace_.restore) return session_notice("Finish or abandon the restore before moving panes.");
     auto view = current();
     if (view->closing() || view->export_pending() || session_busy() || waiting_preferences_ ||
         merging_ || !checking_history_.empty()) return session_notice("The terminal is busy. Try again.");
@@ -3487,6 +3982,8 @@ void TerminalTabs::transfer_view(const Tab &view, TerminalTabs &dest) {
 void TerminalTabs::new_window(WindowAction action) {
     if (closing_window_ || waiting_preferences_ || dialog_->is_visible() || write_ || pending_ ||
         !restore_dirs_.empty() || !reopening_.empty() || tabs_.empty()) return;
+    if (action != WindowAction::NewShell && partial_restore() && workspace_.restore)
+        return session_notice("Finish or abandon the restore before detaching panes.");
     auto tab = current();
     auto group = action == WindowAction::DetachPane ? TerminalTab{{{tab, {}}}, tab} : tabs_[active_tab_];
     for (const auto &pane : group.panes)
@@ -3567,6 +4064,10 @@ void TerminalTabs::adopt_tab(Tab tab, bool shell, bool background, std::optional
 
 void TerminalTabs::retire(int status) {
     if (retired_) return;
+    if (auto op = restore_operation_.lock(); op && op == workspace_.restore) {
+        for (auto &w : op->log.windows) if (w.id == restore_window_) w.state = WindowState::Closed;
+        if (!op->checkpoint()) std::fprintf(stderr, "szponterm: cannot checkpoint closed window\n");
+    }
     retired_ = closing_window_ = true;
     exit_status_ = status;
     if (workspace_.history && workspace_.history->timer) {
@@ -3754,6 +4255,7 @@ void TerminalTabs::remove_tab(TerminalWidget *view) {
     cancel_drag();
     bool dismiss = reviewed_tab_.lock().get() == view || editing_.lock().get() == view;
     auto shell = shell_dirs_.find(view);
+    restore_ended(view);
     if (auto item = closing_history_.extract(view)) {
         auto &operation = *item.mapped();
         if (--operation.remaining == 0) operation.ready = true;

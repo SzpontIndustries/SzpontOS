@@ -28,6 +28,7 @@ struct WindowLayout {
 class TerminalTabs;
 struct ClosedTabQueue;
 struct HistoryOperation;
+struct RestoreOperation;
 enum class HistoryEdit;
 struct LayoutIds {
     uint64_t next_id{};
@@ -53,6 +54,7 @@ struct Workspace {
     bool needs_merge{}, unreadable{};
     uint64_t next_order{};
     LayoutIds ids;
+    std::shared_ptr<RestoreOperation> restore;
     std::shared_ptr<ClosedTabQueue> history;
     std::map<TerminalTabs *, std::shared_ptr<SzpontUI::Window>> windows;
     TerminalTabs *create(const std::string &title = {});
@@ -116,6 +118,13 @@ private:
     void run_session_job(Job job);
     void session_result(Job job);
     void apply_restore(Job job);
+    void recover_restore(Job job);
+    void review_restore(Job job);
+    void repair_restore(Job job);
+    void start_restore(Job job);
+    void resume_layout(WindowLayout layout, const std::string &title);
+    void settle_restore();
+    void restore_ended(const SzpontTerminal::TerminalWidget *view);
     void review_merge(Job job, bool initial);
     void retry_merge();
     void merge_next();
@@ -150,8 +159,9 @@ private:
     void session_notice(const std::string &message);
     Workspace &workspace_;
     uint64_t window_id_{}, window_order_{};
+    uint64_t restore_window_{};
+    std::weak_ptr<RestoreOperation> restore_operation_;
     bool session_busy() const;
-    void restore_layout(WindowLayout layout, const std::string &title);
     enum class WindowAction { NewShell, DetachTab, DetachPane };
     void new_window(WindowAction action);
     void transfer_view(const Tab &view, TerminalTabs &dest);
@@ -168,6 +178,7 @@ private:
     struct LaunchRequest {
         SessionDirectory directory;
         LaunchOptions options;
+        Tab existing{};
     };
     std::vector<LaunchRequest> restore_dirs_;
     std::map<const SzpontTerminal::TerminalWidget *, LaunchOptions> retry_options_;
