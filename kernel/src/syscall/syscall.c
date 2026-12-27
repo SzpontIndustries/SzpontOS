@@ -2687,22 +2687,6 @@ static int64_t sys_getrusage(int who, void *usage) {
     return 0;
 }
 
-static int64_t sys_alarm(unsigned int seconds) {
-    process_t *proc = sched_get_current_process();
-    if (!proc)
-        return 0;
-    uint64_t cur = pit_get_ticks();
-    uint32_t freq = pit_get_frequency();
-    if (freq == 0)
-        freq = 1000;
-    uint64_t old = 0;
-    if (proc->alarm_ticks > cur) {
-        old = (proc->alarm_ticks - cur) / freq;
-    }
-    proc->alarm_ticks = seconds ? (cur + (uint64_t)seconds * freq) : 0;
-    return (int64_t)old;
-}
-
 static int64_t sys_clock_getres(int clk_id, struct timespec_kernel *res) {
     if (!res)
         return -14; /* -EFAULT */
@@ -3655,7 +3639,7 @@ static uint64_t syscall_dispatch_inner(uint64_t sys_no, uint64_t a1, uint64_t a2
     case SYS_dup2:
         return dup_to((int)a1, (int)a2, false);
     case SYS_alarm:
-        return sys_alarm((unsigned int)a1);
+        return process_alarm((unsigned int)a1);
     case SYS_fcntl:
         return sys_fcntl((int)a1, (int)a2, (uint64_t)a3);
     case SYS_flock:
@@ -3763,8 +3747,13 @@ static uint64_t syscall_dispatch_inner(uint64_t sys_no, uint64_t a1, uint64_t a2
     case SYS_getsid:
         return process_getsid((pid_t)a1);
     case SYS_pause:
-        thread_sleep(100000000);
-        return (uint64_t)-1;
+        return process_sigsuspend(NULL);
+    case SYS_rt_sigsuspend: {
+        sigset_t mask;
+        if (a2 != sizeof(mask)) return -22;
+        if (!copy_from_user(&mask, a1, sizeof(mask))) return -14;
+        return process_sigsuspend(&mask);
+    }
     case SYS_rt_sigaction:
         return process_sigaction((int)a1, (const struct sigaction *)a2, (struct sigaction *)a3);
     case SYS_rt_sigprocmask:
@@ -3864,9 +3853,21 @@ static uint64_t syscall_dispatch_inner(uint64_t sys_no, uint64_t a1, uint64_t a2
         return 0;
     case SYS_wait4: {
         int status = 0;
+        struct child_usage usage;
         if (a2 && !verify_user_write(a2, sizeof(status))) return -14;
-        pid_t child = process_waitpid((pid_t)a1, a2 ? &status : NULL, (int)a3);
+        if (a4 && !verify_user_write(a4, sizeof(struct rusage_kernel))) return -14;
+        pid_t child = process_waitpid((pid_t)a1, a2 ? &status : NULL, (int)a3, a4 ? &usage : NULL);
         if (child > 0 && a2 && !copy_to_user(a2, &status, sizeof(status))) return -14;
+        if (child > 0 && a4) {
+            /* The scheduler accounts combined CPU time, without a mode split. */
+            struct rusage_kernel ru = {
+                .ru_utime = {usage.cpu_ns / 1000000000, usage.cpu_ns / 1000 % 1000000},
+                .ru_minflt = usage.minflt, .ru_majflt = usage.majflt,
+                .ru_nvcsw = usage.nvcsw, .ru_nivcsw = usage.nivcsw,
+                .ru_maxrss = usage.heap_kib + 8192, /* same estimate as getrusage */
+            };
+            if (!copy_to_user(a4, &ru, sizeof(ru))) return -14;
+        }
         return child;
     }
     case SYS_uname:
@@ -4039,7 +4040,9 @@ uint64_t syscall_dispatcher(uint64_t sys_no, uint64_t a1, uint64_t a2, uint64_t 
     uint64_t ret = syscall_dispatch_inner(sys_no, a1, a2, a3, a4, a5, a6);
     vfs_release_lookups(sched_get_current_thread());
     check_fatal_signals(sys_no);
-    process_deliver_terminal_signal(ret);
+    /* A successful suspend has already installed exactly one handler frame. */
+    if (!((sys_no == SYS_pause || sys_no == SYS_rt_sigsuspend) && ret == (uint64_t)-4))
+        process_deliver_terminal_signal(ret);
     return ret;
 }
 

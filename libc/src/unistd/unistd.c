@@ -471,7 +471,7 @@ pid_t wait(int *wstatus) {
 }
 
 pid_t waitpid(pid_t pid, int *wstatus, int options) {
-    return (pid_t)__check_syscall(__syscall3(SYS_wait4, pid, (int64_t)wstatus, options));
+    return wait4(pid, wstatus, options, NULL);
 }
 
 int uname(struct utsname *buf) {
@@ -562,7 +562,7 @@ int sigaction(int signum, const struct sigaction *act, struct sigaction *oldact)
         installed.sa_flags |= 0x04000000; /* SA_RESTORER */
         act = &installed;
     }
-    return (int)__syscall4(SYS_rt_sigaction, signum, (int64_t)act, (int64_t)oldact, sizeof(sigset_t));
+    return (int)__check_syscall(__syscall4(SYS_rt_sigaction, signum, (int64_t)act, (int64_t)oldact, sizeof(sigset_t)));
 }
 
 sighandler_t signal(int signum, sighandler_t handler) {
@@ -1005,16 +1005,11 @@ unsigned int alarm(unsigned int seconds) {
 }
 
 int pause(void) {
-    sched_yield();
-    errno = EINTR;
-    return -1;
+    return (int)__check_syscall(__syscall0(SYS_pause));
 }
 
 int sigsuspend(const sigset_t *mask) {
-    (void)mask;
-    pause();
-    errno = EINTR;
-    return -1;
+    return (int)__check_syscall(__syscall2(SYS_rt_sigsuspend, (int64_t)mask, sizeof(sigset_t)));
 }
 
 int sigpending(sigset_t *set) {
@@ -1170,13 +1165,11 @@ int eaccess(const char *path, int mode) {
 }
 
 pid_t wait3(int *wstatus, int options, struct rusage *rusage) {
-    (void)rusage;
-    return waitpid(-1, wstatus, options);
+    return wait4(-1, wstatus, options, rusage);
 }
 
 pid_t wait4(pid_t pid, int *wstatus, int options, struct rusage *rusage) {
-    (void)rusage;
-    return waitpid(pid, wstatus, options);
+    return (pid_t)__check_syscall(__syscall4(SYS_wait4, pid, (int64_t)wstatus, options, (int64_t)rusage));
 }
 
 void *setmode(const char *mode_str) {

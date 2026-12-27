@@ -1,11 +1,11 @@
 # /etc/shrc - System-wide configuration for interactive shells (shrc / bashrc equivalent)
 # (C) Copyright by Szpont Industries. All rights reserved.
 
-# Sensible colored prompt: root@szpontos:/# or user@szpontos:~$
+# Keep sh's prompt escapes local; zsh uses a different prompt syntax.
 if [ "$EUID" = "0" ] || [ "$UID" = "0" ]; then
-    export PS1='\e[1;31m\u\e[0m@\e[1;32m\h\e[0m:\e[1;34m\w\e[0m# '
+    PS1='\e[1;31m\u\e[0m@\e[1;32m\h\e[0m:\e[1;34m\w\e[0m# '
 else
-    export PS1='\e[1;36m\u\e[0m@\e[1;32m\h\e[0m:\e[1;34m\w\e[0m$ '
+    PS1='\e[1;36m\u\e[0m@\e[1;32m\h\e[0m:\e[1;34m\w\e[0m$ '
 fi
 
 # Environment defaults

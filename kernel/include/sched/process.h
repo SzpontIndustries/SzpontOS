@@ -147,7 +147,10 @@ void process_release_vfork(process_t *child);
 bool process_exit_pending(void);
 void process_exit(int exit_code);
 void process_destroy_unstarted(process_t *proc);
-pid_t process_waitpid(pid_t pid, int *status, int options);
+struct child_usage {
+    uint64_t cpu_ns, minflt, majflt, nvcsw, nivcsw, heap_kib;
+};
+pid_t process_waitpid(pid_t pid, int *status, int options, struct child_usage *usage);
 process_t *process_get_by_pid(pid_t pid);
 /* Callback runs under the process list lock: no sleeping, re-entry or
  * retaining borrowed process/thread pointers. NULL checks existence only. */
@@ -197,6 +200,8 @@ int process_setpriority(int which, id_t who, int prio);
 int process_sigaction(int sig, const struct sigaction *act, struct sigaction *oldact);
 int process_sigprocmask(int how, const sigset_t *set, sigset_t *oldset);
 int process_sigpending(sigset_t *set);
+int process_sigsuspend(const sigset_t *mask);
+unsigned int process_alarm(unsigned int seconds);
 void process_close_all_fds(process_t *proc);
 bool process_boot_isolated(process_t *proc);
 

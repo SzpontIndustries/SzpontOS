@@ -117,6 +117,7 @@
 #define SYS_seteuid 125
 #define SYS_setegid 126
 #define SYS_rt_sigpending 127
+#define SYS_rt_sigsuspend 128
 #define SYS_mknod 133
 #define SYS_utime 132
 #define SYS_statfs 137

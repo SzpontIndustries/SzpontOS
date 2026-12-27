@@ -340,7 +340,7 @@ third_party/zsh/configure:
 $(ZSH_BUILD_DIR)/Makefile: third_party/zsh/configure $(NCURSESW_RUNTIME) | $(SYSROOT_STAMP) $(ZSH_BUILD_DIR)
 	@echo "  [CONF-ZSH] Konfiguracja Zsh (Autotools cross-compile)..."
 	@cd $(ZSH_BUILD_DIR) && \
-	../../../third_party/zsh/configure \
+	"$(ROOT_DIR)/third_party/zsh/configure" \
 	    --host=x86_64-elf \
 	    --prefix=/usr \
 	    --sysconfdir=/etc \
@@ -367,9 +367,10 @@ $(ROOTFS_DIR)/usr/bin/zsh: $(ZSH_BUILD_DIR)/Makefile | $(LIBNCURSESW_SO) $(LIBC_
 	@rm -f $(ZSH_BUILD_DIR)/Src/zsh
 	@$(MAKE) -j$(JOBS) -C $(ZSH_BUILD_DIR)/Src CC="$(PORT_CC)" CPP="$(PORT_CPP)" zsh
 	@cp $(ZSH_BUILD_DIR)/Src/zsh $@
-	@ln -sf /usr/bin/zsh $(ROOTFS_DIR)/bin/zsh
 
 $(ROOTFS_DIR)/bin/zsh: $(ROOTFS_DIR)/usr/bin/zsh
+	@mkdir -p $(@D)
+	@ln -sf /usr/bin/zsh $@
 
 # ==============================================================================
 # Fastfetch (CMake cross-compile)
@@ -2053,7 +2054,7 @@ $(ROOTFS_DIR)/lib/libexpat.so: $(ROOTFS_DIR)/usr/lib/libexpat.so
 
 ALL_THIRDPARTY_OUTPUTS := \
 	$(LIBNCURSESW_SO) $(LIBZ_A) $(ROOTFS_DIR)/usr/bin/nano $(ROOTFS_DIR)/usr/bin/file $(MAGIC_DB) \
-	$(ROOTFS_DIR)/usr/bin/zsh $(ROOTFS_DIR)/usr/bin/fastfetch $(ROOTFS_DIR)/usr/bin/git $(ALL_ROOTFS_SOS) \
+	$(ROOTFS_DIR)/bin/zsh $(ROOTFS_DIR)/usr/bin/fastfetch $(ROOTFS_DIR)/usr/bin/git $(ALL_ROOTFS_SOS) \
 	$(ROOTFS_DIR)/usr/bin/xterm $(ROOTFS_DIR)/usr/bin/openssl $(ROOTFS_DIR)/usr/bin/curl $(ROOTFS_DIR)/etc/ssl/cert.pem \
 	$(ROOTFS_DIR)/usr/sbin/sshd $(ROOTFS_DIR)/usr/bin/xkbcomp $(ROOTFS_DIR)/usr/share/X11/xkb $(ROOTFS_DIR)/usr/bin/Xorg \
 	$(MOUSE_MODULES) $(KBD_MODULES)
@@ -2086,7 +2087,7 @@ third-party: $(THIRDPARTY_STAMP)
 ncurses: $(NCURSESW_RUNTIME)
 nano: $(ROOTFS_DIR)/usr/bin/nano
 file: $(ROOTFS_DIR)/usr/bin/file $(MAGIC_DB)
-zsh: $(ROOTFS_DIR)/usr/bin/zsh
+zsh: $(ROOTFS_DIR)/bin/zsh
 fastfetch: $(ROOTFS_DIR)/usr/bin/fastfetch
 zlib: $(ROOTFS_DIR)/usr/lib/libz.so
 git: $(ROOTFS_DIR)/usr/bin/git

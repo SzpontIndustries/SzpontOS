@@ -16,6 +16,7 @@
 #include <kernel/panic.h>
 #include <kernel/spinlock.h>
 #include <arch/x86_64/gdt.h>
+#include <arch/x86_64/pit.h>
 #include <mm/usercopy.h>
 
 static pid_t g_next_id = 0;
@@ -787,17 +788,11 @@ void process_exec_signals(void) {
     spinlock_release(&g_process_lock);
 }
 
-/* A blocked read/poll returning EINTR must actually run the installed
- * handler (notably nano's resize flag and sh's interactive interrupt). */
-void process_deliver_terminal_signal(uint64_t result) {
-    thread_t *t = sched_get_current_thread();
-    process_t *p = t ? t->process : NULL;
-    if (!p || p->pid <= 1) return;
-    const uint32_t signals = STOP_SIGNALS | (1U << SIGCONT) | (1U << SIGWINCH) |
-        (1U << SIGCHLD) | (1U << SIGINT) | (1U << SIGQUIT) | (1U << SIGHUP) | (1U << SIGTERM);
-    if (!((t->thread_pending | p->pending_signals) & signals & ~t->blocked_signals)) return;
-    spinlock_acquire(&g_process_lock);
-    uint32_t pending = (t->thread_pending | p->pending_signals) & signals & ~t->blocked_signals;
+/* Claim one signal under the process lock. On success drop the lock before
+ * writing the frame. A suspended thread restores its pre-suspend mask. */
+static bool deliver_locked(thread_t *t, uint64_t result, uint32_t saved) {
+    process_t *p = t->process;
+    uint32_t pending = (t->thread_pending | p->pending_signals) & ~t->blocked_signals;
     while (pending) {
         int sig = __builtin_ctz(pending);
         uint32_t bit = 1U << sig;
@@ -807,7 +802,6 @@ void process_deliver_terminal_signal(uint64_t result) {
             act.sa_handler > USER_ADDR_MAX || !act.sa_restorer || act.sa_restorer > USER_ADDR_MAX) continue;
         if (t->thread_pending & bit) t->thread_pending &= ~bit;
         else p->pending_signals &= ~bit;
-        uint32_t saved = t->blocked_signals;
         t->blocked_signals |= (uint32_t)act.sa_mask;
         if (!(act.sa_flags & SA_NODEFER)) t->blocked_signals |= bit;
         t->blocked_signals &= ~((1U << SIGSTOP) | (1U << SIGKILL));
@@ -825,15 +819,84 @@ void process_deliver_terminal_signal(uint64_t result) {
         uintptr_t sp = (regs[14] & ~(uintptr_t)15) - 128 - sizeof(frame);
         if (!copy_to_user(sp, frame, sizeof(frame))) {
             process_exit(128 + SIGSEGV);
-            return;
+            return true;
         }
         regs[0] = sig;
         regs[1] = regs[2] = 0;
         regs[12] = act.sa_handler;
         regs[14] = sp;
-        return;
+        return true;
     }
+    return false;
+}
+
+void process_deliver_terminal_signal(uint64_t result) {
+    thread_t *t = sched_get_current_thread();
+    process_t *p = t ? t->process : NULL;
+    if (!p || p->pid <= 1 || !((t->thread_pending | p->pending_signals) & ~t->blocked_signals)) return;
+    spinlock_acquire(&g_process_lock);
+    if (!deliver_locked(t, result, t->blocked_signals)) spinlock_release(&g_process_lock);
+}
+
+unsigned int process_alarm(unsigned int seconds) {
+    process_t *p = sched_get_current_process();
+    uint32_t hz = pit_get_frequency();
+    if (!hz) hz = 1000;
+    spinlock_acquire(&g_process_lock);
+    uint64_t now = pit_get_ticks();
+    uint64_t left = p->alarm_ticks > now ? p->alarm_ticks - now : 0;
+    p->alarm_ticks = seconds ? now + (uint64_t)seconds * hz : 0;
+    /* A different thread may be suspended against the previous deadline. */
+    wait_queue_wake_all(&p->wait_child);
     spinlock_release(&g_process_lock);
+    return (left + hz - 1) / hz;
+}
+
+int process_sigsuspend(const sigset_t *mask) {
+    thread_t *t = sched_get_current_thread();
+    process_t *p = t->process;
+    spinlock_acquire(&g_process_lock);
+    uint32_t saved = t->blocked_signals;
+    if (mask) t->blocked_signals = (uint32_t)*mask & ~((1U << SIGKILL) | (1U << SIGSTOP));
+    for (;;) {
+        uint64_t now = pit_get_ticks(), deadline = p->alarm_ticks;
+        if (deadline && deadline <= now) {
+            p->alarm_ticks = deadline = 0;
+            send_signal_locked(p, SIGALRM);
+        }
+        if (deliver_locked(t, (uint64_t)-4, saved)) return -4; /* EINTR */
+
+        /* An unmasked default stop resumes the wait after SIGCONT. Ignored
+         * signals and unrelated child transitions must never return EINTR. */
+        uint32_t pending = (t->thread_pending | p->pending_signals) & ~t->blocked_signals;
+        while (pending) {
+            int sig = __builtin_ctz(pending);
+            uint32_t bit = 1U << sig;
+            pending &= ~bit;
+            t->thread_pending &= ~bit;
+            p->pending_signals &= ~bit;
+            if (p->signal_handlers[sig] == SIG_IGN) continue;
+            if (p->signal_handlers[sig] != SIG_DFL) sig = SIGSEGV;
+            if (STOP_SIGNALS & (1U << sig)) job_control_locked(p, sig);
+            else if (sig != SIGCHLD && sig != SIGCONT && sig != SIGURG && sig != SIGWINCH) {
+                request_exit_locked(p, 128 + sig, sig);
+                spinlock_release(&g_process_lock);
+                process_exit(p->exit_code);
+                return -4;
+            }
+        }
+        /* All signal senders and child transitions notify wait_child. Queue
+         * before unlocking; commit also checks for a wake before parking. */
+        wait_node_t wait;
+        wait_queue_prepare(&p->wait_child, &wait, NULL);
+        spinlock_release(&g_process_lock);
+        uint32_t hz = pit_get_frequency();
+        if (!hz) hz = 1000;
+        uint64_t ms = deadline ? ((deadline - now) * 1000 + hz - 1) / hz : 0;
+        wait_queue_commit_timeout(&p->wait_child, &wait, ms, deadline != 0);
+        process_check_signals();
+        spinlock_acquire(&g_process_lock);
+    }
 }
 
 static int send_signal_locked(process_t *proc, int sig) {
@@ -1318,52 +1381,37 @@ int process_setpriority(int which, id_t who, int prio) {
 
 int process_sigaction(int sig, const struct sigaction *act, struct sigaction *oldact) {
     if (sig <= 0 || sig >= 32 || sig == SIGKILL || sig == SIGSTOP)
-        return -1;
+        return -22;
     process_t *curr = sched_get_current_process();
     if (!curr)
         return -1;
 
     struct sigaction kact;
-    bool has_kact = false;
-    if (act) {
-        if ((uintptr_t)act <= 3) {
-            memset(&kact, 0, sizeof(kact));
-            kact.sa_handler = (uintptr_t)act;
-            has_kact = true;
-        } else if ((uintptr_t)act <= USER_ADDR_MAX) {
-            if (!copy_from_user(&kact, (uintptr_t)act, sizeof(struct sigaction)))
-                return -14; /* -EFAULT */
-            has_kact = true;
-        } else {
-            memcpy(&kact, act, sizeof(struct sigaction));
-            has_kact = true;
-        }
-    }
+    if (act && !copy_from_user(&kact, (uintptr_t)act, sizeof(kact))) return -14;
 
     struct sigaction koldact;
-    bool has_oldact = false;
 
     spinlock_acquire(&g_process_lock);
-    if (oldact && (uintptr_t)oldact > 0x1000) {
+    if (oldact) {
         memcpy(&koldact, &curr->sigactions[sig], sizeof(struct sigaction));
         koldact.sa_handler = curr->signal_handlers[sig];
-        has_oldact = true;
     }
-    if (has_kact) {
-        if (kact.sa_handler == SIG_IGN) curr->pending_signals &= ~(1U << sig);
+    if (act) {
+        if (kact.sa_handler == SIG_IGN || (kact.sa_handler == SIG_DFL &&
+            (sig == SIGCHLD || sig == SIGCONT || sig == SIGURG || sig == SIGWINCH))) {
+            curr->pending_signals &= ~(1U << sig);
+            list_node_t *pos;
+            list_for_each(pos, &curr->threads) {
+                thread_t *t = list_entry(pos, thread_t, proc_node);
+                t->thread_pending &= ~(1U << sig);
+            }
+        }
         curr->sigactions[sig] = kact;
         curr->signal_handlers[sig] = kact.sa_handler;
     }
     spinlock_release(&g_process_lock);
 
-    if (has_oldact) {
-        if ((uintptr_t)oldact <= USER_ADDR_MAX) {
-            if (!copy_to_user((uintptr_t)oldact, &koldact, sizeof(struct sigaction)))
-                return -14; /* -EFAULT */
-        } else {
-            memcpy(oldact, &koldact, sizeof(struct sigaction));
-        }
-    }
+    if (oldact && !copy_to_user((uintptr_t)oldact, &koldact, sizeof(koldact))) return -14;
     return 0;
 }
 
@@ -1374,26 +1422,17 @@ int process_sigprocmask(int how, const sigset_t *set, sigset_t *oldset) {
         return -1;
 
     sigset_t kset = 0;
-    bool has_set = false;
-    if (set) {
-        if ((uintptr_t)set <= USER_ADDR_MAX) {
-            if (!copy_from_user(&kset, (uintptr_t)set, sizeof(sigset_t)))
-                return -14; /* -EFAULT */
-        } else {
-            kset = *set;
-        }
-        has_set = true;
-    }
+    if (set && !copy_from_user(&kset, (uintptr_t)set, sizeof(kset))) return -14;
 
     /* POSIX masks are per-thread; fork/exec inherit the calling thread's. */
     sigset_t koldset = 0;
     spinlock_acquire(&g_process_lock);
     koldset = self->blocked_signals;
-    if (how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK) {
+    if (set && how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK) {
         spinlock_release(&g_process_lock);
         return -22; /* -EINVAL: bad 'how' */
     }
-    if (has_set) {
+    if (set) {
         sigset_t mask = kset & ~((1ULL << SIGKILL) | (1ULL << SIGSTOP));
         if (how == SIG_BLOCK) {
             self->blocked_signals |= (uint32_t)mask;
@@ -1405,14 +1444,7 @@ int process_sigprocmask(int how, const sigset_t *set, sigset_t *oldset) {
     }
     spinlock_release(&g_process_lock);
 
-    if (oldset) {
-        if ((uintptr_t)oldset <= USER_ADDR_MAX) {
-            if (!copy_to_user((uintptr_t)oldset, &koldset, sizeof(sigset_t)))
-                return -14; /* -EFAULT */
-        } else {
-            *oldset = koldset;
-        }
-    }
+    if (oldset && !copy_to_user((uintptr_t)oldset, &koldset, sizeof(koldset))) return -14;
     return 0;
 }
 
@@ -1433,12 +1465,7 @@ int process_sigpending(sigset_t *set) {
         kpending |= t->thread_pending;
     spinlock_release(&g_process_lock);
 
-    if ((uintptr_t)set <= USER_ADDR_MAX) {
-        if (!copy_to_user((uintptr_t)set, &kpending, sizeof(sigset_t)))
-            return -14; /* -EFAULT */
-    } else {
-        *set = kpending;
-    }
+    if (!copy_to_user((uintptr_t)set, &kpending, sizeof(kpending))) return -14;
     return 0;
 }
 
@@ -1704,7 +1731,17 @@ static bool stop_in_progress_locked(process_t *p) {
     return false;
 }
 
-pid_t process_waitpid(pid_t pid, int *status, int options) {
+static void snapshot_child_usage(process_t *p, struct child_usage *usage) {
+    if (!usage) return;
+    *usage = (struct child_usage){
+        .cpu_ns = __atomic_load_n(&p->cpu_time_ns, __ATOMIC_RELAXED),
+        .minflt = p->minflt, .majflt = p->majflt,
+        .nvcsw = p->nvcsw, .nivcsw = p->nivcsw,
+        .heap_kib = p->brk_current > p->brk_start ? (p->brk_current - p->brk_start) / 1024 : 0,
+    };
+}
+
+pid_t process_waitpid(pid_t pid, int *status, int options, struct child_usage *usage) {
     process_t *curr = sched_get_current_process();
     if (!curr)
         return -1;
@@ -1736,7 +1773,9 @@ pid_t process_waitpid(pid_t pid, int *status, int options) {
                     bool stopped = p->stop_event && (options & 2); /* WUNTRACED */
                     bool continued = p->continue_event && (options & 8); /* WCONTINUED */
                     if (live(p) && (stopped || continued)) {
-                        if (stopped && !continued && p->status == PROCESS_STOPPED && stop_in_progress_locked(p)) {
+                        /* WNOHANG handlers may have consumed the only SIGCHLD.
+                         * The stop is already committed under g_process_lock. */
+                        if (!(options & 1) && stopped && !continued && p->status == PROCESS_STOPPED && stop_in_progress_locked(p)) {
                             parking = true;
                             continue;
                         }
@@ -1748,6 +1787,7 @@ pid_t process_waitpid(pid_t pid, int *status, int options) {
                             p->continue_event = false;
                             if (status) *status = 0xffff;
                         }
+                        snapshot_child_usage(p, usage);
                         spinlock_release(&g_process_lock);
                         return found_pid;
                     }
@@ -1803,6 +1843,7 @@ pid_t process_waitpid(pid_t pid, int *status, int options) {
                             kfree(t);
                         }
 
+                        snapshot_child_usage(p, usage);
                         if (p->pagemap) {
                             vmm_destroy_address_space(p->pagemap);
                             p->pagemap = NULL;

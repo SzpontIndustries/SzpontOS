@@ -46,7 +46,7 @@ CLI_BINS := cat chmod chown date df dmesg hostname ifconfig kill login ls mkdir 
 CLI_TARGETS := $(addprefix $(ROOTFS_DIR)/bin/,$(CLI_BINS)) $(addprefix $(ROOTFS_DIR)/usr/bin/,env head grep free killall rename sudo passwd useradd userdel groupadd id)
 .PHONY: cli-rootfs
 cli-rootfs: $(SYSROOT_STAMP) ldso $(LDSO_OBJ)/host-ldconfig
-	@$(MAKE) -j$(JOBS) xkeyboard-config
+	@$(MAKE) -j$(JOBS) xkeyboard-config zsh
 	@$(MAKE) -j$(JOBS) -C userland sh init szpontinstall test
 	@$(MAKE) -j$(JOBS) -C userland/bin $(CLI_TARGETS) $(ROOTFS_DIR)/sbin/ldconfig
 	@rm -f $(LEGACY_TEST_PATHS)

@@ -256,7 +256,9 @@ def cli_members(members):
     """Reuse live files, but omit startx (PID 1's desktop trigger) and GUI packages."""
     commands = 'init login sh cat chmod chown date df dmesg hostname ifconfig kill ls mkdir mount poweroff ps reboot rm sleep sync touch umount uname'
     programs = {'bin/' + command for command in commands.split()}
-    # The desktop test binaries depend on /usr/lib, absent in this profile.
+    # Keep zsh and its wide-character terminal runtime together on disk.
+    programs.update(('bin/zsh', 'usr/bin/zsh', 'usr/lib/libncursesw.so.6', 'usr/lib/libncursesw.so'))
+    # Desktop tests depend on additional graphical libraries.
     programs.update('usr/tbin/' + name for name in (
         'blockcheck', 'compattest', 'corecheck', 'epolltest', 'eventfdtest', 'eventpollcheck',
         'ext2writecheck', 'homecheck', 'inotifytest', 'kqueuetest', 'processcheck', 'ptytest',
@@ -267,7 +269,7 @@ def cli_members(members):
     programs.update('usr/bin/' + name for name in ('passwd', 'useradd', 'userdel', 'groupadd', 'id'))
     for item in members:
         if (item.name in programs or item.name in ('usr/share/X11', 'usr/share/X11/xkb') or
-                item.name.startswith(('lib/', 'etc/', 'home/', 'usr/share/zoneinfo',
+                item.name.startswith(('lib/', 'etc/', 'home/', 'usr/share/zoneinfo', 'usr/share/terminfo',
                                       'usr/share/xkeyboard-config-2', 'usr/share/szpontinstall'))):
             yield item
         elif item.isdir() and (not item.name.startswith('usr/') or item.name in ('usr/bin', 'usr/lib', 'usr/sbin', 'usr/tbin', 'usr/share')):
