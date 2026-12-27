@@ -2,6 +2,7 @@
 #include <optional>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -115,20 +116,20 @@ public:
     std::optional<int> exit_status() const { return exit_status_; }
     int cols() const { return cols_; }
     int rows() const { return rows_; }
-    int cursor_x() const { return screen_.cursor.x; }
-    int cursor_y() const { return screen_.cursor.y; }
-    bool cursor_visible() const { return cursor_visible_; }
-    CursorShape cursor_shape() const { return cursor_shape_; }
+    int cursor_x() const { return frame_ ? frame_->x : screen_.cursor.x; }
+    int cursor_y() const { return frame_ ? frame_->y : screen_.cursor.y; }
+    bool cursor_visible() const { return frame_ ? frame_->cursor_visible : cursor_visible_; }
+    CursorShape cursor_shape() const { return frame_ ? frame_->shape : cursor_shape_; }
     bool alt_screen() const { return alt_screen_; }
     bool app_keypad() const { return app_keypad_; }
     bool app_cursor() const { return app_cursor_; }
     bool bracketed_paste() const { return bracketed_paste_; }
     int mouse_tracking() const { return mouse_tracking_; }
     bool sgr_mouse() const { return sgr_mouse_; }
-    const std::string &title() const { return title_; }
+    const std::string &title() const { return frame_ ? frame_->title : title_; }
 
     int scrollback_count() const { return alt_screen_ ? 0 : static_cast<int>(scrollback_.size()); }
-    int scroll_offset() const { return screen_.offset; }
+    int scroll_offset() const { return frame_ ? frame_->offset : screen_.offset; }
     int total_lines() const { return scrollback_count() + rows_; }
     int visible_first_line() const;
     Selection &selection() { return screen_.selection; }
@@ -195,6 +196,29 @@ private:
     void tabulate(int count, bool reverse = false);
     void handle_sgr();
     void handle_osc(bool bell);
+    // DEC 2026 retains only the viewport. Parsing, history eviction and
+    // device reports continue against the live screens and palette.
+    struct Frame {
+        std::vector<std::vector<Cell>> rows;
+        Selection selection;
+        int history, offset, x, y;
+        bool cursor_visible, alternate;
+        CursorShape shape;
+        std::array<uint32_t, 256> palette;
+        std::array<uint32_t, 3> colors;
+        std::string title;
+        std::chrono::steady_clock::time_point deadline;
+        bool needs_paint{true};
+    };
+    std::optional<Frame> frame_;
+    uint64_t sync_timer_{};
+    void begin_update();
+    void end_update();
+    void expire_update();
+    int displayed_history() const { return frame_ ? frame_->history : scrollback_count(); }
+    uint32_t displayed_color(int slot) const {
+        return frame_ ? frame_->colors[slot] : dynamic_color(slot);
+    }
     std::array<uint32_t, 256> palette_{};
     // OSC 10, 11, 12: foreground, background, cursor. Zero means inherit.
     std::array<uint32_t, 3> profile_colors_{0xFFDCFCE7, 0xFF06120E, 0xFF22E568};
@@ -203,9 +227,10 @@ private:
         return overrides_[slot] ? overrides_[slot] : profile_colors_[slot];
     }
     uint32_t resolve_color(uint32_t value) const {
-        if (value == DEFAULT_FG_COLOR) return dynamic_color(0);
-        if (value == DEFAULT_BG_COLOR) return dynamic_color(1);
-        if (value - INDEXED_COLOR_BASE < palette_.size()) return palette_[value - INDEXED_COLOR_BASE];
+        if (value == DEFAULT_FG_COLOR) return displayed_color(0);
+        if (value == DEFAULT_BG_COLOR) return displayed_color(1);
+        if (value - INDEXED_COLOR_BASE < palette_.size())
+            return (frame_ ? frame_->palette : palette_)[value - INDEXED_COLOR_BASE];
         return value;
     }
     void handle_csi(char final_char);
@@ -270,7 +295,7 @@ private:
     int csi_args_[16]{};
     int csi_argc_{0};
     bool csi_private_{false};
-    bool csi_space_{false};
+    char csi_intermediate_{};
     char intermediate_{};
     bool osc_{}, oversized_{};
     std::string osc_buf_;

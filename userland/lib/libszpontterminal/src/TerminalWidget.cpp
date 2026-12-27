@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cerrno>
 #include <sys/wait.h>
+#include <utility>
 
 namespace SzpontTerminal {
 
@@ -134,6 +135,7 @@ void TerminalWidget::stop_events() {
     state_.requesting_paste = false;
     state_.review.reset();
     auto &session = *state_.session;
+    session.end_update();
     session.cancel_resize();
     if (auto *app = Application::instance()) {
         if (session.master_fd() >= 0) app->unwatch_fd(session.master_fd());
@@ -359,17 +361,26 @@ bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std:
             cancel_paste();
             show_toast("Paste cancelled: terminal mode changed");
         }
-        if (!session->mouse_tracking() || state_.alternate != session->alt_screen()) {
+        auto &frame = session->frame_;
+        bool alternate = frame ? frame->alternate : session->alt_screen();
+        if (!session->mouse_tracking() || state_.alternate != alternate) {
             state_.mouse_buttons = 0;
             state_.last_mouse = {-1, -1};
         }
-        if (state_.alternate != session->alt_screen()) {
-            state_.alternate = session->alt_screen();
-            selecting_ = false;
+        if (state_.alternate != alternate) {
+            state_.alternate = alternate;
+            selecting_ = dragging_scrollbar_ = false;
             state_.matches.clear();
             state_.active_match = -1;
         }
+        // A single PTY dispatch can end one frame and begin another.
+        if (frame && !std::exchange(frame->needs_paint, false)) return;
+        if (!frame && std::exchange(state_.search_pending, false) && search_open_) run_search();
         update();
+        if (state_.displayed_title != session->title()) {
+            state_.displayed_title = session->title();
+            title_changed(state_.displayed_title);
+        }
     };
     session->on_write_pending = [fd](bool pending) {
         if (auto *app = Application::instance()) app->watch_writable(fd, pending);
@@ -379,10 +390,6 @@ bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std:
         else if (error == EILSEQ) show_toast("Paste rejected: embedded end marker or NUL");
         else show_toast(error == ENOBUFS ? "Terminal input queue full" : "PTY write failed");
         this->error(error);
-    };
-    session->on_title_changed = [this](const std::string &title) {
-        title_changed(title);
-        update();
     };
     session->on_bell = [this, app] {
         bell_flash_ = true;
@@ -419,7 +426,8 @@ bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std:
         }
     });
     start_blink();
-    title_changed(session->title());
+    state_.displayed_title = session->title();
+    title_changed(state_.displayed_title);
     update();
     return true;
 }
@@ -444,6 +452,10 @@ void TerminalWidget::toggle_search() {
 }
 
 void TerminalWidget::run_search(bool advance, int dir) {
+    if (state_.session->frame_) {
+        state_.search_pending = true;
+        return;
+    }
     const auto &q = search_box_->text();
     if (q.empty()) {
         state_.matches.clear();
@@ -493,7 +505,7 @@ void TerminalWidget::copy_selection() {
 }
 
 void TerminalWidget::publish_selection(X11Backend::Channel channel) {
-    if (mode_ == Mode::Preview || !window()) return;
+    if (mode_ == Mode::Preview || !window() || state_.session->frame_) return;
     const auto &sel = state_.session->selection();
     if (!sel.active) return;
     auto text = state_.session->extract_text(sel.anchor, sel.end);
@@ -666,6 +678,7 @@ void TerminalWidget::clear_active() {
 }
 
 void TerminalWidget::tick_cursor_blink() {
+    if (state_.session->frame_) return;
     for (auto *p = parent(); p; p = p->parent()) {
         if (auto *widget = dynamic_cast<Widget *>(p); widget && !widget->is_visible()) return;
     }
@@ -731,9 +744,9 @@ bool TerminalWidget::draw_special_glyph(Painter &painter, uint32_t cp, Rect cell
 
 TerminalWidget::Palette TerminalWidget::current_palette() const {
     auto pal = profile_palette();
-    pal.fg = Color::from_argb(state_.session->dynamic_color(0));
-    pal.bg = Color::from_argb(state_.session->dynamic_color(1));
-    pal.cursor = Color::from_argb(state_.session->dynamic_color(2));
+    pal.fg = Color::from_argb(state_.session->displayed_color(0));
+    pal.bg = Color::from_argb(state_.session->displayed_color(1));
+    pal.cursor = Color::from_argb(state_.session->displayed_color(2));
     return pal;
 }
 
@@ -756,7 +769,7 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
         painter.fill_rect(canvas_rect_, pal.accent.with_opacity(0.14f));
     }
 
-    const auto &sel = state_.session->selection();
+    const auto &sel = sess.frame_ ? sess.frame_->selection : state_.session->selection();
     TermCoord sel_a = sel.anchor, sel_b = sel.end;
     if (sel_b < sel_a) std::swap(sel_a, sel_b);
     const int first_abs = sess.visible_first_line();
@@ -874,7 +887,7 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
 
 void TerminalWidget::paint_scrollbar(Painter &painter, const Palette &pal) {
     const auto &sess = *state_.session;
-    int sb_count = sess.scrollback_count();
+    int sb_count = sess.displayed_history();
     if (sb_count <= 0) return;
 
     int total = sb_count + sess.rows();
@@ -1023,7 +1036,7 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
         return;
     }
 
-    if (event.button() != MouseButton::Left) return;
+    if (event.button() != MouseButton::Left || sess.frame_) return;
 
     // Scrollbar drag
     if (scrollbar_rect_.contains(event.pos()) && sess.scrollback_count() > 0) {
@@ -1080,6 +1093,7 @@ void TerminalWidget::on_mouse_move(MouseEvent &event) {
     }
     auto &sess = *state_.session;
 
+    if (sess.frame_ && (dragging_scrollbar_ || selecting_)) return;
     if (dragging_scrollbar_) {
         int track_h = std::max(1, scrollbar_rect_.height - ui_px(8));
         int dy = event.y() - sb_drag_y_;

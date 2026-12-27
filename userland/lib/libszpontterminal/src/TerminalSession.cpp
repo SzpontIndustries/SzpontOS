@@ -182,6 +182,7 @@ void TerminalSession::reset_attributes() {
 }
 
 void TerminalSession::reset_terminal() {
+    end_update();
     ++paste_epoch_;
     for (int i = 0; i < 256; ++i) palette_[i] = color_256(i);
     overrides_.fill(0);
@@ -459,6 +460,7 @@ void TerminalSession::close_session() {
 }
 
 void TerminalSession::begin_close(Activity targets) {
+    end_update();
     cancel_resize();
     pending_input_.clear();
     input_offset_ = 0;
@@ -484,6 +486,7 @@ int TerminalSession::release_pty() {
 }
 
 void TerminalSession::detach() {
+    end_update();
     cancel_resize();
     close_session();
     release_pty();
@@ -492,12 +495,62 @@ void TerminalSession::detach() {
     if (shutdown_) Shutdown::resume(std::move(shutdown_));
 }
 
+void TerminalSession::begin_update() {
+    if (frame_ || closing() || hung_up_) return;
+    constexpr int timeout_ms = 1000;
+    Frame frame;
+    frame.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    frame.history = scrollback_count();
+    frame.offset = screen_.offset;
+    frame.selection = screen_.selection;
+    frame.x = screen_.cursor.x;
+    frame.y = screen_.cursor.y;
+    frame.cursor_visible = cursor_visible_;
+    frame.shape = cursor_shape_;
+    frame.alternate = alt_screen_;
+    frame.palette = palette_;
+    frame.colors = {dynamic_color(0), dynamic_color(1), dynamic_color(2)};
+    frame.title = title_;
+    frame.rows.reserve(rows_);
+    for (int r = 0; r < rows_; ++r) frame.rows.push_back(visible_row(r));
+    frame_ = std::move(frame);
+
+    auto weak = weak_from_this();
+    if (auto *app = SzpontUI::Application::instance(); app && !weak.expired()) {
+        sync_timer_ = app->set_timeout(timeout_ms, [weak] {
+            if (auto session = weak.lock()) {
+                session->sync_timer_ = 0;
+                session->end_update();
+                if (session->on_dirty) session->on_dirty();
+            }
+        });
+    }
+}
+
+void TerminalSession::end_update() {
+    if (sync_timer_) {
+        if (auto *app = SzpontUI::Application::instance()) app->cancel_timer(sync_timer_);
+        sync_timer_ = 0;
+    }
+    frame_.reset();
+}
+
+void TerminalSession::expire_update() {
+    // Also cover standalone sessions and a busy event loop before timer dispatch.
+    if (frame_ && std::chrono::steady_clock::now() >= frame_->deadline) {
+        end_update();
+        if (on_dirty) on_dirty();
+    }
+}
+
 void TerminalSession::feed(std::string_view bytes) {
+    expire_update();
     for (unsigned char byte : bytes) put_byte(byte);
     if (on_dirty) on_dirty();
 }
 
 bool TerminalSession::read_pty() {
+    expire_update();
     if (master_fd_ < 0) return false;
     char buf[8192];
     bool read_any = false;
@@ -526,6 +579,10 @@ bool TerminalSession::read_pty() {
         read_any = true;
     }
     flush_input(); // POLLOUT can arrive without any terminal output.
+    if (eof_or_err && frame_) {
+        end_update();
+        read_any = true;
+    }
     if (read_any && on_dirty) on_dirty();
     if (eof_or_err && alive_ && !hung_up_) {
         cancel_resize();
@@ -536,6 +593,7 @@ bool TerminalSession::read_pty() {
 }
 
 bool TerminalSession::check_exited() {
+    expire_update();
     if (!alive_ || child_pid_ <= 1) return !alive_;
     flush_input(); // Also retry a blocked paste when the child produces no output.
     int status = 0;
@@ -553,6 +611,7 @@ bool TerminalSession::check_exited() {
         // Keep start() busy through final title, output and error callbacks.
         if (res < 0) status = -1;
         read_pty(); // Drain final output even if the embedding host reaped first.
+        end_update();
         if (master_fd_ >= 0) {
             if (!hung_up_ && on_hangup) on_hangup();
             int code = release_pty();
@@ -727,12 +786,17 @@ void TerminalSession::apply_resize() {
             if (on_pty_error) on_pty_error(code);
             return;
         }
-        confirmed_ = requested_;
         resize_retries_ = 0;
     }
+    bool release_frame = frame_ && !same_size(requested_, confirmed_);
+    confirmed_ = requested_;
+    if (release_frame) end_update();
     // Parse output against the old grid until the PTY accepts the change.
     // The inactive shell is reflowed only when set_alt_screen restores it.
-    if (cols_ == requested_.ws_col && rows_ == requested_.ws_row) return;
+    if (cols_ == requested_.ws_col && rows_ == requested_.ws_row) {
+        if (release_frame && on_dirty) on_dirty();
+        return;
+    }
     fit_screen(requested_.ws_col, requested_.ws_row);
     cols_ = requested_.ws_col;
     rows_ = requested_.ws_row;
@@ -888,6 +952,7 @@ void TerminalSession::reflow(int cols, int rows) {
 }
 
 void TerminalSession::clear_scrollback_and_screen() {
+    end_update();
     if (!alt_screen_) scrollback_.clear();
     screen_.offset = 0;
     screen_.view_anchor = {-1, 0};
@@ -943,7 +1008,7 @@ void TerminalSession::scroll_to(int offset) {
 }
 
 int TerminalSession::visible_first_line() const {
-    return std::max(0, scrollback_count() - screen_.offset);
+    return std::max(0, displayed_history() - scroll_offset());
 }
 
 const TerminalSession::Row &TerminalSession::line_at(int abs_line) const {
@@ -957,6 +1022,7 @@ const std::vector<Cell> *TerminalSession::row_at(int abs_line) const {
 }
 
 const std::vector<Cell> &TerminalSession::visible_row(int screen_row) const {
+    if (frame_) return frame_->rows[std::clamp(screen_row, 0, rows_ - 1)];
     int line_idx = visible_first_line() + std::clamp(screen_row, 0, rows_ - 1);
     if (const auto *row = row_at(line_idx)) return *row;
     return screen_.grid[std::clamp(screen_row, 0, rows_ - 1)].cells;
@@ -1178,6 +1244,13 @@ void TerminalSession::handle_csi(char final_char) {
 
     auto &c = screen_.cursor;
     if (csi_private_) {
+        if (csi_intermediate_ == '$') {
+            if (final_char == 'p' && csi_argc_ == 1 && arg1 == 2026) {
+                expire_update();
+                enqueue_input(frame_ ? "\033[?2026;1$y" : "\033[?2026;2$y", false, true);
+            }
+            return;
+        }
         if (final_char != 'h' && final_char != 'l') return;
         bool enable = final_char == 'h';
         for (int i = 0; i < csi_argc_; ++i) {
@@ -1199,11 +1272,15 @@ void TerminalSession::handle_csi(char final_char) {
             case 1004: focus_reporting_ = enable; break;
             case 1006: set_input_mode(sgr_mouse_, enable); break;
             case 2004: set_input_mode(bracketed_paste_, enable); break;
+            case 2026:
+                if (enable) begin_update();
+                else end_update();
+                break;
             }
         }
         return;
     }
-    if (csi_space_) {
+    if (csi_intermediate_ == ' ') {
         if (final_char != 'q') return;
         int shape = csi_args_[0];
         if (shape == 3 || shape == 4) cursor_shape_ = CursorShape::Underline;
@@ -1489,7 +1566,8 @@ void TerminalSession::put_byte(uint8_t byte) {
             state_ = State::Csi;
             csi_argc_ = 0;
             std::fill(std::begin(csi_args_), std::end(csi_args_), 0);
-            csi_private_ = csi_space_ = false;
+            csi_private_ = false;
+            csi_intermediate_ = 0;
             break;
         case ']': case 'P': case 'X': case '^': case '_':
             state_ = State::String;
@@ -1521,12 +1599,12 @@ void TerminalSession::put_byte(uint8_t byte) {
             state_ = State::Normal;
         } else if (state_ == State::IgnoreCsi) {
             return;
-        } else if (csi_space_) {
+        } else if (csi_intermediate_) {
             state_ = State::IgnoreCsi;
         } else if (byte == '?' && !csi_private_ && !csi_argc_) {
             csi_private_ = true;
-        } else if (byte == ' ' && !csi_private_) {
-            csi_space_ = true;
+        } else if ((byte == ' ' && !csi_private_) || (byte == '$' && csi_private_)) {
+            csi_intermediate_ = byte;
         } else if (byte >= '0' && byte <= '9') {
             if (!csi_argc_) csi_argc_ = 1;
             auto &arg = csi_args_[csi_argc_ - 1];

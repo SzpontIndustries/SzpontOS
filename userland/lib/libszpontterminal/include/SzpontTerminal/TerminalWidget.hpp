@@ -92,6 +92,8 @@ private:
         std::shared_ptr<TerminalSession> session{std::make_shared<TerminalSession>()};
         std::optional<PasteReview> review;
         bool requesting_paste{};
+        bool search_pending{};
+        std::string displayed_title;
         std::vector<SearchMatch> matches;
         int active_match{-1};
         int mouse_buttons{};
