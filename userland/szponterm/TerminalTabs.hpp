@@ -71,11 +71,19 @@ public:
 
 private:
     using Tab = std::shared_ptr<SzpontTerminal::TerminalWidget>;
+    struct ClosedTab {
+        SessionDirectory directory;
+        int position;
+    };
+    using HistoryEntry = std::shared_ptr<const ClosedTab>;
+    std::vector<HistoryEntry> closed_tabs_;
+    void reopen_tab(HistoryEntry entry = {}, std::string replacement = {});
+    void forget_closed(const HistoryEntry &entry);
     void start_tab(const std::vector<std::string> &command, const std::string &title,
-                   const std::string &directory);
+                   SessionDirectory directory, HistoryEntry reopening = {});
     void restore_next();
     void retry_tab(Tab tab);
-    void choose_directory(Tab retry = {});
+    void choose_directory(Tab retry = {}, HistoryEntry reopening = {});
     void launch_saved(Tab tab, std::string error = {});
     void clear_session();
     using Review = std::vector<SzpontTerminal::TerminalSession::Activity>;
