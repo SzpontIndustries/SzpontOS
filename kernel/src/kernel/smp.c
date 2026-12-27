@@ -122,7 +122,7 @@ static void smp_ap_entry(struct limine_smp_info *info) {
     }
 }
 
-void smp_init(void) {
+void smp_init(bool has_local_timer) {
     /* Setup BSP (CPU 0) first */
     cpu_t *bsp = &g_cpus[0];
     bsp->self = bsp;
@@ -146,6 +146,13 @@ void smp_init(void) {
     }
 
     bsp->lapic_id = resp->bsp_lapic_id;
+    /* PIT IRQ0 targets only the BSP. An AP without a local tick could
+     * start a user thread but never preempt it. Leave such APs parked. */
+    if (!has_local_timer) {
+        klog_warn("SMP: using BSP only with the legacy PIT timer");
+        g_smp_initialized = true;
+        return;
+    }
     uint32_t total_cpus = (uint32_t)resp->cpu_count;
     if (total_cpus > SMP_MAX_CPUS) {
         total_cpus = SMP_MAX_CPUS;

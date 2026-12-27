@@ -101,6 +101,18 @@ static void print_banner(void) {
     fb_console_set_color(FB_COLOR_WHITE, FB_COLOR_BG);
 }
 
+/* Check actual BSP delivery, not just the LAPIC count register. Two ticks
+ * exclude a single pending IRQ. Neither hlt nor sleep can time out here. */
+static bool boot_timer_delivers_ticks(void) {
+    uint64_t ticks = pit_get_ticks();
+    uint64_t start = rdtsc();
+    sti();
+    while (pit_get_ticks() - ticks < 2 && rdtsc() - start < g_tsc_freq_hz / 10)
+        __builtin_ia32_pause();
+    cli();
+    return pit_get_ticks() - ticks >= 2;
+}
+
 static void run_heap_self_test(void) {
     klog_info("Running Kernel Heap Self-Test...");
     void *p1 = kmalloc(128);
@@ -180,14 +192,15 @@ void _start(void) {
     /* Step 5b: Timers & Real-Time Clock calibration for precise driver delays */
     pit_init(1000);
     rtc_init();
-    if (ioapic_is_active()) {
-        lapic_timer_init(1000);
-    } else {
+    bool local_timer = ioapic_is_active() && lapic_timer_init(1000);
+    if (!local_timer) {
+        if (ioapic_is_active())
+            klog_warn("LAPIC timer calibration failed; routing PIT IRQ0");
         pit_route_irq();
     }
 
     /* Step 5c: Symmetric Multiprocessing (SMP) Initialization */
-    smp_init();
+    smp_init(local_timer);
 #ifdef VMM_SMP_SELFTEST
     vmm_smp_test_bsp();
 #endif
@@ -316,15 +329,26 @@ void _start(void) {
         klog_warn("No userland binaries found in /bin! Falling back to kernel interactive loop.");
     }
 
-    /* Enable Interrupts & Start Scheduler */
-    sti();
-    klog_info("Interrupts enabled! Starting Preemptive Multitasking Scheduler...");
+    if (!boot_timer_delivers_ticks()) {
+        if (!local_timer)
+            panic("Boot: no periodic scheduler interrupts on PIT IRQ0");
+        klog_warn("BSP LAPIC timer did not deliver periodic interrupts; switching to PIT IRQ0");
+        lapic_timer_stop();
+        pit_route_irq();
+        if (!boot_timer_delivers_ticks())
+            panic("Boot: neither LAPIC nor PIT delivered periodic scheduler interrupts");
+    }
 
+    /* Keep IRQs masked while logging and allocating per-CPU idle threads.
+     * New threads restore IF from their initial context; the BSP resumes
+     * here on its first switch back to the boot idle context. */
+    klog_info("Timer interrupts verified; starting preemptive scheduler...");
     if (init_proc) {
         sched_start();
     }
 
     /* Fallback idle loop if no user process */
+    sti();
     while (1) {
         hlt();
     }

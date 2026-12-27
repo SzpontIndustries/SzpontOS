@@ -66,6 +66,14 @@ void lapic_eoi(void) {
     }
 }
 
+void lapic_timer_stop(void) {
+    volatile uint32_t *lapic = (volatile uint32_t *)g_lapic_virt;
+    if (!lapic)
+        return;
+    lapic[0x320 / 4] = 0x20 | (1 << 16);
+    lapic[0x380 / 4] = 0;
+}
+
 /*
  * Local APIC Timer — primary system tick source on modern hardware.
  *
@@ -110,9 +118,10 @@ bool lapic_timer_init(uint32_t frequency_hz) {
     uint32_t current = lapic[0x390 / 4]; /* Current Count */
     uint32_t elapsed = 0xFFFFFFFFu - current;
 
-    /* Timer not counting (some firmwares gate the LAPIC timer clock) */
-    if (elapsed == 0) {
-        lapic[0x320 / 4] = (1 << 16); /* mask it back off */
+    /* A stopped counter can read either the programmed value or zero.
+     * Zero is not 2^32 decrements in 10 ms at divider 16. */
+    if (elapsed == 0 || current == 0) {
+        lapic_timer_stop();
         return false;
     }
 

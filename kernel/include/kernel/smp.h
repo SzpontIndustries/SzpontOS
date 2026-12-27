@@ -47,7 +47,7 @@ typedef struct cpu {
     uint64_t ticks;               /* Per-CPU timer ticks */
 } __attribute__((aligned(64))) cpu_t;
 
-void smp_init(void);
+void smp_init(bool has_local_timer);
 cpu_t *smp_get_cpu(uint32_t cpu_id);
 uint32_t smp_get_cpu_count(void);
 bool smp_is_bsp(void);
