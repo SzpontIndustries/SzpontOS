@@ -2,6 +2,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -13,6 +14,7 @@
 static bool all, human, one_fs, apparent, count_links, show_total, nul;
 static uint64_t max_depth = UINT64_MAX, threshold, grand_total;
 static bool upper_limit;
+static const char *files_from;
 static int status;
 
 typedef struct frame {
@@ -75,7 +77,8 @@ static void *allocate(size_t size) {
     return p;
 }
 
-/* Only multiply linked files need to survive across subtrees and operands. */
+/* A list can select a single-link file directly and again through an ancestor.
+ * Keep the first occurrence of each identity across all listed trees. */
 typedef struct {
     dev_t dev;
     ino_t ino;
@@ -93,12 +96,12 @@ static Identity *slot(dev_t dev, ino_t ino) {
 }
 
 static bool duplicate(const struct stat *st) {
-    if (st->st_nlink < 2) return false;
+    if (!st->st_ino || (!files_from && st->st_nlink < 2)) return false;
     if (count >= capacity / 2) {
         Identity *old = links;
         size_t n = capacity;
         if (n > SIZE_MAX / 2 / sizeof(*links)) {
-            fprintf(stderr, "du: too many hard links\n");
+            fprintf(stderr, "du: too many file identities\n");
             exit(1);
         }
         capacity = n ? n * 2 : 64;
@@ -228,6 +231,11 @@ static Frame *visit(Frame *parent, const char *name) {
         free(path);
         return parent;
     }
+    if (files_from && !count_links && duplicate(&st)) {
+        if (closedir(dir) < 0) report(parent, path, errno);
+        free(path);
+        return parent;
+    }
     Frame *frame = allocate(sizeof(*frame));
     *frame = (Frame){.parent = parent, .dir = dir, .dev = st.st_dev, .ino = st.st_ino,
                      .total = bytes, .depth = parent ? parent->depth + 1 : 0, .path = path};
@@ -256,6 +264,53 @@ static void walk(const char *operand) {
     }
 }
 
+static void walk_list(void) {
+    bool from_stdin = !strcmp(files_from, "-");
+    const char *source = from_stdin ? "standard input" : files_from;
+    int fd = from_stdin ? STDIN_FILENO : open(files_from, O_RDONLY);
+    if (fd < 0) {
+        report(NULL, source, errno);
+        return;
+    }
+
+    char buffer[8192], path[PATH_MAX];
+    size_t len = 0;
+    unsigned long record = 1;
+    for (;;) {
+        ssize_t n = read(fd, buffer, sizeof(buffer));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            report(NULL, source, errno);
+            break;
+        }
+        if (!n) {
+            if (len) {
+                fprintf(stderr, "du: %s: record %lu: missing terminating NUL\n", source, record);
+                status = 1;
+            }
+            break;
+        }
+        for (ssize_t i = 0; i < n; i++) {
+            if (buffer[i]) {
+                /* Saturate at PATH_MAX and discard through the next NUL. */
+                if (len < sizeof(path)) path[len++] = buffer[i];
+                continue;
+            }
+            if (!len || len == sizeof(path)) {
+                fprintf(stderr, "du: %s: record %lu: %s\n", source, record,
+                        len ? strerror(ENAMETOOLONG) : "empty file name");
+                status = 1;
+            } else {
+                path[len] = '\0';
+                walk(path);
+            }
+            len = 0;
+            record++;
+        }
+    }
+    if (!from_stdin && close(fd) < 0) report(NULL, source, errno);
+}
+
 int main(int argc, char **argv) {
     bool options = true, summary = false, depth_set = false;
     int operands = 0;
@@ -272,6 +327,12 @@ int main(int argc, char **argv) {
             if (arg[1] == '-') {
                 const char *eq = strchr(arg, '=');
                 size_t len = eq ? (size_t)(eq - arg) : strlen(arg);
+                if (len == strlen("--files0-from") && !strncmp(arg, "--files0-from", len)) {
+                    if (files_from || (!eq && ++i == argc)) goto usage;
+                    files_from = eq ? eq + 1 : argv[i];
+                    if (!*files_from) goto usage;
+                    continue;
+                }
                 if (len == strlen("--threshold") && !strncmp(arg, "--threshold", len)) size = true;
                 else if (len == strlen("--max-depth") && !strncmp(arg, "--max-depth", len)) size = false;
                 else goto usage;
@@ -304,7 +365,9 @@ int main(int argc, char **argv) {
     }
     if (summary && (all || (depth_set && max_depth))) goto usage;
     if (summary) max_depth = 0;
-    if (!operands) walk(".");
+    if (files_from && operands) goto usage;
+    if (files_from) walk_list();
+    else if (!operands) walk(".");
     for (int i = 0; i < operands; i++) walk(argv[i]);
     free(links);
     if (show_total && !status) display("total", grand_total);
@@ -314,7 +377,8 @@ int main(int argc, char **argv) {
 usage:
     fprintf(stderr, "Usage: du [-a|-s] [-hkx] [--apparent-size] [-0|--null] [-c|--total]\n"
                     "          [-l|--count-links] [-d N|--max-depth=N] [-t SIZE|--threshold=SIZE]\n"
-                    "          [--] [FILE...]\n"
+                    "          [--files0-from=LIST | [--] FILE...]\n"
+                    "LIST: NUL-terminated paths, or - for standard input (find -print0).\n"
                     "SIZE: minimum bytes, or -SIZE for a maximum (K/KiB=1024, KB=1000).\n");
     return 1;
 }
