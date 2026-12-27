@@ -44,6 +44,8 @@ struct FileItem {
     bool broken_symlink{false};
     file_version_t version{};
     FileOperations::RestoreTarget restore{};
+    dev_t target_device{};
+    ino_t target_inode{};
 };
 
 class SzponterWindow : public SzpontUI::Window {
@@ -121,12 +123,12 @@ private:
     unsigned checks_{};
     bool unavailable_{false}, dirty_{false};
     void open_item(const FileItem &item);
-    void open_with();
+    void open_selection(bool choose);
     struct OpenJob;
     std::shared_ptr<OpenJob> opening_, queued_open_, choosing_;
     unsigned long open_id_{};
     int open_event_{-1};
-    void begin_open(const FileItem &item, bool choose);
+    void begin_open(std::vector<FileItem> items, bool choose);
     void queue_open(std::shared_ptr<OpenJob> job);
     void finish_open();
     void cancel_open();

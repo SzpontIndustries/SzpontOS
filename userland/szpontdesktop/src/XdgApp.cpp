@@ -267,13 +267,36 @@ static bool desktop_matches(const std::string &list) {
     return false;
 }
 
-static std::vector<std::string> arguments(const XdgApp &app, const std::string &document = {},
-                                          bool require_file = false, const XdgAction *action = nullptr) {
+static std::string local_uri(std::string path) {
+    if (path.front() != '/') {
+        char cwd[4096];
+        if (!getcwd(cwd, sizeof(cwd))) return {};
+        path = std::string(cwd) + (cwd[1] ? "/" : "") + path;
+    }
+    static constexpr char hex[] = "0123456789ABCDEF";
+    std::string uri = "file://";
+    for (unsigned char c : path) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '/' || c == '-' || c == '.' || c == '_' || c == '~') uri += c;
+        else {
+            uri += '%';
+            uri += hex[c >> 4];
+            uri += hex[c & 15];
+        }
+    }
+    return uri;
+}
+
+static std::vector<std::string> arguments(const XdgApp &app, const std::vector<std::string> &documents = {},
+                                          bool require_file = false, const XdgAction *action = nullptr,
+                                          bool *multiple = nullptr) {
     const auto &command = action ? action->exec : app.exec;
     const auto &icon = action && !action->icon.empty() ? action->icon : app.icon;
     std::vector<std::string> result;
     std::string token;
     bool quoted = false, started = false, file_field = false;
+    for (const auto &document : documents)
+        if (document.empty() || document.find('\0') != std::string::npos) return {};
     auto finish = [&]() {
         if (!started) return;
         // An omitted field must never promote a later argument to argv[0].
@@ -281,11 +304,15 @@ static std::vector<std::string> arguments(const XdgApp &app, const std::string &
             for (size_t i = 0; i < token.size(); ++i)
                 if (token[i] == '%' && (++i == token.size() || token[i] != '%')) return;
         }
-        if (token == "%f" || token == "%F" || token == "%u" || token == "%U") {
+        if (token == "%F" || token == "%U") {
             // Expand local files only after tokenization, never as the executable.
             if (result.empty() || file_field) { result.clear(); return; }
             file_field = true;
-            if (!document.empty()) result.push_back(document);
+            if (multiple) *multiple = true;
+            for (const auto &document : documents) {
+                result.push_back(token == "%U" ? local_uri(document) : document);
+                if (result.back().empty()) return;
+            }
         } else if (token == "%i") {
             if (!icon.empty()) {
                 result.push_back("--icon");
@@ -302,12 +329,21 @@ static std::vector<std::string> arguments(const XdgApp &app, const std::string &
                     case '%': expanded += '%'; break;
                     case 'c': expanded += app.name; break;
                     case 'k': expanded += app.desktop_file; break;
+                    case 'f': case 'u': {
+                        if (file_field || documents.size() > 1) return;
+                        file_field = true;
+                        if (!documents.empty()) {
+                            auto value = token[i] == 'u' ? local_uri(documents.front()) : documents.front();
+                            if (value.empty()) return;
+                            expanded += value;
+                        }
+                        break;
+                    }
                     default: valid = false; break;
                 }
             }
-            if (valid) result.push_back(std::move(expanded));
-            else result.clear();
             if (!valid) return;
+            if (!documents.empty() || (token != "%f" && token != "%u")) result.push_back(std::move(expanded));
         }
         token.clear();
         started = false;
@@ -327,7 +363,7 @@ static std::vector<std::string> arguments(const XdgApp &app, const std::string &
     }
     if (quoted) return {};
     finish();
-    if (started || result.empty() || result.front().empty() || ((!document.empty() || require_file) && !file_field)) return {};
+    if (started || result.empty() || result.front().empty() || ((!documents.empty() || require_file) && !file_field)) return {};
     return result;
 }
 
@@ -916,6 +952,10 @@ int XdgRegistry::read_version(const std::string &mime, Version &version) {
     return 0;
 }
 
+std::vector<XdgApp> XdgRegistry::scan_applications(const std::string &mime, Version &version, int &error) {
+    return resolve(mime, &version, &error);
+}
+
 XdgApp XdgRegistry::default_application(const std::string &mime_type) {
     auto apps = resolve(mime_type, nullptr, nullptr);
     return apps.empty() ? XdgApp{} : std::move(apps.front());
@@ -1202,9 +1242,9 @@ const XdgAction *XdgApp::find_action(const std::string &action_id) const {
     return nullptr;
 }
 
-static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, const std::string &document,
+static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, const std::vector<std::string> &documents,
                           const std::string &directory, const XdgAction *action) {
-    auto args = arguments(app, document, false, action);
+    auto args = arguments(app, documents, false, action);
     if (args.empty()) { errno = EINVAL; return -1; }
     if (!app.try_exec.empty() && !executable(app.try_exec)) { errno = ENOENT; return -1; }
     // A desktop entry's Path is authoritative; callers only provide a fallback.
@@ -1225,7 +1265,23 @@ pid_t XdgApp::launch_action(const std::string &action_id, const std::string &ter
 
 pid_t XdgApp::launch(const std::string &terminal_bin, const std::string &document,
                      const std::string &directory) const {
-    return launch_entry(*this, terminal_bin, document, directory, nullptr);
+    if (document.empty()) return launch_entry(*this, terminal_bin, {}, directory, nullptr);
+    return launch_documents({document}, terminal_bin, directory);
+}
+
+size_t XdgApp::document_batch_size() const {
+    bool multiple = false;
+    auto args = arguments(*this, {}, true, nullptr, &multiple);
+    // SzpontOS ELF_MAX_ARGS includes argv[0] and the terminal wrapper.
+    size_t fixed = args.size() + (terminal ? 2 : 0);
+    if (args.empty() || fixed >= 128) return 0;
+    return multiple ? 128 - fixed : 1;
+}
+
+pid_t XdgApp::launch_documents(const std::vector<std::string> &documents, const std::string &terminal_bin,
+                               const std::string &directory) const {
+    if (documents.empty()) { errno = EINVAL; return -1; }
+    return launch_entry(*this, terminal_bin, documents, directory, nullptr);
 }
 
 pid_t XdgApp::launch_command(std::vector<std::string> args, const std::string &directory) {

@@ -38,6 +38,12 @@ struct XdgApp {
     pid_t launch_action(const std::string &action_id, const std::string &terminal_bin = default_terminal) const;
     pid_t launch(const std::string &terminal_bin = default_terminal,
                  const std::string &document = {}, const std::string &directory = {}) const;
+    // One exec per call. Split selections at this limit (1 for %f/%u) so
+    // callers can revalidate files and cancel between launches.
+    size_t document_batch_size() const;
+    pid_t launch_documents(const std::vector<std::string> &documents,
+                           const std::string &terminal_bin = default_terminal,
+                           const std::string &directory = {}) const;
     static pid_t launch_command(std::vector<std::string> args, const std::string &directory = {});
 };
 
@@ -73,6 +79,7 @@ public:
     using DirectoryObserver = std::function<bool(const std::string &)>; // false cancels the scan
     static std::vector<XdgApp> scan_menu(const DirectoryObserver &observe);
     static std::vector<XdgApp> scan_applications(const std::string &mime_type = {});
+    static std::vector<XdgApp> scan_applications(const std::string &mime_type, Version &version, int &error);
     struct AutostartVersion;
     struct AutostartEntry {
         XdgApp app, system; // effective entry and first masked system entry, if any

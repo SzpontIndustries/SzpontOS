@@ -114,6 +114,14 @@ bool directory_version(const std::string &path, file_version_t &version) {
     return !rc;
 }
 
+bool directory_matches(const std::string &path, const file_version_t &version) {
+    file_version_t now{};
+    if (version.filesystem) return directory_version(path, now) && same_object(version, now);
+    struct stat st{};
+    return !stat(path.c_str(), &st) && S_ISDIR(st.st_mode) &&
+           st.st_ino == version.inode && st.st_dev == version.generation;
+}
+
 std::string lower(std::string text) {
     for (auto &character : text) character = static_cast<char>(tolower(static_cast<unsigned char>(character)));
     return text;
@@ -435,70 +443,150 @@ void SzponterWindow::select_row(int row, bool all, bool toggle) {
 
 struct SzponterWindow::OpenJob {
     using Registry = SzpontDesktop::XdgRegistry;
-    enum class Step { Resolve, Choose, ValidateChoice, Save } step{Step::Resolve};
+    using App = SzpontDesktop::XdgApp;
+    enum class Step { Resolve, Launch, Save } step{Step::Resolve};
     unsigned long id{}, navigation{};
     file_version_t directory{};
-    FileItem item;
-    struct stat target{};
+    std::string cwd;
+    std::vector<FileItem> items;
+    struct Handler {
+        std::vector<App> apps;
+        App app;
+        int error{};
+        size_t count{};
+        bool remember{};
+    };
+    std::map<std::string, Handler> handlers;
+    std::vector<std::string> types, prompts;
+    Registry::Versions versions;
+    Registry::Choices choices;
+    std::vector<std::string> failures;
+    size_t opened{};
     pthread_t thread{};
     int event{-1};
     std::atomic<bool> cancelled{};
-    bool remember{};
-    std::string mime, terminal, error;
-    SzpontDesktop::XdgApp app;
-    std::vector<SzpontDesktop::XdgApp> apps;
-    Registry::Version version;
+    bool choose{};
     Registry::Result result;
 
-    bool present() const {
-        if (item.version.filesystem && step != Step::Save) {
+    static bool present(const FileItem &item) {
+        if (item.version.filesystem) {
             file_version_t now{};
             if (szpont_lversion(item.full_path.c_str(), &now) || !same_version(item.version, now)) return false;
         } else if (!still_present(item)) return false;
+        if (access(item.full_path.c_str(), R_OK)) return false;
         if (!item.is_symlink) return true;
         struct stat now{};
-        return !stat(item.full_path.c_str(), &now) && now.st_dev == target.st_dev && now.st_ino == target.st_ino;
+        return !stat(item.full_path.c_str(), &now) && now.st_dev == item.target_device && now.st_ino == item.target_inode;
+    }
+
+    void fail(size_t i, const std::string &reason) {
+        failures.push_back(items[i].full_path + ": " + reason);
+        types[i].clear();
+    }
+
+    void resolve() {
+        types.resize(items.size());
+        for (size_t i = 0; i < items.size() && !cancelled; ++i) {
+            const auto &item = items[i];
+            if (!present(item)) { fail(i, "File changed or unavailable"); continue; }
+            // Desktop entries are launchable only by explicit single activation.
+            if (!choose && items.size() == 1 && item.type == FileType::DesktopApp) {
+                types[i] = "desktop";
+                handlers[types[i]].app = Registry::load_entry(item.full_path);
+                continue;
+            }
+            auto mime = document_mime(item);
+            if (mime.empty()) { fail(i, "Unsupported document"); continue; }
+            auto &handler = handlers[mime];
+            if (++handler.count == 1) {
+                handler.apps = Registry::scan_applications(mime, versions[mime], handler.error);
+                if (!handler.error && !handler.apps.empty()) {
+                    handler.app = handler.apps.front();
+                    if (choose) prompts.push_back(mime);
+                }
+            }
+            if (handler.error) fail(i, std::string("Cannot read application associations: ") + strerror(handler.error));
+            else if (handler.apps.empty()) fail(i, "No available application for " + mime);
+            else types[i] = mime;
+        }
+    }
+
+    void launch() {
+        // Re-resolve the chosen ID, but retain the association version displayed
+        // by the chooser for the later compare-and-publish operation.
+        if (choose) for (auto &[mime, handler] : handlers) {
+            if (cancelled) return;
+            if (handler.app.exec.empty()) continue;
+            int err = 0;
+            auto installed = Registry::default_application(mime, {handler.app}, &err);
+            if (err || installed.desktop_file != handler.app.desktop_file) installed = {};
+            handler.app = std::move(installed);
+        }
+        // Preserve visible order within a handler, even across different MIME types.
+        using Key = std::tuple<std::string, std::string, std::string, std::string, bool>;
+        std::map<Key, std::vector<size_t>> groups;
+        for (size_t i = 0; i < types.size(); ++i) {
+            if (types[i].empty()) continue;
+            const auto &app = handlers.at(types[i]).app;
+            if (app.exec.empty()) { fail(i, "Application unavailable"); continue; }
+            groups[{app.desktop_file, app.exec, app.path, app.try_exec, app.terminal}].push_back(i);
+        }
+        bool started = false;
+        for (const auto &[key, indices] : groups) {
+            const auto &app = handlers.at(types[indices.front()]).app;
+            const bool desktop = types[indices.front()] == "desktop";
+            size_t limit = desktop ? 1 : app.document_batch_size();
+            if (!limit) {
+                for (auto i : indices) fail(i, "Invalid Exec for " + app.name);
+                continue;
+            }
+            auto terminal = app.terminal ? SzpontDesktop::DesktopConfig::load().terminal : std::string{};
+            for (size_t pos = 0; pos < indices.size();) {
+                if (cancelled) return;
+                // Only one exec handshake in flight. Pace consecutive starts so
+                // large %f selections cannot flood the session in one burst.
+                if (started) usleep(100000);
+                size_t start = pos;
+                std::vector<std::string> paths;
+                std::vector<size_t> batch;
+                while (pos < indices.size() && batch.size() < limit) {
+                    if (cancelled) return;
+                    size_t i = indices[pos++];
+                    if (types[i].empty()) continue; // Already rejected before an E2BIG retry.
+                    if (!present(items[i])) { fail(i, "File changed or unavailable"); continue; }
+                    paths.push_back(items[i].full_path);
+                    batch.push_back(i);
+                }
+                if (batch.empty()) continue;
+                if (!directory_matches(cwd, directory)) {
+                    for (auto i : batch) fail(i, "Folder replaced");
+                    continue;
+                }
+                if (cancelled) return;
+                started = true;
+                pid_t pid = desktop ? app.launch(terminal, {}, cwd) : app.launch_documents(paths, terminal, cwd);
+                int error = errno;
+                // A long encoded URI or the combined argv/environment can exceed
+                // execve's byte budget. Only retry a definitively rejected exec.
+                if (pid < 0 && error == E2BIG && batch.size() > 1) {
+                    limit = batch.size() / 2;
+                    pos = start;
+                    continue;
+                }
+                for (auto i : batch) {
+                    if (pid < 0) { fail(i, app.name + ": " + strerror(error)); continue; }
+                    ++opened;
+                    if (handlers.at(types[i]).remember) choices[types[i]] = app.id;
+                }
+            }
+        }
     }
 
     void work() {
         // An accepted preference write survives navigation; only its UI result expires.
-        if (step == Step::Save) {
-            result = Registry::update_defaults({{mime, app.id}}, {{mime, version}});
-            return;
-        }
-        if (cancelled) return;
-        if (!present()) {
-            error = "The selected file was replaced.";
-            return;
-        }
-        if (step == Step::Resolve && item.type == FileType::DesktopApp) {
-            app = Registry::load_entry(item.full_path);
-        } else {
-            mime = document_mime(item);
-            if (mime.empty()) {
-                error = "Select a text document or a supported image.";
-                return;
-            }
-            int err = 0;
-            if (step == Step::ValidateChoice) {
-                // Resolve only the selected ID, preserving the version shown in the chooser.
-                auto installed = Registry::default_application(mime, {app}, &err);
-                if (installed.desktop_file != app.desktop_file) installed = {};
-                app = std::move(installed);
-            } else {
-                apps = Registry::scan_applications(mime);
-                if (cancelled) return;
-                app = Registry::default_application(mime, apps, &err, &version);
-                if (step != Step::Choose || err || cancelled) apps.clear();
-            }
-            if (err) {
-                error = std::string("Cannot read application associations: ") + strerror(err);
-                return;
-            }
-        }
-        if (app.exec.empty()) error = "Application unavailable for " + item.name;
-        else if (step != Step::Choose && app.terminal && !cancelled)
-            terminal = SzpontDesktop::DesktopConfig::load().terminal;
+        if (step == Step::Save) result = Registry::update_defaults(choices, versions);
+        else if (step == Step::Resolve) resolve();
+        else launch();
     }
 
     static void *run(void *data) {
@@ -609,7 +697,10 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
         if (index < 0 || static_cast<size_t>(index) >= visible_.size()) return;
         auto item = files_[visible_[index]];
         if (list_->modifiers.ctrl || list_->modifiers.shift) return select_row(index, false, activate);
-        if (!list_->pointer) return activate ? open_item(item) : select_row(index);
+        if (!list_->pointer) {
+            if (activate && selected_.size() > 1) return open_selection(false);
+            return activate ? open_item(item) : select_row(index);
+        }
 
         // Preserve a group until release, even when pressing a non-cursor member.
         bool selected = selected_.count(item.full_path);
@@ -666,7 +757,7 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     trash_btn_->on_click.connect([this] { prompt_delete_selected(); });
     restore_btn_->on_click.connect([this] { prompt_trash_action(false); });
     empty_btn_->on_click.connect([this] { prompt_trash_action(true); });
-    open_with_btn_->on_click.connect([this]() { open_with(); });
+    open_with_btn_->on_click.connect([this]() { open_selection(true); });
     chooser_->cancel->on_click.connect([this]() {
         cancel_open();
     });
@@ -674,12 +765,16 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path)
     chooser_->open->on_click.connect([this]() {
         auto &choice = *chooser_;
         int index = choice.programs->selected();
-        if (!choosing_ || index < 0 || static_cast<size_t>(index) >= choosing_->apps.size()) return;
+        if (!choosing_ || index < 0) return;
+        auto &handler = choosing_->handlers.at(choosing_->prompts.back());
+        if (static_cast<size_t>(index) >= handler.apps.size()) return;
         auto job = std::move(choosing_);
-        job->app = std::move(job->apps[index]);
-        job->apps.clear();
-        job->remember = choice.remember->is_checked();
-        job->step = OpenJob::Step::ValidateChoice;
+        handler.app = std::move(handler.apps[index]);
+        handler.apps.clear();
+        handler.remember = choice.remember->is_checked();
+        job->prompts.pop_back();
+        if (!job->prompts.empty()) return show_apps(std::move(job));
+        job->step = OpenJob::Step::Launch;
         choice.set_visible(false);
         set_focus_scope(nullptr);
         list_->set_focus();
@@ -1085,6 +1180,10 @@ struct SzponterWindow::Scan {
         FileType ftype = broken ? FileType::Other : file_type(name, eff.st_mode);
         entries.push_back({name, full, ftype, eff.st_mode, static_cast<size_t>(eff.st_size),
                           !name.empty() && name.front() == '.', is_sym, broken, id});
+        if (is_sym && !broken) {
+            entries.back().target_device = eff.st_dev;
+            entries.back().target_inode = eff.st_ino;
+        }
         if (!trash.empty() && id.filesystem == version.filesystem)
             entries.back().restore = FileOperations::restore_target(trash, name, version.filesystem);
         return true;
@@ -1281,12 +1380,7 @@ void SzponterWindow::cancel_scan() {
 }
 
 bool SzponterWindow::current_directory() const {
-    if (unavailable_ || current_path_.empty()) return false;
-    file_version_t now{};
-    if (directory_.filesystem) return directory_version(current_path_, now) && same_object(directory_, now);
-    struct stat st{};
-    return !stat(current_path_.c_str(), &st) && S_ISDIR(st.st_mode) &&
-           st.st_ino == directory_.inode && st.st_dev == directory_.generation;
+    return !unavailable_ && !current_path_.empty() && directory_matches(current_path_, directory_);
 }
 
 void SzponterWindow::start_monitor(int fd) {
@@ -1516,7 +1610,7 @@ void SzponterWindow::apply_scan(Scan &scan, bool preserve_view) {
             // Filters may have changed while the worker or the scan was running.
             reveal_name(restore);
             if (created_open_id_ && created_open_id_ == open_id_ && S_ISREG(found->mode))
-                begin_open(*found, false);
+                begin_open({*found}, false);
         }
         preserve_view = false; // Scroll to the requested entry, even outside the old viewport.
     }
@@ -1748,15 +1842,22 @@ void SzponterWindow::open_item(const FileItem &item) {
             error_ = "Could not start \"" + item.name + "\": " + strerror(errno);
         return update(status_);
     }
-    begin_open(item, false);
+    begin_open({item}, false);
 }
 
-void SzponterWindow::open_with() {
+void SzponterWindow::open_selection(bool choose) {
     if (request_ || executor_.creating() || pending_created_.filesystem) return;
     if (in_trash()) return prompt_trash_action(false);
-    FileItem item;
-    if (!selected_item(item)) return paste_status("Select a text document or a supported image.");
-    begin_open(item, true);
+    std::vector<FileItem> items;
+    for (auto row : visible_) {
+        const auto &item = files_[row];
+        auto selected = selected_.find(item.full_path);
+        if (selected == selected_.end()) continue;
+        items.push_back(item);
+        items.back().version = selected->second;
+    }
+    if (items.empty()) return paste_status("Select text documents or supported images.");
+    begin_open(std::move(items), choose);
 }
 
 void SzponterWindow::cancel_open() {
@@ -1773,23 +1874,22 @@ void SzponterWindow::cancel_open() {
     }
 }
 
-void SzponterWindow::begin_open(const FileItem &item, bool choose) {
+void SzponterWindow::begin_open(std::vector<FileItem> items, bool choose) {
     cancel_open();
     auto job = std::make_shared<OpenJob>();
     job->id = open_id_;
     job->navigation = navigation_;
     job->directory = directory_;
-    job->item = item;
-    if (item.is_symlink && stat(item.full_path.c_str(), &job->target))
-        return paste_status("Broken symbolic link: " + item.name);
-    if (choose) job->step = OpenJob::Step::Choose;
+    job->cwd = current_path_;
+    job->items = std::move(items);
+    job->choose = choose;
     error_.clear();
     queue_open(std::move(job));
 }
 
 bool SzponterWindow::valid_open(const OpenJob &job) const {
     return !closing_ && !request_ && job.id == open_id_ && job.navigation == navigation_ &&
-           same_object(job.directory, directory_) && current_directory() && job.present();
+           same_object(job.directory, directory_) && current_directory();
 }
 
 void SzponterWindow::queue_open(std::shared_ptr<OpenJob> job) {
@@ -1826,55 +1926,70 @@ void SzponterWindow::finish_open() {
     update(status_);
     if (queued_open_) return queue_open(std::move(queued_open_));
     if (closing_ || job->cancelled || job->id != open_id_) return;
+    if (job->step == OpenJob::Step::Resolve) {
+        if (!valid_open(*job)) return paste_status("The selected folder was replaced.");
+        if (!job->prompts.empty()) {
+            if (!editing_name() && !dialog_->is_visible() && !documents_->is_visible() && !report_->is_visible())
+                show_apps(std::move(job));
+            return;
+        }
+        job->step = OpenJob::Step::Launch;
+        return queue_open(std::move(job));
+    }
+    if (job->step == OpenJob::Step::Launch && !job->choices.empty()) {
+        job->step = OpenJob::Step::Save;
+        return queue_open(std::move(job));
+    }
+    std::string summary = "Opened: " + std::to_string(job->opened) + ", failed: " + std::to_string(job->failures.size());
     if (job->step == OpenJob::Step::Save) {
         using Status = OpenJob::Registry::UpdateStatus;
         auto &result = job->result;
         switch (result.status) {
         case Status::Conflict:
             if (!result.current.valid() || dialog_->is_visible() || documents_->is_visible() || editing_name() || report_->is_visible())
-                return paste_status("Default changed elsewhere. Your choice was not saved.");
-            job->version = std::move(result.current);
+                return paste_status(summary + ". Default changed elsewhere. Your choice was not saved.");
+            job->versions[result.mime] = std::move(result.current);
+            paste_status(summary);
             return dialog_->present("Default changed elsewhere",
-                "Replace the new default for " + job->mime + " with " + job->app.name + "?", "Replace default",
+                "Replace the new default for " + result.mime + " with " + job->handlers.at(result.mime).app.name + "?", "Replace default",
                 [this, job] { queue_open(job); }); // Save only; the document is already open.
         case Status::Failed:
-            if (result.error == ENOENT) return paste_status("Application unavailable. Default not saved.");
-            return paste_status(std::string("Cannot save default: ") + strerror(result.error));
+            summary += std::string(". Cannot save defaults: ") + strerror(result.error);
+            break;
         case Status::PublishedUnsynced:
-            return paste_status(std::string("Default changed but sync failed: ") + strerror(result.error));
+            summary += std::string(". Defaults changed but sync failed: ") + strerror(result.error);
+            break;
         case Status::Published:
         case Status::Unchanged:
-            return paste_status("Default for " + job->mime + ": " + job->app.name);
+            summary += ". Defaults saved";
+            break;
         }
     }
-    if (!job->error.empty()) return paste_status(job->error);
-    if (!valid_open(*job)) return paste_status("The selected file or folder was replaced.");
-    if (job->step == OpenJob::Step::Choose) {
-        if (!editing_name() && !dialog_->is_visible() && !documents_->is_visible() && !report_->is_visible()) show_apps(std::move(job));
-        return;
-    }
-    auto &item = job->item;
-    if (job->app.launch(job->terminal, item.type == FileType::DesktopApp ? std::string{} : item.full_path, current_path_) < 0)
-        return paste_status("Could not start " + job->app.name + ": " + strerror(errno));
-    if (job->remember) {
-        job->step = OpenJob::Step::Save;
-        queue_open(std::move(job));
+    if (job->items.size() == 1 && !job->failures.empty()) return paste_status(job->failures.front());
+    paste_status(summary);
+    if (!job->failures.empty() && !editing_name() && !dialog_->is_visible() && !documents_->is_visible() && !report_->is_visible()) {
+        FileOperations::Result report;
+        report.detail = summary;
+        report.report = std::move(job->failures);
+        show_report(std::move(report), {});
     }
 }
 
 void SzponterWindow::show_apps(std::shared_ptr<OpenJob> job) {
     auto &choice = *chooser_;
-    choice.filename = job->item.name;
+    const auto &mime = job->prompts.back();
+    const auto &handler = job->handlers.at(mime);
+    choice.filename = job->items.size() == 1 ? job->items.front().name : std::to_string(handler.count) + " × " + mime;
     std::vector<ListEntry> entries;
     int selected = 0;
-    for (const auto &app : job->apps) {
-        if (app.id == job->app.id) selected = static_cast<int>(entries.size());
-        entries.push_back({app.name, app.id == job->app.id ? "Default" : app.id, app.icon});
+    for (const auto &app : handler.apps) {
+        if (app.id == handler.app.id) selected = static_cast<int>(entries.size());
+        entries.push_back({app.name, app.id == handler.app.id ? "Default" : app.id, app.icon});
     }
     choice.programs->set_entries(std::move(entries));
     choice.programs->set_selected(selected);
     choice.remember->set_checked(false);
-    choice.remember->set_text("Remember for " + job->mime);
+    choice.remember->set_text("Remember for " + mime);
     choosing_ = std::move(job);
     choice.set_visible(true);
     set_focus_scope(&choice);
@@ -2559,6 +2674,7 @@ void SzponterWindow::on_paint(Painter &painter) {
         text = "Folder unavailable — use Up to return to an accessible parent. Retrying…";
     } else if (queued_open_ || (opening_ && !opening_->cancelled)) {
         text = !queued_open_ && opening_->step == OpenJob::Step::Save ? "Saving default application…" :
+               !queued_open_ && opening_->step == OpenJob::Step::Launch ? "Opening documents…  Esc to cancel" :
                "Looking up applications…  Esc to cancel";
     } else if (!error_.empty()) {
         text = error_;
@@ -2723,7 +2839,7 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
             event.accept();
             return;
         }
-        if (key == XK_F3) { open_with(); event.accept(); return; }
+        if (key == XK_F3) { open_selection(true); event.accept(); return; }
         if (key == XK_F4) { open_terminal(); event.accept(); return; }
         if (key == XK_F5) { load_directory(current_path_, Route::Refresh); event.accept(); return; }
     }
