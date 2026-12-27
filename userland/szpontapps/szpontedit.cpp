@@ -527,12 +527,15 @@ private:
     void cycle(bool backwards);
     bool blocked() const;
     void dispatch();
+    void reopen_last();
+    void accept_reopen(std::unique_ptr<FileJob> job);
     void accept(std::unique_ptr<FileJob> job);
     void close_all();
     EditorWindow &window_;
     std::vector<std::shared_ptr<Editor>> tabs_;
     std::deque<std::unique_ptr<FileJob>> arrivals_;
-    std::deque<std::pair<FilePicker::OpenFile, Position>> selected_files_;
+    std::deque<ClosedTab> closed_tabs_;
+    std::deque<std::unique_ptr<FileJob>> queued_opens_;
     bool reading_selection_{};
     std::vector<ListEntry> failed_opens_;
     std::vector<std::shared_ptr<RecoveryStore>> offered_;
@@ -1568,12 +1571,15 @@ private:
             return;
         }
         install(std::move(job.document));
-        if (job.view) {
-            if (text_->word_wrap() != job.view->wrap) toggle_wrap();
-            if (text_->line_numbers() != job.view->numbers) toggle_numbers();
+        const auto *view = job.reopen ? &job.reopen->view : job.view ? &*job.view : nullptr;
+        if (view) {
+            if (text_->word_wrap() != view->wrap) toggle_wrap();
+            if (text_->line_numbers() != view->numbers) toggle_numbers();
         }
         status(reload ? "Reloaded — " + buffer_.format() : buffer_.format());
-        if (!reload && job.start_line) {
+        if (job.reopen && job.reopen->selection) {
+            if (!text_->restore_view(*job.reopen->selection)) text_->set_cursor(view->line, view->column);
+        } else if (!reload && job.start_line) {
             if (!jump({job.start_line, job.start_column})) status(position_error, true);
         } else if (!reload && !job.entry.path.empty()) {
             text_->set_cursor(job.entry.line, job.entry.column);
@@ -1927,6 +1933,7 @@ bool EditorTabs::shortcut(XKeyEvent key) {
     auto sym = XLookupKeysym(&key, 0);
     if (sym == XK_s && (key.state & Mod1Mask) && !(key.state & ShiftMask)) save_all();
     else if (sym == XK_Tab || sym == XK_ISO_Left_Tab) cycle(key.state & ShiftMask);
+    else if (sym == XK_t && (key.state & ShiftMask)) reopen_last();
     else if (sym == XK_t) add();
     else if (sym == XK_w) close_->on_click();
     else if ((sym == XK_z || sym == XK_y) && editor->checkpoint_ && window_.focused_widget() == editor->text_.get())
@@ -2026,8 +2033,56 @@ void EditorTabs::arrange(Rect bounds) {
 }
 
 void EditorTabs::open_selected(const std::vector<FilePicker::OpenFile> &files, Position position) {
-    for (const auto &file : files) selected_files_.emplace_back(file, position);
+    for (const auto &file : files) {
+        auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
+        job->picked = file;
+        job->start_line = position.line;
+        job->start_column = position.column;
+        queued_opens_.push_back(std::move(job));
+    }
     dispatch();
+}
+
+void EditorTabs::reopen_last() {
+    if (blocked()) return;
+    if (closed_tabs_.empty()) return window_.editor->status("No recently closed documents.");
+    auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
+    job->reopen = std::move(closed_tabs_.back());
+    closed_tabs_.pop_back();
+    job->path = job->reopen->view.path;
+    queued_opens_.push_back(std::move(job));
+    dispatch();
+}
+
+void EditorTabs::accept_reopen(std::unique_ptr<FileJob> job) {
+    if (job->error.empty() && job->document.inspect().change != DiskChange::Unchanged)
+        job->error = "File or folder changed while reopening.";
+    if (!job->error.empty())
+        return window_.editor->status("Cannot reopen: " + job->path + " — " + job->error, true);
+
+    // A live buffer, including an unsaved one, always owns its view and edits.
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        const auto &doc = *tabs_[i]->document_;
+        const bool same = doc.same_identity(job->document);
+        if (doc.path != job->path && !same) continue;
+        activate(i);
+        if (!same || job->confirm)
+            window_.editor->status("Disk version changed. Existing tab kept.", true);
+        return;
+    }
+    if (!job->confirm) return accept(std::move(job));
+
+    auto pending = std::shared_ptr<FileJob>(std::move(job));
+    window_.editor->dialog_->present("File or folder changed or replaced",
+        pending->path + "\nOpen the current disk version from the start?", "Open", [this, pending]() {
+            auto next = std::make_unique<FileJob>(Operation::Open, 0, 0);
+            next->path = pending->path;
+            next->reviewed = std::make_unique<Document>(std::move(pending->document));
+            next->reopen = std::move(pending->reopen);
+            next->reopen->selection.reset();
+            queued_opens_.push_front(std::move(next));
+            dispatch();
+        });
 }
 
 void EditorTabs::open(const std::string &path, Position position,
@@ -2315,7 +2370,7 @@ void EditorTabs::dispatch() {
     advance_saves();
     // A recovery prompt owns the window focus scope. Keep subsequent results
     // in submission order until the prompt (or a picker) releases it.
-    while ((advance_ || !arrivals_.empty() || (!reading_selection_ && (!selected_files_.empty() || !failed_opens_.empty()))) && !tabs_.empty()) {
+    while ((advance_ || !arrivals_.empty() || (!reading_selection_ && (!queued_opens_.empty() || !failed_opens_.empty()))) && !tabs_.empty()) {
         if (blocked() || window_.editor->saving_) {
             retry_dispatch();
             return;
@@ -2327,18 +2382,14 @@ void EditorTabs::dispatch() {
         }
         // Decode at most one picked document ahead of a recovery prompt.
         if (arrivals_.empty()) {
-            if (selected_files_.empty()) {
+            if (queued_opens_.empty()) {
                 window_.editor->status("Skipped documents: " + std::to_string(failed_opens_.size()), true);
                 window_.editor->recents_->show_rows(std::move(failed_opens_), true);
                 failed_opens_.clear();
                 return;
             }
-            auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
-            auto &[file, position] = selected_files_.front();
-            job->picked = std::move(file);
-            job->start_line = position.line;
-            job->start_column = position.column;
-            selected_files_.pop_front();
+            auto job = std::move(queued_opens_.front());
+            queued_opens_.pop_front();
             job->store = std::make_shared<RecoveryStore>();
             reading_selection_ = true;
             io_.submit(std::move(job));
@@ -2346,6 +2397,11 @@ void EditorTabs::dispatch() {
         }
         auto job = std::move(arrivals_.front());
         arrivals_.pop_front();
+        if (job->reopen) {
+            reading_selection_ = false;
+            accept_reopen(std::move(job));
+            continue;
+        }
         if (job->picked) {
             reading_selection_ = false;
             if (job->error.empty() && job->document.inspect().change != DiskChange::Unchanged)
@@ -2444,6 +2500,12 @@ void EditorTabs::approve(Editor &editor) {
 }
 
 void EditorTabs::closed(Editor &editor) {
+    const bool remember = !committing_ && !editor.document_->path.empty();
+    if (remember) {
+        constexpr size_t limit = 16;
+        if (closed_tabs_.size() == limit) closed_tabs_.pop_front();
+        closed_tabs_.emplace_back(*editor.document_, *editor.text_, editor.dirty());
+    }
     if (tabs_.size() == 1) stop_saves(true);
     else if (batch_ == Batch::Paused && saves_.front().owner == editor.id_) {
         batch_ = Batch::Ready;
@@ -2456,6 +2518,11 @@ void EditorTabs::closed(Editor &editor) {
     window_.editor = nullptr;
     if (tabs_.empty()) {
         checkpoint();
+        if (remember) {
+            add();
+            placeholder_ = true;
+            return window_.editor->status("Document closed. Ctrl+Shift+T to reopen.");
+        }
         return window_.close();
     }
     activate(std::min(active_, tabs_.size() - 1), !committing_);

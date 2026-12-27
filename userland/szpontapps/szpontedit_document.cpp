@@ -1048,6 +1048,21 @@ bool RecentEntry::matches(const Document &doc) const {
            fingerprint == SzpontEdit::fingerprint(doc.saved);
 }
 
+ClosedTab::ClosedTab(const Document &doc, SzpontUI::TextArea &text, bool discarded)
+    : view{doc.path, 0, 0, true, text.word_wrap(), text.line_numbers()},
+      disk{doc.path, doc.version, doc.parent, fingerprint(doc.saved)}, identity(doc.identity) {
+    // Offsets in a discarded revision do not describe the saved text.
+    if (!discarded) {
+        view.line = text.line();
+        view.column = text.column();
+        selection = text.view_state();
+    }
+}
+
+bool ClosedTab::matches(const Document &doc) const {
+    return same_file(identity, doc.identity) && same_metadata(identity, doc.identity) && disk.matches(doc);
+}
+
 // A matching name alone permits rescue as a copy, never an in-place save.
 static int match_base(const Document &doc, const Document &disk) {
     if (doc.path != disk.path || !doc.parent.filesystem || !same_generation(doc.parent, disk.parent) ||
@@ -1558,7 +1573,8 @@ void FileJob::run() {
         else if (state == FileResult::Changed || document.inspect().change != DiskChange::Unchanged)
             error = picked ? "File or folder changed. Select it again." : "File changed while reading. Try again.";
         else if (reviewed && match_base(*reviewed, document) != 2)
-            error = "Disk changed again. Review again (F7).";
+            error = reopen ? "File or folder changed again. Open it again to review the new version."
+                           : "Disk changed again. Review again (F7).";
         else if (op == Operation::Merge) {
             document.baseline = std::move(reviewed->baseline);
             document.sync_pending = base->sync_pending && same_version(base->version, document.version);
@@ -1601,7 +1617,14 @@ void FileJob::run() {
                     break;
                 }
             }
-            if (error.empty() && view) {
+            if (reopen) {
+                if (!error.empty()) break;
+                // Do not claim recovery data for an unapproved replacement.
+                if (!reviewed && !reopen->matches(document)) {
+                    confirm = true;
+                    break;
+                }
+            } else if (error.empty() && view) {
                 entry.path = path;
                 entry.line = view->line;
                 entry.column = view->column;
@@ -1619,7 +1642,7 @@ void FileJob::run() {
             }
             if (!error.empty()) document.version = {};
             snapshot = std::make_unique<Recovery>();
-            if (!store->claim(*snapshot, recovery_error, &document, picked.has_value())) snapshot.reset();
+            if (!store->claim(*snapshot, recovery_error, &document, picked || reopen)) snapshot.reset();
             if (error.empty() && document.inspect().change != DiskChange::Unchanged) {
                 error = "File changed while opening. Try again.";
                 if (picked) snapshot.reset();

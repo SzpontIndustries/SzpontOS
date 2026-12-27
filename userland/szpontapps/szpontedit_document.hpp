@@ -131,6 +131,16 @@ struct SessionTab {
     bool active{}, wrap{}, numbers{};
 };
 
+struct ClosedTab {
+    SessionTab view;
+    RecentEntry disk;
+    struct stat identity {};
+    std::optional<SzpontUI::TextArea::ViewState> selection;
+
+    ClosedTab(const Document &document, SzpontUI::TextArea &text, bool discarded);
+    bool matches(const Document &document) const;
+};
+
 class SessionStore {
 public:
     SessionStore() = default;
@@ -180,6 +190,7 @@ struct FileJob {
     std::shared_ptr<SessionStore> session;
     std::vector<SessionTab> layout;
     std::optional<SessionTab> view;
+    std::optional<ClosedTab> reopen;
     bool skip_position{false};
 
     void run();

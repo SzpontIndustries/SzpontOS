@@ -43,6 +43,14 @@ public:
     // Zero-based, like line()/column(). Inside a tab, stop before it.
     // Positions beyond the line or document leave the selection intact.
     bool set_cursor(size_t row, size_t column = 0);
+    // Byte offsets refer to the same text. Anchor the viewport to text so
+    // resizing a wrapped editor does not shift it to a different paragraph.
+    struct ViewState {
+        size_t anchor, cursor, top, first_column;
+        bool upstream;
+    };
+    ViewState view_state();
+    bool restore_view(const ViewState &state);
     struct Match {
         uint32_t start, end; // Half-open byte range in text_, bounded by max_bytes.
         bool operator<(size_t position) const { return start < position; }

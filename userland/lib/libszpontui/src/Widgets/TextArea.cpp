@@ -193,6 +193,29 @@ size_t TextArea::col_from(size_t start, size_t pos) const {
 
 size_t TextArea::column() const { return col_from(lines_[line()], cursor_); }
 
+TextArea::ViewState TextArea::view_state() {
+    ensure_layout();
+    return {anchor_, cursor_, rows()[first_row_], first_column_, upstream_};
+}
+
+bool TextArea::restore_view(const ViewState &state) {
+    for (auto offset : {state.anchor, state.cursor, state.top}) {
+        if (offset > text_.size() || !Utf8::grapheme_boundary(text_, offset)) return false;
+    }
+    cancel_drag();
+    ensure_layout();
+    anchor_ = state.anchor;
+    cursor_ = state.cursor;
+    upstream_ = state.upstream;
+    preferred_column_ = std::string::npos;
+    first_row_ = row_at(rows(), state.top);
+    first_column_ = wrap_ ? 0 : std::min(state.first_column, text_.size() * advance_column('\t', 0));
+    if (anchor_ != cursor_) publish_primary();
+    update();
+    on_cursor();
+    return true;
+}
+
 bool TextArea::set_cursor(size_t row, size_t column) {
     if (row >= lines_.size()) return false;
     const size_t position = at_column(lines_[row], line_end(row), column);
