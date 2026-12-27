@@ -73,10 +73,17 @@ static int journal_close(Journal *j, int error) {
 }
 
 static int recovery_path(Path dir) {
+    if (opt.journal) {
+        const char *state = getenv("XDG_STATE_HOME");
+        if (state && state[0] == '/') {
+            int error = absolute(dir, state);
+            return error ? error : append(dir, ".szpont-cp");
+        }
+    }
     struct passwd *pw = getpwuid(geteuid());
     if (!pw || !pw->pw_dir || pw->pw_dir[0] != '/') return EACCES;
     int error = absolute(dir, pw->pw_dir);
-    return error ? error : append(dir, ".szpont-mv");
+    return error ? error : append(dir, opt.journal ? ".szpont-cp" : ".szpont-mv");
 }
 
 /* Lock the stable directory inode, not a PID file that survives a crash. */
@@ -84,6 +91,13 @@ static int journal_directory(Journal *j, bool create_dir) {
     *j = (Journal){.fd = -1, .lock = -1};
     int error = recovery_path(j->dir);
     if (error) return error;
+    if (opt.journal) {
+        Path home;
+        strcpy(home, j->dir);
+        parent_path(home);
+        error = plain_directories(home);
+        if (error) return error;
+    }
     if (create_dir) {
         mode_t mask = umask(0077);
         error = mkdir(j->dir, 0700) ? errno : 0;
@@ -159,16 +173,12 @@ static int save_plan(Journal *j, Entry *e, unsigned parent, unsigned root, bool 
     return error;
 }
 
-static int start_plan(Journal *j, Entry *root) {
-    MoveHeader h = {.magic = MOVE_MAGIC, .format = opt.guarded ? 2 : 1, .record_size = sizeof(MoveRecord),
-                    .uid = geteuid(), .count = node_count(root), .mask = opt.mask};
-    if (h.count > MOVE_LIMIT) return E2BIG;
-    if (RETRY(getrandom(&h.id, sizeof(h.id), 0)) != sizeof(h.id)) return EIO;
-    snprintf(j->id, sizeof(j->id), "%016lx", (unsigned long)h.id);
+static int journal_draft(Journal *j, uint64_t *id, Path draft) {
+    if (RETRY(getrandom(id, sizeof(*id), 0)) != sizeof(*id)) return EIO;
+    snprintf(j->id, sizeof(j->id), "%016lx", (unsigned long)*id);
     int error = journal_path(j, j->id);
     if (error) return error;
     /* A failed initial write must not expose a half-plan as recoverable. */
-    Path draft;
     strcpy(draft, j->dir);
     char name[32];
     snprintf(name, sizeof(name), ".%s.new", j->id);
@@ -177,11 +187,10 @@ static int start_plan(Journal *j, Entry *root) {
     j->fd = RETRY(open(draft, O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW, 0600));
     error = j->fd < 0 ? errno : 0;
     umask(mask);
-    if (error) return error;
-    j->checksum = digest(MOVE_MAGIC, &h, sizeof(h));
-    error = journal_io(j->fd, &h, sizeof(h), true);
-    if (!error) error = save_plan(j, root, UINT32_MAX, UINT32_MAX, false);
-    if (!error) error = journal_io(j->fd, &j->checksum, sizeof(j->checksum), true);
+    return error;
+}
+
+static int publish_draft(Journal *j, const char *draft, int error) {
     if (!error && RETRY(fsync(j->fd))) error = errno;
     Version dir, file;
     unsigned long epoch = szpont_tree_epoch();
@@ -192,6 +201,20 @@ static int start_plan(Journal *j, Entry *root) {
     }
     if (szpont_publish_tree(draft, j->path, &file, &dir, epoch)) return errno;
     return RETRY(fsync(j->lock)) ? errno : 0;
+}
+
+static int start_plan(Journal *j, Entry *root) {
+    MoveHeader h = {.magic = MOVE_MAGIC, .format = opt.guarded ? 2 : 1, .record_size = sizeof(MoveRecord),
+                    .uid = geteuid(), .count = node_count(root), .mask = opt.mask};
+    if (h.count > MOVE_LIMIT) return E2BIG;
+    Path draft;
+    int error = journal_draft(j, &h.id, draft);
+    if (error) return error;
+    j->checksum = digest(MOVE_MAGIC, &h, sizeof(h));
+    error = journal_io(j->fd, &h, sizeof(h), true);
+    if (!error) error = save_plan(j, root, UINT32_MAX, UINT32_MAX, false);
+    if (!error) error = journal_io(j->fd, &j->checksum, sizeof(j->checksum), true);
+    return publish_draft(j, draft, error);
 }
 
 static bool safe_path(const char *p) {
@@ -338,12 +361,17 @@ static int log_step(Journal *j, unsigned i, enum MoveStep step, Version v) {
     return apply_event(j, ev);
 }
 
+static int copy_creation(Entry *e);
+static int copy_metadata(Entry *e, enum MetadataStep step);
+
 static int record_creation(Entry *e) {
+    if (opt.journal) return copy_creation(e);
     if (!writing) return 0;
     return log_step(writing, writing->current, CREATED, e->copy);
 }
 
 static int record_metadata(Entry *e, enum MetadataStep step) {
+    if (opt.journal) return copy_metadata(e, step);
     if (!writing) return 0;
     enum MoveStep intent = step == SET_OWNER ? OWNER_INTENT : step == SET_MODE ? MODE_INTENT : TIMES_INTENT;
     return log_step(writing, writing->current, intent, e->copy);
@@ -450,22 +478,22 @@ static int settle(Journal *j) {
 }
 
 /* Only the single recorded metadata operation may advance this counter. */
-static int interrupted_metadata(Journal *j, unsigned i) {
-    MoveNode *n = &j->nodes[i];
-    Entry *e = &n->e;
+static int recover_metadata(Entry *e, unsigned step, Version *version) {
     Version now;
     struct stat st;
     if (szpont_lversion(e->tmp, &now) || lstat(e->tmp, &st)) return errno;
     if (!identical(now, e->copy)) return EAGAIN;
+    *version = now;
     if (now.changes == e->copy.changes) return 0;
     if (now.changes != e->copy.changes + 1) return EAGAIN;
-    switch (n->metadata) {
+    switch (step) {
     case OWNER_INTENT:
         if (st.st_uid != e->st.st_uid || st.st_gid != e->st.st_gid) return EAGAIN;
         break;
     case MODE_INTENT: {
-        mode_t mode = e->is_backup ? 0600 : e->st.st_mode & 07777;
-        if (geteuid() && (st.st_uid != e->st.st_uid || st.st_gid != e->st.st_gid)) mode &= ~(S_ISUID | S_ISGID);
+        bool preserve = opt.preserve && !e->is_backup;
+        mode_t mode = e->is_backup ? 0600 : e->st.st_mode & (preserve ? 07777 : (0777 & ~opt.mask));
+        if (preserve && geteuid() && (st.st_uid != e->st.st_uid || st.st_gid != e->st.st_gid)) mode &= ~(S_ISUID | S_ISGID);
         if ((st.st_mode & 07777) != mode) return EAGAIN;
         break;
     }
@@ -475,13 +503,12 @@ static int interrupted_metadata(Journal *j, unsigned i) {
         break;
     default: return EAGAIN;
     }
-    return log_step(j, i, CHECKED, now);
+    return 0;
 }
 
 /* Only an exclusive, journaled inode may be retried. Compare a killed
  * writer's prefix and replay its sparse write count before cleanup. */
-static int interrupted_file(Journal *j, unsigned i) {
-    Entry *e = &j->nodes[i].e;
+static int recover_prefix(Entry *e, bool metadata, Version *version) {
     int in = RETRY(open(e->src, O_RDONLY | O_NOFOLLOW));
     if (in < 0) return errno;
     int out = RETRY(open(e->tmp, O_RDONLY | O_NOFOLLOW));
@@ -494,13 +521,13 @@ static int interrupted_file(Journal *j, unsigned i) {
                    st.st_size < 0 || st.st_size > e->st.st_size)) error = EAGAIN;
     if (!error) error = compare_bytes(in, out, st.st_size);
     uint64_t changes = 0;
-    if (!error && !j->nodes[i].metadata && st.st_size)
+    if (!error && !metadata && st.st_size)
         error = copy_stream(e, in, REPLAY_PREFIX, NULL, st.st_size, &changes);
     if (!error && now.changes != e->copy.changes + changes) error = EAGAIN;
     if (!error) error = verify(NULL, in, e->original);
     if (!error) error = verify(NULL, out, now);
-    error = finish(out, finish(in, error));
-    return error ? error : log_step(j, i, CHECKED, now);
+    if (!error) *version = now;
+    return finish(out, finish(in, error));
 }
 
 static int check_move(Journal *j) {
@@ -635,9 +662,15 @@ static int run_plan(Journal *j, bool abort_move) {
     }
     for (unsigned i = 0; i < j->count; ++i) {
         MoveNode *n = &j->nodes[i];
-        if (n->metadata && (error = interrupted_metadata(j, i))) return error;
+        Version now;
+        if (n->metadata) {
+            error = recover_metadata(&n->e, n->metadata, &now);
+            if (!error && now.changes != n->e.copy.changes) error = log_step(j, i, CHECKED, now);
+            if (error) return error;
+        }
         if (!n->ready && n->e.copy.filesystem && S_ISREG(n->e.st.st_mode)) {
-            error = interrupted_file(j, i);
+            error = recover_prefix(&n->e, n->metadata != 0, &now);
+            if (!error) error = log_step(j, i, CHECKED, now);
             if (error) return error;
         }
     }

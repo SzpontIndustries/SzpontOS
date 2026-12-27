@@ -18,6 +18,8 @@ typedef struct {
 } TransferList;
 typedef TransferList CopyList;
 int copy_transfer(int argc, char **argv, CopyList *list);
+typedef enum { COPY_LIST, COPY_RESUME, COPY_ABORT } CopyRecovery;
+int copy_recovery(CopyRecovery action, const char *id);
 int move_transfer(int argc, char **argv, TransferList *list);
 typedef enum { MOVE_LIST, MOVE_RESUME, MOVE_ABORT } MoveRecovery;
 int move_recovery(MoveRecovery action, const char *id);

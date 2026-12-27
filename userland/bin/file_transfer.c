@@ -38,6 +38,7 @@ struct Entry {
     Entry *parent, *child, *next, *previous, *owner;
     Entry *space_next, *link_next, *stage_root, *shared;
     Entry *previous_alias;
+    unsigned journal_index;
 };
 
 typedef struct {
@@ -48,7 +49,7 @@ typedef struct {
 
 static struct {
     const char *name;
-    bool move, recursive, preserve, backup, numbered, dry_run, verify, update, parents, guarded;
+    bool move, recursive, preserve, backup, numbered, dry_run, verify, update, parents, guarded, journal;
     Path base_path;
     Version base;
     enum { SPARSE_AUTO, SPARSE_ALWAYS, SPARSE_NEVER } sparse;
@@ -65,7 +66,7 @@ static int finish(int fd, int error) {
 }
 
 static int directory_version(const char *path, Version *v) {
-    int fd = RETRY(open(path, O_RDONLY | O_DIRECTORY | (opt.guarded ? O_NOFOLLOW : 0)));
+    int fd = RETRY(open(path, O_RDONLY | O_DIRECTORY | (opt.guarded || opt.journal ? O_NOFOLLOW : 0)));
     if (fd < 0) return errno;
     return finish(fd, RETRY(fversion(fd, v)) ? errno : 0);
 }
@@ -87,7 +88,7 @@ static const char *leaf(const char *path) {
 /* Keep move records on one line, including names read from find -print0. */
 typedef char DisplayPath[4 * sizeof(Path)];
 static const char *display(DisplayPath out, const char *path) {
-    if (!opt.move) return path;
+    if (!opt.move && !opt.journal) return path;
     static const char hex[] = "0123456789abcdef";
     char *p = out;
     for (; *path; ++path) {
@@ -167,16 +168,22 @@ static int plain_directories(const char *path) {
 /* Existing merge directories may change counters as siblings are installed,
  * but never identity. Publication repeats this walk inside the epoch guard. */
 static int check_route(const Entry *e) {
-    if (!opt.guarded) return 0;
-    int error = plain_directories(opt.base_path);
-    if (!error && opt.move && !e->parent) {
+    if (!opt.guarded && !opt.journal) return 0;
+    int error = opt.guarded ? plain_directories(opt.base_path) : 0;
+    if (!error && opt.journal && !e->parent) {
+        Path folder;
+        strcpy(folder, e->dst);
+        parent_path(folder);
+        error = plain_directories(folder);
+    }
+    if (!error && (opt.move || opt.journal) && !e->parent) {
         Path folder;
         strcpy(folder, e->src);
         parent_path(folder);
         error = plain_directories(folder);
     }
     Version now;
-    if (error) return error;
+    if (error || !opt.guarded) return error;
     if (RETRY(szpont_lversion(opt.base_path, &now))) return errno;
     if (!identical(now, opt.base)) return EAGAIN;
     for (const Entry *p = e->parent; p; p = p->parent) {
@@ -276,12 +283,14 @@ static int finalize(Entry *e, int fd) {
         } else mode &= ~(S_ISUID | S_ISGID);
     }
     if ((st.st_mode & 07777) != mode) {
+        if (opt.journal && RETRY(fsync(fd))) return errno;
         if ((error = record_metadata(e, SET_MODE))) return error;
         if (RETRY(fchmod(fd, mode))) return errno;
         ++e->copy.changes;
     }
     if (preserve) {
         struct timespec times[] = {e->st.st_atim, e->st.st_mtim};
+        if (opt.journal && RETRY(fsync(fd))) return errno;
         if ((error = record_metadata(e, SET_TIMES))) return error;
         if (RETRY(futimens(fd, times))) return errno;
         ++e->copy.changes;
@@ -429,6 +438,7 @@ static int copy_stream(Entry *e, int in, int out, bool *skipped, uint64_t unit, 
 }
 
 static int record_creation(Entry *e);
+static int record_data(Entry *e);
 
 static int copy_bytes(Entry *e) {
     int in = RETRY(open(e->src, O_RDONLY | O_NOFOLLOW));
@@ -437,7 +447,7 @@ static int copy_bytes(Entry *e) {
     if (error) return finish(in, error);
     int flags = O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW;
     int out;
-    if (opt.guarded) {
+    if (opt.guarded || opt.journal) {
         Path path;
         strcpy(path, e->tmp);
         parent_path(path);
@@ -461,7 +471,7 @@ static int copy_bytes(Entry *e) {
     bool skipped = false;
     if (!error) error = record_creation(e);
     if (!error) error = copy_stream(e, in, out, &skipped, 0, NULL);
-    if (!error && (opt.verify || skipped || opt.move || e->is_backup)) {
+    if (!error && (opt.verify || skipped || opt.move || opt.journal || e->is_backup)) {
         error = compare_bytes(in, out, e->st.st_size);
         if (error && opt.verify)
             fprintf(stderr, "%s: data verification failed for '%s': %s\n", opt.name, e->dst,
@@ -469,6 +479,7 @@ static int copy_bytes(Entry *e) {
     }
     if (!error) error = verify(NULL, in, e->original);
     error = finish(in, error);
+    if (!error && opt.journal) error = record_data(e);
     if (!error) error = finalize(e, out);
     return finish(out, error);
 }
@@ -497,7 +508,10 @@ static int stage_shared(Entry *e) {
 }
 
 static int create(Entry *e, Entry *previous) {
-    if (S_ISDIR(e->st.st_mode)) return RETRY(szpont_stage(e->tmp, NULL, &e->copy)) ? errno : 0;
+    if (S_ISDIR(e->st.st_mode)) {
+        if (RETRY(szpont_stage(e->tmp, NULL, &e->copy))) return errno;
+        return opt.journal ? record_creation(e) : 0;
+    }
     if (S_ISLNK(e->st.st_mode)) {
         Path linktext;
         unsigned long epoch = szpont_tree_epoch();
@@ -507,6 +521,10 @@ static int create(Entry *e, Entry *previous) {
         if (!n || n != e->st.st_size || epoch != szpont_tree_epoch()) return EAGAIN;
         linktext[n] = 0;
         if (RETRY(szpont_stage(e->tmp, linktext, &e->copy))) return errno;
+        if (opt.journal) {
+            int error = record_creation(e);
+            if (error) return error;
+        }
         if (opt.verify) {
             Path actual;
             ssize_t got = RETRY(readlink(e->tmp, actual, sizeof(actual)));
@@ -853,12 +871,12 @@ static int sync_parent(const char *path, Version expected) {
     Path folder;
     strcpy(folder, path);
     parent_path(folder);
-    int fd = RETRY(open(folder, O_RDONLY | O_DIRECTORY));
+    int fd = RETRY(open(folder, O_RDONLY | O_DIRECTORY | (opt.journal ? O_NOFOLLOW : 0)));
     if (fd < 0) return errno;
     Version now;
     if (RETRY(fversion(fd, &now))) return finish(fd, errno);
     if (!identical(now, expected)) return finish(fd, EAGAIN);
-    return finish(fd, fsync(fd) ? errno : 0);
+    return finish(fd, RETRY(fsync(fd)) ? errno : 0);
 }
 
 /* Retry only the durability barrier, with fresh descriptors. Never retry
@@ -1395,7 +1413,7 @@ struct Volume {
     Version folder;
     Path path;
     struct statvfs stats;
-    bool dense;
+    bool dense, copy_links;
     uint64_t unit, logical;
     Entry *first, *last;
     Volume *next;
@@ -1438,7 +1456,10 @@ static int volume_for(Volume **list, Version folder, const char *path, Volume **
     if (!v->unit) { v->stats.f_blocks = 0; v->unit = 1; }
     /* Native tmpfs charges all pages through EOF, even after ftruncate. */
     struct statfs fs;
-    v->dense = !RETRY(fstatfs(fd, &fs)) && fs.f_type == 0x01021994;
+    if (!RETRY(fstatfs(fd, &fs))) {
+        v->dense = fs.f_type == 0x01021994;
+        v->copy_links = fs.f_type == 0x858458f6; /* initramfs emulates link by copying */
+    }
     return finish(fd, 0);
 }
 
@@ -1454,6 +1475,10 @@ static int queue_space(Volume *v, Entry *e, Entry *root, Entry **links) {
             Entry **head = &links[e->original.inode % BUCKETS];
             for (Entry *p = *head; p; p = p->link_next) {
                 if (!identical(p->original, e->original)) continue;
+                if (opt.journal && v->copy_links) {
+                    if (opt.verify && !e->is_backup && !p->is_backup) { opt.failed = e; return ENOTSUP; }
+                    continue;
+                }
                 if ((opt.verify || opt.update) && !e->is_backup && !p->is_backup) {
                     if (p->stage_root->folder.filesystem != root->folder.filesystem) {
                         if (!opt.verify) continue;
@@ -1464,7 +1489,10 @@ static int queue_space(Volume *v, Entry *e, Entry *root, Entry **links) {
                     e->stage_root = root;
                     return 0;
                 }
-                if (p->stage_root == root) return 0;
+                if (p->stage_root == root) {
+                    if (opt.journal) { e->shared = p; e->stage_root = root; }
+                    return 0;
+                }
             }
             e->link_next = *head;
             *head = e;
@@ -1632,6 +1660,7 @@ static const char *reason(int error) {
 }
 
 #include "transfer_recovery.h"
+#include "copy_recovery.h"
 
 static void report(const Entry *e) {
     DisplayPath src, dst;
@@ -1689,9 +1718,9 @@ static int read_list(TransferList *list, const char *file, int *count, Version *
         fprintf(stderr, "%s: file list path too long; nothing changed\n", opt.name);
         return 1;
     }
-    int fd = stream ? STDIN_FILENO : RETRY(open(file, O_RDONLY | (opt.move ? O_NOFOLLOW | O_NONBLOCK : 0)));
+    int fd = stream ? STDIN_FILENO : RETRY(open(file, O_RDONLY | (opt.move || opt.journal ? O_NOFOLLOW | O_NONBLOCK : 0)));
     int error = fd < 0 ? errno : 0;
-    if (!error && opt.move) {
+    if (!error && (opt.move || opt.journal)) {
         struct stat st;
         if (RETRY(fstat(fd, &st))) error = errno;
         else if (S_ISREG(st.st_mode)) {
@@ -1735,6 +1764,7 @@ static int read_list(TransferList *list, const char *file, int *count, Version *
 static int run_transfer(int argc, char **argv, bool move, TransferList *list) {
     const char *list_file = NULL;
     opt.policy = 0;
+    opt.journal = false;
     opt.sparse = SPARSE_AUTO;
     opt.backup = opt.numbered = opt.dry_run = opt.verify = opt.update = opt.parents = false;
     opt.failed = NULL;
@@ -1749,6 +1779,7 @@ static int run_transfer(int argc, char **argv, bool move, TransferList *list) {
             continue;
         }
         if (!strcmp(argv[first], "--dry-run")) { opt.dry_run = true; continue; }
+        if (!move && !strcmp(argv[first], "--journal")) { opt.journal = true; continue; }
         if (!move && !strcmp(argv[first], "--verify")) { opt.verify = true; continue; }
         if (!move && !strcmp(argv[first], "--parents")) { opt.parents = true; continue; }
         if (!move && !strcmp(argv[first], "--update")) { opt.update = true; continue; }
@@ -1807,12 +1838,13 @@ static int run_transfer(int argc, char **argv, bool move, TransferList *list) {
     char **sources = argv + first;
     Version manifest = {0};
     Path journal = "", list_pathname = "";
+    if (!error && opt.journal) error = recovery_path(journal);
     if (!error && list_file) {
         if (read_list(list, list_file, &count, &manifest)) return 1;
         if (!count) return 0;
         sources = list->paths;
-        if (move) {
-            error = recovery_path(journal);
+        if (move || opt.journal) {
+            if (move) error = recovery_path(journal);
             if (!error && strcmp(list_file, "-")) {
                 error = absolute(list_pathname, list_file);
                 if (!error) {
@@ -1825,7 +1857,7 @@ static int run_transfer(int argc, char **argv, bool move, TransferList *list) {
                 if (!error && overlaps(list_pathname, journal)) error = conflict(list_pathname, journal);
             }
             if (error) {
-                fprintf(stderr, "mv: planning file list '%s': %s; nothing changed\n", list_file, reason(error));
+                fprintf(stderr, "%s: planning file list '%s': %s; nothing changed\n", opt.name, list_file, reason(error));
                 return 1;
             }
         }
@@ -1869,6 +1901,8 @@ static int run_transfer(int argc, char **argv, bool move, TransferList *list) {
         }
         if (phase == PATHS && opt.parents) {
             error = group_parents(&plan, &count);
+            for (int i = 0; !error && opt.journal && i < count; ++i)
+                error = protect_path(&plan[i].root, journal);
             if (error) {
                 fprintf(stderr, "%s: planning parents for '%s': %s; nothing changed\n", opt.name,
                         opt.failed ? opt.failed->dst : target, reason(error));
@@ -1877,20 +1911,27 @@ static int run_transfer(int argc, char **argv, bool move, TransferList *list) {
         }
     }
     error = capacity(plan, count, NULL);
+    int space_error = 0;
     if (error) {
+        const Entry *failed = opt.failed ? opt.failed : &plan[0].root;
         fprintf(stderr, "%s: planning '%s' -> '%s': %s; nothing changed\n", opt.name,
-                opt.failed->src, opt.failed->dst, reason(error));
-        goto done;
+                 failed->src, failed->dst, reason(error));
+        if (!opt.journal || opt.dry_run || error != ENOSPC) goto done;
+        space_error = error;
     }
     if (manifest.filesystem) {
         error = verify(list_file, !strcmp(list_file, "-") ? STDIN_FILENO : -1, manifest);
         if (error) {
-            fprintf(stderr, "mv: file list '%s': %s; nothing changed\n", list_file, reason(error));
+            fprintf(stderr, "%s: file list '%s': %s; nothing changed\n", opt.name, list_file, reason(error));
             goto done;
         }
     }
     if (opt.dry_run) { error = conflicts ? EINVAL : 0; goto done; }
     opt.failed = NULL;
+    if (opt.journal) {
+        error = journal_copy(plan, count, space_error);
+        goto done;
+    }
     for (int i = 0; i < count; ++i) {
         error = transfer(&plan[i].root);
         if (!error) continue;
@@ -1913,6 +1954,11 @@ done:
     return error ? 1 : 0;
 usage:
     if (move) fprintf(stderr, "usage: mv --list-pending | --resume ID | --abort ID\n");
+    else fprintf(stderr, "usage: cp --list-pending | --resume ID | --abort ID\n"
+                         "  Add --journal to either copy form to recover the entire approved plan.\n"
+                         "  Keep .szpont-cp and copied data on persistent storage for restart recovery.\n"
+                         "  The journal uses the account home or an existing absolute XDG_STATE_HOME.\n"
+                         "  --abort keeps published copies and backups; only verified staging data is removed.\n");
     fprintf(stderr, "usage: %s [options] --files0-from=FILE [--] existing-directory\n"
                               "  Read up to %d NUL-terminated relative paths (%d bytes total); no '..' or symlink ancestors.\n"
                               "  FILE=- reads standard input and cannot prompt with -i.\n",
