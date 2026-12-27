@@ -948,12 +948,19 @@ void TextArea::edit_lines(LineAction action) {
         return;
     }
 
-    if (action == LineAction::Duplicate) {
+    if (action == LineAction::Duplicate || action == LineAction::DuplicateUp) {
         const size_t length = end - start + 1;
-        if (length > max_bytes - text_.size()) return;
-        const size_t at = end + terminated;
-        std::string copy = terminated ? text_.substr(start, length) : "\n" + text_.substr(start);
-        record({at, {}, copy, original, translated(end + 1, text_.size() + length), false}, copy);
+        if (text_.empty() || length > max_bytes - text_.size()) return;
+        const bool above = action == LineAction::DuplicateUp;
+        const size_t at = above ? start : end + terminated;
+        // Only an insertion below an unterminated last line needs a leading LF.
+        std::string copy;
+        copy.reserve(length);
+        if (!above && !terminated) copy += '\n';
+        copy.append(text_, start, end - start);
+        if (above || terminated) copy += '\n';
+        const size_t destination = above ? start : end + 1;
+        record({at, {}, copy, original, translated(destination, text_.size() + length), false}, copy);
         return;
     }
 
@@ -961,6 +968,12 @@ void TextArea::edit_lines(LineAction action) {
     if (up ? first == 0 : !terminated) return;
     const size_t top = up ? first - 1 : first, bottom = up ? last : last + 1;
     const size_t from = lines_[top], middle = up ? start : end + 1, to = line_end(bottom);
+    // The position after a final LF is not a line to swap. Conversely, an
+    // empty line cannot become the last line without adding a final LF.
+    if (to == text_.size()) {
+        const size_t new_last = up ? top : last;
+        if (lines_[bottom] == to || lines_[new_last] == line_end(new_last)) return;
+    }
     std::string swapped;
     swapped.reserve(to - from);
     swapped.append(text_, middle, to - middle);
@@ -1035,8 +1048,9 @@ void TextArea::on_key_down(KeyEvent &event) {
     const auto key = event.keysym();
     const bool ctrl = event.modifiers().ctrl, shift = event.modifiers().shift;
     const bool alt = event.modifiers().alt, meta = event.modifiers().meta;
-    if (alt && !meta && !ctrl && !shift && (key == XK_Up || key == XK_Down)) {
-        edit_lines(key == XK_Up ? LineAction::MoveUp : LineAction::MoveDown);
+    if (alt && !meta && !ctrl && (key == XK_Up || key == XK_Down)) {
+        if (shift) edit_lines(key == XK_Up ? LineAction::DuplicateUp : LineAction::Duplicate);
+        else edit_lines(key == XK_Up ? LineAction::MoveUp : LineAction::MoveDown);
     } else if (ctrl && !alt && !meta && !shift && (key == XK_d || key == XK_D)) {
         edit_lines(LineAction::Duplicate);
     } else if (ctrl && !alt && !meta && shift && (key == XK_k || key == XK_K)) {

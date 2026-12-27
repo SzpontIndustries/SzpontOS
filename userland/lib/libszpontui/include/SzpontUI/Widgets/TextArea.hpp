@@ -35,8 +35,9 @@ public:
     size_t replace_matches(std::string_view replacement, bool all);
     void undo();
     void redo();
-    // Alt+Up/Down, Ctrl+D and Ctrl+Shift+K operate on logical lines.
-    enum class LineAction { MoveUp, MoveDown, Duplicate, Delete };
+    // Alt+Up/Down moves logical lines; add Shift to duplicate in that direction.
+    // Ctrl+D duplicates below, Ctrl+Shift+K deletes.
+    enum class LineAction { MoveUp, MoveDown, Duplicate, Delete, DuplicateUp };
     void edit_lines(LineAction action);
     bool copy();
     void cut();
