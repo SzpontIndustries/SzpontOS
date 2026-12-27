@@ -20,6 +20,7 @@ struct Binding {
     const char *path;
     const Entry *source_tree;
     Binding *next;
+    Entry *last_output;
 };
 struct Entry {
     Path src, dst, tmp;
@@ -28,7 +29,7 @@ struct Entry {
     mode_t dest_mode;
     uint64_t reclaim_blocks;
     bool reclaim_inode;
-    bool skip, started, is_backup;
+    bool skip, up_to_date, started, is_backup;
     enum { UNPUBLISHED, AMBIGUOUS, PUBLISHED } publication;
     enum { UNSYNCED, DURABLE } durability;
     enum { RETAINED, PARTIAL, REMOVAL_UNKNOWN, REMOVED, REMOVAL_SYNCED } removal;
@@ -36,6 +37,7 @@ struct Entry {
     Binding input, output;
     Entry *parent, *child, *next, *previous, *owner;
     Entry *space_next, *link_next, *stage_root, *shared;
+    Entry *previous_alias;
 };
 
 typedef struct {
@@ -46,7 +48,7 @@ typedef struct {
 
 static struct {
     const char *name;
-    bool move, recursive, preserve, backup, numbered, dry_run, verify;
+    bool move, recursive, preserve, backup, numbered, dry_run, verify, update;
     enum { SPARSE_AUTO, SPARSE_ALWAYS, SPARSE_NEVER } sparse;
     const Entry *failed;
     char policy;
@@ -537,7 +539,7 @@ static int check_names(Entry *root, Entry *last, bool published) {
     Version now;
     int error = bound_parent(root->dst, root->folder, &now);
     if (!error) error = bound_parent(root->src, root->source_folder, &now);
-    if (opt.verify) {
+    if (opt.verify || opt.update) {
         for (Entry *p = root->parent; !error && p; p = p->parent)
             error = verify(p->src, -1, p->original);
     }
@@ -690,6 +692,9 @@ static int publish(Entry *root, Entry *last, int fd) {
         int rc;
         if (!root->dest.filesystem)
             rc = szpont_publish_tree(from, root->dst, source, &now, epoch);
+        else if (last && root->shared)
+            /* The staged name intentionally has more than one link. */
+            rc = szpont_publish_link(from, root->dst, source, &root->dest, &now, epoch);
         else if (sibling)
             rc = szpont_publish_sibling(from, root->dst, source, &root->dest, &now, epoch);
         else
@@ -718,7 +723,7 @@ static int copy_tree(Entry *root, int fd, Entry **last) {
         if (*last || (error != EEXIST && error != ELOOP)) break;
     }
     if (!error && RETRY(fsync(fd))) error = errno;
-    if (!error && opt.verify && root->backup) error = validate(*last, false);
+    if (!error && (opt.verify || opt.update) && root->backup) error = validate(*last, false);
     if (!error && root->backup) error = save_backup(root, fd);
     if (!error) error = publish(root, *last, fd);
     if (error) {
@@ -891,6 +896,13 @@ static int execute_entry(Entry *e) {
 }
 
 static int transfer(Entry *e) {
+    /* Replacing a name drops one link from the old inode. Carry only our
+     * confirmed changes through the chain, including across skipped names. */
+    if (e->previous_alias) {
+        Entry *prev = e->previous_alias;
+        e->dest.changes = prev->dest.changes + (prev->publication == PUBLISHED);
+        if (e->backup) e->backup->original.changes = e->dest.changes;
+    }
     if (e->skip) return 0;
     e->started = true;
     int error = execute_entry(e);
@@ -978,14 +990,23 @@ static int check_paths(Operation *plan, int i) {
 /* Paths alone cannot detect a hard link in a directory being merged.
  * Multiple links within one input tree are intentional and staged together. */
 enum { BUCKETS = 1024 };
-static int bind_name(Binding **index, Binding *item, Version *v, const char *path, const Entry *tree) {
+static int bind_name(Binding **index, Binding *item, Version *v, const char *path, const Entry *tree,
+                     Entry *output) {
     Binding **head = &index[(v->filesystem ^ v->inode) % BUCKETS];
     for (Binding *b = *head; b; b = b->next) {
         if (!identical(*b->version, *v)) continue;
         if (tree && tree == b->source_tree) return 0;
+        /* A previous recursive copy may have preserved hard links. Plan
+         * each destination name independently, in publication order. */
+        if (output && b->last_output) {
+            if (b->version->changes != v->changes) return EAGAIN;
+            output->previous_alias = b->last_output;
+            b->last_output = output;
+            return 0;
+        }
         return conflict(path, b->path);
     }
-    *item = (Binding){v, path, tree, *head};
+    *item = (Binding){v, path, tree, *head, output};
     *head = item;
     return 0;
 }
@@ -993,7 +1014,7 @@ static int bind_name(Binding **index, Binding *item, Version *v, const char *pat
 /* Only children of an existing merge directory have separate publication
  * points. A new subtree is covered by its root's no-replace guard. */
 static int prepare(Entry *e, Entry *tree, Binding **index) {
-    int error = bind_name(index, &e->input, &e->original, e->src, tree);
+    int error = bind_name(index, &e->input, &e->original, e->src, tree, NULL);
     if (error) return error;
     bool directory = S_ISDIR(e->st.st_mode);
     if (e->folder.filesystem) {
@@ -1011,13 +1032,23 @@ static int prepare(Entry *e, Entry *tree, Binding **index) {
         } else {
             struct stat st;
             if (RETRY(lstat(e->dst, &st))) return errno;
+            if (opt.update && st.st_ino != e->dest.inode) return EAGAIN;
             e->dest_mode = st.st_mode;
             if (S_ISREG(st.st_mode) && st.st_nlink == 1 && e->dest.filesystem == e->folder.filesystem) {
                 e->reclaim_inode = true;
                 e->reclaim_blocks = st.st_blocks;
             }
             if (directory != S_ISDIR(st.st_mode)) return directory ? ENOTDIR : EISDIR;
-            error = bind_name(index, &e->output, &e->dest, e->dst, NULL);
+            /* Compare only regular files. Directory mtimes say nothing about
+             * their children, and symlinks retain the no-follow policy. */
+            bool update_file = opt.update && S_ISREG(st.st_mode) && S_ISREG(e->st.st_mode);
+            if (update_file) {
+                struct timespec src = e->st.st_mtim, dst = st.st_mtim;
+                e->up_to_date = dst.tv_sec > src.tv_sec ||
+                                (dst.tv_sec == src.tv_sec && dst.tv_nsec >= src.tv_nsec);
+            }
+            error = bind_name(index, &e->output, &e->dest, e->dst, NULL,
+                              update_file && st.st_nlink > 1 ? e : NULL);
             if (error) return error;
         }
         error = recheck(e);
@@ -1088,6 +1119,7 @@ static int plan_backup(Entry *e, Operation *plan, int count) {
 
 static int approve(Entry *e, Operation *plan, int count) {
     opt.failed = e;
+    if (e->up_to_date) { e->skip = true; return 0; }
     bool merge_dir = merging(e);
     if (e->dest.filesystem && !merge_dir) {
         bool accept;
@@ -1120,9 +1152,10 @@ static int approve(Entry *e, Operation *plan, int count) {
 }
 
 static int validate_plan(Entry *e) {
-    if (e->skip) return 0;
+    if (e->skip && !e->up_to_date) return 0;
     opt.failed = e;
     int error = recheck(e);
+    if (e->skip) return error;
     if (!error && e->backup) {
         opt.failed = e->backup;
         error = recheck(e->backup);
@@ -1187,8 +1220,8 @@ static int volume_for(Volume **list, Version folder, const char *path, Volume **
     return finish(fd, 0);
 }
 
-/* Verified copies require shared inodes even across merge children. Keep
- * backups independent and charge each shared inode only once. */
+/* Verified copies and updates share selected links across merge children.
+ * Keep backups independent and charge each shared inode only once. */
 static int queue_space(Volume *v, Entry *e, Entry *root, Entry **links) {
     if (S_ISREG(e->st.st_mode) && root) {
         if (e->st.st_size < 0) { opt.failed = e; return EIO; }
@@ -1196,8 +1229,9 @@ static int queue_space(Volume *v, Entry *e, Entry *root, Entry **links) {
             Entry **head = &links[e->original.inode % BUCKETS];
             for (Entry *p = *head; p; p = p->link_next) {
                 if (!identical(p->original, e->original)) continue;
-                if (opt.verify && !e->is_backup && !p->is_backup) {
+                if ((opt.verify || opt.update) && !e->is_backup && !p->is_backup) {
                     if (p->stage_root->folder.filesystem != root->folder.filesystem) {
+                        if (!opt.verify) continue;
                         opt.failed = e;
                         return EXDEV;
                     }
@@ -1239,7 +1273,8 @@ static int plan_space(Volume **list, Entry *e, Entry **links, bool fallback) {
                              opt.move ? "copy then remove" : "copy";
         printf("%s: %s '%s' -> '%s' (volume %lu)%s\n", opt.name, action, e->src, e->dst,
                (unsigned long)v->folder.filesystem, !e->dest.filesystem || merge_dir ? "" :
-               e->skip ? " [exists]" : opt.policy == 'i' ? " [overwrite if confirmed]" : " [replace]");
+               e->up_to_date ? " [destination newer or same age]" : e->skip ? " [exists]" :
+               opt.policy == 'i' ? " [overwrite if confirmed]" : " [replace]");
         if (e->backup) printf("  backup '%s' -> '%s'\n", e->dst, e->backup->dst);
         if (opt.verify && !e->skip) {
             const char *scope = merge_dir ? "selected merge entries" :
@@ -1406,7 +1441,7 @@ static void report(const Entry *e) {
 int file_transfer(int argc, char **argv, bool move) {
     opt.policy = 0;
     opt.sparse = SPARSE_AUTO;
-    opt.backup = opt.numbered = opt.dry_run = opt.verify = false;
+    opt.backup = opt.numbered = opt.dry_run = opt.verify = opt.update = false;
     opt.failed = NULL;
     opt.name = move ? "mv" : "cp";
     opt.move = opt.recursive = opt.preserve = move;
@@ -1415,6 +1450,7 @@ int file_transfer(int argc, char **argv, bool move) {
         if (!strcmp(argv[first], "--")) { ++first; break; }
         if (!strcmp(argv[first], "--dry-run")) { opt.dry_run = true; continue; }
         if (!move && !strcmp(argv[first], "--verify")) { opt.verify = true; continue; }
+        if (!move && !strcmp(argv[first], "--update")) { opt.update = true; continue; }
         if (!move && !strncmp(argv[first], "--sparse=", 9)) {
             const char *mode = argv[first] + 9;
             if (!strcmp(mode, "auto")) opt.sparse = SPARSE_AUTO;
@@ -1431,6 +1467,10 @@ int file_transfer(int argc, char **argv, bool move) {
             switch (*p) {
             case 'R': case 'r': opt.recursive = true; break;
             case 'p': opt.preserve = true; break;
+            case 'u':
+                if (move) goto usage;
+                opt.update = true;
+                break;
             case 'b': opt.backup = true; break;
             case 'i': case 'f': case 'n': opt.policy = *p; break;
             default: goto usage;
@@ -1513,7 +1553,8 @@ usage:
                     "  --dry-run previews operations, conflicts and space without writing or prompting.\n"
                     "  -b saves replaced files as name~ or the first free name.~N~;\n"
                     "  --backup=numbered always uses name.~N~. Skipped files have no backup.\n",
-            opt.name, move ? "" : " [--verify] [--sparse=auto|always|never]");
-    if (!move) fprintf(stderr, "  --verify syncs and compares staged data, directory entries and links before publication.\n");
+            opt.name, move ? "" : " [-u|--update] [--verify] [--sparse=auto|always|never]");
+    if (!move) fprintf(stderr, "  -u, --update copies missing files and replaces regular files only if the source is newer.\n"
+                               "  --verify syncs and compares staged data, directory entries and links before publication.\n");
     return 2;
 }
