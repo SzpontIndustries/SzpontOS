@@ -27,8 +27,15 @@ extern "C" {
 /* Only startx may report loss of a verified, running display. */
 #define SESSION_ACCEL_LOST 45
 #define SESSION_SHADOW_LOST 46
+/* Requests to show a confirmation on a fresh display, never power commands. */
+#define SESSION_CONFIRM_RESTART 47
+#define SESSION_CONFIRM_POWER_OFF 48
 #define SESSION_RESUME "SZPONT_GREETER_RESUME"
 #define XAUTH_FILE "/Xauthority"
+
+static inline bool session_power_request(int code) {
+    return code == SESSION_CONFIRM_RESTART || code == SESSION_CONFIRM_POWER_OFF;
+}
 
 typedef struct {
     char path[64];

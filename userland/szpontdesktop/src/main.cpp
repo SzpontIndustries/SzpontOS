@@ -11,6 +11,7 @@
 #include "WindowManager.hpp"
 #include "XdgApp.hpp"
 #include <SzpontSession/install_session.h>
+#include <SzpontSession/login_session.h>
 #include <SzpontSession/session_settings.h>
 #include <X11/extensions/dpms.h>
 #include <atomic>
@@ -372,7 +373,7 @@ public:
         };
         panel_.on_pin = [this](const std::string &id, bool pin) { pin_app(id, pin); };
         session_.on_settings = [this]() { launch("szpontsettings"); };
-        session_.on_logout = [this]() { logout(); };
+        session_.on_logout = [this](SessionMenu::Action action) { logout(action); };
         wm_.on_toggle_app_menu = [this]() { toggle_launcher(); };
         wm_.on_session_exit_requested = [this]() { logout(); };
         wm_.on_quick_launch = [this](int index) {
@@ -965,9 +966,10 @@ private:
 
     enum class Logout { Idle, Waiting, Decision };
 
-    void logout() {
+    void logout(SessionMenu::Action action = SessionMenu::Action::Logout) {
         end_trial(false);
         if (logout_ != Logout::Idle) return show_remaining(true);
+        logout_action_ = action;
         launcher_.dismiss();
         session_.dismiss();
         panel_.set_launcher_active(false);
@@ -988,7 +990,11 @@ private:
             reap();
             if (wm_.clients().empty()) XSync(backend_.display(), False);
             if (wm_.client_changes_pending()) return schedule_review();
-            if (wm_.clients().empty()) return app_.quit();
+            if (wm_.clients().empty()) {
+                if (logout_action_ == SessionMenu::Action::Restart) return app_.quit(SESSION_CONFIRM_RESTART);
+                if (logout_action_ == SessionMenu::Action::PowerOff) return app_.quit(SESSION_CONFIRM_POWER_OFF);
+                return app_.quit();
+            }
             wm_.request_logout();
             if (logout_ == Logout::Decision) remaining_.present(workarea_, false);
         });
@@ -1013,6 +1019,7 @@ private:
         app_.cancel_timer(review_timer_);
         review_timer_ = 0;
         logout_ = Logout::Idle;
+        logout_action_ = SessionMenu::Action::Logout;
         wm_.cancel_logout();
         remaining_.hide();
         restore_focus();
@@ -1071,6 +1078,7 @@ private:
     std::vector<pid_t> children_;
     ConnectionId theme_connection_{0}, profile_connection_{0};
     Logout logout_{Logout::Idle};
+    SessionMenu::Action logout_action_{SessionMenu::Action::Logout};
     uint64_t decision_revision_{};
     TimerId deadline_{0}, review_timer_{0};
 };

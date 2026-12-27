@@ -959,7 +959,9 @@ int main(int argc, char *argv[]) {
                 if (stopping) return finish(0);
                 if (code == SESSION_TEXT_CONSOLE) return finish(0);
                 if (code == SESSION_DISPLAY_UNSAFE) return finish(code);
-                if (code != SESSION_ROTATE && code != INSTALL_SESSION_START) {
+                if (session_power_request(code)) {
+                    if (server_state() != READY) return server_lost(profile);
+                } else if (code != SESSION_ROTATE && code != INSTALL_SESSION_START) {
                     /* Xorg closes sockets before becoming waitable. Give it a
                      * short grace period before attributing a disconnect to the client. */
                     for (int i = 0; i < 10 && !stopping; ++i) {
@@ -971,10 +973,14 @@ int main(int argc, char *argv[]) {
                     return finish(1);
                 }
                 finish(code);
+                if (stopping) return 0;
                 if (!standalone.inode) return code;
                 unsetenv(SESSION_PARENT);
                 unsetenv(SESSION_INODE);
-                if (setenv(SESSION_RESUME, code == INSTALL_SESSION_START ? "install" : "login", 1)) return 1;
+                const char *resume = code == INSTALL_SESSION_START ? "install" :
+                                     code == SESSION_CONFIRM_RESTART ? "restart" :
+                                     code == SESSION_CONFIRM_POWER_OFF ? "poweroff" : "login";
+                if (setenv(SESSION_RESUME, resume, 1)) return 1;
                 execl("/usr/bin/startx", "startx", (char *)NULL);
                 return 1;
             }

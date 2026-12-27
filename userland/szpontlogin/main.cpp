@@ -191,7 +191,7 @@ class LoginView final : public Widget {
     enum class Phase { Idle, Authenticating, Preparing, Executing, Desktop, Installer, Rejected, Failed, Interrupted };
     // Each byte is a complete record. Only Preparing authorizes cookie handoff;
     // only Executing followed by CLOEXEC EOF can denote a running desktop.
-    enum class Reply : unsigned char { Rejected, Failed, Preparing, Executing, ExecFailed };
+    enum class Reply : unsigned char { Rejected, Failed, Preparing, Executing, ExecutingDesktop, ExecFailed };
 
 public:
     LoginView(SzpontUI::Window &window, LoginConfig config, LoginLanguage language, const char *system_layout)
@@ -341,6 +341,10 @@ public:
 
     bool console_requested() const { return console_requested_; }
     bool busy() const { return phase_ != Phase::Idle; }
+
+    void resume_power(int request) {
+        if (session_power_request(request)) confirm_power(request == SESSION_CONFIRM_POWER_OFF);
+    }
 
     void switch_layout() {
         if (busy() || dialog_->is_visible()) return;
@@ -516,8 +520,8 @@ private:
     }
 
     void confirm_power(bool off) {
-        if (busy()) return;
-        power_->on_click();
+        if (busy() || dialog_->is_visible()) return;
+        if (restart_->is_visible()) power_->on_click();
         dialog_->present(off ? tr("Turn off SzpontOS?", "Wyłączyć SzpontOS?")
                              : tr("Restart SzpontOS?", "Uruchomić SzpontOS ponownie?"),
                          off ? tr("The computer will shut down.", "Komputer zostanie wyłączony.")
@@ -596,7 +600,9 @@ private:
         std::vector<char *> argv;
         for (auto &argument : arguments) argv.push_back(argument.data());
         argv.push_back(nullptr);
-        send_reply(reply, Reply::Executing);
+        // Only the native session implements the desktop result protocol.
+        const bool desktop = arguments.front() == "/usr/bin/szpontdesktop" || arguments.front() == "/bin/szpontdesktop";
+        send_reply(reply, desktop ? Reply::ExecutingDesktop : Reply::Executing);
         execvp(argv.front(), argv.data());
         if (arguments.front() == "/usr/bin/szpontdesktop") {
             argv[0] = const_cast<char *>("/bin/szpontdesktop");
@@ -629,7 +635,9 @@ private:
             window_.hide();
             return true;
         case Reply::Executing:
+        case Reply::ExecutingDesktop:
             if (phase_ != Phase::Preparing) return false;
+            native_desktop_ = message == Reply::ExecutingDesktop;
             phase_ = Phase::Executing;
             return true;
         case Reply::Rejected:
@@ -687,8 +695,11 @@ private:
             if (!rotate_) return restore_form(phase_);
             // Never present another login or a privileged installer on a
             // display whose cookie may have been published, even on exec failure.
-            if (phase_ == Phase::Desktop && WEXITSTATUS(status) == INSTALL_SESSION_START &&
-                installer_->is_visible()) _exit(INSTALL_SESSION_START);
+            if (phase_ == Phase::Desktop && native_desktop_) {
+                int code = WEXITSTATUS(status);
+                if (session_power_request(code)) _exit(code);
+                if (code == INSTALL_SESSION_START && installer_->is_visible()) _exit(code);
+            }
             _exit(SESSION_ROTATE);
         }
 
@@ -740,6 +751,7 @@ private:
     int reply_{-1};
     bool cancelled_{false};
     bool rotate_{false};
+    bool native_desktop_{false};
     bool caps_{false};
     bool error_{false};
 };
@@ -762,7 +774,9 @@ int main(int argc, char **argv) {
         export_session_settings(&system_region) || load_session_settings()) return 1;
     const char *resume = getenv(SESSION_RESUME);
     bool install = resume && !strcmp(resume, "install");
-    bool returning = resume && !strcmp(resume, "login");
+    int power = resume && !strcmp(resume, "restart") ? SESSION_CONFIRM_RESTART :
+                resume && !strcmp(resume, "poweroff") ? SESSION_CONFIRM_POWER_OFF : 0;
+    bool returning = power || (resume && !strcmp(resume, "login"));
     unsetenv(SESSION_RESUME);
     Application app(argc, argv, false);
     auto &backend = X11Backend::instance();
@@ -813,7 +827,8 @@ int main(int argc, char **argv) {
     if (returning) puts("[szpontlogin] Returned to sign-in.");
     fflush(stdout);
     if (install) view->install();
-    int status = app.exec();
+    else if (power) view->resume_power(power);
+    app.exec();
     backend.set_raw_event_filter({});
-    return view->console_requested() ? SESSION_TEXT_CONSOLE : (status ? status : 1);
+    return view->console_requested() ? SESSION_TEXT_CONSOLE : 1;
 }

@@ -199,11 +199,12 @@ private:
 
 class SessionMenu final : public SzpontUI::Window {
 public:
+    enum class Action { Logout, Restart, PowerOff };
     SessionMenu();
     void open(SzpontUI::Rect area, int right_x = -1);
     void dismiss();
     std::function<void()> on_settings;
-    std::function<void()> on_logout;
+    std::function<void(Action)> on_logout;
 
 protected:
     void on_resize(SzpontUI::ResizeEvent &event) override;

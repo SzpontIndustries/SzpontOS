@@ -1189,9 +1189,13 @@ static pid_t start_session(session_t *sp) {
         }
         if (policy == POLICY_LIVE) envp[next++] = "SZPONT_LIVE=1";
         if (sp->is_desktop && sp->shadow_recovery) envp[next++] = "XORG_SW=1";
-        if (sp->is_desktop && sp->resume)
-            envp[next++] = sp->resume == INSTALL_SESSION_START && policy == POLICY_LIVE ?
-                           SESSION_RESUME "=install" : SESSION_RESUME "=login";
+        if (sp->is_desktop && sp->resume) {
+            if (sp->resume == INSTALL_SESSION_START && policy == POLICY_LIVE)
+                envp[next++] = SESSION_RESUME "=install";
+            else if (sp->resume == SESSION_CONFIRM_RESTART) envp[next++] = SESSION_RESUME "=restart";
+            else if (sp->resume == SESSION_CONFIRM_POWER_OFF) envp[next++] = SESSION_RESUME "=poweroff";
+            else envp[next++] = SESSION_RESUME "=login";
+        }
 
         const char *cmd_to_run = session_command(sp);
         if (policy == POLICY_INSTALLED || sp->is_desktop) {
@@ -1678,7 +1682,7 @@ static init_state_t state_multi_user(void) {
         if (sp->running_desktop != sp->is_desktop) continue;
         if (sp->running_desktop) {
             int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-            if (code == SESSION_ROTATE || code == INSTALL_SESSION_START || !code) {
+            if (code == SESSION_ROTATE || code == INSTALL_SESSION_START || session_power_request(code) || !code) {
                 sp->shadow_recovery = false;
                 sp->desktop_failures = sp->respawn_count = 0;
                 sp->resume = code;

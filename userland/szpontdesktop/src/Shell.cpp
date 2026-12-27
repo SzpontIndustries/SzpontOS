@@ -1147,7 +1147,9 @@ SessionMenu::SessionMenu() : Window({200, 125}, shell_text("Session", "Sesja")),
     choices_->on_activated.connect([this](int index) {
         dismiss();
         if (index == 0 && on_settings) on_settings();
-        if (index == 1 && on_logout) on_logout();
+        if (index == 1 && on_logout) on_logout(Action::Logout);
+        if (index == 2 && on_logout) on_logout(Action::Restart);
+        if (index == 3 && on_logout) on_logout(Action::PowerOff);
     });
 }
 
@@ -1155,11 +1157,15 @@ void SessionMenu::open(Rect area, int right_x) {
     set_title(shell_text("Session", "Sesja"));
     const char *settings = shell_text("Settings", "Ustawienia");
     const char *logout = shell_text("Log out", "Wyloguj się");
-    choices_->set_entries({{settings, {}, "szpontsettings"}, {logout, {}, {}}}, is_visible());
+    const char *restart = shell_text("Restart…", "Uruchom ponownie…");
+    const char *off = shell_text("Power off…", "Wyłącz…");
+    choices_->set_entries({{settings, {}, "szpontsettings"}, {logout, {}, {}},
+                           {restart, {}, {}}, {off, {}, {}}}, is_visible());
     auto font = current_theme().default_font();
-    int labels = std::max(text_width(settings, font), text_width(logout, font));
+    int labels = std::max({text_width(settings, font), text_width(logout, font),
+                           text_width(restart, font), text_width(off, font)});
     int w = std::min(std::max(ui_px(213), labels + ui_px(88)), area.width - ui_px(24));
-    int h = std::min(area.height, std::max(ui_px(110), 2 * ThemeManager::instance().control_height() + ui_px(24)));
+    int h = std::min(area.height, 4 * (ThemeManager::instance().control_height() + ui_px(4)) + ui_px(16));
     if (w <= 0 || h <= 0) return;
     resize({w, h});
     int rx = right_x >= 0 ? right_x : (area.right() - ui_px(12));
