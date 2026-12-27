@@ -66,7 +66,7 @@ class SettingsJournal {
         if (!bytes_.empty()) return true;
         std::string config = std::string(getenv("HOME")) + "/.config";
         if (!settings_sync(config.c_str()) || !settings_sync((config + "/szpontos").c_str())) return fail();
-        bytes_ = "SZPSET05";
+        bytes_ = "SZPSET06";
         put(bytes_, geteuid());
         return true;
     }
@@ -270,7 +270,8 @@ public:
         char viewer[64];
         paths_ = {ui + "/appearance.conf", ui + "/terminal.conf", std::string(dir) + "/session.conf", defaults,
                   root + "/user-dirs.dirs", std::string(dir) + "/.settings.xdg", root + settings_suffix[SETTINGS_DESKTOP],
-                  root + settings_profile_suffix(SETTINGS_VIEWER, viewer)};
+                  root + settings_profile_suffix(SETTINGS_VIEWER, viewer),
+                  root + settings_profile_suffix(SETTINGS_CLIPBOARD, viewer)};
         auto result = settings_open_profile(&journal_, dir, getenv("HOME"), startup);
         if (result > SETTINGS_CONFLICT) return fail(message(result));
         if (result != SETTINGS_OK) notice = message(result);

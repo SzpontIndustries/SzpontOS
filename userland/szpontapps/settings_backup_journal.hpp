@@ -143,6 +143,17 @@ class Journal {
     }
 
 public:
+    static bool capture_snippets(const SettingsTransfer::Snippets::Snapshot &reviewed,
+                                 const std::vector<bool> &selected, SettingsTransfer::Snippets::Section &out) {
+        SettingsTransfer::Snippets::Snapshot current;
+        if (selected.size() != reviewed.entries.size() || !current.capture() || !reviewed.matches() ||
+            current.entries != reviewed.entries) return false;
+        out.clear();
+        for (size_t i = 0; i < selected.size(); ++i)
+            if (selected[i]) out.push_back(std::move(current.entries[i]));
+        return !out.empty();
+    }
+
     static bool capture_bookmarks(const SettingsTransfer::Bookmarks::Mapping &map,
                                   SettingsTransfer::Bookmarks::Section &section) {
         SettingsTransfer::Bookmarks::Snapshot saved;

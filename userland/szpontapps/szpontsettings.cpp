@@ -157,6 +157,7 @@ namespace ShellTransfer = SettingsTransfer::Shell;
 namespace EditorTransfer = SettingsTransfer::Editor;
 namespace ViewerTransfer = SettingsTransfer::Viewer;
 namespace Places = SettingsTransfer::Bookmarks;
+namespace Clips = SettingsTransfer::Snippets;
 namespace Desks = SettingsTransfer::Workspaces;
 namespace Rules = SzpontDesktop::WorkspaceRules;
 using PlacementStore = SzpontDesktop::WindowPlacementStore;
@@ -1898,7 +1899,7 @@ private:
 
     bool has_changes() const {
         return dirty_ || sys_dirty_ || login_dirty_ || terminal_dirty() || region_dirty_ || display_input_changed() ||
-               dirs_dirty() || emulator_draft_ || viewer_draft_ || editor_draft_ || bookmark_draft_ || workspace_draft_ || !app_drafts_.empty() ||
+               dirs_dirty() || emulator_draft_ || viewer_draft_ || editor_draft_ || clip_draft_ || bookmark_draft_ || workspace_draft_ || !app_drafts_.empty() ||
                !rule_edit_.changes.empty() || !startup_drafts_.empty() || !mode_key_.empty();
     }
 
@@ -3874,6 +3875,174 @@ private:
         }
     };
     std::optional<ImportField> imported_emulator_;
+    struct ClipImport {
+        Clips::Snapshot base;
+        Clips::Section desired;
+        ImportField guard;
+    };
+    std::optional<ClipImport> clip_draft_;
+    Clips::Snapshot export_clips_;
+    std::vector<bool> export_marks_;
+    Clips::Plan clips_;
+    std::vector<int> clip_matches_;
+    std::shared_ptr<Switch> export_text_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<Switch> mark_text_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<ListBox> export_list_{std::make_shared<ListBox>()}, export_text_view_{std::make_shared<ListBox>()};
+    std::shared_ptr<ListBox> clip_list_{std::make_shared<ListBox>()}, clip_local_{std::make_shared<ListBox>()};
+    std::shared_ptr<ListBox> clip_text_{std::make_shared<ListBox>()}, local_text_{std::make_shared<ListBox>()};
+    std::shared_ptr<Button> append_clip_, replace_clip_, skip_clip_, stage_clips_;
+    static constexpr auto clip_error = "Pinned snippets changed or unavailable. Revert staged snippets and reopen the backup.";
+
+    static void show_text(const std::shared_ptr<ListBox> &view, const Clips::Entry *entry) {
+        std::vector<ListEntry> rows;
+        if (entry) {
+            rows.push_back({entry->name, std::to_string(entry->text.size()) + " B", {}});
+            // Bound each row even for a single very long line. Keep line and
+            // tab boundaries visible without editing the underlying UTF-8.
+            std::string line;
+            for (unsigned char c : entry->text) {
+                if (line.size() >= 32 && (c & 0xc0) != 0x80) {
+                    rows.push_back({std::move(line), {}, {}});
+                    line.clear();
+                }
+                if (c == '\n') line += "↵";
+                else if (c == '\r') line += "␍";
+                else if (c == '\t') line += "⇥";
+                else line += c < 32 || c == 127 ? '?' : char(c);
+            }
+            if (!line.empty()) rows.push_back({std::move(line), {}, {}});
+        }
+        view->set_entries(std::move(rows));
+    }
+
+    void sync_export_text(int index) {
+        bool valid = size_t(index) < export_marks_.size();
+        mark_text_->set_enabled(valid);
+        mark_text_->set_checked(valid && export_marks_[index], false);
+        show_text(export_text_view_, valid ? &export_clips_.entries[index] : nullptr);
+    }
+
+    void show_export_text(int index = 0) {
+        std::vector<ListEntry> rows;
+        for (size_t i = 0; i < export_marks_.size(); ++i) {
+            const auto &entry = export_clips_.entries[i];
+            rows.push_back({tr(export_marks_[i] ? "Included" : "Excluded") + " · " + entry.name,
+                            std::to_string(entry.text.size()) + " B", {}});
+        }
+        export_list_->set_entries(std::move(rows));
+        export_list_->set_selected(index, false);
+        sync_export_text(index);
+    }
+
+    void reset_export_text(bool enabled) {
+        export_clips_ = {};
+        if (enabled && (!export_clips_.capture() || export_clips_.entries.empty())) {
+            set_status(tr("No readable pinned snippets. Check the desktop and retry."), true);
+            export_clips_ = {};
+            enabled = false;
+        }
+        export_text_->set_checked(enabled, false);
+        export_marks_.assign(export_clips_.entries.size(), false);
+        show_export_text();
+    }
+
+    void select_local_clip(int index) {
+        bool valid = size_t(index) < clip_matches_.size();
+        const auto *local = valid ? &clips_.base.entries[clip_matches_[index]] : nullptr;
+        int source = clip_list_->selected();
+        replace_clip_->set_enabled(local && !clip_draft_ && size_t(source) < clips_.incoming.size() &&
+            std::find(clips_.base.entries.begin(), clips_.base.entries.end(), clips_.incoming[source]) == clips_.base.entries.end());
+        show_text(local_text_, local);
+    }
+
+    void select_clip(int index) {
+        clip_matches_.clear();
+        std::vector<ListEntry> rows;
+        bool valid = !clip_draft_ && size_t(index) < clips_.incoming.size() && !clips_.base.directory.empty();
+        const auto *entry = valid ? &clips_.incoming[index] : nullptr;
+        show_text(clip_text_, entry);
+        int selected = 0;
+        bool identical = false;
+        if (entry) for (size_t i = 0; i < clips_.base.entries.size(); ++i) {
+            const auto &local = clips_.base.entries[i];
+            if (!Clips::collision(local, *entry)) continue;
+            if (local == *entry) identical = true;
+            if (clips_.targets[index] == int(i)) selected = int(rows.size());
+            clip_matches_.push_back(i);
+            std::string reason;
+            if (local.key == entry->key) reason += "ID · ";
+            if (local.name == entry->name) reason += tr("Same name") + " · ";
+            if (local.text == entry->text) reason += tr("Same text") + " · ";
+            rows.push_back({"#" + std::to_string(i + 1) + " " + local.name, reason + std::to_string(local.text.size()) + " B", {}});
+        }
+        if (valid && rows.empty()) rows.push_back({tr("No local collision"), {}, {}});
+        clip_local_->set_entries(std::move(rows));
+        clip_local_->set_selected(selected, false);
+        select_local_clip(selected);
+        append_clip_->set_enabled(valid && !identical && !clip_draft_);
+        skip_clip_->set_enabled(valid && !clip_draft_);
+    }
+
+    void show_clips(int index = 0) {
+        std::vector<ListEntry> rows;
+        bool chosen = false;
+        if (clip_draft_) {
+            rows.push_back({tr("Pinned snippets staged. Apply or revert them."), {}, {}});
+            index = -1;
+        }
+        else if (clips_.incoming.empty()) rows.push_back({tr("No pinned snippets in backup."), {}, {}});
+        else if (clips_.base.directory.empty()) rows.push_back({tr(clip_error), {}, {}});
+        else for (size_t i = 0; i < clips_.incoming.size(); ++i) {
+            const auto &entry = clips_.incoming[i];
+            int target = clips_.targets[i];
+            chosen |= target != Clips::Plan::skip;
+            auto action = target >= 0 ? tr("Replace") + " #" + std::to_string(target + 1) :
+                          tr(target == Clips::Plan::skip ? "Skip" : "Append");
+            rows.push_back({action + " · " + entry.name, std::to_string(entry.text.size()) + " B", {}});
+        }
+        clip_list_->set_entries(std::move(rows));
+        clip_list_->set_selected(index, false);
+        select_clip(index);
+        stage_clips_->set_enabled(chosen && !clip_draft_);
+    }
+
+    void read_clips(Clips::Section entries) {
+        clips_ = {};
+        clips_.incoming = std::move(entries);
+        clips_.targets.assign(clips_.incoming.size(), Clips::Plan::skip);
+        if (!clips_.incoming.empty() && !clips_.base.capture()) clips_.base = {};
+        show_clips();
+    }
+
+    void choose_clip(int target) {
+        int i = clip_list_->selected();
+        if (clip_draft_ || size_t(i) >= clips_.incoming.size()) return;
+        clips_.choose(i, target);
+        show_clips(i);
+    }
+
+    void refresh_clips() {
+        if (!portable_ || clips_.incoming.empty()) return;
+        if (!preset_file_.matches(preset_file_.base)) return set_status(tr(backup_changed), true);
+        if (clip_draft_) return set_status(tr("Pinned snippets staged. Apply or revert them."), true);
+        read_clips(std::move(clips_.incoming));
+        if (clips_.base.directory.empty()) return set_status(tr(clip_error), true);
+        set_status(tr("Local snippets refreshed. Choose the texts again."));
+    }
+
+    void stage_clips() {
+        if (clip_draft_ || !portable_ || !preset_file_.matches(preset_file_.base)) return set_status(tr(backup_changed), true);
+        if (!clips_.base.matches()) return set_status(tr(clip_error), true);
+        Clips::Section desired;
+        if (!clips_.result(desired)) return set_status(tr("No change or too many snippets (32 entries, 1 MiB)."), true);
+        FileSnapshot profile;
+        profile.path = clips_.base.path();
+        profile.base = clips_.base.revision;
+        clip_draft_ = ClipImport{clips_.base, std::move(desired), {{}, preset_file_.path, preset_file_.base, profile}};
+        show_clips(clip_list_->selected());
+        mark_dirty(false);
+        set_status(tr("Sections loaded. Click Apply to save all drafts."));
+    }
     struct RuleEdit {
         PlacementStore::RuleSnapshot base;
         Rules::Values changes;
@@ -4613,8 +4782,8 @@ private:
                               SettingsPins::Preview *preview = nullptr, std::string *shell = nullptr,
                               ViewerTransfer::Section *viewer = nullptr, Desks::Section *workspaces = nullptr,
                               EditorTransfer::Section *editor = nullptr, Places::Section *bookmarks = nullptr,
-                              RuleSection *rules = nullptr) const {
-        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor, bookmarks, rules) : draft.decode(bytes))
+                              RuleSection *rules = nullptr, Clips::Section *snippets = nullptr) const {
+        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor, bookmarks, rules, snippets) : draft.decode(bytes))
             return error;
         if (portable) {
             auto pins = draft.look;
@@ -4737,7 +4906,8 @@ private:
         Desks::Section workspaces;
         Places::Section bookmarks;
         RuleSection rules;
-        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor, &bookmarks, &rules))
+        Clips::Section snippets;
+        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor, &bookmarks, &rules, &snippets))
             return set_status(tr(error), true);
         if (!preview.read(choices)) return set_status(tr(profile_changed), true);
         auto profiles = backup_profiles_;
@@ -4750,10 +4920,12 @@ private:
         if (source.embedded) {
             source.selected.st_size = source.embedded->bytes.size();
             source.choose_destination(source.embedded->bytes.front());
+            check.look.wallpaper = "/-";
+        }
+        if (source.embedded || !snippets.empty()) {
             // Keep only the portable fields for repeated comparisons. Optional
             // sections have their own immutable snapshots and file.base still
             // guards the complete original backup through Apply.
-            check.look.wallpaper = "/-";
             file.data = SettingsTransfer::encode(check, {}, {}, {}, {}, {}, false);
         }
         FileSnapshot desktop;
@@ -4765,6 +4937,7 @@ private:
         history_desktop_ = std::move(desktop);
         history_emulator_ = std::move(emulator);
         history_local_ = std::move(local);
+        read_clips(std::move(snippets));
         backup_rules_ = std::move(rules);
         preview_rules_ = {};
         selected_rules_.clear();
@@ -4989,10 +5162,17 @@ private:
                 for (const auto &[id, skip] : skipped_rules_) saved.values.erase(id);
                 rules = std::move(saved.values);
             }
+            Clips::Section snippets;
+            if (export_text_->is_checked() && !SettingsBackup::Journal::capture_snippets(export_clips_, export_marks_, snippets)) {
+                validation_error = "Select snippets for export. If pins changed, toggle export off and on.";
+                return BackupState::Failed;
+            }
             auto bytes = SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_},
-                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces, editor, bookmarks, rules);
+                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces, editor, bookmarks, rules, snippets);
             std::string().swap(image);
-            return publish(bytes);
+            auto result = publish(bytes);
+            if (!snippets.empty() && (result == BackupState::Complete || journal.version.filesystem)) reset_export_text(false);
+            return result;
         }();
         refresh_backup();
         if (validation_error) return set_status(tr(validation_error), true);
@@ -5466,6 +5646,7 @@ private:
 
     void select_preset(const SettingsPresets::Store *store) {
         portable_ = false;
+        read_clips({});
         backup_bookmarks_.reset();
         backup_rules_.reset();
         selected_rules_.clear();
@@ -5811,6 +5992,19 @@ private:
         backup->add_row("Export user folders", "Only locations relative to HOME", export_dirs_);
         backup->add_row("Export directory bookmarks", "HOME and XDG are portable; other paths stay absolute", export_bookmarks_);
         backup->add_row("Export custom wallpaper", "Include the original PNG or JPEG (up to 32 MiB)", export_wallpaper_);
+        backup->add_row("Export pinned snippets", "Selected text is saved unencrypted. History is excluded.", export_text_);
+        backup->add_full_widget(export_list_, 132);
+        backup->add_full_widget(export_text_view_, 116);
+        backup->add_row("Include this text", "Select each snippet separately", mark_text_);
+        export_text_->on_toggled.connect([this](bool enabled) { reset_export_text(enabled); });
+        export_list_->on_selected.connect([this](int i) { sync_export_text(i); });
+        mark_text_->on_toggled.connect([this](bool checked) {
+            int i = export_list_->selected();
+            if (size_t(i) >= export_marks_.size()) return;
+            export_marks_[i] = checked;
+            show_export_text(i);
+        });
+        reset_export_text(false);
         export_backup_ = button("Export backup");
         auto open = button("Import backup");
         cancel_import_ = button("Close preview");
@@ -5831,6 +6025,30 @@ private:
         refresh->on_click.connect([this] { refresh_backup(); set_status({}); });
         backup->add_full_widget(dir_actions({finish_backup_, discard_backup_, refresh}), 38);
         page->add_card(backup);
+        auto snippets = std::make_shared<SectionCard>("Pinned snippets", "Choose backup texts to append or replace. Unselected local pins stay first.");
+        snippets->add_full_widget(clip_list_, 148);
+        snippets->add_full_widget(clip_text_, 124);
+        snippets->add_row("Local matches", "Replace affects only the selected local match", nullptr);
+        snippets->add_full_widget(clip_local_, 114);
+        snippets->add_full_widget(local_text_, 124);
+        clip_list_->on_selected.connect([this](int i) { select_clip(i); });
+        clip_local_->on_selected.connect([this](int i) { select_local_clip(i); });
+        append_clip_ = button("Append");
+        replace_clip_ = button("Replace");
+        skip_clip_ = button("Skip");
+        append_clip_->on_click.connect([this] { choose_clip(Clips::Plan::append); });
+        skip_clip_->on_click.connect([this] { choose_clip(Clips::Plan::skip); });
+        replace_clip_->on_click.connect([this] {
+            int i = clip_local_->selected();
+            if (size_t(i) < clip_matches_.size()) choose_clip(clip_matches_[i]);
+        });
+        auto refresh_snippets = button("Refresh local pins");
+        refresh_snippets->on_click.connect([this] { refresh_clips(); });
+        snippets->add_full_widget(dir_actions({append_clip_, replace_clip_, skip_clip_, refresh_snippets}), 38);
+        stage_clips_ = button("Stage selected snippets only");
+        stage_clips_->on_click.connect([this] { stage_clips(); });
+        snippets->add_full_widget(stage_clips_, 38);
+        page->add_card(snippets);
         auto files = std::make_shared<SectionCard>("Session presets", "Save the current draft under a new name.");
         files->add_full_widget(preset_list_, 132);
         files->add_row("Preset name", {}, preset_name_);
@@ -5859,6 +6077,8 @@ private:
         auto compare = std::make_shared<SectionCard>("Sections to load", "Current draft → selection. Apply saves all pending changes.");
         auto regional = button("Select only regional settings");
         regional->on_click.connect([this] {
+            std::fill(clips_.targets.begin(), clips_.targets.end(), Clips::Plan::skip);
+            show_clips(clip_list_->selected());
             for (size_t i = 0; i < sections_.size(); ++i)
                 sections_[i]->set_checked(i == SettingsPresets::Language || i == SettingsPresets::Layout ||
                                           i == SettingsPresets::Zone, false);
@@ -6398,7 +6618,7 @@ private:
     enum Section : unsigned {
         Look = 1, Term = 2, Region = 4, Input = 8, Screen = 16, Startup = 32,
         Apps = 64, Folders = 128, Services = 256, Login = 512, Repairs = 1024, Viewer = 2048, Workspaces = 4096, Editor = 8192,
-        DirectoryPlaces = 16384, Assignments = 32768
+        DirectoryPlaces = 16384, Assignments = 32768, SnippetSection = 65536
     };
     int review_tab_{-1};
     unsigned applying_{};
@@ -6601,6 +6821,7 @@ private:
     }
 
     static const char *section_title(Section section) {
+        if (section == SnippetSection) return "Pinned snippets";
         if (section == DirectoryPlaces) return "Directory bookmarks";
         if (section == Editor) return "SzpontEdit";
         if (section == Workspaces) return "Workspaces";
@@ -6956,6 +7177,15 @@ private:
                     i < before_places.size() ? before_places[i].path : "—", i < after_places.size() ? after_places[i].path : "—");
             }
         }
+        if (clip_draft_) {
+            const auto &from = clip_draft_->base.entries, &to = clip_draft_->desired;
+            auto label = [](const Clips::Entry &e) { return e.name + " · " + std::to_string(e.text.size()) + " B"; };
+            for (size_t i = 0; i < std::max(from.size(), to.size()); ++i) {
+                if (i < from.size() && i < to.size() && from[i] == to[i]) continue;
+                add(SnippetSection, "#" + std::to_string(i + 1), i < from.size() ? label(from[i]) : "—",
+                    i < to.size() ? label(to[i]) : "—");
+            }
+        }
         if (editor_draft_) add(Editor, "SzpontEdit", editor_label(editor_draft_->base.values), editor_label(editor_draft_->desired));
         if (viewer_draft_) add(Viewer, "SzpontView", viewer_label(viewer_draft_->base.values), viewer_label(viewer_draft_->desired));
         for (const auto &[id, target] : rule_edit_.changes)
@@ -7035,6 +7265,7 @@ private:
         }
         if (mask & Folders) sync_configs(DirsFile, DirsFile);
         if (mask & Editor) editor_draft_.reset();
+        if (mask & SnippetSection) { clip_draft_.reset(); read_clips(std::move(clips_.incoming)); }
         if (mask & DirectoryPlaces) { bookmark_draft_.reset(); read_bookmarks(); }
         if (mask & Viewer) viewer_draft_.reset();
         if (mask & Workspaces) workspace_draft_.reset();
@@ -7059,6 +7290,8 @@ private:
             for (const auto &[id, source] : rule_edit_.sources) rule_edit_.changes.erase(id);
             rule_edit_.sources.clear();
             bookmark_draft_.reset();
+            clip_draft_.reset();
+            read_clips(std::move(clips_.incoming));
             read_bookmarks();
             viewer_draft_.reset();
             editor_draft_.reset();
@@ -7258,6 +7491,7 @@ private:
             std::optional<ViewerImport> viewer{};
             std::optional<file_version_t> display_base{};
             std::optional<EditorImport> editor{};
+            std::optional<ClipImport> snippets{};
             std::optional<WorkspaceImport> workspaces{};
             std::optional<BookmarkImport> bookmarks{};
             std::optional<RuleEdit> rules{};
@@ -7400,6 +7634,8 @@ private:
                 save_error_ = tr(rule_error);
                 return false;
             }
+            // Restore points are created automatically. Only the explicit
+            // export includes clipboard text; in-flight rollback uses the journal.
             auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces, editor, bookmarks, rules);
             std::string().swap(image);
             SettingsPresets::Draft checked;
@@ -7647,6 +7883,30 @@ private:
             config_pending_[file] = ConfigDocument(file, content, {}, pending_defaults_);
             config_changes_.push_back({file, std::move(current), std::move(content)});
             return true;
+        }
+
+        bool save_snippets() {
+            if (!draft.snippets) return true;
+            const auto &edit = *draft.snippets;
+            const auto &base = edit.base;
+            auto path = base.path();
+            ProfileIO::ProfileFile lock(Clips::Pins::profile_name());
+            FileSnapshot file;
+            file_version_t directory{};
+            Clips::Section checked;
+            auto content = Clips::Pins::encode(edit.desired);
+            if (path != journal.path(SETTINGS_CLIPBOARD) || !base.matches() ||
+                !settings_config_root(getenv("HOME"), base.directory.c_str(), SETTINGS_CREATE) ||
+                lock.open_locked(true) != ProfileRead::Loaded || szpont_lversion(base.directory.c_str(), &directory) ||
+                !file.capture(path, Clips::Pins::max_record) || !base.matches() ||
+                !session_same_version(&file.base, &base.revision) || (file.base.filesystem &&
+                (file.original.st_uid != geteuid() || (file.original.st_mode & 07077) || file.original.st_nlink != 1 ||
+                 !Clips::Pins::decode_record(file.data, checked, geteuid()) || checked != base.entries)) ||
+                !Clips::Pins::decode_record(content, checked, geteuid()) || checked != edit.desired) {
+                save_error_ = tr(clip_error);
+                return false;
+            }
+            return publish_account_file(file, content, save_error_, &directory);
         }
 
         bool save_viewer() {
@@ -8068,6 +8328,10 @@ private:
         }
 
         bool check_imports(bool published) {
+            if (!published && draft.snippets && !draft.snippets->base.matches()) {
+                save_error_ = tr(clip_error);
+                return false;
+            }
             if (draft.rules) {
                 PlacementStore::RuleSnapshot now;
                 if (!PlacementStore::read_rules(now) || !draft.rules->matches(now)) {
@@ -8228,7 +8492,7 @@ private:
             if (!check_imports(false) || !stable_history()) return false;
             if (cancelled || !prepare_session() || cancelled || !save_configs(save_error_) ||
                 cancelled || !save_emulator() || !save_apps() || !save_startup(StartupPass::Write)) return false;
-            if (cancelled || !save_viewer() || (draft.terminal && !save_ui_profile(true))) return false;
+            if (cancelled || !save_snippets() || !save_viewer() || (draft.terminal && !save_ui_profile(true))) return false;
             if (cancelled || (draft.appearance && !save_ui_profile(false))) return false;
             if (draft.appearance) {
                 effective_app = published_app;
@@ -8811,6 +9075,11 @@ private:
             if (!selector_base_.empty() || root != std::string(getenv("HOME")) + "/.config") selector_base_ = root;
             sync_configs(DirsFile, DirsFile);
         }
+        if (tx.draft.snippets) {
+            clip_draft_.reset();
+            read_clips(std::move(clips_.incoming));
+            reset_export_text(false);
+        }
         if (tx.draft.bookmarks && !tx.bookmarks_failed) {
             bookmark_draft_.reset();
             read_bookmarks();
@@ -8969,6 +9238,10 @@ private:
             for (const auto &[i, field] : imported_fields_)
                 if ((applying_ & field_section(fields[i])) && fields[i].value == field.value &&
                     fields[i].value != saved[i].value) draft.imports.push_back(field);
+        }
+        if ((applying_ & SnippetSection) && clip_draft_) {
+            draft.snippets = clip_draft_;
+            draft.imports.push_back(clip_draft_->guard);
         }
         if ((applying_ & DirectoryPlaces) && bookmark_draft_) {
             draft.bookmarks = bookmark_draft_;

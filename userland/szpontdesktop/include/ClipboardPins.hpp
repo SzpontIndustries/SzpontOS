@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ClipboardPinMerge.hpp"
+#include <SzpontSession/session_settings.h>
 #include <SzpontUI/Core/Utf8.hpp>
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <atomic>
@@ -15,6 +16,8 @@ struct ClipboardPins {
     enum class State { Busy, Ready, Invalid, Full, Failed, Conflict, Unsynced };
     static constexpr size_t max_item = 256 * 1024, max_bytes = 1024 * 1024, max_count = 32;
     static constexpr size_t max_name = 96;
+    static constexpr size_t max_record = 17 + max_bytes + max_count * (16 + max_name);
+    static std::string profile_name() { return "clipboard-pins-" + std::to_string(geteuid()); }
     static bool valid_name(const std::string &name) {
         if (name.size() > max_name || name.find_first_not_of(' ') == name.npos || !SzpontUI::Utf8::valid(name))
             return false;
@@ -50,7 +53,19 @@ struct ClipboardPins {
                    directory == ProfileIO::profile_directory();
         };
         if (!attached()) return;
-        auto profile = "clipboard-pins-" + std::to_string(uid);
+        if (saving) {
+            // Ensure a first-ever pin writer also holds the shared, permanent
+            // coordinator lock. Recovery may otherwise start between its
+            // final check and the atomic publication.
+            char path[256];
+            if (session_profile_path(getenv("HOME"), path, 1)) return;
+            auto lock = std::string(path) + "/.settings.lock";
+            int fd = open(lock.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+            if (fd < 0 || close(fd)) return;
+        }
+        ProfileIO::CommittedRead account;
+        if (!account.begin() || (saving && !account.versions()[5].filesystem)) return;
+        auto profile = profile_name();
         auto load = [&](int fd, List &out) {
             if (fversion(fd, &revision) || !revision.filesystem) return false;
             return decode(fd, out, !saving && unchanged());
@@ -63,7 +78,7 @@ struct ClipboardPins {
                     return path == directory + "/" + profile + ".conf" && load(fd, entries);
                 });
             }
-            if (attached() && (status == ProfileRead::Loaded || status == ProfileRead::Missing))
+            if (attached() && account.stable() && (status == ProfileRead::Loaded || status == ProfileRead::Missing))
                 result = State::Ready;
             return;
         }
@@ -112,12 +127,15 @@ private:
         return hash;
     }
 
-    static std::string encode(const List &list) {
+public:
+    // Portable copies use the same record with a neutral owner. Native reads
+    // still require both the authenticated account UID and a private file.
+    static std::string encode(const List &list, uid_t owner = geteuid()) {
         std::string data = "SZCP2";
         auto put = [&](uint32_t n) {
             for (int i = 0; i < 4; ++i) data += static_cast<char>(n >> (8 * i));
         };
-        put(geteuid());
+        put(owner);
         put(list.size());
         for (const auto &entry : list) {
             put(entry.key);
@@ -135,7 +153,7 @@ private:
         struct stat st{};
         if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 ||
             (st.st_mode & 0077) || st.st_size < 17 ||
-            size_t(st.st_size) > 17 + max_bytes + max_count * (16 + max_name)) return false;
+            size_t(st.st_size) > max_record) return false;
         if (cached) return true;
         std::string data(st.st_size, '\0');
         for (size_t pos = 0; pos < data.size();) {
@@ -144,6 +162,11 @@ private:
             if (n <= 0) return false;
             pos += n;
         }
+        return decode_record(data, out, geteuid());
+    }
+
+    static bool decode_record(std::string_view data, List &out, uid_t owner, bool allow_legacy = true) {
+        if (data.size() < 17 || data.size() > max_record) return false;
         auto get = [&](size_t offset) {
             uint32_t value = 0;
             for (int i = 0; i < 4; ++i) value |= uint32_t(uint8_t(data[offset + i])) << (8 * i);
@@ -151,7 +174,7 @@ private:
         };
         size_t end = data.size() - 4, pos = 13, count = get(9);
         bool legacy = !data.compare(0, 5, "SZCP1");
-        if ((!legacy && data.compare(0, 5, "SZCP2")) || get(5) != geteuid() || count > max_count ||
+        if ((legacy ? !allow_legacy : data.compare(0, 5, "SZCP2") != 0) || get(5) != owner || count > max_count ||
             get(end) != checksum(std::string_view(data.data(), end))) return false;
         List list;
         while (count--) {
@@ -166,7 +189,7 @@ private:
             size_t name = get(pos), text = get(pos + 4);
             pos += 8;
             if (name > max_name || !text || text > max_item || name + text > end - pos) return false;
-            ClipboardEntry entry{0, data.substr(pos + name, text), data.substr(pos, name), key};
+            ClipboardEntry entry{0, std::string(data.substr(pos + name, text)), std::string(data.substr(pos, name)), key};
             if (!valid_name(entry.name) || entry.text.find('\0') != entry.text.npos ||
                 !SzpontUI::Utf8::valid(entry.text)) return false;
             list.push_back(std::move(entry));
