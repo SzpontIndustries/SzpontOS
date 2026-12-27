@@ -440,7 +440,8 @@ void TerminalWidget::restart() {
     if (!start(command_, custom_title_)) show_toast("Restart failed");
 }
 
-bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std::string &custom_title) {
+bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std::string &custom_title,
+                           const std::string &directory) {
     auto *app = Application::instance();
     if (!app || mode_ != Mode::Interactive || weak_from_this().expired() || state_.session->alive()) {
         error(state_.session->alive() ? EBUSY : EINVAL);
@@ -454,7 +455,7 @@ bool TerminalWidget::start(const std::vector<std::string> &exec_args, const std:
     ViewState next;
     auto session = next.session;
     session->set_scrollback_limit(profile_.scrollback);
-    if (!session->spawn(cols, rows, profile_.shell, exec_args, custom_title, cell_w_, cell_h_)) {
+    if (!session->spawn(cols, rows, profile_.shell, exec_args, custom_title, cell_w_, cell_h_, directory)) {
         error(errno);
         return false;
     }

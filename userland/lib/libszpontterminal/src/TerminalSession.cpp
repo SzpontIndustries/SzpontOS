@@ -18,6 +18,7 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -50,6 +51,25 @@ auto retry_interrupted(Operation operation) {
     auto result = operation();
     while (result < 0 && errno == EINTR) result = operation();
     return result;
+}
+
+// SzpontOS stores both process cwd and fchdir's normalized path in 256 bytes.
+constexpr size_t cwd_capacity = 256;
+
+int open_directory(const char *path) {
+    if (!path || path[0] != '/' || strlen(path) >= cwd_capacity || access(path, X_OK) != 0) return -1;
+    return retry_interrupted([&] { return open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC); });
+}
+
+bool current_directory(char (&path)[cwd_capacity]) {
+    // getcwd can still return the stored name of a removed directory.
+    struct stat info{};
+    if (!getcwd(path, sizeof(path)) || stat(path, &info) < 0) return false;
+    if (path[0] != '/' || !S_ISDIR(info.st_mode)) {
+        errno = ENOTDIR;
+        return false;
+    }
+    return access(path, X_OK) == 0;
 }
 
 const uint32_t g_ansi_16[16] = {
@@ -219,9 +239,42 @@ void TerminalSession::reset_terminal() {
     reset_attributes();
 }
 
+std::string TerminalSession::working_directory() const {
+    if (!alive_ || hung_up_ || closing() || child_pid_ <= 1) return {};
+
+    char name[64];
+    snprintf(name, sizeof(name), "/proc/%d/cwd", child_pid_);
+    int fd = retry_interrupted([&] { return open(name, O_RDONLY | O_CLOEXEC); });
+    if (fd < 0) return {};
+
+    // procfs emits one absolute path plus LF. Require EOF and strip only that LF.
+    char path[cwd_capacity + 1];
+    size_t used = 0;
+    while (used < sizeof(path)) {
+        auto n = retry_interrupted([&] { return read(fd, path + used, sizeof(path) - used); });
+        if (n < 0) { close(fd); return {}; }
+        if (!n) break;
+        used += n;
+    }
+    close(fd);
+    if (used < 2 || used == sizeof(path) || path[0] != '/' || path[used - 1] != '\n' ||
+        memchr(path, '\0', used)) return {};
+
+    // procfs also lists zombies. Leave reaping to the PTY lifecycle.
+    proc_info_t entries[128];
+    int count = getprocs(entries, std::size(entries));
+    for (int i = 0; i < count; ++i) {
+        const auto &p = entries[i];
+        if (p.pid == child_pid_ && p.ppid == getpid() && (p.state == 0 || p.state == 4) &&
+            getsid(p.pid) == p.pid) return std::string(path, used - 1);
+    }
+    return {};
+}
+
 bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
                             const std::vector<std::string> &exec_args,
-                            const std::string &custom_title, int cell_width, int cell_height) {
+                            const std::string &custom_title, int cell_width, int cell_height,
+                            const std::string &directory) {
     detach();
     auto initial = geometry(cols, rows, cell_width, cell_height);
 
@@ -255,7 +308,20 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
         errno = code;
         return false;
     }
+    int preferred = directory.find('\0') == std::string::npos ? open_directory(directory.c_str()) : -1;
+    char cwd[cwd_capacity];
+    // Keep the launch directory available even if the selected path disappears
+    // between fchdir and validation in the child.
+    int fallback = preferred >= 0 && current_directory(cwd) ? open_directory(cwd) : -1;
+    if (fallback < 0) fallback = open_directory(getenv("HOME"));
+    if (fallback < 0) fallback = open_directory("/");
     pid_t pid = fork();
+    if (pid != 0) {
+        int saved = errno;
+        if (preferred >= 0) close(preferred);
+        if (fallback >= 0) close(fallback);
+        errno = saved;
+    }
     if (pid < 0) {
         int code = errno;
         close(ready[0]);
@@ -272,6 +338,17 @@ bool TerminalSession::spawn(int cols, int rows, const std::string &shell_path,
         auto report = [&](int code) {
             return retry_interrupted([&] { return write(ready[1], &code, sizeof(code)); });
         };
+        auto enter = [&](int fd) {
+            return fd >= 0 && retry_interrupted([&] { return fchdir(fd); }) == 0 && current_directory(cwd);
+        };
+        bool positioned = enter(preferred) || current_directory(cwd) || enter(fallback);
+        int directory_error = errno;
+        if (preferred >= 0) close(preferred);
+        if (fallback >= 0) close(fallback);
+        if (!positioned || setenv("PWD", cwd, 1) != 0) {
+            report(positioned ? errno : directory_error);
+            _exit(126);
+        }
         if (setsid() < 0 || retry_interrupted([&] { return ioctl(slave, TIOCSCTTY, nullptr); }) < 0 ||
             retry_interrupted([&] { return tcsetpgrp(slave, getpid()); }) < 0 ||
             dup2(slave, 0) < 0 || dup2(slave, 1) < 0 || dup2(slave, 2) < 0) {

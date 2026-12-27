@@ -18,7 +18,11 @@ public:
     explicit TerminalWidget(Mode mode = Mode::Interactive);
     ~TerminalWidget() override;
 
-    bool start(const std::vector<std::string> &command = {}, const std::string &title = {});
+    bool start(const std::vector<std::string> &command = {}, const std::string &title = {},
+               const std::string &directory = {});
+    std::string working_directory() const {
+        return closing() ? std::string{} : state_.session->working_directory();
+    }
     TerminalSession::Activity activity() const { return state_.session->activity(); }
     bool closing() const { return close_requested_; }
     bool finished() const { return state_.session->exit_status().has_value(); }

@@ -77,7 +77,9 @@ bool TerminalTabs::add_tab(const std::vector<std::string> &command, const std::s
     int top = tab_bar_visible(true) ? ui_px(36) : 0;
     tab->arrange({0, top, width(), std::max(0, height() - top)});
     tab->error.connect([](int code) { std::fprintf(stderr, "szponterm: PTY error %d\n", code); });
-    if (!tab->start(command, title)) return false;
+    std::string directory;
+    if (command.empty() && !tabs_.empty()) directory = tabs_[active_tab_]->working_directory();
+    if (!tab->start(command, title, directory)) return false;
     tab->title_changed.connect([this](const std::string &) { sync_window_title(); });
     tab->metrics_changed.connect([this] { update_hints(); });
     tab->process_exited.connect([this, view = tab.get()](int) {

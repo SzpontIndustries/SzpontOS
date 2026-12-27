@@ -74,7 +74,9 @@ public:
 
     bool spawn(int cols, int rows, const std::string &shell_path,
                const std::vector<std::string> &exec_args = {},
-               const std::string &custom_title = {}, int cell_width = 0, int cell_height = 0);
+               const std::string &custom_title = {}, int cell_width = 0, int cell_height = 0,
+               const std::string &directory = {});
+    std::string working_directory() const;
     struct Activity {
         pid_t leader{-1}, foreground{-1};
         bool command{}, uncertain{}, alternate{};
