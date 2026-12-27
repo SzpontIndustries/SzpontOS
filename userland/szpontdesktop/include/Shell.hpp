@@ -196,13 +196,16 @@ private:
     std::shared_ptr<SzpontUI::Button> history_, remove_, pick_;
     void cancel_search();
     void find_documents(std::u32string query);
+    void change_page(bool backward);
+    void watch_search(std::shared_ptr<DocumentSearch> job);
     void finish_search();
     void open_document(int index, bool open_parent);
     bool files_{}, search_failed_{};
     SzpontUI::TimerId debounce_{};
-    std::shared_ptr<DocumentSearch> documents_;
+    std::shared_ptr<DocumentSearch> documents_, pending_search_;
     uint64_t search_generation_{};
     std::shared_ptr<SzpontUI::Button> mode_, scope_button_, kind_button_, location_button_, clear_filters_;
+    std::shared_ptr<SzpontUI::Button> previous_page_, next_page_;
     DocumentScope scope_{};
     DocumentKind kind_{};
     std::string location_;

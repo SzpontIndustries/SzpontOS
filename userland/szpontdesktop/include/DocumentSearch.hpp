@@ -13,6 +13,7 @@
 #include <fcntl.h>
 #include <map>
 #include <memory>
+#include <optional>
 #include <pthread.h>
 #include <set>
 #include <string>
@@ -48,6 +49,14 @@ public:
         size_t position;
         file_version_t version{}, parent{};
 
+        // Raw path components break ties even for Unicode-equivalent names.
+        bool operator<(const Match &other) const {
+            if (position != other.position) return position < other.position;
+            if (key.size() != other.key.size()) return key.size() < other.key.size();
+            return std::tie(key, kind, directory, name) <
+                   std::tie(other.key, other.kind, other.directory, other.name);
+        }
+
         std::string path() const { return directory == "/" ? directory + name : directory + '/' + name; }
 
         bool current(bool open_parent = false) const {
@@ -69,6 +78,8 @@ public:
     int fd{eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
     std::atomic<bool> cancelled{false}, done{false};
     bool failed{}, partial{};
+    bool has_previous{}, has_next{};
+    size_t page{1};
     std::vector<Match> results;
     std::vector<std::string> locations;
 
@@ -78,7 +89,22 @@ public:
     ~DocumentSearch() { if (fd >= 0) close(fd); }
 
     static std::shared_ptr<DocumentSearch> start(std::u32string query, DocumentFilters filters) {
-        auto job = std::make_shared<DocumentSearch>(std::move(query), std::move(filters));
+        return submit(std::make_shared<DocumentSearch>(std::move(query), std::move(filters)));
+    }
+
+    std::shared_ptr<DocumentSearch> adjacent(bool backward) const {
+        if (!done || cancelled || failed || results.empty() || !(backward ? has_previous : has_next)) return {};
+        auto job = std::make_shared<DocumentSearch>(query_, filters_);
+        job->backward_ = backward;
+        job->boundary_ = backward ? results.front() : results.back();
+        job->page = backward ? page - 1 : page + 1;
+        job->has_previous = !backward;
+        job->has_next = backward;
+        return submit(std::move(job));
+    }
+
+private:
+    static std::shared_ptr<DocumentSearch> submit(std::shared_ptr<DocumentSearch> job) {
         pthread_attr_t attr;
         if (job->fd < 0 || pthread_attr_init(&attr)) return {};
         pthread_t thread;
@@ -91,14 +117,22 @@ public:
         return job;
     }
 
-private:
     const DocumentFilters filters_;
     const std::u32string query_;
+    std::optional<Match> boundary_;
+    bool backward_{};
 
     static void *run(void *arg) {
         std::unique_ptr<std::shared_ptr<DocumentSearch>> owner(static_cast<std::shared_ptr<DocumentSearch> *>(arg));
         auto &job = **owner;
-        try { job.scan(); }
+        try {
+            job.scan();
+            if (job.backward_) {
+                std::reverse(job.results.begin(), job.results.end());
+                // Insertions or removals before the cursor can shift the first page.
+                job.page = job.has_previous ? std::max<size_t>(2, job.page) : 1;
+            }
+        }
         catch (const std::bad_alloc &) { job.failed = true; }
         job.done = true;
         while (eventfd_write(job.fd, 1) < 0 && errno == EINTR) {}
@@ -148,7 +182,10 @@ private:
         if (wanted == DocumentKind::Text || wanted == DocumentKind::Image) {
             // Pin the version before probing; current() verifies it again after the read.
             auto path = match.path();
-            if (szpont_lversion(path.c_str(), &match.version) || match.version.inode != inode) return;
+            if (szpont_lversion(path.c_str(), &match.version) || match.version.inode != inode) {
+                partial = true;
+                return;
+            }
             int error;
             auto mime = XdgRegistry::document_type(name, path, error);
             if (error) { partial = true; return; }
@@ -157,20 +194,23 @@ private:
             else if (mime.compare(0, 6, "image/") == 0) match.kind = DocumentKind::Image;
             if (match.kind != wanted) return;
         }
-        auto at = std::lower_bound(results.begin(), results.end(), match,
-            [](const Match &a, const Match &b) {
-                // Exact names come first, then prefixes and earlier infixes.
-                if (a.position != b.position) return a.position < b.position;
-                if (a.key.size() != b.key.size()) return a.key.size() < b.key.size();
-                return std::tie(a.key, a.kind, a.directory, a.name) < std::tie(b.key, b.kind, b.directory, b.name);
-            });
+        // Keep only the nearest page on the requested side of the exclusive
+        // cursor. A backwards scan ranks in reverse until publication.
+        auto before = [this](const Match &a, const Match &b) { return backward_ ? b < a : a < b; };
+        if (boundary_ && !before(*boundary_, match)) return;
+        auto at = std::lower_bound(results.begin(), results.end(), match, before);
         constexpr size_t limit = 50;
         if (at != results.end() && at->directory == dir && at->name == name) return;
-        if (results.size() == limit && at == results.end()) return;
+        bool &more = backward_ ? has_previous : has_next;
+        if (more && at == results.end()) return;
         // Bind the candidate to the directory actually enumerated, even when
         // the same inode is hard-linked into a replacement directory.
-        if (!version.filesystem && szpont_lversion(match.path().c_str(), &match.version)) return;
-        if (match.version.inode != inode || !match.current()) return;
+        if ((!match.version.filesystem && szpont_lversion(match.path().c_str(), &match.version)) ||
+            match.version.inode != inode || !match.current()) { partial = true; return; }
+        if (results.size() == limit) {
+            more = true;
+            if (at == results.end()) return;
+        }
         results.insert(at, std::move(match));
         if (results.size() > limit) results.pop_back();
     }
@@ -262,25 +302,29 @@ private:
         }
         // Schedule each explicit root once, even when its parent cannot be listed.
         // Recursive traversal stops at these boundaries, including loose-file HOME.
-        std::vector<std::string> pending(roots.begin(), roots.end());
-        size_t budget = 100000;
-        while (!cancelled && !pending.empty()) {
-            auto dir = std::move(pending.back());
-            pending.pop_back();
-            if (dir.size() >= 256) { partial = true; continue; }
+        // Depth is bounded by the pathname limit. Keep one stream per level
+        // rather than dropping siblings in wide trees or capping entry count.
+        using Stream = std::unique_ptr<DIR, decltype(&closedir)>;
+        struct Level { std::string path; Stream stream; file_version_t parent; };
+        std::vector<Level> stack;
+        auto descend = [&](const std::string &dir) {
+            if (dir.size() >= 256) { partial = true; return; }
+            errno = 0;
             if (!canonical(dir) || access(dir.c_str(), R_OK | X_OK)) {
                 if (dir == filters_.location) failed = true;
-                continue;
+                else if (errno != ENOENT || !roots.count(dir)) partial = true;
+                return;
             }
             int handle = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
             if (handle < 0) {
                 if (dir == filters_.location) failed = true;
-                continue;
+                else partial = true;
+                return;
             }
-            std::unique_ptr<DIR, decltype(&closedir)> stream(fdopendir(handle), closedir);
-            if (!stream) { close(handle); partial = true; continue; }
+            Stream stream(fdopendir(handle), closedir);
+            if (!stream) { close(handle); partial = true; return; }
             file_version_t parent{};
-            if (fversion(handle, &parent)) { partial = true; continue; }
+            if (fversion(handle, &parent)) { partial = true; return; }
             // Explicit roots (including bookmarks outside HOME) may never be
             // seen by readdir. Rank their own names using the opened identity.
             if (dir != home && roots.count(dir)) {
@@ -289,24 +333,33 @@ private:
                 file_version_t outer{};
                 if (!szpont_lversion(container.c_str(), &outer))
                     consider(container, dir.substr(slash + 1), Match::Kind::Directory, outer, parent.inode, parent);
+                else partial = true;
             }
-            while (!cancelled) {
+            stack.push_back({dir, std::move(stream), parent});
+        };
+        for (const auto &root : roots) {
+            if (cancelled) return;
+            descend(root);
+            while (!cancelled && !stack.empty()) {
+                const auto &[dir, stream, parent] = stack.back();
+                errno = 0;
                 auto *entry = readdir(stream.get());
-                if (!entry) break;
-                if (!budget--) { partial = true; return; }
+                if (!entry) {
+                    if (errno) partial = true;
+                    stack.pop_back();
+                    continue;
+                }
                 std::string name = entry->d_name;
                 if (name.empty() || name.front() == '.' || name == "Trash") continue;
                 auto path = dir + '/' + name;
                 struct stat st{};
                 // The kernel's version lookup takes a 256-byte pathname.
                 if (path.size() >= 256) { partial = true; continue; }
-                if (lstat(path.c_str(), &st)) continue;
+                if (lstat(path.c_str(), &st)) { partial = true; continue; }
                 if (S_ISREG(st.st_mode)) consider(dir, name, Match::Kind::File, parent, st.st_ino);
                 else if (S_ISDIR(st.st_mode) && !roots.count(path)) {
                     consider(dir, name, Match::Kind::Directory, parent, st.st_ino);
-                    if (dir == home) continue;
-                    if (pending.size() < 2048) pending.push_back(std::move(path));
-                    else partial = true;
+                    if (dir != home) descend(path);
                 }
             }
         }

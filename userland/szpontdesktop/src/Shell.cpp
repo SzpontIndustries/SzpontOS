@@ -883,6 +883,7 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
       mode_(std::make_shared<Button>()), scope_button_(std::make_shared<Button>()),
       kind_button_(std::make_shared<Button>()), location_button_(std::make_shared<Button>()),
       clear_filters_(std::make_shared<Button>()),
+      previous_page_(std::make_shared<Button>()), next_page_(std::make_shared<Button>()),
       scope_(ProfileIO::read_profile<DocumentScope>(scope_profile(), DocumentScope::Both, load_scope)),
       apps_(std::move(apps)),
       actions_(std::make_shared<Button>()),
@@ -897,6 +898,10 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     add_child(kind_button_);
     add_child(location_button_);
     add_child(clear_filters_);
+    add_child(previous_page_);
+    add_child(next_page_);
+    previous_page_->on_click.connect([this] { change_page(true); });
+    next_page_->on_click.connect([this] { change_page(false); });
     kind_button_->on_click.connect([this] { cycle_kind(); });
     location_button_->on_click.connect([this] { toggle_locations(); });
     clear_filters_->on_click.connect([this] { cycle_scope(true); });
@@ -1027,11 +1032,12 @@ void LauncherWindow::cancel_search() {
     auto *app = Application::instance();
     if (debounce_ && app) app->cancel_timer(debounce_);
     debounce_ = 0;
-    if (documents_) {
-        documents_->cancelled = true;
-        if (app) app->unwatch_fd(documents_->fd);
-        documents_.reset();
+    if (pending_search_) {
+        pending_search_->cancelled = true;
+        if (app) app->unwatch_fd(pending_search_->fd);
+        pending_search_.reset();
     }
+    documents_.reset();
     search_failed_ = false;
 }
 
@@ -1045,37 +1051,63 @@ void LauncherWindow::find_documents(std::u32string query) {
             [this, generation = search_generation_, query = std::move(query), filters = std::move(filters)] {
                 if (generation != search_generation_) return;
                 debounce_ = 0;
-                documents_ = DocumentSearch::start(query, filters);
-                if (!documents_) { search_failed_ = true; update(); return; }
-                Application::instance()->watch_fd(documents_->fd, [this, generation] {
-                    if (generation == search_generation_) finish_search();
-                });
+                watch_search(DocumentSearch::start(query, filters));
             });
     }
     update_button();
     update();
 }
 
+void LauncherWindow::change_page(bool backward) {
+    if (!files_ || choosing_location_ || pending_search_ || !documents_ ||
+        !(backward ? documents_->has_previous : documents_->has_next)) return;
+    ++search_generation_;
+    search_->set_focus();
+    watch_search(documents_->adjacent(backward));
+}
+
+void LauncherWindow::watch_search(std::shared_ptr<DocumentSearch> job) {
+    pending_search_ = std::move(job);
+    search_failed_ = !pending_search_;
+    if (pending_search_) {
+        Application::instance()->watch_fd(pending_search_->fd, [this, generation = search_generation_] {
+            if (generation == search_generation_) finish_search();
+        });
+    }
+    update_button();
+    update();
+}
+
 void LauncherWindow::finish_search() {
-    if (!documents_ || !documents_->done) return;
-    Application::instance()->unwatch_fd(documents_->fd);
-    search_failed_ = documents_->failed;
+    if (!pending_search_ || !pending_search_->done) return;
+    auto job = std::move(pending_search_);
+    Application::instance()->unwatch_fd(job->fd);
+    // Only replace a displayed page with a usable successor. On errors keep
+    // its cursor for retry; a vanished boundary range needs a fresh first page.
+    if (job->failed || (documents_ && job->results.empty())) {
+        if (!job->failed && !job->partial) return filter();
+        search_failed_ = true;
+        update_button();
+        update();
+        return;
+    }
+    documents_ = std::move(job);
     std::vector<ListEntry> entries;
     int selected = 0;
-    if (choosing_location_ && !search_failed_) {
+    if (choosing_location_) {
         entries.push_back({shell_text("All locations", "Wszystkie lokalizacje"), {}, ":folder"});
         for (const auto &path : documents_->locations) {
             if (path == location_) selected = int(entries.size());
             entries.push_back({path.substr(path.rfind('/') + 1), path, ":folder"});
         }
-    } else if (!search_failed_) {
+    } else {
         for (const auto &match : documents_->results) {
             bool folder = match.kind == DocumentSearch::Match::Kind::Directory;
             entries.push_back({folder ? match.name + '/' : match.name, match.directory, folder ? ":folder" : ":file"});
         }
     }
     list_->set_entries(std::move(entries));
-    if (choosing_location_ && !search_failed_) {
+    if (choosing_location_) {
         list_->set_selected(selected);
         list_->set_visible(true);
         list_->set_focus();
@@ -1085,7 +1117,7 @@ void LauncherWindow::finish_search() {
 }
 
 void LauncherWindow::open_document(int index, bool open_parent) {
-    if (!is_visible() || !documents_ || !documents_->done || search_failed_ ||
+    if (!is_visible() || !documents_ || pending_search_ ||
         index < 0 || size_t(index) >= documents_->results.size()) return;
     auto job = documents_;
     const auto &match = job->results[index];
@@ -1215,6 +1247,10 @@ void LauncherWindow::update_button() {
     kind_button_->set_visible(files_);
     location_button_->set_visible(files_);
     clear_filters_->set_visible(files_);
+    previous_page_->set_visible(files_ && !choosing_location_);
+    next_page_->set_visible(files_ && !choosing_location_);
+    previous_page_->set_enabled(documents_ && !pending_search_ && documents_->has_previous);
+    next_page_->set_enabled(documents_ && !pending_search_ && documents_->has_next);
     search_->set_enabled(!choosing_location_ && !showing);
     mode_->set_enabled(!showing);
     mode_->set_text(files_ ? shell_text("Applications (F6)", "Aplikacje (F6)") : shell_text("Files (F6)", "Pliki (F6)"));
@@ -1227,6 +1263,8 @@ void LauncherWindow::update_button() {
         return;
     }
     if (files_) {
+        previous_page_->set_text(shell_text("Previous (F2)", "Wstecz (F2)"));
+        next_page_->set_text(shell_text("Next (F3)", "Dalej (F3)"));
         std::string label = scope_ == DocumentScope::Standard ? shell_text("Standard folders", "Katalogi standardowe") :
                             scope_ == DocumentScope::Bookmarks ? shell_text("Bookmarks", "Zakładki") :
                             shell_text("Folders + bookmarks", "Katalogi + zakładki");
@@ -1243,7 +1281,7 @@ void LauncherWindow::update_button() {
         clear_filters_->set_text(shell_text("Reset (F4)", "Wyczyść (F4)"));
         actions_->set_text(choosing_location_ ? shell_text("Select (F10)", "Wybierz (F10)") :
                            shell_text("Parent folder (F10)", "Katalog nadrzędny (F10)"));
-        actions_->set_enabled(index >= 0);
+        actions_->set_enabled(index >= 0 && !pending_search_);
         return;
     }
     actions_->set_text(showing ? shell_text("Back", "Wstecz") : shell_text("Actions (F10)", "Akcje (F10)"));
@@ -1384,7 +1422,13 @@ void LauncherWindow::layout_controls() {
         y += row + pad;
     }
     pick_->set_bounds({pad, height() - pad - row, width() - 2 * pad, row});
-    list_->set_bounds({pad, y, width() - 2 * pad, std::max(0, pick_->bounds().y - pad - y)});
+    int bottom = pick_->bounds().y - pad;
+    if (files_) {
+        previous_page_->set_bounds({pad, bottom - row, tab, row});
+        next_page_->set_bounds({width() - pad - tab, bottom - row, tab, row});
+        bottom -= row + pad;
+    }
+    list_->set_bounds({pad, y, width() - 2 * pad, std::max(0, bottom - y)});
 }
 
 void LauncherWindow::on_paint(Painter &painter) {
@@ -1394,12 +1438,21 @@ void LauncherWindow::on_paint(Painter &painter) {
     painter.fill_rect(area, theme.control_border());
     painter.fill_rounded_rect(area, r, theme.surface());
     painter.draw_rounded_rect(area, r, theme.control_border(), 1);
-    const bool ready = documents_ && documents_->done;
+    const bool ready = documents_ != nullptr;
     const char *heading = files_ ? shell_text("Files", "Pliki") : shell_text("Applications", "Aplikacje");
     if (recent_) heading = shell_text("Recent", "Ostatnie");
-    if (ready && documents_->partial) heading = shell_text("Files (partial results)", "Pliki (część wyników)");
+    if (search_failed_) heading = shell_text("Scan failed", "Błąd skanu");
+    else if (ready && documents_->partial) heading = shell_text("Scan incomplete", "Niepełny skan");
     painter.draw_text({ui_px(14), ui_px(14), std::max(0, history_->bounds().x - ui_px(20)), mode_->height()}, heading,
                       theme.title_font(), theme.text_primary());
+    if (files_ && !choosing_location_ && ready && !documents_->results.empty()) {
+        std::string status = shell_text("Page ", "Strona ") + std::to_string(documents_->page);
+        if (pending_search_) status = shell_text("Searching…", "Szukam…");
+        else if (documents_->has_next) status += shell_text(" · more", " · więcej");
+        auto left = previous_page_->bounds().right();
+        painter.draw_text({left, previous_page_->bounds().y, next_page_->bounds().x - left, previous_page_->height()},
+                          status, theme.default_font(), theme.text_secondary(), TextAlignment::Center);
+    }
     bool empty = files_ ? list_->selected() < 0 : visible_apps_.empty() && action_ids_.empty();
     list_->set_visible(!empty);
     if (empty) {
@@ -1409,7 +1462,7 @@ void LauncherWindow::on_paint(Painter &painter) {
             if (search_failed_) message = shell_text("Search failed", "Wyszukiwanie nie powiodło się");
             else if (choosing_location_) message = shell_text("Loading locations…", "Wczytywanie lokalizacji…");
             else if (ready) message = shell_text("No matching files or folders", "Nie znaleziono plików ani katalogów");
-            else if (debounce_ || documents_) message = shell_text("Searching…", "Wyszukiwanie…");
+            else if (debounce_ || pending_search_) message = shell_text("Searching…", "Wyszukiwanie…");
             else message = shell_text("Type part of a file or folder name", "Wpisz fragment nazwy pliku lub katalogu");
         }
         painter.draw_text(list_->bounds(), message, theme.default_font(),
@@ -1420,6 +1473,8 @@ void LauncherWindow::on_paint(Painter &painter) {
 void LauncherWindow::on_key_down(KeyEvent &event) {
     if (event.keysym() == XK_F6) toggle_files();
     else if (event.keysym() == XK_F7) toggle_recent();
+    else if (files_ && event.keysym() == XK_F2) change_page(true);
+    else if (files_ && event.keysym() == XK_F3) change_page(false);
     else if (files_ && event.keysym() == XK_F4) cycle_scope(true);
     else if (files_ && event.keysym() == XK_F5) toggle_locations();
     else if (files_ && event.keysym() == XK_F8) cycle_scope();
