@@ -10,7 +10,7 @@ fi
 
 # Environment defaults
 export EDITOR=nano
-export PAGER=cat
+export PAGER=more
 
 # Convenient aliases
 alias ll='ls -la'

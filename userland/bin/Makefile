@@ -59,6 +59,7 @@ USR_BIN_PROGS := \
     $(ROOTFS_DIR)/usr/bin/lspci \
     $(ROOTFS_DIR)/usr/bin/lsusb \
     $(ROOTFS_DIR)/usr/bin/makaljer \
+    $(ROOTFS_DIR)/usr/bin/more \
     $(ROOTFS_DIR)/usr/bin/nc \
     $(ROOTFS_DIR)/usr/bin/passwd \
     $(ROOTFS_DIR)/usr/bin/readlink \
