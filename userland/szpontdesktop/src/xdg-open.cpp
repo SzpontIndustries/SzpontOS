@@ -1,4 +1,5 @@
 #include "Config.hpp"
+#include "OpenCollectionRoot.hpp"
 #include "OpenRemainder.hpp"
 #include "XdgApp.hpp"
 #include <algorithm>
@@ -32,9 +33,12 @@ constexpr const char *usage =
     "  --show-in-folder       Open each distinct containing directory once in the default file manager\n"
     "  --files0-from=FILE     Read NUL-terminated literal paths from FILE (- for stdin)\n"
     "                         At most 4096 paths and 512 KiB including NULs\n"
+    "  --base-directory=DIR   With --files0-from, require relative paths beneath DIR (no ..)\n"
+    "                         Filters, --print0 and --remaining0 preserve the literal records.\n"
     "  --remaining0=FILE      After launch attempts, save pending paths for --files0-from in input order\n"
     "                         Same limits; empty on success. Excludes unselected and stale documents.\n"
-    "                         Retry from the same directory; repeat --show-in-folder if needed.\n"
+    "                         Retry from the same directory or specify the collection base again.\n"
+    "                         Repeat --show-in-folder if needed.\n"
     "  --line N [--column N]  Same as +LINE[:COLUMN] for one file in SzpontEdit or system nano (UTF-8)\n"
     "                         Lines and character columns start at 1; column defaults to 1\n"
     "  --list       List compatible applications per MIME type (* = default)\n"
@@ -80,6 +84,8 @@ struct Options {
     bool remember{};
     std::string id;
     const char *files0_from{};
+    const char *base_directory{};
+    OpenCollectionRoot root;
     const char *remaining0{};
     OpenRemainder report;
     std::vector<std::string> operands;
@@ -108,6 +114,7 @@ struct Options {
             return true;
         }
         constexpr std::string_view files_prefix = "--files0-from=";
+        constexpr std::string_view base_prefix = "--base-directory=";
         constexpr std::string_view remaining_prefix = "--remaining0=";
         bool options = true;
         for (int i = 1; i < argc; ++i) {
@@ -116,6 +123,14 @@ struct Options {
                 if (!position.parse(arg)) return invalid_position();
             } else if (!options || arg.empty() || arg.front() != '-') operands.push_back(argv[i]);
             else if (arg == "--") options = false;
+            else if (arg == "--base-directory" || arg.substr(0, base_prefix.size()) == base_prefix) {
+                if (base_directory) return false;
+                if (arg == "--base-directory") {
+                    if (++i == argc) return false;
+                    base_directory = argv[i];
+                } else base_directory = argv[i] + base_prefix.size();
+                if (!*base_directory) return false;
+            }
             else if (arg == "--remaining0" || arg.substr(0, remaining_prefix.size()) == remaining_prefix) {
                 if (remaining0) return false;
                 if (arg == "--remaining0") {
@@ -166,6 +181,7 @@ struct Options {
                 if (id.empty() || id.front() == '-' || id.find_first_of("/;\r\n") != id.npos) return false;
             } else return false;
         }
+        if (base_directory && !files0_from) return false;
         if (mode == Mode::Print0 && !review) return false;
         if (remaining0 && mode != Mode::Open && mode != Mode::Choose && mode != Mode::App) return false;
         if (review || filtering()) {
@@ -235,6 +251,7 @@ struct Options {
                     continue;
                 }
                 if (path.empty()) return fail("empty path");
+                if (base_directory && !root.valid_record(path)) return fail("invalid relative collection path");
                 operands.push_back(std::move(path));
                 path.clear();
             }
@@ -265,22 +282,50 @@ struct Options {
 };
 
 struct OpenDocument : Document {
+    const OpenCollectionRoot *root{};
     Position position;
     size_t input_index{};
     bool selected{};
     explicit OpenDocument(Position location) : Document("xdg-open"), position(location) {}
 
-    bool recheck_type() const {
-        std::string type;
-        return probe(type) && (type == mime || fail("document type changed"));
+    bool base_current() const {
+        return !root || root->current() || fail("collection base directory changed");
     }
 
-    bool prepare_path(const std::string &arg, bool containing_folder, bool literal) {
+    bool current() const { return base_current() && Document::current(); }
+
+    bool recheck_type() const {
+        std::string type;
+        return base_current() && probe(type) && (type == mime || fail("document type changed"));
+    }
+
+    bool prepare_collection(const OpenCollectionRoot &base, const std::string &record) {
+        root = &base;
+        operand = base.join(record);
+        // Check containment before MIME detection reads any bytes. Keep the
+        // joined operand for Document::current() to re-resolve on every retry.
+        char resolved[PATH_MAX];
+        if (!base_current()) return false;
+        if (!realpath(operand.c_str(), resolved)) return fail(strerror(errno));
+        path = resolved;
+        if (!base.contains(path)) return fail("path escapes collection base directory");
+        auto slash = path.rfind('/');
+        parent = path.substr(0, slash ? slash : 1);
+        if (szpont_lversion(parent.c_str(), &directory) || szpont_lversion(path.c_str(), &version))
+            return fail(strerror(errno));
+        if (!base_current() || !probe(mime) || !base_current()) return false;
+        return !mime.empty() || fail("unsupported or unreadable document");
+    }
+
+    bool prepare_path(const std::string &arg, const Options &options) {
+        if (options.base_directory) {
+            if (!prepare_collection(options.root, arg)) return false;
+        }
         // Protect literal names from URI decoding without changing the input record.
-        if (literal && arg.find(':') < arg.find('/')) {
+        else if (options.files0_from && arg.find(':') < arg.find('/')) {
             if (!prepare(("./" + arg).c_str())) return false;
         } else if (!prepare(arg.c_str())) return false;
-        if (!containing_folder) return true;
+        if (!options.folder) return true;
         if (mime == "inode/directory") return fail("--show-in-folder requires a regular document");
         folder = true;
         mime = "inode/directory";
@@ -494,6 +539,11 @@ struct Batch {
 
 int finish(const Options &options, const std::vector<Batch> &batches, size_t launched, int status) {
     if (!options.remaining0) return status;
+    auto changed_base = [&] {
+        fprintf(stderr, "xdg-open: collection base changed; retry report not saved; %zu groups already launched\n", launched);
+        return status ? status : DocumentError;
+    };
+    if (!options.root.current()) return changed_base();
     // Only selected documents entered the batches. Each successful exec owns
     // its entire prefix, including every guard behind a single folder argument.
     std::vector<const OpenDocument *> pending(options.operands.size());
@@ -515,6 +565,7 @@ int finish(const Options &options, const std::vector<Batch> &batches, size_t lau
         ++count;
     }
     const char *stage;
+    if (!options.root.current()) return changed_base();
     if (int error = options.report.save(bytes, stage)) {
         fprintf(stderr, "xdg-open: --remaining0=%s: %s: %s; %zu groups already launched; "
                         "do not retry from an unverified report\n",
@@ -619,6 +670,10 @@ int main(int argc, char **argv) {
         fputs(usage, stderr);
         return Usage;
     }
+    if (options.base_directory && !options.root.prepare(options.base_directory)) {
+        perror("xdg-open: --base-directory");
+        return DocumentError;
+    }
     if (options.remaining0) {
         if (int error = options.report.prepare(options.remaining0)) {
             fprintf(stderr, "xdg-open: --remaining0=%s: unsafe or inaccessible report destination: %s; no groups launched\n",
@@ -628,6 +683,10 @@ int main(int argc, char **argv) {
     }
     if (options.files0_from) {
         if (!options.load_paths()) return DocumentError;
+        if (!options.root.current()) {
+            fputs("xdg-open: collection base changed while reading manifest\n", stderr);
+            return DocumentError;
+        }
         if (options.operands.empty() && !options.review) return finish(options, {}, 0, 0);
     }
     Review review;
@@ -641,7 +700,7 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < options.operands.size(); ++i) {
         auto &doc = documents.emplace_back(options.position);
         doc.input_index = i;
-        const bool ready = options.approved.empty() ? doc.prepare_path(options.operands[i], options.folder, options.files0_from != nullptr) :
+        const bool ready = options.approved.empty() ? doc.prepare_path(options.operands[i], options) :
                            doc.prepare_approved(options.approved[i], options.folder);
         if (options.remaining0 && options.report.aliases(doc.version)) {
             doc.fail("--remaining0 would overwrite an input document; no groups launched");
@@ -652,6 +711,7 @@ int main(int argc, char **argv) {
             return DocumentError;
         }
         if (options.review && !ready) {
+            if (!options.root.current()) return DocumentError;
             ++review.errors;
             review.failure = DocumentError;
             if (dprintf(review.tty, "Cannot recognize: %s\n", printable(options.operands[i]).c_str()) < 0)
@@ -797,6 +857,7 @@ int main(int argc, char **argv) {
     for (auto &batch : batches) {
         if (batch.handler->app.document_receiver() != XdgApp::Receiver::Nano) continue;
         const auto &doc = batch.documents.front(); // nano.desktop takes one %f
+        if (!doc.base_current()) return finish(options, batches, 0, doc.invalid());
         if (doc.require_utf8()) continue;
         batch.rejected = true;
         rejection = errno == ECANCELED ? doc.invalid() : DocumentError;
@@ -811,12 +872,12 @@ int main(int argc, char **argv) {
     const char *display = getenv("DISPLAY");
     if (!display || !*display) {
         fputs("xdg-open: no graphical session (DISPLAY is not set)\n", stderr);
-        return LaunchError;
+        return options.base_directory ? finish(options, batches, 0, LaunchError) : LaunchError;
     }
     Display *connection = XOpenDisplay(display);
     if (!connection) {
         fprintf(stderr, "xdg-open: cannot open X display %s\n", display);
-        return LaunchError;
+        return options.base_directory ? finish(options, batches, 0, LaunchError) : LaunchError;
     }
     XCloseDisplay(connection);
     const auto terminal = DesktopConfig::load().terminal;
@@ -837,7 +898,10 @@ int main(int argc, char **argv) {
             std::vector<DocumentLaunch::File> files;
             size_t rejected = batch.documents.size();
             int error = batch.validate(start, count, mode, &files, &rejected);
-            if (options.review && rejected < batch.documents.size()) {
+            // A replaced base invalidates the whole collection, not just one
+            // review item. Check again after handler resolution and probing.
+            if (!batch.documents[start].base_current()) error = DocumentError;
+            else if (options.review && rejected < batch.documents.size()) {
                 // Rebuild the launch envelope from the surviving snapshots, never
                 // by preparing the changed operand again. Also covers E2BIG retries.
                 fprintf(stderr, "xdg-open: skipping stale document: %s\n",
