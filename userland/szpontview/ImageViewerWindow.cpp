@@ -27,6 +27,7 @@ constexpr const char *image_extensions[] = {".jpg", ".jpeg", ".png", ".bmp"};
 constexpr size_t decoder_limit = 128u << 20;
 struct alignas(16) Allocation { size_t bytes; };
 thread_local size_t decoder_bytes = 0;
+thread_local size_t decoder_budget = decoder_limit;
 // stb has no cancellation API. Refuse its next allocation on supersession
 // so the codec unwinds through its own normal out-of-memory cleanup path.
 thread_local const std::atomic<uint64_t> *decoder_generation = nullptr;
@@ -38,7 +39,7 @@ void *decoder_resize(void *ptr, size_t bytes) {
         (decoder_cancelled && decoder_cancelled->load())) return nullptr;
     auto *block = ptr ? static_cast<Allocation *>(ptr) - 1 : nullptr;
     size_t retained = decoder_bytes - (block ? block->bytes : 0);
-    if (bytes > decoder_limit - retained) return nullptr;
+    if (retained > decoder_budget || bytes > decoder_budget - retained) return nullptr;
     block = static_cast<Allocation *>(realloc(block, sizeof(Allocation) + bytes));
     if (!block) return nullptr;
     block->bytes = bytes;
@@ -352,6 +353,10 @@ struct ImageViewerWindow::Worker {
         const char *error{};
         size_t tile_position{};
         bool thumbnail{}, validate{}, unchanged{}, conflict{}, opening{}, restoring{};
+        // A pair is published as one revision, never two independent panes.
+        std::unique_ptr<Job> peer;
+        size_t budget{};
+        bool comparing{}, split{}, external_reference{};
     };
     pthread_t thread{};
     pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -491,6 +496,7 @@ struct ImageViewerWindow::Worker {
             decoder_ticket = job->generation;
             try { render(*job); }
             catch (const std::bad_alloc &) { job->error = "Not enough memory for image"; }
+            decoder_budget = decoder_limit;
             decoder_generation = nullptr;
             pthread_mutex_lock(&mutex);
             if (!stale(*job)) ready = std::move(job);
@@ -535,6 +541,17 @@ struct ImageViewerWindow::Worker {
         pthread_cond_destroy(&wake);
         pthread_mutex_destroy(&mutex);
     }
+};
+
+struct ImageViewerWindow::Comparison {
+    std::shared_ptr<Document> reference;
+    std::unique_ptr<Worker::Job> ready;
+    TimerId timer{};
+    std::string label;
+    bool split{true}, fit{true}, show_reference{}, changed{}, source_changed{};
+    // Zoom relative to each pane's fit; pan in fractions of displayed axes.
+    double zoom{1}, x{}, y{};
+    int drag_width{}, drag_height{};
 };
 
 void ImageViewerWindow::checkpoint(bool remove) try {
@@ -657,12 +674,21 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         review_png();
     });
     recovery_button_ = controls_.back();
+    compare_button_ = controls_.size();
+    button("vs Original", [this] { begin_comparison(false); });
+    button("vs Disk", [this] { begin_comparison(true); });
+    button("Compare…", [this] { choose_reference(); });
+    button("Side by side", [this] { switch_comparison(true); });
+    button("A/B", [this] { switch_comparison(false); });
+    button("End compare", [this] { end_comparison(); });
+    for (size_t i = compare_button_ + 3; i < controls_.size(); ++i) controls_[i]->set_enabled(false);
     button("Save PNG copy", [this]() { if (exporting_) cancel_export(); else choose_export(); });
     confirm_ = std::make_shared<DialogPanel>();
     add_child(confirm_);
     refresh_style();
     set_close_guard([this] {
         stop_slides();
+        end_comparison();
         if (batch_window_ && batch_window_->is_visible()) return false;
         if (sheet_window_ && sheet_window_->is_visible()) return false;
         if (library_window_ && library_window_->is_visible()) return false;
@@ -731,6 +757,7 @@ ImageViewerWindow::~ImageViewerWindow() {
 
 void ImageViewerWindow::stop_worker() {
     if (!worker_ || worker_->stopping) return;
+    end_comparison(false);
     cancel_slide_timer();
     set_file_drop_handler({});
     cancel_paste();
@@ -761,6 +788,107 @@ void ImageViewerWindow::choose_file() {
         open_approved(files);
     });
     picker_->show();
+}
+
+void ImageViewerWindow::choose_reference() try {
+    if (!current_ || comparison_ || refresh_blocked() || profile_busy_ || !worker_available() ||
+        (batch_window_ && batch_window_->is_visible())) return;
+    stop_slides();
+    std::vector<FilePicker::Filter> filters{
+        {"Images", {std::begin(image_extensions), std::end(image_extensions)}}
+    };
+    picker_ = std::make_shared<FilePicker>("Compare with image", false, current_file_, this, std::move(filters));
+    picker_->set_multiple(true); // on_paths delivers the approved file and parent versions.
+    picker_->on_paths.connect([this, ticket = worker_ticket()](const Collection &files) {
+        if (!session_current(ticket)) return;
+        if (files.size() != 1) { fail("comparison", "Select one reference image"); return; }
+        begin_comparison(false, &files.front());
+    });
+    picker_->show();
+} catch (const std::bad_alloc &) {
+    fail(current_file_, "Not enough memory for file picker");
+}
+
+void ImageViewerWindow::begin_comparison(bool disk, const FilePicker::OpenFile *choice) try {
+    if (!current_ || !worker_available() || refresh_blocked() || profile_busy_ || navigation_pending_ ||
+        (batch_window_ && batch_window_->is_visible())) return;
+    stop_slides();
+    auto pair = std::make_unique<Comparison>();
+    pair->reference = current_;
+    pair->label = "Original";
+    if (disk || choice) {
+        if (disk && current_->detached()) {
+            fail(current_file_, "No linked disk file; use Compare…");
+            return;
+        }
+        pair->reference = std::make_shared<Document>();
+        auto &doc = *pair->reference;
+        doc.path = choice ? choice->path : current_file_;
+        if (!doc.expected.lookup(doc.path) || !S_ISREG(doc.expected.info.st_mode) ||
+            (choice && !doc.expected.matches_choice(*choice))) {
+            fail(doc.path, "Comparison file changed or unavailable");
+            return;
+        }
+        doc.require_version = true;
+        if (choice) doc.collection = std::make_shared<Files>(1, Entry{*choice, {}});
+        pair->label = disk ? "Disk" : filename_only(doc.path);
+    }
+    comparison_ = std::move(pair);
+    is_dragging_ = false;
+    view_ = painted_;
+    if (thumbnails_) ++thumbnails_->generation;
+    tile_pending_ = false;
+    for (size_t i = 0; i < controls_.size(); ++i)
+        controls_[i]->set_enabled((i >= 3 && i <= 6) || (i >= compare_button_ + 3 && i + 1 < controls_.size()));
+    comparison_->timer = Application::instance()->set_interval(1500, [this] { check_reference(); });
+    request_render();
+    update();
+} catch (const std::bad_alloc &) {
+    end_comparison();
+    fail(current_file_, "Not enough memory for comparison");
+}
+
+void ImageViewerWindow::check_reference() try {
+    if (!comparison_ || !comparison_->ready) return;
+    auto &pair = *comparison_;
+    // Keep the verified pixels pinned even if either path is replaced.
+    Snapshot now;
+    const bool source_changed = !current_->detached() && (!now.lookup(current_file_) || !displayed_.matches(now));
+    const bool changed = pair.reference != current_ && !pair.reference->matches_path();
+    if (source_changed == pair.source_changed && changed == pair.changed) return;
+    pair.source_changed = source_changed;
+    pair.changed = changed;
+    update();
+} catch (const std::bad_alloc &) {
+    if (comparison_) comparison_->changed = true;
+    update();
+}
+
+void ImageViewerWindow::end_comparison(bool redraw) {
+    if (!comparison_) return;
+    if (comparison_->timer) Application::instance()->cancel_timer(comparison_->timer);
+    ++worker_->generation;
+    ++worker_->revision;
+    comparison_.reset();
+    is_dragging_ = false;
+    if (!redraw) return;
+    for (size_t i = 0; i < controls_.size(); ++i)
+        controls_[i]->set_enabled(i < compare_button_ + 3 || i + 1 == controls_.size());
+    request_render();
+    request_tile();
+    update();
+}
+
+void ImageViewerWindow::switch_comparison(bool split) {
+    if (!comparison_) return;
+    auto &pair = *comparison_;
+    is_dragging_ = false;
+    pair.show_reference = !split && !pair.show_reference;
+    if (pair.split != split) {
+        pair.split = split;
+        request_render();
+    }
+    update();
 }
 
 void ImageViewerWindow::cancel_export() {
@@ -2542,6 +2670,10 @@ bool ImageViewerWindow::Worker::decode(Job &job) {
     if (before.info.st_size <= 0) return fail("Empty image");
     if (before.info.st_size > (32 << 20)) return fail("File exceeds 32 MiB");
     const int size = static_cast<int>(before.info.st_size);
+    if (job.comparing) {
+        if (job.budget <= size_t(size)) return fail("Comparison exceeds memory limit");
+        decoder_budget = std::min(decoder_limit, job.budget - size);
+    }
     std::string bytes(size, '\0');
     for (int pos = 0; pos < size;) {
         if (obsolete(job)) return false;
@@ -2576,6 +2708,7 @@ bool ImageViewerWindow::Worker::decode_pixels(Job &job, std::string &encoded) {
     if (bytes[0] == 'B' && h < 0 && h >= -STBI_MAX_DIMENSIONS) h = -h;
     if (w <= 0 || h <= 0 || w > STBI_MAX_DIMENSIONS || h > STBI_MAX_DIMENSIONS ||
         static_cast<size_t>(w) * h > (16u << 20)) return fail("Image exceeds dimension or memory limit");
+    if (job.comparing && size_t(w) * h * 8 > job.budget) return fail("Comparison exceeds memory limit");
     if (!complete_payload(bytes, size, w, h)) return fail("Incomplete or corrupt image");
     const int orientation = jpeg_orientation(bytes, size, generation, job.generation);
     if (obsolete(job)) return false;
@@ -2627,7 +2760,22 @@ bool ImageViewerWindow::Worker::decode_pixels(Job &job, std::string &encoded) {
     return true;
 }
 
+static size_t surface_bytes(const BitmapSurface &surface) {
+    return size_t(surface.width()) * surface.height() * 4;
+}
+
+static size_t pixel_bytes(const ImagePixels &pixels) {
+    return size_t(pixels.width) * pixels.height * 4;
+}
+
 void ImageViewerWindow::Worker::render(Job &job) {
+    if (job.peer) {
+        auto &peer = *job.peer;
+        render(peer);
+        if (stale(job)) return;
+        if (peer.error) { job.error = peer.error; return; }
+        job.budget = peer.budget - surface_bytes(peer.surface);
+    }
     if (job.thumbnail) { decode(job); return; }
     if (job.restoring) {
         auto &doc = *job.document;
@@ -2647,6 +2795,10 @@ void ImageViewerWindow::Worker::render(Job &job) {
           ? decode(job) : decode_collection(job))) return;
     if (stale(job)) return;
     const auto &original = job.document->original;
+    if (job.external_reference) {
+        if (pixel_bytes(original) > job.budget) { job.error = "Comparison exceeds memory limit"; return; }
+        job.budget -= pixel_bytes(original);
+    }
     const auto base = Frame::original(original.oriented_size());
     if (job.opening && !job.restoring) job.view.history.states[0] = base;
     const auto frame = job.view.frame();
@@ -2684,7 +2836,13 @@ void ImageViewerWindow::Worker::render(Job &job) {
     int target_w = 0;
     int target_h = 0;
 
-    if (fit) {
+    if (job.comparing) {
+        const double fit_scale = fit ? std::min({1.0, double(avail_w) / eff_orig_w, double(avail_h) / eff_orig_h}) : 1.0;
+        target_w = std::max(1, int(eff_orig_w * fit_scale * zoom));
+        target_h = std::max(1, int(eff_orig_h * fit_scale * zoom));
+        job.view.pan_x *= target_w;
+        job.view.pan_y *= target_h;
+    } else if (fit) {
         float scale_w = (float)avail_w / (float)eff_orig_w;
         float scale_h = (float)avail_h / (float)eff_orig_h;
         float fit_scale = std::min(scale_w, scale_h);
@@ -2716,7 +2874,7 @@ void ImageViewerWindow::Worker::render(Job &job) {
     int width = std::min(cw, x + target_w) - job.offset.x;
     int height = std::min(ch, y + target_h) - job.offset.y;
     if (width <= 0 || height <= 0) return;
-    if (int64_t(width) * height > 10000000) {
+    if (int64_t(width) * height > 10000000 || (job.comparing && size_t(width) * height * 4 > job.budget)) {
         job.error = "Preview exceeds memory limit";
         return;
     }
@@ -2788,7 +2946,7 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
                                    unsigned long owner, std::string png, const Snapshot *required, bool approved,
                                    std::shared_ptr<Session> session, std::shared_ptr<Recovery> recovery) try {
     if (mode != OpenMode::Slide) stop_slides();
-    if (closing_) return false;
+    if (closing_ || comparison_) return false;
     if (!worker_ || !worker_->started || worker_->stopping) return fail(input, "Image worker unavailable");
     if (!owner && mode != OpenMode::Paths && (input.empty() || input.find('\0') != std::string::npos))
         return fail(input, "Invalid path");
@@ -2871,6 +3029,33 @@ bool ImageViewerWindow::request_render() try {
     if (previewing_) job->view.pan_x = job->view.pan_y = 0;
     job->canvas = canvas_rect_;
     job->margin = ui_px(32);
+    if (comparison_) {
+        auto &pair = *comparison_;
+        job->comparing = true;
+        job->split = pair.split;
+        if (pair.split) job->canvas.width = std::max(1, (canvas_rect_.width - 2) / 2);
+        job->view.zoom = pair.zoom;
+        job->view.fit = pair.fit;
+        job->view.pan_x = pair.x;
+        job->view.pan_y = pair.y;
+        job->peer = std::make_unique<Worker::Job>();
+        auto &peer = *job->peer;
+        peer.document = pair.reference;
+        peer.external_reference = pair.reference != current_;
+        peer.comparing = peer.opening = true;
+        peer.generation = job->generation;
+        peer.revision = revision;
+        peer.canvas = job->canvas;
+        peer.margin = job->margin;
+        static_cast<Presentation &>(peer.view) = job->view;
+        // Reserve both retained previews and the editor's immutable buffers
+        // before allowing encoded input, stb scratch or either new surface.
+        size_t used = pixel_bytes(current_->original) + surface_bytes(rendered_surface_);
+        if (current_->resized) used += pixel_bytes(*current_->resized);
+        if (pair.ready) used += surface_bytes(pair.ready->surface) + surface_bytes(pair.ready->peer->surface);
+        constexpr size_t limit = 256u << 20;
+        peer.budget = used < limit ? limit - used : 0;
+    }
     pthread_mutex_lock(&worker.mutex);
     worker.pending.swap(job);
     auto discarded = std::move(worker.ready);
@@ -2878,6 +3063,7 @@ bool ImageViewerWindow::request_render() try {
     pthread_mutex_unlock(&worker.mutex);
     return true;
 } catch (const std::bad_alloc &) {
+    if (comparison_) end_comparison();
     loading_.reset();
     view_ = painted_;
     stop_slides();
@@ -3055,6 +3241,22 @@ void ImageViewerWindow::receive_render() try {
         return;
     }
 
+    if (job->comparing) {
+        if (!comparison_) return;
+        auto &pair = *comparison_;
+        if (!job->error && !pair.ready && job->peer->external_reference && !pair.reference->matches_path())
+            job->error = "Comparison file changed before display";
+        if (job->error) {
+            end_comparison();
+            fail(job->peer->document->path, job->error);
+            return;
+        }
+        const bool first = !pair.ready;
+        pair.ready = std::move(job);
+        if (first) check_reference();
+        update();
+        return;
+    }
     if (previewing_ && !job->error) {
         worker.preview = std::move(job);
         update();
@@ -3204,6 +3406,7 @@ void ImageViewerWindow::receive_render() try {
     }
     resume_navigation();
 } catch (const std::bad_alloc &) {
+    if (comparison_) end_comparison();
     loading_.reset();
     view_ = painted_;
     stop_slides();
@@ -3542,7 +3745,7 @@ void ImageViewerWindow::check_collection(bool notified) {
 }
 
 bool ImageViewerWindow::refresh_blocked() const {
-    return closing_ || cropping_ || loading_ || exporting_ || pasting_ || confirm_->is_visible() || transforming() ||
+    return comparison_ || closing_ || cropping_ || loading_ || exporting_ || pasting_ || confirm_->is_visible() || transforming() ||
            (sheet_window_ && sheet_window_->is_visible()) || (library_window_ && library_window_->is_visible()) ||
            (resize_options_ && resize_options_->is_visible()) || (picker_ && picker_->is_visible());
 }
@@ -3698,7 +3901,19 @@ void ImageViewerWindow::synchronize(bool notified) try {
     fail(directory_, "Not enough memory to refresh folder");
 }
 
+void ImageViewerWindow::zoom_comparison(double factor) {
+    auto &pair = *comparison_;
+    is_dragging_ = false;
+    if (factor == 0 || factor == 1) {
+        pair.fit = factor == 0;
+        pair.zoom = 1;
+        pair.x = pair.y = 0;
+    } else pair.zoom = std::clamp(pair.zoom * factor, 0.1, 16.0);
+    request_render();
+}
+
 void ImageViewerWindow::zoom_in() {
+    if (comparison_) return zoom_comparison(1.25);
     view_.fit = false;
     view_.zoom *= 1.25f;
     if (view_.zoom > 10.0f) view_.zoom = 10.0f;
@@ -3706,6 +3921,7 @@ void ImageViewerWindow::zoom_in() {
 }
 
 void ImageViewerWindow::zoom_out() {
+    if (comparison_) return zoom_comparison(0.8);
     view_.fit = false;
     view_.zoom /= 1.25f;
     if (view_.zoom < 0.1f) view_.zoom = 0.1f;
@@ -3713,6 +3929,7 @@ void ImageViewerWindow::zoom_out() {
 }
 
 void ImageViewerWindow::zoom_fit() {
+    if (comparison_) return zoom_comparison(0);
     view_.fit = true;
     view_.pan_x = 0;
     view_.pan_y = 0;
@@ -3720,6 +3937,7 @@ void ImageViewerWindow::zoom_fit() {
 }
 
 void ImageViewerWindow::zoom_actual() {
+    if (comparison_) return zoom_comparison(1);
     view_.fit = false;
     view_.zoom = 1.0f;
     view_.pan_x = 0;
@@ -3926,7 +4144,7 @@ void ImageViewerWindow::layout_strip(bool reveal) try {
 }
 
 void ImageViewerWindow::request_tile() try {
-    if (tile_pending_ || !thumbnails_ || !thumbnails_->started || thumbnails_->stopping) return;
+    if (comparison_ || tile_pending_ || !thumbnails_ || !thumbnails_->started || thumbnails_->stopping) return;
     // A single replaceable job: fill empty slots before probing cached versions.
     auto it = strip_.end();
     for (auto tile = strip_.begin(); tile != strip_.end(); ++tile) {
@@ -4052,12 +4270,43 @@ void ImageViewerWindow::on_resize(ResizeEvent &event) {
     request_render();
 }
 
+void ImageViewerWindow::paint_comparison(Painter &painter) {
+    const auto &pair = *comparison_;
+    const auto *job = pair.ready.get();
+    auto &theme = current_theme();
+    std::string caption = !job ? "Loading comparison…" : job->split ? "A: Edited   |   B: " + pair.label :
+                          pair.show_reference ? "B: " + pair.label : "A: Edited";
+    if (job) caption += "   ·   " + std::to_string(int(job->view.zoom * 100 + 0.5f)) +
+                        (job->view.fit ? "% of fit" : "%");
+    caption += "   ·   Space: A/B   ·   S: split   ·   Esc: end";
+    if (pair.changed) caption = "Reference changed; showing snapshot   ·   " + caption;
+    if (pair.source_changed) caption = "Source changed on disk   ·   " + caption;
+    painter.draw_text({ui_px(10), toolbar_rect_.bottom() - ui_px(25), width() - ui_px(20), ui_px(22)},
+                      caption, theme.caption_font(), pair.changed || pair.source_changed ? theme.danger() : theme.text_secondary());
+    painter.push_clip(canvas_rect_);
+    auto draw = [&](const Worker::Job &pane, int left) {
+        if (pane.surface.pixman_image())
+            painter.draw_bitmap({left + pane.offset.x, canvas_rect_.y + pane.offset.y}, pane.surface);
+    };
+    if (!job) {
+        if (rendered_surface_.pixman_image())
+            painter.draw_bitmap({canvas_rect_.x + rendered_offset_.x, canvas_rect_.y + rendered_offset_.y}, rendered_surface_);
+    } else if (job->split) {
+        draw(*job, canvas_rect_.x);
+        int middle = canvas_rect_.x + job->canvas.width;
+        painter.fill_rect({middle, canvas_rect_.y, 2, canvas_rect_.height}, theme.surface_border());
+        draw(*job->peer, middle + 2);
+    } else draw(pair.show_reference ? *job->peer : *job, canvas_rect_.x);
+    painter.pop_clip();
+}
+
 void ImageViewerWindow::on_paint(Painter &painter) {
     auto &theme = current_theme();
     painter.fill_rect(toolbar_rect_, theme.surface());
     painter.fill_rect({0, toolbar_rect_.bottom() - 1, width(), 1}, theme.surface_border());
     painter.fill_rect(canvas_rect_, theme.background());
     paint_strip(painter);
+    if (comparison_) return paint_comparison(painter);
 
     std::string caption = pasting_ ? "Receiving PNG…" : loading_ ? (loading_->clipboard_owner ? "Decoding PNG…" :
                                      loading_->inspection ? "Checking saved collection…" :
@@ -4147,6 +4396,7 @@ void ImageViewerWindow::on_paint(Painter &painter) {
 
 void ImageViewerWindow::on_mouse_wheel(MouseEvent &event) {
     if (selecting_) return;
+    if (comparison_ && !canvas_rect_.contains(event.pos())) return;
     if (!strip_.empty() && strip_rect_.contains(event.pos())) {
         if (event.wheel() > 0 && first_tile_ + strip_.size() < image_count()) ++first_tile_;
         else if (event.wheel() < 0 && first_tile_) --first_tile_;
@@ -4160,6 +4410,20 @@ void ImageViewerWindow::on_mouse_wheel(MouseEvent &event) {
 }
 
 void ImageViewerWindow::on_mouse_down(MouseEvent &event) {
+    if (comparison_) {
+        auto &pair = *comparison_;
+        if (!pair.ready || event.button() != MouseButton::Left || !canvas_rect_.contains(event.pos())) return;
+        const auto &job = *pair.ready;
+        bool right = job.split ? event.pos().x - canvas_rect_.x >= job.canvas.width : pair.show_reference;
+        auto bounds = right ? job.peer->bounds : job.bounds;
+        pair.drag_width = bounds.width;
+        pair.drag_height = bounds.height;
+        drag_start_mouse_ = event.pos();
+        drag_start_pan_x_ = pair.x;
+        drag_start_pan_y_ = pair.y;
+        is_dragging_ = true;
+        return;
+    }
     if (event.button() == MouseButton::Left && !strip_.empty() && strip_rect_.contains(event.pos())) {
         size_t slot = event.pos().x / tile_width_;
         if (slot < strip_.size()) select_tile(first_tile_ + slot);
@@ -4193,6 +4457,13 @@ void ImageViewerWindow::on_mouse_move(MouseEvent &event) {
     if (selecting_) { update_crop(event.pos()); return; }
     if (is_dragging_) {
         Point p = event.pos();
+        if (comparison_) {
+            auto &pair = *comparison_;
+            pair.x = std::clamp(drag_start_pan_x_ + double(p.x - drag_start_mouse_.x) / pair.drag_width, -0.5, 0.5);
+            pair.y = std::clamp(drag_start_pan_y_ + double(p.y - drag_start_mouse_.y) / pair.drag_height, -0.5, 0.5);
+            request_render();
+            return;
+        }
         view_.pan_x = drag_start_pan_x_ + (p.x - drag_start_mouse_.x);
         view_.pan_y = drag_start_pan_y_ + (p.y - drag_start_mouse_.y);
         request_render();
@@ -4202,6 +4473,18 @@ void ImageViewerWindow::on_mouse_move(MouseEvent &event) {
 void ImageViewerWindow::on_key_down(KeyEvent &event) {
     uint32_t sym = event.keysym();
     if (confirm_->is_visible()) return;
+    if (comparison_) {
+        switch (sym) {
+        case XK_Escape: end_comparison(); break;
+        case XK_space: switch_comparison(false); break;
+        case XK_s: case XK_S: if (!event.modifiers().ctrl) switch_comparison(true); break;
+        case XK_plus: case XK_equal: case XK_KP_Add: zoom_in(); break;
+        case XK_minus: case XK_KP_Subtract: zoom_out(); break;
+        case XK_f: case XK_0: zoom_fit(); break;
+        case XK_1: zoom_actual(); break;
+        }
+        return;
+    }
     if (event.modifiers().ctrl && (sym == XK_l || sym == XK_L)) { browse_collections(); return; }
     if (sym == XK_Escape && playback_ != Playback::Stopped) { stop_slides(); return; }
     if (sym == XK_F6) { toggle_slides(); return; }

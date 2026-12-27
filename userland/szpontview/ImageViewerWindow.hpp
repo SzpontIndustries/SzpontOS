@@ -313,6 +313,16 @@ private:
     std::shared_ptr<Export> pending_sync_;
     uint64_t edit_generation_{};
     std::unique_ptr<Worker> worker_;
+    struct Comparison;
+    std::unique_ptr<Comparison> comparison_;
+    size_t compare_button_{};
+    void choose_reference();
+    void begin_comparison(bool disk, const SzpontUI::FilePicker::OpenFile *choice = nullptr);
+    void end_comparison(bool redraw = true);
+    void switch_comparison(bool split);
+    void check_reference();
+    void paint_comparison(SzpontUI::Painter &painter);
+    void zoom_comparison(double factor);
     std::unique_ptr<Worker> thumbnails_;
     struct Thumbnail {
         std::string path;
