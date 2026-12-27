@@ -2957,7 +2957,28 @@ Result inspect(Source source, Properties &out) {
     return ok();
 }
 
-Result change_permissions(Properties &item, mode_t rwx) {
+namespace {
+Result property_directory(const Request &request) {
+    file_version_t current{};
+    if (request.directory.filesystem) {
+        if (szpont_lversion(request.source.c_str(), &current)) return fail(errno, "Katalog zaznaczenia");
+        if (same_object(request.directory, current)) return ok();
+    } else {
+        struct stat st{};
+        if (lstat(request.source.c_str(), &st)) return fail(errno, "Katalog zaznaczenia");
+        if (S_ISDIR(st.st_mode) && st.st_dev == request.directory.generation && st.st_ino == request.directory.inode) return ok();
+    }
+    return fail(EAGAIN, "Podmieniono katalog zaznaczenia");
+}
+
+bool protected_property(const Request &request, const std::string &path) {
+    return path == "/" || reserved_trash_path(path) ||
+           (!request.trash_root.empty() && inside(path, request.trash_root)) ||
+           (request.source != "/" && !inside(path, request.source));
+}
+
+Result change_permissions(Progress &progress, const Request &request, PropertyEntry &entry, mode_t rwx) {
+    auto &item = entry.item;
     const auto &source = item.source;
     const auto &st = item.metadata;
     if (!source.version.filesystem || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) || (rwx & ~0777))
@@ -2976,8 +2997,14 @@ Result change_permissions(Properties &item, mode_t rwx) {
     if (result.ok && fstat(fd, &actual)) result = fail(errno, "Odczyt praw");
     if (result.ok && (actual.st_mode != st.st_mode || actual.st_uid != st.st_uid || actual.st_gid != st.st_gid ||
                       actual.st_dev != st.st_dev || actual.st_ino != st.st_ino)) result = fail(EAGAIN, "Zmieniono wpis lub prawa");
+    Source parent;
+    if (result.ok) result = pin_parent(source.path, parent, entry.parent);
+    if (result.ok) result = property_directory(request);
     if (result.ok) result = check(source.path, source.version);
+    if (result.ok && (progress.stop || !progress.commit())) result = cancelled();
     if (result.ok && fchmod(fd, requested)) result = fail(errno, "Zmiana praw");
+    bool written = result.ok;
+    if (progress.gate == Gate::Committed) progress.gate = Gate::Open;
     if (result.ok && retry([&] { return fsync(fd); })) {
         result = fail(errno, "Zmieniono prawa, nie potwierdzono zapisu na dysku");
         result.sync_failed = true;
@@ -2995,10 +3022,115 @@ Result change_permissions(Properties &item, mode_t rwx) {
         }
     }
     finish(fd, result);
+    result.published = written;
     return result;
 }
 
-namespace {
+Result read_property(const Request &request, PropertyEntry &entry) {
+    auto &item = entry.item;
+    auto result = property_directory(request);
+    if (result.ok) result = inspect(item.source, item);
+    if (!result.ok) return result;
+    const auto &st = item.metadata;
+    if (S_ISLNK(st.st_mode)) entry.problem = "Dowiązanie i jego cel pozostaną bez zmian.";
+    else if (protected_property(request, item.source.path) || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)))
+        entry.problem = "Tylko podgląd: wpis chroniony lub specjalny.";
+    else if (!request.directory.filesystem || !item.source.version.filesystem)
+        entry.problem = "Tylko podgląd: brak weryfikacji wersji.";
+    else if (geteuid() && geteuid() != st.st_uid) return fail(EPERM, "Wpis ma innego właściciela");
+    else {
+        Source parent;
+        result = pin_parent(item.source.path, parent, {});
+        if (!result.ok) return result;
+        entry.parent = parent.version;
+        entry.editable = true;
+    }
+    return ok();
+}
+
+Result property_batch(Progress &progress, Request &request) {
+    const bool apply = request.operation == Operation::Permissions;
+    auto &entries = request.properties;
+    Result result = ok();
+    size_t success = 0, denied = 0, changed = 0, skipped = 0, stopped = 0, failed = 0, unconfirmed = 0;
+    std::set<std::tuple<unsigned long, unsigned long, unsigned long>> written;
+    // The selection is path-sorted. Revoke traversal on parents last.
+    for (size_t i = 0; i < entries.size(); ++i) {
+        auto &entry = entries[apply ? entries.size() - 1 - i : i];
+        auto &item = entry.item;
+        entry.outcome.clear();
+        Result status = ok();
+        if (progress.stop || progress.cancelled()) status = cancelled();
+        else if (!apply) {
+            status = read_property(request, entry);
+            if (status.ok) entry.state = PropertyState::Success;
+        } else if (!entry.editable) {
+            if (entry.state == PropertyState::Success || entry.state == PropertyState::Cancelled)
+                entry.state = PropertyState::Skipped;
+            entry.outcome = "Bez zmian";
+        } else {
+            const auto &v = item.source.version;
+            auto key = std::make_tuple(v.filesystem, v.inode, v.generation);
+            mode_t old = item.metadata.st_mode & 0777;
+            mode_t mask = request.permission_mask & 0777;
+            mode_t next = (old & ~mask) | (request.permission_values & mask);
+            entry.state = PropertyState::Skipped;
+            if (protected_property(request, item.source.path)) entry.outcome = "Bez zmian";
+            else if (written.count(key)) {
+                status = inspect(item.source, item);
+                if (status.ok) entry.outcome = "Wspólny i-węzeł — zapisano raz";
+            } else if (next == old) {
+                status = check(item.source.path, v);
+                if (status.ok) entry.outcome = "Bez zmian";
+            } else {
+                status = change_permissions(progress, request, entry, next);
+                if (status.published) {
+                    written.insert(key);
+                    result.published = true;
+                    if (!status.ok) ++unconfirmed;
+                }
+                if (status.ok) {
+                    entry.state = PropertyState::Success;
+                    entry.outcome = "Zapisano i sprawdzono prawa";
+                }
+            }
+        }
+        if (!status.ok) {
+            if (status.error == ECANCELED) {
+                entry.state = PropertyState::Cancelled;
+                entry.outcome = "Anulowano";
+            } else {
+                entry.editable = false;
+                entry.state = status.conflict ? PropertyState::Changed :
+                    status.error == EPERM || status.error == EACCES || status.error == EROFS ? PropertyState::Denied : PropertyState::Failed;
+                entry.problem = status.detail;
+                if (status.conflict || status.published) item.metadata = {};
+                if (status.published) entry.outcome = "Prawa zmieniono, brak potwierdzenia";
+                if (!result.error) result.error = status.error;
+            }
+        }
+        switch (entry.state) {
+            case PropertyState::Success: ++success; break;
+            case PropertyState::Denied: ++denied; break;
+            case PropertyState::Changed: ++changed; break;
+            case PropertyState::Skipped: ++skipped; break;
+            case PropertyState::Cancelled: ++stopped; break;
+            case PropertyState::Failed: ++failed; break;
+        }
+        if (entry.state != PropertyState::Cancelled) ++progress.item;
+    }
+    if (stopped) result.error = ECANCELED;
+    result.ok = !(denied || changed || failed || stopped);
+    result.partial = !result.ok && (success || result.published);
+    result.detail = std::string(apply ? "Zapisano: " : "Odczytano: ") + std::to_string(success) +
+        " · odmowy: " + std::to_string(denied) + " · zmienione: " + std::to_string(changed) +
+        " · błędy: " + std::to_string(failed) + " · pominięto: " + std::to_string(skipped) +
+        " · anulowano: " + std::to_string(stopped);
+    if (unconfirmed) result.detail += " · zapisy bez potwierdzenia: " + std::to_string(unconfirmed);
+    result.properties = std::move(entries);
+    return result;
+}
+
 struct Measurement {
     Progress &progress;
     std::set<std::pair<dev_t, ino_t>> seen;
@@ -3118,6 +3250,7 @@ int Executor::start(Request request) {
     progress_.stop = false;
     progress_.count = request_.items.empty() ? request_.sources.size() : request_.items.size();
     if (request_.operation == Operation::Undo) progress_.count = request_.history_entry.count;
+    if (!request_.properties.empty()) progress_.count = request_.properties.size();
     progress_.irreversible = false;
     show_capacity(progress_, {});
     progress_.item = progress_.conflict_item = 0;
@@ -3148,6 +3281,8 @@ Result execute(Progress &progress, Request &request) {
     Result result;
     progress.journal = std::move(request.receipts);
     if (request.operation == Operation::Measure) result = measure(progress, request);
+    else if (request.operation == Operation::Inspect || request.operation == Operation::Permissions)
+        result = property_batch(progress, request);
     else if (request.operation == Operation::PreviewRename || request.operation == Operation::BatchRename)
         result = batch_rename(progress, request);
     else if (request.operation == Operation::CreateLink) result = create_link(progress, request);

@@ -213,6 +213,8 @@ private:
     void finish_name_edit();
     bool selected_item(FileItem &item) const;
     void show_properties();
+    void run_properties(bool apply);
+    void measure_properties(unsigned long generation);
     void show_actions(SzpontUI::Point at, bool context, bool item = true);
     void selection_state();
     void dismiss_properties();

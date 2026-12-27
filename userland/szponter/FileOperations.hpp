@@ -15,6 +15,21 @@ struct Source {
     file_version_t version{};
 };
 
+struct Properties {
+    Source source;
+    struct stat metadata{};
+    std::string target;
+};
+
+enum class PropertyState { Success, Denied, Changed, Skipped, Cancelled, Failed };
+struct PropertyEntry {
+    Properties item;
+    file_version_t parent{};
+    std::string problem, outcome;
+    PropertyState state{PropertyState::Skipped};
+    bool editable{};
+};
+
 struct Document {
     Source file;
     unsigned long size{};
@@ -98,6 +113,7 @@ struct Result {
     std::vector<TransferOutcome> transfers{};
     bool history_loaded{};
     std::vector<HistoryEntry> history{};
+    std::vector<PropertyEntry> properties{};
 };
 
 struct Transfer {
@@ -108,15 +124,9 @@ struct Transfer {
 struct Removal;
 using RemovePlan = std::shared_ptr<Removal>;
 
-struct Properties {
-    Source source;
-    struct stat metadata{};
-    std::string target;
-};
 Result inspect(Source source, Properties &out);
-Result change_permissions(Properties &item, mode_t rwx);
 
-enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget };
+enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions };
 std::string encode_path(const std::string &path);
 bool decode_path(const std::string &encoded, std::string &path);
 std::string trash_volume(const std::string &root);
@@ -173,6 +183,8 @@ struct Request {
     std::vector<std::string> protected_sources{};
     bool can_redirect{}, redirected{};
     HistoryEntry history_entry{};
+    std::vector<PropertyEntry> properties{};
+    mode_t permission_mask{}, permission_values{};
     bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::CreateDocument || operation == Operation::CreateLink; }
 };
 

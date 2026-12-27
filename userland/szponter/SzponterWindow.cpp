@@ -364,6 +364,10 @@ class PropertyPanel final : public Widget {
 public:
     PropertyPanel() : Widget("PropertyPanel") {
         add_child(rows);
+        add_child(previous);
+        add_child(next);
+        previous->on_click.connect([this] { if (first) { first -= page_size; refresh(); } });
+        next->on_click.connect([this] { if (first + page_size < entries.size()) { first += page_size; refresh(); } });
         for (int i = 0; i < 9; ++i) {
             bits[i] = std::make_shared<Button>("");
             bits[i]->on_click.connect([this, i] {
@@ -426,7 +430,6 @@ public:
     }
 
     void refresh() {
-        edit.reset(entries);
         lines.clear();
         if (!notice.empty()) lines.push_back(notice);
         if (!issue.empty()) lines.push_back(issue);
@@ -434,7 +437,11 @@ public:
             lines.push_back("Zaznaczono: " + std::to_string(entries.size()) + " · do edycji: " + std::to_string(edit.eligible));
             if (edit.eligible) lines.push_back("Tylko wyróżnione prawa zostaną zmienione, bez zawartości katalogów. „Różne” zachowuje dotychczasowe wartości.");
         }
-        for (const auto &entry : entries) describe(entry);
+        // Bound account lookups, date formatting and row wrapping per UI event.
+        size_t end = std::min(entries.size(), first + page_size);
+        if (entries.size() > page_size)
+            lines.push_back("Wpisy " + std::to_string(first + 1) + "–" + std::to_string(end));
+        for (size_t i = first; i < end; ++i) describe(entries[i]);
         if (edit.eligible) lines.push_back("r: odczyt · w: zapis · x: wykonanie lub wejście do katalogu");
         arrange(bounds());
         rows->restore_selection(0);
@@ -449,6 +456,12 @@ public:
         int h = std::min(height() - 2 * pad, ui_px(540));
         card = {(width() - w) / 2, (height() - h) / 2, w, h};
         int x = card.x + pad, y = card.bottom() - pad - row, inner = w - 2 * pad;
+        previous->set_visible(entries.size() > page_size);
+        next->set_visible(entries.size() > page_size);
+        previous->set_enabled(first != 0);
+        next->set_enabled(first + page_size < entries.size());
+        previous->set_bounds({x + inner - ui_px(100), card.y + ui_px(4), ui_px(46), row});
+        next->set_bounds({x + inner - ui_px(48), card.y + ui_px(4), ui_px(46), row});
         stop->set_visible(scanning);
         apply->set_visible(edit.eligible && !scanning);
         for (auto &bit : bits) {
@@ -487,6 +500,11 @@ public:
     }
 
     Rect card;
+    static constexpr size_t page_size = 24;
+    size_t first{};
+    unsigned long generation{};
+    FileOperations::Source directory;
+    std::shared_ptr<Button> previous{std::make_shared<Button>("<")}, next{std::make_shared<Button>(">")};
     std::vector<PropertyEntry> entries;
     PermissionEdit edit;
     bool scanning{};
@@ -494,7 +512,7 @@ public:
     std::vector<std::string> lines;
     std::shared_ptr<ListBox> rows{std::make_shared<ListBox>()};
     std::shared_ptr<Button> bits[9];
-    std::shared_ptr<Button> stop{std::make_shared<Button>("Anuluj pomiar")};
+    std::shared_ptr<Button> stop{std::make_shared<Button>("Anuluj")};
     std::shared_ptr<Button> apply{std::make_shared<Button>("Zastosuj prawa")};
     std::shared_ptr<Button> done{std::make_shared<Button>("Zamknij")};
 };
@@ -894,15 +912,12 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     properties_->apply->on_click.connect([this] {
         auto &panel = *properties_;
         if (!panel.edit.eligible || !panel.edit.mask || panel.scanning || !panel.is_visible()) return;
-        if (!current_directory()) {
-            panel.notice = "Katalog zmienił się. Otwórz właściwości ponownie.";
-            for (auto &entry : panel.entries) entry.editable = false;
-        } else {
-            panel.notice = panel.edit.apply(panel.entries, [this](const auto &path) { return protected_path(path); });
+        if (request_ || unavailable_ || current_path_ != panel.directory.path || !same_object(directory_, panel.directory.version)) {
+            panel.issue = "Katalog zmienił się. Otwórz właściwości ponownie.";
+            panel.edit = {};
+            return panel.refresh();
         }
-        panel.refresh();
-        schedule_scan();
-        if (recursive_) restart_search(true);
+        if (!closing_ && !executor_.active()) run_properties(true);
     });
     report_->done->on_click.connect([this] {
         retry_cut_ = {};
@@ -2820,6 +2835,7 @@ void SzponterWindow::toggle_hidden() {
 }
 
 void SzponterWindow::dismiss_properties() {
+    ++properties_->generation;
     if (properties_->scanning) executor_.cancel();
     properties_->scanning = false;
     properties_->set_visible(false);
@@ -2840,48 +2856,82 @@ void SzponterWindow::show_properties() {
         opening_ || queued_open_ || pending_created_.filesystem || dialog_->is_visible() || chooser_->is_visible() || documents_->is_visible() ||
         report_->is_visible()) return;
     auto &panel = *properties_;
-    // Freeze paths and identities at menu invocation, independently of monitor refreshes.
-    if (!panel.is_visible()) {
-        if (selected_.empty()) return paste_status("Zaznacz co najmniej jeden wpis.");
-        panel.entries.clear();
-        for (const auto &[path, version] : selected_) {
-            if (path == "/") return paste_status("Nie można wybrać katalogu głównego.");
-            panel.entries.emplace_back().item.source = {path, version};
-        }
-    }
+    if (panel.is_visible()) return;
+    if (selected_.empty()) return paste_status("Zaznacz co najmniej jeden wpis.");
+    if (selected_.count("/")) return paste_status("Nie można wybrać katalogu głównego.");
+    panel.directory = {current_path_, directory_};
     panel.edit = {};
-    panel.progress.clear();
-    panel.issue.clear();
-    panel.notice.clear();
-    {
-        for (auto &entry : panel.entries) entry.read(protected_path(entry.item.source.path));
-        const auto &first = panel.entries.front().item;
-        if (panel.entries.size() > 1 || S_ISDIR(first.metadata.st_mode)) {
-            FileOperations::Request measurement{Operation::Measure, first.source.path, {}, first.source.version};
-            if (panel.entries.size() > 1)
-                for (const auto &entry : panel.entries) measurement.sources.push_back(entry.item.source);
-            start_operation(std::move(measurement),
-                [this](auto result, auto, bool) {
-                    auto &view = *properties_;
-                    if (!view.scanning) return;
-                    view.scanning = false;
-                    view.progress = std::string(result.ok ? "Razem: " : result.error == ECANCELED ? "Anulowano: " : "Niepełny wynik: ") +
-                                    measurement_text(executor_.progress());
-                    if (!result.ok && result.error != ECANCELED) view.issue = result.detail;
-                    view.refresh();
-                    view.rows->set_focus();
-                });
-            panel.scanning = executor_.active();
-            panel.stop->set_enabled(panel.scanning);
-            if (panel.scanning) panel.progress = "Pomiar…";
-            else panel.issue = error_;
-        }
-    }
+    panel.first = 0;
     panel.set_visible(true);
     set_focus_scope(&panel);
-    panel.refresh();
+    run_properties(false);
     panel.rows->set_focus();
     update();
+}
+
+void SzponterWindow::run_properties(bool apply) {
+    auto &panel = *properties_;
+    auto generation = ++panel.generation;
+    FileOperations::Request job{apply ? Operation::Permissions : Operation::Inspect, panel.directory.path, {}};
+    job.directory = panel.directory.version;
+    job.trash_root = trash_root_;
+    if (apply) {
+        panel.edit.freeze(job);
+        job.properties = panel.entries;
+    } else {
+        job.properties.reserve(selected_.size());
+        for (const auto &[path, version] : selected_)
+            job.properties.emplace_back().item.source = {path, version};
+    }
+    panel.issue.clear();
+    panel.notice.clear();
+    start_operation(std::move(job), [this, generation, apply](auto result, auto, bool) {
+        auto &view = *properties_;
+        if (apply && result.published && operation_navigation_ == navigation_) {
+            schedule_scan();
+            if (recursive_) restart_search(true);
+        }
+        if (!view.is_visible() || generation != view.generation) return;
+        view.scanning = false;
+        view.progress.clear();
+        view.entries = std::move(result.properties);
+        view.edit.reset(view.entries);
+        view.notice = std::move(result.detail);
+        if (!apply && result.error != ECANCELED && !executor_.progress().stop && !view.entries.empty() &&
+            (view.entries.size() > 1 || S_ISDIR(view.entries.front().item.metadata.st_mode)))
+            measure_properties(generation);
+        view.refresh();
+        view.rows->set_focus();
+    });
+    panel.scanning = executor_.active();
+    panel.stop->set_enabled(panel.scanning);
+    panel.progress = panel.scanning ? progress_text_ : "";
+    if (!panel.scanning) panel.issue = error_;
+    panel.refresh();
+}
+
+void SzponterWindow::measure_properties(unsigned long generation) {
+    auto &panel = *properties_;
+    const auto &first = panel.entries.front().item.source;
+    FileOperations::Request measurement{Operation::Measure, first.path, {}, first.version};
+    if (panel.entries.size() > 1) {
+        measurement.sources.reserve(panel.entries.size());
+        for (const auto &entry : panel.entries) measurement.sources.push_back(entry.item.source);
+    }
+    start_operation(std::move(measurement), [this, generation](auto result, auto, bool) {
+        auto &view = *properties_;
+        if (!view.is_visible() || generation != view.generation) return;
+        view.scanning = false;
+        view.progress = std::string(result.ok ? "Razem: " : result.error == ECANCELED ? "Anulowano: " : "Niepełny wynik: ") +
+                        measurement_text(executor_.progress());
+        if (!result.ok && result.error != ECANCELED) view.issue = result.detail;
+        view.refresh();
+        view.rows->set_focus();
+    });
+    panel.scanning = executor_.active();
+    panel.stop->set_enabled(panel.scanning);
+    if (panel.scanning) panel.progress = "Pomiar…";
+    else panel.issue = error_;
 }
 
 bool SzponterWindow::selected_item(FileItem &item) const {
@@ -3142,6 +3192,8 @@ void SzponterWindow::start_operation(FileOperations::Request request, Completion
     operation_label_ = operation == Operation::Copy ? "Copy" : operation == Operation::Move ? "Move" :
                        operation == Operation::History || operation == Operation::Forget ? "Undo history" :
                        operation == Operation::Measure ? "Pomiar" :
+                       operation == Operation::Inspect ? "Odczyt właściwości" :
+                       operation == Operation::Permissions ? "Zmiana praw" :
                        operation == Operation::Duplicate ? "Duplikuj" :
                        operation == Operation::CreateDirectory ? "New folder" :
                        operation == Operation::CreateDocument ? "New document" :
@@ -3169,7 +3221,9 @@ void SzponterWindow::poll_operation() {
     if (phase != Phase::Finished) {
         if (closing_) executor_.cancel();
         if (properties_->scanning) {
-            properties_->progress = std::string(p.cancelled() ? "Anulowanie… " : "Pomiar… ") + measurement_text(p);
+            properties_->progress = (p.stop ? "Anulowanie… " : operation_label_ + "… ") +
+                (active_operation_ == Operation::Measure ? measurement_text(p) :
+                 std::to_string(p.item.load()) + " / " + std::to_string(p.count));
             properties_->update();
             return;
         }
@@ -3233,9 +3287,11 @@ void SzponterWindow::poll_operation() {
     paste_btn_->set_enabled(!unavailable_);
     layout_controls();
     update(status_);
-    if (closing_ && (active_operation_ == Operation::Measure || result.ok || (result.error == ECANCELED && !result.published && !result.cleanup_failed)))
+    bool property_job = active_operation_ == Operation::Measure || active_operation_ == Operation::Inspect ||
+                        active_operation_ == Operation::Permissions;
+    if (closing_ && (property_job || result.ok || (result.error == ECANCELED && !result.published && !result.cleanup_failed)))
         return close();
-    if (active_operation_ == Operation::Measure) return completion(std::move(result), {}, false);
+    if (property_job) return completion(std::move(result), {}, false);
     closing_ = false;
     bool current = !request_ && operation_request_ == request_serial_ &&
                    operation_navigation_ == navigation_ && current_directory();
