@@ -297,6 +297,15 @@ private:
     std::string recovery_error_;
     struct Worker;
     struct Export;
+    struct Transfer;
+    struct TransferWindow;
+    std::shared_ptr<SzpontUI::Window> transfer_window_;
+    bool transfer_busy_{};
+    void choose_transfer(bool folder);
+    bool transfer_current(const Transfer &request) const;
+    void send_transfer(std::shared_ptr<Transfer> request, std::string app = {});
+    void pin_sources(std::shared_ptr<Files> files, uint64_t ticket, SzpontUI::Window &window,
+                     std::function<void(int)> ready);
     std::shared_ptr<SzpontUI::Button> recovery_button_;
     bool checking_png_{};
     unsigned png_count_{};
@@ -413,9 +422,9 @@ private:
     std::shared_ptr<SzpontUI::DialogPanel> confirm_;
     std::string notice_;
     std::string status_;
-    void choose_export(std::function<void()> proceed = {});
+    void choose_export(std::function<void()> proceed = {}, std::shared_ptr<Transfer> transfer = {});
     void prepare_export(const SzpontUI::FilePicker::SaveTarget &target, uint64_t generation, Frame frame,
-                        std::function<void()> proceed);
+                        std::function<void()> proceed, std::shared_ptr<Transfer> transfer);
     void export_failed(Export &job, const std::string &reason);
     void resolve_sync(std::function<void()> proceed);
     void retry_sync(std::function<void()> proceed);

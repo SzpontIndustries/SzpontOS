@@ -1,4 +1,5 @@
 #include "ImageViewerWindow.hpp"
+#include "DocumentHandoff.hpp"
 #include "ViewerPreferencesJournal.hpp"
 #include "SingleExportJournal.hpp"
 #include <cstdio>
@@ -167,6 +168,7 @@ struct ImageViewerWindow::Export {
     bool checkpoint_unchanged{};
     // Only the UI thread reads or changes the action awaiting publication.
     std::function<void()> proceed;
+    std::shared_ptr<Transfer> handoff;
     std::shared_ptr<const Document> document;
     bool clipboard{};
     std::string png;
@@ -731,6 +733,8 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         review_png();
     });
     recovery_button_ = controls_.back();
+    button("Open with…", [this] { choose_transfer(false); });
+    button("Show in folder", [this] { choose_transfer(true); });
     compare_button_ = controls_.size();
     button("vs Original", [this] { begin_comparison(false); });
     button("vs Disk", [this] { begin_comparison(true); });
@@ -749,6 +753,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         end_comparison();
         if (batch_window_ && batch_window_->is_visible()) return false;
         if (sheet_window_ && sheet_window_->is_visible()) return false;
+        if (transfer_window_ && transfer_window_->is_visible()) return false;
         if (library_window_ && library_window_->is_visible()) return false;
         if (confirm_->is_visible() || (picker_ && picker_->is_visible()) ||
             (resize_options_ && resize_options_->is_visible())) return false;
@@ -956,6 +961,7 @@ void ImageViewerWindow::switch_comparison(bool split) {
 void ImageViewerWindow::cancel_export() {
     if (!exporting_) return;
     exporting_->proceed = {};
+    exporting_->handoff.reset();
     // Serialize cancellation with just the atomic publication, never encoding or sync.
     pthread_mutex_lock(&worker_->mutex);
     if (!exporting_->retry && exporting_->outcome == Export::Preparing) exporting_->cancelled = true;
@@ -1711,6 +1717,167 @@ struct ImageViewerWindow::SheetWindow final : Window {
     }
 };
 
+struct ImageViewerWindow::Transfer {
+    uint64_t ticket{}, edit{};
+    bool folder{};
+    size_t active{SIZE_MAX};
+    Files files;
+    Handoff::Applications apps;
+    std::string failed_path;
+};
+
+struct ImageViewerWindow::TransferWindow : Window {
+    std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
+    std::shared_ptr<Label> hint = std::make_shared<Label>("Checking image versions…");
+    std::shared_ptr<Button> action, png;
+    TransferWindow(const char *title, const char *label, std::vector<ListEntry> items, int selected, bool multiple)
+        : Window({ui_px(620), ui_px(420)}, title) {
+        set_app_id("szpontview");
+        auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int w, int h) {
+            add_child(widget);
+            widget->set_bounds({ui_px(x), ui_px(y), ui_px(w), ui_px(h)});
+        };
+        place(hint, 16, 8, 588, 32);
+        place(list, 16, 46, 588, 308);
+        list->set_multiple(multiple);
+        list->set_entries(std::move(items));
+        list->set_selected(selected);
+        auto cancel = std::make_shared<Button>("Cancel");
+        place(cancel, 16, 370, 108, 34);
+        cancel->on_click.connect([this] { close(); });
+        action = std::make_shared<Button>(label);
+        place(action, 144, 370, 200, 34);
+        if (multiple) {
+            png = std::make_shared<Button>("Export current PNG first…");
+            place(png, 356, 370, 248, 34);
+            png->set_enabled(false);
+            action->set_enabled(false);
+        }
+    }
+    void on_key_down(KeyEvent &event) override {
+        if (event.keysym() == XK_Escape) close();
+    }
+};
+
+bool ImageViewerWindow::transfer_current(const Transfer &request) const {
+    return current_ && session_current(request.ticket) && request.edit == edit_generation_ &&
+           !closing_ && !loading_ && !transforming() && !pasting_ && !cropping_ && !comparison_;
+}
+
+void ImageViewerWindow::choose_transfer(bool folder) try {
+    stop_slides();
+    if (refresh_blocked() || !worker_available()) return;
+    if (!current_) return (void)fail("SzpontView", "Open an image first");
+    if (pending_sync_) return resolve_sync({});
+    const bool detached = current_->detached();
+    const size_t active = current_->collection ? current_->position : 0;
+    auto files = std::make_shared<Files>();
+    if (current_->collection) *files = *current_->collection;
+    else files->resize(1);
+    if (!detached) (*files)[active] = {{current_file_, displayed_.token(), current_->source_parent}, displayed_};
+    std::vector<ListEntry> items;
+    for (size_t i = 0; i < files->size(); ++i)
+        items.push_back({detached ? "Current image (no source file)" :
+                         (i == active ? "[Current] " : "") + (*files)[i].path, {}, {}});
+    auto options = std::make_shared<TransferWindow>(folder ? "Show in folder" : "Open with",
+        folder ? "Show source folders" : "Open originals…", std::move(items), active, true);
+    auto select = [this, files, active, folder, ui = options.get(), ticket = worker_ticket(), edit = edit_generation_]
+                  (bool export_png) {
+        try {
+            auto request = std::make_shared<Transfer>();
+            request->ticket = ticket;
+            request->edit = edit;
+            request->folder = folder;
+            if (!transfer_current(*request) || exporting_ || pending_sync_ || confirm_->is_visible() ||
+                (picker_ && picker_->is_visible())) return ui->hint->set_text("Image changed or busy. Reopen this dialog.");
+            for (size_t i = 0; i < files->size(); ++i) {
+                if (!ui->list->selected_indices().count(i)) continue;
+                const auto &file = (*files)[i];
+                if (export_png && i == active) request->active = request->files.size();
+                else if (!file.pinned.info.st_mode)
+                    return ui->hint->set_text("Changed or unavailable: " + filename_only(file.path));
+                request->files.push_back(file);
+            }
+            if (request->files.empty() || (export_png && request->active == SIZE_MAX))
+                return ui->hint->set_text(export_png ? "Select the current image to export it." : "Select an image.");
+            if (request->files.size() > 123) return ui->hint->set_text("Select at most 123 images per launch.");
+            ui->close();
+            if (export_png) choose_export({}, request);
+            else send_transfer(request);
+        } catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory for selection"); }
+    };
+    options->action->on_click.connect([select] { select(false); });
+    options->png->on_click.connect([select] { select(true); });
+    pin_sources(files, worker_ticket(), *options, [options, detached, dirty = unsaved_](int error) {
+        if (error) return options->hint->set_text("Cannot verify selection. Reopen this dialog.");
+        options->hint->set_text(detached ? "Export a PNG to continue." : dirty ?
+            "Unsaved edits: use disk originals or export the current image first." :
+            "Ctrl/Shift to select. Only the current image can be exported here.");
+        options->action->set_enabled(!detached);
+        options->png->set_enabled(true);
+    });
+    transfer_window_ = options;
+    options->show();
+} catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory for selection"); }
+
+void ImageViewerWindow::send_transfer(std::shared_ptr<Transfer> request, std::string app) try {
+    if (!transfer_current(*request) || transfer_busy_ || exporting_)
+        return (void)fail(current_file_, "Image changed or busy; select again");
+    const bool discover = !request->folder && app.empty();
+    status_.clear();
+    notice_ = discover ? "Finding compatible applications…" : "Opening selection…";
+    dispatch([request, discover, app, engine = worker_.get()] {
+        std::vector<std::string> args{Handoff::Launch::opener};
+        if (request->folder) args.emplace_back("--show-in-folder");
+        else if (discover) args.emplace_back("--list");
+        else { args.emplace_back("--app"); args.push_back(app); }
+        args.emplace_back("--");
+        for (const auto &entry : request->files) {
+            Snapshot named;
+            if (!named.lookup(entry.path) || !S_ISREG(named.info.st_mode) || !entry.accepts(named)) {
+                request->failed_path = entry.path;
+                return ENOENT;
+            }
+            args.push_back(entry.path);
+        }
+        if (engine->generation != request->ticket) return ECANCELED;
+        return Handoff::run(args, discover ? &request->apps : nullptr);
+    }, [this, request, discover](int error) {
+        transfer_busy_ = false;
+        notice_.clear();
+        if (error) {
+            fail(request->failed_path.empty() ? "xdg-open" : request->failed_path,
+                 error == ENOENT ? "Image or folder removed, replaced or unreadable" :
+                 error == ENODEV ? "No compatible application available" :
+                 error == EINPROGRESS ? "Only part of the selection opened" :
+                 error == E2BIG ? "Too many paths; select fewer images" :
+                 error == ECANCELED ? "Document changed; launch cancelled" :
+                 error == ENOEXEC ? "Cannot run xdg-open" : "Application launch failed");
+        } else if (!discover) {
+            notice_ = request->folder ? "Opened containing folders" : "Opened selection";
+            update();
+        } else if (!transfer_current(*request)) fail(current_file_, "Document changed; select again");
+        else if (request->apps.empty()) fail("Open with", "No other application supports the selection");
+        else {
+            std::vector<ListEntry> rows;
+            for (const auto &[id, name] : request->apps) rows.push_back({name + "  ·  " + id, {}, {}});
+            auto options = std::make_shared<TransferWindow>("Open with", "Open", std::move(rows), 0, false);
+            options->hint->set_text("Choose an application for " + std::to_string(request->files.size()) + " image(s)");
+            options->action->on_click.connect([this, request, ui = options.get()] {
+                int index = ui->list->selected();
+                if (index < 0 || size_t(index) >= request->apps.size()) return;
+                ui->close();
+                send_transfer(request, std::next(request->apps.begin(), index)->first);
+            });
+            transfer_window_ = options;
+            options->show();
+            update();
+        }
+    });
+    transfer_busy_ = true;
+    update();
+} catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory to open selection"); }
+
 void ImageViewerWindow::choose_sheet() try {
     stop_slides();
     if (refresh_blocked() || !worker_available()) return;
@@ -1731,9 +1898,18 @@ void ImageViewerWindow::choose_sheet() try {
     auto ticket = worker_->generation.load();
     auto options = std::make_shared<SheetWindow>(*this, files,
         active < files->size() && (*files)[active].path == current_file_ ? active : SIZE_MAX, ticket);
-    // Pin even unvisited folder entries before opening the destination picker.
+    pin_sources(files, ticket, *options, [options](int error) {
+        if (error) options->preview->set_text("Cannot capture collection; reopen sheet options");
+        else { options->ready = true; options->refresh(); }
+    });
+    sheet_window_ = options;
+    options->show();
+} catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory for contact sheet"); }
+
+void ImageViewerWindow::pin_sources(std::shared_ptr<Files> files, uint64_t ticket, Window &window,
+                                    std::function<void(int)> ready) {
     auto cancelled = std::make_shared<std::atomic<bool>>(false);
-    options->on_close.connect([cancelled] { *cancelled = true; });
+    window.on_close.connect([cancelled] { *cancelled = true; });
     dispatch([engine = worker_.get(), files, ticket, cancelled] {
         for (auto &entry : *files) {
             if (*cancelled || engine->generation != ticket) return ECANCELED;
@@ -1748,14 +1924,10 @@ void ImageViewerWindow::choose_sheet() try {
             entry.version = named.token();
         }
         return 0;
-    }, [options, cancelled](int error) {
-        if (*cancelled) return;
-        if (error) options->preview->set_text("Cannot capture collection; reopen sheet options");
-        else { options->ready = true; options->refresh(); }
+    }, [ready = std::move(ready), cancelled](int error) {
+        if (!*cancelled) ready(error);
     });
-    sheet_window_ = options;
-    options->show();
-} catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory for contact sheet"); }
+}
 
 void ImageViewerWindow::save_sheet(std::shared_ptr<const Files> files, size_t active, PngSheet layout,
                                    uint64_t ticket) try {
@@ -2016,7 +2188,7 @@ void ImageViewerWindow::recover_png(std::shared_ptr<Export> job, std::optional<F
     update();
 }
 
-void ImageViewerWindow::choose_export(std::function<void()> proceed) try {
+void ImageViewerWindow::choose_export(std::function<void()> proceed, std::shared_ptr<Transfer> transfer) try {
     stop_slides();
     if (!current_ || cropping_ || loading_ || pasting_ || exporting_ || transforming() || worker_->stopping ||
         confirm_->is_visible() || (picker_ && picker_->is_visible()) ||
@@ -2029,8 +2201,8 @@ void ImageViewerWindow::choose_export(std::function<void()> proceed) try {
                                            std::vector<FilePicker::Filter>{{"PNG", {".png"}}});
     picker_->set_save_extension(".png");
     picker_->on_save().connect([this, ticket = worker_->generation.load(), frame = painted_.frame(),
-                                proceed = std::move(proceed)](const auto &target) mutable {
-        prepare_export(target, ticket, frame, std::move(proceed));
+                                proceed = std::move(proceed), transfer](const auto &target) mutable {
+        prepare_export(target, ticket, frame, std::move(proceed), std::move(transfer));
     });
     picker_->show();
 } catch (const std::bad_alloc &) {
@@ -2038,14 +2210,16 @@ void ImageViewerWindow::choose_export(std::function<void()> proceed) try {
 }
 
 void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uint64_t generation, Frame frame,
-                                       std::function<void()> proceed) try {
+                                       std::function<void()> proceed, std::shared_ptr<Transfer> transfer) try {
     if (worker_->stopping || exporting_) return;
-    if (generation != worker_->generation || loading_ || transforming() || !(painted_.frame() == frame)) {
+    if (generation != worker_->generation || loading_ || transforming() || !(painted_.frame() == frame) ||
+        (transfer && !transfer_current(*transfer))) {
         fail(target.path, "Image changed; choose the destination again");
         return;
     }
     auto job = std::make_shared<Export>();
     job->proceed = std::move(proceed);
+    job->handoff = std::move(transfer);
     job->target = target;
     job->displayed = displayed_;
     job->generation = generation;
@@ -2190,9 +2364,9 @@ void ImageViewerWindow::export_failed(Export &job, const std::string &reason) {
     }
     confirm_->present(job.clipboard ? "Cannot copy PNG" : "PNG not saved",
                       status_, job.clipboard ? "Retry" : "Save as…",
-                      [this, copy = job.clipboard, proceed = job.proceed]() mutable {
+                       [this, copy = job.clipboard, proceed = job.proceed, transfer = job.handoff]() mutable {
                           if (copy) copy_image(std::move(proceed));
-                          else choose_export(std::move(proceed));
+                           else choose_export(std::move(proceed), std::move(transfer));
                       });
 }
 
@@ -3264,6 +3438,15 @@ void ImageViewerWindow::receive_render() try {
                 export_failed(*output, "File or folder changed; copy not saved");
             else export_failed(*output, strerror(output->error));
 
+            if (succeeded && output->handoff && !output->proceed && output->outcome == Export::Published) {
+                auto request = std::move(output->handoff);
+                if (unsaved_ || output->edit_generation != request->edit || !transfer_current(*request))
+                    fail(output->target.path, "Document changed; saved PNG not forwarded");
+                else {
+                    request->files[request->active] = {{output->target.path, output->staged, output->target.parent}, {}};
+                    send_transfer(std::move(request));
+                }
+            }
             if (succeeded && output->proceed) {
                 if (output->outcome == Export::Published && unsaved_) confirm_discard(std::move(output->proceed));
                 else output->proceed();
@@ -3931,6 +4114,7 @@ void ImageViewerWindow::check_collection(bool notified) {
 }
 
 bool ImageViewerWindow::refresh_blocked() const {
+    if (transfer_busy_ || (transfer_window_ && transfer_window_->is_visible())) return true;
     return comparison_ || closing_ || cropping_ || loading_ || exporting_ || pasting_ || confirm_->is_visible() || transforming() ||
            (sheet_window_ && sheet_window_->is_visible()) || (library_window_ && library_window_->is_visible()) ||
            (resize_options_ && resize_options_->is_visible()) || (picker_ && picker_->is_visible());
@@ -4444,7 +4628,7 @@ void ImageViewerWindow::on_resize(ResizeEvent &event) {
     int pad = ui_px(8), x = pad, y = pad;
     int row = ThemeManager::instance().control_height();
     for (size_t i = 0; i < controls_.size(); ++i) {
-        int w = ui_px(i == 3 || i == 4 ? 34 : i + 1 == controls_.size() ? 138 : i >= 16 ? 94 : 62);
+        int w = ui_px(i == 3 || i == 4 ? 34 : i + 1 == controls_.size() || i + 1 == compare_button_ ? 138 : i >= 16 ? 94 : 62);
         if (x + w > width() - pad && x > pad) { x = pad; y += row + pad; }
         controls_[i]->set_bounds({x, y, w, row});
         x += w + pad;
