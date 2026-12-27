@@ -161,6 +161,7 @@ struct Dispatch {
         if (defaults > 1 || !in.word(rooted) || rooted > 1) return false;
         options.mode = defaults ? Mode::Open : Mode::App;
         options.folder = folder;
+        options.positioned_list = positioned;
         if (rooted && (!in.text(base) || base.front() != '/' || !in.text(canonical) || canonical.front() != '/' ||
                        !in.version(identity))) return false;
         if (!in.word(count) || count > Options::max_paths || (pos.line && (folder || count != 1))) return false;
@@ -174,6 +175,12 @@ struct Dispatch {
             if (positioned) {
                 if (record.size() >= PATH_MAX || !in.word(location.line) || !Position::valid(location.line) ||
                     !in.word(location.column) || !Position::valid(location.column)) return false;
+                // Bound the original list across groups, independently of the
+                // expanded absolute paths checked per editor invocation below.
+                const size_t coordinates = std::to_string(location.line).size() +
+                                           std::to_string(location.column).size() + 2;
+                if (coordinates > available) return false;
+                available -= coordinates;
             } else location = pos;
         }
         if (!in.word(total) || total > count) return false;
@@ -232,7 +239,9 @@ struct Dispatch {
                 (result != Unknown && item.result != Unknown)) return false;
             group = item.group;
             if (result == Unknown) {
-                if (item.attempt == sequence) return false;
+                // A retry may omit stale or delivered records, but must keep
+                // repeated positions in their original order within the tab.
+                if (item.attempt == sequence || (item.position.line && i && index <= intent.back())) return false;
                 intent.push_back(index);
                 // Failure of an explicit retry says nothing about delivery of
                 // the original attempt. Never turn it into an automatic retry.

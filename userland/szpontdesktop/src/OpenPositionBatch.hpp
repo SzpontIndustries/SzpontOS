@@ -44,7 +44,7 @@ public:
         std::string data;
         for (const auto &file : files)
             if (!batch.add(file.path, file.version, file.line, file.column, &data)) return -1;
-        int fd = memfd_create("szpontedit-positions", MFD_CLOEXEC);
+        int fd = memfd_create("szpontedit-positions", MFD_CLOEXEC | MFD_ALLOW_SEALING);
         if (fd < 0) return -1;
         if (fd <= STDERR_FILENO) {
             int copy = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
@@ -60,7 +60,10 @@ public:
             if (n <= 0) return fail(n ? errno : ENOSPC);
             offset += n;
         }
-        if (lseek(fd, 0, SEEK_SET) < 0) return fail(errno);
+        // dup2 preserves the writable open description. Freeze the complete
+        // stream before inheritance, including its length and final NUL.
+        constexpr unsigned long seals = F_SEAL_WRITE | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL;
+        if (fcntl(fd, F_ADD_SEALS, seals) < 0 || lseek(fd, 0, SEEK_SET) < 0) return fail(errno);
         return fd;
     }
 };

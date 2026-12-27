@@ -41,7 +41,7 @@ constexpr const char *usage =
     "  --files0-from=FILE     Read NUL-terminated literal paths from FILE (- for stdin)\n"
     "  --positions0-from=FILE Read literal PATH NUL LINE NUL COLUMN NUL records (- for stdin)\n"
     "                         SzpontEdit groups up to 512 tabs; repeated files keep all positions.\n"
-    "                         Open each match separately in SzpontEdit or system nano (UTF-8).\n"
+    "                         System nano opens each match separately (UTF-8).\n"
     "                         Both input formats: at most 4096 records and 512 KiB including NULs.\n"
     "  --base-directory=DIR   For either input format, require relative paths beneath DIR (no ..)\n"
     "                         Filters, --print0 and --remaining0 preserve the literal records.\n"
@@ -74,6 +74,7 @@ constexpr const char *usage =
     "  --match-report-from=FILE Review grep --match-report results (- for stdin; 4096 M+C, 512 KiB).\n"
     "               Use l TEXT or i TEXT to search paths, matches and context. Stale hits are skipped.\n"
     "               --print0 exports positions; --filter-mime or --filter-app filters without prompts.\n"
+    "               --state journals selected hits; --remaining0 saves pending positions0 records.\n"
     "               grep --match-report --report-context -C2 pattern file | xdg-open --match-report-from=-\n"
     "  --review     Review up to 4096 records (512 KiB) on /dev/tty; each position is independent\n"
     "               y selects a group, n skips it, l lists records, i selects individually, q cancels all\n"
@@ -287,7 +288,7 @@ struct Options {
             } else return false;
         }
         if (grep) {
-            if (base_directory || failures.name || state || remaining0 || remember) return false;
+            if (base_directory || failures.name || remember) return false;
             if (!filtering()) review = true;
         }
         if (positioned_list && (position.line || position.column || folder ||
@@ -349,6 +350,18 @@ struct Options {
     }
 
     bool read_paths(int fd) {
+        if (remaining0) {
+            struct stat st{};
+            file_version_t input{};
+            if (fstat(fd, &st) || (S_ISREG(st.st_mode) && fversion(fd, &input))) {
+                perror("xdg-open: --remaining0: cannot check input list");
+                return false;
+            }
+            if (report.aliases(input)) {
+                fputs("xdg-open: --remaining0 would overwrite the input list\n", stderr);
+                return false;
+            }
+        }
         if (grep) {
             if (!grep->read_report(fd, max_bytes, max_paths)) {
                 fputs("xdg-open: invalid, incomplete or oversized SZGREP1 report; no documents opened\n", stderr);
@@ -363,18 +376,6 @@ struct Options {
                                            std::to_string(r.position.column));
             }
             return true;
-        }
-        if (remaining0) {
-            struct stat st{};
-            file_version_t input{};
-            if (fstat(fd, &st) || (S_ISREG(st.st_mode) && fversion(fd, &input))) {
-                perror("xdg-open: --remaining0: cannot check input list");
-                return false;
-            }
-            if (report.aliases(input)) {
-                fputs("xdg-open: --remaining0 would overwrite the input list\n", stderr);
-                return false;
-            }
         }
         size_t total = 0;
         const bool preserve = positioned_list && (mode == Mode::Print0 || filtering() || remaining0);
@@ -450,6 +451,7 @@ struct Options {
 
 struct OpenDocument : Document {
     GrepMatchReview *grep{};
+    size_t grep_index{}; // Journal selection compacts input_index, never the source hits.
     std::string source_mime;
     const OpenCollectionRoot *root{};
     const std::string *mapped_record{};
@@ -480,7 +482,7 @@ struct OpenDocument : Document {
     }
 
     bool recheck_type() const {
-        if (grep && !grep->verify(input_index, *this)) return fail("stale grep match");
+        if (grep && !grep->verify(grep_index, *this)) return fail("stale grep match");
         std::string type;
         return (mapped_record ? current() : base_current()) && probe(type) && (type == mime || fail("document type changed"));
     }
@@ -641,7 +643,7 @@ struct Review {
             if (doc.position.line)
                 label = "#" + std::to_string(doc.input_index + 1) + " +" + std::to_string(doc.position.line) +
                         ":" + std::to_string(doc.position.column) + "  " + label;
-            if (doc.grep ? !doc.grep->inspect(doc.input_index, filter, label) : label.find(filter) == std::string::npos)
+            if (doc.grep ? !doc.grep->inspect(doc.grep_index, filter, label) : label.find(filter) == std::string::npos)
                 continue;
             matched = true;
             if (!individual) {
@@ -765,10 +767,16 @@ struct Batch {
 // beyond the byte budget. Start a new run before recording its intent.
 bool fit_position(OpenPositionBatch &budget, const OpenDocument &doc, bool &split) {
     auto add = [&] { return budget.add(doc.path, doc.version, doc.position.line, doc.position.column); };
-    if (!split && add()) return true;
-    split = true;
-    budget = {};
-    return add();
+    if (split) budget = {};
+    if (add()) return true;
+    if (!split && errno == E2BIG) {
+        split = true;
+        budget = {};
+        if (add()) return true;
+    }
+    fprintf(stderr, "xdg-open: cannot include position #%zu for %s in SzpontEdit input: %s\n",
+            doc.input_index + 1, printable(doc.path).c_str(), strerror(errno));
+    return false;
 }
 
 #include "OpenDispatchReview.hpp"
@@ -950,7 +958,7 @@ int main(int argc, char **argv) {
     }
     if (options.files0_from) {
         if (!options.load_paths()) return DocumentError;
-        if (options.grep && options.operands.empty()) return 0;
+        if (options.grep && options.operands.empty()) return finish(options, {}, 0, 0);
         if (!report.name && !options.root.current()) {
             fputs("xdg-open: collection base changed while reading manifest\n", stderr);
             return DocumentError;
@@ -998,8 +1006,13 @@ int main(int argc, char **argv) {
         const auto &record = repaired ? report.items[i].replacement : options.operands[i];
         bool ready = options.approved.empty() ? doc.prepare_path(record, options, collection) :
                            doc.prepare_approved(options.approved[i], options.folder);
+        if (options.remaining0 && options.report.aliases(doc.version)) {
+            doc.fail("--remaining0 would overwrite an input document; no groups launched");
+            return DocumentError;
+        }
         if (options.grep) {
             doc.grep = options.grep.get();
+            doc.grep_index = i;
             if (!ready || !doc.valid_position_type() || !doc.grep->verify(i, doc)) {
                 std::string label = printable(record);
                 if (options.review) doc.grep->inspect(i, {}, label);
@@ -1022,10 +1035,6 @@ int main(int argc, char **argv) {
             } else if (doc.mapped_record) ready = report.capture_mapped(i, *collection, doc, ready, errno);
             else ready = report.capture(i, doc, ready, errno);
             if (ready) report.items[i].mime = doc.source_mime;
-        }
-        if (options.remaining0 && options.report.aliases(doc.version)) {
-            doc.fail("--remaining0 would overwrite an input document; no groups launched");
-            return DocumentError;
         }
         if (options.remaining0 && ready && !options.files0_from && doc.operand.size() >= PATH_MAX) {
             doc.fail("path too long for --remaining0");
@@ -1188,7 +1197,7 @@ int main(int argc, char **argv) {
         }
         if (options.remember) choices[doc.mime] = handler.app.id;
         if (doc.position.line) {
-            if (doc.grep && !doc.grep->verify(doc.input_index, doc)) {
+            if (doc.grep && !doc.grep->verify(doc.grep_index, doc)) {
                 fprintf(stderr, "xdg-open: skipping stale grep match #%zu: %s\n", doc.input_index + 1,
                         printable(doc.path).c_str());
                 review.failure = DocumentError;
