@@ -315,6 +315,15 @@ private:
         size_t cursor{};
         static constexpr size_t limit = 17;
         static constexpr size_t full_limit = 129;
+        const Frame *selected() const {
+            return cursor < frames.size() && frames[cursor].restorable(reference) ? &frames[cursor] : nullptr;
+        }
+        static std::shared_ptr<const SessionEdit> snapshot(PngSize size, const Frame &frame) {
+            auto edit = std::make_shared<SessionEdit>();
+            edit->reference = size;
+            edit->frames.push_back(frame);
+            return edit;
+        }
         static constexpr size_t record_size(size_t count) {
             return 2 + 4 + 4 + 8 + count * Frame::encoded_size + 4;
         }
@@ -412,7 +421,7 @@ private:
     struct SheetWindow;
     std::shared_ptr<SzpontUI::Window> sheet_window_;
     void choose_sheet();
-    void save_sheet(std::shared_ptr<const Files> files, size_t active, PngSheet layout, uint64_t ticket);
+    void save_sheet(std::shared_ptr<const Files> files, PngSheet layout, uint64_t ticket);
     struct BatchWindow;
     std::shared_ptr<SzpontUI::Window> batch_window_;
     std::vector<std::shared_ptr<ImageViewerWindow>> result_windows_;

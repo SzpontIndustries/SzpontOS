@@ -179,7 +179,6 @@ struct ImageViewerWindow::Export {
     PngSize composite;
     bool transfer_comparison(BatchExportJournal::Codec &io);
     std::shared_ptr<const Files> sheet;
-    size_t active_cell{};
     PngSheet layout;
     bool recipe{}, rebuilding{};
     std::string space_preview;
@@ -227,18 +226,39 @@ struct ImageViewerWindow::Export {
     file_version_t checkpoint_version{};
     int copy_fd{-1};
     bool transfer(std::string &bytes, bool reading);
-    bool transfer_sheet(BatchExportJournal::Codec &io);
+    static bool transfer_cell(BatchExportJournal::Codec &io, Entry &entry, bool legacy);
+    bool transfer_sheet(BatchExportJournal::Codec &io, bool legacy);
     int check_sources();
     int resume(SingleExportJournal::Profile &lock);
     bool verified(int fd) const;
     int reconcile(int cause = EIO, bool inspect_only = false);
 };
 
-bool ImageViewerWindow::Export::transfer_sheet(BatchExportJournal::Codec &io) {
+// Keep the exact frame adjacent to its version pin. Selection and page slicing
+// then preserve the association even for repeated paths and hard links.
+bool ImageViewerWindow::Export::transfer_cell(BatchExportJournal::Codec &io, Entry &entry, bool legacy) {
+    if (!SingleExportJournal::sheet_input(io, entry.path, entry.parent, entry.version)) return false;
+    if (legacy) return true;
+    uint8_t present = bool(entry.edit);
+    if (!io.scalar(present) || present > 1) return false;
+    if (!present) return true;
+    Preset cell;
+    if (!io.reading) {
+        const auto *selected = entry.edit->selected();
+        if (!selected) return false;
+        cell = {entry.edit->reference, *selected};
+    }
+    if (!cell.transfer(io) || !cell.frame.restorable(cell.reference)) return false;
+    if (io.reading) entry.edit = SessionEdit::snapshot(cell.reference, cell.frame);
+    return true;
+}
+
+bool ImageViewerWindow::Export::transfer_sheet(BatchExportJournal::Codec &io, bool legacy) {
     uint32_t count = sheet ? sheet->size() : 0;
     uint8_t background = layout.background;
-    if (!io.scalar(count) || !count || count > 4096 || !io.scalar(active_cell) ||
-        (active_cell != SIZE_MAX && active_cell >= count) || !io.scalar(layout.columns) ||
+    size_t active = SIZE_MAX;
+    if (!io.scalar(count) || !count || count > 4096 || (legacy && !io.scalar(active)) ||
+        (active != SIZE_MAX && active >= count) || !io.scalar(layout.columns) ||
         !io.scalar(layout.cell) || !io.scalar(layout.gap) || !io.scalar(background) ||
         background > PngSheet::Black || !layout.dimensions(count).valid()) return false;
     layout.background = static_cast<PngSheet::Background>(background);
@@ -246,11 +266,16 @@ bool ImageViewerWindow::Export::transfer_sheet(BatchExportJournal::Codec &io) {
     for (size_t i = 0; i < count; ++i) {
         Entry entry{};
         if (!io.reading) entry = (*sheet)[i];
-        if (!SingleExportJournal::sheet_input(io, entry.path, entry.parent, entry.version) ||
+        if (!transfer_cell(io, entry, legacy) ||
             entry.path == target.path || entry.path == temporary) return false;
+        if (i == active) entry.edit = SessionEdit::snapshot(original, frame);
         if (io.reading) (*entries)[i] = std::move(entry);
     }
-    if (io.reading) sheet = std::move(entries);
+    if (io.reading) {
+        sheet = std::move(entries);
+        original = layout.dimensions(count);
+        frame = Frame::original(original);
+    }
     return true;
 }
 
@@ -373,31 +398,33 @@ bool ImageViewerWindow::Export::transfer(std::string &bytes, bool reading) {
     BatchExportJournal::Codec io{bytes, reading};
     const bool history = reading ? journal.slot >= SingleExportJournal::first_undo : undo.phase != ExportUndoJournal::None;
     const bool is_sheet = reading ? !history && journal.slot >= SingleExportJournal::first_sheet : bool(sheet);
-    const uint32_t expected = history ? 0x31555653 : is_sheet ? 0x31534853 : 0x31565053; // SVU1 / SHS1 / SPV1
-    constexpr uint32_t plan_magic = 0x32534853; // SHS2: pinned recipe, no staged bytes yet
+    using Log = SingleExportJournal;
+    const uint32_t expected = history ? 0x31555653 : is_sheet ? Log::sheet_stage : 0x31565053;
     const uint32_t comparison_magic = history ? 0x31554353 : 0x31504353; // SCU1 / SCP1
-    uint32_t magic = comparison ? comparison_magic : recipe ? plan_magic : expected;
+    uint32_t magic = comparison ? comparison_magic : recipe ? Log::sheet_plan : expected;
     auto previous = target.version.value_or(file_version_t{});
     if (!io.scalar(magic)) return false;
+    const bool legacy = is_sheet && (magic == Log::legacy_stage || magic == Log::legacy_plan);
     if (!is_sheet && magic == comparison_magic) {
         if (reading) comparison.emplace();
-    } else if (magic != expected && !(is_sheet && magic == plan_magic)) return false;
-    recipe = magic == plan_magic;
+    } else if (magic != expected && !legacy && !(is_sheet && magic == Log::sheet_plan)) return false;
+    recipe = magic == Log::sheet_plan || magic == Log::legacy_plan;
     if (!io.path(target.path) || target.path.empty() ||
         !io.token(target.parent) || !target.parent.filesystem || !io.token(previous) ||
         !io.path(temporary) || !io.token(staged) || !io.scalar(proof.length) ||
         (recipe ? (!temporary.empty() || staged.filesystem || proof.length) :
                   (!staged.filesystem || proof.length <= 0 || proof.length > (80 << 20))) || !io.scalar(proof.checksum) ||
         !io.scalar(lease) || !io.token(checkpoint_version) || !io.scalar(edit_generation) ||
-        !io.scalar(original.width) || !io.scalar(original.height) || !frame.transfer(io) ||
-        (comparison && !transfer_comparison(io)) || (is_sheet && !transfer_sheet(io)) ||
+        ((!is_sheet || legacy) && (!io.scalar(original.width) || !io.scalar(original.height) ||
+                                   !frame.transfer(io) || !frame.restorable(original))) ||
+        (comparison && !transfer_comparison(io)) || (is_sheet && !transfer_sheet(io, legacy)) ||
         (history && (!previous.filesystem || !undo.transfer(io))) || !io.finish()) return false;
     if (reading) {
         if (previous.filesystem) target.version = previous;
         folder = parent_path(target.path);
     }
-    if (recipe) return frame.valid(original);
-    return frame.valid(original) && target.path != temporary && parent_path(temporary) == folder &&
+    if (recipe) return true;
+    return target.path != temporary && parent_path(temporary) == folder &&
            SingleExportJournal::stage_name(temporary);
 }
 
@@ -1566,23 +1593,26 @@ std::string ImageViewerWindow::Preset::description() const {
 struct ImageViewerWindow::BatchWindow final : Window {
     using Failure = BatchExportJournal::Failure;
     struct PagePlan : SheetPages {
-        size_t edited = SIZE_MAX;
-        Frame frame;
-        PngSize original;
-
-        bool transfer(BatchExportJournal::Codec &io, std::shared_ptr<Files> &files, size_t pages) {
+        bool transfer(BatchExportJournal::Codec &io, std::shared_ptr<Files> &files, size_t pages, bool legacy) {
             uint32_t images = files ? files->size() : 0;
             uint8_t background = layout.background;
             if (!io.scalar(images) || !io.scalar(rows) || !io.scalar(layout.columns) ||
                 !io.scalar(layout.cell) || !io.scalar(layout.gap) || !io.scalar(background) ||
                 background > PngSheet::Black || count(images) != pages ||
-                !io.text(pattern, 255) || !valid_pattern() || !io.scalar(edited)) return false;
+                !io.text(pattern, 255) || !valid_pattern()) return false;
             layout.background = static_cast<PngSheet::Background>(background);
-            if (edited != SIZE_MAX && (edited >= images || !io.scalar(original.width) ||
-                !io.scalar(original.height) || !frame.transfer(io) || !frame.valid(original))) return false;
             if (io.reading) files = std::make_shared<Files>(images);
+            if (legacy) {
+                size_t index = SIZE_MAX;
+                if (!io.scalar(index)) return false;
+                if (index != SIZE_MAX) {
+                    Preset cell;
+                    if (index >= images || !cell.transfer(io) || !cell.frame.restorable(cell.reference)) return false;
+                    (*files)[index].edit = SessionEdit::snapshot(cell.reference, cell.frame);
+                }
+            }
             for (auto &entry : *files)
-                if (!SingleExportJournal::sheet_input(io, entry.path, entry.parent, entry.version) ||
+                if (!Export::transfer_cell(io, entry, legacy) ||
                     io.bytes.size() > BatchExportJournal::maximum) return false;
             return true;
         }
@@ -2150,17 +2180,17 @@ struct ImageViewerWindow::BatchWindow final : Window {
         constexpr uint32_t spb4 = 0x34425053; // Full preset, independent of the account catalog.
         constexpr uint32_t spb5 = 0x35425053; // Per-row exact frame or identity, no global scaling.
         constexpr uint32_t spc1 = 0x31435053; // Disk copies, no pixel recipe.
-        constexpr uint32_t spp1 = 0x31505053; // Ordered sheet inputs followed by page publication records.
-        uint32_t magic = pages ? spp1 : originals ? spc1 : individual ? spb5 : preset ? spb4 : spb3, count = rows.size();
+        constexpr auto spp1 = BatchExportJournal::legacy_pages, spp2 = BatchExportJournal::pages_format;
+        uint32_t magic = pages ? spp2 : originals ? spc1 : individual ? spb5 : preset ? spb4 : spb3, count = rows.size();
         uint8_t flags = keep | ((originals ? overwrite : nearest) << 1) | (recipe.has_value() << 2);
-        if (!io.scalar(magic) || (pages ? magic != spp1 : originals ? magic != spc1 :
+        if (!io.scalar(magic) || (pages ? magic != spp1 && magic != spp2 : originals ? magic != spc1 :
             magic != spb1 && magic != spb2 && magic != spb3 && magic != spb4 && magic != spb5) ||
             !io.scalar(count) || !count || count > 4096 ||
             !io.scalar(flags) || flags > (magic == spb3 ? 7 : 3) || !io.scalar(longest) || longest < 0 || longest > PngSize::max_side ||
             !io.path(folder) || folder.empty() || !io.token(parent) || !parent.filesystem) return false;
         if (originals && (longest || flags == 3)) return false;
         if (magic == spb5 && (longest || flags > 1)) return false;
-        if (pages && (longest || flags > 1 || !pages->transfer(io, sources, count))) return false;
+        if (pages && (longest || flags > 1 || !pages->transfer(io, sources, count, magic == spp1))) return false;
         if (reading) {
             individual = magic == spb5;
             preset.reset();
@@ -2283,10 +2313,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
             if (individual) for (size_t i = 0; i < rows.size(); ++i) {
                 const auto &edit = (*sources)[i].edit;
                 if (!edit) continue;
-                if (edit->cursor >= edit->frames.size() || !edit->frames[edit->cursor].restorable(edit->reference))
+                const auto *selected = edit->selected();
+                if (!selected)
                     return message->set_text("Invalid collection edits for image " + std::to_string(i + 1));
                 rows[i].source = edit->reference;
-                rows[i].edit = edit->frames[edit->cursor];
+                rows[i].edit = *selected;
             }
         }
         keep = copies->is_checked();
@@ -2350,7 +2381,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         }
     }
 
-    void plan_page(size_t i, PngNames &names, Export &task) {
+    void plan_page(size_t i, PngNames &names, Worker &engine, Export &task) {
         auto &row = rows[i];
         const bool new_copy = int(i) == resolve;
         if (!new_copy && row.skipped && !keep) {
@@ -2373,6 +2404,23 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 row.conflict = true;
                 row.result = "Source " + std::to_string(j + 1) + " changed; restore or start a new plan";
                 return;
+            }
+            const auto &entry = (*sources)[j];
+            if (!published && entry.edit) {
+                Worker::Job input;
+                PngSize size;
+                input.measure = &size;
+                input.generation = task.generation;
+                input.document = std::make_shared<Document>();
+                input.document->collection = sources;
+                input.document->position = j;
+                input.document->path = entry.path;
+                if (!entry.edit->selected() || !engine.decode(input) || !(size == entry.edit->reference)) {
+                    row.conflict = true;
+                    row.result = "Source " + std::to_string(j + 1) + ": " +
+                                 (input.error ? input.error : "Edit dimensions do not match");
+                    return;
+                }
             }
         }
         if (published) return;
@@ -2427,7 +2475,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
             auto &row = rows[i];
             row.ready = row.conflict = row.source_changed = false;
             if (pages) {
-                plan_page(i, names, task);
+                plan_page(i, names, engine, task);
                 continue;
             }
             auto &entry = (*sources)[i];
@@ -2599,9 +2647,6 @@ struct ImageViewerWindow::BatchWindow final : Window {
             auto first = pages->first(cursor), end = pages->end(cursor, sources->size());
             output.sheet = std::make_shared<Files>(sources->begin() + first, sources->begin() + end);
             output.layout = pages->layout;
-            output.active_cell = pages->edited >= first && pages->edited < end ? pages->edited - first : SIZE_MAX;
-            output.frame = pages->frame;
-            output.original = pages->original;
             output.rebuilding = output.confirmed = true;
         }
         int error = row.state == Row::Unpublished ? convert(engine, output) : resume_stage(engine, output);
@@ -2814,6 +2859,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
                     dimensions += row.edit->resize.nearest ? " · nearest" : " · smooth";
             }
             auto prefix = pages ? "#" + std::to_string(i + 1) + " · " + pages->range(i, sources->size()) + " · " : std::string{};
+            if (pages) {
+                auto edits = std::count_if(sources->begin() + pages->first(i), sources->begin() + pages->end(i, sources->size()),
+                                           [](const Entry &entry) { return bool(entry.edit); });
+                if (edits) prefix += std::to_string(edits) + " edited · ";
+            }
             if (row.source_changed) {
                 ++changed;
                 prefix += "Source changed or missing · ";
@@ -2921,14 +2971,26 @@ struct ImageViewerWindow::SheetWindow final : Window {
         place(all, 16, 84, 568);
         place(list, 16, 120, 568, 206);
         std::vector<ListEntry> items;
-        for (size_t i = 0; i < total; ++i)
-            items.push_back({(i == active ? "[Current] " : "") + (*files)[i].path, {}, {}});
+        for (size_t i = 0; i < total; ++i) {
+            const auto &entry = (*files)[i];
+            std::string label = i == active ? "[Current] " : "";
+            if (entry.edit) {
+                const auto *frame = entry.edit->selected();
+                if (!frame) label += "[Invalid edits] ";
+                else {
+                    auto region = frame->region();
+                    label += Preset{entry.edit->reference, *frame}.description() + " · " +
+                             std::to_string(region.size.width) + "×" + std::to_string(region.size.height) + " — ";
+                }
+            }
+            items.push_back({label + entry.path, entry.path, {}});
+        }
         list->set_multiple(true);
         list->set_entries(std::move(items));
         list->set_selected(active < total ? int(active) : 0);
         list->on_selected.connect([this](int) { refresh(); });
         all->on_toggled.connect([this](bool) { refresh(); });
-        place(std::make_shared<Label>("Blank rows = one PNG. Includes current edits; others from disk."), 16, 330, 568);
+        place(std::make_shared<Label>("Blank rows = one PNG. Each image keeps its own edits."), 16, 330, 568);
         place(preview, 16, 366, 568);
         auto cancel = std::make_shared<Button>("Cancel");
         auto resume = std::make_shared<Button>("Resume saved pages…");
@@ -2942,27 +3004,25 @@ struct ImageViewerWindow::SheetWindow final : Window {
         place(cancel, 306, 418, 124);
         place(save, 444, 418, 140);
         cancel->on_click.connect([this] { close(); });
-        save->on_click.connect([this, &owner, files, active, ticket] {
+        save->on_click.connect([this, &owner, files, ticket, revision = owner.edit_generation_] {
             if (!ready) return;
+            if (!owner.current_ || ticket != owner.worker_->generation || owner.transforming() ||
+                revision != owner.edit_generation_)
+                return preview->set_text("Collection changed; reopen sheet options");
             try {
                 auto sources = std::make_shared<Files>();
-                size_t current = SIZE_MAX;
                 for (size_t i = 0; i < total; ++i) {
                     if (!all->is_checked() && !list->selected_indices().count(i)) continue;
                     if (!(*files)[i].pinned.info.st_mode) {
                         preview->set_text("Changed or unreadable: " + owner.filename_only((*files)[i].path));
                         return;
                     }
-                    if (i == active) current = sources->size();
+                    if ((*files)[i].edit && !(*files)[i].edit->selected())
+                        return preview->set_text("Invalid edits for image " + std::to_string(i + 1));
                     sources->push_back((*files)[i]);
                 }
                 if (!fields[3]->text().empty()) {
                     if (!plan.count(sources->size())) return refresh();
-                    if (!owner.current_ || ticket != owner.worker_->generation || owner.transforming())
-                        return preview->set_text("Collection changed; reopen sheet options");
-                    plan.edited = current;
-                    plan.frame = owner.painted_.frame();
-                    plan.original = owner.current_->original.oriented_size();
                     auto folder = owner.directory_.empty() ? parent_path(sources->front().path) : owner.directory_;
                     owner.batch_window_ = std::make_shared<BatchWindow>(owner, std::move(*sources), folder, 0,
                         std::nullopt, false, plan);
@@ -2971,7 +3031,7 @@ struct ImageViewerWindow::SheetWindow final : Window {
                 }
                 if (!layout.dimensions(sources->size()).valid()) return refresh();
                 close();
-                owner.save_sheet(sources, current, layout, ticket);
+                owner.save_sheet(sources, layout, ticket);
             } catch (const std::bad_alloc &) { preview->set_text("Not enough memory for selection"); }
         });
         refresh();
@@ -3328,8 +3388,12 @@ void ImageViewerWindow::choose_sheet() try {
         if (current_->collection) entry = (*current_->collection)[i];
         else entry.path = image_path(i);
         auto slot = i - first_tile_;
-        if (i == active && entry.path == current_file_) entry.pinned = displayed_;
-        else if (slot < strip_.size() && strip_[slot].path == entry.path && strip_[slot].surface.pixman_image())
+        if (i == active && entry.path == current_file_) {
+            entry.pinned = displayed_;
+            const auto size = current_->original.oriented_size();
+            const auto frame = painted_.frame();
+            entry.edit = frame == Frame::original(size) ? nullptr : SessionEdit::snapshot(size, frame);
+        } else if (slot < strip_.size() && strip_[slot].path == entry.path && strip_[slot].surface.pixman_image())
             entry.pinned = strip_[slot].version;
         files->push_back(std::move(entry));
     }
@@ -3367,27 +3431,25 @@ void ImageViewerWindow::pin_sources(std::shared_ptr<Files> files, uint64_t ticke
     });
 }
 
-void ImageViewerWindow::save_sheet(std::shared_ptr<const Files> files, size_t active, PngSheet layout,
+void ImageViewerWindow::save_sheet(std::shared_ptr<const Files> files, PngSheet layout,
                                    uint64_t ticket) try {
     if (refresh_blocked() || pending_sync_ || ticket != worker_->generation)
         return (void)fail(current_file_, "Collection changed; reopen sheet options");
     picker_ = std::make_shared<FilePicker>("Save contact sheet", true, "contact-sheet.png", this,
                                            std::vector<FilePicker::Filter>{{"PNG", {".png"}}});
     picker_->set_save_extension(".png");
-    picker_->on_save().connect([this, files, active, layout, ticket, frame = painted_.frame()](const auto &target) {
+    picker_->on_save().connect([this, files, layout, ticket, frame = painted_.frame()](const auto &target) {
         if (worker_->stopping || exporting_ || loading_ || pending_sync_ || transforming() ||
             ticket != worker_->generation || !(frame == painted_.frame()))
             return (void)fail(target.path, "Collection changed; sheet cancelled");
         auto job = std::make_shared<Export>();
         job->sheet = files;
-        job->active_cell = active;
         job->layout = layout;
+        job->edit_generation = edit_generation_;
         job->target = target;
         job->generation = ticket;
         job->document = current_;
         job->displayed = displayed_;
-        job->frame = frame;
-        job->resized = current_->resized;
         submit_export(job);
     });
     picker_->show();
@@ -4538,11 +4600,6 @@ int ImageViewerWindow::Worker::compose(Export &job, ImagePixels &canvas) {
     if (int error = job.layout.create(canvas, job.sheet->size(), job.cancelled)) return error;
     for (size_t i = 0; i < job.sheet->size(); ++i) {
         if (job.cancelled || job.generation != generation) return ECANCELED;
-        if (i == job.active_cell && !job.rebuilding) {
-            if (int error = job.layout.place(canvas, i, job.pixels(), job.frame.transform,
-                                             job.frame.region(), job.cancelled)) return error;
-            continue;
-        }
         Job input;
         input.generation = job.generation;
         input.document = std::make_shared<Document>();
@@ -4554,21 +4611,25 @@ int ImageViewerWindow::Worker::compose(Export &job, ImagePixels &canvas) {
             job.conflict = input.error;
             return input.conflict ? EAGAIN : EIO;
         }
-        if (i == job.active_cell) {
-            auto size = doc.original.oriented_size();
-            if (!(size == job.original) || !job.frame.valid(size)) return EAGAIN;
-            auto &scale = job.frame.resize;
+        const auto size = doc.original.oriented_size();
+        const auto &edit = (*job.sheet)[i].edit;
+        auto frame = Frame::original(size);
+        if (edit) {
+            const auto *selected = edit->selected();
+            if (!selected || !(size == edit->reference)) {
+                job.conflict = "Sheet edit does not match source dimensions";
+                return EAGAIN;
+            }
+            frame = *selected;
+            const auto &scale = frame.resize;
             if (!(scale == Frame::original(size).resize)) {
                 ImagePixels resized;
                 if (int error = resample(doc.original, scale.size, scale.nearest, resized, generation,
                                          job.generation, scale.source)) return error;
                 doc.original = std::move(resized);
             }
-            if (int error = job.layout.place(canvas, i, doc.original, job.frame.transform,
-                                             job.frame.region(), job.cancelled)) return error;
-            continue;
         }
-        if (int error = job.layout.place(canvas, i, doc.original, {}, {0, 0, doc.original.oriented_size()},
+        if (int error = job.layout.place(canvas, i, doc.original, frame.transform, frame.region(),
                                          job.cancelled)) return error;
     }
     return 0;
@@ -4591,7 +4652,10 @@ int ImageViewerWindow::Worker::save(Export &job) {
         if (lock->open_locked(true) != ProfileRead::Loaded || !job.journal.current() ||
             !job.undo.current(job.journal.slot)) return EAGAIN;
     }
-    if (job.copy_fd < 0 && !job.rebuilding) {
+    if (job.sheet) {
+        job.original = job.layout.dimensions(job.sheet->size());
+        job.frame = Frame::original(job.original);
+    } else if (job.copy_fd < 0 && !job.rebuilding) {
         job.original = job.document->original.oriented_size();
         if (!job.frame.valid(job.original) || !(job.frame.resize.size == job.pixels().oriented_size())) return EINVAL;
     }
@@ -5778,7 +5842,8 @@ void ImageViewerWindow::receive_render() try {
                                   output->space_preview, output->target.version ? "Replace" : "Save", [this, output] {
                     if (worker_->stopping || exporting_) return;
                     if (output->generation != worker_->generation || output->document != current_ ||
-                        (!output->rebuilding && !(output->frame == painted_.frame())) ||
+                        (!output->rebuilding && (output->sheet ? output->edit_generation != edit_generation_ :
+                                                 !(output->frame == painted_.frame()))) ||
                         loading_ || transforming()) {
                         fail(output->target.path, "Image changed; export cancelled");
                         return;

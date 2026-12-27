@@ -11,6 +11,8 @@ struct SingleExportJournal {
     // Independent quotas, with a single cursor for the PNG log.
     static constexpr unsigned first_sheet = 32, first_undo = 64, slots = 96;
     static constexpr size_t comparison_limit = 2048 + 2 * 4096;
+    static constexpr uint32_t legacy_stage = 0x31534853, legacy_plan = 0x32534853; // SHS1/2
+    static constexpr uint32_t sheet_stage = 0x33534853, sheet_plan = 0x34534853; // SHS3/4
     unsigned slot{slots};
     file_version_t version{};
 

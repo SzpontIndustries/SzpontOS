@@ -33,6 +33,8 @@ class BatchExportJournal {
     }
 public:
     static constexpr size_t maximum = 24u << 20;
+    static constexpr uint32_t legacy_pages = 0x31505053; // SPP1: one edited index
+    static constexpr uint32_t pages_format = 0x32505053; // SPP2: optional frame per input
     explicit BatchExportJournal(bool originals = false, bool pages = false)
         : name((pages ? "szpontview-pages-" : originals ? "szpontview-originals-" : "szpontview-batch-") + std::to_string(getuid())) {}
     static bool read_bytes(int fd, std::string &data, size_t limit = maximum) {
