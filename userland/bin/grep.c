@@ -4,183 +4,353 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 
+#define _GNU_SOURCE
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <locale.h>
+#include <regex.h>
+#include <signal.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdbool.h>
+#include <sys/stat.h>
 #include <unistd.h>
-#include <regex.h>
-#include <locale.h>
+
+static struct {
+    bool ignore_case, invert, number, count, list, quiet;
+    bool recursive, follow, color, multiple;
+    char syntax, prefix;
+} opt;
+static bool found, failed, output_failed;
+
+typedef struct {
+    const char *text;
+    size_t len;
+    regex_t regex;
+} Pattern;
+
+static Pattern *patterns;
+static size_t npatterns, capacity;
 
 static void usage(void) {
-    fprintf(stderr, "Usage: grep [-ivnclE] pattern [file ...]\n");
-    fprintf(stderr, "  -i  Ignore case distinctions\n");
-    fprintf(stderr, "  -v  Invert match (select non-matching lines)\n");
-    fprintf(stderr, "  -n  Print line number with output lines\n");
-    fprintf(stderr, "  -c  Print only a count of selected lines\n");
-    fprintf(stderr, "  -l  Print only names of files with matching lines\n");
-    fprintf(stderr, "  -E  Interpret pattern as an extended regular expression\n");
+    fprintf(stderr, "Usage: grep [-ivnclqHh] [-rR] [-EF] [-e pattern ...] [pattern] [file ...]\n"
+                    "  -r  Search directories recursively (default: .)\n"
+                    "  -R  Also follow symbolic links inside directories\n"
+                    "  -E  Use extended regular expressions\n"
+                    "  -F  Match fixed strings\n"
+                    "  -e  Add a pattern (repeatable)\n"
+                    "  -i  Ignore case distinctions\n"
+                    "  -v  Select non-matching lines\n"
+                    "  -n  Print line numbers\n"
+                    "  -H  Always print filename prefixes\n"
+                    "  -h  Suppress filename prefixes\n"
+                    "  -c  Count selected lines per file\n"
+                    "  -l  List files with selected lines\n"
+                    "  -q  Stop silently at the first selected line\n");
 }
 
-static int grep_file(FILE *f, const char *filename, regex_t *preg, bool opt_v, bool opt_n, bool opt_c, bool opt_l,
-                     bool multiple_files) {
-    char *line = NULL;
-    size_t capacity = 0;
-    ssize_t len;
-    bool color = isatty(STDOUT_FILENO);
-    size_t line_num = 0;
-    size_t match_count = 0;
+static void report(const char *name) {
+    int error = errno;
+    fprintf(stderr, "grep: %s: %s\n", name, strerror(error ? error : EIO));
+    failed = true;
+}
 
-    while ((len = getline(&line, &capacity, f)) >= 0) {
-        line_num++;
-        if (len && line[len - 1] == '\n') --len;
+static bool stopped(void) {
+    return output_failed || (opt.quiet && found);
+}
 
-        regmatch_t bounds = {0, len};
-        int r = regexec(preg, line, 1, &bounds, REG_STARTEND);
-        if (r != 0 && r != REG_NOMATCH) {
+/* Keep slices of argv until all flags (including those after -e) are known. */
+static void add_patterns(char *text) {
+    for (;;) {
+        char *next = strchr(text, '\n');
+        if (next) *next++ = '\0';
+        if (npatterns == capacity) {
+            capacity = capacity ? capacity * 2 : 8;
+            Pattern *p = realloc(patterns, capacity * sizeof(*p));
+            if (!p) {
+                report("patterns");
+                exit(2);
+            }
+            patterns = p;
+        }
+        patterns[npatterns++] = (Pattern){.text = text, .len = strlen(text)};
+        if (!next) break;
+        text = next;
+    }
+}
+
+static bool literal_search(void) {
+    return opt.syntax == 'F' && !opt.ignore_case;
+}
+
+static bool compile_patterns(void) {
+    if (literal_search()) return true;
+    int flags = REG_NOSUB | (opt.ignore_case ? REG_ICASE : 0);
+    if (opt.syntax) flags |= REG_EXTENDED;
+    for (size_t i = 0; i < npatterns; ++i) {
+        Pattern *p = &patterns[i];
+        char *quoted = NULL;
+        /* Reuse the engine's Unicode case folding for -Fi. */
+        if (opt.syntax == 'F') {
+            quoted = malloc(2 * p->len + 1);
+            if (!quoted) {
+                report("pattern");
+                return false;
+            }
+            char *out = quoted;
+            for (const char *s = p->text; *s; ++s) {
+                if (strchr("\\.^$[()|*+?{", *s)) *out++ = '\\';
+                *out++ = *s;
+            }
+            *out = '\0';
+        }
+        int err = regcomp(&p->regex, quoted ? quoted : p->text, flags);
+        free(quoted);
+        if (err) {
             char msg[128];
-            regerror(r, preg, msg, sizeof(msg));
-            fprintf(stderr, "grep: %s:%zu: %s\n", filename, line_num, msg);
-            free(line);
-            return 2;
-        }
-        bool match = (r == 0);
-        if (opt_v)
-            match = !match;
-
-        if (match) {
-            match_count++;
-            if (opt_l) {
-                printf("%s\n", filename);
-                free(line);
-                return 0;
-            }
-            if (!opt_c) {
-                if (multiple_files) {
-                    printf(color ? "\033[35m%s\033[0m:" : "%s:", filename);
-                }
-                if (opt_n) {
-                    printf(color ? "\033[32m%zu\033[0m:" : "%zu:", line_num);
-                }
-                line[len] = '\n';
-                size_t bytes = (size_t)len + 1;
-                if (fwrite(line, 1, bytes, stdout) != bytes) {
-                    perror("grep: stdout");
-                    free(line);
-                    return 2;
-                }
-            }
+            regerror(err, &p->regex, msg, sizeof(msg));
+            fprintf(stderr, "grep: invalid regex '%s': %s\n", p->text, msg);
+            return false;
         }
     }
-
-    free(line);
-    if (ferror(f) || !feof(f)) {
-        perror(filename);
-        return 2;
-    }
-    if (opt_c && !opt_l) {
-        if (multiple_files) {
-            printf("%s:%zu\n", filename, match_count);
-        } else {
-            printf("%zu\n", match_count);
-        }
-    }
-    return match_count ? 0 : 1;
+    return true;
 }
 
-int main(int argc, char *argv[]) {
-    setlocale(LC_CTYPE, "");
-    bool opt_i = false;
-    bool opt_v = false;
-    bool opt_n = false;
-    bool opt_c = false;
-    bool opt_l = false;
-    bool opt_E = false;
+static int matches(const char *line, ssize_t len, const char *name, size_t number) {
+    for (size_t i = 0; i < npatterns; ++i) {
+        Pattern *p = &patterns[i];
+        if (literal_search()) {
+            if (memmem(line, len, p->text, p->len)) return 1;
+            continue;
+        }
+        regmatch_t bounds = {0, len};
+        int err = regexec(&p->regex, line, 1, &bounds, REG_STARTEND);
+        if (!err) return 1;
+        if (err != REG_NOMATCH) {
+            char msg[128];
+            regerror(err, &p->regex, msg, sizeof(msg));
+            fprintf(stderr, "grep: %s:%zu: %s\n", name, number, msg);
+            failed = true;
+            return -1;
+        }
+    }
+    return 0;
+}
 
-    int opt_idx = 1;
-    while (opt_idx < argc && argv[opt_idx][0] == '-' && argv[opt_idx][1] != '\0') {
-        if (strcmp(argv[opt_idx], "--") == 0) {
-            ++opt_idx;
+static void grep_file(FILE *file, const char *name, bool nested) {
+    bool prefix = opt.prefix ? opt.prefix == 'H' : nested || opt.multiple;
+    char *line = NULL;
+    size_t size = 0, number = 0, count = 0;
+    for (;;) {
+        errno = 0;
+        ssize_t len = getline(&line, &size, file);
+        if (len < 0 || ferror(file)) {
+            if (ferror(file) || !feof(file)) report(name);
+            else if (opt.count && !opt.list && !opt.quiet) {
+                if (prefix && printf("%s:", name) < 0) goto write_error;
+                if (printf("%zu\n", count) < 0) goto write_error;
+            }
             break;
         }
-        if (strcmp(argv[opt_idx], "--help") == 0) {
+        ++number;
+        if (len && line[len - 1] == '\n') --len;
+        int match = matches(line, len, name, number);
+        if (match < 0) break;
+        if (match == opt.invert) continue;
+        found = true;
+        if (opt.quiet) break;
+        if (opt.list) {
+            if (printf("%s\n", name) < 0) goto write_error;
+            break;
+        }
+        ++count;
+        if (opt.count) continue;
+        if (prefix && printf(opt.color ? "\033[35m%s\033[0m:" : "%s:", name) < 0) goto write_error;
+        if (opt.number && printf(opt.color ? "\033[32m%zu\033[0m:" : "%zu:", number) < 0) goto write_error;
+        line[len++] = '\n';
+        if (fwrite(line, 1, len, stdout) != (size_t)len || ferror(stdout)) goto write_error;
+    }
+    free(line);
+    return;
+
+write_error:
+    report("stdout");
+    output_failed = true;
+    free(line);
+}
+
+/* One descriptor per active directory, independent of directory width. */
+enum { MAX_DEPTH = 64 };
+static struct { dev_t dev; ino_t ino; } ancestors[MAX_DEPTH];
+static char path[PATH_MAX];
+
+static void search(int parent, const char *name, size_t depth) {
+    bool follow = !depth || opt.follow;
+    struct stat st;
+    if (fstatat(parent, name, &st, follow ? 0 : AT_SYMLINK_NOFOLLOW) < 0) {
+        report(path);
+        return;
+    }
+    bool directory = S_ISDIR(st.st_mode);
+    if (directory && (!opt.recursive || depth == MAX_DEPTH)) {
+        fprintf(stderr, "grep: %s: %s\n", path, opt.recursive ? "directory depth limit exceeded" : "is a directory");
+        failed = true;
+        return;
+    }
+    /* Skip physical links, devices and FIFOs discovered during traversal. */
+    if (depth && !directory && !S_ISREG(st.st_mode)) return;
+    int flags = O_RDONLY | (follow ? 0 : O_NOFOLLOW);
+    if (directory) flags |= O_DIRECTORY;
+    else if (depth) flags |= O_NONBLOCK;
+    int fd = openat(parent, name, flags);
+    if (fd < 0) {
+        report(path);
+        return;
+    }
+    struct stat actual;
+    if (fstat(fd, &actual) < 0) {
+        report(path);
+        close(fd);
+        return;
+    }
+    if (actual.st_dev != st.st_dev || actual.st_ino != st.st_ino) {
+        fprintf(stderr, "grep: %s: file changed during traversal\n", path);
+        failed = true;
+        close(fd);
+        return;
+    }
+    if (!directory) {
+        FILE *file = fdopen(fd, "r");
+        if (!file) {
+            report(path);
+            close(fd);
+            return;
+        }
+        grep_file(file, path, depth != 0);
+        if (fclose(file) == EOF) report(path);
+        return;
+    }
+
+    for (size_t i = 0; i < depth; ++i) {
+        if (ancestors[i].dev == st.st_dev && ancestors[i].ino == st.st_ino) {
+            fprintf(stderr, "grep: %s: warning: recursive directory loop\n", path);
+            close(fd);
+            return;
+        }
+    }
+    ancestors[depth].dev = st.st_dev;
+    ancestors[depth].ino = st.st_ino;
+    DIR *dir = fdopendir(fd);
+    if (!dir) {
+        report(path);
+        close(fd);
+        return;
+    }
+    size_t len = strlen(path);
+    size_t start = len + (len && path[len - 1] != '/');
+    while (!stopped()) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            if (errno == EINTR) continue;
+            if (errno) report(path);
+            break;
+        }
+        const char *child = entry->d_name;
+        if (!strcmp(child, ".") || !strcmp(child, "..")) continue;
+        size_t n = strlen(child);
+        if (n >= sizeof(path) - start) {
+            fprintf(stderr, "grep: %s/%s: path too long\n", path, child);
+            failed = true;
+            continue;
+        }
+        if (start != len) path[len] = '/';
+        memcpy(path + start, child, n + 1);
+        search(fd, child, depth + 1);
+        path[len] = '\0';
+    }
+    if (closedir(dir) < 0) report(path);
+}
+
+int main(int argc, char **argv) {
+    setlocale(LC_CTYPE, "");
+    int i = 1;
+    while (i < argc && argv[i][0] == '-' && argv[i][1]) {
+        char *arg = argv[i++];
+        if (!strcmp(arg, "--")) break;
+        if (!strcmp(arg, "--help")) {
             usage();
             return 0;
         }
-        for (int j = 1; argv[opt_idx][j]; j++) {
-            switch (argv[opt_idx][j]) {
-            case 'i':
-                opt_i = true;
+        while (*++arg) {
+            switch (*arg) {
+            case 'i': opt.ignore_case = true; break;
+            case 'v': opt.invert = true; break;
+            case 'n': opt.number = true; break;
+            case 'c': opt.count = true; break;
+            case 'l': opt.list = true; break;
+            case 'q': opt.quiet = true; break;
+            case 'H': case 'h': opt.prefix = *arg; break;
+            case 'r': case 'R':
+                opt.recursive = true;
+                opt.follow = *arg == 'R';
                 break;
-            case 'v':
-                opt_v = true;
+            case 'E': case 'F':
+                if (opt.syntax && opt.syntax != *arg) {
+                    fprintf(stderr, "grep: -E and -F are mutually exclusive\n");
+                    return 2;
+                }
+                opt.syntax = *arg;
                 break;
-            case 'n':
-                opt_n = true;
-                break;
-            case 'c':
-                opt_c = true;
-                break;
-            case 'l':
-                opt_l = true;
-                break;
-            case 'E':
-                opt_E = true;
+            case 'e':
+                if (arg[1]) {
+                    char *text = arg + 1;
+                    arg += strlen(arg) - 1;
+                    add_patterns(text);
+                } else if (i < argc) add_patterns(argv[i++]);
+                else {
+                    usage();
+                    return 2;
+                }
                 break;
             default:
-                fprintf(stderr, "grep: invalid option -- '%c'\n", argv[opt_idx][j]);
+                fprintf(stderr, "grep: invalid option -- '%c'\n", *arg);
                 usage();
                 return 2;
             }
         }
-        opt_idx++;
     }
-
-    if (opt_idx >= argc) {
-        usage();
-        return 2;
-    }
-
-    const char *pattern = argv[opt_idx++];
-    int cflags = REG_NOSUB;
-    if (opt_i)
-        cflags |= REG_ICASE;
-    if (opt_E)
-        cflags |= REG_EXTENDED;
-
-    regex_t preg;
-    int err = regcomp(&preg, pattern, cflags);
-    if (err != 0) {
-        char errbuf[128];
-        regerror(err, &preg, errbuf, sizeof(errbuf));
-        fprintf(stderr, "grep: invalid regex '%s': %s\n", pattern, errbuf);
-        return 2;
-    }
-
-    int files_start = opt_idx;
-    int file_count = argc - files_start;
-
-    int status = 1;
-    if (file_count == 0) {
-        status = grep_file(stdin, "(standard input)", &preg, opt_v, opt_n, opt_c, opt_l, false);
-    } else {
-        bool multiple = (file_count > 1);
-        for (int i = files_start; i < argc; i++) {
-            bool use_stdin = strcmp(argv[i], "-") == 0;
-            FILE *f = use_stdin ? stdin : fopen(argv[i], "r");
-            if (!f) {
-                perror(argv[i]);
-                status = 2;
-                continue;
-            }
-            int result = grep_file(f, use_stdin ? "(standard input)" : argv[i], &preg,
-                                   opt_v, opt_n, opt_c, opt_l, multiple);
-            if (result == 2 || status == 1) status = result;
-            if (!use_stdin) fclose(f);
+    if (!npatterns) {
+        if (i == argc) {
+            usage();
+            return 2;
         }
+        add_patterns(argv[i++]);
     }
+    if (!compile_patterns()) return 2;
+    signal(SIGPIPE, SIG_IGN);
+    opt.color = isatty(STDOUT_FILENO);
+    opt.multiple = argc - i > 1;
+    do {
+        const char *operand = i < argc ? argv[i] : (opt.recursive ? "." : "-");
+        if (!strcmp(operand, "-")) grep_file(stdin, "(standard input)", false);
+        else if (strlen(operand) >= sizeof(path)) {
+            errno = ENAMETOOLONG;
+            report(operand);
+        } else {
+            strcpy(path, operand);
+            search(AT_FDCWD, path, 0);
+        }
+    } while (++i < argc && !stopped());
 
-    regfree(&preg);
-    if (fflush(stdout) == EOF || ferror(stdout)) return 2;
-    return status;
+    if (!literal_search()) {
+        for (size_t j = 0; j < npatterns; ++j) regfree(&patterns[j].regex);
+    }
+    free(patterns);
+    if (!output_failed && (fflush(stdout) == EOF || ferror(stdout))) report("stdout");
+    if (opt.quiet && found) return 0;
+    return failed ? 2 : !found;
 }
