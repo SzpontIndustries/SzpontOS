@@ -738,8 +738,8 @@ private:
     struct ProfileQueue {
         bool active{};
         std::deque<std::unique_ptr<FileJob>> jobs;
-    } defaults_queue_, history_queue_, archive_queue_;
-    ProfileQueue &profile_queue(Operation op);
+    } defaults_queue_, history_queue_, archive_queue_, session_queue_;
+    ProfileQueue &profile_queue(const FileJob &job);
     void advance_profile(ProfileQueue &queue);
     void finish_profile(std::unique_ptr<FileJob> job);
     unsigned long waiting_profile_{};
@@ -1732,10 +1732,12 @@ private:
             break;
         }
         case Operation::SearchTabs:
+        case Operation::RecoverProfile:
         case Operation::LoadPreferences:
         case Operation::SavePreferences:
         case Operation::ResetPreferences:
         case Operation::LoadSession:
+        case Operation::ResolveSession:
         case Operation::SaveSession:
         case Operation::ClearSession:
             break; // Window-owned jobs are dispatched by EditorTabs.
@@ -3035,6 +3037,11 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
     });
     // The first editable tab must already have the account's clean baseline.
     io_.submit(std::make_unique<FileJob>(Operation::LoadPreferences, 0, 0));
+    for (const char *name : {"recent", "versions"}) {
+        auto job = std::make_unique<FileJob>(Operation::RecoverProfile, 0, 0);
+        job->path = name;
+        submit_profile(std::move(job));
+    }
     window_.set_close_guard([this]() {
         if (tabs_.empty()) return true;
         if (!committing_ && !window_.editor->modal() && !window_.editor->closing_) {
@@ -3052,21 +3059,18 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
                 finish_search(std::static_pointer_cast<TabSearch>(job->search));
                 continue;
             }
-            if (job->op == Operation::LoadPreferences) {
+            if (job->op == Operation::LoadPreferences && !job->profile_job) {
                 preferences_ = job->preferences;
                 add();
                 window_.focus_ready();
-                if (!job->error.empty()) window_.editor->status(job->error, true);
+                if (!job->error.empty()) {
+                    job->profile_job = true;
+                    finish_profile(std::move(job));
+                }
                 continue;
             }
             if (job->profile_job) {
                 finish_profile(std::move(job));
-                continue;
-            }
-            if (job->op == Operation::SaveSession || job->op == Operation::ClearSession) {
-                if (window_.editor && !job->error.empty()) window_.editor->status(job->error, true);
-                else if (window_.editor && job->op == Operation::ClearSession) window_.editor->status("Saved session cleared.");
-                if (job->op == Operation::ClearSession) clearing_ = false;
                 continue;
             }
             if (!job->owner) {
@@ -3095,8 +3099,11 @@ void EditorTabs::save_preferences(EditorPreferences value, bool reset) {
     submit_profile(std::move(job));
 }
 
-EditorTabs::ProfileQueue &EditorTabs::profile_queue(Operation op) {
-    if (op == Operation::SavePreferences || op == Operation::ResetPreferences) return defaults_queue_;
+EditorTabs::ProfileQueue &EditorTabs::profile_queue(const FileJob &job) {
+    auto op = job.op;
+    if (job.session) return session_queue_;
+    if (op == Operation::RecoverProfile) return job.path == "versions" ? archive_queue_ : history_queue_;
+    if (op == Operation::LoadPreferences || op == Operation::SavePreferences || op == Operation::ResetPreferences) return defaults_queue_;
     return op == Operation::ClearVersions ? archive_queue_ : history_queue_;
 }
 
@@ -3109,9 +3116,9 @@ void EditorTabs::advance_profile(ProfileQueue &queue) {
 
 void EditorTabs::submit_profile(std::unique_ptr<FileJob> job) {
     job->profile_job = true;
-    auto &queue = profile_queue(job->op);
+    auto &queue = profile_queue(*job);
     // While a write is blocked only the latest adjacent cursor update matters.
-    if (job->op == Operation::UpdatePosition && !queue.jobs.empty()) {
+    if ((job->op == Operation::UpdatePosition || job->op == Operation::SaveSession) && !queue.jobs.empty()) {
         auto &last = *queue.jobs.back();
         if (last.op == job->op && last.base == job->base && last.error.empty()) queue.jobs.pop_back();
     }
@@ -3120,12 +3127,45 @@ void EditorTabs::submit_profile(std::unique_ptr<FileJob> job) {
 }
 
 void EditorTabs::finish_profile(std::unique_ptr<FileJob> job) {
-    auto &queue = profile_queue(job->op);
+    auto &queue = profile_queue(*job);
     queue.active = false;
     auto *editor = window_.editor;
     if (!job->error.empty()) {
-        if (editor) editor->status(job->error + " F10: retry or discard.", true);
+        if (job->op == Operation::LoadSession) {
+            tracking_ = restoring_ = false;
+            if (startup_) scan(); // Recovery leases are independent of the workspace manifest.
+            startup_ = false;
+        }
+        if (editor) editor->status(job->error + " F10: review pending change.", true);
         queue.jobs.push_front(std::move(job));
+    } else if (&queue == &session_queue_) {
+        if (job->discard_profile) {
+            tracking_ = restoring_ = clearing_ = false;
+            queue.jobs.clear();
+            if (editor) editor->status("Session tracking stopped. Recovery files kept.");
+        } else if (job->op == Operation::ResolveSession) {
+            if (editor) editor->status("Session publication confirmed.");
+        } else if (job->op == Operation::LoadSession) {
+            if (!job->recovery_error.empty()) {
+                auto retry = std::make_unique<FileJob>(Operation::ResolveSession, 0, 0);
+                retry->session = session_;
+                retry->profile_job = true;
+                retry->error = job->recovery_error;
+                queue.jobs.push_front(std::move(retry));
+                if (editor) editor->status(job->recovery_error + " F10: retry.", true);
+            }
+            arrivals_.push_back(std::move(job));
+        } else if (job->op == Operation::ClearSession) {
+            clearing_ = false;
+            if (editor) editor->status("Saved session cleared.");
+        }
+    } else if (job->op == Operation::RecoverProfile) {
+        if (editor && job->profile.published.filesystem) editor->status("Profile publication recovered.");
+    } else if (job->op == Operation::LoadPreferences) {
+        if (!job->discard_profile && !saving_preferences_) {
+            preferences_ = job->preferences;
+            for (auto &tab : tabs_) tab->refresh_defaults(false);
+        }
     } else if (&queue == &defaults_queue_) {
         preferences_ = job->preferences;
         saving_preferences_ = false;
@@ -3140,14 +3180,15 @@ void EditorTabs::finish_profile(std::unique_ptr<FileJob> job) {
 
 void EditorTabs::drain_profile(Editor &editor) {
     waiting_profile_ = editor.id_;
-    for (auto *queue : {&defaults_queue_, &history_queue_, &archive_queue_})
+    for (auto *queue : {&session_queue_, &defaults_queue_, &history_queue_, &archive_queue_})
         if (queue->active) return;
     waiting_profile_ = 0;
     if (editor.revision_ != editor.closing_revision_) {
         committing_ = editor.closing_ = false;
         return editor.status("New edits kept. Window remains open.");
     }
-    if (!defaults_queue_.jobs.empty() || !history_queue_.jobs.empty() || !archive_queue_.jobs.empty())
+    if (!defaults_queue_.jobs.empty() || !history_queue_.jobs.empty() || !archive_queue_.jobs.empty() ||
+        !session_queue_.jobs.empty())
         return review_profile(true);
     editor.retire_session();
 }
@@ -3157,13 +3198,14 @@ void EditorTabs::review_profile(bool closing) {
     if (!editor) return;
     bool window_close = committing_;
     if (closing) committing_ = editor->closing_ = false; // Cancel keeps both queues and buffer.
-    for (auto *queue : {&defaults_queue_, &history_queue_, &archive_queue_}) {
+    for (auto *queue : {&session_queue_, &defaults_queue_, &history_queue_, &archive_queue_}) {
         if (queue->active || queue->jobs.empty()) continue;
         auto &job = *queue->jobs.front();
         auto resolve = [this, queue, closing, window_close, editor](bool discard) {
             auto &pending = *queue->jobs.front();
             pending.error.clear();
             pending.discard_profile = discard;
+            if (pending.op == Operation::LoadSession && !discard) restoring_ = true;
             if (closing && editor == window_.editor && editor->revision_ == editor->closing_revision_) {
                 committing_ = window_close;
                 editor->closing_ = true;
@@ -3171,9 +3213,11 @@ void EditorTabs::review_profile(bool closing) {
             }
             advance_profile(*queue);
         };
-        editor->dialog_->present("Pending account change", job.error +
-            "\nDiscard stops retries. Already published data may remain on disk.",
-            "Retry", [resolve]() { resolve(false); }, "Discard", [resolve]() { resolve(true); });
+        bool keep = job.session || job.op == Operation::RecoverProfile || job.op == Operation::LoadPreferences;
+        editor->dialog_->present("Pending account change", job.error + (keep ?
+            "\nStop retries to leave recovery files on disk." :
+            "\nDiscard stops retries. Already published data may remain on disk."),
+            "Retry", [resolve]() { resolve(false); }, keep ? "Stop retries" : "Discard", [resolve]() { resolve(true); });
         return;
     }
     editor->status("No pending profile errors.");
@@ -3537,17 +3581,18 @@ void EditorTabs::checkpoint(unsigned long selected) {
     }
     // An untouched startup placeholder may mean the volume is offline.
     if (placeholder_ && !tabs_.empty() && job->layout.empty()) return;
-    io_.submit(std::move(job));
+    submit_profile(std::move(job));
 }
 
 void EditorTabs::restore(bool startup) {
     if (restoring_ || clearing_ || committing_) return;
+    if (!session_queue_.jobs.empty() && !session_queue_.jobs.front()->error.empty()) return review_profile();
     restoring_ = true;
     startup_ = startup;
     restored_active_ = 0;
     auto job = std::make_unique<FileJob>(Operation::LoadSession, 0, 0);
     job->session = session_;
-    io_.submit(std::move(job));
+    submit_profile(std::move(job));
 }
 
 void EditorTabs::clear_session() {
@@ -3557,7 +3602,7 @@ void EditorTabs::clear_session() {
     skipped_views_.clear();
     auto job = std::make_unique<FileJob>(Operation::ClearSession, 0, 0);
     job->session = session_;
-    io_.submit(std::move(job));
+    submit_profile(std::move(job));
 }
 
 void EditorTabs::loaded(FileJob &job) {
@@ -3590,6 +3635,8 @@ void EditorTabs::advance_restore() {
     }
     restoring_ = false;
     if (!placeholder_) checkpoint();
+    if (!session_queue_.jobs.empty() && !session_queue_.jobs.front()->error.empty())
+        window_.editor->status(session_queue_.jobs.front()->error + " F10: retry.", true);
     if (startup_) scan();
     else offered_.clear();
 }

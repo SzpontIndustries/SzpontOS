@@ -1238,6 +1238,76 @@ bool read_recent(int fd, std::vector<RecentEntry> &items, file_version_t &expect
     return true;
 }
 
+unsigned long boot_token();
+constexpr std::string_view intent_magic = "SZEDTXN1";
+struct ProfileIntent {
+    file_version_t folder, owner, previous, staged;
+    unsigned long boot, name_hash, size, hash;
+    char suffix[6];
+};
+
+// One exclusive intent per lease. Never infer a predecessor from a loose
+// temporary file, its timestamp, or the current contents of the destination.
+bool record_intent(const Directory &dir, const std::string &name, ProfileWrite &p) {
+    const auto path = dir.path + "/" + name;
+    const auto lock = path + ".lock";
+    const auto journal = path + ".pending";
+    ProfileIntent h{};
+    h.folder = p.folder;
+    h.owner = p.owner;
+    h.previous = p.previous;
+    h.staged = p.staged;
+    h.boot = boot_token();
+    if (!h.boot) return false;
+    h.name_hash = fingerprint(name);
+    h.size = p.bytes.size();
+    h.hash = fingerprint(p.bytes);
+    std::memcpy(h.suffix, p.temporary.data() + p.temporary.size() - sizeof(h.suffix), sizeof(h.suffix));
+    std::string bytes(intent_magic);
+    bytes.append(reinterpret_cast<const char *>(&h), sizeof(h));
+    auto sum = fingerprint(bytes);
+    bytes.append(reinterpret_cast<const char *>(&sum), sizeof(sum));
+    std::string tmp;
+    int fd = dir.temporary(tmp, ".intent-");
+    if (fd < 0) return false;
+    file_version_t id{};
+    bool ok = private_file(fd);
+    for (size_t offset = 0; ok && offset < bytes.size();) {
+        auto n = write(fd, bytes.data() + offset, bytes.size() - offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) ok = false;
+        else offset += n;
+    }
+    if (fversion(fd, &id)) ok = false;
+    if (close(fd)) ok = false;
+    if (ok) ok = dir.publish(tmp, journal.c_str(), id, nullptr, &lock, &p.owner);
+    if (!ok) {
+        int cause = errno;
+        file_version_t found{};
+        if (!id.filesystem || szpont_lversion(journal.c_str(), &found) || !same_version(found, id)) {
+            if (id.filesystem) dir.publish(tmp, nullptr, id, nullptr, &lock, &p.owner);
+            errno = cause ? cause : EIO;
+            return false;
+        }
+    }
+    p.journal = id;
+    return true;
+}
+
+bool forget_intent(const Directory &dir, const std::string &name, ProfileWrite &p) {
+    if (!p.journal.filesystem) return true;
+    const auto path = dir.path + "/" + name;
+    const auto lock = path + ".lock";
+    if (!dir.publish(path + ".pending", nullptr, p.journal, nullptr, &lock, &p.owner)) {
+        // Another holder may have finished this same operation already.
+        file_version_t found{};
+        if (!szpont_lversion((path + ".pending").c_str(), &found) || errno != ENOENT ||
+            !dir.valid() || !attached(lock, p.owner)) return false;
+    }
+    p.journal = {};
+    return !fsync(dir.fd);
+}
+
 // Inspect both names in one stable directory snapshot, even after a successful
 // rename. A matching checksum alone does not identify our publication.
 bool inspect_profile(const Directory &dir, const std::string &path, const file_version_t &lease, ProfileWrite &p) {
@@ -1272,11 +1342,6 @@ bool inspect_profile(const Directory &dir, const std::string &path, const file_v
         p.state = RecoveryState::Unpublished;
     } else if (!same_version(target, p.previous) || source.filesystem || p.published.filesystem) {
         p.state = RecoveryState::Conflict;
-        // Only a still-attached, verified stage permits rebasing an operation.
-        if (staged && exact && !p.published.filesystem && dir.publish(p.temporary, nullptr, p.staged)) {
-            p.staged = {};
-            p.attempted = false;
-        }
         errno = EAGAIN;
         return false;
     } else return false;
@@ -1286,7 +1351,8 @@ bool inspect_profile(const Directory &dir, const std::string &path, const file_v
 bool resume_profile(const Directory &dir, const std::string &name, const file_version_t &lease, ProfileWrite &p) {
     const auto path = dir.path + "/" + name;
     const auto lock = path + ".lock";
-    if (!same_generation(p.folder, dir.id) || (p.state == RecoveryState::Conflict && !p.staged.filesystem)) {
+    if (!same_generation(p.folder, dir.id) || !same_version(p.owner, lease) ||
+        (p.state == RecoveryState::Conflict && !p.staged.filesystem)) {
         p.state = RecoveryState::Conflict;
         errno = EAGAIN;
         return false;
@@ -1307,10 +1373,7 @@ bool resume_profile(const Directory &dir, const std::string &name, const file_ve
             if (ok) cause = errno;
             ok = false;
         }
-        if (ok && fsync(fd)) {
-            cause = errno;
-            p.sync_file = true;
-        }
+        p.sync_file = true;
         if (close(fd)) {
             if (!cause) cause = errno;
             ok = false;
@@ -1322,9 +1385,10 @@ bool resume_profile(const Directory &dir, const std::string &name, const file_ve
             errno = cause ? cause : EIO;
             return false;
         }
-        if (p.sync_file) { errno = cause; return false; }
-    } else if (!inspect_profile(dir, path, lease, p)) return false;
+    }
+    if (!inspect_profile(dir, path, lease, p)) return false;
     if (!p.published.filesystem) {
+        if (!p.journal.filesystem && !record_intent(dir, name, p)) return false;
         if (p.sync_file) {
             int fd = open(p.temporary.c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
             if (fd < 0) return false;
@@ -1335,6 +1399,14 @@ bool resume_profile(const Directory &dir, const std::string &name, const file_ve
             if (!ok) { errno = cause; return false; }
             p.sync_file = false;
         }
+        int fd = openat(dir.fd, (name + ".pending").c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) return false;
+        file_version_t observed{};
+        bool ok = private_file(fd) && !fversion(fd, &observed) && same_version(observed, p.journal) && !fsync(fd);
+        int sync_error = errno;
+        if (close(fd) && ok) return false;
+        if (!ok) { errno = sync_error; return false; }
+        if (fsync(dir.fd)) return false;
         p.attempted = true;
         bool renamed = dir.publish(p.temporary, path.c_str(), p.staged,
                                    p.previous.filesystem ? &p.previous : nullptr, &lock, &lease);
@@ -1344,7 +1416,7 @@ bool resume_profile(const Directory &dir, const std::string &name, const file_ve
             return false;
         }
     }
-    if (fsync(dir.fd)) return false;
+    if (fsync(dir.fd) || !forget_intent(dir, name, p)) return false;
     p.state = RecoveryState::Ready;
     return true;
 }
@@ -1353,11 +1425,66 @@ bool publish_profile(const Directory &dir, const std::string &name, std::string 
                      const file_version_t &expected, const file_version_t &lease, ProfileWrite &p) {
     p = {};
     p.folder = dir.id;
+    p.owner = lease;
     p.previous = expected;
     p.bytes = std::move(bytes);
     auto sum = fingerprint(p.bytes);
     p.bytes.append(reinterpret_cast<const char *>(&sum), sizeof(sum));
     return resume_profile(dir, name, lease, p);
+}
+
+bool recover_profile(const Directory &dir, const std::string &name, const file_version_t &lease,
+                     ProfileWrite &pending) {
+    if (pending.folder.filesystem) return resume_profile(dir, name, lease, pending);
+    pending.state = RecoveryState::InspectPending;
+    int fd = openat(dir.fd, (name + ".pending").c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno != ENOENT) return false;
+        pending.state = RecoveryState::Ready;
+        return true;
+    }
+    std::string bytes;
+    ProfileIntent h{};
+    file_version_t journal{};
+    bool ok = read_checked(fd, journal, intent_magic, sizeof(h), bytes);
+    close(fd);
+    auto conflict = [&]() {
+        pending.state = RecoveryState::Conflict;
+        errno = EAGAIN;
+        return false;
+    };
+    if (!ok || bytes.size() != intent_magic.size() + sizeof(h)) return conflict();
+    std::memcpy(&h, bytes.data() + intent_magic.size(), sizeof(h));
+    std::string suffix(h.suffix, sizeof(h.suffix));
+    if (!h.boot || h.boot != boot_token() || !same_generation(h.folder, dir.id) ||
+        !same_version(h.owner, lease) || !h.staged.filesystem || h.name_hash != fingerprint(name) ||
+        suffix.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789") != suffix.npos ||
+        h.size < 8 + sizeof(unsigned long) || h.size > 12 * 1024 * 1024 + 16) return conflict();
+    const auto leaf = "." + name + "-" + suffix;
+    fd = openat(dir.fd, leaf.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0 && errno == ENOENT)
+        fd = openat(dir.fd, name.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return errno == ENOENT ? conflict() : false;
+    file_version_t observed{};
+    ok = read_manifest(fd, observed, h.size, 0, bytes);
+    close(fd);
+    if (!ok || !same_version(observed, h.staged) || fingerprint(bytes) != h.hash) return conflict();
+    const std::string_view magic = name == "preferences" ? "SZEDPRF1" : name == "recent" ? "SZEDMRU1" :
+                                   name == "versions" ? "SZEDVER1" : "SZEDTAB3";
+    unsigned long sum;
+    std::memcpy(&sum, bytes.data() + bytes.size() - sizeof(sum), sizeof(sum));
+    if (bytes.compare(0, magic.size(), magic) ||
+        fingerprint(std::string_view(bytes).substr(0, bytes.size() - sizeof(sum))) != sum) return conflict();
+    pending.folder = h.folder;
+    pending.owner = h.owner;
+    pending.previous = h.previous;
+    pending.staged = h.staged;
+    pending.journal = journal;
+    pending.temporary = dir.path + "/" + leaf;
+    pending.bytes = std::move(bytes);
+    pending.sync_file = true;
+    pending.attempted = true;
+    return resume_profile(dir, name, lease, pending);
 }
 
 bool private_path(std::string &path) {
@@ -1371,7 +1498,7 @@ bool private_path(std::string &path) {
 }
 
 template<class Transaction>
-bool with_profile_lock(const std::string &name, Transaction transaction) {
+bool with_profile_lock(const std::string &name, Transaction transaction, bool recover = true) {
     std::string path;
     if (!private_path(path)) return false;
     Directory dir(path);
@@ -1382,8 +1509,10 @@ bool with_profile_lock(const std::string &name, Transaction transaction) {
     int lock = openat(dir.fd, sibling.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
     if (lock < 0) return false;
     file_version_t lease{};
+    ProfileWrite interrupted;
     bool ok = private_file(lock) && !flock(lock, LOCK_EX) && !fversion(lock, &lease) &&
               dir.valid() && dir.private_folder() && attached(path + "/" + sibling, lease) &&
+              (!recover || recover_profile(dir, name, lease, interrupted)) &&
               transaction(dir, lease);
     int cause = errno;
     close(lock);
@@ -1396,11 +1525,7 @@ bool preferences_operation(FileJob &job) {
         constexpr std::string_view magic = "SZEDPRF1";
         file_version_t expected{};
         auto &p = job.profile;
-        if (p.folder.filesystem) {
-            if (resume_profile(dir, "preferences", lease, p)) return true;
-            if (p.state != RecoveryState::Conflict || p.attempted || !same_generation(p.folder, dir.id)) return false;
-            p = {};
-        }
+        if (p.folder.filesystem) return resume_profile(dir, "preferences", lease, p);
         EditorPreferences disk;
         int fd = openat(dir.fd, "preferences", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (fd >= 0) {
@@ -1455,7 +1580,7 @@ bool preferences_operation(FileJob &job) {
         bytes += char('0' + merged.autosave);
         job.merged_preferences = merged;
         return publish_profile(dir, "preferences", bytes, expected, lease, p);
-    });
+    }, !job.profile.folder.filesystem);
 }
 
 bool recent_operation(FileJob &job) {
@@ -1463,11 +1588,7 @@ bool recent_operation(FileJob &job) {
         file_version_t expected{};
         auto &items = job.recent;
         auto &p = job.profile;
-        if (p.folder.filesystem) {
-            if (resume_profile(dir, "recent", lease, p)) return true;
-            if (p.state != RecoveryState::Conflict || p.attempted || !same_generation(p.folder, dir.id)) return false;
-            p = {};
-        }
+        if (p.folder.filesystem) return resume_profile(dir, "recent", lease, p);
         items.clear();
         int fd = openat(dir.fd, "recent", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (fd >= 0) {
@@ -1539,7 +1660,7 @@ bool recent_operation(FileJob &job) {
             bytes += item.path;
         }
         return publish_profile(dir, "recent", bytes, expected, lease, p);
-    });
+    }, !job.profile.folder.filesystem);
 }
 
 } // namespace
@@ -1549,8 +1670,15 @@ SessionStore::~SessionStore() {
 }
 
 bool SessionStore::acquire() {
-    if (lock_ >= 0) return directory_->valid() && directory_->private_folder() &&
-        attached(directory_->path + "/" + name_ + ".lock", lease_);
+    if (lock_ >= 0) {
+        file_version_t current{};
+        if (directory_->valid() && directory_->private_folder() && private_file(lock_) &&
+            !fversion(lock_, &current) && same_version(current, lease_) &&
+            attached(directory_->path + "/" + name_ + ".lock", lease_)) return true;
+        pending_.state = RecoveryState::Conflict;
+        errno = EAGAIN;
+        return false;
+    }
     std::string path;
     if (!private_path(path)) return false;
     directory_ = std::make_shared<Directory>(path);
@@ -1747,8 +1875,8 @@ bool RecoveryStore::stage_version(const Destination &target, const Document &suc
         VersionArchive archive;
         if (p.folder.filesystem) {
             if (resume_profile(dir, "versions", lease, p)) return true;
-            if (p.state != RecoveryState::Conflict || !same_generation(p.folder, dir.id)) return false;
-            if (!p.attempted) p = {};
+            if (p.state != RecoveryState::Conflict || !same_generation(p.folder, dir.id) ||
+                !same_version(p.owner, lease) || !p.attempted) return false;
         }
         if (!archive.load(dir)) return false;
         Document prior;
@@ -1779,7 +1907,7 @@ bool RecoveryStore::stage_version(const Destination &target, const Document &suc
         }), items.end());
         items.insert(items.begin(), VersionArchive::Entry{h, target.path, target.before, previous});
         return archive.write(dir, lease, p);
-    });
+    }, !p.folder.filesystem);
 }
 
 bool RecoveryStore::versions(FileJob &job) {
@@ -1822,18 +1950,17 @@ bool RecoveryStore::versions(FileJob &job) {
             job.versions.push_back(std::move(item));
         }
         return true;
-    });
+    }, !job.profile.folder.filesystem);
 }
 
-bool SessionStore::load(std::vector<SessionTab> &tabs) {
-    if (!acquire()) return false;
-    int fd = openat(directory_->fd, name_.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    if (fd < 0) return errno == ENOENT && !expected_.filesystem;
-    std::string bytes;
-    bool ok = read_manifest(fd, expected_, session_magic.size() + sizeof(unsigned long),
-                            session_limit * (tab_header + 4096 + sizeof(unsigned long)), bytes);
-    close(fd);
-    if (!ok) return false;
+bool SessionStore::resolve() {
+    if (!acquire() || !recover_profile(*directory_, name_, lease_, pending_)) return false;
+    if (pending_.published.filesystem) expected_ = pending_.published;
+    pending_ = {};
+    return true;
+}
+
+static bool decode_session(std::string bytes, std::vector<SessionTab> &tabs) {
     const bool legacy = bytes.compare(0, legacy_magic.size(), legacy_magic) == 0;
     const bool prior = bytes.compare(0, prior_magic.size(), prior_magic) == 0;
     if (!legacy && !prior && bytes.compare(0, session_magic.size(), session_magic)) return false;
@@ -1885,8 +2012,45 @@ bool SessionStore::load(std::vector<SessionTab> &tabs) {
     return (empty && intact) || !tabs.empty();
 }
 
+bool SessionStore::load(std::vector<SessionTab> &tabs) {
+    tabs.clear();
+    const bool resolved = resolve();
+    if (!resolved) {
+        // Inspection proved the exact image and predecessor. A failed sync
+        // must not hide those views, nor authorize another publication.
+        if (pending_.staged.filesystem && (pending_.state == RecoveryState::SyncPending ||
+            pending_.state == RecoveryState::Unpublished)) return decode_session(pending_.bytes, tabs);
+        // An ambiguous intent cannot supersede an intact, committed layout.
+        // Keep writes blocked behind the failed operation until explicit review.
+        if (pending_.state != RecoveryState::Conflict || !acquire()) return false;
+    }
+    int fd = openat(directory_->fd, name_.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) {
+        if (!resolved || errno != ENOENT || expected_.filesystem) return false;
+        initialized_ = true;
+        return true;
+    }
+    std::string bytes;
+    file_version_t observed{};
+    bool ok = read_manifest(fd, observed, session_magic.size() + sizeof(unsigned long),
+                            session_limit * (tab_header + 4096 + sizeof(unsigned long)), bytes);
+    close(fd);
+    if (!ok || !acquire() || !attached(directory_->path + "/" + name_, observed)) return false;
+    if (!resolved) {
+        unsigned long sum;
+        std::memcpy(&sum, bytes.data() + bytes.size() - sizeof(sum), sizeof(sum));
+        if (fingerprint(std::string_view(bytes).substr(0, bytes.size() - sizeof(sum))) != sum) return false;
+        return decode_session(std::move(bytes), tabs);
+    }
+    expected_ = observed;
+    initialized_ = true;
+    return decode_session(std::move(bytes), tabs);
+}
+
 bool SessionStore::save(const std::vector<SessionTab> &tabs) {
     if (tabs.size() > session_limit || !acquire()) return false;
+    // The queue keeps the original request at its head until it resolves.
+    if (pending_.folder.filesystem) return resolve();
     std::string bytes(session_magic);
     for (const auto &tab : tabs) {
         if (!valid_name(tab.path)) return false;
@@ -1910,12 +2074,10 @@ bool SessionStore::save(const std::vector<SessionTab> &tabs) {
         auto sum = fingerprint(std::string_view(bytes).substr(start));
         bytes.append(reinterpret_cast<const char *>(&sum), sizeof(sum));
     }
-    ProfileWrite write;
-    bool saved = publish_profile(*directory_, name_, bytes, expected_, lease_, write);
-    if (write.published.filesystem) expected_ = write.published;
-    else if (write.state == RecoveryState::Unpublished && write.staged.filesystem)
-        directory_->publish(write.temporary, nullptr, write.staged);
-    return saved;
+    if (!publish_profile(*directory_, name_, bytes, expected_, lease_, pending_)) return false;
+    expected_ = pending_.published;
+    pending_ = {};
+    return true;
 }
 
 bool RecentEntry::matches(const Document &doc) const {
@@ -2668,9 +2830,12 @@ static void discard_stage(const char *name, const ProfileWrite &profile) {
     if (!profile.staged.filesystem || profile.published.filesystem) return;
     with_profile_lock(name, [&](const Directory &dir, const file_version_t &lease) {
         auto lock = dir.path + "/" + name + ".lock";
-        return same_generation(dir.id, profile.folder) &&
+        if (!same_generation(dir.id, profile.folder) || !same_version(profile.owner, lease)) return false;
+        ProfileWrite checked = profile;
+        return inspect_profile(dir, dir.path + "/" + name, lease, checked) &&
+               checked.state == RecoveryState::Unpublished && forget_intent(dir, name, checked) &&
                dir.publish(profile.temporary, nullptr, profile.staged, nullptr, &lock, &lease);
-    });
+    }, false);
 }
 
 static void discard_archiving(const Publication &pending) {
@@ -3064,6 +3229,8 @@ void page_job(FileJob &job) {
 
 void FileJob::run() {
     if (discard_profile) {
+        if (session) return session->stop_tracking();
+        if (op == Operation::RecoverProfile || op == Operation::LoadPreferences) return;
         if (op == Operation::Remove) return discard_archiving(*base->unresolved);
         const bool defaults = op == Operation::SavePreferences || op == Operation::ResetPreferences;
         const char *name = defaults ? "preferences" : op == Operation::ClearVersions ? "versions" : "recent";
@@ -3083,6 +3250,11 @@ void FileJob::run() {
         }
     };
     switch (op) {
+    case Operation::RecoverProfile:
+        if (!with_profile_lock(path, [&](const Directory &dir, const file_version_t &lease) {
+                return recover_profile(dir, path, lease, profile);
+            }, false)) failed_profile(path.c_str());
+        break;
     case Operation::Page:
         if (!base || !base->preview) { error = "No active preview."; break; }
         page_job(*this);
@@ -3111,14 +3283,26 @@ void FileJob::run() {
         else if (op != Operation::LoadPreferences) preferences = merged_preferences;
         break;
     case Operation::LoadSession:
-        if (!session->load(layout)) error = "Cannot read saved session.";
+        if (!session->load(layout)) error = session->state() == RecoveryState::Ready ?
+            "Cannot read saved session." : profile_error("Session", session->state(), errno);
+        else if (session->state() != RecoveryState::Ready) {
+            recovery_state = session->state();
+            recovery_error = profile_error("Session", recovery_state, errno);
+        }
+        break;
+    case Operation::ResolveSession:
+        if (!session->resolve()) error = profile_error("Session", session->state(), errno);
         break;
     case Operation::ClearSession:
-        session->load(layout); // Also obtain the version of a damaged manifest.
+        if (!session->initialized()) session->load(layout);
+        if (!session->initialized()) {
+            error = profile_error("Session", session->state(), errno);
+            break;
+        }
         layout.clear();
         [[fallthrough]];
     case Operation::SaveSession:
-        if (!session->save(layout)) error = "Cannot save session. Check your private folder.";
+        if (!session->save(layout)) error = profile_error("Session", session->state(), errno);
         break;
     case Operation::ListRecent:
     case Operation::Forget:

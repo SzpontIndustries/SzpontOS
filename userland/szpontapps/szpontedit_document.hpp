@@ -102,7 +102,7 @@ enum class RecoveryState { Ready, Unpublished, InspectPending, SyncPending, Conf
 
 struct ProfileWrite {
     RecoveryState state{RecoveryState::Ready};
-    file_version_t folder{}, previous{}, staged{}, published{};
+    file_version_t folder{}, previous{}, staged{}, published{}, owner{}, journal{};
     std::string temporary, bytes;
     bool attempted{}, sync_file{};
 };
@@ -279,8 +279,14 @@ public:
     ~SessionStore();
     bool load(std::vector<SessionTab> &tabs);
     bool save(const std::vector<SessionTab> &tabs);
+    RecoveryState state() const { return pending_.state; }
+    bool initialized() const { return initialized_; }
+    bool resolve();
+    void stop_tracking() { initialized_ = false; }
 private:
     bool acquire();
+    ProfileWrite pending_;
+    bool initialized_{};
     std::shared_ptr<Directory> directory_;
     std::string name_;
     int lock_{-1};
@@ -292,10 +298,10 @@ struct SearchTask {
     virtual void run() = 0;
 };
 
-enum class Operation { Page, Export, SearchTabs, LoadPreferences, SavePreferences, ResetPreferences,
+enum class Operation { Page, Export, SearchTabs, RecoverProfile, LoadPreferences, SavePreferences, ResetPreferences,
                        ListVersions, ClearVersions,
                        CompareDocument, ApplyDocument,
-                       LoadSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
+                       LoadSession, ResolveSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
                        ListRecent, Forget, ClearRecent, Remember, RenameRecent, UpdateVersion, UpdatePosition };
 
 // Ownership passes GUI -> worker -> GUI. The live buffer and widgets never
