@@ -8,6 +8,8 @@
 
 namespace SzponTerm {
 
+inline constexpr size_t max_tabs = 128;
+
 struct SessionDirectory {
     std::string path;
     file_version_t identity{};
@@ -56,8 +58,9 @@ class TerminalTabs final : public SzpontUI::Widget {
 public:
     TerminalTabs(SzpontUI::Window &window, Workspace &workspace);
     ~TerminalTabs() override;
-    void add_tab(const std::vector<std::string> &command = {}, const std::string &title = {},
-                 const std::string &working_directory = {});
+    void add_tab(const std::vector<std::string> &command = {}, const std::string &title = {});
+    void open_directories(const std::vector<std::string> &paths,
+                          const std::vector<std::string> &command = {}, const std::string &title = {});
     void restore_session(const std::string &title = {}, const std::string &set = {}, bool startup = false);
     void finish_session_write();
     void launch_error(const std::string &message);
@@ -69,10 +72,11 @@ public:
 private:
     using Tab = std::shared_ptr<SzpontTerminal::TerminalWidget>;
     void start_tab(const std::vector<std::string> &command, const std::string &title,
-                   const std::string &directory, std::optional<file_version_t> approved = {});
+                   const std::string &directory);
     void restore_next();
     void retry_tab(Tab tab);
-    void launch_saved(Tab tab, bool fallback);
+    void choose_directory(Tab retry = {});
+    void launch_saved(Tab tab, std::string error = {});
     void clear_session();
     using Review = std::vector<SzpontTerminal::TerminalSession::Activity>;
     bool begin_session_commit(Review approved);
@@ -92,7 +96,7 @@ private:
     LayoutIds &ids() { return set_ ? static_cast<LayoutIds &>(*set_) : workspace_.ids; }
     bool partial_restore() const { return set_ ? set_->incomplete : workspace_.partial_restore; }
     Job menu_job_;
-    std::function<void(std::string)> submit_set_;
+    std::function<void(std::string)> submit_input_;
     Job write_;
     bool stay_open_{}, close_after_spawn_{};
     SzpontUI::TimerId write_timer_{}, directory_timer_{};
@@ -107,11 +111,21 @@ private:
     void adopt_tab(Tab tab, bool shell);
     void retire(int status);
     bool retired_{};
-    std::vector<SessionDirectory> restore_dirs_;
+    struct LaunchOptions {
+        std::vector<std::string> command;
+        std::string title;
+        std::string error{};
+        bool restored{};
+    };
+    struct LaunchRequest {
+        SessionDirectory directory;
+        LaunchOptions options;
+    };
+    std::vector<LaunchRequest> restore_dirs_;
+    std::map<const SzpontTerminal::TerminalWidget *, LaunchOptions> retry_options_;
     size_t failed_spawns_{};
     size_t restore_index_{}, restore_active_{};
     std::weak_ptr<SzpontTerminal::TerminalWidget> restored_active_;
-    std::string restore_title_;
     void attach_tab(Tab tab, bool shell);
     Tab pending_;
     void request_close(Tab target, const Review &approved = {}, bool committed = false);

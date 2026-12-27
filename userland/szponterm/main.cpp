@@ -70,10 +70,8 @@ int main(int argc, char *argv[]) {
     std::string disp_name;
     std::string custom_title;
     std::string session_set;
-    std::string working_directory;
-    bool requested_restore = false;
+    std::vector<std::string> directories;
     std::vector<std::string> exec_cmd;
-    bool missing_command = false;
     const char *setting = getenv("SZPONTERM_RESTORE");
     bool restore = !setting || strcmp(setting, "0") != 0;
     bool explicit_restore = false;
@@ -85,8 +83,8 @@ int main(int argc, char *argv[]) {
             custom_title = argv[++i];
         } else if (strcmp(argv[i], "--working-directory") == 0 ||
                    strncmp(argv[i], "--working-directory=", sizeof("--working-directory=") - 1) == 0) {
-            if (!working_directory.empty()) {
-                std::fprintf(stderr, "szponterm: specify --working-directory only once\n");
+            if (directories.size() == SzponTerm::max_tabs) {
+                std::fprintf(stderr, "szponterm: at most %zu working directories allowed\n", SzponTerm::max_tabs);
                 return 1;
             }
             const char *value = strchr(argv[i], '=');
@@ -96,28 +94,42 @@ int main(int argc, char *argv[]) {
                 std::fprintf(stderr, "szponterm: --working-directory requires a path\n");
                 return 1;
             }
-            working_directory = value;
-        } else if (strcmp(argv[i], "--session") == 0) {
-            if (++i >= argc || !*argv[i]) {
-                std::fprintf(stderr, "szponterm: --session requires a set name\n");
+            directories.emplace_back(value);
+        } else if (strcmp(argv[i], "--session") == 0 || strcmp(argv[i], "--restore") == 0 ||
+                   strcmp(argv[i], "--no-restore") == 0) {
+            if (explicit_restore) {
+                std::fprintf(stderr, "szponterm: specify only one of --session, --restore or --no-restore\n");
                 return 1;
             }
-            session_set = argv[i];
-            requested_restore = explicit_restore = restore = true;
-        } else if (strcmp(argv[i], "--no-restore") == 0 || strcmp(argv[i], "--restore") == 0) {
-            session_set.clear();
             explicit_restore = true;
-            restore = strcmp(argv[i], "--restore") == 0;
-            if (restore) requested_restore = true;
+            restore = strcmp(argv[i], "--no-restore") != 0;
+            if (strcmp(argv[i], "--session") == 0) {
+                if (++i >= argc || !*argv[i] || argv[i][0] == '-') {
+                    std::fprintf(stderr, "szponterm: --session requires a set name\n");
+                    return 1;
+                }
+                session_set = argv[i];
+            }
         } else if (strcmp(argv[i], "-e") == 0 || strcmp(argv[i], "--") == 0) {
-            missing_command = i + 1 == argc || !*argv[i + 1];
+            if (i + 1 == argc || !*argv[i + 1]) {
+                std::fprintf(stderr, "szponterm: %s requires a program name\n", argv[i]);
+                return 1;
+            }
             for (int j = i + 1; j < argc; ++j) exec_cmd.emplace_back(argv[j]);
             break;
+        } else {
+            std::fprintf(stderr, "szponterm: unknown or incomplete option: %s\n", argv[i]);
+            return 1;
         }
     }
 
-    if (!working_directory.empty() && requested_restore) {
-        std::fprintf(stderr, "szponterm: --working-directory conflicts with --restore and --session\n");
+    const bool isolated = !directories.empty() || !exec_cmd.empty();
+    if (isolated && explicit_restore && restore) {
+        std::fprintf(stderr, "szponterm: --working-directory and -e cannot be used with --restore or --session\n");
+        return 1;
+    }
+    if (!exec_cmd.empty() && directories.size() > 1) {
+        std::fprintf(stderr, "szponterm: -e accepts at most one working directory\n");
         return 1;
     }
 
@@ -140,12 +152,12 @@ int main(int argc, char *argv[]) {
 
     SzponTerm::Workspace workspace{};
     workspace.size = {init_w, init_h};
-    workspace.isolated = missing_command || !exec_cmd.empty() || !working_directory.empty();
+    workspace.isolated = isolated;
     auto *terminal = workspace.create(custom_title);
     if (!terminal) return 1;
-    if (missing_command) terminal->launch_error("A program name is required");
+    if (!directories.empty()) terminal->open_directories(directories, exec_cmd, custom_title);
     else if (workspace.isolated || !restore || (!custom_title.empty() && !explicit_restore))
-        terminal->add_tab(exec_cmd, custom_title, working_directory);
+        terminal->add_tab(exec_cmd, custom_title);
     else terminal->restore_session(custom_title, session_set, true);
 
     int status = app.exec();
