@@ -10,6 +10,7 @@
 #include "DisplayProfile.hpp"
 #include "Shell.hpp"
 #include "PlacementExitDialog.hpp"
+#include "StartupReview.hpp"
 #include "Wallpaper.hpp"
 #include "WindowManager.hpp"
 #include "XdgApp.hpp"
@@ -297,7 +298,7 @@ struct CatalogScan {
     AppCatalog result;
     bool include_menu{}, include_autostart{};
     int startup_notify{-1}, startup_error{};
-    std::vector<XdgApp> autostart;
+    std::vector<XdgRegistry::AutostartEntry> autostart;
 
     ~CatalogScan() {
         if (fd >= 0) close(fd);
@@ -354,8 +355,11 @@ struct CatalogScan {
             }
             if (job.include_autostart && !job.cancelled) {
                 job.startup_notify = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
-                job.autostart = XdgRegistry::scan_autostart(job.startup_error,
+                job.autostart = XdgRegistry::autostart_entries(job.startup_error,
                     [&job](const auto &path) { return job.observe_startup(path); });
+                // A nonempty snapshot has verified directory precedence. Its
+                // read errors belong to individual masked files, not the tree.
+                if (!job.autostart.empty()) job.startup_error = 0;
             }
         } catch (const std::bad_alloc &) {
             job.startup_error = ENOMEM;
@@ -446,6 +450,8 @@ public:
             } else {
                 session_.open(workarea_, panel_.panel_right_x());
                 panel_.set_session_active(true);
+                if (autostarted_ && !startup_failures_.empty())
+                    panel_.report("F8: Startup problems", "F8: Problemy z autostartem");
             }
         };
         launcher_.on_launch = [this](const XdgApp &app) { launch(app); };
@@ -603,6 +609,13 @@ public:
                     panel_.set_session_active(false);
                 }
             }
+            if (event.type == KeyPress && session_.is_visible() && autostarted_ && !startup_failures_.empty() &&
+                XLookupKeysym(const_cast<XKeyEvent *>(&event.xkey), 0) == XK_F8) {
+                session_.dismiss();
+                panel_.set_session_active(false);
+                show_startup_review();
+                return true;
+            }
             if (event.type == KeyPress && XLookupKeysym(const_cast<XKeyEvent *>(&event.xkey), 0) == 0xff1b &&
                 (launcher_.is_visible() || session_.is_visible())) {
                 if (launcher_.is_visible() && launcher_.back()) return true;
@@ -683,6 +696,8 @@ public:
     }
 
     void finish() {
+        stop_startup();
+        if (startup_prompt_) startup_prompt_->hide();
         // The backend can also leave exec() without a logout negotiation.
         if (!placement_deadline_) {
             const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -835,14 +850,81 @@ private:
         pending_startup_.reset();
     }
 
+    void show_startup_review() {
+        if (logout_ != Logout::Idle || !autostarted_ || startup_failures_.empty()) return;
+        Size size{std::min(workarea_.width, ui_px(680)), std::min(workarea_.height, ui_px(360))};
+        if (!startup_prompt_) {
+            startup_prompt_ = std::make_unique<SzpontUI::Window>(size, "Startup");
+            startup_prompt_->set_visible(false);
+            startup_prompt_->set_override_redirect(true);
+            startup_dialog_ = std::make_shared<StartupReview>();
+            startup_prompt_->set_root_widget(startup_dialog_);
+            startup_prompt_->set_close_guard([this] {
+                startup_prompt_->hide();
+                restore_focus();
+                return false;
+            });
+            startup_dialog_->choose = [this](StartupReview::Choice choice, std::set<std::string> ids) {
+                using Choice = StartupReview::Choice;
+                if (logout_ != Logout::Idle || !autostarted_) return;
+                if (choice == Choice::Skip) {
+                    for (const auto &id : ids) {
+                        skipped_ids_.insert(id);
+                        startup_failures_.erase(id);
+                    }
+                    if (!startup_failures_.empty()) return show_startup_review();
+                }
+                startup_prompt_->hide();
+                restore_focus();
+                if (choice == Choice::Settings) {
+                    panel_.report("Settings → Startup Apps", "Ustawienia → Autostart");
+                    launch("szpontsettings");
+                } else if (choice == Choice::Retry) {
+                    requested_ids_ = std::move(ids);
+                    autostarted_ = false;
+                    startup_retry_ = {};
+                    invalidate_catalog();
+                }
+            };
+        }
+        startup_prompt_->set_title(shell_text("Startup problems", "Problemy z autostartem"));
+        if (startup_prompt_->size() != size) startup_prompt_->resize(size);
+        startup_prompt_->set_position({workarea_.x + (workarea_.width - size.width) / 2,
+                                       workarea_.y + (workarea_.height - size.height) / 2});
+        startup_dialog_->present(startup_failures_);
+        if (!startup_prompt_->is_visible()) startup_prompt_->show();
+        startup_dialog_->focus_list();
+        focus_popup(*startup_prompt_);
+    }
+
     void retry_startup(int error) {
         stop_startup();
-        if (!startup_delay_) {
-            fprintf(stderr, "[szpontdesktop] Autostart incomplete (errno %d); retrying.\n", error);
-            panel_.report("Autostart incomplete, retrying…", "Niepełny autostart, ponawiam…");
+        // The empty key represents discovery itself. Retrying it must not
+        // implicitly retry other applications already awaiting a decision.
+        if (error) {
+            if (discover_pending_ && !skipped_ids_.count(""))
+                startup_failures_[""] = {StartupFailure::Catalog, {}, error};
+            // A failed manual rescan belongs to the selected rows. It never
+            // grants a later retry permission to launch unrelated new IDs.
+            for (const auto &id : requested_ids_) {
+                auto it = startup_failures_.find(id);
+                if (it == startup_failures_.end() || attempted_ids_.count(id)) continue;
+                it->second.kind = StartupFailure::Catalog;
+                it->second.error = error;
+            }
+        } else {
+            discover_pending_ = false;
+            startup_failures_.erase("");
         }
-        startup_delay_ = std::min(30, startup_delay_ ? startup_delay_ * 2 : 1);
-        startup_retry_ = std::chrono::steady_clock::now() + std::chrono::seconds(startup_delay_);
+        attempted_ids_.clear();
+        if (!startup_failures_.empty() && requested_ids_.empty() && startup_retries_ < 2) {
+            startup_retry_ = std::chrono::steady_clock::now() + std::chrono::seconds(1 << startup_retries_++);
+            panel_.report("Autostart incomplete, retrying…", "Niepełny autostart, ponawiam…");
+            return;
+        }
+        requested_ids_.clear();
+        autostarted_ = true;
+        show_startup_review();
     }
 
     // Yield to input and logout between starts. A rescan always resolves the
@@ -853,17 +935,28 @@ private:
         auto &job = *pending_startup_;
         if (job.startup_changed()) return retry_startup(EAGAIN);
         while (startup_index_ < job.autostart.size()) {
-            const auto &app = job.autostart[startup_index_++];
-            if (started_ids_.count(app.id)) continue;
+            const auto &entry = job.autostart[startup_index_++];
+            const auto &app = entry.app;
+            if (started_ids_.count(app.id) || skipped_ids_.count(app.id)) continue;
+            if (attempted_ids_.count(app.id)) continue;
+            if (app.hidden || entry.skip_reason == "Excluded by OnlyShowIn / NotShowIn") {
+                startup_failures_.erase(app.id);
+                continue;
+            }
+            if (!requested_ids_.empty() && !requested_ids_.count(app.id) &&
+                !(discover_pending_ && requested_ids_.count("") && !startup_failures_.count(app.id))) continue;
+            attempted_ids_.insert(app.id);
+            if (!entry.active()) {
+                bool missing = entry.skip_reason == "TryExec unavailable" ||
+                               (entry.skip_reason == "Invalid or unavailable Exec" && !app.exec.empty());
+                startup_failures_[app.id] = {missing ? StartupFailure::Missing : StartupFailure::Invalid, app.name};
+                continue;
+            }
             launch(app, false);
-            if (!started_ids_.count(app.id) && !job.startup_error) job.startup_error = EIO;
             startup_timer_ = app_.set_timeout(10, [this] { next_startup(); });
             return;
         }
-        if (job.startup_error) return retry_startup(job.startup_error);
-        autostarted_ = true;
-        started_ids_.clear();
-        stop_startup();
+        retry_startup(job.startup_error);
     }
 
     void start_scan(bool include_menu = true) {
@@ -874,6 +967,7 @@ private:
             return;
         }
         bool startup = startup_due();
+        if (startup && !config_.autostart.empty()) include_menu = true;
         scan_ = CatalogScan::start(include_menu, startup);
         retry_scan_ = include_menu && !scan_;
         if (!scan_ && startup) retry_startup(EAGAIN);
@@ -897,7 +991,11 @@ private:
         auto job = std::move(scan_);
         app_.unwatch_fd(job->fd);
         poll_session();
-        if (job->cancelled) return invalidate_catalog();
+        if (job->cancelled) {
+            if (logout_ == Logout::Idle) invalidate_catalog();
+            else retry_scan_ |= job->include_menu;
+            return;
+        }
         if (job->include_menu && !job->result) {
             retry_scan_ = true;
             if (job->include_autostart && startup_due()) retry_startup(ENOMEM);
@@ -921,10 +1019,20 @@ private:
             menu_ready_ = true;
             for (const auto &id : early_shortcuts_) launch(id);
             early_shortcuts_.clear();
-            for (const auto &command : config_.autostart)
-                if (!started_ids_.count(command)) launch(command, false);
         }
         if (job->include_autostart) {
+            std::vector<XdgRegistry::AutostartEntry> commands;
+            for (const auto &command : config_.autostart) commands.emplace_back().app = resolve_command(command);
+            job->autostart.insert(job->autostart.begin(), std::make_move_iterator(commands.begin()),
+                                 std::make_move_iterator(commands.end()));
+            if (!job->startup_error) {
+                std::set<std::string> current;
+                for (const auto &entry : job->autostart) current.insert(entry.app.id);
+                for (auto it = startup_failures_.begin(); it != startup_failures_.end();) {
+                    if (!it->first.empty() && !current.count(it->first)) it = startup_failures_.erase(it);
+                    else ++it;
+                }
+            }
             pending_startup_ = std::move(job);
             startup_index_ = 0;
             next_startup();
@@ -948,6 +1056,7 @@ private:
     }
 
     void invalidate_session() {
+        stop_startup();
         ++session_generation_;
         refresh_pending_ = true;
         close_session_watch();
@@ -997,6 +1106,7 @@ private:
     }
 
     void apply_session(const SessionProfile &candidate) {
+        stop_startup();
         const auto &profile = candidate.settings;
         bool input = apply_input(profile);
         bool region = input && !activate_session_settings(&profile);
@@ -1401,6 +1511,8 @@ private:
 
     void apply_appearance() {
         // Inotify can observe rename before the worker confirms durability.
+        if (pending_startup_ && (config_.autostart != base_.autostart || config_.terminal != base_.terminal))
+            stop_startup();
         auto confirmed = std::move(config_.pinned_apps);
         config_ = base_;
         config_.apply(ThemeManager::instance().appearance(), explicit_alignment_);
@@ -1417,6 +1529,7 @@ private:
 
     void refresh_shell() {
         refresh_panel();
+        if (startup_prompt_ && startup_prompt_->is_visible()) show_startup_review();
         if (picker_ && picker_->is_visible()) layout_picker();
         if (launcher_.is_visible()) launcher_.open(workarea_, panel_.launcher_anchor_x());
         if (session_.is_visible()) session_.open(workarea_, panel_.panel_right_x());
@@ -1626,39 +1739,50 @@ private:
         if (pid > 0) {
             children_.push_back(pid);
             wm_.expect_launch(startup, pid, app.id);
-            if (!autostarted_ && action.empty()) started_ids_.insert(app.id);
+            if (action.empty()) {
+                started_ids_.insert(app.id);
+                if (startup_failures_.erase(app.id) && startup_prompt_ && startup_prompt_->is_visible()) {
+                    if (startup_failures_.empty()) startup_prompt_->hide();
+                    else show_startup_review();
+                }
+            }
             if (interactive && history_.enabled() && !app.desktop_file.empty()) history_.edit(app.id, false);
             return;
         }
         const int error = errno;
         struct stat st{};
-        if (!app.path.empty() && (stat(app.path.c_str(), &st) || !S_ISDIR(st.st_mode) || access(app.path.c_str(), X_OK)))
-            panel_.report("Working directory unavailable: " + app.path, "Niedostępny katalog roboczy: " + app.path);
-        else if (app.terminal && (stat(config_.terminal.c_str(), &st) || !S_ISREG(st.st_mode) || access(config_.terminal.c_str(), X_OK)))
-            panel_.report("Terminal unavailable: " + config_.terminal, "Niedostępny terminal: " + config_.terminal);
-        else if (error == ENOENT || error == EACCES)
-            panel_.report("Program unavailable: " + app.name, "Niedostępny program: " + app.name);
-        else panel_.report("Could not start " + app.name, "Nie udało się uruchomić: " + app.name);
+        StartupFailure failure{StartupFailure::Exec, app.name, error};
+        if (!app.path.empty() && (stat(app.path.c_str(), &st) || !S_ISDIR(st.st_mode) || access(app.path.c_str(), X_OK))) {
+            failure.kind = StartupFailure::Directory;
+            if (interactive) panel_.report("Working directory unavailable: " + app.path, "Niedostępny katalog roboczy: " + app.path);
+        } else if (app.terminal && (stat(config_.terminal.c_str(), &st) || !S_ISREG(st.st_mode) || access(config_.terminal.c_str(), X_OK))) {
+            failure.kind = StartupFailure::Terminal;
+            if (interactive) panel_.report("Terminal unavailable: " + config_.terminal, "Niedostępny terminal: " + config_.terminal);
+        } else if (error == ENOENT || error == EACCES) {
+            failure.kind = StartupFailure::Missing;
+            if (interactive) panel_.report("Program unavailable: " + app.name, "Niedostępny program: " + app.name);
+        } else if (interactive) panel_.report("Could not start " + app.name, "Nie udało się uruchomić: " + app.name);
+        if (!interactive) startup_failures_[app.id] = std::move(failure);
     }
 
-    void launch(const std::string &id, bool interactive = true) {
+    XdgApp resolve_command(const std::string &id) const {
+        if (const auto *app = XdgRegistry::find_by_id(*apps_, id)) {
+            if (id != "szponterm" || config_.terminal == XdgApp::default_terminal) return *app;
+        }
+        XdgApp fallback;
+        fallback.id = fallback.name = id;
+        fallback.exec = id == "szponterm" ? config_.terminal : id;
+        return fallback;
+    }
+
+    void launch(const std::string &id) {
         // Resolve shortcuts pressed during startup against the first menu
         // snapshot rather than treating them as unregistered commands.
-        if (interactive && !menu_ready_ && logout_ == Logout::Idle) {
+        if (!menu_ready_ && logout_ == Logout::Idle) {
             early_shortcuts_.push_back(id);
             return;
         }
-        if (const auto *app = XdgRegistry::find_by_id(*apps_, id)) {
-            if (id != "szponterm" || config_.terminal == XdgApp::default_terminal) {
-                launch(*app, interactive);
-                return;
-            }
-        }
-        XdgApp fallback;
-        fallback.id = id;
-        fallback.name = id;
-        fallback.exec = id == "szponterm" ? config_.terminal : id;
-        launch(fallback, interactive);
+        launch(resolve_command(id));
     }
 
     void pin_app(const std::string &id, bool pin) {
@@ -1761,6 +1885,7 @@ private:
         if (logout_ != Logout::Idle) return show_remaining(true);
         logout_action_ = action;
         stop_startup();
+        if (startup_prompt_) startup_prompt_->hide();
         if (scan_ && scan_->include_autostart) scan_->cancelled = true;
         stop_documents();
         early_shortcuts_.clear();
@@ -2116,6 +2241,7 @@ private:
         remaining_.hide();
         restore_focus();
         panel_.report("Logout cancelled", "Anulowano wylogowanie");
+        show_startup_review();
     }
 
     void reap() {
@@ -2202,10 +2328,14 @@ private:
     TimerId maintenance_{}, scan_timer_{};
     bool retry_scan_{}, menu_ready_{}, autostarted_{};
     std::shared_ptr<CatalogScan> pending_startup_;
-    std::set<std::string> started_ids_;
+    std::set<std::string> started_ids_, skipped_ids_, requested_ids_, attempted_ids_;
+    bool discover_pending_{true};
+    std::map<std::string, StartupFailure> startup_failures_;
+    std::unique_ptr<SzpontUI::Window> startup_prompt_;
+    std::shared_ptr<StartupReview> startup_dialog_;
     size_t startup_index_{};
     TimerId startup_timer_{};
-    int startup_delay_{};
+    unsigned startup_retries_{};
     std::chrono::steady_clock::time_point startup_retry_{};
     std::shared_ptr<CatalogScan> scan_;
     AppCatalog apps_{std::make_shared<const std::vector<XdgApp>>()};
