@@ -7,23 +7,28 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <locale.h>
 #include <pwd.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <wchar.h>
 
-static bool all, almost_all, directory, detailed, human, recursive, single, tty;
+static bool all, almost_all, directory, detailed, human, recursive, columns, zero;
+static bool tty, error_tty;
 static bool printed;
 static int status;
 
 typedef struct {
     char *name;
     struct stat st;
+    size_t cells;
 } Entry;
 
 typedef struct {
@@ -32,16 +37,108 @@ typedef struct {
 } List;
 
 static void usage(FILE *stream) {
-    fprintf(stream, "Usage: ls [-aAdlhR1] [--] [file ...]\n"
+    fprintf(stream, "Usage: ls [-aAdlhRC10] [--] [file ...]\n"
+                    "       -C columns, -1 one per line, -l long format\n"
+                    "       -0, --zero  NUL-separated names only (paths with -R or multiple operands)\n"
                     "       ls --numeric-stat path  (uid gid octal-mode bytes path)\n"
                     "       ls --inode-stat path    (inode links path)\n");
 }
 
-static void report(const char *parent, const char *name) {
-    int error = errno;
-    fprintf(stderr, "ls: %s%s%s: %s\n", parent ? parent : "",
-            parent && parent[strlen(parent) - 1] != '/' ? "/" : "", name, strerror(error));
+static bool regional(wchar_t c) {
+    return c >= 0x1f1e6 && c <= 0x1f1ff;
+}
+
+static bool pictograph(wchar_t c) {
+    return (c >= 0x1f000 && c <= 0x1faff && !regional(c)) ||
+           (c >= 0x2190 && c <= 0x2bff) || c == 0xa9 || c == 0xae ||
+           c == 0x203c || c == 0x2049 || c == 0x2122 || c == 0x2139 ||
+           c == 0x3030 || c == 0x303d || c == 0x3297 || c == 0x3299;
+}
+
+/* Measure a Szponterm cell, including flag pairs, keycaps and joined emoji. */
+static size_t cell_bytes(const char *s, size_t len, int *width) {
+    mbstate_t state = {0};
+    wchar_t base;
+    size_t n = mbrtowc(&base, s, len, &state);
+    if (!n || n > len || (*width = wcwidth(base)) <= 0) return 0;
+    size_t used = n;
+    bool emoji = pictograph(base), join = false;
+    bool key = base == '#' || base == '*' || (base >= '0' && base <= '9');
+    /* Escape surplus marks rather than silently losing them at the cell limit. */
+    for (int i = 0; i < 16 && used < len && (unsigned char)s[used] >= 128; ++i) {
+        wchar_t c;
+        n = mbrtowc(&c, s + used, len - used, &state);
+        if (!n || n > len - used) break;
+        bool attached = (!i && regional(base) && regional(c)) || (join && pictograph(c)) ||
+                        (emoji && c >= 0x1f3fb && c <= 0x1f3ff);
+        /* Do not hide bidi overrides, direction marks or invisible separators. */
+        if (c == 0x61c || c == 0x200b || c == 0x200e || c == 0x200f ||
+            (c >= 0x202a && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || c == 0xfeff)
+            break;
+        if (!attached && wcwidth(c) != 0) break;
+        if (attached || (key && c == 0x20e3) || ((key || emoji) && c == 0xfe0f))
+            *width = 2;
+        join = emoji && c == 0x200d;
+        used += n;
+    }
+    return used;
+}
+
+/* A NULL stream measures the same representation used for column output.
+   Consume just one bad byte so a valid character following it survives. */
+static size_t render(FILE *out, const char *s, bool terminal) {
+    if (out && !terminal) {
+        fputs(s, out);
+        return 0;
+    }
+    size_t cells = 0, left = strlen(s);
+    const char *start = s;
+    while (left) {
+        int width;
+        size_t n = cell_bytes(s, left, &width);
+        if (terminal && (!n || *s == '\\')) {
+            if (out && start != s) fwrite(start, 1, s - start, out);
+            const char *escape = *s == '\\' ? "\\\\" : *s == '\n' ? "\\n" :
+                                 *s == '\t' ? "\\t" : *s == '\r' ? "\\r" : NULL;
+            if (escape) {
+                if (out) fputs(escape, out);
+                cells += 2;
+            } else {
+                if (out) fprintf(out, "\\x%02x", (unsigned)(unsigned char)*s);
+                cells += 4;
+            }
+            n = 1;
+            start = s + n;
+        } else if (n) {
+            cells += width;
+        } else {
+            ++cells;
+            n = 1;
+        }
+        s += n;
+        left -= n;
+    }
+    if (out && start != s) fwrite(start, 1, s - start, out);
+    return cells;
+}
+
+static void print_path(FILE *out, const char *parent, const char *name, bool terminal) {
+    if (parent && *parent) {
+        render(out, parent, terminal);
+        if (parent[strlen(parent) - 1] != '/') fputc('/', out);
+    }
+    render(out, name, terminal);
+}
+
+static void diagnostic(const char *parent, const char *name, const char *message) {
+    fputs("ls: ", stderr);
+    print_path(stderr, parent, name, error_tty);
+    fprintf(stderr, ": %s\n", message);
     status = 1;
+}
+
+static void report(const char *parent, const char *name) {
+    diagnostic(parent, name, strerror(errno));
 }
 
 static void no_memory(void) {
@@ -65,7 +162,7 @@ static void append(List *list, const char *parent, const char *name, const struc
         path = strdup(name);
         if (!path) no_memory();
     }
-    list->items[list->count++] = (Entry){path, *st};
+    list->items[list->count++] = (Entry){.name = path, .st = *st};
 }
 
 static int compare(const void *a, const void *b) {
@@ -128,8 +225,11 @@ static void print_metadata(const struct stat *st) {
     struct group *gr = getgrgid(st->st_gid);
     if (!pw) snprintf(uid, sizeof(uid), "%u", (unsigned)st->st_uid);
     if (!gr) snprintf(gid, sizeof(gid), "%u", (unsigned)st->st_gid);
-    printf("%s %lu %s %s %8s %s ", mode, (unsigned long)st->st_nlink,
-           pw ? pw->pw_name : uid, gr ? gr->gr_name : gid, size, date);
+    printf("%s %lu ", mode, (unsigned long)st->st_nlink);
+    render(stdout, pw ? pw->pw_name : uid, tty);
+    putchar(' ');
+    render(stdout, gr ? gr->gr_name : gid, tty);
+    printf(" %8s %s ", size, date);
 }
 
 static void print_target(int fd, const char *parent, const char *name) {
@@ -140,7 +240,8 @@ static void print_target(int fd, const char *parent, const char *name) {
         if (n < 0) report(parent, name);
         else if ((size_t)n < cap) {
             target[n] = 0;
-            printf(" -> %s", target);
+            fputs(" -> ", stdout);
+            render(stdout, target, tty);
         }
         free(target);
         if (n < 0 || (size_t)n < cap) return;
@@ -163,17 +264,39 @@ static const char *color_for_entry(const Entry *entry) {
     return NULL;
 }
 
-static void display(List *list, int fd, const char *parent, List *pending) {
-    if (list->count > 1) qsort(list->items, list->count, sizeof(Entry), compare);
+static size_t layout(List *list, size_t *stride) {
+    if (!columns || detailed || zero || list->count < 2) return 1;
+    struct winsize ws;
+    size_t available = ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col ? ws.ws_col : 80;
+    size_t widest = 0;
     for (size_t i = 0; i < list->count; ++i) {
         Entry *e = &list->items[i];
+        e->cells = render(NULL, e->name, tty);
+        if (e->cells > widest) widest = e->cells;
+    }
+    *stride = widest + 2;
+    size_t per_row = (available + 2) / *stride;
+    return per_row ? per_row : 1;
+}
+
+static void display(List *list, int fd, const char *parent, List *pending, bool prefix) {
+    if (list->count > 1) qsort(list->items, list->count, sizeof(Entry), compare);
+    size_t stride = 0, per_row = layout(list, &stride);
+    for (size_t i = 0; i < list->count; ++i) {
+        Entry *e = &list->items[i];
+        if (zero) {
+            print_path(stdout, prefix ? parent : NULL, e->name, tty);
+            putchar('\0');
+            continue;
+        }
         if (detailed) print_metadata(&e->st);
         const char *color = tty ? color_for_entry(e) : NULL;
         if (color) fputs(color, stdout);
-        fputs(e->name, stdout);
+        render(stdout, e->name, tty);
         if (color) fputs("\033[0m", stdout);
         if (detailed && S_ISLNK(e->st.st_mode)) print_target(fd, parent, e->name);
-        fputs(detailed || single || !tty || i + 1 == list->count ? "\n" : "  ", stdout);
+        if (i + 1 == list->count || (i + 1) % per_row == 0) putchar('\n');
+        else for (size_t j = e->cells; j < stride; ++j) putchar(' ');
         printed = true;
     }
     /* Reverse push gives sorted depth-first traversal without retaining open directories. */
@@ -200,8 +323,7 @@ static void list_directory(const Entry *entry, bool header, List *pending) {
         return;
     }
     if (actual.st_dev != entry->st.st_dev || actual.st_ino != entry->st.st_ino) {
-        fprintf(stderr, "ls: %s: directory changed during traversal\n", path);
-        status = 1;
+        diagnostic(NULL, path, "directory changed during traversal");
         close(fd);
         return;
     }
@@ -211,8 +333,10 @@ static void list_directory(const Entry *entry, bool header, List *pending) {
         close(fd);
         return;
     }
-    if (header) {
-        printf("%s%s:\n", printed ? "\n" : "", path);
+    if (header && !zero) {
+        if (printed) putchar('\n');
+        render(stdout, path, tty);
+        fputs(":\n", stdout);
         printed = true;
     }
     List entries = {0};
@@ -237,7 +361,7 @@ static void list_directory(const Entry *entry, bool header, List *pending) {
         if (fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) < 0) report(path, name);
         else append(&entries, NULL, name, &st);
     }
-    display(&entries, fd, path, pending);
+    display(&entries, fd, path, pending, header);
     if (closedir(dir) < 0) report(NULL, path);
 }
 
@@ -247,6 +371,10 @@ static int output_status(void) {
 }
 
 int main(int argc, char *argv[]) {
+    setlocale(LC_CTYPE, "C.UTF-8");
+    tty = isatty(STDOUT_FILENO);
+    error_tty = isatty(STDERR_FILENO);
+    columns = tty;
     bool inode_stat = argc > 1 && !strcmp(argv[1], "--inode-stat");
     if (inode_stat || (argc > 1 && !strcmp(argv[1], "--numeric-stat"))) {
         if (argc != 3) {
@@ -255,14 +383,16 @@ int main(int argc, char *argv[]) {
         }
         struct stat st;
         if (lstat(argv[2], &st) != 0) {
-            perror(argv[2]);
+            report(NULL, argv[2]);
             return 1;
         }
         if (inode_stat)
-            printf("%lu %lu %s\n", (unsigned long)st.st_ino, (unsigned long)st.st_nlink, argv[2]);
+            printf("%lu %lu ", (unsigned long)st.st_ino, (unsigned long)st.st_nlink);
         else
-            printf("%u %u %o %ld %s\n", (unsigned)st.st_uid, (unsigned)st.st_gid,
-                   (unsigned)st.st_mode, (long)st.st_size, argv[2]);
+            printf("%u %u %o %ld ", (unsigned)st.st_uid, (unsigned)st.st_gid,
+                   (unsigned)st.st_mode, (long)st.st_size);
+        render(stdout, argv[2], tty);
+        putchar('\n');
         return output_status();
     }
 
@@ -282,6 +412,10 @@ int main(int argc, char *argv[]) {
             usage(stdout);
             return output_status();
         }
+        if (!strcmp(arg, "--zero")) {
+            zero = true;
+            continue;
+        }
         for (const char *opt = arg + 1; *opt; ++opt) {
             switch (*opt) {
             case 'a': all = true; break;
@@ -290,15 +424,18 @@ int main(int argc, char *argv[]) {
             case 'l': detailed = true; break;
             case 'h': human = true; break;
             case 'R': recursive = true; break;
-            case '1': single = true; break;
+            case '1': columns = false; break;
+            case 'C': columns = true; detailed = false; break;
+            case '0': zero = true; break;
             default:
-                fprintf(stderr, "ls: invalid option -- '%c'\n", *opt);
+                fputs("ls: invalid option -- '", stderr);
+                render(stderr, opt, error_tty);
+                fputs("'\n", stderr);
                 usage(stderr);
                 return 1;
             }
         }
     }
-    tty = isatty(STDOUT_FILENO);
     if (!count) argv[count++] = ".";
     List files = {0}, dirs = {0};
     for (int i = 0; i < count; ++i) {
@@ -306,7 +443,7 @@ int main(int argc, char *argv[]) {
         if (lstat(argv[i], &st) < 0) report(NULL, argv[i]);
         else append(!directory && S_ISDIR(st.st_mode) ? &dirs : &files, NULL, argv[i], &st);
     }
-    display(&files, AT_FDCWD, NULL, NULL);
+    display(&files, AT_FDCWD, NULL, NULL, false);
     if (dirs.count > 1) qsort(dirs.items, dirs.count, sizeof(Entry), compare);
     List pending = {0};
     for (size_t i = 0; i < dirs.count; ++i) {
