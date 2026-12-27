@@ -61,6 +61,7 @@ struct Appearance {
 
 bool operator==(const Appearance &a, const Appearance &b);
 
+enum class ProfileRead { Missing, Loaded, Unreadable, Conflict };
 enum class ProfileSave { Failed, Conflict, PublishedUnsynced, Saved };
 
 using BeforePublish = std::function<bool(const std::string &, int)>;
@@ -110,12 +111,13 @@ public:
     bool watching() const { return watch_ >= 0; }
     void refresh_profile(bool check_file = false);
     Appearance read_appearance() const;
+    Appearance read_appearance(ProfileRead *status) const;
     bool save_appearance(const Appearance &appearance, std::string &error);
     ProfileSave save_appearance(const Appearance &appearance, const Appearance &expected,
                                 std::string &error);
     ProfileSave save_appearance(const Appearance &draft, const Appearance &base, AppearanceMerge &merge,
                                 std::string &error, const BeforePublish &before);
-    // Run a short read-modify-write operation under the profile lock.
+    // Edit the displayed snapshot and merge the delta under the profile lock.
     ProfileSave update_appearance(const std::function<bool(Appearance &)> &edit, std::string &error,
                                   const BeforePublish &before = {});
 

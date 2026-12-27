@@ -40,30 +40,43 @@ std::string profile_directory() {
 }
 
 bool read_ini(const std::string &path, Entries &entries) {
-    struct stat status {};
-    if (stat(path.c_str(), &status) != 0 || !S_ISREG(status.st_mode) ||
-        status.st_size > 32768) return false;
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0) return false;
+    bool ok = read_ini(fd, entries);
+    return close(fd) == 0 && ok;
+}
 
-    FILE *file = fopen(path.c_str(), "r");
-    if (!file) return false;
+bool read_ini(int fd, Entries &entries) {
+    struct stat status {};
+    if (fstat(fd, &status) != 0 || !S_ISREG(status.st_mode) ||
+        status.st_size <= 0 || status.st_size > 32768) return false;
+
+    std::string data(status.st_size, '\0');
+    for (size_t pos = 0; pos < data.size();) {
+        auto n = read(fd, data.data() + pos, data.size() - pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        pos += n;
+    }
+    if (data.find('\0') != std::string::npos) return false;
     std::string section;
-    char line[2048];
-    bool good = true;
-    while (fgets(line, sizeof(line), file)) {
-        if (strlen(line) == sizeof(line) - 1) { good = false; break; }
-        auto text = trim(line);
+    for (size_t pos = 0; pos < data.size();) {
+        auto end = data.find('\n', pos);
+        if (end == std::string::npos) end = data.size();
+        if (end - pos >= 2047) return false;
+        auto text = trim(data.substr(pos, end - pos));
+        pos = end + 1;
         if (text.empty() || text.front() == '#' || text.front() == ';') continue;
         if (text.front() == '[' && text.back() == ']') {
             section = trim(text.substr(1, text.size() - 2)) + ".";
             continue;
         }
         auto equal = text.find('=');
-        if (equal == std::string::npos || equal == 0) { good = false; break; }
-        entries[section + trim(text.substr(0, equal))] = trim(text.substr(equal + 1));
+        if (equal == std::string::npos || equal == 0) return false;
+        if (!entries.emplace(section + trim(text.substr(0, equal)), trim(text.substr(equal + 1))).second)
+            return false;
     }
-    good = good && !ferror(file);
-    fclose(file);
-    return good;
+    return !entries.empty();
 }
 
 bool integer(const std::string &value, int minimum, int maximum, int &out) {
@@ -84,6 +97,117 @@ bool make_directory(const std::string &path) {
         (slash > 0 && !make_directory(path.substr(0, slash)))) return false;
     return mkdir(path.c_str(), 0700) == 0 ||
            (errno == EEXIST && stat(path.c_str(), &status) == 0 && S_ISDIR(status.st_mode));
+}
+
+ProfileFile::ProfileFile(const std::string &name)
+    : dir_(profile_directory()), name_(name), path_(dir_ + "/" + name + ".conf") {}
+
+ProfileFile::~ProfileFile() {
+    if (lock_ >= 0) close(lock_);
+    if (directory_ >= 0) close(directory_);
+}
+
+static bool same_object(const file_version_t &a, const file_version_t &b) {
+    return a.filesystem && a.filesystem == b.filesystem && a.inode == b.inode &&
+           a.generation == b.generation;
+}
+
+bool ProfileFile::attached() const {
+    file_version_t now{};
+    return !szpont_lversion(dir_.c_str(), &now) && same_object(parent_, now);
+}
+
+ProfileRead ProfileFile::open_locked(bool writing) {
+    if (dir_.empty() || name_.empty() || name_.find_first_of("/\0", 0, 2) != std::string::npos ||
+        path_.size() >= 256 || (writing && !make_directory(dir_))) return ProfileRead::Unreadable;
+    directory_ = open(dir_.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (directory_ < 0)
+        return !writing && errno == ENOENT ? ProfileRead::Missing : ProfileRead::Unreadable;
+    if (fversion(directory_, &parent_)) return ProfileRead::Unreadable;
+    if (!attached()) return ProfileRead::Conflict;
+    lock_ = openat(directory_, ("." + name_ + ".lock").c_str(),
+                   (writing ? O_CREAT | O_RDWR : O_RDONLY) | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
+    if (lock_ < 0) return !writing && errno == ENOENT ? ProfileRead::Loaded : ProfileRead::Unreadable;
+    struct stat st{};
+    if (fstat(lock_, &st) || !S_ISREG(st.st_mode) || flock(lock_, writing ? LOCK_EX : LOCK_SH))
+        return ProfileRead::Unreadable;
+    return ProfileRead::Loaded;
+}
+
+ProfileRead ProfileFile::snapshot(const std::function<bool(int, const std::string &)> &load) {
+    if (!attached()) return ProfileRead::Conflict;
+    base_ = {};
+    file_version_t now{};
+    int fd = openat(directory_, (name_ + ".conf").c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) {
+        if (errno != ENOENT) return ProfileRead::Unreadable;
+        return szpont_lversion(path_.c_str(), &now) && errno == ENOENT && attached()
+            ? ProfileRead::Missing : ProfileRead::Conflict;
+    }
+    struct stat st{};
+    bool known = !fversion(fd, &base_) && !fstat(fd, &st) && S_ISREG(st.st_mode);
+    bool valid = known && load(fd, path_);
+    if (close(fd) || !known) return ProfileRead::Unreadable;
+    if (!attached() || szpont_lversion(path_.c_str(), &now) || !same_object(base_, now) ||
+        base_.changes != now.changes) return ProfileRead::Conflict;
+    return valid ? ProfileRead::Loaded : ProfileRead::Unreadable;
+}
+
+// Refresh only the directory counter after staging. Never rebase either file
+// version on a retry: the kernel compares both under the filesystem lock.
+int ProfileFile::commit(const std::string &temp, const file_version_t &source, bool remove) const {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        auto epoch = szpont_tree_epoch();
+        file_version_t parent{};
+        if (!attached()) return EAGAIN;
+        if (fversion(directory_, &parent)) return errno;
+        if (!same_object(parent_, parent)) return EAGAIN;
+        if (!szpont_publish_sibling(temp.c_str(), remove ? nullptr : path_.c_str(), &source,
+                !remove && base_.filesystem ? &base_ : nullptr, &parent, epoch)) return 0;
+        int reason = errno;
+        if (reason != EAGAIN || epoch == szpont_tree_epoch()) return reason;
+    }
+    return EAGAIN;
+}
+
+ProfileSave ProfileFile::publish(const std::function<bool(FILE *)> &write, const BeforePublish &before,
+                                 std::string &error) {
+    error = "Could not save " + name_ + ".conf.";
+    std::string leaf;
+    int fd = -1;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        unsigned char random[16];
+        if (getentropy(random, sizeof(random))) return ProfileSave::Failed;
+        leaf = ".";
+        for (auto byte : random) leaf += "0123456789abcdef"[byte & 15];
+        if (dir_.size() + 1 + leaf.size() >= 256) return ProfileSave::Failed;
+        fd = openat(directory_, leaf.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0 || errno != EEXIST) break;
+    }
+    if (fd < 0) return ProfileSave::Failed;
+    const auto temp = dir_ + "/" + leaf;
+    FILE *file = fdopen(fd, "w");
+    bool ok = file && write(file) && !fflush(file) && !ferror(file) && !fsync(fd);
+    file_version_t staged{};
+    bool known = !fversion(fd, &staged);
+    if (ok && known && before) ok = before(path_, fd);
+    if (file ? fclose(file) : close(fd)) ok = false;
+    if (!known) return ProfileSave::Failed;
+    int reason = ok ? commit(temp, staged, false) : EIO;
+    if (reason) {
+        commit(temp, staged, true);
+        if (reason == EAGAIN || reason == EEXIST || reason == ENOENT || !attached()) {
+            error = "The profile changed during publication. Retry saving.";
+            return ProfileSave::Conflict;
+        }
+        return ProfileSave::Failed;
+    }
+    if (fsync(directory_)) {
+        error = "Applied. Disk durability unconfirmed.";
+        return ProfileSave::PublishedUnsynced;
+    }
+    error.clear();
+    return ProfileSave::Saved;
 }
 
 } // namespace ProfileIO
@@ -295,18 +419,17 @@ std::vector<ThemeInfo> ThemeManager::themes(bool system_only) const {
 }
 
 namespace {
-bool load_appearance(const std::string &path, Appearance &appearance) {
-    struct stat st {};
-    if (stat(path.c_str(), &st) != 0) return errno == ENOENT;
+bool load_appearance(int fd, Appearance &appearance) {
     Entries values;
-    if (!read_ini(path, values)) return false;
-
-    if (valid_id(values["theme"])) appearance.theme = values["theme"];
-    int scale;
-    if (integer(values["scale"], 100, 200, scale) && valid_scale(scale)) appearance.scale = scale;
-    appearance.wallpaper = values["wallpaper"];
-    if (values["taskbar_align"] == "center" || values["taskbar_align"] == "left")
-        appearance.taskbar_align = values["taskbar_align"];
+    if (!read_ini(fd, values)) return false;
+    if (!values.count("theme") && !values.count("scale") && !values.count("wallpaper") &&
+        !values.count("taskbar_align") && !values.count("pinned_apps") && !values.count("dock_pinned") &&
+        !values.count("accent") && !values.count("panel_height") && !values.count("window_radius") &&
+        !values.count("border_width")) return false;
+    if (values.count("theme")) appearance.theme = values["theme"];
+    if (values.count("accent")) appearance.accent = values["accent"];
+    if (values.count("wallpaper")) appearance.wallpaper = values["wallpaper"];
+    if (values.count("taskbar_align")) appearance.taskbar_align = values["taskbar_align"];
     if (values.count("pinned_apps")) {
         appearance.has_pinned_apps = true;
         appearance.pinned_apps = values["pinned_apps"];
@@ -314,18 +437,26 @@ bool load_appearance(const std::string &path, Appearance &appearance) {
         appearance.has_pinned_apps = true;
         appearance.pinned_apps = values["dock_pinned"];
     }
-    if (valid_accent(values["accent"])) appearance.accent = values["accent"];
-    int ph = 0, wr = -1, bw = -1;
-    if (integer(values["panel_height"], 28, 64, ph)) appearance.panel_height = ph;
-    if (integer(values["window_radius"], 0, 24, wr)) appearance.window_radius = wr;
-    if (integer(values["border_width"], 0, 4, bw)) appearance.border_width = bw;
-    return true;
+    auto number = [&](const char *key, int low, int high, int &value) {
+        return !values.count(key) || integer(values[key], low, high, value);
+    };
+    return valid_id(appearance.theme) && valid_accent(appearance.accent) &&
+           (appearance.taskbar_align == "left" || appearance.taskbar_align == "center") &&
+           appearance.wallpaper.size() <= 1024 && appearance.pinned_apps.size() <= 1024 &&
+           number("scale", 100, 200, appearance.scale) && valid_scale(appearance.scale) &&
+           number("panel_height", 28, 64, appearance.panel_height) &&
+           number("window_radius", 0, 24, appearance.window_radius) &&
+           number("border_width", 0, 4, appearance.border_width);
 }
 
 } // namespace
 
 Appearance ThemeManager::read_appearance() const {
-    return read_profile("appearance", appearance_, load_appearance);
+    return read_appearance(nullptr);
+}
+
+Appearance ThemeManager::read_appearance(ProfileRead *status) const {
+    return read_profile("appearance", appearance_, load_appearance, status);
 }
 
 void ThemeManager::enable_profile() {
@@ -436,11 +567,16 @@ ProfileSave ThemeManager::save_appearance(const Appearance &appearance, const Ap
     return save_appearance(appearance, expected, merge, error, {});
 }
 
-ProfileSave ThemeManager::save_appearance(const Appearance &draft, const Appearance &base,
-                                          AppearanceMerge &merge, std::string &error, const BeforePublish &before) {
-    return update_appearance([&](Appearance &disk) {
-        return merge.merge(base, draft, disk, disk);
-    }, error, before);
+ProfileSave ThemeManager::update_appearance(const std::function<bool(Appearance &)> &edit,
+                                             std::string &error, const BeforePublish &before) {
+    const auto base = appearance_;
+    auto draft = base;
+    if (!edit(draft)) {
+        error = "Conflicting appearance changes.";
+        return ProfileSave::Conflict;
+    }
+    AppearanceMerge merge;
+    return save_appearance(draft, base, merge, error, before);
 }
 
 static ProfileSave validate_appearance(const Appearance &appearance, std::string &error) {
@@ -470,14 +606,14 @@ static ProfileSave validate_appearance(const Appearance &appearance, std::string
     return ProfileSave::Saved;
 }
 
-ProfileSave ThemeManager::update_appearance(const std::function<bool(Appearance &)> &edit,
-                                            std::string &error, const BeforePublish &before) {
+ProfileSave ThemeManager::save_appearance(const Appearance &draft, const Appearance &base,
+                                          AppearanceMerge &merge, std::string &error, const BeforePublish &before) {
+    merge.conflict = {};
     Appearance published;
     auto result = update_profile("appearance", published, load_appearance,
         [&](const Appearance &current) {
-            published = current;
-            if (!edit(published)) {
-                error = "Conflicting appearance changes.";
+            if (!merge.merge(base, draft, current, published)) {
+                error = "Conflicting appearance changes: " + merge.conflict.field;
                 return ProfileSave::Conflict;
             }
             if (!published.has_pinned_apps) published.pinned_apps.clear();

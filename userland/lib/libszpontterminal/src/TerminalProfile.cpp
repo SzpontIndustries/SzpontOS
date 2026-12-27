@@ -38,12 +38,12 @@ const char *terminal_error(const TerminalProfile &p) {
     return nullptr;
 }
 
-// Caller holds the profile lock. A missing file represents first-use defaults.
-bool load_terminal(const std::string &path, TerminalProfile &profile) {
-    struct stat st {};
-    if (stat(path.c_str(), &st) != 0) return errno == ENOENT;
+bool load_terminal(int fd, TerminalProfile &profile) {
     Entries values;
-    if (!read_ini(path, values) || values.empty()) return false;
+    if (!read_ini(fd, values)) return false;
+    if (!values.count("font_size") && !values.count("scrollback") && !values.count("cursor_blink") &&
+        !values.count("status_bar") && !values.count("cursor_style") && !values.count("palette") &&
+        !values.count("tab_mode") && !values.count("padding") && !values.count("shell")) return false;
     auto flag = [&](const char *key, bool &value) {
         if (!values.count(key)) return true;
         const auto &text = values[key];
@@ -79,7 +79,11 @@ TerminalProfiles::TerminalProfiles() {
 }
 
 TerminalProfile TerminalProfiles::read() const {
-    return read_profile("terminal", profile_, load_terminal);
+    return read(nullptr);
+}
+
+TerminalProfile TerminalProfiles::read(ProfileRead *status) const {
+    return read_profile("terminal", profile_, load_terminal, status);
 }
 
 void TerminalProfiles::refresh() {
@@ -102,12 +106,23 @@ void TerminalMerge::resolve(DialogPanel &dialog, std::function<void()> resume) {
 
 bool TerminalProfiles::prepare(const TerminalProfile &profile, const TerminalProfile &base,
                                TerminalMerge &m, std::string &error) const {
+    ProfileRead state;
+    auto disk = read(&state);
+    if (state == ProfileRead::Unreadable || state == ProfileRead::Conflict) {
+        m.pending_ = 0;
+        error = state == ProfileRead::Conflict ? "Terminal changed during loading." : "Cannot read terminal.conf.";
+        return false;
+    }
+    return merge_disk(profile, base, disk, m, error);
+}
+
+bool TerminalProfiles::merge_disk(const TerminalProfile &profile, const TerminalProfile &base,
+                                  const TerminalProfile &disk, TerminalMerge &m, std::string &error) const {
     m.pending_ = 0;
     if (auto reason = terminal_error(profile)) {
         error = reason;
         return false;
     }
-    auto disk = read();
     if (!(m.base_ == base && m.local_ == profile && m.disk_ == disk)) {
         m.mine_ = m.theirs_ = 0;
         m.base_ = base;
@@ -156,33 +171,26 @@ ProfileSave TerminalProfiles::save(const TerminalProfile &draft, const TerminalP
                                    std::string &error, TerminalMerge &merge, Stage stage) {
     auto write = [&](FILE *file) {
         const auto &profile = merge.merged_;
-        if (fprintf(file,
+        return fprintf(file,
                     "font_size=%d\ncursor_style=%s\ncursor_blink=%s\npalette=%s\n"
                     "scrollback=%d\ntab_mode=%s\nstatus_bar=%s\npadding=%s\nshell=%s\n",
                     profile.font_size, profile.cursor_style.c_str(),
                     profile.cursor_blink ? "true" : "false", profile.palette.c_str(),
                     profile.scrollback, profile.tab_mode.c_str(),
                     profile.status_bar ? "true" : "false", profile.padding.c_str(),
-                    profile.shell.c_str()) < 0) return false;
-        // Capture both sides of a settings transaction under the same
-        // exclusive lock, before rename can expose the staged inode.
-        return !stage || (!fflush(file) && stage(profile_directory() + "/terminal.conf", fileno(file)));
+                    profile.shell.c_str()) >= 0;
     };
-    // A writer may win between read() and the exclusive lock. Re-merge
-    // against its publication, but bound contention on the UI thread.
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        if (!prepare(draft, base, merge, error))
+    merge.pending_ = 0;
+    auto result = update_profile("terminal", merge.merged_, load_terminal,
+        [&](const TerminalProfile &current) {
+            if (merge_disk(draft, base, current, merge, error)) return ProfileSave::Saved;
             return merge.conflicted() ? ProfileSave::Conflict : ProfileSave::Failed;
-        TerminalProfile published = merge.merged_;
-        auto result = publish_profile("terminal", merge.disk_, published, load_terminal, write,
-                                      error, "Terminal changed again. Retry saving.");
-        if (result == ProfileSave::Conflict) continue;
-        if (result == ProfileSave::Failed) return result;
-        profile_ = std::move(published);
+        }, write, error, stage);
+    if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) {
+        profile_ = merge.merged_;
         changed();
-        return result;
     }
-    return ProfileSave::Conflict;
+    return result;
 }
 
 } // namespace SzpontTerminal

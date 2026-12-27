@@ -39,6 +39,7 @@ public:
     static TerminalProfiles &instance();
     const TerminalProfile &current() const { return profile_; }
     TerminalProfile read() const;
+    TerminalProfile read(SzpontUI::ProfileRead *status) const;
     void refresh();
     bool prepare(const TerminalProfile &profile, const TerminalProfile &base,
                  TerminalMerge &merge, std::string &error) const;
@@ -51,6 +52,8 @@ public:
 
 private:
     TerminalProfiles();
+    bool merge_disk(const TerminalProfile &profile, const TerminalProfile &base,
+                    const TerminalProfile &disk, TerminalMerge &merge, std::string &error) const;
     TerminalProfile profile_;
 };
 
