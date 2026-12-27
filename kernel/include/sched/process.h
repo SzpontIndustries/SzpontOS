@@ -94,7 +94,8 @@ typedef struct process {
     int exit_code;
     int term_sig;
     int priority; /* Nice value: -20 (highest) to 19 (lowest), default 0 */
-    uint64_t cpu_time_ns;
+    uint64_t start_time_ns; /* Monotonic creation time, preserved across exec. */
+    uint64_t cpu_time_ns;   /* All threads, including those already retired. */
     bool stop_event;
     bool continue_event;
     uint8_t stop_signal;

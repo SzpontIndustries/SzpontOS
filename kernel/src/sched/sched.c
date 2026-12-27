@@ -398,22 +398,21 @@ static void sched_yield_locked(uint64_t flags) {
 
     rseq_update_cpu(next, cpu_id);
 
-    if (prev != next) {
-        /* CPU Time Accounting */
-        uint64_t now_ns = rtc_get_monotonic_ns();
-        if (prev && prev->process) {
-            uint64_t started = prev->scheduled_at_ns;
-            prev->scheduled_at_ns = 0;
-            if (started > 0 && now_ns > started) {
-                uint64_t span = now_ns - started;
-                __atomic_fetch_add(&prev->cpu_time_ns, span, __ATOMIC_RELAXED);
-                __atomic_fetch_add(&prev->process->cpu_time_ns, span, __ATOMIC_RELAXED);
-            }
+    /* Close each slice under g_sched_lock, even when a busy thread wins
+     * its CPU back. Only the outgoing thread ran during this interval. */
+    uint64_t now_ns = rtc_get_monotonic_ns();
+    if (prev && prev->process) {
+        uint64_t started = prev->scheduled_at_ns;
+        prev->scheduled_at_ns = 0;
+        if (started && now_ns > started) {
+            uint64_t span = now_ns - started;
+            __atomic_fetch_add(&prev->process->cpu_time_ns, span, __ATOMIC_RELAXED);
+            __atomic_fetch_add(&prev->cpu_time_ns, span, __ATOMIC_RELAXED);
         }
-        if (next) {
-            next->scheduled_at_ns = now_ns;
-        }
+    }
+    next->scheduled_at_ns = now_ns;
 
+    if (prev != next) {
         static uintptr_t boot_rsps[SMP_MAX_CPUS] = {0};
         uintptr_t *old_rsp_ptr = prev ? &prev->rsp : &boot_rsps[cpu_id];
         void *old_fpu = prev ? prev->fpu_state : NULL;

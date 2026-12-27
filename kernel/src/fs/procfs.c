@@ -368,12 +368,12 @@ static void procfs_snapshot(process_t *p, void *ctx) {
     if (!task && !stat && file->type != PROCFS_PID_STATUS && file->type != PROCFS_PID_STATM) return;
 
     thread_t *selected = NULL;
+    s->start = p->start_time_ns / PROCFS_NS_PER_TICK;
     thread_state_t state = THREAD_ZOMBIE;
     list_node_t *pos;
     list_for_each(pos, &p->threads) {
         thread_t *t = list_entry(pos, thread_t, proc_node);
         thread_state_t current = __atomic_load_n(&t->state, __ATOMIC_RELAXED);
-        if (t->tid == p->pid) s->start = t->start_time_ns / PROCFS_NS_PER_TICK;
         if (task && t->tid == file->tid) {
             selected = t;
             state = current;
@@ -405,7 +405,7 @@ static void procfs_snapshot(process_t *p, void *ctx) {
         s->pages = vmm_count_user_pages(p->pagemap);
     if (stat) {
         s->nice = p->priority;
-        int cpu = selected ? selected->running_cpu : -1;
+        int cpu = selected ? __atomic_load_n(&selected->running_cpu, __ATOMIC_ACQUIRE) : -1;
         s->cpu = cpu >= 0 ? cpu : 0;
         s->rss_limit = p->rlimits[RLIMIT_RSS].rlim_cur;
         if (!task) {

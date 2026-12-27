@@ -167,6 +167,7 @@ static process_t *process_alloc(const char *name) {
     proc->umask = 0022;
     proc->dumpable = true;
     proc->alarm_ticks = 0;
+    proc->start_time_ns = rtc_get_monotonic_ns();
     proc->cpu_time_ns = 0;
     wait_queue_init(&proc->wait_child);
 
@@ -243,7 +244,7 @@ bool process_publish_child(process_t *parent, process_t *child, thread_t *first)
         child->terminal_scope = parent->terminal_scope;
         child->login_scope = parent->login_scope;
         child->supervisor = parent->supervises_children ? parent->pid : parent->supervisor;
-        first->start_time_ns = rtc_get_monotonic_ns();
+        first->start_time_ns = child->start_time_ns;
         list_add_tail(&child->threads, &first->proc_node);
         list_add_tail(&g_process_list, &child->proc_list_node);
         sched_add_thread(first);
@@ -369,7 +370,7 @@ thread_t *thread_create_with_context(process_t *proc, void (*entry_point)(void),
         kfree(t);
         return NULL;
     }
-    t->start_time_ns = rtc_get_monotonic_ns();
+    t->start_time_ns = t->tid == proc->pid ? proc->start_time_ns : rtc_get_monotonic_ns();
     list_add_tail(&proc->threads, &t->proc_node);
     spinlock_release(&g_process_lock);
 

@@ -14,6 +14,8 @@ struct ProcessInfo {
     pid_t pid{0};
     pid_t ppid{-1};
     std::string uid, credentials, start_ticks;
+    uint64_t cpu_ticks{}, sampled_ms{};
+    double cpu_percent{-1.0}; // 100% per core; negative until two valid samples.
     std::string name;
     std::string state{"?"};
     size_t mem_kb{SIZE_MAX};
@@ -68,6 +70,7 @@ private:
     int ready_fd_{-1};
     std::unique_ptr<Snapshot> pending_;
     std::atomic<pid_t> selected_pid_{0};
+    std::string selected_start_; // UI thread only
     std::atomic<uint64_t> generation_{0};
     struct Operation {
         ProcessInfo target;

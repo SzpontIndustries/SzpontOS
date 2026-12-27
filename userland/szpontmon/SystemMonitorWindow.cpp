@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <signal.h>
 #include <algorithm>
+#include <map>
 #include <cctype>
 #include <cerrno>
 #include <fcntl.h>
@@ -30,7 +31,7 @@ SystemMonitorWindow::SystemMonitorWindow(int width, int height)
     for (auto &item : std::vector<std::shared_ptr<Widget>>{search_, sort_, refresh_, processes_, stop_, resume_,
                                                          terminate_, force_, dialog_})
         add_child(item);
-    sort_->set_options({"PID", "Name", "Memory", "Threads"});
+    sort_->set_options({"PID", "Name", "Memory", "Threads", "CPU"});
     sort_->on_selected.connect([this](int) { update_filter(); });
     search_->set_placeholder("Find by name or PID");
     search_->on_text_changed.connect([this](const std::string &) { update_filter(); });
@@ -47,8 +48,11 @@ SystemMonitorWindow::SystemMonitorWindow(int width, int height)
     });
     update_selection();
     processes_->on_selected.connect([this](int index) {
-        pid_t pid = index >= 0 && index < static_cast<int>(filtered_processes_.size()) ? filtered_processes_[index]->pid : 0;
-        if (selected_pid_ == pid) return;
+        auto *item = index >= 0 && index < static_cast<int>(filtered_processes_.size()) ? filtered_processes_[index] : nullptr;
+        pid_t pid = item ? item->pid : 0;
+        std::string start = item ? item->start_ticks : "";
+        if (selected_pid_ == pid && selected_start_ == start) return;
+        selected_start_ = std::move(start);
         selected_pid_ = pid;
         if (operation_.signal) finish_action("Selection changed. Operation tracking canceled.");
         else status_.clear();
@@ -101,6 +105,9 @@ void SystemMonitorWindow::refresh_data() {
 }
 
 void SystemMonitorWindow::worker_loop() {
+    struct Sample { uint64_t ticks, ms; double percent; };
+    std::map<std::pair<pid_t, std::string>, Sample> previous;
+    const long hz = sysconf(_SC_CLK_TCK);
     // One pending request and one completed snapshot, even if refreshes pile up.
     while (true) {
         pthread_mutex_lock(&lock_);
@@ -114,6 +121,32 @@ void SystemMonitorWindow::worker_loop() {
         read_system_stats(result->stats);
         scan_processes(*result);
         if (stopping_) return;
+        if (result->complete && hz > 0) {
+            decltype(previous) samples;
+            for (auto &p : result->processes) {
+                if (p.start_ticks.empty() || !p.sampled_ms) continue;
+                auto key = std::make_pair(p.pid, p.start_ticks);
+                auto it = previous.find(key);
+                if (it != previous.end() && p.cpu_ticks >= it->second.ticks && p.sampled_ms >= it->second.ms) {
+                    const auto &old = it->second;
+                    uint64_t elapsed = p.sampled_ms - old.ms;
+                    // Detail requests and F5 can arrive within a few clock ticks.
+                    // Keep the baseline until tick rounding is small enough.
+                    if (elapsed < 200) {
+                        p.cpu_percent = old.percent;
+                        samples.emplace(key, old);
+                        continue;
+                    }
+                    p.cpu_percent = 100000.0 * (p.cpu_ticks - old.ticks) / hz / elapsed;
+                }
+                samples.emplace(key, Sample{p.cpu_ticks, p.sampled_ms, p.cpu_percent});
+            }
+            previous.swap(samples);
+            // Filtering preserves this order, including the PID tie-break.
+            std::sort(result->processes.begin(), result->processes.end(), [](const auto &a, const auto &b) {
+                return a.cpu_percent != b.cpu_percent ? a.cpu_percent > b.cpu_percent : a.pid < b.pid;
+            });
+        }
         pthread_mutex_lock(&lock_);
         pending_.swap(result);
         pthread_mutex_unlock(&lock_);
@@ -139,6 +172,7 @@ void SystemMonitorWindow::publish_snapshot() {
         return;
     }
     if (selected_pid_ && result->inspected != selected_pid_) return;
+    if (selected_start_.empty()) selected_pid_ = 0;
     snapshot_ = std::move(*result);
     cpu_history_.push_back(snapshot_.stats.cpu_usage_pct);
     cpu_history_.pop_front();
@@ -269,16 +303,31 @@ static bool read_status(pid_t pid, ProcessInfo &p) {
     return p.pid == pid && p.state != "Z" && p.state != "X";
 }
 
-static void read_identity(pid_t pid, ProcessInfo &p) {
-    p.executable = proc_text(pid, "exe", true);
+static void read_stat(pid_t pid, ProcessInfo &p) {
     // Field 22 follows the parenthesized comm, which may itself contain ')' or spaces.
     auto stat = proc_text(pid, "stat");
     auto end = stat.rfind(')');
-    if (end == std::string::npos) return;
+    if (end == std::string::npos || stat.find(std::to_string(pid) + " (") != 0) return;
     char *save = nullptr;
     char *field = strtok_r(stat.data() + end + 1, " ", &save);
-    for (int i = 3; field && i < 22; ++i) field = strtok_r(nullptr, " ", &save);
-    if (field && field[strspn(field, "0123456789")] == 0) p.start_ticks = field;
+    uint64_t ticks = 0;
+    for (int i = 3; field && i <= 22; ++i, field = strtok_r(nullptr, " ", &save)) {
+        if (i != 14 && i != 15 && i != 22) continue;
+        uint64_t value = 0;
+        for (const char *digit = field; *digit; ++digit) {
+            unsigned d = *digit - '0';
+            if (d > 9 || value > (UINT64_MAX - d) / 10) return;
+            value = value * 10 + d;
+        }
+        if (i == 22) {
+            p.start_ticks = field;
+            p.cpu_ticks = ticks;
+            p.sampled_ms = monotonic_ms();
+            return;
+        }
+        if (value > UINT64_MAX - ticks) return;
+        ticks += value;
+    }
 }
 
 void SystemMonitorWindow::scan_processes(Snapshot &result) {
@@ -312,7 +361,7 @@ void SystemMonitorWindow::scan_processes(Snapshot &result) {
         ProcessInfo p;
         if (pid == result.inspected) {
             p.command = proc_text(pid, "cmdline");
-            read_identity(pid, p);
+            p.executable = proc_text(pid, "exe", true);
             p.cwd = proc_text(pid, "cwd", true);
             p.details_loaded = true;
         }
@@ -331,6 +380,7 @@ void SystemMonitorWindow::scan_processes(Snapshot &result) {
             p.details_loaded = pid == result.inspected;
             p.name = proc_text(pid, "comm");
         }
+        read_stat(pid, p);
         if (p.state == "R") ++result.stats.running_tasks;
         result.processes.push_back(std::move(p));
     }
@@ -341,7 +391,7 @@ const ProcessInfo *SystemMonitorWindow::selection() const {
     int index = processes_->selected();
     if (index < 0 || index >= static_cast<int>(filtered_processes_.size())) return nullptr;
     auto *p = filtered_processes_[index];
-    return p->pid == selected_pid_ ? p : nullptr;
+    return p->pid == selected_pid_ && p->start_ticks == selected_start_ ? p : nullptr;
 }
 
 static const char *restriction(const ProcessInfo &p) {
@@ -395,9 +445,12 @@ void SystemMonitorWindow::update_filter() {
     auto query = search_->text();
     auto lower = [](unsigned char ch) { return static_cast<char>(tolower(ch)); };
     std::transform(query.begin(), query.end(), query.begin(), lower);
-    bool found = false;
+    bool found = false, identity_changed = false;
     for (const auto &p : snapshot_.processes) {
-        if (p.pid == selected_pid_) found = true;
+        if (p.pid == selected_pid_) {
+            found = p.start_ticks == selected_start_;
+            identity_changed = !found;
+        }
         if (!query.empty()) {
             auto name = p.name;
             std::transform(name.begin(), name.end(), name.begin(), lower);
@@ -408,9 +461,12 @@ void SystemMonitorWindow::update_filter() {
     }
     if (!found && selected_pid_) {
         selected_pid_ = 0;
-        if (!operation_.signal) status_ = "The selected process disappeared.";
+        selected_start_.clear();
+        if (identity_changed) finish_action("Cannot verify process identity. Selection cleared.");
+        else if (!operation_.signal) status_ = "The selected process disappeared.";
     }
-    std::sort(filtered_processes_.begin(), filtered_processes_.end(), [key = sort_->selected()](auto a, auto b) {
+    int key = sort_->selected();
+    if (key != 4) std::sort(filtered_processes_.begin(), filtered_processes_.end(), [key](auto a, auto b) {
         if (key == 1) {
             int order = strcasecmp(a->name.c_str(), b->name.c_str());
             if (order) return order < 0;
@@ -425,9 +481,11 @@ void SystemMonitorWindow::update_filter() {
         if (p->pid == selected_pid_) index = rows.size();
         auto memory = p->mem_kb == SIZE_MAX ? "—" : format_kb(p->mem_kb);
         auto threads = p->threads < 0 ? "—" : std::to_string(p->threads);
+        char cpu[32] = "—";
+        if (p->cpu_percent >= 0) snprintf(cpu, sizeof(cpu), "%.1f%%", p->cpu_percent);
         rows.push_back({p->name.empty() ? "Unavailable" : p->name,
                         "PID " + std::to_string(p->pid) + "   ·   " + (p->state == "T" ? "Stopped" : p->state) + "   ·   " +
-                        memory + "   ·   " + threads + " threads", {}});
+                        "CPU " + cpu + "   ·   " + memory + "   ·   " + threads + " threads", {}});
     }
     processes_->set_entries(std::move(rows), true);
     if (index != processes_->selected()) processes_->set_selected(index, false);
@@ -462,10 +520,12 @@ void SystemMonitorWindow::send_action(const ProcessInfo &target, int signal) {
         return;
     }
     ProcessInfo live;
-    read_identity(target.pid, live);
+    live.executable = proc_text(target.pid, "exe", true);
     live.details_loaded = true;
     errno = 0;
-    if (!read_status(target.pid, live)) {
+    bool has_status = read_status(target.pid, live);
+    if (has_status) read_stat(target.pid, live);
+    if (!has_status) {
         if (errno == EACCES || errno == EPERM) status_ = "Permission denied reading process status.";
         else if (errno == ESRCH || errno == ENOENT || live.state == "Z" || live.state == "X")
             status_ = "Process disappeared. No signal sent.";
@@ -525,7 +585,7 @@ void SystemMonitorWindow::on_resize(ResizeEvent &event) {
     int y = dashboard_.bottom() + gap, button = ui_px(89);
     int available = width() - 2 * pad;
     bool stacked = available < ui_px(710);
-    int sort_width = stacked ? available : ui_px(328);
+    int sort_width = stacked ? available : ui_px(410);
     int search_width = available - button - gap - (stacked ? 0 : sort_width + gap);
     search_->set_bounds({pad, y, std::max(1, search_width), row});
     sort_->set_bounds({stacked ? pad : pad + search_width + gap, stacked ? y + row + gap : y, sort_width, row});
@@ -631,7 +691,7 @@ void SystemMonitorWindow::on_paint(Painter &painter) {
         if (auto reason = restriction(*selection())) message = reason;
     }
     if (message.empty()) message = snapshot_.complete ?
-        std::to_string(filtered_processes_.size()) + " processes shown" : "Reading processes…";
+        std::to_string(filtered_processes_.size()) + " processes shown  ·  CPU: 100% per core" : "Reading processes…";
     painter.draw_text(status_rect_, message, caption, theme.text_secondary());
 }
 
