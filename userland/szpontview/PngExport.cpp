@@ -100,16 +100,32 @@ struct Writer {
     }
 };
 
-// Map pixel centers with exact integer weights and extend the edge pixels.
+struct SamplingAxis {
+    int64_t start, end;
+    int count;
+
+    int64_t center(int i) const { return start + (2LL * i + 1) * (end - start) / (2 * count); }
+};
+
+// Keep exact integer weights for integral crops (including SVR1 images).
 struct Axis {
     int first, last;
     uint64_t left, right;
 
-    Axis(int position, int source, int target) {
-        const int64_t scale = 2LL * target;
-        const auto n = std::clamp((2LL * position + 1) * source - target, 0LL, 2LL * target * (source - 1));
-        first = n / scale;
-        last = std::min(first + 1, source - 1);
+    Axis(int position, SamplingAxis axis) {
+        constexpr auto unit = SourceWindow::unit;
+        const int low = axis.start / unit, high = (axis.end - 1) / unit;
+        int64_t scale = 2LL * axis.count;
+        int64_t n;
+        if ((axis.start | axis.end) & (unit - 1)) {
+            scale = 1 << 20; // keep alpha-weighted products within 64 bits
+            n = (axis.center(position) - low * unit - unit / 2) / (unit / scale);
+        } else {
+            n = (2LL * position + 1) * (high - low + 1) - axis.count;
+        }
+        n = std::clamp<int64_t>(n, 0, scale * (high - low));
+        first = low + n / scale;
+        last = std::min(first + 1, high);
         right = n % scale;
         left = scale - right;
     }
@@ -117,7 +133,7 @@ struct Axis {
 
 void interpolate(unsigned char *out, const ImagePixels &image, const Axis &x, const Axis &y) {
     // Accumulate premultiplied colors before dividing out alpha. Even at
-    // maximum dimensions the weighted channel sums fit in 46 bits.
+    // maximum dimensions the weighted channel sums fit in 56 bits.
     uint64_t alpha = 0, rgb[3]{};
     auto add = [&](int sx, int sy, uint64_t weight) {
         if (!weight) return;
@@ -137,27 +153,37 @@ void interpolate(unsigned char *out, const ImagePixels &image, const Axis &x, co
 
 } // namespace
 
+SourceWindow SourceWindow::subset(PngRegion r, PngSize grid) const {
+    if (!r.fits(grid)) return {};
+    auto x = [&](int i) { return left + ((right - left) * i + grid.width / 2) / grid.width; };
+    auto y = [&](int i) { return top + ((bottom - top) * i + grid.height / 2) / grid.height; };
+    return {x(r.x), y(r.y), x(r.x + r.size.width), y(r.y + r.size.height)};
+}
+
 int resample(const ImagePixels &source, PngSize size, bool nearest, ImagePixels &result,
-             const std::atomic<uint64_t> &revision, uint64_t ticket) {
-    if (!source.rgba || !source.oriented_size().valid() || !size.valid()) return EINVAL;
+             const std::atomic<uint64_t> &revision, uint64_t ticket, SourceWindow window) {
+    if (!source.rgba || !window.fits(source.oriented_size()) || !size.valid()) return EINVAL;
     if (revision.load() != ticket) return ECANCELED;
     // valid() bounds the entire destination to 64 MiB. No intermediate bitmap.
     const int w = size.width, h = size.height;
+    const SamplingAxis xs{window.left, window.right, w}, ys{window.top, window.bottom, h};
+    const bool exact = !(window.left % SourceWindow::unit || window.top % SourceWindow::unit) &&
+        window.right - window.left == w * SourceWindow::unit && window.bottom - window.top == h * SourceWindow::unit;
     std::unique_ptr<unsigned char[]> pixels(new (std::nothrow) unsigned char[size_t(w) * h * 4]);
     if (!pixels) return ENOMEM;
     for (int y = 0; y < h; ++y) {
         if (revision.load() != ticket) return ECANCELED;
         auto *row = pixels.get() + size_t(y) * w * 4;
-        if (nearest) {
-            int sy = (2LL * y + 1) * source.height / (2 * h);
+        if (nearest || exact) {
+            int sy = ys.center(y) / SourceWindow::unit;
             for (int x = 0; x < w; ++x) {
-                int sx = (2LL * x + 1) * source.width / (2 * w);
+                int sx = xs.center(x) / SourceWindow::unit;
                 memcpy(row + 4 * x, source.pixel(sx, sy), 4);
             }
         } else {
-            const Axis vertical(y, source.height, h);
+            const Axis vertical(y, ys);
             for (int x = 0; x < w; ++x)
-                interpolate(row + 4 * x, source, Axis(x, source.width, w), vertical);
+                interpolate(row + 4 * x, source, Axis(x, xs), vertical);
         }
     }
     result = {w, h, std::move(pixels)};

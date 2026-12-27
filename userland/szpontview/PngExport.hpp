@@ -20,6 +20,7 @@ struct Orientation {
     bool operator!=(Orientation other) const { return !(*this == other); }
     constexpr Orientation clockwise() const { return {!transpose, !flip_y, flip_x}; }
     constexpr Orientation counterclockwise() const { return {!transpose, flip_y, !flip_x}; }
+    constexpr Orientation inverse() const { return transpose ? Orientation{true, flip_y, flip_x} : *this; }
 
     constexpr int index(int x, int y, int width, int height) const {
         if (flip_x) x = (transpose ? height : width) - 1 - x;
@@ -54,6 +55,13 @@ struct PngNames {
 struct PngRegion {
     int x{}, y{};
     PngSize size;
+    PngRegion oriented(PngSize grid, Orientation t) const {
+        const auto bounds = grid.oriented(t);
+        PngRegion r{t.transpose ? y : x, t.transpose ? x : y, size.oriented(t)};
+        if (t.flip_x) r.x = bounds.width - r.x - r.size.width;
+        if (t.flip_y) r.y = bounds.height - r.y - r.size.height;
+        return r;
+    }
     bool operator==(const PngRegion &other) const {
         return x == other.x && y == other.y && size == other.size;
     }
@@ -77,9 +85,25 @@ struct ImagePixels {
     }
 };
 
+// Half-open edges in EXIF-normalized source pixels (32 fractional bits).
+// Even a full-width edge times twice the maximum output width fits int64_t.
+struct SourceWindow {
+    static constexpr int64_t unit = 1LL << 32;
+    int64_t left{}, top{}, right{}, bottom{};
+    static SourceWindow full(PngSize size) { return {0, 0, size.width * unit, size.height * unit}; }
+    bool fits(PngSize size) const {
+        return size.valid() && left >= 0 && top >= 0 && left < right && top < bottom &&
+               right <= size.width * unit && bottom <= size.height * unit;
+    }
+    bool operator==(const SourceWindow &other) const {
+        return left == other.left && top == other.top && right == other.right && bottom == other.bottom;
+    }
+    SourceWindow subset(PngRegion region, PngSize grid) const;
+};
+
 // Resample normalized straight RGBA, before the lossless manual transform.
 int resample(const ImagePixels &source, PngSize size, bool nearest, ImagePixels &result,
-             const std::atomic<uint64_t> &revision, uint64_t ticket);
+             const std::atomic<uint64_t> &revision, uint64_t ticket, SourceWindow window);
 
 // Returns zero or an errno value. The caller owns the private staging fd.
 int encode_png(int fd, const ImagePixels &image, Orientation transform, PngRegion region, const std::atomic<bool> &cancelled,

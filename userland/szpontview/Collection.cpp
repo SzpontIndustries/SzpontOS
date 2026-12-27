@@ -241,18 +241,29 @@ void ImageViewerWindow::review_collection(const std::shared_ptr<Session> &sessio
 
 namespace {
 constexpr unsigned slots = 32;
-constexpr uint32_t recovery_magic = 0x31525653; // SVR1
+constexpr uint32_t legacy_magic = 0x31525653; // SVR1
+constexpr uint32_t recovery_magic = 0x32525653; // SVR2
 // Only fixed-width integers on disk. The variable session contains at most
 // one source identity. The payload is straight, EXIF-normalized RGBA.
 struct DiskFrame { uint32_t flags, x, y, width, height; };
 struct DiskSize { uint32_t width, height, nearest; };
-struct Header {
+struct LegacyHeader {
     uint32_t magic, uid, length, width, height, low, high, cursor, last;
     DiskSize applied, saved;
     DiskFrame baseline, frames[129];
     uint32_t pixels_crc;
 };
-static_assert(sizeof(Header) == (16 + 130 * 5) * sizeof(uint32_t));
+static_assert(sizeof(LegacyHeader) == (16 + 130 * 5) * sizeof(uint32_t));
+struct DiskEdit {
+    DiskFrame frame;
+    DiskSize grid;
+    int64_t left, top, right, bottom;
+};
+struct Header {
+    uint32_t magic, uid, length, width, height, low, high, cursor, last, pixels_crc;
+    DiskEdit baseline, frames[129];
+};
+static_assert(sizeof(Header) == (10 + 130 * 16) * sizeof(uint32_t));
 
 struct Handle {
     int fd;
@@ -347,23 +358,28 @@ int ImageViewerWindow::Checkpoint::run() {
     }
     auto &r = *record;
     const auto &image = document->original;
-    if (!image.oriented_size().valid() || !applied.size.valid()) return EFBIG;
+    if (!image.oriented_size().valid()) return EFBIG;
     std::string metadata;
     if (!source.encode(metadata) || metadata.size() > 8192) return EINVAL;
     Header h{};
     h.magic = recovery_magic; h.uid = getuid(); h.length = metadata.size();
     h.width = image.width; h.height = image.height;
     h.low = generation; h.high = generation >> 32;
-    auto size = [](Resize s) { return DiskSize{uint32_t(s.size.width), uint32_t(s.size.height), s.nearest}; };
-    auto frame = [](const Frame &f) {
+    auto frame = [&](const Frame &f, DiskEdit &edit) {
+        if (!f.valid(image.oriented_size())) return false;
         auto t = f.transform;
         auto c = f.crop.value_or(PngRegion{});
-        return DiskFrame{uint32_t(t.transpose | t.flip_x << 1 | t.flip_y << 2 | bool(f.crop) << 3),
-                         uint32_t(c.x), uint32_t(c.y), uint32_t(c.size.width), uint32_t(c.size.height)};
+        auto s = f.resize;
+        edit = {{uint32_t(t.transpose | t.flip_x << 1 | t.flip_y << 2 | bool(f.crop) << 3),
+                 uint32_t(c.x), uint32_t(c.y), uint32_t(c.size.width), uint32_t(c.size.height)},
+                {uint32_t(s.size.width), uint32_t(s.size.height), s.nearest},
+                s.source.left, s.source.top, s.source.right, s.source.bottom};
+        return true;
     };
-    h.applied = size(applied); h.saved = size(saved); h.baseline = frame(saved_frame);
+    if (!(saved_frame == Frame{}) && !frame(saved_frame, h.baseline)) return EINVAL;
     h.cursor = view.history.cursor; h.last = view.history.last;
-    for (unsigned i = 0; i <= h.last; ++i) h.frames[i] = frame(view.history.states[i]);
+    for (unsigned i = 0; i <= h.last; ++i)
+        if (!frame(view.history.states[i], h.frames[i])) return EINVAL;
     const size_t bytes = h.width * h.height * 4;
     h.pixels_crc = crc32(0, image.rgba.get(), bytes);
     metadata.insert(0, reinterpret_cast<const char *>(&h), sizeof h);
@@ -400,39 +416,68 @@ bool ImageViewerWindow::Recovery::read(Document &doc, bool pixels) {
     auto unchanged = [&] {
         return !fversion(file.fd, &now) && same(now, base) && now.changes == base.changes;
     };
-    Header h{};
+    uint32_t magic;
     if (!private_file(file.fd) || !unchanged() || fstat(file.fd, &st) ||
-        transfer(file.fd, reinterpret_cast<char *>(&h), sizeof h) || h.magic != recovery_magic ||
-        h.uid != getuid() || h.length > 8192 || h.cursor > h.last || h.last >= 129 ||
+        transfer(file.fd, reinterpret_cast<char *>(&magic), sizeof magic) ||
+        (magic != legacy_magic && magic != recovery_magic)) return false;
+    const bool legacy = magic == legacy_magic;
+    const size_t header_size = legacy ? sizeof(LegacyHeader) : sizeof(Header);
+    std::string data(header_size, '\0');
+    memcpy(data.data(), &magic, sizeof magic);
+    Header h{};
+    // Both formats start with the same nine scalars. Verify the original
+    // bytes before interpreting the version-specific geometry.
+    if (transfer(file.fd, data.data() + sizeof magic, header_size - sizeof magic)) return false;
+    memcpy(&h, data.data(), 9 * sizeof(uint32_t));
+    if (h.uid != getuid() || h.length > 8192 || h.cursor > h.last || h.last >= 129 ||
         !PngSize{int(h.width), int(h.height)}.valid()) return false;
     const size_t bytes = h.width * h.height * 4;
-    if (st.st_size != off_t(sizeof h + h.length + sizeof(uint32_t) + bytes)) return false;
-    std::string data(reinterpret_cast<const char *>(&h), sizeof h);
-    data.resize(sizeof h + h.length);
+    if (st.st_size != off_t(header_size + h.length + sizeof(uint32_t) + bytes)) return false;
+    data.resize(header_size + h.length);
     uint32_t crc;
     Session source;
-    if (transfer(file.fd, data.data() + sizeof h, h.length) ||
+    if (transfer(file.fd, data.data() + header_size, h.length) ||
         transfer(file.fd, reinterpret_cast<char *>(&crc), sizeof crc) || checksum(data, data.size()) != crc ||
-        !source.decode(data.substr(sizeof h)) || source.files.size() > 1) return false;
-    auto size = [](DiskSize d, Resize &s) {
-        s = {{int(d.width), int(d.height)}, bool(d.nearest)};
-        return d.nearest <= 1 && s.size.valid();
-    };
-    auto frame = [](DiskFrame d, PngSize grid, Frame &f) {
-        if (d.flags > 15) return false;
+        !source.decode(data.substr(header_size)) || source.files.size() > 1) return false;
+    const PngSize original{int(h.width), int(h.height)};
+    if (legacy) {
+        LegacyHeader old;
+        memcpy(&old, data.data(), sizeof old);
+        h.pixels_crc = old.pixels_crc;
+        auto upgrade = [&](DiskFrame d, DiskSize grid) {
+            const auto full = SourceWindow::full(original);
+            return DiskEdit{d, grid, 0, 0, full.right, full.bottom};
+        };
+        if (old.saved.width || old.saved.height || old.saved.nearest || old.baseline.flags ||
+            old.baseline.x || old.baseline.y || old.baseline.width || old.baseline.height)
+            h.baseline = upgrade(old.baseline, old.saved);
+        for (unsigned i = 0; i <= h.last; ++i) h.frames[i] = upgrade(old.frames[i], old.applied);
+    } else memcpy(&h, data.data(), sizeof h);
+    auto frame = [&](const DiskEdit &edit, Frame &f) {
+        const auto d = edit.frame;
+        if (d.flags > 15 || edit.grid.nearest > 1) return false;
+        const PngSize grid{int(edit.grid.width), int(edit.grid.height)};
+        f.resize = {grid, bool(edit.grid.nearest), {edit.left, edit.top, edit.right, edit.bottom}};
         f.transform = {bool(d.flags & 1), bool(d.flags & 2), bool(d.flags & 4)};
-        if (!(d.flags & 8)) return !(d.x || d.y || d.width || d.height);
-        f.crop = PngRegion{int(d.x), int(d.y), {int(d.width), int(d.height)}};
-        return f.crop->fits(grid.oriented(f.transform));
+        if (d.flags & 8) {
+            PngRegion crop{int(d.x), int(d.y), {int(d.width), int(d.height)}};
+            if (legacy) {
+                const auto display = grid.oriented(f.transform);
+                if (!crop.fits(display)) return false;
+                crop = crop.oriented(display, f.transform.inverse());
+            }
+            f.crop = crop;
+        } else if (d.x || d.y || d.width || d.height) return false;
+        return f.valid(original);
     };
     auto view = std::make_shared<View>();
     static_cast<Presentation &>(*view) = source.view;
     view->history.cursor = h.cursor; view->history.last = h.last;
-    if (!size(h.applied, doc.applied) ||
-        ((h.saved.width || h.saved.height || h.saved.nearest) && !size(h.saved, doc.saved)) ||
-        !frame(h.baseline, doc.saved.size, doc.saved_frame)) return false;
+    const DiskEdit empty{}; // Clipboard images have no saved baseline.
+    Frame saved{};
+    if (memcmp(&h.baseline, &empty, sizeof empty) && !frame(h.baseline, saved)) return false;
     for (unsigned i = 0; i <= h.last; ++i)
-        if (!frame(h.frames[i], doc.applied.size, view->history.states[i])) return false;
+        if (!frame(h.frames[i], view->history.states[i])) return false;
     doc.restored_generation = (uint64_t(h.high) << 32) | h.low;
     if (!doc.restored_generation || doc.restored_generation == UINT64_MAX) return false;
     if (!source.files.empty()) {
@@ -443,6 +488,7 @@ bool ImageViewerWindow::Recovery::read(Document &doc, bool pixels) {
     auto rgba = std::make_unique<unsigned char[]>(bytes);
     if (transfer(file.fd, rgba.get(), bytes) || crc32(0, rgba.get(), bytes) != h.pixels_crc || !unchanged()) return false;
     doc.original = {int(h.width), int(h.height), std::move(rgba)};
+    doc.saved_frame = saved;
     doc.restored = std::move(view);
     doc.report = "Recovered clipboard image";
     if (doc.recovered_source) {

@@ -112,15 +112,28 @@ private:
     struct Resize {
         PngSize size; // EXIF-normalized axes; manual transforms are applied afterwards.
         bool nearest{};
-        bool operator==(const Resize &other) const { return size == other.size && nearest == other.nearest; }
+        SourceWindow source;
+        bool operator==(const Resize &other) const {
+            return size == other.size && nearest == other.nearest && source == other.source;
+        }
     };
     struct Frame {
+        // Source window -> sampled grid -> exact grid crop -> manual orientation.
+        // A subsequent resize folds the crop into the source window once.
+        Resize resize;
         Orientation transform;
         std::optional<PngRegion> crop;
-        PngRegion region(const ImagePixels &pixels) const {
-            return crop.value_or(PngRegion{0, 0, pixels.oriented_size(transform)});
+        static Frame original(PngSize size) { return {{size, false, SourceWindow::full(size)}, {}, {}}; }
+        bool valid(PngSize original) const {
+            return resize.source.fits(original) && resize.size.valid() && (!crop || crop->fits(resize.size));
         }
-        bool operator==(const Frame &other) const { return transform == other.transform && crop == other.crop; }
+        PngRegion region() const {
+            return crop.value_or(PngRegion{0, 0, resize.size}).oriented(resize.size, transform);
+        }
+        bool cropped(PngSize original) const { return crop || !(resize.source == SourceWindow::full(original)); }
+        bool operator==(const Frame &other) const {
+            return resize == other.resize && transform == other.transform && crop == other.crop;
+        }
     };
     struct Recovery;
     struct View;
@@ -148,10 +161,8 @@ private:
         bool require_version{};
         bool matches_path() const;
         ImagePixels original;
-        Resize applied, saved;
         Frame saved_frame;
         std::shared_ptr<const ImagePixels> resized;
-        const ImagePixels &pixels() const { return resized ? *resized : original; }
     };
     enum class Edit { Left, Right, Horizontal, Vertical, Reset, Undo, Redo, Crop };
     void edit_orientation(Edit edit);
@@ -160,6 +171,7 @@ private:
     struct History {
         std::array<Frame, 129> states{};
         size_t cursor{}, last{};
+        void push(const Frame &frame);
         bool operator!=(const History &other) const {
             return cursor != other.cursor || last != other.last || states != other.states;
         }
@@ -188,7 +200,6 @@ private:
         std::shared_ptr<const Document> document;
         Session source;
         View view;
-        Resize applied, saved;
         Frame saved_frame;
         uint64_t generation{};
         int run();
@@ -258,7 +269,6 @@ private:
     std::vector<std::shared_ptr<SzpontUI::Button>> controls_;
     std::shared_ptr<SzpontUI::FilePicker> picker_;
     std::shared_ptr<SzpontUI::Window> resize_options_;
-    Resize requested_;
     bool previewing_{};
     bool transforming() const;
     void cancel_transform();
@@ -269,7 +279,7 @@ private:
     std::string status_;
     void choose_export(std::function<void()> proceed = {});
     void prepare_export(const SzpontUI::FilePicker::SaveTarget &target, uint64_t generation, Frame frame,
-                        Resize resize, std::function<void()> proceed);
+                        std::function<void()> proceed);
     void export_failed(Export &job, const std::string &reason);
     void resolve_sync(std::function<void()> proceed);
     void retry_sync(std::function<void()> proceed);

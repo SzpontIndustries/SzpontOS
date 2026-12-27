@@ -156,7 +156,6 @@ struct ImageViewerWindow::Export {
     bool confirmed{}, detached{};
     uint64_t generation{}, edit_generation{};
     Frame frame;
-    Resize resize;
     std::shared_ptr<const ImagePixels> resized;
     const ImagePixels &pixels() const { return resized ? *resized : document->original; }
     int error{};
@@ -288,7 +287,6 @@ struct ImageViewerWindow::Worker {
         std::shared_ptr<Document> document;
         uint64_t generation{}, revision{};
         View view;
-        Resize resize;
         std::shared_ptr<const ImagePixels> resized;
         Rect canvas;
         Rect bounds{};
@@ -297,7 +295,7 @@ struct ImageViewerWindow::Worker {
         Point offset{};
         const char *error{};
         size_t tile_position{};
-        bool thumbnail{}, validate{}, unchanged{}, conflict{}, restoring{};
+        bool thumbnail{}, validate{}, unchanged{}, conflict{}, opening{}, restoring{};
     };
     pthread_t thread{};
     pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -482,8 +480,6 @@ void ImageViewerWindow::checkpoint(bool remove) try {
         task->document = current_; // Only original RGBA is read by the writer.
         task->view = painted_;
         task->source.view = painted_;
-        task->applied = current_->applied;
-        task->saved = current_->saved;
         task->saved_frame = current_->saved_frame;
         if (current_->recovered_source) task->source.files.push_back(*current_->recovered_source);
         else if (!current_->detached() && current_->source_parent.inode)
@@ -643,7 +639,7 @@ class ResizeOptions final : public Window {
     std::shared_ptr<TextBox> width_box_ = std::make_shared<TextBox>();
     std::shared_ptr<TextBox> height_box_ = std::make_shared<TextBox>();
     std::shared_ptr<TextBox> scale_ = std::make_shared<TextBox>();
-    std::shared_ptr<CheckBox> lock_ = std::make_shared<CheckBox>("Lock original aspect ratio", true);
+    std::shared_ptr<CheckBox> lock_ = std::make_shared<CheckBox>("Lock current aspect ratio", true);
     std::shared_ptr<CheckBox> nearest_ = std::make_shared<CheckBox>("Pixel art (nearest) — off: photo (bilinear)");
     std::shared_ptr<Label> preview_ = std::make_shared<Label>();
     std::shared_ptr<Button> next_ = std::make_shared<Button>("Apply");
@@ -700,7 +696,7 @@ class ResizeOptions final : public Window {
     }
 
 public:
-    ResizeOptions(PngSize source, PngSize initial, bool nearest, std::function<void(PngSize, bool, bool)> change)
+    ResizeOptions(PngSize source, bool nearest, std::function<void(PngSize, bool, bool)> change)
         : Window({ui_px(440), ui_px(300)}, "Resize image"), source_(source) {
         set_app_id("szpontview");
         auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int w) {
@@ -709,7 +705,7 @@ public:
         };
         place(std::make_shared<Label>("Width (px)"), 16, 6, 128);
         place(std::make_shared<Label>("Height (px)"), 156, 6, 128);
-        place(std::make_shared<Label>("Original (%)"), 296, 6, 128);
+        place(std::make_shared<Label>("Current (%)"), 296, 6, 128);
         place(width_box_, 16, 40, 128);
         place(height_box_, 156, 40, 128);
         place(scale_, 296, 40, 128);
@@ -718,9 +714,7 @@ public:
         place(preview_, 16, 166, 408);
         place(std::make_shared<Label>("Live preview in the main window"), 16, 198, 408);
         nearest_->set_checked(nearest);
-        const int linked_height = (initial.width * source.height + source.width / 2) / source.width;
-        lock_->set_checked(initial.height == std::max(1, linked_height));
-        auto original = std::make_shared<Button>("Original size");
+        auto original = std::make_shared<Button>("Current size");
         auto cancel = std::make_shared<Button>("Cancel");
         place(original, 16, 244, 140);
         place(cancel, 192, 244, 100);
@@ -740,7 +734,7 @@ public:
             change_(result_, nearest_->is_checked(), true);
             close();
         });
-        set_size(initial);
+        set_size(source);
         refresh(true);
         change_ = std::move(change);
         set_focused_widget(width_box_.get());
@@ -971,11 +965,13 @@ struct ImageViewerWindow::BatchWindow final : Window {
         auto size = doc.original.oriented_size().fit_inside(longest);
         if (!(size == doc.original.oriented_size())) {
             ImagePixels scaled;
-            if (int error = resample(doc.original, size, nearest, scaled, engine.generation, input.generation))
+            if (int error = resample(doc.original, size, nearest, scaled, engine.generation, input.generation,
+                                     SourceWindow::full(doc.original.oriented_size())))
                 return error;
             doc.original = std::move(scaled);
         }
         output.document = input.document;
+        output.frame = Frame::original(size);
         output.target = {rows[cursor].path, parent, std::nullopt};
         return engine.save(output);
     }
@@ -1083,31 +1079,41 @@ void ImageViewerWindow::choose_batch() try {
 
 void ImageViewerWindow::choose_resize() try {
     if (cropping_) return;
-    if (painted_.frame().crop) {
-        notice_ = "Undo or reset the crop before resizing";
-        update();
-        return;
-    }
     if (resize_options_ && resize_options_->is_visible()) return;
     if (exporting_ || (picker_ && picker_->is_visible())) return;
     if (!current_ || loading_ || pasting_ || worker_->stopping || confirm_->is_visible()) return;
-    const auto initial = requested_;
-    if (view_.history != painted_.history) return;
-    if (transforming()) cancel_transform();
-    resize_options_ = std::make_shared<ResizeOptions>(current_->original.oriented_size(view_.transform()),
-        initial.size.oriented(view_.transform()), initial.nearest,
-        [this, ticket = worker_->generation.load(), transform = view_.transform()](PngSize size, bool nearest, bool apply) {
+    if (transforming()) return;
+    const auto initial = painted_.frame();
+    const auto visible = initial.region().size;
+    resize_options_ = std::make_shared<ResizeOptions>(visible, initial.resize.nearest,
+        [this, ticket = worker_->generation.load(), initial](PngSize size, bool nearest, bool apply) {
             if (worker_->stopping || exporting_ || confirm_->is_visible() || (picker_ && picker_->is_visible())) return;
-            if (ticket != worker_->generation || loading_ || pasting_ || transform != view_.transform()) {
+            if (ticket != worker_->generation || loading_ || pasting_ || !(initial == painted_.frame())) {
                 fail(current_file_, "Image changed; choose the size again");
                 return;
             }
             previewing_ = !apply && size.valid();
-            requested_ = size.valid() ? Resize{size.oriented(transform), nearest} : current_->applied;
-            if (requested_.size == current_->original.oriented_size()) requested_.nearest = false;
+            view_.history = painted_.history;
             notice_.clear();
             status_.clear();
-            if (apply) view_.pan_x = view_.pan_y = 0;
+            if (size.valid()) {
+                auto next = initial;
+                auto &scale = next.resize;
+                if (!(size == initial.region().size)) {
+                    if (next.crop) scale.source = scale.source.subset(*next.crop, scale.size);
+                    next.crop.reset();
+                    scale.size = size.oriented(initial.transform);
+                }
+                scale.nearest = nearest && !(scale.size == current_->original.oriented_size() &&
+                                             scale.source == SourceWindow::full(scale.size));
+                if (!next.valid(current_->original.oriented_size())) {
+                    previewing_ = false;
+                    notice_ = "Crop too small to resize";
+                } else if (!(next == initial)) {
+                    view_.history.push(next);
+                    if (apply) view_.pan_x = view_.pan_y = 0;
+                }
+            }
             request_render();
             worker_->preview.reset();
             update();
@@ -1116,7 +1122,7 @@ void ImageViewerWindow::choose_resize() try {
         if (!previewing_) return;
         previewing_ = false;
         worker_->preview.reset();
-        requested_ = current_->applied;
+        view_.history = painted_.history;
         request_render();
         update();
     });
@@ -1136,9 +1142,9 @@ void ImageViewerWindow::choose_export(std::function<void()> proceed) try {
     picker_ = std::make_shared<FilePicker>("Save Copy as PNG", true, name + "-copy.png", this,
                                            std::vector<FilePicker::Filter>{{"PNG", {".png"}}});
     picker_->set_save_extension(".png");
-    picker_->on_save().connect([this, resize = current_->applied, ticket = worker_->generation.load(), frame = painted_.frame(),
+    picker_->on_save().connect([this, ticket = worker_->generation.load(), frame = painted_.frame(),
                                 proceed = std::move(proceed)](const auto &target) mutable {
-        prepare_export(target, ticket, frame, resize, std::move(proceed));
+        prepare_export(target, ticket, frame, std::move(proceed));
     });
     picker_->show();
 } catch (const std::bad_alloc &) {
@@ -1146,10 +1152,9 @@ void ImageViewerWindow::choose_export(std::function<void()> proceed) try {
 }
 
 void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uint64_t generation, Frame frame,
-                                       Resize resize, std::function<void()> proceed) try {
+                                       std::function<void()> proceed) try {
     if (worker_->stopping || exporting_) return;
-    if (generation != worker_->generation || loading_ || transforming() || !(painted_.frame() == frame) ||
-        !(resize == current_->applied)) {
+    if (generation != worker_->generation || loading_ || transforming() || !(painted_.frame() == frame)) {
         fail(target.path, "Image changed; choose the destination again");
         return;
     }
@@ -1160,7 +1165,6 @@ void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uin
     job->generation = generation;
     job->edit_generation = edit_generation_;
     job->frame = frame;
-    job->resize = current_->applied;
     job->resized = current_->resized;
     job->document = current_;
     if (current_->restored && (target.version || (current_->recovered_source &&
@@ -1169,7 +1173,7 @@ void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uin
         return;
     }
     if (!current_->detached() && !current_->matches_path()) {
-        if (frame.crop) {
+        if (frame.cropped(current_->original.oriented_size())) {
             export_failed(*job, "Source changed; reload before cropping again");
             return;
         }
@@ -1214,7 +1218,6 @@ void ImageViewerWindow::copy_image(std::function<void()> proceed) try {
     job->document = current_;
     job->generation = worker_->generation.load();
     job->frame = painted_.frame();
-    job->resize = current_->applied;
     job->resized = current_->resized;
     submit_export(job);
 } catch (const std::bad_alloc &) {
@@ -1356,10 +1359,13 @@ int ImageViewerWindow::Worker::save(Export &job) {
     auto cancelled = [&] { return job.cancelled.load() || job.generation != generation.load(); };
     if (cancelled()) return ECANCELED;
     if (job.retry) return job.reconcile();
-    const auto region = job.frame.region(job.pixels());
+    if (!job.frame.valid(job.document->original.oriented_size()) ||
+        !(job.frame.resize.size == job.pixels().oriented_size())) return EINVAL;
+    const auto region = job.frame.region();
     if (job.clipboard)
         return encode_png(job.png, X11Backend::clipboard_limit, job.pixels(), job.frame.transform, region, job.cancelled);
-    if (job.frame.crop && !job.document->detached() && !job.document->matches_path()) return EAGAIN;
+    if (job.frame.cropped(job.document->original.oriented_size()) && !job.document->detached() &&
+        !job.document->matches_path()) return EAGAIN;
     const auto &path = job.target.path;
     job.folder = parent_path(path);
     const auto &folder = job.folder;
@@ -1807,7 +1813,6 @@ void ImageViewerWindow::Worker::render(Job &job) {
             job.error = "Incomplete or corrupt recovery snapshot";
             return;
         }
-        job.resize = doc.applied;
         job.view = *doc.restored;
     }
     if (job.document->inspection) {
@@ -1819,9 +1824,17 @@ void ImageViewerWindow::Worker::render(Job &job) {
           ? decode(job) : decode_collection(job))) return;
     if (stale(job)) return;
     const auto &original = job.document->original;
-    if (job.resize.size.valid() && !job.resized && !(job.resize.size == original.oriented_size())) {
+    const auto base = Frame::original(original.oriented_size());
+    if (job.opening && !job.restoring) job.view.history.states[0] = base;
+    const auto frame = job.view.frame();
+    if (!frame.valid(original.oriented_size())) {
+        job.error = "Invalid image geometry";
+        return;
+    }
+    const auto &scale = frame.resize;
+    if (!job.resized && !(scale == base.resize)) {
         auto pixels = std::make_shared<ImagePixels>();
-        int error = resample(original, job.resize.size, job.resize.nearest, *pixels, revision, job.revision);
+        int error = resample(original, scale.size, scale.nearest, *pixels, revision, job.revision, scale.source);
         if (error) {
             job.error = error == ENOMEM ? "Not enough memory to resize image" : "Cannot resize image";
             return;
@@ -1833,7 +1846,7 @@ void ImageViewerWindow::Worker::render(Job &job) {
     auto &zoom = job.view.zoom;
     const auto transform = job.view.transform();
     const bool fit = job.view.fit;
-    const auto region = job.view.frame().region(source);
+    const auto region = frame.region();
     if (!region.fits(source.oriented_size(transform))) {
         job.error = "Crop outside image bounds";
         return;
@@ -2018,11 +2031,12 @@ bool ImageViewerWindow::request_render() try {
     job->generation = worker.generation.load();
     job->revision = revision;
     job->document = loading_ ? loading_ : current_;
+    job->opening = bool(loading_);
     job->restoring = loading_ && loading_->mode == OpenMode::Recover;
     if (!loading_) {
-        job->resize = requested_;
-        if (requested_ == current_->applied) job->resized = current_->resized;
-        else if (worker.preview && worker.preview->resize == requested_) job->resized = worker.preview->resized;
+        const auto scale = view_.frame().resize;
+        if (scale == painted_.frame().resize) job->resized = current_->resized;
+        else if (worker.preview && worker.preview->view.frame().resize == scale) job->resized = worker.preview->resized;
     }
     job->view = view_;
     if (previewing_) job->view.pan_x = job->view.pan_y = 0;
@@ -2037,7 +2051,6 @@ bool ImageViewerWindow::request_render() try {
 } catch (const std::bad_alloc &) {
     loading_.reset();
     view_ = painted_;
-    if (current_) requested_ = current_->applied;
     return fail(current_file_, "Not enough memory for preview");
 }
 
@@ -2075,7 +2088,7 @@ void ImageViewerWindow::receive_render() try {
         }
         controls_.back()->set_text(pending_sync_ && pending_sync_ != output ? pending_sync_->retry_label() : "Save PNG copy");
         if (output->generation == worker.generation && current_ == output->document &&
-            (output->outcome != Export::Preparing || (output->frame == painted_.frame() && output->resize == current_->applied))) {
+            (output->outcome != Export::Preparing || output->frame == painted_.frame())) {
             bool succeeded = false;
             if (output->clipboard) {
                 if (output->cancelled) notice_ = "Copy cancelled";
@@ -2103,10 +2116,8 @@ void ImageViewerWindow::receive_render() try {
                 } else {
                     pending_sync_.reset();
                     current_->recovered_unsaved = false;
-                    current_->saved = output->resize;
                     current_->saved_frame = output->frame;
-                    unsaved_ = output->edit_generation != edit_generation_ || !(output->frame == painted_.frame()) ||
-                               !(output->resize == current_->applied);
+                    unsaved_ = output->edit_generation != edit_generation_ || !(output->frame == painted_.frame());
                     checkpoint(!unsaved_);
                     update_title();
                     notice_ = (unsaved_ ? "Earlier PNG synced; newer edits unsaved: " : "Saved PNG copy: ") +
@@ -2119,7 +2130,7 @@ void ImageViewerWindow::receive_render() try {
                                   "\nThe previous contents will be replaced.", "Replace", [this, output] {
                     if (worker_->stopping || exporting_) return;
                     if (output->generation != worker_->generation || output->document != current_ ||
-                        !(output->frame == painted_.frame()) || !(output->resize == current_->applied) ||
+                        !(output->frame == painted_.frame()) ||
                         loading_ || transforming()) {
                         fail(output->target.path, "Image changed; export cancelled");
                         return;
@@ -2211,7 +2222,6 @@ void ImageViewerWindow::receive_render() try {
         if (current_ && !doc.require_version) collection_cursor_ = current_->position;
         loading_.reset();
         view_ = painted_;
-        if (current_) requested_ = current_->applied;
         is_dragging_ = false;
         fail(doc.clipboard_owner ? "Clipboard" : doc.path, job->error);
         if (job->restoring && !doc.restored && !confirm_->is_visible()) {
@@ -2261,12 +2271,10 @@ void ImageViewerWindow::receive_render() try {
             if (doc.restored) {
                 current_->recovered_unsaved = true;
                 edit_generation_ = doc.restored_generation;
-                requested_ = doc.applied;
                 current_->resized = std::move(job->resized);
             } else {
                 ++edit_generation_;
-                requested_ = current_->applied = {doc.original.oriented_size(), false};
-                if (!doc.clipboard_owner) current_->saved = requested_;
+                if (!doc.clipboard_owner) current_->saved_frame = job->view.frame();
             }
             collection_cursor_ = doc.position;
             unsaved_ = doc.detached();
@@ -2279,21 +2287,10 @@ void ImageViewerWindow::receive_render() try {
             update_title();
         } else if (edited) {
             ++edit_generation_;
-            // A previous crop's pixel coordinates belong to the old resize grid.
-            if (!(current_->applied.size == job->resize.size)) {
-                auto &history = job->view.history;
-                if (std::any_of(history.states.begin(), history.states.end(), [](const Frame &f) { return bool(f.crop); })) {
-                    const auto frame = job->view.frame();
-                    history = {};
-                    history.states[0] = frame;
-                }
-            }
-            current_->applied = job->resize;
             current_->resized = std::move(job->resized);
             // A recovered copy has no durable baseline of its own yet, even
             // when Undo takes it back to the original file's orientation.
-            unsaved_ = current_->recovered_unsaved || !(current_->applied == current_->saved) ||
-                       !(job->view.frame() == current_->saved_frame);
+            unsaved_ = current_->recovered_unsaved || !(job->view.frame() == current_->saved_frame);
         }
         painted_ = view_ = job->view;
         if (edited || (opened && doc.clipboard_owner)) checkpoint(!unsaved_ && !pending_sync_);
@@ -2333,7 +2330,6 @@ void ImageViewerWindow::receive_render() try {
 } catch (const std::bad_alloc &) {
     loading_.reset();
     view_ = painted_;
-    if (current_) requested_ = current_->applied;
     fail(current_file_, "Not enough memory to display image");
 }
 
@@ -2713,7 +2709,8 @@ void ImageViewerWindow::synchronize(bool notified) try {
     observed_ = now;
     missing_ = false;
     if (needs_resolution()) {
-        fail(current_file_, painted_.frame().crop ? "Source changed; crop export blocked. Press F5 to reload" :
+        fail(current_file_, painted_.frame().cropped(current_->original.oriented_size()) ?
+             "Source changed; crop export blocked. Press F5 to reload" :
              "Source changed; edits kept. Save a new PNG or press F5 to reload");
         return;
     }
@@ -2754,12 +2751,11 @@ void ImageViewerWindow::zoom_actual() {
 }
 
 bool ImageViewerWindow::transforming() const {
-    return current_ && !loading_ && (!(requested_ == current_->applied) || view_.history != painted_.history);
+    return current_ && !loading_ && view_.history != painted_.history;
 }
 
 void ImageViewerWindow::cancel_transform() {
     if (!transforming()) return;
-    requested_ = current_->applied;
     view_ = painted_;
     notice_ = "Transformation cancelled";
     request_render(); // invalidate even a completed result waiting in the event queue
@@ -2787,7 +2783,7 @@ void ImageViewerWindow::toggle_crop() {
 }
 
 void ImageViewerWindow::update_crop(Point point) {
-    const auto region = painted_.frame().region(current_->pixels());
+    const auto region = painted_.frame().region();
     const auto &bounds = rendered_bounds_;
     // Include both endpoint pixels. At reduced zoom the last display cell
     // covers the remainder of the source, including its final row/column.
@@ -2808,17 +2804,24 @@ void ImageViewerWindow::update_crop(Point point) {
     update();
 }
 
+void ImageViewerWindow::History::push(const Frame &frame) {
+    if (cursor + 1 == states.size()) {
+        std::move(states.begin() + 1, states.end(), states.begin());
+        --cursor;
+    }
+    states[++cursor] = frame;
+    last = cursor;
+}
+
 void ImageViewerWindow::edit_orientation(Edit edit) {
     if (!current_ || loading_ || pasting_ || exporting_ || worker_->stopping || confirm_->is_visible() ||
-        !(requested_ == current_->applied) ||
         (resize_options_ && resize_options_->is_visible()) || (picker_ && picker_->is_visible())) return;
     auto &history = view_.history;
     const auto previous = view_.frame();
     const auto before = previous.transform;
     auto next = previous;
     auto &after = next.transform;
-    const auto full = current_->pixels().oriented_size(before);
-    auto region = previous.region(current_->pixels());
+    const auto full = previous.resize.size.oriented(before);
     switch (edit) {
     case Edit::Undo:
         if (!history.cursor) return;
@@ -2830,38 +2833,26 @@ void ImageViewerWindow::edit_orientation(Edit edit) {
         break;
     case Edit::Left:
         after = before.counterclockwise();
-        region = {region.y, full.width - region.x - region.size.width, {region.size.height, region.size.width}};
         break;
     case Edit::Right:
         after = before.clockwise();
-        region = {full.height - region.y - region.size.height, region.x, {region.size.height, region.size.width}};
         break;
     case Edit::Horizontal:
         after.flip_x = !after.flip_x;
-        region.x = full.width - region.x - region.size.width;
         break;
     case Edit::Vertical:
         after.flip_y = !after.flip_y;
-        region.y = full.height - region.y - region.size.height;
         break;
-    case Edit::Reset: next = {}; break;
+    case Edit::Reset: next = Frame::original(current_->original.oriented_size()); break;
     case Edit::Crop:
         if (!selection_.fits(full)) return;
-        region = selection_;
-        if (!(region.size == full)) next.crop = region;
+        if (!(selection_.size == full)) next.crop = selection_.oriented(full, before.inverse());
         break;
     }
     cropping_ = selecting_ = false;
     if (edit != Edit::Undo && edit != Edit::Redo) {
-        if (next.crop) next.crop = region;
         if (next == previous) { update(); return; }
-        auto &states = history.states;
-        if (history.cursor + 1 == states.size()) {
-            std::move(states.begin() + 1, states.end(), states.begin());
-            --history.cursor;
-        }
-        states[++history.cursor] = next;
-        history.last = history.cursor;
+        history.push(next);
     }
 
     // Unmap the centre-relative displacement, then map it into the new axes.
@@ -2870,8 +2861,7 @@ void ImageViewerWindow::edit_orientation(Edit edit) {
     if (before.transpose != after.transpose) std::swap(x, y);
     view_.pan_x = after.flip_x ? -x : x;
     view_.pan_y = after.flip_y ? -y : y;
-    if (edit == Edit::Crop || (previous.crop.has_value() != next.crop.has_value()) ||
-        (before == after && !(previous.crop == next.crop))) {
+    if (!(previous.resize == next.resize) || !(previous.crop == next.crop)) {
         view_.fit = true;
         view_.pan_x = view_.pan_y = 0;
     }
@@ -3098,7 +3088,7 @@ void ImageViewerWindow::on_paint(Painter &painter) {
                   std::to_string(selection_.size.height) + " px   ·   Release to preview   ·   Esc to cancel" :
                   "Crop: drag on the image to select a region   ·   Esc to cancel";
     } else if (preview) {
-        const auto size = preview->resize.size.oriented(preview->view.transform());
+        const auto size = preview->view.frame().region().size;
         caption = "Preview: " + std::to_string(size.width) + " × " + std::to_string(size.height) + " px";
     } else if (transforming()) caption = "Transforming image… (Esc to cancel)";
     if (caption.empty() && exporting_) caption = exporting_->cancelled ? "Cancelling…" :
@@ -3111,9 +3101,9 @@ void ImageViewerWindow::on_paint(Painter &painter) {
                   std::to_string(problems_.size()) + " changed or unavailable: " + filename_only(image_path(*problems_.begin()));
     }
     if (caption.empty() && current_) {
-        const auto size = painted_.frame().region(current_->pixels()).size;
+        const auto size = painted_.frame().region().size;
         caption = (current_->clipboard_owner ? "Clipboard" : filename_only(current_file_)) + "   ·   " +
-                  (painted_.frame().crop ? "Crop: " : "") +
+                  (painted_.frame().cropped(current_->original.oriented_size()) ? "Crop: " : "") +
                   std::to_string(size.width) + " × " + std::to_string(size.height) + " px   ·   Zoom " +
                   std::to_string(static_cast<int>(painted_.zoom * 100)) + "%";
     }
@@ -3137,7 +3127,7 @@ void ImageViewerWindow::on_paint(Painter &painter) {
     painter.draw_bitmap({x, y}, surface);
     painter.draw_rect({x - 1, y - 1, surface.width() + 2, surface.height() + 2}, theme.surface_border());
     if (selecting_) {
-        const auto region = painted_.frame().region(current_->pixels());
+        const auto region = painted_.frame().region();
         const auto &b = rendered_bounds_;
         auto edge = [](int pixel, int span, int count) { return int((int64_t(pixel) * span + count - 1) / count); };
         const int sx = selection_.x - region.x, sy = selection_.y - region.y;
