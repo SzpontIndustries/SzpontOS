@@ -39,6 +39,19 @@ struct PngSize {
     }
 };
 
+// Half-open rectangle in the oriented image, before viewport zoom and pan.
+struct PngRegion {
+    int x{}, y{};
+    PngSize size;
+    bool operator==(const PngRegion &other) const {
+        return x == other.x && y == other.y && size == other.size;
+    }
+    bool fits(PngSize image) const {
+        return image.valid() && size.valid() && x >= 0 && y >= 0 &&
+               x <= image.width - size.width && y <= image.height - size.height;
+    }
+};
+
 // Keep straight RGBA; premultiplication for Pixman would lose transparent RGB.
 struct ImagePixels {
     int width{}, height{};
@@ -58,9 +71,9 @@ int resample(const ImagePixels &source, PngSize size, bool nearest, ImagePixels 
              const std::atomic<uint64_t> &revision, uint64_t ticket);
 
 // Returns zero or an errno value. The caller owns the private staging fd.
-int encode_png(int fd, const ImagePixels &image, Orientation transform, PngSize size, const std::atomic<bool> &cancelled,
+int encode_png(int fd, const ImagePixels &image, Orientation transform, PngRegion region, const std::atomic<bool> &cancelled,
                file_version_t &staged);
 int encode_png(std::string &bytes, size_t limit, const ImagePixels &image, Orientation transform,
-               const std::atomic<bool> &cancelled);
+               PngRegion region, const std::atomic<bool> &cancelled);
 
 } // namespace SzpontView

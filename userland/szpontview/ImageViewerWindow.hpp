@@ -8,6 +8,7 @@
 #include <map>
 #include <vector>
 #include <memory>
+#include <optional>
 #include <cstdio>
 #include <sys/stat.h>
 
@@ -84,6 +85,14 @@ private:
         bool nearest{};
         bool operator==(const Resize &other) const { return size == other.size && nearest == other.nearest; }
     };
+    struct Frame {
+        Orientation transform;
+        std::optional<PngRegion> crop;
+        PngRegion region(const ImagePixels &pixels) const {
+            return crop.value_or(PngRegion{0, 0, pixels.oriented_size(transform)});
+        }
+        bool operator==(const Frame &other) const { return transform == other.transform && crop == other.crop; }
+    };
     struct Document {
         std::string path;
         unsigned long clipboard_owner{};
@@ -100,16 +109,16 @@ private:
         bool matches_path() const;
         ImagePixels original;
         Resize applied, saved;
-        Orientation saved_transform;
+        Frame saved_frame;
         std::shared_ptr<const ImagePixels> resized;
         const ImagePixels &pixels() const { return resized ? *resized : original; }
     };
-    enum class Edit { Left, Right, Horizontal, Vertical, Reset, Undo, Redo };
+    enum class Edit { Left, Right, Horizontal, Vertical, Reset, Undo, Redo, Crop };
     void edit_orientation(Edit edit);
     // Snapshot the cursor and redo branch together with every render. Only
     // the winning revision commits them; cancelling restores painted_ intact.
     struct History {
-        std::array<Orientation, 129> states{};
+        std::array<Frame, 129> states{};
         size_t cursor{}, last{};
         bool operator!=(const History &other) const {
             return cursor != other.cursor || last != other.last || states != other.states;
@@ -120,7 +129,8 @@ private:
         float zoom{1};
         double pan_x{}, pan_y{};
         History history;
-        Orientation transform() const { return history.states[history.cursor]; }
+        Frame frame() const { return history.states[history.cursor]; }
+        Orientation transform() const { return frame().transform; }
     } view_, painted_;
     struct Worker;
     struct Export;
@@ -158,6 +168,12 @@ private:
     bool navigation_forward_{true};
 
     // Drag state
+    bool cropping_{}, selecting_{};
+    SzpontUI::Rect rendered_bounds_{};
+    SzpontUI::Point crop_anchor_{};
+    PngRegion selection_{};
+    void toggle_crop();
+    void update_crop(SzpontUI::Point point);
     bool is_dragging_{false};
     SzpontUI::Point drag_start_mouse_;
     double drag_start_pan_x_{0};
@@ -184,9 +200,8 @@ private:
     std::string notice_;
     std::string status_;
     void choose_export(std::function<void()> proceed = {});
-    void choose_destination(PngSize size, std::function<void()> proceed);
-    void prepare_export(const SzpontUI::FilePicker::SaveTarget &target, uint64_t generation, Orientation transform,
-                        PngSize size, std::function<void()> proceed);
+    void prepare_export(const SzpontUI::FilePicker::SaveTarget &target, uint64_t generation, Frame frame,
+                        Resize resize, std::function<void()> proceed);
     void export_failed(const Export &job, const std::string &reason);
     void cancel_export();
     void submit_export(const std::shared_ptr<Export> &job);

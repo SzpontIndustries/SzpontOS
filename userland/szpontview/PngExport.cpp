@@ -135,13 +135,10 @@ int resample(const ImagePixels &source, PngSize size, bool nearest, ImagePixels 
 }
 
 namespace {
-int write_png(Writer &writer, const ImagePixels &image, Orientation transform, PngSize size) {
-    const auto source = image.oriented_size(transform);
-    if (!image.rgba || !source.valid() || !size.valid())
-        return EINVAL;
+int write_png(Writer &writer, const ImagePixels &image, Orientation transform, PngRegion region) {
+    if (!image.rgba || !region.fits(image.oriented_size(transform))) return EINVAL;
     if (writer.cancelled.load()) return ECANCELED;
-    const int w = size.width, h = size.height;
-    if (!(size == source)) return EINVAL; // Never silently rescale the approved preview.
+    const auto [w, h] = region.size;
     // One scanline and one IDAT block in addition to zlib's fixed workspace.
     std::unique_ptr<unsigned char[]> row(new (std::nothrow) unsigned char[1 + w * 4]);
     if (!row) return ENOMEM;
@@ -162,7 +159,8 @@ int write_png(Writer &writer, const ImagePixels &image, Orientation transform, P
     for (int y = 0; y < h; ++y) {
         if (writer.cancelled.load()) return ECANCELED;
         row[0] = 0; // no PNG filter
-        for (int x = 0; x < w; ++x) memcpy(row.get() + 1 + 4 * x, image.pixel(x, y, transform), 4);
+        for (int x = 0; x < w; ++x)
+            memcpy(row.get() + 1 + 4 * x, image.pixel(region.x + x, region.y + y, transform), 4);
         stream.next_in = row.get();
         stream.avail_in = 1 + 4 * w;
         const bool last = y == h - 1;
@@ -182,20 +180,20 @@ int write_png(Writer &writer, const ImagePixels &image, Orientation transform, P
 
 } // namespace
 
-int encode_png(int fd, const ImagePixels &image, Orientation transform, PngSize size, const std::atomic<bool> &cancelled,
+int encode_png(int fd, const ImagePixels &image, Orientation transform, PngRegion region, const std::atomic<bool> &cancelled,
                file_version_t &staged) {
     Writer writer{fd, cancelled};
-    if (int error = write_png(writer, image, transform, size)) return error;
+    if (int error = write_png(writer, image, transform, region)) return error;
     return writer.verify(staged);
 }
 
 int encode_png(std::string &bytes, size_t limit, const ImagePixels &image, Orientation transform,
-               const std::atomic<bool> &cancelled) try {
+               PngRegion region, const std::atomic<bool> &cancelled) try {
     std::string result;
     if (limit > result.max_size()) return EFBIG;
     result.reserve(limit);
     Writer writer{-1, cancelled, &result, limit};
-    if (int error = write_png(writer, image, transform, image.oriented_size(transform))) return error;
+    if (int error = write_png(writer, image, transform, region)) return error;
     bytes.swap(result);
     return 0;
 } catch (const std::bad_alloc &) {
