@@ -115,6 +115,8 @@ public:
     // Open mode: Add to list stages a batch; Open validates the ordered list.
     static constexpr size_t collection_limit = 128;
     void set_multiple(bool enabled);
+    // Open dialogs only. Review clipboard files without consuming a cut.
+    void paste_files();
     // Open mode: approve the selected folder or the displayed directory.
     // Consumers must revalidate the listing identity before use.
     Signal<const std::string &, file_version_t> &choose_directory();
