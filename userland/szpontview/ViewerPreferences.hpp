@@ -26,15 +26,17 @@ struct ViewerPreferences {
 
 struct ViewerProfile {
     ViewerPreferences values;
-    file_version_t version{};
+    file_version_t version{}, directory{};
     bool damaged{};
 
     static std::string name() { return "szpontview-defaults-" + std::to_string(getuid()); }
 
-    bool operator==(const ViewerProfile &other) const {
-        return version.filesystem == other.version.filesystem && version.inode == other.version.inode &&
-               version.generation == other.version.generation && version.changes == other.version.changes &&
-               damaged == other.damaged;
+    static bool same(const file_version_t &a, const file_version_t &b) {
+        return a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
+    }
+
+    static bool exact(const file_version_t &a, const file_version_t &b) {
+        return same(a, b) && a.changes == b.changes;
     }
 
     // Fixed layout, independent of struct padding. Keep the exact zoom used by
@@ -49,51 +51,53 @@ struct ViewerProfile {
         return bytes;
     }
 
-    static bool load(int fd, ViewerProfile &out) {
+    static bool private_file(int fd, file_version_t &version, off_t &size) {
         struct stat st{};
-        if (fstat(fd, &st) || st.st_uid != getuid() || st.st_nlink != 1 || (st.st_mode & 0077) ||
-            fversion(fd, &out.version) || !out.version.filesystem) return false;
-        // Retain a malformed file's identity for an explicit, version-checked reset.
-        out.damaged = true;
-        Record bytes{};
-        if (st.st_size != off_t(bytes.size())) return true;
-        for (size_t pos = 0; pos < bytes.size();) {
-            ssize_t n = read(fd, bytes.data() + pos, bytes.size() - pos);
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid() || st.st_nlink != 1 ||
+            (st.st_mode & 0077) || fversion(fd, &version) || !version.filesystem) return false;
+        size = st.st_size;
+        return true;
+    }
+
+    static bool read_bytes(int fd, unsigned char *data, size_t size) {
+        for (size_t pos = 0; pos < size;) {
+            ssize_t n = read(fd, data + pos, size - pos);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) return false;
             pos += n;
         }
+        return true;
+    }
+
+    static bool load(int fd, ViewerProfile &out) {
+        off_t size;
+        if (!private_file(fd, out.version, size)) return false;
+        // Retain a malformed file's identity for an explicit, version-checked reset.
+        out.damaged = true;
+        Record bytes{};
+        if (size != off_t(bytes.size())) return true;
+        if (!read_bytes(fd, bytes.data(), bytes.size())) return false;
+        out.damaged = !decode(bytes, out.values);
+        return true;
+    }
+
+    static bool decode(const Record &bytes, ViewerPreferences &values) {
         ViewerPreferences p{bool(bytes[4]), 1, bytes[7], bool(bytes[5]), bool(bytes[6])};
         memcpy(&p.zoom, bytes.data() + 8, 4);
         if (!(p.zoom >= 1.0f / 16384 && p.zoom <= 10) || (p.fit && p.zoom != 1) ||
             std::find(p.delays.begin(), p.delays.end(), p.seconds) == p.delays.end() || encode(p) != bytes)
-            return true;
-        out.values = p;
-        out.damaged = false;
+            return false;
+        values = p;
         return true;
     }
+};
 
-    SzpontUI::ProfileSave save(ViewerPreferences desired, bool reset, ViewerProfile &published,
-                               std::string &error) const {
-        using namespace SzpontUI;
-        const auto bytes = encode(reset ? ViewerPreferences{} : desired);
-        ProfileIO::ProfileFile file(name());
-        ViewerProfile current;
-        auto state = file.open_locked(true);
-        if (state == ProfileRead::Loaded) state = ProfileIO::snapshot(file, current, load);
-        if (state == ProfileRead::Unreadable) {
-            error = "Cannot read private viewer defaults";
-            return ProfileSave::Failed;
-        }
-        if (state == ProfileRead::Conflict || !(current == *this) || (current.damaged && !reset)) {
-            error = "Viewer defaults changed or damaged";
-            return ProfileSave::Conflict;
-        }
-        return file.publish([&](FILE *f) { return fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size(); },
-            {}, error, [&](int fd, const std::string &) {
-                return load(fd, published) && !published.damaged && encode(published.values) == bytes;
-            });
-    }
+enum class DefaultsAction { Start, Reload, Save, Reset, Retry, Discard };
+
+struct DefaultsPending {
+    file_version_t directory{}, record{};
+    ViewerPreferences desired;
+    bool cleanup{};
 };
 
 } // namespace SzpontView

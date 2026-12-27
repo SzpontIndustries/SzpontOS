@@ -1,0 +1,201 @@
+#pragma once
+
+#include "ViewerPreferences.hpp"
+#include <optional>
+
+namespace SzpontView {
+
+// The defaults lock serializes the whole transaction, including recovery. No
+// pathname from the journal is ever used as a publication or deletion target.
+class ViewerPreferencesJournal {
+    using File = SzpontUI::ProfileIO::ProfileFile;
+    using Read = SzpontUI::ProfileRead;
+    using Save = SzpontUI::ProfileSave;
+    using Profile = ViewerProfile;
+    using Action = DefaultsAction;
+    const std::string root = SzpontUI::ProfileIO::profile_directory();
+    const std::string name = Profile::name(), stage = name + "-prepared", journal = name + "-intent";
+    const std::string path = root + "/" + journal + ".conf";
+    file_version_t parent{}, base{}, prepared{}, record{};
+    Profile::Record bytes{};
+
+    // Fixed fields (no struct padding), bound to both the account and directory.
+    std::string encode() const {
+        std::string data("SVD1");
+        auto put = [&](auto v) { data.append(reinterpret_cast<const char *>(&v), sizeof v); };
+        put(uint32_t(getuid()));
+        for (auto v : {parent, base, prepared}) {
+            put(v.filesystem); put(v.inode); put(v.generation); put(v.changes);
+        }
+        put(bytes);
+        put(uint32_t(crc32(0, reinterpret_cast<const unsigned char *>(data.data()), data.size())));
+        return data;
+    }
+
+    bool decode(int fd, ViewerPreferences &desired) {
+        off_t size;
+        std::string data(encode().size(), '\0');
+        if (!Profile::private_file(fd, record, size) || size != off_t(data.size()) ||
+            !Profile::read_bytes(fd, reinterpret_cast<unsigned char *>(data.data()), data.size())) return false;
+        size_t pos = 8;
+        auto get = [&](auto &v) { memcpy(&v, data.data() + pos, sizeof v); pos += sizeof v; };
+        for (auto *v : {&parent, &base, &prepared}) {
+            get(v->filesystem); get(v->inode); get(v->generation); get(v->changes);
+        }
+        get(bytes);
+        return parent.filesystem && prepared.filesystem && !Profile::same(base, prepared) &&
+               (base.filesystem || Profile::exact(base, {})) && data == encode() && Profile::decode(bytes, desired);
+    }
+
+    bool attached() const {
+        file_version_t dir{};
+        return !szpont_lversion(root.c_str(), &dir) && Profile::same(dir, parent);
+    }
+
+    bool sync() const {
+        int fd = open(root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return false;
+        file_version_t dir{};
+        bool ok = !fversion(fd, &dir) && Profile::same(dir, parent) && !fsync(fd);
+        return !close(fd) && ok && attached();
+    }
+
+    bool observe(File &target) {
+        Profile current;
+        auto state = SzpontUI::ProfileIO::snapshot(target, current, Profile::load);
+        if ((state != Read::Loaded && state != Read::Missing) || !attached()) return false;
+        current.directory = parent;
+        actual = current;
+        return true;
+    }
+
+    // Only refresh the tree epoch and directory change counter. Never rebase
+    // an operation on another writer's target, intent or prepared inode.
+    bool change(const std::string &source, const char *destination, const file_version_t &token) const {
+        for (int i = 0; i < 4; ++i) {
+            auto epoch = szpont_tree_epoch();
+            file_version_t dir{}, intent{};
+            if (szpont_lversion(root.c_str(), &dir) || !Profile::same(dir, parent) ||
+                szpont_lversion(path.c_str(), &intent) || !Profile::exact(intent, record)) return false;
+            if (!szpont_publish_sibling(source.c_str(), destination, &token,
+                                        destination && base.filesystem ? &base : nullptr, &dir, epoch)) return true;
+            if (errno != EAGAIN) break;
+        }
+        return false;
+    }
+
+    bool matches(const Profile &p) const {
+        return Profile::exact(p.version, prepared) && !p.damaged && Profile::encode(p.values) == bytes;
+    }
+
+    std::string resolve(File &target, bool discard) {
+        const auto source = root + "/" + stage + ".conf";
+        if (!discard && Profile::exact(actual->version, base)) {
+            File staged(stage);
+            Profile check;
+            if (staged.open_locked(false) != Read::Loaded ||
+                SzpontUI::ProfileIO::snapshot(staged, check, Profile::load) != Read::Loaded || !matches(check))
+                return "Prepared defaults missing or changed";
+            if (!sync()) return "Defaults intent not synced";
+            // A late error may mean installed. Always classify by observation.
+            change(source, (root + "/" + name + ".conf").c_str(), prepared);
+            if (!observe(target)) return "Defaults publication unconfirmed";
+            if (Profile::exact(actual->version, base)) return "Defaults publication pending";
+        }
+        if (!discard && !matches(*actual)) return "Defaults changed elsewhere; pending save blocked";
+        auto winner = actual->version;
+        if (!sync()) return "Defaults storage sync failed";
+        if (!observe(target) || !Profile::exact(actual->version, winner)) return "Defaults changed during sync";
+        // Discard never rolls back a published file or deletes a replacement.
+        if (discard && !matches(*actual)) change(source, nullptr, prepared);
+        if (!change(path, nullptr, record)) return "Cannot retire defaults intent";
+        pending->cleanup = true;
+        if (!sync()) return "Defaults journal cleanup not synced";
+        pending.reset();
+        return {};
+    }
+
+    std::string prepare(File &target, File &guard, ViewerPreferences desired) {
+        base = actual->version;
+        bytes = Profile::encode(desired);
+        std::string error;
+        {
+            File staged(stage);
+            if (staged.open_locked(true) != Read::Loaded) return "Cannot lock prepared defaults";
+            Profile old;
+            auto state = SzpontUI::ProfileIO::snapshot(staged, old, Profile::load);
+            if ((state != Read::Loaded && state != Read::Missing) || old.damaged || !attached())
+                return "Unsafe defaults staging file";
+            auto result = staged.publish([&](FILE *out) {
+                return fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size();
+            }, {}, error, [&](int fd, const std::string &) {
+                Profile check;
+                if (!Profile::load(fd, check)) return false;
+                prepared = check.version;
+                return matches(check);
+            });
+            if (result != Save::Saved) return "Could not durably prepare defaults";
+        }
+        if (!observe(target) || !Profile::exact(actual->version, base)) return "Defaults changed while preparing";
+        const auto data = encode();
+        auto result = guard.publish([&](FILE *out) {
+            return fwrite(data.data(), 1, data.size(), out) == data.size();
+        }, {}, error, [&](int fd, const std::string &) {
+            off_t size;
+            std::string check(data.size(), '\0');
+            return Profile::private_file(fd, record, size) && size == off_t(data.size()) &&
+                   Profile::read_bytes(fd, reinterpret_cast<unsigned char *>(check.data()), check.size()) && check == data;
+        });
+        if (result == Save::Failed || result == Save::Conflict) return "Could not record defaults intent";
+        pending = DefaultsPending{parent, record, desired};
+        if (result != Save::Saved) return "Defaults intent durability unconfirmed";
+        return resolve(target, false);
+    }
+
+public:
+    std::optional<Profile> actual;
+    std::optional<DefaultsPending> pending;
+    std::string error;
+
+    std::string run(Action action, const Profile &expected, ViewerPreferences desired,
+                    const std::optional<DefaultsPending> &previous) {
+        bool read = action == Action::Reload || action == Action::Start;
+        bool saving = action == Action::Save || action == Action::Reset;
+        pending = previous;
+        File target(name), guard(journal);
+        auto state = target.open_locked(!read);
+        if (state == Read::Missing && !previous) { actual.emplace(); return {}; }
+        if (state != Read::Loaded || szpont_lversion(root.c_str(), &parent) || !parent.filesystem ||
+            (previous && action != Action::Reload && !Profile::same(previous->directory, parent)) ||
+            (saving && expected.directory.filesystem && !Profile::same(expected.directory, parent)))
+            return "Viewer profile directory changed or unavailable";
+        const auto directory = parent;
+        if (guard.open_locked(!read) != Read::Loaded || !observe(target)) return "Cannot read private viewer defaults";
+        ViewerPreferences wanted;
+        state = guard.snapshot([&](int fd, const std::string &) { return decode(fd, wanted); });
+        if (state == Read::Loaded) {
+            if (!Profile::same(directory, parent) || !attached()) return "Defaults intent belongs to another directory";
+            if (previous && previous->cleanup && !read) return "New defaults intent found; reload to review";
+            if (previous && !Profile::exact(previous->record, record) && action != Action::Reload)
+                return "Defaults intent changed; reload before continuing";
+            pending = DefaultsPending{parent, record, wanted};
+            if (read) return "Unresolved defaults publication";
+            if (action == Action::Discard && !previous) return "Reload before discarding defaults";
+            auto result = resolve(target, action == Action::Discard);
+            if (saving && result.empty()) return "Earlier defaults resolved; reload before saving";
+            return result;
+        }
+        if (state != Read::Missing) return "Invalid or unreadable defaults intent";
+        if (previous) {
+            if (Profile::same(previous->directory, parent) && !sync()) return "Defaults journal sync failed";
+            pending.reset();
+            return {};
+        }
+        if (!saving) return {};
+        if (!Profile::exact(expected.version, actual->version) || (actual->damaged && action != Action::Reset))
+            return "Viewer defaults changed or damaged";
+        return prepare(target, guard, action == Action::Reset ? ViewerPreferences{} : desired);
+    }
+};
+
+} // namespace SzpontView

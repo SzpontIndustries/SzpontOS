@@ -1,4 +1,5 @@
 #include "ImageViewerWindow.hpp"
+#include "ViewerPreferencesJournal.hpp"
 #include "SingleExportJournal.hpp"
 #include <cstdio>
 #include <cerrno>
@@ -743,6 +744,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     add_child(confirm_);
     refresh_style();
     set_close_guard([this] {
+        const bool defer_defaults = std::exchange(defer_defaults_close_, false);
         stop_slides();
         end_comparison();
         if (batch_window_ && batch_window_->is_visible()) return false;
@@ -777,6 +779,10 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
             if (failed_ && !abandon_) {
                 confirm_->present("Recovery storage not confirmed", recovery_error_, "Retry",
                     [this] { closing_ = true; retry_recovery(); }, "Close anyway", [this] { abandon_ = true; close(); });
+                return false;
+            }
+            if (pending_defaults_ && !defer_defaults && worker_available()) {
+                save_defaults(DefaultsAction::Retry, {}, true);
                 return false;
             }
             return true;
@@ -3596,31 +3602,55 @@ void ImageViewerWindow::apply_defaults() {
 }
 
 void ImageViewerWindow::read_defaults() {
-    ProfileRead state;
-    auto loaded = ProfileIO::read_profile<ViewerProfile>(ViewerProfile::name(), defaults_, ViewerProfile::load, &state);
-    if (state == ProfileRead::Unreadable || state == ProfileRead::Conflict) {
-        defaults_error_ = "Cannot read viewer preferences · Defaults to retry";
-    } else if (loaded.damaged) {
-        defaults_.version = loaded.version;
-        defaults_.damaged = true;
-        defaults_error_ = "Invalid viewer preferences · Defaults to review";
-    } else {
-        defaults_ = loaded;
-        defaults_error_.clear();
-        apply_defaults();
+    ViewerPreferencesJournal first;
+    first.error = first.run(DefaultsAction::Start, defaults_, {}, {});
+    if (!first.pending) return finish_defaults(first, DefaultsAction::Start);
+    // Upgrade only after releasing the read locks. Retry pins the exact
+    // record even if another viewer completed the operation in between.
+    ViewerPreferencesJournal recovery;
+    recovery.error = recovery.run(DefaultsAction::Retry, defaults_, {}, first.pending);
+    finish_defaults(recovery.actual ? recovery : first, DefaultsAction::Start);
+}
+
+void ImageViewerWindow::finish_defaults(const ViewerPreferencesJournal &task, DefaultsAction action) {
+    pending_defaults_ = task.pending;
+    defaults_error_ = task.error;
+    if (task.actual && (task.error.empty() || action == DefaultsAction::Start || action == DefaultsAction::Reload)) {
+        defaults_ = *task.actual;
+        if (defaults_.damaged) {
+            if (defaults_error_.empty()) defaults_error_ = "Invalid viewer preferences · Defaults to review";
+        } else {
+            if (action != DefaultsAction::Save) apply_defaults();
+            if (action != DefaultsAction::Start && defaults_error_.empty()) {
+                bool saved = action == DefaultsAction::Save || action == DefaultsAction::Reset;
+                notice_ = (saved ? "Saved defaults: " : "Reloaded defaults: ") + defaults_.values.describe();
+            }
+        }
     }
+    if (!defaults_error_.empty()) notice_.clear();
     defaults_button_->set_text(defaults_error_.empty() ? "Defaults…" : "Defaults !");
 }
 
 void ImageViewerWindow::show_defaults() {
     if (defaults_busy_ || refresh_blocked() || !worker_available()) return;
     stop_slides();
-    auto reload = [this] {
-        read_defaults();
-        if (defaults_error_.empty()) notice_ = "Reloaded defaults: " + defaults_.values.describe();
-        update();
-    };
-    auto reset = [this] { save_defaults({}, true); };
+    auto reload = [this] { save_defaults(DefaultsAction::Reload); };
+    auto reset = [this] { save_defaults(DefaultsAction::Reset); };
+    if (pending_defaults_) {
+        if (pending_defaults_->cleanup) {
+            confirm_->present("Defaults journal sync", defaults_error_ + "\nRetry directory sync or reload the account.",
+                              "Retry sync", [this] { save_defaults(DefaultsAction::Retry); }, "Reload", reload);
+            return;
+        }
+        auto review = [this, reload] {
+            confirm_->present("Review pending defaults", "Reload the account or discard only this intent?\n"
+                              "Discard keeps the settings currently on disk.", "Reload", reload, "Discard intent",
+                              [this] { save_defaults(DefaultsAction::Discard); });
+        };
+        confirm_->present("Pending viewer defaults", defaults_error_ + "\nRequested: " + pending_defaults_->desired.describe(),
+                          "Retry", [this] { save_defaults(DefaultsAction::Retry); }, "Review…", review);
+        return;
+    }
     if (defaults_.damaged) {
         confirm_->present("Invalid viewer preferences", "Reload or replace the damaged profile with system defaults?\n" +
                           ViewerPreferences{}.describe(), "Reload", reload, "Reset", reset);
@@ -3634,37 +3664,31 @@ void ImageViewerWindow::show_defaults() {
     ViewerPreferences desired{view_.fit, view_.fit ? 1.f : view_.zoom, slide_seconds_, loop_slides_, playback_forward_};
     confirm_->present("Defaults for new images", "Saved: " + defaults_.values.describe() +
                       "\nCurrent: " + desired.describe() + "\nSystem: " + ViewerPreferences{}.describe(),
-                      "Save current", [this, desired] { save_defaults(desired, false); }, "Reset", reset);
+                      "Save current", [this, desired] { save_defaults(DefaultsAction::Save, desired); }, "Reset", reset);
 }
 
-void ImageViewerWindow::save_defaults(ViewerPreferences desired, bool reset) {
-    struct Save {
-        ViewerProfile published;
-        ProfileSave result{ProfileSave::Failed};
-        std::string error;
-    };
-    auto task = std::make_shared<Save>();
+void ImageViewerWindow::save_defaults(DefaultsAction action, ViewerPreferences desired, bool closing) {
+    auto task = std::make_shared<ViewerPreferencesJournal>();
     defaults_busy_ = true;
-    defaults_button_->set_text("Saving…");
-    dispatch([task, base = defaults_, desired, reset] {
-        task->result = base.save(desired, reset, task->published, task->error);
+    if (closing) closing_ = true;
+    defaults_button_->set_text(action == DefaultsAction::Reload ? "Reading…" : "Saving…");
+    dispatch([task, base = defaults_, previous = pending_defaults_, desired, action] {
+        task->error = task->run(action, base, desired, previous);
         return 0;
-    }, [this, task, reset](int error) {
+    }, [this, task, action](int error) {
         defaults_busy_ = false;
-        defaults_error_.clear();
-        if (!error && (task->result == ProfileSave::Saved || task->result == ProfileSave::PublishedUnsynced)) {
-            defaults_ = task->published;
-            if (reset) apply_defaults();
-            if (task->result == ProfileSave::Saved) notice_ = "Saved defaults: " + defaults_.values.describe();
-            else defaults_error_ = "Defaults published but storage sync failed";
-        } else if (error || task->result == ProfileSave::Indeterminate) {
-            defaults_error_ = "Viewer defaults publication unconfirmed";
-        } else defaults_error_ = task->error.empty() ? "Could not save viewer defaults" : task->error;
-        if (!defaults_error_.empty()) {
+        if (error) task->error = "Viewer defaults publication unconfirmed";
+        finish_defaults(*task, action);
+        if (closing_ && !defaults_error_.empty()) {
             closing_ = false;
-            defaults_error_ += " · Defaults to reload";
+            if (pending_defaults_ && !confirm_->is_visible()) {
+                confirm_->present("Defaults not confirmed", defaults_error_ + "\nClose without confirming storage?",
+                    "Retry", [this] { save_defaults(DefaultsAction::Retry, {}, true); }, "Keep and close", [this] {
+                        defer_defaults_close_ = true;
+                        close();
+                    });
+            }
         }
-        defaults_button_->set_text(defaults_error_.empty() ? "Defaults…" : "Defaults !");
         update();
     });
 }
