@@ -403,6 +403,7 @@ bool parse_position(std::string_view input, Position &position) {
 // selection, undo stack, clipboard handling or recovery callbacks.
 class ReviewPanel final : public Widget {
 public:
+    std::function<void(std::shared_ptr<const ConflictReview>)> checkpoint;
     ReviewPanel() : Widget("ReviewPanel") {
         for (auto &button : {previous_, next_, keep, copy, reload, overwrite, local_, disk_, both_, merge, mark_, apply, group}) add_child(button);
         mark_->on_click.connect([this]() {
@@ -421,6 +422,7 @@ public:
 
     void present(std::unique_ptr<FileJob> job) {
         job_ = std::move(job);
+        draft_status_ = job_->review ? "Saving draft…" : "";
         bool pair = job_->op == Operation::CompareDocument;
         for (auto &button : {copy, reload, overwrite, local_, disk_, both_, merge}) button->set_visible(!pair);
         copy->set_visible(!pair || job_->version_preview);
@@ -430,12 +432,11 @@ public:
         index_ = first_ = offset_ = 0;
         reload->set_enabled(true);
         overwrite->set_text(job_->offer_split ? "Split link…" : "Overwrite");
-        overwrite->set_enabled(job_->offer_split || job_->overwrite_blocked.empty());
+        overwrite->set_enabled(job_->offer_split || (job_->overwrite_blocked.empty() &&
+            (pair || !job_->base->recovered || job_->base->same_identity(job_->document))));
         previous_->set_enabled(job_->fragments.size() > 1);
         next_->set_enabled(job_->fragments.size() > 1);
-        for (size_t i = 0; i < job_->fragments.size(); ++i) {
-            if (job_->fragments[i].resolution == Resolution::Pending) { index_ = int(i); break; }
-        }
+        if (job_->review) index_ = int(job_->review->active);
         refresh();
         set_visible(true);
         window()->set_focus_scope(this);
@@ -444,6 +445,12 @@ public:
     }
 
     bool uses_source(unsigned long id) const { return job_ && job_->source_tab == id; }
+
+    void draft_result(const FileJob &result) {
+        if (!job_ || !result.review || result.review != job_->review) return;
+        draft_status_ = result.error.empty() ? "Draft saved" : "Draft not confirmed — retrying";
+        update();
+    }
 
     void observe(const Inspection &disk) {
         if (!job_ || job_->op == Operation::CompareDocument || job_->inspection == disk || !reload->is_enabled()) return;
@@ -515,6 +522,7 @@ protected:
         if (!items.empty()) heading = "Change " + std::to_string(index_ + 1) + " / " +
             std::to_string(items.size()) + " — " + items[index_].title;
         if (pending_) heading += " — unresolved: " + std::to_string(pending_);
+        if (!draft_status_.empty() && job_->overwrite_blocked.empty()) heading += " — " + draft_status_;
         if (job_->op == Operation::CompareDocument) {
             if (items.empty()) heading = "No text differences";
             heading += " — Source: " + job_->path;
@@ -568,14 +576,26 @@ private:
         merge->set_enabled(!pending_ && job_->overwrite_blocked.empty());
         update();
     }
+    std::string draft_status_;
+    void remember() {
+        if (!job_->review || !job_->overwrite_blocked.empty()) return;
+        draft_status_ = "Saving draft…";
+        auto next = std::make_shared<ConflictReview>(*job_->review);
+        next->active = index_;
+        next->parts[index_].choice = job_->fragments[index_].resolution;
+        job_->review = next;
+        checkpoint(std::move(next));
+    }
     void choose(Resolution choice) {
         job_->fragments[index_].resolution = choice;
+        remember();
         refresh();
     }
     void step(int delta) {
         int count = int(job_->fragments.size());
         if (!count) return;
         index_ = (index_ + count + delta) % count;
+        remember();
         first_ = offset_ = 0;
         refresh();
     }
@@ -1252,6 +1272,12 @@ public:
             if (document_->preview) edit_fragment();
             else tabs_.choose_source(*this);
         });
+        review_->checkpoint = [this](std::shared_ptr<const ConflictReview> review) {
+            conflict_ = std::move(review);
+            cancel_autosave();
+            cancel_recovery();
+            publish();
+        };
         review_->apply->on_click.connect([this]() { apply_changes(true); });
         review_->group->on_click.connect([this]() { apply_changes(false); });
         review_->keep->on_click.connect([this]() { end_review(); });
@@ -1267,6 +1293,7 @@ public:
             if (!current(*item)) return status("Buffer changed. Compare again (F7).", true);
             ++generation_;
             auto job = request(Operation::Merge);
+            job->review = conflict_;
             if (document_->recovered) recovery_review_ = generation_;
             job->watch_serial = watch_serial_;
             job->path = item->path;
@@ -1560,7 +1587,8 @@ public:
                      "\nOutcome unknown. Save checks both files again.";
             label += " Save as writes a separate copy.";
         } else {
-            label += divergent ? "\nCompare restores your edits as Local for merging."
+            label += divergent && item->snapshot->review ? "\nResume review with matching choices only."
+                : divergent ? "\nCompare restores your edits as Local for merging."
                 : item->op == Operation::Open && item->error.empty()
                 ? "\nCancel keeps the disk version and snapshot." : "\nCancel keeps the snapshot for later.";
         }
@@ -1578,6 +1606,7 @@ public:
                 auto &target = separate ? tabs_.destination() : *this;
                 ++target.generation_;
                 target.install(std::move(snapshot.document), &snapshot.buffer, item->store);
+                target.conflict_ = std::move(snapshot.review);
                 // Resume the interrupted publication on the worker. A detached
                 // copy keeps its original on-disk identity until the first edit.
                 if (!detached) target.schedule_recovery();
@@ -2428,6 +2457,7 @@ private:
                 return status("Disk changed during merge. Review again (F7).", true);
             }
             ++generation_;
+            conflict_.reset();
             document_ = std::make_shared<Document>(std::move(job->document));
             monitor_document();
             autosave_paused_ = true; // The user still has to approve the merged buffer.
@@ -2468,6 +2498,7 @@ private:
                 return status(job->error, true);
             }
             inspected(job->inspection);
+            if (job->review && job->overwrite_blocked.empty()) review_->checkpoint(job->review);
             review_->present(std::move(job));
             break;
         case Operation::Open:
@@ -2559,7 +2590,20 @@ private:
             if (current(*job) && !modal()) recovered(std::move(job));
             break;
         case Operation::Publish:
-            if (job->store != recovery_ || job->base != document_ || job->revision != revision_ || closing_) break;
+            if (job->closing_review && closing_ && job->store == recovery_) {
+                closing_ = false;
+                if (current(*job) && job->review == conflict_ && job->error.empty()) {
+                    allow_close_ = true;
+                    return tabs_.closed(*this);
+                }
+                if (!current(*job) || job->review != conflict_) {
+                    schedule_recovery();
+                    return status("Document changed. Review kept open.");
+                }
+            }
+            if (job->store != recovery_ || job->base != document_ || job->revision != revision_ ||
+                job->review != conflict_ || closing_) break;
+            review_->draft_result(*job);
             if (!job->error.empty()) {
                 if (!error_ || status_.find("Recovery ") == 0) status(job->error, true);
                 const bool conflict = job->recovery_state == RecoveryState::Conflict;
@@ -2620,10 +2664,12 @@ private:
         tabs_.submit_profile(std::move(recent));
     }
 
-    void publish() {
+    void publish(bool closing_review = false) {
         if (document_->preview) return;
         recovery_published_ = true;
         auto job = request(Operation::Publish);
+        job->review = conflict_;
+        job->closing_review = closing_review;
         job->store = recovery_;
         job->buffer = buffer_;
         io_.submit(std::move(job));
@@ -2635,7 +2681,7 @@ private:
     }
 
     bool needs_autosave() const {
-        return !closing_ && !saving_ && !nano_watch_ && !autosave_paused_ && document_->can_autosave() && dirty();
+        return !closing_ && !saving_ && !conflict_ && !nano_watch_ && !autosave_paused_ && document_->can_autosave() && dirty();
     }
 
     void schedule_autosave() {
@@ -2687,7 +2733,7 @@ private:
         tabs_.drain_profile(*this);
     }
 
-    bool dirty() const { return document_->dirty(buffer_); }
+    bool dirty() const { return conflict_ || document_->dirty(buffer_); }
 
     void notice(std::string message, bool reviewable = true) {
         const bool missing = observed_.change == DiskChange::Deleted || observed_.change == DiskChange::Replaced ||
@@ -2828,6 +2874,7 @@ private:
     }
 
     void install(Document document, Buffer *restored = nullptr, std::shared_ptr<RecoveryStore> store = {}) {
+        conflict_.reset();
         remember_position();
         mark_.reset();
         checkpoint_.reset();
@@ -2994,6 +3041,16 @@ private:
         }
         ++generation_;
         if (!dirty()) return perform(action);
+        keep_review_ = false;
+        if (conflict_ && (action == Transition::Window || action == Transition::Close)) {
+            auto close = [this, action, revision = revision_](bool keep) {
+                if (revision != revision_) return status("Document changed. New edits kept.");
+                keep_review_ = keep;
+                perform(action);
+            };
+            return dialog_->present("Keep unfinished review?", "Keep the local buffer and choices for the next open, or discard both.",
+                "Keep draft", [close]() { close(true); }, "Discard", [close]() { close(false); });
+        }
         dialog_->present("Save changes before closing?", document_->unresolved ? "Save checks the prepared revision. Discard abandons it and all newer edits."
                                                         : document_->sync_pending ? "Folder sync unconfirmed. Save again to confirm your changes."
                                                         : "Discarding will lose your unsaved changes.",
@@ -3071,6 +3128,7 @@ private:
         go_error_.clear();
         ++generation_;
         auto job = request(Operation::Compare);
+        job->review = conflict_;
         job->nano = nano;
         if (nano) job->picked = FilePicker::OpenFile{document_->path, observed_.version, document_->parent};
         if (document_->recovered) recovery_review_ = generation_;
@@ -3468,6 +3526,7 @@ private:
         if (job->result == StoreResult::Saved || job->result == StoreResult::SyncPending ||
             job->result == StoreResult::SyncedEarlier) {
             if (job->document.path != document_->path) remember_position();
+            conflict_.reset();
             document_ = std::make_shared<Document>(std::move(job->document));
             if (job->automatic && job->result == StoreResult::Saved) tabs_.autosave_result(*job, document_);
             reconcile_format();
@@ -3868,6 +3927,8 @@ private:
     bool match_case_{false}, recovery_published_{false};
     DocumentIO &io_;
     std::shared_ptr<const Document> document_;
+    std::shared_ptr<const ConflictReview> conflict_;
+    bool keep_review_{};
     unsigned long generation_{0}, revision_{0}, closing_revision_{0};
     std::unique_ptr<FileJob> pending_close_;
     std::unique_ptr<FileJob> deferred_;
@@ -4248,6 +4309,7 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
     }
     window_.set_close_guard([this]() {
         if (tabs_.empty()) return true;
+        if (window_.editor->conflict_ && window_.editor->review_->is_visible()) window_.editor->end_review();
         if (!committing_ && !window_.editor->modal() && !window_.editor->closing_) {
             stop_saves(true);
             window_active_ = window_.editor->id_;
@@ -4511,7 +4573,10 @@ void EditorTabs::drain_profile(Editor &editor) {
     if (!defaults_queue_.jobs.empty() || !history_queue_.jobs.empty() || !archive_queue_.jobs.empty() ||
         !session_queue_.jobs.empty())
         return review_profile(true);
-    editor.retire_session();
+    if (editor.keep_review_ && editor.conflict_) {
+        editor.cancel_recovery();
+        editor.publish(true);
+    } else editor.retire_session();
 }
 
 void EditorTabs::review_profile(bool closing) {
@@ -4567,6 +4632,8 @@ bool EditorTabs::shortcut(XKeyEvent key) {
         return true;
     }
     auto *editor = window_.editor;
+    if (editor && editor->conflict_ && editor->review_->is_visible() && (key.state & ControlMask) &&
+        XLookupKeysym(&key, 0) == XK_w) editor->end_review();
     if (!editor || editor->modal()) return false;
     if (editor->exporting_ && XLookupKeysym(&key, 0) == XK_Escape) {
         editor->cancel_export();
@@ -5786,6 +5853,7 @@ void EditorTabs::apply_batch() {
         auto &tab = destination();
         ++tab.generation_;
         tab.install(std::move(entry.draft->document), &entry.draft->buffer, entry.store);
+        tab.conflict_ = entry.draft->review;
         tab.revision_ = std::max(tab.revision_, entry.record.revision);
         if (startup_ && !tab.document_->path.empty()) batch_paths_.push_back(tab.document_->path);
         tab.autosave_paused_ = true;
@@ -6314,7 +6382,7 @@ void EditorTabs::closed(Editor &editor) {
     const bool remember = !committing_ && !editor.document_->path.empty();
     if (remember && editor.document_->version.filesystem && editor.document_->parent.filesystem) {
         auto job = std::move(editor.pending_close_);
-        bool discarded = editor.dirty();
+        bool discarded = editor.dirty() && !(editor.keep_review_ && editor.conflict_);
         auto &view = job->reopen.emplace(*editor.document_, *editor.text_, discarded).view;
         if (!discarded) editor.bookmarks_.save(view, editor.buffer_.text);
         if (!explicit_files_ || editor.marks_managed_) archive_marks(view);

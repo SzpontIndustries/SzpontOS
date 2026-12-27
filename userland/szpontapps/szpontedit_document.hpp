@@ -213,7 +213,26 @@ struct DraftOrigin {
     SessionBase base;
 };
 
+enum class Resolution : unsigned char { Automatic, Pending, Local, Disk, Both };
+
+struct ConflictReview {
+    static constexpr size_t limit = 2048;
+    struct Versions {
+        file_version_t base{}, disk{};
+        unsigned long path{}, original{}, local{}, external{};
+    } versions;
+    struct Part {
+        unsigned long content{};
+        uint32_t first[3]{}, last[3]{};
+        Resolution choice{};
+        unsigned char reserved[7]{};
+    };
+    std::vector<Part> parts;
+    size_t active{};
+};
+
 struct Recovery {
+    std::shared_ptr<const ConflictReview> review;
     Document document;
     Buffer buffer;
     // Only present for a divergent version of the original file in its
@@ -242,6 +261,7 @@ public:
     ~RecoveryStore();
     bool publish(const Document &document, const Buffer &buffer, std::string &error);
     bool checkpoint(const Document &document, const Buffer &buffer, std::string &error);
+    void set_review(std::shared_ptr<const ConflictReview> review) { review_ = std::move(review); }
     void moved(const std::shared_ptr<const Document> &before, const std::shared_ptr<Document> &after);
     bool current_intent() const;
     bool remove(std::string &error);
@@ -264,6 +284,7 @@ private:
     // Worker-side submission survives snapshots queued before the GUI has
     // received the Save completion (including a display disconnect).
     std::shared_ptr<const Publication> submission_;
+    std::shared_ptr<const ConflictReview> review_;
     std::weak_ptr<const Document> before_move_;
     std::shared_ptr<const Document> after_move_;
     RecoveryState state_{RecoveryState::Ready};
@@ -279,8 +300,6 @@ private:
     int fd_{-1};
     unsigned long sequence_{0};
 };
-
-enum class Resolution { Automatic, Pending, Local, Disk, Both };
 
 struct ChangeFragment {
     bool selected{};
@@ -488,6 +507,8 @@ struct FileJob {
     std::unique_ptr<Document> previewed;
     std::unique_ptr<Document> reviewed;
     std::vector<ChangeFragment> fragments;
+    std::shared_ptr<const ConflictReview> review;
+    bool closing_review{};
     std::optional<UnifiedPatch> patch;
     std::string overwrite_blocked;
     bool offer_split{}, split_link{};

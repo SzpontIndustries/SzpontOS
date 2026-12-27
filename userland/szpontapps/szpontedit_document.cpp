@@ -20,6 +20,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <map>
 #include <sys/file.h>
 #include <sys/statfs.h>
 #include <sys/eventfd.h>
@@ -1127,6 +1128,34 @@ struct RecoveryHeader {
 };
 constexpr char recovery_magic[8] = {'S','Z','E','D','I','T','R','1'};
 
+// RA wraps the R7/R8/R9 payload in the same checksummed, leased record.
+// Store only bounded comparison keys, never rendered rows or disk text.
+struct ReviewHeader {
+    ConflictReview::Versions versions;
+    uint32_t count, active;
+    unsigned long payload_version;
+};
+constexpr size_t review_limit = sizeof(ReviewHeader) + ConflictReview::limit * sizeof(ConflictReview::Part);
+
+bool decode_review(std::string &payload, Recovery &item, char &version) {
+    ReviewHeader h{};
+    if (payload.size() < sizeof(h)) return false;
+    std::memcpy(&h, payload.data(), sizeof(h));
+    if (!h.count || h.count > ConflictReview::limit || h.active >= h.count ||
+        h.payload_version < '7' || h.payload_version > '9') return false;
+    size_t bytes = h.count * sizeof(ConflictReview::Part);
+    if (payload.size() < sizeof(h) + bytes) return false;
+    auto review = std::make_shared<ConflictReview>();
+    review->versions = h.versions;
+    review->active = h.active;
+    review->parts.resize(h.count);
+    std::memcpy(review->parts.data(), payload.data() + sizeof(h), bytes);
+    version = char(h.payload_version);
+    payload.erase(0, sizeof(h) + bytes);
+    item.review = std::move(review);
+    return true;
+}
+
 // R2 adds the original parent and a checksum covering lengths, sequence and
 // payload. A damaged but still valid UTF-8 record must not win over its peer.
 // R7 binds a complete record to its session and inode, even before rename.
@@ -1284,10 +1313,11 @@ bool read_record(int fd, Recovery &item, unsigned long &sequence, const RecordOw
                  unsigned long &expected, bool staging, const file_version_t &directory, const file_version_t &lease) {
     RecoveryHeader h{};
     if (!private_file(fd) || !read_exact(fd, reinterpret_cast<char *>(&h), sizeof(h)) ||
-        std::memcmp(h.magic, recovery_magic, 7) || h.magic[7] < (staging ? '7' : '1') || h.magic[7] > '9' || !h.sequence ||
+        std::memcmp(h.magic, recovery_magic, 7) || h.magic[7] < (staging ? '7' : '1') ||
+        (h.magic[7] > '9' && h.magic[7] != 'A') || !h.sequence ||
         h.path_size > 4096 || h.saved_size > SzpontUI::max_text_bytes ||
         h.text_size > (h.magic[7] >= '3' ? 2 * SzpontUI::max_text_bytes + 3 + (h.magic[7] >= '6') : SzpontUI::max_text_bytes)
-                      + (h.magic[7] >= '8' ? intent_limit : 0) ||
+                      + (h.magic[7] >= '8' ? intent_limit : 0) + (h.magic[7] == 'A' ? review_limit : 0) ||
         h.sync_pending > (h.magic[7] >= '5' ? 2UL : 1UL)) return false;
     auto &doc = item.document;
     // Legacy snapshots have no trustworthy parent. Restore their text but
@@ -1304,7 +1334,9 @@ bool read_record(int fd, Recovery &item, unsigned long &sequence, const RecordOw
         doc.path.find('\0') != std::string::npos || (!doc.path.empty() && doc.path.front() != '/') ||
         (h.magic[7] < '4' && Utf16::has_bom(doc.saved))) return false;
     if (h.magic[7] != '1' && checksum(h, doc, payload, owner) != expected) return false;
-    if (h.magic[7] >= '8' && !decode_intent(payload, doc, directory, lease, h.magic[7] == '9')) return false;
+    char version = h.magic[7];
+    if (version == 'A' && !decode_review(payload, item, version)) return false;
+    if (version >= '8' && !decode_intent(payload, doc, directory, lease, version == '9')) return false;
     if (!SzpontUI::Utf8::valid(payload)) return false;
     Encoding original = Encoding::Utf8;
     if (h.magic[7] >= '6') {
@@ -2929,7 +2961,24 @@ static int match_base(const Document &doc, const Document &disk) {
            doc.saved == disk.saved ? 2 : 1;
 }
 
+// An external editor may have atomically replaced the original before the
+// review started. Only the exact replacement already reviewed can resume it.
+static bool reviewed_disk(const std::shared_ptr<const ConflictReview> &review,
+                          const Document &base, const Document &disk) {
+    if (!review || base.path != disk.path || !same_generation(base.parent, disk.parent)) return false;
+    const auto &v = review->versions;
+    return same_version(v.base, base.version) && same_version(v.disk, disk.version) &&
+           v.path == fingerprint(base.path) && v.original == fingerprint(base.saved) &&
+           v.external == fingerprint(disk.saved);
+}
+
+static int match_draft(const Recovery &item, const Document &disk) {
+    int match = match_base(item.document, disk);
+    return match ? match : int(reviewed_disk(item.review, item.document, disk));
+}
+
 void Recovery::detach() {
+    review.reset();
     disk.reset();
     detached_path = std::move(document.path);
     auto intent = std::move(document.unresolved);
@@ -3014,7 +3063,7 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
             close(lease);
             continue;
         }
-        int match = requested ? match_base(latest.document, *requested) : 0;
+        int match = requested ? match_draft(latest, *requested) : 0;
         if (destination && live_submission(*intent) && same_generation(requested->parent, intent->target.parent) &&
             ((same_version(requested->version, intent->staged) && requested->saved == intent->contents) ||
              (same_version(requested->version, intent->target.version) && requested->saved == intent->target.before))) match = 2;
@@ -3065,6 +3114,7 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
         return recovery_error(error, "session check", EAGAIN);
     }
     state_ = pending_->applied ? RecoveryState::SyncPending : RecoveryState::Unpublished;
+    review_ = item.review;
     if (auto intent = item.document.unresolved) {
         Directory parent(folder(intent->target.path));
         std::string diagnostic;
@@ -3084,7 +3134,8 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
         return true;
     }
     if (item.document.path.empty()) return true;
-    if (session) {
+    if (session && !(item.review && requested && session->matches_snapshot(item.document) &&
+                     match_draft(item, *requested))) {
         const auto *origin = requested ? requested->draft_origin.get() : nullptr;
         bool relocated = origin && item.document.path == origin->path && origin->base.matches_snapshot(item.document) &&
                          origin->base.compare(*requested) == DiskChange::Unchanged;
@@ -3117,12 +3168,12 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
         }
     }
     const auto &disk = requested ? *requested : loaded;
-    int match = match_base(item.document, disk);
+    int match = match_draft(item, disk);
     if (!match || disk.inspect().change != DiskChange::Unchanged) item.detach();
     else {
         item.document.parent_info = disk.parent_info;
         if (match == 2) item.document.identity = disk.identity;
-        else item.disk = requested ? std::make_unique<Document>(disk)
+        if (match != 2 || item.review) item.disk = requested ? std::make_unique<Document>(disk)
                                    : std::make_unique<Document>(std::move(loaded));
     }
     return true;
@@ -3291,6 +3342,17 @@ bool RecoveryStore::publish(const Document &doc, const Buffer &buffer, std::stri
     // R5 retains a mandatory sync-only retry even if the recovered buffer
     // already contains edits newer than the published snapshot.
     h.magic[7] = !doc.unresolved ? '7' : doc.unresolved->split_parent ? '9' : '8';
+    if (review_ && same_version(review_->versions.base, doc.version) && review_->versions.path == fingerprint(doc.path)) {
+        const auto &parts = review_->parts;
+        if (parts.size() > ConflictReview::limit || review_->active >= parts.size())
+            return recovery_error(error, "review", EINVAL);
+        ReviewHeader header{review_->versions, uint32_t(parts.size()), uint32_t(review_->active), unsigned(h.magic[7])};
+        std::string prefix(reinterpret_cast<const char *>(&header), sizeof(header));
+        prefix.append(reinterpret_cast<const char *>(parts.data()), parts.size() * sizeof(parts.front()));
+        text.insert(0, prefix);
+        h.text_size = text.size();
+        h.magic[7] = 'A';
+    }
     if (doc.publication_barrier) h.sync_pending = 2;
     auto digest = [&](const file_version_t &record) {
         return checksum(h, doc, text, {directory_->id.inode, lease_.inode, record.inode});
@@ -3425,6 +3487,79 @@ bool changes(const Lines &base, const Lines &other, size_t side, std::vector<Edi
     return true;
 }
 
+// The comparison worker owns the decoded lines. Fingerprint their exact
+// bytes and separators here, before the temporary views expire.
+void prepare_review(FileJob &job, const Lines (&lines)[3]) {
+    auto previous = std::move(job.review);
+    auto pending = std::find_if(job.fragments.begin(), job.fragments.end(), [](const auto &f) {
+        return f.resolution == Resolution::Pending;
+    });
+    if (pending == job.fragments.end()) return;
+    auto next = std::make_shared<ConflictReview>();
+    auto &v = next->versions;
+    v.base = job.base->version;
+    v.disk = job.document.version;
+    v.path = fingerprint(job.base->path);
+    v.original = fingerprint(job.base->saved);
+    v.local = fingerprint(job.buffer.metadata() + ':' + job.buffer.text);
+    v.external = fingerprint(job.document.saved);
+    next->active = size_t(pending - job.fragments.begin());
+    next->parts.reserve(job.fragments.size());
+    for (const auto &f : job.fragments) {
+        auto &p = next->parts.emplace_back();
+        p.choice = f.resolution;
+        std::string bytes;
+        for (size_t side = 0; side < 3; ++side) {
+            p.first[side] = f.first[side];
+            p.last[side] = f.last[side];
+            const auto &source = side == 0 ? job.base->baseline : side == 1 ? job.buffer : job.document.baseline;
+            bytes += char(source.encoding);
+            if (!f.source) bytes += source.metadata();
+            for (size_t n = f.first[side]; n < f.last[side]; ++n) {
+                const auto &line = lines[side][n];
+                bytes += std::to_string(line.text.size()) + ':';
+                bytes += line.text;
+                bytes += line.ending;
+            }
+            bytes += '\n';
+        }
+        p.content = fingerprint(bytes);
+    }
+    job.review = next;
+    if (!previous) return;
+    const auto &old = previous->versions;
+    if (old.path != v.path || old.original != v.original || old.local != v.local ||
+        !same_version(old.base, v.base) || !same_generation(old.disk, v.disk)) return;
+    const bool exact = same_version(old.disk, v.disk) && old.external == v.external;
+    // A changed disk may add unrelated hunks. Never use a list index to
+    // identify a decision, or relocate repeated content to another range.
+    std::map<unsigned long, size_t> counts;
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t, unsigned long>, size_t> positions;
+    auto key = [](const auto &p) { return std::make_tuple(p.first[0], p.first[1], p.first[2], p.content); };
+    for (size_t i = 0; i < previous->parts.size(); ++i) {
+        const auto &p = previous->parts[i];
+        ++counts[p.content];
+        if (!positions.emplace(key(p), i).second) positions[key(p)] = ConflictReview::limit;
+    }
+    for (const auto &p : next->parts) ++counts[p.content];
+    std::optional<size_t> active, first_pending;
+    for (size_t i = 0; i < next->parts.size(); ++i) {
+        auto &p = next->parts[i];
+        auto it = positions.find(key(p));
+        if (it != positions.end() && it->second < previous->parts.size() && (exact || counts[p.content] == 2)) {
+            const auto &saved = previous->parts[it->second];
+            if (std::equal(p.last, p.last + 3, saved.last)) {
+                if (it->second == previous->active) active = i;
+                if (p.choice == Resolution::Pending && (saved.choice == Resolution::Local ||
+                    saved.choice == Resolution::Disk || (saved.choice == Resolution::Both && job.fragments[i].source)))
+                    job.fragments[i].resolution = p.choice = saved.choice;
+            }
+        }
+        if (!first_pending && p.choice == Resolution::Pending) first_pending = i;
+    }
+    next->active = active.value_or(first_pending.value_or(0));
+}
+
 bool compare_text(FileJob &job) {
     Lines lines[3];
     const bool pair = job.op == Operation::CompareDocument;
@@ -3501,7 +3636,7 @@ bool compare_text(FileJob &job) {
             removed[e.side] += e.end - e.start;
             changed[e.side] = true;
         }
-        if (job.fragments.size() >= 2048) return false;
+        if (job.fragments.size() >= ConflictReview::limit) return false;
         auto &fragment = job.fragments.emplace_back();
         fragment.source = changed[1] ? 1 : 2;
         fragment.title = changed[1] ? (changed[2] ? "Local + external" : "Local only") : "External only";
@@ -3559,6 +3694,7 @@ bool compare_text(FileJob &job) {
         fragment.title = "Conflict";
         fragment.resolution = Resolution::Pending;
     }
+    if (!pair) prepare_review(job, lines);
     return true;
 }
 
@@ -5452,7 +5588,7 @@ void FileJob::run() {
     case Operation::Merge:
         if (!reviewed || path != base->path || path != reviewed->path ||
             !same_generation(base->parent, reviewed->parent) ||
-            (base->recovered && !base->same_identity(*reviewed)) ||
+            (base->recovered && !base->same_identity(*reviewed) && !reviewed_disk(review, *base, *reviewed)) ||
             metadata_conflict(reviewed->identity, base->identity) != Conflict::None) {
             error = "File identity or permissions changed. Save a copy.";
             break;
@@ -5567,6 +5703,7 @@ void FileJob::run() {
         }
         if (error.empty() && op == Operation::Compare) {
             reviewed.reset(); // The fresh image now owns the review version.
+            const bool replaced = base->recovered && !base->same_identity(document) && !reviewed_disk(review, *base, document);
             if (!same_generation(base->parent, document.parent)) error = "Original folder changed. Save a copy.";
             else if (!compare_text(*this)) {
                 fragments.clear();
@@ -5589,7 +5726,7 @@ void FileJob::run() {
                     break;
                 default: overwrite_blocked = "Protected or linked file. Save a copy."; break;
                 }
-                if (base->recovered && !base->same_identity(document)) {
+                if (replaced) {
                     offer_split = false;
                     overwrite_blocked = "Original file replaced. Save a copy.";
                 }
@@ -5665,6 +5802,7 @@ void FileJob::run() {
                 snapshot = std::make_unique<Recovery>();
                 if (!store->claim(*snapshot, recovery_error, &document, picked || reopen,
                                   view ? &view->base : nullptr)) snapshot.reset();
+                if (view && snapshot && snapshot->review && snapshot->disk) confirm = false;
             }
             if (error.empty() && (document.inspect().change != DiskChange::Unchanged ||
                                   (!relocations.empty() && !relocations.front().matches(document)))) {
@@ -5803,6 +5941,7 @@ void FileJob::run() {
         break;
     case Operation::Publish:
         if (base->preview) { error = "A preview cannot be a recovery snapshot."; break; }
+        store->set_review(review);
         store->checkpoint(*base, buffer, error);
         recovery_state = store->state();
         break;
