@@ -49,14 +49,23 @@ bool archive_transfer(Archive &a, TransferLog &log) {
         if (a.reading) log.items.emplace_back();
         auto &item = log.items[n];
         auto &p = *item.plan;
-        unsigned flags = item.skipped | (item.removing << 1);
-        if (!a.path(item.source.path) || !sources.insert(item.source.path).second || !a.version(item.source.version) ||
-            !a.path(item.target) || !a.version(p.source_parent.version) || !a.version(p.destination_parent.version) ||
-            !a.number(flags) || flags > 3 || !a.number(item.remaining)) return false;
+        // Bit 2: deferred before a complete snapshot. Older readers reject
+        // this record rather than interpreting an empty tree as completed.
+        unsigned flags = item.skipped | (item.removing << 1) | (p.tree.empty() ? 4 : 0);
+        if (!a.path(item.source.path) || !sources.insert(item.source.path).second || !a.version(item.source.version, true) ||
+            !a.path(item.target) || !a.version(p.source_parent.version, true) || !a.version(p.destination_parent.version) ||
+            !a.number(flags) || flags > 4 || !a.number(item.remaining)) return false;
         item.skipped = flags & 1;
         item.removing = flags & 2;
         p.source_parent.path = parent_of(item.source.path);
         p.destination_parent.path = parent_of(item.target);
+        if (flags == 4) {
+            if (!log.batch || !a.mutation_intents || item.remaining || !p.steps.empty() ||
+                (!item.source.version.filesystem && log.operation != Operation::Copy) ||
+                !a.number(p.deferred) || (!access_failure(p.deferred) && p.deferred != EAGAIN)) return false;
+            continue;
+        }
+        if (!item.source.version.filesystem || !p.source_parent.version.filesystem) return false;
         Receipt snapshot;
         snapshot.published = item.source.path;
         snapshot.tree.swap(p.tree);
@@ -169,7 +178,8 @@ Result guard_boot(TransferLog &log, bool creating) {
             return fail(EXDEV, "volatile destination; use Copy to retain the original");
     }
     if (std::all_of(log.items.begin(), log.items.end(), [](const auto &item) {
-        return persistent_volume(item.source.version) && persistent_volume(item.plan->source_parent.version) &&
+        return (!item.source.version.filesystem || persistent_volume(item.source.version)) &&
+               (!item.plan->source_parent.version.filesystem || persistent_volume(item.plan->source_parent.version)) &&
                persistent_volume(item.plan->destination_parent.version);
     })) return ok();
     if (!creating && !log.boot_cookie) return fail(EAGAIN, "unconfirmed volatile volume");
@@ -314,6 +324,16 @@ Result begin_transfer(Progress &p, Request &request, TransferLog &log) {
     if (log.batch) {
         auto r = plan_collection(p, request, log, false);
         if (!r.ok) return collection_review(request, log, std::move(r));
+        if (r.deferred) {
+            request.sources.clear();
+            for (const auto &item : log.items) {
+                if (item.plan->deferred) request.protected_sources.push_back(item.source.path);
+                else request.sources.push_back(item.source);
+            }
+            request.source_parents.clear();
+            request.planned.clear();
+            p.count = request.sources.size();
+        }
         request.snapshot_sources = false;
     } else {
         auto &item = log.items.emplace_back();
@@ -649,6 +669,91 @@ Result promote(TransferLog &log, bool discard) {
     return r;
 }
 
+bool unstarted(const LogItem &item) {
+    return !item.removing && !item.skipped && std::none_of(item.plan->steps.begin(), item.plan->steps.end(),
+        [](const auto &s) { return s.done || s.skipped || s.sync_failed || !s.published_name.empty() ||
+                                  !s.temporary.empty() || s.mutation || s.ready || !s.scratch.empty(); });
+}
+
+// A permission repair can advance an individual file's change counter in
+// a partially merged folder. Never rebuild the tree or its publication
+// decisions. Only refresh untouched, independent regular files in place.
+Result merge_changes(Progress &p, LogItem &item, const std::vector<Source> *approved = nullptr) {
+    auto &plan = *item.plan;
+    if (item.removing || plan.steps.empty() || !plan.steps.front().folder.filesystem) return ok();
+    std::vector<Source> observed;
+    for (const auto &s : plan.steps) {
+        if (s.folder.filesystem || s.done || s.skipped || !s.temporary.empty() || !s.published_name.empty()) continue;
+        for (size_t i = s.index; i < s.end; ++i) {
+            if (p.stop) return cancelled();
+            auto &entry = plan.tree[i];
+            if (!S_ISREG(entry.st.st_mode) || entry.st.st_nlink != 1) continue;
+            auto path = item.source.path + entry.suffix;
+            file_version_t actual{};
+            if (szpont_lversion(path.c_str(), &actual)) return fail(errno, "inspect merge source");
+            if (same(actual, entry.source)) continue;
+            if (!same_object(actual, entry.source)) return fail(EAGAIN, "merge source replaced");
+            if (approved) {
+                auto n = observed.size();
+                if (n >= approved->size() || (*approved)[n].path != path || !same((*approved)[n].version, actual))
+                    return fail(EAGAIN, "recheck merge changes");
+                struct stat st{};
+                if (lstat(path.c_str(), &st)) return fail(errno, "inspect merge document");
+                if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_ino != actual.inode || !check(path, actual).ok)
+                    return fail(EAGAIN, "merge document changed");
+                entry.st = st;
+                entry.source = actual;
+            }
+            observed.push_back({path, actual});
+        }
+    }
+    if (approved && observed.size() != approved->size()) return fail(EAGAIN, "merge plan changed");
+    if (!approved) item.changed_leaves = std::move(observed);
+    return ok();
+}
+
+// Inspect without changing the durable source binding. A chmod can change
+// the version counter too. A fresh tree must be explicitly selected and
+// validated again under the journal lock before replacing that binding.
+Result review_pending(Progress &p, TransferLog &log, LogItem &item) {
+    auto &plan = *item.plan;
+    if (unstarted(item)) {
+        Source parent;
+        auto r = pin_parent(item.source.path, parent, plan.source_parent.version);
+        if (!r.ok) return r;
+        file_version_t actual{};
+        if (szpont_lversion(item.source.path.c_str(), &actual)) return fail(errno, "inspect source");
+        if (!plan.tree.empty() && same(actual, item.source.version)) {
+            r = validate(p, plan.tree, item.source.path, false);
+            if (!r.ok && r.error != EAGAIN) return r;
+        }
+        if (!same(actual, item.source.version) || plan.tree.empty() || !r.ok) {
+            auto candidate = std::make_shared<TransferPlan>();
+            candidate->source_parent = parent;
+            candidate->destination_parent = plan.destination_parent;
+            r = snapshot(p, candidate->tree, item.source.path);
+            if (!r.ok) return r;
+            if (!same(actual, candidate->tree.front().source)) return fail(EAGAIN, "source changed during review");
+            if (!same(actual, item.source.version) || !plan.tree.empty()) {
+                item.replacement = std::move(candidate);
+                return fail(EAGAIN, "source changed or previously unidentified · select to accept current contents");
+            }
+            plan = std::move(*candidate);
+        }
+    }
+    auto r = reconcile(p, log, item);
+    if (r.error == EAGAIN && !unstarted(item)) {
+        auto checked = merge_changes(p, item);
+        if (!checked.ok) return checked;
+        if (!item.changed_leaves.empty()) return fail(EAGAIN, "pending merge files changed · select to accept");
+    }
+    if (r.ok && pending_item(log, item)) {
+        if (needs_removal(log, item)) r = writable_folder(item.plan->source_parent.path);
+        else r = transfer_access(p, item, log.operation == Operation::Move);
+    }
+    return r;
+}
+
 Result recovery_report(TransferLog &log, Result r) {
     r.project_recovery = log.project;
     r.recovery = {log.id, log.revision, 0, log.project ? "Project" : log.operation == Operation::Move ? "Move" : "Copy"};
@@ -657,7 +762,19 @@ Result recovery_report(TransferLog &log, Result r) {
     for (const auto &item : log.items) {
         if (item.skipped) continue;
         auto &plan = *item.plan;
-        r.report.push_back(item.source.path + " → " + item.target);
+        if (log.batch && pending_item(log, item)) {
+            PendingTransfer row{item.source, item.target, item.issue};
+            row.redirectable = log.operation != Operation::Duplicate && unstarted(item);
+            row.selected = r.ok && row.issue.empty();
+            row.replacement = item.replacement;
+            row.changed_leaves = item.changed_leaves;
+            row.changed = row.replacement || !row.changed_leaves.empty();
+            if (row.replacement) row.source.version = row.replacement->tree.front().source;
+            for (const auto &leaf : row.changed_leaves) r.report.push_back("Changed: " + encode_path(leaf.path));
+            if (row.issue.empty() && plan.deferred) row.issue = strerror(plan.deferred);
+            r.pending_transfers.push_back(std::move(row));
+        }
+        r.report.push_back(encode_path(item.source.path) + " → " + encode_path(item.target));
         if (plan.steps.empty()) r.report.push_back("Not started");
         for (auto &s : plan.steps) {
             if (s.folder.filesystem) continue;
@@ -716,8 +833,63 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
         r = guard_boot(log, false);
         if (r.ok) r = reconcile_links(log);
         if (!r.ok) return recovery_report(log, std::move(r));
+        std::map<std::string, const PendingTransfer *> selected;
+        const bool selective = log.batch && op == Operation::Resume;
+        if (selective) {
+            for (auto &row : request.pending_transfers)
+                if (row.selected) selected.emplace(row.source.path, &row);
+            if (selected.empty()) return recovery_report(log, fail(EINVAL, "Select pending documents first"));
+        }
         for (auto &item : log.items) {
             if (item.skipped) continue;
+            if (rollback && unstarted(item)) continue;
+            if (inspect && log.batch && pending_item(log, item)) {
+                auto checked = review_pending(p, log, item);
+                if (p.stop) return cancelled();
+                if (!checked.ok && !pending_item(log, item)) return recovery_report(log, std::move(checked));
+                if (!checked.ok) item.issue = checked.detail;
+                else item.plan->deferred = 0;
+                continue;
+            }
+            if (selective && pending_item(log, item)) {
+                auto it = selected.find(item.source.path);
+                if (it == selected.end()) continue;
+                auto &choice = *it->second;
+                if (choice.target != item.target) return fail(EAGAIN, "Recheck transfer destinations");
+                if (!choice.changed_leaves.empty()) {
+                    r = merge_changes(p, item, &choice.changed_leaves);
+                    if (!r.ok) return recovery_report(log, std::move(r));
+                }
+                if (choice.replacement) {
+                    if (!unstarted(item) || choice.replacement->tree.empty() ||
+                        !same(choice.source.version, choice.replacement->tree.front().source))
+                        return fail(EAGAIN, "Recheck changed source");
+                    item.source = choice.source;
+                    item.plan = std::make_shared<TransferPlan>(*choice.replacement);
+                }
+                auto &plan = *item.plan;
+                if (request.redirected) {
+                    if (!unstarted(item)) return fail(EAGAIN, "Resume partial merges in their original folder");
+                    auto dst = request.destination + (request.destination == "/" ? "" : "/") +
+                               item.source.path.substr(item.source.path.find_last_of('/') + 1);
+                    if (!fits(dst) || reserved_trash_path(dst) || std::any_of(log.items.begin(), log.items.end(),
+                        [&](const auto &other) { return inside(request.destination, other.source.path); }))
+                        return fail(EINVAL, "Invalid destination for selection");
+                    r = pin_parent(dst, plan.destination_parent, request.directory);
+                    if (!r.ok) return r;
+                    item.target = dst;
+                    plan.steps.clear();
+                }
+                if (plan.tree.empty()) {
+                    Source parent;
+                    r = pin_parent(item.source.path, parent, plan.source_parent.version);
+                    if (r.ok) r = check(item.source.path, item.source.version);
+                    if (r.ok) r = snapshot(p, plan.tree, item.source.path);
+                    if (!r.ok) return recovery_report(log, std::move(r));
+                    plan.source_parent = parent;
+                }
+                plan.deferred = 0;
+            }
             auto checked = reconcile(p, log, item);
             if (!checked.ok) {
                 checked.detail += ": " + item.source.path + " → " + item.target;
@@ -761,13 +933,13 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
             next.protected_sources.push_back(item.source.path);
             if (item.plan->has_publications())
                 next.protected_sources.push_back(branch_path(item, item.plan->steps.front()));
-            if (!pending_item(log, item)) continue;
+            if (!pending_item(log, item) || (selective && !selected.count(item.source.path))) continue;
             if (needs_removal(log, item)) {
                 removals.push_back(&item);
                 continue;
             }
             auto &plan = *item.plan;
-            if (request.redirected) {
+            if (request.redirected && !selective) {
                 if (plan.has_publications() || std::any_of(plan.steps.begin(), plan.steps.end(),
                     [](const auto &s) { return s.ready || s.skipped; }))
                     return fail(EAGAIN, "cannot redirect a staged or partially published transfer");
@@ -779,6 +951,8 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
                 if (!r.ok) return r;
                 log.operation = next.operation = request.operation;
             }
+            if (!next.sources.empty() && next.destination != plan.destination_parent.path)
+                return recovery_report(log, fail(EINVAL, "Select one destination folder at a time"));
             next.directory = plan.destination_parent.version;
             next.destination = log.batch ? plan.destination_parent.path : item.target;
             if (log.batch) next.sources.push_back(item.source);
@@ -789,7 +963,7 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
             auto checked = plan_collection(p, next, log, true);
             if (!checked.ok) return recovery_report(log, std::move(checked));
         }
-        if (request.redirected) {
+        if (request.redirected || selective) {
             r = guard_boot(log, true);
             if (!r.ok) return r;
         }
@@ -810,6 +984,7 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
     }
     p.log = nullptr;
     r.receipts.clear();
+    if (log.batch) r.remaining.reset(); // Selection must be rebuilt from durable item states.
     if (r.remaining) {
         r.remaining->history_entry = {log.id, log.revision, 0, {}};
         // A retained move is still pending even if the per-attempt result

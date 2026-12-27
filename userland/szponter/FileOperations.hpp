@@ -140,6 +140,14 @@ struct HistoryEntry {
     std::string label{};
 };
 
+struct PendingTransfer {
+    Source source; // Version observed at review, never inferred from a name on retry.
+    std::string target, issue;
+    bool selected{}, changed{}, redirectable{};
+    std::shared_ptr<TransferPlan> replacement{};
+    std::vector<Source> changed_leaves{};
+};
+
 struct LinkProposal {
     Source link, target;
     file_version_t parent{}, target_parent{};
@@ -186,6 +194,8 @@ struct Result {
     std::shared_ptr<Comparison> comparison{};
     std::vector<DirectoryLevel> levels{};
     std::vector<LinkProposal> repairs{};
+    std::vector<PendingTransfer> pending_transfers{};
+    size_t deferred{};
 };
 
 struct Transfer {
@@ -284,6 +294,7 @@ struct Request {
     std::string old_prefix{};
     std::vector<LinkProposal> repairs{};
     std::vector<std::shared_ptr<TransferPlan>> planned{}; // Ordered, approved source snapshots.
+    std::vector<PendingTransfer> pending_transfers{};
     bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::DirectoryTree ||
                                   operation == Operation::CreateDocument || operation == Operation::CreateLink ||
                                   operation == Operation::ClipboardDocument; }

@@ -1,3 +1,43 @@
+Result writable_folder(const std::string &path) {
+    struct statvfs fs{};
+    if (!statvfs(path.c_str(), &fs) && (fs.f_flag & ST_RDONLY)) return fail(EROFS, "read-only volume");
+    if (retry([&] { return access(path.c_str(), W_OK | X_OK); })) return fail(errno, "write folder");
+    return ok();
+}
+
+Result transfer_access(Progress &p, const LogItem &item, bool moving) {
+    auto &plan = *item.plan;
+    auto r = writable_folder(plan.destination_parent.path);
+    if (r.ok && moving) r = writable_folder(plan.source_parent.path);
+    if (!r.ok || (!plan.steps.empty() && rename_only(plan, moving))) return r;
+    auto readable = [&](size_t first, size_t end) {
+        for (size_t i = first; i < end; ++i) {
+            if (p.stop) return cancelled();
+            const auto &entry = plan.tree[i];
+            if (S_ISLNK(entry.st.st_mode)) continue;
+            auto path = item.source.path + entry.suffix;
+            int mode = S_ISDIR(entry.st.st_mode) ? R_OK | X_OK | (moving ? W_OK : 0) : R_OK;
+            if (retry([&] { return access(path.c_str(), mode); })) {
+                auto denied = fail(errno, "source access");
+                denied.detail += ": " + encode_path(path);
+                return denied;
+            }
+        }
+        return ok();
+    };
+    if (plan.steps.empty()) return readable(0, plan.tree.size());
+    for (const auto &step : plan.steps) {
+        if (step.done || step.skipped || step.folder.filesystem) continue;
+        if (step.index) {
+            r = writable_folder(parent_of(branch_path(item, step)));
+            if (!r.ok) return r;
+        }
+        r = readable(step.index + step.ready, step.end);
+        if (!r.ok) return r;
+    }
+    return ok();
+}
+
 // A preview owns no journal lock and performs no checkpoint, staging or
 // cleanup. Admission repeats the checks against the exact reviewed trees.
 Result plan_collection(Progress &p, Request &request, TransferLog &log, bool recovering) {
@@ -33,20 +73,38 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
             if (!record->plan) return fail(EINVAL, "missing transfer snapshot");
         }
         auto &plan = *record->plan;
+        if (approved && plan.deferred) {
+            ++result.deferred;
+            result.report.push_back("Deferred: " + encode_path(source.path));
+            continue;
+        }
+        bool deferrable = !approved && !recovering && request.operation != Operation::Duplicate;
+        bool complete_tree = false, complete_plan = false, changed_source = false;
         auto inspect = [&]() -> Result {
-            if (auto missing = unavailable.find(source.path); missing != unavailable.end())
-                return fail(missing->second, "identify source");
             if (!request.source_parents.empty() && (!request.source_parents[i].filesystem ||
                 reserved_trash_path(source.path) || reserved_trash_path(target) || (!request.trash_root.empty() &&
-                (inside(source.path, request.trash_root) || inside(target, request.trash_root)))))
+                (inside(source.path, request.trash_root) || inside(target, request.trash_root))))) {
+                deferrable = false;
                 return fail(EACCES, "protected move location");
+            }
             if (!approved && !recovering) {
                 auto parent = request.source_parents.empty() ? file_version_t{} : request.source_parents[i];
-                auto r = pin_parent(source.path, plan.source_parent, parent);
-                if (r.ok) r = pin_parent(target, plan.destination_parent, request.directory);
-                if (r.ok) r = check(source.path, source.version);
+                plan.destination_parent = {request.destination, request.directory};
+                plan.source_parent = {parent_of(source.path), parent};
+                Source pinned;
+                auto r = pin_parent(source.path, pinned, parent);
+                if (r.ok) plan.source_parent = pinned;
+                if (auto missing = unavailable.find(source.path); missing != unavailable.end())
+                    return fail(missing->second, "identify source");
+                file_version_t current{};
+                if (r.ok && szpont_lversion(source.path.c_str(), &current)) return fail(errno, "identify source");
+                if (r.ok && !same(current, source.version)) {
+                    changed_source = true;
+                    return fail(EAGAIN, "source changed");
+                }
                 if (r.ok) r = snapshot(p, plan.tree, source.path);
                 if (!r.ok) return r;
+                complete_tree = true;
             }
             if (plan.tree.empty() || !same(plan.tree.front().source, source.version) ||
                 !same_object(plan.destination_parent.version, request.directory)) return fail(EAGAIN, "snapshot changed");
@@ -67,6 +125,7 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
                 }
             }
             if (record->skipped) return ok();
+            complete_plan = true;
             auto &root = plan.steps.front();
             // On recovery a changed target can turn a cheap rename into a
             // staged replacement. Resolve that choice before measuring it.
@@ -100,8 +159,8 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
                 const auto path = target + plan.tree[step.index].suffix;
                 if (step.folder.filesystem) {
                     file_version_t v{};
-                    if (szpont_lversion(path.c_str(), &v) || !same_object(v, step.folder))
-                        return fail(EAGAIN, "merge folder replaced");
+                    if (szpont_lversion(path.c_str(), &v)) return fail(errno, "inspect merge folder");
+                    if (!same_object(v, step.folder)) return fail(EAGAIN, "merge folder replaced");
                     plan.tree[step.index].staged = v;
                 } else {
                     if (approved && step.naming == Naming::Ask) {
@@ -122,6 +181,8 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
                     paths.insert(name.path);
                 }
             }
+            auto access = transfer_access(p, *record, moving);
+            if (!access.ok) return access;
             if (rename_only(plan, moving)) return ok();
             auto &budget = volumes[plan.destination_parent.version.filesystem];
             return plan_capacity(p, plan, source.path, moving, true, false, &budget);
@@ -129,7 +190,13 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
         auto r = inspect();
         if (p.stop || r.error == ECANCELED) return cancelled();
         std::string status;
-        if (!r.ok) {
+        if (!r.ok && deferrable && (access_failure(r.error) || changed_source) && fits(target)) {
+            if (!complete_tree) plan.tree.clear();
+            if (!complete_plan || !plan.unfinished()) plan.steps.clear(); // Never archive a prefix of a merge plan.
+            plan.deferred = r.error;
+            ++result.deferred;
+            status = "Deferred · " + r.detail;
+        } else if (!r.ok) {
             if (result.ok) {
                 result.ok = false;
                 result.error = r.error;
@@ -158,7 +225,14 @@ Result plan_collection(Progress &p, Request &request, TransferLog &log, bool rec
             (c.blocks_known ? " (" + std::to_string(c.unit) + " B)" : "") + ": " +
             usage(c.blocks_known, c.blocks, c.free_blocks) + " · inodes: " + usage(c.nodes_known, c.nodes, c.free_nodes));
     }
-    result.detail = result.ok ? "Review transfer" : "Transfer blocked · review sources";
+    if (result.deferred && std::none_of(log.items.begin(), log.items.end(), [](const auto &item) {
+        return !item.skipped && !item.plan->deferred;
+    })) {
+        result.ok = false;
+        result.error = EACCES;
+    }
+    result.detail = !result.ok ? "Transfer blocked · review sources" : result.deferred ?
+        "Leave " + std::to_string(result.deferred) + " pending in Undo history?" : "Review transfer";
     return result;
 }
 

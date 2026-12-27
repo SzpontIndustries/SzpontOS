@@ -88,7 +88,7 @@ namespace {
 
 Result fail(int error, const char *where) {
     const char *reason = error == EAGAIN ? "file or folder changed" :
-                         error == EACCES ? "permission denied" :
+                         error == EACCES ? "permission denied" : error == EPERM ? "operation not permitted" :
                          error == EROFS ? "read-only filesystem" :
                          error == ENOSPC ? "no space left on device" :
                          error == ELOOP ? "unexpected symbolic link" : strerror(error);
@@ -885,6 +885,7 @@ struct TransferPlan {
     Tree tree;
     std::vector<Step> steps;
     Source source_parent{}, destination_parent{};
+    int deferred{}; // Explicitly excluded from this admission, still pending in the journal.
     bool has_publications() const {
         return std::any_of(steps.begin(), steps.end(), [](const auto &s) { return s.done; });
     }
@@ -907,6 +908,9 @@ struct TransferLog {
         std::shared_ptr<TransferPlan> plan{std::make_shared<TransferPlan>()};
         bool skipped{}, removing{};
         size_t remaining{};
+        std::string issue{};
+        std::shared_ptr<TransferPlan> replacement{};
+        std::vector<Source> changed_leaves{};
     };
     UndoJournal *owner{};
     unsigned long id{}, revision{};
@@ -2590,6 +2594,10 @@ bool expired(const TrashItem &item) {
            changed(item.target.ancestor.path, item.target.ancestor.version, true);
 }
 
+bool access_failure(int error) {
+    return error == EACCES || error == EPERM || error == EROFS || error == ENOENT || error == ENOTDIR;
+}
+
 // Reject aliases in parent components. A selected symlink itself is an entry,
 // not its referent. SzpontOS realpath alone does not resolve symlinks.
 Result validate_group(Progress &progress, Request &request, std::set<std::string> &paths,
@@ -2601,13 +2609,19 @@ Result validate_group(Progress &progress, Request &request, std::set<std::string
     if (!same_object(request.directory, guard.version)) return fail(EAGAIN, "destination replaced");
     if (request.snapshot_sources && request.operation != Operation::Copy) return fail(EINVAL, "unversioned move");
     std::set<std::tuple<unsigned long, unsigned long, unsigned long>> identities;
-    for (auto &[path, v] : request.sources) {
+    for (size_t index = 0; index < request.sources.size(); ++index) {
+        auto &[path, v] = request.sources[index];
         if (progress.stop) return cancelled();
         if (!fits(path) || path.front() != '/') return fail(EINVAL, "invalid source");
         if (!paths.insert(path).second) return fail(EINVAL, "duplicate source");
         if (inside(request.destination, path)) return fail(EINVAL, "destination is inside source");
         // Resolve the entire URI list on the worker before publishing anything.
         // An inaccessible entry must never be silently re-snapshotted later.
+        if (request.snapshot_sources && !v.filesystem && !request.planned.empty()) {
+            if (index >= request.planned.size() || !request.planned[index] || !request.planned[index]->deferred)
+                return fail(EINVAL, "unidentified source");
+            continue;
+        }
         if (request.snapshot_sources && !v.filesystem && retry([&] { return szpont_lversion(path.c_str(), &v); })) {
             unavailable.emplace(path, errno);
             continue;
@@ -2628,7 +2642,11 @@ Result validate_group(Progress &progress, Request &request, std::set<std::string
             return fail(EINVAL, "invalid duplicate source");
         if (parents.insert(parent).second) {
             result = directories(parent, guard);
-            if (!result.ok) { result.detail += ": " + encode_path(path); return result; }
+            if (!result.ok) {
+                if (!access_failure(result.error)) { result.detail += ": " + encode_path(path); return result; }
+                unavailable.emplace(path, result.error);
+                parents.erase(parent);
+            }
         }
     }
     for (const auto &path : paths) {

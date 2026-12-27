@@ -358,8 +358,14 @@ public:
         add_child(direction);
         add_child(rescan);
         add_child(recalculate);
+        add_child(undo_confirmed);
+        undo_confirmed->set_visible(false);
         recalculate->set_visible(false);
         recalculate->on_click.connect([this] {
+            if (!pending.pending_transfers.empty()) {
+                recheck = true;
+                return retry->on_click();
+            }
             if (!reviewing) return request_balance();
             pending.planned.clear();
             retry->on_click();
@@ -377,7 +383,17 @@ public:
             decision[i]->set_visible(false);
             decision[i]->on_click.connect([this, i] { apply_direction(i); });
         }
-        rows->on_activated.connect([this](int) { if (pending.comparison) toggle_change(); });
+        rows->on_activated.connect([this](int row) {
+            if (pending.comparison) return toggle_change();
+            if (row < 0 || size_t(row) >= line_numbers.size()) return;
+            auto index = line_numbers[row] - 1;
+            if (index >= pending.pending_transfers.size()) return;
+            auto &choice = pending.pending_transfers[index];
+            choice.selected = !choice.selected;
+            lines[index + 1][1] = choice.selected ? 'x' : ' ';
+            arrange(bounds());
+            update();
+        });
         folder->set_placeholder("New destination folder (absolute path)");
         retry->set_style(ButtonStyle::Primary);
         set_visible(false);
@@ -406,12 +422,13 @@ public:
         redirect->set_bounds({card.right() - pad - ui_px(180), y - extra, ui_px(180), row});
         done->set_bounds({card.x + pad, y, ui_px(120), row});
         discard->set_bounds({card.x + pad + ui_px(128), y, ui_px(160), row});
+        undo_confirmed->set_bounds({card.x + pad + ui_px(296), y, std::max(0, w - 2 * pad - ui_px(484)), row});
         retry->set_bounds({card.right() - pad - ui_px(180), y, ui_px(180), row});
         if (pending.operation == Operation::History) {
             std::vector<ListEntry> entries;
             for (auto &line : lines) entries.push_back({line, {}, {}});
             rows->set_entries(std::move(entries), true);
-        } else if (reviewing || !groups.empty() || pending.comparison || pending.operation == Operation::FindLinks) {
+        } else if (reviewing || !pending.pending_transfers.empty() || !groups.empty() || pending.comparison || pending.operation == Operation::FindLinks) {
             int selected = rows->selected();
             auto line = selected >= 0 && size_t(selected) < line_numbers.size() ? line_numbers[selected] : size_t(-1);
             rows->set_entries(wrapped_rows(lines, w - 4 * pad, &line_numbers), true);
@@ -616,7 +633,7 @@ public:
         auto &theme = current_theme();
         painter.fill_rect({0, 0, width(), height()}, Color(0, 0, 0, 112));
         painter.fill_rounded_rect(card, theme.corner_radius_card(), theme.surface());
-        painter.draw_text({card.x + ui_px(16), card.y + ui_px(8), card.width - ui_px(pending.comparison || reviewing ? 164 : 32), ui_px(36)},
+        painter.draw_text({card.x + ui_px(16), card.y + ui_px(8), card.width - ui_px(recalculate->is_visible() ? 164 : 32), ui_px(36)},
                           summary, theme.title_font(), theme.text_primary());
         if (pending.comparison) {
             painter.draw_text({card.x + ui_px(16), card.y + ui_px(44), card.width - ui_px(32), ui_px(26)},
@@ -641,6 +658,7 @@ public:
                                         std::make_shared<Button>("Pomiń")};
     std::shared_ptr<Button> rescan{std::make_shared<Button>("Porównaj ponownie")};
     std::shared_ptr<Button> recalculate{std::make_shared<Button>("Przelicz")};
+    std::shared_ptr<Button> undo_confirmed{std::make_shared<Button>("Undo confirmed")};
     FileOperations::Executor probe;
     TimerId balance_timer{};
     bool has_selection{}, balance_ready{}, restart_probe{};
@@ -1872,7 +1890,9 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         report_->done->on_click();
         run_comparison(std::move(scan));
     });
+    report_->undo_confirmed->on_click.connect([this] { recover_operation(Operation::Rollback); });
     report_->redirect->on_click.connect([this] {
+        if (!report_->pending.pending_transfers.empty()) return redirect_transfer();
         if (report_->pending.operation == Operation::PreviewLinks) return choose_link_destination();
         if (report_->pending.operation == Operation::ResumeRename) return recover_operation(Operation::RollbackRename);
         if (report_->pending.operation == Operation::Resume) return recover_operation(Operation::Rollback);
@@ -5745,7 +5765,13 @@ void SzponterWindow::copy_selected(bool cut) {
         if (!copied.insert(item.full_path).second) continue;
         if (cut && protected_path(item.full_path)) return paste_status("Use Restore to move items out of Trash.");
         file_version_t v{};
-        if (szpont_lversion(item.full_path.c_str(), &v) || !same_object(selected->second, v))
+        if (szpont_lversion(item.full_path.c_str(), &v)) {
+            if (selected_.size() < 2 || !selected->second.filesystem ||
+                (errno != EACCES && errno != EPERM && errno != ENOENT && errno != ENOTDIR))
+                return paste_status("Selection unavailable: " + item.name);
+            v = selected->second; // Let preflight defer this exact object, never a later namesake.
+        }
+        if (!same_object(selected->second, v))
             return paste_status("Selection unavailable or replaced: " + item.name);
         if (cut && recursive_) {
             auto parent = item.full_path.substr(0, std::max<size_t>(1, item.full_path.rfind('/')));
@@ -5789,9 +5815,8 @@ bool SzponterWindow::receive_drop(const std::vector<std::string> &paths) {
         return reject(std::string("Cannot inspect destination: ") + strerror(errno));
     if (!same_object(directory_, batch.directory)) return reject("Copy cancelled: destination folder was replaced.");
 
-    // The backend has decoded local file URIs. Freeze every source identity
-    // before admission so the worker never silently re-snapshots a changed
-    // or inaccessible entry after the drop has been acknowledged.
+    // Freeze available URI identities. An unidentified batch member must
+    // pass the worker's review before it can participate in publication.
     const auto prefix = current_path_ == "/" ? "/" : current_path_ + "/";
     batch.snapshot_sources = true;
     batch.sources.reserve(paths.size());
@@ -5803,8 +5828,13 @@ bool SzponterWindow::receive_drop(const std::vector<std::string> &paths) {
         if (protected_path(path) || protected_path(prefix + name))
             return reject("This name is reserved for Trash.");
         struct stat st{};
-        if (lstat(path.c_str(), &st) || S_ISLNK(st.st_mode) ||
-            (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)))
+        if (lstat(path.c_str(), &st)) {
+            if (paths.size() < 2 || (errno != EACCES && errno != EPERM && errno != ENOENT && errno != ENOTDIR))
+                return reject("Cannot inspect selection: " + name);
+            batch.sources.push_back({path, {}});
+            continue;
+        }
+        if (S_ISLNK(st.st_mode) || (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)))
             return reject("Select available files and folders to copy.");
         file_version_t version{};
         if (szpont_lversion(path.c_str(), &version))
@@ -5850,6 +5880,20 @@ void SzponterWindow::redirect_transfer() {
     file_version_t version{};
     if (protected_path(folder) || !directory_version(folder, version))
         return reject("Choose an accessible folder outside Trash.");
+    if (!request.pending_transfers.empty()) {
+        bool any = false;
+        for (const auto &row : request.pending_transfers) {
+            if (!row.selected) continue;
+            if (!row.redirectable) return reject("Deselect staged or partially published items first.");
+            any = true;
+        }
+        if (!any) return reject("Select pending documents first.");
+        if (access(folder.c_str(), W_OK | X_OK)) return reject("Choose a writable destination folder.");
+        request.destination = folder;
+        request.directory = version;
+        request.redirected = true;
+        return recover_operation(Operation::Resume);
+    }
     if (same_object(version, request.directory)) return reject(report_->reviewing ? "Same folder. Use Recalculate." : "Same folder. Use Retry remaining.");
     auto original = request.sources.empty() ? request.destination.substr(0, std::max<size_t>(1, request.destination.find_last_of('/')))
                                             : request.destination;
@@ -5985,12 +6029,14 @@ void SzponterWindow::receive_paste(Paste request, const std::string &requested_n
         return paste_status("Paste cancelled: destination folder was replaced.");
     for (auto &file : group.files) {
         if (group.cut && protected_path(file.path)) return paste_status("Use Restore to move items out of Trash.");
-        if (!group.transaction && szpont_lversion(file.path.c_str(), &file.version))
+        if (!group.transaction && szpont_lversion(file.path.c_str(), &file.version) &&
+            (group.cut || group.files.size() == 1))
             return paste_status("Cannot identify source: " + file.path);
     }
     if (group.files.size() > 1 || !parents.empty()) {
         FileOperations::Request batch{group.cut ? Operation::Move : Operation::Copy, {}, current_path_, {}, directory};
         batch.source_parents = parents;
+        batch.snapshot_sources = !group.transaction && !group.cut;
         batch.trash_root = trash_root_;
         for (const auto &file : group.files) batch.sources.push_back({file.path, file.version});
         auto &backend = X11Backend::instance();
@@ -6201,6 +6247,7 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     if (recovery) {
         retry.operation = result.trash_recovery ? Operation::ResumeTrash : result.rename_recovery ? Operation::ResumeRename : Operation::Resume;
         retry.history_entry = result.recovery;
+        retry.pending_transfers = std::move(result.pending_transfers);
     }
     bool transfer = bool(result.remaining);
     report_->reviewing = bool(result.review);
@@ -6292,14 +6339,36 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     for (auto &button : report_->decision) button->set_visible(comparing);
     report_->rescan->set_visible(comparing);
     report_->recalculate->set_visible(comparing);
+    report_->recalculate->set_text("Przelicz");
+    report_->undo_confirmed->set_visible(false);
+    if (!report_->pending.pending_transfers.empty()) {
+        auto &job = report_->pending;
+        report_->recheck = false;
+        std::vector<std::string> choices{"Double-click or press Enter to toggle. Recheck after fixing permissions."};
+        for (const auto &row : job.pending_transfers) {
+            choices.push_back(std::string(row.selected ? "[x] " : "[ ] ") + FileOperations::encode_path(row.source.path) +
+                " → " + FileOperations::encode_path(row.target) + (row.issue.empty() ? "" : " · " + row.issue) +
+                (row.redirectable ? "" : " · original folder only"));
+            job.can_redirect |= row.redirectable;
+        }
+        report_->lines.insert(report_->lines.begin(), choices.begin(), choices.end());
+        report_->retry->set_text("Resume selected");
+        report_->recalculate->set_text("Recheck");
+        report_->recalculate->set_enabled(true);
+        report_->recalculate->set_visible(true);
+        report_->undo_confirmed->set_visible(result.ok && result.recovery.count);
+        report_->folder->set_visible(job.can_redirect);
+        report_->redirect->set_text("Resume here");
+        report_->redirect->set_visible(job.can_redirect);
+    }
     if (report_->reviewing) {
         report_->done->set_text("Cancel");
-        report_->retry->set_text(result.ok ? "Confirm transfer" : "Recalculate");
+        report_->retry->set_text(!result.ok ? "Recalculate" : result.deferred ? "Run available only" : "Confirm transfer");
         report_->recalculate->set_enabled(true);
         report_->retry->set_visible(true);
         report_->recalculate->set_visible(result.ok);
         report_->discard->set_text("Exclude selected");
-        report_->discard->set_visible(report_->pending.sources.size() > 1);
+        report_->discard->set_visible(!result.deferred && report_->pending.sources.size() > 1);
         report_->folder->set_visible(true);
         report_->redirect->set_visible(true);
     }
@@ -6366,6 +6435,19 @@ void SzponterWindow::recover_operation(Operation action) {
     if (executor_.active() || waiting_ || closing_ || !report_->is_visible()) return;
     FileOperations::Request request{action, {}, {}};
     request.history_entry = report_->pending.history_entry;
+    bool changed = false;
+    if (action == Operation::Resume && !report_->pending.pending_transfers.empty()) {
+        request = report_->pending;
+        bool any = false;
+        for (const auto &row : request.pending_transfers) if (row.selected) {
+            any = true;
+            changed |= row.changed;
+        }
+        if (!any) {
+            report_->summary = "Select documents or recheck availability";
+            return update();
+        }
+    }
     report_->done->on_click();
     auto run = [this, request]() mutable {
         if (executor_.active() || waiting_ || closing_) return;
@@ -6374,11 +6456,16 @@ void SzponterWindow::recover_operation(Operation action) {
         bool rename = request.operation == Operation::ResumeRename || request.operation == Operation::RollbackRename;
         bool here = !rename || current_path_ == request.history_entry.label;
         start_operation(std::move(request), [this, here](auto result, auto, bool current) {
-            if (result.recovery.id && !result.rename_recovery) return show_report(std::move(result));
+            if (result.recovery.id && !result.rename_recovery) {
+                if (current && result.published) refresh_operation(result.detail);
+                return show_report(std::move(result));
+            }
             if (result.remaining) result.remaining.reset(); // Reopen the durable record, independent of X11.
             finish_transfer(std::move(result), current && here);
         });
     };
+    if (changed) return dialog_->present("Accept changed sources?",
+        "Use the current contents of the selected changed documents and check name conflicts again.", "Accept", run);
     if (action == Operation::StopTrash)
         return dialog_->present("Stop pending Trash operations?", "Forget pending steps. Keep files and confirmed undo entries.", "Stop pending", run);
     if (action == Operation::RollbackRename)
