@@ -13,6 +13,7 @@
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <locale.h>
 #include <memory>
 #include <pthread.h>
@@ -205,13 +206,13 @@ static int verify_read(int fd, const std::string &path, const struct stat &opene
     return 0;
 }
 
-static std::string probe_document(const std::string &path, bool desktop_entry, bool text_name, int &error) {
+static std::string probe_document(const std::string &path, bool text_name, int &error) {
     struct stat before{}, opened{};
     int rc;
     do rc = stat(path.c_str(), &before); while (rc < 0 && errno == EINTR);
     if (rc < 0) { error = errno; return {}; }
     if (S_ISDIR(before.st_mode)) return "inode/directory";
-    if (desktop_entry || !S_ISREG(before.st_mode)) return {};
+    if (!S_ISREG(before.st_mode)) return {};
     int fd;
     do fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY); while (fd < 0 && errno == EINTR);
     if (fd < 0) { error = observed_error(errno); return {}; }
@@ -240,13 +241,22 @@ static std::string probe_document(const std::string &path, bool desktop_entry, b
     std::string_view sample(reinterpret_cast<const char *>(buf), n);
     if (sample.substr(0, XdgRegistry::settings_header.size()) == XdgRegistry::settings_header)
         return XdgRegistry::settings_mime;
+    if (sample.substr(0, 4) == "\177ELF" || (sample.substr(0, 2) == "MZ" && n >= 64 && buf[2] < 32)) return {};
+    if (n >= 8 && sample.substr(0, 5) == "%PDF-" && isdigit(buf[5]) && buf[6] == '.' && isdigit(buf[7]))
+        return "application/pdf";
+    if (n >= 13 && (sample.substr(0, 6) == "GIF87a" || sample.substr(0, 6) == "GIF89a")) return "image/gif";
+    if (n >= 16 && sample.substr(0, 4) == "RIFF" && sample.substr(8, 4) == "WEBP") return "image/webp";
+    if (n >= 10 && sample.substr(0, 3) == "\x1f\x8b\x08") return "application/gzip";
+    if (n >= 22 && (sample.substr(0, 4) == "PK\003\004" || sample.substr(0, 4) == "PK\005\006"))
+        return "application/zip";
     if (Utf16::has_bom(sample)) {
         if ((size & 1) || !Utf16::read_text(sample, probe_limit, [](unsigned) { return true; })) return {};
         return "text/plain";
     }
     auto utf8 = utf8_text(buf, n);
     if (utf8 == Utf8Probe::Text) return "text/plain";
-    if (!text_name || utf8 == Utf8Probe::Control || sample.substr(0, 3) == "\xef\xbb\xbf") return {};
+    if (!text_name) return "application/octet-stream";
+    if (utf8 == Utf8Probe::Control || sample.substr(0, 3) == "\xef\xbb\xbf") return {};
     // Only classify the MIME family. SzpontEdit previews the full document
     // and asks for an interpretation before claiming any recovery data.
     sample = sample.substr(0, probe_limit);
@@ -255,8 +265,7 @@ static std::string probe_document(const std::string &path, bool desktop_entry, b
     return {};
 }
 
-// Only these formats inherit text/plain. A suffix refines a successful text
-// probe; it must never override an image signature or a rejected sample.
+// Built-in fallback when the shared database is absent (e.g. rescue media).
 static constexpr struct TextFormat {
     const char *mime;
     std::string_view extensions[5];
@@ -279,15 +288,160 @@ static constexpr struct TextFormat {
     {"text/x-patch", {".diff", ".patch"}, {}},
 };
 
+struct StartupFile;
+static int read_list(const std::string &, std::string &, StartupFile *, file_version_t *, const struct stat *);
+static std::vector<std::string> data_dirs();
+
+namespace {
+struct MimeDatabase {
+    struct Glob {
+        std::string pattern, type;
+        unsigned weight;
+        bool sensitive, suffix;
+    };
+    std::vector<Glob> globs;
+    std::map<std::string, std::string> aliases;
+    std::map<std::string, std::vector<std::string>> parents;
+    std::set<std::string> types;
+
+    static bool valid(const std::string &type) {
+        auto slash = type.find('/');
+        return slash != type.npos && slash && slash + 1 < type.size() && type.size() <= 255 &&
+            type.find('/', slash + 1) == type.npos &&
+            type.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$&^_.+-/") == type.npos;
+    }
+
+    std::string canonical(std::string name) const {
+        auto it = aliases.find(name);
+        if (it == aliases.end()) return name;
+        auto original = name;
+        for (unsigned i = 0; i < 32; ++i) {
+            name = it->second;
+            it = aliases.find(name);
+            if (it == aliases.end()) return name;
+        }
+        return original; // Cyclic or excessively long aliases.
+    }
+
+    MimeDatabase() {
+        std::vector<std::pair<std::string, std::string>> edges;
+        std::set<std::string> masked;
+        for (const auto &dir : data_dirs()) {
+            auto lines = [&](const char *file, auto parse) {
+                std::string data;
+                if (read_list(dir + "/mime/" + file, data, nullptr, nullptr, nullptr)) return;
+                for (size_t pos = 0; pos < data.size();) {
+                    auto end = data.find('\n', pos);
+                    auto line = trim(data.substr(pos, end - pos));
+                    if (!line.empty() && line.front() != '#' && line.size() <= 1024) parse(line);
+                    if (end == data.npos) break;
+                    pos = end + 1;
+                }
+            };
+            auto relation = [&](const std::string &line, bool alias) {
+                auto space = line.find_first_of(" \t");
+                if (space == line.npos) return;
+                auto key = line.substr(0, space), value = trim(line.substr(space + 1));
+                if (!valid(key) || !valid(value) || key == value) return;
+                if (alias) aliases.emplace(key, value);
+                else edges.emplace_back(key, value);
+            };
+            lines("aliases", [&](const auto &s) { relation(s, true); });
+            lines("subclasses", [&](const auto &s) { relation(s, false); });
+            lines("types", [&](const auto &s) { if (valid(s)) types.insert(s); });
+            std::set<std::string> deleted;
+            lines("globs2", [&](const std::string &line) {
+                auto colon = line.find(':');
+                if (!colon || colon > 3 || line.find_first_not_of("0123456789") != colon) return;
+                unsigned weight = atoi(line.c_str());
+                auto end = line.find(':', colon + 1);
+                if (weight > 100 || end == line.npos) return;
+                auto type = line.substr(colon + 1, end - colon - 1);
+                if (!valid(type) || masked.count(type)) return;
+                auto flag = line.find(':', end + 1);
+                auto pattern = line.substr(end + 1, flag - end - 1);
+                if (pattern == "__NOGLOBS__") { deleted.insert(type); return; }
+                if (pattern.empty() || pattern.size() > 255 || pattern.find('/') != pattern.npos) return;
+                bool cs = flag != line.npos && ("," + line.substr(flag + 1) + ",").find(",cs,") != line.npos;
+                bool suffix = pattern[0] == '*' && pattern.find_first_of("*?[\\", 1) == pattern.npos;
+                globs.push_back({pattern, type, weight, cs, suffix});
+                types.insert(type);
+            });
+            masked.insert(deleted.begin(), deleted.end());
+        }
+        // Existing profiles, transfer files and collection filters use the
+        // historical shell type. Keep one writable key for both spellings.
+        auto shell = aliases.find("application/x-shellscript");
+        if (shell != aliases.end() && shell->second == "text/x-shellscript" && !aliases.count(shell->second)) {
+            aliases.emplace(shell->second, shell->first);
+            aliases.erase(shell);
+        }
+        for (auto &[key, value] : edges) parents[canonical(key)].push_back(canonical(value));
+        // Stable sorting preserves data-home and XDG_DATA_DIRS order for ties.
+        std::stable_sort(globs.begin(), globs.end(), [](const Glob &a, const Glob &b) {
+            if (a.weight != b.weight) return a.weight > b.weight;
+            return a.pattern.size() > b.pattern.size();
+        });
+    }
+
+    std::string match(const std::string &name) const {
+        for (const auto &g : globs) {
+            if (g.suffix) {
+                auto length = g.pattern.size() - 1;
+                if (name.size() < length) continue;
+                auto tail = name.c_str() + name.size() - length;
+                auto suffix = g.pattern.c_str() + 1;
+                if (g.sensitive ? strcmp(tail, suffix) : strcasecmp(tail, suffix)) continue;
+            } else if (fnmatch(g.pattern.c_str(), name.c_str(), g.sensitive ? 0 : FNM_CASEFOLD)) continue;
+            return canonical(g.type);
+        }
+        return {};
+    }
+
+    std::vector<std::string> lineage(const std::string &type) const {
+        std::vector<std::string> result{canonical(type)};
+        bool text = false;
+        auto add = [&](const std::string &parent) {
+            if (parent == "text/plain") text = true;
+            else if (parent != "application/x-executable" && result.size() < 32 &&
+                     std::find(result.begin(), result.end(), parent) == result.end()) result.push_back(parent);
+        };
+        for (size_t i = 0; i < result.size(); ++i) {
+            if (result[i].compare(0, 5, "text/") == 0) text = true;
+            for (const auto &format : text_formats) if (result[i] == format.mime) text = true;
+            auto found = parents.find(result[i]);
+            if (found != parents.end()) for (const auto &base : found->second) add(base);
+        }
+        if (text && result.front() != "text/plain") result.emplace_back("text/plain");
+        return result;
+    }
+};
+
+const MimeDatabase &mime_db() {
+    // One immutable snapshot for all probes and association transactions in this session.
+    static const MimeDatabase db;
+    return db;
+}
+} // namespace
+
 std::string_view XdgRegistry::document_parent(std::string_view mime) {
-    for (const auto &format : text_formats) if (mime == format.mime) return "text/plain";
-    return {};
+    auto family = mime_db().lineage(std::string(mime));
+    return family.size() > 1 && family.back() == "text/plain" ? "text/plain" : "";
 }
 
 const std::vector<std::string> &XdgRegistry::document_types() {
     static const auto types = [] {
         std::vector<std::string> result{"text/plain", "image/png", "image/jpeg", "image/bmp", "inode/directory", settings_mime};
-        for (const auto &format : text_formats) result.emplace_back(format.mime);
+        const auto &db = mime_db();
+        std::set<std::string> seen(result.begin(), result.end());
+        for (const auto &format : text_formats) {
+            auto type = db.canonical(format.mime);
+            if (seen.insert(type).second) result.push_back(type);
+        }
+        for (const auto &item : db.types) {
+            auto type = db.canonical(item);
+            if (seen.insert(type).second) result.push_back(type);
+        }
         return result;
     }();
     return types;
@@ -317,17 +471,32 @@ std::string XdgRegistry::document_type(const std::string &name, const std::strin
     auto dot = name.find_last_of('.');
     auto ext = dot == std::string::npos ? std::string{} : name.substr(dot);
     for (char &c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (ext == ".desktop") return {};
+    const auto &db = mime_db();
+    auto named = db.match(name.substr(name.rfind('/') + 1));
+    if (named == "application/x-desktop" || named == "application/x-executable" ||
+        named == "application/x-sharedlib" || named.compare(0, 6, "inode/") == 0) named.clear();
+    if (named.empty()) named = db.canonical(named_text_type(name, ext));
     if (probe_path.empty()) {
-        if (ext == ".desktop") return {};
         if (ext == ".szsettings") return settings_mime;
         if (ext == ".png") return "image/png";
         if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
         if (ext == ".bmp") return "image/bmp";
-        return named_text_type(name, ext);
+        return named;
     }
-    auto named = named_text_type(name, ext);
-    auto detected = probe_document(probe_path, ext == ".desktop", !named.empty(), error);
-    if (detected == "text/plain" && !named.empty()) return named;
+    auto family = db.lineage(named);
+    bool text = family.back() == "text/plain";
+    auto detected = probe_document(probe_path, text, error);
+    if (detected.empty() || detected == "inode/directory" || detected == settings_mime ||
+        detected == "image/png" || detected == "image/jpeg" || detected == "image/bmp") return detected;
+    if (detected == "application/octet-stream" || detected == "text/plain") {
+        if (named.empty() || named == "image/png" || named == "image/jpeg" || named == "image/bmp" ||
+            named == "image/gif" || named == "image/webp" || named == "application/pdf" ||
+            named == "application/gzip" || named == "application/zip" || named == settings_mime)
+            return detected == "text/plain" ? detected : std::string{};
+        return named;
+    }
+    if (!text && std::find(family.begin(), family.end(), detected) != family.end()) return named;
     return detected;
 }
 
@@ -720,14 +889,20 @@ static std::vector<std::string> system_dirs(const char *key, const char *fallbac
     return dirs;
 }
 
-static std::vector<std::string> application_dirs() {
+static std::vector<std::string> data_dirs() {
     std::vector<std::string> directories;
     const char *data = getenv("XDG_DATA_HOME");
     const char *home = getenv("HOME");
-    if (data && *data == '/') directories.emplace_back(std::string(data) + "/applications");
-    else if (home && *home == '/') directories.emplace_back(std::string(home) + "/.local/share/applications");
+    if (data && *data == '/') directories.emplace_back(data);
+    else if (home && *home == '/') directories.emplace_back(std::string(home) + "/.local/share");
     for (const auto &dir : system_dirs("XDG_DATA_DIRS", "/usr/local/share:/usr/share"))
-        directories.push_back(dir + "/applications");
+        directories.push_back(dir);
+    return directories;
+}
+
+static std::vector<std::string> application_dirs() {
+    auto directories = data_dirs();
+    for (auto &dir : directories) dir += "/applications";
     return directories;
 }
 
@@ -1141,7 +1316,7 @@ static MimeLayer lookup(const std::string &data, const std::string &mime, bool d
             if (match && match->section == std::string::npos) match->section = next;
         } else if (match) {
             auto eq = line.find('=');
-            if (eq == std::string::npos || trim(line.substr(0, eq)) != mime) continue;
+            if (eq == std::string::npos || mime_db().canonical(trim(line.substr(0, eq))) != mime_db().canonical(mime)) continue;
             for (auto &id : split_list(line.substr(eq + 1))) match->ids.push_back(std::move(id));
             match->lines.emplace_back(pos, next - pos);
         }
@@ -1192,10 +1367,12 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
         std::string type;
         std::vector<std::string> defaults, added;
         std::set<std::string> decided, eligible, removed;
-    } exact, parent;
+    };
+    auto family = mime_db().lineage(mime);
+    std::vector<Matches> matches(family.size());
+    for (size_t i = 0; i < family.size(); ++i) matches[i].type = family[i];
+    auto &exact = matches.front();
     size_t local_defaults = 0;
-    exact.type = mime;
-    parent.type = document_parent(mime);
     std::set<std::string> visited;
     const auto profiles = mime_profiles();
     if (version) {
@@ -1218,14 +1395,14 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
             }
         }
         const auto &data = staged ? *user_data : contents;
-        // Resolve both levels from the same read, including staged changes.
-        for (auto *match : {&exact, &parent}) {
-            if (match->type.empty()) continue;
+        // Resolve the entire inheritance graph from one read, including staged changes.
+        for (auto &item : matches) {
+            auto *match = &item;
             auto layer = lookup(data, match->type, desktop);
             if (version) {
                 if (primary) {
                     auto &lines = match == &exact ? version->lines : version->parent_lines;
-                    lines = layer.defaults.extract(data);
+                    lines += layer.defaults.extract(data);
                     if (match == &exact) local_defaults = layer.defaults.ids.size();
                 } else version->inherited.push_back({path, layer.defaults.extract(data),
                                                       layer.added.extract(data), layer.removed.extract(data)});
@@ -1254,9 +1431,11 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
             auto id = app.id + ".desktop";
             if (app.application_dir != dir) continue;
             const auto &types = app.mime_types;
-            for (auto *match : {&exact, &parent}) {
-                if (match->type.empty() || !match->decided.insert(id).second) continue;
-                if (std::find(types.begin(), types.end(), match->type) != types.end()) match->eligible.insert(id);
+            for (auto &match : matches) {
+                if (!match.decided.insert(id).second) continue;
+                if (std::any_of(types.begin(), types.end(), [&](const auto &type) {
+                    return mime_db().canonical(type) == match.type;
+                })) match.eligible.insert(id);
             }
         }
     }
@@ -1281,7 +1460,7 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
     // local; a stale ID or a preference for the parent MIME type is not.
     for (size_t i = 0; i < exact.defaults.size(); ++i) {
         const auto &id = exact.defaults[i];
-        if (!exact.eligible.count(id) && !parent.eligible.count(id)) continue;
+        if (std::none_of(matches.begin(), matches.end(), [&](const auto &m) { return m.eligible.count(id); })) continue;
         append(id);
         if (version && i < local_defaults && !ordered.empty()) version->local_default = true;
     }
@@ -1290,14 +1469,19 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
     if (mime == "inode/directory" && exact.eligible.count("szponter.desktop")) append("szponter.desktop");
     for (const auto &id : exact.added) append(id);
     // Inherit configured preferences before falling back to desktop discovery.
-    for (const auto &id : parent.defaults) if (parent.eligible.count(id)) append(id);
-    for (const auto &id : parent.added) append(id);
-    for (const auto *match : {&exact, &parent}) {
-        if (match->type.empty()) continue;
+    for (size_t i = 1; i < matches.size(); ++i) {
+        const auto &parent = matches[i];
+        for (const auto &id : parent.defaults) {
+            if (!parent.removed.count(id) && std::any_of(matches.begin() + i, matches.end(),
+                [&](const auto &m) { return m.eligible.count(id); })) append(id);
+        }
+        for (const auto &id : parent.added) append(id);
+    }
+    for (const auto &match : matches) {
         const auto ranked = ordered.size();
         for (const auto &app : apps) {
             auto id = app.id + ".desktop";
-            if (match->eligible.count(id)) append(id);
+            if (match.eligible.count(id)) append(id);
         }
         // A translated display name is not a change to the MIME configuration.
         if (version) std::sort(version->handlers.begin() + ranked, version->handlers.end());

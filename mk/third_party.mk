@@ -2052,7 +2052,20 @@ $(ROOTFS_DIR)/lib/libgbm.so: $(ROOTFS_DIR)/usr/lib/libgbm.so
 $(ROOTFS_DIR)/lib/libexpat.so: $(ROOTFS_DIR)/usr/lib/libexpat.so
 	@ln -sf /usr/lib/libexpat.so $@ 2>/dev/null || true
 
-ALL_THIRDPARTY_OUTPUTS := \
+XDG_DATA_STAMP := $(BUILD_DIR)/third_party/xdg/.installed
+XDG_DATA_FILES := $(addprefix $(ROOTFS_DIR)/usr/share/mime/,globs2 aliases subclasses types packages/freedesktop.org.xml) \
+    $(addprefix $(ROOTFS_DIR)/etc/xdg/,user-dirs.conf user-dirs.defaults autostart/xdg-user-dirs.desktop)
+ifneq ($(filter-out $(wildcard $(XDG_DATA_FILES)),$(XDG_DATA_FILES)),)
+.PHONY: missing-xdg-data
+$(XDG_DATA_STAMP): missing-xdg-data
+endif
+$(XDG_DATA_STAMP): scripts/build_xdg.py third_party/shared-mime-info/data/freedesktop.org.xml.in \
+    $(addprefix third_party/xdg-user-dirs/data/,user-dirs.conf user-dirs.defaults xdg-user-dirs.desktop) | submodules-check
+	@mkdir -p $(@D)
+	@python3 scripts/build_xdg.py --rootfs $(ROOTFS_DIR)
+	@touch $@
+
+ALL_THIRDPARTY_OUTPUTS := $(XDG_DATA_STAMP) \
 	$(LIBNCURSESW_SO) $(LIBZ_A) $(ROOTFS_DIR)/usr/bin/nano $(ROOTFS_DIR)/usr/bin/file $(MAGIC_DB) \
 	$(ROOTFS_DIR)/bin/zsh $(ROOTFS_DIR)/usr/bin/fastfetch $(ROOTFS_DIR)/usr/bin/git $(ALL_ROOTFS_SOS) \
 	$(ROOTFS_DIR)/usr/bin/xterm $(ROOTFS_DIR)/usr/bin/openssl $(ROOTFS_DIR)/usr/bin/curl $(ROOTFS_DIR)/etc/ssl/cert.pem \

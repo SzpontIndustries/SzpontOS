@@ -5,6 +5,10 @@ include $(ROOT_DIR)/config.mk
 TARGET_BIN := $(ROOTFS_DIR)/usr/bin/szpontdesktop
 OPEN_BIN := $(ROOTFS_DIR)/usr/bin/xdg-open
 MIME_BIN := $(ROOTFS_DIR)/usr/bin/xdg-mime
+DIR_BIN := $(ROOTFS_DIR)/usr/bin/xdg-user-dir
+DIR_LINKS := $(addprefix $(ROOTFS_DIR)/usr/bin/,xdg-user-dirs-update xdg-realpath)
+XDG_LOOKUP := $(ROOT_DIR)/third_party/xdg-user-dirs/src
+XDG_UTILS := $(ROOT_DIR)/third_party/xdg-utils
 SYMLINK_BIN := $(ROOTFS_DIR)/bin/szpontdesktop
 BUILD_OBJ_DIR := $(BUILD_DIR)/userland/szpontdesktop
 
@@ -23,7 +27,7 @@ CXXFLAGS_DESKTOP := $(filter-out -MMD,$(USER_CXXFLAGS)) \
 
 .PHONY: all clean xdg-mime
 
-all: $(TARGET_BIN) $(SYMLINK_BIN) $(OPEN_BIN) $(MIME_BIN)
+all: $(TARGET_BIN) $(SYMLINK_BIN) $(OPEN_BIN) $(MIME_BIN) $(DIR_LINKS)
 xdg-mime: $(MIME_BIN)
 
 # GNU Make 3.81 lacks private target-specific variables. Select libraries at link time.
@@ -37,6 +41,17 @@ $(TARGET_BIN): $(OBJS) $(ROOTFS_DIR)/usr/lib/libX11.so
 $(OPEN_BIN): $(OPEN_OBJS) $(ROOTFS_DIR)/usr/lib/libX11.so
 $(TARGET_BIN) $(OPEN_BIN): $(ROOTFS_DIR)/usr/lib/libszpontui.so
 $(MIME_BIN): $(BUILD_OBJ_DIR)/xdg-mime.o $(BUILD_OBJ_DIR)/XdgApp.o
+$(DIR_BIN): $(BUILD_OBJ_DIR)/xdg-user-dir.o $(BUILD_OBJ_DIR)/xdg-user-dir-lookup.o
+$(DIR_LINKS): $(DIR_BIN)
+	@ln -sf xdg-user-dir $@
+$(BUILD_OBJ_DIR)/xdg-user-dir-lookup.o: $(XDG_LOOKUP)/xdg-user-dir-lookup.c | $(SYSROOT_STAMP) $(BUILD_OBJ_DIR)
+	@$(CC) $(USER_CFLAGS) -c $< -o $@
+$(BUILD_OBJ_DIR)/xdg-utils.h: $(ROOT_DIR)/scripts/build_xdg.py $(XDG_UTILS)/configure.ac \
+        $(XDG_UTILS)/scripts/xdg-utils-common.in $(XDG_UTILS)/scripts/xdg-realpath.in \
+        $(XDG_UTILS)/scripts/desc/xdg-realpath.xml | $(BUILD_OBJ_DIR)
+	@python3 $< --header $@
+$(BUILD_OBJ_DIR)/xdg-user-dir.o: $(BUILD_OBJ_DIR)/xdg-utils.h
+$(BUILD_OBJ_DIR)/xdg-user-dir.o: CXXFLAGS_DESKTOP += -I$(BUILD_OBJ_DIR) -I$(XDG_LOOKUP)
 
 $(BUILD_OBJ_DIR):
 	@mkdir -p $@
@@ -46,7 +61,7 @@ $(BUILD_OBJ_DIR)/%.o: src/%.cpp Makefile | $(SYSROOT_STAMP) $(BUILD_OBJ_DIR)
 	@echo "  [CXX-SZPONTDESKTOP] $<"
 	@$(CXX) $(CXXFLAGS_DESKTOP) -MD -MP -MF $(BUILD_OBJ_DIR)/$*.d -c $< -o $@
 
-$(TARGET_BIN) $(OPEN_BIN) $(MIME_BIN): $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(LIBC_SO) $(LIBM_SO) $(LIBSTDCXX_SO)
+$(TARGET_BIN) $(OPEN_BIN) $(MIME_BIN) $(DIR_BIN): $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) | $(SYSROOT_STAMP) $(ROOTFS_DIR)/usr/bin $(LIBC_SO) $(LIBM_SO) $(LIBSTDCXX_SO)
 	@mkdir -p $(ROOTFS_DIR)/usr/bin
 	@rm -f $@
 	@echo "  [LD-SZPONTDESKTOP] $@"
@@ -62,6 +77,6 @@ $(SYMLINK_BIN): $(TARGET_BIN)
 	@ln -sf /usr/bin/szpontdesktop $(SYMLINK_BIN)
 
 clean:
-	@rm -rf $(BUILD_OBJ_DIR) $(TARGET_BIN) $(SYMLINK_BIN) $(OPEN_BIN) $(MIME_BIN)
+	@rm -rf $(BUILD_OBJ_DIR) $(TARGET_BIN) $(SYMLINK_BIN) $(OPEN_BIN) $(MIME_BIN) $(DIR_BIN) $(DIR_LINKS)
 
 -include $(wildcard $(BUILD_OBJ_DIR)/*.d)

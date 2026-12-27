@@ -80,6 +80,15 @@ modules: $(MODULES_STAMP)
 
 USERLAND_SRCS := $(shell find $(ROOT_DIR)/userland -path $(ROOT_DIR)/userland/test -prune -o -type f -print)
 USERLAND_TOOLS_STAMP := $(BUILD_DIR)/userland/.tools-built
+$(USERLAND_TOOLS_STAMP): third_party/xdg-user-dirs/src/xdg-user-dir-lookup.c \
+    third_party/xdg-user-dirs/src/xdg-user-dir-lookup.h third_party/xdg-utils/configure.ac \
+    third_party/xdg-utils/scripts/xdg-utils-common.in third_party/xdg-utils/scripts/xdg-realpath.in \
+    third_party/xdg-utils/scripts/desc/xdg-realpath.xml
+XDG_CLIENTS := $(addprefix $(ROOTFS_DIR)/usr/bin/,xdg-open xdg-mime xdg-user-dir xdg-user-dirs-update xdg-realpath)
+ifneq ($(filter-out $(wildcard $(XDG_CLIENTS)),$(XDG_CLIENTS)),)
+.PHONY: missing-xdg-clients
+$(USERLAND_TOOLS_STAMP): missing-xdg-clients
+endif
 USER_TEST_SRCS := $(wildcard $(ROOT_DIR)/userland/test/*)
 .PHONY: missing-user-tests
 ifneq ($(filter-out $(wildcard $(TEST_PROGS)),$(TEST_PROGS)),)

@@ -154,3 +154,12 @@
 [submodule "third_party/argon2"]
 	path = third_party/argon2
 	url = https://github.com/P-H-C/phc-winner-argon2.git
+[submodule "third_party/xdg-utils"]
+	path = third_party/xdg-utils
+	url = https://gitlab.freedesktop.org/xdg/xdg-utils.git
+[submodule "third_party/xdg-user-dirs"]
+	path = third_party/xdg-user-dirs
+	url = https://gitlab.freedesktop.org/xdg/xdg-user-dirs.git
+[submodule "third_party/shared-mime-info"]
+	path = third_party/shared-mime-info
+	url = https://gitlab.freedesktop.org/xdg/shared-mime-info.git
