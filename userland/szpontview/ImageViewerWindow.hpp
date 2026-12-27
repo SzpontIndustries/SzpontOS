@@ -85,7 +85,7 @@ private:
     SzpontUI::TimerId poll_timer_{}, refresh_timer_{};
     bool missing_{false};
 
-    enum class OpenMode { Exact, Reapprove, Paths, Selection, Next, Previous, Inspect, Resume, Recover };
+    enum class OpenMode { Exact, Slide, Reapprove, Paths, Selection, Next, Previous, Inspect, Resume, Recover };
     struct Presentation {
         bool fit{true};
         float zoom{1};
@@ -288,6 +288,7 @@ private:
     size_t pending_tile_{};
     void invalidate_tile(size_t position);
     size_t image_count() const;
+    size_t image_cursor() const;
     const std::string &image_path(size_t position) const;
     void layout_strip(bool reveal);
     void invalidate_strip();
@@ -303,6 +304,22 @@ private:
     bool restart_index_{false};
     bool navigation_pending_{false};
     bool navigation_forward_{true};
+
+    enum class Playback { Stopped, Playing, Paused } playback_{Playback::Stopped};
+    SzpontUI::TimerId slide_timer_{};
+    std::shared_ptr<SzpontUI::Button> play_button_, delay_button_, loop_button_;
+    int slide_seconds_{5};
+    size_t slide_errors_{};
+    bool loop_slides_{}, slide_forward_{true}, awaiting_paint_{}, slide_manual_{};
+    std::string skipped_slides_;
+    bool slides_blocked() const;
+    void cancel_slide_timer();
+    void stop_slides();
+    void toggle_slides();
+    void change_delay();
+    void toggle_loop();
+    void step_slide(bool forward, bool manual);
+    void load_slide(size_t position, size_t remaining);
 
     // Drag state
     bool cropping_{}, selecting_{};

@@ -565,14 +565,23 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     button("Redo", [this] { edit_orientation(Edit::Redo); });
     button("Resize", [this]() { choose_resize(); });
     button("Crop", [this] { toggle_crop(); });
-    button("Save list", [this] { save_collection(false); });
+    button("Play F6", [this] { toggle_slides(); });
+    play_button_ = controls_.back();
+    button("Stop", [this] { stop_slides(); });
+    button("Delay 5s", [this] { change_delay(); });
+    delay_button_ = controls_.back();
+    button("Loop off", [this] { toggle_loop(); });
+    loop_button_ = controls_.back();
+    button("Save list", [this] { stop_slides(); save_collection(false); });
     button("Resume", [this] {
+        stop_slides();
         if (failed_ && !outstanding_) { retry_recovery(); return; }
         if (profile_busy_ || closing_ || refresh_blocked()) return;
         if (pending_profile_) { resolve_profile(false); return; }
         review_recovery(false);
     });
     button("Clear list", [this] {
+        stop_slides();
         if (!closing_ && !profile_busy_ && !refresh_blocked())
             confirm_->present("Clear saved collection?", "Forget the saved list and view. Images stay on disk.",
                               "Clear", [this] { save_collection(true); });
@@ -583,6 +592,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     add_child(confirm_);
     refresh_style();
     set_close_guard([this] {
+        stop_slides();
         if (batch_window_ && batch_window_->is_visible()) return false;
         if (confirm_->is_visible() || (picker_ && picker_->is_visible()) ||
             (resize_options_ && resize_options_->is_visible())) return false;
@@ -648,6 +658,7 @@ ImageViewerWindow::~ImageViewerWindow() {
 
 void ImageViewerWindow::stop_worker() {
     if (!worker_ || worker_->stopping) return;
+    cancel_slide_timer();
     set_file_drop_handler({});
     cancel_paste();
     cancel_export();
@@ -661,6 +672,7 @@ void ImageViewerWindow::stop_worker() {
 }
 
 void ImageViewerWindow::choose_file() {
+    stop_slides();
     if (closing_ || confirm_->is_visible() || exporting_ || worker_->stopping || transforming() ||
         (resize_options_ && resize_options_->is_visible())) return;
     cancel_paste();
@@ -1109,6 +1121,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
 };
 
 void ImageViewerWindow::choose_batch() try {
+    stop_slides();
     if (refresh_blocked() || worker_->stopping || (batch_window_ && batch_window_->is_visible())) return;
     if (!image_count()) { fail(current_file_, "Open a collection of images first"); return; }
     Files files;
@@ -1136,6 +1149,7 @@ void ImageViewerWindow::choose_batch() try {
 }
 
 void ImageViewerWindow::choose_resize() try {
+    stop_slides();
     if (cropping_) return;
     if (resize_options_ && resize_options_->is_visible()) return;
     if (exporting_ || (picker_ && picker_->is_visible())) return;
@@ -1190,6 +1204,7 @@ void ImageViewerWindow::choose_resize() try {
 }
 
 void ImageViewerWindow::choose_export(std::function<void()> proceed) try {
+    stop_slides();
     if (!current_ || cropping_ || loading_ || pasting_ || exporting_ || transforming() || worker_->stopping ||
         confirm_->is_visible() || (picker_ && picker_->is_visible()) ||
         (resize_options_ && resize_options_->is_visible())) return;
@@ -1267,6 +1282,7 @@ void ImageViewerWindow::submit_export(const std::shared_ptr<Export> &job) {
 }
 
 void ImageViewerWindow::copy_image(std::function<void()> proceed) try {
+    stop_slides();
     if (!current_ || cropping_ || loading_ || exporting_ || pasting_ || transforming() || worker_->stopping ||
         (resize_options_ && resize_options_->is_visible())) return;
     auto job = std::make_shared<Export>();
@@ -1290,6 +1306,7 @@ void ImageViewerWindow::cancel_paste() {
 }
 
 void ImageViewerWindow::paste_image() try {
+    stop_slides();
     if (!worker_->started || worker_->stopping || exporting_ || loading_) return;
     cancel_paste();
     status_.clear();
@@ -1311,6 +1328,7 @@ void ImageViewerWindow::paste_image() try {
 }
 
 void ImageViewerWindow::confirm_discard(std::function<void()> proceed) {
+    stop_slides();
     cropping_ = selecting_ = false;
     if (pending_sync_) return resolve_sync(std::move(proceed));
     auto save = [this, proceed]() mutable { choose_export(std::move(proceed)); };
@@ -1878,7 +1896,8 @@ void ImageViewerWindow::Worker::render(Job &job) {
         return;
     }
     if (!job.document->original.rgba &&
-        !((job.document->mode == OpenMode::Exact || job.document->mode == OpenMode::Reapprove)
+        !((job.document->mode == OpenMode::Exact || job.document->mode == OpenMode::Slide ||
+           job.document->mode == OpenMode::Reapprove)
           ? decode(job) : decode_collection(job))) return;
     if (stale(job)) return;
     const auto &original = job.document->original;
@@ -2022,6 +2041,7 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
                                    size_t position, OpenMode mode, size_t remaining,
                                    unsigned long owner, std::string png, const Snapshot *required, bool approved,
                                    std::shared_ptr<Session> session, std::shared_ptr<Recovery> recovery) try {
+    if (mode != OpenMode::Slide) stop_slides();
     if (closing_) return false;
     if (!worker_ || !worker_->started || worker_->stopping) return fail(input, "Image worker unavailable");
     if (!owner && mode != OpenMode::Paths && (input.empty() || input.find('\0') != std::string::npos))
@@ -2111,6 +2131,7 @@ bool ImageViewerWindow::request_render() try {
 } catch (const std::bad_alloc &) {
     loading_.reset();
     view_ = painted_;
+    stop_slides();
     return fail(current_file_, "Not enough memory for preview");
 }
 
@@ -2244,6 +2265,7 @@ void ImageViewerWindow::receive_render() try {
         current_ && !current_->collection) {
         index_pending_ = false;
         if (index->failed) {
+            stop_slides();
             drop_watch();
             if (!loading_) navigation_pending_ = false;
             fail(directory_, "Cannot read image folder");
@@ -2260,7 +2282,7 @@ void ImageViewerWindow::receive_render() try {
                     current_file_ = index->renamed;
                     navigation_cursor_.clear();
                     set_title("SzpontView - " + filename_only(current_file_));
-                    if (!navigation_pending_) open_image(current_file_);
+                    if (!navigation_pending_ && playback_ == Playback::Stopped) open_image(current_file_);
                 }
             }
             layout_strip(true);
@@ -2270,7 +2292,8 @@ void ImageViewerWindow::receive_render() try {
     auto resume_navigation = [this] {
         if (!navigation_pending_ || loading_ || index_pending_) return;
         navigation_pending_ = false;
-        navigate(navigation_forward_);
+        if (playback_ != Playback::Stopped) step_slide(navigation_forward_, slide_manual_);
+        else navigate(navigation_forward_);
     };
     if (!job || worker.stale(*job) || job->document != (loading_ ? loading_ : current_)) {
         resume_navigation();
@@ -2283,6 +2306,11 @@ void ImageViewerWindow::receive_render() try {
         return;
     }
     const auto &doc = *job->document;
+    const bool slide = loading_ && doc.mode == OpenMode::Slide;
+    if (slide && (needs_resolution() || confirm_->is_visible() || closing_ || exporting_)) {
+        stop_slides();
+        return;
+    }
     if (doc.inspection && !job->error) {
         loading_.reset();
         view_ = painted_;
@@ -2308,7 +2336,19 @@ void ImageViewerWindow::receive_render() try {
         is_dragging_ = false;
         fail(doc.clipboard_owner ? "Clipboard" : doc.path, job->error);
         if (job->restoring && !doc.restored) fail("recovery", "Cannot verify snapshot; kept for later");
-        if (job->conflict) resolve_conflict(doc);
+        if (slide) {
+            // Never approve a replacement automatically. Keep the old canvas
+            // and carry the error across the next asynchronous open.
+            skipped_slides_ = "Skipped " + std::to_string(++slide_errors_) + " · " +
+                              filename_only(doc.path) + ": " + job->error;
+            const size_t count = image_count();
+            if (count && doc.remaining > 1) {
+                load_slide((doc.position + (slide_forward_ ? 1 : count - 1)) % count, doc.remaining - 1);
+                return;
+            }
+            stop_slides();
+            status_ = "No more readable images · " + skipped_slides_;
+        } else if (job->conflict) resolve_conflict(doc);
     } else {
         bool changed_dir = false;
         const bool opened = bool(loading_);
@@ -2379,6 +2419,7 @@ void ImageViewerWindow::receive_render() try {
             selecting_ = false; // A pending zoom changed the coordinate system mid-drag.
         rendered_bounds_ = job->bounds;
         rendered_surface_ = std::move(job->surface);
+        if (slide) awaiting_paint_ = playback_ == Playback::Playing;
         if (edited) update_title();
         if (opened) {
             for (size_t i = 0; i < strip_.size(); ++i) {
@@ -2409,10 +2450,12 @@ void ImageViewerWindow::receive_render() try {
 } catch (const std::bad_alloc &) {
     loading_.reset();
     view_ = painted_;
+    stop_slides();
     fail(current_file_, "Not enough memory to display image");
 }
 
 void ImageViewerWindow::resolve_conflict(const Document &doc) {
+    stop_slides();
     if (exporting_ || confirm_->is_visible() || worker_->stopping) return;
     // A second conflict during reload must still refer to the committed list.
     const auto files = doc.mode == OpenMode::Reapprove ? current_->collection : doc.collection;
@@ -2462,7 +2505,102 @@ void ImageViewerWindow::resolve_conflict(const Document &doc) {
                       "Reload", std::move(reload), "Skip", std::move(skip));
 }
 
+bool ImageViewerWindow::slides_blocked() const {
+    return !current_ || current_->detached() || needs_resolution() || refresh_blocked() ||
+           profile_busy_ || (batch_window_ && batch_window_->is_visible()) || !worker_available();
+}
+
+void ImageViewerWindow::cancel_slide_timer() {
+    if (slide_timer_) Application::instance()->cancel_timer(slide_timer_);
+    slide_timer_ = 0;
+    awaiting_paint_ = false;
+}
+
+void ImageViewerWindow::stop_slides() {
+    if (playback_ == Playback::Stopped) return;
+    cancel_slide_timer();
+    playback_ = Playback::Stopped;
+    navigation_pending_ = false;
+    if (loading_ && loading_->mode == OpenMode::Slide) cancel_open();
+    play_button_->set_text("Play F6");
+    update();
+}
+
+void ImageViewerWindow::toggle_slides() {
+    if (playback_ == Playback::Playing) {
+        cancel_slide_timer();
+        navigation_pending_ = false;
+        playback_ = Playback::Paused;
+        if (loading_) cancel_open();
+        play_button_->set_text("Resume F6");
+    } else {
+        if (needs_resolution()) { fail(current_file_, "Save changes before starting slideshow"); return; }
+        if (slides_blocked() || navigation_pending_) return;
+        if (!image_count() && !index_pending_) { fail(directory_, "No images in folder"); return; }
+        if (playback_ == Playback::Stopped) {
+            skipped_slides_.clear();
+            slide_errors_ = 0;
+        }
+        playback_ = Playback::Playing;
+        play_button_->set_text("Pause F6");
+        awaiting_paint_ = true;
+    }
+    update();
+}
+
+void ImageViewerWindow::change_delay() {
+    constexpr int delays[] = {1, 2, 3, 5, 10, 15, 30, 60};
+    auto next = std::upper_bound(std::begin(delays), std::end(delays), slide_seconds_);
+    slide_seconds_ = next == std::end(delays) ? delays[0] : *next;
+    delay_button_->set_text("Delay " + std::to_string(slide_seconds_) + "s");
+    if (slide_timer_) {
+        cancel_slide_timer();
+        awaiting_paint_ = true;
+        update();
+    }
+}
+
+void ImageViewerWindow::toggle_loop() {
+    loop_slides_ = !loop_slides_;
+    loop_button_->set_text(loop_slides_ ? "Loop on" : "Loop off");
+}
+
+void ImageViewerWindow::step_slide(bool forward, bool manual) {
+    if (loading_) return; // One decode at a time, even on key repeat.
+    cancel_slide_timer();
+    if (slides_blocked()) { stop_slides(); return; }
+    if (index_pending_) {
+        navigation_pending_ = true;
+        navigation_forward_ = forward;
+        slide_manual_ = manual;
+        return;
+    }
+    const size_t count = image_count();
+    const size_t cursor = image_cursor();
+    // If the current file vanished, its insertion point is the next slot.
+    const bool present = cursor < count && (current_->collection || image_path(cursor) == current_file_);
+    const size_t edge = forward ? cursor + present : cursor;
+    const size_t remaining = loop_slides_ || manual ? count - present : (forward ? count - edge : edge);
+    if (!remaining) {
+        stop_slides();
+        notice_ = count ? "End of slideshow" : "No images in folder";
+        if (slide_errors_) notice_ += " · " + skipped_slides_;
+        update();
+        return;
+    }
+    slide_forward_ = forward;
+    load_slide(forward ? edge % count : (edge + count - 1) % count, remaining);
+}
+
+void ImageViewerWindow::load_slide(size_t position, size_t remaining) {
+    // start_open freezes the directory index until completion. Each failed
+    // candidate consumes one slot, even in loop mode.
+    if (slides_blocked() || !start_open(image_path(position), current_->collection, position,
+                                       OpenMode::Slide, remaining)) stop_slides();
+}
+
 void ImageViewerWindow::navigate(bool forward) try {
+    if (playback_ != Playback::Stopped) { step_slide(forward, true); return; }
     if (exporting_ || confirm_->is_visible() || transforming() || (resize_options_ && resize_options_->is_visible())) return;
     if ((loading_ && loading_->detached()) || (!loading_ && current_ && current_->detached())) return;
     // During selection the worker owns the provisional path and collection.
@@ -2745,6 +2883,7 @@ void ImageViewerWindow::synchronize(bool notified) try {
     }
     Snapshot folder;
     if (!folder.lookup(directory_, true)) {
+        stop_slides();
         ++worker_->index_generation;
         index_pending_ = false;
         if (!current_->collection) navigation_pending_ = false;
@@ -2784,6 +2923,8 @@ void ImageViewerWindow::synchronize(bool notified) try {
         return;
     }
     if (!missing_ && now.matches(observed_) && (now.version.filesystem || !notified)) return;
+    // Don't let a background reload preempt a slide or reset its deadline.
+    if (playback_ != Playback::Stopped) return;
     // Remember even a failed revision to avoid decoding a corrupt file every tick.
     observed_ = now;
     missing_ = false;
@@ -2853,6 +2994,7 @@ void ImageViewerWindow::rotate_90() {
 }
 
 void ImageViewerWindow::toggle_crop() {
+    stop_slides();
     if (!current_ || worker_->stopping || (!cropping_ && refresh_blocked())) return;
     cropping_ = !cropping_;
     is_dragging_ = selecting_ = false;
@@ -2893,6 +3035,7 @@ void ImageViewerWindow::History::push(const Frame &frame) {
 }
 
 void ImageViewerWindow::edit_orientation(Edit edit) {
+    stop_slides();
     if (!current_ || loading_ || pasting_ || exporting_ || worker_->stopping || confirm_->is_visible() ||
         (resize_options_ && resize_options_->is_visible()) || (picker_ && picker_->is_visible())) return;
     auto &history = view_.history;
@@ -2956,6 +3099,13 @@ size_t ImageViewerWindow::image_count() const {
     return current_->collection ? current_->collection->size() : folder_order_.size();
 }
 
+size_t ImageViewerWindow::image_cursor() const {
+    if (current_->collection) return current_->position;
+    auto it = std::lower_bound(folder_order_.begin(), folder_order_.end(), current_file_,
+                               [](const auto *path, const auto &name) { return *path < name; });
+    return it - folder_order_.begin();
+}
+
 const std::string &ImageViewerWindow::image_path(size_t position) const {
     return current_->collection ? (*current_->collection)[position].path : *folder_order_[position];
 }
@@ -2994,12 +3144,7 @@ void ImageViewerWindow::layout_strip(bool reveal) try {
     const size_t slots = std::clamp(width() / ui_px(112), 1, 32);
     const size_t visible = std::min(count, slots);
     const int cell = width() / int(slots);
-    if (current_->collection) active_tile_ = current_->position;
-    else {
-        auto it = std::lower_bound(folder_order_.begin(), folder_order_.end(), current_file_,
-                                   [](const auto *path, const auto &name) { return *path < name; });
-        active_tile_ = it - folder_order_.begin();
-    }
+    active_tile_ = image_cursor();
     if (reveal && (active_tile_ < first_tile_ || active_tile_ >= first_tile_ + visible))
         first_tile_ = active_tile_ > visible / 2 ? active_tile_ - visible / 2 : 0;
     first_tile_ = std::min(first_tile_, count - visible);
@@ -3188,6 +3333,11 @@ void ImageViewerWindow::on_paint(Painter &painter) {
                   std::to_string(size.width) + " × " + std::to_string(size.height) + " px   ·   Zoom " +
                   std::to_string(static_cast<int>(painted_.zoom * 100)) + "%";
     }
+    if (playback_ != Playback::Stopped) {
+        if (!skipped_slides_.empty()) caption = skipped_slides_ + " · " + caption;
+        caption = (playback_ == Playback::Paused ? "Paused" : "Slideshow") +
+                  std::string(" · F6 pause/resume · Esc stop · ") + caption;
+    }
     if (current_ && current_->collection)
         caption = std::to_string(current_->position + 1) + "/" + std::to_string(current_->collection->size()) +
                   "   ·   " + caption;
@@ -3206,6 +3356,15 @@ void ImageViewerWindow::on_paint(Painter &painter) {
     int x = canvas_rect_.x + offset.x;
     int y = canvas_rect_.y + offset.y;
     painter.draw_bitmap({x, y}, surface);
+    // Application timeouts use steady_clock. Only the first paint of a
+    // committed slide starts its dwell time; repaints never extend it.
+    if (awaiting_paint_ && !loading_ && canvas_rect_.height > 0 && canvas_rect_.width > 0) {
+        awaiting_paint_ = false;
+        slide_timer_ = Application::instance()->set_timeout(slide_seconds_ * 1000, [this] {
+            slide_timer_ = 0;
+            step_slide(true, false);
+        });
+    }
     painter.draw_rect({x - 1, y - 1, surface.width() + 2, surface.height() + 2}, theme.surface_border());
     if (selecting_) {
         const auto region = painted_.frame().region();
@@ -3283,6 +3442,8 @@ void ImageViewerWindow::on_mouse_move(MouseEvent &event) {
 void ImageViewerWindow::on_key_down(KeyEvent &event) {
     uint32_t sym = event.keysym();
     if (confirm_->is_visible()) return;
+    if (sym == XK_Escape && playback_ != Playback::Stopped) { stop_slides(); return; }
+    if (sym == XK_F6) { toggle_slides(); return; }
     if (sym == XK_Escape && resize_options_ && resize_options_->is_visible()) { resize_options_->close(); return; }
     if (sym == XK_Escape && pasting_) { cancel_paste(); return; }
     if (sym == XK_Escape && loading_) { cancel_open(); return; }
@@ -3344,6 +3505,8 @@ void ImageViewerWindow::on_key_down(KeyEvent &event) {
     }
     if (!event.modifiers().ctrl && !event.modifiers().alt) {
         switch (sym) {
+        case XK_l: case XK_L: toggle_loop(); return;
+        case XK_d: case XK_D: change_delay(); return;
         case XK_c: case XK_C: toggle_crop(); return;
         case XK_r: case XK_R: edit_orientation(event.modifiers().shift ? Edit::Left : Edit::Right); return;
         case XK_h: case XK_H: edit_orientation(Edit::Horizontal); return;
