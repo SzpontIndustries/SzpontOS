@@ -127,21 +127,22 @@ struct Profile {
     file_version_t version{};
     std::map<string, Entry> entries;
 
-    bool load(const string &file, const string &home) {
+    bool load(const string &file, const string &home, bool journal = false) {
+        const size_t limit = journal ? 131072 : 65536;
         Descriptor input{open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
         if (input.fd < 0) return errno == ENOENT || problem(file, errno);
         struct stat st{};
         if (fversion(input.fd, &version) || fstat(input.fd, &st)) return problem(file, errno);
         if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid() || (st.st_mode & 0022))
             return problem(file, EPERM);
-        if (st.st_size > 65536) return problem(file, EFBIG);
+        if (size_t(st.st_size) > limit) return problem(file, EFBIG);
         char block[4096];
         for (;;) {
             auto n = read(input.fd, block, sizeof(block));
             if (n < 0 && errno == EINTR) continue;
             if (n < 0) return problem(file, errno);
             if (!n) break;
-            if (data.size() + n > 65536) return problem(file, EFBIG);
+            if (data.size() + n > limit) return problem(file, EFBIG);
             if (memchr(block, 0, n)) return problem(file, EINVAL);
             data.append(block, n);
         }
@@ -149,13 +150,18 @@ struct Profile {
         if (szpont_lversion(file.c_str(), &after)) return problem(file, errno);
         if (memcmp(&version, &after, sizeof(after)) || data.size() != size_t(st.st_size))
             return problem(file, EAGAIN);
+        if (!journal) index(home);
+        return true;
+    }
+
+    void index(const string &home) {
+        entries.clear();
         for (size_t pos = 0; pos < data.size();) {
             auto end = data.find('\n', pos);
             auto line = data.substr(pos, end - pos);
             parse(line, pos, home);
             pos += line.size() + 1;
         }
-        return true;
     }
 
     // Keep byte offsets for the last assignment (the freedesktop lookup winner).
@@ -191,7 +197,7 @@ struct Profile {
         entry = {strip_slash(value), pos + start, pos + i + 1};
     }
 
-    bool assign(const string &name, const string &path, const string &home) {
+    static string quote(const string &path, const string &home) {
         string value = "\"";
         size_t start = 0;
         if (path == home || !path.compare(0, home.size() + 1, home + '/')) {
@@ -203,22 +209,42 @@ struct Profile {
             value += path[i];
         }
         value += '"';
-        auto it = entries.find(name);
-        // Only limit the edited assignment for 512-byte freedesktop readers.
-        // Unrelated comments and extension lines may be longer.
-        if (it == entries.end()) {
-            if (name.size() + 9 + value.size() > 510) return problem(name, EFBIG);
-            if (!data.empty() && data.back() != '\n') data += '\n';
-            data += "XDG_" + name + "_DIR=" + value + '\n';
-        } else {
+        return value;
+    }
+
+    bool assign(const Settings &paths, const string &home) {
+        // Splice in file order using only offsets into the original image.
+        std::map<size_t, std::pair<size_t, string>> edits;
+        string extra;
+        for (const auto &[name, path] : paths) {
+            auto value = quote(path, home);
+            auto it = entries.find(name);
+            if (it == entries.end()) {
+                if (name.size() + 9 + value.size() > 510) return problem(name, EFBIG);
+                extra += "XDG_" + name + "_DIR=" + value + '\n';
+                continue;
+            }
             const auto &e = it->second;
             if (!e.end) return problem(name, EINVAL);
             auto line = data.rfind('\n', e.begin);
             if (e.begin - (line == string::npos ? 0 : line + 1) + value.size() > 510)
                 return problem(name, EFBIG);
-            data.replace(e.begin, e.end - e.begin, value);
+            edits.emplace(e.begin, std::make_pair(e.end, value));
         }
-        return data.size() <= 65536 || problem(name, EFBIG);
+        string image;
+        size_t pos = 0;
+        for (const auto &[begin, edit] : edits) {
+            image.append(data, pos, begin - pos);
+            image += edit.second;
+            pos = edit.first;
+        }
+        image.append(data, pos, string::npos);
+        if (!extra.empty() && !image.empty() && image.back() != '\n') image += '\n';
+        image += extra;
+        if (image.size() > 65536) return problem("user-dirs.dirs", EFBIG);
+        data.swap(image);
+        index(home);
+        return true;
     }
 };
 
@@ -270,7 +296,7 @@ bool publish(const string &config, int dir, const Profile &profile) {
 }
 
 struct Request {
-    bool inspect{}, force{}, move{}, preview{}, resume{}, rollback{};
+    bool inspect{}, force{}, move{}, preview{}, resume{}, rollback{}, status{}, tsv{};
     string name, path;
 };
 
@@ -292,12 +318,27 @@ bool contains(const string &root, const string &path) {
 // user-dirs.dirs are the two commit points, so no phase flag can lag a rename.
 struct Migration {
     string name, from, to, tmp;
+    Settings suffixes;
+    bool legacy{};
     file_version_t tree{}, sourceParent{}, targetParent{}, account{}, configDir{}, before{}, after{};
 
+    bool report(const char *state, bool tsv) const {
+        // absolute() and name_ok() exclude tabs and record separators.
+        if (tsv) {
+            if (printf("state\t%s\t%s\n", state, name.c_str()) < 0) return false;
+        } else if (strcmp(state, "preview") && printf("%s: %s\n", name.c_str(), state) < 0) return false;
+        for (const auto &[key, suffix] : suffixes)
+            if (printf(tsv ? "change\t%s\t%s\t%s\n" : "%s\t%s -> %s\n", key.c_str(),
+                       (from + suffix).c_str(), (to + suffix).c_str()) < 0) return false;
+        return !fflush(stdout);
+    }
+
     string encode() const {
-        string text = "xdg-user-dirs-move-v1\n" + name + '\n' + from + '\n' + to + '\n' + tmp + '\n';
+        string text = "xdg-user-dirs-move-v2\n" + name + '\n' + from + '\n' + to + '\n' + tmp + '\n';
         for (auto v : {tree, sourceParent, targetParent, account, configDir, before, after})
             for (auto n : {v.filesystem, v.inode, v.generation, v.changes}) text += std::to_string(n) + '\n';
+        text += std::to_string(suffixes.size()) + '\n';
+        for (const auto &[key, suffix] : suffixes) text += key + '\t' + suffix + '\n';
         return text;
     }
 
@@ -310,7 +351,9 @@ struct Migration {
             pos = end + 1;
             return value;
         };
-        if (line() != "xdg-user-dirs-move-v1") return false;
+        auto magic = line();
+        legacy = magic == "xdg-user-dirs-move-v1";
+        if (!legacy && magic != "xdg-user-dirs-move-v2") return false;
         name = line(); from = line(); to = line(); tmp = line();
         auto prefix = config + "/.user-dirs.";
         if (!absolute(tmp) || tmp.size() != prefix.size() + 6 || tmp.compare(0, prefix.size(), prefix) ||
@@ -324,6 +367,20 @@ struct Migration {
                 if (errno || std::to_string(*n) != value) return false;
             }
             if (!v->filesystem) return false;
+        }
+        if (legacy) suffixes[name] = "";
+        else {
+            auto count = line();
+            while (pos < text.size()) {
+                auto row = line();
+                auto tab = row.find('\t');
+                if (tab == string::npos || !name_ok(row.substr(0, tab))) return false;
+                auto suffix = row.substr(tab + 1);
+                if ((!suffix.empty() && (suffix.front() != '/' || suffix.back() == '/')) ||
+                    !absolute(from + suffix) || !absolute(to + suffix) ||
+                    !suffixes.emplace(row.substr(0, tab), suffix).second) return false;
+            }
+            if (count != std::to_string(suffixes.size()) || !suffixes.count(name) || !suffixes.at(name).empty()) return false;
         }
         return pos == text.size() && !same(before, after, false);
     }
@@ -342,7 +399,9 @@ bool migrate(const string &home, const string &config, int dir, const string &jo
         m.name = request.name; m.from = it->second.path; m.to = request.path;
         m.before = profile.version;
     } else {
-        if (!record.load(journal, home)) return false;
+        if (!record.load(journal, home, true)) return false;
+        if (!record.version.filesystem && request.status)
+            return puts(request.tsv ? "state\tidle" : "idle") >= 0 && !fflush(stdout);
         if (!record.version.filesystem) return problem(journal, ENOENT);
         if (!m.decode(record.data, config)) return problem(journal, EINVAL);
     }
@@ -354,13 +413,35 @@ bool migrate(const string &home, const string &config, int dir, const string &jo
         return problem("unsafe migration paths", EINVAL);
 
     const bool committed = same(profile.version, m.after);
-    auto entry = profile.entries.find(m.name);
-    // Rollback never writes the profile. Allow unrelated edits only while the
-    // assignment still names the original tree and the staged file survives.
-    if ((!committed && !request.rollback && !same(profile.version, m.before)) || entry == profile.entries.end() ||
-        entry->second.path != (committed ? m.to : m.from)) return problem(file + " changed concurrently", EAGAIN);
+    // A v1 staged image only changed its primary key. Never reinterpret it
+    // using new migration rules during recovery.
+    if (!committed && !m.legacy) {
+        Settings related;
+        for (const auto &[key, entry] : profile.entries) {
+            if (!contains(m.from, entry.path)) continue;
+            auto suffix = entry.path.substr(m.from.size());
+            if (!absolute(entry.path) || !absolute(m.to + suffix)) return problem(key, EINVAL);
+            related.emplace(key, suffix);
+        }
+        if (request.move) m.suffixes.swap(related);
+        else if (m.suffixes != related) return problem(file + " changed assignments", EAGAIN);
+    }
+    auto matches = [&](const Profile &image, const string &base) {
+        for (const auto &[key, suffix] : m.suffixes) {
+            auto entry = image.entries.find(key);
+            if (entry == image.entries.end() || entry->second.path != base + suffix) return false;
+        }
+        return true;
+    };
+    // Rollback can tolerate unrelated edits; it never publishes a profile.
+    if ((!committed && !request.rollback && !same(profile.version, m.before)) ||
+        !matches(profile, committed ? m.to : m.from)) return problem(file + " changed concurrently", EAGAIN);
     if (committed && request.rollback) return problem("profile already committed; use --resume", EPERM);
-    if (!committed && !request.rollback && !profile.assign(m.name, m.to, home)) return false;
+    if (!committed && !request.rollback) {
+        Settings paths;
+        for (const auto &[key, suffix] : m.suffixes) paths.emplace(key, m.to + suffix);
+        if (!profile.assign(paths, home)) return false;
+    }
 
     const auto src = parent_of(m.from), dst = parent_of(m.to);
     constexpr int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
@@ -430,7 +511,7 @@ bool migrate(const string &home, const string &config, int dir, const string &jo
     };
     if (request.move) {
         if (!validate()) return false;
-        if (request.preview) return printf("%s\t%s -> %s\n", m.name.c_str(), m.from.c_str(), m.to.c_str()) >= 0 && !fflush(stdout);
+        if (request.preview) return m.report("preview", request.tsv);
         if (!stage(config, profile.data, m.tmp, m.after)) return false;
         string temp;
         file_version_t token{};
@@ -448,8 +529,13 @@ bool migrate(const string &home, const string &config, int dir, const string &jo
     } else if (!committed) {
         Profile staged;
         if (!staged.load(m.tmp, home)) return false;
-        if (!same(staged.version, m.after) || (!request.rollback && staged.data != profile.data))
+        if (!same(staged.version, m.after) || !matches(staged, m.to) || (!request.rollback && staged.data != profile.data))
             return problem(m.tmp, EAGAIN);
+    }
+    if (request.status) {
+        auto epoch = szpont_tree_epoch();
+        if (!validate() || epoch != szpont_tree_epoch()) return false;
+        return m.report(committed ? "committed" : moved ? "moved" : "prepared", request.tsv);
     }
     if (!sync(root.fd, home)) return false;
     if (request.rollback ? moved : !moved) {
@@ -487,6 +573,15 @@ bool initialize(const string &home, const string &config, const Request &request
     if (!absolute(home) || !absolute(config) || config.size() + 18 >= 256) return problem(config, EINVAL);
     int status = directory(config, false, true);
     if (status && status != ENOENT) return problem(config, status);
+    const string journal = home + "/.xdg-user-dirs.move";
+    if (request.status) {
+        Descriptor dir{open(config.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+        Profile profile;
+        if (profile.load(config + "/user-dirs.dirs", home) && migrate(home, config, dir.fd, journal, profile, request))
+            return true;
+        if (request.tsv) puts("state\tconflict");
+        return false;
+    }
     Settings defaults, options;
     const char *dirs = getenv("XDG_CONFIG_DIRS");
     std::string roots = dirs && *dirs ? dirs : "/etc/xdg";
@@ -501,7 +596,6 @@ bool initialize(const string &home, const string &config, const Request &request
     }
     if (!read_settings(config + "/user-dirs.conf", options)) return false;
     bool disabled = !strcasecmp(options["enabled"].c_str(), "false") || options["enabled"] == "0";
-    const string journal = home + "/.xdg-user-dirs.move";
     const bool migration = request.move || request.resume || request.rollback;
     if (disabled && !request.inspect && !request.rollback)
         return (!migration && request.name.empty()) || problem("updates disabled by user-dirs.conf", EPERM);
@@ -535,14 +629,15 @@ bool initialize(const string &home, const string &config, const Request &request
         return !fflush(stdout);
     }
     if (!request.name.empty()) {
-        if (!profile.assign(request.name, request.path, home)) return false;
+        if (!profile.assign({{request.name, request.path}}, home)) return false;
         if (request.path != home) {
             if (int rc = directory(request.path, true)) return problem(request.path, rc);
         }
         return publish(config, dir.fd, profile);
     }
 
-    bool changed = false, healthy = true;
+    Settings additions;
+    bool healthy = true;
     for (const auto &[name, value] : defaults) {
         auto fallback = strip_slash(home + '/' + value);
         if (!name_ok(name) || value.empty() || value.front() == '/' || !absolute(fallback))
@@ -560,12 +655,9 @@ bool initialize(const string &home, const string &config, const Request &request
             if (rc != ENOENT || create || request.force) healthy = false;
             continue;
         }
-        if (missing) {
-            if (!profile.assign(name, path, home)) return false;
-            changed = true;
-        }
+        if (missing) additions.emplace(name, path);
     }
-    if (changed && !publish(config, dir.fd, profile)) return false;
+    if (!additions.empty() && (!profile.assign(additions, home) || !publish(config, dir.fd, profile))) return false;
     return healthy;
 }
 } // namespace
@@ -584,7 +676,16 @@ int main(int argc, char **argv) {
     Request request;
     bool syntax = paths ? argc < 2 : !update && argc != 2;
     if (update && argc > 1) {
-        if (argc == 2 && (!strcmp(argv[1], "--inspect") || !strcmp(argv[1], "--list"))) request.inspect = true;
+        if (argc > 2 && !strcmp(argv[1], "--tsv")) {
+            request.tsv = true;
+            ++argv;
+            --argc;
+        } else if (argc > 2 && !strcmp(argv[argc - 1], "--tsv")) {
+            request.tsv = true;
+            --argc;
+        }
+        if (argc == 2 && !strcmp(argv[1], "--status")) request.status = true;
+        else if (argc == 2 && (!strcmp(argv[1], "--inspect") || !strcmp(argv[1], "--list"))) request.inspect = true;
         else if (argc == 2 && !strcmp(argv[1], "--force")) request.force = true;
         else if (argc == 2 && !strcmp(argv[1], "--resume")) request.resume = true;
         else if (argc == 2 && !strcmp(argv[1], "--rollback")) request.rollback = true;
@@ -601,15 +702,18 @@ int main(int argc, char **argv) {
             request.name = argv[2];
             request.path = strip_slash(argv[3]);
         } else syntax = true;
+        if (request.tsv && !request.status && !request.preview) syntax = true;
     }
     if (help || syntax) {
         fprintf(help ? stdout : stderr, "Usage: %s%s\n", tool,
-                paths ? " [--get-backend] [--] PATH..." : update ? " [--inspect | --force | --set NAME ABSOLUTE_PATH | [--dry-run] --move NAME ABSOLUTE_PATH | --resume | --rollback]" : " NAME");
+                paths ? " [--get-backend] [--] PATH..." : update ? " [--inspect | --force | --set NAME ABSOLUTE_PATH | [[--tsv] --dry-run] --move NAME ABSOLUTE_PATH | [--tsv] --status | --resume | --rollback]" : " NAME");
         if (help && update) puts("  --inspect, --list  Show locations and their state without writing\n"
                                  "  --force            Also recreate missing custom directories under HOME\n"
                                  "  --set NAME PATH    Set one location without moving files; HOME disables it\n"
                                  "  --move NAME PATH   Rename the directory to an unused path on the same filesystem\n"
-                                 "  --dry-run, --preview  Check --move without writing\n"
+                                 "  --dry-run, --preview  List every affected assignment without writing\n"
+                                 "  --status           Inspect a pending move (idle, prepared, moved, committed or conflict)\n"
+                                 "  --tsv              Preview/status records: state TAB PHASE [TAB NAME], then change TAB NAME TAB OLD TAB NEW\n"
                                  "  --resume           Finish the pending move recorded in $HOME/.xdg-user-dirs.move\n"
                                  "  --rollback         Undo a pending move before profile publication");
         return help ? 0 : XDG_SYNTAX;
