@@ -1,4 +1,5 @@
 #include "Config.hpp"
+#include <SzpontSession/session_settings.h>
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <algorithm>
 #include <climits>
@@ -7,6 +8,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <string_view>
+#include <sys/file.h>
 #include <sys/inotify.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -107,6 +109,43 @@ bool read_record(DesktopConfig &cfg, const std::string &line) {
     return true;
 }
 
+// Settings holds an exclusive flock across publication and rollback. After a
+// crash the lock is free, but only retiring .settings.journal ends rollback.
+// Never create the lock or profile directories from a reader.
+class SettingsRead {
+    int fd_{-1};
+    file_version_t version_{};
+    std::string lock_, active_;
+public:
+    ~SettingsRead() { if (fd_ >= 0) close(fd_); }
+
+    bool begin(const std::string &dir) {
+        if (dir.empty()) return true;
+        lock_ = dir + "/.settings.lock";
+        active_ = dir + "/.settings.journal";
+        fd_ = open(lock_.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        if (fd_ < 0) {
+            if (errno != ENOENT) return false;
+        } else {
+            struct stat st{};
+            if (fstat(fd_, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+                (st.st_mode & 0022) || flock(fd_, LOCK_SH | LOCK_NB) || fversion(fd_, &version_))
+                return false;
+        }
+        return stable();
+    }
+
+    bool stable() const {
+        if (lock_.empty()) return true;
+        struct stat st{};
+        if (!lstat(active_.c_str(), &st) || errno != ENOENT) return false;
+        // Also detect a first writer creating the permanent lock mid-scan.
+        file_version_t now{};
+        if (szpont_lversion(lock_.c_str(), &now)) return fd_ < 0 && errno == ENOENT;
+        return fd_ >= 0 && session_same_object(&version_, &now) && version_.changes == now.changes;
+    }
+};
+
 struct Source {
     std::string path;
     file_version_t version{};
@@ -116,7 +155,10 @@ struct Source {
         if (path.empty()) return true;
         if (path.find('\0') != std::string::npos || path.size() >= PATH_MAX) return false;
         int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) return errno == ENOENT;
+        if (fd < 0) {
+            struct stat st{};
+            return errno == ENOENT && lstat(path.c_str(), &st) < 0 && errno == ENOENT;
+        }
         try {
             struct stat st{};
             bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && !fversion(fd, &version) && parse(fd, st.st_size);
@@ -222,10 +264,14 @@ static void resolve_terminal(DesktopConfig &cfg) {
 bool DesktopConfig::operator==(const DesktopConfig &other) const {
     return wallpaper == other.wallpaper && terminal == other.terminal && taskbar_align == other.taskbar_align &&
            panel_height == other.panel_height && pinned_apps == other.pinned_apps && autostart == other.autostart &&
-           window_radius == other.window_radius && border_width == other.border_width;
+           window_radius == other.window_radius && border_width == other.border_width &&
+           aligned_ == other.aligned_ && (appearance_ == other.appearance_ ||
+               (appearance_ && other.appearance_ && *appearance_ == *other.appearance_));
 }
 
-void DesktopConfig::apply(const SzpontUI::Appearance &appearance, bool explicit_alignment) {
+void DesktopConfig::apply(const SzpontUI::Appearance &live, bool explicit_alignment) {
+    const auto &appearance = appearance_ ? *appearance_ : live;
+    if (appearance_) explicit_alignment = aligned_;
     if (!appearance.wallpaper.empty()) wallpaper = appearance.wallpaper;
     if ((explicit_alignment && appearance.taskbar_align == "center") || appearance.taskbar_align == "left")
         taskbar_align = appearance.taskbar_align;
@@ -239,10 +285,14 @@ void DesktopConfig::apply(const SzpontUI::Appearance &appearance, bool explicit_
 }
 
 ConfigSources::ConfigSources() {
+    if (session_system_only()) return;
+    if (const char *home = getenv("HOME"); home && *home == '/') {
+        home_ = home;
+        directory_ = home_ + "/.config";
+        journal_dir_ = directory_ + "/szpontos";
+    }
     if (const char *xdg = getenv("XDG_CONFIG_HOME"); xdg && *xdg == '/')
         directory_ = xdg;
-    else if (const char *home = getenv("HOME"); home && *home == '/')
-        directory_ = std::string(home) + "/.config";
 }
 
 int ConfigSources::watch() const {
@@ -253,6 +303,13 @@ int ConfigSources::watch() const {
                           IN_CLOSE_WRITE | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF;
     // A missing directory is retried on the next periodic snapshot.
     inotify_add_watch(fd, "/etc", mask);
+    if (!home_.empty()) {
+        inotify_add_watch(fd, home_.c_str(), mask);
+        if (journal_dir_ != appearance) {
+            inotify_add_watch(fd, (home_ + "/.config").c_str(), mask);
+            inotify_add_watch(fd, journal_dir_.c_str(), mask);
+        }
+    }
     if (!directory_.empty()) {
         inotify_add_watch(fd, directory_.c_str(), mask);
         inotify_add_watch(fd, appearance.c_str(), mask);
@@ -275,7 +332,9 @@ bool ConfigSources::invalidated(int fd) {
                 (event.mask & (IN_Q_OVERFLOW | IN_IGNORED | IN_UNMOUNT | IN_DELETE_SELF | IN_MOVE_SELF)))
                 return true;
             std::string_view name(buffer + pos, strnlen(buffer + pos, event.len));
-            if (name.empty() || name == "szpontdesktop.conf" || name == "appearance.conf" || name == "szpontos")
+            if (name.empty() || name == "szpontdesktop.conf" || name == "appearance.conf" ||
+                name == "szpontos" || name == ".config" || name == ".settings.lock" ||
+                name == ".settings.journal" || name == ".settings.committed" || name == ".settings.proof")
                 return true;
             pos += event.len;
         }
@@ -284,29 +343,47 @@ bool ConfigSources::invalidated(int fd) {
 }
 
 bool ConfigSources::read(DesktopConfig &out, bool *explicit_alignment) const {
+    // A failed scan leaves both outputs intact. ConfigScan retries on the
+    // journal notification or its periodic pass, even without inotify.
+    SettingsRead transaction;
+    if (!transaction.begin(journal_dir_)) return false;
     Source system{"/etc/szpontdesktop.conf"};
     Source user{directory_.empty() ? "" : directory_ + "/szpontdesktop.conf"};
-    Source appearance{!explicit_alignment || directory_.empty() ? "" : directory_ + "/szpontos/appearance.conf"};
+    Source appearance{directory_.empty() ? "" : directory_ + "/szpontos/appearance.conf"};
     DesktopConfig next;
     auto parse = [&](int fd, off_t size) { return overlay(next, fd, size); };
     if (!system.load(parse) || !user.load(parse)) return false;
     // Appearance defaults to center even when no alignment was specified.
-    bool aligned = false;
+    auto profile = std::make_shared<SzpontUI::Appearance>();
     if (!appearance.load([&](int fd, off_t) {
             SzpontUI::ProfileIO::Entries entries;
             if (!SzpontUI::ProfileIO::read_ini(fd, entries)) return false;
-            aligned = entries.count("taskbar_align");
-            return true;
-        }) || !system.unchanged() || !user.unchanged() || !appearance.unchanged()) return false;
-    if (explicit_alignment) *explicit_alignment = aligned;
+            next.aligned_ = entries.count("taskbar_align");
+            // Use the UI's full decoder, bracketed by the same file version
+            // as the explicit key check. Never use its cached live fallback.
+            if (SzpontUI::ProfileIO::profile_directory() != directory_ + "/szpontos") return false;
+            SzpontUI::ProfileRead status;
+            *profile = SzpontUI::ThemeManager::snapshot_appearance(status);
+            return status == SzpontUI::ProfileRead::Loaded;
+        })) return false;
+    next.appearance_ = profile;
+    if (!explicit_alignment) next.apply(*profile, next.aligned_);
     resolve_terminal(next);
+    if (!system.unchanged() || !user.unchanged() || !appearance.unchanged() || !transaction.stable())
+        return false;
+    if (explicit_alignment) *explicit_alignment = next.aligned_;
     out = std::move(next);
     return true;
 }
 
 DesktopConfig DesktopConfig::load() {
     DesktopConfig cfg;
-    if (!ConfigSources().read(cfg)) return load("/etc/szpontdesktop.conf");
+    if (!ConfigSources().read(cfg)) {
+        cfg = load("/etc/szpontdesktop.conf");
+        // Startup has no prior snapshot. Ignore live preview notifications
+        // until ConfigScan can install the first coherent account profile.
+        cfg.appearance_ = std::make_shared<SzpontUI::Appearance>();
+    }
     return cfg;
 }
 

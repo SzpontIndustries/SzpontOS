@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -30,10 +31,17 @@ struct DesktopConfig {
 
     bool operator==(const DesktopConfig &other) const;
     void apply(const SzpontUI::Appearance &appearance, bool explicit_alignment = true);
-    // Session defaults, before the desktop applies the live Appearance profile.
+    // Resolved session settings, including the verified appearance profile.
     static DesktopConfig load();
     // Read only the named file over the built-in defaults.
     static DesktopConfig load(const std::string &path);
+
+private:
+    friend class ConfigSources;
+    // Keep base pins available to the pin publisher. Theme notifications must
+    // only overlay the appearance captured with this desktop configuration.
+    std::shared_ptr<const SzpontUI::Appearance> appearance_;
+    bool aligned_{};
 };
 
 // Capture the account paths before starting any background reads.
@@ -44,7 +52,7 @@ public:
     static bool invalidated(int fd);
     bool read(DesktopConfig &out, bool *explicit_alignment = nullptr) const;
 private:
-    std::string directory_;
+    std::string home_, directory_, journal_dir_;
 };
 
 } // namespace SzpontDesktop
