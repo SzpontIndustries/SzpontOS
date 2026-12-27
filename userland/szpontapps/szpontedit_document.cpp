@@ -4962,12 +4962,16 @@ void FileJob::run() {
         auto state = load_file(path, document.saved, document.identity, document.version, document.parent,
                                picked ? &*picked : nullptr, &document.parent_info);
         bool large = !compare_source && state == FileResult::TooLarge && document.identity.st_size > off_t(SzpontUI::max_text_bytes) &&
-                     (op == Operation::Open || op == Operation::Reload);
+                     !nano && (op == Operation::Open || op == Operation::Reload);
         if (state == FileResult::TooLarge && !large) error = "The file exceeds the 2 MiB editor limit.";
         else if (state == FileResult::Missing) error = "The file no longer exists.";
         else if (state == FileResult::Unavailable) error = "File unavailable or access denied.";
         else if (state == FileResult::Changed || document.inspect().change != DiskChange::Unchanged)
             error = picked ? "File or folder changed. Select it again." : "File changed while reading. Try again.";
+        else if (nano && (!same_generation(base->parent, document.parent) ||
+                 !same_folder_metadata(folder(path), base->parent_info.identity) ||
+                 !same_ownership(base->identity, document.identity)))
+            error = "File ownership or folder changed. Review before reloading.";
         else if (!relocations.empty() && !relocations.front().matches(document))
             error = "Candidate changed since preview. Check again.";
         else if (previewed && match_base(*previewed, document) != 2)
@@ -5173,7 +5177,7 @@ void FileJob::run() {
             result = StoreResult::Conflict;
             break;
         }
-        if (batch && !selection && !base->unresolved && !same_folder_metadata(folder(path), base->parent_info.identity)) {
+        if ((batch || nano) && !selection && !base->unresolved && !same_folder_metadata(folder(path), base->parent_info.identity)) {
             result = StoreResult::Conflict;
             error = "Original folder or its permissions changed. Review before saving.";
             break;

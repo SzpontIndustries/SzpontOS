@@ -28,6 +28,8 @@
 #include <string_view>
 #include <sys/inotify.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <wchar.h>
 #include <time.h>
 #include <unistd.h>
 #include <utility>
@@ -968,6 +970,7 @@ public:
     bool ready() const { return io_.fd() >= 0; }
     void shutdown();
     void add(std::optional<Buffer> fragment = {}, bool recovered = false);
+    void track_nano(pid_t pid, unsigned long owner);
     void choose_source(Editor &target);
     void search_tabs(Editor &editor, bool preview);
     void bookmarks(int direction);
@@ -1144,12 +1147,14 @@ private:
     size_t active_{};
     unsigned long serial_{}, negotiation_{};
     TimerId retry_{};
+    TimerId nano_timer_{};
+    std::vector<std::pair<pid_t, unsigned long>> launchers_;
     bool committing_{}, placeholder_{true};
 };
 
 class Editor final : public Widget {
     friend class EditorTabs;
-    enum class Transition { Idle, Close, Window, Batch };
+    enum class Transition { Idle, Close, Window, Batch, Nano };
     enum class PickerMode { Open, Insert, Save, Copy, Compare, Patch, Locate, LocateRecent };
     struct PendingTransition {
         Transition action{Transition::Idle};
@@ -1160,7 +1165,7 @@ public:
     Editor(EditorWindow &window, EditorTabs &tabs, unsigned long id)
         : Widget("Editor"), window_(window), tabs_(tabs), id_(id), io_(tabs.io_) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
-                 new_, open_, insert_, pair_, versions_, reload_, save_, save_as_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_, default_wrap_, default_numbers_,
+                 new_, open_, insert_, pair_, versions_, reload_, save_, save_as_, nano_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_, default_wrap_, default_numbers_,
                  default_encoding_, default_ending_, autosave_, reset_defaults_, keep_, copy_, locate_, query_, previous_, next_,
                   case_, regex_, selection_, all_tabs_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
                  compare_, format_, utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, recent_, text_, alternate_, review_, recents_, cleanup_panel_, dialog_}) add_child(item);
@@ -1405,6 +1410,7 @@ public:
             if (!text_->copy()) status("Select text to copy first.", true);
         });
         save_as_->on_click.connect([this]() { save_document(true); });
+        nano_->on_click.connect([this]() { edit_in_nano(); });
         undo_->on_click.connect([this]() { if (document_->preview) page(true); else history(false); });
         redo_->on_click.connect([this]() { if (document_->preview) page(false); else history(true); });
         mark_button_->on_click.connect([this]() { tabs_.toggle_bookmark(); });
@@ -1715,9 +1721,9 @@ public:
         int pad = ui_px(12), gap = ThemeManager::instance().spacing();
         int row = ThemeManager::instance().control_height();
         int left = pad, top = pad;
-        for (auto &button : {new_, open_, insert_, recent_, pair_, versions_, reload_, save_, save_as_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_}) {
+        for (auto &button : {new_, open_, insert_, recent_, pair_, versions_, reload_, save_, save_as_, nano_, undo_, redo_, find_, mark_button_, marks_button_, wrap_, numbers_, indent_, cleanup_, defaults_}) {
             int w = button == recent_ || button == pair_ || button == mark_button_ || button == marks_button_ ? ui_px(142) :
-                    button == defaults_ || button == versions_ || button == cleanup_ || button == insert_ ? ui_px(114) :
+                    button == defaults_ || button == versions_ || button == cleanup_ || button == insert_ || button == nano_ ? ui_px(114) :
                     button == save_as_ || button == wrap_ || button == numbers_ || button == indent_ ? ui_px(90) : ui_px(62);
             if (left + w > width() - pad && left > pad) { left = pad; top += row + gap; }
             button->set_bounds({left, top, w, row});
@@ -1830,7 +1836,7 @@ protected:
         std::string position = "Ln " + std::to_string(global_line() + 1) + ", Col " + std::to_string(global_column() + 1);
         if (automatic) {
             const char *state = document_->unresolved ? "uncertain" : document_->sync_pending ? "sync pending" :
-                                observed_.change != DiskChange::Unchanged ? "conflict" : autosave_paused_ ? "paused" :
+                                observed_.change != DiskChange::Unchanged ? "conflict" : autosave_paused_ || nano_watch_ ? "paused" :
                                 !document_->can_autosave() ? "manual" : autosave_state_;
             position = std::string("Auto: ") + state + "  ·  " + position;
         }
@@ -2397,6 +2403,11 @@ private:
             else review_->present(std::move(job));
             break;
         case Operation::Compare:
+            if (job->nano && (!nano_watch_ || job->base != document_ || closing_ || saving_)) break;
+            if (job->nano && (!current(*job) || modal())) {
+                nano_watch_->handled = {};
+                break;
+            }
             if (job->generation != generation_ || modal()) break;
             if (!current(*job)) return status("Buffer changed. Compare again (F7).", true);
             if (!job->error.empty()) {
@@ -2408,6 +2419,24 @@ private:
             break;
         case Operation::Open:
         case Operation::Reload:
+            if (job->nano) {
+                if (!nano_watch_ || job->base != document_ || closing_ || saving_) break;
+                if (!current(*job) || modal() || dirty() || !is_visible() || job->watch_serial != watch_serial_) {
+                    nano_watch_->handled = {};
+                    check_disk();
+                    break;
+                }
+                if (!job->error.empty()) return status(job->error + " Buffer kept.", true);
+                if (!(document_->inspect() == job->inspection) || job->document.inspect().change != DiskChange::Unchanged) {
+                    nano_watch_->handled = {};
+                    check_disk();
+                    break;
+                }
+                auto line = text_->line(), column = text_->column();
+                opened(*job);
+                text_->set_cursor(line, column);
+                break;
+            }
             if (current(*job) && !modal()) {
                 if (job->op == Operation::Reload && job->generation == selected_check_) {
                     auto locate = [this, item = job->entry, time = job->requested_at]() { locate_recent(item, time); };
@@ -2440,7 +2469,11 @@ private:
             } else if (job->generation == generation_) status("Open cancelled. New edits kept.");
             break;
         case Operation::Inspect:
-            if (job->base == document_ && !saving_ && !closing_) inspected(job->inspection);
+            if (job->base == document_ && !saving_ && !closing_) {
+                bool stable = observed_ == job->inspection;
+                inspected(job->inspection);
+                if (nano_watch_) reconcile_nano(stable);
+            }
             break;
         case Operation::FollowRename: {
             if (job->base != document_ || job->watch_serial != watch_serial_) break;
@@ -2549,7 +2582,7 @@ private:
     }
 
     bool needs_autosave() const {
-        return !closing_ && !saving_ && !autosave_paused_ && document_->can_autosave() && dirty();
+        return !closing_ && !saving_ && !nano_watch_ && !autosave_paused_ && document_->can_autosave() && dirty();
     }
 
     void schedule_autosave() {
@@ -2660,7 +2693,7 @@ private:
             // A replacement at the old name must not cancel a matched move.
             if (move_watch_ >= 0) return;
             reset_move();
-            if (event.mask == IN_MOVED_FROM && event.cookie && !saving_ && !closing_ && !modal()) {
+            if (event.mask == IN_MOVED_FROM && event.cookie && !nano_watch_ && !saving_ && !closing_ && !modal()) {
                 move_cookie_ = event.cookie;
                 if (batch_timer_) Application::instance()->cancel_timer(batch_timer_);
                 batch_timer_ = 0;
@@ -2694,6 +2727,9 @@ private:
 
     void monitor_document() {
         stop_monitor();
+        if (nano_watch_ && (document_->path != nano_watch_->path || document_->preview ||
+            !SzpontDesktop::DocumentLaunch::same_object(document_->parent, nano_watch_->parent))) stop_nano_watch();
+        if (nano_watch_) nano_watch_->handled = {};
         folders_.clear();
         lost_folder_.clear();
         folder_cookie_ = 0;
@@ -2789,7 +2825,109 @@ private:
         focus_editor();
     }
 
+    void reconcile_nano(bool stable) {
+        // A rename-over is a save at the watched name. A different parent
+        // is never a continuation of the handoff.
+        if (observed_.change == DiskChange::Folder) {
+            stop_nano_watch();
+            return status("Folder changed. nano watch stopped. Buffer kept.", true);
+        }
+        if (observed_.change == DiskChange::Unchanged) nano_watch_->handled = {};
+        if (!stable || nano_watch_->launcher || nano_watch_->handled == observed_ ||
+            (observed_.change != DiskChange::Contents && observed_.change != DiskChange::Replaced) ||
+            !is_visible() || modal() || interactive_ || deferred_ || batch_timer_ || !tabs_.autosave_ready() ||
+            document_->unresolved || document_->sync_pending) return;
+        nano_watch_->handled = observed_;
+        if (dirty()) return compare({}, true);
+        ++generation_;
+        auto job = request(Operation::Reload);
+        job->nano = true;
+        job->watch_serial = watch_serial_;
+        job->inspection = observed_;
+        job->path = document_->path;
+        job->picked = FilePicker::OpenFile{job->path, observed_.version, document_->parent};
+        io_.submit(std::move(job));
+    }
+
+    void stop_nano_watch() {
+        nano_watch_.reset();
+        nano_->set_accent(false);
+        nano_->set_text("Edit in nano");
+        schedule_autosave();
+    }
+
+    void edit_in_nano() {
+        if (saving_ || closing_ || modal()) return;
+        if (nano_watch_) {
+            return dialog_->present("Watching for nano saves", "Automatic saving is paused. Close nano before resuming it.",
+                "Stop watching", [this]() { stop_nano_watch(); status("Normal disk checks resumed."); });
+        }
+        if (document_->preview) return status("Export a range or edit a copy before starting nano.", true);
+        auto copy = [this]() { choose_file(PickerMode::Copy, Transition::Nano); };
+        if (buffer_.encoding != Encoding::Utf8 && buffer_.encoding != Encoding::Utf8Bom)
+            return dialog_->present("nano requires UTF-8", std::string(encoding_name(buffer_.encoding)) +
+                " · Save a new UTF-8 file in a separate tab? The original stays unchanged.", "UTF-8 copy…", copy);
+        if (document_->unresolved || document_->sync_pending || document_->recovered ||
+            (!document_->path.empty() && document_->inspect().change != DiskChange::Unchanged)) {
+            check_disk();
+            return dialog_->present("Original not verified", "Review the original first or edit a new UTF-8 copy in nano.",
+                                    "UTF-8 copy…", copy);
+        }
+        if (dirty() || document_->path.empty())
+            return dialog_->present("Edit in nano", "Save the current buffer or create an independent UTF-8 file?",
+                "Save and open", [this]() { save_document(false, Transition::Nano); }, "UTF-8 copy…", copy);
+        launch_nano();
+    }
+
+    void launch_nano() {
+        namespace Launch = SzpontDesktop::DocumentLaunch;
+        const auto &doc = *document_;
+        if (closing_ || saving_ || modal() || !is_visible() || dirty() || doc.preview || doc.path.empty() ||
+            (buffer_.encoding != Encoding::Utf8 && buffer_.encoding != Encoding::Utf8Bom))
+            return status("Document changed. Start nano again.", true);
+        // nano counts screen cells with eight-column tabs, not UTF-8 bytes
+        // or the four-column stops used by TextArea.
+        const auto cursor = text_->view_state().cursor;
+        const auto &s = buffer_.text;
+        if (cursor > s.size() || (cursor < s.size() && (s[cursor] & 0xc0) == 0x80))
+            return status("Invalid cursor position.", true);
+        size_t column = 0;
+        for (size_t i = cursor ? s.rfind('\n', cursor - 1) + 1 : 0; i < cursor;) {
+            auto cp = StringUtils::decode_utf8(s, i);
+            if (cp == '\t') column += 8 - column % 8;
+            else column += cp < 32 || cp == 127 ? 2 : std::max(0, wcwidth(cp));
+        }
+        std::vector<std::string> args{Launch::opener, "--app", "nano",
+            "+" + std::to_string(text_->line() + 1) + ":" + std::to_string(column + 1), "--", doc.path};
+        std::vector<char *> argv;
+        for (auto &arg : args) argv.push_back(arg.data());
+        argv.push_back(nullptr);
+        if (doc.inspect().change != DiskChange::Unchanged) {
+            check_disk();
+            return status("File or folder changed. Review before launching nano.", true);
+        }
+        pid_t pid = fork();
+        if (!pid) {
+            setsid();
+            file_version_t parent{}, file{};
+            if (szpont_lversion(parent_.c_str(), &parent) || !Launch::same_object(parent, doc.parent) ||
+                szpont_lversion(doc.path.c_str(), &file) || !Launch::same_object(file, doc.version) ||
+                file.changes != doc.version.changes) _exit(Launch::stale_result);
+            execv(Launch::opener, argv.data());
+            _exit(127);
+        }
+        if (pid < 0) return status("Cannot start xdg-open for nano.", true);
+        reset_move();
+        cancel_autosave();
+        nano_watch_ = NanoWatch{doc.path, doc.parent, pid};
+        nano_->set_accent(true);
+        nano_->set_text("Stop watch");
+        tabs_.track_nano(pid, id_);
+        status("Starting nano…");
+    }
+
     void perform(Transition action) {
+        if (action == Transition::Nano) return launch_nano();
         if (action == Transition::Window) tabs_.approve(*this);
         else if (action == Transition::Close) finish_close();
     }
@@ -2874,12 +3012,14 @@ private:
         status("Changes applied. Ctrl+Z to undo.");
     }
 
-    void compare(std::unique_ptr<Document> expected = {}) {
+    void compare(std::unique_ptr<Document> expected = {}, bool nano = false) {
         if (saving_ || closing_ || modal() || document_->path.empty()) return;
         if (document_->unresolved) return pending_notice();
         go_error_.clear();
         ++generation_;
         auto job = request(Operation::Compare);
+        job->nano = nano;
+        if (nano) job->picked = FilePicker::OpenFile{document_->path, observed_.version, document_->parent};
         if (document_->recovered) recovery_review_ = generation_;
         job->reviewed = std::move(expected);
         job->path = document_->path;
@@ -2975,7 +3115,8 @@ private:
                               mode == PickerMode::Locate ? "Locate moved document" :
                               mode == PickerMode::Patch ? "Review unified diff" :
                               mode == PickerMode::Compare ? "Compare with one document" :
-                               copy && document_->preview ? "Export text range" :
+                              copy && after == Transition::Nano ? "New UTF-8 copy for nano" :
+                              copy && document_->preview ? "Export text range" :
                               copy ? "Save Copy As" : save ? "Save Document" : "Open Document";
         picker_ = std::make_shared<FilePicker>(caption, save, recent ? recent->path : copy ? document_->path + ".copy" : document_->path, &window_);
         if (!save) {
@@ -3036,6 +3177,19 @@ private:
                         "\nThe exported range will replace its contents.", "Replace", start);
                     else start();
                     return;
+                }
+                if (copy && after == Transition::Nano) {
+                    if (selected.version || selected.path == document_->path ||
+                        (document_->unresolved && selected.path == document_->unresolved->target.path))
+                        return status("Choose a new filename for the UTF-8 copy.", true);
+                    Buffer fragment = buffer_;
+                    fragment.encoding = fragment.text.compare(0, 3, "\xef\xbb\xbf") ? Encoding::Utf8 : Encoding::Utf8Bom;
+                    auto view = text_->view_state();
+                    tabs_.add(std::move(fragment));
+                    auto *tab = window_.editor;
+                    if (!tab || tab == this) return;
+                    tab->text_->restore_view(view);
+                    return tab->save_to(selected.path, after, false, &selected);
                 }
                 if (const auto &attempt = document_->unresolved; after != Transition::Batch && attempt &&
                     (attempt->submitted.text != buffer_.text || attempt->submitted.metadata() != buffer_.metadata())) {
@@ -3153,6 +3307,7 @@ private:
         if (selection) job->selection = *selection;
         job->buffer = prepared ? document_->unresolved->submitted : buffer_;
         job->copy = copy;
+        job->nano = after == Transition::Nano;
         job->automatic = automatic;
         cancel_autosave();
         if (automatic) autosave_state_ = "saving";
@@ -3237,7 +3392,7 @@ private:
                 remember_position(job->base->path == document_->path ? Operation::UpdateVersion : Operation::Remember,
                                   job->revision == revision_ ? nullptr : &job->entry, job.get());
                 if (pending.action != Transition::Idle && job->revision == revision_ && !dirty()) {
-                    if (pending.action == Transition::Window) retire_session();
+                    if (pending.action == Transition::Window || pending.action == Transition::Nano) retire_session();
                     status("Saved");
                     return perform(pending.action);
                 }
@@ -3566,6 +3721,14 @@ private:
     std::shared_ptr<Button> copy_{std::make_shared<Button>("Save copy")};
     std::shared_ptr<Button> save_{std::make_shared<Button>("Save")};
     std::shared_ptr<Button> save_as_{std::make_shared<Button>("Save as")};
+    std::shared_ptr<Button> nano_{std::make_shared<Button>("Edit in nano")};
+    struct NanoWatch {
+        std::string path;
+        file_version_t parent;
+        pid_t launcher;
+        Inspection handled{};
+    };
+    std::optional<NanoWatch> nano_watch_;
     std::shared_ptr<Button> undo_{std::make_shared<Button>("Undo")};
     std::shared_ptr<Button> redo_{std::make_shared<Button>("Redo")};
     std::shared_ptr<Button> mark_button_{std::make_shared<Button>("Mark (Ctrl+F2)")};
@@ -4472,6 +4635,7 @@ bool EditorTabs::drain_events() {
 }
 
 void EditorTabs::shutdown() {
+    if (nano_timer_) Application::instance()->cancel_timer(std::exchange(nano_timer_, 0));
     if (clipboard_scan_) clipboard_scan_->cancelled = true;
     X11Backend::instance().cancel_pastes(clipboard_.get());
     if (!tabs_.empty()) checkpoint();
@@ -4495,6 +4659,33 @@ bool EditorTabs::blocked() const {
            (tab->recovery_review_ && tab->recovery_review_ == tab->generation_) ||
            (tab->saving_ && (tab->may_confirm_ || tab->pending_.action == Editor::Transition::Close ||
                              tab->pending_.action == Editor::Transition::Window));
+}
+
+void EditorTabs::track_nano(pid_t pid, unsigned long owner) {
+    // xdg-open exits after dispatch, not when the terminal closes. Reap it
+    // independently of the originating tab and keep watching successful opens.
+    launchers_.emplace_back(pid, owner);
+    if (nano_timer_) return;
+    nano_timer_ = Application::instance()->set_interval(100, [this]() {
+        for (auto it = launchers_.begin(); it != launchers_.end();) {
+            int code{};
+            pid_t result = waitpid(it->first, &code, WNOHANG);
+            if (!result || (result < 0 && errno == EINTR)) { ++it; continue; }
+            auto *tab = source(it->second);
+            if (tab && tab->nano_watch_ && tab->nano_watch_->launcher == it->first) {
+                if (result < 0 || !WIFEXITED(code) || WEXITSTATUS(code)) {
+                    tab->stop_nano_watch();
+                    tab->status("Cannot launch nano. Check the file and terminal.", true);
+                } else {
+                    tab->nano_watch_->launcher = 0;
+                    tab->status("Watching nano saves · Autosave paused");
+                }
+                tab->check_disk();
+            }
+            it = launchers_.erase(it);
+        }
+        if (launchers_.empty()) Application::instance()->cancel_timer(std::exchange(nano_timer_, 0));
+    });
 }
 
 void EditorTabs::add(std::optional<Buffer> fragment, bool recovered) {
