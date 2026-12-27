@@ -1863,6 +1863,7 @@ private:
             }
             // Local edits do not invalidate a disk-only change. Leave both
             // text areas, their undo stacks and the live buffer untouched.
+            if (document_->preview) cancel_page();
             tabs_.invalidate_source(id_);
             document_ = std::make_shared<Document>(std::move(job->document));
             monitor_document();
@@ -1873,8 +1874,10 @@ private:
             inspected(job->inspection);
             schedule_autosave();
             if (job->inspection.change == DiskChange::Unchanged) status("Document moved to " + document_->path);
+            else if (document_->preview) status("Document moved and changed. Reload (Ctrl+R) to continue.");
             else status("Document moved and changed. Review changes (F7).");
             auto recent = request(Operation::RenameRecent);
+            if (document_->preview) recent->inspection = job->inspection;
             recent->entry.path = job->base->path;
             recent->entry.version = job->base->version;
             recent->entry.parent = job->base->parent;
@@ -1990,14 +1993,15 @@ private:
     bool dirty() const { return document_->dirty(buffer_); }
 
     void notice(std::string message, bool reviewable = true) {
+        const bool missing = observed_.change == DiskChange::Deleted || observed_.change == DiskChange::Replaced ||
+                             observed_.change == DiskChange::Folder || observed_.change == DiskChange::Unavailable;
         if (document_->preview && !message.empty()) {
-            message = "Source changed or unavailable. Reload (Ctrl+R) to continue.";
+            message = missing ? "Source moved or unavailable. Locate the original (Ctrl+Shift+L)."
+                              : "Source changed. Reload (Ctrl+R) to continue.";
             reviewable = false;
         }
         notice_ = std::move(message);
-        locate_->set_visible(!document_->preview && !notice_.empty() && !document_->path.empty() &&
-            (observed_.change == DiskChange::Deleted || observed_.change == DiskChange::Replaced ||
-             observed_.change == DiskChange::Folder || observed_.change == DiskChange::Unavailable));
+        locate_->set_visible(missing && !notice_.empty() && !document_->path.empty());
         compare_->set_visible(reviewable && !notice_.empty() && !document_->path.empty());
         keep_->set_visible(!document_->preview && !notice_.empty());
         copy_->set_visible(!document_->preview && !notice_.empty());
@@ -2030,7 +2034,7 @@ private:
             // A replacement at the old name must not cancel a matched move.
             if (move_watch_ >= 0) return;
             reset_move();
-            if (!document_->preview && event.mask == IN_MOVED_FROM && event.cookie && !saving_ && !closing_ && !modal()) {
+            if (event.mask == IN_MOVED_FROM && event.cookie && !saving_ && !closing_ && !modal()) {
                 move_cookie_ = event.cookie;
                 if (batch_timer_) Application::instance()->cancel_timer(batch_timer_);
                 batch_timer_ = 0;
@@ -2299,7 +2303,7 @@ private:
 
     void choose_file(PickerMode mode, Transition after = Transition::Idle, std::shared_ptr<RangeExport> range = {}) {
         if (saving_ || closing_ || modal()) return;
-        if (document_->preview && mode != PickerMode::Open && mode != PickerMode::Copy) return;
+        if (document_->preview && mode != PickerMode::Open && mode != PickerMode::Copy && mode != PickerMode::Locate) return;
         cancel_page();
         ++generation_;
         const bool copy = mode == PickerMode::Copy, save = mode == PickerMode::Save || copy;

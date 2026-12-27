@@ -171,20 +171,28 @@ void ParentInfo::capture(int fd) {
     }
 }
 
-FileResult load_file(const std::string &path, std::string &data, struct stat &status, file_version_t &version,
-                     file_version_t &parent, const SzpontUI::FilePicker::OpenFile *picked, ParentInfo *parent_info) {
-    Directory dir(folder(path));
+static FileResult open_bound_snapshot(const Directory &dir, const std::string &path, int &fd,
+                                      struct stat &status, file_version_t &version, file_version_t &parent,
+                                      const SzpontUI::FilePicker::OpenFile *picked, ParentInfo *parent_info) {
     if (picked && !same_generation(picked->parent, dir.id)) return FileResult::Changed;
     if (!dir.valid()) return FileResult::Unavailable;
     if (parent_info) parent_info->capture(dir.fd);
     parent = dir.id;
-    int fd;
     auto result = open_snapshot(path, fd, status, version);
     if (result != FileResult::Ok) return dir.valid() ? result : FileResult::Changed;
     if (picked && (!same_version(picked->version, version) || !dir.valid())) {
         close(fd);
         return FileResult::Changed;
     }
+    return FileResult::Ok;
+}
+
+FileResult load_file(const std::string &path, std::string &data, struct stat &status, file_version_t &version,
+                     file_version_t &parent, const SzpontUI::FilePicker::OpenFile *picked, ParentInfo *parent_info) {
+    Directory dir(folder(path));
+    int fd;
+    auto result = open_bound_snapshot(dir, path, fd, status, version, parent, picked, parent_info);
+    if (result != FileResult::Ok) return result;
     if (status.st_size > static_cast<off_t>(SzpontUI::max_text_bytes)) {
         close(fd);
         return FileResult::TooLarge;
@@ -1608,7 +1616,7 @@ bool recent_operation(FileJob &job) {
             // even if the live buffer now has additional lines.
             if (it == items.end() || !same_version(it->version, entry.version) ||
                 !same_generation(it->parent, entry.parent) || it->fingerprint != fingerprint(job.base->saved) ||
-                job.base->inspect().change != DiskChange::Unchanged) return true;
+                !(job.base->inspect() == job.inspection)) return true;
             it->path = job.base->path;
             it->version = job.base->version;
             it->parent = job.base->parent;
@@ -2773,8 +2781,16 @@ bool assemble(FileJob &job) {
 
 Inspection Document::follow_move(const Document &source, const file_version_t &destination_parent,
                                  const SzpontUI::FilePicker::OpenFile *picked, std::string &error) {
-    if (!valid_name(path) || !destination_parent.filesystem ||
-        load_file(path, saved, identity, version, parent, picked, &parent_info) != FileResult::Ok ||
+    auto read_candidate = [&] {
+        if (!source.preview) return load_file(path, saved, identity, version, parent, picked, &parent_info);
+        // Even a truncated or unrelated candidate must not become an edit buffer.
+        Directory dir(folder(path));
+        int fd;
+        auto result = open_bound_snapshot(dir, path, fd, identity, version, parent, picked, &parent_info);
+        if (result == FileResult::Ok) close(fd);
+        return result;
+    };
+    if (!valid_name(path) || !destination_parent.filesystem || read_candidate() != FileResult::Ok ||
         !same_generation(parent, destination_parent) || !S_ISDIR(parent_info.identity.st_mode)) {
         error = "File or destination folder changed. Locate the file again.";
         return {DiskChange::Unavailable};
@@ -2794,16 +2810,19 @@ Inspection Document::follow_move(const Document &source, const file_version_t &d
         error = "File changed during verification. Locate it again.";
         return {DiskChange::Unavailable};
     }
-    // Rename itself can advance the counter. Only adopt the new version
-    // when the bytes and metadata still match the editing baseline.
+    // A preview has no full byte snapshot. Its sparse offsets and decoded
+    // page are valid only for the original version, even for same-size writes.
     Inspection change;
-    const bool contents_changed = saved != source.saved;
+    const bool contents_changed = source.preview
+        ? !same_version(version, source.version) || identity.st_size != source.identity.st_size
+        : saved != source.saved;
     if (contents_changed || !same_metadata(identity, source.identity)) {
         change = {contents_changed ? DiskChange::Contents : DiskChange::Metadata, version};
         saved = source.saved;
         identity = source.identity;
         version = source.version;
     }
+    preview = source.preview;
     baseline = source.baseline;
     recovered = source.recovered;
     sync_pending = source.sync_pending;
