@@ -2513,15 +2513,27 @@ void LogoutWindow::on_key_down(KeyEvent &event) {
 
 SessionMenu::SessionMenu(ClipboardManager &clipboard) : Window({200, 125}, shell_text("Session", "Sesja")),
     clipboard_(clipboard),
+    filter_(std::make_shared<TextBox>()),
     choices_(std::make_shared<ListBox>()) {
     set_override_redirect(true);
     set_visible(false);
+    filter_->set_visible(false);
+    add_child(filter_);
     add_child(choices_);
+    filter_->on_text_changed.connect([this](const std::string &) {
+        if (!browsing_) return;
+        refresh_history();
+        choices_->set_selected(visible_ids_.empty() ? 0 : first_history_entry_);
+    });
+    filter_->on_return_pressed.connect([this](const std::string &) { choices_->set_focus(); });
     choices_->on_activated.connect([this](int index) {
         if (browsing_) return activate_history(index);
         if (index == 4) {
             browsing_ = true;
-            return refresh_history();
+            choices_->set_selected(0);
+            refresh_history();
+            if (filter_->is_visible()) filter_->set_focus();
+            return;
         }
         dismiss();
         if (index == 0 && on_settings) on_settings();
@@ -2534,31 +2546,68 @@ SessionMenu::SessionMenu(ClipboardManager &clipboard) : Window({200, 125}, shell
 bool SessionMenu::back() {
     if (!browsing_) return false;
     if (removing_) removing_ = false;
-    else browsing_ = false;
+    else if (combining_) {
+        combining_ = false;
+        clipboard_.reset_selection();
+    } else reset_history_panel();
     open(area_, right_x_);
     choices_->set_selected(browsing_ ? 0 : 4);
+    choices_->set_focus();
     return true;
+}
+
+void SessionMenu::reset_history_panel() {
+    clipboard_.reset_selection();
+    browsing_ = removing_ = combining_ = false;
+    filter_->clear();
+    filter_->set_visible(false);
+    visible_ids_.clear();
+    choices_->set_entries({});
+}
+
+size_t SessionMenu::focused_entry() const {
+    int offset = choices_->selected() - first_history_entry_;
+    return offset >= 0 && static_cast<size_t>(offset) < visible_ids_.size() ? visible_ids_[offset] : 0;
 }
 
 void SessionMenu::refresh_history() {
     if (!is_visible()) return;
     if (!browsing_) return open(area_, right_x_);
     if (!clipboard_.available()) return dismiss();
-    if (clipboard_.history().empty()) removing_ = false;
+    if (clipboard_.history().empty()) {
+        removing_ = false;
+        filter_->clear();
+        if (clipboard_.selection().empty()) combining_ = false;
+        choices_->set_focus();
+    }
     open(area_, right_x_);
-    // An asynchronous insertion must not activate a different item under Enter.
-    choices_->set_selected(0);
 }
 
 void SessionMenu::activate_history(int index) {
+    if (index < 0) return;
     if (index == 0) { back(); return; }
     if (index == 1) clipboard_.set_collecting(!clipboard_.collecting());
     else if (index == 2) clipboard_.clear_history();
     else if (index == 3 && !clipboard_.history().empty()) removing_ = !removing_;
-    else if (index == 4 && index < first_history_entry_) clipboard_.retry_preference();
+    else if (index == retry_row_) clipboard_.retry_preference();
+    else if (index == 4 && index < first_history_entry_) {
+        removing_ = false;
+        combining_ = !combining_;
+        clipboard_.reset_selection();
+    } else if (combining_ && index == 5) clipboard_.next_separator();
+    else if (combining_ && index == 6) {
+        if (clipboard_.compose() == ClipboardManager::Result::Ready && on_copy) {
+            // The panel publishes synchronously; retain the IDs until it revalidates them.
+            hide();
+            on_copy(ClipboardManager::joined);
+            return dismiss();
+        }
+    } else if (combining_ && index == 7) clipboard_.reset_selection();
     else if (index >= first_history_entry_) {
-        const auto entry = index - first_history_entry_;
+        const auto entry = focused_entry();
+        if (!entry) return;
         if (removing_) clipboard_.remove(entry);
+        else if (combining_) clipboard_.toggle(entry);
         else {
             dismiss();
             if (on_copy) on_copy(entry);
@@ -2574,7 +2623,8 @@ static std::string clipboard_preview(const std::string &text) {
     while (pos < text.size() && preview.size() < 120) {
         size_t start = pos;
         auto cp = StringUtils::decode_utf8(text, pos);
-        if (cp < 32 || (cp >= 127 && cp <= 159) || cp == 0x2028 || cp == 0x2029) preview += ' ';
+        if (cp == '\n') preview += " ↵ ";
+        else if (cp < 32 || (cp >= 127 && cp <= 159) || cp == 0x2028 || cp == 0x2029) preview += ' ';
         else preview.append(text, start, pos - start);
     }
     if (pos < text.size()) preview += "…";
@@ -2617,7 +2667,14 @@ void SessionMenu::open(Rect area, int right_x) {
         break;
     }
     std::vector<ListEntry> rows;
+    const size_t focused = focused_entry();
+    const int old_row = choices_->selected();
+    const int old_retry = retry_row_;
+    retry_row_ = -1;
+    visible_ids_.clear();
+    filter_->set_visible(browsing_ && !clipboard_.history().empty());
     if (browsing_) {
+        filter_->set_placeholder(shell_text("Search clipboard (Ctrl+F)", "Szukaj w schowku (Ctrl+F)"));
         rows.push_back({shell_text("‹ Back", "‹ Wstecz"), {}, {}});
         std::string toggle = std::string(status) + (clipboard_.collecting() ? shell_text(" — Pause", " — Wstrzymaj")
                                                                            : shell_text(" — Resume", " — Wznów"));
@@ -2627,25 +2684,81 @@ void SessionMenu::open(Rect area, int right_x) {
         if (entries.empty()) rows.push_back({shell_text("History is empty", "Historia jest pusta"), {}, {}});
         else rows.push_back({removing_ ? shell_text("Done removing", "Zakończ usuwanie")
                                       : shell_text("Remove an entry…", "Usuń wpis…"), {}, {}});
-        if (retry) rows.push_back({retry, detail, {}});
-        first_history_entry_ = static_cast<int>(rows.size());
-        for (const auto &text : entries) {
-            std::string action = removing_ ? shell_text("Remove: ", "Usuń: ") : shell_text("Copy: ", "Kopiuj: ");
-            rows.push_back({action + clipboard_preview(text), {}, {}});
+        const auto &selection = clipboard_.selection();
+        if (!entries.empty() || combining_)
+            rows.push_back({combining_ ? shell_text("Cancel combining", "Anuluj łączenie")
+                                      : shell_text("Combine entries…", "Połącz wpisy…"),
+                            combining_ ? shell_text("Select in order · ← / → to reorder", "Wybieraj kolejno · ← / → zmieniają kolejność") : "", {}});
+        if (combining_) {
+            using Separator = ClipboardManager::Separator;
+            const char *label = "";
+            switch (clipboard_.separator()) {
+            case Separator::Line: label = shell_text("new line", "nowy wiersz"); break;
+            case Separator::Space: label = shell_text("space", "spacja"); break;
+            case Separator::Comma: label = shell_text("comma and space", "przecinek i spacja"); break;
+            case Separator::Empty: label = shell_text("none", "brak"); break;
+            }
+            rows.push_back({std::string(shell_text("Change separator: ", "Zmień separator: ")) + label, {}, {}});
+            std::string text, title, preview;
+            switch (clipboard_.compose(&text)) {
+            case ClipboardManager::Result::Empty:
+                title = shell_text("Select entries below", "Zaznacz wpisy poniżej"); break;
+            case ClipboardManager::Result::Missing:
+                title = shell_text("Entry expired — reset selection", "Wpis zniknął — wyzeruj wybór"); break;
+            case ClipboardManager::Result::TooLarge:
+                title = shell_text("Over 256 KiB — select less", "Przekroczono 256 KiB — wybierz mniej"); break;
+            case ClipboardManager::Result::Ready:
+                title = shell_text("Copy combined text", "Kopiuj połączony tekst");
+                preview = clipboard_preview(text);
+                break;
+            }
+            rows.push_back({title, preview, {}});
+            rows.push_back({std::string(shell_text("Reset selection", "Wyzeruj wybór")) + " (" +
+                            std::to_string(selection.size()) + ")", {}, {}});
         }
+        if (retry) {
+            retry_row_ = static_cast<int>(rows.size());
+            rows.push_back({retry, detail, {}});
+        }
+        first_history_entry_ = static_cast<int>(rows.size());
+        const auto key = search_key(filter_->text());
+        for (const auto &entry : entries) {
+            if (!key.empty() && search_key(entry.text).find(key) == key.npos) continue;
+            visible_ids_.push_back(entry.id);
+            std::string action;
+            if (removing_) action = shell_text("Remove: ", "Usuń: ");
+            else if (!combining_) action = shell_text("Copy: ", "Kopiuj: ");
+            else {
+                auto pos = std::find(selection.begin(), selection.end(), entry.id);
+                action = pos == selection.end() ? "[ ] " : "[" + std::to_string(pos - selection.begin() + 1) + "] ";
+            }
+            rows.push_back({action + clipboard_preview(entry.text), {}, {}});
+        }
+        if (visible_ids_.empty() && !entries.empty())
+            rows.push_back({shell_text("No matches", "Brak wyników"), {}, {}});
     } else {
         rows = {{settings, {}, "szpontsettings"}, {logout, {}, {}}, {restart, {}, {}}, {off, {}, {}}};
         if (clipboard_.available()) rows.push_back({history, *detail ? detail : status, {}});
     }
     int count = std::min(12, static_cast<int>(rows.size()));
     choices_->set_entries(std::move(rows), is_visible());
+    if (browsing_) {
+        auto it = std::find(visible_ids_.begin(), visible_ids_.end(), focused);
+        int row = 0;
+        if (it != visible_ids_.end()) row = first_history_entry_ + (it - visible_ids_.begin());
+        else if (!focused && old_row >= 0 && old_row < first_history_entry_ &&
+                 old_row != old_retry && old_row != retry_row_) row = old_row;
+        choices_->set_selected(row);
+    }
     auto font = current_theme().default_font();
     int labels = std::max({text_width(settings, font), text_width(logout, font),
                            text_width(restart, font), text_width(off, font), text_width(history, font)});
-    int w = std::min(std::max(ui_px(browsing_ ? 440 : 213), labels + ui_px(88)), area.width - ui_px(24));
+    int w = std::min(std::max(ui_px(browsing_ ? 510 : 213), labels + ui_px(88)), area.width - ui_px(24));
+    if (filter_->is_visible()) ++count;
     int h = std::min(area.height - ui_px(10), count * (ThemeManager::instance().control_height() + ui_px(4)) + ui_px(16));
     if (w <= 0 || h <= 0) return;
     resize({w, h});
+    layout_history();
     int rx = right_x >= 0 ? right_x : (area.right() - ui_px(12));
     int x = std::clamp(rx - w, area.x + ui_px(12), area.right() - w - ui_px(12));
     int y = std::max(area.y + ui_px(8), area.bottom() - h - ui_px(2));
@@ -2663,13 +2776,19 @@ void SessionMenu::open(Rect area, int right_x) {
 
 void SessionMenu::dismiss() {
     if (is_visible()) hide();
-    if (browsing_) choices_->set_entries({});
-    browsing_ = removing_ = false;
+    if (browsing_) reset_history_panel();
 }
 
 void SessionMenu::on_resize(ResizeEvent &event) {
     Window::on_resize(event);
-    choices_->set_bounds({ui_px(8), ui_px(8), width() - ui_px(16), height() - ui_px(16)});
+    layout_history();
+}
+
+void SessionMenu::layout_history() {
+    int bar = ThemeManager::instance().control_height();
+    int offset = filter_->is_visible() ? bar + ui_px(4) : 0;
+    filter_->set_bounds({ui_px(8), ui_px(8), width() - ui_px(16), bar});
+    choices_->set_bounds({ui_px(8), ui_px(8) + offset, width() - ui_px(16), height() - ui_px(16) - offset});
 }
 
 void SessionMenu::on_paint(Painter &painter) {
@@ -2682,8 +2801,18 @@ void SessionMenu::on_paint(Painter &painter) {
 }
 
 void SessionMenu::on_key_down(KeyEvent &event) {
-    if (event.keysym() == XK_Delete && browsing_ && choices_->selected() >= first_history_entry_) {
-        clipboard_.remove(choices_->selected() - first_history_entry_);
+    auto key = event.keysym();
+    if (browsing_ && filter_->is_visible() && event.modifiers().ctrl && (key == XK_f || key == XK_F)) {
+        filter_->set_focus();
+        event.accept();
+    } else if (browsing_ && filter_->is_focused() && key == XK_Down) {
+        choices_->set_focus();
+        choices_->set_selected(visible_ids_.empty() ? 0 : first_history_entry_);
+        event.accept();
+    } else if (browsing_ && choices_->is_focused() && focused_entry() &&
+               (key == XK_Delete || (combining_ && (key == XK_Left || key == XK_Right)))) {
+        if (key == XK_Delete) clipboard_.remove(focused_entry());
+        else clipboard_.move(focused_entry(), key == XK_Left ? -1 : 1);
         refresh_history();
         event.accept();
     }

@@ -298,19 +298,24 @@ void ClipboardManager::read_generation() {
 }
 
 void ClipboardManager::remember(const std::string &text) {
-    constexpr size_t max_entries = 20, max_bytes = 1024 * 1024, max_item = 256 * 1024;
+    constexpr size_t max_entries = 20, max_bytes = 1024 * 1024;
     if (text.empty() || text.size() > max_item || text.find('\0') != text.npos || !SzpontUI::Utf8::valid(text)) return;
-    if (!history_.empty() && history_.front() == text) return;
-    auto duplicate = std::find(history_.begin(), history_.end(), text);
-    if (duplicate != history_.end()) history_.erase(duplicate);
+    auto duplicate = std::find_if(history_.begin(), history_.end(),
+                                  [&](const Entry &entry) { return entry.text == text; });
+    if (duplicate != history_.end()) {
+        if (duplicate == history_.begin()) return;
+        std::rotate(history_.begin(), duplicate, duplicate + 1);
+        if (on_history_changed) on_history_changed();
+        return;
+    }
     size_t bytes = text.size();
-    for (const auto &entry : history_) bytes += entry.size();
+    for (const auto &entry : history_) bytes += entry.text.size();
     while (history_.size() >= max_entries || bytes > max_bytes) {
-        bytes -= history_.back().size();
+        bytes -= history_.back().text.size();
         history_.pop_back();
     }
     // Copy only the normalized bytes, never the transfer's spare capacity or aliases.
-    history_.insert(history_.begin(), std::string(text.data(), text.size()));
+    history_.insert(history_.begin(), Entry{next_id_++, std::string(text.data(), text.size())});
     if (on_history_changed) on_history_changed();
 }
 
@@ -338,15 +343,79 @@ void ClipboardManager::retry_preference() {
 
 void ClipboardManager::clear_history() {
     reset_history_watch();
+    reset_selection();
     history_.clear();
 }
 
-void ClipboardManager::remove(size_t index) {
-    if (index < history_.size()) history_.erase(history_.begin() + index);
+const ClipboardManager::Entry *ClipboardManager::find(Id id) const {
+    for (const auto &entry : history_) if (entry.id == id) return &entry;
+    return nullptr;
 }
 
-bool ClipboardManager::publish(size_t index, void *panel_handle) {
-    if (!window_ || index >= history_.size() || !backend_.copy_text(panel_handle, history_[index])) return false;
+void ClipboardManager::remove(Id id) {
+    auto it = std::find_if(history_.begin(), history_.end(), [id](const Entry &e) { return e.id == id; });
+    // Leave missing IDs in the draft: never silently publish a partial selection.
+    if (it != history_.end()) history_.erase(it);
+}
+
+void ClipboardManager::toggle(Id id) {
+    if (!find(id)) return;
+    auto it = std::find(selection_.begin(), selection_.end(), id);
+    if (it != selection_.end()) selection_.erase(it);
+    else if (selection_.size() < history_.size()) selection_.push_back(id);
+}
+
+void ClipboardManager::move(Id id, int direction) {
+    auto it = std::find(selection_.begin(), selection_.end(), id);
+    if (it == selection_.end()) return;
+    if (direction < 0 && it != selection_.begin()) std::iter_swap(it, it - 1);
+    if (direction > 0 && it + 1 != selection_.end()) std::iter_swap(it, it + 1);
+}
+
+void ClipboardManager::next_separator() {
+    switch (separator_) {
+    case Separator::Line: separator_ = Separator::Space; break;
+    case Separator::Space: separator_ = Separator::Comma; break;
+    case Separator::Comma: separator_ = Separator::Empty; break;
+    case Separator::Empty: separator_ = Separator::Line; break;
+    }
+}
+
+ClipboardManager::Result ClipboardManager::compose(std::string *text) const {
+    if (text) text->clear();
+    if (selection_.empty()) return Result::Empty;
+    std::string_view separator;
+    switch (separator_) {
+    case Separator::Line: separator = "\n"; break;
+    case Separator::Space: separator = " "; break;
+    case Separator::Comma: separator = ", "; break;
+    case Separator::Empty: separator = ""; break;
+    }
+    size_t bytes = (selection_.size() - 1) * separator.size();
+    for (Id id : selection_) {
+        auto *entry = find(id);
+        if (!entry) return Result::Missing;
+        bytes += entry->text.size();
+    }
+    if (bytes > max_item) return Result::TooLarge;
+    if (!text) return Result::Ready;
+    text->reserve(bytes);
+    for (Id id : selection_) {
+        if (!text->empty()) text->append(separator);
+        text->append(find(id)->text);
+    }
+    return Result::Ready;
+}
+
+bool ClipboardManager::publish(Id id, void *panel_handle) {
+    if (!window_ || !panel_handle || draining_ || !can_record()) return false;
+    if (id == joined) {
+        std::string text;
+        if (compose(&text) != Result::Ready || !backend_.copy_text(panel_handle, text)) return false;
+    } else {
+        auto *entry = find(id);
+        if (!entry || !backend_.copy_text(panel_handle, entry->text)) return false;
+    }
     publisher_ = static_cast<SzpontUI::X11WindowData *>(panel_handle)->x_win;
     reset_history_watch();
     return true;
@@ -368,6 +437,7 @@ void ClipboardManager::release_selection() {
     if (!window_) return;
     if (monitor_) app_.cancel_timer(monitor_);
     cancel_history();
+    reset_selection();
     history_.clear();
     cancel();
     backend_.discard_snapshot(publisher_);

@@ -31,10 +31,22 @@ public:
     bool preference_conflict() const { return conflict_; }
     void drain_preference(bool retry);
     void resume_preference() { draining_ = false; }
-    const std::vector<std::string> &history() const { return history_; }
+    using Id = size_t;
+    static constexpr Id joined = 0; // Reserved for the panel's combined-copy action.
+    struct Entry { Id id; std::string text; };
+    enum class Separator { Line, Space, Comma, Empty };
+    enum class Result { Empty, Ready, Missing, TooLarge };
+    const std::vector<Entry> &history() const { return history_; }
+    const std::vector<Id> &selection() const { return selection_; }
+    void toggle(Id id);
+    void move(Id id, int direction);
+    void reset_selection() { selection_.clear(); separator_ = Separator::Line; }
+    Separator separator() const { return separator_; }
+    void next_separator();
+    Result compose(std::string *text = nullptr) const;
     void clear_history();
-    void remove(size_t index);
-    bool publish(size_t index, void *panel_handle);
+    void remove(Id id);
+    bool publish(Id id, void *panel_handle);
     std::function<void()> on_history_changed;
 
 private:
@@ -85,7 +97,12 @@ private:
     unsigned poll_ticks_{};
     bool readable_{}, initial_{true}, draining_{}, conflict_{};
     std::vector<Atom> text_targets_;
-    std::vector<std::string> history_;
+    static constexpr size_t max_item = 256 * 1024;
+    const Entry *find(Id id) const;
+    Id next_id_{1};
+    std::vector<Entry> history_;
+    std::vector<Id> selection_;
+    Separator separator_{Separator::Line};
 };
 
 } // namespace SzpontDesktop

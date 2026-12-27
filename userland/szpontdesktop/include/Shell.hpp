@@ -335,9 +335,14 @@ private:
     ClipboardManager &clipboard_;
     SzpontUI::Rect area_{};
     int right_x_{};
-    bool browsing_{}, removing_{};
-    int first_history_entry_{4};
+    bool browsing_{}, removing_{}, combining_{};
+    int first_history_entry_{}, retry_row_{-1};
+    std::vector<size_t> visible_ids_;
+    size_t focused_entry() const;
+    void reset_history_panel();
+    void layout_history();
     void activate_history(int index);
+    std::shared_ptr<SzpontUI::TextBox> filter_;
     std::shared_ptr<SzpontUI::ListBox> choices_;
 };
 
