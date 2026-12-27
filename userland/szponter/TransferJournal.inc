@@ -276,6 +276,8 @@ Result begin_transfer(Progress &p, Request &request, TransferLog &log) {
         return fail(EIO, "transfer identifier");
     log.operation = request.operation;
     log.batch = !request.sources.empty();
+    if (!request.source_parents.empty() && (log.operation != Operation::Move ||
+        request.source_parents.size() != request.sources.size())) return fail(EINVAL, "invalid move selection");
     if (log.batch) {
         std::set<std::string> paths;
         std::map<std::string, int> unavailable;
@@ -293,8 +295,13 @@ Result begin_transfer(Progress &p, Request &request, TransferLog &log) {
         if (log.batch) item.target += (item.target == "/" ? "" : "/") +
             item.source.path.substr(item.source.path.find_last_of('/') + 1);
         auto &plan = *item.plan;
+        const auto parent = request.source_parents.empty() ? file_version_t{} : request.source_parents[n];
+        if (!request.source_parents.empty() && (!parent.filesystem || reserved_trash_path(item.source.path) ||
+            reserved_trash_path(item.target) || (!request.trash_root.empty() &&
+            (inside(item.source.path, request.trash_root) || inside(item.target, request.trash_root)))))
+            return fail(EACCES, "protected move location");
         auto r = pin_parent(item.target, plan.destination_parent, request.directory);
-        if (r.ok) r = pin_parent(item.source.path, plan.source_parent);
+        if (r.ok) r = pin_parent(item.source.path, plan.source_parent, parent);
         if (r.ok) r = check(item.source.path, item.source.version);
         if (r.ok) r = snapshot(p, plan.tree, item.source.path);
         if (!r.ok) return r;
@@ -684,7 +691,8 @@ Result transfer_journal(Progress &p, Request &request, UndoJournal &journal) {
         Request next{log.operation, {}, {}};
         for (auto &item : log.items) {
             next.protected_sources.push_back(item.source.path);
-            if (item.plan->has_publications()) next.protected_sources.push_back(item.target);
+            if (item.plan->has_publications())
+                next.protected_sources.push_back(branch_path(item, item.plan->steps.front()));
             if (!pending_item(log, item)) continue;
             if (needs_removal(log, item)) {
                 r = resume_removal(p, log, item);

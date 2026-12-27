@@ -40,6 +40,7 @@ using FileOperations::Decision;
 namespace {
 
 constexpr char private_files[] = "application/x-szponter-file-v1";
+constexpr char search_cut[] = "application/x-szponter-search-cut-v1";
 constexpr char gnome_files[] = "x-special/gnome-copied-files";
 constexpr char uri_list[] = "text/uri-list";
 
@@ -52,6 +53,48 @@ bool same_object(const file_version_t &a, const file_version_t &b) {
 
 bool same_version(const file_version_t &a, const file_version_t &b) {
     return same_object(a, b) && a.changes == b.changes;
+}
+
+// Extend the native FileOffer only for search cuts. The NUL-free native
+// payload is followed by a journal id and ordered directory identities
+// (little-endian u64s). Siblings may legitimately share a parent.
+X11Backend::FileFormats encode_selection(const X11Backend::FileOffer &offer,
+                                        const std::vector<file_version_t> &parents, unsigned long journal = 0) {
+    auto formats = X11Backend::encode_files(offer);
+    if (parents.empty() || formats.empty()) return formats;
+    if (!offer.cut || !offer.transaction || parents.size() != offer.files.size()) return {};
+    auto wire = std::move(formats.at(private_files));
+    formats.erase(private_files);
+    wire += '\0';
+    auto put = [&](unsigned long n) {
+        for (int i = 0; i < 8; ++i, n >>= 8) wire.push_back(static_cast<char>(n & 255));
+    };
+    put(journal);
+    for (const auto &v : parents) { put(v.filesystem); put(v.inode); put(v.generation); }
+    formats.emplace(search_cut, std::move(wire));
+    return formats;
+}
+
+bool decode_search_cut(std::string_view wire, X11Backend::FileOffer &offer,
+                       std::vector<file_version_t> &parents, unsigned long &journal) {
+    auto end = wire.find('\0');
+    if (end == wire.npos || !X11Backend::decode_files(private_files, wire.substr(0, end), offer) || !offer.cut)
+        return false;
+    wire.remove_prefix(end + 1);
+    if (wire.size() != 8 + 24 * offer.files.size()) return false;
+    auto get = [&] {
+        unsigned long n = 0;
+        for (int i = 0; i < 8; ++i) n |= static_cast<unsigned long>(static_cast<unsigned char>(wire[i])) << (8 * i);
+        wire.remove_prefix(8);
+        return n;
+    };
+    journal = get();
+    parents.resize(offer.files.size());
+    for (auto &v : parents) {
+        v = {get(), get(), get(), 0};
+        if (!v.filesystem) return false;
+    }
+    return true;
 }
 
 bool still_present(const FileItem &item) {
@@ -2144,6 +2187,16 @@ void SzponterWindow::start_monitor(int fd) {
             return;
         }
         if (scan_ || batch_timer_) return;
+        // A partial paste transfers clipboard ownership to the destination
+        // window. Later retries in subfolders do not notify the root watch.
+        if (recursive_ && !job_ && !search_pending_ && !request_ && !files_.empty()) {
+            auto count = std::min<size_t>(32, files_.size());
+            while (count--) {
+                search_check_ %= files_.size();
+                const auto &hit = files_[search_check_++];
+                if (!still_present(hit)) return restart_search(true);
+            }
+        }
         // Child writes need not advance the parent directory counter.
         if (watch_fd_ < 0 || unavailable_ || !directory_.filesystem ||
             !same_version(directory_, now) || ++checks_ >= 8) schedule_scan();
@@ -2335,7 +2388,9 @@ std::string SzponterWindow::replace_entries(std::vector<FileItem> &entries, bool
                 match = old.version.filesystem && id.old_count == 1 && id.new_count == 1 ? id.candidate : nullptr;
             }
             if (!match) continue;
-            if (selected_.count(old.full_path)) kept[match->full_path] = match->version;
+            if (selected_.count(old.full_path) && (!recursive_ || (old.full_path == match->full_path &&
+                same_version(old.version, match->version) && same_object(old.parent, match->parent))))
+                kept[match->full_path] = match->version;
             if (old.full_path == cursor_) cursor = match->full_path;
             if (old.full_path == anchor_) anchor = match->full_path;
             if (old.full_path == top) new_top = match->full_path;
@@ -3288,24 +3343,57 @@ void SzponterWindow::paste_status(const std::string &message) {
 void SzponterWindow::release_cut(const FileOperations::Result &result) {
     if (!cut_owner_) return;
     X11Backend::FileFormats remaining;
-    std::set<std::string> consumed;
+    std::set<std::string> consumed(result.published_paths.begin(), result.published_paths.end());
     for (const auto &item : result.transfers)
         if (!item.source_retained && (item.state == FileOperations::TransferState::Published ||
             item.state == FileOperations::TransferState::PartialMerge)) consumed.insert(item.source.path);
-    if (!consumed.empty()) {
+    const bool update_offer = !consumed.empty() || (!cut_parents_.empty() && result.pending_move);
+    if (update_offer) {
         auto &files = cut_offer_.files;
-        files.erase(std::remove_if(files.begin(), files.end(), [&](const auto &file) {
-            return consumed.count(file.path);
-        }), files.end());
+        size_t kept = 0;
+        for (size_t i = 0; i < files.size(); ++i) {
+            if (consumed.count(files[i].path)) continue;
+            if (kept != i) {
+                files[kept] = std::move(files[i]);
+                if (!cut_parents_.empty()) cut_parents_[kept] = cut_parents_[i];
+            }
+            ++kept;
+        }
+        files.resize(kept);
+        if (!cut_parents_.empty()) cut_parents_.resize(kept);
         if (!cut_offer_.transaction) cut_offer_.transaction = cut_owner_;
-        if (!files.empty()) remaining = X11Backend::encode_files(cut_offer_);
+        if (!files.empty()) remaining = encode_selection(cut_offer_, cut_parents_, result.pending_move);
     }
-    X11Backend::instance().end_cut(backend_handle(), cut_owner_, !consumed.empty(), remaining);
+    X11Backend::instance().end_cut(backend_handle(), cut_owner_, update_offer, remaining);
     cut_offer_ = {};
+    cut_parents_.clear();
     cut_owner_ = 0;
 }
 
 void SzponterWindow::start_operation(FileOperations::Request request, Completion completion) {
+    // Retry is authorized by the journal alone. Only reacquire the clipboard
+    // if it still carries the remainder of this exact move, even across windows.
+    if (request.operation != Operation::Resume && (request.operation != Operation::Move || request.resume.empty()))
+        return launch_operation(std::move(request), std::move(completion));
+    waiting_ = true;
+    X11Backend::instance().paste_data(backend_handle(), {search_cut},
+        [this, request = std::move(request), completion = std::move(completion)](auto data) mutable {
+            if (!waiting_ || closing_) return;
+            waiting_ = false;
+            X11Backend::FileOffer group;
+            std::vector<file_version_t> parents;
+            unsigned long journal{};
+            if (data && decode_search_cut(data->bytes, group, parents, journal) && journal &&
+                journal == request.history_entry.id && X11Backend::instance().begin_cut(backend_handle(), data->owner)) {
+                cut_owner_ = data->owner;
+                cut_offer_ = std::move(group);
+                cut_parents_ = std::move(parents);
+            }
+            launch_operation(std::move(request), std::move(completion));
+        }, this);
+}
+
+void SzponterWindow::launch_operation(FileOperations::Request request, Completion completion) {
     auto operation = request.operation;
     if (int error = executor_.start(std::move(request))) {
         release_cut({});
@@ -3469,11 +3557,13 @@ void SzponterWindow::duplicate_selected() {
 }
 
 void SzponterWindow::copy_selected(bool cut) {
-    if (recursive_ && cut) return;
+    if (cut && (request_ || unavailable_ || waiting_ || executor_.active() || editing_name() ||
+                protected_path(current_path_) || !current_directory())) return;
     if (cut_owner_) return;
     if (selected_.empty()) return paste_status("Select a file or folder first.");
     static unsigned long serial = static_cast<unsigned long>(getpid()) << 32;
     X11Backend::FileOffer offer{++serial, cut, {}};
+    std::vector<file_version_t> parents;
     for (auto index : visible_) {
         const auto &item = files_[index];
         auto selected = selected_.find(item.full_path);
@@ -3482,15 +3572,24 @@ void SzponterWindow::copy_selected(bool cut) {
         file_version_t v{};
         if (szpont_lversion(item.full_path.c_str(), &v) || !same_object(selected->second, v))
             return paste_status("Selection unavailable or replaced: " + item.name);
+        if (cut && recursive_) {
+            auto parent = item.full_path.substr(0, std::max<size_t>(1, item.full_path.rfind('/')));
+            if (!S_ISREG(item.mode) || item.is_symlink || !same_version(selected->second, v) ||
+                !item.parent.filesystem || !directory_matches(parent, item.parent))
+                return paste_status("Search result or parent folder changed: " + item.full_path);
+            parents.push_back(item.parent);
+        }
         offer.files.push_back({item.full_path, v});
     }
-    auto formats = X11Backend::encode_files(offer);
+    if (offer.files.size() != selected_.size()) return paste_status("Selection changed. Please select again.");
+    auto formats = encode_selection(offer, parents);
     if (formats.empty()) return paste_status("Invalid, duplicate, nested or oversized file selection.");
     auto status = (cut ? "Cut: " : "Copied: ") + std::to_string(offer.files.size()) + " items";
     auto cleared = [this, weak = weak_from_this(), cut, status, navigation = navigation_] {
         auto window = weak.lock();
         if (!window || closing_ || navigation != navigation_) return;
         if (cut) schedule_scan();
+        if (cut && recursive_ && !request_) restart_search(true);
         if (error_ == status) error_.clear();
         update(status_);
     };
@@ -3606,7 +3705,10 @@ void SzponterWindow::resume_transfer(FileOperations::Request request) {
 
 void SzponterWindow::finish_transfer(FileOperations::Result result, bool current) {
     if (result.conflict && !result.transfers.empty()) result.detail = "Conflict: " + result.detail;
-    if (current) {
+    if (recursive_ && !request_) {
+        if (result.published || !result.published_paths.empty()) restart_search(true);
+        paste_status(result.detail);
+    } else if (current) {
         refresh_operation(result.detail, result.selection.empty() ? result.published_name : std::string{});
         for (auto &entry : result.selection) pending_selection_.emplace(std::move(entry.path), entry.version);
     } else {
@@ -3632,7 +3734,7 @@ void SzponterWindow::paste_clipboard(const std::string &requested_name) {
     waiting_ = true;
     paste_btn_->set_enabled(false);
     paste_status("Reading file clipboard…");
-    X11Backend::instance().paste_data(backend_handle(), {private_files, gnome_files, uri_list},
+    X11Backend::instance().paste_data(backend_handle(), {search_cut, private_files, gnome_files, uri_list},
         [this, request, requested_name](std::optional<X11Backend::SelectionData> data) {
             if (!waiting_) return;
             waiting_ = false;
@@ -3647,7 +3749,10 @@ void SzponterWindow::receive_paste(Paste request, const std::string &requested_n
     if (request.navigation != navigation_ || editing_name() || dialog_->is_visible() || chooser_->is_visible())
         return paste_status("Paste cancelled: the active folder or dialog changed.");
     X11Backend::FileOffer group;
-    if (!X11Backend::decode_files(data.format, data.bytes, group))
+    std::vector<file_version_t> parents;
+    unsigned long journal{};
+    if (data.format == search_cut ? !decode_search_cut(data.bytes, group, parents, journal) :
+        !X11Backend::decode_files(data.format, data.bytes, group))
         return paste_status("Invalid, repeated or nested file clipboard sources.");
     if (request.owner && (group.files.size() != 1 || request.owner != data.owner ||
         request.transaction != group.transaction || request.path != group.files.front().path || request.cut != group.cut))
@@ -3660,8 +3765,10 @@ void SzponterWindow::receive_paste(Paste request, const std::string &requested_n
         if (!group.transaction && szpont_lversion(file.path.c_str(), &file.version))
             return paste_status("Cannot identify source: " + file.path);
     }
-    if (group.files.size() > 1) {
+    if (group.files.size() > 1 || !parents.empty()) {
         FileOperations::Request batch{group.cut ? Operation::Move : Operation::Copy, {}, current_path_, {}, directory};
+        batch.source_parents = parents;
+        batch.trash_root = trash_root_;
         for (const auto &file : group.files) batch.sources.push_back({file.path, file.version});
         auto &backend = X11Backend::instance();
         if (group.cut ? !backend.begin_cut(backend_handle(), data.owner) : !backend.selection_current(data.owner))
@@ -3669,6 +3776,7 @@ void SzponterWindow::receive_paste(Paste request, const std::string &requested_n
         if (group.cut) {
             cut_owner_ = data.owner;
             cut_offer_ = std::move(group);
+            cut_parents_ = std::move(parents);
         }
         return start_transfer_group(std::move(batch));
     }
@@ -3924,7 +4032,6 @@ void SzponterWindow::recover_operation(Operation action) {
         bool here = !rename || current_path_ == request.history_entry.label;
         start_operation(std::move(request), [this, here](auto result, auto, bool current) {
             if (result.recovery.id && !result.rename_recovery) return show_report(std::move(result));
-            if (recursive_ && result.published) restart_search();
             if (result.remaining) result.remaining.reset(); // Reopen the durable record, independent of X11.
             finish_transfer(std::move(result), current && here);
         });
@@ -4012,7 +4119,11 @@ void SzponterWindow::selection_state() {
     for (auto &button : {new_folder_btn_, new_document_btn_}) button->set_enabled(ready && idle);
     empty_btn_->set_enabled(ready && idle && !files_.empty());
     copy_btn_->set_enabled(selected);
-    cut_btn_->set_enabled(selected && idle);
+    bool can_cut = selected && idle && !waiting_ && !request_ && !protected_path(current_path_);
+    if (can_cut) for (const auto &[path, version] : selected_) {
+        if (!version.filesystem || protected_path(path)) { can_cut = false; break; }
+    }
+    cut_btn_->set_enabled(can_cut);
     reveal_btn_->set_enabled(selected && selected_.size() == 1);
     duplicate_btn_->set_enabled(selected && idle);
     open_with_btn_->set_enabled(selected);
@@ -4046,8 +4157,8 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
         } else if (context) add(restore_btn_.get());
         if (context) {
             add(copy_btn_.get());
+            if (writable_view || recursive_) add(cut_btn_.get());
             if (writable_view) {
-                add(cut_btn_.get());
                 add(rename_btn_.get());
                 add(trash_btn_.get());
             }
@@ -4142,6 +4253,7 @@ void SzponterWindow::layout_controls() {
     group(trash, {restore_btn_, empty_btn_});
     group(recursive_, {contents_btn_, case_btn_, reveal_btn_});
     if (normal) group(true, {copy_btn_, cut_btn_, paste_btn_, rename_btn_, trash_btn_});
+    else if (recursive_) group(true, {copy_btn_, cut_btn_});
     else group(true, {copy_btn_});
     group(true, {undo_btn_});
     bool linking = name_edit_ == NameEdit::Link;

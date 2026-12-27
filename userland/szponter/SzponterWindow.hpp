@@ -169,6 +169,7 @@ private:
     SzpontUI::TimerId poll_timer_{}, batch_timer_{}, slice_timer_{};
     file_version_t directory_{};
     unsigned checks_{};
+    size_t search_check_{};
     bool unavailable_{false}, dirty_{false};
     void open_item(const FileItem &item);
     void open_windows(bool selected);
@@ -310,9 +311,11 @@ private:
     void paste_status(const std::string &message);
     using Completion = std::function<void(FileOperations::Result, FileOperations::RemovePlan, bool)>;
     void start_operation(FileOperations::Request request, Completion completion);
+    void launch_operation(FileOperations::Request request, Completion completion);
     void poll_operation();
     void release_cut(const FileOperations::Result &result);
     SzpontUI::X11Backend::FileOffer cut_offer_;
+    std::vector<file_version_t> cut_parents_;
     bool conflict_dialog_{};
     void show_conflict(const Paste &offer, const std::string &name);
     FileOperations::Executor executor_;

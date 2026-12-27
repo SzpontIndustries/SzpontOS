@@ -128,6 +128,7 @@ struct Result {
     Capacity capacity{};
     std::shared_ptr<Request> remaining{};
     std::vector<TransferOutcome> transfers{};
+    unsigned long pending_move{};
     bool history_loaded{};
     std::vector<HistoryEntry> history{};
     HistoryEntry recovery{};
@@ -142,6 +143,7 @@ struct Transfer {
     file_version_t source, directory;
     bool moving;
     file_version_t replace{};
+    file_version_t source_parent{};
 };
 struct Removal;
 using RemovePlan = std::shared_ptr<Removal>;
@@ -212,6 +214,8 @@ struct Request {
     mode_t permission_mask{}, permission_values{};
     DocumentTemplate document_template{}; // Empty path selects a blank document.
     Source keeper{}; // Rechecked inside the epoch of a single Trash publication.
+    // Ordered with sources on admission. Recovery uses the journal's pinned parents.
+    std::vector<file_version_t> source_parents{};
     bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::CreateDocument || operation == Operation::CreateLink; }
 };
 

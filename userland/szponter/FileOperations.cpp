@@ -1110,7 +1110,7 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
     auto r = ok();
     Source from;
     if (expected.moving) {
-        r = pin_parent(src, from, undo ? undo->parent : file_version_t{});
+        r = pin_parent(src, from, undo ? undo->parent : expected.source_parent);
         if (!r.ok) return r;
     }
     if (document) {
@@ -1446,7 +1446,7 @@ Result transfer(Progress &progress, const std::string &src, const std::string &p
     if (expected.moving && !staged_copy && !expected.replace.filesystem &&
         expected.source.filesystem == expected.directory.filesystem) {
         Source from;
-        auto r = pin_parent(src, from, undo ? undo->parent : file_version_t{});
+        auto r = pin_parent(src, from, undo ? undo->parent : expected.source_parent);
         if (!r.ok) return r;
         Tree snapshot_tree;
         if (!planned && !undo) {
@@ -2631,7 +2631,8 @@ Result execute_transfer(Progress &p, const Request &request, const Source &sourc
             auto r = pin_parent(dst, parent, merge ? merge->folders.back().destination.version : request.directory);
             if (!r.ok) return r;
             if (step.replace.filesystem) r = check(dst, step.replace);
-            if (r.ok) r = transfer(p, child.path, dst, {child.version, parent.version, moving, step.replace},
+            if (r.ok) r = transfer(p, child.path, dst, {child.version, parent.version, moving, step.replace,
+                                   merge ? merge->folders.back().source.version : plan.source_parent.version},
                                    nullptr, step.naming, merge, merge ? nullptr : &plan.tree);
             if (!step.replace.filesystem || r.published || r.cleanup_failed || !r.conflict ||
                 check(dst, step.replace).error != EAGAIN) return r;
@@ -3093,6 +3094,8 @@ Result transfer_group(Progress &p, Request &request) {
             continue;
         }
         summary.published |= r.published;
+        // A later namesake must not replace a document moved earlier in this batch.
+        if (moving && r.published) paths.insert(item.destination);
         summary.source_retained |= r.source_retained;
         summary.sync_failed |= r.sync_failed;
         if (duplicating && r.published) summary.selection.push_back({prefix + r.published_name, r.created});

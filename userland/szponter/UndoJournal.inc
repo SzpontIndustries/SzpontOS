@@ -302,7 +302,15 @@ Result journaled(Progress &p, Request &request) {
         for (auto &g : groups) result.history.push_back(g.describe());
     };
     if (journal.active.id || transfer || recovery) {
+        const bool starting = !journal.active.id && op == Operation::Move && request.resume.empty();
+        const bool resuming = journal.active.id && journal.active.id == request.history_entry.id &&
+            (op == Operation::Resume || !request.resume.empty()) && journal.active.operation == Operation::Move;
         result = transfer_journal(p, request, journal);
+        if ((starting || resuming) && journal.active.revision) result.pending_move = journal.active.id;
+        // Reconciliation and resumed source removal can finish without
+        // executing a transfer item, including after a late sync failure.
+        if (resuming) for (const auto &item : journal.active.items)
+            if (item.removing && !item.remaining) result.published_paths.push_back(item.source.path);
         p.log = nullptr;
         if (!journal.active.error) describe();
         return result;
