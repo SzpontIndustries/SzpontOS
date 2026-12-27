@@ -23,6 +23,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <tuple>
@@ -3311,6 +3312,11 @@ Link TerminalWidget::link_at(Point pos) const {
 namespace Launch = SzpontDesktop::DocumentLaunch;
 
 struct TerminalWidget::LinkJob {
+    std::shared_ptr<DocumentOpen::Diagnostics> diagnostics;
+    std::weak_ptr<DocumentReview> review;
+    bool checking{};
+    std::atomic<bool> cancelled{};
+    int input{-1};
     Launch::File target;
     std::string selection, cwd;
     std::string approved_parent;
@@ -3324,7 +3330,10 @@ struct TerminalWidget::LinkJob {
     pid_t pid{};
     TimerId timer{};
 
-    ~LinkJob() { if (running) pthread_join(thread, nullptr); }
+    ~LinkJob() {
+        if (running) pthread_join(thread, nullptr);
+        if (input >= 0) close(input);
+    }
 
     const char *prepare_link() {
         const auto &path = target.path;
@@ -3359,9 +3368,23 @@ struct TerminalWidget::LinkJob {
     }
 
     const char *prepare() {
-        auto failure = selection.empty() ? prepare_link() :
-            DocumentOpen::prepare(selection, cwd, containing_folder, target, args);
-        if (failure) return failure;
+        if (diagnostics) {
+            if (checking) {
+                if (!diagnostics->base_current()) return "Base folder changed; choose it again";
+                for (auto &item : diagnostics->items) {
+                    if (cancelled.load()) return "Cancelled";
+                    item.inspect();
+                    if (!item.skip) ++diagnostics->eligible;
+                }
+                return diagnostics->base_current() ? nullptr : "Base folder changed; choose it again";
+            }
+            if (auto failure = diagnostics->stage(input)) return failure;
+            args = {Launch::opener, "--app", "szpontedit", "--positions0-from=-"};
+        } else {
+            auto failure = selection.empty() ? prepare_link() :
+                DocumentOpen::prepare(selection, cwd, containing_folder, target, args);
+            if (failure) return failure;
+        }
         for (auto &arg : args) argv.push_back(arg.data());
         argv.push_back(nullptr);
         return nullptr;
@@ -3383,7 +3406,11 @@ struct TerminalWidget::LinkJob {
         pid = fork();
         if (pid < 0) error = "Cannot start xdg-open";
         if (pid != 0) return;
-        setsid();
+        if (diagnostics) {
+            if (setsid() < 0 || dup2(input, STDIN_FILENO) < 0) _exit(126);
+            close(input);
+            if (!diagnostics->current()) _exit(Launch::stale_result);
+        } else setsid();
         execv(Launch::opener, argv.data());
         _exit(127);
     }
@@ -3398,7 +3425,10 @@ struct TerminalWidget::LinkJob {
         case Launch::stale_result: error = "Document or folder changed"; break;
         case 2: error = "Unsupported or unreadable document"; break;
         case 3: error = "No associated application"; break;
+        case 5: error = "Opening cancelled"; break;
         case 6: error = "Application association changed"; break;
+        case 8: case Launch::partial_stale_result: error = "Partial launch; check open tabs before retrying"; break;
+        case 126: error = "Cannot attach diagnostic input"; break;
         case 127: error = "Cannot start xdg-open"; break;
         default: error = "Cannot launch application"; break;
         }
@@ -3450,7 +3480,7 @@ void TerminalWidget::start_open(std::shared_ptr<LinkJob> job, OpenResult complet
     auto *app = Application::instance();
     if (!app || closing()) return fail("Terminal unavailable");
     const auto &path = job->target.path;
-    if (job->selection.empty() && (path.empty() || path.front() != '/' || path.find('\0') != std::string::npos))
+    if (!job->diagnostics && job->selection.empty() && (path.empty() || path.front() != '/' || path.find('\0') != std::string::npos))
         return fail("Only local documents can be opened");
     if (state_.opening_link) return fail("Already opening a document");
     if (pthread_create(&job->thread, nullptr, [](void *data) -> void * {
@@ -3463,15 +3493,20 @@ void TerminalWidget::start_open(std::shared_ptr<LinkJob> job, OpenResult complet
     job->running = true;
     // The application owns cleanup even after the originating tab disappears.
     job->timer = app->set_interval(50, [app, job, complete, weak = weak_from_this(), session = std::weak_ptr(state_.session)] {
-        if (!job->ready.load()) return;
         auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
         bool active = self && !self->closing() && self->state_.session == session.lock();
+        if (job->diagnostics && (!active || !self->links_ || self->links_ != job->review.lock()))
+            job->cancelled.store(true);
+        if (!job->ready.load()) return;
         if (job->running) {
             pthread_join(job->thread, nullptr);
             job->running = false;
-            if (active && !job->error) job->launch();
+            if (active && !job->error && !job->checking && !job->cancelled.load()) job->launch();
         }
+        if (job->cancelled.load() && job->pid > 0) kill(job->pid, SIGKILL);
         if (job->pid > 0 && !job->reap()) return;
+        if (job->cancelled.load() && (job->pid <= 0 || job->error))
+            job->error = job->pid > 0 ? "Cancelled; check open tabs before retrying" : "Cancelled";
         app->cancel_timer(job->timer);
         if (active) {
             self->state_.opening_link = false;
@@ -3493,6 +3528,7 @@ struct TerminalWidget::DocumentReview {
         bool selected{}, opened{};
         const char *error{};
         const char *skip{};
+        const char *unavailable{};
     };
     TerminalSession::DocumentScan scan;
     using Key = std::tuple<std::string, size_t, size_t>;
@@ -3503,6 +3539,8 @@ struct TerminalWidget::DocumentReview {
     std::string records;
     size_t saved_current{}, saved_top{}, skipped{};
     bool uses_base{};
+    std::shared_ptr<DocumentOpen::Diagnostics> diagnostics;
+    std::shared_ptr<LinkJob> pending;
     std::vector<std::pair<Rect, uint32_t>> buttons;
     std::shared_ptr<FilePicker> picker;
     std::string base, message;
@@ -3552,21 +3590,16 @@ struct TerminalWidget::DocumentReview {
             const auto &link = item->link;
             const auto file = path(link);
             item->skip = nullptr;
+            item->unavailable = nullptr;
             if (!link.line || !link.column || link.line > LONG_MAX || link.column > LONG_MAX)
                 item->skip = "No valid line and column";
             else if (link.path.empty() && !valid_base) item->skip = "Choose base folder with B";
             else if (file.empty() || file.front() != '/' || file.size() >= PATH_MAX || !DocumentOpen::printable(file))
                 item->skip = "Invalid document path";
-            else if (item->error) item->skip = item->error;
             if (item->skip) ++skipped;
             else {
                 uses_base |= link.path.empty();
-                records += file;
-                records += '\0';
-                records += std::to_string(link.line);
-                records += '\0';
-                records += std::to_string(link.column);
-                records += '\0';
+                DocumentOpen::append_position(records, file, link.line, link.column);
                 // xdg-open rejects the entire stream beyond either limit.
                 if (ordered.size() - skipped >= 4096 || records.size() > 512 * 1024) {
                     records.clear();
@@ -3586,6 +3619,7 @@ struct TerminalWidget::DocumentReview {
     }
 
     void back() {
+        diagnostics.reset();
         rows.swap(grouped);
         grouped.clear();
         records.clear();
@@ -3687,11 +3721,67 @@ void TerminalWidget::open_next_document() {
     update();
 }
 
+void TerminalWidget::diagnostic_job(bool checking) {
+    auto &r = *links_;
+    auto job = std::make_shared<LinkJob>();
+    job->review = links_;
+    job->checking = checking;
+    if (checking) {
+        auto batch = std::make_shared<DocumentOpen::Diagnostics>();
+        if (r.uses_base) {
+            batch->base = r.base;
+            batch->version = r.base_version;
+        }
+        for (size_t i = 0; i < r.rows.size(); ++i) {
+            auto &entry = *r.rows[i];
+            if (entry.skip) continue;
+            const auto &link = entry.link;
+            auto &item = batch->items.emplace_back();
+            item.row = i;
+            item.source = {r.path(link), link.version, link.parent, link.line, link.column};
+        }
+        r.diagnostics.reset();
+        job->diagnostics = std::move(batch);
+    } else job->diagnostics = r.diagnostics;
+    r.pending = job;
+    r.opening = true;
+    r.buttons.clear();
+    update();
+    start_open(job, [this, job](const char *error) {
+        if (!links_ || links_->pending != job) return;
+        auto &r = *links_;
+        r.pending.reset();
+        r.opening = false;
+        if (error) r.message = error;
+        else {
+            auto &batch = *job->diagnostics;
+            if (job->checking) r.diagnostics = job->diagnostics;
+            for (const auto &item : batch.items) {
+                auto &entry = *r.rows[item.row];
+                entry.unavailable = entry.error = item.skip;
+                if (!job->checking && !item.skip) {
+                    entry.opened = true;
+                    entry.selected = false;
+                }
+            }
+            if (!job->checking) {
+                r.message = "Sent " + std::to_string(batch.eligible) + " positions to SzpontEdit";
+                r.diagnostics.reset();
+            }
+        }
+        update();
+    });
+}
+
 void TerminalWidget::document_key(uint32_t key) try {
     auto &r = *links_;
     if ((r.picker && r.picker->is_visible()) || export_pending()) return;
     if (r.source) { r.source = false; return update(); }
     if (key == XK_Escape) {
+        if (r.pending) {
+            r.pending->cancelled.store(true);
+            return update();
+        }
         if (r.preview()) {
             r.back();
             r.path_offset = 0;
@@ -3708,6 +3798,17 @@ void TerminalWidget::document_key(uint32_t key) try {
     if (key != XK_Right && key != XK_Left) r.path_offset = 0;
     if (r.navigate(key)) return update();
     if (r.preview()) {
+        if (key == XK_o || key == XK_O) {
+            if (r.diagnostics && r.diagnostics->eligible) return diagnostic_job(false);
+            r.message = "No approved positions; R to check again";
+            return update();
+        }
+        if (key == XK_r || key == XK_R) {
+            r.back();
+            r.prepare_collection();
+            if (r.preview() && !r.records.empty()) return diagnostic_job(true);
+            return update();
+        }
         if (key != XK_Return && key != XK_KP_Enter) return update();
         if (r.records.empty()) r.message = "No valid positions to save";
         else if (r.uses_base && !r.base_current()) r.message = "Base folder changed; go back and choose again";
@@ -3719,7 +3820,10 @@ void TerminalWidget::document_key(uint32_t key) try {
         return pick_destination(job);
     }
     switch (key) {
-    case XK_e: case XK_E: r.prepare_collection(); break;
+    case XK_o: case XK_O: case XK_e: case XK_E:
+        r.prepare_collection();
+        if (r.preview() && !r.records.empty()) return diagnostic_job(true);
+        break;
     case XK_space: entry.selected = !entry.selected; break;
     case XK_a: case XK_n: case XK_f:
         for (auto *item : r.rows) {
@@ -3814,18 +3918,21 @@ void TerminalWidget::paint_documents(Painter &p) {
         p.draw_text(box, text, theme.caption_font(), theme.text_primary(),
                     TextAlignment::Center, VerticalAlignment::Center);
     };
-    button(1, 4, XK_Escape, r.preview() ? "Esc Back" : r.opening ? "Stop" : "Esc Close");
+    button(1, 4, XK_Escape, r.opening ? "Esc Stop" : r.preview() ? "Esc Back" : "Esc Close");
     if (r.scanning) return label(0, "Scanning document links… " + std::to_string(r.index.size()));
     if (r.rows.empty()) return label(0, r.message);
-    size_t selected = 0, failed = 0, opened = 0;
+    size_t selected = 0, failed = 0, opened = 0, skipped = 0;
     for (auto *item : r.rows) {
         selected += item->selected;
         failed += item->error != nullptr;
         opened += item->opened;
+        skipped += item->skip || item->unavailable;
     }
     if (r.preview()) {
-        label(0, "Preview · Save " + std::to_string(r.rows.size() - r.skipped) + " · Skip " +
-              std::to_string(r.skipped) + " · " + std::to_string(r.records.size()) + " bytes" + (r.limited ? " (scan limit)" : ""));
+        size_t ready = r.diagnostics ? r.diagnostics->eligible : 0;
+        label(0, (r.diagnostics ? "Edit " + std::to_string(ready) : "Preview · Opened " + std::to_string(opened)) +
+              " · Skip " + std::to_string(skipped) + " · Save " + std::to_string(r.rows.size() - r.skipped) +
+              " · " + std::to_string(r.records.size()) + " bytes" + (r.limited ? " (scan limit)" : ""));
     } else label(0, std::string(r.scan.range.active ? "Selection " : "History ") + std::to_string(r.current + 1) +
           "/" + std::to_string(r.rows.size()) + (r.limited ? " (limit)" : "") + " · Selected " +
           std::to_string(selected) + " · Opened " + std::to_string(opened) + " · Failed " + std::to_string(failed));
@@ -3835,7 +3942,8 @@ void TerminalWidget::paint_documents(Painter &p) {
         auto &item = *r.rows[i];
         const auto &link = item.link;
         std::string row = item.selected ? "[x] " : "[ ] ";
-        if (r.preview()) row = item.skip ? "Skip  " : "Save  ";
+        if (r.preview()) row = item.skip || item.unavailable ? "Skip  " : item.opened && !item.selected ? "Sent  " :
+                               r.diagnostics ? "Edit  " : "Save  ";
         else if (item.error) row += "! ";
         else if (item.opened) row += "OK ";
         if (link.line) row += std::to_string(link.line) + ":" + std::to_string(link.column) + "  ";
@@ -3854,10 +3962,15 @@ void TerminalWidget::paint_documents(Painter &p) {
     while (r.path_offset && (path[r.path_offset] & 0xc0) == 0x80) --r.path_offset;
     label(height() - 4*h, r.path_offset ? "…" + path.substr(r.path_offset) : path);
     if (r.preview()) {
-        label(height() - 3*h, !r.message.empty() ? r.message : entry.skip ? std::string("Skip: ") + entry.skip :
-              "xdg-open --positions0-from=FILE · PATH NUL LINE NUL COLUMN NUL");
+        if (r.pending) return label(height() - 3*h, r.pending->cancelled.load() ? "Cancelling…" :
+                                  r.pending->checking ? "Checking documents…" : "Opening in SzpontEdit…");
+        auto reason = entry.skip ? entry.skip : entry.unavailable;
+        label(height() - 3*h, !r.message.empty() ? r.message : reason ? std::string("Skip: ") + reason :
+              "O Open in SzpontEdit · Enter Save positions · R Recheck");
+        button(2, 0, XK_r, "R Recheck");
         button(1, 0, XK_Page_Up, "PgUp");
         button(1, 1, XK_Page_Down, "PgDn");
+        if (r.diagnostics && r.diagnostics->eligible) button(1, 2, XK_o, "O Edit");
         if (!r.records.empty()) button(1, 3, XK_Return, r.skipped ? "Save valid…" : "Save…");
         return;
     }
@@ -3869,7 +3982,7 @@ void TerminalWidget::paint_documents(Painter &p) {
     button(2, 2, XK_f, "F File");
     button(2, 3, XK_a, "A All");
     button(2, 4, XK_n, "N None");
-    button(2, 5, XK_e, "E Export…");
+    button(2, 5, XK_e, "E Edit/save…");
     button(1, 0, XK_b, "B Base…");
     button(1, 1, XK_g, "G Source");
     button(1, 2, XK_Return, "Open");

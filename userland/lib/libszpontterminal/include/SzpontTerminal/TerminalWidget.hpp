@@ -219,6 +219,7 @@ private:
     void paint_documents(SzpontUI::Painter &p);
     void document_key(uint32_t key);
     void open_next_document();
+    void diagnostic_job(bool checking);
     SzpontUI::Point pointer_{-1, -1};
     Link pressed_link_, menu_link_;
     int link_rows() const { return !menu_link_ ? 0 : menu_link_->path.empty() ? 1 : 3; }
