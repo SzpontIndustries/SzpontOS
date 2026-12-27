@@ -1260,7 +1260,10 @@ static int drm_ioctl_dirty_fb(file_descriptor_t *file, struct drm_mode_fb_dirty_
     if (!copy_from_user(&d, (uintptr_t)user, sizeof(d))) return -14;
     if (d.num_clips > 4096 || d.flags) return -22;
     drm_fb_t *fb = drm_find_fb(d.fb_id);
-    if (!fb || fb->owner != file) return -22;
+    /* Xorg probes before the first modeset, when the front buffer ID can
+     * still be zero. Match KMS lookup semantics: EINVAL would tell the
+     * modesetting driver to disable damage updates for the whole session. */
+    if (!fb || fb->owner != file) return -2; /* ENOENT */
     uint32_t left = 0, top = 0, right = fb->width, bottom = fb->height;
     if (d.num_clips) {
         left = fb->width;

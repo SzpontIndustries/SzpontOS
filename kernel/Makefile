@@ -148,4 +148,11 @@ $(KERNEL_ELF): $(KERNEL_ALL_OBJS) $(ROOT_DIR)/kernel/linker.ld
 	@$(LD) $(LDFLAGS) $(KERNEL_ALL_OBJS) -o $@
 
 KERNEL_DEPS := $(KERNEL_C_OBJS:.o=.d)
+# A restored object without its dependency file may use an obsolete kernel
+# structure layout. Regenerate both before linking it into the kernel.
+MISSING_DEPS := $(filter-out $(wildcard $(KERNEL_DEPS)),$(KERNEL_DEPS))
+ifneq ($(MISSING_DEPS),)
+.PHONY: missing-kernel-deps
+$(MISSING_DEPS:.d=.o): missing-kernel-deps
+endif
 -include $(KERNEL_DEPS)
