@@ -12,6 +12,7 @@
 #include "XdgApp.hpp"
 #include <SzpontSession/install_session.h>
 #include <SzpontSession/session_settings.h>
+#include <X11/extensions/dpms.h>
 #include <atomic>
 #include <cstring>
 #include <cstdio>
@@ -29,6 +30,75 @@ namespace {
 
 using namespace SzpontUI;
 using namespace SzpontDesktop;
+
+// Xorg owns the idle clock and wakes the output on real input. Both timers
+// are server-wide, so snapshot them once, before applying any account policy.
+class ScreenPower {
+    struct Policy {
+        int timeout{}, interval{}, blanking{}, exposures{};
+        CARD16 standby{}, suspend{}, off{};
+        BOOL enabled{};
+
+        bool read(Display *display) {
+            CARD16 level;
+            return DPMSInfo(display, &level, &enabled) &&
+                   DPMSGetTimeouts(display, &standby, &suspend, &off) &&
+                   XGetScreenSaver(display, &timeout, &interval, &blanking, &exposures);
+        }
+
+        bool install(Display *display) const {
+            XResetScreenSaver(display);
+            DPMSSetTimeouts(display, standby, suspend, off);
+            if (enabled) {
+                DPMSEnable(display);
+                DPMSForceLevel(display, DPMSModeOn);
+            } else {
+                DPMSDisable(display); // Also forces On; ForceLevel requires enabled DPMS.
+            }
+            XSetScreenSaver(display, timeout, interval, blanking, exposures);
+            // The setters queue requests; verify the actual server state.
+            Policy actual;
+            return actual.read(display) && actual.enabled == enabled && actual.standby == standby &&
+                   actual.suspend == suspend && actual.off == off && actual.timeout == timeout &&
+                   actual.interval == interval && actual.blanking == blanking && actual.exposures == exposures;
+        }
+    } original_;
+    bool captured_{};
+    int applied_{-1};
+
+public:
+    enum class Result { Applied, Unsupported, Failed };
+
+    Result apply(Display *display, int minutes) {
+        if (minutes == applied_) return Result::Applied;
+        if (!captured_) {
+            int event, error;
+            if (!DPMSQueryExtension(display, &event, &error) || !DPMSCapable(display))
+                return Result::Unsupported;
+            if (!original_.read(display)) return Result::Failed;
+            captured_ = true;
+        }
+        Policy desired = original_;
+        // Prevent the independent core saver from blanking earlier (or at
+        // all for Never). Schedule only Off, without intermediate stages.
+        desired.timeout = desired.interval = 0;
+        desired.standby = desired.suspend = 0;
+        desired.off = static_cast<CARD16>(minutes * 60);
+        desired.enabled = minutes != 0;
+        if (!desired.install(display)) {
+            restore(display);
+            return Result::Failed;
+        }
+        applied_ = minutes;
+        return Result::Applied;
+    }
+
+    void restore(Display *display) {
+        applied_ = -1;
+        if (captured_ && !original_.install(display))
+            fputs("[szpontdesktop] Cannot restore X11 screen power settings.\n", stderr);
+    }
+};
 
 class DisplayProfile {
     static constexpr const char *leaf = ".szpontos-display";
@@ -408,6 +478,7 @@ public:
         }
         if (!apply_input(session_input_defaults()))
             fputs("[szpontdesktop] Cannot reset X11 input on logout.\n", stderr);
+        power_.restore(backend_.display());
     }
 
 private:
@@ -516,8 +587,8 @@ private:
         // including defaults for an absent, invalid or region-only profile.
         if (directory < 0 || session_read_profile(home, &profile)) {
             if (errno != ENOENT)
-                panel_.report("Cannot read profile. Using input defaults.",
-                              "Błąd odczytu profilu. Domyślne ustawienia wejścia.");
+                panel_.report("Cannot read profile. Using input and power defaults.",
+                              "Błąd odczytu profilu. Domyślne ustawienia wejścia i zasilania.");
         } else if (export_session_settings(&profile) || load_session_settings()) {
             panel_.report("Cannot refresh region. Sign in again.",
                           "Błąd zmiany regionu. Zaloguj się ponownie.");
@@ -544,6 +615,13 @@ private:
             else panel_.report("Cannot configure X11 input. Sign in again.", "Błąd ustawień wejścia X11. Zaloguj się ponownie.");
         }
         if (directory >= 0) close(directory);
+        auto result = power_.apply(backend_.display(), profile.dpms_minutes);
+        if (result == ScreenPower::Result::Unsupported)
+            panel_.report("Screen power control unavailable: X11 lacks DPMS support.",
+                          "Brak obsługi DPMS w X11. Sterowanie zasilaniem ekranu niedostępne.");
+        else if (result == ScreenPower::Result::Failed)
+            panel_.report("Cannot apply screen power settings in X11.",
+                          "Nie można zastosować ustawień zasilania ekranu w X11.");
     }
 
     Size root_size() const {
@@ -936,6 +1014,7 @@ private:
     }
 
     Application &app_;
+    ScreenPower power_;
     Atom region_atom_{};
     bool refresh_pending_{};
     Atom display_atom_{};

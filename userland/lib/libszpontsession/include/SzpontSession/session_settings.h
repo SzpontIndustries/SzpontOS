@@ -22,15 +22,27 @@ static inline session_input_t session_input_defaults(void) {
     return input;
 }
 
+/* Zero disables automatic power-off. Keep the profile and UI choices in sync. */
+enum { SESSION_DPMS_DEFAULT = 10 };
+static const int session_dpms_minutes[] = {0, 1, 5, SESSION_DPMS_DEFAULT, 15, 30, 60};
+
+static inline int session_dpms_index(int minutes) {
+    for (unsigned i = 0; i < sizeof(session_dpms_minutes) / sizeof(session_dpms_minutes[0]); ++i)
+        if (session_dpms_minutes[i] == minutes) return (int)i;
+    return -1;
+}
+
 /* Owned execve entries survive clearenv() and never alias a parent's environment. */
 typedef struct {
     char lang[32], zone[32], layout[32];
     session_input_t input;
+    int dpms_minutes;
 } session_settings_t;
 
 enum {
     SESSION_LANG = 1u << 0, SESSION_ZONE = 1u << 1, SESSION_LAYOUT = 1u << 2,
-    SESSION_REPEAT = 1u << 3, SESSION_ACCEL = 1u << 4, SESSION_THRESHOLD = 1u << 5
+    SESSION_REPEAT = 1u << 3, SESSION_ACCEL = 1u << 4, SESSION_THRESHOLD = 1u << 5,
+    SESSION_DPMS = 1u << 6
 };
 
 /* Compare values, not padding or bytes left after a shorter environment entry. */
@@ -42,6 +54,7 @@ static inline unsigned session_difference(const session_settings_t *a, const ses
     if (a->input.repeat != b->input.repeat) fields |= SESSION_REPEAT;
     if (a->input.acceleration != b->input.acceleration) fields |= SESSION_ACCEL;
     if (a->input.threshold != b->input.threshold) fields |= SESSION_THRESHOLD;
+    if (a->dpms_minutes != b->dpms_minutes) fields |= SESSION_DPMS;
     return fields;
 }
 
@@ -69,6 +82,7 @@ static inline unsigned session_merge_profile(const session_settings_t *base, con
     if (take & SESSION_REPEAT) merged->input.repeat = draft->input.repeat;
     if (take & SESSION_ACCEL) merged->input.acceleration = draft->input.acceleration;
     if (take & SESSION_THRESHOLD) merged->input.threshold = draft->input.threshold;
+    if (take & SESSION_DPMS) merged->dpms_minutes = draft->dpms_minutes;
     return conflicts & ~(choices->local | choices->external);
 }
 
@@ -91,14 +105,14 @@ static inline int session_setting(session_settings_t *s, const char *key, const 
 }
 
 static inline session_settings_t session_settings(int inherit) {
-    session_settings_t s = {"", "", "", session_input_defaults()};
+    session_settings_t s = {"", "", "", session_input_defaults(), SESSION_DPMS_DEFAULT};
     if (inherit) {
         session_setting(&s, "LANG", getenv("LANG"));
         session_setting(&s, "TZ", getenv("TZ"));
         session_setting(&s, "XKB_DEFAULT_LAYOUT", getenv("XKB_DEFAULT_LAYOUT"));
         if (*s.lang && *s.zone && *s.layout) return s;
     }
-    session_settings_t defaults = {"LANG=C.UTF-8", "TZ=:/etc/localtime", "XKB_DEFAULT_LAYOUT=us", s.input};
+    session_settings_t defaults = {"LANG=C.UTF-8", "TZ=:/etc/localtime", "XKB_DEFAULT_LAYOUT=us", s.input, s.dpms_minutes};
     FILE *file = fopen("/etc/environment", "r");
     if (file) {
         char line[128];
@@ -146,13 +160,15 @@ static inline int session_profile_path(const char *home, char path[256], int cre
 }
 
 static inline int session_parse_profile(char *data, session_settings_t *out) {
-    session_settings_t s = {"", "", "", session_input_defaults()};
+    session_settings_t s = {"", "", "", session_input_defaults(), SESSION_DPMS_DEFAULT};
     unsigned seen = 0;
     const struct { const char *key; int *field; int min, max; } controls[] = {
         {"KEYBOARD_REPEAT", &s.input.repeat, 0, 1},
         {"POINTER_ACCEL", &s.input.acceleration, 1, 8},
-        {"POINTER_THRESHOLD", &s.input.threshold, 0, 20}
+        {"POINTER_THRESHOLD", &s.input.threshold, 0, 20},
+        {"DPMS_OFF_MINUTES", &s.dpms_minutes, 0, 65535 / 60}
     };
+    const unsigned count = sizeof(controls) / sizeof(controls[0]);
     for (char *line = data; *line;) {
         char *next = strchr(line, '\n');
         if (next) *next++ = 0;
@@ -162,8 +178,8 @@ static inline int session_parse_profile(char *data, session_settings_t *out) {
         if (!value) return -1;
         *value++ = 0;
         unsigned i = 0;
-        while (i < 3 && strcmp(line, controls[i].key)) ++i;
-        if (i < 3) {
+        while (i < count && strcmp(line, controls[i].key)) ++i;
+        if (i < count) {
             if ((seen & (1u << i)) || !*value) return -1;
             int number = 0;
             for (; *value; ++value) {
@@ -179,7 +195,9 @@ static inline int session_parse_profile(char *data, session_settings_t *out) {
         if (!next) break;
         line = next;
     }
-    if (!*s.lang || !*s.zone || !*s.layout || (seen && seen != 7)) return -1;
+    /* Older complete records have either no controls or only the input trio. */
+    if (!*s.lang || !*s.zone || !*s.layout || (seen && seen != 7 && seen != (1u << count) - 1) ||
+        session_dpms_index(s.dpms_minutes) < 0) return -1;
     *out = s;
     return 0;
 }
@@ -334,8 +352,9 @@ static inline int session_replace(const session_update_t *u, const char *data, s
 static inline int session_commit_profile(session_update_t *update, const session_settings_t *s) {
     char data[256], check[256];
     session_settings_t parsed;
-    int n = snprintf(data, sizeof(data), "%s\n%s\n%s\nKEYBOARD_REPEAT=%d\nPOINTER_ACCEL=%d\nPOINTER_THRESHOLD=%d\n",
-                     s->lang, s->zone, s->layout, s->input.repeat, s->input.acceleration, s->input.threshold);
+    int n = snprintf(data, sizeof(data), "%s\n%s\n%s\nKEYBOARD_REPEAT=%d\nPOINTER_ACCEL=%d\nPOINTER_THRESHOLD=%d\n"
+                     "DPMS_OFF_MINUTES=%d\n", s->lang, s->zone, s->layout, s->input.repeat,
+                     s->input.acceleration, s->input.threshold, s->dpms_minutes);
     if (n <= 0 || n >= (int)sizeof(data) || session_parse_profile(strcpy(check, data), &parsed)) {
         errno = EINVAL;
         return -1;

@@ -749,7 +749,7 @@ public:
             {Symbol::Desktop,  "Taskbar & Windows","Floating bottom taskbar layout, pinned apps, and window borders",
              "taskbar panel bottom floating align pinned window border radius corners"},
             {Symbol::Display,  "Display & Input",  "Graphics driver, display mode, keyboard repeat, pointer, and login",
-             "display resolution gpu drm mouse pointer keyboard repeat login"},
+             "display resolution gpu drm mouse pointer keyboard repeat login dpms idle sleep screen power"},
             {Symbol::Network,  "Network",          "Active interfaces, hostname, DNS resolvers, and system daemons",
              "network ip interface eth0 hostname dns resolv sshd httpd services"},
             {Symbol::Info,     "System & About",   "Hardware summary, memory usage, storage mounts, and OS version",
@@ -966,7 +966,7 @@ private:
     bool terminal_dirty() const { return !(terminal_.draft() == saved_terminal_); }
 
     bool has_changes() const {
-        return dirty_ || sys_dirty_ || login_dirty_ || terminal_dirty() || region_dirty_ || input_changed() ||
+        return dirty_ || sys_dirty_ || login_dirty_ || terminal_dirty() || region_dirty_ || display_input_changed() ||
                !app_drafts_.empty() || !mode_key_.empty();
     }
 
@@ -1334,6 +1334,19 @@ private:
         }
         page->add_card(disp_card);
 
+        auto power_card = std::make_shared<SectionCard>("Turn off screen when idle",
+            "Apply to save for this account. Move the mouse or press a key to wake the screen.");
+        std::vector<std::string> times;
+        for (int minutes : session_dpms_minutes) times.push_back(power_label(minutes));
+        power_timeout_->set_options(std::move(times));
+        power_timeout_->on_selected.connect([this](int i) {
+            if (i < 0 || size_t(i) >= std::size(session_dpms_minutes)) return;
+            pending_region_.dpms_minutes = session_dpms_minutes[i];
+            update(header_rect_);
+        });
+        power_card->add_full_widget(power_timeout_, 36);
+        page->add_card(power_card);
+
         auto input_card = std::make_shared<SectionCard>("Keyboard & Pointer", "Apply to update X11 and save for this account");
         kbd_repeat_switch_->on_toggled.connect([this](bool on) {
             pending_region_.input.repeat = on;
@@ -1605,16 +1618,27 @@ private:
         update();
     }
 
-    bool input_changed() const {
-        const auto &a = pending_region_.input, &b = saved_region_.input;
-        return a.repeat != b.repeat || a.acceleration != b.acceleration || a.threshold != b.threshold;
+    static std::string power_label(int minutes) {
+        return minutes ? std::to_string(minutes) + " min" : "Never";
     }
 
-    void sync_input() {
+    bool display_input_changed() const {
+        return session_difference(&pending_region_, &saved_region_) &
+               (SESSION_REPEAT | SESSION_ACCEL | SESSION_THRESHOLD | SESSION_DPMS);
+    }
+
+    void sync_display_input() {
+        power_timeout_->set_selected(session_dpms_index(pending_region_.dpms_minutes), false);
         const auto &input = pending_region_.input;
         kbd_repeat_switch_->set_checked(input.repeat, false);
         ptr_accel_slider_->set_value(input.acceleration);
         ptr_thresh_slider_->set_value(input.threshold);
+    }
+
+    void reset_region(const session_settings_t &source) {
+        strcpy(pending_region_.lang, source.lang);
+        strcpy(pending_region_.zone, source.zone);
+        strcpy(pending_region_.layout, source.layout);
     }
 
     void sync_region() {
@@ -1628,7 +1652,7 @@ private:
 
     void sync_controls_from_state() {
         sync_region();
-        sync_input();
+        sync_display_input();
         sync_appearance();
         sys_dirty_ = false;
     }
@@ -1703,15 +1727,14 @@ private:
         }
         if (active_tab_ == display_tab_) {
             pending_region_.input = session_input_defaults();
-            sync_input();
-            set_status("Input defaults loaded. Click Apply to save.");
+            pending_region_.dpms_minutes = SESSION_DPMS_DEFAULT;
+            sync_display_input();
+            set_status("Screen power and input defaults loaded. Click Apply to save.");
             update();
             return;
         }
         if (active_tab_ == region_tab_) {
-            auto input = pending_region_.input;
-            pending_region_ = session_settings(0);
-            pending_region_.input = input;
+            reset_region(session_settings(0));
             sync_region();
             region_changed();
             set_status("System defaults loaded. Click Apply to save.");
@@ -1748,15 +1771,14 @@ private:
             return;
         }
         if (active_tab_ == region_tab_) {
-            auto input = pending_region_.input;
-            pending_region_ = saved_region_;
-            pending_region_.input = input;
+            reset_region(saved_region_);
             sync_region();
         } else if (active_tab_ == display_tab_) {
             mode_key_.clear();
             refresh_modes();
             pending_region_.input = saved_region_.input;
-            sync_input();
+            pending_region_.dpms_minutes = saved_region_.dpms_minutes;
+            sync_display_input();
             snapshot_ = collect_snapshot();
             login_title_box_->set_text(snapshot_.login_title);
             login_user_box_->set_text(snapshot_.login_default_user);
@@ -1904,7 +1926,7 @@ private:
 
     bool prepare_session() {
         session_conflicts_ = 0;
-        if (!region_dirty_ && !input_changed()) return true;
+        if (!region_dirty_ && !display_input_changed()) return true;
         const char *home = getenv("HOME");
         session_lock_.fd = session_lock_profile(home, LOCK_EX);
         if (session_lock_.fd < 0) {
@@ -1954,6 +1976,8 @@ private:
                                            std::to_string(external.input.acceleration) + "x");
             case SESSION_THRESHOLD: return ask("Pointer threshold", std::to_string(local.input.threshold) + " px",
                                                std::to_string(external.input.threshold) + " px");
+            case SESSION_DPMS: return ask("Screen power", power_label(local.dpms_minutes),
+                                          power_label(external.dpms_minutes));
         }
     }
 
@@ -2108,9 +2132,9 @@ private:
         undo_.clear();
         session_lock_.release();
         bool regional = region_dirty_;
-        if (regional || input_changed()) {
+        if (regional || display_input_changed()) {
             saved_region_ = pending_region_ = merged_region_;
-            sync_input();
+            sync_display_input();
             sync_region();
             X11Backend::instance().notify_session_settings();
         }
@@ -2273,6 +2297,7 @@ private:
     std::shared_ptr<SegmentedControl> border_seg_{std::make_shared<SegmentedControl>()};
 
     // Display & Input controls
+    std::shared_ptr<SegmentedControl> power_timeout_{std::make_shared<SegmentedControl>()};
     std::shared_ptr<Switch> kbd_repeat_switch_{std::make_shared<Switch>("", true)};
     std::shared_ptr<Slider> ptr_accel_slider_{std::make_shared<Slider>(1.0f, 8.0f, 2.0f)};
     std::shared_ptr<Slider> ptr_thresh_slider_{std::make_shared<Slider>(0.0f, 20.0f, 4.0f)};
