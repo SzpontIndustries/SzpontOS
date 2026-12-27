@@ -104,6 +104,7 @@ private:
     void assign_workspace(ClientWindow &window, unsigned index);
     void move_family(ClientWindow &window, unsigned index);
     void sync_visibility(const ClientWindow &window);
+    bool attached_to_frame(const ClientWindow &window) const;
     void release_focus();
     bool user_time(Window client, uint32_t &time) const;
     bool request_activation(ClientWindow &window, long source, uint32_t time, Window requester);
@@ -179,9 +180,11 @@ private:
     unsigned workspace_{};
     std::vector<ClientWindow *> recent_[workspace_count];
     struct DesktopView {
+        // Like stacking_, these references are pruned before freeing a client.
+        struct Member { ClientWindow *window; Window owner_frame; };
         bool showing{};
-        Window focus{None};
-        std::vector<Window> clients; // Visible family members in bottom-to-top order.
+        ClientWindow *focus{};
+        std::vector<Member> clients; // Visible family members in bottom-to-top order.
     } desktop_;
     struct Switcher {
         Window overlay{None};

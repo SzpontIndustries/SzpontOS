@@ -431,6 +431,16 @@ void WindowManager::publish_workspace(const ClientWindow &window) {
                     PropModeReplace, reinterpret_cast<const unsigned char *>(&index), 1);
 }
 
+bool WindowManager::attached_to_frame(const ClientWindow &window) const {
+    // Query our own frame: the client's XID may already identify another window.
+    Window root, parent, *children = nullptr;
+    unsigned count = 0;
+    const bool attached = XQueryTree(display_, window.frame, &root, &parent, &children, &count) &&
+                          count && std::find(children, children + count, window.client) != children + count;
+    if (children) XFree(children);
+    return attached;
+}
+
 void WindowManager::sync_visibility(const ClientWindow &window) {
     // Keep the client mapped inside its frame unless it is genuinely iconic.
     if (window.workspace == workspace_ && !desktop_.showing && !window.minimized)
@@ -1101,8 +1111,10 @@ void WindowManager::map_client(ClientWindow &window) {
         sync_family(window);
         return;
     }
-    set_showing_desktop(false, false);
     if (request_activation(window, 1, launch, None)) return;
+    // A no-input or background map still needs a visible frame, but should
+    // leave focus with the previously active application.
+    set_showing_desktop(false);
     if (focused_ && family_root(&window) != family_root(focused_)) {
         restack(window, focused_->frame, Below);
     } else sync_family(window);
@@ -1267,6 +1279,7 @@ WindowManager::FocusPolicy WindowManager::focus_policy(Window client) const {
 
 bool WindowManager::focus_client(ClientWindow *window, uint32_t time, bool raise) {
     if (!window || !time || window->workspace != workspace_) return false;
+    if (desktop_.showing && !attached_to_frame(*window)) return false;
     const auto [direct, protocol] = focus_policy(window->client);
     if (!direct && !protocol) return false;
     set_showing_desktop(false, false);
@@ -1318,12 +1331,18 @@ void WindowManager::set_showing_desktop(bool show, bool restore_focus) {
         finish_drag(true);
         if (!read_stack()) return;
         desktop_.showing = true;
-        if (focused_) desktop_.focus = focused_->client;
-        release_focus();
         // Unmapping only the frame preserves stacking and ICCCM NormalState.
         // A subsequent client UnmapNotify still means a real withdrawal.
-        for (auto *entry : stacking_)
-            if (entry->workspace == workspace_ && !entry->minimized) desktop_.clients.push_back(entry->client);
+        for (auto *entry : stacking_) {
+            if (entry->workspace != workspace_ || entry->minimized) continue;
+            // IsViewable also requires every ancestor to be mapped.
+            XWindowAttributes attrs{};
+            if (!attached_to_frame(*entry) || !XGetWindowAttributes(display_, entry->client, &attrs) ||
+                attrs.map_state != IsViewable) continue;
+            desktop_.clients.push_back({entry, entry->owner ? entry->owner->frame : None});
+            if (entry == focused_) desktop_.focus = entry;
+        }
+        release_focus();
         for (auto it = stacking_.rbegin(); it != stacking_.rend(); ++it)
             if ((*it)->workspace == workspace_) sync_visibility(**it);
         publish_showing_desktop();
@@ -1334,32 +1353,58 @@ void WindowManager::set_showing_desktop(bool show, bool restore_focus) {
 
     auto saved = std::move(desktop_);
     desktop_ = {};
-    // Families can move in or out while the desktop is showing.
-    for (auto *entry : stacking_)
-        if (entry->workspace == workspace_) sync_visibility(*entry);
-    publish_showing_desktop();
-    // An accepted activation or a new map supplies its own focus and stack policy.
-    if (!restore_focus) return;
     read_stack();
+    // Include new maps and families moved here by a pager, but never map an
+    // empty frame while its child's withdrawal is still in the event queue.
+    std::vector<ClientWindow *> live;
+    for (auto *entry : stacking_) {
+        if (entry->workspace != workspace_ || entry->minimized || !attached_to_frame(*entry)) continue;
+        XWindowAttributes attrs{};
+        if (XGetWindowAttributes(display_, entry->client, &attrs) && attrs.map_state != IsUnmapped)
+            live.push_back(entry);
+    }
+    // Mapping preserves server order. Repair only inversions, without raising
+    // the group above unrelated shell surfaces. Late transient hints win.
+    auto next = live.end();
+    for (auto it = saved.clients.rbegin(); it != saved.clients.rend(); ++it) {
+        auto *entry = it->window;
+        auto pos = std::find(live.begin(), live.end(), entry);
+        if (pos == live.end() || it->owner_frame != (entry->owner ? entry->owner->frame : None)) continue;
+        if (pos > next) {
+            XWindowChanges changes{};
+            changes.stack_mode = Below;
+            changes.sibling = (*next)->frame;
+            XConfigureWindow(display_, entry->frame, CWStackMode | CWSibling, &changes);
+            std::rotate(next, pos, pos + 1);
+        } else next = pos;
+    }
+    for (auto &member : saved.clients) {
+        auto *entry = member.window;
+        if (entry->owner && entry->owner->frame != member.owner_frame &&
+            std::find(live.begin(), live.end(), entry) != live.end())
+            align_family(*family_root(entry));
+    }
+    for (auto *entry : live) sync_visibility(*entry);
+    publish_showing_desktop();
+    read_stack();
+    if (!restore_focus) return;
     const auto time = server_time();
-    auto restore = [&](Window id) {
-        auto *entry = find(id);
-        if (!entry || entry->client != id || entry->workspace != workspace_ || entry->minimized) return false;
+    auto restore = [&](ClientWindow *entry) {
+        if (std::find(live.begin(), live.end(), entry) == live.end()) return false;
         auto *root = family_root(entry);
         auto *modal = active_target(root);
         auto *target = modal == root ? entry : modal;
-        if (target->minimized) return false;
+        if (std::find(live.begin(), live.end(), target) == live.end()) return false;
         XWindowAttributes attrs{};
         if (!XGetWindowAttributes(display_, target->client, &attrs) || attrs.map_state != IsViewable) return false;
+        uint32_t hint = 0;
+        if (target != saved.focus && user_time(target->client, hint) && !hint) return false;
         return focus_client(target, time, false);
     };
     if (saved.focus && restore(saved.focus)) return;
-    for (auto it = saved.clients.rbegin(); it != saved.clients.rend(); ++it) {
-        uint32_t hint = 0;
-        if (*it != saved.focus && (!user_time(*it, hint) || hint) && restore(*it)) return;
-    }
-    // A pager may have moved a new family here since the snapshot.
-    focus_previous();
+    for (auto it = live.rbegin(); it != live.rend(); ++it)
+        if (*it != saved.focus && restore(*it)) return;
+    refresh_properties();
     XFlush(display_);
 }
 
@@ -1587,18 +1632,13 @@ bool WindowManager::send_delete(ClientWindow &window, Time timestamp, bool *ping
 void WindowManager::remove(ClientWindow &window, bool destroyed) {
     if (drag_.window == &window) finish_drag(false);
     auto *owner = window.owner;
-    if (!destroyed && (desktop_.showing || window.workspace != workspace_)) {
-        // DestroyWindow can queue UnmapNotify first, even for a child of a
-        // hidden frame. Check our own frame before touching the client's XID.
-        Window root, parent, *children = nullptr;
-        unsigned count = 0;
-        if (XQueryTree(display_, window.frame, &root, &parent, &children, &count))
-            destroyed = !count || std::find(children, children + count, window.client) == children + count;
-        if (children) XFree(children);
-    }
+    // DestroyWindow can queue UnmapNotify before DestroyNotify.
+    if (!destroyed) destroyed = !attached_to_frame(window);
     auto &saved = desktop_.clients;
-    saved.erase(std::remove(saved.begin(), saved.end(), window.client), saved.end());
-    if (desktop_.focus == window.client) desktop_.focus = owner ? owner->client : None;
+    saved.erase(std::remove_if(saved.begin(), saved.end(), [&](const auto &member) {
+        return member.window == &window;
+    }), saved.end());
+    if (desktop_.focus == &window) desktop_.focus = owner;
     for (auto &entry : clients_)
         if (entry->transient_for_id == window.client) entry->transient_for_id = None;
     const bool active = focused_ == &window;
