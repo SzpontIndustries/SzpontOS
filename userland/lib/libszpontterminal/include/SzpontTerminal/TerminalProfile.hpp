@@ -1,7 +1,9 @@
 #pragma once
 
 #include <SzpontUI/Theme/Theme.hpp>
+#include <cstdio>
 #include <functional>
+#include <optional>
 #include <vector>
 
 namespace SzpontUI { class DialogPanel; }
@@ -30,11 +32,18 @@ bool operator==(const TerminalProfile &a, const TerminalProfile &b);
 class TerminalMerge {
 public:
     bool conflicted() const { return pending_ != 0; }
+    bool awaiting_confirmation() const { return publication_.has_value(); }
     void resolve(SzpontUI::DialogPanel &dialog, std::function<void()> resume,
                  const TerminalTranslate &translate = {});
 
 private:
     friend class TerminalProfiles;
+    struct Publication {
+        TerminalProfile candidate, draft, base;
+        std::string directory;
+        file_version_t parent{}, staged{};
+    };
+    std::optional<Publication> publication_;
     TerminalProfile base_, local_, disk_, merged_;
     unsigned mine_{}, theirs_{}, pending_{};
     std::string field_, local_value_, disk_value_;
@@ -67,6 +76,7 @@ private:
                            const TerminalProfile &disk, TerminalMerge &merge, std::string &error);
     void install(TerminalProfile profile, bool notify);
     TerminalProfile profile_, runtime_;
+    TerminalMerge retry_;
 };
 
 } // namespace SzpontTerminal

@@ -1212,6 +1212,9 @@ void TerminalTabs::adopt_tab(Tab tab, bool shell) {
 void TerminalTabs::retire(int status) {
     if (retired_) return;
     retired_ = closing_window_ = true;
+    exit_status_ = status;
+    // Keep the event loop and owner alive until the save has been consumed.
+    if (defer_exit_ && defer_exit_()) return;
     workspace_.retire(this, status);
 }
 
@@ -1668,7 +1671,6 @@ struct PreferenceSave {
     void run() {
         result = ProfileSave::Failed;
         for (int attempt = 0; ; ++attempt) {
-            if (!TerminalProfiles::prepare_disk(draft, base, merge, error)) break;
             // ProfileIO takes a nonblocking exclusive lock. Back off only on
             // contention, and revalidate all reviewed choices on each retry.
             errno = 0;
@@ -1685,17 +1687,19 @@ void TerminalTabs::open_preferences() {
     if (closing_window_) return;
     class PrefsRoot final : public Widget {
     public:
-        explicit PrefsRoot(std::function<void()> close) : Widget("TermPrefs"), close_(close) {
+        PrefsRoot(std::function<void()> close, std::function<bool()> retiring)
+            : Widget("TermPrefs"), close_(close), retiring_(retiring) {
             reload();
             connection_ = TerminalProfiles::instance().changed.connect([this] {
-                if (!timer_ && !dialog_->is_visible() && error_.empty() && controls_.draft() == saved_) reload();
+                if (!job_ && !dialog_->is_visible() && error_.empty() && controls_.draft() == saved_) reload();
             });
             reload_btn_->on_click.connect([this] { if (!timer_) reload(); });
             cancel_btn_->on_click.connect(close);
             save_btn_->set_style(ButtonStyle::Primary);
             save_btn_->on_click.connect([this] {
                 if (timer_ || dialog_->is_visible()) return;
-                job_ = std::make_unique<PreferenceSave>(controls_.draft(), saved_);
+                if (!job_ || !(job_->draft == controls_.draft()))
+                    job_ = std::make_unique<PreferenceSave>(controls_.draft(), saved_);
                 save();
             });
             for (const auto &row : controls_.rows()) add_child(row.control);
@@ -1715,18 +1719,30 @@ void TerminalTabs::open_preferences() {
             }
         }
 
-        bool resume_on_open() const { return timer_ || unseen_result_; }
+        bool defer_exit() {
+            if (!job_) return false;
+            if (!timer_) {
+                set_busy(false);
+                window()->show();
+                opened();
+            }
+            return true;
+        }
+
+        bool busy() const { return timer_ != 0; }
         void opened() {
-            unseen_result_ = false;
+            if (!job_) reload();
             if (!timer_ && job_ && job_->merge.conflicted() && !dialog_->is_visible()) resolve();
         }
 
     private:
         void set_busy(bool busy) {
-            for (const auto &row : controls_.rows()) row.control->set_enabled(!busy);
+            bool pending = !busy && job_ && job_->merge.awaiting_confirmation();
+            for (const auto &row : controls_.rows()) row.control->set_enabled(loaded_ && !busy && !pending);
             reload_btn_->set_enabled(!busy);
-            save_btn_->set_enabled(!busy);
-            cancel_btn_->set_text(busy ? "Hide" : "Cancel");
+            save_btn_->set_enabled(loaded_ && !busy);
+            save_btn_->set_text(pending ? "Retry" : "Save");
+            cancel_btn_->set_text(busy ? "Hide" : retiring_() ? "Close" : job_ ? "Hide" : "Cancel");
             if (busy) cancel_btn_->set_focus();
             update();
         }
@@ -1739,8 +1755,7 @@ void TerminalTabs::open_preferences() {
                     return nullptr;
                 }, job_.get())) {
                 error_ = "Could not start save worker. Retry saving.";
-                job_.reset();
-                update();
+                set_busy(false);
                 return;
             }
             error_.clear();
@@ -1763,26 +1778,36 @@ void TerminalTabs::open_preferences() {
                 // A newer Settings publication may already have reached the
                 // watcher. Refresh from the current path rather than regress it.
                 TerminalProfiles::instance().refresh();
-                saved_ = job_->published;
-                controls_.load(saved_);
+                if (result == ProfileSave::Saved) {
+                    saved_ = job_->published;
+                    controls_.load(saved_);
+                }
             }
             timer_ = 0;
-            set_busy(false);
-            unseen_result_ = !window()->is_visible() && result != ProfileSave::Saved;
-            if (job_->merge.conflicted()) {
-                if (!unseen_result_) resolve();
-                return;
-            }
             error_ = std::move(job_->error);
-            job_.reset();
-            if (result == ProfileSave::Saved) close_();
+            if (result == ProfileSave::Indeterminate)
+                error_ = "Save unconfirmed. Retry to check the profile or reload from disk.";
+            if (result == ProfileSave::Saved) job_.reset();
+            set_busy(false);
+            if (result == ProfileSave::Saved) return close_();
+            if (retiring_()) window()->show();
+            if (window()->is_visible() && job_->merge.conflicted()) resolve();
         }
 
         void reload() {
-            saved_ = TerminalProfiles::instance().read();
+            ProfileRead state;
+            auto disk = TerminalProfiles::instance().read(&state);
+            if (state == ProfileRead::Unreadable || state == ProfileRead::Conflict) {
+                error_ = "Cannot read terminal.conf. Retry loading.";
+                set_busy(false);
+                return;
+            }
+            job_.reset();
+            loaded_ = true;
+            saved_ = std::move(disk);
             controls_.load(saved_);
             error_.clear();
-            update();
+            set_busy(false);
         }
 
         void arrange(Rect b) override {
@@ -1830,9 +1855,10 @@ void TerminalTabs::open_preferences() {
         std::unique_ptr<PreferenceSave> job_;
         pthread_t worker_{};
         TimerId timer_{};
-        bool unseen_result_{};
+        bool loaded_{};
         ConnectionId connection_{};
         std::function<void()> close_;
+        std::function<bool()> retiring_;
         std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
         std::string error_;
         std::shared_ptr<Button> reload_btn_{std::make_shared<Button>("Reload")};
@@ -1842,21 +1868,29 @@ void TerminalTabs::open_preferences() {
 
     if (prefs_win_) {
         auto *root = static_cast<PrefsRoot *>(prefs_win_->root_widget());
-        if (prefs_win_->is_visible() || root->resume_on_open()) {
-            bool reopening = !prefs_win_->is_visible();
-            prefs_win_->show();
-            if (reopening) root->opened();
-            return;
-        }
+        bool reopening = !prefs_win_->is_visible();
+        prefs_win_->show();
+        if (reopening) root->opened();
+        return;
     }
     prefs_win_ = std::make_shared<Window>(Size{ui_px(540), ui_px(520)}, "SzponTerm Preferences");
     prefs_win_->set_app_id("szponterm");
-    auto hide = [this] {
-        prefs_win_->hide();
-        update();
+    auto hide = [weak = weak_from_this()] {
+        auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
+        if (!self) return;
+        self->prefs_win_->hide();
+        auto *root = static_cast<PrefsRoot *>(self->prefs_win_->root_widget());
+        if (self->retired_ && !root->busy())
+            self->workspace_.retire(self.get(), self->exit_status_);
+        else self->update();
     };
     prefs_win_->set_close_guard([hide] { hide(); return false; });
-    prefs_win_->set_root_widget(std::make_shared<PrefsRoot>(hide));
+    auto root = std::make_shared<PrefsRoot>(hide, [weak = weak_from_this()] {
+        auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
+        return self && self->retired_;
+    });
+    defer_exit_ = [root] { return root->defer_exit(); };
+    prefs_win_->set_root_widget(root);
     prefs_win_->show();
 }
 

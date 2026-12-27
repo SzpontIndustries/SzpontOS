@@ -24,6 +24,40 @@ std::string display(int value) { return std::to_string(value); }
 std::string display(bool value) { return value ? "On" : "Off"; }
 const std::string &display(const std::string &value) { return value; }
 
+bool same_object(const file_version_t &a, const file_version_t &b) {
+    return a.filesystem && a.filesystem == b.filesystem && a.inode == b.inode &&
+           a.generation == b.generation;
+}
+
+bool same_version(const file_version_t &a, const file_version_t &b) {
+    return same_object(a, b) && a.changes == b.changes;
+}
+
+// Pin the directory across the barrier, and verify both names again afterwards.
+ProfileSave confirm(const std::string &dir, const file_version_t &parent,
+                    const file_version_t &version, std::string &error) {
+    error = "Profile changed or unavailable. Retry to check the save.";
+    int fd = open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return ProfileSave::Indeterminate;
+    auto attached = [&] {
+        file_version_t opened{}, named{}, target{};
+        return !fversion(fd, &opened) && same_object(opened, parent) &&
+               !szpont_lversion((dir + "/terminal.conf").c_str(), &target) && same_version(target, version) &&
+               !szpont_lversion(dir.c_str(), &named) && same_version(opened, named);
+    };
+    bool valid = attached();
+    bool synced = valid && !fsync(fd);
+    valid = valid && attached();
+    if (close(fd)) synced = false;
+    if (!valid) return ProfileSave::Indeterminate;
+    if (!synced) {
+        error = "Applied. Retry to finish syncing the profile.";
+        return ProfileSave::PublishedUnsynced;
+    }
+    error.clear();
+    return ProfileSave::Saved;
+}
+
 bool executable(const std::string &path, struct stat &st) {
     if (path.empty() || path.size() >= 128 || path.front() != '/' || path.back() == '/' ||
         trim(path) != path) return false;
@@ -181,18 +215,17 @@ bool TerminalProfiles::merge_disk(const TerminalProfile &profile, const Terminal
         error = reason;
         return false;
     }
-    if (!(m.base_ == base && m.local_ == profile && m.disk_ == disk)) {
-        m.mine_ = m.theirs_ = 0;
-        m.base_ = base;
-        m.local_ = profile;
-        m.disk_ = disk;
-    }
     m.merged_ = disk;
     unsigned bit = 1;
     auto merge = [&](const char *name, auto member) {
         unsigned field = bit;
         bit <<= 1;
         const auto &local = profile.*member, &external = disk.*member;
+        // An unrelated edit does not invalidate a reviewed field.
+        if (m.base_.*member != base.*member || m.local_.*member != local || m.disk_.*member != external) {
+            m.mine_ &= ~field;
+            m.theirs_ &= ~field;
+        }
         if (local == base.*member || local == external || (m.theirs_ & field)) return;
         if (external == base.*member || (m.mine_ & field)) {
             m.merged_.*member = local;
@@ -212,6 +245,9 @@ bool TerminalProfiles::merge_disk(const TerminalProfile &profile, const Terminal
     merge("Status bar", &TerminalProfile::status_bar);
     merge("Inner padding", &TerminalProfile::padding);
     merge("Shell (new tabs)", &TerminalProfile::shell);
+    m.base_ = base;
+    m.local_ = profile;
+    m.disk_ = disk;
     if (m.conflicted()) {
         error = "Terminal conflict: " + m.field_;
         return false;
@@ -228,8 +264,7 @@ bool TerminalProfiles::merge_disk(const TerminalProfile &profile, const Terminal
 
 ProfileSave TerminalProfiles::save(const TerminalProfile &profile, const TerminalProfile &base,
                                    std::string &error) {
-    TerminalMerge merge;
-    return save(profile, base, error, merge);
+    return save(profile, base, error, retry_);
 }
 
 ProfileSave TerminalProfiles::save(const TerminalProfile &draft, const TerminalProfile &base,
@@ -244,6 +279,56 @@ ProfileSave TerminalProfiles::save(const TerminalProfile &draft, const TerminalP
 
 ProfileSave TerminalProfiles::publish(const TerminalProfile &draft, const TerminalProfile &base,
                                       std::string &error, TerminalMerge &merge, Stage stage, TerminalProfile &published) {
+    merge.pending_ = 0;
+    auto &pending = merge.publication_;
+    const auto dir = profile_directory();
+    ProfileFile file("terminal");
+    TerminalProfile current;
+    file_version_t observed{}, parent{};
+    auto state = file.open_locked(true);
+    if (state == ProfileRead::Loaded) {
+        state = file.snapshot([&](int fd, const std::string &) {
+            return !fversion(fd, &observed) && load_terminal(fd, current);
+        });
+    }
+    if (state == ProfileRead::Unreadable || state == ProfileRead::Conflict) {
+        error = "Cannot lock or read terminal.conf. Retry saving.";
+        return state == ProfileRead::Conflict ? ProfileSave::Conflict : ProfileSave::Failed;
+    }
+    if (szpont_lversion(dir.c_str(), &parent) ||
+        (pending && (dir != pending->directory || !same_object(parent, pending->parent)))) {
+        error = "Profile directory changed. Reload before saving.";
+        return pending ? ProfileSave::Indeterminate : ProfileSave::Failed;
+    }
+
+    // A retry must not replay the staging hook or rename. If another writer
+    // won, merge the user's original delta, never the previous merged output.
+    if (pending && same_version(observed, pending->staged)) {
+        if (!(current == pending->candidate)) {
+            error = "Unexpected terminal profile contents. Reload before saving.";
+            return ProfileSave::Indeterminate;
+        }
+        auto result = confirm(dir, parent, observed, error);
+        if (result == ProfileSave::Indeterminate) return result;
+        published = current;
+        if (result != ProfileSave::Saved) return result;
+        if (draft == pending->draft && base == pending->base) {
+            pending.reset();
+            return result;
+        }
+    }
+    bool recovering = pending.has_value();
+    pending.reset();
+    if (!merge_disk(draft, base, current, merge, error))
+        return merge.conflicted() ? ProfileSave::Conflict : ProfileSave::Failed;
+    if (state == ProfileRead::Loaded && current == merge.merged_ && (recovering || !stage)) {
+        published = current;
+        auto result = confirm(dir, parent, observed, error);
+        if (result != ProfileSave::Saved)
+            pending = TerminalMerge::Publication{current, draft, base, dir, parent, observed};
+        return result;
+    }
+
     auto write = [&](FILE *file) {
         const auto &profile = merge.merged_;
         return fprintf(file,
@@ -255,13 +340,16 @@ ProfileSave TerminalProfiles::publish(const TerminalProfile &draft, const Termin
                     profile.status_bar ? "true" : "false", profile.padding.c_str(),
                     profile.shell.c_str()) >= 0;
     };
-    merge.pending_ = 0;
-    auto result = update_profile("terminal", merge.merged_, load_terminal,
-        [&](const TerminalProfile &current) {
-            if (merge_disk(draft, base, current, merge, error)) return ProfileSave::Saved;
-            return merge.conflicted() ? ProfileSave::Conflict : ProfileSave::Failed;
-        }, write, error, stage);
-    if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) published = merge.merged_;
+    TerminalMerge::Publication attempt{{}, draft, base, dir, parent, {}};
+    auto result = file.publish(write, stage, error, [&](int fd, const std::string &) {
+        file_version_t named{};
+        return !szpont_lversion(dir.c_str(), &named) && same_object(parent, named) &&
+               !fversion(fd, &attempt.staged) && load_terminal(fd, attempt.candidate) &&
+               attempt.candidate == merge.merged_;
+    });
+    if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced) published = attempt.candidate;
+    if (result == ProfileSave::PublishedUnsynced || result == ProfileSave::Indeterminate)
+        pending = std::move(attempt);
     return result;
 }
 

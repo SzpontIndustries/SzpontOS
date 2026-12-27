@@ -153,6 +153,8 @@ private:
 
     // Standalone terminal preferences dialog
     std::shared_ptr<SzpontUI::Window> prefs_win_;
+    std::function<bool()> defer_exit_;
+    int exit_status_{};
 };
 
 } // namespace SzponTerm
