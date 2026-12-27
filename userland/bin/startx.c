@@ -83,6 +83,10 @@ static int finish(int status) {
     }
     if (auth_inode && !check_runtime(auth_dir, geteuid(), getegid(), &auth_inode)) {
         unlink(authority);
+        /* Nonempty temporary profiles are reclaimed by the login scope. */
+        char config[sizeof(auth_dir) + sizeof("/system-config")];
+        snprintf(config, sizeof(config), "%s/system-config", auth_dir);
+        rmdir(config);
         rmdir(auth_dir);
     }
     /* Managed terminals return to PID 1 for whole-scope revocation. A live
@@ -1060,7 +1064,57 @@ static void print_banner(void) {
     printf(COLOR_CYAN "========================================================\n" COLOR_RESET);
 }
 
+static int choose_client_profile(const char *home, bool *system_profile) {
+    while (!*system_profile) {
+        int result = settings_login(home, 1);
+        const char *reason;
+        switch (result) {
+        case SETTINGS_OK: return 0;
+        case SETTINGS_BUSY: reason = "Settings save in progress; retry when it finishes"; break;
+        case SETTINGS_CONFLICT: reason = "Conflicting account profile changes"; break;
+        case SETTINGS_INVALID: reason = "Damaged settings journal"; break;
+        case SETTINGS_OWNER: reason = "Unsafe profile ownership or permissions"; break;
+        case SETTINGS_IO: reason = "Account profile I/O error"; break;
+        default:
+            perror("[startx] Cannot activate account settings");
+            return -1;
+        }
+        fprintf(stderr, "[startx] %s.\n", reason);
+        if (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO)) {
+            fputs("[startx] Retry later or use startx --system-profile -- CLIENT [ARGS...]\n", stderr);
+            return -1;
+        }
+        for (;;) {
+            fputs("[startx] [r]etry, [s]ystem settings for this session only, or [c]ancel (default): ", stderr);
+            fflush(stderr);
+            int choice = getchar();
+            if (choice == EOF || choice == '\n') return -1;
+            int end = getchar();
+            if (end != '\n') {
+                while (end != EOF && end != '\n') end = getchar();
+                if (end == EOF) return -1;
+                continue;
+            }
+            if (choice == 'c' || choice == 'C') return -1;
+            if (choice == 'r' || choice == 'R') break;
+            if (choice == 's' || choice == 'S') {
+                *system_profile = true;
+                break;
+            }
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char *argv[]) {
+    bool system_profile = argc > 1 && !strcmp(argv[1], "--system-profile");
+    int first = system_profile ? 2 : 1;
+    bool separator = first < argc && !strcmp(argv[first], "--");
+    if (separator) ++first;
+    if (argc != 1 && (first >= argc || !*argv[first] || (!separator && argv[first][0] == '-'))) {
+        fputs("Usage: startx [[--system-profile] [--] CLIENT [ARGS...]]\n", stderr);
+        return 2;
+    }
     if (argc == 1) {
         session_parent_t parent;
         int lock = account_lock(LOCK_SH);
@@ -1073,13 +1127,24 @@ int main(int argc, char *argv[]) {
     }
     /* Never trust a caller's HOME or XDG overrides across account changes. */
     struct passwd *account = getpwuid(geteuid());
-    if (!account || !account->pw_dir || *account->pw_dir != '/' ||
-        setenv("HOME", account->pw_dir, 1) || unsetenv("XDG_CONFIG_HOME") ||
-        setenv("XDG_CURRENT_DESKTOP", "SzpontOS", 1) ||
-        (argc == 1 ? load_system_session_settings() : settings_login(account->pw_dir, 1))) {
-        perror("[startx] Cannot prepare account settings");
+    if (!account || !account->pw_dir || *account->pw_dir != '/' || !account->pw_name ||
+        getuid() != geteuid() || getgid() != getegid()) {
+        fputs("[startx] Invalid account identity or home directory.\n", stderr);
         return 1;
     }
+    if (setenv("HOME", account->pw_dir, 1) || setenv("USER", account->pw_name, 1) ||
+        setenv("LOGNAME", account->pw_name, 1) || unsetenv("XDG_CONFIG_HOME") ||
+        unsetenv("SZPONT_SYSTEM_ONLY") || setenv("XDG_CURRENT_DESKTOP", "SzpontOS", 1) ||
+        setenv("XDG_SESSION_TYPE", "x11", 1)) {
+        perror("[startx] Cannot prepare account environment");
+        return 1;
+    }
+    if (argc == 1) {
+        if (load_system_session_settings()) {
+            perror("[startx] Cannot load login manager settings");
+            return 1;
+        }
+    } else if (choose_client_profile(account->pw_dir, &system_profile)) return 1;
     print_banner();
 
     const char *display = ":0";
@@ -1090,28 +1155,16 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    const char *client_bin = "/usr/bin/szpontlogin";
-    if (argc == 1 && access(client_bin, X_OK)) {
-        client_bin = "/bin/szpontlogin";
-        if (access(client_bin, X_OK)) {
+    char *login_args[] = {"/usr/bin/szpontlogin", (char *)display, NULL};
+    if (argc == 1 && access(login_args[0], X_OK)) {
+        login_args[0] = "/bin/szpontlogin";
+        if (access(login_args[0], X_OK)) {
             perror("[startx] Login manager unavailable");
             return 1;
         }
     }
-    char *client_args[16];
-    int client_argc = 0;
-
-    if (argc > 1) {
-        client_bin = argv[1];
-        client_args[client_argc++] = argv[1];
-        for (int i = 2; i < argc && client_argc < 14; i++) {
-            client_args[client_argc++] = argv[i];
-        }
-    } else {
-        client_args[client_argc++] = (char *)client_bin;
-        client_args[client_argc++] = (char *)display;
-    }
-    client_args[client_argc] = NULL;
+    char **client_args = argc == 1 ? login_args : argv + first;
+    const char *client_bin = client_args[0];
 
     /* Ensure socket directory and log directory exist */
     mkdir("/tmp", 0777);
@@ -1127,13 +1180,17 @@ int main(int argc, char *argv[]) {
         perror("[startx] Cannot create private Xauthority");
         return finish(SESSION_DISPLAY_UNSAFE);
     }
+    /* A TTY can launch multiple sessions. Give each a fresh, verified
+     * runtime so settings_system_session never reuses an earlier profile. */
+    if (system_profile && (setenv("XDG_RUNTIME_DIR", auth_dir, 1) || settings_system_session())) {
+        perror("[startx] Cannot isolate system settings");
+        return finish(1);
+    }
 
     setenv("TERM", "xterm-256color", 0);
     setenv("COLORTERM", "truecolor", 0);
     setenv("PATH", "/bin:/usr/bin:/usr/tbin:/usr/local/bin:/sbin:/usr/sbin", 0);
-    setenv("XDG_SESSION_TYPE", "x11", 0);
     if (argc == 1) unsetenv("XDG_RUNTIME_DIR");
-    setenv("USER", "root", 0);
     setenv("SHELL", "/bin/sh", 0);
     setenv("WINDOWPATH", "1", 0);
 
@@ -1170,9 +1227,8 @@ int main(int argc, char *argv[]) {
         setpgid(0, 0);
         signal(SIGINT, SIG_DFL);
         signal(SIGQUIT, SIG_DFL);
-        extern char **environ;
         if (stopping) _exit(1);
-        execve(client_bin, client_args, environ);
+        execvp(client_bin, client_args);
         perror("[startx] Failed to execute client");
         _exit(1);
     }
