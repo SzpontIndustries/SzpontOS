@@ -568,14 +568,19 @@ public:
             panel_.set_launcher_active(false);
             report_stale_result();
         };
-        launcher_.on_directory = [this](const std::string &path) {
+        launcher_.on_directory = [this](const DocumentLaunch::File &folder, bool open_parent) {
             panel_.set_launcher_active(false);
             if (logout_ != Logout::Idle) return;
+            std::vector<std::string> args{DocumentLaunch::file_manager,
+                                          open_parent ? DocumentLaunch::directory_location : DocumentLaunch::directory,
+                                          folder.path};
+            if (!DocumentLaunch::attach(args, {folder})) return report_stale_result();
             auto startup = wm_.startup_context(true);
-            auto pid = XdgApp::launch_command({"/usr/bin/szponter", path}, {},
+            auto pid = XdgApp::launch_command(std::move(args), {},
                                               XdgApp::LaunchMode::Inherit, &startup);
             if (pid <= 0) return panel_.report("Cannot open folder", "Nie można otworzyć katalogu");
             children_.push_back(pid);
+            openers_.push_back(pid);
             wm_.expect_launch(startup, pid, "szponter");
         };
         launcher_.on_document = [this](const DocumentLaunch::File &file, bool open_parent) {

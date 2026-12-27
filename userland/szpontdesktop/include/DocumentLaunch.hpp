@@ -10,6 +10,9 @@ namespace SzpontDesktop::DocumentLaunch {
 
 inline constexpr char opener[] = "/usr/bin/xdg-open";
 inline constexpr char containing_folder[] = "--containing-folder";
+inline constexpr char file_manager[] = "/usr/bin/szponter";
+inline constexpr char directory[] = "--szpont-open-directory";
+inline constexpr char directory_location[] = "--szpont-directory-location";
 inline constexpr int stale_result = 9;
 
 inline bool same_object(const file_version_t &a, const file_version_t &b) {
@@ -102,5 +105,38 @@ bool decode(int argc, char **argv, int first, std::string_view executable, Selec
     selection = std::move(files);
     return true;
 }
+
+// Both modes carry the original search hit. The containing path is derived
+// from that hit, never supplied as a second, independently selectable path.
+struct DirectoryRequest {
+    File hit;
+    std::string parent_path;
+    bool open_parent{};
+
+    static bool requested(int argc, char **argv) {
+        // A missing or damaged envelope must not turn its path into a CLI operand.
+        if (present(argc, argv)) return true;
+        for (int i = 1; i < argc; ++i) {
+            std::string_view arg(argv[i]);
+            if (arg == directory || arg == directory_location) return true;
+        }
+        return false;
+    }
+
+    bool parse(int argc, char **argv) {
+        if (argc != 4) return false;
+        std::string_view mode(argv[2]);
+        if (mode != directory && mode != directory_location) return false;
+        std::vector<File> files;
+        if (!decode(argc, argv, 3, file_manager, files)) return false;
+        auto &path = files.front().path;
+        if (path.back() == '/') return false;
+        auto slash = path.rfind('/');
+        parent_path = path.substr(0, slash ? slash : 1);
+        hit = std::move(files.front());
+        open_parent = mode == directory_location;
+        return true;
+    }
+};
 
 } // namespace SzpontDesktop::DocumentLaunch

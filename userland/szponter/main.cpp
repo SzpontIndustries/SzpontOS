@@ -1,6 +1,8 @@
 #include <SzpontUI/SzpontUI.hpp>
+#include "DocumentLaunch.hpp"
 #include "SzponterWindow.hpp"
 #include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -12,16 +14,31 @@ using namespace SzpontUI;
 using namespace Szponter;
 
 namespace {
+namespace Launch = SzpontDesktop::DocumentLaunch;
+
+bool current(const Launch::DirectoryRequest &request) {
+    const auto &hit = request.hit;
+    char resolved[PATH_MAX];
+    struct stat st{};
+    file_version_t child{}, parent{};
+    return realpath(hit.path.c_str(), resolved) && hit.path == resolved &&
+           !lstat(hit.path.c_str(), &st) && S_ISDIR(st.st_mode) &&
+           !access(hit.path.c_str(), R_OK | X_OK) &&
+           (!request.open_parent || !access(request.parent_path.c_str(), R_OK | X_OK)) &&
+           !szpont_lversion(hit.path.c_str(), &child) && Launch::same_object(child, hit.version) &&
+           !szpont_lversion(request.parent_path.c_str(), &parent) && Launch::same_object(parent, hit.parent);
+}
+
 class WindowController {
 public:
     explicit WindowController(Application &app) : app_(app) {}
 
-    int run(int argc, char **argv) {
+    int run(int argc, char **argv, const Launch::DirectoryRequest *request) {
         // A registered, unmapped window keeps the UI loop alive during profile I/O.
         first_ = std::make_shared<SzponterWindow>(profile_);
         job_ = std::make_unique<Session::Job>();
         job_->start();
-        timer_ = app_.set_interval(20, [this, argc, argv] {
+        timer_ = app_.set_interval(20, [this, argc, argv, request] {
             if (!job_->done) return;
             app_.cancel_timer(timer_);
             profile_ = std::move(job_->loaded);
@@ -29,7 +46,15 @@ public:
             auto &space = profile_.workspace;
             // A one-off CLI/XDG launch must not replace an existing workspace.
             owns_session_ = argc < 2 || space.windows.empty();
-            if (argc > 1) {
+            if (request) {
+                const auto &hit = request->hit;
+                const auto &path = request->open_parent ? request->parent_path : hit.path;
+                const auto &expected = request->open_parent ? hit.parent : hit.version;
+                if (int error = open(path, &expected, request)) {
+                    fprintf(stderr, "szponter: cannot open approved directory '%s': %s\n", path.c_str(), strerror(error));
+                    return app_.quit(Launch::stale_result);
+                }
+            } else if (argc > 1) {
                 for (int i = 1; i < argc; ++i) {
                     if (int error = open(argv[i]))
                         fprintf(stderr, "szponter: cannot open directory '%s': %s\n", argv[i], strerror(error));
@@ -51,12 +76,14 @@ public:
         return result;
     }
 
-    int open(const std::string &path, const file_version_t *expected = nullptr) {
+    int open(const std::string &path, const file_version_t *expected = nullptr,
+             const Launch::DirectoryRequest *request = nullptr) {
         // Resolve relative arguments against the invoking process's cwd.
         char *resolved = realpath(path.c_str(), nullptr);
         if (!resolved) return errno;
         std::string target(resolved);
         free(resolved);
+        if (request && target != path) return EAGAIN;
         struct stat st{};
         if (stat(target.c_str(), &st)) return errno;
         if (!S_ISDIR(st.st_mode)) return ENOTDIR;
@@ -72,6 +99,8 @@ public:
         }
         if (close(fd) && !error) error = errno;
         if (error) return error;
+        if (expected && expected->filesystem && !Launch::same_object(identity, *expected)) return EAGAIN;
+        if (request && !current(*request)) return EAGAIN;
         // Pin the validated directory through the first asynchronous scan.
         show(target, expected ? expected : &identity);
         return 0;
@@ -184,7 +213,13 @@ private:
 }
 
 int main(int argc, char *argv[]) {
+    Launch::DirectoryRequest request;
+    bool approved = Launch::DirectoryRequest::requested(argc, argv);
+    if (approved && !request.parse(argc, argv)) {
+        fprintf(stderr, "szponter: invalid directory request\n");
+        return Launch::stale_result;
+    }
     Application app(argc, argv);
     WindowController windows(app);
-    return windows.run(argc, argv);
+    return windows.run(argc, argv, approved ? &request : nullptr);
 }

@@ -1015,9 +1015,8 @@ void LauncherWindow::open_document(int index, bool open_parent) {
         if (on_stale_document) on_stale_document();
         return;
     }
-    if (match.kind == DocumentSearch::Match::Kind::Directory) {
-        if (on_directory) on_directory(open_parent ? match.directory : match.path());
-    } else if (on_document) on_document({match.path(), match.version, match.parent}, open_parent);
+    auto &launch = match.kind == DocumentSearch::Match::Kind::Directory ? on_directory : on_document;
+    if (launch) launch({match.path(), match.version, match.parent}, open_parent);
 }
 
 void LauncherWindow::rebuild_index() {
