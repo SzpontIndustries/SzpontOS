@@ -17,7 +17,35 @@ static std::string tab_title(const TerminalWidget &tab) {
     return "[" + tab.exit_label() + "] " + tab.title();
 }
 
+class SessionMenu final : public ListBox {
+public:
+    SessionMenu() {
+        set_visible(false);
+        set_wants_tab(true);
+    }
+
+private:
+    void on_mouse_down(MouseEvent &event) override {
+        // ListBox already activates a click on the current selection.
+        int before = selected();
+        ListBox::on_mouse_down(event);
+        if (selected() != before) activate_selection();
+    }
+    void on_mouse_wheel(MouseEvent &event) override {
+        // Even a one-row menu must not skip every other session.
+        restore_view(first_visible() + (event.wheel() < 0 ? -1 : 1));
+        event.accept();
+    }
+    void on_focus_out(Event &) override { set_visible(false); }
+};
+
 TerminalTabs::TerminalTabs(Window &window) : Widget("TerminalTabs"), window_(window) {
+    sessions_ = std::make_shared<SessionMenu>();
+    sessions_->on_activated.connect([this](int index) {
+        // Every mutation of tabs_ dismisses the menu via switch_tab.
+        if (sessions_->is_visible() && !dialog_->is_visible() && !closing_window_ &&
+            index >= 0 && index < static_cast<int>(tabs_.size())) switch_tab(index);
+    });
     dialog_->on_dismissed.connect([this] {
         if (tabs_.empty()) {
             Application::instance()->quit(1);
@@ -56,8 +84,10 @@ void TerminalTabs::arrange(Rect bounds) {
     Widget::arrange(bounds);
     int top = tab_bar_visible() ? ui_px(36) : 0;
     tab_bar_rect_ = {0, 0, width(), top};
+    layout_tabs(true);
     for (auto &tab : tabs_) tab->arrange({0, top, width(), std::max(0, height() - top)});
     dialog_->arrange({0, 0, width(), height()});
+    if (sessions_->is_visible()) sessions_->set_selected(sessions_->selected());
     update_hints();
 }
 
@@ -121,8 +151,10 @@ void TerminalTabs::attach_tab(Tab tab) {
     });
     tab->shortcut.connect([this](KeyEvent &event, bool application) { shortcut(event, application); });
     tab->add_menu_action("New Tab", [this] { add_tab(); });
+    tab->add_menu_action("All Tabs  Ctrl+Shift+L", [this] { toggle_sessions(); });
     tab->add_menu_action("Preferences", [this] { open_preferences(); });
     add_child(tab);
+    add_child(sessions_);
     add_child(dialog_); // Keep the modal panel above every terminal.
     tabs_.push_back(tab);
     switch_tab(static_cast<int>(tabs_.size()) - 1);
@@ -145,6 +177,7 @@ bool TerminalTabs::paste_paths(const std::vector<std::string> &paths) {
 
 void TerminalTabs::request_close(Tab target, const Review &approved) {
     if (closing_window_ || dialog_->is_visible()) return;
+    hide_sessions();
     Review current;
     std::vector<Tab> sessions;
     bool confirm = false;
@@ -189,6 +222,7 @@ void TerminalTabs::remove_tab(TerminalWidget *view) {
     bool dismiss = reviewed_tab_.lock() == tabs_[index];
     remove_child(tabs_[index]);
     tabs_.erase(tabs_.begin() + index);
+    if (index < first_tab_) --first_tab_;
     tab_hits_.clear();
     if (tabs_.empty()) {
         pending_.reset();
@@ -201,6 +235,7 @@ void TerminalTabs::remove_tab(TerminalWidget *view) {
 }
 
 void TerminalTabs::switch_tab(int index) {
+    sessions_->set_visible(false);
     active_tab_ = std::clamp(index, 0, static_cast<int>(tabs_.size()) - 1);
     for (size_t i = 0; i < tabs_.size(); ++i) {
         bool active = static_cast<int>(i) == active_tab_;
@@ -222,6 +257,7 @@ void TerminalTabs::shortcut(KeyEvent &event, bool application) {
     const auto mods = event.modifiers();
     if (mods.ctrl && mods.shift) {
         if (sym == XK_T || sym == XK_t) add_tab();
+        else if (sym == XK_L || sym == XK_l) toggle_sessions();
         else if (sym == XK_W || sym == XK_w) request_close(tabs_[active_tab_]);
         else if (sym == XK_P || sym == XK_p) open_preferences();
         else if (sym == XK_Tab || sym == XK_ISO_Left_Tab)
@@ -235,6 +271,103 @@ void TerminalTabs::shortcut(KeyEvent &event, bool application) {
     event.accept();
 }
 
+void TerminalTabs::toggle_sessions() {
+    if (sessions_->is_visible()) return hide_sessions();
+    if (tabs_.empty() || dialog_->is_visible() || closing_window_) return;
+    std::vector<ListEntry> entries;
+    for (size_t i = 0; i < tabs_.size(); ++i) {
+        std::string label = std::to_string(i + 1) + ". " + tab_title(*tabs_[i]);
+        entries.push_back({std::move(label), {}, {}});
+    }
+    sessions_->set_entries(std::move(entries));
+    sessions_->set_selected(active_tab_);
+    sessions_->set_visible(true);
+    sessions_->set_focus();
+}
+
+void TerminalTabs::hide_sessions() {
+    if (!sessions_->is_visible()) return;
+    sessions_->set_visible(false);
+    if (!tabs_.empty() && !tabs_[active_tab_]->closing()) tabs_[active_tab_]->restore_input_focus();
+    else window_.set_focused_widget(nullptr);
+}
+
+void TerminalTabs::on_key_down(KeyEvent &event) {
+    if (!sessions_->is_visible()) return;
+    if (event.keysym() == XK_Escape) {
+        hide_sessions();
+        event.accept();
+    } else shortcut(event, false);
+}
+
+void TerminalTabs::layout_tabs(bool reveal_active) {
+    // A PTY can disappear between two pointer events. Never close its
+    // replacement at the same coordinates before the new strip is drawn.
+    tabs_painted_ = false;
+    tab_hits_.clear();
+    const int count = static_cast<int>(tabs_.size());
+    const int row = ThemeManager::instance().control_height() + ui_px(4);
+    const int top = tab_bar_rect_.bottom();
+    const int rows = std::min({count, 12, std::max(1, (height() - top) / row)});
+    const int menu_w = std::min(width(), ui_px(340));
+    sessions_->arrange({width() - menu_w, top, menu_w, std::min(height() - top, rows * row)});
+    if (!count || tab_bar_rect_.is_empty()) return;
+
+    const int pad = ui_px(6);
+    const int gap = ui_px(4);
+    const int min_tab = ui_px(88);
+    const int btn_h = ui_px(24);
+    const int btn_y = (tab_bar_rect_.height - btn_h) / 2;
+
+    // Reserve the session picker and a tab before fitting optional tools.
+    int rx = width() - pad;
+    auto place_right = [&](int w, int reserve) -> Rect {
+        if (rx - w - gap < pad + reserve) return {};
+        rx -= w;
+        Rect r{rx, btn_y, w, btn_h};
+        rx -= gap;
+        return r;
+    };
+    sessions_btn_ = {std::max(0, rx - ui_px(38)), btn_y, std::min(width(), ui_px(38)), btn_h};
+    rx = sessions_btn_.x - gap;
+    // Keep room for either two tabs or a compact tab with both arrows.
+    int reserve = min_tab;
+    if (count == 2) reserve = std::min(rx - pad, 2 * min_tab + gap);
+    if (count > 2) reserve = ui_px(64) + 2 * (btn_h + gap);
+    new_tab_btn_ = place_right(ui_px(28), reserve);
+    prefs_btn_ = place_right(ui_px(46), reserve);
+    find_btn_ = place_right(ui_px(42), reserve);
+    zoom_in_btn_ = place_right(ui_px(28), reserve + ui_px(28) + gap);
+    zoom_out_btn_ = zoom_in_btn_.is_empty() ? Rect{} : place_right(ui_px(28), reserve);
+    clear_btn_ = place_right(ui_px(44), reserve);
+    prev_btn_ = next_btn_ = {};
+    if (count > (rx - pad + gap) / (min_tab + gap) && rx - pad >= ui_px(64) + 2 * (btn_h + gap)) {
+        next_btn_ = place_right(btn_h, ui_px(64) + btn_h + gap);
+        prev_btn_ = place_right(btn_h, ui_px(64));
+    }
+    const int available = rx - pad;
+    const int visible = std::clamp((available + gap) / (min_tab + gap), 1, count);
+    if (reveal_active) first_tab_ = std::clamp(first_tab_, active_tab_ - visible + 1, active_tab_);
+    first_tab_ = std::clamp(first_tab_, 0, count - visible);
+    const int w = std::min(ui_px(184), (available - (visible - 1) * gap) / visible);
+    if (w < ui_px(24)) return;
+    for (int i = 0; i < visible; ++i) {
+        Rect box{pad + i * (w + gap), gap, w, top - gap};
+        Rect close;
+        if (w >= ui_px(60)) {
+            int size = ui_px(16);
+            close = {box.right() - size - pad, box.y + (box.height - size) / 2, size, size};
+        }
+        tab_hits_.push_back({tabs_[first_tab_ + i], box, close});
+    }
+}
+
+void TerminalTabs::scroll_tabs(int delta) {
+    first_tab_ += delta;
+    layout_tabs(false);
+    update(tab_bar_rect_);
+}
+
 void TerminalTabs::on_paint(Painter &painter) {
     if (tabs_.empty() || !tab_bar_visible()) return;
     auto pal = tabs_[active_tab_]->current_palette();
@@ -242,31 +375,16 @@ void TerminalTabs::on_paint(Painter &painter) {
     painter.fill_rect(tab_bar_rect_, pal.chrome_bg);
     painter.fill_rect({0, tab_bar_rect_.bottom() - 1, width(), 1}, pal.chrome_border);
 
-    const int pad = ui_px(6);
-    const int btn_h = ui_px(24);
-    const int btn_y = (tab_bar_rect_.height - btn_h) / 2;
-
-    // Right utility buttons: Prefs | Clear | A+ | A- | Find | +
-    int rx = width() - pad;
-    auto place_right = [&](int w) -> Rect {
-        rx -= w;
-        Rect r{rx, btn_y, w, btn_h};
-        rx -= ui_px(4);
-        return r;
-    };
-    prefs_btn_ = place_right(ui_px(46));
-    clear_btn_ = place_right(ui_px(44));
-    zoom_in_btn_ = place_right(ui_px(28));
-    zoom_out_btn_ = place_right(ui_px(28));
-    find_btn_ = place_right(ui_px(42));
-    new_tab_btn_ = place_right(ui_px(28));
-
     auto draw_util = [&](const Rect &r, const std::string &label, bool highlight = false) {
+        if (r.is_empty()) return;
         painter.fill_rounded_rect(r, ui_px(6), highlight ? pal.accent.with_opacity(0.2f) : theme.control_bg());
         painter.draw_rounded_rect(r, ui_px(6), highlight ? pal.accent : theme.control_border(), 1);
         painter.draw_text(r, label, theme.caption_font(), highlight ? pal.accent : theme.text_primary(),
                           TextAlignment::Center, VerticalAlignment::Center);
     };
+    draw_util(prev_btn_, "<", first_tab_ > 0);
+    draw_util(next_btn_, ">", first_tab_ + tab_hits_.size() < tabs_.size());
+    draw_util(sessions_btn_, "Tabs");
     draw_util(new_tab_btn_, "+");
     draw_util(find_btn_, "Find", tabs_[active_tab_]->search_open());
     draw_util(zoom_out_btn_, "A-");
@@ -274,17 +392,8 @@ void TerminalTabs::on_paint(Painter &painter) {
     draw_util(clear_btn_, "Clear");
     draw_util(prefs_btn_, "Prefs", prefs_win_ && prefs_win_->is_visible());
 
-    // Tabs on left
-    tab_hits_.clear();
-    int avail_w = std::max(ui_px(80), rx - pad);
-    int n = std::max(1, static_cast<int>(tabs_.size()));
-    int tab_w = std::clamp((avail_w - (n - 1) * ui_px(4)) / n, ui_px(88), ui_px(184));
-    int x = pad;
-    for (size_t i = 0; i < tabs_.size(); ++i) {
-        if (x + ui_px(64) > rx) break;
-        int w = std::min(tab_w, rx - x);
-        Rect box{x, ui_px(4), w, tab_bar_rect_.height - ui_px(4)};
-        bool active = static_cast<int>(i) == active_tab_;
+    for (const auto &[tab, box, close_box] : tab_hits_) {
+        bool active = tab == tabs_[active_tab_];
         if (active) {
             painter.fill_rounded_rect({box.x, box.y, box.width, box.height + ui_px(4)}, ui_px(7), pal.bg);
             painter.fill_rect({box.x + ui_px(8), box.y + 1, std::max(4, box.width - ui_px(16)), ui_px(2)}, pal.accent);
@@ -293,38 +402,43 @@ void TerminalTabs::on_paint(Painter &painter) {
                                       ui_px(6), theme.control_bg().with_opacity(0.75f));
         }
 
-        int close_sz = ui_px(16);
-        Rect close_box{box.right() - close_sz - ui_px(6), box.y + (box.height - close_sz) / 2, close_sz, close_sz};
-        std::string title = tab_title(*tabs_[i]);
-        painter.push_clip({box.x + ui_px(8), box.y, std::max(10, close_box.x - box.x - ui_px(10)), box.height});
-        painter.draw_text({box.x + ui_px(10), box.y, close_box.x - box.x - ui_px(12), box.height},
-                          title, theme.caption_font(), active ? pal.fg : theme.text_secondary(),
+        int end = close_box.is_empty() ? box.right() : close_box.x;
+        Rect label{box.x + ui_px(8), box.y, end - box.x - ui_px(10), box.height};
+        painter.push_clip(label);
+        painter.draw_text(label, tab_title(*tab), theme.caption_font(), active ? pal.fg : theme.text_secondary(),
                           TextAlignment::Left, VerticalAlignment::Center);
         painter.pop_clip();
-        draw_symbol(painter, Symbol::Close, close_box.shrunk_by({ui_px(3)}), theme.text_muted());
-
-        tab_hits_.push_back({box, close_box});
-        x += w + ui_px(4);
+        if (!close_box.is_empty()) draw_symbol(painter, Symbol::Close, close_box.shrunk_by({ui_px(3)}), theme.text_muted());
     }
+    tabs_painted_ = true;
+}
+
+void TerminalTabs::on_mouse_wheel(MouseEvent &event) {
+    if (tabs_.empty() || dialog_->is_visible() || closing_window_ || !tab_bar_rect_.contains(event.pos())) return;
+    scroll_tabs(event.wheel() < 0 ? -1 : 1);
+    event.accept();
 }
 
 void TerminalTabs::on_mouse_down(MouseEvent &event) {
     if (tabs_.empty() || dialog_->is_visible() || closing_window_) return;
     auto tab = tabs_[active_tab_];
     if (tab_bar_visible() && tab_bar_rect_.contains(event.pos()) && event.button() == MouseButton::Left) {
+        if (sessions_btn_.contains(event.pos())) return toggle_sessions();
+        hide_sessions();
+        if (prev_btn_.contains(event.pos())) return scroll_tabs(-1);
+        if (next_btn_.contains(event.pos())) return scroll_tabs(1);
+        if (!tabs_painted_) return;
         if (new_tab_btn_.contains(event.pos())) { add_tab(); return; }
         if (find_btn_.contains(event.pos())) { tab->toggle_search(); return; }
         if (zoom_out_btn_.contains(event.pos())) { tab->zoom(-1); return; }
         if (zoom_in_btn_.contains(event.pos())) { tab->zoom(1); return; }
         if (clear_btn_.contains(event.pos())) { tab->clear_active(); return; }
         if (prefs_btn_.contains(event.pos())) { open_preferences(); return; }
-        for (size_t i = 0; i < tab_hits_.size(); ++i) {
-            if (tab_hits_[i].close_box.contains(event.pos())) {
-                request_close(tabs_[i]);
-                return;
-            }
-            if (tab_hits_[i].box.contains(event.pos())) {
-                switch_tab(static_cast<int>(i));
+        for (const auto &hit : tab_hits_) {
+            if (hit.close_box.contains(event.pos())) return request_close(hit.tab);
+            if (hit.box.contains(event.pos())) {
+                auto it = std::find(tabs_.begin(), tabs_.end(), hit.tab);
+                if (it != tabs_.end()) switch_tab(static_cast<int>(it - tabs_.begin()));
                 return;
             }
         }

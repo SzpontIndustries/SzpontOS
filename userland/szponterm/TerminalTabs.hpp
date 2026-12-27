@@ -22,6 +22,10 @@ private:
     void request_close(Tab target, const Review &approved = {});
     void remove_tab(SzpontTerminal::TerminalWidget *view);
     void switch_tab(int index);
+    void layout_tabs(bool reveal_active);
+    void scroll_tabs(int delta);
+    void toggle_sessions();
+    void hide_sessions();
     void open_preferences();
     void shortcut(SzpontUI::KeyEvent &event, bool application);
     void sync_window_title();
@@ -29,6 +33,8 @@ private:
     bool tab_bar_visible(bool adding = false) const;
     void on_paint(SzpontUI::Painter &painter) override;
     void on_mouse_down(SzpontUI::MouseEvent &event) override;
+    void on_mouse_wheel(SzpontUI::MouseEvent &event) override;
+    void on_key_down(SzpontUI::KeyEvent &event) override;
 
     SzpontUI::Window &window_;
     SzpontUI::ConnectionId profile_connection_{};
@@ -38,12 +44,17 @@ private:
     std::weak_ptr<SzpontUI::Object> previous_focus_;
     bool closing_window_{};
     int active_tab_{};
+    int first_tab_{};
+    bool tabs_painted_{};
+    std::shared_ptr<SzpontUI::ListBox> sessions_;
     SzpontUI::Rect tab_bar_rect_;
     struct TabHit {
+        Tab tab;
         SzpontUI::Rect box;
         SzpontUI::Rect close_box;
     };
     std::vector<TabHit> tab_hits_;
+    SzpontUI::Rect prev_btn_, next_btn_, sessions_btn_;
     SzpontUI::Rect new_tab_btn_;
     SzpontUI::Rect find_btn_;
     SzpontUI::Rect zoom_out_btn_;
