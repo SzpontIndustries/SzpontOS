@@ -23,13 +23,21 @@ static int i915_ioctl_getparam(i915_device_t *dev, struct drm_i915_getparam *par
         case I915_PARAM_MMAP_VERSION:
             value = 1;
             break;
-        case I915_PARAM_NUM_FENCES_AVAIL:
-            value = 16;
-            break;
         case I915_PARAM_HAS_LLC:
             value = (dev->gen >= INTEL_GEN6) ? 1 : 0;
             break;
+        /* Only linear GEM objects and kernel-generated BCS blits. drm.c
+         * rejects both user execbuffer ioctls; no user tiling fences. */
+        case I915_PARAM_NUM_FENCES_AVAIL:
+        case I915_PARAM_ALLOW_BATCHBUFFER:
+        case I915_PARAM_HAS_BLT:
         case I915_PARAM_HAS_EXECBUF2:
+        case I915_PARAM_HAS_EXEC_NO_RELOC:
+        case I915_PARAM_HAS_EXEC_HANDLE_LUT:
+        case I915_PARAM_HAS_EXEC_BATCH_FIRST:
+        case I915_PARAM_HAS_EXEC_FENCE_ARRAY:
+        case I915_PARAM_HAS_EXEC_FENCE:
+        case I915_PARAM_HAS_CONTEXT_ISOLATION:
         case I915_PARAM_HAS_ALIASING_PPGTT:
         case I915_PARAM_CMD_PARSER_VERSION:
         case I915_PARAM_EXEC_ASYNC:

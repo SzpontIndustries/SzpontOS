@@ -19,6 +19,7 @@
 #include <sys/un.h>
 #include <sys/ioctl.h>
 #include <fcntl.h>
+#include <libdrm/i915_drm.h>
 #include <libdrm/virtgpu_drm.h>
 #include <time.h>
 #include <xcb/xcb.h>
@@ -451,6 +452,8 @@ static int probe_mesa(xcb_connection_t *conn, enum profile profile, int report) 
     /* Mesa can silently substitute swrast for a failed hardware driver. */
     if (profile != SHADOW && (strcasestr(renderer, "softpipe") || strcasestr(renderer, "llvmpipe") ||
                               strcasestr(renderer, "swrast") || strcasestr(renderer, "software"))) goto out;
+    /* crocus_get_name reports the Intel device name, not the driver name. */
+    if (profile == CROCUS && !strcasestr(renderer, "Intel(R)")) goto out;
 
     for (size_t frame = 0; frame < sizeof(patterns) / sizeof(patterns[0]); ++frame) {
         progress(report, DRAW);
@@ -603,46 +606,77 @@ static enum startup await_display(enum profile profile, bool render) {
     return stopping ? FAILED : result;
 }
 
-enum gpu { GPU_OTHER, GPU_I915, GPU_VIRGL };
+static int i915_param(int fd, int key) {
+    int value = -1;
+    struct drm_i915_getparam query = {.param = key, .value = &value};
+    return ioctl(fd, DRM_IOCTL_I915_GETPARAM, &query) ? -1 : value;
+}
 
-static enum gpu detect_gpu(void) {
-    int fd = open("/dev/dri/card0", O_RDWR);
-    if (fd < 0) return GPU_OTHER;
-    char name[64] = {0};
-    struct drm_version version = {.name_len = sizeof(name) - 1, .name = name};
-    enum gpu gpu = GPU_OTHER;
-    if (!ioctl(fd, DRM_IOCTL_VERSION, &version)) {
-        if (!strcmp(name, "i915")) gpu = GPU_I915;
-        if (!strcmp(name, "virtio_gpu")) {
-            uint64_t features = 0;
-            struct drm_virtgpu_getparam param = {
-                .param = VIRTGPU_PARAM_3D_FEATURES, .value = (uintptr_t)&features
-            };
-            if (!ioctl(fd, DRM_IOCTL_VIRTGPU_GETPARAM, &param) && features == 1) gpu = GPU_VIRGL;
+static bool crocus_supported(int fd) {
+    /* Intersection of i915_pci_probe (Ivy Bridge) and Mesa's Crocus IDs.
+     * The wider generation ranges in i915_pciids.h only classify devices. */
+    int id = i915_param(fd, I915_PARAM_CHIPSET_ID);
+    switch (id) {
+        case 0x0152: case 0x0156: case 0x015a:
+        case 0x0162: case 0x0166: case 0x016a:
+            break;
+        default:
+            fprintf(stderr, "[startx] Missing or unsupported i915 chipset ID (%d).\n", id);
+            return false;
+    }
+
+    /* crocus_batch.c submits a render batch first, indexed by handle LUT,
+     * with a syncobj signal on every batch. KMS blits alone don't qualify. */
+    static const int required[] = {
+        I915_PARAM_HAS_GEM, I915_PARAM_HAS_EXECBUF2, I915_PARAM_HAS_EXEC_NO_RELOC,
+        I915_PARAM_HAS_EXEC_HANDLE_LUT, I915_PARAM_HAS_EXEC_BATCH_FIRST,
+        I915_PARAM_HAS_EXEC_FENCE_ARRAY
+    };
+    for (size_t i = 0; i < sizeof(required) / sizeof(required[0]); ++i) {
+        if (i915_param(fd, required[i]) != 1) {
+            fprintf(stderr, "[startx] i915 %04x lacks required GETPARAM %d; using ShadowFB.\n",
+                    (unsigned)id, required[i]);
+            return false;
         }
     }
-    close(fd);
-    return gpu;
+    struct drm_get_cap sync = {.capability = DRM_CAP_SYNCOBJ};
+    struct drm_i915_gem_get_aperture aperture = {0};
+    return !ioctl(fd, DRM_IOCTL_GET_CAP, &sync) && sync.value == 1 &&
+           !ioctl(fd, DRM_IOCTL_I915_GEM_GET_APERTURE, &aperture) &&
+           aperture.aper_available_size && aperture.aper_available_size <= aperture.aper_size;
 }
 
 static enum profile initial_profile(void) {
-    const char *sw = getenv("XORG_SW"), *glamor = getenv("XORG_GLAMOR");
+    const char *sw = getenv("XORG_SW");
     if (sw && !strcmp(sw, "1")) {
         puts("[startx] Forced software fallback via XORG_SW=1 (xorg-sw.conf)");
         return SHADOW;
     }
-    enum gpu gpu = detect_gpu();
-    if (gpu == GPU_VIRGL) return VIRGL;
-    if (gpu == GPU_I915 && glamor && !strcmp(glamor, "1")) return CROCUS;
-    return SHADOW;
+    int fd = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+    if (fd < 0) return SHADOW;
+    char name[64] = {0};
+    struct drm_version version = {.name_len = sizeof(name) - 1, .name = name};
+    enum profile profile = SHADOW;
+    if (!ioctl(fd, DRM_IOCTL_VERSION, &version)) {
+        if (!strcmp(name, "i915")) {
+            if (crocus_supported(fd)) profile = CROCUS;
+        } else if (!strcmp(name, "virtio_gpu")) {
+            uint64_t features = 0;
+            struct drm_virtgpu_getparam param = {
+                .param = VIRTGPU_PARAM_3D_FEATURES, .value = (uintptr_t)&features
+            };
+            if (!ioctl(fd, DRM_IOCTL_VIRTGPU_GETPARAM, &param) && features == 1) profile = VIRGL;
+        }
+    }
+    close(fd);
+    return profile;
 }
 
 static int configure_mesa(enum profile profile) {
-    if (unsetenv("CROCUS_GEN8") || unsetenv("GALLIUM_DRIVER") ||
+    if (unsetenv("CROCUS_GEN8") || unsetenv("INTEL_NO_HW") || unsetenv("GALLIUM_DRIVER") ||
         unsetenv("LIBGL_ALWAYS_SOFTWARE") || unsetenv("MESA_LOADER_DRIVER_OVERRIDE")) return -1;
     if (profile == SHADOW)
         return setenv("LIBGL_ALWAYS_SOFTWARE", "1", 1) || setenv("GALLIUM_DRIVER", "softpipe", 1);
-    if (profile == CROCUS && setenv("CROCUS_GEN8", "1", 1)) return -1;
     return setenv("MESA_LOADER_DRIVER_OVERRIDE", profile == VIRGL ? "virtio_gpu" : "crocus", 1);
 }
 
