@@ -189,11 +189,11 @@ private:
     void prompt_trash_action(bool empty);
     void run_trash_action(FileOperations::Request request);
     void undo_last();
-    struct UndoGroup {
-        std::vector<FileOperations::TrashItem> trash;
-        FileOperations::Receipts transfers;
-    };
-    std::vector<UndoGroup> undo_history_;
+    void load_history(bool present);
+    void history_action(bool forget);
+    void apply_history(FileOperations::HistoryEntry entry, bool forget);
+    SzpontUI::Button history_action_{"Undo history"};
+    std::vector<FileOperations::HistoryEntry> undo_history_;
     FileOperations::Operation active_operation_{};
     void refresh_trashes(bool initial = false);
     std::string trash_for(const std::string &path) const;

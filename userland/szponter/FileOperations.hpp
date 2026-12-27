@@ -64,6 +64,12 @@ struct Capacity {
     bool blocks_known{}, nodes_known{}, node_shortage{};
 };
 
+struct HistoryEntry {
+    unsigned long id{}, revision{};
+    size_t count{};
+    std::string label{};
+};
+
 struct Result {
     bool ok{false};
     int error{0};
@@ -90,6 +96,8 @@ struct Result {
     Capacity capacity{};
     std::shared_ptr<Request> remaining{};
     std::vector<TransferOutcome> transfers{};
+    bool history_loaded{};
+    std::vector<HistoryEntry> history{};
 };
 
 struct Transfer {
@@ -108,7 +116,7 @@ struct Properties {
 Result inspect(Source source, Properties &out);
 Result change_permissions(Properties &item, mode_t rwx);
 
-enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure };
+enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget };
 std::string encode_path(const std::string &path);
 bool decode_path(const std::string &encoded, std::string &path);
 std::string trash_volume(const std::string &root);
@@ -164,7 +172,7 @@ struct Request {
     std::vector<std::shared_ptr<TransferPlan>> resume{};
     std::vector<std::string> protected_sources{};
     bool can_redirect{}, redirected{};
-    bool undoing() const { return operation == Operation::Restore && !items.empty() && items.front().files.filesystem; }
+    HistoryEntry history_entry{};
     bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::CreateDocument || operation == Operation::CreateLink; }
 };
 

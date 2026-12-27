@@ -1,6 +1,9 @@
 #include "FileOperations.hpp"
 
 #include <cerrno>
+#include <cstdlib>
+#include <sys/file.h>
+#include <sys/random.h>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
@@ -845,7 +848,7 @@ struct Publication {
 };
 
 Result publish_copy(Progress &progress, const std::string &src, Publication &target, const Transfer &expected,
-                    MergeCursor *merge = nullptr, const Receipt *undo = nullptr, const std::string &link_text = {},
+                    MergeCursor *merge = nullptr, Receipt *undo = nullptr, const std::string &link_text = {},
                     const Tree *planned = nullptr) {
     const auto &dst = target.path;
     Tree tree;
@@ -1005,6 +1008,7 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
         return r;
     }
     const bool sync_failed = !r.ok;
+    size_t remaining = tree.size();
     if (expected.moving) {
         // Publication and source removal are distinct commit points. A stop
         // during rename or fsync must still veto the first unlink.
@@ -1029,7 +1033,7 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
             progress.entries = 0;
             progress.bytes = 0;
             r = pin_parent(src, current, from.version);
-            if (r.ok) r = erase(progress, tree, src, false, dst, &current.version, false, nullptr, &expected.directory);
+            if (r.ok) r = erase(progress, tree, src, false, dst, &current.version, false, &remaining, &expected.directory);
         }
         r.source_retained = merge || (!r.ok && !r.partial && !r.published);
     }
@@ -1043,6 +1047,12 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
         journal.erase(std::remove_if(journal.begin(), journal.end(), [&](const auto &item) {
             return item->published == dst;
         }), journal.end());
+    } else if (undo && (r.source_retained || r.partial)) {
+        // Cross-volume undo has published the original. Retry only cleanup,
+        // fencing the remaining prefix against the exact restored versions.
+        tree.resize(remaining);
+        undo->tree = std::move(tree);
+        undo->retained = true;
     } else if (!undo) {
         // Publication preserves staged versions. Reading them back now could
         // accidentally authorize deletion of a concurrent writer's changes.
@@ -1108,7 +1118,7 @@ Result publish_move(Progress &progress, const std::string &src, Publication &tar
 }
 
 Result transfer(Progress &progress, const std::string &src, const std::string &path, const Transfer &expected,
-                const Receipt *undo = nullptr, Naming naming = Naming::Fixed, MergeCursor *merge = nullptr,
+                Receipt *undo = nullptr, Naming naming = Naming::Fixed, MergeCursor *merge = nullptr,
                 Tree *planned = nullptr) {
     Publication target(path, naming);
     const auto &dst = target.path;
@@ -1890,8 +1900,7 @@ RestoreTarget restore_target(const std::string &root, const std::string &name, u
 }
 
 namespace {
-// An expired receipt must not hide earlier undo groups. Keep transient I/O
-// failures retryable, but never refresh the versions from the current paths.
+// Never refresh an expired receipt from the current paths.
 bool expired(const TrashItem &item) {
     auto files = parent_of(item.source.path);
     auto info = parent_of(files) + "/info";
@@ -1910,7 +1919,8 @@ bool expired(const TrashItem &item) {
 Result trash_group(Progress &p, const Request &request) {
     Result summary;
     TrashBatch batch;
-    const bool undo = request.undoing();
+    const bool undo = request.operation == Operation::Undo;
+    const auto operation = undo ? Operation::Restore : request.operation;
     size_t done = 0, failed = 0, skipped = 0;
     for (const auto &item : request.items) {
         const auto &src = item.source;
@@ -1934,11 +1944,11 @@ Result trash_group(Progress &p, const Request &request) {
         if (r.ok && p.stop) r = cancelled();
         if (r.ok) {
             auto root = undo ? parent_of(parent.path) : request.destination;
-            Request one{request.operation, src.path, root, src.version, parent.version};
+            Request one{operation, src.path, root, src.version, parent.version};
             r = trash_operation(p, one, &batch);
         }
         for (auto &receipt : r.undo_items) summary.undo_items.push_back(std::move(receipt));
-        if (r.published && request.operation == Operation::Restore) summary.published_paths.push_back(src.path);
+        if (r.published && operation == Operation::Restore) summary.published_paths.push_back(src.path);
         summary.published |= r.published;
         summary.cleanup_failed |= r.cleanup_failed;
         if (r.ok) {
@@ -1951,9 +1961,9 @@ Result trash_group(Progress &p, const Request &request) {
         } else {
             ++failed;
             if (!summary.error) summary.error = r.error;
-            if (!r.published && !r.cleanup_failed) {
+            if (!r.published && (undo || !r.cleanup_failed)) {
                 if (undo && expired(item)) r.detail += "; undo entry expired";
-                else summary.retry_items.push_back(item);
+                summary.retry_items.push_back(item);
             }
             summary.report.push_back((r.published ? "Moved with errors: " : r.cleanup_failed ? "Check manually: " : "Failed: ") +
                                      label + " — " + r.detail);
@@ -2485,6 +2495,7 @@ Result undo_one(Progress &p, Receipt &item) {
                             {item.tree.front().source, target.version, true}, &item);
         }
         r = validate(p, item.tree, item.original, true);
+        if (r.ok) r = sync_folder(target.path);
         if (!r.ok) return r;
     }
 
@@ -2519,7 +2530,7 @@ Result undo_group(Progress &p, const Receipts &items) {
         summary.cleanup_failed |= r.cleanup_failed;
         summary.sync_failed |= r.sync_failed;
         if (r.ok) { ++done; continue; }
-        if (!r.published) summary.receipts.push_back(*it);
+        if (!r.published || r.source_retained || r.partial) summary.receipts.push_back(*it);
         else if (r.sync_failed && !r.source_retained && !r.partial) ++uncertain;
         summary.error = r.error;
         summary.conflict |= r.conflict;
@@ -3106,7 +3117,7 @@ int Executor::start(Request request) {
     progress_.phase = Phase::Scanning;
     progress_.stop = false;
     progress_.count = request_.items.empty() ? request_.sources.size() : request_.items.size();
-    if (request_.operation == Operation::Undo) progress_.count = request_.receipts.size();
+    if (request_.operation == Operation::Undo) progress_.count = request_.history_entry.count;
     progress_.irreversible = false;
     show_capacity(progress_, {});
     progress_.item = progress_.conflict_item = 0;
@@ -3132,37 +3143,44 @@ void Executor::cancel() {
     progress_.gate.compare_exchange_strong(expected, Gate::Cancelled);
 }
 
-void *Executor::run(void *self) {
-    auto &job = *static_cast<Executor *>(self);
-    auto &request = job.request_;
-    auto &progress = job.progress_;
-    if (request.operation != Operation::Undo) progress.journal = std::move(request.receipts);
-    if (request.operation == Operation::Measure) job.result_ = measure(progress, request);
-    else if (request.operation == Operation::Undo) job.result_ = undo_group(progress, request.receipts);
+namespace {
+Result execute(Progress &progress, Request &request) {
+    Result result;
+    progress.journal = std::move(request.receipts);
+    if (request.operation == Operation::Measure) result = measure(progress, request);
     else if (request.operation == Operation::PreviewRename || request.operation == Operation::BatchRename)
-        job.result_ = batch_rename(progress, request);
-    else if (request.operation == Operation::CreateLink) job.result_ = create_link(progress, request);
-    else if (request.operation == Operation::LocateLink) job.result_ = locate_link(progress, request);
-    else if (request.creating()) job.result_ = create_entry(progress, request);
-    else if (request.operation == Operation::Duplicate && request.sources.empty()) job.result_ = fail(EINVAL, "empty selection");
-    else if (!request.items.empty()) job.result_ = trash_group(progress, request);
-    else if (!request.sources.empty()) job.result_ = transfer_group(progress, request);
+        result = batch_rename(progress, request);
+    else if (request.operation == Operation::CreateLink) result = create_link(progress, request);
+    else if (request.operation == Operation::LocateLink) result = locate_link(progress, request);
+    else if (request.creating()) result = create_entry(progress, request);
+    else if (request.operation == Operation::Duplicate && request.sources.empty()) result = fail(EINVAL, "empty selection");
+    else if (!request.items.empty()) result = trash_group(progress, request);
+    else if (!request.sources.empty()) result = transfer_group(progress, request);
     else if (request.operation == Operation::Copy || request.operation == Operation::Move) {
         TransferOutcome item{{request.source, request.version}, request.destination};
         if (!request.resume.empty()) item.pending = request.resume.front();
-        job.result_ = transfer_item(progress, request, item);
-        job.result_.transfers.push_back(std::move(item));
-        prepare_retry(request, job.result_);
+        result = transfer_item(progress, request, item);
+        result.transfers.push_back(std::move(item));
+        prepare_retry(request, result);
     }
     else if (request.operation == Operation::Rename)
-        job.result_ = transfer(progress, request.source, request.destination,
+        result = transfer(progress, request.source, request.destination,
                                {request.version, request.directory, request.operation != Operation::Copy});
-    else job.result_ = trash_operation(progress, request);
-    if (request.operation != Operation::Undo) job.result_.receipts.swap(progress.journal);
-    job.result_.capacity = progress.capacity;
-    if (job.result_.remaining) job.result_.remaining->receipts = job.result_.receipts;
-    job.result_.irreversible = progress.irreversible;
-    progress.phase = Phase::Finished;
+    else result = trash_operation(progress, request);
+    result.receipts.swap(progress.journal);
+    result.capacity = progress.capacity;
+    if (result.remaining) result.remaining->receipts = result.receipts;
+    result.irreversible = progress.irreversible;
+    return result;
+}
+
+#include "UndoJournal.inc"
+} // namespace
+
+void *Executor::run(void *self) {
+    auto &job = *static_cast<Executor *>(self);
+    job.result_ = journaled(job.progress_, job.request_);
+    job.progress_.phase = Phase::Finished;
     return nullptr;
 }
 
