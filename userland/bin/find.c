@@ -100,13 +100,31 @@ static bool matches(const char *p, const char *s, bool fold) {
     return !*p;
 }
 
-enum op { ALWAYS, NAME, INAME, PATH, TYPE, SIZE, MTIME, MMIN, NEWER, EMPTY,
+/* A dangling link still has its own identity. Recheck the entry after a
+ * failed lookup so a vanished name is not mistaken for a broken link. */
+static int metadata(const char *path, bool logical, struct stat *st) {
+    if (!logical) return lstat(path, st);
+    if (stat(path, st) == 0) return 0;
+    if (errno != ENOENT && errno != ENOTDIR) return -1;
+    int error = errno;
+    if (lstat(path, st) < 0) return -1;
+    if (S_ISLNK(st->st_mode)) return 0;
+    errno = error;
+    return -1;
+}
+
+enum op { ALWAYS, NAME, INAME, LNAME, ILNAME, PATH, TYPE, SAMEFILE, INUM, LINKS,
+          SIZE, MTIME, MMIN, NEWER, EMPTY,
           PRINT, PRINT0, PRUNE, NOT, AND, OR };
 typedef struct expr {
     enum op op;
     union {
         const char *arg;
         struct timespec reference;
+        struct {
+            dev_t dev;
+            ino_t ino;
+        } identity;
         struct {
             uint64_t count, unit;
             char sign;
@@ -158,7 +176,7 @@ static uint64_t parse_number(Expr *e, const char *arg) {
         }
     } else {
         if (*p) fatal("invalid number", arg);
-        if (e->op != ALWAYS) {
+        if (e->op == MTIME || e->op == MMIN) {
             need_clock = true;
             e->number.unit = e->op == MTIME ? 86400 : 60;
         }
@@ -187,6 +205,11 @@ static Expr *primary(unsigned nesting) {
     enum op op = ALWAYS;
     if (take("-name")) op = NAME;
     else if (take("-iname")) op = INAME;
+    else if (take("-lname")) op = LNAME;
+    else if (take("-ilname")) op = ILNAME;
+    else if (take("-samefile")) op = SAMEFILE;
+    else if (take("-inum")) op = INUM;
+    else if (take("-links")) op = LINKS;
     else if (take("-path")) op = PATH;
     else if (take("-type")) op = TYPE;
     else if (take("-size")) op = SIZE;
@@ -198,11 +221,15 @@ static Expr *primary(unsigned nesting) {
     const char *arg = *tokens++;
     if (op == TYPE && (!arg[0] || arg[1] || !strchr("bcdflps", arg[0]))) fatal("invalid type", arg);
     Expr *e = node(op, NULL, NULL);
-    if (op == NEWER) {
+    if (op == NEWER || op == SAMEFILE) {
         struct stat ref;
-        if ((follow == 'P' ? lstat(arg, &ref) : stat(arg, &ref)) < 0) fatal(arg, strerror(errno));
-        e->reference = ref.st_mtim;
-    } else if (op == ALWAYS || op == SIZE || op == MTIME || op == MMIN) {
+        if (metadata(arg, follow != 'P', &ref) < 0) fatal(arg, strerror(errno));
+        if (op == NEWER) e->reference = ref.st_mtim;
+        else {
+            e->identity.dev = ref.st_dev;
+            e->identity.ino = ref.st_ino;
+        }
+    } else if (op == ALWAYS || op == SIZE || op == MTIME || op == MMIN || op == INUM || op == LINKS) {
         e->number.count = parse_number(e, arg);
         if (!strcmp(word, "-mindepth")) min_depth = e->number.count;
         if (!strcmp(word, "-maxdepth")) max_depth = e->number.count;
@@ -244,6 +271,9 @@ typedef struct {
     const char *name;
     char type;
     struct stat st;
+    char *target;
+    size_t target_capacity;
+    bool target_checked;
     bool prune, logical, checked, empty;
     DIR *dir;
     const char *next;
@@ -274,12 +304,54 @@ static void emit(Entry *entry, char separator) {
     entry->path[entry->len] = 0;
 }
 
+static char *grow(char *buf, size_t *capacity, size_t len, size_t extra);
+
+/* Read the stored spelling only if a link predicate is reached. Reuse the
+ * buffer across visits and the same snapshot across predicates. */
+static bool link_matches(const Expr *e, Entry *entry) {
+    if (entry->type != 'l') return false;
+    if (!entry->target_checked) {
+        entry->target_checked = true;
+        size_t need = 128;
+        for (;;) {
+            entry->target = grow(entry->target, &entry->target_capacity, need, 1);
+            ssize_t n;
+            do {
+                n = readlink(entry->path, entry->target, entry->target_capacity);
+            } while (n < 0 && errno == EINTR);
+            if (n < 0) {
+                report(entry->path);
+                entry->target[0] = 0;
+                return false;
+            }
+            if ((size_t)n == entry->target_capacity) {
+                need = entry->target_capacity;
+                continue;
+            }
+            if (entry->st.st_size > n) {
+                fprintf(stderr, "find: %s: incomplete link target\n", entry->path);
+                status = 1;
+                entry->target[0] = 0;
+                return false;
+            }
+            entry->target[n] = 0;
+            break;
+        }
+    }
+    return entry->target[0] && matches(e->arg, entry->target, e->op == ILNAME);
+}
+
 static bool evaluate(const Expr *e, Entry *entry) {
     switch (e->op) {
     case AND: return evaluate(e->left, entry) && evaluate(e->right, entry);
     case OR: return evaluate(e->left, entry) || evaluate(e->right, entry);
     case NOT: return !evaluate(e->left, entry);
     case NAME: case INAME: return matches(e->arg, entry->name, e->op == INAME);
+    case LNAME: case ILNAME: return link_matches(e, entry);
+    case SAMEFILE:
+        return entry->st.st_dev == e->identity.dev && entry->st.st_ino == e->identity.ino;
+    case INUM: return compare(e, entry->st.st_ino);
+    case LINKS: return compare(e, entry->st.st_nlink);
     case PATH: return matches(e->arg, entry->path, false);
     case TYPE: return entry->type == *e->arg;
     case SIZE: {
@@ -407,17 +479,9 @@ static Frame *read_directory(Frame *parent, Entry *entry) {
 
 static Frame *visit(Frame *parent, Entry *entry, size_t depth, const Expr *expr) {
     entry->logical = follow == 'L' || (follow == 'H' && !depth);
-    if (lstat(entry->path, &entry->st) < 0) {
+    if (metadata(entry->path, entry->logical, &entry->st) < 0) {
         report(entry->path);
         return NULL;
-    }
-    if (entry->logical && S_ISLNK(entry->st.st_mode)) {
-        struct stat target;
-        if (stat(entry->path, &target) == 0) entry->st = target;
-        else if (errno != ENOENT && errno != ENOTDIR) {
-            report(entry->path);
-            return NULL;
-        }
     }
     entry->type = file_type(entry->st.st_mode);
     if (entry->type == 'd') {
@@ -430,6 +494,7 @@ static Frame *visit(Frame *parent, Entry *entry, size_t depth, const Expr *expr)
         }
     }
     entry->prune = false;
+    entry->target_checked = false;
     entry->checked = entry->empty = false;
     entry->next = NULL;
     if (depth >= min_depth && evaluate(expr, entry) && implicit_print) emit(entry, '\n');
@@ -472,6 +537,7 @@ static void walk(const char *root, const Expr *expr) {
             ++depth;
         }
     }
+    free(entry.target);
     free(entry.path);
 }
 
