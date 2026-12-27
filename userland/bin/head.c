@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -8,6 +9,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 
 typedef enum { AUTO, RAW, UTF8, UTF16LE, UTF16BE, WINDOWS1250, ISO88592 } Encoding;
@@ -349,11 +351,18 @@ done:
     return result;
 }
 
+#include "head_collection.h"
+
 int main(int argc, char **argv) {
     struct limit limit = {.count = 10};
     Encoding encoding = RAW;
     bool byte_option = false;
-    const char *usage = "Usage: head [-qv] [--encoding=NAME] [-n COUNT | -c COUNT] [--] [FILE ...]\n"
+    const char *manifest = NULL, *base = NULL;
+    const char *usage = "Usage: head [-qv] [--encoding=NAME] [-n COUNT | -c COUNT]\n"
+                        "            [--files0-from=FILE [--base=DIR] | [--] FILE ...]\n"
+                        "  --files0-from=FILE  Literal NUL-terminated regular file names (- reads stdin).\n"
+                        "    Up to 4096 entries and 1 MiB. A listed - is a file name.\n"
+                        "  --base=DIR  Resolve relative entries beneath DIR; no .. or symlinks.\n"
                         "  --encoding=NAME  Convert lines to UTF-8; incompatible with -c.\n"
                         "    auto (UTF BOM, otherwise UTF-8), UTF-8, UTF-16LE, UTF-16BE,\n"
                         "    Windows-1250 (cp1250), ISO-8859-2 (latin2)\n";
@@ -367,6 +376,24 @@ int main(int argc, char **argv) {
         if (!strcmp(argv[i], "--help")) {
             fputs(usage, stdout);
             return 0;
+        }
+        if (!strncmp(argv[i], "--files0-from=", 14) || !strcmp(argv[i], "--files0-from")) {
+            const char *file = argv[i][13] ? argv[i] + 14 : argv[++i];
+            if (manifest || !file || !*file) {
+                fputs("head: specify one nonempty --files0-from=FILE\n", stderr);
+                return 1;
+            }
+            manifest = file;
+            continue;
+        }
+        if (!strncmp(argv[i], "--base=", 7) || !strcmp(argv[i], "--base")) {
+            const char *dir = argv[i][6] ? argv[i] + 7 : argv[++i];
+            if (base || !dir || !*dir) {
+                fputs("head: specify one nonempty --base=DIR\n", stderr);
+                return 1;
+            }
+            base = dir;
+            continue;
         }
         if (!strncmp(argv[i], "--encoding=", 11) || !strcmp(argv[i], "--encoding")) {
             const char *name = argv[i][10] ? argv[i] + 11 : argv[++i];
@@ -400,19 +427,46 @@ int main(int argc, char **argv) {
         fprintf(stderr, "head: --encoding cannot be combined with -c\n");
         return 1;
     }
+    if ((manifest && i < argc) || (base && !manifest)) {
+        fputs(manifest ? "head: cannot combine --files0-from with file operands\n"
+                       : "head: --base requires --files0-from\n", stderr);
+        return 1;
+    }
     signal(SIGPIPE, SIG_IGN);
-    bool show = headers > 0 || (!headers && argc - i > 1);
+    int total = i < argc ? argc - i : 1;
+    int root = -1;
+    char *paths = NULL;
+    struct stat output;
+    if (manifest) {
+        if (fstat(STDOUT_FILENO, &output)) {
+            perror("head: standard output");
+            return 1;
+        }
+        if (base) {
+            root = open_retry(AT_FDCWD, base, O_DIRECTORY | O_NOFOLLOW);
+            if (root < 0) {
+                fprintf(stderr, "head: %s: %s\n", safe_name(base), strerror(errno));
+                return 1;
+            }
+        }
+        paths = read_manifest(manifest, root, &output, &total);
+        if (!paths) {
+            if (root >= 0) close(root);
+            return 1;
+        }
+    }
+    bool show = headers > 0 || (!headers && total > 1);
     bool printed = false;
     int status = 0;
-    do {
-        const char *path = i < argc ? argv[i] : "-";
-        bool from_stdin = !strcmp(path, "-");
-        const char *name = from_stdin ? "standard input" : path;
+    char *next = paths;
+    for (int j = 0; j < total; ++j) {
+        const char *path = next ? next : i < argc ? argv[i + j] : "-";
+        if (next) next += strlen(next) + 1;
+        bool from_stdin = !manifest && !strcmp(path, "-");
+        const char *name = from_stdin ? "standard input" : safe_name(path);
         int fd = STDIN_FILENO;
         if (!from_stdin) {
-            do {
-                fd = open(path, O_RDONLY, 0);
-            } while (fd < 0 && errno == EINTR);
+            fd = manifest ? open_document(root, path, &output) : open_retry(AT_FDCWD, path, 0);
             if (fd < 0) {
                 fprintf(stderr, "head: cannot open '%s': %s\n", name, strerror(errno));
                 status = 1;
@@ -443,6 +497,11 @@ int main(int argc, char **argv) {
             status = 1;
         }
         if (result == OUTPUT_ERROR) break;
-    } while (++i < argc);
+    }
+    free(paths);
+    if (root >= 0 && close(root)) {
+        perror("head: close base directory");
+        status = 1;
+    }
     return status;
 }
