@@ -179,10 +179,11 @@ struct TerminalWidget::ExportJob {
     std::weak_ptr<TerminalSession> session;
     std::string text;
     FilePicker::SaveTarget target;
+    file_version_t published_version{};
     struct stat selected{};
     pthread_t thread{};
     std::atomic<bool> done{}, cancelled{};
-    bool running{}, confirmed{}, published{}, sync_failed{};
+    bool running{}, confirmed{}, published{}, sync_failed{}, sync_conflict{};
     int error{};
 
     ~ExportJob() { if (running) pthread_join(thread, nullptr); }
@@ -251,6 +252,44 @@ struct TerminalWidget::ExportJob {
         return 0;
     }
 
+    struct DirectoryGuard {
+        int fd;
+        ~DirectoryGuard() { close(fd); }
+    };
+
+    int retry_sync() {
+        sync_conflict = false;
+        auto binding_error = [this](int cause) {
+            sync_conflict = cause == EAGAIN || cause == ENOENT || cause == ELOOP ||
+                            cause == ENOTDIR || cause == EISDIR;
+            return cause;
+        };
+        auto slash = target.path.rfind('/');
+        auto folder = target.path.substr(0, slash ? slash : 1);
+        int directory = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (directory < 0) return binding_error(errno);
+        DirectoryGuard guard{directory};
+        file_version_t pinned{};
+        if (fversion(directory, &pinned)) return errno;
+        if (!same_object(target.parent, pinned)) return binding_error(EAGAIN);
+
+        // Check the path binding on both sides of the barrier. Sibling edits
+        // may advance the directory revision without replacing the parent.
+        auto verify = [&]() -> int {
+            file_version_t parent{}, document{};
+            if (szpont_lversion(folder.c_str(), &parent)) return errno;
+            if (!same_object(pinned, parent)) return EAGAIN;
+            if (szpont_lversion(target.path.c_str(), &document)) return errno;
+            if (!same_object(published_version, document) ||
+                published_version.changes != document.changes) return EAGAIN;
+            return 0;
+        };
+        if (int cause = verify()) return binding_error(cause);
+        int result = fsync(directory) ? errno : 0;
+        if (int cause = verify()) return binding_error(cause);
+        return result;
+    }
+
     int save() {
         if (cancelled) return ECANCELED;
         const auto &path = target.path;
@@ -262,10 +301,7 @@ struct TerminalWidget::ExportJob {
         if (temp.size() >= 256 || path.size() >= 256) return ENAMETOOLONG;
         int directory = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (directory < 0) return errno;
-        struct DirectoryGuard {
-            int fd;
-            ~DirectoryGuard() { close(fd); }
-        } guard{directory};
+        DirectoryGuard guard{directory};
         file_version_t current{};
         if (fversion(directory, &current)) return errno;
         if (!same_object(target.parent, current)) return EAGAIN;
@@ -313,6 +349,9 @@ struct TerminalWidget::ExportJob {
             if (staged.filesystem) commit(true);
             return result;
         }
+        // Sibling publication preserves the source version. Never adopt a
+        // replacement observed by looking up the destination after commit.
+        published_version = staged;
         published = true;
         return fsync(directory) ? errno : 0;
     }
@@ -346,7 +385,7 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
         add_menu_action("Export history…  Ctrl+Shift+H", [this] { export_text(TerminalSession::ExportRange::History); });
         replace_dialog_ = std::make_shared<DialogPanel>();
         add_child(replace_dialog_);
-        replace_dialog_->on_dismissed.connect([this] { if (is_visible()) restore_input_focus(); });
+        replace_dialog_->on_dismissed.connect([this] { if (is_visible()) focus_input(); });
         auto &profiles = TerminalProfiles::instance();
         profile_ = profiles.current();
         term_conn_ = profiles.changed.connect([this] { apply_profile(TerminalProfiles::instance().current()); });
@@ -369,6 +408,8 @@ TerminalWidget::~TerminalWidget() {
 }
 
 void TerminalWidget::request_close(TerminalSession::Activity reviewed) {
+    if (pending_sync_) return review_export_sync();
+    if (exporting_ && exporting_->running) return show_notice("Wait for export before closing");
     auto session = state_.session;
     if (reviewed.leader <= 1 || session->closing() || reviewed.leader != session->child_pid()) return;
     close_requested_ = true;
@@ -587,6 +628,7 @@ std::string TerminalWidget::exit_label() const {
 
 void TerminalWidget::restart() {
     if (!finished() || closing() || starting_) return;
+    if (pending_sync_) return review_export_sync();
     start_async(command_, custom_title_, {}, [this](bool ok) {
         if (!ok) show_toast("Restart failed: " + start_error_);
     });
@@ -607,8 +649,9 @@ bool TerminalWidget::launch(const std::vector<std::string> &exec_args, const std
                             const std::string &directory, std::function<void(bool)> complete,
                             std::optional<file_version_t> approved) {
     auto *app = Application::instance();
-    if (!app || mode_ != Mode::Interactive || weak_from_this().expired() || state_.session->alive() || starting_) {
-        int code = state_.session->alive() || starting_ ? EBUSY : EINVAL;
+    if (!app || mode_ != Mode::Interactive || weak_from_this().expired() || state_.session->alive() || starting_ || export_pending()) {
+        int code = state_.session->alive() || starting_ || export_pending() ? EBUSY : EINVAL;
+        if (pending_sync_) review_export_sync();
         start_error_ = std::strerror(code);
         error(code);
         errno = code;
@@ -919,7 +962,8 @@ void TerminalWidget::show_notice(std::string message) {
 }
 
 void TerminalWidget::export_text(TerminalSession::ExportRange range) try {
-    if (!window() || mode_ != Mode::Interactive || closing() || state_.review) return;
+    if (!window() || mode_ != Mode::Interactive || closing() || starting_ || state_.review) return;
+    if (pending_sync_) return review_export_sync();
     if (exporting_ || replace_dialog_->is_visible() || (export_picker_ && export_picker_->is_visible()))
         return show_notice("Export already in progress");
     menu_open_ = false;
@@ -976,11 +1020,29 @@ void TerminalWidget::confirm_export() {
         });
 }
 
+void TerminalWidget::review_export_sync() {
+    if (!pending_sync_ || !is_visible() || !window() || replace_dialog_->is_visible()) return;
+    menu_open_ = false;
+    if (exporting_) return show_notice("Syncing export folder…");
+    cancel_paste();
+    auto job = pending_sync_;
+    replace_dialog_->present(job->sync_conflict ? "Export conflict" : "Export saved; durability unconfirmed",
+        (job->sync_conflict ? std::string("File or folder changed. Durability unconfirmed.")
+                            : std::string("Folder sync failed: ") + std::strerror(job->error)) + "\n" + job->target.path,
+        "Retry sync", [this, job] {
+            if (pending_sync_ == job && !exporting_) start_export(job);
+        }, "Dismiss", [this, job] {
+            if (pending_sync_ != job || exporting_) return;
+            pending_sync_.reset();
+            show_notice("Warning dismissed; export durability unconfirmed");
+        });
+}
+
 void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
     job->done = false;
     int rc = pthread_create(&job->thread, nullptr, [](void *data) -> void * {
         auto &job = *static_cast<ExportJob *>(data);
-        try { job.error = job.save(); }
+        try { job.error = job.published ? job.retry_sync() : job.save(); }
         catch (const std::bad_alloc &) { job.error = ENOMEM; }
         job.done.store(true);
         return nullptr;
@@ -988,6 +1050,7 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
     if (rc) return show_notice("Cannot start export worker");
     job->running = true;
     exporting_ = std::move(job);
+    if (pending_sync_) show_notice("Syncing export folder…");
     export_timer_ = Application::instance()->set_interval(80, [weak = weak_from_this()] {
         auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
         if (!self || !self->exporting_ || !self->exporting_->done.load()) return;
@@ -996,13 +1059,22 @@ void TerminalWidget::start_export(std::shared_ptr<ExportJob> job) {
         auto job = std::move(self->exporting_);
         pthread_join(job->thread, nullptr);
         job->running = false;
+        if (job->published && job->error) {
+            std::string().swap(job->text);
+            self->pending_sync_ = std::move(job);
+            self->show_notice({});
+            return self->review_export_sync();
+        }
+        if (self->pending_sync_ == job) {
+            self->pending_sync_.reset();
+            return self->show_notice("Export folder synced: " + job->target.path);
+        }
         if (self->closing() || self->state_.session != job->session.lock()) return;
         if (!job->error && !job->published) {
             self->exporting_ = std::move(job);
             return self->confirm_export();
         }
         if (!job->error) self->show_notice("Exported UTF-8: " + job->target.path);
-        else if (job->published) self->show_notice("File saved, but folder sync failed");
         else if (job->error == ECANCELED) self->show_notice("Export cancelled");
         else if (job->error == ENOSPC) self->show_notice("Export failed: no space left");
         else if (job->sync_failed) self->show_notice("Export failed: file sync failed");
@@ -1344,14 +1416,16 @@ void TerminalWidget::on_paint(Painter &painter) {
         painter.draw_text(bar, (link->path.empty() ? link->address : link->path) + "  ·  " + hint, current_theme().caption_font(), pal.accent,
                           TextAlignment::Left, VerticalAlignment::Center);
     } else if (profile_.status_bar) paint_status_bar(painter, pal);
-    if (!state_.notice_message.empty()) {
+    if (!state_.notice_message.empty() || pending_sync_) {
         const auto &theme = current_theme();
         Rect bar{0, height() - ui_px(28), width(), ui_px(28)};
         painter.fill_rect(bar, theme.surface());
-        painter.draw_text(bar, state_.notice_message, theme.caption_font(), theme.text_primary(),
+        auto message = state_.notice_message.empty() ? "Export durability unconfirmed — Ctrl+Shift+H to review"
+                                                     : state_.notice_message.c_str();
+        painter.draw_text(bar, message, theme.caption_font(), theme.text_primary(),
                           TextAlignment::Center, VerticalAlignment::Center);
         // Start the notice lifetime only when its own tab is painted.
-        if (!state_.notice_timer) {
+        if (!state_.notice_timer && !state_.notice_message.empty() && !(pending_sync_ && exporting_)) {
             state_.notice_timer = Application::instance()->set_timeout(5000, [weak = weak_from_this(), session = std::weak_ptr(state_.session)] {
                 auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
                 if (!self || self->state_.session != session.lock()) return;
@@ -2303,8 +2377,13 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
 }
 
 void TerminalWidget::restore_input_focus() {
+    if (pending_sync_) review_export_sync();
     confirm_export();
     if (replace_dialog_ && replace_dialog_->is_visible()) return;
+    focus_input();
+}
+
+void TerminalWidget::focus_input() {
     if (search_open_ && !is_focused()) search_box_->set_focus();
     else set_focus();
 }
