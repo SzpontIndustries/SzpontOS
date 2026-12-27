@@ -23,7 +23,6 @@ constexpr uint32_t INDEXED_COLOR_BASE = 0x100u;
 
 enum CellAttr : uint16_t {
     AttrBold      = 1 << 0,
-    AttrUnderline = 1 << 1,
     AttrReverse   = 1 << 2,
     AttrDim       = 1 << 3,
     AttrItalic    = 1 << 4,
@@ -32,6 +31,12 @@ enum CellAttr : uint16_t {
 };
 
 enum class CursorShape { Block, Underline, Beam };
+enum class UnderlineStyle : uint8_t { Off, Single, Double, Wavy, Dotted, Dashed };
+
+struct Underline {
+    uint32_t color{DEFAULT_FG_COLOR}; // Inherit the rendered foreground, including reverse video.
+    UnderlineStyle style{};
+};
 
 struct Cell {
     uint32_t codepoint{' '};
@@ -40,6 +45,7 @@ struct Cell {
     uint16_t attrs{0};
     bool printed{}; // A typed space occupies a position; grid padding does not.
     uint8_t width{1}; // 0 is the trailing column of a width-2 graphic.
+    Underline underline{};
     // Immutable suffix shared by history, REP and frozen DEC 2026 frames.
     static constexpr size_t max_suffix = 16;
     std::shared_ptr<const std::u32string> suffix{};
@@ -300,6 +306,7 @@ private:
         int reflow_delta{}; // Logical row relative to the clamped grid position.
         uint32_t fg{DEFAULT_FG_COLOR}, bg{DEFAULT_BG_COLOR};
         uint16_t attrs{};
+        Underline underline{};
         bool graphics[2]{};
         bool shift_out{}, origin{}, wrap_pending{};
         bool auto_wrap{true};
@@ -344,7 +351,10 @@ private:
     int scrollback_limit_{5000};
 
     ParserState state_{ParserState::Normal};
-    int csi_args_[16]{};
+    // Flat fields, with -1 for omissions and a flag for each preceding ':'.
+    static constexpr int max_csi_fields = 64;
+    int csi_args_[max_csi_fields]{};
+    bool csi_sub_[max_csi_fields]{};
     int csi_argc_{0};
     bool csi_private_{false};
     char csi_intermediate_{};

@@ -31,6 +31,39 @@ Color brighten_bold(Color c) {
         c.a);
 }
 
+void draw_underline(Painter &painter, Rect cell, int grid_x, int baseline,
+                    UnderlineStyle style, Color color) {
+    const int stroke = std::max(1, std::min(ui_px(1), cell.height / 3));
+    const int height = style == UnderlineStyle::Double || style == UnderlineStyle::Wavy
+                     ? 3 * stroke : stroke;
+    const int y = cell.y + std::clamp(baseline + ui_px(2) - (height - stroke) / 2,
+                                      0, std::max(0, cell.height - height));
+    if (style == UnderlineStyle::Single || style == UnderlineStyle::Double) {
+        painter.fill_rect({cell.x, y, cell.width, stroke}, color);
+        if (style == UnderlineStyle::Double)
+            painter.fill_rect({cell.x, y + 2 * stroke, cell.width, stroke}, color);
+        return;
+    }
+
+    // Anchor patterns to the grid so cell boundaries and wide clusters do
+    // not restart the pattern, even when repainting just the cursor column.
+    const int end = cell.x + cell.width;
+    if (style == UnderlineStyle::Wavy) {
+        for (int x = cell.x; x < end; ++x) {
+            int phase = (x - grid_x) % (4 * stroke);
+            int offset = std::abs(phase - 2 * stroke);
+            painter.fill_rect({x, y + offset, 1, stroke}, color);
+        }
+    } else {
+        const int mark = style == UnderlineStyle::Dotted ? stroke : 4 * stroke;
+        const int period = mark + 2 * stroke;
+        for (int x = cell.x - (cell.x - grid_x) % period; x < end; x += period) {
+            int left = std::max(cell.x, x), right = std::min(end, x + mark);
+            if (left < right) painter.fill_rect({left, y, right - left, stroke}, color);
+        }
+    }
+}
+
 int mouse_button(MouseButton button) {
     return button == MouseButton::Middle ? 1 : button == MouseButton::Right ? 2 : 0;
 }
@@ -1195,8 +1228,11 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
                     painter.draw_glyph({cr.x + 1, cr.y + baseline_}, *bmp, fg.with_opacity(0.75f));
             }
         }
-        if (cell.attrs & AttrUnderline)
-            painter.fill_rect({cr.x, cr.y + baseline_ + ui_px(2), cr.width, std::max(1, ui_px(1))}, fg);
+        if (cell.underline.style != UnderlineStyle::Off) {
+            Color ink = cell.underline.color == DEFAULT_FG_COLOR ? fg
+                      : Color::from_argb(sess.resolve_color(cell.underline.color));
+            draw_underline(painter, cr, grid_rect_.x, baseline_, cell.underline.style, ink);
+        }
         if (cell.attrs & AttrStrike)
             painter.fill_rect({cr.x, cr.y + cell_h_ / 2, cr.width, std::max(1, ui_px(1))}, fg);
     };

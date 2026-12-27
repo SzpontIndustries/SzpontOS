@@ -213,6 +213,7 @@ void TerminalSession::reset_attributes() {
     screen_.cursor.fg = DEFAULT_FG_COLOR;
     screen_.cursor.bg = DEFAULT_BG_COLOR;
     screen_.cursor.attrs = 0;
+    screen_.cursor.underline = {};
 }
 
 void TerminalSession::reset_terminal() {
@@ -1013,7 +1014,7 @@ int TerminalSession::Row::extent() const {
     if (wrapped) return n - int(padded);
     while (n) {
         const auto &cell = cells[n - 1];
-        if (cell.printed || cell.codepoint != ' ' || cell.attrs ||
+        if (cell.printed || cell.codepoint != ' ' || cell.attrs || cell.underline.style != UnderlineStyle::Off ||
             cell.fg != DEFAULT_FG_COLOR || cell.bg != DEFAULT_BG_COLOR) break;
         --n;
     }
@@ -1401,56 +1402,89 @@ void TerminalSession::handle_sgr() {
         reset_attributes();
         return;
     }
-    for (int i = 0; i < csi_argc_; ++i) {
-        int code = csi_args_[i];
+    auto &cursor = screen_.cursor;
+    auto group_end = [&](int start) {
+        int end = start + 1;
+        while (end < csi_argc_ && csi_sub_[end]) ++end;
+        return end;
+    };
+    for (int next = 0; next < csi_argc_;) {
+        const int i = next;
+        next = group_end(i);
+        const int count = next - i;
+        const int code = std::max(0, csi_args_[i]);
+        if (code == 38 || code == 48 || code == 58) {
+            // An unknown semicolon mode has no safe payload boundary.
+            if (count == 1 && (next == csi_argc_ || group_end(next) != next + 1)) return;
+            const int mode = csi_args_[i + 1];
+            if (mode != 2 && mode != 5) {
+                if (count == 1) return;
+                continue;
+            }
+            const int components = mode == 2 ? 3 : 1;
+            int first = i + 2;
+            if (count > 1) {
+                // RGB may include an omitted or default color-space identifier.
+                if (mode == 2 && count == 6 && csi_args_[first] <= 0) ++first;
+            } else {
+                // Consume all component groups before validating any of them.
+                next = first;
+                for (int n = 0; n < components; ++n) {
+                    if (next == csi_argc_) return;
+                    next = group_end(next);
+                }
+            }
+            if (next - first != components) continue;
+            if (!std::all_of(csi_args_ + first, csi_args_ + next,
+                             [](int v) { return v >= 0 && v <= 255; })) continue;
+            const int *v = csi_args_ + first;
+            uint32_t color = mode == 5 ? INDEXED_COLOR_BASE + v[0]
+                                      : 0xFF000000u | (v[0] << 16) | (v[1] << 8) | v[2];
+            if (code == 38) cursor.fg = color;
+            else if (code == 48) cursor.bg = color;
+            else cursor.underline.color = color;
+            continue;
+        }
+        if (count > 1) {
+            if (code == 4 && count == 2) {
+                int style = csi_args_[i + 1];
+                if (style >= 0 && style <= static_cast<int>(UnderlineStyle::Dashed))
+                    cursor.underline.style = static_cast<UnderlineStyle>(style);
+            }
+            continue;
+        }
         if (code == 0) reset_attributes();
         else if (code == 1) screen_.cursor.attrs |= AttrBold;
         else if (code == 2) screen_.cursor.attrs |= AttrDim;
         else if (code == 3) screen_.cursor.attrs |= AttrItalic;
-        else if (code == 4) screen_.cursor.attrs |= AttrUnderline;
+        else if (code == 4) cursor.underline.style = UnderlineStyle::Single;
         else if (code == 5) screen_.cursor.attrs |= AttrBlink;
         else if (code == 7) screen_.cursor.attrs |= AttrReverse;
         else if (code == 9) screen_.cursor.attrs |= AttrStrike;
+        else if (code == 21) cursor.underline.style = UnderlineStyle::Double;
         else if (code == 22) screen_.cursor.attrs &= ~(AttrBold | AttrDim);
         else if (code == 23) screen_.cursor.attrs &= ~AttrItalic;
-        else if (code == 24) screen_.cursor.attrs &= ~AttrUnderline;
+        else if (code == 24) cursor.underline.style = UnderlineStyle::Off;
         else if (code == 25) screen_.cursor.attrs &= ~AttrBlink;
         else if (code == 27) screen_.cursor.attrs &= ~AttrReverse;
         else if (code == 29) screen_.cursor.attrs &= ~AttrStrike;
         else if (code >= 30 && code <= 37) screen_.cursor.fg = INDEXED_COLOR_BASE + (code - 30);
-        else if (code == 38) {
-            if (i + 2 < csi_argc_ && csi_args_[i + 1] == 5) {
-                if (csi_args_[i + 2] < 256) screen_.cursor.fg = INDEXED_COLOR_BASE + csi_args_[i + 2];
-                i += 2;
-            } else if (i + 4 < csi_argc_ && csi_args_[i + 1] == 2) {
-                uint8_t r = static_cast<uint8_t>(std::clamp(csi_args_[i + 2], 0, 255));
-                uint8_t g = static_cast<uint8_t>(std::clamp(csi_args_[i + 3], 0, 255));
-                uint8_t b = static_cast<uint8_t>(std::clamp(csi_args_[i + 4], 0, 255));
-                screen_.cursor.fg = 0xFF000000u | (static_cast<uint32_t>(r) << 16) |
-                          (static_cast<uint32_t>(g) << 8) | b;
-                i += 4;
-            }
-        } else if (code == 39) screen_.cursor.fg = DEFAULT_FG_COLOR;
+        else if (code == 39) cursor.fg = DEFAULT_FG_COLOR;
         else if (code >= 40 && code <= 47) screen_.cursor.bg = INDEXED_COLOR_BASE + (code - 40);
-        else if (code == 48) {
-            if (i + 2 < csi_argc_ && csi_args_[i + 1] == 5) {
-                if (csi_args_[i + 2] < 256) screen_.cursor.bg = INDEXED_COLOR_BASE + csi_args_[i + 2];
-                i += 2;
-            } else if (i + 4 < csi_argc_ && csi_args_[i + 1] == 2) {
-                uint8_t r = static_cast<uint8_t>(std::clamp(csi_args_[i + 2], 0, 255));
-                uint8_t g = static_cast<uint8_t>(std::clamp(csi_args_[i + 3], 0, 255));
-                uint8_t b = static_cast<uint8_t>(std::clamp(csi_args_[i + 4], 0, 255));
-                screen_.cursor.bg = 0xFF000000u | (static_cast<uint32_t>(r) << 16) |
-                          (static_cast<uint32_t>(g) << 8) | b;
-                i += 4;
-            }
-        } else if (code == 49) screen_.cursor.bg = DEFAULT_BG_COLOR;
+        else if (code == 49) cursor.bg = DEFAULT_BG_COLOR;
+        else if (code == 59) cursor.underline.color = DEFAULT_FG_COLOR;
         else if (code >= 90 && code <= 97) screen_.cursor.fg = INDEXED_COLOR_BASE + (code - 90 + 8);
         else if (code >= 100 && code <= 107) screen_.cursor.bg = INDEXED_COLOR_BASE + (code - 100 + 8);
     }
 }
 
 void TerminalSession::handle_csi(char final_char) {
+    if (final_char != 'm' || csi_private_ || csi_intermediate_) {
+        for (int i = 0; i < csi_argc_; ++i) {
+            if (csi_sub_[i]) return;
+            if (csi_args_[i] < 0) csi_args_[i] = 0;
+        }
+    }
     int arg1 = (csi_argc_ > 0 && csi_args_[0] > 0) ? csi_args_[0] : 1;
     int arg2 = (csi_argc_ > 1 && csi_args_[1] > 0) ? csi_args_[1] : 1;
 
@@ -1712,9 +1746,10 @@ void TerminalSession::put_graphic(Cell graphic, bool widening) {
         graphic.fg = c.fg;
         graphic.bg = c.bg;
         graphic.attrs = c.attrs;
+        graphic.underline = c.underline;
     }
     cells[c.x] = screen_.last_graphic = graphic;
-    if (graphic.width == 2) cells[c.x + 1] = {0, graphic.fg, graphic.bg, graphic.attrs, true, 0};
+    if (graphic.width == 2) cells[c.x + 1] = {0, graphic.fg, graphic.bg, graphic.attrs, true, 0, graphic.underline};
     c.x += graphic.width;
     screen_.cluster = ClusterState::Open;
     screen_.at_margin = !c.auto_wrap && c.x == cols_;
@@ -1854,7 +1889,7 @@ void TerminalSession::put_byte(uint8_t byte) {
         case '[':
             state_ = State::Csi;
             csi_argc_ = 0;
-            std::fill(std::begin(csi_args_), std::end(csi_args_), 0);
+            csi_args_[0] = csi_args_[1] = 0;
             csi_private_ = false;
             csi_intermediate_ = 0;
             break;
@@ -1898,13 +1933,15 @@ void TerminalSession::put_byte(uint8_t byte) {
         } else if (byte >= '0' && byte <= '9') {
             if (!csi_argc_) csi_argc_ = 1;
             auto &arg = csi_args_[csi_argc_ - 1];
-            int next = arg * 10 + (byte - '0');
+            int next = std::max(0, arg) * 10 + (byte - '0');
             if (next > 65535) state_ = State::IgnoreCsi;
             else arg = next;
-        } else if (byte == ';') {
-            if (!csi_argc_) csi_argc_ = 1;
-            if (csi_argc_ < static_cast<int>(std::size(csi_args_))) ++csi_argc_;
-            else state_ = State::IgnoreCsi;
+        } else if (byte == ';' || byte == ':') {
+            if (!csi_argc_) csi_args_[csi_argc_++] = -1;
+            if (csi_argc_ < max_csi_fields) {
+                csi_sub_[csi_argc_] = byte == ':';
+                csi_args_[csi_argc_++] = -1;
+            } else state_ = State::IgnoreCsi;
         } else {
             state_ = State::IgnoreCsi;
         }
