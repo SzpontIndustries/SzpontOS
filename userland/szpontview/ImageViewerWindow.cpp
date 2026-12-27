@@ -160,10 +160,16 @@ struct ImageViewerWindow::Export {
     const ImagePixels &pixels() const { return resized ? *resized : document->original; }
     int error{};
     std::atomic<bool> cancelled{false};
-    bool published{}, sync_only{};
-    // Guarded publication preserves the staged version. target.version is
-    // the old destination, never the version to validate on retry.
-    Snapshot published_file, published_parent;
+    enum Outcome { Preparing, Unknown, NotPublished, Published };
+    std::atomic<Outcome> outcome{Preparing};
+    bool retry{};
+    bool pending() const { return outcome == Unknown || outcome == Published; }
+    const char *retry_label() const { return outcome == Unknown ? "Check PNG" : "Retry sync"; }
+    // Keep the original directory pinned even across a failed inspection.
+    std::unique_ptr<File> directory;
+    std::string folder, temporary;
+    file_version_t staged{};
+    int reconcile(int cause = EIO);
 };
 
 static constexpr uint32_t watch_mask = IN_ONLYDIR | IN_CREATE | IN_DELETE | IN_MOVE | IN_ATTRIB |
@@ -367,7 +373,7 @@ struct ImageViewerWindow::Worker {
             if (output) {
                 try {
                     output->error = save(*output);
-                    if (output->error && !output->clipboard && !output->published && !output->cancelled && !output->conflict)
+                    if (output->error && !output->clipboard && !output->pending() && !output->cancelled && !output->conflict)
                         output->conflict = output->target.conflict();
                 }
                 catch (const std::bad_alloc &) { output->error = ENOMEM; }
@@ -615,7 +621,7 @@ void ImageViewerWindow::cancel_export() {
     exporting_->proceed = {};
     // Serialize cancellation with just the atomic publication, never encoding or sync.
     pthread_mutex_lock(&worker_->mutex);
-    if (!exporting_->published) exporting_->cancelled = true;
+    if (exporting_->outcome == Export::Preparing) exporting_->cancelled = true;
     pthread_mutex_unlock(&worker_->mutex);
     update();
 }
@@ -848,7 +854,7 @@ void ImageViewerWindow::prepare_export(const FilePicker::SaveTarget &target, uin
 void ImageViewerWindow::submit_export(const std::shared_ptr<Export> &job) {
     status_.clear();
     notice_.clear();
-    controls_.back()->set_text(job->sync_only ? "Syncing…" : job->clipboard ? "Cancel copy" : "Cancel export");
+    controls_.back()->set_text(job->retry ? "Checking…" : job->clipboard ? "Cancel copy" : "Cancel export");
     exporting_ = job;
     pthread_mutex_lock(&worker_->mutex);
     worker_->pending_export = job;
@@ -914,18 +920,19 @@ void ImageViewerWindow::retry_sync(std::function<void()> proceed) {
     if (!pending_sync_ || exporting_ || loading_ || pasting_ || transforming() || worker_->stopping ||
         pending_sync_->document != current_ || pending_sync_->generation != worker_->generation) return;
     pending_sync_->proceed = std::move(proceed);
-    pending_sync_->sync_only = true;
+    pending_sync_->retry = true;
     pending_sync_->conflict = nullptr;
     submit_export(pending_sync_);
 }
 
 void ImageViewerWindow::resolve_sync(std::function<void()> proceed) {
     const auto &job = *pending_sync_;
-    confirm_->present(job.conflict ? "PNG sync conflict" : "PNG published; sync pending",
-                      filename_only(job.target.path) + "\n" +
-                      (job.conflict ? job.conflict : "Folder sync failed. Retry without rewriting the PNG?"),
-                      "Retry sync", [this, proceed] { retry_sync(proceed); },
-                      "Skip sync", [this, proceed] {
+    const bool unknown = job.outcome == Export::Unknown;
+    const char *message = unknown ? "Publication uncertain. Check again?" : "Folder sync failed. Retry without rewriting the PNG?";
+    confirm_->present(unknown ? "PNG export unresolved" : job.conflict ? "PNG sync conflict" : "PNG published; sync pending",
+                      filename_only(job.target.path) + "\n" + (job.conflict ? job.conflict : message),
+                      job.retry_label(), [this, proceed] { retry_sync(proceed); },
+                      unknown ? "Abandon export" : "Skip sync", [this, proceed] {
                           pending_sync_.reset();
                           controls_.back()->set_text("Save PNG copy");
                           update_title();
@@ -937,8 +944,8 @@ void ImageViewerWindow::resolve_sync(std::function<void()> proceed) {
 
 void ImageViewerWindow::export_failed(Export &job, const std::string &reason) {
     fail(job.clipboard ? "Clipboard" : job.target.path, reason);
-    if (job.published) {
-        controls_.back()->set_text("Retry sync");
+    if (job.pending()) {
+        controls_.back()->set_text(job.retry_label());
         update_title();
         return resolve_sync(std::exchange(job.proceed, {}));
     }
@@ -950,37 +957,75 @@ void ImageViewerWindow::export_failed(Export &job, const std::string &reason) {
                       });
 }
 
+int ImageViewerWindow::Export::reconcile(int cause) {
+    auto same = [](const file_version_t &a, const file_version_t &b) {
+        return a.filesystem == b.filesystem && a.inode == b.inode &&
+               a.generation == b.generation && a.changes == b.changes;
+    };
+    // Only ENOENT is evidence of absence. Recheck both names after opening
+    // them, bracketed by the pinned directory's revision and path binding.
+    auto read_leaf = [](const std::string &path, Snapshot &leaf) {
+        File file(path, O_NOFOLLOW);
+        if (file.fd < 0) return errno == ENOENT;
+        return leaf.capture(file.fd) && leaf.version.filesystem &&
+               S_ISREG(leaf.info.st_mode) && leaf.info.st_nlink == 1;
+    };
+    auto current = [&](const std::string &path, const Snapshot &leaf) {
+        file_version_t version{};
+        if (szpont_lversion(path.c_str(), &version)) return errno == ENOENT && !leaf.version.filesystem;
+        return leaf.version.filesystem && same(version, leaf.version);
+    };
+    auto bound = [&](Snapshot &parent) {
+        file_version_t location{};
+        return parent.capture(directory->fd) && parent.matches_token(target.parent) &&
+               !szpont_lversion(folder.c_str(), &location) && same(parent.version, location);
+    };
+    auto inspect = [&]() -> Outcome {
+        auto epoch = szpont_tree_epoch();
+        Snapshot start, end, stage, disk;
+        if (!bound(start) || !read_leaf(temporary, stage) || !read_leaf(target.path, disk) ||
+            !current(temporary, stage) || !current(target.path, disk) || !bound(end) ||
+            !same(start.version, end.version)) return Unknown;
+        if (!stage.version.filesystem && same(disk.version, staged)) return Published;
+        // Once publication is known, never downgrade it or remove a name
+        // that may have been recreated during a later sync retry.
+        if (outcome != Unknown || !same(stage.version, staged) ||
+            (target.version ? !same(disk.version, *target.version) : disk.version.filesystem != 0))
+            return Unknown;
+        if (szpont_publish_sibling(temporary.c_str(), nullptr, &staged, nullptr, &end.version, epoch))
+            return Unknown;
+        return NotPublished;
+    };
+    conflict = "Export conflict: check the PNG, temporary file and folder";
+    auto result = inspect();
+    if (result == Unknown) return EAGAIN;
+    outcome = result;
+    if (result == NotPublished) {
+        conflict = "PNG not published; destination unchanged";
+        return cause;
+    }
+    conflict = nullptr;
+    if (fsync(directory->fd)) return errno;
+    if (inspect() == Published) return 0;
+    conflict = "Published PNG or folder changed or unavailable";
+    return EAGAIN;
+}
+
 int ImageViewerWindow::Worker::save(Export &job) {
     auto cancelled = [&] { return job.cancelled.load() || job.generation != generation.load(); };
     if (cancelled()) return ECANCELED;
-    if (job.sync_only) {
-        const auto folder = parent_path(job.target.path);
-        File directory(folder, O_DIRECTORY | O_NOFOLLOW);
-        Snapshot parent;
-        auto unchanged = [&] {
-            File file(job.target.path, O_NOFOLLOW);
-            File named(folder, O_DIRECTORY | O_NOFOLLOW);
-            Snapshot image, location;
-            return image.capture(file.fd) && S_ISREG(image.info.st_mode) && image.info.st_nlink == 1 &&
-                   image.same_object(job.published_file) && image.version.changes == job.published_file.version.changes &&
-                   location.capture(named.fd) && location.same_object(job.published_parent);
-        };
-        if (parent.capture(directory.fd) && parent.same_object(job.published_parent) && unchanged()) {
-            if (fsync(directory.fd)) return errno;
-            if (unchanged()) return 0;
-        }
-        job.conflict = "Published PNG or folder changed or unavailable";
-        return EAGAIN;
-    }
+    if (job.retry) return job.reconcile();
     const auto region = job.frame.region(job.pixels());
     if (job.clipboard)
         return encode_png(job.png, X11Backend::clipboard_limit, job.pixels(), job.frame.transform, region, job.cancelled);
     if (job.frame.crop && !job.document->detached() && !job.document->matches_path()) return EAGAIN;
     const auto &path = job.target.path;
-    auto folder = parent_path(path);
+    job.folder = parent_path(path);
+    const auto &folder = job.folder;
     job.conflict = job.target.conflict();
     if (job.conflict) return EAGAIN;
-    File directory(folder, O_DIRECTORY | O_NOFOLLOW);
+    job.directory = std::make_unique<File>(folder, O_DIRECTORY | O_NOFOLLOW);
+    auto &directory = *job.directory;
     Snapshot parent, selected_parent;
     selected_parent.version = job.target.parent;
     if (!parent.capture(directory.fd) || !parent.same_object(selected_parent)) return EAGAIN;
@@ -997,7 +1042,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
         if (!job.confirmed) return 0;
     }
     if (cancelled()) return ECANCELED;
-    std::string temporary;
+    auto &temporary = job.temporary;
     int out = -1;
     for (int attempt = 0; attempt < 16; ++attempt) {
         unsigned char random[12];
@@ -1011,46 +1056,37 @@ int ImageViewerWindow::Worker::save(Export &job) {
         if (out >= 0 || errno != EEXIST) break;
     }
     if (out < 0) return errno;
-    file_version_t staged{};
+    auto &staged = job.staged;
     int error = encode_png(out, job.pixels(), job.frame.transform, region, job.cancelled, staged);
     if (error) fversion(out, &staged);
     if (::close(out) && !error) error = errno;
 
-    // Only refresh the parent change counter. The target version stays bound
-    // to the confirmation; a null version requires the name to remain free.
-    auto publish = [&](bool remove) -> int {
-        const auto *target = !remove && job.target.version ? &*job.target.version : nullptr;
-        for (int attempt = 0; attempt < 4; ++attempt) {
+    // Cleanup here is only for failures before the publication syscall.
+    auto abandon = [&](int reason) {
+        for (int attempt = 0; staged.filesystem && attempt < 4; ++attempt) {
             auto epoch = szpont_tree_epoch();
-            if (!parent.capture(directory.fd) || !parent.same_object(selected_parent)) return EAGAIN;
-            if (!remove) {
-                if (cancelled()) return ECANCELED;
-                if (!job.document->detached() && !job.detached && !job.document->matches_path()) return EAGAIN;
-                pthread_mutex_lock(&mutex);
-                if (cancelled() || stopping) {
-                    pthread_mutex_unlock(&mutex);
-                    return ECANCELED;
-                }
-            }
-            int rc = szpont_publish_sibling(temporary.c_str(), remove ? nullptr : path.c_str(),
-                                            &staged, target, &parent.version, epoch);
-            int cause = rc ? errno : 0;
-            if (!remove) {
-                job.published = !rc;
-                pthread_mutex_unlock(&mutex);
-            }
-            if (cause != EAGAIN || epoch == szpont_tree_epoch()) return cause;
+            if (!parent.capture(directory.fd) || !parent.same_object(selected_parent)) break;
+            if (!szpont_publish_sibling(temporary.c_str(), nullptr, &staged, nullptr, &parent.version, epoch) ||
+                errno != EAGAIN || epoch == szpont_tree_epoch()) break;
         }
-        return EAGAIN;
+        return reason;
     };
-    if (!error) error = publish(false);
-    if (error) {
-        if (staged.filesystem) publish(true);
-        return error;
+    if (error) return abandon(error);
+    if (cancelled()) return abandon(ECANCELED);
+    auto epoch = szpont_tree_epoch();
+    if (!parent.capture(directory.fd) || !parent.same_object(selected_parent) ||
+        (!job.document->detached() && !job.detached && !job.document->matches_path())) return abandon(EAGAIN);
+    const auto *target = job.target.version ? &*job.target.version : nullptr;
+    pthread_mutex_lock(&mutex);
+    if (cancelled() || stopping) {
+        pthread_mutex_unlock(&mutex);
+        return abandon(ECANCELED);
     }
-    job.published_file.version = staged;
-    job.published_parent = parent;
-    return fsync(directory.fd) ? errno : 0;
+    int rc = szpont_publish_sibling(temporary.c_str(), path.c_str(), &staged, target, &parent.version, epoch);
+    int cause = rc ? errno : 0;
+    job.outcome = rc ? Export::Unknown : Export::Published;
+    pthread_mutex_unlock(&mutex);
+    return job.reconcile(cause);
 }
 
 std::string ImageViewerWindow::filename_only(const std::string &path) const {
@@ -1683,13 +1719,17 @@ void ImageViewerWindow::receive_render() try {
     }
     if (output) {
         exporting_.reset();
-        if (output->published) {
+        if (output->outcome == Export::Published) {
             if (current_ && current_->collection) full_audit_ = deferred_sync_ = true;
-            else if (!output->sync_only) request_index();
+            else request_index();
         }
-        controls_.back()->set_text(pending_sync_ && !output->published ? "Retry sync" : "Save PNG copy");
+        if (output->outcome == Export::NotPublished && pending_sync_ == output) {
+            pending_sync_.reset();
+            update_title();
+        }
+        controls_.back()->set_text(pending_sync_ && pending_sync_ != output ? pending_sync_->retry_label() : "Save PNG copy");
         if (output->generation == worker.generation && current_ == output->document &&
-            (output->published || (output->frame == painted_.frame() && output->resize == current_->applied))) {
+            (output->outcome != Export::Preparing || (output->frame == painted_.frame() && output->resize == current_->applied))) {
             bool succeeded = false;
             if (output->clipboard) {
                 if (output->cancelled) notice_ = "Copy cancelled";
@@ -1707,12 +1747,13 @@ void ImageViewerWindow::receive_render() try {
                         succeeded = true;
                     }
                 }
-            } else if (output->published) {
+            } else if (output->pending()) {
                 if (output->error) {
-                    // The pixels are no longer needed: retries only touch the directory.
+                    // Inspection and sync never re-encode the original frame.
                     output->resized.reset();
                     pending_sync_ = output;
-                    export_failed(*output, output->conflict ? output->conflict : "PNG published but folder sync failed");
+                    export_failed(*output, output->conflict ? output->conflict : output->outcome == Export::Unknown ?
+                                  "PNG publication uncertain" : "PNG published but folder sync failed");
                 } else {
                     pending_sync_.reset();
                     current_->recovered_unsaved = false;
@@ -1748,7 +1789,7 @@ void ImageViewerWindow::receive_render() try {
             else export_failed(*output, strerror(output->error));
 
             if (succeeded && output->proceed) {
-                if (output->published && unsaved_) confirm_discard(std::move(output->proceed));
+                if (output->outcome == Export::Published && unsaved_) confirm_discard(std::move(output->proceed));
                 else output->proceed();
                 if (worker.stopping) return;
             }
@@ -2382,7 +2423,8 @@ void ImageViewerWindow::cancel_transform() {
 void ImageViewerWindow::update_title() {
     set_title("SzpontView - " + (current_->restored ? std::string("Recovered copy") :
               current_->clipboard_owner ? "Clipboard" : filename_only(current_file_)) +
-              (unsaved_ ? " (unsaved)" : "") + (pending_sync_ ? " (PNG sync pending)" : ""));
+              (unsaved_ ? " (unsaved)" : "") + (!pending_sync_ ? "" : pending_sync_->outcome == Export::Unknown ?
+              " (PNG export unresolved)" : " (PNG sync pending)"));
 }
 
 void ImageViewerWindow::rotate_90() {
@@ -2714,7 +2756,7 @@ void ImageViewerWindow::on_paint(Painter &painter) {
         caption = "Preview: " + std::to_string(size.width) + " × " + std::to_string(size.height) + " px";
     } else if (transforming()) caption = "Transforming image… (Esc to cancel)";
     if (caption.empty() && exporting_) caption = exporting_->cancelled ? "Cancelling…" :
-        exporting_->sync_only ? "Synchronizing published PNG…" :
+        exporting_->retry ? "Checking PNG and synchronizing folder…" :
         exporting_->clipboard ? "Copying PNG… (Esc to cancel)" : "Saving PNG copy… (Esc to cancel)";
     if (caption.empty()) caption = recovery_error_;
     if (caption.empty()) caption = notice_;
