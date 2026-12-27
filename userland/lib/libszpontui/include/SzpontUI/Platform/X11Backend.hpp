@@ -39,7 +39,7 @@ struct X11Startup {
 
 struct DisplayMode {
     XID output{}, crtc{}, mode{}, config_time{};
-    std::string name, key, monitor_id;
+    std::string name, key, monitor_id, topology_id;
     int width{}, height{}, millihertz{};
     bool current{};
     Size framebuffer{}, millimeters{};

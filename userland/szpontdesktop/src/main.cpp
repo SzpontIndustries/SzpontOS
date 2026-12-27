@@ -103,9 +103,10 @@ public:
 
 class DisplayProfile {
     static constexpr const char *leaf = ".szpontos-display";
-    static constexpr const char *header = "SzpontDisplay 2\n";
+    static constexpr const char *header = "SzpontDisplay 3\n";
+    static constexpr const char *v2 = "SzpontDisplay 2\n";
     static constexpr size_t limit = 16;
-    struct Entry { std::string id, key; };
+    struct Entry { std::string id, key, topology; };
     std::vector<Entry> entries_;
 
     static size_t output_length(const std::string &key) {
@@ -122,19 +123,29 @@ class DisplayProfile {
 
     bool parse() {
         if (original_.empty()) return true;
-        if (original_.compare(0, strlen(header), header)) {
+        bool old = !original_.compare(0, strlen(v2), v2);
+        if (!old && original_.compare(0, strlen(header), header)) {
             if (!output_length(original_)) return false;
-            entries_.push_back({"legacy", original_});
+            entries_.push_back({"legacy", original_, "-"});
             return true;
         }
-        for (size_t pos = strlen(header); pos < original_.size();) {
+        for (size_t pos = strlen(old ? v2 : header); pos < original_.size();) {
             auto end = original_.find('\n', pos), tab = original_.find('\t', pos);
             if (entries_.size() == limit || end == std::string::npos || tab >= end) return false;
-            Entry entry{original_.substr(pos, tab - pos), original_.substr(tab + 1, end - tab - 1)};
+            std::string topology = "-"; // Unbound v2 or single-key entry.
+            if (!old) {
+                topology = original_.substr(pos, tab - pos);
+                if (topology != "-" && (topology.empty() || topology.size() > 20 ||
+                    topology.find_first_not_of("0123456789") != std::string::npos)) return false;
+                pos = tab + 1;
+                tab = original_.find('\t', pos);
+                if (tab >= end) return false;
+            }
+            Entry entry{original_.substr(pos, tab - pos), original_.substr(tab + 1, end - tab - 1), topology};
             auto &id = entry.id;
             if (id != "legacy" && (id.size() < 2 || id.size() > 21 || (id[0] != 'E' && id[0] != 'F') ||
                 id.find_first_not_of("0123456789", 1) != std::string::npos)) return false;
-            if (!output_length(entry.key)) return false;
+            if ((id == "legacy" && topology != "-") || !output_length(entry.key)) return false;
             entries_.push_back(std::move(entry));
             pos = end + 1;
         }
@@ -218,19 +229,12 @@ public:
     DisplayProfile(const DisplayProfile &) = delete;
     ~DisplayProfile() { if (dir_ >= 0) close(dir_); }
     const DisplayMode *preferred(const std::vector<DisplayMode> &modes, const DisplayMode &current) const {
-        // Exact connector wins for identical panels. A unique EDID can follow
-        // a monitor to another port; never approximate unsupported timings.
-        const Entry *choice = nullptr;
+        // Newest confirmation wins across all outputs sharing a CRTC.
         for (auto &entry : entries_) {
-            if (entry.id != current.monitor_id && entry.id != "legacy") continue;
-            if (!entry.key.compare(0, output_length(entry.key), current.name)) { choice = &entry; break; }
-            if (!choice && entry.id[0] == 'E' && std::count_if(modes.begin(), modes.end(), [&](auto &m) {
-                return m.current && m.monitor_id == current.monitor_id;
-            }) == 1) choice = &entry;
+            if (entry.topology != current.topology_id) continue;
+            for (auto &mode : modes)
+                if (mode.crtc == current.crtc && mode.monitor_id == entry.id && mode.key == entry.key) return &mode;
         }
-        if (!choice) return nullptr;
-        auto key = current.name + choice->key.substr(output_length(choice->key));
-        for (auto &mode : modes) if (mode.output == current.output && mode.key == key) return &mode;
         return nullptr;
     }
     bool unchanged() const { return matches(before_); }
@@ -247,7 +251,7 @@ public:
         if (!S_ISREG(st.st_mode)) return false;
         int fd = openat(dir_, leaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
         if (fd < 0) return false;
-        char bytes[limit * 1050 + 32];
+        char bytes[limit * 1070 + 32];
         bool ok = !fversion(fd, &before_) && before_.filesystem && !fstat(fd, &st) && S_ISREG(st.st_mode) &&
                   st.st_uid == geteuid() && st.st_nlink == 1 && !(st.st_mode & 0022) &&
                   st.st_size >= 0 && st.st_size < off_t(sizeof(bytes));
@@ -263,17 +267,43 @@ public:
         return parse();
     }
 
-    DisplayReply commit(const DisplayMode &mode, const std::function<bool()> &valid) const {
-        if (!output_length(mode.key) || mode.monitor_id.empty()) return DisplayReply::SaveFailed;
-        if (!matches(before_)) return DisplayReply::ProfileConflict;
-        std::string data = std::string(header) + mode.monitor_id + "\t" + mode.key + "\n";
-        size_t count = 1;
+    bool migrate(const std::vector<DisplayMode> &modes, const std::function<bool()> &valid) {
+        // Bind old approvals once, only on the original connector with the
+        // exact timings. Preserve entries for devices that are still absent.
+        bool changed = false;
         for (auto &entry : entries_) {
-            if ((entry.id == mode.monitor_id || entry.id == "legacy") &&
-                !entry.key.compare(0, output_length(entry.key), mode.name)) continue;
-            data += entry.id + "\t" + entry.key + "\n";
-            if (++count == limit) break;
+            if (entry.topology != "-") continue;
+            for (auto &m : modes) {
+                if (m.key != entry.key || (entry.id != "legacy" && entry.id != m.monitor_id)) continue;
+                entry.id = m.monitor_id;
+                entry.topology = m.topology_id;
+                changed = true;
+                break;
+            }
         }
+        return !changed || save(valid) == DisplayReply::Kept;
+    }
+
+    DisplayReply commit(const DisplayMode &mode, const std::vector<DisplayMode> &snapshot,
+                        const std::function<bool()> &valid) {
+        if (!output_length(mode.key) || mode.monitor_id.empty() || mode.topology_id.empty()) return DisplayReply::SaveFailed;
+        entries_.erase(std::remove_if(entries_.begin(), entries_.end(), [&](const Entry &entry) {
+            if (entry.topology != "-" && entry.topology != mode.topology_id) return false;
+            return std::any_of(snapshot.begin(), snapshot.end(), [&](const DisplayMode &peer) {
+                return peer.current && peer.crtc == mode.crtc && (entry.id == peer.monitor_id || entry.id == "legacy") &&
+                       !entry.key.compare(0, output_length(entry.key), peer.name);
+            });
+        }), entries_.end());
+        entries_.insert(entries_.begin(), Entry{mode.monitor_id, mode.key, mode.topology_id});
+        if (entries_.size() > limit) entries_.pop_back();
+        return save(valid);
+    }
+
+private:
+    DisplayReply save(const std::function<bool()> &valid) {
+        if (!matches(before_)) return DisplayReply::ProfileConflict;
+        std::string data = header;
+        for (auto &entry : entries_) data += entry.topology + "\t" + entry.id + "\t" + entry.key + "\n";
         file_version_t ours{};
         int error = replace(data, before_, ours, valid);
         if (error == ECANCELED) return DisplayReply::Rejected;
@@ -283,7 +313,11 @@ public:
         bool synced = sync_fd(dir_);
         bool active = synced && valid();
         if (!matches(ours)) return DisplayReply::ProfileConflict;
-        if (active) return DisplayReply::Kept;
+        if (active) {
+            before_ = ours;
+            original_ = std::move(data);
+            return DisplayReply::Kept;
+        }
 
         // Rename succeeded. Compensate only against the exact staged version,
         // including when the original entry was absent.
@@ -717,7 +751,8 @@ private:
     }
 
     static bool same_route(const DisplayMode &a, const DisplayMode &b) {
-        return a.monitor_id == b.monitor_id && a.output == b.output && a.name == b.name && a.crtc == b.crtc &&
+        return a.topology_id == b.topology_id && a.monitor_id == b.monitor_id &&
+               a.output == b.output && a.name == b.name && a.crtc == b.crtc &&
                a.outputs == b.outputs && a.origin == b.origin && a.rotation == b.rotation;
     }
 
@@ -754,38 +789,42 @@ private:
             // Even a failed resize can invalidate the old RandR timestamp.
             modes = backend_.display_modes();
         }
-        // After hotplug the old CRTC or root extent may no longer be usable.
-        // Resolve the same output timings against the surviving layout.
+        // Re-resolve surviving clones after hotplug. Reused XIDs alone do
+        // not prove that a new panel participated in the original preview.
+        auto original = [&](const DisplayMode &peer) {
+            return std::any_of(before.begin(), before.end(), [&](const auto &old) {
+                return old.current && old.crtc == previous.crtc && old.monitor_id == peer.monitor_id &&
+                       old.key == peer.key;
+            });
+        };
         for (const auto &m : modes) {
-            if (m.key != previous.key || m.monitor_id != previous.monitor_id) continue;
+            if (!original(m)) continue;
             if (m.current) return !same_route(m, previous) || root_size() == previous.framebuffer;
-            DisplayMode ignored;
-            return backend_.change_mode(m, ignored);
-        }
-        // The selected connector may be gone while its clone still scans
-        // out the preview. Use that peer's original timings, but never take
-        // over a different CRTC or a newly attached clone.
-        if (previous.outputs.size() > 1) {
-            for (const auto &old : before) {
-                if (!old.current || old.crtc != previous.crtc || old.output == previous.output) continue;
-                for (const auto &m : modes) {
-                    if (m.monitor_id != old.monitor_id || m.key != old.key || m.output != old.output || m.crtc != old.crtc ||
-                        !std::all_of(m.outputs.begin(), m.outputs.end(), [&](auto id) {
-                            return std::find(old.outputs.begin(), old.outputs.end(), id) != old.outputs.end();
-                        })) continue;
-                    DisplayMode ignored;
-                    return m.current || backend_.change_mode(m, ignored);
-                }
+            bool surviving = std::all_of(m.outputs.begin(), m.outputs.end(), [&](auto id) {
+                return std::any_of(modes.begin(), modes.end(), [&](const auto &peer) {
+                    return peer.output == id && peer.mode == m.mode && original(peer);
+                });
+            });
+            if (surviving) {
+                DisplayMode ignored;
+                return backend_.change_mode(m, ignored);
             }
         }
         return false;
     }
 
-    static std::vector<std::string> topology(const std::vector<DisplayMode> &modes) {
-        std::vector<std::string> result;
-        for (auto &m : modes) if (m.current) result.push_back(m.monitor_id + ":" + m.name);
-        std::sort(result.begin(), result.end());
-        return result;
+    static std::string topology(const std::vector<DisplayMode> &modes) {
+        return modes.empty() ? std::string{} : modes.front().topology_id;
+    }
+
+    bool snapshot_valid(const std::vector<DisplayMode> &expected) const {
+        auto now = backend_.display_modes();
+        // Losing a rollback mode matters even if the active CRTC hasn't changed.
+        return !now.empty() && std::equal(now.begin(), now.end(), expected.begin(), expected.end(),
+            [](const auto &a, const auto &b) {
+                return same_route(a, b) && a.mode == b.mode && a.config_time == b.config_time &&
+                       a.key == b.key && a.current == b.current && a.framebuffer == b.framebuffer;
+            });
     }
 
     void load_display(std::vector<DisplayMode> modes) {
@@ -802,7 +841,7 @@ private:
         if (!settling_ || now < settle_at_) return;
         settling_ = false;
         DisplayProfile profile;
-        if (!profile.capture()) return;
+        if (!profile.capture() || !profile.migrate(modes, [&] { return snapshot_valid(modes); })) return;
         std::vector<XID> handled;
         auto initial = modes;
         for (auto &output : initial) {
@@ -917,14 +956,7 @@ private:
 
     bool trial_valid() const {
         if (!trial_owner_ || logout_ != Logout::Idle || std::chrono::steady_clock::now() >= trial_until_) return false;
-        auto now = backend_.display_modes();
-        // Compare available modes too: losing the rollback mode matters even
-        // when the active CRTC has not changed. Xlib's cached mm can lag events.
-        return !now.empty() && std::equal(now.begin(), now.end(), trial_modes_.begin(), trial_modes_.end(),
-            [](const auto &a, const auto &b) {
-                return same_route(a, b) && a.mode == b.mode && a.config_time == b.config_time &&
-                       a.key == b.key && a.current == b.current && a.framebuffer == b.framebuffer;
-            }) && root_size() == trial_size_ && display_owner(trial_owner_) &&
+        return snapshot_valid(trial_modes_) && root_size() == trial_size_ && display_owner(trial_owner_) &&
             std::chrono::steady_clock::now() < trial_until_;
     }
 
@@ -932,9 +964,11 @@ private:
         if (!trial_owner_) return;
         app_.cancel_timer(trial_timer_);
         DisplayReply result = DisplayReply::Reverted;
-        if (keep) result = trial_valid() ? trial_profile_->commit(trial_mode_, [this] { return trial_valid(); })
+        if (keep) result = trial_valid() ? trial_profile_->commit(trial_mode_, trial_modes_, [this] { return trial_valid(); })
                                          : DisplayReply::Rejected;
         if (result != DisplayReply::Kept && !restore_display(previous_, previous_modes_)) {
+            topology_.clear();
+            recovery_.pending = true;
             if (result == DisplayReply::Reverted || result == DisplayReply::Rejected || result == DisplayReply::SaveFailed)
                 result = DisplayReply::RestoreFailed;
             panel_.report("Previous display mode unavailable",
@@ -1202,7 +1236,7 @@ private:
     std::vector<DisplayMode> trial_modes_;
     Size trial_size_{};
     DisplayMode trial_mode_;
-    std::vector<std::string> topology_;
+    std::string topology_;
     bool settling_{};
     std::chrono::steady_clock::time_point settle_at_{};
     X11Backend &backend_;

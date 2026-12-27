@@ -907,7 +907,8 @@ std::string monitor_id(Display *d, XID output, const XRROutputInfo &info,
     auto feed = [&](unsigned char c) { hash = (hash ^ c) * 1099511628211ULL; };
     if (edid != None) {
         Atom actual{}; int format{}; unsigned long count{}, after{}; unsigned char *data = nullptr;
-        if (XRRGetOutputProperty(d, output, edid, 0, 1024, False, False, AnyPropertyType,
+        // One base block and up to 255 extensions; RandR counts 32-bit units.
+        if (XRRGetOutputProperty(d, output, edid, 0, 256 * 128 / 4, False, False, XA_INTEGER,
                                  &actual, &format, &count, &after, &data) == Success &&
             data && actual == XA_INTEGER && format == 8 && !after && count >= 128 &&
             count == 128UL * (1 + data[126])) {
@@ -915,7 +916,7 @@ std::string monitor_id(Display *d, XID output, const XRROutputInfo &info,
             for (unsigned long block = 0; block < count / 128 && valid; ++block) {
                 unsigned sum = 0;
                 for (unsigned i = 0; i < 128; ++i) sum += data[block * 128 + i];
-                valid = (sum & 255u) == 0;
+                valid = (sum & 255u) == 0 && (!block || data[block * 128] != 0);
             }
             if (valid) {
                 for (unsigned long i = 0; i < count; ++i) feed(data[i]);
@@ -971,6 +972,10 @@ struct RandRState {
             }
             outputs.push_back(std::move(o));
         }
+        // Group clones by their lexicographically first connector, never by
+        // ephemeral CRTC IDs. Include idle connectors and exclude mode timings
+        // and root size so a successful modeset preserves the topology.
+        std::map<XID, std::string> routes;
         std::vector<Crtc> crtcs;
         for (int i = 0; i < r.ncrtc; ++i) {
             crtcs.emplace_back(XRRGetCrtcInfo(d, &r, r.crtcs[i]), XRRFreeCrtcInfo);
@@ -992,6 +997,10 @@ struct RandRState {
                 orphaned.push_back(r.crtcs[i]);
                 continue;
             }
+            std::string leader(peers.front()->name, peers.front()->nameLen);
+            for (auto *peer : peers) leader = std::min(leader, std::string(peer->name, peer->nameLen));
+            routes[r.crtcs[i]] = std::to_string(c->x) + ":" + std::to_string(c->y) + ":" +
+                                 std::to_string(c->rotation) + ":" + leader;
             const size_t start = modes.size();
             bool found = false;
             for (size_t index = 0; index < peers.size(); ++index) {
@@ -1062,7 +1071,22 @@ struct RandRState {
                 }
             }
         }
+        std::vector<std::string> layout;
+        for (int i = 0; i < r.noutput; ++i) {
+            const auto &o = outputs[i];
+            if (o->connection == RR_Disconnected) continue;
+            layout.push_back(identities.at(r.outputs[i]) + ":" + std::to_string(o->nameLen) + ":" +
+                             std::string(o->name, o->nameLen) + ":" + routes[o->crtc]);
+        }
+        std::sort(layout.begin(), layout.end());
+        uint64_t fingerprint = 14695981039346656037ULL;
+        for (const auto &record : layout) {
+            for (unsigned char byte : record) fingerprint = (fingerprint ^ byte) * 1099511628211ULL;
+            fingerprint *= 1099511628211ULL; // NUL separator
+        }
+        auto topology = std::to_string(fingerprint);
         for (auto &m : modes) {
+            m.topology_id = topology;
             bool sideways = m.rotation & (RR_Rotate_90 | RR_Rotate_270);
             Size extent{std::max(min_w, m.origin.x + (sideways ? m.height : m.width)),
                         std::max(min_h, m.origin.y + (sideways ? m.width : m.height))};
@@ -1083,7 +1107,8 @@ struct RandRState {
 
     bool apply(Display *d, PeerRequests &trap, DisplayMode target, bool restoring, bool rescue = false) {
         auto match = [&](const DisplayMode &m) {
-            return m.monitor_id == target.monitor_id && m.key == target.key &&
+            return (rescue || m.topology_id == target.topology_id) &&
+                   m.monitor_id == target.monitor_id && m.key == target.key &&
                    m.crtc == target.crtc && m.outputs == target.outputs;
         };
         auto &choices = rescue ? candidates : modes;
@@ -1206,7 +1231,8 @@ bool X11Backend::change_mode(const DisplayMode &target, DisplayMode &previous) {
     if (!state.read(dpy_, trap)) return false;
     auto next = std::find_if(state.modes.begin(), state.modes.end(), [&](auto &m) {
         return target.output == m.output && target.mode == m.mode && target.key == m.key &&
-               target.monitor_id == m.monitor_id && target.config_time == m.config_time;
+               target.monitor_id == m.monitor_id && target.topology_id == m.topology_id &&
+               target.config_time == m.config_time;
     });
     if (next == state.modes.end()) return false;
     for (auto &m : state.modes) if (m.output == next->output && m.current) {
