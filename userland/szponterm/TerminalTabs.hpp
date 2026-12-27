@@ -2,6 +2,7 @@
 
 #include <SzpontTerminal/TerminalWidget.hpp>
 #include <cstdio>
+#include <map>
 #include <set>
 
 namespace SzponTerm {
@@ -38,6 +39,13 @@ private:
     void request_close(Tab target, const Review &approved = {});
     void remove_tab(SzpontTerminal::TerminalWidget *view);
     void switch_tab(int index);
+    void move_active(int destination);
+    void cancel_drag();
+    int insertion_slot() const;
+    void drag_scroll();
+    void rename_tab(Tab tab);
+    void apply_name(Tab tab, std::string name);
+    std::string tab_title(const SzpontTerminal::TerminalWidget &tab) const;
     void layout_tabs(bool reveal_active);
     void scroll_tabs(int delta);
     void toggle_sessions();
@@ -52,12 +60,19 @@ private:
     bool tab_bar_visible(bool adding = false) const;
     void on_paint(SzpontUI::Painter &painter) override;
     void on_mouse_down(SzpontUI::MouseEvent &event) override;
+    void on_mouse_move(SzpontUI::MouseEvent &event) override;
+    void on_mouse_up(SzpontUI::MouseEvent &event) override;
     void on_mouse_wheel(SzpontUI::MouseEvent &event) override;
     void on_key_down(SzpontUI::KeyEvent &event) override;
 
     SzpontUI::Window &window_;
     SzpontUI::ConnectionId profile_connection_{};
     std::vector<Tab> tabs_;
+    std::map<const SzpontTerminal::TerminalWidget *, std::string> names_;
+    std::shared_ptr<SzpontUI::TextBox> name_input_{std::make_shared<SzpontUI::TextBox>()};
+    std::weak_ptr<SzpontTerminal::TerminalWidget> editing_, dragged_;
+    SzpontUI::Point drag_pos_{};
+    SzpontUI::TimerId drag_timer_{};
     std::set<SzpontTerminal::TerminalWidget *> unread_bells_;
     bool attention_requested_{};
     XID state_atom_{}, attention_atom_{};

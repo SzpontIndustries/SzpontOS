@@ -106,9 +106,12 @@ bool publish_session(const file_version_t &base, const std::vector<std::string> 
 }
 } // namespace
 
-static std::string tab_title(const TerminalWidget &tab) {
-    if (!tab.finished()) return tab.title();
-    return "[" + tab.exit_label() + "] " + tab.title();
+std::string TerminalTabs::tab_title(const TerminalWidget &tab) const {
+    auto it = names_.find(&tab);
+    const auto &title = it == names_.end() ? tab.title() : it->second;
+    if (tab.closing()) return "[Closing] " + title;
+    if (tab.finished()) return "[" + tab.exit_label() + "] " + title;
+    return title;
 }
 
 class SessionMenu final : public ListBox {
@@ -140,7 +143,17 @@ TerminalTabs::TerminalTabs(Window &window) : Widget("TerminalTabs"), window_(win
         if (sessions_->is_visible() && !dialog_->is_visible() && !closing_window_ &&
             index >= 0 && index < static_cast<int>(tabs_.size())) switch_tab(index);
     });
+    name_input_->set_visible(false);
+    name_input_->set_placeholder("Automatic title");
+    dialog_->add_child(name_input_);
+    name_input_->on_return_pressed.connect([this](const std::string &name) {
+        auto tab = editing_.lock();
+        dialog_->dismiss();
+        apply_name(tab, name);
+    });
     dialog_->on_dismissed.connect([this] {
+        name_input_->set_visible(false);
+        editing_.reset();
         if (tabs_.empty()) {
             Application::instance()->quit(1);
             return;
@@ -168,6 +181,7 @@ TerminalTabs::TerminalTabs(Window &window) : Widget("TerminalTabs"), window_(win
 }
 
 TerminalTabs::~TerminalTabs() {
+    if (drag_timer_ && Application::instance()) Application::instance()->cancel_timer(drag_timer_);
     TerminalProfiles::instance().changed.disconnect(profile_connection_);
 }
 
@@ -177,12 +191,17 @@ bool TerminalTabs::tab_bar_visible(bool adding) const {
 }
 
 void TerminalTabs::arrange(Rect bounds) {
+    cancel_drag();
     Widget::arrange(bounds);
     int top = tab_bar_visible() ? ui_px(36) : 0;
     tab_bar_rect_ = {0, 0, width(), top};
     layout_tabs(true);
     for (auto &tab : tabs_) tab->arrange({0, top, width(), std::max(0, height() - top)});
     dialog_->arrange({0, 0, width(), height()});
+    // Use the empty message area of the rename dialog.
+    int input_w = std::max(1, std::min(width() - ui_px(24), ui_px(460)) - ui_px(40));
+    int input_h = ThemeManager::instance().control_height();
+    name_input_->arrange({(width() - input_w) / 2, (height() - input_h) / 2, input_w, input_h});
     if (sessions_->is_visible()) sessions_->set_selected(sessions_->selected());
     update_hints();
 }
@@ -199,9 +218,33 @@ void TerminalTabs::update_hints() {
 
 void TerminalTabs::sync_window_title() {
     if (tabs_.empty()) return;
+    if (sessions_->is_visible()) refresh_sessions();
     auto title = tab_title(*tabs_[active_tab_]);
     window_.set_title(title.empty() ? "SzponTerm" : title + " — SzponTerm");
     update(tab_bar_rect_);
+}
+
+void TerminalTabs::rename_tab(Tab tab) {
+    if (closing_window_ || dialog_->is_visible() || tab->closing() || tab->parent() != this) return;
+    cancel_drag();
+    hide_sessions();
+    if (auto *focus = window_.focused_widget()) previous_focus_ = focus->weak_from_this();
+    editing_ = tab;
+    auto it = names_.find(tab.get());
+    name_input_->set_text(it == names_.end() ? "" : it->second);
+    name_input_->set_visible(true);
+    // DialogPanel dismisses (and clears editing_) before invoking either action.
+    dialog_->present("Rename Tab", "", "Save", [this, weak = editing_] {
+        apply_name(weak.lock(), name_input_->text());
+    }, "Auto", [this, weak = editing_] { apply_name(weak.lock(), {}); });
+    name_input_->set_focus();
+}
+
+void TerminalTabs::apply_name(Tab tab, std::string name) {
+    if (!tab || tab->parent() != this || tab->closing() || closing_window_) return;
+    if (name.find_first_not_of(' ') == std::string::npos) names_.erase(tab.get());
+    else names_[tab.get()] = std::move(name);
+    sync_window_title();
 }
 
 bool TerminalTabs::viewing(const TerminalWidget *tab) const {
@@ -237,6 +280,7 @@ void TerminalTabs::set_window_attention(bool requested) {
 }
 
 void TerminalTabs::sync_attention() {
+    if (!window_.is_focused()) cancel_drag();
     if (!tabs_.empty() && viewing(tabs_[active_tab_].get()) && unread_bells_.erase(tabs_[active_tab_].get())) {
         update(tab_bar_rect_);
         if (sessions_->is_visible()) refresh_sessions();
@@ -247,6 +291,7 @@ void TerminalTabs::sync_attention() {
 void TerminalTabs::launch_error(const std::string &message) {
     std::fprintf(stderr, "szponterm: %s\n", message.c_str());
     if (closing_window_ || dialog_->is_visible()) return;
+    cancel_drag();
     if (auto *focus = window_.focused_widget()) previous_focus_ = focus->weak_from_this();
     else previous_focus_.reset();
     add_child(dialog_);
@@ -382,6 +427,7 @@ void TerminalTabs::attach_tab(Tab tab) {
     tab->title_changed.connect([this](const std::string &) { sync_window_title(); });
     tab->metrics_changed.connect([this] { update_hints(); });
     tab->process_exited.connect([this, view = tab.get()](int) {
+        if (dragged_.lock().get() == view) cancel_drag();
         if (view->closing()) {
             remove_tab(view);
             return;
@@ -392,6 +438,9 @@ void TerminalTabs::attach_tab(Tab tab) {
     tab->shortcut.connect([this](KeyEvent &event, bool application) { shortcut(event, application); });
     tab->add_menu_action("New Tab", [this] { add_tab(); });
     tab->add_menu_action("All Tabs  Ctrl+Shift+L", [this] { toggle_sessions(); });
+    tab->add_menu_action("Rename Tab  Ctrl+Shift+N", [this, weak = std::weak_ptr<TerminalWidget>(tab)] {
+        if (auto target = weak.lock()) rename_tab(target);
+    });
     tab->add_menu_action("Restore Saved Tabs", [this] { restore_session(); });
     tab->add_menu_action("Clear Saved Session…", [this] { clear_session(); });
     tab->add_menu_action("Preferences", [this] { open_preferences(); });
@@ -419,6 +468,7 @@ bool TerminalTabs::paste_paths(const std::vector<std::string> &paths) {
 
 void TerminalTabs::request_close(Tab target, const Review &approved) {
     if (closing_window_ || dialog_->is_visible()) return;
+    cancel_drag();
     hide_sessions();
     Review current;
     std::vector<Tab> sessions;
@@ -459,13 +509,16 @@ void TerminalTabs::request_close(Tab target, const Review &approved) {
         if (sessions[i]->finished()) remove_tab(sessions[i].get());
         else sessions[i]->request_close(std::move(current[i]));
     }
+    sync_window_title();
 }
 
 void TerminalTabs::remove_tab(TerminalWidget *view) {
     auto it = std::find_if(tabs_.begin(), tabs_.end(), [view](const auto &t) { return t.get() == view; });
     if (it == tabs_.end()) return;
     int index = static_cast<int>(it - tabs_.begin());
-    bool dismiss = reviewed_tab_.lock() == tabs_[index];
+    cancel_drag();
+    bool dismiss = reviewed_tab_.lock() == *it || editing_.lock() == *it;
+    names_.erase(view);
     unread_bells_.erase(view);
     remove_child(tabs_[index]);
     tabs_.erase(tabs_.begin() + index);
@@ -483,6 +536,7 @@ void TerminalTabs::remove_tab(TerminalWidget *view) {
 }
 
 void TerminalTabs::switch_tab(int index) {
+    cancel_drag();
     sessions_->set_visible(false);
     active_tab_ = std::clamp(index, 0, static_cast<int>(tabs_.size()) - 1);
     for (size_t i = 0; i < tabs_.size(); ++i) {
@@ -504,8 +558,12 @@ void TerminalTabs::shortcut(KeyEvent &event, bool application) {
     if (tabs_.empty() || dialog_->is_visible() || closing_window_) return;
     const auto sym = event.keysym();
     const auto mods = event.modifiers();
-    if (mods.ctrl && mods.shift) {
+    if (sym == XK_Escape && !dragged_.expired()) cancel_drag();
+    else if (mods.ctrl && mods.shift) {
         if (sym == XK_T || sym == XK_t) add_tab();
+        else if (sym == XK_N || sym == XK_n) rename_tab(tabs_[active_tab_]);
+        else if (sym == XK_Page_Up) move_active(active_tab_ - 1);
+        else if (sym == XK_Page_Down) move_active(active_tab_ + 1);
         else if (sym == XK_L || sym == XK_l) toggle_sessions();
         else if (sym == XK_W || sym == XK_w) request_close(tabs_[active_tab_]);
         else if (sym == XK_P || sym == XK_p) open_preferences();
@@ -521,6 +579,7 @@ void TerminalTabs::shortcut(KeyEvent &event, bool application) {
 }
 
 void TerminalTabs::toggle_sessions() {
+    cancel_drag();
     if (sessions_->is_visible()) return hide_sessions();
     if (tabs_.empty() || dialog_->is_visible() || closing_window_) return;
     refresh_sessions();
@@ -622,6 +681,79 @@ void TerminalTabs::scroll_tabs(int delta) {
     update(tab_bar_rect_);
 }
 
+void TerminalTabs::move_active(int destination) {
+    cancel_drag();
+    hide_sessions();
+    if (tabs_.empty() || tabs_[active_tab_]->closing()) return;
+    destination = std::clamp(destination, 0, static_cast<int>(tabs_.size()) - 1);
+    // Only change strip order. The focused widget and its PTY stay attached.
+    auto from = tabs_.begin() + active_tab_;
+    auto to = tabs_.begin() + destination;
+    if (from < to) std::rotate(from, from + 1, to + 1);
+    else if (from > to) std::rotate(to, from, from + 1);
+    active_tab_ = destination;
+    layout_tabs(true);
+    sync_window_title();
+}
+
+void TerminalTabs::cancel_drag() {
+    dragged_.reset();
+    if (!drag_timer_) return;
+    Application::instance()->cancel_timer(drag_timer_);
+    drag_timer_ = 0;
+    layout_tabs(true);
+    update(tab_bar_rect_);
+}
+
+// Boundary in the current visible strip, before removing the source tab.
+int TerminalTabs::insertion_slot() const {
+    if (!drag_timer_ || tab_hits_.empty() || !tab_bar_rect_.contains(drag_pos_) ||
+        drag_pos_.x > tab_hits_.back().box.right() + ui_px(4)) return -1;
+    int slot = 0;
+    for (const auto &hit : tab_hits_) {
+        if (drag_pos_.x < hit.box.x + hit.box.width / 2) break;
+        ++slot;
+    }
+    return slot;
+}
+
+void TerminalTabs::drag_scroll() {
+    if (!drag_timer_ || tab_hits_.empty()) return;
+    if (dragged_.expired() || closing_window_ || dialog_->is_visible() || !window_.is_focused())
+        return cancel_drag();
+    if (insertion_slot() < 0) return;
+    const int edge = std::min(ui_px(18), tab_hits_.front().box.width / 3);
+    if (drag_pos_.x <= tab_hits_.front().box.x + edge && first_tab_ > 0) scroll_tabs(-1);
+    else if (drag_pos_.x >= tab_hits_.back().box.right() - edge &&
+             first_tab_ + tab_hits_.size() < tabs_.size()) scroll_tabs(1);
+}
+
+void TerminalTabs::on_mouse_move(MouseEvent &event) {
+    if (dragged_.expired()) return;
+    if (!drag_timer_) {
+        if (std::abs(event.pos().x - drag_pos_.x) < ui_px(5)) return;
+        drag_timer_ = Application::instance()->set_interval(180, [weak = weak_from_this()] {
+            if (auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock())) self->drag_scroll();
+        });
+    }
+    drag_pos_ = event.pos();
+    update(tab_bar_rect_);
+    event.accept();
+}
+
+void TerminalTabs::on_mouse_up(MouseEvent &event) {
+    auto source = dragged_.lock();
+    if (!source) return;
+    drag_pos_ = event.pos();
+    int slot = insertion_slot();
+    if (event.button() != MouseButton::Left || slot < 0 || source->closing() ||
+        closing_window_ || dialog_->is_visible() || tabs_.empty() || tabs_[active_tab_] != source)
+        return cancel_drag();
+    int boundary = first_tab_ + slot;
+    move_active(boundary - (boundary > active_tab_));
+    event.accept();
+}
+
 void TerminalTabs::on_paint(Painter &painter) {
     if (tabs_.empty() || !tab_bar_visible()) return;
     auto pal = tabs_[active_tab_]->current_palette();
@@ -670,17 +802,29 @@ void TerminalTabs::on_paint(Painter &painter) {
         painter.pop_clip();
         if (!close_box.is_empty()) draw_symbol(painter, Symbol::Close, close_box.shrunk_by({ui_px(3)}), theme.text_muted());
     }
+    int slot = insertion_slot();
+    if (slot >= 0) {
+        int x = slot ? tab_hits_[slot - 1].box.right() + ui_px(2) : tab_hits_.front().box.x - ui_px(2);
+        painter.fill_rect({x - ui_px(1), ui_px(2), ui_px(3), tab_bar_rect_.height - ui_px(4)}, pal.accent);
+    }
     tabs_painted_ = true;
 }
 
 void TerminalTabs::on_mouse_wheel(MouseEvent &event) {
     if (tabs_.empty() || dialog_->is_visible() || closing_window_ || !tab_bar_rect_.contains(event.pos())) return;
+    if (drag_timer_) drag_pos_ = event.pos();
     scroll_tabs(event.wheel() < 0 ? -1 : 1);
     event.accept();
 }
 
 void TerminalTabs::on_mouse_down(MouseEvent &event) {
+    cancel_drag();
     if (tabs_.empty() || dialog_->is_visible() || closing_window_) return;
+    if (tabs_painted_ && tab_bar_rect_.contains(event.pos()) && event.button() == MouseButton::Right) {
+        for (const auto &hit : tab_hits_)
+            if (hit.box.contains(event.pos())) return rename_tab(hit.tab);
+        return;
+    }
     auto tab = tabs_[active_tab_];
     if (tab_bar_visible() && tab_bar_rect_.contains(event.pos()) && event.button() == MouseButton::Left) {
         if (sessions_btn_.contains(event.pos())) return toggle_sessions();
@@ -698,7 +842,13 @@ void TerminalTabs::on_mouse_down(MouseEvent &event) {
             if (hit.close_box.contains(event.pos())) return request_close(hit.tab);
             if (hit.box.contains(event.pos())) {
                 auto it = std::find(tabs_.begin(), tabs_.end(), hit.tab);
-                if (it != tabs_.end()) switch_tab(static_cast<int>(it - tabs_.begin()));
+                if (it == tabs_.end()) return;
+                auto source = *it; // switch_tab rebuilds tab_hits_.
+                switch_tab(static_cast<int>(it - tabs_.begin()));
+                if (!source->closing() && tabs_.size() > 1) {
+                    dragged_ = source;
+                    drag_pos_ = event.pos();
+                }
                 return;
             }
         }
