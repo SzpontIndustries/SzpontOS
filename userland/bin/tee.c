@@ -11,6 +11,7 @@
 #include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "tee_encoding.h"
 
 #define RETRY(call) ({ int rc_; do { rc_ = (call); } while (rc_ < 0 && errno == EINTR); rc_; })
 
@@ -147,21 +148,30 @@ static void send_bytes(Output *out, const char *buf, size_t size) {
 }
 
 static int usage(void) {
-    fprintf(stderr, "Usage: tee [-ai] [--] [FILE ...]\n       tee --atomic [-i] [--inspect | --resume] [--] FILE ...\n"
+    fprintf(stderr, "Usage: tee [-ai] [--] [FILE ...]\n       tee --atomic [-i] [--encoding=NAME | --inspect | --resume] [--] FILE ...\n"
                     "       tee --atomic --save-as [--] FILE NEW_NAME (same directory, no overwrite)\n"
-                    "       tee --atomic --discard [--] FILE\n");
+                    "       tee --atomic --discard [--] FILE\n"
+                    "  --encoding=NAME  Convert UTF-8 for files only; stdout stays unchanged.\n"
+                    "    UTF-8 preserves the input BOM, UTF-16LE and UTF-16BE always write a BOM,\n"
+                    "    Windows-1250 and ISO-8859-2 omit it. Only the first U+FEFF is a BOM.\n");
     return 2;
 }
 
 int main(int argc, char **argv) {
     bool append = false, ignore = false, atomic = false, options = true;
     bool inspect = false, resume = false, save_as = false, abandon = false;
+    Encoder encoder = {.encoding = RAW};
     int count = 0;
     for (int i = 1; i < argc; ++i) {
         char *arg = argv[i];
         if (!options || arg[0] != '-' || !arg[1]) argv[count++] = arg;
         else if (!strcmp(arg, "--")) options = false;
         else if (!strcmp(arg, "--atomic")) atomic = true;
+        else if (!strncmp(arg, "--encoding=", 11) || !strcmp(arg, "--encoding")) {
+            const char *name = arg[10] ? arg + 11 : argv[++i];
+            if (encoder.encoding != RAW || !name || !parse_encoding(name, &encoder.encoding) ||
+                encoder.encoding == AUTO) return usage();
+        }
         else if (!strcmp(arg, "--inspect")) inspect = true;
         else if (!strcmp(arg, "--resume")) resume = true;
         else if (!strcmp(arg, "--save-as")) save_as = true;
@@ -173,6 +183,7 @@ int main(int argc, char **argv) {
         }
     }
     int actions = inspect + resume + save_as + abandon;
+    if (encoder.encoding != RAW && (!atomic || actions)) return usage();
     if (actions > 1 || (actions && !atomic) || (save_as && (count != 2 || !*argv[1])) ||
         (abandon && count != 1)) return usage();
     if (atomic && (append || !count)) return usage();
@@ -268,8 +279,9 @@ int main(int argc, char **argv) {
         }
     }
 
-    bool complete = false;
+    bool complete = false, valid = true;
     char buf[16384];
+    char encoded[2 * sizeof(buf) + 4];
     while (!collision && !interrupted) {
         ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
         if (n < 0 && errno == EINTR) continue;
@@ -278,15 +290,24 @@ int main(int argc, char **argv) {
             status = 1;
             break;
         }
-        if (!n) {
-            complete = !interrupted;
-            break;
-        }
         send_bytes(&stream, buf, n);
+        const char *data = buf;
+        size_t size = n;
+        if (valid && encoder.encoding != RAW) {
+            valid = encode_chunk(&encoder, buf, n, encoded, &size);
+            if (!valid) status = 1;
+            data = encoded;
+        }
+        /* After a conversion failure only stdout may continue. No draft
+         * becomes recoverable until the final UTF-8 sequence is complete. */
         bool active = !stream.failed;
-        for (int i = 0; i < count; ++i) {
-            send_bytes(&files[i], buf, n);
+        for (int i = 0; valid && i < count; ++i) {
+            send_bytes(&files[i], data, size);
             if (!files[i].failed) active = true;
+        }
+        if (!n) {
+            complete = valid && !interrupted;
+            break;
         }
         if (!active) break;
     }
