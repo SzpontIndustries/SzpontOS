@@ -31,6 +31,7 @@ BIN_PROGS := \
     $(ROOTFS_DIR)/bin/rmmod \
     $(ROOTFS_DIR)/bin/shutdown \
     $(ROOTFS_DIR)/bin/sleep \
+    $(ROOTFS_DIR)/bin/stty \
     $(ROOTFS_DIR)/bin/su \
     $(ROOTFS_DIR)/bin/sync \
     $(ROOTFS_DIR)/bin/sysctl \
