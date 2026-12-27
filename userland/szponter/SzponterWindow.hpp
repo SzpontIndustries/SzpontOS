@@ -72,13 +72,15 @@ public:
     explicit SzponterWindow(const Session::Profile &profile);
     void start(const std::string &path, const file_version_t *expected, const Session::Location *saved);
     Session::Location location() const;
-    enum class CloseAction { Request, Retry, Resume, Leave };
+    enum class CloseAction { Request, Retry, Resume };
     std::function<void(CloseAction)> session_close;
     bool drained() const;
     void show_close_state(std::optional<SzpontUI::ProfileSave> failure = {});
     void show_session_review(const Session::Conflict &conflict, size_t number);
     void hide_session_review();
     std::function<void(Session::Choice)> resolve_session;
+    std::function<void()> cancel_review, retry_review;
+    std::function<bool()> review_paused;
     void resume_work();
     void finish_close();
     std::function<void()> navigated, activated, toggle_restore, selection_changed;
@@ -334,6 +336,7 @@ private:
     std::shared_ptr<SzpontUI::Button> terminal_btn_{std::make_shared<SzpontUI::Button>("Terminal  F4")};
     std::shared_ptr<SzpontUI::Button> hidden_btn_{std::make_shared<SzpontUI::Button>("Hidden files  Ctrl+H")};
     SzpontUI::Button restore_windows_{"Restore windows on startup"};
+    SzpontUI::Button retry_review_{"Resume session merge…"};
     std::shared_ptr<SzpontUI::Button> duplicate_btn_{std::make_shared<SzpontUI::Button>("Duplicate  Ctrl+D")};
     std::shared_ptr<SzpontUI::Button> open_with_btn_{std::make_shared<SzpontUI::Button>("Open with…  F3")};
     SzpontUI::Button compare_action_{"Compare (edit first)  F7"};

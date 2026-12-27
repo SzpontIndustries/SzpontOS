@@ -139,7 +139,12 @@ inline bool decode(const std::string &bytes, Profile &out) {
     }
     if (pos != bytes.size()) return false;
     if (legacy) {
-        out.views.clear();
+        // SZP1 stored preferences by path. Bind only canonical, accessible
+        // directories just as for the starting location of each window.
+        Views bound;
+        for (auto &[key, view] : out.views)
+            if (inspect(key.path, key.identity, true)) remember(bound, key, view);
+        out.views = std::move(bound);
         // Only the canonical starting point of SZP1 can be bound automatically.
         for (auto &window : out.workspace.windows) {
             for (auto &entry : window.history) entry.deferred = true;
@@ -246,6 +251,7 @@ inline ProfileSave Changes::save(Publication &cursor, Profile &published) {
         });
         if (state == ProfileRead::Conflict) return ProfileSave::Conflict;
         if (state == ProfileRead::Unreadable) return ProfileSave::Failed;
+        if (result == ProfileSave::Saved && !journal.settled(current)) return ProfileSave::Conflict;
         out = std::move(snapshot);
         return result;
     };
@@ -307,6 +313,7 @@ inline ProfileSave Changes::save(Publication &cursor, Profile &published) {
             if (result != ProfileSave::Saved) return result;
             if (!same(current, cursor.local)) return ProfileSave::Conflict;
         }
+        if (!journal.settled(current)) return ProfileSave::Conflict;
         review = {};
         cursor.local = {};
     }
@@ -331,7 +338,8 @@ struct Job {
         auto &job = *static_cast<Job *>(arg);
         for (int attempt = 0; attempt < 3; ++attempt) {
             job.result = job.changes.save(job.publication, job.loaded);
-            if (!job.reading || job.result == ProfileSave::Saved || job.result == ProfileSave::Failed) break;
+            if (job.result == ProfileSave::Saved || job.result == ProfileSave::Failed ||
+                job.changes.review.question || (!job.reading && job.result != ProfileSave::Conflict)) break;
         }
         if (job.reading) job.original = job.loaded;
         if (job.restoring) {
@@ -344,6 +352,7 @@ struct Job {
     }
     void start() {
         done = false;
+        result = ProfileSave::Failed;
         started = !pthread_create(&thread, nullptr, run, this);
         if (!started) done = true;
     }

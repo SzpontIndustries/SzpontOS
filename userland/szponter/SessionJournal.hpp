@@ -178,6 +178,13 @@ public:
         return same(cursor.parent, id) && attached(id);
     }
 
+    // A merge producing identical bytes has no guarded rename. Validate its
+    // read set too, before treating the widget batch as committed.
+    bool settled(const file_version_t &base) const {
+        file_version_t parent{};
+        return !cursor.active() && attached(parent) && matches(target, base) && matches(journal, {});
+    }
+
     template<typename Validate>
     ProfileSave recover(Validate validate) {
         file_version_t record{}, current{}, parent{};
@@ -231,6 +238,7 @@ public:
     }
 
     ProfileSave prepare(const file_version_t &base, const std::string &data) {
+        if (!settled(base)) return ProfileSave::Conflict;
         Intent intent;
         intent.base = base;
         intent.digest = checksum(data);
@@ -243,7 +251,8 @@ public:
         }
         auto temp = dir + "/" + leaf;
         errno = 0; // A failed version guard need not set errno.
-        if (!change(temp, journal.c_str(), record, &base)) {
+        const file_version_t absent{};
+        if (!change(temp, journal.c_str(), record, &base, &absent)) {
             int error = errno;
             if (!matches(journal, record)) {
                 if (change(temp, nullptr, record)) change(dir + "/" + intent.leaf, nullptr, intent.staged);

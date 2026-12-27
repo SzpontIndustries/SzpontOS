@@ -91,6 +91,13 @@ inline bool combine_history(const Location &base, const Location &local, const L
     size_t count{};
     if (!combine(base.history.size(), local.history.size(), disk.history.size(), count) ||
         !combine(base.index, local.index, disk.index, out.index) || out.index >= count) return false;
+    // A new branch can replace the current entry without changing its index.
+    // Do not silently move the cursor away from either navigation in that case.
+    auto moved = [&](const Location &side) {
+        return side.index != base.index ||
+               !(static_cast<const Directory &>(side.history[side.index]) == base.history[base.index]);
+    };
+    if (local.index != disk.index && moved(local) && moved(disk)) return false;
     out.id = local.id;
     for (size_t i = 0; i < std::max(count, base.history.size()); ++i) {
         bool l = i < local.history.size(), d = i < disk.history.size();
@@ -151,7 +158,59 @@ inline unsigned long active_id(const Workspace &space) {
 
 inline bool same_layout(const Workspace &a, const Workspace &b) {
     if (active_id(a) != active_id(b) || a.windows.size() != b.windows.size()) return false;
-    for (auto &window : a.windows) if (!equal(&window, find_window(b, window.id))) return false;
+    for (size_t i = 0; i < a.windows.size(); ++i)
+        if (a.windows[i].id != b.windows[i].id || !equal(&a.windows[i], &b.windows[i])) return false;
+    return true;
+}
+
+// Merge relative order rather than absolute indices: insertions and closures
+// shift indices but do not move any surviving pair. Disk order breaks ties
+// between unrelated insertions. A cycle means the moves cannot coexist.
+inline bool merge_order(const Workspace &base, const Workspace &local, const Workspace &disk,
+                        Workspace &out, Review &review) {
+    using Id = unsigned long;
+    auto position = [](const Workspace &space, Id id) {
+        for (size_t i = 0; i < space.windows.size(); ++i)
+            if (space.windows[i].id == id) return int(i);
+        return -1;
+    };
+    const auto n = out.windows.size();
+    std::vector<std::set<size_t>> before(n);
+    bool incompatible = false;
+    for (size_t i = 0; i < n; ++i) for (size_t j = i + 1; j < n; ++j) {
+        auto relation = [&](const Workspace &space) {
+            int a = position(space, out.windows[i].id), b = position(space, out.windows[j].id);
+            return a < 0 || b < 0 ? 0 : a < b ? 1 : -1;
+        };
+        int l = relation(local), d = relation(disk), order = l ? l : d;
+        if (l && d && !combine(relation(base), l, d, order)) incompatible = true;
+        if (order > 0) before[j].insert(i);
+        if (order < 0) before[i].insert(j);
+    }
+    std::vector<size_t> indices;
+    while (!incompatible && indices.size() < n) {
+        size_t next = 0;
+        while (next < n && !before[next].empty()) ++next;
+        if (next == n) break;
+        indices.push_back(next);
+        for (auto &deps : before) deps.erase(next);
+        before[next].insert(n);
+    }
+    if (indices.size() != n) {
+        Choice choice{};
+        if (!review.decide({"Window order", local, disk, false, {}, {}}, choice)) return false;
+        indices.clear();
+        auto &preferred = choice == Choice::Local ? local : disk;
+        for (auto &window : preferred.windows) {
+            int i = position(out, window.id);
+            if (i >= 0) indices.push_back(i);
+        }
+        for (size_t i = 0; i < n; ++i)
+            if (position(preferred, out.windows[i].id) < 0) indices.push_back(i);
+    }
+    std::vector<Location> sorted;
+    for (auto i : indices) sorted.push_back(std::move(out.windows[i]));
+    out.windows = std::move(sorted);
     return true;
 }
 
@@ -163,6 +222,7 @@ inline bool merge_workspace(const Workspace &base, const Workspace &local, const
     out = {};
     std::set<unsigned long> visited;
     unsigned long active{}, remote_active = active_id(disk);
+    std::vector<std::pair<unsigned long, Location>> copies;
     for (auto source : {&disk, &local}) for (auto &window : source->windows) {
         auto id = window.id;
         if (!visited.insert(id).second) continue;
@@ -180,29 +240,36 @@ inline bool merge_workspace(const Workspace &base, const Workspace &local, const
             conflict.title = l && d ? "Window history or selection changed" : "Window closed and edited";
             if (l) conflict.local.windows.push_back(*l);
             if (d) conflict.disk.windows.push_back(*d);
-            conflict.both = l && d && out.windows.size() + 2 <= max_windows;
+            conflict.both = l && d && out.windows.size() + copies.size() + 2 <= max_windows;
             if (!review.decide(std::move(conflict), choice)) return false;
             if (l && choice != Choice::Disk) out.windows.push_back(*l);
             if (d && choice != Choice::Local) {
-                out.windows.push_back(*d);
                 if (choice == Choice::Both) {
-                    auto &copy = out.windows.back();
+                    copies.emplace_back(id, *d);
+                    auto &copy = copies.back().second;
                     do copy.id = new_id(); while (visited.count(copy.id) || find_window(local, copy.id) || find_window(disk, copy.id));
                     visited.insert(copy.id);
-                }
+                    if (remote_active == id) remote_active = copy.id;
+                } else out.windows.push_back(*d);
             }
         }
     }
-    if (out.windows.size() > max_windows) {
+    if (out.windows.size() + copies.size() > max_windows) {
         Choice choice{};
         if (!review.decide({"Combined session exceeds the window limit", local, disk, false, {}, {}}, choice)) return false;
         out = choice == Choice::Disk ? disk : local;
         return true;
     }
+    if (!merge_order(base, local, disk, out, review)) return false;
+    for (auto &[id, copy] : copies) {
+        auto it = std::find_if(out.windows.begin(), out.windows.end(), [id](const auto &w) { return w.id == id; });
+        out.windows.insert(it + 1, std::move(copy));
+    }
     auto local_active = active_id(local) == active_id(base) ? last_active : active_id(local);
     if (!combine(last_active, local_active, remote_active, active)) {
         Choice choice = Choice::Local;
-        if (last_active && find_window(out, active_id(local)) && find_window(out, remote_active) &&
+        if (last_active && find_window(base, local_active) && find_window(base, remote_active) &&
+            find_window(out, local_active) && find_window(out, remote_active) &&
             !review.decide({"Choose the active window", local, disk, false, {}, {}}, choice)) return false;
         active = choice == Choice::Local ? active_id(local) : remote_active;
     }

@@ -53,8 +53,9 @@ public:
             profile_ = std::move(job_->loaded);
             job_.reset();
             auto &space = profile_.workspace;
-            // A one-off CLI/XDG launch must not replace an existing workspace.
-            owns_session_ = readable && ((!request && argc < 2) || space.windows.empty());
+            // Explicit launches start with an empty widget ancestor. Their new
+            // IDs append to the profile without claiming its unopened windows.
+            owns_session_ = readable;
             if (request) {
                 const auto &hit = request->hit;
                 const auto &path = request->open_parent ? request->parent_path : hit.path;
@@ -71,6 +72,7 @@ public:
                 if (windows_.empty()) return app_.quit(1);
             } else if (profile_.restore && !space.windows.empty()) {
                 previous_ = base_.workspace;
+                for (auto &window : space.windows) order_.push_back(window.id);
                 // The last mapped window receives focus from the window manager.
                 for (size_t i = 0; i < space.windows.size(); ++i)
                     if (i != space.active) show({}, nullptr, &space.windows[i]);
@@ -118,6 +120,7 @@ public:
         while (!saved && (locations_.count(id) || Session::find_window(base_.workspace, id)))
             id = Session::new_id();
         active_ = id;
+        if (!saved) order_.push_back(id);
         windows_.emplace(id, window);
         locations_[id].id = id;
         if (saved) locations_[id] = *saved;
@@ -151,6 +154,13 @@ public:
         };
         window->session_close = [this, id](auto action) { handle_close(id, action); };
         window->resolve_session = [this, id](Session::Choice choice) { resolve(id, choice); };
+        window->cancel_review = [this, id] { cancel_review(id); };
+        window->review_paused = [this] { return paused_; };
+        window->retry_review = [this] {
+            paused_ = false;
+            retry_ = 0;
+            if (closing_.empty()) flush(false);
+        };
         window->reserve_repair = [this](const Session::Publication &base) {
             if (repairing_ || job_ || held_ || !closing_.empty() || !pending_.empty() ||
                 last_ != ProfileSave::Saved || publication_.active() ||
@@ -213,27 +223,22 @@ private:
             close_timer_ = 0;
             for (auto key : closing_) windows_.at(key)->resume_work();
             closing_.clear();
-            deciding_ = leave_ = false;
+            deciding_ = false;
             changed_ = true;
             return;
         }
         if (!deciding_) return;
         deciding_ = false;
-        if (action == CloseAction::Leave) {
-            // Defer destruction until the button's event has unwound.
-            leave_ = true;
-            return;
-        }
-
         retry_ = 0;
         for (auto key : closing_) windows_.at(key)->show_close_state();
         start_save();
     }
 
     void advance_close() {
-        if (grace_ || deciding_ || repairing_) return;
+        if (grace_ || deciding_ || repairing_ || reviewing_) return;
         for (auto id : closing_) if (!windows_.at(id)->drained()) return;
-        if (closing_.size() == windows_.size() && !leave_) {
+        if (closing_.size() == windows_.size()) {
+            paused_ = false;
             flush(true);
             if (job_ || reviewing_) return;
             if (last_ != ProfileSave::Saved) {
@@ -248,13 +253,17 @@ private:
         for (auto id : closing_) {
             auto location = windows_.at(id)->location();
             if (location.pending()) locations_[id] = std::move(location);
-            else locations_.erase(id);
+            else {
+                locations_.erase(id);
+                order_.erase(std::remove(order_.begin(), order_.end(), id), order_.end());
+            }
             windows_.at(id)->finish_close();
             windows_.erase(id);
         }
         closing_.clear();
         if (!windows_.empty()) {
-            if (!windows_.count(active_)) active_ = windows_.begin()->first;
+            if (!windows_.count(active_))
+                for (auto key : order_) if (windows_.count(key)) { active_ = key; break; }
             changed_ = true;
         }
     }
@@ -284,6 +293,26 @@ private:
         start_save(); // Re-read under the profile lock before using any answer.
     }
 
+    void cancel_review(unsigned long id) {
+        if (!reviewing_ || !held_) return;
+        // No intent has been prepared for this question. Return dirty fields
+        // to the live batch, applying events received during review last.
+        auto &batch = held_->changes;
+        for (auto &[key, view] : pending_.views) Session::remember(batch.views, key, view);
+        pending_.views = std::move(batch.views);
+        if (!pending_.toggle && batch.toggle) {
+            pending_.toggle = true;
+            pending_.restore = batch.restore;
+        }
+        if (pending_.workspace.windows.empty() && profile_.restore)
+            pending_.workspace = std::move(batch.workspace);
+        held_.reset();
+        reviewing_ = false;
+        paused_ = changed_ = true;
+        windows_.at(id)->hide_session_review();
+        if (!closing_.empty()) handle_close(id, CloseAction::Resume);
+    }
+
     void capture(bool exiting) {
         if (!changed_) return;
         changed_ = false;
@@ -299,7 +328,8 @@ private:
         size_t reserved = 0;
         for (auto &[id, location] : locations_)
             if (location.pending() || (id == active && !location.history.empty())) ++reserved;
-        for (auto &[id, location] : locations_) {
+        for (auto id : order_) {
+            auto &location = locations_.at(id);
             if (location.history.empty()) continue;
             if (location.pending() || id == active) --reserved;
             else if (space.windows.size() + reserved >= Session::max_windows) continue;
@@ -317,7 +347,7 @@ private:
     void flush(bool exiting) {
         if (repairing_) return;
         if (!exiting) capture(false);
-        if (reviewing_) return;
+        if (reviewing_ || paused_) return;
         if (job_) {
             if (!job_->done) return;
             job_->join();
@@ -369,14 +399,14 @@ private:
     Session::Changes pending_;
     Session::Publication publication_;
     bool repairing_{};
-    bool reviewing_{};
+    bool reviewing_{}, paused_{};
     ProfileSave last_{ProfileSave::Saved};
     std::unique_ptr<Session::Job> job_, held_;
     bool changed_{}, owns_session_{};
     unsigned retry_{};
-    bool deciding_{}, leave_{};
+    bool deciding_{};
     unsigned long active_{}, before_close_{};
-    std::vector<unsigned long> closing_;
+    std::vector<unsigned long> closing_, order_;
     std::shared_ptr<SzponterWindow> first_;
     std::map<unsigned long, Session::Location> locations_;
     std::map<unsigned long, std::shared_ptr<SzponterWindow>> windows_;
