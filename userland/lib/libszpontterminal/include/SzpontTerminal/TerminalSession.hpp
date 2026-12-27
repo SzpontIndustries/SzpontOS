@@ -38,6 +38,11 @@ struct Underline {
     UnderlineStyle style{};
 };
 
+struct Hyperlink {
+    std::string address, id;
+};
+using Link = std::shared_ptr<const Hyperlink>;
+
 struct Cell {
     uint32_t codepoint{' '};
     uint32_t fg{DEFAULT_FG_COLOR};
@@ -49,6 +54,7 @@ struct Cell {
     // Immutable suffix shared by history, REP and frozen DEC 2026 frames.
     static constexpr size_t max_suffix = 16;
     std::shared_ptr<const std::u32string> suffix{};
+    Link link{};
     std::string utf8() const;
 };
 
@@ -250,6 +256,8 @@ private:
     void tabulate(int count, bool reverse = false);
     void handle_sgr();
     void handle_osc(bool bell);
+    void set_link(std::string_view fields);
+    std::vector<std::weak_ptr<const Hyperlink>> links_;
     void command_marker(std::string_view marker);
     struct Command {
         // Half-open boundaries A (prompt), B (input), C (output), D (end).
@@ -349,6 +357,7 @@ private:
         int command_origin{}; // Lazy front eviction, rebased during reflow.
         uint64_t next_command{}, selected_command{};
         Cell last_graphic{};
+        Link link;
         ClusterState cluster{};
         bool at_margin{}; // Last print reached the edge with DECAWM disabled.
     } screen_, inactive_;

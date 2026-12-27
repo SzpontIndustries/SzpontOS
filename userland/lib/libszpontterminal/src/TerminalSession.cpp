@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -130,6 +131,40 @@ int osc_number(std::string_view field) {
         value = 10 * value + c - '0';
     }
     return value;
+}
+
+// Match xdg-open's local operands. Validate the decoded bytes but retain the
+// original address for the clipboard and let the opener decode exactly once.
+bool local_document(std::string_view address) {
+    if (address.empty() || address.size() > 2048 || !SzpontUI::Utf8::valid(address)) return false;
+    bool uri = address.front() != '/';
+    if (uri) {
+        if (address.size() < 6 || strncasecmp(address.data(), "file:/", 6)) return false;
+        address.remove_prefix(5);
+        if (address.substr(0, 2) == "//") {
+            address.remove_prefix(2);
+            auto slash = address.find('/');
+            if (slash && (slash != 9 || strncasecmp(address.data(), "localhost", 9))) return false;
+            address.remove_prefix(slash);
+        }
+        if (address.find_first_of(" ?#\\\"<>`{}|^[]") != address.npos) return false;
+    }
+    if (address.substr(0, 2) == "//") return false;
+    std::string path;
+    for (size_t i = 0; i < address.size(); ++i) {
+        unsigned char ch = address[i];
+        if (uri && ch == '%') {
+            if (i + 2 >= address.size() || !std::isxdigit((unsigned char)address[i + 1]) ||
+                !std::isxdigit((unsigned char)address[i + 2])) return false;
+            char hex[] = {address[i + 1], address[i + 2], 0};
+            ch = static_cast<unsigned char>(std::strtoul(hex, nullptr, 16));
+            i += 2;
+        }
+        if (ch < 32 || ch == 127 || (ch >= 0x80 && ch <= 0x9f && !path.empty() &&
+                                     static_cast<unsigned char>(path.back()) == 0xc2)) return false;
+        path += static_cast<char>(ch);
+    }
+    return SzpontUI::Utf8::valid(path) && path.compare(0, 2, "//") != 0;
 }
 
 // #RGB through #RRRRGGGGBBBB, or rgb:r/g/b with independent component widths.
@@ -1281,6 +1316,7 @@ void TerminalSession::clear_line(int row, int start_col, int end_col, bool defau
 }
 
 void TerminalSession::clear_all(bool default_attrs) {
+    screen_.link.reset();
     for (int r = 0; r < rows_; ++r) clear_line(r, 0, cols_, default_attrs);
 }
 
@@ -1657,7 +1693,9 @@ void TerminalSession::handle_csi(char final_char) {
         break;
     case 'J': {
         int mode = csi_argc_ == 0 ? 0 : csi_args_[0];
-        if (mode == 0) {
+        if ((mode == 0 && !c.x && !c.y) || (mode == 1 && c.x == cols_ - 1 && c.y == rows_ - 1)) {
+            clear_all(false);
+        } else if (mode == 0) {
             clear_line(screen_.cursor.y, screen_.cursor.x, cols_, false);
             for (int r = screen_.cursor.y + 1; r < rows_; ++r) clear_line(r, 0, cols_, false);
         } else if (mode == 1) {
@@ -1812,9 +1850,11 @@ void TerminalSession::put_graphic(Cell graphic, bool widening) {
         graphic.bg = c.bg;
         graphic.attrs = c.attrs;
         graphic.underline = c.underline;
+        graphic.link = screen_.link;
     }
     cells[c.x] = screen_.last_graphic = graphic;
-    if (graphic.width == 2) cells[c.x + 1] = {0, graphic.fg, graphic.bg, graphic.attrs, true, 0, graphic.underline};
+    if (graphic.width == 2)
+        cells[c.x + 1] = {0, graphic.fg, graphic.bg, graphic.attrs, true, 0, graphic.underline, {}, graphic.link};
     c.x += graphic.width;
     screen_.cluster = ClusterState::Open;
     screen_.at_margin = !c.auto_wrap && c.x == cols_;
@@ -1926,9 +1966,34 @@ std::optional<std::string> TerminalSession::command_output() const {
     return extract_range(a, b, SzpontUI::max_text_bytes);
 }
 
+void TerminalSession::set_link(std::string_view fields) {
+    screen_.link.reset(); // Close even on a malformed or oversized replacement.
+    auto params = take_field(fields, ';');
+    if (oversized_ || params.size() > 256 || !SzpontUI::Utf8::valid(params) || !local_document(fields)) return;
+    std::string_view id;
+    while (!params.empty()) {
+        auto param = take_field(params, ':');
+        if (param.substr(0, 3) != "id=") continue;
+        if (!id.empty() || param.size() > 131 || param.size() == 3) return;
+        id = param.substr(3);
+    }
+    // Rows (including frozen frames) own links. Reclaim expired slots without
+    // ever retargeting a historic cell when an application reuses an id.
+    constexpr size_t limit = 1024;
+    if (links_.size() == limit) {
+        links_.erase(std::remove_if(links_.begin(), links_.end(),
+            [](const auto &link) { return link.expired(); }), links_.end());
+        if (links_.size() == limit) return;
+    }
+    screen_.link = std::make_shared<Hyperlink>(Hyperlink{std::string(fields), std::string(id)});
+    links_.push_back(screen_.link);
+}
+
 void TerminalSession::handle_osc(bool bell) {
     std::string_view fields = string_buf_;
     int command = osc_number(take_field(fields, ';'));
+    if (command == 8) return set_link(fields);
+    if (oversized_) return;
     if (command == 133) {
         if (!alt_screen_) command_marker(fields);
         return;
@@ -2012,7 +2077,7 @@ void TerminalSession::put_byte(uint8_t byte) {
     if (state_ == State::String || state_ == State::StringEsc) {
         if ((osc_ && state_ == State::String && byte == '\a') || (state_ == State::StringEsc && byte == '\\')) {
             state_ = State::Normal;
-            if (osc_ && !oversized_) handle_osc(byte == '\a');
+            if (osc_) handle_osc(byte == '\a');
             if (dcs_ && !oversized_ && string_buf_ == "$q q") { // DECRQSS for DECSCUSR
                 int style = live_shape() == CursorShape::Block ? 1 :
                             live_shape() == CursorShape::Underline ? 3 : 5;
@@ -2030,7 +2095,12 @@ void TerminalSession::put_byte(uint8_t byte) {
             if (byte == 0x1b) state_ = State::StringEsc;
             else if ((osc_ || dcs_) && !oversized_) {
                 if (byte < 32 || byte == 127 || string_buf_.size() >= (osc_ ? 4096u : 4u)) oversized_ = true;
-                else string_buf_ += static_cast<char>(byte);
+                else {
+                    // Drop the old destination even if this OSC 8 is later
+                    // cancelled by CAN, a newline or an unrelated escape.
+                    if (osc_ && byte == ';' && osc_number(string_buf_) == 8) screen_.link.reset();
+                    string_buf_ += static_cast<char>(byte);
+                }
             }
             return;
         }

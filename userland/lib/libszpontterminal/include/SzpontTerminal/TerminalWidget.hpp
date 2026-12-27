@@ -77,6 +77,7 @@ protected:
     void on_paint(SzpontUI::Painter &painter) override;
     void on_mouse_down(SzpontUI::MouseEvent &event) override;
     void on_mouse_move(SzpontUI::MouseEvent &event) override;
+    void on_mouse_leave(SzpontUI::MouseEvent &event) override;
     void on_mouse_up(SzpontUI::MouseEvent &event) override;
     void on_mouse_wheel(SzpontUI::MouseEvent &event) override;
     void on_key_down(SzpontUI::KeyEvent &event) override;
@@ -155,6 +156,11 @@ private:
     bool draw_special_glyph(SzpontUI::Painter &painter, uint32_t cp, SzpontUI::Rect cell,
                             SzpontUI::Color color);
     TermCoord hit_cell(SzpontUI::Point pos) const;
+    Link link_at(SzpontUI::Point pos) const;
+    void open_link(const Hyperlink &link);
+    SzpontUI::Point pointer_{-1, -1};
+    Link pressed_link_, menu_link_;
+    size_t menu_rows() const { return menu_items_.size() + bool(menu_link_); }
     void report_mouse(SzpontUI::MouseEvent &event, int code, bool release = false);
     void reset_blink();
     void show_toast(std::string text);
