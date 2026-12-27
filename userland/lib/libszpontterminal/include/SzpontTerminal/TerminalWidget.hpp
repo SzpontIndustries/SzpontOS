@@ -110,7 +110,13 @@ private:
     std::shared_ptr<ExportJob> unresolved_export_;
     SzpontUI::TimerId export_timer_{};
     void request_paste(SzpontUI::X11Backend::Channel channel);
-    bool prepare_paste(std::string text, uint64_t epoch, pid_t group);
+    struct DocumentJob;
+    std::shared_ptr<SzpontUI::FilePicker> document_picker_;
+    std::shared_ptr<DocumentJob> document_;
+    void pick_document();
+    void read_document(std::shared_ptr<DocumentJob> job);
+    bool prepare_paste(std::string text, uint64_t epoch, pid_t group,
+                       std::shared_ptr<DocumentJob> document = {});
     void confirm_paste();
     void paint_paste(SzpontUI::Painter &painter);
     void page_paste(bool forward);
@@ -118,6 +124,7 @@ private:
         uint64_t epoch{};
         pid_t foreground{};
         std::string text, summary;
+        std::shared_ptr<DocumentJob> document;
         std::vector<size_t> pages{0};
         size_t next{};
         SzpontUI::Rect cancel, confirm;

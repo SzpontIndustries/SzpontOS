@@ -2,6 +2,7 @@
 #include "ExportJournal.hpp"
 #include "../../../szpontdesktop/include/DocumentLaunch.hpp"
 #include <SzpontUI/Core/String.hpp>
+#include <SzpontUI/Core/Utf8.hpp>
 #include <SzpontUI/Core/TextLimits.hpp>
 #include <SzpontUI/Font/FontDatabase.hpp>
 #include <SzpontUI/Font/GlyphCache.hpp>
@@ -175,6 +176,13 @@ std::string special_key(uint32_t sym, int modifier, const TerminalSession &sessi
     return modified_key(sym, modifier, text, session.modify_other_keys());
 }
 
+constexpr size_t paste_limit = 1024 * 1024;
+
+struct FileGuard {
+    int fd;
+    ~FileGuard() { close(fd); }
+};
+
 } // namespace
 
 struct TerminalWidget::ExportJob {
@@ -258,11 +266,6 @@ struct TerminalWidget::ExportJob {
         }
         return 0;
     }
-
-    struct DirectoryGuard {
-        int fd;
-        ~DirectoryGuard() { close(fd); }
-    };
 
     static bool matches(const file_version_t &a, const file_version_t &b) {
         return same_object(a, b) && a.changes == b.changes;
@@ -390,7 +393,7 @@ struct TerminalWidget::ExportJob {
         if (outcome != Outcome::SyncPending) restore(r);
         int directory = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (directory < 0) return errno;
-        DirectoryGuard guard{directory};
+        FileGuard guard{directory};
         if (journal.contains(directory)) return EACCES;
         if (int cause = inspect(directory)) return cause;
         if (action == Action::Review) return 0;
@@ -410,7 +413,7 @@ struct TerminalWidget::ExportJob {
         if (temp.size() >= 256 || path.size() >= 256) return ENAMETOOLONG;
         int directory = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (directory < 0) return errno;
-        DirectoryGuard guard{directory};
+        FileGuard guard{directory};
         file_version_t current{};
         if (fversion(directory, &current)) return errno;
         if (!same_object(target.parent, current)) return EAGAIN;
@@ -458,6 +461,123 @@ struct TerminalWidget::ExportJob {
     }
 };
 
+static bool paste_control(uint32_t cp) {
+    return cp < 32 || (cp >= 0x7f && cp <= 0x9f) || (cp >= 0x2028 && cp <= 0x202e) ||
+           (cp >= 0x2066 && cp <= 0x2069) || cp == 0x200e || cp == 0x200f || cp == 0x061c;
+}
+
+struct TerminalWidget::DocumentJob {
+    FilePicker::OpenFile source{};
+    std::string folder, text;
+    const char *encoding{}, *error{};
+    size_t bytes{}, breaks{};
+    bool controls{};
+    uint64_t epoch{};
+    pid_t foreground{};
+    std::atomic<bool> cancelled{}, done{};
+    pthread_t thread{};
+    TimerId timer{};
+    bool running{};
+
+    ~DocumentJob() {
+        // Application shutdown can discard the completion timer.
+        if (running) {
+            cancelled = true;
+            pthread_join(thread, nullptr);
+        }
+    }
+
+    static bool matches(const file_version_t &expected, const file_version_t &actual) {
+        return ExportJob::same_object(expected, actual) && expected.changes == actual.changes;
+    }
+
+    bool current() const {
+        file_version_t version{};
+        return !szpont_lversion(folder.c_str(), &version) && matches(source.parent, version) &&
+               !szpont_lversion(source.path.c_str(), &version) && matches(source.version, version);
+    }
+
+    static constexpr auto changed = "Paste cancelled: document or folder changed";
+    static constexpr auto too_large = "Document exceeds the 1 MiB paste limit";
+
+    const char *load() {
+        const auto &path = source.path;
+        auto slash = path.rfind('/');
+        if (path.empty() || path.front() != '/' || slash + 1 == path.size() || path.find('\0') != path.npos)
+            return "Invalid local document path";
+        folder = path.substr(0, slash ? slash : 1);
+        int dir = open(folder.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (dir < 0) return "Cannot open document folder";
+        FileGuard directory{dir};
+        file_version_t version{};
+        if (fversion(dir, &version) || !matches(source.parent, version) || !current()) return changed;
+        int fd = openat(dir, path.c_str() + slash + 1, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return "Cannot open document";
+        FileGuard file{fd};
+        struct stat st{};
+        if (fversion(fd, &version) || !matches(source.version, version)) return changed;
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0) return "Select a regular text file";
+        bytes = st.st_size;
+        if (bytes > paste_limit) return too_large;
+        std::string raw(bytes, '\0');
+        for (size_t pos = 0; pos < bytes;) {
+            if (cancelled) return nullptr;
+            auto n = read(fd, raw.data() + pos, std::min<size_t>(65536, bytes - pos));
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) return "Cannot read document";
+            if (!n) return changed;
+            pos += n;
+        }
+        char extra;
+        ssize_t tail;
+        do { tail = read(fd, &extra, 1); } while (tail < 0 && errno == EINTR);
+        if (tail < 0) return "Cannot read document";
+        if (tail || fversion(fd, &version) || !matches(source.version, version) ||
+            fversion(dir, &version) || !matches(source.parent, version) || !current()) return changed;
+        return decode(raw);
+    }
+
+    const char *decode(std::string_view raw) {
+        bool le = raw.substr(0, 2) == "\xff\xfe", wide = le || raw.substr(0, 2) == "\xfe\xff";
+        bool bom = raw.substr(0, 3) == "\xef\xbb\xbf";
+        encoding = wide ? (le ? "UTF-16 LE" : "UTF-16 BE") : (bom ? "UTF-8 BOM" : "UTF-8");
+        raw.remove_prefix(wide ? 2 : bom ? 3 : 0);
+        if (!wide && !Utf8::valid(raw)) return "Binary or invalid UTF-8; use UTF-8 or UTF-16 with BOM";
+        constexpr auto invalid = "Invalid UTF-16 document";
+        if (wide && raw.size() % 2) return invalid;
+        auto unit = [&](size_t i) -> unsigned {
+            unsigned char a = raw[i], b = raw[i + 1];
+            return le ? a + 256u * b : b + 256u * a;
+        };
+        text.reserve(raw.size());
+        bool cr = false;
+        for (size_t i = 0; i < raw.size();) {
+            if (cancelled) return nullptr;
+            unsigned cp;
+            if (!wide) cp = StringUtils::decode_utf8(raw, i);
+            else {
+                cp = unit(i);
+                i += 2;
+                if (cp >= 0xd800 && cp <= 0xdbff) {
+                    if (i == raw.size() || unit(i) < 0xdc00 || unit(i) > 0xdfff) return invalid;
+                    cp = 0x10000 + ((cp - 0xd800) << 10) + unit(i) - 0xdc00;
+                    i += 2;
+                } else if (cp >= 0xdc00 && cp <= 0xdfff) return invalid;
+            }
+            if (cr && cp == '\n') { cr = false; continue; }
+            cr = cp == '\r';
+            if (cr || cp == '\n') { cp = '\n'; ++breaks; }
+            else if ((cp < 32 && cp != '\t') || (cp >= 127 && cp < 160))
+                return "Binary document or unsupported control characters";
+            else if (paste_control(cp)) controls = true;
+            if (cp < 128) text.push_back(static_cast<char>(cp));
+            else text += Utf8::encode(cp);
+            if (text.size() > paste_limit) return too_large;
+        }
+        return text.empty() ? "Document is empty" : nullptr;
+    }
+};
+
 TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode) {
     set_focusable(mode == Mode::Interactive);
     set_wants_tab(mode == Mode::Interactive);
@@ -497,6 +617,7 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
 
     auto &tm = ThemeManager::instance();
     if (mode_ == Mode::Interactive) {
+        add_menu_action("Paste document…  Ctrl+Shift+I", [this] { pick_document(); });
         add_menu_action("Browse history  Ctrl+Shift+M", [this] { toggle_history(); });
         add_menu_action("Export selection…  Ctrl+Shift+S", [this] { export_text(TerminalSession::ExportRange::Selection); });
         add_menu_action("Export history…  Ctrl+Shift+H", [this] { export_text(TerminalSession::ExportRange::History); });
@@ -540,6 +661,7 @@ void TerminalWidget::request_close(TerminalSession::Activity reviewed) {
 
 void TerminalWidget::stop_events() {
     stop_drag();
+    if (document_) cancel_paste();
     state_.requesting_paste = false;
     state_.review.reset();
     auto &session = *state_.session;
@@ -851,7 +973,8 @@ bool TerminalWidget::commit_start(int code, const std::vector<std::string> &exec
     session->on_hangup = [this, app, fd] { app->unwatch_fd(fd); cancel_paste(); };
     session->on_dirty = [this] {
         auto &session = state_.session;
-        if (state_.review && state_.review->epoch != session->paste_epoch_) {
+        if ((state_.review && state_.review->epoch != session->paste_epoch_) ||
+            (document_ && document_->epoch != session->paste_epoch_)) {
             cancel_paste();
             show_toast("Paste cancelled: terminal mode changed");
         }
@@ -928,8 +1051,12 @@ bool TerminalWidget::commit_start(int code, const std::vector<std::string> &exec
         if (auto self = weak.lock()) {
             auto session = self->state_.session;
             session->check_exited();
-            if (self->state_.session == session && self->state_.review &&
-                self->state_.review->foreground != session->foreground_group()) self->cancel_paste();
+            if (self->state_.session != session) return;
+            if ((self->state_.review && self->state_.review->foreground != session->foreground_group()) ||
+                (self->document_ && self->document_->foreground != session->foreground_group())) {
+                self->cancel_paste();
+                self->show_toast("Paste cancelled: foreground process changed");
+            }
         }
     });
     state_.displayed_title = session->title();
@@ -1286,6 +1413,78 @@ void TerminalWidget::paste_clipboard() {
     request_paste(X11Backend::Channel::Clipboard);
 }
 
+void TerminalWidget::pick_document() try {
+    if (!window() || !is_visible() || mode_ != Mode::Interactive || closing() || finished() || starting_ ||
+        state_.review || state_.browse || document_picker_) return;
+    cancel_paste();
+    menu_open_ = false;
+    if (search_open_) toggle_search();
+    auto job = std::make_shared<DocumentJob>();
+    job->epoch = state_.session->paste_epoch_;
+    job->foreground = state_.session->foreground_group();
+    if (job->foreground <= 1) return show_toast("Paste cancelled: no foreground process");
+    auto picker = std::make_shared<FilePicker>("Paste one text document", false, "", window(),
+        std::vector<FilePicker::Filter>{{"Text", {".txt", ".md", ".log", ".csv"}}});
+    // Only the collection signal supplies both approved revision tokens.
+    picker->set_multiple(true);
+    picker->on_paths.connect([weak = weak_from_this(), job](const std::vector<FilePicker::OpenFile> &files) {
+        auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
+        if (!self || self->document_ != job) return;
+        if (files.size() != 1) return self->show_toast("Select exactly one document to paste");
+        try {
+            job->source = files.front();
+            self->read_document(job);
+        } catch (const std::bad_alloc &) {
+            self->cancel_paste();
+            self->show_toast("Not enough memory to read document");
+        }
+    });
+    picker->on_close.connect([weak = weak_from_this(), job] {
+        // on_paths follows close in the same dispatch.
+        Application::instance()->set_timeout(0, [weak, job] {
+            auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
+            if (!self) return;
+            if (self->document_picker_ && !self->document_picker_->is_visible()) self->document_picker_.reset();
+            if (self->document_ == job && !job->timer) self->document_.reset();
+        });
+    });
+    document_ = job;
+    document_picker_ = picker;
+    picker->show();
+} catch (const std::bad_alloc &) {
+    cancel_paste();
+    show_toast("Not enough memory to open document picker");
+}
+
+void TerminalWidget::read_document(std::shared_ptr<DocumentJob> job) {
+    // The timer owns the worker until completion even if its tab goes away.
+    job->timer = Application::instance()->set_interval(40, [weak = weak_from_this(), job] {
+        if (!job->done.load()) return;
+        Application::instance()->cancel_timer(job->timer);
+        pthread_join(job->thread, nullptr);
+        job->running = false;
+        auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
+        if (!self || self->document_ != job) return;
+        self->document_.reset();
+        if (!self->is_visible() || self->closing() || self->finished()) return;
+        if (job->error) return self->show_toast(job->error);
+        self->focus_input();
+        self->prepare_paste(std::move(job->text), job->epoch, job->foreground, job);
+    });
+    if (pthread_create(&job->thread, nullptr, [](void *data) -> void * {
+        auto &job = *static_cast<DocumentJob *>(data);
+        try { job.error = job.load(); }
+        catch (...) { job.error = "Cannot load document into memory"; }
+        job.done.store(true);
+        return nullptr;
+    }, job.get())) {
+        Application::instance()->cancel_timer(job->timer);
+        document_.reset();
+        return show_toast("Cannot start document reader");
+    }
+    job->running = true;
+}
+
 bool TerminalWidget::paste_paths(const std::vector<std::string> &paths) {
     // XDND can leave X focus with the source. Require the terminal itself
     // to own focus inside the target window, not a search field or dialog.
@@ -1302,7 +1501,7 @@ bool TerminalWidget::paste_paths(const std::vector<std::string> &paths) {
 
     // Bound the complete quoted drop to the bracketed paste limit, even
     // when the current shell has bracketed paste disabled.
-    constexpr size_t limit = 1024 * 1024;
+    constexpr size_t limit = paste_limit;
     size_t size = 0;
     for (const auto &path : paths) {
         if (path.empty() || path.front() != '/' || path.find('\0') != std::string::npos) {
@@ -1335,6 +1534,11 @@ bool TerminalWidget::paste_paths(const std::vector<std::string> &paths) {
 }
 
 void TerminalWidget::cancel_paste() {
+    if (document_) {
+        document_->cancelled = true;
+        document_.reset();
+        if (document_picker_ && document_picker_->is_visible()) document_picker_->close();
+    }
     if (state_.review) {
         state_.review.reset();
         update();
@@ -1343,11 +1547,6 @@ void TerminalWidget::cancel_paste() {
         state_.requesting_paste = false;
         X11Backend::instance().cancel_pastes(state_.session.get());
     }
-}
-
-static bool paste_control(uint32_t cp) {
-    return cp < 32 || (cp >= 0x7f && cp <= 0x9f) || (cp >= 0x2028 && cp <= 0x202e) ||
-           (cp >= 0x2066 && cp <= 0x2069) || cp == 0x200e || cp == 0x200f || cp == 0x061c;
 }
 
 void TerminalWidget::request_paste(X11Backend::Channel channel) {
@@ -1375,14 +1574,15 @@ void TerminalWidget::request_paste(X11Backend::Channel channel) {
         }, session.get(), channel);
 }
 
-bool TerminalWidget::prepare_paste(std::string text, uint64_t epoch, pid_t group) {
+bool TerminalWidget::prepare_paste(std::string text, uint64_t epoch, pid_t group,
+                                   std::shared_ptr<DocumentJob> document) {
     auto session = state_.session;
     if (text.empty() || closing() || finished() || state_.review || !session->validate_paste(text)) return false;
 
     // Inspect Unicode scalars, never UTF-8 continuation bytes.
-    size_t breaks = 0;
-    bool controls = false;
-    for (size_t i = 0; i < text.size();) {
+    size_t breaks = document ? document->breaks : 0;
+    bool controls = document && document->controls;
+    for (size_t i = 0; !document && i < text.size();) {
         auto cp = StringUtils::decode_utf8(text, i);
         if (cp == '\r' || cp == '\n') {
             ++breaks;
@@ -1393,7 +1593,7 @@ bool TerminalWidget::prepare_paste(std::string text, uint64_t epoch, pid_t group
         show_toast("Paste cancelled: terminal changed");
         return false;
     }
-    if (!breaks && !controls) {
+    if (!document && !breaks && !controls) {
         session->paste(text);
         return !session->write_failed_;
     }
@@ -1403,6 +1603,7 @@ bool TerminalWidget::prepare_paste(std::string text, uint64_t epoch, pid_t group
     auto &review = state_.review.emplace();
     review.epoch = epoch;
     review.foreground = group;
+    review.document = std::move(document);
     bool trailing = text.back() == '\r' || text.back() == '\n';
     review.summary = "Lines: " + std::to_string(breaks + !trailing) +
         "  ·  Final newline: " + (trailing ? "yes" : "no") + (controls ? "  ·  Control characters" : "");
@@ -1422,6 +1623,7 @@ void TerminalWidget::confirm_paste() {
     auto review = std::move(*state_.review);
     state_.review.reset();
     update();
+    if (review.document && !review.document->current()) return show_toast(DocumentJob::changed);
     if (!is_visible() || !is_focused() || !window() || !window()->is_focused() ||
         review.epoch != session->paste_epoch_ || review.foreground != session->foreground_group())
         return show_toast("Paste cancelled: terminal changed");
@@ -1443,7 +1645,8 @@ void TerminalWidget::paint_paste(Painter &p) {
     const Font font("DejaVu Sans Mono", ui_px(13), FontWeight::Regular);
     const int cols = std::max(6, w / std::max(1, p.measure_text("M", font).width));
     p.fill_rect({0, 0, width(), height()}, theme.surface());
-    if (height() < 5 * h + pad || w < ui_px(172)) {
+    const int header = r.document ? 3 : 2;
+    if (height() < (header + 3) * h + pad || w < ui_px(r.document ? 310 : 172)) {
         r.next = 0;
         r.cancel = {0, 0, width(), height()};
         p.draw_text(r.cancel, "Enlarge or Esc to cancel", theme.caption_font(), theme.text_primary(),
@@ -1454,12 +1657,18 @@ void TerminalWidget::paint_paste(Painter &p) {
                 TextAlignment::Left, VerticalAlignment::Center);
     p.draw_text({pad, h, w, h}, r.summary, theme.caption_font(), theme.text_primary(),
                 TextAlignment::Left, VerticalAlignment::Center);
+    if (r.document) {
+        auto details = std::string(r.document->encoding) + "  ·  " + std::to_string(r.document->bytes) +
+            " B  →  UTF-8: " + std::to_string(r.text.size()) + " B";
+        p.draw_text({pad, 2 * h, w, h}, details, theme.caption_font(), theme.text_primary(),
+                    TextAlignment::Left, VerticalAlignment::Center);
+    }
 
     // Render only the current page. Keep byte offsets into the original snapshot
     // rather than expanding a clipboard full of control characters in memory.
     size_t i = r.pages.back();
     int bottom = height() - 2 * h - pad;
-    for (int y = 2 * h; y + h <= bottom && i < r.text.size(); y += h) {
+    for (int y = header * h; y + h <= bottom && i < r.text.size(); y += h) {
         std::string row;
         int used = 0;
         while (i < r.text.size()) {
@@ -2496,7 +2705,7 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     auto keep_alive = shared_from_this();
     shortcut(event, application);
     if (event.is_accepted()) return;
-    if (state_.requesting_paste && sym == XK_Escape) {
+    if ((state_.requesting_paste || document_) && sym == XK_Escape) {
         cancel_paste();
         event.accept();
         return;
@@ -2510,6 +2719,7 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     }
     // Terminal UI shortcuts
     if (ctrl && shift) {
+        if (!alt && (sym == XK_I || sym == XK_i)) { event.accept(); pick_document(); return; }
         if (!alt && !sess.alt_screen() && (sym == XK_Up || sym == XK_Down)) {
             event.accept();
             auto status = sess.navigate_command(sym == XK_Up);
@@ -2605,7 +2815,8 @@ void TerminalWidget::sync_input_focus() {
     bool focused = is_visible() && is_focused() && win && win->is_focused();
     if (!focused) {
         stop_drag();
-        cancel_paste();
+        // The picker temporarily owns X focus while the user chooses a file.
+        if (!document_picker_ || !document_picker_->is_visible()) cancel_paste();
     }
     state_.session->set_input_focus(focused);
     sync_blink();
