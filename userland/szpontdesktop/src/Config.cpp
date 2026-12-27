@@ -4,7 +4,10 @@
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
 #include <string_view>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -51,7 +54,7 @@ bool valid_command(const std::string &command) {
     return !quoted;
 }
 
-void read_list(const std::string &value, std::vector<std::string> &target,
+bool read_list(const std::string &value, std::vector<std::string> &target,
                bool (*valid)(const std::string &)) {
     std::vector<std::string> items;
     if (!value.empty()) {
@@ -59,7 +62,7 @@ void read_list(const std::string &value, std::vector<std::string> &target,
         for (;;) {
             auto end = value.find(',', start);
             auto item = trim(value.substr(start, end - start));
-            if (!valid(item)) return;
+            if (!valid(item)) return false;
             if (std::find(items.begin(), items.end(), item) == items.end())
                 items.push_back(std::move(item));
             if (end == std::string::npos) break;
@@ -67,50 +70,87 @@ void read_list(const std::string &value, std::vector<std::string> &target,
         }
     }
     target.swap(items);
+    return true;
 }
 
-void read_record(DesktopConfig &cfg, const std::string &line) {
+bool read_record(DesktopConfig &cfg, const std::string &line) {
+    if (line.empty() || line.front() == '#' || line.front() == ';') return true;
+    if (line.front() == '[') return line.back() == ']';
     for (unsigned char c : line)
-        if ((c < ' ' && c != '\t') || c == 127) return;
+        if ((c < ' ' && c != '\t') || c == 127) return false;
     auto eq = line.find('=');
-    if (eq == std::string::npos) return;
+    if (!eq || eq == std::string::npos) return false;
     auto key = trim(line.substr(0, eq));
     auto value = trim(line.substr(eq + 1));
     if (key == "wallpaper") {
         if (value == "auto" || (!value.empty() && value.front() == '/' && value.back() != '/'))
             cfg.wallpaper = value;
+        else return false;
     } else if (key == "terminal") {
         struct stat status {};
         if (valid_path(value) && stat(value.c_str(), &status) == 0 && S_ISREG(status.st_mode) &&
             access(value.c_str(), X_OK) == 0) cfg.terminal = value;
+        else return false;
     } else if (key == "taskbar_align") {
         if (value == "center" || value == "left") cfg.taskbar_align = value;
+        else return false;
     } else if (key == "panel_height") {
-        integer(value, 28, 64, cfg.panel_height);
+        return integer(value, 28, 64, cfg.panel_height);
     } else if (key == "window_radius") {
-        integer(value, 0, 24, cfg.window_radius);
+        return integer(value, 0, 24, cfg.window_radius);
     } else if (key == "border_width") {
-        integer(value, 0, 4, cfg.border_width);
+        return integer(value, 0, 4, cfg.border_width);
     } else if (key == "pinned_apps" || key == "dock_pinned") {
-        read_list(value, cfg.pinned_apps, valid_name);
+        return read_list(value, cfg.pinned_apps, valid_name);
     } else if (key == "autostart") {
-        read_list(value, cfg.autostart, valid_command);
+        return read_list(value, cfg.autostart, valid_command);
     }
+    return true;
 }
 
-void overlay(DesktopConfig &cfg, const std::string &path) {
+struct Source {
+    std::string path;
+    file_version_t version{};
+
+    template<class Parse>
+    bool load(Parse parse) {
+        if (path.empty()) return true;
+        if (path.find('\0') != std::string::npos || path.size() >= PATH_MAX) return false;
+        int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) return errno == ENOENT;
+        try {
+            struct stat st{};
+            bool ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && !fversion(fd, &version) && parse(fd, st.st_size);
+            return !close(fd) && ok;
+        } catch (...) {
+            close(fd);
+            throw;
+        }
+    }
+
+    // Reopen by name so replacement, deletion and creation all invalidate the
+    // pair, including on filesystems with coarse timestamp resolution.
+    bool unchanged() const {
+        Source now{path};
+        return now.load([](int, off_t) { return true; }) &&
+               version.filesystem == now.version.filesystem && version.inode == now.version.inode &&
+               version.generation == now.version.generation && version.changes == now.version.changes;
+    }
+};
+
+bool overlay(DesktopConfig &cfg, int fd, off_t size) {
     constexpr off_t max_file = 32768;
     constexpr size_t max_record = 510;
-    struct stat status {};
-    if (path.find('\0') != std::string::npos || stat(path.c_str(), &status) != 0 ||
-        !S_ISREG(status.st_mode) || status.st_size <= 0 || status.st_size > max_file) return;
-    FILE *file = fopen(path.c_str(), "r");
-    if (!file) return;
-    std::string text(status.st_size, '\0');
-    bool complete = fread(text.data(), 1, text.size(), file) == text.size() &&
-                    fgetc(file) == EOF && !ferror(file);
-    fclose(file);
-    if (!complete) return;
+    if (size <= 0 || size > max_file) return false;
+    std::string text(size, '\0');
+    for (size_t pos = 0; pos < text.size();) {
+        auto count = read(fd, text.data() + pos, text.size() - pos);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) return false;
+        pos += count;
+    }
+    char extra;
+    if (read(fd, &extra, 1) != 0 || text.find('\0') != std::string::npos) return false;
 
     // Never interpret the tail of an oversized record as a separate setting.
     size_t start = 0;
@@ -119,15 +159,22 @@ void overlay(DesktopConfig &cfg, const std::string &path) {
         if (end == std::string::npos) end = text.size();
         auto len = end - start;
         if (len && text[end - 1] == '\r') --len;
-        if (len <= max_record) read_record(cfg, text.substr(start, len));
+        if (len > max_record || !read_record(cfg, trim(text.substr(start, len)))) return false;
         start = end + 1;
     }
+    return true;
 }
 } // namespace
 
-void DesktopConfig::apply(const SzpontUI::Appearance &appearance) {
+bool DesktopConfig::operator==(const DesktopConfig &other) const {
+    return wallpaper == other.wallpaper && terminal == other.terminal && taskbar_align == other.taskbar_align &&
+           panel_height == other.panel_height && pinned_apps == other.pinned_apps && autostart == other.autostart &&
+           window_radius == other.window_radius && border_width == other.border_width;
+}
+
+void DesktopConfig::apply(const SzpontUI::Appearance &appearance, bool explicit_alignment) {
     if (!appearance.wallpaper.empty()) wallpaper = appearance.wallpaper;
-    if (appearance.taskbar_align == "center" || appearance.taskbar_align == "left")
+    if ((explicit_alignment && appearance.taskbar_align == "center") || appearance.taskbar_align == "left")
         taskbar_align = appearance.taskbar_align;
     if (appearance.has_pinned_apps) read_list(trim(appearance.pinned_apps), pinned_apps, valid_name);
     if (appearance.panel_height >= 28 && appearance.panel_height <= 64)
@@ -138,18 +185,82 @@ void DesktopConfig::apply(const SzpontUI::Appearance &appearance) {
         border_width = appearance.border_width;
 }
 
-DesktopConfig DesktopConfig::load() {
-    auto cfg = load("/etc/szpontdesktop.conf");
+ConfigSources::ConfigSources() {
     if (const char *xdg = getenv("XDG_CONFIG_HOME"); xdg && *xdg == '/')
-        overlay(cfg, std::string(xdg) + "/szpontdesktop.conf");
+        directory_ = xdg;
     else if (const char *home = getenv("HOME"); home && *home == '/')
-        overlay(cfg, std::string(home) + "/.config/szpontdesktop.conf");
+        directory_ = std::string(home) + "/.config";
+}
+
+int ConfigSources::watch() const {
+    auto appearance = directory_ + "/szpontos";
+    int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0) return -1;
+    constexpr auto mask = IN_ONLYDIR | IN_CREATE | IN_DELETE | IN_MOVE | IN_MODIFY |
+                          IN_CLOSE_WRITE | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF;
+    // A missing directory is retried on the next periodic snapshot.
+    inotify_add_watch(fd, "/etc", mask);
+    if (!directory_.empty()) {
+        inotify_add_watch(fd, directory_.c_str(), mask);
+        inotify_add_watch(fd, appearance.c_str(), mask);
+    }
+    return fd;
+}
+
+bool ConfigSources::invalidated(int fd) {
+    if (fd < 0) return false;
+    char buffer[4096];
+    for (int batch = 0; batch < 4; ++batch) {
+        auto n = ::read(fd, buffer, sizeof(buffer));
+        if (n <= 0) return !n || errno != EAGAIN;
+        for (ssize_t pos = 0; pos < n;) {
+            inotify_event event;
+            if (size_t(n - pos) < sizeof(event)) return true;
+            std::memcpy(&event, buffer + pos, sizeof(event));
+            pos += sizeof(event);
+            if (!event.len || event.len > size_t(n - pos) ||
+                (event.mask & (IN_Q_OVERFLOW | IN_IGNORED | IN_UNMOUNT | IN_DELETE_SELF | IN_MOVE_SELF)))
+                return true;
+            std::string_view name(buffer + pos, strnlen(buffer + pos, event.len));
+            if (name.empty() || name == "szpontdesktop.conf" || name == "appearance.conf" || name == "szpontos")
+                return true;
+            pos += event.len;
+        }
+    }
+    return true; // Don't publish with unread events or monopolize the X11 loop.
+}
+
+bool ConfigSources::read(DesktopConfig &out, bool *explicit_alignment) const {
+    Source system{"/etc/szpontdesktop.conf"};
+    Source user{directory_.empty() ? "" : directory_ + "/szpontdesktop.conf"};
+    Source appearance{!explicit_alignment || directory_.empty() ? "" : directory_ + "/szpontos/appearance.conf"};
+    DesktopConfig next;
+    auto parse = [&](int fd, off_t size) { return overlay(next, fd, size); };
+    if (!system.load(parse) || !user.load(parse)) return false;
+    // Appearance defaults to center even when no alignment was specified.
+    bool aligned = false;
+    if (!appearance.load([&](int fd, off_t) {
+            SzpontUI::ProfileIO::Entries entries;
+            if (!SzpontUI::ProfileIO::read_ini(fd, entries)) return false;
+            aligned = entries.count("taskbar_align");
+            return true;
+        }) || !system.unchanged() || !user.unchanged() || !appearance.unchanged()) return false;
+    if (explicit_alignment) *explicit_alignment = aligned;
+    out = std::move(next);
+    return true;
+}
+
+DesktopConfig DesktopConfig::load() {
+    DesktopConfig cfg;
+    if (!ConfigSources().read(cfg)) return load("/etc/szpontdesktop.conf");
     return cfg;
 }
 
 DesktopConfig DesktopConfig::load(const std::string &path) {
     DesktopConfig cfg;
-    overlay(cfg, path);
+    Source source{path};
+    if (!source.load([&](int fd, off_t size) { return overlay(cfg, fd, size); }) || !source.unchanged())
+        return {};
     return cfg;
 }
 

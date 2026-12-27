@@ -367,6 +367,48 @@ private:
 };
 
 // Each scan builds a fresh watch set alongside its snapshot, without touching X11.
+template<class Job>
+bool start_worker(const std::shared_ptr<Job> &job) {
+    if (job->fd < 0) return false;
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr)) return false;
+    pthread_t thread;
+    auto *owner = new std::shared_ptr<Job>(job);
+    int error = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (!error) error = pthread_create(&thread, &attr, Job::run, owner);
+    pthread_attr_destroy(&attr);
+    if (error) delete owner;
+    return !error;
+}
+
+struct ConfigScan {
+    explicit ConfigScan(const ConfigSources &paths) : sources(paths) {}
+    ConfigSources sources;
+    int fd{eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)}, notify{-1};
+    std::atomic<bool> done{false};
+    DesktopConfig result;
+    bool valid{}, aligned{}, superseded{};
+
+    ~ConfigScan() {
+        if (fd >= 0) close(fd);
+        if (notify >= 0) close(notify);
+    }
+
+    static void *run(void *arg) {
+        std::unique_ptr<std::shared_ptr<ConfigScan>> owner(static_cast<std::shared_ptr<ConfigScan> *>(arg));
+        auto &job = **owner;
+        try {
+            job.notify = job.sources.watch();
+            job.valid = job.sources.read(job.result, &job.aligned);
+        } catch (const std::bad_alloc &) {
+            job.valid = false;
+        }
+        job.done = true;
+        while (eventfd_write(job.fd, 1) < 0 && errno == EINTR) {}
+        return nullptr;
+    }
+};
+
 struct CatalogScan {
     int fd{eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
     int notify{-1};
@@ -417,24 +459,14 @@ struct CatalogScan {
     static std::shared_ptr<CatalogScan> start(bool include_autostart) {
         auto job = std::make_shared<CatalogScan>();
         job->include_autostart = include_autostart;
-        if (job->fd < 0) return {};
-        pthread_attr_t attr;
-        if (pthread_attr_init(&attr)) return {};
-        pthread_t thread;
-        auto *owner = new std::shared_ptr<CatalogScan>(job);
-        int error = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        if (!error) error = pthread_create(&thread, &attr, run, owner);
-        pthread_attr_destroy(&attr);
-        if (!error) return job;
-        delete owner;
-        return {};
+        return start_worker(job) ? job : nullptr;
     }
 };
 
 class DesktopSession {
 public:
     DesktopSession(Application &app, X11Backend &backend, const session_settings_t &baseline)
-        : app_(app), active_(baseline), backend_(backend), clipboard_(app, backend), size_(backend.screen_size()), defaults_(DesktopConfig::load()),
+        : app_(app), active_(baseline), backend_(backend), clipboard_(app, backend), size_(backend.screen_size()),
           wm_(backend.display(), backend.screen(), backend.root_window()),
           wallpaper_(backend.display(), backend.root_window(), backend.screen()),
           panel_(wm_), launcher_(apps_), session_(clipboard_), remaining_(wm_) {}
@@ -444,6 +476,9 @@ public:
         clipboard_.on_history_changed = {};
         app_.cancel_timer(maintenance_);
         app_.cancel_timer(scan_timer_);
+        app_.cancel_timer(config_timer_);
+        close_config_watch();
+        if (config_scan_) app_.unwatch_fd(config_scan_->fd);
         close_catalog_watch();
         if (scan_) {
             scan_->cancelled = true;
@@ -620,6 +655,9 @@ public:
             }
             return wm_.handle_event(event);
         });
+        // Establish the login snapshot before the event loop and autostart.
+        install_config_watch(sources_.watch());
+        if (!sources_.read(base_, &explicit_alignment_)) base_ = DesktopConfig::load();
         auto &theme = ThemeManager::instance();
         theme_connection_ = theme.changed.connect([this]() { apply_appearance(); });
         profile_connection_ = theme.appearance_changed.connect([this]() { apply_appearance(); });
@@ -630,6 +668,8 @@ public:
         if (!scan_timer_) start_scan();
         maintenance_ = app_.set_interval(1000, [this]() {
             history_.poll();
+            if (config_scan_ && config_scan_->done) complete_config();
+            if (!config_scan_ && !config_timer_ && ++config_ticks_ >= 5) start_config();
             // A withdrawn frame or a missed RandR notification must also abort the trial.
             if (trial_owner_ || recovery_.pending || settling_ || ++display_ticks_ >= 5) display_changed();
             if (scan_ && scan_->done) complete_scan();
@@ -678,6 +718,53 @@ public:
     }
 
 private:
+    void close_config_watch() {
+        if (config_fd_ < 0) return;
+        app_.unwatch_fd(config_fd_);
+        close(config_fd_);
+        config_fd_ = -1;
+    }
+
+    void install_config_watch(int fd) {
+        close_config_watch();
+        config_fd_ = fd;
+        if (fd >= 0) app_.watch_fd(fd, [this] {
+            if (ConfigSources::invalidated(config_fd_)) invalidate_config();
+        });
+    }
+
+    void invalidate_config() {
+        close_config_watch();
+        if (config_scan_) config_scan_->superseded = true;
+        else if (!config_timer_) config_timer_ = app_.set_timeout(150, [this] {
+            config_timer_ = 0;
+            start_config();
+        });
+    }
+
+    void start_config() {
+        config_ticks_ = 0;
+        auto job = std::make_shared<ConfigScan>(sources_);
+        if (!start_worker(job)) return;
+        config_scan_ = std::move(job);
+        app_.watch_fd(config_scan_->fd, [this] { complete_config(); });
+    }
+
+    void complete_config() {
+        if (!config_scan_ || !config_scan_->done) return;
+        auto job = std::move(config_scan_);
+        app_.unwatch_fd(job->fd);
+        // Both watches may be ready in the same poll turn as the worker.
+        if (job->superseded || ConfigSources::invalidated(config_fd_) || ConfigSources::invalidated(job->notify))
+            return invalidate_config();
+        install_config_watch(job->notify);
+        job->notify = -1;
+        if (!job->valid || (base_ == job->result && explicit_alignment_ == job->aligned)) return;
+        base_ = std::move(job->result);
+        explicit_alignment_ = job->aligned;
+        apply_appearance();
+    }
+
     void close_catalog_watch() {
         if (notify_fd_ < 0) return;
         app_.unwatch_fd(notify_fd_);
@@ -1071,8 +1158,8 @@ private:
     }
 
     void apply_appearance() {
-        config_ = defaults_;
-        config_.apply(ThemeManager::instance().appearance());
+        config_ = base_;
+        config_.apply(ThemeManager::instance().appearance(), explicit_alignment_);
         int panel_height = std::min(ui_px(std::max(34, config_.panel_height)),
                                     std::max(ui_px(34), size_.height / 5));
         int bottom_reserved = panel_height + ui_px(10) + ui_px(6);
@@ -1214,7 +1301,7 @@ private:
         auto &theme = ThemeManager::instance();
         std::string error;
         auto result = theme.update_appearance([&](Appearance &settings) {
-            auto current = defaults_;
+            auto current = base_;
             current.apply(settings);
             auto &ids = current.pinned_apps;
             if (pin && std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
@@ -1347,7 +1434,13 @@ private:
     X11Backend &backend_;
     ClipboardManager clipboard_;
     Size size_;
-    DesktopConfig defaults_, config_;
+    ConfigSources sources_;
+    DesktopConfig base_, config_;
+    bool explicit_alignment_{true};
+    int config_fd_{-1};
+    unsigned config_ticks_{};
+    TimerId config_timer_{};
+    std::shared_ptr<ConfigScan> config_scan_;
     std::vector<std::string> missing_roots_;
     unsigned fallback_ticks_{};
     int notify_fd_{-1};
