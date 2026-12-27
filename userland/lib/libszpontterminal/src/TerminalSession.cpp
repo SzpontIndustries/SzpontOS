@@ -477,16 +477,10 @@ bool TerminalSession::begin_spawn(int cols, int rows, const std::string &shell_p
             fail(Stage::Signals, errno);
 
         // A tab can be opened long after the terminal itself was started.
-        auto region = session_settings(1);
-        session_read_profile(getenv("HOME"), &region);
-        // setlocale(LC_ALL, "") validates every category. A stale override
-        // can either select ASCII or invalidate the whole tab's UTF-8 profile.
         if (setenv("TERM", "xterm-256color", 1) || setenv("COLORTERM", "truecolor", 1) ||
             setenv("TERM_PROGRAM", "Szponterm", 1) ||
             (exec_args.empty() && !shell_path.empty() && setenv("SHELL", shell, 1)) ||
-            export_session_settings(&region) || unsetenv("LC_ALL") || unsetenv("LC_CTYPE") ||
-            unsetenv("LC_NUMERIC") || unsetenv("LC_TIME") || unsetenv("LC_COLLATE") ||
-            unsetenv("LC_MONETARY") || unsetenv("LC_MESSAGES") ||
+            load_account_session_settings(getenv("HOME")) ||
             unsetenv("LINES") || unsetenv("COLUMNS")) fail(Stage::Environment, errno);
 
         // Distinguish death during preparation from CLOEXEC. This marker

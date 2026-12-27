@@ -322,9 +322,7 @@ static inline int prepare_login_session(const struct passwd *pw, const session_p
         if (value && strlen(value) >= sizeof(values[i])) { errno = E2BIG; return -1; }
         strcpy(values[i], value ? value : "");
     }
-    session_settings_t region = session_settings(0);
-    session_read_profile(pw->pw_dir, &region);
-    if (clearenv() || export_session_settings(&region)) return -1;
+    if (clearenv() || load_account_session_settings(pw->pw_dir)) return -1;
     for (size_t i = 0; i < count; ++i)
         if (*values[i] && setenv(keys[i], values[i], 1)) return -1;
     if (setenv("USER", pw->pw_name, 1) || setenv("LOGNAME", pw->pw_name, 1) ||

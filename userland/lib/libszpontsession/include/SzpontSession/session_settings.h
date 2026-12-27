@@ -115,15 +115,9 @@ static inline int session_setting(session_settings_t *s, const char *key, const 
     return 1;
 }
 
-static inline session_settings_t session_settings(int inherit) {
-    session_settings_t s = {"", "", "", session_input_defaults(), SESSION_DPMS_DEFAULT};
-    if (inherit) {
-        session_setting(&s, "LANG", getenv("LANG"));
-        session_setting(&s, "TZ", getenv("TZ"));
-        session_setting(&s, "XKB_DEFAULT_LAYOUT", getenv("XKB_DEFAULT_LAYOUT"));
-        if (*s.lang && *s.zone && *s.layout) return s;
-    }
-    session_settings_t defaults = {"LANG=C.UTF-8", "TZ=:/etc/localtime", "XKB_DEFAULT_LAYOUT=us", s.input, s.dpms_minutes};
+static inline session_settings_t session_system_settings(void) {
+    session_settings_t defaults = {"LANG=C.UTF-8", "TZ=:/etc/localtime", "XKB_DEFAULT_LAYOUT=us",
+                                   session_input_defaults(), SESSION_DPMS_DEFAULT};
     FILE *file = fopen("/etc/environment", "r");
     if (file) {
         char line[128];
@@ -145,6 +139,18 @@ static inline session_settings_t session_settings(int inherit) {
         } while (c != EOF);
         fclose(file);
     }
+    return defaults;
+}
+
+/* Only callers continuing an existing session may inherit individual fields. */
+static inline session_settings_t session_settings(int inherit) {
+    if (!inherit) return session_system_settings();
+    session_settings_t s = {"", "", "", session_input_defaults(), SESSION_DPMS_DEFAULT};
+    session_setting(&s, "LANG", getenv("LANG"));
+    session_setting(&s, "TZ", getenv("TZ"));
+    session_setting(&s, "XKB_DEFAULT_LAYOUT", getenv("XKB_DEFAULT_LAYOUT"));
+    if (*s.lang && *s.zone && *s.layout) return s;
+    session_settings_t defaults = session_system_settings();
     if (!*s.lang) strcpy(s.lang, defaults.lang);
     if (!*s.zone) strcpy(s.zone, defaults.zone);
     if (!*s.layout) strcpy(s.layout, defaults.layout);
@@ -387,18 +393,42 @@ static inline int session_rollback_profile(session_update_t *u) {
 #undef SESSION_RETRY
 
 static inline int export_session_settings(const session_settings_t *s) {
+    /* LANG must select every category, both here and after exec. */
+    static const char *const overrides[] = {
+        "LC_ALL", "LC_CTYPE", "LC_NUMERIC", "LC_TIME", "LC_COLLATE", "LC_MONETARY", "LC_MESSAGES",
+        "LC_PAPER", "LC_NAME", "LC_ADDRESS", "LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION", "LANGUAGE"
+    };
+    for (size_t i = 0; i < sizeof(overrides) / sizeof(overrides[0]); ++i)
+        if (unsetenv(overrides[i])) return -1;
     if (setenv("LANG", s->lang + sizeof("LANG=") - 1, 1) ||
         setenv("TZ", s->zone + sizeof("TZ=") - 1, 1) ||
         setenv("XKB_DEFAULT_LAYOUT", session_layout(s), 1)) return -1;
     return 0;
 }
 
-static inline int load_session_settings(void) {
-    session_settings_t s = session_settings(1);
-    if (export_session_settings(&s) || unsetenv("LC_ALL") || unsetenv("LC_TIME")) return -1;
-    if (!setlocale(LC_ALL, "") && !setlocale(LC_ALL, getenv("LANG"))) return -1;
+static inline int activate_session_settings(const session_settings_t *s) {
+    if (export_session_settings(s)) return -1;
+    if (!setlocale(LC_ALL, "")) { errno = EINVAL; return -1; }
     tzset();
     return 0;
+}
+
+static inline int load_system_session_settings(void) {
+    session_settings_t s = session_system_settings();
+    return activate_session_settings(&s);
+}
+
+/* Read as the target user. A missing or rejected profile replaces the whole
+ * region with system defaults, even in a long-lived terminal process. */
+static inline int load_account_session_settings(const char *home) {
+    session_settings_t s;
+    if (session_read_profile(home, &s)) return load_system_session_settings();
+    return activate_session_settings(&s);
+}
+
+static inline int load_session_settings(void) {
+    session_settings_t s = session_settings(1);
+    return activate_session_settings(&s);
 }
 
 #ifdef __cplusplus

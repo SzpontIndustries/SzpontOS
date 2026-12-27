@@ -1071,7 +1071,7 @@ int main(int argc, char *argv[]) {
         }
         close(lock);
     }
-    if (load_session_settings()) return 1;
+    if (argc == 1 ? load_system_session_settings() : load_account_session_settings(getenv("HOME"))) return 1;
     print_banner();
 
     const char *display = ":0";

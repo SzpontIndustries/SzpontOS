@@ -33,9 +33,7 @@ static int login_environment(const char *home) {
         type[0] != '.')
         strcpy(term, type);
 
-    session_settings_t region = session_settings(0);
-    session_read_profile(home, &region);
-    if (clearenv() || export_session_settings(&region) || setenv("TERM", term, 1) ||
+    if (clearenv() || setenv("TERM", term, 1) ||
         setenv("COLORTERM", "truecolor", 1) || setenv("ENV", "/etc/shrc", 1) ||
         setenv("XDG_SESSION_TYPE", "tty", 1)) {
         perror("su: login environment");
@@ -123,7 +121,8 @@ int main(int argc, char *argv[]) {
     if (login_shell && login_environment(pw->pw_dir)) return 1;
     const char *home = (pw->pw_dir && *pw->pw_dir) ? pw->pw_dir : "/";
     const char *shell = (pw->pw_shell && *pw->pw_shell) ? pw->pw_shell : "/bin/sh";
-    if (setenv("HOME", home, 1) || setenv("USER", pw->pw_name, 1) ||
+    if (load_account_session_settings(pw->pw_dir) ||
+        setenv("HOME", home, 1) || setenv("USER", pw->pw_name, 1) ||
         setenv("LOGNAME", pw->pw_name, 1) || setenv("SHELL", shell, 1) ||
         setenv("PATH", "/bin:/usr/bin:/usr/tbin:/usr/local/bin:/sbin:/usr/sbin", 1)) {
         perror("su: shell environment");
