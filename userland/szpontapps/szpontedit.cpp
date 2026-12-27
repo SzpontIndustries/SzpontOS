@@ -8,6 +8,7 @@
 #include <SzpontUI/Core/String.hpp>
 #include "szpontedit_document.hpp"
 #include "szpontedit_file_list.hpp"
+#include "szpontedit_collection_export.hpp"
 #include "../szpontdesktop/include/DocumentLaunch.hpp"
 #ifdef __szpontos__
 // The C++ toolchain also exposes bits/regex.h on its include path.
@@ -871,6 +872,7 @@ public:
     const SessionTab *recent_view(const RecentEntry &item) const;
     void open_selected(const std::vector<FilePicker::OpenFile> &files, Position position = {});
     void review_collection(FileList selection);
+    bool collecting() const { return collection_->is_visible(); }
     void scan();
     void restore(bool startup = false, bool explicit_files = false);
     void restore_marks(Editor &editor, const RecentEntry *source = nullptr, const SessionTab *closed = nullptr);
@@ -889,6 +891,18 @@ public:
     void arrange(Rect bounds) override;
     DocumentIO io_;
 private:
+    std::shared_ptr<Button> export_tabs_{std::make_shared<Button>("Export list…")};
+    std::shared_ptr<CollectionPanel> collection_{std::make_shared<CollectionPanel>()};
+    bool collection_saves_{};
+    void show_collection();
+    void hide_collection();
+    void cancel_collection();
+    void check_collection();
+    void submit_collection(std::optional<FilePicker::SaveTarget> target = {});
+    void finish_collection(FileJob &job);
+    void pick_collection(bool save);
+    void save_collection();
+    void start_saves();
     void submit_search(std::shared_ptr<TabSearch> plan);
     void finish_search(std::shared_ptr<TabSearch> plan);
     void show_results(bool visible);
@@ -1823,7 +1837,7 @@ private:
     }
 
     bool modal() const {
-        return cleanup_panel_->is_visible() || recents_->is_visible() || review_->is_visible() ||
+        return tabs_.collecting() || cleanup_panel_->is_visible() || recents_->is_visible() || review_->is_visible() ||
                dialog_->is_visible() || (picker_ && picker_->is_visible());
     }
 
@@ -2109,6 +2123,7 @@ private:
             recents_->show_rows(std::move(rows), false, false, std::move(job));
             break;
         }
+        case Operation::Collection:
         case Operation::SearchTabs:
         case Operation::RecoverProfile:
         case Operation::LoadPreferences:
@@ -3613,7 +3628,17 @@ void EditorTabs::finish_search(std::shared_ptr<TabSearch> plan) {
 
 EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(window) {
     if (!ready()) return;
-    for (auto button : {previous_, next_, close_, save_all_, skip_, stop_}) add_child(button);
+    for (auto button : {previous_, next_, close_, save_all_, export_tabs_, skip_, stop_}) add_child(button);
+    export_tabs_->on_click.connect([this]() { show_collection(); });
+    collection_->back->on_click.connect([this]() { cancel_collection(); });
+    collection_->base->on_click.connect([this]() { pick_collection(false); });
+    collection_->absolute->on_click.connect([this]() {
+        collection_->plan.folder.clear();
+        check_collection();
+    });
+    collection_->check->on_click.connect([this]() { check_collection(); });
+    collection_->save->on_click.connect([this]() { save_collection(); });
+    collection_->write->on_click.connect([this]() { pick_collection(true); });
     add_child(matches_);
     for (auto button : {visit_, toggle_, apply_, dismiss_}) add_child(button);
     show_results(false);
@@ -3659,6 +3684,10 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
     Application::instance()->watch_fd(io_.fd(), [this]() {
         for (auto &job : io_.take()) {
             if (window_.closed) return;
+            if (job->op == Operation::Collection) {
+                finish_collection(*job);
+                continue;
+            }
             if (job->op == Operation::SearchTabs) {
                 finish_search(std::static_pointer_cast<TabSearch>(job->search));
                 continue;
@@ -3844,6 +3873,12 @@ void EditorTabs::review_profile(bool closing) {
 }
 
 bool EditorTabs::shortcut(XKeyEvent key) {
+    if (collecting()) {
+        if (XLookupKeysym(&key, 0) != XK_Escape) return false;
+        if (collection_->confirm->is_visible()) collection_->confirm->dismiss();
+        else cancel_collection();
+        return true;
+    }
     auto *editor = window_.editor;
     if (!editor || editor->modal()) return false;
     if (editor->exporting_ && XLookupKeysym(&key, 0) == XK_Escape) {
@@ -4073,7 +4108,8 @@ void EditorTabs::arrange(Rect bounds) {
     const int row = ThemeManager::instance().control_height(), gap = ui_px(4);
     const int action = ui_px(batch_ == Batch::Idle ? 178 : 96);
     const int extra = ui_px(58) + gap;
-    const int controls = action + gap + (skip_->is_visible() ? extra : 0) + (stop_->is_visible() ? extra : 0);
+    const int list_action = export_tabs_->is_visible() ? ui_px(110) + gap : 0;
+    const int controls = action + gap + list_action + (skip_->is_visible() ? extra : 0) + (stop_->is_visible() ? extra : 0);
     const int space = std::max(1, width() - 2 * row - ui_px(68) - 4 * gap - controls);
     const size_t count = std::min(tabs_.size(), size_t(std::max(1, space / ui_px(128))));
     const size_t first = std::min(active_ > count / 2 ? active_ - count / 2 : 0, tabs_.size() - count);
@@ -4082,6 +4118,8 @@ void EditorTabs::arrange(Rect bounds) {
     int x = 2 * row + 3 * gap + space;
     save_all_->set_bounds({x, gap, action, row});
     x += action + gap;
+    if (list_action) export_tabs_->set_bounds({x, gap, list_action - gap, row});
+    x += list_action;
     for (auto button : {skip_, stop_}) {
         if (!button->is_visible()) continue;
         button->set_bounds({x, gap, extra - gap, row});
@@ -4112,6 +4150,128 @@ void EditorTabs::arrange(Rect bounds) {
         bottom -= list;
     }
     tabs_[active_]->arrange({0, row + gap, width(), std::max(0, bottom - row - gap)});
+    if (collecting()) collection_->arrange({0, 0, width(), height()});
+}
+
+void EditorTabs::show_collection() {
+    if (blocked() || batch_ != Batch::Idle || restoring_) return;
+    for (const auto &tab : tabs_) {
+        if (tab->saving_ || tab->closing_ || tab->page_cancel_ ||
+            (tab->interactive_ && tab->interactive_->first == tab->generation_))
+            return window_.editor->status("Wait for pending document operations before exporting.", true);
+    }
+    add_child(collection_);
+    collection_->set_visible(true);
+    arrange(bounds());
+    collection_->focus_list();
+    check_collection();
+}
+
+void EditorTabs::hide_collection() {
+    window_.set_focus_scope(nullptr);
+    collection_->set_visible(false);
+    remove_child(collection_);
+    collection_->plan.tabs.clear();
+    collection_->list->set_entries({});
+    window_.editor->focus_editor();
+    update();
+}
+
+void EditorTabs::cancel_collection() {
+    if (collection_->picker && collection_->picker->is_visible()) return;
+    auto &plan = collection_->plan;
+    if (plan.progress) {
+        auto running = ExportProgress::Running;
+        plan.progress->state.compare_exchange_strong(running, ExportProgress::Cancelled);
+        return collection_->refresh(plan.progress->state == ExportProgress::Publishing ? "Publishing…" : "Cancelling…");
+    }
+    hide_collection();
+    plan = {};
+}
+
+void EditorTabs::check_collection() {
+    auto &plan = collection_->plan;
+    plan.tabs.clear();
+    plan.order.erase(std::remove_if(plan.order.begin(), plan.order.end(),
+        [this](auto id) { return !source(id); }), plan.order.end());
+    for (const auto &tab : tabs_)
+        plan.tabs.push_back({tab->id_, tab->generation_, tab->revision_, tab->document_,
+                             tab->dirty() || tab->document_->path.empty()});
+    submit_collection();
+}
+
+void EditorTabs::submit_collection(std::optional<FilePicker::SaveTarget> target) {
+    auto &plan = collection_->plan;
+    if (plan.progress || !collecting()) return;
+    // The panel owns focus and blocks edits, tab switches and autosave until
+    // completion. Never let a stale preview authorize a different revision.
+    if (target) {
+        for (const auto &entry : plan.tabs) {
+            auto *tab = source(entry.owner);
+            if (!tab || tab->generation_ != entry.generation || tab->revision_ != entry.revision ||
+                tab->document_ != entry.document || tab->saving_ || (tab->dirty() && !entry.unsaved))
+                return collection_->refresh("Tabs changed. Refresh the preview before exporting.");
+        }
+    }
+    plan.progress = std::make_shared<ExportProgress>();
+    auto job = std::make_unique<FileJob>(Operation::Collection, 0, 0);
+    job->collection = std::make_unique<CollectionExport>(plan);
+    job->selection = std::move(target);
+    collection_->refresh(job->selection ? "Verifying and exporting… · Esc to cancel" : "Checking documents…");
+    io_.submit(std::move(job));
+}
+
+void EditorTabs::finish_collection(FileJob &job) {
+    auto &plan = collection_->plan;
+    if (plan.progress != job.collection->progress) return;
+    bool cancelled = plan.progress->state == ExportProgress::Cancelled;
+    plan.progress.reset();
+    if (cancelled || job.result == StoreResult::Saved) {
+        hide_collection();
+        window_.editor->status(cancelled ? "Export cancelled." : "Exported " + std::to_string(plan.order.size()) +
+            " documents — " + display_path(job.selection->path));
+        plan = {};
+        return;
+    }
+    plan.tabs = std::move(job.collection->tabs);
+    collection_->refresh(job.error);
+}
+
+void EditorTabs::pick_collection(bool save) {
+    auto &panel = *collection_;
+    if (panel.plan.progress || (panel.picker && panel.picker->is_visible())) return;
+    panel.picker = std::make_shared<FilePicker>(save ? "Export NUL-separated file list" : "Choose collection base folder",
+                                                save, "", &window_);
+    if (!save) {
+        panel.picker->choose_directory().connect([this](const std::string &path, file_version_t version) {
+            collection_->plan.folder = path;
+            collection_->plan.parent = version;
+            check_collection();
+        });
+    } else {
+        panel.picker->on_save().connect([this](const FilePicker::SaveTarget &target) {
+            if (!target.version) return submit_collection(target);
+            collection_->confirm->present("Replace existing file?", display_path(target.path) +
+                "\nThe collection will replace its contents.", "Replace", [this, target]() { submit_collection(target); });
+        });
+    }
+    panel.picker->show();
+}
+
+void EditorTabs::save_collection() {
+    auto &plan = collection_->plan;
+    if (plan.progress || batch_ != Batch::Idle) return;
+    for (auto owner : plan.order) {
+        auto entry = std::find_if(plan.tabs.begin(), plan.tabs.end(),
+                                  [owner](const auto &item) { return item.owner == owner; });
+        if (entry != plan.tabs.end() && entry->unsaved)
+            saves_.push_back({owner, entry->generation, entry->revision, entry->document});
+    }
+    if (saves_.empty()) return check_collection();
+    hide_collection();
+    collection_saves_ = true;
+    saved_ = skipped_ = resolved_ = 0;
+    start_saves();
 }
 
 void EditorTabs::review_collection(FileList selection) {
@@ -4384,6 +4544,7 @@ void EditorTabs::advance_restore() {
 }
 
 void EditorTabs::save_controls() {
+    export_tabs_->set_visible(batch_ == Batch::Idle);
     skip_->set_visible(batch_ == Batch::Paused);
     stop_->set_visible(batch_ != Batch::Idle && !stopping_);
     save_all_->set_text(batch_ == Batch::Idle ? "Save All (Ctrl+Alt+S)" :
@@ -4405,6 +4566,10 @@ void EditorTabs::save_all() {
         }
     }
     if (saves_.empty()) return window_.editor->status("All documents are up to date.");
+    start_saves();
+}
+
+void EditorTabs::start_saves() {
     original_ = window_.editor->id_;
     for (const auto &item : saves_) participants_.push_back(item.owner);
     batch_ = Batch::Ready;
@@ -4489,7 +4654,7 @@ void EditorTabs::finish_saves(bool closing) {
             if (tabs_[i]->id_ == original_) target = i;
     }
     if (!closing && target != active_) activate(target, false);
-    auto summary = std::string(stopping_ ? "Stopped: " : "Save All: ") + std::to_string(saved_) +
+    auto summary = std::string(stopping_ ? "Stopped: " : collection_saves_ ? "Save selected: " : "Save All: ") + std::to_string(saved_) +
                    (saved_ == 1 ? " revision saved" : " revisions saved");
     if (unsaved) summary += ", " + std::to_string(unsaved) + " still unsaved";
     if (resolved_) summary += ", " + std::to_string(resolved_) + " resolved";
@@ -4500,8 +4665,12 @@ void EditorTabs::finish_saves(bool closing) {
     saves_.clear();
     participants_.clear();
     batch_ = Batch::Idle;
+    bool review = collection_saves_ && !closing && !stopping_;
+    collection_saves_ = false;
     stopping_ = false;
     save_controls();
+    if (review) show_collection();
+    else collection_->plan = {};
 }
 
 void EditorTabs::resume_saves(bool skip) {
@@ -4562,7 +4731,7 @@ void EditorTabs::advance_saves() {
             save_controls();
             return;
         }
-        if (!tab.dirty()) ++resolved_;
+        if (!tab.dirty() && !(collection_saves_ && tab.document_->path.empty())) ++resolved_;
         else if (item.generation != tab.generation_ || item.revision != tab.revision_ || item.base.lock() != tab.document_) {
             ++skipped_;
             tab.status("Changed since Save All. New edits kept.");

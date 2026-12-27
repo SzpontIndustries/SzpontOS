@@ -18,6 +18,7 @@
 #include <tuple>
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <sys/file.h>
 #include <sys/statfs.h>
 #include <sys/eventfd.h>
@@ -3691,6 +3692,10 @@ bool stream_range(PageReader &reader, RangeExport &range, int fd, bool verify,
     return false;
 }
 
+StoreResult publish_export(FileJob &job, ExportProgress &progress, const Directory &dir,
+                           const std::string &temporary, const file_version_t &staged,
+                           const file_version_t &parent, unsigned long epoch);
+
 StoreResult export_range(FileJob &job) {
     auto &error = job.error;
     auto &range = *job.range;
@@ -3770,8 +3775,22 @@ StoreResult export_range(FileJob &job) {
         error = "Source or destination changed. Export stopped.";
         return discard();
     }
-    auto running = RangeExport::Running;
-    if (!range.state.compare_exchange_strong(running, RangeExport::Publishing)) {
+    return publish_export(job, range, dir, temporary, staged, parent, epoch);
+}
+
+StoreResult publish_export(FileJob &job, ExportProgress &progress, const Directory &dir,
+                           const std::string &temporary, const file_version_t &staged,
+                           const file_version_t &parent, unsigned long epoch) {
+    const auto &target = *job.selection;
+    const auto &path = target.path;
+    auto &error = job.error;
+    auto discard = [&]() {
+        dir.publish(temporary, nullptr, staged);
+        return StoreResult::NotPublished;
+    };
+    file_version_t now{};
+    auto running = ExportProgress::Running;
+    if (!progress.state.compare_exchange_strong(running, ExportProgress::Publishing)) {
         error = "Export cancelled.";
         return discard();
     }
@@ -3800,6 +3819,116 @@ StoreResult export_range(FileJob &job) {
         return StoreResult::SyncPending;
     }
     return StoreResult::Saved;
+}
+
+// Keep the original bytes for files0. Only the UI escapes control characters.
+std::string collection_problem(CollectionEntry &entry, const CollectionExport &plan) {
+    const auto &doc = *entry.document;
+    entry.record = doc.path;
+    if (doc.path.empty()) return "Needs a file name";
+    if (doc.path.front() != '/' || doc.path.size() >= PATH_MAX || doc.path.find('\0') != std::string::npos)
+        return "Invalid path";
+    switch (doc.inspect().change) {
+    case DiskChange::Unchanged: break;
+    case DiskChange::Deleted: return "Deleted";
+    case DiskChange::Folder: return "Folder changed or unavailable";
+    case DiskChange::Unavailable: return "Unavailable";
+    default: return "Changed on disk";
+    }
+    if (!plan.folder.empty()) {
+        auto prefix = plan.folder;
+        if (prefix.back() != '/') prefix += '/';
+        if (doc.path.compare(0, prefix.size(), prefix)) return "Outside base folder";
+        auto relative = doc.path.substr(prefix.size());
+        // Reject traversal and intermediate symlinks rather than emitting a
+        // seemingly portable path which actually depends on another tree.
+        for (size_t start = 0; start < relative.size();) {
+            auto end = relative.find('/', start);
+            if (end == std::string::npos) break;
+            auto component = relative.substr(start, end - start);
+            struct stat st{};
+            if (component.empty() || component == ".." ||
+                lstat(doc.path.substr(0, prefix.size() + end).c_str(), &st) || !S_ISDIR(st.st_mode))
+                return "Not a portable path";
+            start = end + 1;
+        }
+        entry.record = std::move(relative);
+    }
+    return {};
+}
+
+StoreResult export_collection(FileJob &job) {
+    auto &plan = *job.collection;
+    auto &progress = *plan.progress;
+    auto reject = [&](const char *message) {
+        job.error = message;
+        return StoreResult::Conflict;
+    };
+    auto base_valid = [&]() { return plan.folder.empty() || attached(plan.folder, plan.parent); };
+    if (!base_valid()) return reject("Base folder changed. Choose it again.");
+    if (!job.selection) {
+        for (auto &entry : plan.tabs) {
+            if (progress.state == ExportProgress::Cancelled) return reject("Export cancelled.");
+            entry.problem = collection_problem(entry, plan);
+        }
+        return StoreResult::NotPublished;
+    }
+    const auto &picked = *job.selection;
+    if (plan.order.empty() || plan.order.size() > session_limit) return reject("Invalid collection size.");
+    const auto leaf = picked.path.substr(picked.path.rfind('/') + 1);
+    for (const auto &entry : plan.tabs) {
+        const auto &doc = *entry.document;
+        if (doc.path == picked.path || (picked.version && same_generation(doc.version, *picked.version)) ||
+            (same_generation(doc.parent, picked.parent) && doc.path.substr(doc.path.rfind('/') + 1) == leaf) ||
+            (doc.unresolved && doc.unresolved->target.path == picked.path))
+            return reject("Destination is an open document. Choose another file.");
+    }
+    Directory dir(folder(picked.path));
+    if (!dir.valid() || !same_generation(dir.id, picked.parent) || picked.conflict())
+        return reject("Destination changed or unavailable.");
+    Destination target;
+    target.path = picked.path;
+    target.parent = picked.parent;
+    target.state = FileResult::Missing;
+    if (picked.version) {
+        target.version = *picked.version;
+        target.state = FileResult::Ok;
+        if (lstat(target.path.c_str(), &target.expected) || !S_ISREG(target.expected.st_mode) ||
+            replacement_conflict(target.expected) != Conflict::None || access(target.path.c_str(), W_OK) || picked.conflict())
+            return reject("Destination changed or protected.");
+    }
+    std::vector<CollectionEntry *> selected;
+    std::string bytes;
+    for (auto owner : plan.order) {
+        auto it = std::find_if(plan.tabs.begin(), plan.tabs.end(), [owner](auto &e) { return e.owner == owner; });
+        if (it == plan.tabs.end() || it->unsaved || it->record.empty() || !it->problem.empty())
+            return reject("Review unsaved or unavailable documents first.");
+        for (auto *prior : selected)
+            if (same_generation(it->document->version, prior->document->version)) return reject("Duplicate document.");
+        bytes += it->record;
+        bytes += '\0';
+        selected.push_back(&*it);
+    }
+    if (progress.state == ExportProgress::Cancelled) return reject("Export cancelled.");
+    Publication stage;
+    auto result = prepare_file(dir, target, bytes, {}, stage, job.error);
+    if (result != StoreResult::NotPublished) return result;
+    auto discard = [&](const char *message) {
+        dir.publish(stage.temporary, nullptr, stage.staged);
+        return reject(message);
+    };
+    // Bind the final inspection pass and conditional rename to one tree epoch.
+    auto epoch = szpont_tree_epoch();
+    file_version_t parent{};
+    if (fversion(dir.fd, &parent) || !dir.valid() || !base_valid() || picked.conflict())
+        return discard("Base or destination changed. Review again.");
+    for (auto *entry : selected) {
+        if (progress.state == ExportProgress::Cancelled) return discard("Export cancelled.");
+        auto previous = entry->record;
+        entry->problem = collection_problem(*entry, plan);
+        if (!entry->problem.empty() || previous != entry->record) return discard("Document changed. Refresh the preview.");
+    }
+    return publish_export(job, progress, dir, stage.temporary, stage.staged, parent, epoch);
 }
 
 void page_job(FileJob &job) {
@@ -4103,6 +4232,9 @@ void FileJob::run() {
         if (!base || !base->preview) { error = "No active preview."; break; }
         page_job(*this);
         if (base->inspect().change != DiskChange::Unchanged) error = stale_preview;
+        break;
+    case Operation::Collection:
+        result = export_collection(*this);
         break;
     case Operation::Export: {
         if (!base || !base->preview || !selection || !range || range->first >= range->end)

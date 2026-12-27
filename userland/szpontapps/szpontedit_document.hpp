@@ -141,11 +141,14 @@ struct PageMark {
 };
 
 using PreviewPosition = std::pair<size_t, size_t>; // Zero-based line and display column.
-struct RangeExport {
-    PreviewPosition first, end; // Half-open, like a TextArea selection.
-    bool utf8{};
+struct ExportProgress {
     enum State { Running, Cancelled, Publishing };
     std::atomic<State> state{Running};
+};
+
+struct RangeExport : ExportProgress {
+    PreviewPosition first, end; // Half-open, like a TextArea selection.
+    bool utf8{};
     std::atomic<size_t> bytes{};
     std::atomic<size_t> scanned{};
     std::atomic_bool verifying{};
@@ -370,7 +373,22 @@ struct SearchTask {
     virtual void run() = 0;
 };
 
-enum class Operation { Page, EditRange, Export, SearchTabs, RecoverProfile, LoadPreferences, SavePreferences, ResetPreferences,
+struct CollectionEntry {
+    unsigned long owner, generation, revision;
+    std::shared_ptr<const Document> document;
+    bool unsaved;
+    std::string record{}, problem{};
+};
+
+struct CollectionExport {
+    std::vector<CollectionEntry> tabs;
+    std::vector<unsigned long> order;
+    std::string folder;
+    file_version_t parent{};
+    std::shared_ptr<ExportProgress> progress;
+};
+
+enum class Operation { Page, EditRange, Export, Collection, SearchTabs, RecoverProfile, LoadPreferences, SavePreferences, ResetPreferences,
                        ListVersions, ListArchive, ReadVersion, RestoreVersion, ClearVersions,
                        CompareDocument, ApplyDocument, InsertDocument,
                        LoadSession, ResolveSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
@@ -399,6 +417,7 @@ struct FileJob {
     SzpontUI::TextArea::MatchIndex find;
     std::shared_ptr<std::atomic_bool> cancelled;
     std::shared_ptr<RangeExport> range;
+    std::unique_ptr<CollectionExport> collection;
     bool copy{false}, confirm{false}, automatic{false}, rescue{false};
     std::unique_ptr<Destination> target;
     std::optional<SzpontUI::FilePicker::SaveTarget> selection;
