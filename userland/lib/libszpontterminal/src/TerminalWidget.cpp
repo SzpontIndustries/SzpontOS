@@ -1,6 +1,7 @@
 #include <SzpontTerminal/TerminalWidget.hpp>
 #include "ExportJournal.hpp"
 #include "../../../szpontdesktop/include/DocumentLaunch.hpp"
+#include "../../../szpontdesktop/include/LegacyText.hpp"
 #include <SzpontUI/Core/String.hpp>
 #include <SzpontUI/Core/Utf8.hpp>
 #include <SzpontUI/Core/TextLimits.hpp>
@@ -468,8 +469,8 @@ static bool paste_control(uint32_t cp) {
 
 struct TerminalWidget::DocumentJob {
     FilePicker::OpenFile source{};
-    std::string folder, text;
-    const char *encoding{}, *error{};
+    std::string folder, text, alternate_text;
+    const char *encoding{}, *alternate_encoding{}, *error{};
     size_t bytes{}, breaks{};
     bool controls{};
     uint64_t epoch{};
@@ -542,7 +543,36 @@ struct TerminalWidget::DocumentJob {
         bool bom = raw.substr(0, 3) == "\xef\xbb\xbf";
         encoding = wide ? (le ? "UTF-16 LE" : "UTF-16 BE") : (bom ? "UTF-8 BOM" : "UTF-8");
         raw.remove_prefix(wide ? 2 : bom ? 3 : 0);
-        if (!wide && !Utf8::valid(raw)) return "Binary or invalid UTF-8; use UTF-8 or UTF-16 with BOM";
+        namespace Legacy = SzpontDesktop::LegacyText;
+        const Legacy::CodePage *page = nullptr, *alternate = nullptr;
+        if (!wide && !Utf8::valid(raw)) {
+            if (bom) return "Invalid UTF-8 document";
+            // As in FilePicker, prefer the reading with more Polish letters.
+            // Probe the entire snapshot: even a late C1 byte rules out Latin-2.
+            constexpr std::u32string_view polish = U"ĄĆĘŁŃÓŚŹŻąćęłńóśźż";
+            bool latin2 = true, differs = false;
+            int preference = 0;
+            for (unsigned char byte : raw) {
+                if (cancelled) return nullptr;
+                auto w = Legacy::windows1250.decode(byte), l = Legacy::iso88592.decode(byte);
+                if (!w && !l) return "Binary document or undefined character";
+                if (!l) latin2 = false;
+                if (w == l) continue;
+                differs = true;
+                preference += (polish.find(w) != polish.npos) - (polish.find(l) != polish.npos);
+            }
+            page = &Legacy::windows1250;
+            encoding = "Windows-1250";
+            if (latin2 && differs) {
+                alternate = &Legacy::iso88592;
+                alternate_encoding = "ISO-8859-2";
+                if (preference < 0) {
+                    std::swap(page, alternate);
+                    std::swap(encoding, alternate_encoding);
+                }
+                alternate_text.reserve(raw.size());
+            }
+        }
         constexpr auto invalid = "Invalid UTF-16 document";
         if (wide && raw.size() % 2) return invalid;
         auto unit = [&](size_t i) -> unsigned {
@@ -554,7 +584,8 @@ struct TerminalWidget::DocumentJob {
         for (size_t i = 0; i < raw.size();) {
             if (cancelled) return nullptr;
             unsigned cp;
-            if (!wide) cp = StringUtils::decode_utf8(raw, i);
+            if (page) cp = page->decode(raw[i++]);
+            else if (!wide) cp = StringUtils::decode_utf8(raw, i);
             else {
                 cp = unit(i);
                 i += 2;
@@ -572,7 +603,13 @@ struct TerminalWidget::DocumentJob {
             else if (paste_control(cp)) controls = true;
             if (cp < 128) text.push_back(static_cast<char>(cp));
             else text += Utf8::encode(cp);
-            if (text.size() > paste_limit) return too_large;
+            // Both pages share ASCII (including normalized newlines); all
+            // differing scalars passed the printable-byte probe above.
+            if (alternate) {
+                if (cp < 128) alternate_text.push_back(static_cast<char>(cp));
+                else alternate_text += Utf8::encode(alternate->decode(raw[i - 1]));
+            }
+            if (text.size() > paste_limit || alternate_text.size() > paste_limit) return too_large;
         }
         return text.empty() ? "Document is empty" : nullptr;
     }
@@ -1638,6 +1675,22 @@ bool TerminalWidget::prepare_paste(std::string text, uint64_t epoch, pid_t group
     return true;
 }
 
+void TerminalWidget::switch_paste_encoding() {
+    auto &review = *state_.review;
+    auto job = review.document;
+    if (!job || !job->alternate_encoding) return;
+    if (!job->current()) {
+        cancel_paste();
+        return show_toast(DocumentJob::changed);
+    }
+    std::swap(job->encoding, job->alternate_encoding);
+    review.text.swap(job->alternate_text);
+    // Byte offsets and the painted-page confirmation gate belong to the old preview.
+    review.pages.resize(1);
+    review.next = 0;
+    update();
+}
+
 void TerminalWidget::confirm_paste() {
     // Do not accept queued input before the preview has actually been painted.
     if (state_.review->next <= state_.review->pages.back()) return;
@@ -1671,7 +1724,8 @@ void TerminalWidget::paint_paste(Painter &p) {
     const Font font("DejaVu Sans Mono", ui_px(13), FontWeight::Regular);
     const int cols = std::max(6, w / std::max(1, p.measure_text("M", font).width));
     p.fill_rect({0, 0, width(), height()}, theme.surface());
-    const int header = r.document ? 3 : 2;
+    const bool selectable = r.document && r.document->alternate_encoding;
+    const int header = selectable ? 4 : r.document ? 3 : 2;
     if (height() < (header + 3) * h + pad || w < ui_px(r.document ? 310 : 172)) {
         r.next = 0;
         r.cancel = {0, 0, width(), height()};
@@ -1688,6 +1742,12 @@ void TerminalWidget::paint_paste(Painter &p) {
             " B  →  UTF-8: " + std::to_string(r.text.size()) + " B";
         p.draw_text({pad, 2 * h, w, h}, details, theme.caption_font(), theme.text_primary(),
                     TextAlignment::Left, VerticalAlignment::Center);
+        if (selectable) {
+            r.encoding = {pad, 3 * h, w, h};
+            p.fill_rounded_rect(r.encoding, ui_px(4), theme.accent());
+            p.draw_text(r.encoding, std::string("Switch to ") + r.document->alternate_encoding + " (Tab)",
+                        theme.caption_font(), theme.accent_text(), TextAlignment::Center, VerticalAlignment::Center);
+        }
     }
 
     // Render only the current page. Keep byte offsets into the original snapshot
@@ -2295,6 +2355,7 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
         event.accept();
         if (event.button() != MouseButton::Left) return;
         if (state_.review->cancel.contains(event.pos())) cancel_paste();
+        else if (state_.review->encoding.contains(event.pos())) switch_paste_encoding();
         else if (state_.review->confirm.contains(event.pos())) confirm_paste();
         return;
     }
@@ -2739,6 +2800,7 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     if (state_.review) {
         event.accept();
         if (sym == XK_Escape) cancel_paste();
+        else if (sym == XK_Tab && !ctrl && !alt) switch_paste_encoding();
         else if (sym == XK_Page_Up || sym == XK_Page_Down) page_paste(sym == XK_Page_Down);
         else if (ctrl && !alt && (sym == XK_Return || sym == XK_KP_Enter)) confirm_paste();
         return;

@@ -118,6 +118,7 @@ private:
     bool prepare_paste(std::string text, uint64_t epoch, pid_t group,
                        std::shared_ptr<DocumentJob> document = {});
     void confirm_paste();
+    void switch_paste_encoding();
     void paint_paste(SzpontUI::Painter &painter);
     void page_paste(bool forward);
     struct PasteReview {
@@ -127,7 +128,7 @@ private:
         std::shared_ptr<DocumentJob> document;
         std::vector<size_t> pages{0};
         size_t next{};
-        SzpontUI::Rect cancel, confirm;
+        SzpontUI::Rect cancel, confirm, encoding{};
     };
     struct HistoryBrowse {
         bool marked{}, sticky{};
