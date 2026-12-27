@@ -172,6 +172,7 @@ private:
     void copy_selected(bool cut);
     bool receive_drop(const std::vector<std::string> &paths);
     void start_transfer_group(FileOperations::Request request);
+    void finish_transfer(FileOperations::Result result, bool current);
     void show_report(FileOperations::Result result, FileOperations::Request retry = {});
     void paste_clipboard(const std::string &name = {});
     void begin_name_edit(NameEdit mode, const std::string &initial = {});

@@ -23,6 +23,7 @@ struct Document {
 struct Conflict {
     Document incoming, existing;
     bool changed{};
+    bool folders{};
 };
 
 struct RestoreTarget {
@@ -56,6 +57,7 @@ struct Result {
     std::string published_name{};
     bool sync_failed{};
     bool skipped{};
+    bool merged{};
 };
 
 struct Transfer {
@@ -76,7 +78,7 @@ Result validate_trash(const std::string &root, const file_version_t &files);
 RestoreTarget restore_target(const std::string &root, const std::string &name, unsigned long filesystem);
 enum class Phase { Scanning, Copying, Verifying, Publishing, Syncing, Removing, Cleanup, Finished };
 enum class Gate { Open, Cancelled, Committed };
-enum class Decision { Waiting, Skip, KeepBoth, Replace };
+enum class Decision { Waiting, Skip, KeepBoth, Replace, Merge };
 
 struct Progress {
     std::atomic<Phase> phase{Phase::Scanning};

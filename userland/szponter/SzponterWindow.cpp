@@ -224,7 +224,10 @@ public:
     }
 
     void present(const FileOperations::Conflict &conflict) {
-        title = conflict.changed ? "Destination changed — compare again" : "Replace existing document?";
+        folders = conflict.folders;
+        title = folders ? "Merge folders? Keep existing items and ask on conflicts." :
+            conflict.changed ? "Destination changed — compare again" : "Replace existing document?";
+        buttons[3]->set_text(folders ? "Merge" : "Replace");
         documents[0] = conflict.incoming;
         documents[1] = conflict.existing;
         set_visible(true);
@@ -264,11 +267,13 @@ public:
             char date[32];
             auto modified = localtime_r(&when, &local) && strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &local)
                 ? std::string(date) : std::to_string(when);
-            painter.draw_text({x, y + ui_px(26), w, ui_px(26)}, std::to_string(doc.size) + " bytes · Modified " + modified,
+            auto type = folders ? std::string("Folder") : std::to_string(doc.size) + " bytes";
+            painter.draw_text({x, y + ui_px(26), w, ui_px(26)}, type + " · Modified " + modified,
                               theme.default_font(), theme.text_secondary());
         }
     }
 
+    bool folders{};
     std::shared_ptr<Button> buttons[4]{std::make_shared<Button>("Cancel"), std::make_shared<Button>("Skip"),
                                       std::make_shared<Button>("Keep both"), std::make_shared<Button>("Replace")};
 private:
@@ -815,7 +820,7 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path, co
             list_->set_focus();
             update();
             if (choice == Decision::Waiting) executor_.cancel();
-            else executor_.resolve(choice);
+            else executor_.resolve(choice == Decision::Replace && documents_->folders ? Decision::Merge : choice);
         });
     }
 
@@ -2658,8 +2663,8 @@ void SzponterWindow::poll_operation() {
                 if (conflict.existing.file.version.filesystem) documents_->present(conflict);
                 else {
                     conflict_dialog_ = true;
-                    auto message = conflict.changed ? "Destination disappeared:\n" + conflict.existing.file.path :
-                        "Already exists:\n" + executor_.conflict_name(item);
+                    auto path = conflict.existing.file.path.empty() ? executor_.conflict_name(item) : conflict.existing.file.path;
+                    auto message = (conflict.changed ? "Destination disappeared:\n" : "Already exists:\n") + path;
                     dialog_->present("Name conflict", message, conflict.changed ? "Create" : "Keep both",
                         [this] { conflict_dialog_ = false; executor_.resolve(Decision::KeepBoth); },
                         "Skip", [this] { conflict_dialog_ = false; executor_.resolve(Decision::Skip); });
@@ -2774,13 +2779,17 @@ bool SzponterWindow::receive_drop(const std::vector<std::string> &paths) {
 
 void SzponterWindow::start_transfer_group(FileOperations::Request request) {
     start_operation(std::move(request), [this](auto result, auto, bool current) {
-        if (current) refresh_operation(result.detail, result.published_name);
-        else {
-            if (request_ && result.published) request_->rescan = true;
-            paste_status(result.detail);
-        }
-        if (!result.ok && !result.report.empty()) show_report(std::move(result));
+        finish_transfer(std::move(result), current);
     });
+}
+
+void SzponterWindow::finish_transfer(FileOperations::Result result, bool current) {
+    if (current) refresh_operation(result.detail, result.published_name);
+    else {
+        if (request_ && result.published) request_->rescan = true;
+        paste_status(result.detail);
+    }
+    if (!result.ok && !result.report.empty()) show_report(std::move(result));
 }
 
 void SzponterWindow::paste_clipboard(const std::string &requested_name) {
@@ -2857,6 +2866,7 @@ void SzponterWindow::receive_paste(Paste request, const std::string &requested_n
     if (offer.cut) cut_owner_ = offer.owner;
     start_operation({offer.cut ? Operation::Move : Operation::Copy, offer.path, destination, offer.source, offer.directory},
         [this, offer, name, destination](auto result, auto, bool current) {
+            if (result.merged) return finish_transfer(std::move(result), current);
             struct stat existing{};
             if (current && !result.published && !result.cleanup_failed && result.error == EEXIST && !chooser_->is_visible() &&
                 !lstat(destination.c_str(), &existing)) return show_conflict(offer, name);

@@ -215,7 +215,11 @@ size_t payload(const Entry &e) {
     return S_ISREG(e.st.st_mode) ? e.st.st_size : e.link.size();
 }
 
-Result snapshot(Progress &progress, Tree &tree, const std::string &root, const std::string &suffix = {}, size_t parent = 0) {
+struct PendingEntry { std::string suffix; size_t parent; };
+
+Result inspect_entry(Progress &progress, Tree &tree, const std::string &root, const PendingEntry &item,
+                     std::vector<PendingEntry> &pending) {
+    const auto &[suffix, parent] = item;
     if (progress.cancelled()) return cancelled();
     std::string path = root + suffix;
     if (!fits(path)) return fail(ENAMETOOLONG, "source path");
@@ -265,8 +269,22 @@ Result snapshot(Progress &progress, Tree &tree, const std::string &root, const s
     tree.push_back(e);
     ++progress.total_entries;
     progress.total_bytes += payload(e);
-    for (const auto &name : names) {
-        r = snapshot(progress, tree, root, suffix + "/" + name, index);
+    for (auto it = names.rbegin(); it != names.rend(); ++it)
+        pending.push_back({suffix + "/" + *it, index});
+    return ok();
+}
+
+Result snapshot(Progress &progress, Tree &tree, const std::string &root) {
+    std::vector<PendingEntry> pending{{{}, 0}};
+    while (!pending.empty()) {
+        auto item = std::move(pending.back());
+        pending.pop_back();
+        if (!tree.empty()) {
+            const auto &parent = tree[item.parent];
+            auto r = check(root + parent.suffix, parent.source);
+            if (!r.ok) return r;
+        }
+        auto r = inspect_entry(progress, tree, root, item, pending);
         if (!r.ok) return r;
     }
     return ok();
@@ -480,9 +498,33 @@ Result stage(Progress &progress, Tree &tree, const std::string &src, const std::
     return ok();
 }
 
-Result publish_copy(Progress &progress, const std::string &src, const std::string &dst, const Transfer &expected) {
+struct MergeCursor {
+    struct Folder { Source source, destination; size_t end; };
+    Source source_parent, destination_parent;
+    std::vector<Folder> folders;
+    Tree entries;
+    size_t index{}, end{};
+
+    Result verify() const;
+};
+
+Result publish_copy(Progress &progress, const std::string &src, const std::string &dst, const Transfer &expected,
+                    const MergeCursor *merge = nullptr) {
     Tree tree;
-    auto r = snapshot(progress, tree, src);
+    auto r = ok();
+    if (merge) {
+        // Rebase one contiguous preorder subtree for independent staging and rollback.
+        const size_t start = merge->index, offset = merge->entries[start].suffix.size();
+        for (size_t i = start; i < merge->end; ++i) {
+            if (progress.cancelled()) return cancelled();
+            tree.push_back(merge->entries[i]);
+            auto &e = tree.back();
+            e.suffix.erase(0, offset);
+            e.parent = i == start ? 0 : e.parent - start;
+            e.first = e.staged_owner = i - start;
+        }
+        r = merge->verify();
+    } else r = snapshot(progress, tree, src);
     if (!r.ok) return r;
     if (!same(tree.front().source, expected.source)) return fail(EAGAIN, "source replaced");
     if (expected.replace.filesystem && !S_ISREG(tree.front().st.st_mode))
@@ -521,6 +563,10 @@ Result publish_copy(Progress &progress, const std::string &src, const std::strin
             auto epoch = szpont_tree_epoch();
             file_version_t directory{};
             if (retry([&] { return fversion(fd, &directory); })) { r = fail(errno, "identify destination"); break; }
+            if (merge) {
+                r = merge->verify();
+                if (!r.ok) break;
+            }
             r = validate(progress, tree, src, false);
             if (r.ok) r = validate(progress, tree, tmp, true);
             if (r.ok && expected.replace.filesystem) r = check(dst, expected.replace);
@@ -644,6 +690,26 @@ Result directories(const std::string &path, GuardedPath &last, const std::string
         pos = end + 1;
     }
     if (szpont_lversion(last.path.c_str(), &last.version)) return fail(errno, "identify directory");
+    return ok();
+}
+
+Result MergeCursor::verify() const {
+    // Rewalk the components above both roots under the publication epoch too.
+    for (const auto *parent : {&source_parent, &destination_parent}) {
+        Source current;
+        auto r = directories(parent->path, current);
+        if (!r.ok) return r;
+        if (!same_object(parent->version, current.version)) return fail(EAGAIN, "merge parent replaced");
+    }
+    for (const auto &folder : folders) {
+        auto r = check(folder.source.path, folder.source.version);
+        if (!r.ok) return r;
+        file_version_t current{};
+        if (retry([&] { return szpont_lversion(folder.destination.path.c_str(), &current); }))
+            return fail(errno, "verify merge folder");
+        // Our own staging and publication change the destination counter.
+        if (!same_object(folder.destination.version, current)) return fail(EAGAIN, "merge folder replaced");
+    }
     return ok();
 }
 
@@ -1350,8 +1416,8 @@ Result validate_group(Progress &progress, Request &request, std::set<std::string
     return ok();
 }
 
-Result transfer_item(Progress &p, const Request &request, const Source &source, const std::string &target,
-                     bool protect_target = false) {
+Result transfer_one(Progress &p, const Request &request, const Source &source, const std::string &target,
+                    bool protect_target, file_version_t &merge_folder, const MergeCursor *merge = nullptr) {
     const auto folder = parent_of(target);
     const auto prefix = target.substr(0, target.find_last_of('/') + 1);
     const auto name = target.substr(prefix.size());
@@ -1362,7 +1428,13 @@ Result transfer_item(Progress &p, const Request &request, const Source &source, 
         p.gate = Gate::Open;
         if (p.stop) break;
         p.phase = Phase::Scanning;
-        p.entries = p.bytes = p.total_bytes = p.total_entries = 0;
+        if (!merge) p.entries = p.bytes = p.total_bytes = p.total_entries = 0;
+        if (merge) {
+            if (!fits(destination)) return fail(ENAMETOOLONG, "destination path");
+            if (reserved_trash_path(destination)) return fail(EACCES, "reserved Trash location");
+            auto valid = merge->verify();
+            if (!valid.ok) return valid;
+        }
         auto r = check(source.path, source.version);
         if (!r.ok) return r;
         file_version_t accepted{};
@@ -1372,7 +1444,10 @@ Result transfer_item(Progress &p, const Request &request, const Source &source, 
         if (exists && !suffix) {
             Conflict conflict{};
             if (retry([&] { return lstat(source.path.c_str(), &incoming); })) return fail(errno, "inspect source");
-            if (!protect_target && S_ISREG(existing.st_mode) && S_ISREG(incoming.st_mode)) {
+            const bool folders = request.operation == Operation::Copy && S_ISDIR(existing.st_mode) &&
+                S_ISDIR(incoming.st_mode) && !inside(source.path, target) && !inside(target, source.path);
+            conflict.existing.file.path = destination;
+            if (!protect_target && (folders || (S_ISREG(existing.st_mode) && S_ISREG(incoming.st_mode)))) {
                 file_version_t version{};
                 if (retry([&] { return szpont_lversion(destination.c_str(), &version); })) {
                     if (errno == ENOENT) continue;
@@ -1385,17 +1460,18 @@ Result transfer_item(Progress &p, const Request &request, const Source &source, 
                 }
                 r = check(destination, version);
                 if (!r.ok && r.error != EAGAIN) return r;
-                if (!r.ok || !S_ISREG(existing.st_mode)) continue;
+                if (!r.ok || !(folders ? S_ISDIR(existing.st_mode) : S_ISREG(existing.st_mode))) continue;
                 r = check(source.path, source.version);
                 if (!r.ok) return r;
                 if (!same_object(source.version, version)) {
                     conflict.incoming = {source, static_cast<unsigned long>(incoming.st_size), incoming.st_mtime};
                     conflict.existing = {{destination, version}, static_cast<unsigned long>(existing.st_size), existing.st_mtime};
                     conflict.changed = changed;
+                    conflict.folders = folders;
                 }
             }
             // Single non-document conflicts use the existing custom-name editor.
-            if (!p.count && !conflict.existing.file.version.filesystem) return fail(EEXIST, "name conflict");
+            if (!p.count && !merge && !conflict.existing.file.version.filesystem) return fail(EEXIST, "name conflict");
             auto choice = ask_conflict(p, conflict);
             if (p.stop) break;
             if (choice == Decision::Skip) {
@@ -1403,9 +1479,20 @@ Result transfer_item(Progress &p, const Request &request, const Source &source, 
                 skipped.skipped = true;
                 return skipped;
             }
+            if (choice == Decision::Merge) {
+                if (!conflict.folders) return fail(EINVAL, "invalid merge");
+                if (conflict.existing.file.version.filesystem != request.directory.filesystem)
+                    return fail(EXDEV, "merge across mount point");
+                r = check(source.path, source.version);
+                if (!r.ok) return r;
+                r = check(destination, conflict.existing.file.version);
+                if (!r.ok) return r;
+                merge_folder = conflict.existing.file.version;
+                return ok();
+            }
             if (choice == Decision::Replace) {
                 accepted = conflict.existing.file.version;
-                if (!accepted.filesystem) return fail(EINVAL, "invalid replacement");
+                if (!accepted.filesystem || conflict.folders) return fail(EINVAL, "invalid replacement");
                 r = check(destination, accepted);
                 if (!r.ok && r.error == EAGAIN) { changed = true; continue; }
                 if (!r.ok) return r;
@@ -1431,8 +1518,11 @@ Result transfer_item(Progress &p, const Request &request, const Source &source, 
         GuardedPath parent;
         r = directories(folder, parent);
         if (!r.ok) return r;
-        if (!same_object(request.directory, parent.version)) return fail(EAGAIN, "destination replaced");
-        r = transfer(p, source.path, destination, {source.version, parent.version, request.operation == Operation::Move, accepted});
+        const auto &expected = merge ? merge->folders.back().destination.version : request.directory;
+        if (!same_object(expected, parent.version)) return fail(EAGAIN, "destination replaced");
+        Transfer spec{source.version, parent.version, request.operation == Operation::Move, accepted};
+        r = merge ? publish_copy(p, source.path, destination, spec, merge)
+                  : transfer(p, source.path, destination, spec);
         if (r.published) r.published_name = destination.substr(prefix.size());
         if (r.published || r.cleanup_failed || !r.conflict) return r;
         if (accepted.filesystem) {
@@ -1441,6 +1531,80 @@ Result transfer_item(Progress &p, const Request &request, const Source &source, 
         } else if (lstat(destination.c_str(), &existing)) return r;
     }
     return cancelled();
+}
+
+Result transfer_item(Progress &p, const Request &request, const Source &source, const std::string &target,
+                     bool protect_target = false) {
+    file_version_t root{};
+    auto result = transfer_one(p, request, source, target, protect_target, root);
+    if (!root.filesystem) return result;
+
+    MergeCursor cursor;
+    result = directories(parent_of(target), cursor.destination_parent);
+    if (result.ok && !same_object(request.directory, cursor.destination_parent.version)) result = fail(EAGAIN, "destination replaced");
+    if (result.ok) result = directories(parent_of(source.path), cursor.source_parent);
+    if (result.ok) result = check(source.path, source.version);
+    if (result.ok) result = snapshot(p, cursor.entries, source.path);
+    if (result.ok && !same(cursor.entries.front().source, source.version)) result = fail(EAGAIN, "source replaced");
+    if (result.ok) result = check(target, root);
+    if (!result.ok) return result;
+
+    const auto count = cursor.entries.size();
+    // Exclusive subtree ends let Skip and Keep both consume a whole branch.
+    std::vector<size_t> ends(count);
+    for (size_t i = count; i-- > 0;) {
+        ends[i] = std::max(ends[i], i + 1);
+        ends[cursor.entries[i].parent] = std::max(ends[cursor.entries[i].parent], ends[i]);
+    }
+    cursor.folders.push_back({source, {target, root}, count});
+    result.merged = true;
+    result.published_name = target.substr(target.find_last_of('/') + 1);
+    ++p.entries;
+    size_t copied = 0, skipped = 0;
+    cursor.index = 1;
+    while (cursor.index < count && !p.stop) {
+        while (cursor.index >= cursor.folders.back().end) cursor.folders.pop_back();
+        cursor.end = ends[cursor.index];
+        const auto &entry = cursor.entries[cursor.index];
+        Source child{source.path + entry.suffix, entry.source};
+        auto dst = target + entry.suffix;
+        file_version_t folder{};
+        auto r = transfer_one(p, request, child, dst, false, folder, &cursor);
+        if (folder.filesystem) {
+            cursor.folders.push_back({child, {dst, folder}, cursor.end});
+            ++p.entries;
+            ++cursor.index;
+            continue;
+        }
+        if (r.published) {
+            result.published = true;
+            ++copied;
+            result.report.push_back(child.path + " → " + parent_of(dst) + "/" + r.published_name);
+        }
+        if (!r.ok) {
+            result.error = r.error;
+            result.cleanup_failed = r.cleanup_failed;
+            result.sync_failed = r.sync_failed;
+            result.report.push_back(dst + (r.published ? ": published, sync failed; " : ": ") + r.detail);
+            if (r.published) cursor.index = cursor.end;
+            break;
+        }
+        if (r.skipped) {
+            ++skipped;
+            result.report.push_back("Skipped: " + child.path);
+            p.entries += cursor.end - cursor.index;
+            for (size_t i = cursor.index; i < cursor.end; ++i) p.total_bytes -= payload(cursor.entries[i]);
+        }
+        cursor.index = cursor.end;
+    }
+    if (cursor.index < count && !result.error) result.error = ECANCELED;
+    result.ok = !result.error && !skipped;
+    result.partial = result.published && !result.ok;
+    result.detail = std::string(result.error == ECANCELED ? "Cancelled. " : result.error ? "Merge stopped. " : "Merge complete. ") +
+        "Copied " + std::to_string(copied) + ", skipped " + std::to_string(skipped) + ", sources retained.";
+    if (cursor.index < count) result.report.push_back("Unfinished entries: " + std::to_string(count - cursor.index));
+    if (result.ok) result.report.clear();
+    return result;
 }
 
 Result transfer_group(Progress &p, Request &request) {
@@ -1461,7 +1625,9 @@ Result transfer_group(Progress &p, Request &request) {
         const auto target = prefix + name;
         auto missing = unavailable.find(source.path);
         // Another selected source may already be in the destination directory.
-        auto r = missing == unavailable.end() ? transfer_item(p, request, source, target, paths.count(target))
+        auto nested = paths.lower_bound(target + "/");
+        bool protect = paths.count(target) || (nested != paths.end() && inside(*nested, target));
+        auto r = missing == unavailable.end() ? transfer_item(p, request, source, target, protect)
                                               : fail(missing->second, "identify source");
         if (r.skipped) {
             ++skipped;
@@ -1471,7 +1637,17 @@ Result transfer_group(Progress &p, Request &request) {
         summary.published |= r.published;
         if (r.published && summary.published_name.empty()) summary.published_name = r.published_name;
         if (r.published && !r.source_retained) summary.published_paths.push_back(source.path);
-        if (r.ok && r.published) {
+        if (r.merged && !r.ok) {
+            if (r.error) ++failed;
+            else ++skipped;
+            summary.report.push_back(target + ": " + r.detail);
+            summary.report.insert(summary.report.end(), r.report.begin(), r.report.end());
+            if (r.error) summary.error = r.error;
+            summary.cleanup_failed |= r.cleanup_failed;
+            if (r.cleanup_failed || r.error == ENOSPC || p.stop) break;
+            continue;
+        }
+        if (r.ok && (r.published || r.merged)) {
             ++done;
             summary.report.push_back(source.path + " → " + prefix + r.published_name);
             continue;
@@ -1523,7 +1699,7 @@ int Executor::start(Request request) {
     progress_.bytes = 0;
     progress_.total_entries = 0;
     progress_.total_bytes = 0;
-    // The default 64 KiB stack is too small for a 64-level snapshot.
+    // Leave room for buffered I/O and filesystem calls on the worker stack.
     pthread_attr_t attr;
     int error = pthread_attr_init(&attr);
     if (error) return error;
