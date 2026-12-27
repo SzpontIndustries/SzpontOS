@@ -10,6 +10,7 @@
 #include "szpontedit_save_batch.hpp"
 #include "szpontedit_file_list.hpp"
 #include "szpontedit_collection_export.hpp"
+#include "szpontedit_session_relocation.hpp"
 #include "../szpontdesktop/include/DocumentLaunch.hpp"
 #ifdef __szpontos__
 // The C++ toolchain also exposes bits/regex.h on its include path.
@@ -594,7 +595,7 @@ class RecentPanel final : public Widget {
 public:
     RecentPanel() : Widget("RecentPanel") {
         add_child(list);
-        for (auto &button : {open, locate, forget, clear, back, restore, reset, history, switch_list}) add_child(button);
+        for (auto &button : {open, locate, forget, clear, back, restore, reset, history, switch_list, repair}) add_child(button);
         set_visible(false);
     }
 
@@ -646,6 +647,7 @@ public:
         choosing = comparing;
         history->set_visible(!versions && !report && !choosing);
         switch_list->set_visible(history->is_visible());
+        repair->set_visible(history->is_visible() || (report && !collection));
         switch_list->set_text(closed_mode ? "Recent documents" : "Closed tabs");
         locate->set_visible(history->is_visible() && !closed_mode);
         for (auto &button : {open, forget, clear}) button->set_enabled(true);
@@ -681,10 +683,11 @@ public:
             x += action + gap;
         }
         int session_y = height() - 2 * (gap + row);
-        int slot = switch_list->is_visible() ? (width() - 4 * gap) / 3 : 2 * w + gap;
+        int slot = repair->is_visible() ? w : 2 * w + gap;
         restore->set_bounds({gap, session_y, slot, row});
         reset->set_bounds({2 * gap + slot, session_y, slot, row});
         switch_list->set_bounds({3 * gap + 2 * slot, session_y, slot, row});
+        repair->set_bounds({4 * gap + 3 * slot, session_y, slot, row});
         list->set_bounds({gap, gap + row, width() - 2 * gap, std::max(1, session_y - 2 * gap - row)});
     }
 
@@ -708,6 +711,7 @@ public:
     std::shared_ptr<Button> clear{std::make_shared<Button>("Clear all")};
     std::shared_ptr<Button> back{std::make_shared<Button>("Back (Esc)")};
     std::shared_ptr<Button> restore{std::make_shared<Button>("Restore session")};
+    std::shared_ptr<Button> repair{std::make_shared<Button>("Repair paths…")};
     std::shared_ptr<Button> reset{std::make_shared<Button>("Clear saved session")};
 protected:
     void on_paint(Painter &painter) override {
@@ -941,6 +945,8 @@ public:
     bool collecting() const { return collection_->is_visible(); }
     void scan();
     void restore(bool startup = false, bool explicit_files = false);
+    void repair_paths();
+    bool repairing() const { return repair_->is_visible(); }
     void restore_marks(Editor &editor, const RecentEntry *source = nullptr, const SessionTab *closed = nullptr);
     void clear_session();
     void checkpoint(unsigned long selected = 0);
@@ -995,6 +1001,10 @@ private:
     unsigned long waiting_profile_{};
     void loaded(FileJob &job);
     void advance_restore();
+    void finish_repair(bool apply);
+    std::shared_ptr<RelocationPanel> repair_{std::make_shared<RelocationPanel>()};
+    std::deque<Relocation> approved_moves_;
+    bool relocating_{}, missing_views_{};
     std::shared_ptr<SessionStore> session_{std::make_shared<SessionStore>()};
     unsigned long restored_active_{}, window_active_{};
     std::vector<SessionTab> layout_;
@@ -1215,6 +1225,10 @@ public:
             if (enable) change();
             else dialog_->present("Disable history?", "Clear recent documents and closed tabs in all windows? Files and recovery copies are kept.",
                                   "Disable and clear", change);
+        });
+        recents_->repair->on_click.connect([this]() {
+            hide_recent();
+            tabs_.repair_paths();
         });
         recents_->restore->on_click.connect([this]() {
             if (recents_->versions) return use_version(recents_->list->selected(), VersionAction::Restore);
@@ -1913,7 +1927,7 @@ private:
     }
 
     bool modal() const {
-        return tabs_.reviewing_batch() || tabs_.collecting() || cleanup_panel_->is_visible() || recents_->is_visible() || review_->is_visible() ||
+        return tabs_.repairing() || tabs_.reviewing_batch() || tabs_.collecting() || cleanup_panel_->is_visible() || recents_->is_visible() || review_->is_visible() ||
                dialog_->is_visible() || (picker_ && picker_->is_visible());
     }
 
@@ -2211,6 +2225,7 @@ private:
         case Operation::SavePreferences:
         case Operation::ResetPreferences:
         case Operation::LoadSession:
+        case Operation::PreviewRelocation:
         case Operation::ResolveSession:
         case Operation::SaveSession:
         case Operation::ClearSession:
@@ -3713,6 +3728,18 @@ void EditorTabs::finish_search(std::shared_ptr<TabSearch> plan) {
 
 EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(window) {
     if (!ready()) return;
+    repair_->back->on_click.connect([this]() { finish_repair(false); });
+    repair_->apply->on_click.connect([this]() { finish_repair(true); });
+    repair_->check->on_click.connect([this]() {
+        repair_->invalidate_preview();
+        repair_->check->set_enabled(false);
+        repair_->check->set_text("Checking…");
+        auto job = std::make_unique<FileJob>(Operation::PreviewRelocation, repair_->serial, 0);
+        job->path = repair_->from->text();
+        job->new_folder = repair_->to->text();
+        job->relocations = repair_->items;
+        io_.submit(std::move(job));
+    });
     for (auto button : {previous_, next_, close_, save_all_, export_tabs_, skip_, stop_}) add_child(button);
     export_tabs_->on_click.connect([this]() { show_collection(); });
     collection_->back->on_click.connect([this]() { cancel_collection(); });
@@ -3789,6 +3816,16 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
             }
             if (job->op == Operation::Collection) {
                 finish_collection(*job);
+                continue;
+            }
+            if (job->op == Operation::PreviewRelocation) {
+                if (repairing() && repair_->serial == job->generation) {
+                    repair_->items = std::move(job->relocations);
+                    repair_->check->set_text("Preview");
+                    repair_->check->set_enabled(true);
+                    repair_->refresh();
+                    repair_->list->set_focus();
+                }
                 continue;
             }
             if (job->op == Operation::SearchTabs) {
@@ -3976,6 +4013,11 @@ void EditorTabs::review_profile(bool closing) {
 }
 
 bool EditorTabs::shortcut(XKeyEvent key) {
+    if (repairing()) {
+        if (XLookupKeysym(&key, 0) != XK_Escape) return false;
+        finish_repair(false);
+        return true;
+    }
     if (reviewing_batch()) return false;
     if (collecting()) {
         if (XLookupKeysym(&key, 0) != XK_Escape) return false;
@@ -4256,6 +4298,7 @@ void EditorTabs::arrange(Rect bounds) {
     tabs_[active_]->arrange({0, row + gap, width(), std::max(0, bottom - row - gap)});
     if (collecting()) collection_->arrange({0, 0, width(), height()});
     if (reviewing_batch()) batch_review_->arrange({0, 0, width(), height()});
+    if (repairing()) repair_->arrange({0, 0, width(), height()});
 }
 
 void EditorTabs::show_collection() {
@@ -4632,7 +4675,74 @@ void EditorTabs::loaded(FileJob &job) {
     advance_restore();
 }
 
+void EditorTabs::repair_paths() {
+    if (blocked() || restoring_ || clearing_ || batch_ != Batch::Idle) return;
+    if (explicit_files_) return window_.editor->status("Restore the saved session before repairing paths.");
+    if (!tracking_ || skipped_views_.empty()) return window_.editor->status("No skipped session documents.");
+    std::string common;
+    for (const auto &[slot, view] : skipped_views_) {
+        if (common.empty()) common = view.path.substr(0, view.path.rfind('/') + 1);
+        while (common.size() > 1 && view.path.compare(0, common.size(), common))
+            common.resize(common.rfind('/', common.size() - 2) + 1);
+        Relocation item{};
+        item.slot = slot;
+        item.original = view;
+        repair_->items.push_back(std::move(item));
+    }
+    if (common.size() > 1) common.pop_back();
+    repair_->from->set_text(common);
+    repair_->to->set_text("");
+    repair_->invalidate_preview();
+    add_child(repair_);
+    repair_->set_visible(true);
+    arrange(bounds());
+    window_.set_focus_scope(repair_.get());
+    repair_->to->set_focus();
+}
+
+void EditorTabs::finish_repair(bool apply) {
+    if (!repairing()) return;
+    if (apply) {
+        for (auto &item : repair_->items)
+            if (item.selected && item.preview) approved_moves_.push_back(std::move(item));
+    }
+    repair_->items.clear();
+    window_.set_focus_scope(nullptr);
+    repair_->set_visible(false);
+    remove_child(repair_);
+    window_.editor->focus_editor();
+    update();
+    if (!approved_moves_.empty()) {
+        relocating_ = restoring_ = true;
+        restored_active_ = placeholder_ ? 0 : window_.editor->id_;
+        advance_restore();
+    } else if (std::exchange(startup_, false)) scan();
+    else offered_.clear();
+    dispatch();
+}
+
 void EditorTabs::advance_restore() {
+    if (!approved_moves_.empty()) {
+        auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
+        job->relocations.push_back(std::move(approved_moves_.front()));
+        approved_moves_.pop_front();
+        const auto &item = job->relocations.front();
+        job->view = item.original;
+        auto &view = *job->view;
+        if (!item.moved) {
+            // A replacement has its own recovery history. Never give an old
+            // draft write access to it, even when its bytes happen to match.
+            view.draft_origin.reset();
+            view.base = *item.preview;
+            view.interpretation = Encoding::Utf8;
+        } else if (item.path != view.path && !view.draft_origin) {
+            view.draft_origin = std::make_shared<DraftOrigin>(DraftOrigin{view.path, view.base});
+        }
+        job->path = view.path = item.path;
+        job->store = std::make_shared<RecoveryStore>();
+        io_.submit(std::move(job));
+        return;
+    }
     // Never queue a window's worth of decoded buffers behind a recovery prompt.
     while (next_view_ < layout_.size()) {
         auto &view = layout_[next_view_++];
@@ -4659,10 +4769,15 @@ void EditorTabs::advance_restore() {
         if (tabs_[i]->id_ == restored_active_) { activate(i); break; }
     }
     restoring_ = false;
+    relocating_ = false;
     if (!placeholder_) checkpoint();
     if (!session_queue_.jobs.empty() && !session_queue_.jobs.front()->error.empty())
         window_.editor->status(session_queue_.jobs.front()->error + " F10: retry.", true);
-    if (startup_) scan();
+    if (std::exchange(missing_views_, false)) {
+        repair_paths();
+        if (repairing()) return;
+    }
+    if (std::exchange(startup_, false)) scan();
     else offered_.clear();
 }
 
@@ -4962,7 +5077,8 @@ void EditorTabs::dispatch() {
     if (reviewing_batch() || (restoring_ && batch_ != Batch::Idle)) return;
     // A recovery prompt owns the window focus scope. Keep subsequent results
     // in submission order until the prompt (or a picker) releases it.
-    while ((advance_ || !arrivals_.empty() || (!reading_selection_ && (!queued_opens_.empty() || !failed_opens_.empty()))) && !tabs_.empty()) {
+    while ((advance_ || !arrivals_.empty() || (!relocating_ && !reading_selection_ &&
+            (!queued_opens_.empty() || !failed_opens_.empty()))) && !tabs_.empty()) {
         if (blocked() || window_.editor->saving_) {
             retry_dispatch();
             return;
@@ -5037,12 +5153,48 @@ void EditorTabs::dispatch() {
             advance_ = true;
             if (job->snapshot && std::find(offered_.begin(), offered_.end(), job->store) == offered_.end())
                 offered_.push_back(job->store);
-            if (job->error.empty() && job->document.inspect().change != DiskChange::Unchanged)
+            // Relocations already checked the approved version on the worker
+            // both before decoding and after the recovery scan.
+            if (job->relocations.empty() && job->error.empty() && job->document.inspect().change != DiskChange::Unchanged)
                 job->error = "File or folder changed during restore.";
             auto existing = std::find_if(tabs_.begin(), tabs_.end(), [&](const auto &tab) {
                 return tab->document_->path == job->path || tab->document_->same_identity(job->document);
             });
+            if (!job->relocations.empty()) {
+                const auto &item = job->relocations.front();
+                auto slot = std::find_if(skipped_views_.begin(), skipped_views_.end(), [&](const auto &entry) {
+                    return entry.first == item.slot && entry.second.path == item.original.path;
+                });
+                if (slot == skipped_views_.end() || job->confirm || !tracking_)
+                    job->error = "Session or candidate changed. Preview again.";
+                else if (existing != tabs_.end() || std::any_of(skipped_views_.begin(), skipped_views_.end(),
+                         [&](const auto &entry) { return entry.first != item.slot && entry.second.path == job->path; }))
+                    job->error = "Destination already belongs to another tab.";
+                else if (tabs_.size() >= session_limit && !placeholder_) job->error = "Tab limit reached.";
+                if (!job->error.empty()) {
+                    failed_opens_.push_back({job->error, display_path(item.original.path) + " → " + display_path(job->path), ":file"});
+                    continue;
+                }
+                // Earlier unresolved slots have no visible tab yet. Insert the
+                // new tab at its compacted index, keeping all live editors intact.
+                size_t before = size_t(slot - skipped_views_.begin());
+                size_t index = item.slot - std::min(item.slot, before);
+                bool select = job->view->active;
+                skipped_views_.erase(slot);
+                accept(std::move(job));
+                if (select) restored_active_ = window_.editor->id_;
+                if (index < active_) {
+                    std::rotate(tabs_.begin() + index, tabs_.begin() + active_, tabs_.begin() + active_ + 1);
+                    active_ = index;
+                    arrange(bounds());
+                }
+                continue;
+            }
             const bool unavailable = !job->error.empty();
+            if (unavailable && !job->snapshot && !job->reviewed) {
+                missing_views_ = true;
+                continue;
+            }
             if (job->confirm || unavailable || (existing != tabs_.end() && job->snapshot && !job->reviewed)) {
                 const char *reason = "Older session — file identity unknown";
                 switch (job->inspection.change) {

@@ -162,6 +162,7 @@ struct Preview {
 };
 
 class RecoveryStore;
+struct DraftOrigin;
 struct Document {
     std::optional<Preview> preview;
     // saved is always the exact disk snapshot used for conflict checks.
@@ -177,6 +178,7 @@ struct Document {
     bool publication_barrier{false};
     bool recovered{false};
     std::shared_ptr<const Publication> unresolved;
+    std::shared_ptr<const DraftOrigin> draft_origin{};
 
     bool dirty(const Buffer &buffer) const;
     bool can_autosave() const;
@@ -199,6 +201,11 @@ struct SessionBase {
     static SessionBase capture(const Document &document);
     DiskChange compare(const Document &document) const;
     bool matches_snapshot(const Document &document) const;
+};
+
+struct DraftOrigin {
+    std::string path;
+    SessionBase base;
 };
 
 struct Recovery {
@@ -339,6 +346,17 @@ struct SessionTab {
     std::vector<Bookmark> bookmarks{};
     unsigned long text_hash{};
     bool bookmarks_only{};
+    std::shared_ptr<const DraftOrigin> draft_origin{};
+};
+
+struct Relocation {
+    size_t slot{};
+    SessionTab original;
+    std::string path, status;
+    std::optional<SessionBase> preview;
+    bool moved{}, selected{};
+    void inspect(const std::string &from, const std::string &to);
+    bool matches(const Document &doc) const;
 };
 
 struct ClosedTab {
@@ -396,7 +414,7 @@ enum class Operation { PrepareBatch, LoadBatch, SelectBatch, SkipBatch, EndBatch
                        Page, EditRange, Export, Collection, SearchTabs, RecoverProfile, LoadPreferences, SavePreferences, ResetPreferences,
                        ListVersions, ListArchive, ReadVersion, RestoreVersion, ClearVersions,
                        CompareDocument, ApplyDocument, InsertDocument,
-                       LoadSession, ResolveSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
+                       LoadSession, PreviewRelocation, ResolveSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
                        ListRecent, RefreshRecent, SetHistory, Forget, ClearRecent, Remember, RenameRecent, UpdateVersion, UpdatePosition,
                        RememberClosed, ConsumeClosed };
 
@@ -469,6 +487,8 @@ struct FileJob {
     EditorPreferences merged_preferences;
     std::shared_ptr<SessionStore> session;
     std::vector<SessionTab> layout;
+    std::vector<Relocation> relocations;
+    std::string new_folder;
     std::optional<SessionTab> view;
     std::optional<ClosedTab> reopen;
     bool skip_position{false};

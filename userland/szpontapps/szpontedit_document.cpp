@@ -2111,6 +2111,64 @@ DiskChange SessionBase::compare(const Document &doc) const {
     return DiskChange::Unchanged;
 }
 
+// Require whole, unambiguous components. In particular, never collapse '..'
+// across a symlink or turn /work-old into a descendant of /work.
+static bool session_path(const std::string &path) {
+    if (!valid_name(path)) return false;
+    for (size_t start = 1; start < path.size();) {
+        auto end = path.find('/', start);
+        auto part = std::string_view(path).substr(start, end - start);
+        if (part.empty() || part == "." || part == "..") return false;
+        if (end == path.npos) break;
+        start = end + 1;
+    }
+    return true;
+}
+
+static bool original_absent(const std::string &path) {
+    file_version_t old{};
+    return szpont_lversion(path.c_str(), &old) && errno == ENOENT;
+}
+
+void Relocation::inspect(const std::string &from, const std::string &to) {
+    auto prefix = [](std::string path) {
+        if (!path.empty() && path.back() != '/') path += '/';
+        return path;
+    };
+    auto root = prefix(from);
+    if (!session_path(from) || !session_path(to) || !session_path(original.path)) {
+        status = "Use absolute paths without . or ..";
+        return;
+    }
+    if (original.path.compare(0, root.size(), root)) {
+        status = "Outside old folder";
+        return;
+    }
+    path = prefix(to) + original.path.substr(root.size());
+    Document doc;
+    doc.path = path;
+    if (!valid_name(path)) { status = "Path too long"; return; }
+    auto result = load_file(path, doc.saved, doc.identity, doc.version, doc.parent, nullptr, &doc.parent_info);
+    if ((result != FileResult::Ok && result != FileResult::TooLarge) ||
+        doc.inspect().change != DiskChange::Unchanged) {
+        status = "Missing, inaccessible or changing";
+        return;
+    }
+    preview = SessionBase::capture(doc);
+    auto change = original.base.compare(doc);
+    moved = selected = change == DiskChange::Unchanged && (path == original.path || original_absent(original.path));
+    status = moved ? (path == original.path ? "Available" : "Moved") :
+             change == DiskChange::Replaced ? "Replaced" :
+             change == DiskChange::Contents || (original.base.version.filesystem && original.base.hash != preview->hash)
+                 ? "Content or version changed" : "Different or unverified location";
+}
+
+bool Relocation::matches(const Document &doc) const {
+    return preview && path == doc.path && preview->matches_snapshot(doc) &&
+           preview->compare(doc) == DiskChange::Unchanged &&
+           (!moved || path == original.path || original_absent(original.path));
+}
+
 Bookmark Bookmark::capture(std::string_view text, size_t offset) {
     size_t start = offset > radius ? offset - radius : 0;
     size_t end = std::min(text.size(), offset + radius);
@@ -2453,6 +2511,9 @@ bool SessionStore::resolve() {
     return true;
 }
 
+// Flag 256 extends the checksummed name with NUL, the original draft
+// baseline and its path. Old single-name records keep their exact layout.
+constexpr size_t session_name_limit = 8193 + sizeof(SessionBase);
 static bool decode_session(std::string bytes, std::vector<SessionTab> &tabs) {
     const bool legacy = bytes.compare(0, legacy_magic.size(), legacy_magic) == 0;
     const bool prior = bytes.compare(0, prior_magic.size(), prior_magic) == 0;
@@ -2483,7 +2544,7 @@ static bool decode_session(std::string bytes, std::vector<SessionTab> &tabs) {
             if (record.size() < header + sizeof(unsigned long)) break;
             rest = record.substr(tab_magic.size());
             std::memcpy(&r, rest.data(), sizeof(r));
-            if (r.length > 4096 || r.length > record.size() - header - sizeof(unsigned long)) continue;
+            if (r.length > session_name_limit || r.length > record.size() - header - sizeof(unsigned long)) continue;
             std::memcpy(&sum, record.data() + header + r.length, sizeof(sum));
             if (sum != fingerprint(record.substr(0, header + r.length))) continue;
             std::memcpy(&base, rest.data() + sizeof(r), base_size);
@@ -2492,12 +2553,23 @@ static bool decode_session(std::string bytes, std::vector<SessionTab> &tabs) {
         }
         auto path = rest.substr(0, r.length);
         rest.remove_prefix(r.length + (legacy ? 0 : sizeof(unsigned long)));
-        if (r.length > 4096 || r.line == SIZE_MAX ||
-            r.column == SIZE_MAX || (legacy || prior ? r.flags > 7UL : (r.flags & ~128UL) > 95UL) ||
+        std::shared_ptr<DraftOrigin> origin;
+        if (!legacy && !prior && (r.flags & 256UL)) {
+            auto split = path.find('\0');
+            if (split == path.npos || path.size() - split <= 1 + sizeof(SessionBase)) continue;
+            origin = std::make_shared<DraftOrigin>();
+            std::memcpy(&origin->base, path.data() + split + 1, sizeof(SessionBase));
+            origin->path = path.substr(split + 1 + sizeof(SessionBase));
+            if (!valid_name(origin->path) || !origin->base.version.filesystem) continue;
+            path = path.substr(0, split);
+        }
+        if (r.line == SIZE_MAX ||
+            r.column == SIZE_MAX || (legacy || prior ? r.flags > 7UL : (r.flags & ~384UL) > 95UL) ||
             bool(base.version.filesystem) != bool(base.parent.filesystem) || !valid_name(std::string(path))) continue;
         tabs.push_back({std::string(path), r.line, r.column, !active && bool(r.flags & 1),
                         bool(r.flags & 2), bool(r.flags & 4), base});
         tabs.back().bookmarks_only = r.flags & 128UL;
+        tabs.back().draft_origin = std::move(origin);
         tabs.back().interpretation = interpretation_from_id((r.flags & 127UL) >> 5);
         if (r.flags & 8) tabs.back().selection = SzpontUI::TextArea::ViewState{
             selection.anchor, selection.cursor, selection.top, selection.first_column, bool(r.flags & 16)};
@@ -2545,7 +2617,7 @@ bool SessionStore::load(std::vector<SessionTab> &tabs) {
     std::string bytes;
     file_version_t observed{};
     bool ok = read_manifest(fd, observed, session_magic.size() + sizeof(unsigned long),
-                            session_limit * (tab_header + 4096 + sizeof(unsigned long) + Bookmarks::limit * bookmark_size), bytes);
+                            session_limit * (tab_header + session_name_limit + sizeof(unsigned long) + Bookmarks::limit * bookmark_size), bytes);
     close(fd);
     if (!ok || !acquire() || !attached(directory_->path + "/" + name_, observed)) return false;
     if (!resolved) {
@@ -2574,6 +2646,12 @@ bool SessionStore::save(const std::vector<SessionTab> &tabs) {
         ViewRecord r{tab.path.size(), tab.line, tab.column, tab.active + 2UL * tab.wrap + 4UL * tab.numbers};
         r.flags |= interpretation_id(tab.pending ? tab.pending->baseline.encoding : tab.interpretation) << 5;
         if (tab.bookmarks_only) r.flags |= 128UL;
+        auto origin = tab.pending ? tab.pending->draft_origin : tab.draft_origin;
+        if (origin) {
+            if (!valid_name(origin->path) || !origin->base.version.filesystem) return false;
+            r.flags |= 256UL;
+            r.length += 1 + sizeof(SessionBase) + origin->path.size();
+        }
         SelectionRecord selection{};
         if (tab.selection) {
             const auto &s = *tab.selection;
@@ -2584,6 +2662,11 @@ bool SessionStore::save(const std::vector<SessionTab> &tabs) {
         bytes.append(reinterpret_cast<const char *>(&base), sizeof(base));
         bytes.append(reinterpret_cast<const char *>(&selection), sizeof(selection));
         bytes += tab.path;
+        if (origin) {
+            bytes += '\0';
+            bytes.append(reinterpret_cast<const char *>(&origin->base), sizeof(SessionBase));
+            bytes += origin->path;
+        }
         auto sum = fingerprint(std::string_view(bytes).substr(start));
         bytes.append(reinterpret_cast<const char *>(&sum), sizeof(sum));
         for (size_t i = 0; i < std::min(tab.bookmarks.size(), Bookmarks::limit); ++i) {
@@ -2728,7 +2811,10 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
         normalize_path(latest.document.path);
         const auto &intent = latest.document.unresolved;
         const bool destination = requested && intent && intent->target.path == requested->path;
-        if (!newest || (requested && latest.document.path != requested->path && !destination)) {
+        const auto *origin = session && requested ? requested->draft_origin.get() : nullptr;
+        bool relocated = origin && !intent && latest.document.path == origin->path &&
+                         origin->base.matches_snapshot(latest.document);
+        if (!newest || (requested && latest.document.path != requested->path && !destination && !relocated)) {
             close(lease);
             continue;
         }
@@ -2738,7 +2824,7 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
              (same_version(requested->version, intent->target.version) && requested->saved == intent->target.before))) match = 2;
         // Prefer the workspace's original base over a newer snapshot of a
         // replacement that now happens to occupy the same path.
-        if (session && session->matches_snapshot(latest.document)) match += 3;
+        if (relocated || (session && session->matches_snapshot(latest.document))) match += 3;
         if (require_identity && !match) {
             close(lease);
             continue;
@@ -2803,12 +2889,17 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
     }
     if (item.document.path.empty()) return true;
     if (session) {
-        if (!requested || !requested->version.filesystem || !session->matches_snapshot(item.document) ||
+        const auto *origin = requested ? requested->draft_origin.get() : nullptr;
+        bool relocated = origin && item.document.path == origin->path && origin->base.matches_snapshot(item.document) &&
+                         origin->base.compare(*requested) == DiskChange::Unchanged;
+        if (!requested || !requested->version.filesystem || (!relocated && !session->matches_snapshot(item.document)) ||
             session->compare(*requested) != DiskChange::Unchanged || item.document.saved != requested->saved ||
             requested->inspect().change != DiskChange::Unchanged) {
             item.detach();
         } else {
             // Only an exact baseline may inherit live mount tokens after reboot.
+            item.document.path = requested->path;
+            item.document.draft_origin = requested->draft_origin;
             item.document.identity = requested->identity;
             item.document.parent_info = requested->parent_info;
             item.document.version = requested->version;
@@ -4469,6 +4560,9 @@ void FileJob::run() {
         if (!preferences_operation(*this)) failed_profile("Defaults");
         else if (op != Operation::LoadPreferences) preferences = merged_preferences;
         break;
+    case Operation::PreviewRelocation:
+        for (auto &item : relocations) item.inspect(path, new_folder);
+        break;
     case Operation::LoadSession:
         if (!session->load(layout)) error = session->state() == RecoveryState::Ready ?
             "Cannot read saved session." : profile_error("Session", session->state(), errno);
@@ -4543,6 +4637,8 @@ void FileJob::run() {
         else if (state == FileResult::Unavailable) error = "File unavailable or access denied.";
         else if (state == FileResult::Changed || document.inspect().change != DiskChange::Unchanged)
             error = picked ? "File or folder changed. Select it again." : "File changed while reading. Try again.";
+        else if (!relocations.empty() && !relocations.front().matches(document))
+            error = "Candidate changed since preview. Check again.";
         else if (previewed && match_base(*previewed, document) != 2)
             error = "File changed since the preview. Select it again.";
         else if (reviewed && !view && match_base(*reviewed, document) != 2)
@@ -4666,21 +4762,23 @@ void FileJob::run() {
                     break;
                 }
             } else if (view) {
+                // Missing session files are reviewed together. Leave their
+                // leases available for a verified move or the orphan scan.
+                if (!error.empty()) break;
                 if (reviewed) {
                     // Approval is for one image only. Return a fresh decision
                     // instead of dropping this queue slot on a second change.
-                    confirm = error.empty() && match_base(*reviewed, document) != 2;
+                    confirm = match_base(*reviewed, document) != 2;
                     if (confirm) inspection.change = DiskChange::Contents;
                     break;
                 }
-                if (error.empty()) {
-                    inspection.change = view->base.compare(document);
-                    confirm = inspection.change != DiskChange::Unchanged;
-                    if (!confirm) {
-                        entry.path = path;
-                        entry.line = view->line;
-                        entry.column = view->column;
-                    }
+                inspection.change = view->base.compare(document);
+                confirm = inspection.change != DiskChange::Unchanged;
+                if (!confirm) {
+                    document.draft_origin = view->draft_origin;
+                    entry.path = path;
+                    entry.line = view->line;
+                    entry.column = view->column;
                 }
             } else if (error.empty() && !skip_position) {
                 FileJob lookup(Operation::ListRecent, generation, revision);
@@ -4702,7 +4800,8 @@ void FileJob::run() {
                 if (!store->claim(*snapshot, recovery_error, &document, picked || reopen,
                                   view ? &view->base : nullptr)) snapshot.reset();
             }
-            if (error.empty() && document.inspect().change != DiskChange::Unchanged) {
+            if (error.empty() && (document.inspect().change != DiskChange::Unchanged ||
+                                  (!relocations.empty() && !relocations.front().matches(document)))) {
                 error = "File changed while opening. Try again.";
                 if (picked) snapshot.reset();
                 else if (snapshot && !snapshot->document.path.empty()) snapshot->detach();

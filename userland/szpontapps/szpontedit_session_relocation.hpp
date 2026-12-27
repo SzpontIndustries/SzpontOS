@@ -1,0 +1,100 @@
+#pragma once
+
+#include "szpontedit_document.hpp"
+#include "szpontedit_file_list.hpp"
+
+namespace SzpontEdit {
+
+class RelocationPanel final : public SzpontUI::Widget {
+public:
+    RelocationPanel() : Widget("SessionRelocation") {
+        add_child(from);
+        add_child(to);
+        add_child(list);
+        for (auto button : {check, toggle, apply, back}) add_child(button);
+        from->set_placeholder("Old base folder");
+        to->set_placeholder("New base folder");
+        for (auto field : {from, to}) field->on_text_changed.connect([this](const std::string &) {
+            invalidate_preview();
+        });
+        toggle->on_click.connect([this]() { mark(list->selected()); });
+        list->on_activated.connect([this](int i) { mark(i); });
+        set_visible(false);
+    }
+
+    void invalidate_preview() {
+        ++serial;
+        check->set_enabled(true);
+        check->set_text("Preview");
+        for (auto &item : items) {
+            item.preview.reset();
+            item.path.clear();
+            item.status.clear();
+            item.selected = item.moved = false;
+        }
+        refresh();
+    }
+
+    void refresh() {
+        std::vector<SzpontUI::ListEntry> rows;
+        size_t count = 0;
+        for (const auto &item : items) {
+            if (item.selected) ++count;
+            auto label = item.preview ? (item.selected ? "[x] " : "[ ] ") : "— ";
+            auto name = display_path(item.original.path);
+            rows.push_back({label + item.status + "  " + name,
+                            item.path.empty() ? "" : "→ " + display_path(item.path), ":file"});
+        }
+        list->set_entries(std::move(rows), true);
+        toggle->set_enabled(std::any_of(items.begin(), items.end(), [](const auto &v) { return bool(v.preview); }));
+        apply->set_text("Open selected (" + std::to_string(count) + ")");
+        apply->set_enabled(count != 0);
+        update();
+    }
+
+    void arrange(SzpontUI::Rect bounds) override {
+        using namespace SzpontUI;
+        Widget::arrange(bounds);
+        int gap = ui_px(8), row = ThemeManager::instance().control_height(), step = row + gap;
+        int label = ui_px(108), w = (width() - 5 * gap) / 4;
+        from->set_bounds({label, step, width() - label - gap, row});
+        to->set_bounds({label, 2 * step, width() - label - gap, row});
+        list->set_bounds({gap, 3 * step, width() - 2 * gap, std::max(1, height() - 4 * step - gap)});
+        int x = gap;
+        for (auto button : {check, toggle, apply, back}) {
+            button->set_bounds({x, height() - step, w, row});
+            x += w + gap;
+        }
+    }
+
+    unsigned long serial{};
+    std::vector<Relocation> items;
+    std::shared_ptr<SzpontUI::TextBox> from{std::make_shared<SzpontUI::TextBox>()}, to{std::make_shared<SzpontUI::TextBox>()};
+    std::shared_ptr<SzpontUI::ListBox> list{std::make_shared<SzpontUI::ListBox>()};
+    std::shared_ptr<SzpontUI::Button> check{std::make_shared<SzpontUI::Button>("Preview")},
+        toggle{std::make_shared<SzpontUI::Button>("Toggle approval")},
+        apply{std::make_shared<SzpontUI::Button>("Open selected")}, back{std::make_shared<SzpontUI::Button>("Later (Esc)")};
+
+private:
+    void mark(int i) {
+        if (i < 0 || size_t(i) >= items.size() || !items[i].preview) return;
+        items[i].selected = !items[i].selected;
+        refresh();
+        list->set_selected(i);
+    }
+
+    void on_paint(SzpontUI::Painter &painter) override {
+        using namespace SzpontUI;
+        auto &theme = current_theme();
+        painter.fill_rect({0, 0, width(), height()}, theme.surface());
+        auto label = [&](int y, const char *text) {
+            painter.draw_text({ui_px(8), y, width() - ui_px(16), from->height()}, text,
+                              theme.default_font(), theme.text_primary());
+        };
+        label(0, "Repair session — only verified moves are preselected. Toggle to approve a replacement.");
+        label(from->bounds().y, "Old folder");
+        label(to->bounds().y, "New folder");
+    }
+};
+
+} // namespace SzpontEdit
