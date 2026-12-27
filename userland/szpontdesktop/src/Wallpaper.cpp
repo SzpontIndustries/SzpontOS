@@ -1,5 +1,6 @@
 #include "Wallpaper.hpp"
 #include <SzpontUI/App/Application.hpp>
+#include <SzpontUI/Gfx/ImageOrientation.hpp>
 #include <SzpontUI/Theme/Theme.hpp>
 #include <X11/Xutil.h>
 #include <atomic>
@@ -247,10 +248,15 @@ struct WallpaperManager::Worker {
         int w, h, channels;
         if (!stbi_info_from_memory(bytes.get(), length, &w, &h, &channels) || !valid_size({w, h}) ||
             job.generation != generation) return {};
+        const auto orientation = ImageOrientation::from_jpeg(bytes.get(), length, [&] {
+            return job.generation != generation;
+        });
+        if (job.generation != generation) return {};
         std::unique_ptr<unsigned char, decltype(&stbi_image_free)> rgba(
             stbi_load_from_memory(bytes.get(), length, &w, &h, &channels, 4), stbi_image_free);
         bytes.reset();
         if (!rgba || !valid_size({w, h}) || job.generation != generation) return {};
+        if (orientation.swaps_axes()) std::swap(w, h);
         auto frame = std::make_unique<Frame>();
         frame->generation = job.generation;
         frame->size = job.size;
@@ -263,7 +269,7 @@ struct WallpaperManager::Worker {
             int sy = std::clamp(int(top + (y + 0.5) * scale), 0, h - 1);
             for (int x = 0; x < width; ++x) {
                 int sx = std::clamp(int(left + (x + 0.5) * scale), 0, w - 1);
-                const auto *p = rgba.get() + (sy * w + sx) * 4;
+                const auto *p = rgba.get() + orientation.index(sx, sy, w, h) * 4;
                 frame->pixels[y * width + x] = (p[0] * p[3] / 255 << 16) |
                     (p[1] * p[3] / 255 << 8) | (p[2] * p[3] / 255);
             }

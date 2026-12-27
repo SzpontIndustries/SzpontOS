@@ -1,7 +1,10 @@
 #include <SzpontUI/Gfx/Artwork.hpp>
+#include <SzpontUI/Gfx/ImageOrientation.hpp>
 #include <SzpontUI/Theme/Theme.hpp>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <new>
 #include <dirent.h>
 #include <map>
 #include <unordered_set>
@@ -25,12 +28,22 @@ std::unique_ptr<BitmapSurface> load_artwork(const std::string &path, Size size, 
     if (stat(path.c_str(), &status) != 0 || !S_ISREG(status.st_mode) ||
         status.st_size <= 0 || status.st_size > 32 * 1024 * 1024) return nullptr;
 
+    // Inspect metadata and decode from the same bounded file snapshot.
+    const int length = static_cast<int>(status.st_size);
+    std::unique_ptr<unsigned char[]> bytes(new (std::nothrow) unsigned char[length]);
+    std::unique_ptr<FILE, decltype(&fclose)> file(fopen(path.c_str(), "rb"), fclose);
+    if (!bytes || !file || fread(bytes.get(), 1, length, file.get()) != static_cast<size_t>(length))
+        return nullptr;
+    file.reset();
     int width = 0, height = 0, channels = 0;
-    if (!stbi_info(path.c_str(), &width, &height, &channels) || width <= 0 || height <= 0 ||
+    if (!stbi_info_from_memory(bytes.get(), length, &width, &height, &channels) || width <= 0 || height <= 0 ||
         static_cast<int64_t>(width) * height > 20000000) return nullptr;
+    const auto orientation = ImageOrientation::from_jpeg(bytes.get(), length);
     std::unique_ptr<unsigned char, decltype(&stbi_image_free)> image(
-        stbi_load(path.c_str(), &width, &height, &channels, 4), stbi_image_free);
+        stbi_load_from_memory(bytes.get(), length, &width, &height, &channels, 4), stbi_image_free);
+    bytes.reset();
     if (!image) return nullptr;
+    if (orientation.swaps_axes()) std::swap(width, height);
 
     auto surface = std::make_unique<BitmapSurface>(size.width, size.height);
     double scale_x = static_cast<double>(width) / size.width;
@@ -39,7 +52,7 @@ std::unique_ptr<BitmapSurface> load_artwork(const std::string &path, Size size, 
     double left = (width - size.width * scale_x) * 0.5;
     double top = (height - size.height * scale_y) * 0.5;
     const auto pixel = [&](int x, int y) {
-        const auto *rgba = image.get() + (y * width + x) * 4;
+        const auto *rgba = image.get() + orientation.index(x, y, width, height) * 4;
         return Color(rgba[0] * rgba[3] / 255, rgba[1] * rgba[3] / 255,
                      rgba[2] * rgba[3] / 255, rgba[3]);
     };
