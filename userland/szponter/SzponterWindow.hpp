@@ -14,6 +14,8 @@
 
 namespace Szponter {
 
+namespace UserDirectories { class Monitor; }
+
 class AppChooser;
 class ToolHint;
 class ToolButton;
@@ -84,6 +86,8 @@ private:
     };
 
     void setup_xdg_places();
+    std::unique_ptr<UserDirectories::Monitor> user_dirs_;
+    std::vector<std::pair<std::string, std::string>> user_places_;
     enum class Route { Open, Bookmark, History, Refresh, Parent, Initial, Restore };
     struct BookmarkEdit;
     std::unique_ptr<BookmarkEdit> bookmark_edit_;

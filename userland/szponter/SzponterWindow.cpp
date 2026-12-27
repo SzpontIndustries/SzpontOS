@@ -1,4 +1,5 @@
 #include "SzponterWindow.hpp"
+#include "UserDirectories.hpp"
 #include "Toolbar.hpp"
 #include "FileProperties.hpp"
 #include "DocumentSearch.hpp"
@@ -146,42 +147,6 @@ std::string normalize_path(std::string path) {
     return path.empty() ? std::string{"/"} : path;
 }
 
-std::string unquote_value(std::string val) {
-    val = trim(val);
-    if (val.size() >= 2 && ((val.front() == '"' && val.back() == '"') ||
-                            (val.front() == '\'' && val.back() == '\''))) {
-        val = val.substr(1, val.size() - 2);
-    }
-    return val;
-}
-
-bool mkdir_p(const std::string &path, mode_t mode = 0755) {
-    if (path.empty() || path == "/") return true;
-    std::string cur;
-    size_t pos = 0;
-    if (path.front() == '/') {
-        cur = "/";
-        pos = 1;
-    }
-    while (pos <= path.size()) {
-        size_t slash = path.find('/', pos);
-        std::string part = slash == std::string::npos ? path.substr(pos) : path.substr(pos, slash - pos);
-        if (!part.empty()) {
-            if (!cur.empty() && cur.back() != '/') cur += '/';
-            cur += part;
-            struct stat st {};
-            if (stat(cur.c_str(), &st) != 0) {
-                if (mkdir(cur.c_str(), mode) != 0 && errno != EEXIST) return false;
-            } else if (!S_ISDIR(st.st_mode)) {
-                return false;
-            }
-        }
-        if (slash == std::string::npos) break;
-        pos = slash + 1;
-    }
-    return true;
-}
-
 FileType file_type(const std::string &name, mode_t mode) {
     if (S_ISDIR(mode)) return FileType::Directory;
     if (!S_ISREG(mode)) return FileType::Other;
@@ -205,18 +170,6 @@ std::string file_size(size_t bytes) {
     else if (bytes < 1024 * 1024) snprintf(text, sizeof(text), "%.1f KiB", bytes / 1024.0);
     else snprintf(text, sizeof(text), "%.1f MiB", bytes / (1024.0 * 1024.0));
     return text;
-}
-
-std::string resolve_xdg_value(const std::string &raw, const std::string &home) {
-    std::string val = unquote_value(raw);
-    if (val.empty()) return {};
-    if (val == "$HOME" || val == "${HOME}" || val == "~") return home;
-    std::string base = home == "/" ? std::string{} : home;
-    if (val.rfind("$HOME/", 0) == 0) return base + "/" + val.substr(6);
-    if (val.rfind("${HOME}/", 0) == 0) return base + "/" + val.substr(8);
-    if (val.rfind("~/", 0) == 0) return base + "/" + val.substr(2);
-    if (val.front() == '/') return normalize_path(val);
-    return normalize_path(base + "/" + val);
 }
 
 } // namespace
@@ -1170,118 +1123,29 @@ void SzponterWindow::setup_xdg_places() {
         home_dir_ = "/";
     }
 
-    struct XdgSpec {
-        const char *default_key;
-        const char *user_key;
-        const char *label;
-        std::string rel_default;
-    };
-    std::vector<XdgSpec> specs = {
-        {"DESKTOP", "XDG_DESKTOP_DIR", "Desktop", "Desktop"},
-        {"DOCUMENTS", "XDG_DOCUMENTS_DIR", "Documents", "Documents"},
-        {"DOWNLOAD", "XDG_DOWNLOAD_DIR", "Downloads", "Downloads"},
-        {"MUSIC", "XDG_MUSIC_DIR", "Music", "Music"},
-        {"PICTURES", "XDG_PICTURES_DIR", "Pictures", "Pictures"},
-        {"VIDEOS", "XDG_VIDEOS_DIR", "Videos", "Videos"},
-    };
-
-    if (FILE *def = fopen("/etc/xdg/user-dirs.defaults", "r")) {
-        char line[512];
-        while (fgets(line, sizeof(line), def)) {
-            std::string row = trim(line);
-            if (row.empty() || row.front() == '#') continue;
-            size_t eq = row.find('=');
-            if (eq == std::string::npos) continue;
-            std::string k = trim(row.substr(0, eq));
-            std::string v = unquote_value(row.substr(eq + 1));
-            if (v.empty()) continue;
-            for (auto &s : specs) {
-                if (k == s.default_key) s.rel_default = v;
-            }
-        }
-        fclose(def);
-    }
-
-    std::vector<std::string> resolved(specs.size());
-    for (size_t i = 0; i < specs.size(); ++i) {
-        resolved[i] = resolve_xdg_value(specs[i].rel_default, home_dir_);
-    }
-
     const char *xdg_cfg_env = getenv("XDG_CONFIG_HOME");
     std::string config_dir = (xdg_cfg_env && xdg_cfg_env[0] == '/')
         ? normalize_path(xdg_cfg_env)
         : (home_dir_ == "/" ? std::string{"/.config"} : home_dir_ + "/.config");
-    std::string user_dirs_file = config_dir + "/user-dirs.dirs";
-
-    bool has_user_dirs = false;
-    if (FILE *uf = fopen(user_dirs_file.c_str(), "r")) {
-        has_user_dirs = true;
-        char line[512];
-        while (fgets(line, sizeof(line), uf)) {
-            std::string row = trim(line);
-            if (row.empty() || row.front() == '#') continue;
-            size_t eq = row.find('=');
-            if (eq == std::string::npos) continue;
-            std::string k = trim(row.substr(0, eq));
-            std::string v = resolve_xdg_value(row.substr(eq + 1), home_dir_);
-            if (v.empty()) continue;
-            for (size_t i = 0; i < specs.size(); ++i) {
-                if (k == specs[i].user_key) resolved[i] = v;
-            }
-        }
-        fclose(uf);
-    }
-
-    if (home_dir_ != "/" && access(home_dir_.c_str(), W_OK) == 0) {
-        for (size_t i = 0; i < specs.size(); ++i) {
-            if (!resolved[i].empty() && resolved[i].rfind(home_dir_ + "/", 0) == 0) {
-                mkdir_p(resolved[i], 0755);
-            }
-        }
-        if (!has_user_dirs && mkdir_p(config_dir, 0755)) {
-            if (FILE *wf = fopen(user_dirs_file.c_str(), "w")) {
-                fprintf(wf, "# XDG user directories configuration\n");
-                for (size_t i = 0; i < specs.size(); ++i) {
-                    const std::string &p = resolved[i];
-                    if (p.rfind(home_dir_ + "/", 0) == 0) {
-                        fprintf(wf, "%s=\"$HOME/%s\"\n", specs[i].user_key,
-                                p.substr(home_dir_.size() + 1).c_str());
-                    } else {
-                        fprintf(wf, "%s=\"%s\"\n", specs[i].user_key, p.c_str());
-                    }
-                }
-                fclose(wf);
-            }
-        }
-    }
-
-    shortcuts_.clear();
-    shortcuts_.push_back({"Home", home_dir_, ":folder"});
     const char *data = getenv("XDG_DATA_HOME");
     auto data_home = data && data[0] == '/' ? normalize_path(data) : (home_dir_ == "/" ? "" : home_dir_) + "/.local/share";
     trash_root_ = (data_home == "/" ? "" : data_home) + "/Trash";
-    shortcuts_.push_back({"Trash", trash_root_ + "/files", ":folder"});
-    for (size_t i = 0; i < specs.size(); ++i) {
-        if (!resolved[i].empty()) shortcuts_.push_back({specs[i].label, resolved[i], ":folder"});
-    }
-    if (home_dir_ != "/") {
-        shortcuts_.push_back({"Filesystem", "/", ":folder"});
-    }
     refresh_trashes(true);
+    user_dirs_ = std::make_unique<UserDirectories::Monitor>(home_dir_, config_dir);
+    if (user_dirs_->fd() >= 0) Application::instance()->watch_fd(user_dirs_->fd(), [this] {
+        auto next = user_dirs_->snapshot();
+        if (closing_ || next == user_places_) return;
+        auto selected = selected_bookmark();
+        user_places_ = std::move(next);
+        rebuild_places(selected);
+    });
 }
 
 void SzponterWindow::refresh_trashes(bool initial) {
     auto roots = FileOperations::volume_trashes();
     if (!initial && roots == volume_trashes_) return;
     auto selected = selected_bookmark();
-    shortcuts_.resize(shortcuts_.size() - volume_trashes_.size());
     volume_trashes_ = std::move(roots);
-    for (const auto &root : volume_trashes_) {
-        auto volume = FileOperations::trash_volume(root);
-        auto label = "Trash: " + volume;
-        if (root.find("/.Trash/") != std::string::npos) label += " (shared site)";
-        shortcuts_.push_back({label, root + "/files", ":folder"});
-    }
     rebuild_places(selected);
 }
 
@@ -1300,6 +1164,18 @@ void SzponterWindow::refresh_bookmarks() {
 }
 
 void SzponterWindow::rebuild_places(const std::string &selected) {
+    shortcuts_ = {{"Home", home_dir_, ":folder"}, {"Trash", trash_root_ + "/files", ":folder"}};
+    for (const auto &[label, path] : user_places_) {
+        if (trash_for(path).empty() &&
+            std::find(bookmarks_.begin(), bookmarks_.end(), path) == bookmarks_.end())
+            shortcuts_.push_back({label, path, ":folder"});
+    }
+    if (home_dir_ != "/") shortcuts_.push_back({"Filesystem", "/", ":folder"});
+    for (const auto &root : volume_trashes_) {
+        auto label = "Trash: " + FileOperations::trash_volume(root);
+        if (root.find("/.Trash/") != std::string::npos) label += " (shared site)";
+        shortcuts_.push_back({label, root + "/files", ":folder"});
+    }
     std::vector<ListEntry> place_entries;
     place_entries.reserve(shortcuts_.size() + bookmarks_.size());
     for (const auto &item : shortcuts_) {
@@ -1315,11 +1191,11 @@ void SzponterWindow::rebuild_places(const std::string &selected) {
     if (selected.empty()) return restore_location();
     if (found == bookmarks_.end()) {
         // A removed row must not silently retarget the next Delete key.
-        places_->set_selected(-1);
+        places_->set_selected(-1, false);
         bookmark_state();
         return;
     }
-    places_->set_selected(static_cast<int>(shortcuts_.size() + (found - bookmarks_.begin())));
+    places_->set_selected(static_cast<int>(shortcuts_.size() + (found - bookmarks_.begin())), false);
     bookmark_state();
 }
 
@@ -1328,7 +1204,11 @@ void SzponterWindow::open_place(int index) {
     if (index < 0) return;
     if (static_cast<size_t>(index) < shortcuts_.size()) {
         const auto &path = shortcuts_[index].path;
-        if (request_ || unavailable_ || path != current_path_) navigate_to(path);
+        if (request_ || unavailable_ || path != current_path_) {
+            // XDG paths are already canonical; preserve literal trailing spaces.
+            if (trash_for(path).empty()) load_directory(path);
+            else navigate_to(path);
+        }
         return;
     }
     auto path = selected_bookmark();
@@ -3172,6 +3052,8 @@ void SzponterWindow::finish_name_edit() {
 }
 
 SzponterWindow::~SzponterWindow() {
+    if (user_dirs_->fd() >= 0) Application::instance()->unwatch_fd(user_dirs_->fd());
+    user_dirs_.reset();
     if (bookmark_timer_) Application::instance()->cancel_timer(bookmark_timer_);
     if (bookmark_edit_) pthread_join(bookmark_edit_->thread, nullptr);
     cancel_open();
