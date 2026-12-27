@@ -84,6 +84,23 @@ static const char *leaf(const char *path) {
     return strrchr(path, '/') + 1;
 }
 
+/* Keep move records on one line, including names read from find -print0. */
+typedef char DisplayPath[4 * sizeof(Path)];
+static const char *display(DisplayPath out, const char *path) {
+    if (!opt.move) return path;
+    static const char hex[] = "0123456789abcdef";
+    char *p = out;
+    for (; *path; ++path) {
+        unsigned char ch = *path;
+        if (ch < 32 || ch == 127 || ch == '\\' || ch == '\'') {
+            *p++ = '\\'; *p++ = 'x';
+            *p++ = hex[ch >> 4]; *p++ = hex[ch & 15];
+        } else *p++ = ch;
+    }
+    *p = 0;
+    return out;
+}
+
 static void parent_path(Path path) {
     char *slash = strrchr(path, '/');
     slash[slash == path] = 0;
@@ -152,6 +169,12 @@ static int plain_directories(const char *path) {
 static int check_route(const Entry *e) {
     if (!opt.guarded) return 0;
     int error = plain_directories(opt.base_path);
+    if (!error && opt.move && !e->parent) {
+        Path folder;
+        strcpy(folder, e->src);
+        parent_path(folder);
+        error = plain_directories(folder);
+    }
     Version now;
     if (error) return error;
     if (RETRY(szpont_lversion(opt.base_path, &now))) return errno;
@@ -193,7 +216,7 @@ static int inspect(Entry *e) {
 
 /* Close each directory before descending. Never enumerate a tree while
  * deleting it, or follow a symlink encountered during traversal. */
-static int snapshot(Entry *e, Version destination, Version parent) {
+static int snapshot(Entry *e, Version destination, Version parent, bool rename) {
     if (!S_ISDIR(e->st.st_mode)) return 0;
     if (identical(e->original, parent) || identical(e->original, destination)) return EINVAL;
     int fd = RETRY(open(e->src, O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
@@ -222,10 +245,11 @@ static int snapshot(Entry *e, Version destination, Version parent) {
         if (!error) error = append(child->dst, d->d_name);
     }
     if (closedir(dir) && !error) error = errno;
-    if (!error && opt.move && e->child && RETRY(access(e->src, W_OK | X_OK))) error = errno;
+    if (!error && opt.move && !rename && e->child &&
+        RETRY(access(e->src, W_OK | X_OK))) error = errno;
     for (Entry *c = e->child; !error && c; c = c->next) {
         error = inspect(c);
-        if (!error) error = snapshot(c, destination, parent);
+        if (!error) error = snapshot(c, destination, parent, rename);
         if (error && !opt.failed) opt.failed = c;
     }
     return error ? error : verify(e->src, -1, e->original);
@@ -709,7 +733,8 @@ static int erase(Entry *last, Entry *root, bool source) {
 static int confirm(const char *path, bool *accept) {
     *accept = opt.policy != 'n';
     if (opt.policy != 'i' || opt.dry_run) return 0;
-    fprintf(stderr, "%s: overwrite '%s'? [y/N] ", opt.name, path);
+    DisplayPath shown;
+    fprintf(stderr, "%s: overwrite '%s'? [y/N] ", opt.name, display(shown, path));
     fflush(stderr);
     *accept = false;
     for (bool first = true;; first = false) {
@@ -742,6 +767,19 @@ static int check_ancestors(const Entry *root) {
     }
 }
 
+/* A rename of the root does not change when a deeper directory is edited.
+ * Check the indexed descendants within the same epoch as publication. */
+static int check_descendants(Entry *root, bool fallback) {
+    if (fallback && root->child && RETRY(access(root->src, W_OK | X_OK))) return errno;
+    for (Entry *c = root->child; c; c = c->next) {
+        int error = check_source(c);
+        if (!error && fallback && S_ISREG(c->st.st_mode) && RETRY(access(c->src, R_OK))) error = errno;
+        if (!error && c->child) error = check_descendants(c, fallback);
+        if (error) return error;
+    }
+    return 0;
+}
+
 static int publish(Entry *root, Entry *last, int fd) {
     const char *from = last ? root->tmp : root->src;
     Version *source = last ? &root->owner->copy : &root->original;
@@ -761,6 +799,7 @@ static int publish(Entry *root, Entry *last, int fd) {
         if (!identical(root->folder, now)) return EAGAIN;
         int error = check_names(root, last, false);
         if (!error && !last && S_ISDIR(root->st.st_mode)) error = check_ancestors(root);
+        if (!error && !last && opt.guarded) error = check_descendants(root, false);
         if (error) return error;
         if (epoch != szpont_tree_epoch()) continue;
         int rc;
@@ -953,7 +992,8 @@ static int execute_entry(Entry *e) {
         if (error != EXDEV || e->publication != UNPUBLISHED) return close_publication(e, NULL, fd, error);
         /* A driver may still decline a same-volume rename. */
         e->copy = (Version){0};
-        error = snapshot(e, e->dest, parent);
+        /* The fallback needs write access inside the tree, unlike rename. */
+        error = opt.guarded ? check_descendants(e, true) : snapshot(e, e->dest, parent, false);
         if (!error) error = capacity(NULL, 0, e);
     }
     if (!error && opt.move) {
@@ -1059,8 +1099,16 @@ static bool overlaps(const char *a, const char *b) {
 }
 
 static int conflict(const char *a, const char *b) {
-    fprintf(stderr, "%s: conflicting paths '%s' and '%s'\n", opt.name, a, b);
+    DisplayPath first, second;
+    fprintf(stderr, "%s: conflicting paths '%s' and '%s'\n", opt.name, display(first, a), display(second, b));
     return EINVAL;
+}
+
+static int protect_path(const Entry *e, const char *path) {
+    if (!*path) return 0;
+    if (overlaps(e->src, path)) return conflict(e->src, path);
+    if (overlaps(e->dst, path)) return conflict(e->dst, path);
+    return 0;
 }
 
 /* After checking complete operand paths, fold their common prefixes into
@@ -1220,9 +1268,15 @@ static int prepare(Entry *e, Entry *tree, Binding **index) {
         if (error) return error;
     }
     if (!e->prefix && (!e->parent || e->parent->prefix) && directory) {
-        if (opt.move && e->folder.filesystem == e->original.filesystem)
-            return e->dest.filesystem ? 0 : check_ancestors(e);
-        error = snapshot(e, e->dest, e->folder);
+        bool rename = opt.move && e->folder.filesystem == e->original.filesystem;
+        if (rename) {
+            if (e->dest.filesystem) return 0;
+            error = check_ancestors(e);
+            /* A direct rename also moves every nested name, including a
+             * redirected list or a hard link to another selected source. */
+            if (error || !opt.guarded) return error;
+        }
+        error = snapshot(e, e->dest, e->folder, rename);
         if (error) return error;
     }
     for (Entry *c = e->child; c; c = c->next) {
@@ -1328,6 +1382,8 @@ static int validate_plan(Entry *e) {
         if (error) return error;
         opt.failed = e;
     }
+    if (!error && opt.move && opt.guarded && e->folder.filesystem == e->original.filesystem)
+        return check_descendants(e, false);
     if (!error && S_ISREG(e->st.st_mode) && (!opt.move || e->folder.filesystem != e->original.filesystem)
         && RETRY(access(e->src, R_OK))) return errno;
     for (Entry *c = e->child; !error && c; c = c->next) error = validate_plan(c);
@@ -1438,13 +1494,14 @@ static int plan_space(Volume **list, Entry *e, Entry **links, bool fallback) {
     int error = volume_for(list, merge_dir ? e->dest : e->folder, path, &v);
     if (error) return error;
     if (opt.dry_run) {
+        DisplayPath src, dst, backup;
         const char *action = e->skip ? "skip" : merge_dir ? "merge" : rename ? "rename" :
                              opt.move ? "copy then remove" : e->prefix ? "mkdir" : "copy";
-        printf("%s: %s '%s' -> '%s' (volume %lu)%s\n", opt.name, action, e->src, e->dst,
+        printf("%s: %s '%s' -> '%s' (volume %lu)%s\n", opt.name, action, display(src, e->src), display(dst, e->dst),
                (unsigned long)v->folder.filesystem, !e->dest.filesystem || merge_dir ? "" :
                e->up_to_date ? " [destination newer or same age]" : e->skip ? " [exists]" :
                opt.policy == 'i' ? " [overwrite if confirmed]" : " [replace]");
-        if (e->backup) printf("  backup '%s' -> '%s'\n", e->dst, e->backup->dst);
+        if (e->backup) printf("  backup '%s' -> '%s'\n", display(dst, e->dst), display(backup, e->backup->dst));
         if (opt.verify && !e->skip) {
             const char *scope = merge_dir ? "selected merge entries" :
                 S_ISDIR(e->st.st_mode) ? "complete tree, all file bytes, symlink targets and hardlink identities" :
@@ -1525,8 +1582,9 @@ static int check_volume(Volume *v) {
     bool risk = s->f_blocks && peak.estimated_bytes > available;
     if (opt.dry_run || shortage || risk) {
         FILE *out = opt.dry_run ? stdout : stderr;
+        DisplayPath shown;
         fprintf(out, "%s: volume %lu '%s': minimum %lu bytes, estimated peak %lu bytes, available ",
-                opt.name, (unsigned long)v->folder.filesystem, v->path, peak.minimum_bytes, peak.estimated_bytes);
+                opt.name, (unsigned long)v->folder.filesystem, display(shown, v->path), peak.minimum_bytes, peak.estimated_bytes);
         if (s->f_blocks) fprintf(out, "%lu bytes", available);
         else fprintf(out, "unknown");
         fprintf(out, "; inodes %lu, available ", peak.inodes);
@@ -1576,16 +1634,23 @@ static const char *reason(int error) {
 #include "transfer_recovery.h"
 
 static void report(const Entry *e) {
+    DisplayPath src, dst;
     if (e->backup && e->backup->started) {
         const Entry *b = e->backup;
         const char *status = b->publication == AMBIGUOUS ? "publication uncertain" :
                              b->publication == UNPUBLISHED ? "not published" :
                              b->durability == DURABLE ? "saved" : "published; durability not confirmed";
-        fprintf(stderr, "%s: backup '%s': %s\n", opt.name, b->dst, status);
+        fprintf(stderr, "%s: backup '%s': %s\n", opt.name, display(dst, b->dst), status);
     }
     const char *state;
     if (e->skip) state = "skipped";
     else if (!e->started) state = "not started";
+    else if (merging(e)) {
+        for (const Entry *c = e->child; c; c = c->next) report(c);
+        state = e->durability == DURABLE ? "merge completed" : "merge incomplete";
+        if (opt.move && e->removal == REMOVAL_SYNCED) state = "merged; source removed";
+        else if (opt.move && e->removal == REMOVAL_UNKNOWN) state = "merged; source removal uncertain";
+    }
     else if (e->publication == AMBIGUOUS) {
         if (e->removal == PARTIAL) state = "publication uncertain; source partly removed";
         else if (e->removal == REMOVED) state = "publication uncertain; source removed";
@@ -1600,11 +1665,8 @@ static void report(const Entry *e) {
                                                             "published; durability not confirmed";
         else state = opt.move ? "published; source removal not completed" : "copied";
     }
-    else if (!opt.move && e->dest.filesystem && S_ISDIR(e->st.st_mode)) {
-        for (const Entry *c = e->child; c; c = c->next) report(c);
-        state = e->durability == DURABLE ? "merge completed" : "merge incomplete";
-    } else state = "not published";
-    fprintf(stderr, "%s: '%s' -> '%s': %s\n", opt.name, e->src, e->dst, state);
+    else state = "not published";
+    fprintf(stderr, "%s: '%s' -> '%s': %s\n", opt.name, display(src, e->src), display(dst, e->dst), state);
 }
 
 /* A list names entries below the working directory, never the working
@@ -1621,14 +1683,21 @@ static int list_path(const char *path) {
     return 0;
 }
 
-static int read_list(CopyList *list, const char *file, int *count) {
+static int read_list(TransferList *list, const char *file, int *count, Version *manifest) {
     bool stream = !strcmp(file, "-");
     if (strlen(file) >= sizeof(Path)) {
-        fprintf(stderr, "cp: file list path too long; nothing changed\n");
+        fprintf(stderr, "%s: file list path too long; nothing changed\n", opt.name);
         return 1;
     }
-    int fd = stream ? STDIN_FILENO : RETRY(open(file, O_RDONLY));
+    int fd = stream ? STDIN_FILENO : RETRY(open(file, O_RDONLY | (opt.move ? O_NOFOLLOW | O_NONBLOCK : 0)));
     int error = fd < 0 ? errno : 0;
+    if (!error && opt.move) {
+        struct stat st;
+        if (RETRY(fstat(fd, &st))) error = errno;
+        else if (S_ISREG(st.st_mode)) {
+            if (RETRY(fversion(fd, manifest))) error = errno;
+        } else if (!stream || S_ISDIR(st.st_mode)) error = EINVAL;
+    }
     const char *problem = NULL;
     size_t start = 0, used = 0;
     *count = 0;
@@ -1641,7 +1710,7 @@ static int read_list(CopyList *list, const char *file, int *count) {
             break;
         }
         for (ssize_t i = 0; i < n; ++i) {
-            if (*count == COPY_LIST_RECORDS) { problem = "record limit exceeded"; break; }
+            if (*count == TRANSFER_LIST_RECORDS) { problem = "record limit exceeded"; break; }
             if (used == sizeof(list->data)) { problem = "byte limit exceeded"; break; }
             if (used - start >= sizeof(Path) - 1 && buf[i]) { error = ENAMETOOLONG; break; }
             list->data[used++] = buf[i];
@@ -1655,14 +1724,15 @@ static int read_list(CopyList *list, const char *file, int *count) {
             start = used;
         }
     }
+    if (!problem && !error && manifest->filesystem) error = verify(NULL, fd, *manifest);
     if (!stream && fd >= 0) error = finish(fd, error);
     if (!problem && !error) return 0;
-    fprintf(stderr, "cp: file list '%s', record %d: %s; nothing changed\n",
-            file, *count + 1, problem ? problem : reason(error));
+    fprintf(stderr, "%s: file list '%s', record %d: %s; nothing changed\n",
+            opt.name, file, *count + 1, problem ? problem : reason(error));
     return 1;
 }
 
-static int run_transfer(int argc, char **argv, bool move, CopyList *list) {
+static int run_transfer(int argc, char **argv, bool move, TransferList *list) {
     const char *list_file = NULL;
     opt.policy = 0;
     opt.sparse = SPARSE_AUTO;
@@ -1673,7 +1743,7 @@ static int run_transfer(int argc, char **argv, bool move, CopyList *list) {
     int first = 1;
     for (; first < argc && argv[first][0] == '-' && argv[first][1]; ++first) {
         if (!strcmp(argv[first], "--")) { ++first; break; }
-        if (list && !strncmp(argv[first], "--files0-from=", 14)) {
+        if (!strncmp(argv[first], "--files0-from=", 14)) {
             if (list_file || !argv[first][14]) goto usage;
             list_file = argv[first] + 14;
             continue;
@@ -1710,7 +1780,7 @@ static int run_transfer(int argc, char **argv, bool move, CopyList *list) {
     }
     if (list_file ? argc - first != 1 : argc - first < 2) goto usage;
     if (list_file && !strcmp(list_file, "-") && opt.policy == 'i' && !opt.dry_run) {
-        fprintf(stderr, "cp: -i and --files0-from=- cannot share standard input; nothing changed\n");
+        fprintf(stderr, "%s: -i and --files0-from=- cannot share standard input; nothing changed\n", opt.name);
         return 2;
     }
     opt.guarded = opt.parents || list_file;
@@ -1735,10 +1805,30 @@ static int run_transfer(int argc, char **argv, bool move, CopyList *list) {
     }
     int count = argc - first - 1;
     char **sources = argv + first;
+    Version manifest = {0};
+    Path journal = "", list_pathname = "";
     if (!error && list_file) {
-        if (read_list(list, list_file, &count)) return 1;
+        if (read_list(list, list_file, &count, &manifest)) return 1;
         if (!count) return 0;
         sources = list->paths;
+        if (move) {
+            error = recovery_path(journal);
+            if (!error && strcmp(list_file, "-")) {
+                error = absolute(list_pathname, list_file);
+                if (!error) {
+                    Path folder;
+                    strcpy(folder, list_pathname);
+                    parent_path(folder);
+                    error = plain_directories(folder);
+                }
+                if (!error) error = verify(list_pathname, -1, manifest);
+                if (!error && overlaps(list_pathname, journal)) error = conflict(list_pathname, journal);
+            }
+            if (error) {
+                fprintf(stderr, "mv: planning file list '%s': %s; nothing changed\n", list_file, reason(error));
+                return 1;
+            }
+        }
     }
     Operation *plan = error ? NULL : calloc(count, sizeof(*plan));
     if (!plan) {
@@ -1746,6 +1836,9 @@ static int run_transfer(int argc, char **argv, bool move, CopyList *list) {
         return 1;
     }
     Binding *index[BUCKETS] = {0};
+    Binding input_list;
+    if (manifest.filesystem)
+        bind_name(index, &input_list, &manifest, list_file, NULL, NULL);
     bool conflicts = false;
     /* Keep phase barriers across operands, including a full recheck after
      * interactive prompts. Previews can continue with independent operands. */
@@ -1758,15 +1851,19 @@ static int run_transfer(int argc, char **argv, bool move, CopyList *list) {
             case PATHS:
                 error = operand(&plan[i], sources[i], dst, into, base);
                 if (!error) error = check_paths(plan, i);
+                if (!error) error = protect_path(e, journal);
+                if (!error) error = protect_path(e, list_pathname);
                 break;
             case PREPARE: error = prepare(e, e, index); break;
             case APPROVE: error = approve(e, plan, count); break;
             case VALIDATE: error = validate_plan(e); break;
             }
             if (!error) continue;
+            const char *from = opt.failed ? opt.failed->src : phase == PATHS ? sources[i] : e->src;
+            const char *to = opt.failed ? opt.failed->dst : e->dst[0] ? e->dst : target;
+            DisplayPath src, dest;
             fprintf(stderr, "%s: planning '%s' -> '%s': %s; nothing changed\n", opt.name,
-                    opt.failed ? opt.failed->src : phase == PATHS ? sources[i] : e->src,
-                    opt.failed ? opt.failed->dst : e->dst[0] ? e->dst : target, reason(error));
+                    list_file ? display(src, from) : from, list_file ? display(dest, to) : to, reason(error));
             if (!opt.dry_run) goto done;
             conflicts = plan[i].invalid = true;
         }
@@ -1785,14 +1882,26 @@ static int run_transfer(int argc, char **argv, bool move, CopyList *list) {
                 opt.failed->src, opt.failed->dst, reason(error));
         goto done;
     }
+    if (manifest.filesystem) {
+        error = verify(list_file, !strcmp(list_file, "-") ? STDIN_FILENO : -1, manifest);
+        if (error) {
+            fprintf(stderr, "mv: file list '%s': %s; nothing changed\n", list_file, reason(error));
+            goto done;
+        }
+    }
     if (opt.dry_run) { error = conflicts ? EINVAL : 0; goto done; }
     opt.failed = NULL;
     for (int i = 0; i < count; ++i) {
         error = transfer(&plan[i].root);
         if (!error) continue;
         const Entry *e = opt.failed;
-        fprintf(stderr, "%s: transfer stopped at '%s' -> '%s': %s\n", opt.name, e->src, e->dst, reason(error));
-        for (int j = 0; j < count; ++j) report(&plan[j].root);
+        DisplayPath src, dest;
+        fprintf(stderr, "%s: transfer stopped at '%s' -> '%s': %s\n", opt.name,
+                display(src, e->src), display(dest, e->dst), reason(error));
+        for (int j = 0; j < count; ++j) {
+            if (move && list_file) fprintf(stderr, "record %d/%d: ", j + 1, count);
+            report(&plan[j].root);
+        }
         break;
     }
 done:
@@ -1804,10 +1913,10 @@ done:
     return error ? 1 : 0;
 usage:
     if (move) fprintf(stderr, "usage: mv --list-pending | --resume ID | --abort ID\n");
-    if (list) fprintf(stderr, "usage: cp [options] --files0-from=FILE [--] existing-directory\n"
+    fprintf(stderr, "usage: %s [options] --files0-from=FILE [--] existing-directory\n"
                               "  Read up to %d NUL-terminated relative paths (%d bytes total); no '..' or symlink ancestors.\n"
                               "  FILE=- reads standard input and cannot prompt with -i.\n",
-                      COPY_LIST_RECORDS, COPY_LIST_BYTES);
+                      opt.name, TRANSFER_LIST_RECORDS, TRANSFER_LIST_BYTES);
     fprintf(stderr, "usage: %s [--dry-run] [-Rrp] [-i|-f|-n] [-b|--backup=numbered]%s [--] source ... destination\n"
                     "  --dry-run previews operations, conflicts and space without writing or prompting.\n"
                     "  -b saves replaced files as name~ or the first free name.~N~;\n"
@@ -1823,6 +1932,6 @@ int copy_transfer(int argc, char **argv, CopyList *list) {
     return run_transfer(argc, argv, false, list);
 }
 
-int file_transfer(int argc, char **argv, bool move) {
-    return run_transfer(argc, argv, move, NULL);
+int move_transfer(int argc, char **argv, TransferList *list) {
+    return run_transfer(argc, argv, true, list);
 }

@@ -72,13 +72,17 @@ static int journal_close(Journal *j, int error) {
     return j->lock < 0 ? error : finish(j->lock, error);
 }
 
+static int recovery_path(Path dir) {
+    struct passwd *pw = getpwuid(geteuid());
+    if (!pw || !pw->pw_dir || pw->pw_dir[0] != '/') return EACCES;
+    int error = absolute(dir, pw->pw_dir);
+    return error ? error : append(dir, ".szpont-mv");
+}
+
 /* Lock the stable directory inode, not a PID file that survives a crash. */
 static int journal_directory(Journal *j, bool create_dir) {
     *j = (Journal){.fd = -1, .lock = -1};
-    struct passwd *pw = getpwuid(geteuid());
-    if (!pw || !pw->pw_dir || pw->pw_dir[0] != '/') return EACCES;
-    int error = absolute(j->dir, pw->pw_dir);
-    if (!error) error = append(j->dir, ".szpont-mv");
+    int error = recovery_path(j->dir);
     if (error) return error;
     if (create_dir) {
         mode_t mask = umask(0077);
@@ -94,7 +98,10 @@ static int journal_directory(Journal *j, bool create_dir) {
     if (RETRY(flock(j->lock, LOCK_EX | LOCK_NB))) return errno == EAGAIN ? EBUSY : errno;
     if (create_dir) {
         Version home;
-        error = directory_version(pw->pw_dir, &home);
+        Path parent;
+        strcpy(parent, j->dir);
+        parent_path(parent);
+        error = directory_version(parent, &home);
         if (!error) error = sync_parent(j->dir, home);
     }
     return error;
@@ -153,7 +160,7 @@ static int save_plan(Journal *j, Entry *e, unsigned parent, unsigned root, bool 
 }
 
 static int start_plan(Journal *j, Entry *root) {
-    MoveHeader h = {.magic = MOVE_MAGIC, .format = 1, .record_size = sizeof(MoveRecord),
+    MoveHeader h = {.magic = MOVE_MAGIC, .format = opt.guarded ? 2 : 1, .record_size = sizeof(MoveRecord),
                     .uid = geteuid(), .count = node_count(root), .mask = opt.mask};
     if (h.count > MOVE_LIMIT) return E2BIG;
     if (RETRY(getrandom(&h.id, sizeof(h.id), 0)) != sizeof(h.id)) return EIO;
@@ -352,7 +359,7 @@ static int load_plan(Journal *j) {
     int error = journal_io(j->fd, &h, sizeof(h), false);
     if (error) return error;
     snprintf(j->id, sizeof(j->id), "%016lx", (unsigned long)h.id);
-    if (h.magic != MOVE_MAGIC || h.format != 1 || h.record_size != sizeof(MoveRecord) ||
+    if (h.magic != MOVE_MAGIC || (h.format != 1 && h.format != 2) || h.record_size != sizeof(MoveRecord) ||
         h.uid != geteuid() || !h.count || h.count > MOVE_LIMIT || strcmp(j->id, leaf(j->path)))
         return EINVAL;
     uint64_t size = sizeof(h) + h.count * sizeof(MoveRecord) + sizeof(uint64_t);
@@ -378,6 +385,17 @@ static int load_plan(Journal *j) {
     uint64_t checksum;
     error = journal_io(j->fd, &checksum, sizeof(checksum), false);
     if (error || checksum != j->checksum) return EIO;
+    /* Format 2 retains list-mode route checks on resume. The first record
+     * (possibly a backup) always lives directly under the selected base. */
+    if (h.format == 2) {
+        Entry *first = &j->nodes[0].e;
+        if (!first->folder.filesystem || first->parent) return EINVAL;
+        if (opt.guarded && !identical(opt.base, first->folder)) return EAGAIN;
+        opt.base = first->folder;
+        strcpy(opt.base_path, first->dst);
+        parent_path(opt.base_path);
+    }
+    opt.guarded = h.format == 2;
     while (size < (uint64_t)st.st_size) {
         MoveEvent ev;
         error = journal_io(j->fd, &ev, sizeof(ev), false);
@@ -492,8 +510,8 @@ static int check_move(Journal *j) {
         MoveNode *n = &j->nodes[i];
         Entry *e = &n->e, *root = &j->nodes[n->root].e;
         Version now;
-        int error = 0;
-        if (!e->is_backup)
+        int error = n->root == i ? check_route(e) : 0;
+        if (!error && !e->is_backup)
             error = e->removal == REMOVAL_SYNCED ? absent(e->src) : verify(e->src, -1, e->original);
         if (!error && !e->parent) error = bound_parent(e->src, e->source_folder, &now);
         if (!error && n->root == i) error = bound_parent(e->dst, e->folder, &now);
@@ -652,26 +670,43 @@ static int run_plan(Journal *j, bool abort_move) {
     return finish_plan(j);
 }
 
+/* Project replay state back onto the original preorder plan. Merge roots
+ * have no publication event of their own; report their children separately. */
+static unsigned move_status(Journal *j, Entry *e, unsigned i, bool complete) {
+    if (e->backup) i = move_status(j, e->backup, i, complete);
+    MoveNode *n = &j->nodes[i];
+    e->started = e->started || n->ready || n->e.copy.filesystem || merging(e);
+    e->publication = n->e.publication;
+    e->removal = n->e.removal;
+    e->durability = complete && merging(e) ? DURABLE : n->e.durability;
+    if (j->pending && j->intent.index == i) {
+        if (j->intent.step == PUBLISHING) e->publication = AMBIGUOUS;
+        if (j->intent.step == UNLINKING) e->removal = REMOVAL_UNKNOWN;
+    }
+    ++i;
+    for (Entry *c = e->child; c; c = c->next) {
+        i = move_status(j, c, i, complete);
+        if (e->removal == RETAINED && c->removal != RETAINED) e->removal = PARTIAL;
+    }
+    return i;
+}
+
 static int journal_move(Entry *root) {
     Journal j;
     int error = journal_directory(&j, true);
     if (!error && (overlaps(root->src, j.dir) || overlaps(root->dst, j.dir))) error = EINVAL;
     if (!error) error = start_plan(&j, root);
     if (!error) error = load_plan(&j);
-    if (!error) error = run_plan(&j, false);
-    if (j.nodes && j.count > (unsigned)!!root->backup) {
-        Entry *e = &j.nodes[!!root->backup].e;
-        root->publication = e->publication;
-        root->removal = e->removal;
-        root->durability = e->durability;
-        if (root->backup) {
-            root->backup->started = true;
-            root->backup->publication = j.nodes[0].e.publication;
-            root->backup->durability = j.nodes[0].e.durability;
-        }
+    if (!error && j.count != node_count(root)) error = EINVAL;
+    if (!error) {
+        error = run_plan(&j, false);
+        move_status(&j, root, 0, !error);
     }
-    if (error && j.fd >= 0 && absent(j.path) == EAGAIN)
-        fprintf(stderr, "mv: pending %s; use mv --resume %s\n", j.id, j.id);
+    if (error && j.fd >= 0 && absent(j.path) == EAGAIN) {
+        DisplayPath src, dst;
+        fprintf(stderr, "mv: pending %s: '%s' -> '%s'; use mv --resume %s\n", j.id,
+                display(src, root->src), display(dst, root->dst), j.id);
+    }
     return journal_close(&j, error);
 }
 
@@ -698,13 +733,15 @@ static int list_plans(Journal *j) {
         if (!valid_id(d->d_name)) continue;
         Journal item = {.fd = -1, .lock = -1};
         strcpy(item.dir, j->dir);
+        opt.guarded = false; /* Each pending move has its own base. */
         int rc = open_plan(&item, d->d_name, true);
         if (rc) printf("%s\tunreadable or corrupt manifest\n", d->d_name);
         else {
+            DisplayPath src, dst;
             Entry *root = &item.nodes[item.nodes[0].e.is_backup].e;
             printf("%s\t%s\t%s -> %s\n", item.id, item.aborting ? "aborting" :
                    item.pending ? "unconfirmed" : item.irreversible ? "published" : "staging",
-                   root->src, root->dst);
+                   display(src, root->src), display(dst, root->dst));
         }
         rc = journal_close(&item, rc);
         if (rc) error = rc;

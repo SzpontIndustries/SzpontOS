@@ -9,15 +9,16 @@ typedef struct {
     uint64_t minimum_bytes, estimated_bytes, inodes;
 } TransferPeak;
 
-int file_transfer(int argc, char **argv, bool move);
-/* Keep the bounded input arena in cp only. Paths point into data and never
+/* Both commands keep the bounded arena off the stack. List entries never
  * pass through command-line option parsing. */
-enum { COPY_LIST_RECORDS = 4096, COPY_LIST_BYTES = 256 * 1024 };
+enum { TRANSFER_LIST_RECORDS = 4096, TRANSFER_LIST_BYTES = 256 * 1024 };
 typedef struct {
-    char data[COPY_LIST_BYTES];
-    char *paths[COPY_LIST_RECORDS];
-} CopyList;
+    char data[TRANSFER_LIST_BYTES];
+    char *paths[TRANSFER_LIST_RECORDS];
+} TransferList;
+typedef TransferList CopyList;
 int copy_transfer(int argc, char **argv, CopyList *list);
+int move_transfer(int argc, char **argv, TransferList *list);
 typedef enum { MOVE_LIST, MOVE_RESUME, MOVE_ABORT } MoveRecovery;
 int move_recovery(MoveRecovery action, const char *id);
 
