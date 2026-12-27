@@ -20,6 +20,7 @@
 #include "Config.hpp"
 #include "DisplayProfile.hpp"
 #include "XdgApp.hpp"
+#include "WindowPlacementStore.hpp"
 #include <cerrno>
 #include <X11/keysym.h>
 #include <arpa/inet.h>
@@ -149,6 +150,10 @@ namespace EditorTransfer = SettingsTransfer::Editor;
 namespace ViewerTransfer = SettingsTransfer::Viewer;
 namespace Places = SettingsTransfer::Bookmarks;
 namespace Desks = SettingsTransfer::Workspaces;
+namespace Rules = SzpontDesktop::WorkspaceRules;
+using PlacementStore = SzpontDesktop::WindowPlacementStore;
+using RuleSection = SettingsTransfer::Placement::Section;
+static_assert(Rules::count == Desks::count);
 constexpr auto &dir_names = FoldersTransfer::names;
 static_assert(std::size(dir_names) == DirCount && std::size(field_names) == FieldCount);
 std::string dir_key(int key) { return std::string("XDG_") + dir_names[key - DocumentsDir] + "_DIR"; }
@@ -1854,7 +1859,7 @@ private:
     bool has_changes() const {
         return dirty_ || sys_dirty_ || login_dirty_ || terminal_dirty() || region_dirty_ || display_input_changed() ||
                dirs_dirty() || emulator_draft_ || viewer_draft_ || editor_draft_ || bookmark_draft_ || workspace_draft_ || !app_drafts_.empty() ||
-               !startup_drafts_.empty() || !mode_key_.empty();
+               !rule_edit_.changes.empty() || !startup_drafts_.empty() || !mode_key_.empty();
     }
 
     void preview_terminal() {
@@ -2178,6 +2183,7 @@ private:
         });
         panel_card->add_row("Taskbar Height", "Adjust floating bottom panel height (34px – 64px)", panel_height_slider_);
         page->add_card(panel_card);
+        page->add_card(rule_card());
 
         auto pins_card = std::make_shared<SectionCard>("Pinned Taskbar Applications", "Top to bottom sets the left-to-right order for this account.");
         pinned_list_->on_selected.connect([this](int i) { update_pin_actions(i); });
@@ -3146,6 +3152,7 @@ private:
             show_startup_list(&entries);
         } else {
             catalog_ = std::move(result.data.apps);
+            refresh_rules();
             if (result.view == CatalogView::Defaults) apply_appearance_defaults();
             else refresh_pins(pinned_list_->selected());
         }
@@ -3492,6 +3499,194 @@ private:
         }
     };
     std::optional<ImportField> imported_emulator_;
+    struct RuleEdit {
+        PlacementStore::RuleSnapshot base;
+        Rules::Values changes;
+        std::map<std::string, std::pair<std::string, file_version_t>> sources;
+
+        void set(const PlacementStore::RuleSnapshot &seen, const std::string &id, unsigned target) {
+            if (changes.empty()) base = seen;
+            auto current = Rules::get(seen.values, id);
+            if (current) base.values[id] = current;
+            else base.values.erase(id);
+            if (seen.conflicts.count(id)) base.conflicts[id] = seen.conflicts.at(id);
+            else base.conflicts.erase(id);
+            sources.erase(id);
+            if (current == target) changes.erase(id);
+            else changes[id] = target;
+        }
+
+        bool sources_match() const {
+            for (const auto &[id, source] : sources)
+                if (!settings_matches(source.first.c_str(), &source.second)) return false;
+            return true;
+        }
+
+        bool matches(const PlacementStore::RuleSnapshot &now) const {
+            if (now.directory != base.directory || !sources_match()) return false;
+            auto merged = now.values;
+            for (const auto &[id, target] : changes) {
+                auto current = Rules::get(now.values, id);
+                if (current != target && current != Rules::get(base.values, id)) return false;
+                if (now.conflicts.count(id) && (!base.conflicts.count(id) || base.conflicts.at(id) != target ||
+                    now.conflicts.at(id) != target)) return false;
+                if (target) merged[id] = target;
+                else merged.erase(id);
+            }
+            return merged.size() <= Rules::limit;
+        }
+    } rule_edit_;
+    PlacementStore::RuleSnapshot live_rules_, preview_rules_, interrupted_rules_;
+    Desks::Profile rule_names_;
+    RuleSection backup_rules_;
+    Rules::Values selected_rules_;
+    std::map<std::string, bool> skipped_rules_;
+    std::vector<std::string> rule_ids_, preview_ids_;
+    std::shared_ptr<Button> keep_rule_;
+    std::shared_ptr<ListBox> rule_apps_{std::make_shared<ListBox>()}, rule_targets_{std::make_shared<ListBox>()},
+                             rule_imports_{std::make_shared<ListBox>()};
+    std::shared_ptr<Switch> export_rules_{std::make_shared<Switch>("", true)},
+                            export_rule_{std::make_shared<Switch>("", true)},
+                            include_rule_{std::make_shared<Switch>("", false)};
+    static constexpr auto rule_error = "Workspace rules changed or unavailable. Refresh Desktop and review the assignments.";
+
+    std::string rule_label(unsigned target) const {
+        if (!target) return tr("No rule");
+        const auto &name = rule_names_.names[target - 1];
+        auto number = std::to_string(target);
+        return tr("Workspace") + " " + number + (name == number ? "" : " · " + name);
+    }
+
+    static std::string rule_key(const SzpontDesktop::XdgApp &app) {
+        return Rules::valid_id(app.startup_class) ? app.startup_class : app.id;
+    }
+
+    std::string selected_rule() const {
+        int i = rule_apps_->selected();
+        return i >= 0 && size_t(i) < rule_ids_.size() ? rule_ids_[i] : std::string{};
+    }
+
+    void sync_rule() {
+        auto id = selected_rule();
+        auto value = rule_edit_.changes.count(id) ? rule_edit_.changes.at(id) : Rules::get(live_rules_.values, id);
+        rule_targets_->set_selected(id.empty() ? -1 : int(value));
+        keep_rule_->set_enabled(live_rules_.conflicts.count(id) && !rule_edit_.changes.count(id));
+        export_rule_->set_enabled(live_rules_.values.count(id));
+        export_rule_->set_checked(!skipped_rules_.count(id), false);
+    }
+
+    void show_rules() {
+        auto selected = selected_rule();
+        std::map<std::string, std::string> apps;
+        for (const auto &app : catalog_) {
+            auto id = rule_key(app);
+            if (Rules::valid_id(id)) apps[id] = app.name;
+        }
+        for (const auto &[id, value] : live_rules_.values) apps.try_emplace(id);
+        for (const auto &[id, value] : live_rules_.conflicts) apps.try_emplace(id);
+        for (const auto &[id, value] : rule_edit_.changes) apps.try_emplace(id);
+        std::vector<ListEntry> rows, targets;
+        int index = 0;
+        rule_ids_.clear();
+        if (live_rules_.directory.empty()) rows.push_back({tr(rule_error), {}, {}});
+        else for (const auto &[id, name] : apps) {
+            if (id == selected) index = int(rows.size());
+            rule_ids_.push_back(id);
+            auto now = Rules::get(live_rules_.values, id);
+            auto detail = rule_label(now);
+            if (live_rules_.conflicts.count(id)) detail += " · " + tr("Pending window manager choice") + ": " +
+                                                         rule_label(live_rules_.conflicts.at(id));
+            if (rule_edit_.changes.count(id)) detail += " → " + rule_label(rule_edit_.changes.at(id));
+            rows.push_back({(name.empty() ? tr("Unavailable") : name) + " · " + id, detail, {}});
+        }
+        for (unsigned n = 0; n <= Rules::count; ++n) targets.push_back({rule_label(n), {}, {}});
+        rule_apps_->set_entries(std::move(rows), true);
+        rule_apps_->set_selected(index);
+        rule_targets_->set_entries(std::move(targets));
+        sync_rule();
+    }
+
+    void refresh_rules() {
+        rule_names_.load();
+        if (!PlacementStore::read_rules(live_rules_) || (!rule_edit_.changes.empty() &&
+            live_rules_.directory != rule_edit_.base.directory)) live_rules_ = {};
+        show_rules();
+    }
+
+    std::shared_ptr<SectionCard> rule_card() {
+        auto card = std::make_shared<SectionCard>("Workspace rules", "Choose an app and a workspace for new windows. Missing apps keep their rules.");
+        rule_apps_->on_selected.connect([this](int) { sync_rule(); });
+        auto assign = button("Stage assignment");
+        assign->on_click.connect([this] {
+            auto id = selected_rule();
+            int target = rule_targets_->selected();
+            if (id.empty() || target < 0 || target > int(Rules::count)) return;
+            if (live_rules_.conflicts.count(id) && unsigned(target) != live_rules_.conflicts.at(id) &&
+                unsigned(target) != Rules::get(live_rules_.values, id))
+                return set_status(tr("Stage the pending choice or keep the saved rule first."), true);
+            rule_edit_.set(live_rules_, id, target);
+            show_rules();
+            mark_dirty(false);
+        });
+        export_rule_->on_toggled.connect([this](bool enabled) {
+            auto id = selected_rule();
+            if (enabled) skipped_rules_.erase(id);
+            else if (!id.empty()) skipped_rules_[id] = true;
+        });
+        auto refresh = button("Refresh");
+        refresh->on_click.connect([this] { refresh_rules(); refresh_catalog(); });
+        keep_rule_ = button("Keep saved rule");
+        keep_rule_->set_enabled(false);
+        keep_rule_->on_click.connect([this] {
+            auto id = selected_rule();
+            if (!live_rules_.conflicts.count(id)) return;
+            mode_dialog_->present(tr("Keep saved rule"), id + " · " + tr("Discard the pending window manager choice?") +
+                " " + rule_label(live_rules_.conflicts.at(id)), tr("Keep saved rule"), [this, id, seen = live_rules_] {
+                if (!PlacementStore::keep_saved_rule(seen, id)) set_status(tr(rule_error), true);
+                refresh_rules();
+            });
+        });
+        card->add_full_widget(rule_apps_, 190);
+        card->add_row("Export selected rule", "Saved assignments only", export_rule_);
+        card->add_full_widget(rule_targets_, 174);
+        card->add_full_widget(dir_actions({assign, refresh}), 38);
+        card->add_row("Pending window manager choice", "Stage the pending choice or keep the saved rule first.", keep_rule_);
+        return card;
+    }
+
+    void sync_rule_import() {
+        int index = rule_imports_->selected();
+        auto id = index >= 0 && size_t(index) < preview_ids_.size() ? preview_ids_[index] : std::string{};
+        include_rule_->set_enabled(backup_rules_ && !id.empty() && !rule_edit_.changes.count(id) && !preview_rules_.conflicts.count(id) &&
+            Rules::get(preview_rules_.values, id) != Rules::get(*backup_rules_, id));
+        include_rule_->set_checked(selected_rules_.count(id), false);
+    }
+
+    void preview_assignments(std::vector<ListEntry> &changes) {
+        int index = rule_imports_->selected();
+        preview_ids_.clear();
+        std::vector<ListEntry> rows;
+        if (backup_rules_ && preview_rules_.directory.empty()) rows.push_back({tr(rule_error), {}, {}});
+        else if (backup_rules_) for (const auto &[id, target] : *backup_rules_) {
+            auto app = std::find_if(pin_preview_.menu.begin(), pin_preview_.menu.end(), [&](const auto &a) {
+                return rule_key(a) == id || a.id == id;
+            });
+            auto label = (app == pin_preview_.menu.end() ? tr("Unavailable") : app->name) + " · " + id;
+            auto detail = rule_label(Rules::get(preview_rules_.values, id)) + " → " + rule_label(target);
+            if (rule_edit_.changes.count(id)) detail = tr("Staged");
+            if (preview_rules_.conflicts.count(id)) detail = tr("Pending window manager choice");
+            if (selected_rules_.count(id)) {
+                changes.push_back({label, detail, {}});
+                label = "✓ " + label;
+            }
+            preview_ids_.push_back(id);
+            rows.push_back({label, detail, {}});
+        }
+        if (rows.empty()) rows.push_back({tr("No workspace rules in backup."), {}, {}});
+        rule_imports_->set_entries(std::move(rows), true);
+        rule_imports_->set_selected(std::max(index, 0));
+        sync_rule_import();
+    }
     struct BookmarkImport {
         Places::Plan plan;
         ImportField guard;
@@ -3717,8 +3912,9 @@ private:
                               SettingsTransfer::Startup::Choices *startup = nullptr,
                               SettingsPins::Preview *preview = nullptr, std::string *shell = nullptr,
                               ViewerTransfer::Section *viewer = nullptr, Desks::Section *workspaces = nullptr,
-                              EditorTransfer::Section *editor = nullptr, Places::Section *bookmarks = nullptr) const {
-        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor, bookmarks) : draft.decode(bytes))
+                              EditorTransfer::Section *editor = nullptr, Places::Section *bookmarks = nullptr,
+                              RuleSection *rules = nullptr) const {
+        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor, bookmarks, rules) : draft.decode(bytes))
             return error;
         if (portable) {
             auto pins = draft.look;
@@ -3840,7 +4036,8 @@ private:
         EditorTransfer::Section editor;
         Desks::Section workspaces;
         Places::Section bookmarks;
-        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor, &bookmarks))
+        RuleSection rules;
+        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor, &bookmarks, &rules))
             return set_status(tr(error), true);
         if (!preview.read(choices)) return set_status(tr(profile_changed), true);
         auto profiles = backup_profiles_;
@@ -3868,6 +4065,16 @@ private:
         history_desktop_ = std::move(desktop);
         history_emulator_ = std::move(emulator);
         history_local_ = std::move(local);
+        backup_rules_ = std::move(rules);
+        preview_rules_ = {};
+        selected_rules_.clear();
+        rule_imports_->set_selected(-1);
+        rule_names_.load();
+        // Only a complete local restore point can offer undoing a new rule.
+        // Absence in a selective portable export never means deletion.
+        if (backup_rules_ && PlacementStore::read_rules(preview_rules_) && history_local_) {
+            for (const auto &[id, target] : preview_rules_.values) backup_rules_->try_emplace(id, 0);
+        }
         backup_bookmarks_ = std::move(bookmarks);
         read_bookmarks();
         backup_editor_ = editor;
@@ -4072,8 +4279,18 @@ private:
                 validation_error = "Cannot read bookmarks. Retry or exclude them from export.";
                 return BackupState::Failed;
             }
+            RuleSection rules;
+            if (export_rules_->is_checked()) {
+                PlacementStore::RuleSnapshot saved;
+                if (!PlacementStore::read_rules(saved)) {
+                    validation_error = rule_error;
+                    return BackupState::Failed;
+                }
+                for (const auto &[id, skip] : skipped_rules_) saved.values.erase(id);
+                rules = std::move(saved.values);
+            }
             auto bytes = SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_},
-                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces, editor, bookmarks);
+                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces, editor, bookmarks, rules);
             std::string().swap(image);
             return publish(bytes);
         }();
@@ -4484,6 +4701,7 @@ private:
         }
         preview_associations(rows);
         preview_bookmarks(rows);
+        preview_assignments(rows);
         preview_startup(rows);
         preview_screen(rows);
         preview_folders(rows);
@@ -4541,6 +4759,8 @@ private:
     void select_preset(const SettingsPresets::Store *store) {
         portable_ = false;
         backup_bookmarks_.reset();
+        backup_rules_.reset();
+        selected_rules_.clear();
         read_bookmarks();
         backup_editor_.reset();
         include_editor_->set_checked(false, false);
@@ -4639,6 +4859,15 @@ private:
             for (const auto &profile : backup_profiles_)
                 if (!profile.matches(profile.base)) return set_status(tr(profile_changed), true);
             if (!validate_startup_preview()) return;
+            if (!selected_rules_.empty()) {
+                PlacementStore::RuleSnapshot now;
+                if (!backup_rules_ || !PlacementStore::read_rules(now) || now.directory != preview_rules_.directory ||
+                    (!rule_edit_.changes.empty() && rule_edit_.base.directory != now.directory))
+                    return set_status(tr(rule_error), true);
+                for (const auto &[id, target] : selected_rules_)
+                    if (rule_edit_.changes.count(id) || Rules::get(now.values, id) != Rules::get(preview_rules_.values, id))
+                        return set_status(tr(rule_error), true);
+            }
             if (include_bookmarks_->is_checked()) {
                 auto map = bookmark_mapping(dirs_path_, selector_path_);
                 if (!backup_bookmarks_ || bookmark_draft_ || !bookmarks_readable_ || !bookmark_plan_.matches(map))
@@ -4739,6 +4968,11 @@ private:
             row.selected = false;
             dirs_page_->update();
         }
+        for (const auto &[id, target] : selected_rules_) {
+            rule_edit_.set(preview_rules_, id, target);
+            rule_edit_.sources[id] = {preset_file_.path, preset_file_.base};
+        }
+        selected_rules_.clear();
         if (include_bookmarks_->is_checked())
             bookmark_draft_ = BookmarkImport{bookmark_plan_, {{}, preset_file_.path, preset_file_.base, bookmark_plan_.base.file}};
         if (include_editor_->is_checked())
@@ -4864,6 +5098,7 @@ private:
         backup->add_row("Export SzpontEdit defaults", "Preferences only; no documents, history or drafts", export_editor_);
         backup->add_row("Export SzpontView defaults", "Zoom and slideshow only; no image history", export_viewer_);
         backup->add_row("Export workspaces", "Names and startup workspace", export_workspaces_);
+        backup->add_row("Export workspace rules", "Select individual rules on Desktop. No window geometry.", export_rules_);
         backup->add_row("Export display mode", "First active screen with a confirmed mode", export_screen_);
         backup->add_row("Export user folders", "Only locations relative to HOME", export_dirs_);
         backup->add_row("Export directory bookmarks", "HOME and XDG are portable; other paths stay absolute", export_bookmarks_);
@@ -4922,6 +5157,7 @@ private:
             for (auto toggle : {desktop_section_, include_screen_, include_shell_, include_emulator_, include_wallpaper_, include_viewer_, include_editor_, include_bookmarks_})
                 toggle->set_checked(false, false);
             for (auto &field : workspace_fields_) field->set_checked(false, false);
+            selected_rules_.clear();
             for (auto &row : folder_rows_) row.selected = false;
             for (auto &row : startup_rows_) row.selected = false;
             for (auto &row : mime_preview_.rows) row.selected = false;
@@ -4966,6 +5202,17 @@ private:
             field->on_toggled.connect([this](bool) { preview_preset(); });
             compare->add_dynamic_row([this, i] { return std::make_pair(workspace_label(i), workspace_detail(i)); }, field);
         }
+        compare->add_full_widget(rule_imports_, 180);
+        compare->add_row("Include selected rule", "Missing apps keep their assignments", include_rule_);
+        rule_imports_->on_selected.connect([this](int) { sync_rule_import(); });
+        include_rule_->on_toggled.connect([this](bool value) {
+            int index = rule_imports_->selected();
+            if (!backup_rules_ || index < 0 || size_t(index) >= preview_ids_.size()) return;
+            const auto &id = preview_ids_[index];
+            if (value) selected_rules_[id] = backup_rules_->at(id);
+            else selected_rules_.erase(id);
+            preview_preset();
+        });
         compare->add_full_widget(shell_summary_, 32);
         include_shell_->on_toggled.connect([this](bool) { preview_preset(); });
         compare->add_row("Include shell preference", "Choose a local shell for new tabs", include_shell_);
@@ -5438,7 +5685,7 @@ private:
     enum Section : unsigned {
         Look = 1, Term = 2, Region = 4, Input = 8, Screen = 16, Startup = 32,
         Apps = 64, Folders = 128, Services = 256, Login = 512, Repairs = 1024, Viewer = 2048, Workspaces = 4096, Editor = 8192,
-        DirectoryPlaces = 16384
+        DirectoryPlaces = 16384, Assignments = 32768
     };
     int review_tab_{-1};
     unsigned applying_{};
@@ -5570,6 +5817,9 @@ private:
         if (editor_draft_) edits["editor"] = {editor_draft_->base.values, editor_draft_->desired, {}};
         if (viewer_draft_) edits["viewer"] = {ViewerTransfer::bytes(viewer_draft_->base.values),
                                              ViewerTransfer::bytes(viewer_draft_->desired), {}};
+        // One-byte tag leaves room for a full 255-byte WM_CLASS in a draft key.
+        for (const auto &[id, target] : rule_edit_.changes)
+            edits["@" + id] = {std::to_string(Rules::get(rule_edit_.base.values, id)), std::to_string(target), {}};
         if (workspace_draft_) {
             const auto &edit = *workspace_draft_;
             for (unsigned i = 0; i <= Desks::count; ++i)
@@ -5631,6 +5881,7 @@ private:
         if (section == DirectoryPlaces) return "Directory bookmarks";
         if (section == Editor) return "SzpontEdit";
         if (section == Workspaces) return "Workspaces";
+        if (section == Assignments) return "Workspace rules";
         return section == Look ? "Appearance" : section == Term ? "Terminal" :
             section == Region ? "Region & Language" : section == Input ? "Keyboard & Pointer" :
             section == Screen ? "Screen" : section == Startup ? "Startup Apps" :
@@ -5754,6 +6005,13 @@ private:
             offer(key, Startup, entry.app.id + " · " + startup_program(entry).exec,
                   std::to_string(entry.active()), startup_context(entry));
         }
+        if (has_prefix("@") && PlacementStore::read_rules(interrupted_rules_)) {
+            auto valid = [](const std::string &s) { return s.size() == 1 && s[0] >= '0' && s[0] <= '0' + int(Rules::count); };
+            for (const auto &[key, edit] : interrupted_) {
+                if (key.front() != '@' || !Rules::valid_id(key.substr(1)) || !valid(edit.base) || !valid(edit.value)) continue;
+                offer(key, Assignments, key.substr(1), std::to_string(Rules::get(interrupted_rules_.values, key.substr(1))));
+            }
+        }
         if (interrupted_workspaces_.capture()) {
             auto current = interrupted_workspaces_.values();
             auto checked = current;
@@ -5862,6 +6120,7 @@ private:
         for (const auto &[key, value] : selected) {
             if (key.rfind("mime:", 0) == 0) stage_app(key.substr(5), value.empty() ? value : value.substr(0, value.size() - 8));
             if (key.rfind("start:", 0) == 0) startup_drafts_[key.substr(6)] = value == "1";
+            if (key.front() == '@') rule_edit_.set(interrupted_rules_, key.substr(1), value[0] - '0');
         }
         if (selected.count("editor")) editor_draft_ = EditorImport{interrupted_editor_, selected.at("editor"), {}};
         if (selected.count("viewer")) viewer_draft_ = ViewerImport{viewer_base_, *interrupted_viewer_, {}};
@@ -5970,6 +6229,8 @@ private:
         }
         if (editor_draft_) add(Editor, "SzpontEdit", editor_label(editor_draft_->base.values), editor_label(editor_draft_->desired));
         if (viewer_draft_) add(Viewer, "SzpontView", viewer_label(viewer_draft_->base.values), viewer_label(viewer_draft_->desired));
+        for (const auto &[id, target] : rule_edit_.changes)
+            add(Assignments, id, rule_label(Rules::get(rule_edit_.base.values, id)), rule_label(target));
         if (workspace_draft_) {
             const auto &edit = *workspace_draft_;
             for (unsigned i = 0; i <= Desks::count; ++i)
@@ -6048,6 +6309,7 @@ private:
         if (mask & DirectoryPlaces) { bookmark_draft_.reset(); read_bookmarks(); }
         if (mask & Viewer) viewer_draft_.reset();
         if (mask & Workspaces) workspace_draft_.reset();
+        if (mask & Assignments) rule_edit_ = {};
         if (mask & Services) {
             sync_configs(HostFile, ServicesFile);
             sys_dirty_ = false;
@@ -6065,6 +6327,8 @@ private:
         if (active_tab_ == review_tab_) return revert_selected();
         if (active_tab_ == presets_tab_) {
             imported_fields_.clear();
+            for (const auto &[id, source] : rule_edit_.sources) rule_edit_.changes.erase(id);
+            rule_edit_.sources.clear();
             bookmark_draft_.reset();
             read_bookmarks();
             viewer_draft_.reset();
@@ -6092,6 +6356,7 @@ private:
             return;
         }
         if (active_tab_ == apps_tab_ && editing_emulator_) return discard_emulator();
+        if (active_tab_ == desktop_tab_) { rule_edit_ = {}; refresh_rules(); }
         if (active_tab_ == startup_tab_ || active_tab_ == apps_tab_) return refresh_catalog(true);
         if (catalog_pending_ && catalog_view_ == CatalogView::Defaults) invalidate_catalog();
         if (active_tab_ == terminal_tab_) {
@@ -6265,6 +6530,7 @@ private:
             std::optional<EditorImport> editor{};
             std::optional<WorkspaceImport> workspaces{};
             std::optional<BookmarkImport> bookmarks{};
+            std::optional<RuleEdit> rules{};
         };
         const Draft draft;
         explicit Transaction(Draft d) : draft(std::move(d)) {}
@@ -6277,11 +6543,12 @@ private:
         bool editor_failed{}, editor_unsynced{};
         bool bookmarks_failed{}, bookmarks_unsynced{};
         bool workspace_failed{}, workspace_unsynced{};
+        bool rules_failed{}, rules_unsynced{};
         std::map<std::string, file_version_t> history_versions;
         SettingsPresets::Draft prior;
 
         bool needs_history() const {
-            return draft.session || draft.appearance || draft.terminal || draft.emulator || draft.viewer || draft.editor || draft.workspaces || draft.bookmarks || !draft.mode.empty() ||
+            return draft.session || draft.appearance || draft.terminal || draft.emulator || draft.viewer || draft.editor || draft.workspaces || draft.bookmarks || draft.rules || !draft.mode.empty() ||
                    !draft.apps.empty() || !draft.startup_drafts.empty();
         }
 
@@ -6389,7 +6656,14 @@ private:
                 places = nullptr;
                 bookmarks.reset();
             }
-            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces, editor, bookmarks);
+            RuleSection rules;
+            PlacementStore::RuleSnapshot saved_rules;
+            if (PlacementStore::read_rules(saved_rules)) rules = saved_rules.values;
+            if (draft.rules && (!rules || !draft.rules->matches(saved_rules))) {
+                save_error_ = tr(rule_error);
+                return false;
+            }
+            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces, editor, bookmarks, rules);
             std::string().swap(image);
             SettingsPresets::Draft checked;
             if (cancelled || SettingsTransfer::decode(data, prior, checked) || !history.stage(local, data, snapshot, places) ||
@@ -7022,6 +7296,13 @@ private:
         }
 
         bool check_imports(bool published) {
+            if (draft.rules) {
+                PlacementStore::RuleSnapshot now;
+                if (!PlacementStore::read_rules(now) || !draft.rules->matches(now)) {
+                    save_error_ = tr(rule_error);
+                    return false;
+                }
+            }
             if (draft.editor && !draft.editor->base.matches()) {
                 save_error_ = tr(editor_error);
                 return false;
@@ -7296,6 +7577,13 @@ private:
                 workspace_unsynced = result == ProfileSave::PublishedUnsynced;
                 workspace_failed = !workspace_unsynced && result != ProfileSave::Saved;
             }
+            if (committed && draft.rules) {
+                const auto &edit = *draft.rules;
+                auto result = edit.sources_match() ? PlacementStore::update_rules(edit.base, edit.changes)
+                                                      : ProfileSave::Conflict;
+                rules_unsynced = result == ProfileSave::PublishedUnsynced;
+                rules_failed = !rules_unsynced && result != ProfileSave::Saved;
+            }
             // The journal commit is irreversible. A failed history rename
             // must never initiate rollback or expose an uncommitted stage.
             history_warning = !history.finish(committed);
@@ -7512,7 +7800,7 @@ private:
             auto finished = std::move(transaction_);
             mode_wait_->set_visible(false);
             window_.set_focus_scope(nullptr);
-            if (tx.committed && (tx.journal.error || tx.history_warning || tx.workspace_unsynced || tx.editor_unsynced)) draft_store_.preserve();
+            if (tx.committed && (tx.journal.error || tx.history_warning || tx.workspace_unsynced || tx.rules_unsynced || tx.editor_unsynced)) draft_store_.preserve();
             if (tx.committed && tx.draft.session) apply_language(tx.merged_region_);
             if (tx.committed && !stale) finish_save(tx);
             else if (tx.committed) {
@@ -7524,6 +7812,8 @@ private:
             if (tx.committed && tx.history_warning) set_status(tr("Settings saved. Restore point publication could not be confirmed."), true);
             if (tx.workspace_failed) set_status(tr("Workspaces not saved. Draft retained. Review the current profile."), true);
             if (tx.workspace_unsynced) set_status(tr("Workspaces published. Synchronization not confirmed."), true);
+            if (tx.rules_failed) set_status(tr(rule_error), true);
+            if (tx.rules_unsynced) set_status(tr("Workspace rules published. Synchronization not confirmed."), true);
             if (tx.editor_failed) set_status(tr("SzpontEdit defaults not saved. Draft retained."), true);
             if (tx.bookmarks_failed) set_status(tr("Bookmarks not saved. Draft retained."), true);
             if (tx.bookmarks_unsynced) set_status(tr("Bookmarks saved. Synchronization not confirmed."), true);
@@ -7697,6 +7987,11 @@ private:
             bookmark_draft_.reset();
             read_bookmarks();
         }
+        if (tx.draft.rules && !tx.rules_failed) {
+            rule_edit_ = {};
+            refresh_rules();
+            if (backup_rules_) preview_rules_ = live_rules_;
+        }
         if (tx.draft.workspaces && !tx.workspace_failed) {
             workspace_draft_.reset();
             if (backup_workspaces_) workspace_readable_ = workspace_base_.capture();
@@ -7749,7 +8044,7 @@ private:
         set_status(regional ? tr("Saved. Sign in again for open apps.") : tr("Settings applied."));
         if (!flush_draft()) close_after_save_ = false;
         update();
-        if (tx.journal.error || tx.history_warning || tx.workspace_failed || tx.workspace_unsynced ||
+        if (tx.journal.error || tx.history_warning || tx.workspace_failed || tx.workspace_unsynced || tx.rules_failed || tx.rules_unsynced ||
             tx.editor_failed || tx.editor_unsynced || tx.bookmarks_failed || tx.bookmarks_unsynced) close_after_save_ = false;
         if (close_after_save_) {
             close_after_save_ = false;
@@ -7853,6 +8148,7 @@ private:
             draft.bookmarks = bookmark_draft_;
             draft.imports.push_back(bookmark_draft_->guard);
         }
+        if ((applying_ & Assignments) && !rule_edit_.changes.empty()) draft.rules = rule_edit_;
         if ((applying_ & Workspaces) && workspace_draft_) {
             draft.workspaces = workspace_draft_;
             if (!workspace_draft_->guard.source.empty()) draft.imports.push_back(workspace_draft_->guard);

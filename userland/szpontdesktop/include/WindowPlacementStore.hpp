@@ -1,14 +1,23 @@
 #pragma once
 
-#include "WindowManager.hpp"
+#include "WorkspaceRules.hpp"
+#include <SzpontUI/Core/Geometry.hpp>
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <memory>
+#include <optional>
+#include <vector>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace SzpontDesktop {
+
+enum class PlacementSave { Confirmed, Publishing, Recovering, AwaitingSync, Busy, Failed };
+enum class Placement { Floating, Left, Right, TopLeft, TopRight, BottomLeft, BottomRight,
+                       Horizontal, Vertical, Maximized };
 
 class WindowPlacementStore {
 public:
@@ -35,8 +44,57 @@ public:
     }
 
     static bool valid_rule_id(const std::string &id) {
-        return valid_id(id) && id.find('/') == std::string::npos &&
-               id.front() != ' ' && id.back() != ' ' && id != "." && id != "..";
+        return WorkspaceRules::valid_id(id);
+    }
+
+    using Rules = WorkspaceRules::Values;
+    struct RuleSnapshot {
+        std::string directory;
+        Rules values;
+        Rules conflicts; // Unacknowledged WM choices that diverged from disk.
+    };
+
+    static bool read_rules(RuleSnapshot &out) {
+        RuleSnapshot snapshot;
+        if (access_rules(snapshot, {}) != SzpontUI::ProfileSave::Saved) return false;
+        out = std::move(snapshot);
+        return true;
+    }
+
+    static SzpontUI::ProfileSave update_rules(RuleSnapshot base, const Rules &changes) {
+        if (changes.empty() || base.directory.empty()) return SzpontUI::ProfileSave::Failed;
+        return access_rules(base, changes);
+    }
+
+    static bool keep_saved_rule(RuleSnapshot seen, const std::string &id) {
+        return seen.conflicts.count(id) && access_rules(seen, {}, id) == SzpontUI::ProfileSave::Saved;
+    }
+
+    // Check on demand before routing a new window. Never replace an edit
+    // owned by the asynchronous publisher or awaiting journal recovery.
+    void refresh_rules() {
+        if (running_ && job_.done) flush(false, true);
+        if (job_.abandoned || !attached(job_)) return;
+        const auto path = job_.directory + "/window-placement.conf";
+        file_version_t version{};
+        if (szpont_lversion(path.c_str(), &version)) {
+            if (errno != ENOENT) return;
+        } else if (same_version(version, rules_version_)) return;
+        RuleSnapshot snapshot;
+        if (!read_rules(snapshot) || snapshot.directory != job_.directory) return;
+        records_.erase(std::remove_if(records_.begin(), records_.end(), [&](const Record &row) {
+            return row.rule() && !frozen_rules_.count(row.app);
+        }), records_.end());
+        // During a concurrent insertion the union can temporarily exceed the
+        // disk limit. Never evict a dirty key to make room for a clean one.
+        for (const auto &[app, target] : snapshot.values)
+            if (!frozen_rules_.count(app) && !lookup(pending_, app, workspace_slot))
+                records_.push_back({app, workspace_slot, Placement::Floating, {}, {}, target - 1});
+        for (const auto &row : pending_) if (row.rule()) {
+            set_base(records_, row, nullptr);
+            records_.push_back(row);
+        }
+        rules_version_ = version;
     }
 
     std::optional<unsigned> workspace_for(const std::string &app) const {
@@ -45,7 +103,7 @@ public:
     }
 
     void set_workspace(const std::string &app, std::optional<unsigned> target) {
-        if (!valid_rule_id(app) || (target && *target >= WindowManager::workspace_count) ||
+        if (!valid_rule_id(app) || (target && *target >= WorkspaceRules::count) ||
             workspace_for(app) == target) return;
         remember({app, workspace_slot, Placement::Floating, {}, {}, target});
     }
@@ -134,7 +192,7 @@ public:
 
 private:
     using List = std::vector<Record>;
-    static constexpr size_t limit = 128;
+    static constexpr size_t limit = WorkspaceRules::limit;
     static constexpr const char *name = "window-placement";
     static constexpr const char *pending_name = "window-placement-pending";
     struct Journal {
@@ -144,7 +202,7 @@ private:
         const std::string home = getenv("HOME") ? getenv("HOME") : "";
         const std::string directory = SzpontUI::ProfileIO::profile_directory();
         List base, edit_base, edits, unconfirmed;
-        bool recover{true};
+        bool recover{true}, reconciled{};
         std::atomic<bool> done{}, abandoned{};
         std::atomic<PlacementSave> state{PlacementSave::Recovering};
     };
@@ -152,6 +210,8 @@ private:
     Job &job_ = *storage_;
     pthread_t thread_{};
     List records_, pending_, pending_base_;
+    file_version_t rules_version_{};
+    Rules frozen_rules_;
     using Clock = std::chrono::steady_clock;
     Clock::time_point retry_{}, final_retry_{};
     bool running_{};
@@ -159,6 +219,7 @@ private:
 
     void freeze() {
         for (const auto &row : pending_) {
+            if (row.rule()) frozen_rules_[row.app] = row.workspace ? *row.workspace + 1 : 0;
             if (!lookup(job_.edits, row.app, row.slot))
                 set_base(job_.edit_base, row, lookup(pending_base_, row.app, row.slot));
             put(job_.edits, row);
@@ -171,7 +232,9 @@ private:
     bool collect() {
         if (pthread_join(thread_, nullptr)) return false;
         running_ = false;
-        if (!job_.recover) {
+        if (job_.reconciled) {
+            frozen_rules_.clear();
+            rules_version_ = {};
             records_ = job_.base;
             for (const auto &row : pending_) put(records_, row);
         }
@@ -179,6 +242,7 @@ private:
     }
 
     static void attempt(Job &job) {
+        job.reconciled = false;
         job.state = job.edits.empty() ? PlacementSave::Recovering : PlacementSave::Publishing;
         try { publish(job); } catch (const std::bad_alloc &) { /* retain the batch for retry */ }
         if (!job.recover) job.state = PlacementSave::Confirmed;
@@ -273,13 +337,11 @@ private:
             if (end - start > 319) continue;
             if (!data.compare(start, 3, "w1 ")) {
                 // Zero is a deletion in the log; desktop numbers on disk start at one.
-                auto sep = data.find(' ', start + 3);
-                int desktop;
-                if (sep >= end || !SzpontUI::ProfileIO::integer(data.substr(start + 3, sep - start - 3),
-                        journal ? 0 : 1, WindowManager::workspace_count, desktop)) continue;
-                Record rule{data.substr(sep + 1, end - sep - 1), workspace_slot, Placement::Floating, {}, {}};
+                unsigned desktop;
+                Record rule{{}, workspace_slot, Placement::Floating, {}, {}};
+                if (!WorkspaceRules::parse(std::string_view(data).substr(start, end - start), rule.app, desktop, journal)) continue;
                 if (desktop) rule.workspace = desktop - 1;
-                if (valid_rule_id(rule.app)) put(rows, rule);
+                put(rows, rule);
                 continue;
             }
             if (data.compare(start, 3, "v1 ")) continue;
@@ -396,6 +458,91 @@ private:
         return attached(job) && !szpont_lversion(path.c_str(), &named) && same_version(staged, named);
     }
 
+    static SzpontUI::ProfileSave access_rules(RuleSnapshot &base, const Rules &changes, const std::string &keep = {}) {
+        using namespace SzpontUI;
+        Job job;
+        const bool writing = !changes.empty() || !keep.empty();
+        if (getuid() != geteuid() || !attached(job) || (writing && job.directory != base.directory) ||
+            !lock_available(job, pending_name)) return ProfileSave::Failed;
+        // Same lock order as publish(). The journal belongs to the WM; an
+        // unacknowledged edit reserves its key even if already visible on disk.
+        ProfileIO::ProfileFile log(pending_name), file(name);
+        Journal journal;
+        auto state = log.open_locked(writing);
+        if (state == ProfileRead::Loaded) state = ProfileIO::snapshot(log, journal, load_journal);
+        if (!readable(state) || !lock_available(job, name)) return ProfileSave::Failed;
+        const auto path = job.directory + "/window-placement.conf";
+        std::string data, other;
+        state = file.open_locked(writing);
+        if (state == ProfileRead::Loaded) state = file.snapshot([&](int fd, const std::string &target) {
+            return target == path && read_data(fd, data, 320 * limit * 2);
+        });
+        if (!readable(state) || !attached(job)) return ProfileSave::Failed;
+        Rules current;
+        for (std::string_view tail(data); !tail.empty();) {
+            auto end = tail.find('\n');
+            if (end == tail.npos) return ProfileSave::Failed;
+            auto line = tail.substr(0, end);
+            if (line.substr(0, 3) == "w1 ") {
+                std::string id;
+                unsigned target;
+                if (!WorkspaceRules::parse(line, id, target) || !current.emplace(id, target).second ||
+                    current.size() > limit) return ProfileSave::Failed;
+            } else other.append(tail.substr(0, end + 1));
+            tail.remove_prefix(end + 1);
+        }
+        List rows;
+        decode(data, rows);
+        if (!keep.empty()) {
+            auto *edit = lookup(journal.edits, keep, workspace_slot);
+            if (!edit || applicable(journal, rows, *edit) ||
+                WorkspaceRules::get(current, keep) != WorkspaceRules::get(base.values, keep) ||
+                (edit->workspace ? *edit->workspace + 1 : 0) != base.conflicts.at(keep)) return ProfileSave::Conflict;
+            auto expected = encode(journal);
+            const Record key = *edit;
+            for (auto *part : {&journal.base, &journal.attempted, &journal.edits}) set_base(*part, key, nullptr);
+            return replace_log(job, log, job.directory + "/window-placement-pending.conf", expected, encode(journal))
+                ? ProfileSave::Saved : ProfileSave::Failed;
+        }
+        if (!writing) {
+            Rules conflicts;
+            for (const auto &edit : journal.edits) if (edit.rule()) {
+                if (!applicable(journal, rows, edit)) {
+                    conflicts[edit.app] = edit.workspace ? *edit.workspace + 1 : 0;
+                    continue;
+                }
+                if (edit.workspace) current[edit.app] = *edit.workspace + 1;
+                else current.erase(edit.app);
+            }
+            if (current.size() > limit) return ProfileSave::Failed;
+            base = {job.directory, std::move(current), std::move(conflicts)};
+            return ProfileSave::Saved;
+        }
+        for (const auto &[id, target] : changes) {
+            if (!valid_rule_id(id) || target > WorkspaceRules::count) return ProfileSave::Failed;
+            auto now = WorkspaceRules::get(current, id);
+            if (auto *pending = lookup(journal.edits, id, workspace_slot)) {
+                // The only allowed resolution here is the explicitly reviewed
+                // pending value. The next WM checkpoint acknowledges it.
+                if (!base.conflicts.count(id) || base.conflicts.at(id) != target ||
+                    (pending->workspace ? *pending->workspace + 1 : 0) != target) return ProfileSave::Conflict;
+            }
+            if (now != target && now != WorkspaceRules::get(base.values, id)) return ProfileSave::Conflict;
+            if (target) current[id] = target;
+            else current.erase(id);
+        }
+        // Leave space for unacknowledged additions. Otherwise their next
+        // replay could evict a rule outside the user's selection.
+        size_t reserved = current.size();
+        for (const auto &edit : journal.edits)
+            if (edit.rule() && edit.workspace && !current.count(edit.app)) ++reserved;
+        if (reserved > limit) return ProfileSave::Failed;
+        other += WorkspaceRules::encode(current);
+        if (other.size() > 320 * limit * 2) return ProfileSave::Failed;
+        if (install(job, file, path, other)) return ProfileSave::Saved;
+        return job.state == PlacementSave::AwaitingSync ? ProfileSave::PublishedUnsynced : ProfileSave::Failed;
+    }
+
     static void publish(Job &job) {
         using namespace SzpontUI;
         if (job.abandoned || !attached(job) || !lock_available(job, pending_name)) return;
@@ -456,9 +603,17 @@ private:
         });
         if (!readable(state)) return;
         List merged = current;
-        Journal next;
+        Journal next, conflicts;
         for (const auto &edit : journal.edits) {
             if (!applicable(journal, current, edit)) {
+                if (edit.rule()) {
+                    // Preserve both choices until the account owner resolves
+                    // the collision. Unrelated geometry can still be saved.
+                    set_base(conflicts.base, edit, lookup(journal.base, edit.app, edit.slot));
+                    set_base(conflicts.attempted, edit, lookup(journal.attempted, edit.app, edit.slot));
+                    put(conflicts.edits, edit);
+                    continue;
+                }
                 fputs("[szpontdesktop] Keeping externally changed window placement slot.\n", stderr);
                 continue;
             }
@@ -471,6 +626,9 @@ private:
         }
         if (!next.edits.empty()) {
             next.attempted = next.edits;
+            for (const auto &row : conflicts.base) put(next.base, row);
+            for (const auto &row : conflicts.attempted) put(next.attempted, row);
+            for (const auto &row : conflicts.edits) put(next.edits, row);
             const auto intent = encode(next);
             // ProfileFile's compare-and-swap uses the last snapshot as its
             // expected version. Re-open after each journal replacement.
@@ -483,9 +641,13 @@ private:
         }
         job.base = std::move(merged);
         if (job.abandoned) return;
-        if (!journal.edits.empty() && !replace_log(job, log, log_path,
-                next.edits.empty() ? checkpoint : encode(next), encode(Journal{}))) return;
-        job.recover = false;
+        const auto expected = next.edits.empty() ? checkpoint : encode(next);
+        const auto remaining = encode(conflicts);
+        if (expected != remaining && !replace_log(job, log, log_path, expected, remaining)) return;
+        // Conflicts remain durable in the log, but unrelated published slots
+        // no longer need the in-flight overlay on the display thread.
+        job.reconciled = true;
+        job.recover = !conflicts.edits.empty();
     }
 
     static bool replace_log(Job &job, SzpontUI::ProfileIO::ProfileFile &log, const std::string &path,

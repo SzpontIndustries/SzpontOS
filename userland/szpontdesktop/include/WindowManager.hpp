@@ -15,14 +15,10 @@
 #include <X11/extensions/sync.h>
 #include "Config.hpp"
 #include "WorkspacePreferences.hpp"
+#include "WindowPlacementStore.hpp"
 
 namespace SzpontDesktop {
 
-class WindowPlacementStore;
-enum class PlacementSave { Confirmed, Publishing, Recovering, AwaitingSync, Busy, Failed };
-
-enum class Placement { Floating, Left, Right, TopLeft, TopRight, BottomLeft, BottomRight,
-                       Horizontal, Vertical, Maximized };
 enum class WindowLayer { Lower, Normal, Upper, ActiveFullscreen };
 enum class WindowKind { Normal, Dialog, Utility, Passive, Desktop, Dock };
 enum WindowAction : unsigned {
@@ -120,7 +116,7 @@ public:
     bool initialize();
     void update_layout(SzpontUI::Size size, SzpontUI::Rect workarea, const DesktopConfig &config);
     bool handle_event(const XEvent &event);
-    static constexpr unsigned workspace_count = 4;
+    static constexpr unsigned workspace_count = WorkspaceRules::count;
     using Preferences = WorkspacePreferences<workspace_count>;
     const Preferences &workspaces() const { return preferences_; }
     SzpontUI::ProfileSave save_workspaces(const Preferences::Names &names, unsigned startup);

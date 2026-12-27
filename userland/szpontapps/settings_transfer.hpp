@@ -11,6 +11,7 @@
 #include "settings_editor_transfer.hpp"
 #include "settings_workspaces_transfer.hpp"
 #include "settings_bookmarks_transfer.hpp"
+#include "settings_placement_transfer.hpp"
 
 namespace SettingsTransfer {
 using SettingsPresets::Draft;
@@ -18,7 +19,7 @@ inline constexpr auto header = SzpontDesktop::XdgRegistry::settings_header;
 inline constexpr const char *invalid = "Invalid or unsupported settings backup.";
 inline constexpr size_t limit = header.size() + SettingsPresets::limit + Screen::limit + Directories::limit +
                                 Startup::limit + Shell::limit + Mime::limit + Wallpaper::limit + Viewer::limit +
-                                Workspaces::limit + Editor::limit + Bookmarks::limit;
+                                Workspaces::limit + Editor::limit + Bookmarks::limit + Placement::limit;
 
 inline bool artwork(const std::string &path) {
     return path == "auto" || path == "/usr/share/artwork/szpont-dark.png" ||
@@ -32,7 +33,8 @@ inline std::string encode(Draft draft, const Mime::Registry::Choices &choices = 
                           const std::optional<Directories::Locations> &dirs = {}, std::string_view image = {},
                           const Startup::Choices &startup = {}, bool include_shell = true,
                           const Viewer::Section &viewer = {}, const Workspaces::Section &workspaces = {},
-                          const Editor::Section &editor = {}, const Bookmarks::Section &bookmarks = {}) {
+                          const Editor::Section &editor = {}, const Bookmarks::Section &bookmarks = {},
+                          const Placement::Section &rules = {}) {
     if (image.size() > Wallpaper::max_bytes) return {};
     auto shell = include_shell ? Shell::encode(draft.term.shell) : std::string{};
     draft.term.shell = "/bin/sh";
@@ -74,6 +76,11 @@ inline std::string encode(Draft draft, const Mime::Registry::Choices &choices = 
         if (encoded.empty()) return {};
         bytes += encoded;
     }
+    if (rules) {
+        auto encoded = Placement::encode(*rules);
+        if (encoded.empty()) return {};
+        bytes += encoded;
+    }
     bytes += display + locations + apps + shell + section;
     return bytes;
 }
@@ -83,7 +90,8 @@ inline bool unpack(const std::string &bytes, std::string &payload, Mime::Registr
                    std::optional<Directories::Locations> *dirs = nullptr,
                    std::string_view *image = nullptr, Startup::Choices *startup = nullptr, std::string *shell = nullptr,
                    Viewer::Section *viewer = nullptr, Workspaces::Section *workspaces = nullptr,
-                   Editor::Section *editor = nullptr, Bookmarks::Section *bookmarks = nullptr) {
+                   Editor::Section *editor = nullptr, Bookmarks::Section *bookmarks = nullptr,
+                   Placement::Section *rules = nullptr) {
     if (bytes.size() > limit || bytes.compare(0, header.size(), header)) return false;
     size_t pos = header.size();
     for (int i = 0; i < 30; ++i) {
@@ -108,10 +116,13 @@ inline bool unpack(const std::string &bytes, std::string &payload, Mime::Registr
     Workspaces::Section desks;
     Editor::Section preferences;
     Bookmarks::Section places;
+    Placement::Section assignments;
     if (!Viewer::consume(tail, defaults) || !Workspaces::consume(tail, desks) || !Editor::consume(tail, preferences) ||
-        !Bookmarks::consume(tail, places) || !Screen::consume(tail, mode) || !Directories::consume(tail, locations) ||
+        !Bookmarks::consume(tail, places) || !Placement::consume(tail, assignments) ||
+        !Screen::consume(tail, mode) || !Directories::consume(tail, locations) ||
         !Startup::consume(tail, apps) || !Shell::consume(tail, name) || !Mime::decode(tail, choices)) return false;
     if (bookmarks) *bookmarks = std::move(places);
+    if (rules) *rules = std::move(assignments);
     if (editor) *editor = std::move(preferences);
     if (viewer) *viewer = defaults;
     if (workspaces) *workspaces = std::move(desks);
@@ -128,11 +139,12 @@ inline const char *decode(const std::string &bytes, const Draft &local, Draft &o
                           std::optional<Directories::Locations> *dirs = nullptr,
                           Wallpaper::Snapshot *image = nullptr, Startup::Choices *startup = nullptr,
                           std::string *shell = nullptr, Viewer::Section *viewer = nullptr, Workspaces::Section *workspaces = nullptr,
-                          Editor::Section *editor = nullptr, Bookmarks::Section *bookmarks = nullptr) {
+                          Editor::Section *editor = nullptr, Bookmarks::Section *bookmarks = nullptr,
+                          Placement::Section *rules = nullptr) {
     std::string payload;
     Mime::Registry::Choices choices;
     std::string_view data;
-    if (!unpack(bytes, payload, choices, screen, dirs, &data, startup, shell, viewer, workspaces, editor, bookmarks)) return invalid;
+    if (!unpack(bytes, payload, choices, screen, dirs, &data, startup, shell, viewer, workspaces, editor, bookmarks, rules)) return invalid;
     if (auto error = out.decode(payload)) return error == SettingsPresets::invalid ? invalid : error;
     out.term.shell = local.term.shell;
     if (image) image->reset();

@@ -1159,6 +1159,7 @@ bool WindowManager::can_set_workspace_rule(const ClientWindow &window) const {
 }
 
 std::optional<unsigned> WindowManager::workspace_rule(const ClientWindow &window) const {
+    placements_->refresh_rules();
     return placements_->workspace_for(window.workspace_key);
 }
 
@@ -1258,7 +1259,12 @@ ClientWindow *WindowManager::manage(Window id) {
     // Resolve the destination before computing the frame and restoring geometry.
     if (main_window(*entry) && !client_desktop && (launch == launches_.end() || !launch->explicit_workspace) &&
         std::find(initial_states.begin(), initial_states.end(), atom("_NET_WM_STATE_MODAL")) == initial_states.end()) {
-        if (auto target = workspace_rule(*entry)) entry->workspace = target;
+        auto target = workspace_rule(*entry);
+        if (!target && launch != launches_.end() && WindowPlacementStore::valid_rule_id(launch->app)) {
+            target = placements_->workspace_for(launch->app);
+            if (target) entry->workspace_key = launch->app;
+        }
+        if (target) entry->workspace = target;
     }
     entry->strut = read_strut(id);
     read_protocols(*entry);

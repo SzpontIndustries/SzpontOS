@@ -6,11 +6,11 @@ namespace SettingsHistory {
 // Only the selection and version cross the file picker. Re-read that exact
 // point on Save rather than keeping an image or private paths in UI state.
 struct Export {
-    enum Part { Associations, StartupApps, ShellId, ViewerDefaults, EditorDefaults, Desktops, Display, Folders, Background, Places, Count };
+    enum Part { Associations, StartupApps, ShellId, ViewerDefaults, EditorDefaults, Desktops, Display, Folders, Background, Places, Rules, Count };
     static constexpr const char *labels[] = {
         "Export document associations", "Export startup apps", "Export shell preference",
         "Export SzpontView defaults", "Export SzpontEdit defaults", "Export workspaces", "Export display mode", "Export user folders", "Wallpaper",
-        "Export directory bookmarks"
+        "Export directory bookmarks", "Export workspace rules"
     };
     Entry point;
     std::array<bool, Count> available{}, selected{};
@@ -45,7 +45,8 @@ struct Export {
         Viewer::Section viewer;
         Workspaces::Section workspaces;
         Bookmarks::Section bookmarks;
-        if (!unpack(file.data, payload, apps, &screen, &dirs, &image, &startup, nullptr, &viewer, &workspaces, &editor, &bookmarks))
+        Placement::Section rules;
+        if (!unpack(file.data, payload, apps, &screen, &dirs, &image, &startup, nullptr, &viewer, &workspaces, &editor, &bookmarks, &rules))
             return SettingsHistory::invalid;
         if (auto error = core.decode(payload)) return error;
         local_wallpaper = !local.wallpaper.empty();
@@ -54,7 +55,7 @@ struct Export {
         if (workspaces) for (const auto &name : workspaces->names)
             if (name.find('/') != name.npos) private_names = true;
         available = {!apps.empty(), !startup.empty(), !Shell::id(local.shell).empty(), bool(viewer), bool(editor),
-                     workspaces && !private_names, bool(screen), bool(dirs), !image.empty() || artwork(core.look.wallpaper), bool(bookmarks)};
+                     workspaces && !private_names, bool(screen), bool(dirs), !image.empty() || artwork(core.look.wallpaper), bool(bookmarks), bool(rules)};
         if (!output) {
             selected = available;
             missing_types.clear();
@@ -72,12 +73,13 @@ struct Export {
         if (!selected[Display]) screen.reset();
         if (!selected[Folders]) dirs.reset();
         if (!selected[Places]) bookmarks.reset();
+        if (!selected[Rules]) rules.reset();
         if (!selected[Background]) {
             core.look.wallpaper = "/-";
             image = {};
         }
         if (selected[ShellId]) core.term.shell = local.shell;
-        *output = SettingsTransfer::encode(core, apps, screen, dirs, image, startup, selected[ShellId], viewer, workspaces, editor, bookmarks);
+        *output = SettingsTransfer::encode(core, apps, screen, dirs, image, startup, selected[ShellId], viewer, workspaces, editor, bookmarks, rules);
         return output->empty() ? SettingsHistory::invalid : nullptr;
     }
 };
