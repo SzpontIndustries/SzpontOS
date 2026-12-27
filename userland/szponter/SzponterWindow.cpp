@@ -8,6 +8,7 @@
 #include "DuplicateSearch.hpp"
 #include "Config.hpp"
 #include "XdgApp.hpp"
+#include "../szpontdesktop/src/OpenPositionBatch.hpp"
 #include <SzpontUI/Core/String.hpp>
 #include <SzpontUI/Core/Utf8.hpp>
 #include <X11/keysym.h>
@@ -931,6 +932,8 @@ struct SzponterWindow::OpenJob {
     enum class Step { Resolve, Launch, Save } step{Step::Resolve};
     enum class Fallback { Ask, Edit, Skip } fallback{Fallback::Ask};
     size_t incompatible{};
+    std::string search_text;
+    bool exact{}, started{};
     unsigned long id{}, navigation{};
     file_version_t directory{};
     std::string cwd;
@@ -1049,6 +1052,82 @@ struct SzponterWindow::OpenJob {
         else opened = 2;
     }
 
+    bool current(size_t i, const Document &doc, bool guarded) const {
+        const auto &item = items[i];
+        if (!present(item)) return false;
+        if (!guarded && !item.match_line) return true;
+        if (item.is_symlink) {
+            char path[PATH_MAX];
+            if (!realpath(item.full_path.c_str(), path) || doc.path != path) return false;
+        }
+        file_version_t parent{}, now{};
+        return doc.parent.filesystem && directory_version(DocumentManifest::folder(doc.path), parent) &&
+               (item.match_line ? same_version(doc.parent, parent) : same_object(doc.parent, parent)) &&
+               !szpont_lversion(doc.path.c_str(), &now) && same_version(doc.version, now);
+    }
+
+    bool send(const App &app, bool desktop, bool stream, const std::string &terminal,
+              std::vector<Document> documents, std::vector<size_t> batch) {
+        if (cancelled) return false;
+        if (started) usleep(100000);
+        const bool guarded = !desktop && app.document_receiver() != App::Receiver::External;
+        size_t kept = 0;
+        bool valid = false;
+        for (size_t n = 0; n < batch.size(); ++n) {
+            if (cancelled) return false;
+            // Consecutive hits expanded from one search result share a snapshot.
+            auto i = batch[n];
+            if (!n || batch[n - 1] != i) valid = current(i, documents[n], guarded);
+            if (!valid) {
+                failures.push_back(documents[n].path + ": File or folder changed or unavailable");
+                continue;
+            }
+            if (kept != n) documents[kept] = std::move(documents[n]);
+            batch[kept++] = i;
+        }
+        if (!kept) return true;
+        documents.resize(kept);
+        batch.resize(kept);
+        if (position_source && !DocumentManifest::current(*position_source)) {
+            failures.push_back("Position list changed. Import it again.");
+            return false;
+        }
+        if (!directory_matches(cwd, directory)) {
+            failures.push_back("Folder replaced. Select again.");
+            return false;
+        }
+        if (cancelled) return false;
+        started = true;
+        // Detached launches let XdgApp replace stdin with a sealed positions0 stream.
+        auto mode = stream ? App::LaunchMode::Detached : App::LaunchMode::Inherit;
+        pid_t pid = desktop ? app.launch(terminal, {}, cwd) : app.launch_documents(documents, terminal, cwd, mode);
+        int error = errno;
+        if (pid < 0 && error == E2BIG && kept > 1) {
+            // Only split a rejected exec. Never rewind past a delivered prefix.
+            size_t mid = kept / 2;
+            return send(app, desktop, stream, terminal, {documents.begin(), documents.begin() + mid},
+                        {batch.begin(), batch.begin() + mid}) &&
+                   send(app, desktop, stream, terminal, {documents.begin() + mid, documents.end()},
+                        {batch.begin() + mid, batch.end()});
+        }
+        for (size_t n = 0; n < kept; ++n) {
+            auto i = batch[n];
+            if (pid < 0) {
+                const auto &doc = documents[n];
+                auto point = doc.line ? ":" + std::to_string(doc.line) + ":" + std::to_string(doc.column) : "";
+                failures.push_back(doc.path + point + ": " + app.name + ": " +
+                    (error == ECANCELED ? "Document or folder changed. Select again." : strerror(error)));
+                continue;
+            }
+            ++opened;
+            const auto &handler = handlers.at(types[i]);
+            if (handler.remember && handler.app.id == app.id) choices[types[i]] = app.id;
+        }
+        return true;
+    }
+
+    bool append_matches(size_t i, Document doc, const std::function<bool(const Document &)> &append);
+
     void launch() {
         if (position_source) {
             // Validate the whole selection again after any application chooser.
@@ -1073,14 +1152,14 @@ struct SzponterWindow::OpenJob {
             handler.app = std::move(installed);
         }
         // Preserve visible order within a handler, even across different MIME types.
-        using Key = std::tuple<std::string, std::string, std::string, std::string, bool>;
+        using Key = std::tuple<std::string, std::string, std::string, std::string, bool, bool>;
         struct Group {
             const App *app{};
             std::vector<size_t> indices;
         };
-        std::map<Key, Group> groups;
+        std::map<Key, size_t> group_index;
+        std::vector<Group> groups;
         std::map<std::string, App> editors;
-        incompatible = 0;
         for (size_t i = 0; i < types.size(); ++i) {
             if (cancelled) return;
             if (types[i].empty()) continue;
@@ -1109,107 +1188,89 @@ struct SzponterWindow::OpenJob {
                 app = &it->second;
                 if (app->exec.empty()) { fail(i, "SzpontEdit unavailable for this document"); continue; }
             }
-            auto &group = groups[{app->desktop_file, app->exec, app->path, app->try_exec, app->terminal}];
+            Key key{app->desktop_file, app->exec, app->path, app->try_exec, app->terminal, items[i].match_line != 0};
+            auto [entry, fresh] = group_index.try_emplace(key, groups.size());
+            if (fresh) groups.emplace_back();
+            auto &group = groups[entry->second];
             group.app = app;
             group.indices.push_back(i);
         }
         // Ask before starting any group so resuming cannot launch a document twice.
         if (incompatible) return;
-        bool started = false;
-        for (const auto &[key, group] : groups) {
+        for (const auto &group : groups) {
             const auto &indices = group.indices;
             const auto &app = *group.app;
             const bool desktop = types[indices.front()] == "desktop";
             const auto receiver = desktop ? App::Receiver::External : app.document_receiver();
             const auto format = desktop ? Format::Unsupported : app.position_format();
+            const bool matches = items[indices.front()].match_line != 0;
+            const bool stream = matches && format == Format::SzpontEdit;
             size_t limit = desktop ? 1 : app.document_batch_size();
             if (!limit) {
                 for (auto i : indices) fail(i, "Invalid Exec for " + app.name);
                 continue;
             }
             auto terminal = app.terminal ? SzpontDesktop::DesktopConfig::load().terminal : std::string{};
-            for (size_t pos = 0; pos < indices.size();) {
+            if (matches && !stream) limit = 1;
+            std::vector<Document> documents;
+            std::vector<size_t> batch;
+            SzpontDesktop::OpenPositionBatch positions;
+            auto flush = [&] {
+                if (batch.empty()) return true;
+                if (!send(app, desktop, stream, terminal, std::move(documents), std::move(batch))) return false;
+                documents.clear();
+                batch.clear();
+                positions = {};
+                return true;
+            };
+            for (auto i : indices) {
                 if (cancelled) return;
-                // Only one exec handshake in flight. Pace consecutive starts so
-                // large %f selections cannot flood the session in one burst.
-                if (started) usleep(100000);
-                size_t start = pos;
-                std::vector<Document> documents;
-                std::vector<size_t> batch;
-                while (pos < indices.size() && batch.size() < limit) {
-                    if (cancelled) return;
-                    size_t i = indices[pos];
-                    // XDG positions are valid only for a single document.
-                    bool positioned = format != Format::Unsupported && items[i].match_line;
-                    if (positioned && !batch.empty()) break;
-                    ++pos;
-                    if (types[i].empty()) continue; // Already rejected before an E2BIG retry.
-                    if (!present(items[i])) { fail(i, "File changed or unavailable"); continue; }
-                    const auto &item = items[i];
-                    Document doc{item.full_path, item.version, item.parent};
-                    if (receiver != App::Receiver::External || item.match_line) {
-                        if (item.is_symlink) {
-                            char path[PATH_MAX];
-                            auto target = targets.find(i);
-                            if (target == targets.end() || !realpath(item.full_path.c_str(), path) ||
-                                target->second.path != path) { fail(i, "Link target changed or unavailable"); continue; }
-                            doc = target->second;
+                const auto &item = items[i];
+                Document doc{item.full_path, item.version, item.parent};
+                if (item.is_symlink && (receiver != App::Receiver::External || matches)) {
+                    auto target = targets.find(i);
+                    if (target == targets.end()) { fail(i, "Link target changed or unavailable"); continue; }
+                    doc = target->second;
+                }
+                if (matches && format != Format::Unsupported) {
+                    doc.line = item.match_line;
+                    doc.column = format == Format::Nano ? item.nano_column : item.match_column;
+                }
+                if (stream) {
+                    if (!append_matches(i, std::move(doc), [&](const Document &point) {
+                        auto add = [&] { return positions.add(point.path, point.version, point.line, point.column); };
+                        if (!add()) {
+                            if (errno == E2BIG && !batch.empty() && !flush()) return false;
+                            if (!add()) {
+                                failures.push_back(point.path + ": Invalid document position");
+                                return true;
+                            }
                         }
-                        auto slash = doc.path.rfind('/');
-                        file_version_t parent{}, now{};
-                        if (!doc.parent.filesystem || !directory_version(doc.path.substr(0, slash ? slash : 1), parent) ||
-                            !(item.match_line ? same_version(doc.parent, parent) : same_object(doc.parent, parent)) ||
-                            szpont_lversion(doc.path.c_str(), &now) || !same_version(doc.version, now)) {
-                            fail(i, "File or folder changed or unavailable");
-                            continue;
-                        }
-                        if (positioned) {
-                            doc.line = item.match_line;
-                            doc.column = format == Format::Nano ? item.nano_column : item.match_column;
-                        }
-                    }
+                        documents.push_back(point);
+                        batch.push_back(i);
+                        return true;
+                    })) return;
+                } else {
                     documents.push_back(std::move(doc));
                     batch.push_back(i);
-                    if (positioned) break;
-                }
-                if (batch.empty()) continue;
-                if (position_source && !DocumentManifest::current(*position_source)) {
-                    failures.push_back("Position list changed. Import it again.");
-                    return;
-                }
-                if (!directory_matches(cwd, directory)) {
-                    for (auto i : batch) fail(i, "Folder replaced");
-                    continue;
-                }
-                if (cancelled) return;
-                started = true;
-                pid_t pid = desktop ? app.launch(terminal, {}, cwd) : app.launch_documents(documents, terminal, cwd);
-                int error = errno;
-                // A long encoded URI or the combined argv/environment can exceed
-                // execve's byte budget. Only retry a definitively rejected exec.
-                if (pid < 0 && error == E2BIG && batch.size() > 1) {
-                    limit = batch.size() / 2;
-                    pos = start;
-                    continue;
-                }
-                for (auto i : batch) {
-                    if (pid < 0) { fail(i, app.name + ": " + strerror(error)); continue; }
-                    ++opened;
-                    const auto &handler = handlers.at(types[i]);
-                    if (handler.remember && handler.app.id == app.id) choices[types[i]] = app.id;
+                    if (batch.size() == limit && !flush()) return;
                 }
             }
+            if (!flush()) return;
         }
     }
 
     void work() {
         // An accepted preference write survives navigation; only its UI result expires.
         if (step == Step::Save) result = Registry::update_defaults(choices, versions);
-        else if (step == Step::Launch && position_source && !DocumentManifest::current(*position_source))
-            failures.push_back("Position list changed. Import it again.");
-        else if (compare) launch_comparison();
         else if (step == Step::Resolve) resolve();
-        else launch();
+        else {
+            incompatible = 0;
+            if (position_source && !DocumentManifest::current(*position_source))
+                failures.push_back("Position list changed. Import it again.");
+            else if (compare) launch_comparison();
+            else launch();
+        }
     }
 
     static void *run(void *data) {
@@ -1453,7 +1514,8 @@ public:
 class OccurrencePanel final : public Widget {
 public:
     FileItem item;
-    MarkedOccurrences marked;
+    struct Mark { size_t line, column, nano_column; };
+    std::map<size_t, Mark> marked;
     size_t number{};
     Rect card;
     std::string caption;
@@ -3053,6 +3115,8 @@ struct SzponterWindow::Search {
     }
 
     size_t boundary{};
+    const std::atomic<bool> *launch_cancelled{};
+    bool positions_only() const { return destination || launch_cancelled; }
     bool backwards{};
     std::optional<FileItem> page_item;
 
@@ -3063,6 +3127,7 @@ struct SzponterWindow::Search {
         DocumentDecoder decoder(page);
         size_t remaining = size;
         while (remaining && !cancelled) {
+            if (launch_cancelled && *launch_cancelled) return ScanResult::Interrupted;
             ssize_t n = pread(fd, decoder.data(), std::min(remaining, decoder.block_size), size - remaining);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) { incomplete = true; return ScanResult::Interrupted; }
@@ -3192,14 +3257,14 @@ struct SzponterWindow::Search {
                 columns[column % capacity] = {editor.push(cp), decoder.utf8() ? nano.push(cp) : 0};
                 recent[column++ % capacity] = cp;
                 if (!found || (!backwards && offset <= boundary) || ++count <= skip.value_or(0)) return true;
-                if (hits.size() == (destination ? DocumentManifest::max_paths : OccurrencePage::limit)) {
+                if (hits.size() == (positions_only() ? DocumentManifest::max_paths : OccurrencePage::limit)) {
                     result.more = true;
                     return true;
                 }
                 size_t start = column - query.size();
                 auto pos = columns[start % capacity];
                 hits.push_back({offset, line, pos.editor, pos.nano, {}, {}});
-                if (destination) { pending = hits.size(); return true; }
+                if (positions_only()) { pending = hits.size(); return true; }
                 auto &hit = hits.back();
                 size_t before = query.size() < preview ? std::min(context, preview - query.size()) : 0;
                 start -= std::min(start, before);
@@ -3235,7 +3300,7 @@ struct SzponterWindow::Search {
                 if (status != ScanResult::Valid || candidate.hits.empty()) continue;
                 const char *label = page == &Legacy::windows1250 ? "Windows-1250" : "ISO-8859-2";
                 for (auto &match : candidate.hits) match.encoding = label;
-                hit.merge(std::move(candidate), backwards, destination ? DocumentManifest::max_paths : OccurrencePage::limit);
+                hit.merge(std::move(candidate), backwards, positions_only() ? DocumentManifest::max_paths : OccurrencePage::limit);
             }
         } else if (result != ScanResult::Valid) return false;
         if (cancelled || hit.hits.empty()) return false;
@@ -3402,6 +3467,38 @@ bool SzponterWindow::sort_ready(Scan &scan) {
     }
     job->started = true;
     return false;
+}
+
+bool SzponterWindow::OpenJob::append_matches(size_t i, Document doc,
+                                             const std::function<bool(const Document &)> &append) {
+    auto page = items[i].occurrences;
+    // Imported records and explicit panel selections already denote one exact hit.
+    if (!page || items[i].record) return append(doc);
+    std::unique_ptr<Search> replay;
+    for (;;) {
+        for (const auto &hit : page->hits) {
+            if (cancelled) return false;
+            doc.line = hit.line;
+            doc.column = hit.column;
+            if (!append(doc)) return false;
+        }
+        if (!page->more) return true;
+        // Continue after the preview, retaining only one bounded page of coordinates.
+        if (!replay) {
+            replay = std::make_unique<Search>();
+            replay->launch_cancelled = &cancelled;
+            replay->exact = exact;
+            replay->prepare(search_text);
+        }
+        replay->boundary = page->hits.back().offset;
+        auto next = items[i];
+        if (replay->query.empty() || replay->query.size() > Search::max_query ||
+            !replay->content_matches(AT_FDCWD, next)) {
+            failures.push_back(doc.path + ": Cannot verify remaining matches. Repeat the search.");
+            return !cancelled;
+        }
+        page = next.occurrences;
+    }
 }
 
 void SzponterWindow::pick_manifest(bool save, bool all, bool positions, const OccurrencePanel *panel) {
@@ -3582,7 +3679,7 @@ void OccurrencePanel::toggle_mark() {
             caption = "4096 matches marked. Unmark a match before adding another.";
             return update();
         }
-        marked.emplace(hit.offset, EditorPosition{hit.line, hit.column});
+        marked.emplace(hit.offset, Mark{hit.line, hit.column, hit.nano_column});
     }
     refresh_rows(i);
 }
@@ -3602,6 +3699,7 @@ void OccurrencePanel::refresh_rows(int selected) {
     caption = "Page " + std::to_string(number + 1) + " · " + std::to_string(marked.size()) +
               " marked across pages · M toggles mark · ←/→ pages · Enter opens · Esc closes";
     save->set_text(marked.empty() ? "Export hit…" : "Export marked…");
+    open->set_text(marked.empty() ? "Open" : "Open marked");
     rows->set_entries(std::move(entries));
     rows->set_selected(selected, false);
     rows->set_focus();
@@ -3673,6 +3771,8 @@ void SzponterWindow::open_occurrence(bool choose, bool save) {
     if (index >= item.occurrences->hits.size()) return;
     if (save) return pick_manifest(true, false, true, &panel);
     item.occurrences->hits[index].select(item);
+    item.occurrences.reset();
+    auto marked = std::move(panel.marked);
     close_occurrences();
     file_version_t parent{};
     if (!OpenJob::present(item) || !directory_version(DocumentManifest::folder(item.full_path), parent) ||
@@ -3680,7 +3780,15 @@ void SzponterWindow::open_occurrence(bool choose, bool save) {
         restart_search();
         return paste_status("Document changed. Repeating search.");
     }
-    begin_open({item}, choose);
+    std::vector<FileItem> selection;
+    for (const auto &[offset, point] : marked) {
+        item.match_line = point.line;
+        item.match_column = point.column;
+        item.nano_column = point.nano_column;
+        selection.push_back(item);
+    }
+    if (selection.empty()) selection.push_back(std::move(item));
+    begin_open(std::move(selection), choose);
 }
 
 bool SzponterWindow::drained() const {
@@ -4860,7 +4968,10 @@ void SzponterWindow::begin_open(std::vector<FileItem> items, bool choose, bool c
     job->directory = directory_;
     job->cwd = current_path_;
     job->items = std::move(items);
-    if (!job->items.empty() && job->items.front().record) job->position_source = position_source_;
+    job->search_text = trim(search_->text());
+    job->exact = match_case_;
+    if (std::any_of(job->items.begin(), job->items.end(), [](const auto &item) { return item.record; }))
+        job->position_source = position_source_;
     job->choose = choose;
     job->compare = compare;
     if (compare) job->step = OpenJob::Step::Launch;
@@ -4930,7 +5041,9 @@ void SzponterWindow::finish_open() {
         job->step = OpenJob::Step::Save;
         return queue_open(std::move(job));
     }
-    std::string summary = "Opened: " + std::to_string(job->opened) + ", failed: " + std::to_string(job->failures.size());
+    // A stale manifest stops all remaining groups with one diagnostic.
+    size_t failed = job->position_source ? job->items.size() - job->opened : job->failures.size();
+    std::string summary = "Opened: " + std::to_string(job->opened) + ", failed: " + std::to_string(failed);
     if (job->step == OpenJob::Step::Save) {
         using Status = OpenJob::Registry::UpdateStatus;
         auto &result = job->result;
@@ -4958,7 +5071,7 @@ void SzponterWindow::finish_open() {
             break;
         }
     }
-    if (job->items.size() == 1 && !job->failures.empty()) return paste_status(job->failures.front());
+    if (!job->opened && job->items.size() == 1 && !job->failures.empty()) return paste_status(job->failures.front());
     paste_status(summary);
     if (!job->failures.empty() && !editing_name() && !dialog_->is_visible() && !documents_->is_visible() && !report_->is_visible()) {
         FileOperations::Result report;
