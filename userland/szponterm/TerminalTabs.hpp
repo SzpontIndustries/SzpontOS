@@ -26,6 +26,9 @@ struct WindowLayout {
 };
 
 class TerminalTabs;
+struct ClosedTabQueue;
+struct HistoryOperation;
+enum class HistoryEdit;
 struct LayoutIds {
     uint64_t next_id{};
     std::set<uint64_t> used_ids;
@@ -50,6 +53,7 @@ struct Workspace {
     bool needs_merge{}, unreadable{};
     uint64_t next_order{};
     LayoutIds ids;
+    std::shared_ptr<ClosedTabQueue> history;
     std::map<TerminalTabs *, std::shared_ptr<SzpontUI::Window>> windows;
     TerminalTabs *create(const std::string &title = {});
     void retire(TerminalTabs *tabs, int status);
@@ -75,7 +79,15 @@ private:
     using HistoryEntry = std::shared_ptr<const ClosedTab>;
     std::optional<ClosedTabHistory> closed_tabs_; // menu snapshot only
     file_version_t history_version_{};
-    std::map<const SzpontTerminal::TerminalWidget *, uint64_t> closing_generation_;
+    std::map<const SzpontTerminal::TerminalWidget *, std::shared_ptr<HistoryOperation>> closing_history_;
+    std::set<const SzpontTerminal::TerminalWidget *> checking_history_;
+    void queue_history(std::shared_ptr<HistoryOperation> operation);
+    static void pump_history(Workspace &workspace);
+    void read_closed(HistoryEdit edit, std::function<void(TerminalTabs &, HistoryOperation &)> callback);
+    void display_history(ClosedTabHistory history);
+    void reopen_checked(ClosedTabHistory &history, HistoryEntry entry, std::string replacement);
+    void finish_retire();
+    bool waiting_history_{};
     void show_history();
     void select_history(int index);
     void reopen_tab(HistoryEntry entry = {}, std::string replacement = {});
@@ -137,7 +149,8 @@ private:
     std::weak_ptr<SzpontTerminal::TerminalWidget> restored_active_;
     void attach_tab(Tab tab, bool shell);
     Tab pending_;
-    void request_close(Tab target, const Review &approved = {}, bool committed = false, uint64_t close_generation = 0);
+    void request_close(Tab target, const Review &approved = {}, bool committed = false,
+                       std::optional<uint64_t> close_generation = {});
     void remove_tab(SzpontTerminal::TerminalWidget *view);
     void switch_tab(int index);
     void move_active(int destination);
