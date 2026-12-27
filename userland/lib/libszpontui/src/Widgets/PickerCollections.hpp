@@ -107,7 +107,7 @@ struct PickerCollections {
 #include "PickerCollectionJournal.hpp"
 
 struct CollectionEdit {
-    enum Operation { Read, Create, Update, Delete } operation{Read};
+    enum Operation { Read, Create, Update, Delete, Merge, Move } operation{Read};
     std::string name;
     using Documents = PickerCollections::Documents;
     // Empty is unambiguous: the codec forbids empty named sets.
@@ -128,7 +128,141 @@ struct CollectionEdit {
         return std::equal(a.begin(), a.end(), b.begin(), b.end(), same);
     }
 
-    void execute(const PickerViewProfile &profile, int (*read_version)(const std::string &, DocumentVersion &, bool)) {
+    using Reader = int (*)(const std::string &, DocumentVersion &, bool);
+    struct Input {
+        std::string set;
+        CollectedDocument doc;
+        int issue{};
+        bool included{};
+        size_t position{};
+        bool duplicate{}, conflict{};
+
+        int check(Reader read_version) const {
+            DocumentVersion now;
+            if (int rc = read_version(doc.path, now, true)) return rc;
+            return doc.approved.same_parent(now) && doc.approved.file.same_revision(now.file) ? 0 : EAGAIN;
+        }
+    };
+    std::vector<std::string> sources;
+    std::vector<Input> inputs;
+    uint64_t expected_revision{};
+    file_version_t expected_version{};
+    bool preview{};
+    size_t selected{}, duplicates{}, unavailable{}, conflicts{};
+    bool transfer() const { return operation == Merge || operation == Move; }
+
+    // The destination prefix is immutable. Keep original approvals even when
+    // unavailable; moving a reference never approves a replacement file.
+    void plan() {
+        documents.clear();
+        base.clear(); // remainder of the single move source
+        selected = duplicates = unavailable = conflicts = 0;
+        std::map<std::string, size_t> positions;
+        for (auto &row : inputs) {
+            row.duplicate = row.conflict = false;
+            unavailable += row.issue != 0;
+            if (!row.included) {
+                row.position = 0;
+                if (operation == Move) {
+                    base.push_back(row.doc);
+                    row.position = base.size();
+                }
+                continue;
+            }
+            selected += row.set != name;
+            auto [it, added] = positions.emplace(row.doc.path, documents.size());
+            row.position = it->second + 1;
+            if (added) documents.push_back(row.doc);
+            else if (same(documents[it->second], row.doc)) {
+                row.duplicate = true;
+                ++duplicates;
+            } else {
+                row.conflict = true;
+                ++conflicts;
+            }
+        }
+        error.clear();
+        if (conflicts) error = "Revision conflict: exclude conflicting entries or repair the sets first.";
+        else if (!selected) error = "Select documents to transfer.";
+        else if (documents.size() > FilePicker::collection_limit) error = "Too many documents. Exclude some entries.";
+        else if (result.sets.size() >= PickerCollections::max_sets && !result.sets.count(name) &&
+                 !(operation == Move && base.empty())) error = "Limit: 16 document sets.";
+    }
+
+    bool prepare_transfer(Reader read_version) {
+        auto &sets = result.sets;
+        if (expected_revision != result.revision || !picker_revision(expected_version, result.version)) {
+            state = ProfileSave::Conflict;
+            return false;
+        }
+        if (!PickerCollections::valid_text(name, 64) || ProfileIO::trim(name) != name ||
+            sources.empty() || (operation == Move && sources.size() != 1)) return false;
+        std::set<std::string> seen{name};
+        size_t index = 0;
+        auto append = [&](const std::string &from) {
+            for (const auto &doc : sets.at(from)) {
+                if (preview) {
+                    inputs.push_back({from, doc, 0, from == name || operation == Merge});
+                    inputs.back().issue = inputs.back().check(read_version);
+                } else {
+                    if (index >= inputs.size()) return false;
+                    auto &row = inputs[index];
+                    if (row.set != from || !same(row.doc, doc) || (from == name && !row.included)) return false;
+                    row.doc = doc;
+                }
+                ++index;
+            }
+            return true;
+        };
+        if (sets.count(name) && !append(name)) return false;
+        for (const auto &from : sources)
+            if (!seen.insert(from).second || !sets.count(from) || !append(from)) return false;
+        if (index != inputs.size()) return false;
+        plan();
+        if (preview) {
+            state = ProfileSave::Saved;
+            return false;
+        }
+        if (!error.empty() || result.revision == UINT64_MAX) return false;
+        if (operation == Move) {
+            if (base.empty()) sets.erase(sources.front());
+            else sets.at(sources.front()) = std::move(base);
+        }
+        sets[name] = std::move(documents);
+        return true;
+    }
+
+    template<class Current>
+    bool prepare_single(Current current) {
+        auto &sets = result.sets;
+        if (auto it = sets.find(name); it != sets.end()) disk = it->second;
+        // Rebase just this name onto the locked catalogue. Never hold the
+        // journal locks across user interaction, even on a second conflict.
+        if (!equal(base, disk)) {
+            if (copy) {
+                error = "Name already used. Choose another name.";
+                return false;
+            }
+            for (const auto &doc : documents) local_valid.push_back(current(doc));
+            for (const auto &doc : disk) disk_valid.push_back(current(doc));
+            review = true;
+            state = ProfileSave::Conflict;
+            return false;
+        }
+        if (accept_disk) {
+            state = ProfileSave::Saved;
+            return false;
+        }
+        if (result.revision == UINT64_MAX || (operation == Create) != disk.empty()) {
+            error = "Cannot apply this edit. Reload sets.";
+            return false;
+        }
+        if (operation == Delete) sets.erase(name);
+        else sets[name] = std::move(documents);
+        return true;
+    }
+
+    void execute(const PickerViewProfile &profile, Reader read_version) {
         if (!profile.attached()) return;
         PickerCollectionJournal journal(profile);
         state = journal.resolve(result);
@@ -140,35 +274,12 @@ struct CollectionEdit {
         state = ProfileSave::Failed;
         if (!profile.attached()) return;
         auto &sets = result.sets;
-        if (auto it = sets.find(name); it != sets.end()) disk = it->second;
         auto current = [&](const CollectedDocument &doc) {
             DocumentVersion now;
             return !read_version(doc.path, now, true) && doc.approved.same_parent(now) &&
                    doc.approved.file.same_revision(now.file);
         };
-        // Rebase just this name onto the locked catalogue. Never hold the
-        // journal locks across user interaction, even on a second conflict.
-        if (!equal(base, disk)) {
-            if (copy) {
-                error = "Name already used. Choose another name.";
-                return;
-            }
-            for (const auto &doc : documents) local_valid.push_back(current(doc));
-            for (const auto &doc : disk) disk_valid.push_back(current(doc));
-            review = true;
-            state = ProfileSave::Conflict;
-            return;
-        }
-        if (accept_disk) {
-            state = ProfileSave::Saved;
-            return;
-        }
-        if (result.revision == UINT64_MAX || (operation == Create) != disk.empty()) {
-            error = "Cannot apply this edit. Reload sets.";
-            return;
-        }
-        if (operation == Delete) sets.erase(name);
-        else sets[name] = std::move(documents);
+        if (!(transfer() ? prepare_transfer(read_version) : prepare_single(current))) return;
         ++result.revision; // Keep the revision even after deleting the last set.
         PickerCollections::Codec codec;
         if (!codec.process(result)) {
@@ -176,9 +287,20 @@ struct CollectionEdit {
             state = ProfileSave::Failed;
             return;
         }
-        auto kind = operation == Create ? PickerCollectionJournal::Create :
+        auto kind = operation == Merge ? PickerCollectionJournal::Merge :
+                    operation == Move ? PickerCollectionJournal::Move :
+                    operation == Create ? PickerCollectionJournal::Create :
                     operation == Update ? PickerCollectionJournal::Update : PickerCollectionJournal::Delete;
         state = journal.save(kind, result, codec.bytes, [&] {
+            if (transfer()) {
+                for (const auto &row : inputs) {
+                    if (row.included && row.check(read_version) != row.issue) {
+                        error = "Document status changed. Preview again: " + row.doc.path;
+                        return false;
+                    }
+                }
+                return true;
+            }
             if (operation == Delete) return true;
             const auto &next = sets.at(name);
             for (size_t i = 0; i < next.size(); ++i) {

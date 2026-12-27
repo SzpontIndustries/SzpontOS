@@ -2805,6 +2805,7 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<ListBox> set_list{std::make_shared<NavigationInput<ListBox>>()};
     std::shared_ptr<TextBox> set_name{std::make_shared<NavigationInput<TextBox>>()};
     std::shared_ptr<Button> reload_sets{std::make_shared<Button>("Reload sets")};
+    std::shared_ptr<Button> organize_sets{std::make_shared<Button>("Merge / move…")};
     std::shared_ptr<Button> load_set{std::make_shared<Button>("Load")};
     std::shared_ptr<Button> save_set{std::make_shared<Button>("Save new")};
     std::shared_ptr<Button> update_set{std::make_shared<Button>("Update")};
@@ -3131,7 +3132,7 @@ struct FilePicker::Content : Widget {
         set_name->set_placeholder("New set name");
         set_name->set_visible(false);
         set_list->set_visible(false);
-        for (const auto &button : {reload_sets, load_set, save_set, update_set, delete_set}) {
+        for (const auto &button : {reload_sets, organize_sets, load_set, save_set, update_set, delete_set}) {
             add_child(button);
             button->set_visible(false);
         }
@@ -3139,6 +3140,12 @@ struct FilePicker::Content : Widget {
         set_list->on_activated.connect([this](int) { restore_set(); });
         load_set->on_click.connect([this] { restore_set(); });
         reload_sets->on_click.connect([this] { edit_sets(CollectionEdit::Read); });
+        organize_sets->on_click.connect([this] {
+            int i = set_list->selected();
+            if (!io || !sets_loaded || sets_busy || relocation || checking_collection() || i < 0) return;
+            reset_confirmation();
+            set_review->organize(saved_sets, set_list->item_at(i).title);
+        });
         save_set->on_click.connect([this] { edit_sets(CollectionEdit::Create); });
         update_set->on_click.connect([this] { edit_sets(CollectionEdit::Update); });
         delete_set->on_click.connect([this] { edit_sets(CollectionEdit::Delete); });
@@ -3325,10 +3332,21 @@ struct FilePicker::Content : Widget {
         });
         draft_review->recover->on_click.connect([this] { use_draft(true); });
         set_review->cancel->on_click.connect([this] { dismiss_set_review(); });
-        set_review->accept->on_click.connect([this] { resolve_set(CollectionEdit::Read); });
-        set_review->copy->on_click.connect([this] { resolve_set(CollectionEdit::Create); });
-        set_review->merge->on_click.connect([this] { resolve_set(CollectionEdit::Update); });
-        set_review->remove->on_click.connect([this] { resolve_set(CollectionEdit::Delete); });
+        set_review->accept->on_click.connect([this] {
+            resolve_set(set_review->organizing ? CollectionEdit::Move : CollectionEdit::Read);
+        });
+        set_review->copy->on_click.connect([this] {
+            if (!set_review->organizing) return resolve_set(CollectionEdit::Create);
+            int i = set_review->list->selected();
+            if (i >= 0 && !set_review->previewed) set_review->name->set_text(set_review->names[i]);
+        });
+        set_review->merge->on_click.connect([this] {
+            resolve_set(set_review->organizing ? CollectionEdit::Merge : CollectionEdit::Update);
+        });
+        set_review->remove->on_click.connect([this] {
+            if (set_review->organizing) set_review->choose_sources(0);
+            else resolve_set(CollectionEdit::Delete);
+        });
         add_child(bookmark_review);
         bookmark_review->on_dismissed.connect([this] {
             status.clear();
@@ -3772,7 +3790,8 @@ struct FilePicker::Content : Widget {
     void submit_set(std::unique_ptr<CollectionEdit> edit) {
         reset_confirmation();
         sets_busy = true;
-        status = edit->operation == CollectionEdit::Read || edit->accept_disk ? "Reading document sets…" : "Saving document sets…";
+        status = edit->preview ? "Checking documents…" : edit->operation == CollectionEdit::Read || edit->accept_disk ?
+                 "Reading document sets…" : "Saving document sets…";
         if (set_review->is_visible()) {
             set_review->set_waiting(true);
             set_review->message = status;
@@ -3790,6 +3809,7 @@ struct FilePicker::Content : Widget {
         set_review->set_visible(false);
         set_review->edit = {};
         set_review->rows.clear();
+        set_review->names.clear();
         status = "Working list kept.";
         if (collected->is_visible()) collected->set_focus();
         else files->set_focus();
@@ -3799,6 +3819,11 @@ struct FilePicker::Content : Widget {
     void resolve_set(CollectionEdit::Operation op) {
         auto &panel = *set_review;
         if (!io || sets_busy || !panel.is_visible()) return;
+        if (panel.organizing) {
+            if (!sets_loaded) return;
+            if (auto request = panel.request(op)) submit_set(std::move(request));
+            return;
+        }
         auto edit = std::make_unique<CollectionEdit>();
         edit->name = panel.edit.name;
         edit->operation = op;
@@ -3835,6 +3860,13 @@ struct FilePicker::Content : Widget {
         sets_busy = false;
         if (set_review->is_visible()) set_review->set_waiting(false);
         if (!files->multiple_ || !io || io->account != geteuid() || io->account != getuid()) return;
+        if (edit.preview && edit.state == ProfileSave::Saved) {
+            if (set_review->is_visible() && set_review->organizing) {
+                set_review->edit = std::move(edit);
+                set_review->show_plan(0);
+            }
+            return;
+        }
         if (edit.review && closing->phase == Phase::Browsing) {
             set_review->present(std::move(edit));
             update_collection_buttons();
@@ -3865,6 +3897,7 @@ struct FilePicker::Content : Widget {
             set_list->set_selected(selected);
             if (edit.operation == CollectionEdit::Create && !edit.copy && !edit.accept_disk) set_name->set_text({});
             if (edit.state == ProfileSave::PublishedUnsynced) status = "Sets saved. Disk sync will retry on close.";
+            else if (edit.transfer()) status = "Saved. Load the selected set to open it.";
             else if (edit.accept_disk) status = "Disk version accepted. Working list kept.";
             else if (edit.operation != CollectionEdit::Read) status = "Document sets saved.";
             else if (!unresolved()) status = saved_sets.sets.empty() ? "No saved sets yet." : "Select a set and choose Load.";
@@ -3875,6 +3908,11 @@ struct FilePicker::Content : Widget {
             else status = edit.error.empty() ? "Cannot read document sets. Reload sets." : edit.error;
             if (edit.operation == CollectionEdit::Read || edit.state != ProfileSave::Failed) sets_loaded = false;
             if (set_review->is_visible()) {
+                if (!sets_loaded && set_review->organizing) {
+                    set_review->set_waiting(true);
+                    set_review->cancel->set_enabled(true);
+                    status = "Catalogue revision changed or pending. Cancel and reload sets.";
+                }
                 set_review->message = status;
                 set_review->update();
             }
@@ -3903,7 +3941,7 @@ struct FilePicker::Content : Widget {
         preview_toggle->set_visible(!visible);
         set_list->set_visible(visible);
         set_name->set_visible(visible);
-        for (const auto &button : {reload_sets, load_set, save_set, update_set, delete_set})
+        for (const auto &button : {reload_sets, organize_sets, load_set, save_set, update_set, delete_set})
             button->set_visible(visible);
         if (visible && !relocation && (!sets_loaded || (!collected->is_visible() && restored_name.empty())))
             edit_sets(CollectionEdit::Read);
@@ -3942,6 +3980,7 @@ struct FilePicker::Content : Widget {
         bool writable = ready && !collection.empty() && !unresolved();
         reload_sets->set_enabled(io && !sets_busy && idle);
         load_set->set_enabled(named);
+        organize_sets->set_enabled(named);
         delete_set->set_enabled(named);
         update_set->set_enabled(named && !collection.empty() && can_update(set_list->item_at(set_list->selected()).title));
         save_set->set_enabled(writable);
@@ -5740,6 +5779,7 @@ struct FilePicker::Content : Widget {
                 }
                 set_name->set_bounds({gap, controls_y, right - gap, row});
                 reload_sets->set_bounds({gap, height() - row - gap, ui_px(128), row});
+                organize_sets->set_bounds({gap * 2 + ui_px(128), height() - row - gap, ui_px(144), row});
                 int space = ui_px(6), unit = (width() - gap * 2 - space * 5) / 7;
                 int left = gap;
                 for (const auto &control : {basket, earlier, later, discard, use_current, recheck}) {
@@ -5858,7 +5898,8 @@ struct FilePicker::Content : Widget {
             painter.pop_clip();
         }
         int right = edit_name->is_visible() ? edit_name->bounds().x : cancel->bounds().x;
-        Rect message{ui_px(148), height() - ui_px(44), std::max(0, right - ui_px(148)), ui_px(36)};
+        int left = organize_sets->is_visible() ? organize_sets->bounds().right() + ui_px(8) : ui_px(148);
+        Rect message{left, height() - ui_px(44), std::max(0, right - left), ui_px(36)};
         painter.push_clip(message);
         if (!recent_error.empty() || !view_error.empty() || !draft_error.empty()) {
             message.height /= 2;

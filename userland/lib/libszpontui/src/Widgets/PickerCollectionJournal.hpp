@@ -3,7 +3,7 @@
 // Share the picker's pinned sibling CAS, private staging names and sync/cleanup
 // protocol. For sets, Record::epoch is the resulting catalogue revision.
 struct PickerCollectionJournal : private PickerJournal {
-    enum Change : uint64_t { Create = 1, Update, Delete };
+    enum Change : uint64_t { Create = 1, Update, Delete, Merge, Move };
     static constexpr uint64_t magic = 0x31524a5343505a53ULL; // SZPCSJR1
 
     explicit PickerCollectionJournal(const PickerViewProfile &p)
@@ -23,7 +23,7 @@ struct PickerCollectionJournal : private PickerJournal {
     bool valid_record() const {
         return record.format == magic && record.account == profile.account &&
                record.checksum == record.digest() && record.epoch &&
-               record.operation >= Create && record.operation <= Delete &&
+               record.operation >= Create && record.operation <= Move &&
                PickerIdentity::same(record.parent, profile.pinned) && record.parent.filesystem &&
                record.staged.filesystem == record.parent.filesystem &&
                !PickerIdentity::same(record.staged, record.original) &&
@@ -71,8 +71,13 @@ struct PickerCollectionJournal : private PickerJournal {
             size_t added = 0, removed = 0;
             for (const auto &item : next.sets) added += !current.sets.count(item.first);
             for (const auto &item : current.sets) removed += !next.sets.count(item.first);
-            if (added != (record.operation == Create) || removed != (record.operation == Delete) ||
-                (record.operation == Update && next.sets.empty())) return ProfileSave::Conflict;
+            if (record.operation == Merge || record.operation == Move) {
+                // Moving the last entry can retire the source and create the
+                // destination in the same publication.
+                if (current.sets.empty() || next.sets.empty() || added > 1 ||
+                    removed > size_t(record.operation == Move)) return ProfileSave::Conflict;
+            } else if (added != (record.operation == Create) || removed != (record.operation == Delete) ||
+                       (record.operation == Update && next.sets.empty())) return ProfileSave::Conflict;
             // The marker itself may have been installed without a confirmed sync.
             int dir = ::open(profile.directory.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
             if (dir < 0) return ProfileSave::Indeterminate;
