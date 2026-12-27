@@ -1826,6 +1826,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     report_->done->on_click.connect([this] {
         report_->stop_balance();
         review_.reset();
+        terminal_plan_.reset();
         auto pending = std::move(report_->pending);
         report_->set_visible(false);
         report_->pending = {};
@@ -1869,6 +1870,11 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     report_->folder->on_return_pressed.connect([this](const std::string &) { redirect_transfer(); });
     report_->retry->on_click.connect([this] {
         if (executor_.active() || waiting_ || closing_ || !report_->is_visible()) return;
+        if (terminal_plan_) {
+            auto plan = std::move(terminal_plan_);
+            report_->done->on_click();
+            return launch_terminal(std::move(plan));
+        }
         if (report_->pending.operation == Operation::FindLinks) return hard_link_action(false);
         if (review_) {
             auto job = std::move(review_);
@@ -2036,6 +2042,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     });
     template_list_->on_activated.connect([this](int) { new_folder_name_->set_focus(); });
     terminal_btn_->on_click.connect([this]() { open_terminal(); });
+    terminal_tabs_.on_click.connect([this] { open_terminal(true); });
     hidden_btn_->on_click.connect([this]() { toggle_hidden(); });
     restore_windows_.on_click.connect([this] { if (!closing_) toggle_restore(); });
     sort_btn_->on_click.connect([this] { change_order(false); });
@@ -4827,18 +4834,7 @@ void SzponterWindow::show_apps(std::shared_ptr<OpenJob> job) {
     update();
 }
 
-void SzponterWindow::open_terminal() {
-    if (!current_directory()) return unavailable();
-    error_.clear();
-    auto program = SzpontDesktop::DesktopConfig::load().terminal;
-    std::vector<std::string> args{program};
-    if (program == "/usr/bin/szponterm" || program == "/bin/szponterm")
-        args.insert(args.end(), {"--no-restore", "--working-directory", current_path_});
-    if (SzpontDesktop::XdgApp::launch_command(std::move(args), current_path_) < 0) {
-        error_ = std::string("Could not launch terminal: ") + strerror(errno);
-        update();
-    }
-}
+#include "TerminalLocations.inc"
 
 void SzponterWindow::toggle_hidden() {
     if (collection_) return;
@@ -6018,6 +6014,7 @@ void SzponterWindow::prompt_trash_action(bool empty) {
 }
 
 void SzponterWindow::show_report(FileOperations::Result result, FileOperations::Request retry) {
+    terminal_plan_.reset();
     bool recovery = result.recovery.id != 0;
     report_->recheck = recovery && !result.ok && (!result.trash_recovery || !result.recovery.revision);
     if (recovery) {
@@ -6257,6 +6254,7 @@ void SzponterWindow::selection_state() {
     duplicate_btn_->set_enabled(selected && idle);
     open_with_btn_->set_enabled(selected);
     open_folders_->set_enabled(selected);
+    terminal_tabs_.set_enabled(selected && idle && !waiting_);
     open_action_.set_enabled(selected);
     inspect_.set_enabled(selected && idle);
     undo_btn_->set_enabled(!undo_history_.empty() && idle && !editing_name());
@@ -6276,6 +6274,7 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
         if (!trash) {
             add(&open_action_);
             add(open_with_btn_.get());
+            add(&terminal_tabs_);
             if (selected_.size() == 2) add(&compare_action_);
             FileItem entry;
             if (selected_item(entry)) {
@@ -6583,6 +6582,7 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
 
     if (report_->is_visible()) {
         if (key == XK_Escape) report_->done->on_click();
+        else if (terminal_plan_ && key == XK_Return) report_->retry->on_click();
         event.accept();
         return;
     }
@@ -6745,7 +6745,7 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
             return;
         }
         if (key == XK_F3) { open_selection(true); event.accept(); return; }
-        if (key == XK_F4) { open_terminal(); event.accept(); return; }
+        if (key == XK_F4) { open_terminal(mods.shift); event.accept(); return; }
         if (key == XK_F5) { load_directory(current_path_, Route::Refresh); event.accept(); return; }
         if (key == XK_F6 && recursive_ && search_contents_ && !collection_) { show_occurrences(); event.accept(); return; }
         if (key == XK_F7) { open_selection(false, true); event.accept(); return; }

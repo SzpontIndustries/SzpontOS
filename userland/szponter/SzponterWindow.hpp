@@ -253,7 +253,10 @@ private:
     void cancel_open();
     bool valid_open(const OpenJob &job) const;
     void show_apps(std::shared_ptr<OpenJob> job);
-    void open_terminal();
+    struct TerminalPlan;
+    std::shared_ptr<TerminalPlan> terminal_plan_;
+    void open_terminal(bool selection = false);
+    void launch_terminal(std::shared_ptr<TerminalPlan> plan);
     void toggle_hidden();
     enum class NameEdit { Inactive, Folder, DirectoryTree, Document, Link, Rename, BatchRename, Paste };
     void locate_link(const FileItem &item, bool enter);
@@ -358,6 +361,7 @@ private:
     std::shared_ptr<SzpontUI::Button> new_window_{std::make_shared<SzpontUI::Button>("New window  Ctrl+T")};
     std::shared_ptr<SzpontUI::Button> open_folders_{std::make_shared<SzpontUI::Button>("Open folders in windows  Ctrl+Shift+T")};
     std::shared_ptr<SzpontUI::Button> terminal_btn_{std::make_shared<SzpontUI::Button>("Terminal  F4")};
+    SzpontUI::Button terminal_tabs_{"Otwórz w kartach terminala…  Shift+F4"};
     std::shared_ptr<SzpontUI::Button> hidden_btn_{std::make_shared<SzpontUI::Button>("Hidden files  Ctrl+H")};
     SzpontUI::Button restore_windows_{"Restore windows on startup"};
     SzpontUI::Button retry_review_{"Resume session merge…"};
