@@ -2,6 +2,7 @@
 
 #include <string>
 #include <memory>
+#include <optional>
 #include <deque>
 #include <vector>
 #include <pthread.h>
@@ -90,12 +91,19 @@ private:
     unsigned long sequence_{0};
 };
 
+enum class Resolution { Automatic, Pending, Local, Disk, Both };
+
 struct ChangeFragment {
     std::string title;
     std::vector<std::string> rows;
+    Resolution resolution{Resolution::Automatic};
+    // Half-open line ranges into the three immutable snapshots.
+    size_t first[3]{}, last[3]{};
+    size_t source{0}; // zero for the format summary
+    std::optional<char> ending; // independent separator edit; zero means EOF
 };
 
-enum class Operation { Open, Reload, Inspect, Compare, Save, Publish, Claim, Remove };
+enum class Operation { Open, Reload, Inspect, Compare, Merge, Save, Publish, Claim, Remove };
 
 // Ownership passes GUI -> worker -> GUI. The live buffer and widgets never
 // cross the thread boundary. Only the worker operates on a session lease.

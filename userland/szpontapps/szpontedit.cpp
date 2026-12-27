@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
+#include <X11/Xlib.h>
 
 namespace {
 
@@ -45,7 +46,10 @@ bool parse_position(std::string_view input, Position &position) {
 class ReviewPanel final : public Widget {
 public:
     ReviewPanel() : Widget("ReviewPanel") {
-        for (auto &button : {previous_, next_, keep, copy, reload, overwrite}) add_child(button);
+        for (auto &button : {previous_, next_, keep, copy, reload, overwrite, local_, disk_, both_, merge}) add_child(button);
+        local_->on_click.connect([this]() { choose(Resolution::Local); });
+        disk_->on_click.connect([this]() { choose(Resolution::Disk); });
+        both_->on_click.connect([this]() { choose(Resolution::Both); });
         previous_->on_click.connect([this]() { step(-1); });
         next_->on_click.connect([this]() { step(1); });
         overwrite->set_style(ButtonStyle::Danger);
@@ -59,6 +63,10 @@ public:
         overwrite->set_enabled(job_->overwrite_blocked.empty());
         previous_->set_enabled(job_->fragments.size() > 1);
         next_->set_enabled(job_->fragments.size() > 1);
+        for (size_t i = 0; i < job_->fragments.size(); ++i) {
+            if (job_->fragments[i].resolution == Resolution::Pending) { index_ = int(i); break; }
+        }
+        refresh();
         set_visible(true);
         window()->set_focus_scope(this);
         keep->set_focus();
@@ -70,6 +78,7 @@ public:
         job_->overwrite_blocked = "Disk changed again. Esc, then F7 to refresh.";
         overwrite->set_enabled(false);
         reload->set_enabled(false);
+        refresh();
         keep->set_focus();
         update();
     }
@@ -84,7 +93,7 @@ public:
         Widget::arrange(bounds);
         int gap = ui_px(8), row = ThemeManager::instance().control_height();
         int x = gap, y = gap;
-        for (auto &button : {previous_, next_, keep, copy, reload, overwrite}) {
+        for (auto &button : {previous_, next_, keep, copy, reload, overwrite, local_, disk_, both_, merge}) {
             int w = ui_px(100);
             if (x > gap && x + w + gap > width()) { x = gap; y += row + gap; }
             button->set_bounds({x, y, w, row});
@@ -97,6 +106,7 @@ public:
     std::shared_ptr<Button> copy{std::make_shared<Button>("Save copy")};
     std::shared_ptr<Button> reload{std::make_shared<Button>("Reload")};
     std::shared_ptr<Button> overwrite{std::make_shared<Button>("Overwrite")};
+    std::shared_ptr<Button> merge{std::make_shared<Button>("Merge")};
 
 protected:
     void on_key_down(KeyEvent &event) override {
@@ -125,6 +135,7 @@ protected:
         std::string heading = "No text differences — check file identity and permissions.";
         if (!items.empty()) heading = "Change " + std::to_string(index_ + 1) + " / " +
             std::to_string(items.size()) + " — " + items[index_].title;
+        if (pending_) heading += " — unresolved: " + std::to_string(pending_);
         painter.draw_text({pad, top_, w, line}, heading, theme.default_font(), theme.text_primary());
         auto &blocked = job_->overwrite_blocked;
         painter.draw_text({pad, height() - line - pad, w, line},
@@ -146,23 +157,45 @@ protected:
     }
 
 private:
+    void refresh() {
+        const auto &items = job_->fragments;
+        pending_ = std::count_if(items.begin(), items.end(), [](const ChangeFragment &f) {
+            return f.resolution == Resolution::Pending;
+        });
+        auto choice = items.empty() ? Resolution::Automatic : items[index_].resolution;
+        for (auto &button : {local_, disk_, both_})
+            button->set_enabled(choice != Resolution::Automatic && job_->overwrite_blocked.empty());
+        local_->set_accent(choice == Resolution::Local);
+        disk_->set_accent(choice == Resolution::Disk);
+        both_->set_accent(choice == Resolution::Both);
+        merge->set_enabled(!pending_ && job_->overwrite_blocked.empty());
+        update();
+    }
+    void choose(Resolution choice) {
+        job_->fragments[index_].resolution = choice;
+        refresh();
+    }
     void step(int delta) {
         int count = int(job_->fragments.size());
         if (!count) return;
         index_ = (index_ + count + delta) % count;
         first_ = offset_ = 0;
-        update();
+        refresh();
     }
     void scroll(int delta) { first_ = std::max(0, first_ + delta); update(); }
     std::shared_ptr<Button> previous_{std::make_shared<Button>("Previous")};
     std::shared_ptr<Button> next_{std::make_shared<Button>("Next")};
+    std::shared_ptr<Button> local_{std::make_shared<Button>("Local")};
+    std::shared_ptr<Button> disk_{std::make_shared<Button>("Disk")};
+    std::shared_ptr<Button> both_{std::make_shared<Button>("Both (L+D)")};
+    size_t pending_{0};
     std::shared_ptr<FileJob> job_;
     int index_{0}, first_{0}, offset_{0}, top_{0}, page_{1};
 };
 
 class Editor;
 
-class EditorWindow final : public Window {
+class EditorWindow final : public SzpontUI::Window {
 public:
     EditorWindow() : Window({ui_px(707), ui_px(492)}, "Text Editor") {}
     Editor *editor{nullptr};
@@ -186,7 +219,8 @@ public:
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
                  new_, open_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, keep_, copy_, query_, previous_, next_,
                  case_, selection_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
-                 compare_, format_, bom_, lf_, crlf_, cr_, text_, review_, dialog_}) add_child(item);
+                 compare_, format_, bom_, lf_, crlf_, cr_, text_, alternate_, review_, dialog_}) add_child(item);
+        alternate_->set_visible(false);
         for (auto &button : {bom_, lf_, crlf_, cr_}) button->set_visible(false);
         format_->on_click.connect([this]() {
             bool show = !bom_->is_visible();
@@ -211,6 +245,18 @@ public:
         review_->copy->on_click.connect([this]() { end_review(); choose_file(PickerMode::Copy); });
         review_->reload->on_click.connect([this]() { resolve(false); });
         review_->overwrite->on_click.connect([this]() { resolve(true); });
+        review_->merge->on_click.connect([this]() {
+            auto item = end_review();
+            if (!current(*item)) return status("Buffer changed. Compare again (F7).", true);
+            ++generation_;
+            auto job = request(Operation::Merge);
+            job->path = item->path;
+            job->reviewed = std::make_unique<Document>(std::move(item->document));
+            job->buffer = std::move(item->buffer);
+            job->fragments = std::move(item->fragments);
+            status("Verifying merge…");
+            io_.submit(std::move(job));
+        });
         query_->set_placeholder("Find");
         replacement_->set_placeholder("Replace with");
         search_visible(false);
@@ -234,8 +280,8 @@ public:
         copy_->on_click.connect([this]() { choose_file(PickerMode::Copy); });
         save_->on_click.connect([this]() { save_document(false); });
         save_as_->on_click.connect([this]() { save_document(true); });
-        undo_->on_click.connect([this]() { text_->undo(); });
-        redo_->on_click.connect([this]() { text_->redo(); });
+        undo_->on_click.connect([this]() { history(false); });
+        redo_->on_click.connect([this]() { history(true); });
         find_->on_click.connect([this]() { show_search(!query_->is_visible()); });
         wrap_->on_click.connect([this]() { toggle_wrap(); focus_editor(); });
         previous_->on_click.connect([this]() { navigate(true); });
@@ -263,33 +309,25 @@ public:
             }
             text_->set_focus();
         });
-        text_->on_changed.connect([this]() {
-            const auto &contents = text_->text();
-            if (contents.find('\r') != std::string::npos) {
-                // Clipboard input can include Windows or classic Mac breaks.
-                auto normalized = Buffer::decode(contents);
-                if (normalized.bom) normalized.text.insert(0, "\xef\xbb\xbf");
-                size_t row = text_->line() + std::count(normalized.endings.begin(), normalized.endings.end(), Buffer::cr);
-                auto column = text_->column();
-                buffer_.edit(normalized.text, row);
-                text_->set_text(std::move(normalized.text));
-                if (!text_->set_cursor(row, column)) text_->set_cursor(row);
-                return;
-            }
-            if (contents != buffer_.text) {
-                buffer_.edit(contents, text_->line());
-                // Undoing a join can reinsert a non-default separator. When
-                // back at the disk text, recover its exact map unless the
-                // user explicitly requested a document-wide conversion.
-                if (!buffer_.converted && contents == document_->baseline.text)
-                    buffer_.endings = document_->baseline.endings;
-            }
-            changed();
+        // TextArea consumes Ctrl+Z/Y before window shortcuts. Route these
+        // through the same document history as the toolbar at a merge boundary.
+        X11Backend::instance().set_raw_event_filter([this](const void *native) {
+            const auto &event = *static_cast<const XEvent *>(native);
+            if (!checkpoint_ || event.type != KeyPress || !(event.xkey.state & ControlMask) ||
+                modal() || window_.focused_widget() != text_.get()) return false;
+            auto key = event.xkey;
+            auto sym = XLookupKeysym(&key, 0);
+            if (sym != XK_z && sym != XK_y) return false;
+            history(sym == XK_y || (key.state & ShiftMask));
+            return true;
         });
-        text_->on_cursor.connect([this]() {
-            update(status_rect_);
-            if (query_->is_visible()) update(count_rect_);
-        });
+        for (auto &area : {text_, alternate_}) {
+            area->on_changed.connect([this]() { text_changed(); });
+            area->on_cursor.connect([this]() {
+                update(status_rect_);
+                if (query_->is_visible()) update(count_rect_);
+            });
+        }
         window_.set_close_guard([this]() {
             if (allow_close_) return true;
             transition(Transition::Close);
@@ -303,9 +341,34 @@ public:
         });
     }
 
+    void text_changed() {
+        const auto &contents = text_->text();
+        if (contents.find('\r') != std::string::npos) {
+            // Clipboard input can include Windows or classic Mac breaks.
+            auto normalized = Buffer::decode(contents);
+            if (normalized.bom) normalized.text.insert(0, "\xef\xbb\xbf");
+            size_t row = text_->line() + std::count(normalized.endings.begin(), normalized.endings.end(), Buffer::cr);
+            auto column = text_->column();
+            buffer_.edit(normalized.text, row);
+            text_->set_text(std::move(normalized.text));
+            if (!text_->set_cursor(row, column)) text_->set_cursor(row);
+            return;
+        }
+        if (contents != buffer_.text) {
+            buffer_.edit(contents, text_->line());
+            // Undoing a join can reinsert a non-default separator. When
+            // back at the disk text, recover its exact map unless the
+            // user explicitly requested a document-wide conversion.
+            if (!buffer_.converted && contents == document_->baseline.text)
+                buffer_.endings = document_->baseline.endings;
+        }
+        changed();
+    }
+
     bool ready() const { return io_.fd() >= 0; }
 
     void shutdown() {
+        X11Backend::instance().set_raw_event_filter({});
         window_.editor = nullptr;
         window_.set_close_guard({});
         stop_monitor();
@@ -419,9 +482,9 @@ public:
             show_search(true);
             if (!query_->text().empty()) replacement_->set_focus();
         } else if (key == XK_z || key == XK_Z) {
-            if (event.modifiers().shift) text_->redo(); else text_->undo();
+            history(event.modifiers().shift);
         } else if (key == XK_y || key == XK_Y) {
-            text_->redo();
+            history(true);
         }
     }
 
@@ -518,7 +581,43 @@ protected:
     }
 
 private:
-    void changed() {
+    // Retain one merge boundary, including the native undo stacks on each
+    // side. A text-only replacement cannot undo BOM or mixed EOL changes.
+    void swap_area() {
+        auto bounds = text_->bounds();
+        bool wrap = text_->word_wrap();
+        text_->set_visible(false);
+        text_.swap(alternate_);
+        text_->set_bounds(bounds);
+        text_->set_word_wrap(wrap);
+        text_->set_visible(true);
+        if (query_->is_visible()) refresh_search();
+        else text_->set_search({}, match_case_);
+        focus_editor();
+    }
+
+    void history(bool redo) {
+        if (modal() || closing_) return;
+        if (redo && !merge_undone_) return text_->redo();
+        if (!redo) {
+            auto before = revision_;
+            text_->undo();
+            // Native history is bounded. Never jump across evicted edits.
+            if (revision_ != before || !checkpoint_ || merge_undone_ || buffer_.text != merged_text_) return;
+        }
+        std::swap(buffer_, *checkpoint_);
+        merge_undone_ = !redo;
+        swap_area();
+        changed(true);
+        status(redo ? "Merge restored." : "Merge undone. Local buffer restored.");
+    }
+
+    void changed(bool crossing_merge = false) {
+        if (!crossing_merge && merge_undone_) {
+            checkpoint_.reset();
+            merged_text_.clear();
+            merge_undone_ = false;
+        }
         ++revision_;
         format_->set_text(buffer_.format());
         bom_->set_text(buffer_.bom ? "Remove BOM" : "Add BOM");
@@ -552,6 +651,29 @@ private:
 
     void complete(std::unique_ptr<FileJob> job) {
         switch (job->op) {
+        case Operation::Merge:
+            if (job->generation != generation_ || modal() || saving_ || closing_) break;
+            if (!current(*job)) return status("Buffer changed. Compare again (F7).", true);
+            if (!job->error.empty()) {
+                check_disk();
+                return status(job->error, true);
+            }
+            ++generation_;
+            document_ = std::make_shared<Document>(std::move(job->document));
+            monitor_document();
+            cancel_recovery();
+            checkpoint_ = std::make_unique<Buffer>(std::move(buffer_));
+            merge_undone_ = false;
+            buffer_ = std::move(job->buffer);
+            merged_text_ = buffer_.text;
+            swap_area();
+            text_->set_text(buffer_.text);
+            if (dirty()) {
+                cancel_recovery();
+                publish();
+            }
+            status(dirty() ? "Merged. Save to publish changes." : "Merged. Buffer matches disk.");
+            break;
         case Operation::Compare:
             if (job->generation != generation_ || modal()) break;
             if (!current(*job)) return status("Buffer changed. Compare again (F7).", true);
@@ -771,6 +893,9 @@ private:
     }
 
     void install(Document document, Buffer *restored = nullptr, std::shared_ptr<RecoveryStore> store = {}) {
+        checkpoint_.reset();
+        merged_text_.clear();
+        merge_undone_ = false;
         retire_session();
         if (restored) {
             recovery_ = std::move(store);
@@ -1118,6 +1243,10 @@ private:
     std::shared_ptr<Button> replace_{std::make_shared<Button>("Replace")};
     std::shared_ptr<Button> replace_all_{std::make_shared<Button>("Replace all")};
     std::shared_ptr<TextArea> text_{std::make_shared<TextArea>()};
+    std::shared_ptr<TextArea> alternate_{std::make_shared<TextArea>()};
+    std::unique_ptr<Buffer> checkpoint_;
+    std::string merged_text_;
+    bool merge_undone_{false};
     std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
     std::shared_ptr<FilePicker> picker_;
     Rect status_rect_, notice_rect_, count_rect_;

@@ -861,7 +861,24 @@ bool RecoveryStore::remove(std::string &error) {
 
 namespace {
 
-using Lines = std::vector<std::string_view>;
+struct Line {
+    std::string_view text;
+    char ending;
+    bool operator==(const Line &other) const { return text == other.text && ending == other.ending; }
+};
+using Lines = std::vector<Line>;
+
+bool split_lines(const Buffer &source, Lines &lines) {
+    std::string_view rest(source.text);
+    while (!rest.empty()) {
+        if (lines.size() >= 65536) return false;
+        auto end = rest.find('\n');
+        auto count = end == rest.npos ? rest.size() : end + 1;
+        lines.push_back({rest.substr(0, end), end == rest.npos ? char(0) : source.endings[lines.size()]});
+        rest.remove_prefix(count);
+    }
+    return true;
+}
 struct Edit {
     size_t start, end, inserted, side;
 };
@@ -874,18 +891,28 @@ bool changes(const Lines &base, const Lines &other, size_t side, std::vector<Edi
     size_t budget = 16 * 1024 * 1024;
     while (a < n || b < m) {
         if (a < n && b < m && base[a] == other[b]) { ++a; ++b; continue; }
+        if (a < n && b < m && base[a].text == other[b].text) {
+            edits.push_back({a, a + 1, 1, side});
+            ++a; ++b;
+            continue;
+        }
         size_t x = n, y = m;
         for (size_t distance = 1; distance <= 128 && x == n && a < n && b < m; ++distance) {
             for (size_t i = 0; i <= distance && a + i < n; ++i) {
                 size_t j = distance - i;
                 if (b + j >= m) continue;
-                auto cost = 16 + std::min(base[a + i].size(), other[b + j].size());
+                auto cost = 16 + std::min(base[a + i].text.size(), other[b + j].text.size());
                 if (cost > budget) return false;
                 budget -= cost;
-                if (base[a + i] == other[b + j]) { x = a + i; y = b + j; break; }
+                if (base[a + i].text == other[b + j].text) { x = a + i; y = b + j; break; }
             }
         }
-        edits.push_back({a, x, y - b, side});
+        // Keep adjacent replacements independent if only part of the run
+        // overlaps an edit on the other side.
+        if (x - a == y - b) {
+            for (size_t k = 0; k < x - a; ++k)
+                if (!(base[a + k] == other[b + k])) edits.push_back({a + k, a + k + 1, 1, side});
+        } else edits.push_back({a, x, y - b, side});
         a = x;
         b = y;
     }
@@ -897,15 +924,7 @@ bool compare_text(FileJob &job) {
     const Buffer *sources[] = {&job.base->baseline, &job.buffer, &job.document.baseline};
     const char *labels[] = {"Base", "Local", "Disk"};
     for (size_t side = 0; side < 3; ++side) {
-        std::string_view rest(sources[side]->text);
-        if (rest.size() > 512 * 1024) return false;
-        while (!rest.empty()) {
-            if (lines[side].size() >= 16384) return false;
-            auto end = rest.find('\n');
-            auto count = end == rest.npos ? rest.size() : end + 1;
-            lines[side].push_back(rest.substr(0, count));
-            rest.remove_prefix(count);
-        }
+        if (!split_lines(*sources[side], lines[side])) return false;
     }
     auto format_changed = [&](const Buffer &other) {
         const auto &base = *sources[0];
@@ -937,7 +956,9 @@ bool compare_text(FileJob &job) {
     }
     std::vector<Edit> edits;
     if (!changes(lines[0], lines[1], 1, edits) || !changes(lines[0], lines[2], 2, edits)) return false;
-    std::sort(edits.begin(), edits.end(), [](const Edit &a, const Edit &b) { return a.start < b.start; });
+    std::sort(edits.begin(), edits.end(), [](const Edit &a, const Edit &b) {
+        return std::tie(a.start, a.end) < std::tie(b.start, b.end);
+    });
 
     // Union overlapping base intervals, advancing each side independently
     // so earlier insertions/deletions don't shift subsequent fragments.
@@ -946,7 +967,11 @@ bool compare_text(FileJob &job) {
         size_t start = edits[i].start, end = start;
         size_t added[3]{}, removed[3]{};
         bool changed[3]{};
-        while (i < edits.size() && (edits[i].start == start || edits[i].start < end)) {
+        // An insertion at a replacement boundary precedes/follows it. Only
+        // two insertions at the same position compete for the same gap.
+        size_t group = i;
+        while (i < edits.size() && (i == group || edits[i].start < end ||
+               (end == start && edits[i].start == start && edits[i].end == start))) {
             auto &e = edits[i++];
             end = std::max(end, e.end);
             added[e.side] += e.inserted;
@@ -955,19 +980,24 @@ bool compare_text(FileJob &job) {
         }
         if (job.fragments.size() >= 2048) return false;
         auto &fragment = job.fragments.emplace_back();
+        fragment.source = changed[1] ? 1 : 2;
         fragment.title = changed[1] ? (changed[2] ? "Local + external" : "Local only") : "External only";
         size_t gap = start - cursor[0];
         for (size_t side = 0; side < 3; ++side) {
             cursor[side] += gap;
             size_t count = end - start - removed[side] + added[side];
+            fragment.first[side] = cursor[side];
+            fragment.last[side] = cursor[side] + count;
             fragment.rows.push_back(std::string(labels[side]) + " @ " + std::to_string(cursor[side] + 1) +
                                     (count ? "" : " (empty)"));
             for (size_t k = 0; k < count; ++k) {
-                auto line = lines[side][cursor[side]++];
+                auto entry = lines[side][cursor[side]++];
+                auto line = entry.text;
                 std::string row = "  ";
                 size_t columns = 0;
                 for (size_t p = 0; p < line.size();) {
                     if (columns == 40) {
+                        if (rows + fragment.rows.size() >= 32768) return false;
                         fragment.rows.push_back(std::move(row));
                         row = "↪ ";
                         columns = 0;
@@ -979,12 +1009,77 @@ bool compare_text(FileJob &job) {
                     ++columns;
                     p = next;
                 }
+                row += entry.ending ? std::string("  [") + ending_name(entry.ending) + "]" : "  [EOF]";
                 fragment.rows.push_back(std::move(row));
+                if (rows + fragment.rows.size() > 32768) return false;
             }
         }
         rows += fragment.rows.size();
-        if (rows > 32768) return false;
+        if (!changed[1] || !changed[2]) continue;
+        auto first = fragment.first;
+        if (std::equal(lines[1].begin() + first[1], lines[1].begin() + cursor[1],
+                       lines[2].begin() + first[2], lines[2].begin() + cursor[2])) {
+            fragment.title = "Identical changes";
+            continue;
+        }
+        if (end == start + 1 && cursor[1] == first[1] + 1 && cursor[2] == first[2] + 1) {
+            auto &base = lines[0][start], &local = lines[1][first[1]], &disk = lines[2][first[2]];
+            if ((local.text == base.text || disk.text == base.text || local.text == disk.text) &&
+                (local.ending == base.ending || disk.ending == base.ending || local.ending == disk.ending)) {
+                fragment.source = local.text == base.text ? 2 : 1;
+                fragment.ending = local.ending == base.ending ? disk.ending : local.ending;
+                continue;
+            }
+        }
+        fragment.title = "Conflict";
+        fragment.resolution = Resolution::Pending;
     }
+    return true;
+}
+
+bool assemble(FileJob &job) {
+    const auto &base = job.base->baseline, &local = job.buffer, &disk = job.reviewed->baseline;
+    Lines lines[3];
+    if (!split_lines(base, lines[0]) || !split_lines(local, lines[1]) || !split_lines(disk, lines[2])) return false;
+    Buffer out;
+    out.bom = local.bom == base.bom ? disk.bom : local.bom;
+    out.preferred = local.converted || local.preferred != base.preferred ? local.preferred : disk.preferred;
+    out.converted = local.converted;
+    auto append = [&](size_t side, size_t begin, size_t end, std::optional<char> override_tag = {}) {
+        for (size_t i = begin; i < end; ++i) {
+            // Both sides may supply an unterminated last line. Separate them
+            // only when there is actually another line to append.
+            if (!out.text.empty() && out.text.back() != '\n') {
+                out.text += '\n';
+                out.endings += out.preferred;
+            }
+            auto &line = lines[side][i];
+            out.text.append(line.text);
+            if (char tag = override_tag.value_or(line.ending)) {
+                out.text += '\n';
+                out.endings += tag;
+            }
+        }
+    };
+    size_t cursor = 0;
+    for (const auto &f : job.fragments) {
+        if (!f.source) continue;
+        append(0, cursor, f.first[0]);
+        cursor = f.last[0];
+        switch (f.resolution) {
+        case Resolution::Pending: return false;
+        case Resolution::Automatic: append(f.source, f.first[f.source], f.last[f.source], f.ending); break;
+        case Resolution::Local: append(1, f.first[1], f.last[1]); break;
+        case Resolution::Disk: append(2, f.first[2], f.last[2]); break;
+        case Resolution::Both:
+            append(1, f.first[1], f.last[1]);
+            append(2, f.first[2], f.last[2]);
+            break;
+        }
+    }
+    append(0, cursor, lines[0].size());
+    if (out.text.size() > SzpontUI::max_text_bytes || out.serialize().size() > SzpontUI::max_text_bytes) return false;
+    job.buffer = std::move(out);
     return true;
 }
 
@@ -992,6 +1087,18 @@ bool compare_text(FileJob &job) {
 
 void FileJob::run() {
     switch (op) {
+    case Operation::Merge:
+        if (!reviewed || path != base->path || path != reviewed->path ||
+            !same_generation(base->parent, reviewed->parent) ||
+            metadata_conflict(reviewed->identity, base->identity) != Conflict::None) {
+            error = "File identity or permissions changed. Save a copy.";
+            break;
+        }
+        if (!assemble(*this)) {
+            error = "Resolve all conflicts and keep the merged file within 2 MiB.";
+            break;
+        }
+        [[fallthrough]];
     case Operation::Open:
     case Operation::Compare:
     case Operation::Reload: {
@@ -1006,13 +1113,17 @@ void FileJob::run() {
         else if (state == FileResult::Changed || document.inspect().change != DiskChange::Unchanged)
             error = "File changed while reading. Try again.";
         else if (reviewed && match_base(*reviewed, document) != 2)
-            error = "Disk changed again. Review before reloading.";
-        else document.baseline = Buffer::decode(document.saved);
+            error = "Disk changed again. Review again (F7).";
+        else if (op == Operation::Merge) {
+            document.baseline = std::move(reviewed->baseline);
+            document.sync_pending = base->sync_pending && same_version(base->version, document.version);
+            if (document.inspect().change != DiskChange::Unchanged) error = "Disk changed during merge. Review again (F7).";
+        } else document.baseline = Buffer::decode(document.saved);
         if (error.empty() && op == Operation::Compare) {
             if (!same_generation(base->parent, document.parent)) error = "Original folder changed. Save a copy.";
             else if (!compare_text(*this)) {
                 fragments.clear();
-                error = "Too large or complex to compare (512 KiB / 16384 lines). Save a copy.";
+                error = "Comparison exceeds line or complexity limits. Save a copy.";
             } else {
                 inspection = base->inspect();
                 if (document.inspect().change != DiskChange::Unchanged)

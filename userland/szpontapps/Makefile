@@ -29,6 +29,7 @@ $(OBJECT_DIR)/%.o: %.cpp Makefile | $(SYSROOT_STAMP) $(UI_HEADERS)
 	@$(CXX) $(CXXFLAGS_APPS) -MD -MP -c $< -o $@
 
 $(ROOTFS_DIR)/usr/bin/szpontedit: $(OBJECT_DIR)/szpontedit_document.o
+$(ROOTFS_DIR)/usr/bin/szpontedit: APP_LIBS := -lX11
 
 $(ROOTFS_DIR)/usr/bin/%: $(OBJECT_DIR)/%.o $(CRT0_O) $(USER_LINK_DEPS) $(CRTI_O) $(CRTN_O) $(ROOTFS_DIR)/usr/lib/libszpontui.so
 	@mkdir -p $(dir $@)
