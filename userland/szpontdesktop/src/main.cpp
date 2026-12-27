@@ -575,12 +575,22 @@ public:
             }
         };
         launcher_.on_launch = [this](const XdgApp &app) { launch(app); };
-        history_.changed = [this](const auto &ids, ProfileSave status) {
+        history_.changed = [this, previous = ProfileSave::Saved](const auto &ids, ProfileSave status) mutable {
             launcher_.set_recent(ids);
-            if (status == ProfileSave::PublishedUnsynced)
-                panel_.report("History updated, disk sync failed", "Nie potwierdzono zapisu historii na dysku");
-            else if (status != ProfileSave::Saved)
-                panel_.report("Cannot update application history", "Nie można zaktualizować historii aplikacji");
+            if (previous == status) return;
+            previous = status;
+            if (status == ProfileSave::Saved) {
+                fputs("[szpontdesktop] Launch history recovered.\n", stderr);
+            } else if (status == ProfileSave::PublishedUnsynced) {
+                fputs("[szpontdesktop] Launch history published; retrying directory sync.\n", stderr);
+                panel_.report("History updated, retrying disk sync", "Historia zaktualizowana, ponawiam synchronizację");
+            } else if (status == ProfileSave::Indeterminate) {
+                fputs("[szpontdesktop] Launch history publication uncertain; checking profile again.\n", stderr);
+                panel_.report("Checking history update…", "Sprawdzam zapis historii…");
+            } else {
+                fputs("[szpontdesktop] Launch history update failed; retrying.\n", stderr);
+                panel_.report("History unavailable, retrying…", "Historia niedostępna, ponawiam…");
+            }
         };
         if (history_.fd >= 0) app_.watch_fd(history_.fd, [this] { history_.poll(); });
         history_.refresh();
