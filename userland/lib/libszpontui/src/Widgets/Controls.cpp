@@ -15,6 +15,7 @@
 #include <SzpontUI/Platform/X11Backend.hpp>
 #include <atomic>
 #include <optional>
+#include <utility>
 #include <list>
 #include <map>
 #include <cerrno>
@@ -427,8 +428,9 @@ struct PickerViewProfile {
     bool legacy{};
     mutable file_version_t pinned{};
     bool recovery_failed{};
+    bool needs_sync{};
 
-    bool pending() const { return !dirty.empty() || recovery_failed; }
+    bool pending() const { return !dirty.empty() || recovery_failed || needs_sync; }
 
     PickerViewProfile(bool save, const std::string &app)
         : name(save ? "file-picker-save" : "file-picker-open"),
@@ -471,10 +473,10 @@ bool read_picker_fields(int fd, ProfileIO::Entries &fields) {
 
 ProfileRead read_picker_view(PickerViewProfile &profile);
 
-void load_picker_view_profile(PickerViewProfile &profile) {
+ProfileRead load_picker_view_profile(PickerViewProfile &profile) {
     auto state = read_picker_view(profile);
     profile.recovery_failed = state != ProfileRead::Loaded && state != ProfileRead::Missing;
-    if (state != ProfileRead::Missing) return;
+    if (state != ProfileRead::Missing) return state;
     profile.legacy = true;
 
     // A legacy filter index has no associated collection of extensions.
@@ -487,6 +489,7 @@ void load_picker_view_profile(PickerViewProfile &profile) {
     inherit("descending", 1);
     inherit("hidden", 1);
     if (profile.name == "file-picker-open") inherit("recursive", 1);
+    return state;
 }
 
 struct PickerSaveResult {
@@ -494,6 +497,11 @@ struct PickerSaveResult {
     int error{};
     bool recovery{};
 };
+
+PickerSaveResult picker_read_error(ProfileRead state) {
+    if (state == ProfileRead::Conflict) return {ProfileSave::Conflict, 0, true};
+    return {ProfileSave::Failed, errno == EACCES || errno == ENOSPC ? errno : EIO, true};
+}
 
 bool picker_revision(const file_version_t &a, const file_version_t &b) {
     return PickerIdentity::same(a, b) && a.changes == b.changes;
@@ -551,7 +559,15 @@ PickerSaveResult save_picker_view_profile(PickerViewProfile &profile, bool retry
     ProfileIO::Entries current;
     auto state = open_picker_view(journal, current);
     profile.recovery_failed = state != ProfileRead::Loaded && state != ProfileRead::Missing;
-    if (profile.recovery_failed) return {ProfileSave::Failed, EIO, true};
+    if (profile.recovery_failed) return picker_read_error(state);
+    // The last directory sync can fail *after* the intent was unlinked.
+    // A clean journal alone is not proof that this publication is durable.
+    if (profile.needs_sync) {
+        if (state != ProfileRead::Loaded) return {ProfileSave::Conflict};
+        auto result = sync_picker(profile, profile.name, profile.pinned, journal.version);
+        if (result.state != ProfileSave::Saved) return result;
+        profile.needs_sync = false;
+    }
 
     bool conflict = false;
     ProfileIO::Entries edits;
@@ -568,11 +584,6 @@ PickerSaveResult save_picker_view_profile(PickerViewProfile &profile, bool retry
             continue;
         }
         if (changed) {
-            if (position) {
-                conflict = true;
-                it = profile.dirty.erase(it); // never restore a stale visit
-                continue;
-            }
             // F5 only resolves a conflict the user has already seen. A
             // further change since that notification needs another review.
             std::optional<std::string> observed;
@@ -582,6 +593,14 @@ PickerSaveResult save_picker_view_profile(PickerViewProfile &profile, bool retry
                 profile.conflicts[key] = std::move(observed);
                 conflict = true;
                 ++it;
+                continue;
+            }
+            if (position) {
+                // Acknowledge the newer visit only after an explicit retry.
+                if (observed) profile.base[key] = *observed;
+                else profile.base.erase(key);
+                profile.conflicts.erase(key);
+                it = profile.dirty.erase(it);
                 continue;
             }
         }
@@ -612,6 +631,7 @@ PickerSaveResult save_picker_view_profile(PickerViewProfile &profile, bool retry
         }
         advance_picker_fields(profile, edits);
         profile.recovery_failed = result.state != ProfileSave::Saved;
+        profile.needs_sync = profile.recovery_failed;
     }
     if (conflict && result.state == ProfileSave::Saved) return {ProfileSave::Conflict};
     return result;
@@ -744,13 +764,16 @@ struct RecentEdit {
         PickerJournal journal(profile, name);
         RecentProfile current;
         auto read = open_recent(journal, current);
-        if (read == ProfileRead::Conflict) return {ProfileSave::Conflict, EIO, true};
-        if (read == ProfileRead::Unreadable) return {ProfileSave::Failed, EIO, true};
+        if (read == ProfileRead::Conflict || read == ProfileRead::Unreadable) return picker_read_error(read);
         // A new opt-out covers everything visible at its first locked edit.
         // A delayed retry must not cross another user's policy boundary.
         if (!started && barrier()) epoch = current.epoch;
         started = true;
-        if (handed_off || current.epoch != epoch || ((kind == Add || kind == Remove) && !current.enabled))
+        if (handed_off) {
+            if (read != ProfileRead::Loaded) return {ProfileSave::Conflict};
+            return sync_picker(profile, name, profile.pinned, journal.version);
+        }
+        if (current.epoch != epoch || ((kind == Add || kind == Remove) && !current.enabled))
             return {ProfileSave::Saved};
         if ((barrier() || kind == Enable) && epoch == UINT64_MAX) return {ProfileSave::Failed, EOVERFLOW};
         if (barrier()) {
@@ -1076,6 +1099,8 @@ struct DocumentPreview {
     }
 };
 
+#include "PickerCloseState.hpp"
+
 struct PickerIO {
     enum class Action { Initial, Browse, Open, Save, Refresh, Create, Rename, Filter, Search, SortSearch, Recent,
                         Collect, VerifyCollection, Preview };
@@ -1173,6 +1198,7 @@ struct PickerIO {
     std::unique_ptr<CollectionEdit> sets_pending, sets_ready;
     PickerViewProfile profile;
     const uid_t account = profile.account;
+    const bool temporary = profile.directory.empty();
     const std::string home;
     const std::string recent_name = "file-picker-recent-" + std::to_string(account);
     std::list<RecentEdit> recent_pending;
@@ -1185,6 +1211,7 @@ struct PickerIO {
     std::map<std::string, PickerPosition> positions;
     PickerSnapshot discarded;
     bool stopping{};
+    bool finish_pending{}, finish_ready{}, abandon{}, withdraw_open{};
 
     PickerIO(bool save, const std::string &app, const std::string &home_path)
         : profile(save, app), home(home_path) {}
@@ -1250,10 +1277,33 @@ struct PickerIO {
         pthread_mutex_unlock(&drain_lock);
     }
 
-    void stop() {
+    void stop(bool resolved = false) {
         ++generation;
         pthread_mutex_lock(&mutex);
         stopping = true;
+        abandon |= resolved;
+        pthread_cond_signal(&wake);
+        pthread_mutex_unlock(&mutex);
+    }
+
+    // The UI freezes producers first. Cancelling a scan does not stop the
+    // writer: this fence follows the current batch and every queued edit.
+    void finish(bool retry_view = false, bool retry_history = false, std::optional<RecentEdit> selection = {}) {
+        std::list<RecentEdit> batch;
+        if (selection && !temporary) batch.push_back(std::move(*selection));
+        ++generation;
+        pthread_mutex_lock(&mutex);
+        recent_pending.splice(recent_pending.end(), batch);
+        finish_pending = true;
+        view_retry |= retry_view;
+        recent_retry |= retry_history;
+        pthread_cond_signal(&wake);
+        pthread_mutex_unlock(&mutex);
+    }
+
+    void withdraw_selection() {
+        pthread_mutex_lock(&mutex);
+        withdraw_open = true;
         pthread_cond_signal(&wake);
         pthread_mutex_unlock(&mutex);
     }
@@ -1289,6 +1339,7 @@ struct PickerIO {
     }
 
     void change_view(const std::string &key, const std::string &value) {
+        if (temporary) return;
         ProfileIO::Entries edit{{key, value}};
         pthread_mutex_lock(&mutex);
         view_pending.erase(key);
@@ -1298,7 +1349,7 @@ struct PickerIO {
     }
 
     void remember_position(const std::string &filter, PickerPosition position) {
-        if (profile.location_key.empty() || !valid_bookmark(position.directory)) return;
+        if (temporary || profile.location_key.empty() || !valid_bookmark(position.directory)) return;
         std::map<std::string, PickerPosition> edit;
         auto key = profile.location_key + "." + filter;
         edit.emplace(key, std::move(position));
@@ -1310,6 +1361,7 @@ struct PickerIO {
     }
 
     void edit_recent(RecentEdit edit) {
+        if (temporary) return;
         std::list<RecentEdit> queued;
         queued.push_back(std::move(edit));
         pthread_mutex_lock(&mutex);
@@ -1327,7 +1379,7 @@ struct PickerIO {
     }
 
     std::unique_ptr<Job> take(std::unique_ptr<BookmarkJob> &bookmarks, std::unique_ptr<CollectionEdit> &sets,
-                               ProfileIO::Entries &view,
+                               ProfileIO::Entries &view, bool &finished,
                               std::optional<PickerSaveResult> &result, std::optional<PickerSaveResult> &history) {
         eventfd_t count;
         while (eventfd_read(fd, &count) < 0 && errno == EINTR) {}
@@ -1338,6 +1390,8 @@ struct PickerIO {
         view.swap(view_ready);
         result.swap(view_result);
         history.swap(recent_result);
+        finished = finish_ready;
+        finish_ready = false;
         pthread_mutex_unlock(&mutex);
         return job;
     }
@@ -1353,15 +1407,21 @@ struct PickerIO {
 
     bool read_recent(RecentProfile &data) {
         recent_epoch.reset();
+        if (temporary) {
+            data.enabled = false;
+            return true;
+        }
         bool ok = false;
+        PickerSaveResult result{ProfileSave::Failed, ENOMEM, true};
         try {
             PickerJournal journal(profile, recent_name);
             auto state = open_recent(journal, data);
             ok = state == ProfileRead::Loaded || state == ProfileRead::Missing;
+            result = ok ? PickerSaveResult{ProfileSave::Saved} : picker_read_error(state);
             if (ok && data.enabled) recent_epoch = data.epoch;
         } catch (const std::bad_alloc &) {}
         pthread_mutex_lock(&mutex);
-        recent_result = ok ? PickerSaveResult{ProfileSave::Saved} : PickerSaveResult{ProfileSave::Failed, EIO, true};
+        recent_result = result;
         pthread_mutex_unlock(&mutex);
         while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
         return ok;
@@ -1391,29 +1451,42 @@ struct PickerIO {
         // Deliver preferences before any listing. The worker owns the base
         // snapshot and survives the widget until the final edits are drained.
         try {
-            load_picker_view_profile(profile);
+            auto state = temporary ? ProfileRead::Missing : load_picker_view_profile(profile);
+            auto error = picker_read_error(state);
             auto initial = profile.base;
             pthread_mutex_lock(&mutex);
             view_ready.swap(initial);
-            if (profile.recovery_failed) view_result = PickerSaveResult{ProfileSave::Failed, EIO, true};
+            if (profile.recovery_failed) view_result = error;
             pthread_mutex_unlock(&mutex);
             while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
             // Bind additions to the policy observed before this picker starts
             // accepting documents, not the policy at delayed close time.
             RecentProfile data;
             read_recent(data);
-            PickerCollectionJournal::recover(profile);
-        } catch (const std::bad_alloc &) { profile.base.clear(); }
+            if (!temporary) PickerCollectionJournal::recover(profile);
+        } catch (const std::bad_alloc &) {
+            profile.recovery_failed = true;
+            pthread_mutex_lock(&mutex);
+            view_result = PickerSaveResult{ProfileSave::Failed, ENOMEM, true};
+            pthread_mutex_unlock(&mutex);
+            while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
+        }
         // Failed heads stay here until F5, a new edit or final drain. They
         // must neither spin the worker nor be overtaken by later requests.
         std::list<RecentEdit> edits;
+        std::map<std::string, PickerPosition> visits;
         for (;;) {
             ProfileIO::Entries changes;
             pthread_mutex_lock(&mutex);
             while (!pending && !bookmark_pending && !sets_pending && recent_pending.empty() && !retired && view_pending.empty() &&
-                   positions.empty() && !view_retry && !recent_retry && !stopping)
+                   positions.empty() && !view_retry && !recent_retry && !finish_pending && !withdraw_open && !stopping)
                 pthread_cond_wait(&wake, &mutex);
             bool done = stopping;
+            bool resolved = abandon;
+            bool finishing = finish_pending;
+            finish_pending = false;
+            bool withdraw = withdraw_open;
+            withdraw_open = false;
             bool retry = view_retry;
             view_retry = false;
             changes.swap(view_pending);
@@ -1424,9 +1497,19 @@ struct PickerIO {
             bool retry_history = recent_retry;
             bool process_recent = retry_history || done || !recent_pending.empty();
             recent_retry = false;
-            edits.splice(edits.end(), recent_pending);
+            std::list<RecentEdit> incoming;
+            incoming.splice(incoming.end(), recent_pending);
             auto job = std::move(pending);
             pthread_mutex_unlock(&mutex);
+            if (resolved) return;
+            if (withdraw && !edits.empty() && !edits.back().handed_off &&
+                edits.back().kind == RecentEdit::Add && !edits.back().original) {
+                edits.pop_back();
+                // The cancelled open no longer needs a retry. Refresh the policy
+                // instead of leaving its error attached to the next selection.
+                if (edits.empty() && incoming.empty()) retry_history = true;
+            }
+            edits.splice(edits.end(), incoming);
             if (process_recent && !edits.empty()) {
                 // The next edit resolves any handed-off head under the same lock.
                 auto last = std::find_if(edits.rbegin(), edits.rend(), [](const RecentEdit &e) { return e.barrier(); });
@@ -1441,18 +1524,34 @@ struct PickerIO {
                 RecentProfile data;
                 read_recent(data);
             }
-            if (!locations.empty() || !changes.empty() || retry || (done && profile.pending())) {
+            if (!locations.empty() || !changes.empty() || retry || (done && (profile.pending() || !visits.empty()))) {
                 PickerSaveResult result{ProfileSave::Saved};
                 try {
                     for (const auto &entry : changes) profile.dirty.erase(entry.first);
                     profile.dirty.merge(changes);
-                    for (auto &[key, pos] : locations) {
+                    for (const auto &entry : locations) visits.erase(entry.first);
+                    visits.merge(locations);
+                    int visit_error = 0;
+                    for (auto it = visits.begin(); it != visits.end();) {
+                        auto &[key, pos] = *it;
                         profile.dirty.erase(key);
-                        if (!profile.attached() || check_folder(pos.directory, pos.folder)) continue;
-                        pos.directory = PickerLocations::directory(pos.directory);
-                        if (pos.directory.empty()) continue;
-                        auto value = pos.encode();
-                        if (key.size() + value.size() + 2 <= 2047) profile.dirty[key] = std::move(value);
+                        int error = profile.attached() ? check_folder(pos.directory, pos.folder) : EACCES;
+                        auto path = error ? std::string{} : PickerLocations::directory(pos.directory);
+                        if (path.empty()) {
+                            visit_error = error ? error : (errno ? errno : EIO);
+                            ++it;
+                            continue;
+                        }
+                        auto canonical = pos;
+                        canonical.directory = std::move(path);
+                        auto value = canonical.encode();
+                        if (key.size() + value.size() + 2 > 2047) {
+                            visit_error = EOVERFLOW;
+                            ++it;
+                            continue;
+                        }
+                        profile.dirty[key] = std::move(value);
+                        it = visits.erase(it);
                     }
                     // A final visit can arrive in the stop batch itself. Give
                     // transient failures a bounded retry even in that case.
@@ -1460,12 +1559,12 @@ struct PickerIO {
                         result = save_picker_view_profile(profile, retry);
                         if (!done || attempt == 2 || result.error == EACCES) break;
                     }
+                    if (visit_error && result.state == ProfileSave::Saved) result = {ProfileSave::Failed, visit_error};
                 } catch (const std::bad_alloc &) { result = {ProfileSave::Failed, ENOMEM}; }
                 pthread_mutex_lock(&mutex);
-                bool notify = !stopping;
-                if (notify) view_result = result;
+                view_result = result;
                 pthread_mutex_unlock(&mutex);
-                if (notify) while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
+                while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
             }
             if (bookmarks && (!done || bookmarks->operation != BookmarkJob::Operation::Load)) {
                 try {
@@ -1489,26 +1588,34 @@ struct PickerIO {
                 pthread_mutex_unlock(&mutex);
                 while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
             }
-            if (done) {
-                try { PickerCollectionJournal::recover(profile); }
+            if (done || finishing) {
+                try { if (!temporary) PickerCollectionJournal::recover(profile); }
                 catch (const std::bad_alloc &) { /* Leave the intent for the next picker. */ }
-                return;
+                if (done) return;
+                pthread_mutex_lock(&mutex);
+                finish_ready = true;
+                pthread_mutex_unlock(&mutex);
+                while (eventfd_write(fd, 1) < 0 && errno == EINTR) {}
+                continue;
             }
             old.reset();
             if (!job || job->generation != generation) continue;
             try {
                 if (job->action == Action::Recent && !edits.empty()) {
                     // Never redisplay entries covered by a pending privacy edit.
-                    recent_epoch.reset();
                     job->remember = true;
                     for (const auto &edit : edits) {
+                        if (edit.barrier() || edit.kind == RecentEdit::Enable) recent_epoch.reset();
                         if (edit.kind == RecentEdit::Disable) job->remember = false;
                         if (edit.kind == RecentEdit::Enable) job->remember = true;
                     }
                     job->error = EAGAIN;
                 } else {
                     job->error = execute(*job);
-                    if (edits.empty()) job->recent_epoch = recent_epoch;
+                    // A failed removal or repair must not suppress an unrelated
+                    // open. The close fence drains it first, and Add rechecks
+                    // the original epoch under lock before publishing.
+                    job->recent_epoch = recent_epoch;
                 }
             }
             catch (const std::bad_alloc &) { job->error = ENOMEM; }
@@ -2441,6 +2548,7 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<Button> clear_recent{std::make_shared<Button>("Clear history")};
     std::shared_ptr<Button> review{std::make_shared<Button>("Use current version")};
     std::shared_ptr<FilePicker> locator;
+    bool close_after_locator{};
     std::weak_ptr<Content> repair_owner;
     std::shared_ptr<const RecentDocument> repair_source;
     uint64_t repair_epoch{};
@@ -2448,6 +2556,11 @@ struct FilePicker::Content : Widget {
     bool showing_recent{};
     uint64_t displayed_epoch{};
     std::optional<RecentEdit> approved;
+    using Phase = PickerCloseState::Phase;
+    std::shared_ptr<PickerCloseState> closing{std::make_shared<PickerCloseState>()};
+    std::function<void()> deliver;
+    bool submitted_open{};
+    std::string initial_path;
     std::optional<PickerPosition> resume;
     std::optional<PickerPosition> accepted_position;
     std::string active_filter{"all"};
@@ -2637,6 +2750,14 @@ struct FilePicker::Content : Widget {
     Content(FilePicker &parent, bool save_mode, std::vector<Filter> options)
         : Widget("FilePicker"), picker(parent), save(save_mode), filters(std::move(options)),
           apply(std::make_shared<Button>(save ? "Save" : "Open")) {
+        closing->stay->on_click.connect([this] { stay_open(); });
+        closing->retry->on_click.connect([this] { retry_close(); });
+        closing->leave->on_click.connect([this] {
+            if (closing->phase != Phase::Review || !io) return;
+            closing->display(Phase::Leaving);
+            // Complete outside button dispatch: on_close may drop the last owner.
+            while (eventfd_write(io->fd, 1) < 0 && errno == EINTR) {}
+        });
         add_child(path);
         add_child(search);
         order->set_options({"Name", "Modified", "Size", "Type"});
@@ -3469,7 +3590,7 @@ struct FilePicker::Content : Widget {
     }
 
     void change_view(const std::string &key, const std::string &value) {
-        if (!io) return;
+        if (!io || closing->phase != Phase::Browsing) return;
         edited_fields.insert(key);
         io->change_view(key, value);
     }
@@ -3717,7 +3838,7 @@ struct FilePicker::Content : Widget {
     }
 
     void project_current(bool background = false, std::optional<RecentDocument> repaired = {}) {
-        if (!io || !files->snapshot.rows) return;
+        if (!io || closing->phase != Phase::Browsing || !files->snapshot.rows) return;
         cancel_rename();
         // Keep the cursor through periodic reconciliations of the same search.
         // Selection changes, watch events and new queries invalidate it directly.
@@ -3773,6 +3894,7 @@ struct FilePicker::Content : Widget {
     }
 
     void start(std::string start, const std::string &application) {
+        initial_path = start;
         const char *value = getenv("HOME");
         home_path = value && *value == '/' ? value : "/";
         if (save) draft = start.substr(start.find_last_of('/') + 1);
@@ -3941,6 +4063,7 @@ struct FilePicker::Content : Widget {
     }
 
     void refresh() {
+        if (!io || closing->phase != Phase::Browsing) return;
         if (!bookmark_busy && ++bookmark_ticks >= 12) change_bookmarks(Operation::Load);
         if (showing_recent) {
             sync_preview(++preview_ticks >= 8);
@@ -3964,6 +4087,7 @@ struct FilePicker::Content : Widget {
     void remember_position() {
         if (accepted_position) {
             io->remember_position(active_filter, std::move(*accepted_position));
+            accepted_position.reset();
             return;
         }
         if (!io || showing_recent || directory.empty() || !files->snapshot.rows) return;
@@ -3975,10 +4099,90 @@ struct FilePicker::Content : Widget {
         io->remember_position(active_filter, std::move(pos));
     }
 
+    bool request_close() {
+        if (closing->phase == Phase::Closing) {
+            closing->phase = Phase::Closed;
+            return true;
+        }
+        if (closing->phase != Phase::Browsing) return false;
+        if (!io) {
+            closing->phase = Phase::Closed;
+            return true;
+        }
+        if (locator && locator->is_visible()) {
+            close_after_locator = true;
+            locator->close();
+            if (locator->is_visible()) return false;
+            close_after_locator = false;
+        }
+        remember_position();
+        drop_watch();
+        closing->accepting = bool(deliver);
+        closing->display(Phase::Writing);
+        picker.set_root_widget(closing);
+        io->finish();
+        return false;
+    }
+
+    void retry_close() {
+        if (!io || closing->phase != Phase::Review) return;
+        closing->display(Phase::Writing);
+        io->finish(!view_error.empty(), !recent_error.empty());
+    }
+
+    void stay_open() {
+        if (!io || closing->phase != Phase::Review) return;
+        if (auto owner = repair_owner.lock()) owner->close_after_locator = false;
+        if (submitted_open) io->withdraw_selection();
+        submitted_open = false;
+        approved.reset();
+        deliver = {};
+        closing->phase = Phase::Browsing;
+        picker.set_root_widget(picker.content_);
+        retry.reset();
+        busy = searching = filter_pending = false;
+        pending_cursor = -1;
+        pending_parent.clear();
+        clear_preview();
+        update_buttons();
+        update_collection_buttons();
+        path->set_focus();
+        if (directory.empty()) request(Action::Initial, initial_path);
+        else if (showing_recent) project_current();
+        else request(Action::Refresh, directory);
+    }
+
+    void finish_close() {
+        if (closing->phase == Phase::Writing) {
+            if (!view_error.empty() || !recent_error.empty()) {
+                closing->settings = view_error;
+                closing->history = recent_error;
+                closing->display(Phase::Review);
+                return;
+            }
+            // Don't record an open if the user stays after a settings error.
+            // Once submitted, only the worker's original queue head is retried.
+            if (approved) {
+                submitted_open = true;
+                io->finish(false, false, std::exchange(approved, std::nullopt));
+                return;
+            }
+        }
+        auto keep_alive = picker.weak_from_this().lock();
+        auto result = std::move(deliver);
+        closing->phase = Phase::Closing;
+        picker.close();
+        if (auto owner = repair_owner.lock(); owner && owner->io && owner->close_after_locator) {
+            owner->close_after_locator = false;
+            owner->picker.close();
+        }
+        if (result && closing->phase == Phase::Closed) result();
+    }
+
     void stop() {
         if (!io) return;
         if (locator && locator->is_visible()) locator->close();
-        remember_position();
+        if (closing->phase == Phase::Browsing) remember_position();
         drop_watch();
         if (auto *app = Application::instance()) {
             app->cancel_timer(timer);
@@ -3987,8 +4191,7 @@ struct FilePicker::Content : Widget {
         std::swap(io->discarded, files->snapshot);
         clear_choices();
         files->set_selected(-1);
-        if (approved) io->edit_recent(std::move(*approved));
-        io->stop();
+        io->stop(closing->phase == Phase::Closed);
         io.reset();
     }
 
@@ -4009,7 +4212,7 @@ struct FilePicker::Content : Widget {
 
     void request(Action action, std::string target, int destination = -1, bool from_list = false,
                  bool open_after_collect = false, std::optional<file_version_t> bookmark = {}) {
-        if (!io) return;
+        if (!io || closing->phase != Phase::Browsing) return;
         cancel_rename();
         if (action == Action::Browse || action == Action::Create) {
             if (collected->is_visible()) show_collection(false);
@@ -4181,7 +4384,6 @@ struct FilePicker::Content : Widget {
             } else append(job.target, {*job.checked, job.parent});
             if (!batch.items.empty()) approved = std::move(batch);
         }
-        auto keep_alive = picker.weak_from_this().lock();
         // Typed paths, recent items and recursive hits can be outside the
         // listing. Reordering a basket, however, must not redirect browsing.
         if (!multiple) {
@@ -4192,19 +4394,16 @@ struct FilePicker::Content : Widget {
             if (job.checked) pos.focus = PickerPosition::cursor(*job.checked, job.target.substr(job.target.rfind('/') + 1));
             accepted_position = std::move(pos);
         }
-        picker.close();
-        accepted_position.reset();
-        approved.reset();
-        if (io) return;
-        if (multiple) picker.on_paths(job.paths);
+        if (multiple) deliver = [this, paths = job.paths] { picker.on_paths(paths); };
         else {
-            if (job.action == Action::Save && !on_save.is_empty()) {
-                SaveTarget result{job.target, job.parent.object, std::nullopt};
-                if (job.checked) result.version = job.checked->object;
-                on_save(result);
-            }
-            picker.on_path(job.target);
+            SaveTarget target{job.target, job.parent.object, std::nullopt};
+            if (job.checked) target.version = job.checked->object;
+            deliver = [this, target = std::move(target), saving = job.action == Action::Save] {
+                if (saving && !on_save.is_empty()) on_save(target);
+                picker.on_path(target.path);
+            };
         }
+        picker.close();
     }
 
     void receive_collection(PickerIO::Job &job) {
@@ -4326,7 +4525,8 @@ struct FilePicker::Content : Widget {
         ProfileIO::Entries view;
         std::optional<PickerSaveResult> result, recent_save;
         std::unique_ptr<CollectionEdit> sets;
-        auto job = io->take(marks, sets, view, result, recent_save);
+        bool finished = false;
+        auto job = io->take(marks, sets, view, finished, result, recent_save);
         if (sets) receive_sets(*sets);
         if (recent_save) {
             switch (recent_save->state) {
@@ -4336,9 +4536,11 @@ struct FilePicker::Content : Widget {
                 case ProfileSave::Conflict: recent_error = "History changed elsewhere"; break;
                 case ProfileSave::Failed: recent_error = "History not saved"; break;
             }
-            if (recent_save->recovery) recent_error = "History recovery failed; opens won't be recorded";
+            if (recent_save->recovery && recent_save->state == ProfileSave::Failed)
+                recent_error = "History recovery failed; opens won't be recorded";
             if (!recent_error.empty()) {
                 if (recent_save->error == ENOSPC) recent_error += ": disk full";
+                else if (recent_save->error == EACCES) recent_error += ": permission denied";
                 recent_error += " · F5 retry";
             }
             update();
@@ -4351,7 +4553,7 @@ struct FilePicker::Content : Widget {
                 case ProfileSave::Conflict: view_error = "Settings changed elsewhere"; break;
                 case ProfileSave::Failed: view_error = "Settings not saved"; break;
             }
-            if (result->recovery) view_error = "Settings recovery failed";
+            if (result->recovery && result->state == ProfileSave::Failed) view_error = "Settings recovery failed";
             if (!view_error.empty()) {
                 if (result->error == ENOSPC) view_error += ": disk full";
                 else if (result->error == EIO) view_error += ": I/O error";
@@ -4362,6 +4564,11 @@ struct FilePicker::Content : Widget {
         }
         if (!view.empty()) restore_view(view);
         if (marks) receive_bookmarks(*marks);
+        if (closing->phase != Phase::Browsing) {
+            if (job) io->retire(std::move(job));
+            if (finished || closing->phase == Phase::Leaving) finish_close();
+            return;
+        }
         if (!job) return;
         if (job->generation != io->generation) {
             io->retire(std::move(job));
@@ -4614,7 +4821,7 @@ struct FilePicker::Content : Widget {
             files->snapshot.rows.swap(job->snapshot.rows);
             if (!refreshing && job->action != Action::Initial && !io->profile.location_key.empty())
                 io->remember_position(active_filter, {directory, files->snapshot.folder, {}, {}});
-            recent->set_enabled(!repair_source || replacement.has_value());
+            recent->set_enabled(repair_source ? replacement.has_value() : !io->temporary);
             if (refreshing && tree_search() && !filter_pending) project_current(true);
             else if (refreshing && !job->recursive && job->revision == revision) publish_filter(*job);
             else project_current();
@@ -4808,6 +5015,7 @@ FilePicker::FilePicker(std::string title, bool save, const std::string &initial,
     : Window({ui_px(720), ui_px(!save && !filters.empty() ? 600 : 552)}, std::move(title)),
       content_(std::make_shared<Content>(*this, save, std::move(filters))) {
     set_root_widget(content_);
+    set_close_guard([this] { return content_->request_close(); });
     on_close.connect([this] { content_->stop(); });
     std::string application = getprogname();
     auto *handle = static_cast<X11WindowData *>(backend_handle());
@@ -4841,6 +5049,7 @@ FilePicker::~FilePicker() { content_->stop(); }
 Signal<const FilePicker::SaveTarget &> &FilePicker::on_save() { return content_->on_save; }
 
 void FilePicker::set_save_extension(std::string extension) {
+    if (content_->closing->phase != Content::Phase::Browsing) return;
     if (extension.find('/') != std::string::npos) return;
     if (!extension.empty() && extension.front() != '.') extension.insert(0, 1, '.');
     extension = picker_key(extension);
@@ -4852,6 +5061,7 @@ void FilePicker::set_save_extension(std::string extension) {
 }
 
 void FilePicker::set_multiple(bool enabled) {
+    if (content_->closing->phase != Content::Phase::Browsing) return;
     if (content_->save || content_->files->multiple_ == enabled) return;
     if (content_->checking_collection() || (content_->busy && content_->active == Content::Action::Open))
         content_->invalidate_request();
@@ -4878,6 +5088,7 @@ void FilePicker::set_multiple(bool enabled) {
 
 bool FilePicker::begin_rename() {
     auto &c = *content_;
+    if (c.closing->phase != Content::Phase::Browsing) return false;
     if (!c.io || c.busy || c.filter_pending || c.searching || c.showing_recent || c.collected->is_visible())
         return false;
     int index = c.files->selected();
@@ -4906,6 +5117,12 @@ bool FilePicker::begin_rename() {
 }
 
 void FilePicker::on_key_down(KeyEvent &event) {
+    if (content_->closing->phase != Content::Phase::Browsing) {
+        if (event.keysym() == XK_F5) content_->retry_close();
+        if (event.keysym() == XK_Escape) content_->stay_open();
+        event.accept();
+        return;
+    }
     if (event.keysym() == XK_F3 && !event.modifiers().ctrl && !event.modifiers().alt &&
         content_->move_match(event.modifiers().shift)) {
         event.accept();
