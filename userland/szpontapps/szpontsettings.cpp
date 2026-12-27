@@ -3209,9 +3209,12 @@ private:
 
                 // Use the reviewed version, not the scan's newer opaque file
                 // tokens: even changes invisible in XdgApp must pass the CAS.
-                std::function<bool()> undo;
-                int error = XdgRegistry::update_autostart(*base, local, undo);
-                if (undo) undo_.push_back(std::move(undo));
+                int error = XdgRegistry::update_autostart(*base, local,
+                    [&](const XdgRegistry::AutostartChange &change, const std::string *replacement) {
+                        if (cancelled) return int(ECANCELED);
+                        return journal.record_startup(change.path, change.sibling, change.parent,
+                                                      change.previous, change.staged, replacement);
+                    });
                 if (error) {
                     if (error == EAGAIN) return conflict_startup(id);
                     save_error_ = tr("Startup ") + id + ": " + tr(strerror(error));
@@ -3623,6 +3626,11 @@ private:
 
         bool verify() {
             if (!save_startup(StartupPass::Verify)) return false;
+            std::string changed;
+            if (!journal.verify_startup(changed)) {
+                save_error_ = changed + tr(" changed during save.");
+                return false;
+            }
             for (const auto &change : config_changes_) {
                 if (!change.before.matches(change.before.published)) {
                     save_error_ = change.before.path + tr(" changed during save.");
@@ -3731,6 +3739,7 @@ private:
                 phase = Phase::Undoing;
                 for (auto it = undo_.rbegin(); it != undo_.rend(); ++it)
                     if (!(*it)()) restored = false;
+                if (!journal.rollback_startup()) restored = false;
                 if (restored && !journal.discard()) restored = false;
                 if (journal.error) {
                     if (!save_error_.empty()) save_error_ += " ";
@@ -4379,7 +4388,7 @@ int settings_console(int argc, char **argv) {
     auto result = SettingsJournal().inspect(action, report);
     puts(tr(SettingsJournal::message(report.state)).c_str());
     bool conflict = false;
-    for (int i = 0; i < SETTINGS_COUNT; ++i) {
+    for (int i = 0; i < SETTINGS_RECORDS; ++i) {
         if (report.paths[i].empty()) continue;
         printf("  %s: %s\n", console_path(report.paths[i]).c_str(), tr(file_status(report.files[i])).c_str());
         conflict |= report.files[i] == SETTINGS_CHANGED;

@@ -1016,6 +1016,7 @@ std::vector<XdgRegistry::AutostartEntry> XdgRegistry::autostart_entries(int &err
         auto &own = version.local, &system = version.system;
         if (own.path.empty() && system.path.empty()) continue;
         version.directory = local;
+        if (!local.empty()) version.parent = roots.front().version;
         version.filename = name;
         auto id = desktop_id(name, 0);
         AutostartEntry entry;
@@ -1404,7 +1405,8 @@ static Visibility observe_publication(int dir, const std::string &directory, con
 static Publication publish_list(DirectoryLock &dir, const std::string &directory, const std::string &filename,
                                 const file_version_t &original, const std::string *replacement,
                                 const std::function<int()> &validate, const XdgRegistry::BeforeDefaults &before = {},
-                                const file_version_t &expected_parent = {}) {
+                                const file_version_t &expected_parent = {},
+                                const XdgRegistry::BeforeAutostart &startup = {}) {
     if (!replacement && !original.filesystem) return {Status::Failed, EINVAL};
     auto path = directory + "/" + filename;
     auto temp = directory + "/.xdg-XXXXXX";
@@ -1412,6 +1414,18 @@ static Publication publish_list(DirectoryLock &dir, const std::string &directory
     if (fversion(dir.fd, &parent)) return {Status::Failed, errno};
     if (expected_parent.filesystem && !same_object(parent, expected_parent)) return {Status::Conflict, EAGAIN};
     int error = replacement ? stage_text(temp, *replacement, staged) : 0;
+    // Keep a removed mask as an identifiable sibling until the account commit.
+    const bool park = startup && !replacement;
+    if (park) {
+        unsigned char random[6];
+        if (getentropy(random, sizeof(random))) return {Status::Failed, errno};
+        for (size_t i = 0; i < sizeof(random); ++i)
+            temp[temp.size() - 6 + i] = "0123456789abcdef"[random[i] & 15];
+        file_version_t existing{};
+        error = named_version(temp, existing);
+        if (!error && existing.filesystem) error = EAGAIN;
+    }
+    if (!error && startup) error = startup({path, temp, parent, original, staged}, replacement);
     if (!error && before) error = before(path, staged);
     for (int attempt = 0; !error && attempt < 3; ++attempt) {
         auto epoch = szpont_tree_epoch();
@@ -1425,11 +1439,17 @@ static Publication publish_list(DirectoryLock &dir, const std::string &directory
         if (error) break;
         const auto *old = original.filesystem ? &original : nullptr;
         int rc = replacement ? szpont_publish_sibling(temp.c_str(), path.c_str(), &staged, old, &parent, epoch)
-                             : szpont_publish_sibling(path.c_str(), nullptr, old, nullptr, &parent, epoch);
+                             : szpont_publish_sibling(path.c_str(), park ? temp.c_str() : nullptr, old, nullptr, &parent, epoch);
         int reason = rc ? errno : 0;
-        auto state = observe_publication(dir.fd, directory, parent, path, original, temp, staged);
+        auto observe = [&] {
+            return park ? observe_publication(dir.fd, directory, parent, temp, {}, path, original)
+                        : observe_publication(dir.fd, directory, parent, path, original, temp, staged);
+        };
+        auto state = observe();
+        if (startup && state == Visibility::Unknown) state = observe();
         if (state == Visibility::Installed) {
             error = fsync(dir.fd) ? errno : 0;
+            if (startup && error && observe() == Visibility::Installed && !fsync(dir.fd)) error = 0;
             if (close(dir.fd) && !error) error = errno;
             dir.fd = -1;
             return {error ? Status::PublishedUnsynced : Status::Published, error, parent, staged};
@@ -1466,7 +1486,7 @@ static bool same_startup_file(const StartupFile &a, const StartupFile &b) {
            !memcmp(&a.version, &b.version, sizeof(a.version));
 }
 
-static bool startup_matches(const XdgRegistry::AutostartVersion &base, int dir, bool restore) {
+static bool startup_matches(const XdgRegistry::AutostartVersion &base, int dir) {
     struct stat st{};
     if (startup_directory() != base.directory || fstat(dir, &st) || st.st_uid != geteuid()) return false;
     struct stat standard{};
@@ -1478,39 +1498,13 @@ static bool startup_matches(const XdgRegistry::AutostartVersion &base, int dir, 
     for (const auto &root : system_startup_dirs()) {
         struct stat other{};
         if (!stat(root.c_str(), &other) && other.st_dev == st.st_dev && other.st_ino == st.st_ino) return false;
-        if (!restore && system.path.empty()) startup_file(root + "/" + base.filename, system);
+        if (system.path.empty()) startup_file(root + "/" + base.filename, system);
     }
-    return restore || same_startup_file(system, base.system);
+    return same_startup_file(system, base.system);
 }
 
-// A null replacement removes only a verified mask (or undoes a new file).
-static Publication publish_startup(const XdgRegistry::AutostartVersion &base, const std::string *replacement,
-                                   const XdgRegistry::AutostartVersion *undo = nullptr,
-                                   const std::string &pending_temp = {}) {
-    bool restore = undo != nullptr;
-    DirectoryLock dir{restore ? open(base.directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-                              : open_config(base.directory, true)};
-    if (dir.fd < 0 || flock(dir.fd, LOCK_EX)) return {Status::Failed, errno};
-    // A failed observation must not turn into an unconditional undo. Reconcile
-    // again under the lock before deciding whether there is anything to undo.
-    if (undo && !pending_temp.empty()) {
-        auto state = observe_publication(dir.fd, base.directory, base.parent, base.directory + "/" + base.filename,
-                                         undo->local.version, pending_temp, base.local.version);
-        if (state == Visibility::Original) {
-            discard_stage(dir.fd, pending_temp, base.local.version);
-            return {Status::Unchanged, 0};
-        }
-        if (state == Visibility::Conflict) return {Status::Conflict, EAGAIN};
-        if (state != Visibility::Installed) return {Status::Indeterminate, EIO};
-    }
-    auto validate = [&] { return startup_matches(base, dir.fd, restore) ? 0 : EAGAIN; };
-    if (validate()) return {Status::Conflict, EAGAIN};
-    return publish_list(dir, base.directory, base.filename, base.local.version, replacement, validate, {}, base.parent);
-}
-
-int XdgRegistry::update_autostart(const AutostartEntry &entry, bool enable, std::function<bool()> &undo) {
-    undo = {};
-    if (!entry.version || !entry.editable) return EINVAL;
+int XdgRegistry::update_autostart(const AutostartEntry &entry, bool enable, const BeforeAutostart &before) {
+    if (!entry.version || !entry.editable || !before) return EINVAL;
     if (entry.active() == enable) return 0;
     auto base = entry.version;
     const auto &local = base->local;
@@ -1518,20 +1512,15 @@ int XdgRegistry::update_autostart(const AutostartEntry &entry, bool enable, std:
     auto data = !entry.user && !enable ? startup_mask :
                 startup_hidden(entry.user ? local : base->system, !enable, base->inherited_keys);
     if (data.size() > 4 * 1024 * 1024) return EFBIG;
-    auto result = publish_startup(*base, remove ? nullptr : &data);
-    if (result.status == Status::Failed || result.status == Status::Conflict) return result.error;
-    AutostartVersion after;
-    after.directory = base->directory;
-    after.filename = base->filename;
-    after.parent = result.parent;
-    if (!remove) after.local = {after.directory + "/" + after.filename, std::move(data), {}, result.staged, true};
-    undo = [base, after = std::move(after), pending = std::move(result.pending_temp)] {
-        const auto &before = base->local;
-        auto restored = publish_startup(after, before.path.empty() ? nullptr : &before.data, base.get(), pending);
-        if (restored.status == Status::Published || restored.status == Status::PublishedUnsynced)
-            base->local.version = restored.staged;
-        return restored.status == Status::Published || restored.status == Status::Unchanged;
-    };
+    DirectoryLock dir{base->parent.filesystem
+        ? open(base->directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+        : open_config(base->directory, true)};
+    if (dir.fd < 0 && (errno == ENOENT || errno == ENOTDIR || errno == ELOOP)) return EAGAIN;
+    if (dir.fd < 0 || flock(dir.fd, LOCK_EX | LOCK_NB)) return errno;
+    auto validate = [&] { return startup_matches(*base, dir.fd) ? 0 : EAGAIN; };
+    if (validate()) return EAGAIN;
+    auto result = publish_list(dir, base->directory, base->filename, local.version, remove ? nullptr : &data,
+                               validate, {}, base->parent, before);
     return result.error;
 }
 

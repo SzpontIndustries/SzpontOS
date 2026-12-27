@@ -4,6 +4,7 @@
 #include <array>
 #include <dirent.h>
 #include <string>
+#include <vector>
 
 namespace SzpontSession {
 
@@ -40,6 +41,12 @@ class SettingsJournal {
     settings_proof_t proof_{};
     unsigned recorded_{};
     std::string bytes_;
+    struct Startup {
+        settings_record_t record{};
+        std::string path;
+        size_t offset{};
+    };
+    std::vector<Startup> startup_;
     std::array<std::string, SETTINGS_COUNT> paths_;
     static constexpr const char *IoError = "Settings journal I/O failed. Check disk space and permissions.";
     // Fixed-width little endian on SzpontOS x86_64. Never serialize struct padding.
@@ -53,6 +60,42 @@ class SettingsJournal {
     bool fail(const char *reason = IoError) {
         error = reason;
         return false;
+    }
+
+    bool start_log() {
+        if (!bytes_.empty()) return true;
+        std::string config = std::string(getenv("HOME")) + "/.config";
+        if (!settings_sync(config.c_str()) || !settings_sync((config + "/szpontos").c_str())) return fail();
+        bytes_ = "SZPSET03";
+        put(bytes_, geteuid());
+        return true;
+    }
+
+    bool persist() {
+        if (bytes_.size() + 8 > SETTINGS_LOG_MAX) return fail();
+        put(bytes_, settings_hash(bytes_.data(), bytes_.size()));
+        bool ok = replace_text(journal_.active, bytes_, 0600, journal_.version, journal_.version) &&
+                  settings_sync(journal_.active);
+        bytes_.resize(bytes_.size() - 8);
+        return ok || fail();
+    }
+
+    // Rebind borrowed fields after string/vector reallocations. The same probe
+    // and guarded undo handle live cancellation and recovery at the next login.
+    settings_record_t startup_record(const Startup &change) const {
+        auto r = change.record;
+        r.path = change.path.c_str();
+        r.data = bytes_.data() + change.offset;
+        return r;
+    }
+
+    bool finish_startup(bool committed) const {
+        bool ok = true;
+        for (auto it = startup_.rbegin(); it != startup_.rend(); ++it) {
+            auto r = startup_record(*it);
+            if (!settings_startup_finish(&r, committed)) ok = false;
+        }
+        return ok;
     }
 
     // Stream even oversized, malformed logs without trusting their length fields.
@@ -137,8 +180,8 @@ public:
     enum class Action { Status, Recover, Quarantine };
     struct Report {
         settings_result state = SETTINGS_IO;
-        std::array<settings_file_state, SETTINGS_COUNT> files{};
-        std::array<std::string, SETTINGS_COUNT> paths;
+        std::array<settings_file_state, SETTINGS_RECORDS> files{};
+        std::array<std::string, SETTINGS_RECORDS> paths;
         std::string location;
     };
 
@@ -180,14 +223,15 @@ public:
         bool selected = !settings_read_config(home, dir, selector);
         const char *xdg = *selector ? selector : session_system_only() ? nullptr : getenv("XDG_CONFIG_HOME");
         std::string root = xdg && *xdg ? xdg : std::string(home) + "/.config";
-        for (int i = 0; i < SETTINGS_COUNT; ++i) {
+        for (int i = 0; i < SETTINGS_RECORDS; ++i) {
+            if (i >= SETTINGS_COUNT && (!plan.count || !plan.paths[i][0])) break;
             auto &path = report.paths[i];
             auto &state = report.files[i];
             state = plan.states[i];
             if (plan.count && plan.paths[i][0]) path = plan.paths[i];
             else if (i == 2 || i == SETTINGS_XDG) path = std::string(dir) + settings_suffix[i];
             else path = root + settings_suffix[i];
-            if (state != SETTINGS_UNKNOWN) continue;
+            if (state != SETTINGS_UNKNOWN || i >= SETTINGS_COUNT) continue;
             struct stat st{};
             if (i == SETTINGS_XDG && !selected) state = SETTINGS_UNREADABLE;
             else if (i != 2 && i != SETTINGS_XDG && (!selected || !settings_config_root(home,
@@ -254,13 +298,7 @@ public:
         }
         if (recorded_ & (1u << index)) return fail();
         recorded_ |= 1u << index;
-        if (bytes_.empty()) {
-            // On first use .config and szpontos may themselves be new entries.
-            std::string config = std::string(getenv("HOME")) + "/.config";
-            if (!settings_sync(config.c_str()) || !settings_sync((config + "/szpontos").c_str())) return fail();
-            bytes_ = "SZPSET02";
-            put(bytes_, geteuid());
-        }
+        if (!start_log()) return false;
         size_t offset = bytes_.size();
         put(bytes_, index);
         put(bytes_, file.path.size()); put(bytes_, file.data.size()); put(bytes_, file.original.st_mode & 0777);
@@ -268,10 +306,65 @@ public:
         bytes_ += file.path;
         bytes_ += file.data;
         if (!witness(file, index, offset)) return fail();
-        put(bytes_, settings_hash(bytes_.data(), bytes_.size()));
-        if (!replace_text(journal_.active, bytes_, 0600, journal_.version, journal_.version) ||
-            !settings_sync(journal_.active)) return fail();
-        bytes_.resize(bytes_.size() - 8);
+        return persist();
+    }
+
+    int record_startup(const std::string &path, const std::string &sibling, const file_version_t &parent,
+                       const file_version_t &previous, const file_version_t &staged, const std::string *replacement) {
+        if (startup_.size() >= SETTINGS_STARTUP_MAX || path.size() >= SETTINGS_PATH_MAX || sibling.size() >= 256)
+            return EFBIG;
+        char root[256]{};
+        auto leaf = sibling.substr(sibling.rfind('/') + 1);
+        if (settings_startup_path(getenv("HOME"), path.c_str(), leaf.c_str(), root) != 1 ||
+            paths_[SETTINGS_DIRS] != std::string(root) + settings_suffix[SETTINGS_DIRS]) return EAGAIN;
+        auto dir = std::string(root) + "/autostart";
+        file_version_t named{};
+        if (sibling != dir + "/" + leaf || szpont_lversion(dir.c_str(), &named) || !session_same_object(&parent, &named) ||
+            !!staged.filesystem != !!replacement || (!replacement && !previous.filesystem) ||
+            (previous.filesystem && previous.filesystem != parent.filesystem) ||
+            (staged.filesystem && staged.filesystem != parent.filesystem)) return EAGAIN;
+        for (const auto &other : startup_)
+            if (path == other.path || sibling == other.record.sibling || !session_same_object(&parent, &other.record.parent))
+                return EAGAIN;
+        FileSnapshot file, temp;
+        if (!file.capture(path) || !session_same_version(&file.base, &previous) ||
+            (previous.filesystem && file.original.st_uid != geteuid()) || !temp.capture(sibling) ||
+            !session_same_version(&temp.base, &staged) || (replacement && (temp.original.st_uid != geteuid() ||
+            temp.data != *replacement))) return EAGAIN;
+        if (!settings_sync(dir.c_str()) || !start_log()) return EIO;
+        Startup change;
+        change.path = path;
+        auto &r = change.record;
+        r.index = SETTINGS_COUNT + startup_.size();
+        r.size = file.data.size();
+        r.mode = file.original.st_mode & 0777;
+        r.base = previous;
+        r.published = staged;
+        r.parent = parent;
+        strcpy(r.sibling, sibling.c_str());
+        if (replacement) r.witness = {0, settings_hash(temp.data.data(), temp.data.size()), temp.data.size(),
+                                      temp.original.st_mode & 0777u};
+        put(bytes_, r.index); put(bytes_, path.size()); put(bytes_, r.size); put(bytes_, r.mode);
+        put_version(bytes_, previous); put_version(bytes_, staged); put_version(bytes_, parent);
+        put(bytes_, r.witness.content); put(bytes_, r.witness.size); put(bytes_, r.witness.mode);
+        bytes_ += leaf;
+        bytes_ += path;
+        change.offset = bytes_.size();
+        bytes_ += file.data;
+        if (!persist()) return EIO;
+        startup_.push_back(std::move(change));
+        return 0;
+    }
+
+    bool verify_startup(std::string &path) const {
+        for (const auto &change : startup_) {
+            auto r = startup_record(change);
+            file_version_t now{};
+            if (settings_startup_probe(&r, &now) != SETTINGS_PUBLISHED) {
+                path = change.path;
+                return false;
+            }
+        }
         return true;
     }
 
@@ -280,10 +373,11 @@ public:
         if (szpont_publish_file(journal_.active, journal_.committed, RENAME_NOREPLACE, &journal_.version, nullptr))
             return fail();
         // Once visible, never undo a commit even if its durability is uncertain.
-        if (!settings_sync(journal_.committed) || !settings_remove(&journal_, journal_.committed))
+        if (!settings_sync(journal_.committed) || !finish_startup(true) || !settings_remove(&journal_, journal_.committed))
             error = "Settings committed. Journal sync failed; restart Settings.";
         return true;
     }
+    bool rollback_startup() const { return finish_startup(false); }
     bool discard() { return !journal_.version.filesystem || settings_remove(&journal_, journal_.active); }
 };
 
