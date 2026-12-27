@@ -13,6 +13,7 @@
 #include "settings_catalog.hpp"
 #include "settings_backup_journal.hpp"
 #include "Config.hpp"
+#include "DisplayProfile.hpp"
 #include "XdgApp.hpp"
 #include <cerrno>
 #include <X11/keysym.h>
@@ -1529,7 +1530,8 @@ public:
         window_.set_close_guard([this] {
             if (pending_mode_ && decision_ == Decision::Pending) {
                 cancel_preview();
-            } else if (!pending_mode_ && transaction_ && transaction_->importing() && transaction_->phase < Phase::Committing) {
+            } else if (!pending_mode_ && transaction_ && (transaction_->importing() || !transaction_->draft.mode.empty()) &&
+                       transaction_->phase < Phase::Committing) {
                 transaction_->resume(Phase::Undoing);
             }
             if (saving_ || pending_mode_ || mode_dialog_->is_visible()) return false;
@@ -2062,15 +2064,15 @@ private:
     static std::string mode_label(const DisplayMode &m) {
         std::string label = m.name + "   " + std::to_string(m.width) + " x " + std::to_string(m.height);
         if (m.millihertz) {
-            auto hundredths = (m.millihertz + 5) / 10;
-            label += "   " + std::to_string(hundredths / 100) + "." +
-                     std::to_string(100 + hundredths % 100).substr(1) + " Hz";
+            label += "   " + std::to_string(m.millihertz / 1000) + "." +
+                     std::to_string(1000 + m.millihertz % 1000).substr(1) + " Hz";
         }
         return label;
     }
 
     static bool same_mode(const DisplayMode &m, const DisplayMode &requested) {
         return m.key == requested.key && m.output == requested.output && m.crtc == requested.crtc &&
+               m.monitor_id == requested.monitor_id && m.topology_id == requested.topology_id &&
                m.outputs == requested.outputs && m.origin == requested.origin && m.rotation == requested.rotation &&
                m.framebuffer == requested.framebuffer;
     }
@@ -2094,7 +2096,7 @@ private:
         }
         if (entries.empty()) entries.push_back({tr("No active RandR modes available"), {}, {}});
         mode_list_->set_entries(std::move(entries));
-        mode_list_->set_selected(selected);
+        mode_list_->set_selected(selected, false);
         mode_apply_->set_enabled(!pending_mode_ && selected >= 0 && !mode_key_.empty());
     }
 
@@ -2184,6 +2186,12 @@ private:
 
     void start_preview(bool batch) {
         if (pending_mode_ || (saving_ && !batch) || mode_dialog_->is_visible()) return;
+        if (batch && imported_screen_) {
+            refresh_modes();
+            if (std::none_of(modes_.begin(), modes_.end(), [this](const auto &mode) {
+                    return mode.current && same_mode(mode, previous_mode_);
+                })) return;
+        }
         int i = mode_list_->selected();
         if (i < 0 || size_t(i) >= modes_.size() || modes_[i].key != mode_key_ ||
             (batch && !same_mode(modes_[i], selected_mode_))) {
@@ -2219,15 +2227,25 @@ private:
         auto disp_card = std::make_shared<SectionCard>("Display & Graphics Pipeline", "Active X11 and DRM/KMS hardware status");
         disp_card->add_full_widget(mode_list_, 136);
         disp_card->add_row("Resolution", "15-second preview", mode_apply_);
-        backend.on_display_change = [this] { refresh_modes(); };
+        backend.on_display_change = [this] {
+            refresh_modes();
+            if (backup_screen_ && !saving_ && !pending_mode_) {
+                include_screen_->set_checked(false, false);
+                preview_preset();
+            }
+        };
         backend.on_display_reply = [this](unsigned serial, DisplayReply result) { display_reply(serial, result); };
         mode_list_->on_selected.connect([this](int i) {
             if (saving_ || pending_mode_ || i < 0 || size_t(i) >= modes_.size()) return;
+            imported_screen_.reset();
             mode_key_ = modes_[i].current ? std::string{} : modes_[i].key;
             mode_apply_->set_enabled(!mode_key_.empty());
             mark_dirty(false);
         });
-        mode_apply_->on_click.connect([this] { start_preview(false); });
+        mode_apply_->on_click.connect([this] {
+            if (imported_screen_) apply_sections(Screen, false);
+            else start_preview(false);
+        });
         refresh_modes();
         disp_card->add_row("Graphics Driver", snapshot_.gpu_driver, nullptr);
         disp_card->add_row("MIT-SHM Presentation", backend.has_shm() ? "Active (Zero-Copy)" : "Standard XPutImage", nullptr);
@@ -3010,6 +3028,16 @@ private:
     };
     std::map<size_t, ImportField> imported_fields_;
     std::map<std::string, ImportField> imported_apps_;
+    std::optional<SettingsTransfer::Screen::Mode> backup_screen_;
+    FileSnapshot screen_profile_;
+    struct ScreenImport {
+        ImportField field;
+        DisplayMode current, target;
+    };
+    std::optional<ScreenImport> imported_screen_;
+    std::shared_ptr<Switch> export_screen_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<Switch> include_screen_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<ListBox> screen_comparison_{std::make_shared<ListBox>()};
     SettingsTransfer::Mime::Preview mime_preview_;
     std::shared_ptr<ListBox> mime_comparison_{std::make_shared<ListBox>()};
     std::shared_ptr<Switch> export_mime_{std::make_shared<Switch>("", true)};
@@ -3029,8 +3057,9 @@ private:
     }
 
     const char *decode_preset(const std::string &bytes, SettingsPresets::Draft &draft, bool portable = false,
-                              XdgRegistry::Choices *mime = nullptr) const {
-        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime) : draft.decode(bytes))
+                              XdgRegistry::Choices *mime = nullptr,
+                              std::optional<SettingsTransfer::Screen::Mode> *screen = nullptr) const {
+        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen) : draft.decode(bytes))
             return error;
         if (portable) {
             auto pins = draft.look;
@@ -3051,7 +3080,8 @@ public:
         SettingsPresets::Draft check;
         XdgRegistry::Choices choices;
         SettingsTransfer::Mime::Preview preview;
-        if (auto error = decode_preset(file.data, check, true, &choices)) return set_status(tr(error), true);
+        std::optional<SettingsTransfer::Screen::Mode> screen;
+        if (auto error = decode_preset(file.data, check, true, &choices, &screen)) return set_status(tr(error), true);
         if (!preview.read(choices)) return set_status(tr(profile_changed), true);
         auto profiles = backup_profiles_;
         for (auto &profile : profiles)
@@ -3061,6 +3091,16 @@ public:
             session_difference(&region, &saved_region_) || !(ThemeManager::instance().read_appearance() == saved_app_) ||
             !(TerminalProfiles::instance().read() == saved_terminal_)) return set_status(tr(profile_changed), true);
         backup_profiles_ = std::move(profiles);
+        backup_screen_ = std::move(screen);
+        include_screen_->set_checked(false, false);
+        screen_profile_ = {};
+        if (backup_screen_) {
+            refresh_modes();
+            if (auto home = getenv("HOME"); home && *home == '/') {
+                screen_profile_.path = std::string(home) + "/.szpontos-display";
+                if (session_probe_name(screen_profile_.path.c_str(), &screen_profile_.base)) screen_profile_ = {};
+            }
+        }
         mime_preview_ = std::move(preview);
         mime_comparison_->set_selected(-1, false);
         preset_list_->set_selected(-1, false);
@@ -3127,7 +3167,25 @@ private:
                 validation_error = "Cannot read saved associations. Check Default apps or exclude them from export.";
                 return BackupState::Failed;
             }
-            auto bytes = target ? SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_}, choices)
+            std::optional<SettingsTransfer::Screen::Mode> screen;
+            if (target && export_screen_->is_checked()) {
+                SzpontDesktop::DisplayProfile profile;
+                auto modes = X11Backend::instance().display_modes();
+                if (profile.capture() == DisplayReply::Kept) {
+                    for (const auto &active : modes) {
+                        if (!active.current) continue;
+                        auto saved = profile.preferred(modes, active);
+                        if (!saved) continue;
+                        screen = SettingsTransfer::Screen::Mode{saved->name, saved->width, saved->height, saved->millihertz};
+                        break;
+                    }
+                }
+                if (!screen || screen->encode().empty() || !profile.unchanged()) {
+                    validation_error = "No confirmed display mode. Save a mode or exclude it from export.";
+                    return BackupState::Failed;
+                }
+            }
+            auto bytes = target ? SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_}, choices, screen)
                                 : journal.bytes;
             SettingsPresets::Draft check;
             validation_error = decode_preset(bytes, check, true);
@@ -3206,10 +3264,36 @@ private:
         sync_mime_switch();
     }
 
+    void preview_screen(std::vector<ListEntry> &changes) {
+        std::vector<ListEntry> rows;
+        auto current = backup_screen_ ? backup_screen_->current(modes_) : nullptr;
+        auto target = backup_screen_ ? backup_screen_->match(modes_) : nullptr;
+        bool ready = target && mode_key_.empty() && !screen_profile_.path.empty();
+        include_screen_->set_enabled(ready);
+        if (!ready) include_screen_->set_checked(false, false);
+        if (backup_screen_) {
+            DisplayMode saved;
+            saved.name = backup_screen_->connector;
+            saved.width = backup_screen_->width;
+            saved.height = backup_screen_->height;
+            saved.millihertz = backup_screen_->millihertz;
+            rows.push_back({tr("Current display mode"), current ? mode_label(*current) : tr("Unavailable"), {}});
+            rows.push_back({tr("Mode in backup"), mode_label(saved), {}});
+            auto status = tr("Available display mode");
+            if (!mode_key_.empty()) status = tr("Display draft already pending");
+            else if (screen_profile_.path.empty()) status = tr("Cannot save display profile.");
+            rows.push_back({status, target ? mode_label(*target) : tr("Unavailable"), {}});
+            if (ready && include_screen_->is_checked())
+                changes.push_back({tr("Resolution"), mode_label(*current) + " → " + mode_label(*target), {}});
+        } else rows.push_back({tr("No display mode to import."), {}, {}});
+        screen_comparison_->set_entries(std::move(rows));
+    }
+
     void preview_preset() {
         stage_preset_->set_enabled(false);
         std::vector<ListEntry> rows;
         preview_associations(rows);
+        preview_screen(rows);
         SettingsPresets::Draft next;
         if (!preset_file_.base.filesystem) {
             differences_->set_entries({});
@@ -3242,6 +3326,7 @@ private:
 
     void select_preset(const SettingsPresets::Store *store) {
         portable_ = false;
+        backup_screen_.reset();
         mime_preview_ = {};
         cancel_import_->set_enabled(false);
         std::string name = selected_preset();
@@ -3350,6 +3435,23 @@ private:
         auto before = current_preset().fields();
         // Only change the form. Retain the original baselines for three-way
         // merges and let Apply perform validation, journal and activation.
+        if (backup_screen_ && include_screen_->is_checked()) {
+            auto fresh = X11Backend::instance().display_modes();
+            auto target = backup_screen_->match(fresh), current = backup_screen_->current(fresh);
+            auto shown = backup_screen_->match(modes_);
+            if (!target || !shown || !mode_key_.empty() || !same_mode(*target, *shown) ||
+                !same_mode(*current, *backup_screen_->current(modes_))) {
+                include_screen_->set_checked(false, false);
+                refresh_modes();
+                preview_preset();
+                return set_status(tr("Preview changed. Review the differences again."), true);
+            }
+            if (!screen_profile_.matches(screen_profile_.base)) return set_status(tr(profile_changed), true);
+            mode_key_ = target->key;
+            imported_screen_ = ScreenImport{{mode_key_, preset_file_.path, preset_file_.base, screen_profile_},
+                                            *current, *target};
+            refresh_modes();
+        }
         for (auto &row : mime_preview_.rows) {
             if (!row.selected) continue;
             app_base_[row.mime] = row.version;
@@ -3400,6 +3502,7 @@ private:
         auto page = std::make_shared<TabPage>("SessionPresets");
         auto backup = std::make_shared<SectionCard>("Settings backup", "Export saved settings without custom wallpaper paths or shell commands.");
         backup->add_row("Export document associations", "Desktop IDs and inheritance only", export_mime_);
+        backup->add_row("Export display mode", "First active screen with a confirmed mode", export_screen_);
         export_backup_ = button("Export backup");
         auto open = button("Import backup");
         cancel_import_ = button("Close preview");
@@ -3453,6 +3556,9 @@ private:
         }
         desktop_section_->on_toggled.connect([this](bool) { preview_preset(); });
         compare->add_row("Desktop", "Taskbar and pinned applications", desktop_section_);
+        compare->add_full_widget(screen_comparison_, 148);
+        include_screen_->on_toggled.connect([this](bool) { preview_preset(); });
+        compare->add_row("Include display mode", "Apply starts a 15-second preview", include_screen_);
         mime_comparison_->on_selected.connect([this](int) { sync_mime_switch(); });
         include_mime_->on_toggled.connect([this](bool checked) {
             auto row = selected_comparison();
@@ -3888,6 +3994,7 @@ private:
         if (mask & Region) sync_region();
         if (mask & (Input | Screen)) sync_display_input();
         if (mask & Screen) {
+            imported_screen_.reset();
             mode_key_.clear();
             refresh_modes();
         }
@@ -3945,6 +4052,7 @@ private:
             reset_region(saved_region_);
             sync_region();
         } else if (active_tab_ == display_tab_) {
+            imported_screen_.reset();
             mode_key_.clear();
             refresh_modes();
             pending_region_.input = saved_region_.input;
@@ -5038,7 +5146,9 @@ private:
     void report_failure(Transaction &tx, bool stale) {
         bool restored = tx.restored;
         if (tx.mode_kept) {
-            if (!tx.display_restored || !preview_matches() || !X11Backend::instance().restore_mode(previous_mode_)) {
+            // A failed disk rollback must not strand the user in the trial mode.
+            bool reverted = preview_matches() && X11Backend::instance().restore_mode(previous_mode_);
+            if (!tx.display_restored || !reverted) {
                 restored = false;
                 save_error_ = tr("Cannot undo display profile. Check settings.");
             }
@@ -5136,6 +5246,8 @@ private:
             }
         }
         if (tx.mode_kept) {
+            if (screen_profile_.path == tx.display_before.path) screen_profile_.base = tx.display_before.published;
+            imported_screen_.reset();
             mode_key_.clear();
             refresh_modes();
         }
@@ -5214,8 +5326,12 @@ private:
     }
 
     void apply_all(bool close_after = false) {
+        apply_sections(!close_after && active_tab_ == review_tab_ ? selected_sections() : ~0u, close_after);
+    }
+
+    void apply_sections(unsigned mask, bool close_after) {
         if (saving_ || pending_mode_ || mode_dialog_->is_visible()) return;
-        applying_ = !close_after && active_tab_ == review_tab_ ? selected_sections() : ~0u;
+        applying_ = mask;
         if (!applying_) return set_status(tr("Select a changed section."), true);
         session_choices_ = {};
         config_choices_.clear();
@@ -5239,6 +5355,7 @@ private:
         if (browse_index_ >= 0) select_tab(dirs_tab_);
         std::string display_record;
         if ((applying_ & Screen) && !mode_key_.empty()) {
+            refresh_modes();
             int i = mode_list_->selected();
             if (i < 0 || size_t(i) >= modes_.size() || modes_[i].key != mode_key_) {
                 set_status(tr("Selected display mode unavailable. Select another or revert."), true);
@@ -5250,6 +5367,9 @@ private:
             });
             if (current == modes_.end()) return set_status(tr("Selected display mode unavailable."), true);
             previous_mode_ = *current;
+            if (imported_screen_ && (!same_mode(selected_mode_, imported_screen_->target) ||
+                                     !same_mode(previous_mode_, imported_screen_->current)))
+                return set_status(tr("Selected display mode unavailable. Select another or revert."), true);
             display_record = "SzpontDisplay 3\n" + selected_mode_.topology_id + "\t" +
                              selected_mode_.monitor_id + "\t" + selected_mode_.key + "\n";
         }
@@ -5269,6 +5389,7 @@ private:
             terminal_.draft(), saved_terminal_, appearance_draft(), saved_app_,
             {}, {}, {}, desktop_path_, emulator_base_, {}, {}, {}, {},
             (applying_ & Folders) && dirs_dirty() ? dirs_path_ : std::string{}, selector_base_, {}, {}};
+        if (!draft.mode.empty() && imported_screen_) draft.imports.push_back(imported_screen_->field);
         if (!imported_fields_.empty()) {
             auto fields = current_preset().fields();
             auto saved = SettingsPresets::Draft{saved_region_, displayed_app_, saved_terminal_}.fields();
