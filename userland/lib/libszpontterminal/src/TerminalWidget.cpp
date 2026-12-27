@@ -202,6 +202,22 @@ struct FileGuard {
 
 } // namespace
 
+struct TerminalWidget::SearchReview {
+    TerminalSession::SearchExport snapshot;
+    size_t current{};
+    struct Position { size_t line, byte; };
+    std::vector<Position> pages;
+    Position next{};
+    std::vector<std::pair<Rect, uint32_t>> buttons;
+    std::string message;
+    bool painted{};
+
+    void reset_page() {
+        pages.assign(1, {snapshot.groups[current].first, 0});
+        painted = false;
+    }
+};
+
 struct TerminalWidget::ExportJob {
     std::weak_ptr<TerminalSession> session;
     std::string text;
@@ -941,6 +957,7 @@ void TerminalWidget::update_layout_metrics() {
 }
 
 void TerminalWidget::arrange(Rect bounds) {
+    if (search_review_ && (bounds.width != width() || bounds.height != height())) search_review_->reset_page();
     if (state_.review && (bounds.width != width() || bounds.height != height())) {
         state_.review->pages.resize(1);
         state_.review->next = 0;
@@ -1155,19 +1172,24 @@ bool TerminalWidget::commit_start(int code, const std::vector<std::string> &exec
     return true;
 }
 
+void TerminalWidget::show_search_controls(bool visible) {
+    search_box_->set_visible(visible);
+    search_case_->set_visible(visible);
+    search_words_->set_visible(visible);
+    search_regex_->set_visible(visible);
+    search_copy_->set_visible(visible);
+    search_export_->set_visible(visible && mode_ == Mode::Interactive);
+    search_prev_->set_visible(visible);
+    search_next_->set_visible(visible);
+    search_close_->set_visible(visible);
+}
+
 void TerminalWidget::toggle_search() {
+    if (search_review_) return search_review_key(XK_Escape);
     if (state_.browse) toggle_history();
     if (state_.review) cancel_paste();
     search_open_ = !search_open_;
-    search_box_->set_visible(search_open_);
-    search_case_->set_visible(search_open_);
-    search_words_->set_visible(search_open_);
-    search_regex_->set_visible(search_open_);
-    search_copy_->set_visible(search_open_);
-    search_export_->set_visible(search_open_ && mode_ == Mode::Interactive);
-    search_prev_->set_visible(search_open_);
-    search_next_->set_visible(search_open_);
-    search_close_->set_visible(search_open_);
+    show_search_controls(search_open_);
     update_layout_metrics();
     if (search_open_) {
         search_box_->set_focus();
@@ -1306,6 +1328,7 @@ void TerminalWidget::reset_zoom() {
 }
 
 void TerminalWidget::copy_selection() {
+    if (search_review_) return search_review_key(XK_c);
     if (state_.browse) {
         if (!history_selection_valid()) return;
         if (!state_.browse->text) return show_toast("Selection too large");
@@ -1338,7 +1361,7 @@ void TerminalWidget::show_notice(std::string message) {
 void TerminalWidget::export_text(TerminalSession::ExportRange range) try {
     if (!window() || mode_ != Mode::Interactive || closing() || starting_ || state_.review) return;
     if (unresolved_export_) return review_export();
-    if (exporting_ || replace_dialog_->is_visible() || (export_picker_ && export_picker_->is_visible()))
+    if (export_pending())
         return show_notice("Export already in progress");
     menu_open_ = false;
     if (state_.session->frame_) return show_notice("Screen updating; retry export");
@@ -1350,15 +1373,168 @@ void TerminalWidget::export_text(TerminalSession::ExportRange range) try {
             return show_notice("Search still in progress");
         if (!state_.search->error.empty()) return show_notice(state_.search->error);
         if (state_.search->matches.empty()) return show_notice("No matches to export");
+        auto review = std::make_unique<SearchReview>();
+        review->snapshot = state_.session->matching_lines(*state_.search);
+        review->reset_page();
+        cancel_paste();
+        stop_drag();
+        search_review_ = std::move(review);
+        show_search_controls(false);
+        set_focus();
+        return update();
     }
-    // Freeze bytes before entering the picker; the live index can change on the next PTY dispatch.
-    auto text = matching ? state_.session->matching_lines(*state_.search) : state_.session->export_snapshot(range);
-    if (!text) return show_notice(matching ? "Export exceeds SzpontEdit's 2 MiB limit; narrow the search" :
-                                             "Export exceeds SzpontEdit's 2 MiB limit; select less text");
+    auto text = state_.session->export_snapshot(range);
+    if (!text) return show_notice("Export exceeds SzpontEdit's 2 MiB limit; select less text");
     if (text->empty()) return show_notice("No text to export");
+    pick_export(range, std::move(*text));
+} catch (const std::bad_alloc &) {
+    show_notice("Not enough memory for export");
+}
+
+void TerminalWidget::search_review_key(uint32_t key) try {
+    auto &r = *search_review_;
+    auto &snapshot = r.snapshot;
+    auto &groups = snapshot.groups;
+    auto &group = groups[r.current];
+    if (key == XK_Escape) {
+        search_review_.reset();
+        show_search_controls(true);
+        search_box_->set_focus();
+        return update();
+    }
+    // Only approve the exact snapshot and selection last drawn. A queued
+    // click after changing context must not accept the new grouping unseen.
+    if (!r.painted) return;
+    r.message.clear();
+    switch (key) {
+    case XK_Left: case XK_Right: case XK_Home: case XK_End:
+        if (key == XK_Home) r.current = 0;
+        else if (key == XK_End) r.current = groups.size() - 1;
+        else if (key == XK_Left) r.current = r.current ? r.current - 1 : groups.size() - 1;
+        else r.current = (r.current + 1) % groups.size();
+        r.reset_page();
+        break;
+    case XK_Page_Up:
+        if (r.pages.size() > 1) r.pages.pop_back();
+        break;
+    case XK_Page_Down:
+        if (r.next.line <= group.last) r.pages.push_back(r.next);
+        break;
+    case XK_bracketleft: case XK_bracketright: case XK_minus: case XK_plus: case XK_equal: {
+        size_t before = snapshot.before, after = snapshot.after;
+        auto &value = key == XK_bracketleft || key == XK_bracketright ? before : after;
+        if (key == XK_bracketleft || key == XK_minus) {
+            if (value) --value;
+        } else if (value + 1 < snapshot.lines.size()) ++value;
+        size_t anchor = group.first;
+        while (!snapshot.lines[anchor].hits) ++anchor;
+        snapshot.regroup(before, after);
+        r.current = std::lower_bound(groups.begin(), groups.end(), anchor,
+            [](const auto &g, size_t line) { return g.last < line; }) - groups.begin();
+        r.reset_page();
+        break;
+    }
+    case XK_space: group.selected = !group.selected; break;
+    case XK_a: case XK_n:
+        for (auto &g : groups) g.selected = key == XK_a;
+        break;
+    case XK_c: case XK_s: {
+        if (!window() || closing()) return;
+        auto text = snapshot.selected_text();
+        if (!text) r.message = "Over 2 MiB — select fewer groups";
+        else if (text->empty()) r.message = "No text selected";
+        else if (key == XK_c) {
+            bool copied = X11Backend::instance().copy_text(window()->backend_handle(), *text,
+                                                          X11Backend::Channel::Clipboard);
+            r.message = copied ? "Copied selected groups" : "Copy failed";
+        } else {
+            search_review_key(XK_Escape);
+            return pick_export(TerminalSession::ExportRange::MatchingLines, std::move(*text));
+        }
+        break;
+    }
+    default: return;
+    }
+    r.painted = false;
+    update();
+} catch (const std::bad_alloc &) {
+    if (search_review_) search_review_key(XK_Escape);
+    show_notice("Not enough memory for export");
+}
+
+void TerminalWidget::paint_search_review(Painter &p) {
+    auto &r = *search_review_;
+    const auto &snapshot = r.snapshot;
+    const auto &group = snapshot.groups[r.current];
+    auto &theme = current_theme();
+    const int h = ui_px(25), pad = ui_px(6), w = width() - 2 * pad;
+    p.fill_rect({0, 0, width(), height()}, theme.surface());
+    r.buttons.clear();
+    r.painted = false;
+    if (w < ui_px(340) || height() < 7 * h) {
+        p.draw_text({0, 0, width(), height()}, "Enlarge or Esc to cancel", theme.caption_font(),
+                    theme.text_primary(), TextAlignment::Center, VerticalAlignment::Center);
+        return;
+    }
+    auto button = [&](int y, int slot, int count, uint32_t key, const std::string &label, bool active = false) {
+        Rect box{pad + slot * w / count, y + 1, w / count - 2, h - 2};
+        r.buttons.emplace_back(box, key);
+        p.fill_rounded_rect(box, ui_px(4), active ? theme.accent() : theme.background());
+        p.draw_text(box, label, theme.caption_font(), active ? theme.accent_text() : theme.text_primary(),
+                    TextAlignment::Center, VerticalAlignment::Center);
+    };
+    auto label = [&](int y, const std::string &text) {
+        p.draw_text({pad, y, w, h}, text, theme.caption_font(), theme.text_primary(),
+                    TextAlignment::Left, VerticalAlignment::Center);
+    };
+    const auto selected = std::count_if(snapshot.groups.begin(), snapshot.groups.end(),
+                                        [](const auto &g) { return g.selected; });
+    label(0, "Group " + std::to_string(r.current + 1) + "/" + std::to_string(snapshot.groups.size()) +
+             "  ·  Hits: " + std::to_string(group.hits) + "  ·  Selected: " + std::to_string(selected));
+    button(h, 0, 4, XK_bracketleft, "Before −");
+    button(h, 1, 4, XK_bracketright, std::to_string(snapshot.before) + " +");
+    button(h, 2, 4, XK_minus, "After −");
+    button(h, 3, 4, XK_plus, std::to_string(snapshot.after) + " +");
+    button(2*h, 0, 5, XK_Left, "Prev");
+    button(2*h, 1, 5, XK_Right, "Next");
+    button(2*h, 2, 5, XK_space, group.selected ? "✓ In" : "Out", group.selected);
+    button(2*h, 3, 5, XK_a, "All");
+    button(2*h, 4, 5, XK_n, "None");
+
+    const Font font("DejaVu Sans Mono", ui_px(13), FontWeight::Regular);
+    const int cols = w / std::max(1, p.measure_text("M", font).width) - 3;
+    auto pos = r.pages.back();
+    for (int y = 3*h; y + h <= height() - 2*h && pos.line <= group.last; y += h) {
+        const auto &line = snapshot.lines[pos.line];
+        std::string row = line.hits ? "> " : "  ";
+        int used = 0;
+        while (pos.byte < line.text.size() && used < cols - 1) {
+            size_t start = pos.byte;
+            auto cp = StringUtils::decode_utf8(line.text, pos.byte);
+            if (paste_control(cp)) row += "�";
+            else row.append(line.text, start, pos.byte - start);
+            used += cp >= 0x1100 ? 2 : 1;
+        }
+        p.draw_text({pad, y, w, h}, row, font, line.hits ? theme.text_primary() : theme.text_secondary(),
+                    TextAlignment::Left, VerticalAlignment::Center);
+        if (pos.byte == line.text.size()) pos = {pos.line + 1, 0};
+    }
+    r.next = pos;
+    label(height() - 2*h, !r.message.empty() ? r.message : "Snapshot  ·  Page " + std::to_string(r.pages.size()) +
+          (pos.line <= group.last ? "  ·  More below" : "  ·  End"));
+    button(height()-h, 0, 5, XK_Page_Up, "PgUp");
+    button(height()-h, 1, 5, XK_Page_Down, "PgDn");
+    button(height()-h, 2, 5, XK_Escape, "Cancel");
+    button(height()-h, 3, 5, XK_c, "Copy");
+    button(height()-h, 4, 5, XK_s, "Save…", true);
+    r.painted = true;
+}
+
+void TerminalWidget::pick_export(TerminalSession::ExportRange range, std::string text) {
+    const bool matching = range == TerminalSession::ExportRange::MatchingLines;
     auto job = std::make_shared<ExportJob>();
     job->session = state_.session;
-    job->text = std::move(*text);
+    job->text = std::move(text);
     bool selection = range == TerminalSession::ExportRange::Selection;
     export_picker_ = std::make_shared<FilePicker>(matching ? "Export matching lines" :
         selection ? "Export selection" : "Export history", true,
@@ -1377,8 +1553,6 @@ void TerminalWidget::export_text(TerminalSession::ExportRange range) try {
         });
     });
     export_picker_->show();
-} catch (const std::bad_alloc &) {
-    show_notice("Not enough memory for export");
 }
 
 void TerminalWidget::prepare_export(std::shared_ptr<ExportJob> job, const FilePicker::SaveTarget &target) try {
@@ -1526,7 +1700,7 @@ void TerminalWidget::paste_clipboard() {
 
 void TerminalWidget::pick_document(DocumentPaste kind) try {
     if (!window() || !is_visible() || mode_ != Mode::Interactive || closing() || finished() || starting_ ||
-        state_.review || state_.browse || document_picker_) return;
+        state_.review || search_review_ || state_.browse || document_picker_) return;
     cancel_paste();
     menu_open_ = false;
     if (search_open_) toggle_search();
@@ -1606,7 +1780,7 @@ bool TerminalWidget::paste_paths(const std::vector<std::string> &paths) {
     // XDND can leave X focus with the source. Require the terminal itself
     // to own focus inside the target window, not a search field or dialog.
     if (paths.empty() || mode_ == Mode::Preview || !window() || !is_visible() || !is_focused() ||
-        closing() || finished() || state_.review || state_.browse) return false;
+        closing() || finished() || state_.review || search_review_ || state_.browse) return false;
     auto session = state_.session;
     cancel_paste();
     auto group = session->foreground_group();
@@ -1651,7 +1825,7 @@ void TerminalWidget::cancel_paste() {
 
 void TerminalWidget::request_paste(X11Backend::Channel channel) {
     if (state_.browse) return;
-    if (mode_ == Mode::Preview || !window() || closing() || finished() || state_.review) return;
+    if (mode_ == Mode::Preview || !window() || closing() || finished() || state_.review || search_review_) return;
     auto session = state_.session;
     cancel_paste();
     auto group = session->foreground_group();
@@ -1677,7 +1851,7 @@ void TerminalWidget::request_paste(X11Backend::Channel channel) {
 bool TerminalWidget::prepare_paste(std::string text, uint64_t epoch, pid_t group,
                                    std::shared_ptr<DocumentJob> document) {
     auto session = state_.session;
-    if (text.empty() || closing() || finished() || state_.review || !session->validate_paste(text)) return false;
+    if (text.empty() || closing() || finished() || state_.review || search_review_ || !session->validate_paste(text)) return false;
 
     // Inspect Unicode scalars, never UTF-8 continuation bytes.
     size_t breaks = document ? document->breaks : 0;
@@ -1906,6 +2080,7 @@ TerminalWidget::Palette TerminalWidget::current_palette() const {
 }
 
 void TerminalWidget::on_paint(Painter &painter) {
+    if (search_review_) return paint_search_review(painter);
     if (state_.review) return paint_paste(painter);
     auto pal = current_palette();
     painter.fill_rect({0, 0, width(), height()}, pal.bg);
@@ -2430,6 +2605,15 @@ void TerminalWidget::extend_drag() {
 
 void TerminalWidget::on_mouse_down(MouseEvent &event) {
     if (mode_ == Mode::Preview || !window()) return;
+    if (search_review_) {
+        event.accept();
+        set_focus();
+        if (event.button() == MouseButton::Left) {
+            for (auto [box, key] : search_review_->buttons)
+                if (box.contains(event.pos())) return search_review_key(key);
+        }
+        return;
+    }
     if (state_.browse) { set_focus(); event.accept(); return; }
     if (state_.review) {
         event.accept();
@@ -2571,7 +2755,7 @@ void TerminalWidget::on_mouse_leave(MouseEvent &) {
 }
 
 void TerminalWidget::on_mouse_move(MouseEvent &event) {
-    if (state_.review || state_.browse) { event.accept(); return; }
+    if (state_.review || search_review_ || state_.browse) { event.accept(); return; }
     if (mode_ == Mode::Preview || !window()) return;
     if (menu_open_) {
         int next = -1;
@@ -2615,7 +2799,7 @@ void TerminalWidget::on_mouse_move(MouseEvent &event) {
 }
 
 void TerminalWidget::on_mouse_up(MouseEvent &event) {
-    if (state_.review) { event.accept(); return; }
+    if (state_.review || search_review_) { event.accept(); return; }
     if (mode_ == Mode::Preview || !window()) return;
     int button = mouse_button(event.button());
     if (state_.mouse_buttons & (1 << button)) {
@@ -2645,6 +2829,10 @@ void TerminalWidget::on_mouse_up(MouseEvent &event) {
 
 void TerminalWidget::on_mouse_wheel(MouseEvent &event) {
     if (!event.wheel()) return;
+    if (search_review_) {
+        event.accept();
+        return search_review_key(event.wheel() > 0 ? XK_Page_Down : XK_Page_Up);
+    }
     if (state_.browse) { event.accept(); return; }
     if (state_.review) { page_paste(event.wheel() > 0); event.accept(); return; }
     if (mode_ == Mode::Preview || !window()) return;
@@ -2845,6 +3033,10 @@ bool TerminalWidget::send_special_key(uint32_t sym, KeyModifiers mods, std::stri
 
 void TerminalWidget::on_key_down(KeyEvent &event) {
     if (mode_ == Mode::Preview || !window()) return;
+    if (search_review_) {
+        event.accept();
+        return search_review_key(event.keysym());
+    }
     if (replace_dialog_->is_visible()) { event.accept(); return; }
     reset_blink();
     const uint32_t sym = event.keysym();
@@ -2986,7 +3178,7 @@ void TerminalWidget::restore_input_focus() {
 }
 
 void TerminalWidget::focus_input() {
-    if (search_open_ && !is_focused()) search_box_->set_focus();
+    if (search_open_ && !search_review_ && !is_focused()) search_box_->set_focus();
     else set_focus();
 }
 

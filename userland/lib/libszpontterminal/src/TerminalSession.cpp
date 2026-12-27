@@ -2426,24 +2426,62 @@ std::string TerminalSession::extract_text(TermCoord a, TermCoord b) const {
     return *extract_range({a, b}, SIZE_MAX);
 }
 
-std::optional<std::string> TerminalSession::matching_lines(const SearchIndex &index) const {
-    if (!index.error.empty()) return std::nullopt;
-    std::string out;
-    int previous_end = -1;
-    // Hits are ordered relative to the original history head. Skip all later
-    // occurrences on the same logical line, including its continuation rows.
-    for (const auto &hit : index.matches) {
-        const int line = hit.first.line - index.origin;
-        if (line <= previous_end) continue;
-        auto [first, last] = logical_bounds(line);
-        if (previous_end >= 0) {
-            if (out.size() == SzpontUI::max_text_bytes) return std::nullopt;
-            out += '\n';
+TerminalSession::SearchExport TerminalSession::matching_lines(const SearchIndex &index) const {
+    SearchExport result;
+    if (index.matches.empty()) return result;
+    // Capture text and hit locations together on the dispatch thread. No grid
+    // coordinates survive into the review, even across reflow or eviction.
+    const int end = std::max(last_history_line(), index.matches.back().last.line - index.origin);
+    auto hit = index.matches.begin();
+    for (int row = 0; row <= end;) {
+        auto [first, last] = logical_bounds(row);
+        auto &line = result.lines.emplace_back();
+        line.text = extract_text(first, last);
+        while (hit != index.matches.end() && hit->first.line - index.origin <= last.line) {
+            ++line.hits;
+            ++hit;
         }
-        auto text = extract_range({first, last}, SzpontUI::max_text_bytes - out.size());
-        if (!text) return std::nullopt;
-        out += *text;
-        previous_end = last.line;
+        row = last.line + 1;
+    }
+    result.regroup(0, 0);
+    return result;
+}
+
+void TerminalSession::SearchExport::regroup(size_t preceding, size_t following) {
+    std::vector<Group> merged;
+    size_t previous = 0;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (!lines[i].hits) continue;
+        while (previous < groups.size() && groups[previous].last < i) ++previous;
+        bool selected = groups.empty() || groups[previous].selected;
+        size_t first = i - std::min(i, preceding);
+        size_t last = i + std::min(lines.size() - 1 - i, following);
+        if (merged.empty() || first > merged.back().last) {
+            merged.push_back({first, last, lines[i].hits, selected});
+        } else {
+            auto &group = merged.back();
+            group.last = last;
+            group.hits += lines[i].hits;
+            // A mixed group needs explicit approval before including skipped hits.
+            group.selected &= selected;
+        }
+    }
+    groups.swap(merged);
+    before = preceding;
+    after = following;
+}
+
+std::optional<std::string> TerminalSession::SearchExport::selected_text() const {
+    std::string out;
+    bool separator = false;
+    for (const auto &group : groups) {
+        if (!group.selected) continue;
+        for (size_t i = group.first; i <= group.last; ++i) {
+            if (lines[i].text.size() + separator > SzpontUI::max_text_bytes - out.size()) return std::nullopt;
+            if (separator) out += '\n';
+            out += lines[i].text;
+            separator = true;
+        }
     }
     return out;
 }
@@ -2455,13 +2493,18 @@ std::optional<std::string> TerminalSession::export_snapshot(ExportRange range, s
         if (query.empty()) return std::string{};
         SearchIndex index(query, case_sensitive, whole_words, regex);
         while (!scan(index, total_lines())) {}
-        return matching_lines(index);
+        if (!index.error.empty()) return std::nullopt;
+        return matching_lines(index).selected_text();
     }
     if (range == ExportRange::Selection) {
         const auto &sel = screen_.selection;
         if (!sel.active) return std::string{};
         return extract_range(sel, SzpontUI::max_text_bytes);
     }
+    return extract_range({{0, 0}, {last_history_line(), cols_ - 1}}, SzpontUI::max_text_bytes);
+}
+
+int TerminalSession::last_history_line() const {
     // Keep real line breaks up to the cursor but omit unused grid rows.
     // line_at and scrollback_count both address only the active screen.
     int last = total_lines() - 1;
@@ -2470,7 +2513,7 @@ std::optional<std::string> TerminalSession::export_snapshot(ExportRange range, s
         if (std::any_of(cells.begin(), cells.end(), [](const Cell &c) { return c.printed; })) break;
         --last;
     }
-    return extract_range({{0, 0}, {last, cols_ - 1}}, SzpontUI::max_text_bytes);
+    return last;
 }
 
 std::optional<std::string> TerminalSession::extract_range(const Selection &range, size_t limit, bool trim) const {

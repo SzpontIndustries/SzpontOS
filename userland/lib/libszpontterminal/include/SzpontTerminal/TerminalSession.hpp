@@ -210,7 +210,17 @@ private:
     };
     bool scan(SearchIndex &index, int budget) const;
     bool scan_regex(SearchIndex &index, int budget) const;
-    std::optional<std::string> matching_lines(const SearchIndex &index) const;
+    struct SearchExport {
+        struct Line { std::string text; size_t hits{}; };
+        struct Group { size_t first, last, hits; bool selected; };
+        std::vector<Line> lines;
+        std::vector<Group> groups;
+        size_t before{}, after{};
+        void regroup(size_t preceding, size_t following);
+        std::optional<std::string> selected_text() const;
+    };
+    SearchExport matching_lines(const SearchIndex &index) const;
+    int last_history_line() const;
     std::pair<TermCoord, TermCoord> logical_bounds(int line) const;
     uint64_t text_revision_{}, history_epoch_{}, dropped_rows_{};
     bool begin_spawn(int cols, int rows, const std::string &shell_path,

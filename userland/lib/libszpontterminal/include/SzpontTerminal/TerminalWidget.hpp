@@ -54,7 +54,7 @@ public:
     void copy_selection();
     void export_text(TerminalSession::ExportRange range);
     bool export_pending() const {
-        return exporting_ || unresolved_export_ || (replace_dialog_ && replace_dialog_->is_visible()) ||
+        return search_review_ || exporting_ || unresolved_export_ || (replace_dialog_ && replace_dialog_->is_visible()) ||
                (export_picker_ && export_picker_->is_visible());
     }
     void paste_clipboard();
@@ -95,6 +95,12 @@ private:
     void sync_profile_defaults();
     void publish_selection(SzpontUI::X11Backend::Channel channel);
     struct ExportJob;
+    struct SearchReview;
+    std::unique_ptr<SearchReview> search_review_;
+    void show_search_controls(bool visible);
+    void paint_search_review(SzpontUI::Painter &p);
+    void search_review_key(uint32_t key);
+    void pick_export(TerminalSession::ExportRange range, std::string text);
     void prepare_export(std::shared_ptr<ExportJob> job, const SzpontUI::FilePicker::SaveTarget &target);
     void cancel_export();
     void start_export(std::shared_ptr<ExportJob> job);
