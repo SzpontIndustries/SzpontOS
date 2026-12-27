@@ -150,6 +150,14 @@ public:
         return true;
     }
 
+    static bool capture_editor(SettingsTransfer::Editor::Section &section) {
+        SettingsTransfer::Editor::Snapshot saved;
+        if (!SettingsTransfer::Editor::capture(saved)) return false;
+        section.reset();
+        if (saved.file.base.filesystem) section = saved.values;
+        return true;
+    }
+
     static bool capture_viewer(SettingsTransfer::Viewer::Section &section) {
         SettingsTransfer::Viewer::Profile saved;
         if (!SettingsTransfer::Viewer::capture(saved)) return false;

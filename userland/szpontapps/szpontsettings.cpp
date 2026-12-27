@@ -145,6 +145,7 @@ constexpr const char *field_names[] = {"hostname", "Primary DNS", "Secondary DNS
 constexpr int DirCount = FieldCount - DocumentsDir;
 namespace FoldersTransfer = SettingsTransfer::Directories;
 namespace ShellTransfer = SettingsTransfer::Shell;
+namespace EditorTransfer = SettingsTransfer::Editor;
 namespace ViewerTransfer = SettingsTransfer::Viewer;
 namespace Desks = SettingsTransfer::Workspaces;
 constexpr auto &dir_names = FoldersTransfer::names;
@@ -1842,7 +1843,7 @@ private:
 
     bool has_changes() const {
         return dirty_ || sys_dirty_ || login_dirty_ || terminal_dirty() || region_dirty_ || display_input_changed() ||
-               dirs_dirty() || emulator_draft_ || viewer_draft_ || workspace_draft_ || !app_drafts_.empty() ||
+               dirs_dirty() || emulator_draft_ || viewer_draft_ || editor_draft_ || workspace_draft_ || !app_drafts_.empty() ||
                !startup_drafts_.empty() || !mode_key_.empty();
     }
 
@@ -3466,6 +3467,27 @@ private:
         if (!workspace_readable_) return tr(workspace_error);
         return workspace_base_.values().field(i) + " → " + backup_workspaces_->field(i);
     }
+    struct EditorImport {
+        EditorTransfer::Snapshot base;
+        EditorTransfer::Values desired;
+        ImportField guard;
+    };
+    std::optional<EditorImport> editor_draft_;
+    EditorTransfer::Section backup_editor_;
+    EditorTransfer::Snapshot editor_base_, interrupted_editor_;
+    bool editor_readable_{};
+    std::shared_ptr<Switch> export_editor_{std::make_shared<Switch>("", true)};
+    std::shared_ptr<Switch> include_editor_{std::make_shared<Switch>("", false)};
+    static constexpr auto editor_error = "SzpontEdit defaults changed or unavailable. Check SzpontEdit and reopen the backup.";
+
+    static std::string editor_label(const EditorTransfer::Values &v) {
+        static constexpr const char *encodings[] = {"UTF-8", "UTF-8 BOM", "UTF-16 LE", "UTF-16 BE", "Windows-1250", "ISO-8859-2"};
+        int delay = SzpontEdit::EditorPreferences::delays[v[4] - '0'];
+        return tr(v[0] == '1' ? "Wrap" : "No wrap") + " · " + tr(v[1] == '1' ? "Line numbers" : "No line numbers") +
+               " · " + encodings[v[2] - '0'] + " · " + (v[3] == 'L' ? "LF" : v[3] == 'W' ? "CRLF" : "CR") +
+               " · " + tr("Autosave") + ": " + (delay ? std::to_string(delay) + " s" : tr("Off"));
+    }
+
     struct ViewerImport {
         ViewerTransfer::Profile base;
         ViewerTransfer::Values desired;
@@ -3579,8 +3601,9 @@ private:
                               SettingsTransfer::Wallpaper::Snapshot *image = nullptr,
                               SettingsTransfer::Startup::Choices *startup = nullptr,
                               SettingsPins::Preview *preview = nullptr, std::string *shell = nullptr,
-                              ViewerTransfer::Section *viewer = nullptr, Desks::Section *workspaces = nullptr) const {
-        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces) : draft.decode(bytes))
+                              ViewerTransfer::Section *viewer = nullptr, Desks::Section *workspaces = nullptr,
+                              EditorTransfer::Section *editor = nullptr) const {
+        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs, image, startup, shell, viewer, workspaces, editor) : draft.decode(bytes))
             return error;
         if (portable) {
             auto pins = draft.look;
@@ -3699,8 +3722,9 @@ private:
         SettingsPins::Preview pins;
         std::string shell;
         ViewerTransfer::Section viewer;
+        EditorTransfer::Section editor;
         Desks::Section workspaces;
-        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces))
+        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs, &source.embedded, &startup, &pins, &shell, &viewer, &workspaces, &editor))
             return set_status(tr(error), true);
         if (!preview.read(choices)) return set_status(tr(profile_changed), true);
         auto profiles = backup_profiles_;
@@ -3728,6 +3752,9 @@ private:
         history_desktop_ = std::move(desktop);
         history_emulator_ = std::move(emulator);
         history_local_ = std::move(local);
+        backup_editor_ = editor;
+        editor_readable_ = editor && EditorTransfer::capture(editor_base_);
+        include_editor_->set_checked(false, false);
         backup_viewer_ = viewer;
         backup_workspaces_ = std::move(workspaces);
         workspace_readable_ = backup_workspaces_ && workspace_base_.capture();
@@ -3907,6 +3934,11 @@ private:
                 }
             }
             ViewerTransfer::Section viewer;
+            EditorTransfer::Section editor;
+            if (export_editor_->is_checked() && !SettingsBackup::Journal::capture_editor(editor)) {
+                validation_error = editor_error;
+                return BackupState::Failed;
+            }
             if (export_viewer_->is_checked() && !SettingsBackup::Journal::capture_viewer(viewer)) {
                 validation_error = viewer_error;
                 return BackupState::Failed;
@@ -3917,7 +3949,7 @@ private:
                 return BackupState::Failed;
             }
             auto bytes = SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_},
-                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces);
+                                                  choices, screen, dirs, image, startup, export_shell_->is_checked(), viewer, workspaces, editor);
             std::string().swap(image);
             return publish(bytes);
         }();
@@ -4284,6 +4316,9 @@ private:
     void preview_preset() {
         stage_preset_->set_enabled(false);
         update_shell_preview(shell_target_->selected());
+        bool selectable_editor = backup_editor_ && editor_readable_ && !editor_draft_ && *backup_editor_ != editor_base_.values;
+        include_editor_->set_enabled(selectable_editor);
+        if (!selectable_editor) include_editor_->set_checked(false, false);
         bool selectable_viewer = backup_viewer_ && viewer_readable_ && !viewer_draft_ &&
             ViewerTransfer::Profile::encode(*backup_viewer_) != ViewerTransfer::Profile::encode(viewer_base_.values);
         include_viewer_->set_enabled(selectable_viewer);
@@ -4305,6 +4340,10 @@ private:
                 rows.push_back({workspace_label(i), workspace_base_.values().field(i), {}});
                 rows.push_back({workspace_label(i), "→ " + backup_workspaces_->field(i), {}});
             }
+        }
+        if (include_editor_->is_checked()) {
+            rows.push_back({"SzpontEdit", editor_label(editor_base_.values), {}});
+            rows.push_back({"SzpontEdit", "→ " + editor_label(*backup_editor_), {}});
         }
         if (include_viewer_->is_checked()) {
             rows.push_back({"SzpontView", viewer_label(viewer_base_.values), {}});
@@ -4376,6 +4415,8 @@ private:
 
     void select_preset(const SettingsPresets::Store *store) {
         portable_ = false;
+        backup_editor_.reset();
+        include_editor_->set_checked(false, false);
         backup_viewer_.reset();
         backup_workspaces_.reset();
         include_viewer_->set_checked(false, false);
@@ -4479,6 +4520,8 @@ private:
                     {{}, preset_file_.path, preset_file_.base, workspace_base_.file}};
                 if (!workspaces->desired.set(i, backup_workspaces_->field(i))) return set_status(tr(SettingsTransfer::invalid), true);
             }
+            if (include_editor_->is_checked() && (!backup_editor_ || editor_draft_ || !editor_readable_ ||
+                !editor_base_.matches())) return set_status(tr(editor_error), true);
             if (include_viewer_->is_checked() && (!backup_viewer_ || viewer_draft_ || !viewer_readable_ ||
                 !ViewerTransfer::matches(viewer_base_))) return set_status(tr(viewer_error), true);
             if (include_emulator_->is_checked() && (!history_local_ || emulator_draft_ ||
@@ -4557,6 +4600,8 @@ private:
             row.selected = false;
             dirs_page_->update();
         }
+        if (include_editor_->is_checked())
+            editor_draft_ = EditorImport{editor_base_, *backup_editor_, {{}, preset_file_.path, preset_file_.base, editor_base_.file}};
         if (workspaces) workspace_draft_ = std::move(workspaces);
         if (include_viewer_->is_checked()) {
             FileSnapshot profile;
@@ -4675,6 +4720,7 @@ private:
         backup->add_row("Export document associations", "Desktop IDs and inheritance only", export_mime_);
         backup->add_row("Export startup apps", "Application IDs and login preferences only", export_startup_);
         backup->add_row("Export shell preference", "Only sh and zsh identifiers", export_shell_);
+        backup->add_row("Export SzpontEdit defaults", "Preferences only; no documents, history or drafts", export_editor_);
         backup->add_row("Export SzpontView defaults", "Zoom and slideshow only; no image history", export_viewer_);
         backup->add_row("Export workspaces", "Names and startup workspace", export_workspaces_);
         backup->add_row("Export display mode", "First active screen with a confirmed mode", export_screen_);
@@ -4731,7 +4777,7 @@ private:
             for (size_t i = 0; i < sections_.size(); ++i)
                 sections_[i]->set_checked(i == SettingsPresets::Language || i == SettingsPresets::Layout ||
                                           i == SettingsPresets::Zone, false);
-            for (auto toggle : {desktop_section_, include_screen_, include_shell_, include_emulator_, include_wallpaper_, include_viewer_})
+            for (auto toggle : {desktop_section_, include_screen_, include_shell_, include_emulator_, include_wallpaper_, include_viewer_, include_editor_})
                 toggle->set_checked(false, false);
             for (auto &field : workspace_fields_) field->set_checked(false, false);
             for (auto &row : folder_rows_) row.selected = false;
@@ -4745,6 +4791,16 @@ private:
             sections_[i]->on_toggled.connect([this](bool) { preview_preset(); });
             compare->add_row(SettingsPresets::sections[i], i == SettingsPresets::Input ? "Screen power" : "", sections_[i]);
         }
+        include_editor_->on_toggled.connect([this](bool) { preview_preset(); });
+        compare->add_row("Include SzpontEdit defaults", "Takes effect when SzpontEdit restarts", include_editor_);
+        compare->add_dynamic_row([this] {
+            return std::make_pair(tr("Current"), !backup_editor_ ? tr("No SzpontEdit defaults in backup.") :
+                !editor_readable_ ? tr(editor_error) : editor_label(editor_base_.values));
+        });
+        compare->add_dynamic_row([this] {
+            return std::make_pair(tr(editor_draft_ ? "Staged" : "Settings backup"), editor_draft_ ?
+                editor_label(editor_draft_->desired) : backup_editor_ ? editor_label(*backup_editor_) : "—");
+        });
         include_viewer_->on_toggled.connect([this](bool) { preview_preset(); });
         compare->add_row("Include SzpontView defaults", "Takes effect when SzpontView restarts", include_viewer_);
         compare->add_full_widget(viewer_summary_, 32);
@@ -5224,7 +5280,7 @@ private:
 
     enum Section : unsigned {
         Look = 1, Term = 2, Region = 4, Input = 8, Screen = 16, Startup = 32,
-        Apps = 64, Folders = 128, Services = 256, Login = 512, Repairs = 1024, Viewer = 2048, Workspaces = 4096
+        Apps = 64, Folders = 128, Services = 256, Login = 512, Repairs = 1024, Viewer = 2048, Workspaces = 4096, Editor = 8192
     };
     int review_tab_{-1};
     unsigned applying_{};
@@ -5353,6 +5409,7 @@ private:
         for (const auto &[id, enabled] : startup_drafts_)
             if (auto entry = find_startup(startup_entries_, id))
                 edits["start:" + id] = {std::to_string(entry->active()), std::to_string(enabled), startup_context(*entry)};
+        if (editor_draft_) edits["editor"] = {editor_draft_->base.values, editor_draft_->desired, {}};
         if (viewer_draft_) edits["viewer"] = {ViewerTransfer::bytes(viewer_draft_->base.values),
                                              ViewerTransfer::bytes(viewer_draft_->desired), {}};
         if (workspace_draft_) {
@@ -5413,6 +5470,7 @@ private:
     }
 
     static const char *section_title(Section section) {
+        if (section == Editor) return "SzpontEdit";
         if (section == Workspaces) return "Workspaces";
         return section == Look ? "Appearance" : section == Term ? "Terminal" :
             section == Region ? "Region & Language" : section == Input ? "Keyboard & Pointer" :
@@ -5461,6 +5519,8 @@ private:
                 add_difference(card, label, tr("Inherited") + (effective.empty() ? "" : " · " + effective), edit.value);
             } else if (section == Viewer)
                 add_difference(card, label, viewer_label(viewer_base_.values), viewer_label(*interrupted_viewer_));
+            else if (section == Editor)
+                add_difference(card, label, editor_label(current), editor_label(edit.value));
             else if (section == Startup || key == "copy")
                 add_difference(card, label, tr(current == "1" ? "On" : "Off"), tr(edit.value == "1" ? "On" : "Off"));
             else {
@@ -5523,6 +5583,9 @@ private:
                     offer(key, Workspaces, workspace_label(i), current.field(i));
             }
         }
+        if (auto it = interrupted_.find("editor"); it != interrupted_.end() && EditorTransfer::valid(it->second.value) &&
+            EditorTransfer::valid(it->second.base) && EditorTransfer::capture(interrupted_editor_))
+            offer("editor", Editor, "SzpontEdit", interrupted_editor_.values);
         if (auto it = interrupted_.find("viewer"); it != interrupted_.end()) {
             auto data = std::string(ViewerTransfer::header) + it->second.value;
             std::string_view tail(data);
@@ -5572,6 +5635,7 @@ private:
             }
             selected[key] = interrupted_.at(key).value;
         }
+        if (selected.count("editor") && !interrupted_editor_.matches()) return select_tab(review_tab_);
         if (selected.empty()) return discard_interrupted();
         std::optional<WorkspaceImport> workspaces;
         for (unsigned i = 0; i <= Desks::count; ++i) {
@@ -5617,6 +5681,7 @@ private:
             if (key.rfind("mime:", 0) == 0) stage_app(key.substr(5), value.empty() ? value : value.substr(0, value.size() - 8));
             if (key.rfind("start:", 0) == 0) startup_drafts_[key.substr(6)] = value == "1";
         }
+        if (selected.count("editor")) editor_draft_ = EditorImport{interrupted_editor_, selected.at("editor"), {}};
         if (selected.count("viewer")) viewer_draft_ = ViewerImport{viewer_base_, *interrupted_viewer_, {}};
         if (workspaces) workspace_draft_ = std::move(workspaces);
         auto text = [&](int key, const std::shared_ptr<TextBox> &box) {
@@ -5711,6 +5776,7 @@ private:
             if (!app_base_.at(mime).stored_default(old)) old = tr("Multiple or invalid defaults");
             add(Apps, mime, old.empty() ? tr("Inherited") : old, id.empty() ? tr("Inherited") : id);
         }
+        if (editor_draft_) add(Editor, "SzpontEdit", editor_label(editor_draft_->base.values), editor_label(editor_draft_->desired));
         if (viewer_draft_) add(Viewer, "SzpontView", viewer_label(viewer_draft_->base.values), viewer_label(viewer_draft_->desired));
         if (workspace_draft_) {
             const auto &edit = *workspace_draft_;
@@ -5786,6 +5852,7 @@ private:
             show_emulators();
         }
         if (mask & Folders) sync_configs(DirsFile, DirsFile);
+        if (mask & Editor) editor_draft_.reset();
         if (mask & Viewer) viewer_draft_.reset();
         if (mask & Workspaces) workspace_draft_.reset();
         if (mask & Services) {
@@ -5806,6 +5873,7 @@ private:
         if (active_tab_ == presets_tab_) {
             imported_fields_.clear();
             viewer_draft_.reset();
+            editor_draft_.reset();
             workspace_draft_.reset();
             if (imported_emulator_) { emulator_draft_.reset(); imported_emulator_.reset(); show_emulators(); }
             for (const auto &[i, item] : imported_dirs_)
@@ -5999,6 +6067,7 @@ private:
             std::vector<DisplayMode> displays{};
             std::optional<ViewerImport> viewer{};
             std::optional<file_version_t> display_base{};
+            std::optional<EditorImport> editor{};
             std::optional<WorkspaceImport> workspaces{};
         };
         const Draft draft;
@@ -6009,12 +6078,13 @@ private:
         std::unique_ptr<ViewerTransfer::Lock> viewer_lock;
         file_version_t viewer_directory{};
         bool history_warning{};
+        bool editor_failed{}, editor_unsynced{};
         bool workspace_failed{}, workspace_unsynced{};
         std::map<std::string, file_version_t> history_versions;
         SettingsPresets::Draft prior;
 
         bool needs_history() const {
-            return draft.session || draft.appearance || draft.terminal || draft.emulator || draft.viewer || draft.workspaces || !draft.mode.empty() ||
+            return draft.session || draft.appearance || draft.terminal || draft.emulator || draft.viewer || draft.editor || draft.workspaces || !draft.mode.empty() ||
                    !draft.apps.empty() || !draft.startup_drafts.empty();
         }
 
@@ -6104,7 +6174,12 @@ private:
             }
             Desks::Section workspaces;
             if (snapshot) workspaces = snapshot->values();
-            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces);
+            EditorTransfer::Section editor;
+            EditorTransfer::Snapshot saved_editor;
+            if (draft.editor) editor = draft.editor->base.values;
+            else if (EditorTransfer::capture(saved_editor) && saved_editor.file.base.filesystem)
+                editor = saved_editor.values;
+            auto data = SettingsTransfer::encode(prior, apps, screen, {}, image, startup, false, viewer, workspaces, editor);
             std::string().swap(image);
             SettingsPresets::Draft checked;
             if (cancelled || SettingsTransfer::decode(data, prior, checked) || !history.stage(local, data, snapshot) ||
@@ -6737,6 +6812,10 @@ private:
         }
 
         bool check_imports(bool published) {
+            if (draft.editor && !draft.editor->base.matches()) {
+                save_error_ = tr(editor_error);
+                return false;
+            }
             if (draft.workspaces && !draft.workspaces->base.matches()) {
                 save_error_ = tr(workspace_error);
                 return false;
@@ -6927,11 +7006,30 @@ private:
             pthread_mutex_unlock(&mutex);
         }
 
+        bool commit_account() {
+            EditorTransfer::Lock editor_lock;
+            if (draft.editor && !editor_lock.prepare(draft.editor->base)) {
+                save_error_ = tr(editor_error);
+                return false;
+            }
+            if (cancelled || !journal.commit()) return false;
+            // The flushed Settings draft survives interruption. Publish only
+            // after commit so rollback never replaces a newer editor profile.
+            if (draft.editor) {
+                const auto &edit = *draft.editor;
+                auto result = edit.guard.source.empty() || settings_matches(edit.guard.source.c_str(), &edit.guard.version)
+                    ? editor_lock.publish(edit.desired) : ProfileSave::Conflict;
+                editor_unsynced = result == ProfileSave::PublishedUnsynced;
+                editor_failed = !editor_unsynced && result != ProfileSave::Saved;
+            }
+            return true;
+        }
+
         void run() {
             if (read_terminal() && journal.begin(false, ProfileIO::profile_directory(), XdgRegistry::defaults_path()) &&
                 prepare() && stage_history() && (draft.mode.empty() || handoff(Phase::Preview))) {
                 phase = Phase::Writing;
-                committed = publish() && handoff(Phase::Published) && track_display() && verify() && !cancelled && journal.commit();
+                committed = publish() && handoff(Phase::Published) && track_display() && verify() && !cancelled && commit_account();
             }
             if (!committed) {
                 if (cancelled && importing()) save_error_ = tr("Wallpaper import cancelled.");
@@ -7173,7 +7271,7 @@ private:
             auto finished = std::move(transaction_);
             mode_wait_->set_visible(false);
             window_.set_focus_scope(nullptr);
-            if (tx.committed && (tx.journal.error || tx.history_warning || tx.workspace_unsynced)) draft_store_.preserve();
+            if (tx.committed && (tx.journal.error || tx.history_warning || tx.workspace_unsynced || tx.editor_unsynced)) draft_store_.preserve();
             if (tx.committed && tx.draft.session) apply_language(tx.merged_region_);
             if (tx.committed && !stale) finish_save(tx);
             else if (tx.committed) {
@@ -7185,6 +7283,8 @@ private:
             if (tx.committed && tx.history_warning) set_status(tr("Settings saved. Restore point publication could not be confirmed."), true);
             if (tx.workspace_failed) set_status(tr("Workspaces not saved. Draft retained. Review the current profile."), true);
             if (tx.workspace_unsynced) set_status(tr("Workspaces published. Synchronization not confirmed."), true);
+            if (tx.editor_failed) set_status(tr("SzpontEdit defaults not saved. Draft retained."), true);
+            if (tx.editor_unsynced) set_status(tr("SzpontEdit defaults published. Synchronization not confirmed."), true);
             if (active_tab_ == system_tab_) refresh_live_stats();
             if (!mode_dialog_->is_visible()) refresh_catalog();
         }
@@ -7354,6 +7454,10 @@ private:
             workspace_draft_.reset();
             if (backup_workspaces_) workspace_readable_ = workspace_base_.capture();
         }
+        if (tx.draft.editor && !tx.editor_failed) {
+            editor_draft_.reset();
+            if (backup_editor_) editor_readable_ = EditorTransfer::capture(editor_base_);
+        }
         if (tx.draft.viewer) {
             viewer_draft_.reset();
             if (backup_viewer_) viewer_readable_ = ViewerTransfer::capture(viewer_base_);
@@ -7398,7 +7502,8 @@ private:
         set_status(regional ? tr("Saved. Sign in again for open apps.") : tr("Settings applied."));
         if (!flush_draft()) close_after_save_ = false;
         update();
-        if (tx.journal.error || tx.history_warning || tx.workspace_failed || tx.workspace_unsynced) close_after_save_ = false;
+        if (tx.journal.error || tx.history_warning || tx.workspace_failed || tx.workspace_unsynced ||
+            tx.editor_failed || tx.editor_unsynced) close_after_save_ = false;
         if (close_after_save_) {
             close_after_save_ = false;
             window_.close();
@@ -7500,6 +7605,10 @@ private:
         if ((applying_ & Workspaces) && workspace_draft_) {
             draft.workspaces = workspace_draft_;
             if (!workspace_draft_->guard.source.empty()) draft.imports.push_back(workspace_draft_->guard);
+        }
+        if ((applying_ & Editor) && editor_draft_) {
+            draft.editor = editor_draft_;
+            if (!editor_draft_->guard.source.empty()) draft.imports.push_back(editor_draft_->guard);
         }
         if ((applying_ & Viewer) && viewer_draft_) {
             draft.viewer = viewer_draft_;
