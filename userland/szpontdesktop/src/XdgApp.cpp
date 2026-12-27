@@ -133,11 +133,13 @@ static bool utf8_text(const unsigned char *p, size_t n) {
     return true;
 }
 
-static std::string probe_document(const std::string &path) {
+static std::string probe_document(const std::string &path, bool desktop_entry) {
     struct stat before{}, opened{};
     int rc;
     do rc = stat(path.c_str(), &before); while (rc < 0 && errno == EINTR);
-    if (rc < 0 || !S_ISREG(before.st_mode)) return {};
+    if (rc < 0) return {};
+    if (S_ISDIR(before.st_mode)) return "inode/directory";
+    if (desktop_entry || !S_ISREG(before.st_mode)) return {};
     int fd;
     do fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY); while (fd < 0 && errno == EINTR);
     if (fd < 0) return {};
@@ -174,7 +176,7 @@ static std::string probe_document(const std::string &path) {
 }
 
 const std::vector<std::string> &XdgRegistry::document_types() {
-    static const std::vector<std::string> types{"text/plain", "image/png", "image/jpeg", "image/bmp"};
+    static const std::vector<std::string> types{"text/plain", "image/png", "image/jpeg", "image/bmp", "inode/directory"};
     return types;
 }
 
@@ -182,8 +184,8 @@ std::string XdgRegistry::document_type(const std::string &name, const std::strin
     auto dot = name.find_last_of('.');
     auto ext = dot == std::string::npos ? std::string{} : name.substr(dot);
     for (char &c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    if (!probe_path.empty()) return probe_document(probe_path, ext == ".desktop");
     if (ext == ".desktop") return {};
-    if (!probe_path.empty()) return probe_document(probe_path);
     if (ext == ".png") return "image/png";
     if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
     if (ext == ".bmp") return "image/bmp";
@@ -985,11 +987,14 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
     auto append = [&](const std::string &id) {
         if (!eligible.erase(id)) return;
         auto entry = available.find(id);
-        if (entry == available.end()) return;
+        if (entry == available.end() || !entry->second->document_batch_size()) return;
         if (version) version->handlers.push_back(entry->second->desktop_file);
         ordered.push_back(std::move(*entry->second));
     };
     for (const auto &id : defaults) append(id);
+    // Prefer the bundled manager over alphabetical discovery, subject to
+    // the same eligibility, override and removal rules as other handlers.
+    if (mime == "inode/directory") append("szponter.desktop");
     for (const auto &id : added) append(id);
     for (const auto &app : apps) if (!app.id.empty()) append(app.id + ".desktop");
     return ordered;

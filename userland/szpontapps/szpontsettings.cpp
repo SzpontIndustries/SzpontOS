@@ -57,6 +57,15 @@ std::string tr(std::string_view key) {
     return std::string(SettingsLocale::translate(key, polish_ui));
 }
 
+std::string type_label(const std::string &mime) {
+    if (mime == "inode/directory") return tr("Folders");
+    if (mime == "text/plain") return tr("Text");
+    if (mime == "image/png") return "PNG";
+    if (mime == "image/jpeg") return "JPEG";
+    if (mime == "image/bmp") return "BMP";
+    return mime;
+}
+
 bool uses_polish(const session_settings_t &region) {
     return !strcmp(region.lang, "LANG=pl_PL.UTF-8");
 }
@@ -1000,8 +1009,9 @@ public:
             {Symbol::Desktop, "Region & Language", "Regional settings for this account",
              "region language locale lang time zone timezone tz keyboard layout xkb polish warsaw"
              " język strefa czasowa czas zegar warszawa klawiatura układ klawiatury polski"},
-            {Symbol::File, "Default Apps", "Choose how this account opens documents",
+            {Symbol::File, "Default Apps", "Choose how this account opens files and folders",
              "default applications open with mime text editor nano images png jpeg bmp"
+             " file manager folders directories inode/directory szponter menedżer plików foldery katalogi"
              " aplikacje domyślne otwórz za pomocą dokumenty edytor tekstu obrazy"},
             {Symbol::Terminal, "Terminal", "Szponterm preferences for this account",
              "szponterm terminal font size palette color cursor blink history scrollback tabs status bar padding spacing shell"
@@ -1321,6 +1331,9 @@ private:
         taskbar_align_seg_->set_options({tr("Center"), tr("Left")});
         language_->set_options({"C", tr("English"), "Polski"});
         timezone_->set_options({"System", "UTC", tr("Warsaw")});
+        std::vector<std::string> types;
+        for (const auto &mime : XdgRegistry::document_types()) types.push_back(type_label(mime));
+        mime_types_->set_options(std::move(types));
         std::vector<std::string> times;
         for (int minutes : session_dpms_minutes) times.push_back(power_label(minutes));
         power_timeout_->set_options(std::move(times));
@@ -1981,9 +1994,8 @@ private:
     void build_apps_tab() {
         apps_tab_ = static_cast<int>(pages_.size());
         auto page = std::make_shared<TabPage>("DefaultAppsPage");
-        auto card = std::make_shared<SectionCard>("Document type",
+        auto card = std::make_shared<SectionCard>("Files and folders",
             "Apply saves all choices. Reset selects the system default for this type.");
-        mime_types_->set_options(XdgRegistry::document_types());
         mime_types_->on_selected.connect([this](int) { set_status({}); refresh_apps(); });
         app_list_->on_selected.connect([this](int i) {
             if (i < 0 || size_t(i) >= app_ids_.size()) return;
@@ -2015,17 +2027,21 @@ private:
         std::vector<SzpontDesktop::XdgApp> apps;
         int error{};
         XdgRegistry::Version version;
-        SzpontDesktop::XdgApp current;
 
-        explicit AppList(const std::string &type) : mime(type), apps(XdgRegistry::scan_applications(type)),
-            current(XdgRegistry::default_application(type, apps, &error, &version)) {}
+        explicit AppList(const std::string &type) : mime(type) {
+            // Keep the effective default and the conflict baseline from one scan.
+            apps = XdgRegistry::scan_applications(type, version, error);
+            if (error) version = {};
+        }
     };
 
     void refresh_apps(bool live = false) { show_apps(AppList(selected_mime()), live); }
 
     void show_apps(AppList list, bool live = false) {
-        auto &[mime, apps, error, version, current] = list;
+        auto &[mime, apps, error, version] = list;
         if (mime != selected_mime()) return;
+        const SzpontDesktop::XdgApp missing;
+        const auto &current = apps.empty() ? missing : apps.front();
         // Live refresh may update the current label, never a pending edit's baseline.
         if (!app_drafts_.count(mime)) app_base_[mime] = std::move(version);
         if (error) set_status(tr("Read failed: ") + tr(strerror(error)), true);
@@ -2425,11 +2441,11 @@ private:
             if (result.status == UpdateStatus::Conflict) {
                 app_conflict_ = result.mime;
                 conflict_version_ = std::move(result.current);
-                save_error_ = app_conflict_ + tr(" changed elsewhere.");
+                save_error_ = type_label(app_conflict_) + tr(" changed elsewhere.");
                 return false;
             }
             if (result.status == UpdateStatus::Failed) {
-                save_error_ = (result.mime.empty() ? tr("Default apps") : result.mime) + ": " + tr(strerror(result.error));
+                save_error_ = (result.mime.empty() ? tr("Default apps") : type_label(result.mime)) + ": " + tr(strerror(result.error));
                 return false;
             }
             if (result.status == UpdateStatus::Unchanged) return true;
@@ -2948,16 +2964,16 @@ private:
         else if (!appearance_merge_.conflict.field.empty()) resolve_appearance(close_after);
         else if (!tx.app_conflict_.empty()) {
             auto mime = tx.app_conflict_;
-            mode_dialog_->present(tr("Default changed: ") + mime,
+            mode_dialog_->present(tr("Default changed: ") + type_label(mime),
                 tr("Keep your draft to overwrite on the next Apply,\nor use the external choice for this type only."),
                 tr("Keep mine"), [this, mime, version = tx.conflict_version_] {
                     app_base_[mime] = version;
-                    set_status(tr("Draft kept. Apply to overwrite ") + mime + ".");
+                    set_status(tr("Draft kept. Apply to overwrite ") + type_label(mime) + ".");
                 }, tr("Use external"), [this, mime] {
                     app_drafts_.erase(mime);
                     if (active_tab_ == apps_tab_) refresh_apps();
                     mark_dirty(false);
-                    set_status(tr("Using external choice for ") + mime + ".");
+                    set_status(tr("Using external choice for ") + type_label(mime) + ".");
                 });
         }
         update();

@@ -528,19 +528,16 @@ public:
             panel_.set_launcher_active(false);
             panel_.report("File changed or unavailable. Search again.", "Plik zmieniony lub niedostępny. Wyszukaj ponownie.");
         };
-        launcher_.on_document = [this](const std::string &path, bool folder) {
+        launcher_.on_document = [this](const std::string &path, bool) {
             panel_.set_launcher_active(false);
             if (logout_ != Logout::Idle) return;
-            // xdg-open announces the actual MIME handler with its own PID and
-            // startup token. Only Szponter is a direct interactive client here.
-            auto startup = wm_.startup_context(folder);
-            std::vector<std::string> args = folder ? std::vector<std::string>{"/usr/bin/szponter", path}
-                                                   : std::vector<std::string>{"/usr/bin/xdg-open", "--", path};
-            auto pid = XdgApp::launch_command(std::move(args), {}, XdgApp::LaunchMode::Inherit, &startup);
+            // xdg-open validates the target and announces the actual handler's PID and startup token.
+            auto startup = wm_.startup_context(false);
+            auto pid = XdgApp::launch_command({"/usr/bin/xdg-open", "--", path}, {},
+                                              XdgApp::LaunchMode::Inherit, &startup);
             if (pid <= 0) return panel_.report("Cannot open file location or document", "Nie można otworzyć folderu lub dokumentu");
             children_.push_back(pid);
-            if (folder) wm_.expect_launch(startup, pid, "szponter");
-            else openers_.push_back(pid);
+            openers_.push_back(pid);
         };
         panel_.on_launch = [this](const XdgApp &app) { launch(app); };
         launcher_.on_action = panel_.on_action = [this](std::string id, std::string action) {
@@ -1296,7 +1293,7 @@ private:
             if (opener != openers_.end()) {
                 openers_.erase(opener);
                 if (!WIFEXITED(status) || WEXITSTATUS(status))
-                    panel_.report("Could not open document", "Nie można otworzyć dokumentu");
+                    panel_.report("Could not open folder or document", "Nie można otworzyć folderu lub dokumentu");
                 continue;
             }
             if (WIFEXITED(status) && WEXITSTATUS(status) == 127)
