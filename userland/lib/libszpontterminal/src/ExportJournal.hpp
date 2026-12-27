@@ -68,8 +68,9 @@ public:
         // Keep the original eight-byte header and checksum coverage. Version 1
         // had a zero reserved byte and always staged UTF-8 with LF.
         unsigned long header{0x535A544558500002UL};
-        void set_format(ExportFormat f, Kind kind) {
-            header = 0x535A544558500003UL | (unsigned(kind) << 4) |
+        bool append() const { return (header & 15) == 4; }
+        void set_format(ExportFormat f, Kind kind, bool append = false) {
+            header = (append ? 0x535A544558500004UL : 0x535A544558500003UL) | (unsigned(kind) << 4) |
                      (unsigned(f.encoding) << 8) | (unsigned(f.ending) << 12);
         }
         Kind kind() const { return Kind((header >> 4) & 15); }
@@ -79,7 +80,8 @@ public:
         bool valid_header() const {
             return header == 0x535A544558500001UL ||
                    ((header & ~0xff00UL) == 0x535A544558500002UL && format().valid()) ||
-                   ((header & ~0xfff0UL) == 0x535A544558500003UL && kind() <= Kind::Command && format().valid());
+                   ((header & ~0xfff0UL) == (append() ? 0x535A544558500004UL : 0x535A544558500003UL) &&
+                    (!append() || previous.filesystem) && kind() <= Kind::Command && format().valid());
         }
         Outcome outcome{};
         file_version_t parent{}, staged{}, previous{};
@@ -207,9 +209,9 @@ private:
     template<class T>
     int write_private(const std::string &id, T &record, file_version_t &version) {
         std::string path = root_ + "/" + id, tmp = path + ".new";
-        if (id == "history") {
+        if (id == "history" || version.filesystem) {
             // A crash during a prior update must not block future updates.
-            File stale{openat(directory_.fd, "history.new", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
+            File stale{openat(directory_.fd, (id + ".new").c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
             if (stale.fd >= 0) {
                 if (int rc = private_file(stale.fd)) return rc;
                 file_version_t abandoned{};

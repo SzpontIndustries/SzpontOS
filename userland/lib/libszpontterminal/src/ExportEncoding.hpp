@@ -26,11 +26,12 @@ struct ExportFormat {
     std::string label() const { return std::string(name()) + " · " + lines(); }
 
     // Commit the conversion only on success: retry must see the same UTF-8 snapshot.
-    int convert(std::string &text, unsigned &unsupported, const std::atomic<bool> &cancelled) const {
+    int convert(std::string &text, unsigned &unsupported, const std::atomic<bool> &cancelled,
+                bool fragment = false) const {
         namespace Legacy = SzpontDesktop::LegacyText;
         if (!valid() || !SzpontUI::Utf8::valid(text)) return EINVAL;
         unsupported = 0;
-        if (encoding == Utf8 && text.compare(0, 3, "\xef\xbb\xbf") == 0) {
+        if (!fragment && encoding == Utf8 && text.compare(0, 3, "\xef\xbb\xbf") == 0) {
             unsupported = 0xfeff; // Otherwise the reader would consume content as a BOM.
             return EILSEQ;
         }
@@ -47,8 +48,8 @@ struct ExportFormat {
             if (wide) unit(c);
             else bytes += c;
         };
-        if (wide) unit(0xfeff);
-        if (encoding == Utf8Bom) bytes += "\xef\xbb\xbf";
+        if (!fragment && wide) unit(0xfeff);
+        if (!fragment && encoding == Utf8Bom) bytes += "\xef\xbb\xbf";
         for (size_t i = 0; i < text.size();) {
             if (cancelled) return ECANCELED;
             size_t start = i;
