@@ -77,6 +77,9 @@ struct ClientWindow {
     std::string title;
     std::string app_id;
     Window transient_for_id{None};
+    Window window_group{None}, client_leader{None};
+    Window group_id{None}; // Resolved identity, never a pointer to a leader.
+    bool orphaned{};
     ClientWindow *owner{nullptr};
     WindowKind kind{WindowKind::Normal};
     bool skip_taskbar{}, skip_pager{}, supports_delete{};
@@ -185,6 +188,9 @@ private:
     void align_family(ClientWindow &window);
     std::vector<ClientWindow *> family_order(ClientWindow *window) const;
     void refresh_relationships();
+    Window watch_leader(Window id) const;
+    bool forget_leader(Window id);
+    ClientWindow *group_modal(ClientWindow *root, const std::vector<ClientWindow *> *live = nullptr) const;
     ClientWindow *active_target(ClientWindow *window, const std::vector<ClientWindow *> *live = nullptr) const;
     void raise_family(ClientWindow *window);
     void set_minimized(ClientWindow *root, bool minimized);

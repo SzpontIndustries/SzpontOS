@@ -567,14 +567,52 @@ std::vector<Atom> WindowManager::read_atoms(Window client, Atom property) const 
     return result;
 }
 
+Window WindowManager::watch_leader(Window id) const {
+    if (!id || id == root_ || id == check_window_) return None;
+    // A client leader can be an unmapped helper, outside the managed list.
+    XWindowAttributes attrs{};
+    if (!XGetWindowAttributes(display_, id, &attrs) || attrs.root != root_) return None;
+    if (!(attrs.your_event_mask & StructureNotifyMask)) {
+        XSelectInput(display_, id, attrs.your_event_mask | StructureNotifyMask);
+        // Close the race between checking the XID and subscribing to destruction.
+        if (!XGetWindowAttributes(display_, id, &attrs)) return None;
+    }
+    return id;
+}
+
+bool WindowManager::forget_leader(Window id) {
+    bool changed = false;
+    for (auto &entry : clients_) {
+        if (entry->window_group == id) { entry->window_group = None; changed = true; }
+        if (entry->client_leader == id) { entry->client_leader = None; changed = true; }
+    }
+    return changed;
+}
+
 bool WindowManager::read_window_relationship(ClientWindow &window, Atom property) {
     const auto old_owner = window.transient_for_id;
     const auto old_kind = window.kind;
+    const auto old_group = window.window_group, old_leader = window.client_leader;
+    const bool orphaned = window.orphaned;
     if (!property || property == XA_WM_TRANSIENT_FOR) {
         Window owner = None;
-        if (!XGetTransientForHint(display_, window.client, &owner) || owner == root_ || owner == window.client)
+        if (!XGetTransientForHint(display_, window.client, &owner) || owner == window.client)
             owner = None;
         window.transient_for_id = owner;
+        window.orphaned = false;
+    }
+    if (!property || property == XA_WM_HINTS) {
+        window.window_group = None;
+        if (auto *hints = XGetWMHints(display_, window.client)) {
+            if (hints->flags & WindowGroupHint) window.window_group = watch_leader(hints->window_group);
+            if (!property) window.minimized = (hints->flags & StateHint) && hints->initial_state == IconicState;
+            XFree(hints);
+        }
+    }
+    if (!property || property == atom("WM_CLIENT_LEADER")) {
+        uint32_t leader = None;
+        read_value(window.client, atom("WM_CLIENT_LEADER"), XA_WINDOW, leader);
+        window.client_leader = watch_leader(leader);
     }
     if (!property || property == atom("_NET_WM_WINDOW_TYPE")) {
         window.kind = WindowKind::Normal;
@@ -587,7 +625,8 @@ bool WindowManager::read_window_relationship(ClientWindow &window, Atom property
             break;
         }
     }
-    return old_owner != window.transient_for_id || old_kind != window.kind;
+    return old_owner != window.transient_for_id || old_kind != window.kind || orphaned != window.orphaned ||
+           old_group != window.window_group || old_leader != window.client_leader;
 }
 
 void WindowManager::read_protocols(ClientWindow &window) {
@@ -739,12 +778,30 @@ void WindowManager::refresh_relationships() {
     ++client_revision_;
     for (auto &entry : clients_) entry->owner = nullptr;
     for (auto &entry : clients_) {
-        if (!entry->transient_for_id) continue;
+        if (!entry->transient_for_id || entry->transient_for_id == root_) continue;
         auto *owner = find(entry->transient_for_id);
         // Attach in management order, rejecting only the edge closing a cycle.
         if (owner && owner->client == entry->transient_for_id && family_root(owner) != entry.get())
             entry->owner = owner;
     }
+    // A toolkit may advertise both identifiers while other group members use
+    // only one. Rebuild the equivalence classes so changing a hint can split
+    // a group again. Direct transients follow their owner, not a second group.
+    std::unordered_map<Window, Window> links;
+    auto representative = [&](Window id) {
+        while (links.count(id)) id = links.at(id);
+        return id;
+    };
+    for (auto &entry : clients_) {
+        if (entry->owner) continue;
+        for (Window id : {entry->window_group, entry->client_leader}) {
+            if (!id) continue;
+            Window a = representative(entry->client), b = representative(id);
+            if (a != b) links[a] = b;
+        }
+    }
+    for (auto &entry : clients_) entry->group_id = representative(family_root(entry.get())->client);
+
     // Transient hints can arrive late, or before the owner is managed.
     for (auto &entry : clients_) {
         if (!entry->owner) continue;
@@ -781,8 +838,24 @@ ClientWindow *WindowManager::family_root(ClientWindow *window) const {
     return window;
 }
 
+ClientWindow *WindowManager::group_modal(ClientWindow *root, const std::vector<ClientWindow *> *live) const {
+    // Resolve once per group, independent of the requesting sibling. A new
+    // group dialog supersedes earlier ones; restacking cannot reverse this.
+    ClientWindow *iconic = nullptr;
+    for (auto it = clients_.rbegin(); it != clients_.rend(); ++it) {
+        auto *entry = it->get();
+        if (!entry->modal || entry->owner || entry->passive() || entry->group_id != root->group_id ||
+            entry->orphaned || (entry->transient_for_id && entry->transient_for_id != root_)) continue;
+        if (live && std::find(live->begin(), live->end(), entry) == live->end()) continue;
+        if (!entry->minimized) return entry;
+        if (!iconic) iconic = entry;
+    }
+    return iconic;
+}
+
 ClientWindow *WindowManager::active_target(ClientWindow *window, const std::vector<ClientWindow *> *live) const {
     if (!window) return nullptr;
+    if (auto *dialog = group_modal(window, live)) window = dialog;
     const auto &stack = live ? *live : stacking_;
     // Prefer the topmost modal branch, even when siblings have been restacked.
     for (;;) {
@@ -825,7 +898,7 @@ ClientWindow *WindowManager::manage(Window id) {
     }
     // Like the shell's override-redirect surfaces, desktop and dock windows
     // must never enter the application stack, focus history or switcher.
-    XSelectInput(display_, id, PropertyChangeMask | FocusChangeMask);
+    XSelectInput(display_, id, attributes.your_event_mask | PropertyChangeMask | FocusChangeMask);
     read_window_relationship(*entry);
     if (entry->kind == WindowKind::Desktop || entry->kind == WindowKind::Dock) {
         if (entry->kind == WindowKind::Desktop) XLowerWindow(display_, id);
@@ -836,10 +909,6 @@ ClientWindow *WindowManager::manage(Window id) {
     entry->strut = read_strut(id);
     read_protocols(*entry);
     read_normal_hints(*entry);
-    if (auto *hints = XGetWMHints(display_, id)) {
-        entry->minimized = (hints->flags & StateHint) && hints->initial_state == IconicState;
-        XFree(hints);
-    }
     const auto &theme = SzpontUI::current_theme();
     entry->requested_border = attributes.border_width;
     const auto margins = frame_extents(*entry);
@@ -1119,7 +1188,12 @@ WindowLayer WindowManager::effective_layer(ClientWindow *root) const {
         for (auto *entry = focused_; entry; entry = entry->owner)
             if (entry->fullscreen) return WindowLayer::ActiveFullscreen;
     }
-    return root->layer;
+    auto layer = root->layer;
+    if (root->modal && group_modal(root) == root) {
+        for (const auto &entry : clients_)
+            if (!entry->owner && entry->group_id == root->group_id) layer = std::max(layer, entry->layer);
+    }
+    return layer;
 }
 
 void WindowManager::set_family_layer(ClientWindow *root, WindowLayer layer) {
@@ -1151,9 +1225,20 @@ bool WindowManager::read_stack(bool enforce_layers) {
         auto lower = [&](auto *a, auto *b) {
             return effective_layer(family_root(a)) < effective_layer(family_root(b));
         };
-        if (escaped || !std::is_sorted(stacking_.begin(), stacking_.end(), lower)) {
-            auto ordered = stacking_;
-            std::stable_sort(ordered.begin(), ordered.end(), lower);
+        auto ordered = stacking_;
+        std::stable_sort(ordered.begin(), ordered.end(), lower);
+        // Lift only the blocking branch past its last sibling. Unrelated
+        // applications above the group retain their position and focus.
+        for (const auto &entry : clients_) {
+            auto *dialog = entry.get();
+            if (!dialog->modal || dialog->owner || group_modal(dialog) != dialog) continue;
+            auto top = std::find_if(ordered.rbegin(), ordered.rend(), [&](auto *item) {
+                return item->group_id == dialog->group_id;
+            });
+            if (top != ordered.rend())
+                std::stable_partition(ordered.begin(), top.base(), [&](auto *item) { return family_root(item) != dialog; });
+        }
+        if (escaped || ordered != stacking_) {
             std::vector<Window> ids{check_window_};
             for (auto it = ordered.rbegin(); it != ordered.rend(); ++it) ids.push_back((*it)->frame);
             XRestackWindows(display_, ids.data(), ids.size());
@@ -1228,7 +1313,7 @@ void WindowManager::apply_state(ClientWindow &window, long action, const std::ve
                            focused_ != &window;
     const bool layout_changed = placement != window.placement || fullscreen != window.fullscreen;
     if (!initial && !layout_changed && !modal_changed && !visibility_changed && !layer_changed && attention == window.attention) return;
-    if (visibility_changed) prune_switcher();
+    if (visibility_changed || modal_changed) prune_switcher();
     window.attention = attention;
     if (layer_changed) set_family_layer(family_root(&window), layer);
     if (initial || layout_changed || modal_changed) place(window, placement, fullscreen);
@@ -1316,6 +1401,7 @@ std::vector<ClientWindow *> WindowManager::family_order(ClientWindow *window) co
 }
 
 void WindowManager::raise_family(ClientWindow *window) {
+    window = focus_target(window);
     auto *root = family_root(window);
     const auto layer = effective_layer(root);
     Window ceiling = check_window_;
@@ -1325,7 +1411,7 @@ void WindowManager::raise_family(ClientWindow *window) {
             break;
         }
     }
-    const auto order = family_order(focus_target(window));
+    const auto order = family_order(window);
     std::vector<Window> ids{ceiling};
     for (auto it = order.rbegin(); it != order.rend(); ++it) ids.push_back((*it)->frame);
     XRestackWindows(display_, ids.data(), ids.size());
@@ -1368,7 +1454,9 @@ void WindowManager::restack(ClientWindow &window, Window sibling, long mode) {
 }
 
 void WindowManager::align_family(ClientWindow &window) {
-    auto order = family_order(active_target(family_root(&window)));
+    auto *root = family_root(&window);
+    auto *target = active_target(root);
+    auto order = family_order(family_root(target) == root ? target : root);
     auto anchor = std::find(order.begin(), order.end(), &window);
     if (anchor != order.end()) {
         XWindowChanges changes{};
@@ -1622,6 +1710,7 @@ bool WindowManager::request_activation(ClientWindow &window, long source, uint32
     if (!pager && !window.on_workspace(workspace_)) return false;
     uint32_t hint = 0;
     auto *target = focus_target(&window);
+    if (!pager && !target->on_workspace(workspace_)) return false;
     if (!pager && user_time(window.client, hint)) {
         if (!hint) return false;
         if (!time) time = hint;
@@ -1629,7 +1718,7 @@ bool WindowManager::request_activation(ClientWindow &window, long source, uint32
     if (!pager && target != &window && user_time(target->client, hint) && !hint) return false;
     if (!pager && requester && (!focused_ || focused_->client != requester)) return false;
     if (!time && !pager && focused_ && &window != focused_ &&
-        !(window.owner && family_root(&window) == family_root(focused_))) return false;
+        !(window.owner && family_root(&window) == family_root(focused_)) && focus_target(focused_) != target) return false;
 
     const uint32_t now = server_time();
     if (time) {
@@ -1639,9 +1728,9 @@ bool WindowManager::request_activation(ClientWindow &window, long source, uint32
             (focused_ && user_time(focused_->client, active_time) && active_time &&
              !later(active_time, now) && later(active_time, time))) return false;
     }
-    if (!window.on_workspace(workspace_)) {
+    if (!target->on_workspace(workspace_)) {
         if (desktop_.showing && !can_reveal(*target)) return false;
-        switch_workspace(*window.workspace);
+        switch_workspace(*target->workspace);
         time = server_time();
     }
     if (focus_client(target, time ? time : now)) return true;
@@ -1658,7 +1747,7 @@ void WindowManager::map_client(ClientWindow &window) {
     const bool background = window.background_map;
     window.startup_time = 0;
     window.background_map = false;
-    if (window.minimized || !window.on_workspace(workspace_)) {
+    if (window.minimized || !window.on_workspace(workspace_) || (focused_ && focus_target(focused_) != focused_)) {
         sync_family(window);
         return;
     }
@@ -1702,13 +1791,18 @@ void WindowManager::cycle_switcher(bool reverse, Time time) {
         if (XGrabKeyboard(display_, root_, False, GrabModeAsync, GrabModeAsync, time) != GrabSuccess) return;
         held = alt_held(display_, root_);
 
+        std::vector<ClientWindow *> targets;
         auto append = [&](ClientWindow *window) {
             if (!window->on_workspace(workspace_)) return;
             auto *family = family_root(window);
             if (!family->in_switcher()) return;
-            if (std::find(s.roots.begin(), s.roots.end(), family->client) != s.roots.end()) return;
-            const auto policy = focus_policy(family_target(family)->client);
-            if (policy.direct || policy.take_focus) s.roots.push_back(family->client);
+            auto *target = family_target(family);
+            auto *branch = family_root(target);
+            if (std::find(targets.begin(), targets.end(), branch) != targets.end()) return;
+            const auto policy = focus_policy(target->client);
+            if (!policy.direct && !policy.take_focus) return;
+            targets.push_back(branch);
+            s.roots.push_back(family->client);
         };
         for (auto *window : recent_[workspace_]) append(window);
         // Include never-focused families, including initially iconic ones.
@@ -1718,9 +1812,8 @@ void WindowManager::cycle_switcher(bool reverse, Time time) {
             XFlush(display_);
             return;
         }
-        auto *current = family_root(focused_);
-        auto it = std::find(s.roots.begin(), s.roots.end(), current ? current->client : None);
-        s.selected = it == s.roots.end() ? (reverse ? 0 : s.roots.size() - 1) : it - s.roots.begin();
+        auto it = std::find(targets.begin(), targets.end(), family_root(focused_));
+        s.selected = it == targets.end() ? (reverse ? 0 : targets.size() - 1) : it - targets.begin();
 
         XSetWindowAttributes attrs{};
         attrs.override_redirect = True;
@@ -1740,9 +1833,16 @@ void WindowManager::prune_switcher() {
     if (!s.overlay) return;
     // Keep the selected XID if possible; otherwise continue in the last
     // traversal direction. Never admit new maps to an in-flight snapshot.
+    std::vector<ClientWindow *> targets;
     for (size_t i = s.roots.size(); i-- > 0;) {
         auto *root = find(s.roots[i]);
-        if (root && root->client == s.roots[i] && root->in_switcher() && root->on_workspace(workspace_)) continue;
+        if (root && root->client == s.roots[i] && root->in_switcher() && root->on_workspace(workspace_)) {
+            auto *branch = family_root(family_target(root));
+            if (std::find(targets.begin(), targets.end(), branch) == targets.end()) {
+                targets.push_back(branch);
+                continue;
+            }
+        }
         s.roots.erase(s.roots.begin() + i);
         if (s.roots.empty()) return finish_switcher();
         if (i < s.selected || (i == s.selected && s.reverse))
@@ -1761,7 +1861,7 @@ void WindowManager::finish_switcher(Time commit) {
     if (!id) return;
     // Dialogs, hints and modality may have changed since the first Tab.
     auto *root = find(id);
-    if (root && root->client == id && root->in_switcher()) focus_client(family_target(root), commit);
+    if (root && root->client == id && root->in_switcher()) activate_family(root, commit);
 }
 
 void WindowManager::paint_switcher() {
@@ -1784,6 +1884,7 @@ void WindowManager::paint_switcher() {
         const size_t index = first + i;
         auto *root = find(s.roots[index]);
         if (!root) continue;
+        root = family_root(family_target(root));
         const int y = pad + i * row;
         const bool selected = index == s.selected;
         if (selected) painter.fill_rounded_rect({pad, y, width - 2 * pad, row}, ui_px(6), theme.accent());
@@ -1803,12 +1904,12 @@ void WindowManager::paint_switcher() {
 
 void WindowManager::activate_window(ClientWindow *window, Time time) {
     finish_switcher();
+    window = focus_target(window);
     // Explicit shell actions (including logout review) may select a hidden family.
     if (window && !window->on_workspace(workspace_)) {
         switch_workspace(*window->workspace);
         time = CurrentTime;
     }
-    window = focus_target(window);
     if (!window || focus_client(window, time ? time : server_time())) return;
     show_utility(*window);
 }
@@ -1984,6 +2085,7 @@ void WindowManager::set_showing_desktop(bool show, bool restore_focus) {
         // A modal may already be withdrawn on the server with its notification
         // still queued. Only a surviving modal can block its owner.
         auto *target = focus_target(entry, &live);
+        if (target != focus_target(entry)) return false;
         XWindowAttributes attrs{};
         if (!XGetWindowAttributes(display_, target->client, &attrs) || attrs.map_state != IsViewable) return false;
         uint32_t hint = 0;
@@ -2006,6 +2108,7 @@ void WindowManager::focus_previous() {
     auto restore = [&](ClientWindow *window, bool remembered) {
         if (!window->on_workspace(workspace_) || window->minimized) return false;
         auto *target = focus_target(window);
+        if (!target->on_workspace(workspace_)) return false;
         uint32_t hint = 0;
         if (!remembered && user_time(target->client, hint) && !hint) return false;
         // A queued withdrawal can race a workspace switch.
@@ -2166,9 +2269,9 @@ bool WindowManager::client_changes_pending() const {
     // Inspect without dequeuing or reordering events. Pointer motion and
     // repaints must not prevent logout, even under continuous input.
     struct Changes {
-        Atom protocols, type, state;
+        Atom protocols, type, state, leader;
         bool pending;
-    } changes{atom("WM_PROTOCOLS"), atom("_NET_WM_WINDOW_TYPE"), atom("_NET_WM_STATE"), false};
+    } changes{atom("WM_PROTOCOLS"), atom("_NET_WM_WINDOW_TYPE"), atom("_NET_WM_STATE"), atom("WM_CLIENT_LEADER"), false};
     XEvent ignored{};
     XCheckIfEvent(display_, &ignored, [](Display *, XEvent *event, XPointer data) -> Bool {
         auto &changes = *reinterpret_cast<Changes *>(data);
@@ -2178,7 +2281,7 @@ bool WindowManager::client_changes_pending() const {
             changes.pending = true;
         if (event->type == PropertyNotify) {
             Atom name = event->xproperty.atom;
-            if (name == XA_WM_TRANSIENT_FOR || name == changes.protocols ||
+            if (name == XA_WM_TRANSIENT_FOR || name == XA_WM_HINTS || name == changes.leader || name == changes.protocols ||
                 name == changes.type || name == changes.state) changes.pending = true;
         }
         return False;
@@ -2239,14 +2342,22 @@ void WindowManager::remove(ClientWindow &window, bool destroyed) {
         desktop_.focus = owner;
         desktop_.input_focus = None;
     }
-    for (auto &entry : clients_)
-        if (entry->transient_for_id == window.client) entry->transient_for_id = None;
+    if (destroyed) forget_leader(window.client);
+    for (auto &entry : clients_) {
+        if (entry->transient_for_id != window.client) continue;
+        entry->transient_for_id = None;
+        // Losing a direct owner must not turn a local dialog into a group lock.
+        entry->orphaned = true;
+    }
     const bool active = focused_ == &window;
     if (active) focused_ = nullptr;
     forget_window(window);
     stacking_.erase(std::remove(stacking_.begin(), stacking_.end(), &window), stacking_.end());
     if (!destroyed) {
-        XSelectInput(display_, window.client, NoEventMask);
+        const bool leader = std::any_of(clients_.begin(), clients_.end(), [&](const auto &entry) {
+            return entry.get() != &window && (entry->window_group == window.client || entry->client_leader == window.client);
+        });
+        XSelectInput(display_, window.client, leader ? StructureNotifyMask : NoEventMask);
         XUngrabButton(display_, AnyButton, AnyModifier, window.client);
         const int gravity = window.hints.gravity;
         const auto origin = reference(window.geometry, window.extents, gravity) -
@@ -2514,6 +2625,12 @@ bool WindowManager::handle_event(const XEvent &event) {
                 remove(*window, true);
                 return true;
             }
+            if (forget_leader(event.xdestroywindow.window)) {
+                refresh_relationships();
+                if (focused_) sync_family(*focused_);
+                else refresh_properties();
+                return true;
+            }
             break;
         }
         case UnmapNotify: {
@@ -2559,7 +2676,7 @@ bool WindowManager::handle_event(const XEvent &event) {
                 // notifications if focus has already moved elsewhere.
                 if (within_client(actual, window->client)) {
                     auto time = server_time();
-                    if (!focused_ || !focus_client(focused_, time))
+                    if (!focused_ || !focus_client(focus_target(focused_), time))
                         XSetInputFocus(display_, root_, RevertToPointerRoot, time);
                 }
             }
@@ -2653,6 +2770,7 @@ bool WindowManager::handle_event(const XEvent &event) {
                     return true;
                 }
                 if (event.xproperty.atom == XA_WM_TRANSIENT_FOR ||
+                    event.xproperty.atom == XA_WM_HINTS || event.xproperty.atom == atom("WM_CLIENT_LEADER") ||
                     event.xproperty.atom == atom("_NET_WM_WINDOW_TYPE")) {
                     const bool passive = window->passive();
                     if (!read_window_relationship(*window, event.xproperty.atom)) return true;
