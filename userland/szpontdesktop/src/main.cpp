@@ -1021,6 +1021,29 @@ private:
                a.outputs == b.outputs && a.origin == b.origin && a.rotation == b.rotation;
     }
 
+    using Modes = std::vector<DisplayMode>;
+    struct DisplayChange {
+        DisplayMode previous, target;
+        Modes before;
+    };
+
+    static Modes active_modes(const Modes &modes) {
+        Modes active;
+        for (const auto &m : modes) if (m.current) active.push_back(m);
+        return active;
+    }
+
+    // The connector prefix differs between members of a clone group.
+    static bool same_timings(const DisplayMode &a, const DisplayMode &b) {
+        return !a.key.compare(a.name.size(), std::string::npos, b.key, b.name.size(), std::string::npos);
+    }
+
+    static const DisplayMode *resolve(const Modes &modes, const DisplayMode &wanted) {
+        for (const auto &m : modes)
+            if (same_route(m, wanted) && m.key == wanted.key) return &m;
+        return nullptr;
+    }
+
     // A resize may regenerate XIDs. Match timings and routing instead, including
     // every clone and every CRTC that was supposed to stay untouched.
     bool applied(const std::vector<DisplayMode> &before, const DisplayMode &target,
@@ -1037,53 +1060,61 @@ private:
             if (now == after.end() || now->framebuffer != target.framebuffer) return false;
             if (old.crtc != target.crtc) {
                 if (now->key != old.key) return false;
-            } else if (old.output == target.output) {
-                if (now->key != target.key) return false;
-                selected = true;
+            } else {
+                if (!same_timings(*now, target)) return false;
+                if (same_route(*now, target)) selected = true;
             }
         }
         return selected && count == size_t(std::count_if(after.begin(), after.end(), [](const auto &m) { return m.current; }));
     }
 
-    bool restore_display(const DisplayMode &previous, const std::vector<DisplayMode> &before) {
+    // Close the gap between comparing the active routes and the backend's
+    // modeset. Its own server ungrab ends exclusion, so always verify anew.
+    struct DisplayGuard {
+        Display *display;
+        explicit DisplayGuard(Display *d) : display(d) { XGrabServer(display); }
+        ~DisplayGuard() { XUngrabServer(display); XFlush(display); }
+    };
+
+    bool restore_display(const DisplayChange &change) {
+        const auto &[previous, target, before] = change;
+        DisplayGuard guard(backend_.display());
         auto modes = backend_.display_modes();
-        if (std::any_of(modes.begin(), modes.end(), [&](const auto &m) {
-                return m.key == previous.key && same_route(m, previous);
-            })) {
-            if (backend_.restore_mode(previous)) return true;
-            // Even a failed resize can invalidate the old RandR timestamp.
-            modes = backend_.display_modes();
+        // A rejected request may already have been undone by the backend.
+        if (applied(before, previous, modes)) return true;
+        if (applied(before, target, modes) && resolve(modes, previous)) {
+            backend_.restore_mode(previous);
+            return applied(before, previous, backend_.display_modes());
         }
-        // Re-resolve surviving clones after hotplug. Reused XIDs alone do
-        // not prove that a new panel participated in the original preview.
-        auto original = [&](const DisplayMode &peer) {
-            return std::any_of(before.begin(), before.end(), [&](const auto &old) {
-                return old.current && old.crtc == previous.crtc && old.monitor_id == peer.monitor_id &&
-                       old.key == peer.key;
+
+        // Another route changed or a clone disappeared. Never force the old
+        // root size here. Only touch a surviving group still showing our mode.
+        const DisplayMode *undo = nullptr;
+        for (const auto &peer : modes) {
+            if (!peer.current || peer.crtc != target.crtc) continue;
+            auto old = std::find_if(before.begin(), before.end(), [&](const auto &m) {
+                return m.crtc == peer.crtc && m.name == peer.name && m.monitor_id == peer.monitor_id &&
+                       m.origin == peer.origin && m.rotation == peer.rotation;
             });
-        };
-        for (const auto &m : modes) {
-            if (!original(m)) continue;
-            if (m.current) return !same_route(m, previous) || root_size() == previous.framebuffer;
-            bool surviving = std::all_of(m.outputs.begin(), m.outputs.end(), [&](auto id) {
-                return std::any_of(modes.begin(), modes.end(), [&](const auto &peer) {
-                    return peer.output == id && peer.mode == m.mode && original(peer);
-                });
+            if (old == before.end() || !same_timings(peer, target)) return false;
+            auto candidate = std::find_if(modes.begin(), modes.end(), [&](const auto &m) {
+                return same_route(m, peer) && m.key == old->key;
             });
-            if (surviving) {
-                DisplayMode ignored;
-                return backend_.change_mode(m, ignored);
-            }
+            if (candidate == modes.end() || (undo && undo->mode != candidate->mode)) return false;
+            undo = &*candidate;
         }
-        return false;
+        if (!undo) return false;
+        DisplayMode ignored;
+        if (!undo->current && !backend_.change_mode(*undo, ignored)) return false;
+        auto after = backend_.display_modes();
+        return applied(modes, *undo, after) && applied(before, previous, after);
     }
 
     static std::string topology(const std::vector<DisplayMode> &modes) {
         return modes.empty() ? std::string{} : modes.front().topology_id;
     }
 
-    bool snapshot_valid(const std::vector<DisplayMode> &expected) const {
-        auto now = backend_.display_modes();
+    static bool same_snapshot(const Modes &now, const Modes &expected) {
         // Losing a rollback mode matters even if the active CRTC hasn't changed.
         return !now.empty() && std::equal(now.begin(), now.end(), expected.begin(), expected.end(),
             [](const auto &a, const auto &b) {
@@ -1092,51 +1123,125 @@ private:
             });
     }
 
-    void load_display(std::vector<DisplayMode> modes) {
+    bool snapshot_valid(const Modes &expected) const {
+        return same_snapshot(backend_.display_modes(), expected);
+    }
+
+    void retry_profile() {
+        if (profile_retries_ >= 3) return;
+        ++profile_retries_;
+        settling_ = true;
+    }
+
+    void recover_screen() {
+        // Keep the consumed topology: notifications from rescue must not
+        // start the same failed transaction again.
+        settling_ = false;
+        recovery_.pending = true;
+        backend_.recover_display(recovery_);
+        fputs("[szpontdesktop] Display rollback incomplete; checked for a working screen\n", stderr);
+    }
+
+    void load_display(Modes modes) {
+        if (trial_owner_ || logout_ != Logout::Idle) return;
         auto observed = topology(modes);
         auto now = std::chrono::steady_clock::now();
-        // Ignore modeset timestamps, framebuffer sizes and volatile XIDs.
-        // Consume each settled topology once, even if the driver rejects it.
+        // Only a different layout renews the budget. While settling, require
+        // two matching observations including mode availability and timestamps.
         if (observed != topology_) {
             topology_ = std::move(observed);
             settling_ = !topology_.empty();
             profile_retries_ = 0;
-            settle_at_ = now + std::chrono::milliseconds(400);
+            settling_modes_.clear();
+        }
+        if (!settling_) return;
+        if (!same_snapshot(modes, settling_modes_)) {
+            settling_modes_ = std::move(modes);
+            settle_at_ = now + std::chrono::milliseconds(400 + 100 * profile_retries_);
             return;
         }
-        if (!settling_ || now < settle_at_) return;
+        if (now < settle_at_) return;
         settling_ = false;
+        settling_modes_.clear();
         DisplayProfile profile;
         auto captured = profile.capture();
         if (captured != DisplayReply::Kept) {
-            if (captured != DisplayReply::SaveFailed && profile_retries_++ < 3) {
-                settling_ = true;
-                settle_at_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-            }
+            if (captured != DisplayReply::SaveFailed) retry_profile();
             return;
         }
-        if (!snapshot_valid(modes) || !profile.migrate(modes, [&] { return snapshot_valid(modes); })) return;
-        std::vector<XID> handled;
-        auto initial = modes;
-        for (auto &output : initial) {
-            if (!output.current || std::find(handled.begin(), handled.end(), output.crtc) != handled.end()) continue;
-            auto *target = profile.preferred(modes, output);
-            if (!target) continue;
-            handled.push_back(output.crtc);
-            if (target->current) continue;
-            if (!profile.unchanged()) return;
-            DisplayMode previous;
-            if (!backend_.change_mode(*target, previous)) {
-                fputs("[szpontdesktop] Saved display mode rejected\n", stderr);
-                return;
+        if (!snapshot_valid(modes) || !profile.migrate(modes, [&] { return snapshot_valid(modes); }))
+            return retry_profile();
+
+        // Freeze preferences before the first write. The preferred key may
+        // belong to a different member of the same clone group.
+        auto initial = active_modes(modes);
+        std::vector<DisplayChange> plan;
+        for (const auto &output : initial) {
+            if (output.outputs.empty() || output.output != output.outputs.front()) continue;
+            auto target = profile.preferred(modes, output);
+            if (!target || target->current) continue;
+            auto old = std::find_if(initial.begin(), initial.end(), [&](const auto &m) {
+                return same_route(m, *target);
+            });
+            if (old == initial.end()) return retry_profile();
+            plan.push_back({*old, *target, {}});
+        }
+
+        if (plan.empty()) return;
+        size_t attempted = 0;
+        bool retry = false;
+        for (auto &step : plan) {
+            // Framebuffer extents, mode XIDs and config timestamps depend on
+            // earlier steps. Rebind only the planned route and exact timings.
+            auto target = resolve(modes, step.target);
+            auto old = resolve(modes, step.previous);
+            if (!target || !old || !old->current || target->current) {
+                retry = true;
+                break;
+            }
+            step.before = active_modes(modes);
+            step.target = *target;
+            step.previous = *old;
+            if (!profile.unchanged()) {
+                retry = true;
+                break;
+            }
+            bool changed;
+            {
+                DisplayGuard guard(backend_.display());
+                auto fresh = backend_.display_modes();
+                if (!same_snapshot(fresh, modes)) {
+                    // Retry timestamp churn, but respect a client's new mode.
+                    retry = fresh.empty() || applied(modes, *old, fresh);
+                    break;
+                }
+                DisplayMode previous;
+                changed = backend_.change_mode(step.target, previous);
+                // The backend records the prior mode immediately before its
+                // first write, even when a subsequent resize fails.
+                if (previous.current) {
+                    step.previous = std::move(previous);
+                    ++attempted;
+                }
             }
             auto after = backend_.display_modes();
-            if (!applied(modes, *target, after) || !profile.unchanged()) {
-                if (!restore_display(previous, modes)) fputs("[szpontdesktop] Failed to restore display mode\n", stderr);
-                return;
+            bool current = profile.unchanged();
+            bool verified = applied(modes, step.target, after) &&
+                std::all_of(initial.begin(), initial.end(), [&](const auto &m) { return resolve(after, m); });
+            if (!changed || !verified || !current) {
+                retry = !current || after.empty();
+                break;
             }
             modes = std::move(after);
+            if (attempted == plan.size()) return;
         }
+        bool restored = true;
+        while (attempted) {
+            if (!restore_display(plan[--attempted])) restored = false;
+        }
+        if (!restored) return recover_screen();
+        if (retry) retry_profile();
+        else fputs("[szpontdesktop] Saved display layout rejected; previous layout restored\n", stderr);
     }
 
     void display_changed() {
@@ -1148,8 +1253,8 @@ private:
         if (!trial_owner_ && logout_ == Logout::Idle) {
             std::vector<DisplayMode> modes;
             recovered = backend_.recover_display(recovery_, &modes);
-            if (recovered) topology_.clear();
-            if (recovery_.snapshot_valid) load_display(std::move(modes));
+            if (recovery_.snapshot_valid && !recovery_.pending) load_display(std::move(modes));
+            else settling_modes_.clear();
         }
         refresh_geometry(recovered);
     }
@@ -1203,10 +1308,19 @@ private:
             auto profile = std::make_unique<DisplayProfile>();
             auto captured = profile->capture();
             if (captured != DisplayReply::Kept) return reply(owner, serial, captured);
-            if (!snapshot_valid(modes) || !display_owner(owner)) return reply(owner, serial, DisplayReply::Rejected);
-            if (!backend_.change_mode(m, previous_)) break;
-            previous_modes_.clear();
-            for (const auto &old : modes) if (old.current) previous_modes_.push_back(old);
+            if (!profile->unchanged() || !display_owner(owner)) return reply(owner, serial, DisplayReply::Rejected);
+            trial_change_ = {{}, m, active_modes(modes)};
+            bool changed;
+            {
+                DisplayGuard guard(backend_.display());
+                if (!snapshot_valid(modes)) break;
+                changed = backend_.change_mode(m, trial_change_.previous);
+            }
+            if (!changed) {
+                if (trial_change_.previous.current && !restore_display(trial_change_)) recover_screen();
+                refresh_geometry();
+                break;
+            }
             trial_profile_ = std::move(profile);
             trial_owner_ = owner;
             trial_serial_ = serial;
@@ -1215,13 +1329,9 @@ private:
                 if (trial_owner_ == owner && trial_serial_ == serial) end_trial(false);
             });
             trial_modes_ = backend_.display_modes();
-            if (!applied(modes, m, trial_modes_) || !display_owner(owner) ||
-                std::none_of(trial_modes_.begin(), trial_modes_.end(), [this](const auto &mode) {
-                    return mode.key == previous_.key && same_route(mode, previous_);
-                })) return end_trial(false);
-            trial_mode_ = m;
-            topology_ = topology(trial_modes_);
-            settling_ = false;
+            if (!applied(modes, m, trial_modes_) || !display_owner(owner) || !trial_profile_->unchanged() ||
+                !resolve(trial_modes_, trial_change_.previous)) return end_trial(false);
+            settling_modes_.clear();
             trial_size_ = m.framebuffer;
             refresh_geometry();
             wm_.activate_window(client);
@@ -1240,11 +1350,10 @@ private:
         if (!trial_owner_) return;
         app_.cancel_timer(trial_timer_);
         DisplayReply result = DisplayReply::Reverted;
-        if (keep) result = trial_valid() ? trial_profile_->commit(trial_mode_, trial_modes_, [this] { return trial_valid(); })
+        if (keep) result = trial_valid() ? trial_profile_->commit(trial_change_.target, trial_modes_, [this] { return trial_valid(); })
                                          : DisplayReply::Rejected;
-        if (result != DisplayReply::Kept && !restore_display(previous_, previous_modes_)) {
-            topology_.clear();
-            recovery_.pending = true;
+        if (result != DisplayReply::Kept && !restore_display(trial_change_)) {
+            recover_screen();
             if (result == DisplayReply::Reverted || result == DisplayReply::Rejected || result == DisplayReply::SaveFailed)
                 result = DisplayReply::RestoreFailed;
             panel_.report("Previous display mode unavailable",
@@ -1254,7 +1363,7 @@ private:
         reply(trial_owner_, trial_serial_, result);
         trial_owner_ = None;
         trial_profile_.reset();
-        previous_modes_.clear();
+        trial_change_ = {};
         trial_modes_.clear();
     }
 
@@ -1589,6 +1698,7 @@ private:
 
     void logout(SessionMenu::Action action = SessionMenu::Action::Logout) {
         end_trial(false);
+        settling_modes_.clear();
         if (logout_ != Logout::Idle) return show_remaining(true);
         logout_action_ = action;
         stop_startup();
@@ -1725,18 +1835,17 @@ private:
     bool refresh_pending_{};
     Atom display_atom_{};
     DisplayRecovery recovery_{};
-    std::vector<DisplayMode> previous_modes_;
+    Modes settling_modes_;
     unsigned display_ticks_{};
     unsigned profile_retries_{};
     Window_X11 trial_owner_{};
     unsigned trial_serial_{};
     TimerId trial_timer_{};
     std::chrono::steady_clock::time_point trial_until_{};
-    DisplayMode previous_;
+    DisplayChange trial_change_;
     std::unique_ptr<DisplayProfile> trial_profile_;
     std::vector<DisplayMode> trial_modes_;
     Size trial_size_{};
-    DisplayMode trial_mode_;
     std::string topology_;
     bool settling_{};
     std::chrono::steady_clock::time_point settle_at_{};
