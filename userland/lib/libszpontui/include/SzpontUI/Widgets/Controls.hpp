@@ -3,6 +3,7 @@
 #include <SzpontUI/Widgets/Window.hpp>
 #include <SzpontUI/Widgets/Button.hpp>
 #include <SzpontUI/Widgets/TextBox.hpp>
+#include <string_view>
 
 namespace SzpontUI {
 
@@ -80,6 +81,8 @@ public:
     struct Filter {
         std::string label;
         std::vector<std::string> extensions; // Case insensitive, optional leading dot.
+        // Used on the worker after the picker normalizes the extensions.
+        bool matches_extension(std::string_view folded_name) const;
     };
     FilePicker(std::string title, bool save, const std::string &initial, Window *parent = nullptr);
     // First filter is active initially. All files is always available.
