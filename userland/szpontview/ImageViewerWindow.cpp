@@ -3337,6 +3337,22 @@ struct ImageViewerWindow::PresetWindow final : Window {
     const std::string profile = "szpontview-presets-" + std::to_string(getuid());
     Catalog catalog;
     std::string base;
+    file_version_t version{};
+    std::shared_ptr<FilePicker> picker;
+    enum class Mode { Manage, Import, Export } mode = Mode::Manage;
+    enum class Action { Include, Skip, Replace };
+    struct Choice {
+        std::string destination;
+        int conflict = -1;
+        Action action = Action::Include;
+    };
+    Catalog incoming;
+    std::vector<Choice> choices;
+    std::vector<std::shared_ptr<Widget>> management, review;
+    std::shared_ptr<Button> include = std::make_shared<Button>("Include");
+    std::shared_ptr<Button> replace = std::make_shared<Button>("Replace");
+    std::shared_ptr<Button> commit = std::make_shared<Button>("Import");
+    std::shared_ptr<Label> summary = std::make_shared<Label>();
     std::shared_ptr<TextBox> name = std::make_shared<TextBox>();
     std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
     std::shared_ptr<Label> message = std::make_shared<Label>();
@@ -3360,10 +3376,10 @@ struct ImageViewerWindow::PresetWindow final : Window {
             if (!io.text(key, 64) || !valid_name(key) || !names.insert(key).second || !preset.transfer(io)) return false;
         return io.finish();
     }
-    static bool snapshot(Profile &file, bool writing, std::string &bytes) {
+    static bool snapshot(Profile &file, bool writing, std::string &bytes, file_version_t &token) {
         auto state = file.open_locked(writing);
         if (state == ProfileRead::Loaded) state = file.snapshot([&](int fd, const std::string &) {
-            return BatchExportJournal::read_bytes(fd, bytes, 32768);
+            return !fversion(fd, &token) && token.filesystem && BatchExportJournal::read_bytes(fd, bytes, 32768);
         });
         return state == ProfileRead::Loaded || state == ProfileRead::Missing;
     }
@@ -3375,7 +3391,7 @@ struct ImageViewerWindow::PresetWindow final : Window {
         return false;
     }
     void change(bool erase) try {
-        if (!unchanged()) return;
+        if (mode != Mode::Manage || picking() || !unchanged()) return;
         auto key = name->text();
         if (!valid_name(key)) return message->set_text("Use 1–64 bytes, no slash, control characters or outer spaces.");
         auto next = catalog;
@@ -3394,27 +3410,219 @@ struct ImageViewerWindow::PresetWindow final : Window {
             else found->second = current;
         }
         confirmation.clear();
+        publish(std::move(next), erase ? "" : key, erase ? "Preset deleted." : "Preset saved for this account.");
+    } catch (const std::bad_alloc &) { message->set_text("Not enough memory to save presets."); }
+
+    void publish(Catalog next, const std::string &key, const std::string &notice) {
         Profile file(profile);
         std::string actual, bytes, error;
-        if (!snapshot(file, true, actual) || actual != base)
+        file_version_t observed{}, installed{};
+        if (!snapshot(file, true, actual, observed) || !ViewerProfile::exact(version, observed) || actual != base)
             return message->set_text("Preset file changed or unavailable. Reopen Presets.");
         if (!transfer(next, bytes, false)) return message->set_text("Invalid preset data.");
         auto result = file.publish([&](FILE *out) {
             return fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size();
         }, {}, error, [&](int fd, const std::string &) {
             std::string check;
-            return BatchExportJournal::read_bytes(fd, check, 32768) && check == bytes;
+            return !fversion(fd, &installed) && installed.filesystem &&
+                   BatchExportJournal::read_bytes(fd, check, 32768) && check == bytes;
         });
         if (result != ProfileSave::Saved) return message->set_text(result == ProfileSave::PublishedUnsynced ?
             "Published; sync unconfirmed. Reopen Presets." : "Cannot confirm save. Reopen Presets.");
         catalog = std::move(next);
         base = std::move(bytes);
-        refresh(erase ? "" : key);
-        message->set_text(erase ? "Preset deleted." : "Preset saved for this account.");
-    } catch (const std::bad_alloc &) { message->set_text("Not enough memory to save presets."); }
+        version = installed;
+        manage(key);
+        message->set_text(notice);
+    }
+
+    bool picking() const { return picker && picker->is_visible(); }
+
+    void manage(const std::string &key) {
+        mode = Mode::Manage;
+        incoming.clear();
+        choices.clear();
+        for (auto &w : review) w->set_visible(false);
+        for (auto &w : management) w->set_visible(true);
+        refresh(key);
+        set_focused_widget(list.get());
+    }
+
+    const Catalog &source() const { return mode == Mode::Import ? incoming : catalog; }
+
+    void preview(Mode operation, Catalog items = {}) {
+        confirmation.clear();
+        const auto &rows = operation == Mode::Import ? items : catalog;
+        std::vector<Choice> plan;
+        std::set<std::string> reserved;
+        for (auto &item : catalog) reserved.insert(item.first);
+        // Reserve original names first, even for skipped rows. Changing one
+        // decision must never silently rename another pending import.
+        for (auto &item : rows) reserved.insert(item.first);
+        for (auto &item : rows) {
+            const auto &key = item.first;
+            Choice choice{key};
+            if (operation == Mode::Import) {
+                auto match = std::find_if(catalog.begin(), catalog.end(), [&](auto &p) { return p.first == key; });
+                if (match != catalog.end()) {
+                    choice.conflict = match - catalog.begin();
+                    for (unsigned n = 2; ; ++n) {
+                        auto suffix = " (" + std::to_string(n) + ")";
+                        size_t end = std::min(key.size(), 64 - suffix.size());
+                        while (end && end < key.size() && (key[end] & 0xc0) == 0x80) --end;
+                        choice.destination = (end ? key.substr(0, end) : "Preset") + suffix;
+                        if (reserved.insert(choice.destination).second) break;
+                    }
+                }
+            }
+            plan.push_back(std::move(choice));
+        }
+        incoming = std::move(items);
+        choices = std::move(plan);
+        mode = operation;
+        for (auto &w : management) w->set_visible(false);
+        for (auto &w : review) w->set_visible(true);
+        replace->set_visible(mode == Mode::Import);
+        commit->set_text(mode == Mode::Import ? "Import" : "Save as…");
+        show_plan(0);
+        set_focused_widget(list.get());
+    }
+
+    void show_plan(int selected) {
+        std::vector<ListEntry> entries;
+        size_t count = 0, replacements = 0;
+        for (size_t i = 0; i < choices.size(); ++i) {
+            auto &choice = choices[i];
+            auto &[key, preset] = source()[i];
+            bool skip = choice.action == Action::Skip, overwrite = choice.action == Action::Replace;
+            count += !skip;
+            replacements += overwrite;
+            const char *label = skip ? "Skip" : overwrite ? "Replace" : choice.conflict >= 0 ? "Keep both" : "Include";
+            entries.push_back({std::string(label) + "   " + (skip || overwrite ? key : choice.destination),
+                               preset.description(), {}});
+        }
+        bool full = mode == Mode::Import && catalog.size() + count - replacements > 128;
+        summary->set_text(std::string(mode == Mode::Import ? "Import " : "Export ") + std::to_string(count) +
+            " of " + std::to_string(choices.size()) + (full ? " · Over 128 presets — skip or replace entries" :
+            replacements ? " · Replacing " + std::to_string(replacements) : " · Select a row to change its action"));
+        commit->set_enabled(count && !full);
+        list->set_entries(std::move(entries), true);
+        list->set_selected(selected);
+        select(selected);
+    }
+
+    void decide(Action action, bool all = false) try {
+        int i = list->selected();
+        if (picking() || i < 0 || size_t(i) >= choices.size()) return;
+        if (all) {
+            for (auto &c : choices) c.action = action;
+        } else if (action != Action::Replace || choices[i].conflict >= 0) choices[i].action = action;
+        show_plan(i);
+    } catch (const std::bad_alloc &) { message->set_text("Not enough memory for preview."); }
+
+    void load(const Collection &files) try {
+        if (files.size() != 1) return message->set_text("Select one SVT1 preset file.");
+        const auto &choice = files.front();
+        File file(choice.path, O_NOFOLLOW);
+        Snapshot before, after;
+        if (!before.capture(file.fd) || !S_ISREG(before.info.st_mode) || !before.matches_choice(choice) ||
+            before.info.st_size < 12 || before.info.st_size > 32768)
+            return message->set_text("Unavailable, changed or invalid preset file (32 KiB maximum).");
+        // Portable copies need not have the private profile's UID or mode.
+        std::string bytes(before.info.st_size, '\0');
+        Catalog items;
+        if (!ViewerProfile::read_bytes(file.fd, reinterpret_cast<unsigned char *>(bytes.data()), bytes.size()) ||
+            !after.lookup(choice.path) || !before.matches(after) || !after.matches_choice(choice) ||
+            !transfer(items, bytes, true) || items.empty())
+            return message->set_text("Empty, damaged or changed SVT1 file. Nothing imported.");
+        preview(Mode::Import, std::move(items));
+    } catch (const std::bad_alloc &) { message->set_text("Not enough memory to preview presets."); }
+
+    static const char *write_copy(const FilePicker::SaveTarget &target, const std::string &bytes) {
+        if (target.version) return "Choose an unused file name for the preset copy.";
+        auto folder = parent_path(target.path);
+        File directory(folder, O_DIRECTORY | O_NOFOLLOW);
+        file_version_t parent{}, staged{};
+        uint64_t nonce;
+        if (!target.parent.filesystem || fversion(directory.fd, &parent) || !ViewerProfile::same(parent, target.parent) ||
+            getentropy(&nonce, sizeof nonce)) return "Cannot verify export directory.";
+        auto leaf = ".sv-presets-" + std::to_string(nonce);
+        auto temporary = folder + (folder == "/" ? "" : "/") + leaf;
+        if (temporary == target.path || temporary.size() >= 256 || target.path.size() >= 256)
+            return "Choose a shorter file path.";
+        int fd = openat(directory.fd, leaf.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd < 0) return "Cannot stage preset copy.";
+        size_t at = 0;
+        while (at < bytes.size()) {
+            auto n = write(fd, bytes.data() + at, bytes.size() - at);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            at += n;
+        }
+        bool synced = at == bytes.size() && !fsync(fd);
+        bool known = !fversion(fd, &staged) && staged.filesystem;
+        int closed = ::close(fd);
+        auto epoch = szpont_tree_epoch();
+        if (!synced || !known || closed || fversion(directory.fd, &parent) || !ViewerProfile::same(parent, target.parent) ||
+            szpont_publish_sibling(temporary.c_str(), target.path.c_str(), &staged, nullptr, &parent, epoch)) {
+            if (known) szpont_publish_file(temporary.c_str(), nullptr, 0, &staged, nullptr);
+            return "Cannot confirm export. Check destination and available space.";
+        }
+        return fsync(directory.fd) ? "Preset copy published; directory sync unconfirmed." : nullptr;
+    }
+
+    void choose_file(bool exporting, std::string bytes = {}) try {
+        if (picking()) return;
+        confirmation.clear();
+        picker = std::make_shared<FilePicker>(exporting ? "Export presets" : "Import presets", exporting,
+            exporting ? "presets.svt" : "", this, std::vector<FilePicker::Filter>{{"SVT1 presets", {".svt"}}});
+        if (exporting) {
+            picker->set_save_extension(".svt");
+            picker->on_save().connect([this, bytes = std::move(bytes)](const auto &target) {
+                try {
+                    if (auto error = write_copy(target, bytes)) return message->set_text(error);
+                    manage("");
+                    message->set_text("Selected presets exported.");
+                } catch (const std::bad_alloc &) { message->set_text("Cannot confirm export. Check destination."); }
+            });
+        } else {
+            picker->set_multiple(true);
+            picker->on_paths.connect([this](const Collection &files) { load(files); });
+        }
+        picker->show();
+    } catch (const std::bad_alloc &) { message->set_text("Not enough memory for file picker."); }
+
+    void finish_plan() try {
+        if (picking() || mode == Mode::Manage) return;
+        Catalog next;
+        if (mode == Mode::Import) next = catalog;
+        std::string first;
+        for (size_t i = 0; i < choices.size(); ++i) {
+            const auto &c = choices[i];
+            if (c.action == Action::Skip) continue;
+            auto &[key, preset] = source()[i];
+            if (c.action == Action::Replace) next.at(c.conflict).second = preset;
+            else next.emplace_back(c.destination, preset);
+            if (first.empty()) first = c.action == Action::Replace ? key : c.destination;
+        }
+        if (first.empty() || next.size() > 128) return message->set_text("Select presets within the 128-entry limit.");
+        if (mode == Mode::Import) return publish(std::move(next), first, "Imported. Choose Apply to image or Batch PNG.");
+        std::string bytes;
+        if (!transfer(next, bytes, false)) return message->set_text("Invalid preset data.");
+        choose_file(true, std::move(bytes));
+    } catch (const std::bad_alloc &) { message->set_text("Not enough memory to transfer presets."); }
 
     void select(int index) {
         confirmation.clear();
+        if (mode != Mode::Manage) {
+            if (index < 0 || size_t(index) >= choices.size()) return;
+            int conflict = choices[index].conflict;
+            include->set_text(conflict >= 0 ? "Keep both" : "Include");
+            replace->set_enabled(conflict >= 0);
+            message->set_text(conflict >= 0 ? "Existing: " + catalog[conflict].second.description() :
+                              "Selected: " + source()[index].first);
+            return;
+        }
         bool selected = index >= 0 && size_t(index) < catalog.size();
         name->set_text(selected ? catalog[index].first : "");
         remove->set_enabled(selected);
@@ -3440,6 +3648,7 @@ struct ImageViewerWindow::PresetWindow final : Window {
         select(selected);
     }
     void use(bool collection) {
+        if (picking() || mode != Mode::Manage) return;
         int i = list->selected();
         if (i < 0 || size_t(i) >= catalog.size() || !unchanged()) return;
         auto preset = catalog[i].second;
@@ -3467,17 +3676,53 @@ struct ImageViewerWindow::PresetWindow final : Window {
             add_child(widget);
             widget->set_bounds({ui_px(x), ui_px(y), ui_px(w), ui_px(h)});
         };
-        place(std::make_shared<Label>("Current: " + current.description()), 14, 6, 612);
-        place(std::make_shared<Label>("Name"), 14, 44, 58);
+        set_close_guard([this] { return !picking(); });
+        auto title = std::make_shared<Label>("Current: " + current.description());
+        auto caption = std::make_shared<Label>("Name");
+        place(title, 14, 6, 612);
+        place(caption, 14, 44, 58);
         place(name, 74, 44, 256);
         place(save, 340, 44, 182);
         place(remove, 532, 44, 94);
         place(list, 14, 86, 612, 206);
         place(message, 14, 298, 612);
-        place(batch, 14, 344, 156);
+        auto import_file = std::make_shared<Button>("Import…");
+        auto export_file = std::make_shared<Button>("Export…");
+        place(batch, 14, 344, 134);
+        place(import_file, 156, 344, 100);
+        place(export_file, 264, 344, 100);
         auto cancel = std::make_shared<Button>("Close");
-        place(cancel, 336, 344, 110);
-        place(apply, 456, 344, 170);
+        place(cancel, 372, 344, 86);
+        place(apply, 466, 344, 160);
+        management = {title, caption, name, save, remove, batch, import_file, export_file, cancel, apply};
+        auto all = std::make_shared<Button>("Include all");
+        auto none = std::make_shared<Button>("Skip all");
+        auto skip = std::make_shared<Button>("Skip");
+        auto back = std::make_shared<Button>("Back");
+        place(summary, 14, 6, 612);
+        place(all, 14, 44, 126);
+        place(none, 148, 44, 100);
+        place(include, 266, 44, 130);
+        place(skip, 404, 44, 92);
+        place(replace, 504, 44, 122);
+        place(back, 14, 344, 120);
+        place(commit, 466, 344, 160);
+        review = {summary, all, none, include, skip, replace, back, commit};
+        for (auto &w : review) w->set_visible(false);
+        all->on_click.connect([this] { decide(Action::Include, true); });
+        none->on_click.connect([this] { decide(Action::Skip, true); });
+        include->on_click.connect([this] { decide(Action::Include); });
+        skip->on_click.connect([this] { decide(Action::Skip); });
+        replace->on_click.connect([this] { decide(Action::Replace); });
+        back->on_click.connect([this] { if (!picking()) manage(""); });
+        commit->on_click.connect([this] { finish_plan(); });
+        import_file->on_click.connect([this] { choose_file(false); });
+        export_file->on_click.connect([this] {
+            if (picking()) return;
+            if (catalog.empty()) return message->set_text("Save or import presets first.");
+            try { preview(Mode::Export); }
+            catch (const std::bad_alloc &) { message->set_text("Not enough memory for preview."); }
+        });
         cancel->on_click.connect([this] { close(); });
         save->on_click.connect([this] { change(false); });
         remove->on_click.connect([this] { change(true); });
@@ -3486,10 +3731,12 @@ struct ImageViewerWindow::PresetWindow final : Window {
         name->on_text_changed.connect([this](const auto &) { confirmation.clear(); });
         list->on_selected.connect([this](int i) { select(i); });
         Profile file(profile);
-        if (!snapshot(file, false, base) || (!base.empty() && !transfer(catalog, base, true))) {
+        if (!snapshot(file, false, base, version) || (!base.empty() && !transfer(catalog, base, true))) {
             catalog.clear();
             select(-1);
             save->set_enabled(false);
+            import_file->set_enabled(false);
+            export_file->set_enabled(false);
             message->set_text("Cannot read private presets. File left intact.");
             return;
         }
