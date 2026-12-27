@@ -6,6 +6,7 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <map>
 #include <string>
 #include <strings.h>
@@ -30,38 +31,246 @@ int canonicalize(int argc, char **argv) {
 }
 
 using Settings = std::map<std::string, std::string>;
+using std::string;
+
+struct Descriptor {
+    int fd;
+    ~Descriptor() { if (fd >= 0) close(fd); }
+};
+
+string trim(const string &s) {
+    auto start = s.find_first_not_of(" \t\r");
+    return start == string::npos ? string{} : s.substr(start, s.find_last_not_of(" \t\r") - start + 1);
+}
+
+bool name_ok(const string &key) {
+    return !key.empty() && key.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ_") == string::npos;
+}
+
+bool problem(const string &path, int error) {
+    fprintf(stderr, "xdg-user-dirs-update: %s: %s\n", path.c_str(),
+            error == ELOOP ? "symbolic link refused" : strerror(error));
+    return false;
+}
+
 bool read_settings(const std::string &path, Settings &values) {
     struct stat st{};
-    if (lstat(path.c_str(), &st)) return errno == ENOENT;
-    if (!S_ISREG(st.st_mode) || st.st_size > 65536) return false;
+    if (lstat(path.c_str(), &st)) return errno == ENOENT || problem(path, errno);
+    if (!S_ISREG(st.st_mode) || st.st_size > 65536) return problem(path, S_ISLNK(st.st_mode) ? ELOOP : EINVAL);
     FILE *file = fopen(path.c_str(), "r");
-    if (!file) return false;
+    if (!file) return problem(path, errno);
     char line[512];
     bool valid = true;
     while (fgets(line, sizeof(line), file)) {
         if (!strchr(line, '\n') && !feof(file)) { valid = false; break; }
         line[strcspn(line, "\r\n")] = 0;
         char *eq = strchr(line, '=');
-        if (!eq || line[0] == '#') continue;
+        if (!eq) continue;
         *eq++ = 0;
-        values[line] = eq;
+        auto key = trim(line);
+        if (!key.empty() && key.front() != '#') values[key] = trim(eq);
     }
     valid = valid && !ferror(file);
-    return !fclose(file) && valid;
+    if (fclose(file)) return problem(path, errno);
+    return valid || problem(path, EINVAL);
 }
 
-bool ensure_directory(const std::string &path) {
-    if (!mkdir(path.c_str(), 0700)) return true;
-    struct stat st{};
-    return errno == EEXIST && !lstat(path.c_str(), &st) && S_ISDIR(st.st_mode) &&
-           st.st_uid == geteuid() && !(st.st_mode & 0022);
+bool absolute(const string &path) {
+    if (path.empty() || path.front() != '/' || path.size() >= 256) return false;
+    for (unsigned char c : path) if (c < 32 || c == 127) return false;
+    auto parts = path + '/';
+    return parts.find("/../") == string::npos && parts.find("/./") == string::npos &&
+           path.find("//") == string::npos;
 }
 
-bool initialize(const std::string &home, const std::string &config) {
-    const auto profile = config + "/user-dirs.dirs";
+string strip_slash(string path) {
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
+    return path;
+}
+
+// Check each component, including ancestors of directories that already exist.
+int directory(const string &path, bool create, bool private_dir = false) {
+    if (!absolute(path)) return EINVAL;
+    constexpr int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    Descriptor parent{open("/", flags)};
+    if (parent.fd < 0) return errno;
     struct stat st{};
-    if (!lstat(profile.c_str(), &st)) return S_ISREG(st.st_mode);
-    if (errno != ENOENT) return false;
+    for (size_t i = 1; i < path.size();) {
+        auto end = path.find('/', i);
+        auto part = path.substr(i, end - i);
+        if (fstatat(parent.fd, part.c_str(), &st, AT_SYMLINK_NOFOLLOW)) {
+            if (errno != ENOENT || !create) return errno;
+            if (mkdirat(parent.fd, part.c_str(), 0700) && errno != EEXIST) return errno;
+            if (fstatat(parent.fd, part.c_str(), &st, AT_SYMLINK_NOFOLLOW)) return errno;
+        }
+        if (S_ISLNK(st.st_mode)) return ELOOP;
+        if (!S_ISDIR(st.st_mode)) return ENOTDIR;
+        int child = openat(parent.fd, part.c_str(), flags);
+        if (child < 0) return errno;
+        close(parent.fd);
+        parent.fd = child;
+        if (end == string::npos) break;
+        i = end + 1;
+    }
+    if (fstat(parent.fd, &st)) return errno;
+    if (private_dir && (st.st_uid != geteuid() || (st.st_mode & 0022))) return EACCES;
+    return access(path.c_str(), R_OK | X_OK) ? errno : 0;
+}
+
+struct Entry {
+    string path;
+    size_t begin{}, end{};
+};
+
+struct Profile {
+    string data;
+    file_version_t version{};
+    std::map<string, Entry> entries;
+
+    bool load(const string &file, const string &home) {
+        Descriptor input{open(file.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)};
+        if (input.fd < 0) return errno == ENOENT || problem(file, errno);
+        struct stat st{};
+        if (fversion(input.fd, &version) || fstat(input.fd, &st)) return problem(file, errno);
+        if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid() || (st.st_mode & 0022))
+            return problem(file, EPERM);
+        if (st.st_size > 65536) return problem(file, EFBIG);
+        char block[4096];
+        for (;;) {
+            auto n = read(input.fd, block, sizeof(block));
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0) return problem(file, errno);
+            if (!n) break;
+            if (data.size() + n > 65536) return problem(file, EFBIG);
+            if (memchr(block, 0, n)) return problem(file, EINVAL);
+            data.append(block, n);
+        }
+        file_version_t after{};
+        if (szpont_lversion(file.c_str(), &after)) return problem(file, errno);
+        if (memcmp(&version, &after, sizeof(after)) || data.size() != size_t(st.st_size))
+            return problem(file, EAGAIN);
+        for (size_t pos = 0; pos < data.size();) {
+            auto end = data.find('\n', pos);
+            auto line = data.substr(pos, end - pos);
+            parse(line, pos, home);
+            pos += line.size() + 1;
+        }
+        return true;
+    }
+
+    // Keep byte offsets for the last assignment (the freedesktop lookup winner).
+    // Invalid assignments still reserve their keys; never silently reset them.
+    void parse(const string &line, size_t pos, const string &home) {
+        auto eq = line.find('=');
+        if (eq == string::npos) return;
+        auto key = trim(line.substr(0, eq));
+        if (key.size() <= 8 || key.compare(0, 4, "XDG_") || key.compare(key.size()-4, 4, "_DIR")) return;
+        auto name = key.substr(4, key.size()-8);
+        if (!name_ok(name)) return;
+        auto &entry = entries[name];
+        entry = {};
+        auto start = line.find_first_not_of(" \t", eq + 1);
+        if (start == string::npos || line[start] != '"') return;
+        string value;
+        size_t i = start + 1;
+        if (!line.compare(i, 8, "${HOME}/") || !line.compare(i, 8, "${HOME}\"")) {
+            value = home;
+            i += 7;
+        } else if (!line.compare(i, 6, "$HOME/") || !line.compare(i, 6, "$HOME\"")) {
+            value = home;
+            i += 5;
+        }
+        for (; i < line.size() && line[i] != '"'; ++i) {
+            if (line[i] == '$' || line[i] == '`') return;
+            if (line[i] == '\\' && (++i == line.size() || !strchr("\\\"$`", line[i]))) return;
+            value += line[i];
+        }
+        if (i == line.size()) return;
+        auto tail = trim(line.substr(i + 1));
+        if (!tail.empty() && tail.front() != '#') return;
+        entry = {strip_slash(value), pos + start, pos + i + 1};
+    }
+
+    bool assign(const string &name, const string &path, const string &home) {
+        string value = "\"";
+        size_t start = 0;
+        if (path == home || !path.compare(0, home.size() + 1, home + '/')) {
+            value += "$HOME/";
+            start = home.size() + 1;
+        }
+        for (size_t i = start; i < path.size(); ++i) {
+            if (strchr("\\\"$`", path[i])) value += '\\';
+            value += path[i];
+        }
+        value += '"';
+        auto it = entries.find(name);
+        // Only limit the edited assignment for 512-byte freedesktop readers.
+        // Unrelated comments and extension lines may be longer.
+        if (it == entries.end()) {
+            if (name.size() + 9 + value.size() > 510) return problem(name, EFBIG);
+            if (!data.empty() && data.back() != '\n') data += '\n';
+            data += "XDG_" + name + "_DIR=" + value + '\n';
+        } else {
+            const auto &e = it->second;
+            if (!e.end) return problem(name, EINVAL);
+            auto line = data.rfind('\n', e.begin);
+            if (e.begin - (line == string::npos ? 0 : line + 1) + value.size() > 510)
+                return problem(name, EFBIG);
+            data.replace(e.begin, e.end - e.begin, value);
+        }
+        return data.size() <= 65536 || problem(name, EFBIG);
+    }
+};
+
+int sync_fd(int fd) {
+    while (fsync(fd)) if (errno != EINTR) return errno;
+    return 0;
+}
+
+bool publish(const string &config, int dir, const Profile &profile) {
+    auto file = config + "/user-dirs.dirs";
+    auto tmp = config + "/.user-dirs.XXXXXX";
+    int fd = mkstemp(tmp.data());
+    if (fd < 0) return problem(tmp, errno);
+    int error = 0;
+    for (size_t offset = 0; offset < profile.data.size();) {
+        ssize_t n = write(fd, profile.data.data() + offset, profile.data.size() - offset);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { error = n ? errno : EIO; break; }
+        offset += n;
+    }
+    if (!error) error = sync_fd(fd);
+    file_version_t staged{};
+    if (fversion(fd, &staged) && !error) error = errno;
+    if (close(fd) && !error) error = errno;
+    if (!error) {
+        // Retry unrelated namespace activity, never refresh the destination token.
+        for (int attempt = 0; attempt < 5; ++attempt) {
+            auto epoch = szpont_tree_epoch();
+            file_version_t parent{};
+            if (fversion(dir, &parent)) { error = errno; break; }
+            if (!szpont_publish_sibling(tmp.c_str(), file.c_str(), &staged,
+                    profile.version.filesystem ? &profile.version : nullptr, &parent, epoch)) {
+                if (int rc = sync_fd(dir)) return problem(file + " published but directory sync failed", rc);
+                return true;
+            }
+            error = errno;
+            if (error != EAGAIN || epoch == szpont_tree_epoch()) break;
+        }
+    }
+    if (staged.filesystem) szpont_publish_file(tmp.c_str(), nullptr, 0, &staged, nullptr);
+    return problem(error == EAGAIN || error == EEXIST ? file + " changed concurrently" : file, error);
+}
+
+struct Request {
+    bool inspect{}, force{};
+    string name, path;
+};
+
+bool initialize(const string &home, const string &config, const Request &request = {}) {
+    if (!absolute(home) || !absolute(config) || config.size() + 18 >= 256) return problem(config, EINVAL);
+    int status = directory(config, false, true);
+    if (status && status != ENOENT) return problem(config, status);
     Settings defaults, options;
     const char *dirs = getenv("XDG_CONFIG_DIRS");
     std::string roots = dirs && *dirs ? dirs : "/etc/xdg";
@@ -75,40 +284,64 @@ bool initialize(const std::string &home, const std::string &config) {
         roots.resize(split);
     }
     if (!read_settings(config + "/user-dirs.conf", options)) return false;
-    if (!strcasecmp(options["enabled"].c_str(), "false") || options["enabled"] == "0") return true;
-    if (defaults.empty() || !ensure_directory(config)) return false;
-    std::string data;
-    for (const auto &[key, value] : defaults) {
-        if (key.empty() || key.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ_") != key.npos ||
-            value.empty() || value.front() == '/' || value.find_first_of("\"\\$`\t") != value.npos ||
-            key.size() + value.size() > 480) return false;
-        for (size_t start = 0; start < value.size();) {
-            auto end = value.find('/', start);
-            auto part = value.substr(start, end - start);
-            if (part.empty() || part == "." || part == ".." || !ensure_directory(home + "/" + value.substr(0, end)))
-                return false;
-            if (end == value.npos) break;
-            start = end + 1;
+    bool disabled = !strcasecmp(options["enabled"].c_str(), "false") || options["enabled"] == "0";
+    if (disabled && !request.inspect)
+        return request.name.empty() || problem("updates disabled by user-dirs.conf", EPERM);
+    if (!request.inspect && status == ENOENT) {
+        if (int rc = directory(config, true, true)) return problem(config, rc);
+    }
+    Descriptor dir{open(config.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+    if (dir.fd < 0 && !(request.inspect && errno == ENOENT)) return problem(config, errno);
+    Profile profile;
+    auto file = config + "/user-dirs.dirs";
+    if (!profile.load(file, home)) return false;
+    if (request.inspect) {
+        if (printf("%s (updates %s)\n", file.c_str(), disabled ? "disabled" : "enabled") < 0) return false;
+        for (const auto &[name, entry] : profile.entries) {
+            int rc = directory(entry.path, false);
+            const char *state = entry.path == home ? "disabled" : !rc ? "ready" :
+                rc == ENOENT ? "missing" : rc == ELOOP ? "symbolic link" :
+                rc == EINVAL ? "invalid" : strerror(rc);
+            if (printf("%s\t%s\t%s\n", name.c_str(), state, rc == EINVAL ? "-" : entry.path.c_str()) < 0) return false;
         }
-        data += "XDG_" + key + "_DIR=\"$HOME/" + value + "\"\n";
+        for (const auto &[name, value] : defaults)
+            if (!profile.entries.count(name) && printf("%s\tunconfigured\t%s/%s\n", name.c_str(), home.c_str(), value.c_str()) < 0)
+                return false;
+        return !fflush(stdout);
     }
-    // A concurrent Szponter or settings publication always wins.
-    auto tmp = config + "/.user-dirs.XXXXXX";
-    int fd = mkstemp(tmp.data());
-    if (fd < 0) return false;
-    size_t offset = 0;
-    while (offset < data.size()) {
-        ssize_t n = write(fd, data.data() + offset, data.size() - offset);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        offset += n;
+    if (!request.name.empty()) {
+        if (!profile.assign(request.name, request.path, home)) return false;
+        if (request.path != home) {
+            if (int rc = directory(request.path, true)) return problem(request.path, rc);
+        }
+        return publish(config, dir.fd, profile);
     }
-    bool ok = offset == data.size() && !fsync(fd);
-    if (close(fd)) ok = false;
-    if (ok && !renameat2(tmp.c_str(), profile.c_str(), RENAME_NOREPLACE)) return true;
-    bool exists = ok && errno == EEXIST;
-    unlink(tmp.c_str());
-    return exists;
+
+    bool changed = false, healthy = true;
+    for (const auto &[name, value] : defaults) {
+        auto fallback = strip_slash(home + '/' + value);
+        if (!name_ok(name) || value.empty() || value.front() == '/' || !absolute(fallback))
+            return problem("invalid default: " + name, EINVAL);
+        auto it = profile.entries.find(name);
+        bool missing = it == profile.entries.end();
+        const auto &path = missing ? fallback : it->second.path;
+        if (path == home) continue;
+        // A missing custom path may be an unmounted volume. Only recreate
+        // custom locations on explicit request and within the user's home.
+        bool create = path == fallback || (request.force && !path.compare(0, home.size() + 1, home + '/'));
+        if (int rc = directory(path, create)) {
+            problem(name + ": " + path, rc);
+            if (rc == ENOSPC || rc == EIO) return false;
+            if (rc != ENOENT || create || request.force) healthy = false;
+            continue;
+        }
+        if (missing) {
+            if (!profile.assign(name, path, home)) return false;
+            changed = true;
+        }
+    }
+    if (changed && !publish(config, dir.fd, profile)) return false;
+    return healthy;
 }
 } // namespace
 
@@ -123,19 +356,32 @@ int main(int argc, char **argv) {
         return 0;
     }
     bool help = argc == 2 && !strcmp(argv[1], "--help");
-    if (help || (paths ? argc < 2 : argc != (update ? 1 : 2))) {
+    Request request;
+    bool syntax = paths ? argc < 2 : !update && argc != 2;
+    if (update && argc > 1) {
+        if (argc == 2 && (!strcmp(argv[1], "--inspect") || !strcmp(argv[1], "--list"))) request.inspect = true;
+        else if (argc == 2 && !strcmp(argv[1], "--force")) request.force = true;
+        else if (argc == 4 && !strcmp(argv[1], "--set") && name_ok(argv[2]) && absolute(argv[3])) {
+            request.name = argv[2];
+            request.path = strip_slash(argv[3]);
+        } else syntax = true;
+    }
+    if (help || syntax) {
         fprintf(help ? stdout : stderr, "Usage: %s%s\n", tool,
-                paths ? " [--get-backend] [--] PATH..." : update ? "" : " NAME");
+                paths ? " [--get-backend] [--] PATH..." : update ? " [--inspect | --force | --set NAME ABSOLUTE_PATH]" : " NAME");
+        if (help && update) puts("  --inspect, --list  Show locations and their state without writing\n"
+                                 "  --force            Also recreate missing custom directories under HOME\n"
+                                 "  --set NAME PATH    Set one location without moving files; HOME disables it");
         return help ? 0 : XDG_SYNTAX;
     }
     if (paths) return canonicalize(argc, argv);
     const char *home = getenv("HOME"), *base = getenv("XDG_CONFIG_HOME");
     if (!home || *home != '/') return XDG_OPERATION_FAILED;
     if (base && *base != '/') { unsetenv("XDG_CONFIG_HOME"); base = nullptr; }
-    auto config = base ? std::string(base) : std::string(home) + "/.config";
+    auto root = strip_slash(home);
+    auto config = base ? strip_slash(base) : root + "/.config";
     if (update) {
-        if (initialize(home, config)) return 0;
-        fprintf(stderr, "%s: cannot initialize %s/user-dirs.dirs\n", tool, config.c_str());
+        if (initialize(root, config, request)) return 0;
         return XDG_OPERATION_FAILED;
     }
     if (!*argv[1] || strspn(argv[1], "ABCDEFGHIJKLMNOPQRSTUVWXYZ_") != strlen(argv[1])) return XDG_SYNTAX;
@@ -143,8 +389,15 @@ int main(int argc, char **argv) {
     auto profile = config + "/user-dirs.dirs";
     if (lstat(profile.c_str(), &st)) {
         // A console login may precede the first graphical autostart.
-        if (errno != ENOENT || !initialize(home, config)) return XDG_OPERATION_FAILED;
+        if (errno != ENOENT || !initialize(root, config)) return XDG_OPERATION_FAILED;
     } else if (!S_ISREG(st.st_mode) || st.st_size > 65536) return XDG_OPERATION_FAILED;
+    // Szponter also writes bare "$HOME" for disabled locations. Upstream
+    // would ignore that spelling and synthesize a Desktop path instead.
+    Profile current;
+    if (!current.load(profile, root)) return XDG_OPERATION_FAILED;
+    auto found = current.entries.find(argv[1]);
+    if (found != current.entries.end() && absolute(found->second.path))
+        return puts(found->second.path.c_str()) < 0 ? XDG_OPERATION_FAILED : 0;
     char *dir = xdg_user_dir_lookup(argv[1]);
     if (!dir) return XDG_OPERATION_FAILED;
     int result = puts(dir);
