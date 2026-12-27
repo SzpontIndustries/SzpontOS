@@ -3,6 +3,7 @@
 #include <SzpontUI/Widgets/TextArea.hpp>
 #include <SzpontUI/Widgets/Controls.hpp>
 #include <string>
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <deque>
@@ -113,7 +114,19 @@ struct Publication {
     std::optional<ProfileWrite> archive{};
 };
 
+struct PageMark {
+    size_t offset{}, line{}, column{}, logical{}, number{};
+};
+
+struct Preview {
+    PageMark first, next;
+    // Sparse checkpoints, independent of the currently displayed page.
+    std::vector<PageMark> index{{}};
+    size_t stride{1};
+};
+
 struct Document {
+    std::optional<Preview> preview;
     // saved is always the exact disk snapshot used for conflict checks.
     std::string path, saved;
     Buffer baseline;
@@ -266,7 +279,7 @@ struct SearchTask {
     virtual void run() = 0;
 };
 
-enum class Operation { SearchTabs, LoadPreferences, SavePreferences, ResetPreferences,
+enum class Operation { Page, Export, SearchTabs, LoadPreferences, SavePreferences, ResetPreferences,
                        ListVersions, ClearVersions,
                        CompareDocument, ApplyDocument,
                        LoadSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
@@ -290,6 +303,10 @@ struct FileJob {
     unsigned long source_tab{}, source_revision{}; // Zero tab: independent picker snapshot.
     std::shared_ptr<const Document> source_base;
     size_t start_line{}, start_column{}; // Optional one-based command-line position.
+    bool backwards{};
+    size_t anchor{}, cursor{};
+    SzpontUI::TextArea::MatchIndex find;
+    std::shared_ptr<std::atomic_bool> cancelled;
     bool copy{false}, confirm{false}, automatic{false};
     std::unique_ptr<Destination> target;
     std::optional<SzpontUI::FilePicker::SaveTarget> selection;

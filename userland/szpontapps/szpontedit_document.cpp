@@ -884,13 +884,14 @@ std::string Buffer::format() const {
 }
 
 bool Document::can_autosave() const {
-    return !path.empty() && path.front() == '/' && version.filesystem && parent.filesystem &&
+    return !preview && !path.empty() && path.front() == '/' && version.filesystem && parent.filesystem &&
            S_ISREG(identity.st_mode) && (identity.st_mode & 0222) &&
            replacement_conflict(identity) == Conflict::None && !recovered && !sync_pending &&
            !publication_barrier && !unresolved;
 }
 
 bool Document::dirty(const Buffer &buffer) const {
+    if (preview) return false;
     return recovered || sync_pending || unresolved || buffer.encoding != baseline.encoding || buffer.preferred != baseline.preferred ||
            buffer.text != baseline.text ||
            buffer.endings != baseline.endings;
@@ -898,6 +899,10 @@ bool Document::dirty(const Buffer &buffer) const {
 
 StoreResult Document::save(const Destination &target, const Buffer &buffer, std::string &error) {
     error.clear();
+    if (preview) {
+        error = "Read-only preview. Export a selection to a new file.";
+        return StoreResult::Rejected;
+    }
     std::string text;
     bool unsupported;
     if (!buffer.serialize(text, error, &unsupported))
@@ -1223,8 +1228,8 @@ bool read_recent(int fd, std::vector<RecentEntry> &items, file_version_t &expect
         if (items.size() >= recent_limit || rest.size() < sizeof(r)) return false;
         std::memcpy(&r, rest.data(), sizeof(r));
         rest.remove_prefix(sizeof(r));
-        if (r.length > rest.size() || r.length > 4096 || r.line > SzpontUI::max_text_bytes ||
-            r.column > 4 * SzpontUI::max_text_bytes || !r.version.filesystem || !r.parent.filesystem) return false;
+        if (r.length > rest.size() || r.length > 4096 || r.line == SIZE_MAX ||
+            r.column == SIZE_MAX || !r.version.filesystem || !r.parent.filesystem) return false;
         std::string name(rest.substr(0, r.length));
         if (!valid_name(name)) return false;
         items.push_back({std::move(name), r.version, r.parent, r.hash, r.line, r.column});
@@ -1867,8 +1872,8 @@ bool SessionStore::load(std::vector<SessionTab> &tabs) {
         }
         auto path = rest.substr(0, r.length);
         rest.remove_prefix(r.length + (legacy ? 0 : sizeof(unsigned long)));
-        if (r.length > 4096 || r.line > SzpontUI::max_text_bytes ||
-            r.column > 4 * SzpontUI::max_text_bytes || r.flags > (legacy || prior ? 7UL : 95UL) ||
+        if (r.length > 4096 || r.line == SIZE_MAX ||
+            r.column == SIZE_MAX || r.flags > (legacy || prior ? 7UL : 95UL) ||
             bool(base.version.filesystem) != bool(base.parent.filesystem) || !valid_name(std::string(path))) continue;
         tabs.push_back({std::string(path), r.line, r.column, !active && bool(r.flags & 1),
                         bool(r.flags & 2), bool(r.flags & 4), base});
@@ -1924,9 +1929,9 @@ ClosedTab::ClosedTab(const Document &doc, SzpontUI::TextArea &text, bool discard
     view.interpretation = doc.baseline.encoding;
     // Offsets in a discarded revision do not describe the saved text.
     if (!discarded) {
-        view.line = text.line();
-        view.column = text.column();
-        selection = text.view_state();
+        view.line = text.line() + (doc.preview ? doc.preview->first.line : 0);
+        view.column = text.column() + (doc.preview && !text.line() ? doc.preview->first.column : 0);
+        if (!doc.preview) selection = text.view_state();
     }
 }
 
@@ -2675,6 +2680,210 @@ static void discard_archiving(const Publication &pending) {
     discard_stage("versions", *pending.archive);
 }
 
+namespace {
+constexpr size_t page_bytes = 32768;
+constexpr auto stale_preview = "Source changed or unavailable. Reload (Ctrl+R) to read it again.";
+
+struct PageReader {
+    Document &doc;
+    Preview &pages;
+    size_t size;
+    int fd{-1};
+
+    explicit PageReader(Document &d) : doc(d), pages(*d.preview), size(d.identity.st_size) {
+        struct stat st{};
+        file_version_t version{};
+        int opened;
+        if (open_snapshot(doc.path, opened, st, version) == FileResult::Ok) {
+            if (same_file(st, doc.identity) && same_version(version, doc.version) && st.st_size == doc.identity.st_size)
+                fd = opened;
+            else close(opened);
+        }
+    }
+    ~PageReader() { if (fd >= 0) close(fd); }
+
+    bool valid() const {
+        file_version_t now{};
+        return fd >= 0 && !fversion(fd, &now) && same_version(doc.version, now) &&
+               attached(folder(doc.path), doc.parent) && !szpont_lversion(doc.path.c_str(), &now) &&
+               same_version(doc.version, now);
+    }
+
+    // Read past the nominal cut only to complete a code point or CRLF.
+    bool read(PageMark from, Buffer &out, PageMark &next, std::string &error, FileJob *opening = nullptr) {
+        if (!valid()) { error = stale_preview; return false; }
+        std::string bytes(std::min(page_bytes + 4, size - from.offset), '\0');
+        for (size_t done = 0; done < bytes.size();) {
+            auto n = pread(fd, bytes.data() + done, bytes.size() - done, from.offset + done);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { error = stale_preview; return false; }
+            done += n;
+        }
+        if (!valid()) { error = stale_preview; return false; }
+        auto encoding = doc.baseline.encoding;
+        if (!from.offset && !single_byte(encoding) && Utf16::has_bom(bytes))
+            encoding = bytes[0] == '\xff' ? Encoding::Utf16LE : Encoding::Utf16BE;
+        const bool wide = encoding == Encoding::Utf16LE || encoding == Encoding::Utf16BE;
+        const size_t step = wide ? 2 : 1;
+        auto unit = [&](size_t i) -> unsigned {
+            auto a = static_cast<unsigned char>(bytes[i]);
+            if (!wide) return a;
+            auto b = static_cast<unsigned char>(bytes[i+1]);
+            return encoding == Encoding::Utf16LE ? a + 256*b : b + 256*a;
+        };
+        size_t cut = bytes.size();
+        if (cut > page_bytes + 3) {
+            cut = page_bytes;
+            // Prefer complete lines, but a single huge line must still make progress.
+            for (size_t i = cut; i > page_bytes * 3 / 4; i -= step) {
+                if (unit(i-step) == '\n' || unit(i-step) == '\r') { cut = i; break; }
+            }
+            if (unit(cut-step) == '\r' && unit(cut) == '\n') cut += step;
+            else if (wide && (unit(cut-2) & 0xfc00) == 0xd800) cut += 2;
+            else if (!wide && !single_byte(encoding))
+                while (cut < bytes.size() && SzpontUI::Utf8::continuation(bytes[cut])) ++cut;
+            bytes.resize(cut);
+        }
+        if (from.offset && wide) bytes.insert(0, encoding == Encoding::Utf16LE ? "\xff\xfe" : "\xfe\xff");
+        bool ok;
+        if (from.offset && !wide && !single_byte(encoding)) {
+            ok = SzpontUI::Utf8::valid(bytes);
+            if (ok) out = normalize_lines(bytes, encoding); // Interior U+FEFF is content.
+        } else ok = out.decode(bytes, encoding);
+        if (opening && (opening->preview_encoding || (!ok && !opening->interpretation))) {
+            opening->windows_preview = sample(bytes, Encoding::Windows1250);
+            opening->iso_preview = sample(bytes, Encoding::Iso88592);
+            opening->preview_encoding = !opening->windows_preview.empty() || !opening->iso_preview.empty();
+            if (opening->preview_encoding) return false;
+        }
+        if (!ok) { error = "Invalid text in preview. Check the encoding (Format → Reopen as…)."; return false; }
+        next = {from.offset + cut, from.line + out.endings.size(), out.endings.empty() ? from.column : 0,
+                from.logical + out.text.size(), from.number + 1};
+        for (size_t i = out.text.rfind('\n') + 1; i < out.text.size(); i = SzpontUI::Utf8::next_grapheme(out.text, i))
+            next.column += out.text[i] == '\t' ? 4 - next.column % 4 : 1;
+        if (next.offset < size && next.number > pages.index.back().number && !(next.number % pages.stride)) {
+            pages.index.push_back(next);
+            if (pages.index.size() >= 4096) {
+                pages.stride *= 2;
+                for (size_t i = 1; i < 2048; ++i) pages.index[i] = pages.index[2*i];
+                pages.index.resize(2048);
+            }
+        }
+        return true;
+    }
+};
+
+void page_job(FileJob &job) {
+    auto &doc = job.document;
+    doc = *job.base;
+    PageReader reader(doc);
+    auto &p = *doc.preview;
+    auto at = p.first;
+    const auto origin = at.logical + job.cursor;
+    const auto target = at.number - (job.backwards && at.number ? 1 : 0);
+    if (job.start_line) {
+        if (!job.start_column) job.start_column = 1;
+        for (const auto &mark : p.index) {
+            if (mark.line >= job.start_line || (mark.line == job.start_line-1 && mark.column >= job.start_column)) break;
+            at = mark;
+        }
+    } else if (!job.find) {
+        if (job.backwards && !at.number) { job.error = "First page."; return; }
+        at = job.backwards ? p.index[target / p.stride] : p.next;
+        if (at.offset == reader.size) { job.error = "Last page."; return; }
+    }
+    bool wrapped = false, found = false;
+    const auto original = p.first;
+    std::vector<SzpontUI::TextArea::Match> hits;
+    for (;;) {
+        if (job.cancelled && job.cancelled->load()) return;
+        Buffer page;
+        PageMark next;
+        if (!reader.read(at, page, next, job.error)) return;
+        if (job.find) {
+            // A match belongs to the page containing its first byte. One
+            // successor covers even a 4096-byte decomposed Polish query.
+            if (next.offset < reader.size) {
+                Buffer tail;
+                PageMark end;
+                if (!reader.read(next, tail, end, job.error)) return;
+                page.text += tail.text;
+                page.endings += tail.endings;
+            }
+            job.find(page.text, 0, page.text.size(), hits);
+            bool matched = false;
+            for (auto hit : hits) {
+                if (at.logical + hit.start >= next.logical) break;
+                bool before = job.backwards ? at.logical + hit.end <= origin : at.logical + hit.start < origin;
+                if (before != (job.backwards != wrapped)) continue;
+                job.anchor = hit.start;
+                job.cursor = hit.end;
+                matched = true;
+                if (!job.backwards) break;
+            }
+            if (matched) {
+                found = true;
+                if (at.logical + job.cursor <= next.logical) {
+                    page.text.resize(next.logical - at.logical);
+                    page.endings.resize(next.line - at.line);
+                }
+                doc.baseline = std::move(page);
+                p.first = at;
+                p.next = next;
+                if (!job.backwards || !wrapped) return;
+            }
+            if (job.backwards && !wrapped && at.number) {
+                auto prior = p.index[(at.number - 1) / p.stride];
+                while (prior.number + 1 < at.number) {
+                    if (job.cancelled && job.cancelled->load()) return;
+                    if (!reader.read(prior, page, prior, job.error)) return;
+                }
+                at = prior;
+                continue;
+            }
+            if (!wrapped && (job.backwards || next.offset == reader.size)) {
+                wrapped = true;
+                // Include a match starting on the preceding page and
+                // ending after the cursor when wrapping backwards.
+                at = job.backwards && original.number ? p.index[(original.number-1) / p.stride] : PageMark{};
+                continue;
+            }
+            if ((wrapped && !job.backwards && at.number >= original.number) || next.offset == reader.size) {
+                if (!found) job.error = "No match found.";
+                return;
+            }
+        } else if (job.start_line) {
+            size_t line = at.line, col = at.column;
+            for (size_t i = 0; i <= page.text.size();) {
+                if (line == job.start_line-1 && (col == job.start_column-1 ||
+                    (i < page.text.size() && page.text[i] == '\t' && col + 4 - col%4 >= job.start_column))) {
+                    if (i == page.text.size() && next.offset < reader.size) break;
+                    job.anchor = job.cursor = i;
+                    doc.baseline = std::move(page);
+                    p.first = at;
+                    p.next = next;
+                    return;
+                }
+                if (i == page.text.size() || line >= job.start_line) break;
+                if (page.text[i] == '\n') { ++line; col = 0; }
+                else col += page.text[i] == '\t' ? 4 - col%4 : 1;
+                i = SzpontUI::Utf8::next_grapheme(page.text, i);
+            }
+            if (next.line >= job.start_line || next.offset == reader.size) {
+                job.error = "Line or column outside the document.";
+                return;
+            }
+        } else if (!job.backwards || at.number == target) {
+            doc.baseline = std::move(page);
+            p.first = at;
+            p.next = next;
+            return;
+        }
+        at = next;
+    }
+}
+} // namespace
+
 void FileJob::run() {
     if (discard_profile) {
         if (op == Operation::Remove) return discard_archiving(*base->unresolved);
@@ -2696,6 +2905,25 @@ void FileJob::run() {
         }
     };
     switch (op) {
+    case Operation::Page:
+        if (!base || !base->preview) { error = "No active preview."; break; }
+        page_job(*this);
+        if (base->inspect().change != DiskChange::Unchanged) error = stale_preview;
+        break;
+    case Operation::Export: {
+        if (!base->preview || !selection || selection->version || selection->conflict() ||
+            selection->path == base->path || base->inspect().change != DiskChange::Unchanged) {
+            error = "Check the source and choose a new filename for the selection.";
+            break;
+        }
+        Destination output(selection->path);
+        if (output.state != FileResult::Missing || !same_generation(output.parent, selection->parent)) {
+            error = "Destination changed. Choose a new filename.";
+            break;
+        }
+        result = document.save(output, buffer, error);
+        break;
+    }
     case Operation::SearchTabs:
         search->run();
         break;
@@ -2760,7 +2988,9 @@ void FileJob::run() {
         document.path = path;
         auto state = load_file(path, document.saved, document.identity, document.version, document.parent,
                                picked ? &*picked : nullptr, &document.parent_info);
-        if (state == FileResult::TooLarge) error = "The file exceeds the 2 MiB editor limit.";
+        bool large = state == FileResult::TooLarge && document.identity.st_size > off_t(SzpontUI::max_text_bytes) &&
+                     (op == Operation::Open || op == Operation::Reload);
+        if (state == FileResult::TooLarge && !large) error = "The file exceeds the 2 MiB editor limit.";
         else if (state == FileResult::Missing) error = "The file no longer exists.";
         else if (state == FileResult::Unavailable) error = "File unavailable or access denied.";
         else if (state == FileResult::Changed || document.inspect().change != DiskChange::Unchanged)
@@ -2783,7 +3013,13 @@ void FileJob::run() {
             else if (reviewed && !view) input = reviewed->baseline.encoding;
             else if (base && (op == Operation::Compare || (op == Operation::Reload && entry.path.empty())))
                 input = base->baseline.encoding;
-            if (preview_encoding || !document.baseline.decode(document.saved, input)) {
+            if (large) {
+                auto &pages = document.preview.emplace();
+                document.baseline.encoding = single_byte(input) ? input : Encoding::Utf8;
+                PageReader reader(document);
+                if (!reader.read({}, document.baseline, pages.next, error, this)) break;
+                if (document.inspect().change != DiskChange::Unchanged) error = stale_preview;
+            } else if (preview_encoding || !document.baseline.decode(document.saved, input)) {
                 if (preview_encoding || (!interpretation && (op == Operation::Open || op == Operation::CompareDocument ||
                                                             (op == Operation::Reload && !entry.path.empty())))) {
                     windows_preview = sample(document.saved, Encoding::Windows1250);
@@ -2874,7 +3110,7 @@ void FileJob::run() {
                 }
             }
             if (!error.empty()) document.version = {};
-            if (!snapshot) {
+            if (!snapshot && !large) {
                 snapshot = std::make_unique<Recovery>();
                 if (!store->claim(*snapshot, recovery_error, &document, picked || reopen,
                                   view ? &view->base : nullptr)) snapshot.reset();
@@ -2897,6 +3133,7 @@ void FileJob::run() {
         break;
     }
     case Operation::Save:
+        if (base->preview) { error = "Read-only preview. Export the selection instead."; break; }
         if (automatic) {
             // A writable directory alone would allow replacing a read-only file.
             // The ordinary save path still checks bytes, metadata and versions
@@ -2972,6 +3209,7 @@ void FileJob::run() {
             path != base->unresolved->target.path) discard_archiving(*base->unresolved);
         break;
     case Operation::Publish:
+        if (base->preview) { error = "A preview cannot be a recovery snapshot."; break; }
         store->publish(*base, buffer, error);
         recovery_state = store->state();
         break;
@@ -3016,6 +3254,7 @@ void DocumentIO::submit(std::unique_ptr<FileJob> job) {
         if (!job->owner || (*it)->owner != job->owner) { ++it; continue; }
         auto op = (*it)->op;
         bool obsolete = (op == Operation::Inspect && job->op == Operation::Inspect) ||
+            (op == Operation::Page && (job->op == Operation::Page || job->op == Operation::Reload)) ||
             ((op == Operation::Compare || op == Operation::CompareDocument) &&
              (job->op == Operation::Compare || job->op == Operation::CompareDocument)) ||
             ((op == Operation::Open || op == Operation::Reload) &&

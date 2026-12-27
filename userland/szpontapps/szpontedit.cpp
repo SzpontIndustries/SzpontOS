@@ -989,10 +989,13 @@ public:
             focus_editor();
         });
         copy_->on_click.connect([this]() { choose_file(PickerMode::Copy); });
-        save_->on_click.connect([this]() { save_document(false); });
+        save_->on_click.connect([this]() {
+            if (!document_->preview) return save_document(false);
+            if (!text_->copy()) status("Select text to copy first.", true);
+        });
         save_as_->on_click.connect([this]() { save_document(true); });
-        undo_->on_click.connect([this]() { history(false); });
-        redo_->on_click.connect([this]() { history(true); });
+        undo_->on_click.connect([this]() { if (document_->preview) page(true); else history(false); });
+        redo_->on_click.connect([this]() { if (document_->preview) page(false); else history(true); });
         find_->on_click.connect([this]() { show_search(!query_->is_visible()); });
         wrap_->on_click.connect([this]() { toggle_wrap(); focus_editor(); });
         numbers_->on_click.connect([this]() { toggle_numbers(); focus_editor(); });
@@ -1044,6 +1047,11 @@ public:
         });
         for (auto &area : {text_, alternate_}) {
             area->on_edit.connect([this](const TextArea::Change &change) {
+                if (document_->preview) {
+                    // Also reject asynchronous primary-selection pastes.
+                    rejected_edit_ = text_->view_state();
+                    return;
+                }
                 buffer_.edit(change);
                 if (!checkpoint_) return;
                 if (merge_undone_ && change.direction == TextArea::Direction::Commit) {
@@ -1069,6 +1077,7 @@ public:
     }
 
     void shutdown() {
+        cancel_page();
         cancel_autosave();
         if (position_timer_) Application::instance()->cancel_timer(position_timer_);
         if (!allow_close_) remember_position();
@@ -1181,11 +1190,13 @@ public:
         if (review_->is_visible()) return;
         if (key == XK_Escape) {
             if (dialog_->is_visible()) dialog_->dismiss();
+            else if (page_cancel_) { cancel_page(); preview_status(); }
             else if (destination_->is_visible()) show_go(false);
             else if (query_->is_visible()) show_search(false);
             return;
         }
         if (modal() || closing_) return;
+        if (document_->preview && (key == XK_F7 || key == XK_F9)) return;
         if (key == XK_F10) { tabs_.review_profile(); event.accept(); return; }
         if (key == XK_F7) {
             if (event.modifiers().shift) tabs_.choose_source(*this);
@@ -1336,7 +1347,7 @@ protected:
         const bool invalid = query_->is_visible() && expression_ && !expression_->error().empty();
         if (query_->is_visible() && !query_->text().empty()) {
             auto count = std::to_string(text_->current_match()) + " / " + std::to_string(text_->match_count());
-            painter.draw_text(count_rect_, across_ ? "All open tabs" : invalid ? "Regex error" : count, theme.caption_font(),
+            painter.draw_text(count_rect_, document_->preview ? "Whole file" : across_ ? "All open tabs" : invalid ? "Regex error" : count, theme.caption_font(),
                               invalid ? theme.danger() : theme.text_secondary(), TextAlignment::Right);
         }
         if (!notice_.empty()) painter.draw_text(notice_rect_, notice_, theme.caption_font(), theme.danger());
@@ -1344,7 +1355,7 @@ protected:
         painter.draw_text({status_rect_.x, status_rect_.y, std::max(0, status_rect_.width - ui_px(automatic ? 230 : 110)), status_rect_.height},
                           !go_error_.empty() ? go_error_ : invalid ? expression_->error() : status_, theme.caption_font(),
                           error_ || invalid || !go_error_.empty() ? theme.danger() : theme.text_secondary());
-        std::string position = "Ln " + std::to_string(text_->line() + 1) + ", Col " + std::to_string(text_->column() + 1);
+        std::string position = "Ln " + std::to_string(global_line() + 1) + ", Col " + std::to_string(global_column() + 1);
         if (automatic) {
             const char *state = document_->unresolved ? "uncertain" : document_->sync_pending ? "sync pending" :
                                 observed_.change != DiskChange::Unchanged ? "conflict" : autosave_paused_ ? "paused" :
@@ -1428,6 +1439,13 @@ private:
     }
 
     void changed() {
+        if (rejected_edit_) {
+            auto view = *rejected_edit_;
+            rejected_edit_.reset();
+            text_->set_text(buffer_.text);
+            text_->restore_view(view);
+            return status("Read-only preview. Select text to copy or export.");
+        }
         ++revision_;
         tabs_.invalidate_source(id_);
         reconcile_format();
@@ -1570,12 +1588,19 @@ private:
         update();
     }
 
+    size_t global_line() const {
+        return text_->line() + (document_->preview ? document_->preview->first.line : 0);
+    }
+    size_t global_column() const {
+        return text_->column() + (document_->preview && !text_->line() ? document_->preview->first.column : 0);
+    }
+
     void remember_position(Operation op = Operation::UpdatePosition, const RecentEntry *submitted = nullptr) {
         if (document_->path.empty() || document_->sync_pending || (!submitted && dirty())) return;
         auto job = request(op);
         job->entry.path = document_->path;
-        job->entry.line = submitted ? submitted->line : text_->line();
-        job->entry.column = submitted ? submitted->column : text_->column();
+        job->entry.line = submitted ? submitted->line : global_line();
+        job->entry.column = submitted ? submitted->column : global_column();
         tabs_.submit_profile(std::move(job));
     }
 
@@ -1643,6 +1668,35 @@ private:
             });
         }
         switch (job->op) {
+        case Operation::Export: {
+            saving_ = false;
+            auto pending = std::exchange(pending_, PendingTransition{});
+            if (job->result == StoreResult::Saved) status("Selection exported — " + job->selection->path);
+            else status(job->error.empty() ? "Export not confirmed. Check the destination." : job->error, true);
+            if (job->result == StoreResult::Saved && pending.action != Transition::Idle) perform(pending.action);
+            break;
+        }
+        case Operation::Page: {
+            if (job->cancelled != page_cancel_) break;
+            page_cancel_.reset();
+            if (!current(*job) || closing_ || saving_) break;
+            if (!job->error.empty()) { check_disk(); return status(job->error, true); }
+            if (job->document.inspect().change != DiskChange::Unchanged) {
+                check_disk();
+                return status("Source changed. Reload (Ctrl+R) before continuing.", true);
+            }
+            document_ = std::make_shared<Document>(std::move(job->document));
+            buffer_ = document_->baseline;
+            text_->set_text(buffer_.text);
+            if (job->cursor || job->anchor) {
+                TextArea::Match hit{uint32_t(job->anchor), uint32_t(job->cursor)};
+                text_->set_match_index([hit](const auto &, size_t, size_t, auto &hits) { hits.push_back(hit); });
+                text_->navigate_match(false);
+                text_->set_search({}, match_case_);
+            }
+            preview_status();
+            break;
+        }
         case Operation::ClearVersions:
             if (job->base == document_ && !closing_)
                 status(job->error.empty() ? "Version history cleared." : job->error, !job->error.empty());
@@ -1841,6 +1895,7 @@ private:
     }
 
     void publish() {
+        if (document_->preview) return;
         recovery_published_ = true;
         auto job = request(Operation::Publish);
         job->store = recovery_;
@@ -1906,13 +1961,17 @@ private:
     bool dirty() const { return document_->dirty(buffer_); }
 
     void notice(std::string message, bool reviewable = true) {
+        if (document_->preview && !message.empty()) {
+            message = "Source changed or unavailable. Reload (Ctrl+R) to continue.";
+            reviewable = false;
+        }
         notice_ = std::move(message);
-        locate_->set_visible(!notice_.empty() && !document_->path.empty() &&
+        locate_->set_visible(!document_->preview && !notice_.empty() && !document_->path.empty() &&
             (observed_.change == DiskChange::Deleted || observed_.change == DiskChange::Replaced ||
              observed_.change == DiskChange::Folder || observed_.change == DiskChange::Unavailable));
         compare_->set_visible(reviewable && !notice_.empty() && !document_->path.empty());
-        keep_->set_visible(!notice_.empty());
-        copy_->set_visible(!notice_.empty());
+        keep_->set_visible(!document_->preview && !notice_.empty());
+        copy_->set_visible(!document_->preview && !notice_.empty());
         arrange(bounds());
         update();
     }
@@ -1942,7 +2001,7 @@ private:
             // A replacement at the old name must not cancel a matched move.
             if (move_watch_ >= 0) return;
             reset_move();
-            if (event.mask == IN_MOVED_FROM && event.cookie && !saving_ && !closing_ && !modal()) {
+            if (!document_->preview && event.mask == IN_MOVED_FROM && event.cookie && !saving_ && !closing_ && !modal()) {
                 move_cookie_ = event.cookie;
                 if (batch_timer_) Application::instance()->cancel_timer(batch_timer_);
                 batch_timer_ = 0;
@@ -1999,6 +2058,7 @@ private:
     void title() {
         const auto &path = document_->path;
         std::string name = path.empty() ? "Untitled " + std::to_string(id_) : path.substr(path.find_last_of('/') + 1);
+        if (document_->preview) name = "[Preview] " + name;
         if (observed_.change != DiskChange::Unchanged) name += " [Disk change]";
         const bool modified = dirty();
         tab_->set_text((modified ? "* " : "") + name);
@@ -2021,6 +2081,7 @@ private:
             recovery_ = std::move(store);
             recovery_published_ = true;
         }
+        const bool was_preview = bool(document_->preview);
         document_ = std::make_shared<Document>(std::move(document));
         cancel_autosave();
         autosave_paused_ = false;
@@ -2028,6 +2089,30 @@ private:
         if (destination_->is_visible()) show_go(false);
         monitor_document();
         buffer_ = restored ? std::move(*restored) : document_->baseline;
+        const bool preview = bool(document_->preview);
+        if (preview || was_preview) {
+            across_ = regex_mode_ = false;
+            regex_->set_accent(false);
+            all_tabs_->set_accent(false);
+            next_->set_text("Next");
+            previous_->set_enabled(true);
+            query_->set_placeholder(preview ? "Find in file" : "Find");
+            replacement_->set_placeholder("Replace with");
+            replace_all_->set_text("Replace all");
+            expression_.reset();
+            text_->set_search({}, match_case_);
+        }
+        if (preview != was_preview) {
+            for (auto &button : {pair_, versions_, indent_, utf8_, bom_, le_, be_, windows_, iso_, lf_, crlf_, cr_,
+                                 regex_, selection_, all_tabs_, replace_, replace_all_}) button->set_enabled(!preview);
+            replacement_->set_enabled(!preview);
+            save_->set_text(preview ? "Copy" : "Save");
+            save_as_->set_text(preview ? "Export…" : "Save as");
+            undo_->set_text(preview ? "‹ Page" : "Undo");
+            redo_->set_text(preview ? "Page ›" : "Redo");
+            text_->set_indent_mode(preview ? TextArea::IndentMode::Disabled : TextArea::IndentMode::Tabs);
+            if (!preview && query_->is_visible()) refresh_search();
+        }
         text_->set_text(buffer_.text);
         focus_editor();
     }
@@ -2159,6 +2244,7 @@ private:
 
     void action_reload(bool preview = false, std::optional<Encoding> interpretation = {}) {
         if (saving_ || closing_ || modal()) return;
+        cancel_page();
         if (document_->path.empty()) {
             status("Open or save a document before reloading.", true);
             return;
@@ -2182,10 +2268,13 @@ private:
 
     void choose_file(PickerMode mode, Transition after = Transition::Idle) {
         if (saving_ || closing_ || modal()) return;
+        if (document_->preview && mode != PickerMode::Open && mode != PickerMode::Copy) return;
+        cancel_page();
         ++generation_;
         const bool copy = mode == PickerMode::Copy, save = mode == PickerMode::Save || copy;
         const char *caption = mode == PickerMode::Locate ? "Locate moved document" :
                               mode == PickerMode::Compare ? "Compare with one document" :
+                              copy && document_->preview ? "Export selection to a new file" :
                               copy ? "Save Copy As" : save ? "Save Document" : "Open Document";
         picker_ = std::make_shared<FilePicker>(caption, save, copy ? document_->path + ".copy" : document_->path, &window_);
         if (!save) {
@@ -2208,6 +2297,14 @@ private:
             picker_->on_save().connect([this, after, copy, revision = revision_, generation = generation_](const FilePicker::SaveTarget &selected) {
                 if (revision != revision_ || generation != generation_)
                     return status("Document changed. Choose the file again.", true);
+                if (document_->preview) {
+                    auto job = request(Operation::Export);
+                    job->selection = selected;
+                    job->buffer = std::move(fragment_);
+                    saving_ = true;
+                    status("Exporting selection…");
+                    return io_.submit(std::move(job));
+                }
                 save_to(selected.path, after, copy, &selected);
             });
         }
@@ -2229,7 +2326,12 @@ private:
         if (view && !(job.view && job.reviewed)) apply_view(view->wrap, view->numbers);
         else if (!reload) apply_view(tabs_.preferences().wrap, tabs_.preferences().numbers);
         status(reload ? "Reloaded — " + buffer_.format() : buffer_.format());
-        if (job.view && !job.reviewed && job.view->selection) {
+        if (document_->preview) {
+            preview_status();
+            if (job.start_line) jump({job.start_line, job.start_column});
+            else if (view && !job.reviewed && (view->line || view->column)) jump({view->line+1, view->column+1});
+            else if (!reload && (job.entry.line || job.entry.column)) jump({job.entry.line+1, job.entry.column+1});
+        } else if (job.view && !job.reviewed && job.view->selection) {
             if (!text_->restore_view(*view->selection)) text_->set_cursor(view->line, view->column);
         } else if (job.reopen && job.reopen->selection) {
             if (!text_->restore_view(*job.reopen->selection)) text_->set_cursor(view->line, view->column);
@@ -2246,6 +2348,22 @@ private:
 
     void save_document(bool choose, Transition after = Transition::Idle) {
         if (closing_ || modal()) return;
+        if (document_->preview) {
+            if (!choose) return status("Read-only preview. Use Export (Ctrl+Shift+S) for selected text.");
+            if (saving_) return;
+            auto view = text_->view_state();
+            auto first = std::min(view.anchor, view.cursor), last = std::max(view.anchor, view.cursor);
+            if (first == last) return status("Select text to export first.", true);
+            fragment_ = {};
+            fragment_.text = buffer_.text.substr(first, last-first);
+            fragment_.encoding = buffer_.encoding;
+            if (fragment_.encoding == Encoding::Utf8 && fragment_.text.compare(0, 3, "\xef\xbb\xbf") == 0)
+                fragment_.encoding = Encoding::Utf8Bom;
+            fragment_.preferred = buffer_.preferred;
+            fragment_.endings = buffer_.endings.substr(std::count(buffer_.text.begin(), buffer_.text.begin()+first, '\n'),
+                                                        std::count(fragment_.text.begin(), fragment_.text.end(), '\n'));
+            return choose_file(PickerMode::Copy);
+        }
         if (saving_) {
             if (!choose && pending_.action != Transition::Batch) {
                 repeat_save_ = request(Operation::Save);
@@ -2395,7 +2513,44 @@ private:
 
     static constexpr auto position_error = "Line or column outside the document.";
 
-    bool jump(Position target) { return text_->set_cursor(target.line - 1, target.column - 1); }
+    void preview_status() {
+        const auto &p = *document_->preview;
+        status("Read-only · Page " + std::to_string(p.first.number+1) + " · " + encoding_name(buffer_.encoding) +
+               " · Ctrl+PgUp/PgDn · Ctrl+Shift+S exports selection");
+    }
+
+    void cancel_page() {
+        if (page_cancel_) page_cancel_->store(true);
+        page_cancel_.reset();
+    }
+
+    void page(bool backwards, Position target = {}, bool search = false) {
+        if (saving_ || modal() || closing_) return;
+        if (observed_.change != DiskChange::Unchanged) return status("Source changed. Reload (Ctrl+R).", true);
+        if (search && query_->text().size() > 4096) return status("Search exceeds 4096 bytes.", true);
+        ++generation_;
+        auto job = request(Operation::Page);
+        cancel_page();
+        job->cancelled = page_cancel_ = std::make_shared<std::atomic_bool>(false);
+        job->backwards = backwards;
+        job->start_line = target.line;
+        job->start_column = target.column;
+        if (search) {
+            auto view = text_->view_state();
+            job->cursor = backwards ? std::min(view.anchor, view.cursor) : std::max(view.anchor, view.cursor);
+            auto literal = std::make_shared<RegexSearch>(query_->text(), match_case_, true);
+            job->find = [literal](const auto &text, size_t start, size_t end, auto &hits) {
+                literal->index(text, start, end, hits, text.size());
+            };
+        }
+        status(search ? "Searching file… Esc to cancel" : "Reading page… Esc to cancel");
+        io_.submit(std::move(job));
+    }
+
+    bool jump(Position target) {
+        if (document_->preview) { page(false, target); return true; }
+        return text_->set_cursor(target.line - 1, target.column - 1);
+    }
 
     void go_visible(bool showing) {
         destination_->set_visible(showing);
@@ -2448,6 +2603,7 @@ private:
     }
 
     void refresh_search() {
+        if (document_->preview) { update(count_rect_); return; }
         if (across_) {
             expression_.reset();
             text_->set_search({}, match_case_);
@@ -2469,6 +2625,7 @@ private:
 
     void navigate(bool backwards) {
         if (query_->text().empty()) return query_->set_focus();
+        if (document_->preview) return page(backwards, {}, true);
         if (across_) return tabs_.search_tabs(*this, false);
         if (expression_ && !expression_->error().empty()) return;
         if (text_->navigate_match(backwards)) status("Match found");
@@ -2476,6 +2633,7 @@ private:
     }
 
     void replace(bool all) {
+        if (document_->preview) return;
         if (modal() || closing_) return;
         if (query_->text().empty()) return query_->set_focus();
         if (across_) return tabs_.search_tabs(*this, true);
@@ -2513,6 +2671,9 @@ private:
     unsigned long approved_{}, approved_revision_{};
     std::shared_ptr<Button> tab_{std::make_shared<Button>()};
     Buffer buffer_;
+    Buffer fragment_;
+    std::shared_ptr<std::atomic_bool> page_cancel_;
+    std::optional<TextArea::ViewState> rejected_edit_;
     std::shared_ptr<Button> format_{std::make_shared<Button>(buffer_.format())};
     std::shared_ptr<Button> utf8_{std::make_shared<Button>("UTF-8")};
     std::shared_ptr<Button> bom_{std::make_shared<Button>("UTF-8 BOM")};
@@ -2618,6 +2779,7 @@ void EditorTabs::search_tabs(Editor &editor, bool preview) {
     plan->preview = preview;
     size_t budget = 64 * 1024 * 1024;
     for (const auto &tab : tabs_) {
+        if (tab->document_->preview) continue;
         auto bytes = tab->buffer_.text.size() + tab->buffer_.endings.size();
         if (bytes > budget) return editor.status("Open buffers exceed the 64 MiB search limit.", true);
         budget -= bytes;
@@ -2944,7 +3106,20 @@ void EditorTabs::review_profile(bool closing) {
 bool EditorTabs::shortcut(XKeyEvent key) {
     auto *editor = window_.editor;
     if (!editor || editor->modal()) return false;
+    const bool ctrl = key.state & ControlMask;
+    const bool readonly = editor->document_->preview && window_.focused_widget() == editor->text_.get();
+    if (!ctrl && !readonly) return false;
     auto sym = XLookupKeysym(&key, 0);
+    if (readonly) {
+        if (sym == XK_BackSpace || sym == XK_Delete || sym == XK_Return || sym == XK_KP_Enter ||
+            ((key.state & Mod1Mask) && (sym == XK_Up || sym == XK_Down))) return true;
+        if (!ctrl) return sym < 0xff00 || (sym >= XK_KP_Multiply && sym <= XK_KP_9);
+        if (sym == XK_x || sym == XK_v || sym == XK_d || sym == XK_k || sym == XK_z || sym == XK_y) return true;
+    }
+    if (editor->document_->preview && (sym == XK_Page_Up || sym == XK_Page_Down)) {
+        editor->page(sym == XK_Page_Up);
+        return true;
+    }
     if (sym == XK_s && (key.state & Mod1Mask) && !(key.state & ShiftMask)) save_all();
     else if (sym == XK_Tab || sym == XK_ISO_Left_Tab) cycle(key.state & ShiftMask);
     else if (sym == XK_t && (key.state & ShiftMask)) reopen_last();
@@ -3083,7 +3258,7 @@ void EditorTabs::choose_source(Editor &target) {
     panel.sources = {0};
     std::vector<ListEntry> rows{{"Choose a file…", "Read an independent snapshot", ":file"}};
     for (const auto &tab : tabs_) {
-        if (tab.get() == &target || tab->closing_) continue;
+        if (tab.get() == &target || tab->closing_ || tab->document_->preview) continue;
         auto path = tab->document_->path;
         for (char &c : path) if (static_cast<unsigned char>(c) < 32) c = ' ';
         auto name = path.empty() ? "Untitled " + std::to_string(tab->id_) : path.substr(path.rfind('/') + 1);
@@ -3265,9 +3440,9 @@ void EditorTabs::checkpoint(unsigned long selected) {
         const auto &path = tab->document_->path;
         if (path.empty() || tab->document_->sync_pending) continue;
         auto &text = *tab->text_;
-        job->layout.push_back({path, text.line(), text.column(), tab->id_ == selected,
+        job->layout.push_back({path, tab->global_line(), tab->global_column(), tab->id_ == selected,
                                text.word_wrap(), text.line_numbers(), {}, tab->document_});
-        if (!tab->dirty()) job->layout.back().selection = text.view_state();
+        if (!tab->dirty() && !tab->document_->preview) job->layout.back().selection = text.view_state();
     }
     // Keep offline and declined views in their original slots until a
     // successful open supersedes them or the workspace is explicitly cleared.
@@ -3793,7 +3968,7 @@ public:
         // before TextArea or the window focus chain consumes Tab.
         X11Backend::instance().set_raw_event_filter([this](const void *native) {
             const auto &event = *static_cast<const XEvent *>(native);
-            if (event.type != KeyPress || !(event.xkey.state & ControlMask)) return false;
+            if (event.type != KeyPress) return false;
             for (auto &entry : windows_) {
                 auto *data = static_cast<X11WindowData *>(entry.window->backend_handle());
                 if (data && data->x_win == event.xkey.window) return entry.tabs->shortcut(event.xkey);
