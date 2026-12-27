@@ -197,11 +197,23 @@ public:
     }
 
     void present(const FileOperations::Conflict &conflict) {
+        using FileOperations::Content;
         folders = conflict.folders;
         title = folders ? "Merge folders? Keep existing items and ask on conflicts." :
+            conflict.keep_only ? "A file appeared during transfer. Keep both or skip." :
             conflict.changed ? "Changed! Replace is permanent and clears undo history." :
                                "Replace is permanent and clears undo history.";
         buttons[3]->set_text(folders ? "Merge" : "Replace");
+        buttons[3]->set_visible(!conflict.keep_only);
+        buttons[4]->set_visible(conflict.content == Content::Identical);
+        preview = conflict.preview;
+        switch (conflict.content) {
+            case Content::Identical: summary = "Identical bytes · Skipping keeps the source."; break;
+            case Content::Representation: summary = "Same text, different encoding or line endings"; break;
+            case Content::Different: summary = "Different contents"; break;
+            case Content::Unknown: summary = "Comparison inconclusive"; break;
+        }
+        if (!conflict.encoding.empty()) summary += " · " + conflict.encoding;
         documents[0] = conflict.incoming;
         documents[1] = conflict.existing;
         set_visible(true);
@@ -213,12 +225,15 @@ public:
 
     void arrange(Rect bounds) override {
         Widget::arrange(bounds);
-        int w = std::min(width() - ui_px(24), ui_px(610)), h = std::min(height(), ui_px(246));
+        int extra = folders ? 0 : 32 + 24 * int(preview.size()) + (buttons[4]->is_visible() ? 48 : 0);
+        int w = std::min(width() - ui_px(24), ui_px(680)), h = std::min(height(), ui_px(246 + extra));
         card = {(width() - w) / 2, (height() - h) / 2, w, h};
         int pad = ui_px(16), row = ThemeManager::instance().control_height();
-        int step = (w - 2 * pad + ui_px(8)) / 4;
-        for (int i = 0; i < 4; ++i)
+        int count = buttons[3]->is_visible() ? 4 : 3;
+        int step = (w - 2 * pad + ui_px(8)) / count;
+        for (int i = 0; i < count; ++i)
             buttons[i]->set_bounds({card.x + pad + i * step, card.bottom() - pad - row, step - ui_px(8), row});
+        buttons[4]->set_bounds({card.x + pad, card.bottom() - pad - 2 * row - ui_px(8), w - 2 * pad, row});
     }
 
     void on_paint(Painter &painter) override {
@@ -245,14 +260,25 @@ public:
             painter.draw_text({x, y + ui_px(26), w, ui_px(26)}, type + " · Modified " + modified,
                               theme.default_font(), theme.text_secondary());
         }
+        if (folders) return;
+        int y = card.y + ui_px(176);
+        painter.draw_text({x, y, w, ui_px(28)}, summary, theme.default_font(), theme.text_primary());
+        y += ui_px(30);
+        for (const auto &line : preview) {
+            if (y + ui_px(24) > buttons[0]->bounds().y) break;
+            painter.draw_text({x, y, w, ui_px(24)}, line, theme.default_font(), theme.text_secondary());
+            y += ui_px(24);
+        }
     }
 
     bool folders{};
-    std::shared_ptr<Button> buttons[4]{std::make_shared<Button>("Cancel"), std::make_shared<Button>("Skip"),
-                                      std::make_shared<Button>("Keep both"), std::make_shared<Button>("Replace")};
+    std::shared_ptr<Button> buttons[5]{std::make_shared<Button>("Cancel"), std::make_shared<Button>("Skip"),
+                                      std::make_shared<Button>("Keep both"), std::make_shared<Button>("Replace"),
+                                      std::make_shared<Button>("Skip all byte-identical files in this transfer")};
 private:
     Rect card;
-    std::string title;
+    std::string title, summary;
+    std::vector<std::string> preview;
     FileOperations::Document documents[2];
 };
 
@@ -1699,8 +1725,8 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     create_folder_btn_->on_click.connect([this]() { finish_name_edit(); });
     cancel_folder_btn_->on_click.connect([this]() { end_name_edit(); });
     dialog_->on_dismissed.connect([this]() { list_->set_focus(); });
-    const Decision choices[]{Decision::Waiting, Decision::Skip, Decision::KeepBoth, Decision::Replace};
-    for (int i = 0; i < 4; ++i) {
+    const Decision choices[]{Decision::Waiting, Decision::Skip, Decision::KeepBoth, Decision::Replace, Decision::SkipIdentical};
+    for (int i = 0; i < 5; ++i) {
         documents_->buttons[i]->on_click.connect([this, choice = choices[i]] {
             if (!documents_->is_visible()) return;
             documents_->set_visible(false);
@@ -4435,6 +4461,7 @@ void SzponterWindow::poll_operation() {
         cancel_operation_->set_enabled(!p.stop && (p.count || (p.gate == FileOperations::Gate::Open && phase != Phase::Cleanup)));
         const char *action = phase == Phase::Cleanup ? "cleaning up" : p.cancelled() ? "cancelling" :
             phase == Phase::Scanning ? "scanning" : phase == Phase::Copying ? "copying" :
+            phase == Phase::ComparingConflict ? "comparing conflicting files" :
             phase == Phase::ComparingStage ? "checking temporary copy" :
             phase == Phase::ComparingPublished ? "checking published copy" :
             phase == Phase::Verifying ? "verifying" : phase == Phase::Publishing ? "publishing" :
@@ -4454,7 +4481,9 @@ void SzponterWindow::poll_operation() {
         if (!space.empty()) progress_text_ += " · " + space;
         if (p.nodes_known) progress_text_ += " · inodes " + std::to_string(p.nodes.load()) + "/" +
                                              std::to_string(p.free_nodes.load());
-        if ((!executor_.creating() || active_operation_ == Operation::CreateDocument) && (!p.count || p.total_entries))
+        if (phase == Phase::ComparingConflict)
+            progress_text_ += " · " + file_size(p.verified_bytes.load()) + " / " + file_size(p.verify_bytes.load());
+        else if ((!executor_.creating() || active_operation_ == Operation::CreateDocument) && (!p.count || p.total_entries))
             progress_text_ += " · " + entries + " items · " + bytes;
         update(status_);
         return;

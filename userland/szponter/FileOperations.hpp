@@ -79,10 +79,16 @@ struct DocumentTemplate {
     size_t size{};
 };
 
+enum class Content { Unknown, Identical, Different, Representation };
+
 struct Conflict {
     Document incoming, existing;
     bool changed{};
     bool folders{};
+    Content content{};
+    std::string encoding{};
+    std::vector<std::string> preview{};
+    bool keep_only{};
 };
 
 struct RestoreTarget {
@@ -189,9 +195,9 @@ std::vector<std::string> volume_trashes();
 bool reserved_trash_path(const std::string &path);
 Result validate_trash(const std::string &root, const file_version_t &files);
 RestoreTarget restore_target(const std::string &root, const std::string &name, unsigned long filesystem);
-enum class Phase { Scanning, Copying, Verifying, ComparingStage, Publishing, Syncing, ComparingPublished, Removing, Cleanup, Finished };
+enum class Phase { Scanning, Copying, Verifying, ComparingConflict, ComparingStage, Publishing, Syncing, ComparingPublished, Removing, Cleanup, Finished };
 enum class Gate { Open, Cancelled, Committed };
-enum class Decision { Waiting, Skip, KeepBoth, Replace, Merge };
+enum class Decision { Waiting, Skip, KeepBoth, Replace, Merge, SkipIdentical };
 
 struct Progress {
     std::atomic<Phase> phase{Phase::Scanning};
@@ -212,6 +218,7 @@ struct Progress {
     std::atomic<Decision> decision{Decision::Waiting};
     // Published by conflict_item; immutable until the UI answers via decision.
     Conflict conflict{};
+    bool skip_identical{}; // Worker only; never persisted as consent on resume.
     // Worker-only journal, independent of per-item result aggregation.
     Receipts journal{};
     TransferLog *log{}; // Worker only, owned by the locked journal.

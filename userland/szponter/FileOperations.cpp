@@ -1,4 +1,5 @@
 #include "FileOperations.hpp"
+#include "ConflictComparison.hpp"
 #include "DuplicateSearch.hpp"
 
 #include <cerrno>
@@ -1061,6 +1062,62 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, const std::string &s
     return c.state == SpaceState::Shortage ? fail(ENOSPC, "before staging") : ok();
 }
 
+// Keep the snapshot private to the worker. The UI receives an immutable
+// preview only after both paths and open descriptors have been checked.
+Result decide_document(Progress &p, Conflict &c, const file_version_t &source_parent,
+                       const file_version_t &destination_parent, Decision &choice, bool &stale) {
+    Source parents[2];
+    const auto &a = c.incoming.file, &b = c.existing.file;
+    auto r = pin_parent(a.path, parents[0], source_parent);
+    if (r.ok) r = pin_parent(b.path, parents[1], destination_parent);
+    if (!r.ok) return r;
+    auto validate = [&]() {
+        auto result = check(a.path, a.version);
+        if (!result.ok) return result; // Never adopt a new source on retry.
+        result = check(b.path, b.version);
+        for (auto &parent : parents) {
+            if (!result.ok) break;
+            result = check(parent.path, parent.version);
+        }
+        stale = result.error == EAGAIN;
+        return result;
+    };
+    r = validate();
+    if (!r.ok) return r;
+    p.verify_bytes = c.incoming.size + c.existing.size;
+    p.verified_bytes = 0;
+    p.phase = Phase::ComparingConflict;
+    auto open_file = [](const Source &file) {
+        return retry([&] { return open(file.path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK); });
+    };
+    int left = open_file(a), right = open_file(b);
+    auto pinned = [&] {
+        return left >= 0 && right >= 0 && check(a.path, a.version, left).ok && check(b.path, b.version, right).ok;
+    };
+    if (pinned()) {
+        ConflictComparison::compare(p, c, left, right);
+        if (!pinned()) r = fail(EAGAIN, "document changed during comparison");
+    }
+    if (left >= 0) finish(left, r);
+    if (right >= 0) finish(right, r);
+    p.phase = Phase::Scanning;
+    if (p.stop) return cancelled();
+    auto current = validate();
+    if (!current.ok) return current;
+    if (!r.ok) return r;
+    bool identical = c.content == Content::Identical;
+    choice = identical && p.skip_identical && !c.changed ? Decision::Skip : ask_conflict(p, c);
+    if (p.stop) return cancelled();
+    r = validate();
+    if (!r.ok) return r;
+    if (choice == Decision::SkipIdentical) {
+        if (!identical) return fail(EINVAL, "not byte-identical");
+        p.skip_identical = true;
+        choice = Decision::Skip;
+    }
+    return ok();
+}
+
 struct Publication {
     std::string path, prefix, original;
     Naming naming;
@@ -1079,13 +1136,28 @@ struct Publication {
         return same_object(current, expected) ? ok() : fail(EAGAIN, "destination replaced");
     }
 
-    Result next(Progress &p) {
+    Result next(Progress &p, const std::string &src, const Transfer &expected, bool regular) {
         if (naming == Naming::Ask) {
             // The original name was free before staging. A late arrival never
             // authorizes replacement, and needs consent before choosing a sibling.
             Conflict conflict{};
             conflict.existing.file.path = path;
-            auto choice = ask_conflict(p, conflict);
+            Decision choice{};
+            struct stat incoming{}, existing{};
+            if (regular && !lstat(src.c_str(), &incoming) && S_ISREG(incoming.st_mode) &&
+                !szpont_lversion(path.c_str(), &conflict.existing.file.version) &&
+                !lstat(path.c_str(), &existing) && S_ISREG(existing.st_mode)) {
+                conflict.keep_only = true;
+                conflict.incoming = {{src, expected.source}, static_cast<unsigned long>(incoming.st_size), incoming.st_mtime};
+                conflict.existing.size = existing.st_size;
+                conflict.existing.modified = existing.st_mtime;
+                bool stale = false;
+                auto r = decide_document(p, conflict, expected.source_parent, expected.directory, choice, stale);
+                if (!r.ok) return r;
+            } else {
+                conflict.existing.file.version = {};
+                choice = ask_conflict(p, conflict);
+            }
             if (p.stop) return cancelled();
             if (choice != Decision::KeepBoth) {
                 auto r = ok();
@@ -1094,6 +1166,10 @@ struct Publication {
             }
             naming = Naming::Alternate;
         }
+        return alternate(p);
+    }
+
+    Result alternate(Progress &p) {
         while (number < 9999) {
             if (p.stop || p.cancelled()) return cancelled();
             auto leaf = duplicate_name(original, folder, ++number, limit);
@@ -1118,7 +1194,7 @@ struct Publication {
                 return fail(ENAMETOOLONG, "destination subtree path");
             limit = std::min(limit, path_limit - used);
         }
-        if (naming == Naming::Alternate) return next(p);
+        if (naming == Naming::Alternate) return alternate(p);
         return original.size() <= limit ? ok() : fail(ENAMETOOLONG, "destination subtree path");
     }
 
@@ -1301,7 +1377,7 @@ Result publish_copy(Progress &progress, const std::string &src, Publication &tar
             // A stop requested during the failed commit could not close the gate.
             if (progress.stop) { r = cancelled(); break; }
             if (collision) {
-                r = target.next(progress);
+                r = target.next(progress, src, expected, S_ISREG(tree.front().st.st_mode) && link_text.empty());
                 if (!r.ok || r.skipped) break;
                 pass = -1; // The new candidate has its own bounded epoch retries.
             }
@@ -1453,7 +1529,7 @@ Result publish_move(Progress &progress, const std::string &src, Publication &tar
         progress.gate = Gate::Open;
         if (progress.stop) return cancelled();
         if (collision) {
-            r = target.next(progress);
+            r = target.next(progress, src, expected, S_ISREG(tree.front().st.st_mode));
             if (!r.ok || r.skipped) return r;
             pass = -1;
         }
@@ -2442,7 +2518,8 @@ std::string duplicate_name(const std::string &name, bool folder, unsigned number
 }
 
 Result resolve_target(Progress &p, const Request &request, const Source &source, const std::string &target,
-                      bool protect_target, TransferPlan::Step &step, MergeCursor *merge = nullptr,
+                      bool protect_target, TransferPlan::Step &step, const file_version_t &source_parent,
+                      MergeCursor *merge = nullptr,
                       bool changed = false) {
     const auto folder = parent_of(target);
     const auto &destination = target;
@@ -2509,7 +2586,15 @@ Result resolve_target(Progress &p, const Request &request, const Source &source,
                 return fail(EAGAIN, "comparison destination changed");
             if (!p.count && request.resume.empty() && !merge && !conflict.existing.file.version.filesystem)
                 return fail(EEXIST, "name conflict");
-            auto choice = ask_conflict(p, conflict);
+            Decision choice{};
+            if (!folders && conflict.existing.file.version.filesystem) {
+                bool stale = false;
+                r = decide_document(p, conflict,
+                    merge ? merge->folders.back().source.version : source_parent,
+                    merge ? merge->folders.back().destination.version : request.directory, choice, stale);
+                if (stale) { changed = true; continue; }
+                if (!r.ok) return r;
+            } else choice = ask_conflict(p, conflict);
             if (p.stop) break;
             if (choice == Decision::Skip) {
                 Result skipped = ok();
@@ -2566,7 +2651,7 @@ Result prepare_transfer(Progress &p, const Request &request, const Source &sourc
     if (request.compared_parent.filesystem && !same_object(request.compared_parent, plan.source_parent.version))
         return fail(EAGAIN, "comparison source parent changed");
     TransferPlan::Step first{};
-    auto result = resolve_target(p, request, source, target, protect_target, first);
+    auto result = resolve_target(p, request, source, target, protect_target, first, plan.source_parent.version);
     if (!result.ok || result.skipped) return result;
     MergeCursor cursor;
     result = pin_parent(target, cursor.destination_parent, request.directory);
@@ -2596,7 +2681,7 @@ Result prepare_transfer(Progress &p, const Request &request, const Source &sourc
         Source child{source.path + e.suffix, e.source};
         auto dst = target + e.suffix;
         TransferPlan::Step step{i, ends[i]};
-        result = resolve_target(p, request, child, dst, false, step, &cursor);
+        result = resolve_target(p, request, child, dst, false, step, plan.source_parent.version, &cursor);
         if (!result.ok) return result;
         step.skipped = result.skipped;
         plan.steps.push_back(step);
@@ -2627,7 +2712,7 @@ Result execute_transfer(Progress &p, const Request &request, const Source &sourc
             // A race after planning invalidates consent, even on a retry.
             p.entries = entries;
             p.bytes = bytes;
-            r = resolve_target(p, request, child, dst, false, step, merge, true);
+            r = resolve_target(p, request, child, dst, false, step, plan.source_parent.version, merge, true);
             if (!r.ok || r.skipped) return r;
             if (p.log) {
                 r = checkpoint(*p.log);
@@ -2851,7 +2936,7 @@ Result run_transfer_item(Progress &p, const Request &request, const Source &sour
                     r = step.review_target ? fail(EAGAIN, "destination changed") : check(dst, step.replace);
                     if (!r.ok && r.error == EAGAIN) {
                         r = resolve_target(p, request, {source.path + entry.suffix, entry.source}, dst,
-                                           protect_target, step, step.index ? &cursor : nullptr, true);
+                                           protect_target, step, plan->source_parent.version, step.index ? &cursor : nullptr, true);
                         step.review_target = false;
                         if (r.skipped && !step.index) return r;
                         step.skipped = r.skipped;
@@ -3612,6 +3697,7 @@ int Executor::start(Request request) {
     if (request_.operation == Operation::Undo) progress_.count = request_.history_entry.count;
     if (!request_.properties.empty()) progress_.count = request_.properties.size();
     progress_.irreversible = false;
+    progress_.skip_identical = false;
     show_capacity(progress_, {});
     progress_.item = progress_.conflict_item = 0;
     progress_.gate = Gate::Open;
