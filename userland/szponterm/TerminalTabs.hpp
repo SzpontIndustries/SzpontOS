@@ -152,8 +152,11 @@ private:
     uint64_t window_id_{}, window_order_{};
     bool session_busy() const;
     void restore_layout(WindowLayout layout, const std::string &title);
-    void new_window(bool detach);
-    void adopt_tab(Tab tab, bool shell, bool background = false, std::optional<PaneSlot> detached = {});
+    enum class WindowAction { NewShell, DetachTab, DetachPane };
+    void new_window(WindowAction action);
+    void transfer_view(const Tab &view, TerminalTabs &dest);
+    void adopt_tab(Tab tab, bool shell, bool background = false, std::optional<PaneSlot> detached = {},
+                   int split_index = -1);
     void retire(int status);
     bool retired_{};
     struct LaunchOptions {
@@ -176,6 +179,7 @@ private:
     void request_close(Tab target, const Review &approved = {}, bool committed = false,
                        std::optional<uint64_t> close_generation = {}, bool entire_tab = false);
     void remove_tab(SzpontTerminal::TerminalWidget *view);
+    bool unlink_pane(int index, SzpontTerminal::TerminalWidget *view);
     void switch_tab(int index);
     void move_active(int destination);
     void cancel_drag();
@@ -223,6 +227,14 @@ private:
     Tab current() const { return tabs_[active_tab_].selected; }
     void sync_pane_focus();
     void split_pane(bool columns);
+    enum class PaneAction { NewTab, NewWindow, Columns, Rows };
+    struct PaneTarget {
+        PaneAction action;
+        std::weak_ptr<SzpontTerminal::TerminalWidget> anchor;
+    };
+    std::vector<PaneTarget> pane_targets_;
+    void choose_pane_target();
+    void move_pane(PaneTarget target);
     void cycle_pane(int step);
     void arrange_panes();
     bool has_bell(const Tab &selected) const;
