@@ -138,7 +138,8 @@ constexpr const char *field_names[] = {"hostname", "Primary DNS", "Secondary DNS
                                        "httpd_enable", "sshd_enable", "title", "default_user", "allow_root",
                                        "Documents", "Downloads", "Desktop", "Pictures", "Music", "Videos"};
 constexpr int DirCount = FieldCount - DocumentsDir;
-constexpr const char *dir_names[] = {"DOCUMENTS", "DOWNLOAD", "DESKTOP", "PICTURES", "MUSIC", "VIDEOS"};
+namespace FoldersTransfer = SettingsTransfer::Directories;
+constexpr auto &dir_names = FoldersTransfer::names;
 static_assert(std::size(dir_names) == DirCount && std::size(field_names) == FieldCount);
 std::string dir_key(int key) { return std::string("XDG_") + dir_names[key - DocumentsDir] + "_DIR"; }
 
@@ -1293,6 +1294,44 @@ private:
     bool active_{false};
 };
 
+std::string home_location(std::string path) {
+    auto home = expand_dir("$HOME/");
+    if (home.empty() || path.empty() || path.front() != '/') return "?";
+    if (path == home) return "$HOME/";
+    if (home == "/") return "$HOME" + path;
+    if (path.rfind(home + "/", 0) == 0) path.replace(0, home.size(), "$HOME");
+    return path;
+}
+
+// Pin the destination object, not its contents: documents may change during
+// review. Reject symlink components even inside an otherwise portable HOME.
+struct FolderTarget {
+    std::string value;
+    file_version_t identity{};
+
+    bool probe(file_version_t &found) const {
+        if (value == "$HOME/") return true;
+        if (!valid_config_field(DocumentsDir, value)) return false;
+        auto path = expand_dir(value);
+        auto epoch = szpont_tree_epoch();
+        for (size_t pos = 1; (pos = path.find('/', pos)) != path.npos; ++pos) {
+            struct stat st{};
+            if (lstat(path.substr(0, pos).c_str(), &st) || !S_ISDIR(st.st_mode)) return false;
+        }
+        int fd = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return false;
+        file_version_t named{};
+        bool ok = !fversion(fd, &found) && found.filesystem && !access(path.c_str(), R_OK | W_OK | X_OK) &&
+                  !szpont_lversion(path.c_str(), &named) && session_same_object(&named, &found);
+        return !close(fd) && ok && epoch && epoch == szpont_tree_epoch();
+    }
+
+    bool matches() const {
+        file_version_t current{};
+        return probe(current) && (value == "$HOME/" || session_same_object(&identity, &current));
+    }
+};
+
 struct DirectoryRequest {
     uint64_t id{};
     std::string path, selector;
@@ -1302,6 +1341,7 @@ struct DirectoryRequest {
         ConfigBase profile;
         DirDefaults defaults;
         std::vector<std::string> children;
+        file_version_t identity{};
         bool ok{};
     };
 
@@ -1324,6 +1364,7 @@ struct DirectoryRequest {
 
         DIR *dir = opendir(path.c_str());
         if (!dir) return result;
+        if (fversion(dirfd(dir), &result.identity)) result.identity = {};
         for (;;) {
             errno = 0;
             auto entry = readdir(dir);
@@ -1626,7 +1667,8 @@ public:
                          std::max(ui_px(80), footer_rect_.y - header_rect_.bottom())};
         scroll_->arrange(scroll_rect);
         if (active_tab_ >= 0 && static_cast<size_t>(active_tab_) < pages_.size()) {
-            int ch = pages_[active_tab_]->layout_cards(scroll_->viewport_width());
+            auto &page = browse_index_ >= 0 ? browser_page_ : pages_[active_tab_];
+            int ch = page->layout_cards(scroll_->viewport_width());
             scroll_->set_content_height(ch);
         }
     }
@@ -1772,7 +1814,6 @@ private:
         if (browse_index_ >= 0) {
             ++dir_request_;
             browse_index_ = -1;
-            pages_[dirs_tab_] = dirs_page_;
         }
         invalidate_catalog();
         clear_catalog_error();
@@ -2431,6 +2472,7 @@ private:
     std::shared_ptr<Label> browser_path_{std::make_shared<Label>()};
     std::shared_ptr<Button> use_dir_;
     int browse_index_{-1};
+    file_version_t browse_identity_{};
     std::string browse_path_;
     std::vector<std::string> browse_children_;
     std::string dirs_path_, selector_path_, selector_base_;
@@ -2466,6 +2508,7 @@ private:
                 config_base_[DirsFile] = std::move(result.profile);
                 selector_base_ = std::move(result.selector_data);
                 sync_configs(DirsFile, DirsFile);
+                if (portable_ && backup_dirs_) preview_preset();
                 if (reverting) set_status(tr("Changes reverted."));
                 update(header_rect_);
             } else set_status(tr("Cannot load ") + dirs_path_ + tr(". Retry Revert."), true);
@@ -2479,6 +2522,7 @@ private:
             return;
         }
         browse_path_ = std::move(result.path);
+        browse_identity_ = result.identity;
         browse_children_ = std::move(result.children);
         std::vector<ListEntry> entries;
         for (const auto &path : browse_children_)
@@ -2486,15 +2530,26 @@ private:
         browser_list_->set_entries(std::move(entries));
         browser_list_->set_selected(-1);
         browser_path_->set_text(tr(field_names[DocumentsDir + browse_index_]) + ": " + browse_path_);
-        use_dir_->set_enabled(browse_path_ != "/");
+        use_dir_->set_enabled(browse_path_ != "/" && (active_tab_ != presets_tab_ ||
+                              (browse_identity_.filesystem && browse_path_ != expand_dir("$HOME/"))));
     }
 
-    void open_dir(const std::string &path) {
+    void open_dir(std::string path) {
         if (browse_index_ < 0 || saving_) return;
         use_dir_->set_enabled(false);
+        browse_children_.clear();
         browser_list_->set_entries({});
         browser_path_->set_text(tr("Loading folders…"));
-        dir_worker_.submit({++dir_request_, path, {}});
+        dir_worker_.submit({++dir_request_, std::move(path), {}});
+    }
+
+    void browse_folder(int i) {
+        if (saving_ || dirs_loading_ || !config_base_[DirsFile].readable || dir_worker_.fd() < 0) return;
+        browse_index_ = i;
+        scroll_->set_content(browser_page_);
+        scroll_->set_content_height(browser_page_->layout_cards(scroll_->viewport_width()));
+        browse_path_ = expand_dir("$HOME/");
+        open_dir(browse_path_);
     }
 
     static std::shared_ptr<Widget> dir_actions(std::initializer_list<std::shared_ptr<Button>> buttons) {
@@ -2519,13 +2574,19 @@ private:
         };
         browser_list_->on_activated.connect(enter);
         open->on_click.connect([this, enter] { enter(browser_list_->selected()); });
-        cancel->on_click.connect([this] { select_tab(dirs_tab_); });
+        cancel->on_click.connect([this] { select_tab(active_tab_); });
         use_dir_->on_click.connect([this] {
             if (saving_ || browse_index_ < 0) return;
-            auto home = expand_dir("$HOME/");
-            auto path = browse_path_;
-            if (path == home) path = "$HOME/";
-            else if (path.rfind(home + "/", 0) == 0) path.replace(0, home.size(), "$HOME");
+            auto path = home_location(browse_path_);
+            if (active_tab_ == presets_tab_) {
+                FolderTarget target{path, browse_identity_};
+                if (!backup_dirs_ || path == "$HOME/" || !target.matches()) return set_status(tr(folder_error), true);
+                auto &row = folder_rows_[browse_index_];
+                row.target = std::move(target);
+                row.selected = false;
+                select_tab(presets_tab_);
+                return;
+            }
             dir_boxes_[browse_index_]->set_text(path);
             mark_dirty(false);
             select_tab(dirs_tab_);
@@ -2557,15 +2618,7 @@ private:
                 return std::make_pair(tr(field_names[key]), tr(disabled ? "Location disabled" : "Absolute path or $HOME/…"));
             }, box);
             auto browse = button("Browse…"), reset = button("Default"), disable = button("Disable");
-            browse->on_click.connect([this, i] {
-                if (saving_ || dirs_loading_ || !config_base_[DirsFile].readable) return;
-                browse_index_ = i;
-                pages_[dirs_tab_] = browser_page_;
-                scroll_->set_content(browser_page_);
-                scroll_->set_content_height(browser_page_->layout_cards(scroll_->viewport_width()));
-                browse_path_ = expand_dir("$HOME/");
-                open_dir(browse_path_);
-            });
+            browse->on_click.connect([this, i] { browse_folder(i); });
             auto set = [this, i](const std::string &path) {
                 if (saving_ || dirs_loading_ || !config_base_[DirsFile].readable) return;
                 dir_boxes_[i]->set_text(path);
@@ -3028,6 +3081,24 @@ private:
     };
     std::map<size_t, ImportField> imported_fields_;
     std::map<std::string, ImportField> imported_apps_;
+    static constexpr auto folder_error = "Folder unavailable or replaced. Choose a writable folder again.";
+    struct FolderRow {
+        FolderTarget target;
+        bool selected{};
+    };
+    std::optional<FoldersTransfer::Locations> backup_dirs_;
+    std::array<FolderRow, DirCount> folder_rows_{};
+    FileSnapshot folder_profile_, folder_selector_;
+    struct FolderImport {
+        FolderTarget target;
+        ImportField field;
+        file_version_t selector;
+    };
+    std::map<int, FolderImport> imported_dirs_;
+    std::shared_ptr<Switch> export_dirs_{std::make_shared<Switch>("", true)};
+    std::shared_ptr<Switch> include_dir_{std::make_shared<Switch>("", false)};
+    std::shared_ptr<ListBox> folder_comparison_{std::make_shared<ListBox>()};
+    std::shared_ptr<Button> map_folder_;
     std::optional<SettingsTransfer::Screen::Mode> backup_screen_;
     FileSnapshot screen_profile_;
     struct ScreenImport {
@@ -3058,8 +3129,9 @@ private:
 
     const char *decode_preset(const std::string &bytes, SettingsPresets::Draft &draft, bool portable = false,
                               XdgRegistry::Choices *mime = nullptr,
-                              std::optional<SettingsTransfer::Screen::Mode> *screen = nullptr) const {
-        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen) : draft.decode(bytes))
+                              std::optional<SettingsTransfer::Screen::Mode> *screen = nullptr,
+                              std::optional<FoldersTransfer::Locations> *dirs = nullptr) const {
+        if (auto error = portable ? SettingsTransfer::decode(bytes, current_preset(), draft, mime, screen, dirs) : draft.decode(bytes))
             return error;
         if (portable) {
             auto pins = draft.look;
@@ -3081,7 +3153,8 @@ public:
         XdgRegistry::Choices choices;
         SettingsTransfer::Mime::Preview preview;
         std::optional<SettingsTransfer::Screen::Mode> screen;
-        if (auto error = decode_preset(file.data, check, true, &choices, &screen)) return set_status(tr(error), true);
+        std::optional<FoldersTransfer::Locations> dirs;
+        if (auto error = decode_preset(file.data, check, true, &choices, &screen, &dirs)) return set_status(tr(error), true);
         if (!preview.read(choices)) return set_status(tr(profile_changed), true);
         auto profiles = backup_profiles_;
         for (auto &profile : profiles)
@@ -3091,6 +3164,21 @@ public:
             session_difference(&region, &saved_region_) || !(ThemeManager::instance().read_appearance() == saved_app_) ||
             !(TerminalProfiles::instance().read() == saved_terminal_)) return set_status(tr(profile_changed), true);
         backup_profiles_ = std::move(profiles);
+        backup_dirs_ = std::move(dirs);
+        folder_rows_ = {};
+        folder_profile_ = {};
+        folder_selector_ = {};
+        folder_comparison_->set_selected(-1, false);
+        if (backup_dirs_) {
+            folder_profile_.path = dirs_path_;
+            if (session_probe_name(dirs_path_.c_str(), &folder_profile_.base) ||
+                !folder_selector_.capture(selector_path_, 220)) folder_profile_ = {};
+            for (int i = 0; i < DirCount; ++i) {
+                auto &target = folder_rows_[i].target;
+                target.value = (*backup_dirs_)[i];
+                if (!target.probe(target.identity)) target.identity = {};
+            }
+        }
         backup_screen_ = std::move(screen);
         include_screen_->set_checked(false, false);
         screen_profile_ = {};
@@ -3110,7 +3198,7 @@ public:
         portable_ = true;
         cancel_import_->set_enabled(true);
         preset_file_ = std::move(file);
-        if (active_tab_ != presets_tab_) select_tab(presets_tab_);
+        if (active_tab_ != presets_tab_ || browse_index_ >= 0) select_tab(presets_tab_);
         else preview_preset();
         set_status(tr("Review the backup below. No changes staged."));
     }
@@ -3185,7 +3273,22 @@ private:
                     return BackupState::Failed;
                 }
             }
-            auto bytes = target ? SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_}, choices, screen)
+            std::optional<FoldersTransfer::Locations> dirs;
+            if (target && export_dirs_->is_checked()) {
+                auto &base = config_base_[DirsFile];
+                FileSnapshot selector;
+                if (dirs_loading_ || !base.readable || !selector.capture(selector_path_, 220) ||
+                    selector.data != selector_base_ || !settings_matches(dirs_path_.c_str(), &base.version)) {
+                    validation_error = "Cannot read folder settings";
+                    return BackupState::Failed;
+                }
+                dirs.emplace();
+                for (int i = 0; i < DirCount; ++i) {
+                    auto path = home_location(expand_dir(base.displayed(DocumentsDir + i)));
+                    (*dirs)[i] = FoldersTransfer::portable(path) ? path : "?";
+                }
+            }
+            auto bytes = target ? SettingsTransfer::encode({saved_region_, displayed_app_, saved_terminal_}, choices, screen, dirs)
                                 : journal.bytes;
             SettingsPresets::Draft check;
             validation_error = decode_preset(bytes, check, true);
@@ -3289,11 +3392,60 @@ private:
         screen_comparison_->set_entries(std::move(rows));
     }
 
+    bool folder_editable(int i) const {
+        return backup_dirs_ && i >= 0 && i < DirCount && !dirs_loading_ && config_base_[DirsFile].readable &&
+               !folder_profile_.path.empty() && session_same_version(&folder_profile_.base, &config_base_[DirsFile].version) &&
+               folder_selector_.data == selector_base_ && dir_boxes_[i]->text() == config_base_[DirsFile].displayed(DocumentsDir + i);
+    }
+
+    void sync_folder_switch() {
+        int i = folder_comparison_->selected();
+        bool ready = folder_editable(i);
+        map_folder_->set_enabled(ready && dir_worker_.fd() >= 0);
+        include_dir_->set_enabled(ready && folder_rows_[i].target.value != dir_boxes_[i]->text() &&
+                                  (folder_rows_[i].target.identity.filesystem || folder_rows_[i].target.value == "$HOME/"));
+        include_dir_->set_checked(ready && folder_rows_[i].selected, false);
+    }
+
+    void preview_folders(std::vector<ListEntry> &changes) {
+        std::vector<ListEntry> rows;
+        int index = folder_comparison_->selected();
+        if (backup_dirs_) for (int i = 0; i < DirCount; ++i) {
+            auto &row = folder_rows_[i];
+            auto title = tr(field_names[DocumentsDir + i]);
+            auto old = dir_boxes_[i]->text();
+            auto &value = row.target.value;
+            auto proposed = value == "?" ? tr("Choose folder") : value;
+            if (!folder_editable(i)) {
+                row.selected = false;
+                if (dirs_loading_) title += " • " + tr("Loading folders…");
+                else if (old != config_base_[DirsFile].displayed(DocumentsDir + i)) old = tr("Pending: ") + old;
+                else title += " • " + tr("Unavailable");
+            } else if (!row.target.identity.filesystem && value != "$HOME/") {
+                title += " • " + tr("Choose folder");
+            }
+            auto detail = old + " → " + proposed;
+            if (row.selected) {
+                if (detail.size() > 52) {
+                    changes.push_back({title + " (1)", old, {}});
+                    changes.push_back({title + " (2)", "→ " + proposed, {}});
+                } else changes.push_back({title, detail, {}});
+                title = "✓ " + title;
+            }
+            rows.push_back({title, detail, {}});
+        }
+        if (rows.empty()) rows.push_back({tr("No user folders to import."), {}, {}});
+        folder_comparison_->set_entries(std::move(rows));
+        folder_comparison_->set_selected(index < 0 ? 0 : index, false);
+        sync_folder_switch();
+    }
+
     void preview_preset() {
         stage_preset_->set_enabled(false);
         std::vector<ListEntry> rows;
         preview_associations(rows);
         preview_screen(rows);
+        preview_folders(rows);
         SettingsPresets::Draft next;
         if (!preset_file_.base.filesystem) {
             differences_->set_entries({});
@@ -3327,6 +3479,7 @@ private:
     void select_preset(const SettingsPresets::Store *store) {
         portable_ = false;
         backup_screen_.reset();
+        backup_dirs_.reset();
         mime_preview_ = {};
         cancel_import_->set_enabled(false);
         std::string name = selected_preset();
@@ -3407,6 +3560,18 @@ private:
             }
             for (const auto &profile : backup_profiles_)
                 if (!profile.matches(profile.base)) return set_status(tr(profile_changed), true);
+            if (backup_dirs_) for (int i = 0; i < DirCount; ++i) {
+                auto &row = folder_rows_[i];
+                if (!row.selected) continue;
+                if (!folder_editable(i) || !folder_profile_.matches(folder_profile_.base) ||
+                    !folder_selector_.matches(folder_selector_.base)) return set_status(tr(profile_changed), true);
+                if (!row.target.matches()) {
+                    row.selected = false;
+                    row.target.identity = {};
+                    preview_preset();
+                    return set_status(tr(field_names[DocumentsDir + i]) + ": " + tr(folder_error), true);
+                }
+            }
             for (auto &row : mime_preview_.rows) {
                 if (!row.selected) continue;
                 XdgRegistry::Version current;
@@ -3451,6 +3616,15 @@ private:
             imported_screen_ = ScreenImport{{mode_key_, preset_file_.path, preset_file_.base, screen_profile_},
                                             *current, *target};
             refresh_modes();
+        }
+        if (backup_dirs_) for (int i = 0; i < DirCount; ++i) {
+            auto &row = folder_rows_[i];
+            if (!row.selected) continue;
+            dir_boxes_[i]->set_text(row.target.value);
+            imported_dirs_[i] = {row.target, {row.target.value, preset_file_.path, preset_file_.base, folder_profile_},
+                                 folder_selector_.base};
+            row.selected = false;
+            dirs_page_->update();
         }
         for (auto &row : mime_preview_.rows) {
             if (!row.selected) continue;
@@ -3503,6 +3677,7 @@ private:
         auto backup = std::make_shared<SectionCard>("Settings backup", "Export saved settings without custom wallpaper paths or shell commands.");
         backup->add_row("Export document associations", "Desktop IDs and inheritance only", export_mime_);
         backup->add_row("Export display mode", "First active screen with a confirmed mode", export_screen_);
+        backup->add_row("Export user folders", "Only locations relative to HOME", export_dirs_);
         export_backup_ = button("Export backup");
         auto open = button("Import backup");
         cancel_import_ = button("Close preview");
@@ -3568,6 +3743,26 @@ private:
         });
         compare->add_full_widget(mime_comparison_, 180);
         compare->add_row("Include selected file type", "Choose each association separately", include_mime_);
+        folder_comparison_->on_selected.connect([this](int) { sync_folder_switch(); });
+        include_dir_->on_toggled.connect([this](bool checked) {
+            int i = folder_comparison_->selected();
+            if (!folder_editable(i)) return;
+            auto &row = folder_rows_[i];
+            row.selected = checked && row.target.matches();
+            if (checked && !row.selected) {
+                row.target.identity = {};
+                set_status(tr(folder_error), true);
+            }
+            preview_preset();
+        });
+        map_folder_ = button("Choose folder");
+        map_folder_->on_click.connect([this] {
+            int i = folder_comparison_->selected();
+            if (folder_editable(i)) browse_folder(i);
+        });
+        compare->add_full_widget(folder_comparison_, 180);
+        compare->add_row("User Folders", "Choose a destination for external or missing folders.", map_folder_);
+        compare->add_row("Include selected folder", "Changing a location does not move existing files.", include_dir_);
         compare->add_full_widget(differences_, 220);
         stage_preset_ = button("Load selected sections into draft");
         stage_preset_->on_click.connect([this] { load_preset(); });
@@ -3759,6 +3954,7 @@ private:
             return;
         }
         if (active_tab_ == presets_tab_) {
+            if (browse_index_ >= 0) select_tab(presets_tab_);
             refresh_backup();
             return reload_presets(selected_preset());
         }
@@ -4028,6 +4224,11 @@ private:
         if (active_tab_ == review_tab_) return revert_selected();
         if (active_tab_ == presets_tab_) {
             imported_fields_.clear();
+            for (const auto &[i, item] : imported_dirs_)
+                if (dir_boxes_[i]->text() == item.target.value)
+                    dir_boxes_[i]->set_text(config_base_[DirsFile].displayed(DocumentsDir + i));
+            imported_dirs_.clear();
+            dirs_page_->update();
             for (const auto &mime : XdgRegistry::document_types())
                 if (imported_apps_.count(mime)) discard_app(mime);
             pending_region_ = saved_region_;
@@ -4125,6 +4326,7 @@ private:
 
     void sync_configs(int first, int last) {
         if (first == DirsFile) {
+            imported_dirs_.clear();
             for (int key = DocumentsDir; key < FieldCount; ++key)
                 dir_boxes_[key - DocumentsDir]->set_text(config_base_[DirsFile].displayed(key));
             dirs_page_->update();
@@ -4202,6 +4404,7 @@ private:
             std::string dirs_path, selector_base;
             std::vector<ImportField> imports;
             AssociationIssues repairs;
+            std::vector<FolderImport> folders;
         };
         const Draft draft;
         explicit Transaction(Draft d) : draft(std::move(d)) {}
@@ -4368,6 +4571,10 @@ private:
                 return false;
             }
             if (file == DirsFile) pending_defaults_ = dir_defaults();
+            if (file == DirsFile && !draft.folders.empty() && !session_same_version(&base.version, &current.base)) {
+                error = tr(profile_changed);
+                return false;
+            }
             ConfigDocument disk(file, current.data, current.base, pending_defaults_);
             if (!disk.readable) {
                 if (fields.empty()) return true;
@@ -4449,6 +4656,12 @@ private:
                         error = tr("Cannot verify ") + journal.path(SETTINGS_XDG);
                         return false;
                     }
+                    for (const auto &folder : draft.folders) {
+                        if (!session_same_version(&selector.base, &folder.selector)) {
+                            error = tr(profile_changed);
+                            return false;
+                        }
+                    }
                     if (selector.data != root && (selector.base.filesystem || root != std::string(getenv("HOME")) + "/.config")) {
                         if (!publish_account_file(selector, root, error)) return false;
                     } else profiles.emplace_back(selector.path, selector.base);
@@ -4463,6 +4676,7 @@ private:
                 if (cancelled) return false;
                 auto &file = change.before;
                 if (change.file == DirsFile) {
+                    if (!check_folders()) return false;
                     if (!publish_account_file(file, change.content, error)) return false;
                     config_pending_[DirsFile].version = file.published;
                     continue;
@@ -4741,7 +4955,17 @@ private:
             return result == ProfileSave::Saved;
         }
 
+        bool check_folders() {
+            for (const auto &folder : draft.folders) {
+                if (folder.target.matches()) continue;
+                save_error_ = folder.target.value + ": " + tr(folder_error);
+                return false;
+            }
+            return true;
+        }
+
         bool check_imports(bool published) {
+            if (!check_folders()) return false;
             for (const auto &field : draft.imports) {
                 if (!settings_matches(field.source.c_str(), &field.version)) {
                     save_error_ = tr(backup_changed);
@@ -5352,7 +5576,7 @@ private:
             set_status(tr("Loading folders…"));
             return;
         }
-        if (browse_index_ >= 0) select_tab(dirs_tab_);
+        if (browse_index_ >= 0) select_tab(active_tab_);
         std::string display_record;
         if ((applying_ & Screen) && !mode_key_.empty()) {
             refresh_modes();
@@ -5388,7 +5612,12 @@ private:
             (applying_ & Look) && dirty_, applying_, saved_region_, session, pending_region_,
             terminal_.draft(), saved_terminal_, appearance_draft(), saved_app_,
             {}, {}, {}, desktop_path_, emulator_base_, {}, {}, {}, {},
-            (applying_ & Folders) && dirs_dirty() ? dirs_path_ : std::string{}, selector_base_, {}, {}};
+            (applying_ & Folders) && dirs_dirty() ? dirs_path_ : std::string{}, selector_base_, {}, {}, {}};
+        if (!draft.dirs_path.empty()) for (const auto &[i, item] : imported_dirs_) {
+            if (dir_value(dir_boxes_[i]->text()) != item.target.value) continue;
+            draft.folders.push_back(item);
+            draft.imports.push_back(item.field);
+        }
         if (!draft.mode.empty() && imported_screen_) draft.imports.push_back(imported_screen_->field);
         if (!imported_fields_.empty()) {
             auto fields = current_preset().fields();
