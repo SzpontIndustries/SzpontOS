@@ -1104,7 +1104,7 @@ int main(int argc, char *argv[]) {
             perror("[startx] Cannot load login manager settings");
             return 1;
         }
-    } else if (choose_console_profile(account->pw_dir, &system_profile)) return 1;
+    } else if (choose_console_profile(account->pw_dir, &system_profile, true)) return 1;
     print_banner();
 
     const char *display = ":0";

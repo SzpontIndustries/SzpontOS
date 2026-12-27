@@ -3,6 +3,7 @@
 
 #include <SzpontSession/settings_recovery.h>
 #include <SzpontSession/settings_console_repair.h>
+#include <SzpontSession/profile_repair.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -354,10 +355,45 @@ static inline int prepare_login_session(const struct passwd *pw, const session_p
     return prepare_login_session_with_profile(pw, parent, desktop, live, false);
 }
 
-/* Both callers have already established the account identity. Return the
- * temporary choice separately: startx must create its own runtime first. */
-static inline int choose_console_profile(const char *home, bool *system_profile) {
-    while (!*system_profile) {
+static inline int console_profile_repair(const char *home) {
+    profile_repair_t repair;
+    if (!profile_repair_load(&repair, home)) {
+        fputs("Cannot safely repair session.conf. Check size, ownership and permissions.\n", stderr);
+        return 0;
+    }
+    fputs("Proposed session.conf:\n", stderr);
+    for (int i = 0; i < PROFILE_COUNT; ++i)
+        fprintf(stderr, "  %s=%s (%s)\n", profile_keys[i], repair.values[i],
+                repair.recovered[i] ? "recovered" : "default");
+    fprintf(stderr, "Private backup: ~/.config/szpontos/%s\n", repair.name);
+    if (settings_answer("Back up and replace session.conf? [y]es or [c]ancel (default): ", "yc") != 'y') return 0;
+    for (;;) {
+        int state = profile_repair_save(&repair);
+        if (state == SESSION_DURABLE) {
+            fputs("Profile repaired. Reloading account settings.\n", stderr);
+            return 0;
+        }
+        if (state == SESSION_CONFLICT) {
+            fputs("Settings changed or are busy. Reloading account settings.\n", stderr);
+            return 0;
+        }
+        if (state != SESSION_UNCERTAIN && state != SESSION_UNSYNCED) {
+            fputs("Repair failed. Check disk space and permissions.\n", stderr);
+            return 0;
+        }
+        if (!profile_needs_confirmation(&repair)) {
+            fputs("Backup not confirmed. Profile left unchanged.\n", stderr);
+            return 0;
+        }
+        if (settings_answer("Save unconfirmed. [r]etry verification without rewriting or [c]ancel login: ",
+                            "rc") != 'r') return -1;
+    }
+}
+
+/* All callers have established the account identity. startx creates its own
+ * runtime later; su has no private runtime and passes NULL to forbid fallback. */
+static inline int choose_console_profile(const char *home, bool *system_profile, bool interactive) {
+    while (!system_profile || !*system_profile) {
         int result = settings_login(home, SETTINGS_CONSOLE);
         const char *reason;
         switch (result) {
@@ -372,17 +408,26 @@ static inline int choose_console_profile(const char *home, bool *system_profile)
             perror("Cannot activate account settings");
             return -1;
         }
-        fprintf(stderr, "%s.\n", reason);
-        if (!isatty(STDIN_FILENO) || !isatty(STDERR_FILENO)) {
-            fputs("Retry later or use startx --system-profile -- CLIENT [ARGS...]\n", stderr);
+        fprintf(stderr, "%s%s.\n", system_profile ? "" : "su: ", reason);
+        if (!interactive || !isatty(STDIN_FILENO) || !isatty(STDERR_FILENO)) {
+            if (system_profile) fputs("Retry later or use startx --system-profile -- CLIENT [ARGS...]\n", stderr);
             return -1;
         }
-        if (result == SETTINGS_CONFLICT) fputs("[v]iew and resolve transaction, ", stderr);
-        int choice = settings_answer("[r]etry, [s]ystem settings for this session only, or [c]ancel (default): ",
-                                     result == SETTINGS_CONFLICT ? "vrsc" : "rsc");
+        const char *choices = system_profile ? "rsc" : "rc";
+        if (result == SETTINGS_BAD_PROFILE) {
+            fputs("[p]review profile repair, ", stderr);
+            choices = system_profile ? "prsc" : "prc";
+        } else if (system_profile && result == SETTINGS_CONFLICT) {
+            fputs("[v]iew and resolve transaction, ", stderr);
+            choices = "vrsc";
+        }
+        int choice = settings_answer(system_profile ?
+            "[r]etry, [s]ystem settings for this session only, or [c]ancel (default): " :
+            "[r]etry or [c]ancel (default): ", choices);
         if (choice == 'c') return -1;
-        if (choice == 's') *system_profile = true;
+        if (choice == 's' && system_profile) *system_profile = true;
         if (choice == 'v') settings_console_repair(home);
+        if (choice == 'p' && console_profile_repair(home)) return -1;
     }
     return 0;
 }

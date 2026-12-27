@@ -31,7 +31,7 @@ int main(void) {
             }
             close(lock);
             bool system_profile = false;
-            if (choose_console_profile(pw->pw_dir, &system_profile)) return 1;
+            if (choose_console_profile(pw->pw_dir, &system_profile, true)) return 1;
             if (system_profile && settings_system_session()) {
                 perror("login: cannot isolate system settings");
                 return 1;

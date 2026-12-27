@@ -13,7 +13,7 @@
 #include <stdbool.h>
 
 #include <SzpontAccounts/terminal_auth.h>
-#include <SzpontSession/settings_recovery.h>
+#include <SzpontSession/login_session.h>
 
 static int login_environment(const char *home) {
     if (!home || home[0] != '/') {
@@ -40,30 +40,6 @@ static int login_environment(const char *home) {
         return -1;
     }
     return 0;
-}
-
-static int login_profile(const char *home, bool interactive) {
-    for (;;) {
-        const char *reason;
-        switch (settings_login(home, SETTINGS_CONSOLE)) {
-        case SETTINGS_OK: return 0;
-        case SETTINGS_BUSY: reason = "Settings save in progress"; break;
-        case SETTINGS_CONFLICT: reason = "Conflicting account profile changes"; break;
-        case SETTINGS_INVALID: reason = "Damaged settings journal"; break;
-        case SETTINGS_BAD_PROFILE: reason = "Invalid or unsafe session.conf"; break;
-        case SETTINGS_OWNER: reason = "Unsafe profile ownership or permissions"; break;
-        case SETTINGS_IO: reason = "Account profile I/O error"; break;
-        default:
-            perror("su: cannot activate account settings");
-            return -1;
-        }
-        fprintf(stderr, "su: %s.\n", reason);
-        /* Unlike login, su has no private runtime for a temporary profile. */
-        if (!interactive || !isatty(STDIN_FILENO) || !isatty(STDERR_FILENO)) return -1;
-        char choice[2];
-        if (!terminal_line("[r]etry or [c]ancel (default): ", choice, sizeof(choice), false) ||
-            (choice[0] != 'r' && choice[0] != 'R')) return -1;
-    }
 }
 
 int main(int argc, char *argv[]) {
@@ -154,7 +130,7 @@ int main(int argc, char *argv[]) {
     /* settings_login clears inherited XDG_CONFIG_HOME and SZPONT_SYSTEM_ONLY.
      * Arguments after the account may include the shell's own -c or a script. */
     if (login_shell) {
-        if (login_profile(home, !command && idx == argc)) return 1;
+        if (choose_console_profile(home, NULL, !command && idx == argc)) return 1;
     } else if (settings_login(pw->pw_dir, SETTINGS_BEST_EFFORT)) {
         perror("su: cannot activate account settings");
         return 1;
