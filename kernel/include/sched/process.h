@@ -38,6 +38,14 @@ typedef struct rlimit_k rlimit_k_t;
 /* EXITING is not waitable: its owner still uses the thread list and resources. */
 typedef enum { PROCESS_ACTIVE = 0, PROCESS_ZOMBIE = 1, PROCESS_DEAD = 2, PROCESS_EXITING = 3, PROCESS_STOPPED = 4 } process_status_t;
 
+/* Embedded in a PTY pair. Ownership and membership are serialized by
+ * g_process_lock; the driver always takes the pair lock first. */
+typedef struct pty_session {
+    vfs_node_t *node;
+    pid_t sid, foreground;
+    wait_queue_t *input, *output;
+} pty_session_t;
+
 typedef struct process {
     pid_t pid;
     pid_t ppid;
@@ -50,6 +58,7 @@ typedef struct process {
     bool closing;
     bool has_ctty;
     vfs_node_t *ctty;
+    pty_session_t *pty_session;
 
     uid_t uid;
     gid_t gid;
@@ -155,10 +164,17 @@ int process_tkill(tid_t tid, int sig);
 int process_tgkill(pid_t tgid, tid_t tid, int sig);
 process_t *process_get_foreground(void);
 void process_set_foreground(process_t *proc);
-void process_signal_ctty(vfs_node_t *ctty_node, int sig);
+void process_signal_ctty(pty_session_t *tty, int sig);
 void process_signal_pgrp(pid_t pgid, int sig);
-int process_ctty_set_pgrp(vfs_node_t *ctty, pid_t pgid);
-int process_ctty_acquire(vfs_node_t *ctty);
+int process_ctty_set_pgrp(pty_session_t *tty, pid_t pgid);
+int process_ctty_query(pty_session_t *tty, bool master, bool sid, pid_t *value);
+int process_ctty_acquire(pty_session_t *tty, bool steal);
+int process_ctty_detach(pty_session_t *tty, bool hangup);
+int process_ctty_background(pty_session_t *tty, int sig);
+vfs_node_t *process_ctty_lookup(void);
+int process_console_acquire(vfs_node_t *node);
+int process_console_detach(bool serial);
+int process_console_session(bool serial, pid_t *sid, pid_t group);
 void process_check_signals(void);
 void process_exec_signals(void);
 void process_deliver_terminal_signal(uint64_t result);

@@ -12,6 +12,8 @@
 #include <termios.h>
 #include <sys/wait.h>
 #include <sys/ioctl.h>
+#include <signal.h>
+#include <pty.h>
 
 #ifndef TIOCGPTN
 #define TIOCGPTN 0x80045430
@@ -19,6 +21,29 @@
 #ifndef TIOCSPTLCK
 #define TIOCSPTLCK 0x40045431
 #endif
+
+static int check_hangup(void) {
+    int master, slave;
+    char path[64];
+    if (setsid() < 0 || openpty(&master, &slave, path, NULL, NULL)) return 1;
+    sigset_t mask, pending;
+    sigemptyset(&mask);
+    sigaddset(&mask, SIGHUP);
+    if (sigprocmask(SIG_BLOCK, &mask, NULL) || tcgetsid(slave) != -1) return 1;
+    int fd = open(path, O_RDWR);
+    if (fd < 0 || tcgetsid(slave) != getpid() || tcgetpgrp(fd) != getpid()) return 1;
+    if (ioctl(slave, TIOCNOTTY) || tcgetsid(fd) != -1 || open("/dev/tty", O_RDWR) >= 0 ||
+        sigpending(&pending) || !sigismember(&pending, SIGHUP)) return 1;
+    if (ioctl(fd, TIOCSCTTY, NULL)) return 1;
+    close(slave);
+    close(fd);
+    int last = dup(master);
+    close(master);
+    fd = open("/dev/tty", O_RDWR);
+    if (last < 0 || fd < 0 || tcgetsid(fd) != getpid()) return 1;
+    close(last);
+    return open("/dev/tty", O_RDWR) >= 0 || tcgetsid(fd) != -1;
+}
 
 int main(int argc, char *argv[]) {
     (void)argc;
@@ -42,10 +67,10 @@ int main(int argc, char *argv[]) {
     snprintf(pts_path, sizeof(pts_path), "/dev/pts%d", pts_num);
 
     /* 2. Open slave terminal */
-    int slave_fd = open(pts_path, O_RDWR);
+    int slave_fd = open(pts_path, O_RDWR | O_NOCTTY);
     if (slave_fd < 0) {
         snprintf(pts_path, sizeof(pts_path), "/dev/pts/%d", pts_num);
-        slave_fd = open(pts_path, O_RDWR);
+        slave_fd = open(pts_path, O_RDWR | O_NOCTTY);
     }
 
     if (slave_fd < 0) {
@@ -104,8 +129,8 @@ int main(int argc, char *argv[]) {
     /* 5. Process Group & Signal (VINTR 0x03) Isolation Test */
     printf("  Testing PTY foreground process group and Ctrl+C (0x03) signal isolation...\n");
     pid_t init_pgrp = -1;
-    if (ioctl(slave_fd, 0x540F /* TIOCGPGRP */, &init_pgrp) < 0) {
-        perror("ptytest: TIOCGPGRP on slave failed");
+    if (ioctl(master_fd, TIOCGPGRP, &init_pgrp) < 0 || init_pgrp || tcgetsid(slave_fd) != -1) {
+        fprintf(stderr, "ptytest: unexpected initial owner\n");
         close(master_fd);
         close(slave_fd);
         return 1;
@@ -130,7 +155,18 @@ int main(int argc, char *argv[]) {
 
     if (child == 0) {
         close(pipefd[0]);
-        setpgid(0, 0);
+        close(master_fd);
+        if (setsid() < 0 || ioctl(slave_fd, TIOCSCTTY, NULL) || tcgetsid(slave_fd) != getpid()) _exit(1);
+        int alias = open("/dev/tty", O_RDWR);
+        if (alias < 0 || tcgetpgrp(alias) != getpid()) _exit(1);
+        pid_t member = fork();
+        if (!member) {
+            if (ioctl(alias, TIOCNOTTY) || open("/dev/tty", O_RDWR) >= 0 || tcgetsid(slave_fd) != -1) _exit(1);
+            _exit(0);
+        }
+        int status;
+        if (member < 0 || waitpid(member, &status, 0) != member || status || tcgetsid(alias) != getpid()) _exit(1);
+        close(alias);
         pid_t my_pgid = getpid();
         if (ioctl(slave_fd, 0x5410 /* TIOCSPGRP */, &my_pgid) < 0) {
             perror("ptytest child: TIOCSPGRP failed");
@@ -150,7 +186,8 @@ int main(int argc, char *argv[]) {
 
     close(pipefd[1]);
     char sync_buf[4] = {0};
-    read(pipefd[0], sync_buf, 2);
+    if (read(pipefd[0], sync_buf, 2) != 2 || tcgetsid(master_fd) != child ||
+        tcgetpgrp(master_fd) != child || tcgetpgrp(slave_fd) != -1) return 1;
     close(pipefd[0]);
 
     /* Send 0x03 (Ctrl+C) to PTY master */
@@ -164,6 +201,7 @@ int main(int argc, char *argv[]) {
 
     int status = 0;
     waitpid(child, &status, 0);
+    if (tcgetsid(master_fd) != -1 || tcgetpgrp(master_fd) != 0) return 1;
 
     /* Child must have been terminated by SIGINT (signal 2) */
     if (WIFSIGNALED(status) && WTERMSIG(status) == 2) {
@@ -178,6 +216,9 @@ int main(int argc, char *argv[]) {
     close(master_fd);
     close(slave_fd);
 
+    child = fork();
+    if (!child) _exit(check_hangup());
+    if (child < 0 || waitpid(child, &status, 0) != child || status) return 1;
     printf("[PTYTEST] UNIX98 PTY/PTS multiplexing & signal isolation PASSED successfully!\n");
     return 0;
 }

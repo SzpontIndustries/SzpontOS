@@ -41,5 +41,6 @@ bool pty_node_has_pollin(vfs_node_t *node);
 bool pty_node_has_pollout(vfs_node_t *node);
 bool pty_node_is_hungup(vfs_node_t *node);
 bool pty_is_slave_node(vfs_node_t *node);
+int pty_acquire(vfs_node_t *node, bool steal);
 
 #endif /* SZPONTOS_DRIVERS_PTY_H */

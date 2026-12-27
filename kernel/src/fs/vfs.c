@@ -181,7 +181,7 @@ int vfs_pin_lookup(vfs_node_t *node) {
 /* Keep mount slots stable. A syscall may look up several nodes, even across
  * symlinks. Pin each removable filesystem once until it returns to userspace. */
 void vfs_release_lookups(thread_t *thread) {
-    if (!thread || !thread->lookup_mounts) return;
+    if (!thread || (!thread->lookup_mounts && !thread->lookup_nodes)) return;
     while (thread->lookup_nodes) {
         vfs_lookup_ref_t *ref = thread->lookup_nodes;
         thread->lookup_nodes = ref->next;

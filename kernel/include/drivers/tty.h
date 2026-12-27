@@ -97,6 +97,7 @@ ssize_t tty_read(void *buffer, size_t count, bool uart);
 ssize_t tty_write(const void *buffer, size_t count, bool uart);
 int tty_ioctl(uint64_t request, void *arg, bool uart);
 bool tty_has_input(bool uart);
+pid_t tty_foreground(bool uart);
 bool tty_serial_separate(void);
 
 #endif /* SZPONTOS_DRIVERS_TTY_H */

@@ -280,53 +280,7 @@ static int64_t sys_read(int fd, void *buf, size_t count) {
     file_descriptor_t *f = fd_get(proc, fd);
     if (!f || !f->node) {
         if (f) fd_release(f);
-        if (fd == 0) {
-            char *p = (char *)buf;
-            size_t read_bytes = 0;
-            while (read_bytes < count) {
-                char c = 0;
-                while (!c) {
-                    if (process_exit_pending()) return -4;
-                    if (keyboard_has_char()) {
-                        c = keyboard_getc();
-                    } else if (!tty_serial_separate() && serial_received()) {
-                        c = serial_getc();
-                    } else {
-                        __asm__ volatile("sti" ::: "memory");
-                        if (sched_get_current_thread() != NULL) {
-                            sched_yield();
-                        }
-                        keyboard_relax();
-                    }
-                }
-
-                /* Ctrl+C */
-                if (c == 0x03) {
-                    if (proc && proc->pid > 1) {
-                        if (proc->pgid > 1)
-                            process_signal_pgrp(proc->pgid, SIGINT);
-                        else
-                            process_send_signal(proc, SIGINT);
-                    }
-                    p[0] = 0x03;
-                    return 1;
-                }
-
-                /* Ctrl+D / EOF */
-                if (c == 0x04) {
-                    if (read_bytes == 0)
-                        return 0;
-                    break;
-                }
-
-                p[read_bytes++] = c;
-                if (c == '\r' || c == '\n') {
-                    break;
-                }
-            }
-            return (int64_t)read_bytes;
-        }
-        return -1;
+        return -9; /* A closed stdin must not consume another terminal's input. */
     }
 
     if (f->node->ops && f->node->ops->file_read) {
@@ -393,21 +347,6 @@ static int64_t sys_write(int fd, const void *buf, size_t count) {
     return bytes;
 }
 
-__attribute__((unused)) static void ensure_std_fd(process_t *proc, int fd) {
-    if (!proc || fd < 0 || fd >= 3)
-        return;
-    if (!proc->fds[fd]) {
-        vfs_node_t *tty = vfs_lookup("/dev/tty");
-        if (tty) {
-            file_descriptor_t *f = (file_descriptor_t *)kzalloc(sizeof(file_descriptor_t));
-            f->node = tty;
-            f->flags = (fd == 0) ? O_RDONLY : O_WRONLY;
-            f->refcount = 1;
-            proc->fds[fd] = f;
-        }
-    }
-}
-
 static int64_t sys_openat(int dirfd, const char *pathname, int flags, mode_t mode) {
     process_t *proc = sched_get_current_process();
     if (!proc) return -22;
@@ -422,9 +361,10 @@ static int64_t sys_openat(int dirfd, const char *pathname, int flags, mode_t mod
     vfs_node_t *node = target.path.node;
     if (exclusive && node) return -17;
     if (node && node->flags == VFS_TYPE_SYMLINK) return -40;
-    if (!strcmp(full_path, "/dev/tty")) {
-        if (!proc->has_ctty || !proc->ctty) return -6;
-        node = proc->ctty;
+    bool controlling = !strcmp(full_path, "/dev/tty");
+    if (controlling) {
+        node = process_ctty_lookup();
+        if (!node) return -6;
     }
     bool newly_created = !node;
     if (newly_created) {
@@ -473,40 +413,29 @@ static int64_t sys_openat(int dirfd, const char *pathname, int flags, mode_t mod
         if (!newly_created) inotify_change(node, &entry, IN_MODIFY);
     }
 
-    /* Call open operation if defined */
+    /* Reserve resources before publishing a new PTY or registering a slave. */
+    int fd = 0;
+    while (fd < MAX_FD && proc->fds[fd]) ++fd;
+    if (fd == MAX_FD) return -24;
+    file_descriptor_t *f = kzalloc(sizeof(*f));
+    if (!f) return -12;
     vfs_node_t *open_node = node;
     if (node->ops && node->ops->open) {
         vfs_node_t *cloned = (vfs_node_t *)kzalloc(sizeof(vfs_node_t));
-        if (!cloned) return -12;
+        if (!cloned) {
+            kfree(f);
+            return -12;
+        }
         memcpy(cloned, node, sizeof(vfs_node_t));
         int r = cloned->ops->open(cloned, flags);
         if (r < 0) {
             kfree(cloned);
+            kfree(f);
             return r;
         }
         open_node = cloned;
     }
 
-    /* Find free file descriptor */
-    int fd = -1;
-    for (int i = 0; i < MAX_FD; i++) {
-        if (!proc->fds[i]) {
-            fd = i;
-            break;
-        }
-    }
-    if (fd == -1) {
-        if (open_node != node) {
-            kfree(open_node);
-        }
-        return -1;
-    }
-
-    file_descriptor_t *f = (file_descriptor_t *)kzalloc(sizeof(file_descriptor_t));
-    if (!f) {
-        if (open_node != node) kfree(open_node);
-        return -12;
-    }
     if (open_node->flags == VFS_TYPE_DIRECTORY || open_node->flags == VFS_TYPE_FILE) {
         f->open_path = kmalloc(strlen(full_path) + 1);
         if (!f->open_path) {
@@ -534,29 +463,23 @@ static int64_t sys_openat(int dirfd, const char *pathname, int flags, mode_t mod
             return rc;
         }
     }
+    /* Keep the local reference across publication: another thread can
+     * close or replace the descriptor before acquisition finishes. */
+    bool acquire = !controlling && !(flags & O_NOCTTY) && open_node->flags == VFS_TYPE_CHARDEVICE;
+    if (acquire) fd_try_retain(f);
     if (!fd_install_at(proc, fd, f, flags & 0x80000)) {
         inotify_unbind(f, 0);
+        if (acquire) fd_release(f);
         fd_release(f);
         return -24;
     }
 
     /* POSIX controlling terminal acquisition for session leaders */
-    if (!(flags & O_NOCTTY)) {
-        if (proc->sid == proc->pid && (!proc->has_ctty || !proc->ctty)) {
-            if (open_node->flags == VFS_TYPE_CHARDEVICE &&
-                (strncmp(open_node->name, "console", 7) == 0 ||
-                 strncmp(open_node->name, "serial", 6) == 0 ||
-                 strncmp(open_node->name, "pts", 3) == 0 ||
-                 strncmp(full_path, "/dev/pts", 8) == 0 ||
-                 pty_is_slave_node(open_node))) {
-                if (pty_is_slave_node(open_node)) {
-                    process_ctty_acquire(open_node);
-                } else {
-                    proc->has_ctty = true;
-                    proc->ctty = node;
-                }
-            }
-        }
+    if (acquire) {
+        if (pty_is_slave_node(open_node)) pty_acquire(open_node, false);
+        else if (!strcmp(full_path, "/dev/console") || !strcmp(full_path, "/dev/serial"))
+            process_console_acquire(node);
+        fd_release(f);
     }
 
     return fd;
@@ -2105,10 +2028,6 @@ static int64_t do_fork_flags(uint64_t flags, uintptr_t child_stack, uintptr_t pt
     if (!child)
         return -12; /* -ENOMEM */
 
-    child->pgid = parent->pgid;
-    child->sid = parent->sid;
-    child->has_ctty = parent->has_ctty;
-    child->ctty = parent->ctty;
     child->uid = parent->uid;
     child->gid = parent->gid;
     child->euid = parent->euid;
@@ -3014,14 +2933,6 @@ static int64_t sys_ioctl(int fd, unsigned long request, void *argp) {
             rc = node->ops->ioctl(node, request, (uintptr_t)argp);
         fd_release(file);
         return rc;
-    }
-
-    if (request == SZPONT_BLK_GET_RESERVED_INFO || request == SZPONT_BLK_RESCAN_RESERVED ||
-        request == SZPONT_BLK_RESERVE_REPLACE || request == SZPONT_BLK_RESERVE_LAYOUT ||
-        request == SZPONT_BLK_RESERVE_ESP_REPAIR ||
-        (request >= SZPONT_BLK_RESERVE_REINSTALL && request <= SZPONT_BLK_FRESH_PREPARE)) return -9;
-    if (fd == 0 || fd == 1 || fd == 2) {
-        return tty_ioctl(request, argp, false);
     }
 
     return -9; /* -EBADF */

@@ -49,6 +49,7 @@ static inline bool pty_get_user(void *dst, const void *src, size_t len) {
 enum { TCGETS = 0x5401, TCSETS, TCSETSW, TCSETSF, TCSBRK = 0x5409, TCXONC, TCFLSH };
 enum { TCIFLUSH, TCOFLUSH, TCIOFLUSH };
 enum { TCOOFF, TCOON, TCIOFF, TCION };
+enum { TIOCSCTTY = 0x540E, TIOCGPGRP, TIOCSPGRP, TIOCNOTTY = 0x5422, TIOCGSID = 0x5429 };
 
 /* sys_open clones the devfs node. Poll watches use the clone's address. */
 typedef struct pty_open {
@@ -112,7 +113,7 @@ typedef struct pty_pair {
     spinlock_t lock;
     wait_queue_t m2s_wq;
     wait_queue_t s2m_wq;
-    pid_t fg_pgrp;
+    pty_session_t session;
     vfs_node_t *master_node;
     vfs_node_t *slave_node;
     pty_open_t *slaves;
@@ -131,6 +132,7 @@ static spinlock_t g_pty_global_lock = SPINLOCK_INIT;
 static vfs_ops_t g_ptmx_ops;
 static vfs_ops_t g_pty_master_ops;
 static vfs_ops_t g_pty_slave_ops;
+static vfs_ops_t g_pts_device_ops;
 
 static void pty_notify_slaves_locked(pty_pair_t *pty, unsigned events) {
     for (pty_open_t *s = pty->slaves; s; s = s->next)
@@ -857,15 +859,14 @@ static ssize_t pty_master_write(vfs_node_t *node, off_t offset, size_t size, con
             }
 
             if (sig != 0) {
-                pid_t foreground = pty->fg_pgrp;
                 if (!(pty->term.c_lflag & TTY_LFLAG_NOFLSH)) pty_flush_locked(pty, TCIOFLUSH);
                 if (pty->term.c_lflag & TTY_LFLAG_ECHO) {
                     pty_cursor_t preview = pty->cursor;
                     if (!pty_echo_fits(pty, pty_echo(pty, c, false, &preview))) goto blocked;
                     pty_echo(pty, c, false, NULL);
                 }
+                process_signal_ctty(&pty->session, sig);
                 spinlock_release(&pty->lock);
-                if (foreground > 1) process_signal_pgrp(foreground, sig);
                 continue;
             }
         }
@@ -970,14 +971,18 @@ static int pty_termios_ioctl(pty_pair_t *pty, uint64_t request, uintptr_t arg) {
     return rc;
 }
 
-static int pty_terminal_ioctl(pty_pair_t *pty, uint64_t request, uintptr_t arg) {
+static int pty_terminal_ioctl(pty_pair_t *pty, bool master, uint64_t request, uintptr_t arg) {
     if (!arg) return -14;
     struct winsize ws;
     pid_t group;
     if (request == TIOCSWINSZ && !copy_from_user(&ws, arg, sizeof(ws))) return -14;
-    if (request == 0x5410 && !copy_from_user(&group, arg, sizeof(group))) return -14;
+    if (request == TIOCSPGRP && !copy_from_user(&group, arg, sizeof(group))) return -14;
 
     spinlock_acquire(&pty->lock);
+    if (!pty->allocated) {
+        spinlock_release(&pty->lock);
+        return -5;
+    }
     int result = 0;
     switch (request) {
     case TIOCGWINSZ:
@@ -989,37 +994,35 @@ static int pty_terminal_ioctl(pty_pair_t *pty, uint64_t request, uintptr_t arg) 
             pty->ws = ws;
             /* Serialize publication and SIGWINCH with TIOCSPGRP. Like
              * process_ctty_set_pgrp below, take the process lock second. */
-            if (pty->fg_pgrp > 1) process_signal_pgrp(pty->fg_pgrp, SIGWINCH);
+            process_signal_ctty(&pty->session, SIGWINCH);
         }
         break;
-    case 0x540F: /* TIOCGPGRP */
-        group = pty->fg_pgrp;
+    case TIOCGPGRP:
+    case TIOCGSID:
+        result = process_ctty_query(&pty->session, master, request == TIOCGSID, &group);
         break;
-    case 0x5410: /* TIOCSPGRP */
-        result = pty_control_locked(pty);
-        if (!result) result = process_ctty_set_pgrp(pty->slave_node, group);
-        if (!result) pty->fg_pgrp = group;
+    case TIOCSPGRP:
+        result = master ? -25 : pty_control_locked(pty);
+        if (!result) result = process_ctty_set_pgrp(&pty->session, group);
         break;
     }
     spinlock_release(&pty->lock);
-    if (request == 0x5410 && !result) {
-        wait_queue_wake_all(&pty->m2s_wq);
-        wait_queue_wake_all(&pty->s2m_wq);
-    }
+    if (result) return result;
     if (request == TIOCGWINSZ && !copy_to_user(arg, &ws, sizeof(ws))) return -14;
-    if (request == 0x540F && !copy_to_user(arg, &group, sizeof(group))) return -14;
+    if ((request == TIOCGPGRP || request == TIOCGSID) && !copy_to_user(arg, &group, sizeof(group))) return -14;
     return result;
 }
 
-static int pty_common_ioctl(pty_pair_t *pty, uint64_t request, uintptr_t arg) {
+static int pty_common_ioctl(pty_pair_t *pty, bool master, uint64_t request, uintptr_t arg) {
     switch (request) {
     case TIOCGPTN:
         return copy_to_user(arg, &pty->index, sizeof(int)) ? 0 : -14;
     case TIOCGWINSZ:
     case TIOCSWINSZ:
-    case 0x540F:
-    case 0x5410:
-        return pty_terminal_ioctl(pty, request, arg);
+    case TIOCGPGRP:
+    case TIOCSPGRP:
+    case TIOCGSID:
+        return pty_terminal_ioctl(pty, master, request, arg);
     case TCGETS:
         return pty_get_termios(pty, arg);
     case TCSETS: case TCSETSW: case TCSETSF:
@@ -1033,7 +1036,7 @@ static int pty_common_ioctl(pty_pair_t *pty, uint64_t request, uintptr_t arg) {
 static int pty_master_ioctl(vfs_node_t *node, uint64_t request, uintptr_t arg) {
     pty_pair_t *pty = node->device_data;
     if (!pty) return -5;
-    if (request != TIOCSPTLCK) return pty_common_ioctl(pty, request, arg);
+    if (request != TIOCSPTLCK) return pty_common_ioctl(pty, true, request, arg);
     int lck;
     if (!copy_from_user(&lck, arg, sizeof(lck))) return -14;
     spinlock_acquire(&pty->lock);
@@ -1046,23 +1049,15 @@ static int pty_master_ioctl(vfs_node_t *node, uint64_t request, uintptr_t arg) {
  * Slave Node Operations
  * ========================================================================= */
 
-/* Called with the pair locked. Drop it before signalling or parking so
- * the shell can reclaim the terminal and change the foreground group. */
+/* Signal under pair -> process lock, then drop both before parking. */
 static int pty_background_io(pty_pair_t *pty, int sig) {
-    process_t *p = sched_get_current_process();
-    if (!p || !p->has_ctty || !p->ctty || p->pgid <= 1 ||
-        pty->fg_pgrp <= 1 || pty->fg_pgrp == p->pgid) return 0;
-    pty_open_t *s = pty->slaves;
-    while (s && s->node != p->ctty) s = s->next;
-    if (!s && p->ctty != pty->slave_node) return 0;
-    uintptr_t handler = p->signal_handlers[sig];
-    if (handler == SIG_IGN || (sched_get_current_thread()->blocked_signals & (1U << sig)))
-        return sig == SIGTTIN ? -5 : 0;
+    int rc = process_ctty_background(&pty->session, sig);
+    if (rc <= 0) return rc;
     spinlock_release(&pty->lock);
-    process_signal_pgrp(p->pgid, sig);
+    process_t *p = sched_get_current_process();
     if (p->status == PROCESS_STOPPED) sched_yield();
     spinlock_acquire(&pty->lock);
-    return handler == SIG_DFL && !p->closing ? 1 : -4;
+    return p->closing ? -4 : 1;
 }
 
 /* Copy a ready prefix, committing each contiguous span only after usercopy.
@@ -1225,6 +1220,14 @@ static ssize_t pty_slave_write(vfs_node_t *node, off_t offset, size_t size, cons
     return (ssize_t)written;
 }
 
+int pty_acquire(vfs_node_t *node, bool steal) {
+    pty_pair_t *pty = node->device_data;
+    spinlock_acquire(&pty->lock);
+    int rc = pty->allocated ? process_ctty_acquire(&pty->session, steal) : -5;
+    spinlock_release(&pty->lock);
+    return rc;
+}
+
 static int pty_slave_ioctl(vfs_node_t *node, uint64_t request, uintptr_t arg) {
     if (!node)
         return -22;
@@ -1233,24 +1236,36 @@ static int pty_slave_ioctl(vfs_node_t *node, uint64_t request, uintptr_t arg) {
         return -5; /* -EIO */
 
     switch (request) {
-    case 0x540E: /* TIOCSCTTY */ {
+    case TIOCSCTTY:
+        return pty_acquire(node, arg == 1);
+    case TIOCNOTTY: {
         spinlock_acquire(&pty->lock);
-        int result = process_ctty_acquire(node);
-        if (!result && pty->fg_pgrp <= 1) pty->fg_pgrp = sched_get_current_process()->pgid;
+        int result = pty->allocated ? process_ctty_detach(&pty->session, false) : -5;
         spinlock_release(&pty->lock);
         return result;
     }
-    case 0x5422: /* TIOCNOTTY */ {
-        process_t *curr = sched_get_current_process();
-        if (curr) {
-            curr->has_ctty = false;
-            curr->ctty = NULL;
-        }
-        return 0;
-    }
     default:
-        return pty_common_ioctl(pty, request, arg);
+        return pty_common_ioctl(pty, false, request, arg);
     }
+}
+
+/* Devfs owns one reference shared by both aliases. A lookup pins the
+ * template, not the pair: open still has to validate the generation. */
+typedef struct {
+    vfs_node_t node;
+    uint32_t refs;
+} pts_device_t;
+
+static int pts_retain(vfs_node_t *node) {
+    pts_device_t *device = (pts_device_t *)node;
+    __atomic_add_fetch(&device->refs, 1, __ATOMIC_RELAXED);
+    return 0;
+}
+
+static int pts_release(vfs_node_t *node) {
+    pts_device_t *device = (pts_device_t *)node;
+    if (!__atomic_sub_fetch(&device->refs, 1, __ATOMIC_ACQ_REL)) kfree(device);
+    return 0;
 }
 
 static int pty_slave_open(vfs_node_t *node, uint32_t flags) {
@@ -1261,12 +1276,13 @@ static int pty_slave_open(vfs_node_t *node, uint32_t flags) {
     if (!entry) return -12;
     spinlock_acquire(&g_pty_global_lock);
     spinlock_acquire(&pty->lock);
-    if (!pty->allocated || node->inode != pty->slave_node->inode) {
+    if (!pty->allocated || pty->locked || node->inode != pty->slave_node->inode) {
         spinlock_release(&pty->lock);
         spinlock_release(&g_pty_global_lock);
         kfree(entry);
         return -5;
     }
+    node->ops = &g_pty_slave_ops;
     entry->node = node;
     entry->next = pty->slaves;
     pty->slaves = entry;
@@ -1298,6 +1314,7 @@ static int pty_slave_close(vfs_node_t *node) {
     spinlock_release(&pty->lock);
     spinlock_release(&g_pty_global_lock);
     kfree(entry);
+    kfree(node);
     return 0;
 }
 
@@ -1322,11 +1339,13 @@ static int ptmx_open(vfs_node_t *node, uint32_t flags) {
         return -24; /* -EMFILE */
     }
 
-    vfs_node_t *slave = kzalloc(sizeof(*slave));
-    if (!slave) {
+    pts_device_t *device = kzalloc(sizeof(*device));
+    if (!device) {
         spinlock_release(&g_pty_global_lock);
         return -12;
     }
+    device->refs = 1;
+    vfs_node_t *slave = &device->node;
     char *output = kmalloc(PTY_OUTPUT_SIZE);
     if (!output) {
         kfree(slave);
@@ -1382,16 +1401,26 @@ static int ptmx_open(vfs_node_t *node, uint32_t flags) {
     slave->inode = ++generation; /* Reject stale /dev/tty clones after reuse. */
     slave->flags = VFS_TYPE_CHARDEVICE;
     slave->permissions = 0666;
-    slave->ops = &g_pty_slave_ops;
+    slave->ops = &g_pts_device_ops;
+    slave->rdev = (136u << 8) | idx;
     slave->device_data = pty;
-    devfs_register_device(slave_name, slave);
+    pty->slave_node = slave;
+    pty->session.node = slave;
+    pty->session.input = &pty->m2s_wq;
+    pty->session.output = &pty->s2m_wq;
 
     char slave_dir_name[32];
     ksnprintf(slave_dir_name, sizeof(slave_dir_name), "pts/%d", idx);
-    devfs_register_device_path(slave_dir_name, slave);
+    int rc = devfs_register_device(slave_name, slave);
+    if (rc || devfs_register_device_path(slave_dir_name, slave)) {
+        if (rc) pts_release(slave);
+        else devfs_unregister_device(slave_name);
+        pty->allocated = g_reserved[idx] = false;
+        kfree(output);
+        spinlock_release(&g_pty_global_lock);
+        return -28;
+    }
     ksnprintf(slave->name, sizeof(slave->name), "pts%d", idx);
-
-    pty->slave_node = slave;
 
     spinlock_release(&g_pty_global_lock);
     return 0;
@@ -1406,30 +1435,15 @@ static int pty_master_close(vfs_node_t *node) {
         char *output = pty->s2m_buf;
         pty->s2m_buf = NULL;
         vfs_node_t *slave = pty->slave_node;
-        pid_t fg_pgrp = pty->fg_pgrp;
-        if (slave) {
-            slave->device_data = NULL;
-        }
+        process_ctty_detach(&pty->session, true);
         pty->m2s_ready = pty->m2s_count;
         pty_notify_slaves_locked(pty, POLLHUP | PTY_READ_EVENTS);
         pty->master_node = NULL;
-        pty->fg_pgrp = 0;
         spinlock_release(&pty->lock);
         kfree(output);
         wait_queue_wake_all(&pty->m2s_wq);
         wait_queue_wake_all(&pty->s2m_wq);
         vfs_poll_wake(slave);
-
-        /* Send SIGHUP and SIGCONT to foreground process group */
-        if (fg_pgrp > 1) {
-            process_kill(-fg_pgrp, SIGHUP);
-            process_kill(-fg_pgrp, SIGCONT);
-        }
-
-        /* Send SIGHUP to all processes attached to this controlling terminal */
-        if (slave) {
-            process_signal_ctty(slave, SIGHUP);
-        }
 
         /* Unregister and clean up slave devices in DevFS */
         char slave_dir_name[32];
@@ -1445,10 +1459,12 @@ static int pty_master_close(vfs_node_t *node) {
         spinlock_acquire(&g_pty_global_lock);
         spinlock_acquire(&pty->lock);
         pty->slave_node = NULL;
+        pty->session.node = NULL;
         if (!pty->slaves) g_reserved[idx] = false;
         spinlock_release(&pty->lock);
         spinlock_release(&g_pty_global_lock);
     }
+    kfree(node);
     return 0;
 }
 
@@ -1481,6 +1497,12 @@ static int pty_file_ioctl(file_descriptor_t *file, uint64_t request, void *arg) 
 }
 
 static vfs_ops_t g_ptmx_ops = {.open = ptmx_open};
+
+static vfs_ops_t g_pts_device_ops = {
+    .open = pty_slave_open,
+    .retain = pts_retain,
+    .close = pts_release,
+};
 
 static vfs_ops_t g_pty_master_ops = {
     .read = pty_master_read,
@@ -1553,11 +1575,5 @@ bool pty_node_is_hungup(vfs_node_t *node) {
 }
 
 bool pty_is_slave_node(vfs_node_t *node) {
-    if (!node)
-        return false;
-    if (node->ops == &g_pty_slave_ops)
-        return true;
-    if (strncmp(node->name, "pts", 3) == 0)
-        return true;
-    return false;
+    return node && (node->ops == &g_pty_slave_ops || node->ops == &g_pts_device_ops);
 }

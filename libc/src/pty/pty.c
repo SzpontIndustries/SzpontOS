@@ -11,6 +11,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <termios.h>
+#include <pty.h>
 
 static char g_ptsname_buf[64];
 
@@ -27,11 +28,8 @@ int grantpt(int fd) {
 }
 
 int unlockpt(int fd) {
-    if (fd < 0) {
-        errno = EBADF;
-        return -1;
-    }
-    return 0;
+    int locked = 0;
+    return ioctl(fd, TIOCSPTLCK, &locked);
 }
 
 int ptsname_r(int fd, char *buf, size_t buflen) {
@@ -40,11 +38,8 @@ int ptsname_r(int fd, char *buf, size_t buflen) {
         return EINVAL;
     }
     int ptn = 0;
-    if (ioctl(fd, TIOCGPTN, &ptn) == 0) {
-        snprintf(buf, buflen, "/dev/pts%d", ptn);
-    } else {
-        snprintf(buf, buflen, "/dev/pts0");
-    }
+    if (ioctl(fd, TIOCGPTN, &ptn) < 0) return errno;
+    if ((size_t)snprintf(buf, buflen, "/dev/pts%d", ptn) >= buflen) return errno = ERANGE;
     return 0;
 }
 
@@ -65,8 +60,8 @@ int openpty(int *amaster, int *aslave, char *name, const struct termios *termp, 
         return -1;
     }
 
-    char *sname = ptsname(master);
-    if (!sname) {
+    char sname[64];
+    if (ptsname_r(master, sname, sizeof(sname))) {
         close(master);
         return -1;
     }
@@ -110,12 +105,7 @@ pid_t forkpty(int *amaster, char *name, const struct termios *termp, const struc
 
     if (pid == 0) {
         close(master);
-        setsid();
-        dup2(slave, 0);
-        dup2(slave, 1);
-        dup2(slave, 2);
-        if (slave > 2)
-            close(slave);
+        if (login_tty(slave)) _exit(1);
         return 0;
     }
 
@@ -126,11 +116,10 @@ pid_t forkpty(int *amaster, char *name, const struct termios *termp, const struc
 }
 
 int login_tty(int fd) {
-    setsid();
-    ioctl(fd, TIOCSCTTY, (char *)NULL);
-    dup2(fd, 0);
-    dup2(fd, 1);
-    dup2(fd, 2);
+    if (setsid() < 0 && getsid(0) != getpid()) return -1;
+    if (ioctl(fd, TIOCSCTTY, NULL) < 0) return -1;
+    for (int i = 0; i < 3; ++i)
+        if (fd != i && dup2(fd, i) < 0) return -1;
     if (fd > 2)
         close(fd);
     return 0;

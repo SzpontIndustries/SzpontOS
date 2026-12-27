@@ -338,7 +338,8 @@ typedef struct {
     mode_t umask;
     size_t threads, pages;
     uint64_t minflt, majflt, ticks, start, rss_limit;
-    file_descriptor_t *tty;
+    unsigned tty_dev;
+    pid_t foreground;
 } procfs_snapshot_t;
 
 static const char *procfs_state(process_status_t status, thread_state_t state) {
@@ -413,7 +414,9 @@ static void procfs_snapshot(process_t *p, void *ctx) {
             s->majflt = p->majflt;
         }
         s->ticks = __atomic_load_n(task ? &selected->cpu_time_ns : &p->cpu_time_ns, __ATOMIC_RELAXED) / PROCFS_NS_PER_TICK;
-        if (p->has_ctty) s->tty = fd_get_by_node(p, p->ctty);
+        /* A controlling PTY survives closing every slave descriptor. */
+        s->tty_dev = p->ctty ? p->ctty->rdev : 0;
+        s->foreground = p->pty_session ? p->pty_session->foreground : -1;
     } else if (file->type != PROCFS_PID_STATM) {
         s->umask = p->umask;
         s->uid = p->uid;
@@ -472,25 +475,9 @@ static size_t procfs_gen_proc_exe(const procfs_snapshot_t *proc, char *buf, size
 
 static size_t procfs_gen_proc_stat(const procfs_snapshot_t *s, char *buf, size_t max_len) {
     const char *slash = strrchr(s->name, '/');
-    unsigned dev = 0;
-    pid_t foreground = -1;
-    if (s->tty) {
-        vfs_node_t *node = s->tty->node;
-        dev = node->rdev;
-        if (pty_is_slave_node(node)) {
-            /* PTY clones carry the devfs ptsN name but no rdev. Their
-             * TIOCGPGRP accepts only a userspace output address. */
-            if (!dev && !strncmp(node->name, "pts", 3)) {
-                unsigned n = 0;
-                const char *p = node->name + 3;
-                while (*p >= '0' && *p <= '9' && n < MAX_PTS) n = n * 10 + (*p++ - '0');
-                if (!*p && p != node->name + 3 && n < MAX_PTS) dev = (136u << 8) | n;
-            }
-        } else if (dev) {
-            tty_ioctl(0x540F, &foreground, dev == ((4u << 8) | 64));
-        }
-        fd_release(s->tty);
-    }
+    unsigned dev = s->tty_dev;
+    pid_t foreground = s->foreground;
+    if (dev && foreground < 0) foreground = tty_foreground(dev == ((4u << 8) | 64));
     /* Only total CPU time and present user mappings are accounted. Put
      * unsplit ticks in utime; do not add brk pages a second time. */
     return ksnprintf(buf, max_len,

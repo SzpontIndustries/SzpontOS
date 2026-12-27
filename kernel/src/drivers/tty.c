@@ -432,49 +432,38 @@ int tty_ioctl(uint64_t request, void *arg, bool uart) {
             return -14; /* -EFAULT */
         return 0;
 
+    case 0x5429: /* TIOCGSID */
     case 0x540F: /* TIOCGPGRP */ {
-        if (!arg)
-            return -1;
-        pid_t pgrp = tty->foreground ? tty->foreground : 1;
-        if (!tty_put_user(arg, &pgrp, sizeof(pid_t)))
-            return -14; /* -EFAULT */
-        return 0;
+        pid_t sid;
+        int rc = process_console_session(uart, &sid, 0);
+        if (rc) return rc;
+        pid_t value = request == 0x5429 ? sid : tty->foreground;
+        return copy_to_user((uintptr_t)arg, &value, sizeof(value)) ? 0 : -14;
     }
 
     case 0x5410: /* TIOCSPGRP */ {
-        if (!arg)
-            return -1;
-        pid_t pgrp = 1;
-        if (!tty_get_user(&pgrp, arg, sizeof(pid_t)))
-            return -14; /* -EFAULT */
-        if (pgrp > 0)
-            tty->foreground = pgrp;
-        return 0;
+        pid_t pgrp, sid;
+        if (!copy_from_user(&pgrp, (uintptr_t)arg, sizeof(pgrp))) return -14;
+        if (pgrp <= 0) return -22;
+        int rc = process_console_session(uart, &sid, pgrp);
+        if (!rc) tty->foreground = pgrp;
+        return rc;
     }
 
     case 0x540E: /* TIOCSCTTY */ {
         process_t *curr = sched_get_current_process();
-        if (curr) {
+        int rc = process_console_acquire(vfs_lookup(uart ? "/dev/serial" : "/dev/console"));
+        if (!rc) {
             if (uart && !curr->euid) __atomic_store_n(&separate_serial, true, __ATOMIC_RELEASE);
-            curr->has_ctty = true;
-            if (!curr->ctty) {
-                curr->ctty = vfs_lookup(uart ? "/dev/serial" : "/dev/console");
-            }
             if (curr->pgid > 1) {
                 tty->foreground = curr->pgid;
             }
         }
-        return 0;
+        return rc;
     }
 
-    case 0x5422: /* TIOCNOTTY */ {
-        process_t *curr = sched_get_current_process();
-        if (curr) {
-            curr->has_ctty = false;
-            curr->ctty = NULL;
-        }
-        return 0;
-    }
+    case 0x5422: /* TIOCNOTTY */
+        return process_console_detach(uart);
 
     case 0x541B: { /* FIONREAD */
         if (!arg)
@@ -607,6 +596,10 @@ int tty_ioctl(uint64_t request, void *arg, bool uart) {
     default:
         return 0; /* Graceful fallback */
     }
+}
+
+pid_t tty_foreground(bool uart) {
+    return uart ? serial.foreground : console.foreground;
 }
 
 bool tty_has_input(bool uart) {

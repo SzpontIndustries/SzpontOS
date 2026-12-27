@@ -15,7 +15,7 @@ extern int64_t __syscall3(int64_t num, int64_t a1, int64_t a2, int64_t a3);
 int ioctl(int fd, unsigned long request, ...) {
     va_list args;
     va_start(args, request);
-    void *argp = va_arg(args, void *);
+    void *argp = request == TIOCNOTTY ? NULL : va_arg(args, void *);
     va_end(args);
 
     int64_t ret = __syscall3(SYS_ioctl, fd, (int64_t)request, (int64_t)argp);
@@ -94,4 +94,9 @@ int cfsetospeed(struct termios *termios_p, speed_t speed) {
 int tcsetsid(int fd, pid_t pid) {
     if (pid <= 0 || pid != getsid(0)) return termios_error(EINVAL);
     return ioctl(fd, TIOCSCTTY, (void *)0);
+}
+
+pid_t tcgetsid(int fd) {
+    pid_t sid;
+    return ioctl(fd, TIOCGSID, &sid) < 0 ? -1 : sid;
 }

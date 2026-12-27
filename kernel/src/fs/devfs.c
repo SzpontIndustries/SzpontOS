@@ -221,6 +221,7 @@ static vfs_node_t *devfs_finddir_locked(vfs_node_t *node, const char *name) {
 static vfs_node_t *devfs_finddir(vfs_node_t *node, const char *name) {
     spinlock_acquire(&block_namespace_lock);
     vfs_node_t *result = devfs_finddir_locked(node, name);
+    if (vfs_managed_node(result) && vfs_pin_lookup(result)) result = NULL;
     spinlock_release(&block_namespace_lock);
     return result;
 }
@@ -370,7 +371,8 @@ static int devfs_unregister_device_in_dir_locked(vfs_node_t *dir, const char *na
             data->entries[i] = data->entries[data->count - 1];
             data->count--;
             if (free_node && node) {
-                kfree(node);
+                if (vfs_managed_node(node)) node->ops->close(node);
+                else kfree(node);
             }
             return 0;
         }
@@ -417,7 +419,8 @@ static int devfs_unregister_device_locked(const char *name) {
             g_devices[i] = g_devices[g_device_count - 1];
             g_device_count--;
             if (node) {
-                kfree(node);
+                if (vfs_managed_node(node)) node->ops->close(node);
+                else kfree(node);
             }
             return 0;
         }

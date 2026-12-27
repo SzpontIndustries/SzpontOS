@@ -21,6 +21,7 @@ extern "C" {
 #define TCFLSH 0x540B
 #define TIOCSCTTY 0x540E
 #define TIOCNOTTY 0x5422
+#define TIOCGSID 0x5429
 #define TIOCGPGRP 0x540F
 #define TIOCSPGRP 0x5410
 #define TIOCGWINSZ 0x5413

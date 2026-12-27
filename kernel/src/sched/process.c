@@ -78,28 +78,44 @@ void process_set_foreground(process_t *proc) {
     spinlock_release(&g_process_lock);
 }
 
-void process_signal_ctty(vfs_node_t *ctty_node, int sig) {
-    if (!ctty_node || sig < 0 || sig >= 32)
-        return;
-
-    pid_t targets[128];
-    size_t count = 0;
-
-    spinlock_acquire(&g_process_lock);
+static void signal_group_locked(pid_t sid, pid_t group, int sig) {
+    if (group <= 1) return;
     list_node_t *pos;
     list_for_each(pos, &g_process_list) {
-        process_t *item = container_of(pos, process_t, proc_list_node);
-        if (live(item) && item->has_ctty && item->ctty == ctty_node) {
-            if (count < 128) {
-                targets[count++] = item->pid;
-            }
-        }
+        process_t *p = list_entry(pos, process_t, proc_list_node);
+        if (p->sid == sid && p->pgid == group) send_signal_locked(p, sig);
     }
-    spinlock_release(&g_process_lock);
+}
 
-    for (size_t i = 0; i < count; i++) {
-        signal_pid(targets[i], sig);
+void process_signal_ctty(pty_session_t *tty, int sig) {
+    spinlock_acquire(&g_process_lock);
+    signal_group_locked(tty->sid, tty->foreground, sig);
+    spinlock_release(&g_process_lock);
+}
+
+static void clear_ctty_locked(process_t *p) {
+    p->has_ctty = false;
+    p->ctty = NULL;
+    p->pty_session = NULL;
+}
+
+static void wake_terminal_locked(pty_session_t *tty) {
+    wait_queue_wake_all(tty->input);
+    wait_queue_wake_all(tty->output);
+}
+
+static void release_session_locked(pty_session_t *tty, bool hup, bool resume) {
+    if (!tty->sid) return;
+    pid_t sid = tty->sid, group = tty->foreground;
+    tty->sid = tty->foreground = 0;
+    list_node_t *pos;
+    list_for_each(pos, &g_process_list) {
+        process_t *p = list_entry(pos, process_t, proc_list_node);
+        if (p->pty_session == tty) clear_ctty_locked(p);
     }
+    if (hup) signal_group_locked(sid, group, SIGHUP);
+    if (resume) signal_group_locked(sid, group, SIGCONT);
+    wake_terminal_locked(tty);
 }
 
 void process_signal_pgrp(pid_t pgid, int sig) {
@@ -210,7 +226,7 @@ process_t *process_create(const char *name) {
 
     /* Open default standard streams if VFS is initialized */
     vfs_node_t *tty = vfs_lookup("/dev/tty");
-    proc->has_ctty = true;
+    proc->has_ctty = tty != NULL;
     proc->ctty = tty;
     if (tty) {
         for (int i = 0; i < 3; i++) {
@@ -241,6 +257,11 @@ bool process_publish_child(process_t *parent, process_t *child, thread_t *first)
     bool allowed = parent->status == PROCESS_ACTIVE && !parent->closing;
     if (allowed) {
         child->ppid = parent->pid;
+        child->pgid = parent->pgid;
+        child->sid = parent->sid;
+        child->has_ctty = parent->has_ctty;
+        child->ctty = parent->ctty;
+        child->pty_session = parent->pty_session;
         child->terminal_scope = parent->terminal_scope;
         child->login_scope = parent->login_scope;
         child->supervisor = parent->supervises_children ? parent->pid : parent->supervisor;
@@ -514,6 +535,10 @@ void thread_exit(int exit_code) {
          * files. Keep it schedulable until process_exit finishes cleanup. */
         if (!proc->closing) proc->exit_code = exit_code;
         proc->status = PROCESS_EXITING;
+        if (proc->pty_session && proc->pid == proc->sid)
+            release_session_locked(proc->pty_session, true, false);
+        else
+            clear_ctty_locked(proc);
         curr->thread_pending = 0;
         proc->pending_signals = 0;
     } else {
@@ -889,39 +914,147 @@ static bool session_group_locked(pid_t sid, pid_t pgid) {
     return false;
 }
 
-int process_ctty_acquire(vfs_node_t *ctty) {
+/* The devfs reference is dropped only after hangup has revoked every
+ * association. Pin it here before allowing the pair to be reused. */
+vfs_node_t *process_ctty_lookup(void) {
     process_t *p = sched_get_current_process();
-    if (!p || !ctty) return -25;
     spinlock_acquire(&g_process_lock);
-    bool allowed = p->sid == p->pid && (!p->has_ctty || p->ctty == ctty);
-    list_node_t *pos;
-    list_for_each(pos, &g_process_list) {
-        process_t *other = list_entry(pos, process_t, proc_list_node);
-        if (live(other) && other->has_ctty && other->ctty == ctty && other->sid != p->sid)
-            allowed = false;
-    }
+    vfs_node_t *node = p && p->has_ctty ? p->ctty : NULL;
+    if (node && p->pty_session && vfs_pin_lookup(node)) node = NULL;
+    spinlock_release(&g_process_lock);
+    return node;
+}
+
+int process_console_acquire(vfs_node_t *node) {
+    process_t *p = sched_get_current_process();
+    if (!node || !p) return -25;
+    spinlock_acquire(&g_process_lock);
+    bool allowed = p->pid == p->sid && !p->pty_session &&
+                   (!p->ctty || p->ctty->ops == node->ops);
     if (allowed) {
-        p->ctty = ctty;
+        p->ctty = node;
         p->has_ctty = true;
     }
     spinlock_release(&g_process_lock);
     return allowed ? 0 : -1;
 }
 
-int process_ctty_set_pgrp(vfs_node_t *ctty, pid_t pgid) {
+static bool console_matches_locked(process_t *p, bool serial) {
+    return p && p->ctty && !p->pty_session && (!strcmp(p->ctty->name, "serial") == serial);
+}
+
+int process_console_session(bool serial, pid_t *sid, pid_t group) {
     process_t *p = sched_get_current_process();
-    if (!p || !ctty) return -25;
-    if (pgid <= 1) return -22;
     spinlock_acquire(&g_process_lock);
-    bool allowed = session_group_locked(p->sid, pgid);
-    list_node_t *pos;
-    list_for_each(pos, &g_process_list) {
-        process_t *other = list_entry(pos, process_t, proc_list_node);
-        if (live(other) && other->has_ctty && other->ctty == ctty && other->sid != p->sid)
-            allowed = false;
+    int rc = -25;
+    if (console_matches_locked(p, serial)) {
+        *sid = p->sid;
+        rc = !group || session_group_locked(p->sid, group) ? 0 : -1;
     }
     spinlock_release(&g_process_lock);
-    return allowed ? 0 : -1;
+    return rc;
+}
+
+int process_console_detach(bool serial) {
+    process_t *p = sched_get_current_process();
+    spinlock_acquire(&g_process_lock);
+    bool match = console_matches_locked(p, serial);
+    if (match && p->pid == p->sid) {
+        list_node_t *pos;
+        list_for_each(pos, &g_process_list) {
+            process_t *member = list_entry(pos, process_t, proc_list_node);
+            if (member->sid == p->sid && console_matches_locked(member, serial)) clear_ctty_locked(member);
+        }
+    } else if (match) clear_ctty_locked(p);
+    spinlock_release(&g_process_lock);
+    return match ? 0 : -25;
+}
+
+int process_ctty_acquire(pty_session_t *tty, bool steal) {
+    process_t *p = sched_get_current_process();
+    spinlock_acquire(&g_process_lock);
+    int rc = -1;
+    if (live(p) && !p->closing && p->pid == p->sid && p->sid > 1) {
+        if (p->pty_session == tty) {
+            rc = 0; /* Explicit TIOCSCTTY after open preserves the current job. */
+        } else if (!p->has_ctty && (!tty->sid || (steal && !p->euid))) {
+            release_session_locked(tty, false, false);
+            tty->sid = p->sid;
+            tty->foreground = p->pgid;
+            p->pty_session = tty;
+            p->ctty = tty->node;
+            p->has_ctty = true;
+            wake_terminal_locked(tty);
+            rc = 0;
+        }
+    }
+    spinlock_release(&g_process_lock);
+    return rc;
+}
+
+int process_ctty_detach(pty_session_t *tty, bool hangup) {
+    process_t *p = sched_get_current_process();
+    spinlock_acquire(&g_process_lock);
+    int rc = 0;
+    if (hangup) {
+        release_session_locked(tty, true, true);
+    } else if (!p || p->pty_session != tty) {
+        rc = -25;
+    } else if (p->pid == tty->sid) {
+        release_session_locked(tty, true, true);
+    } else {
+        clear_ctty_locked(p);
+        wake_terminal_locked(tty);
+    }
+    spinlock_release(&g_process_lock);
+    return rc;
+}
+
+int process_ctty_query(pty_session_t *tty, bool master, bool sid, pid_t *value) {
+    process_t *p = sched_get_current_process();
+    spinlock_acquire(&g_process_lock);
+    bool allowed = (master || (p && p->pty_session == tty)) && (!sid || tty->sid);
+    if (allowed) *value = sid ? tty->sid : tty->foreground;
+    spinlock_release(&g_process_lock);
+    return allowed ? 0 : -25;
+}
+
+int process_ctty_set_pgrp(pty_session_t *tty, pid_t pgid) {
+    process_t *p = sched_get_current_process();
+    spinlock_acquire(&g_process_lock);
+    int rc = -25;
+    if (p && p->pty_session == tty && p->sid == tty->sid) {
+        rc = pgid <= 1 ? -22 : -1;
+        list_node_t *pos;
+        list_for_each(pos, &g_process_list) {
+            process_t *member = list_entry(pos, process_t, proc_list_node);
+            if (pgid > 1 && live(member) && member->sid == tty->sid && member->pgid == pgid) {
+                tty->foreground = pgid;
+                wake_terminal_locked(tty);
+                rc = 0;
+                break;
+            }
+        }
+    }
+    spinlock_release(&g_process_lock);
+    return rc;
+}
+
+int process_ctty_background(pty_session_t *tty, int sig) {
+    process_t *p = sched_get_current_process();
+    spinlock_acquire(&g_process_lock);
+    int rc = 0;
+    if (p && p->pty_session == tty && p->pgid != tty->foreground) {
+        uintptr_t handler = p->signal_handlers[sig];
+        if (handler == SIG_IGN || (sched_get_current_thread()->blocked_signals & (1U << sig))) {
+            rc = sig == SIGTTIN ? -5 : 0;
+        } else {
+            signal_group_locked(tty->sid, p->pgid, sig);
+            rc = handler == SIG_DFL && !p->closing ? 1 : -4;
+        }
+    }
+    spinlock_release(&g_process_lock);
+    return rc;
 }
 
 int process_setpgid(pid_t pid, pid_t pgid) {
@@ -973,8 +1106,7 @@ pid_t process_setsid(void) {
 
     curr->sid = curr->pid;
     curr->pgid = curr->pid;
-    curr->has_ctty = false;
-    curr->ctty = NULL;
+    clear_ctty_locked(curr);
     spinlock_release(&g_process_lock);
     return curr->sid;
 }
