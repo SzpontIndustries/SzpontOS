@@ -164,6 +164,11 @@ static std::string probe_document(const std::string &path) {
     if (png_header(buf, n)) return "image/png";
     if (jpeg_header(buf, n, size)) return "image/jpeg";
     if (bmp_header(buf, n, size)) return "image/bmp";
+    std::string_view sample(reinterpret_cast<const char *>(buf), n);
+    if (Utf16::has_bom(sample)) {
+        if ((size & 1) || !Utf16::read_text(sample, probe_limit, [](unsigned) { return true; })) return {};
+        return "text/plain";
+    }
     if (utf8_text(buf, n)) return "text/plain";
     return {};
 }

@@ -165,7 +165,8 @@ private:
         });
         auto choice = items.empty() ? Resolution::Automatic : items[index_].resolution;
         for (auto &button : {local_, disk_, both_})
-            button->set_enabled(choice != Resolution::Automatic && job_->overwrite_blocked.empty());
+            button->set_enabled(choice != Resolution::Automatic && job_->overwrite_blocked.empty() &&
+                                (button != both_ || items[index_].source));
         local_->set_accent(choice == Resolution::Local);
         disk_->set_accent(choice == Resolution::Disk);
         both_->set_accent(choice == Resolution::Both);
@@ -353,24 +354,19 @@ public:
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
                  new_, open_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, keep_, copy_, query_, previous_, next_,
                  case_, selection_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
-                 compare_, format_, bom_, lf_, crlf_, cr_, recent_, text_, alternate_, review_, recents_, dialog_}) add_child(item);
+                 compare_, format_, utf8_, bom_, le_, be_, lf_, crlf_, cr_, recent_, text_, alternate_, review_, recents_, dialog_}) add_child(item);
         alternate_->set_visible(false);
-        for (auto &button : {bom_, lf_, crlf_, cr_}) button->set_visible(false);
+        for (auto &button : {utf8_, bom_, le_, be_, lf_, crlf_, cr_}) button->set_visible(false);
         format_->on_click.connect([this]() {
             bool show = !bom_->is_visible();
-            for (auto &button : {bom_, lf_, crlf_, cr_}) button->set_visible(show);
+            for (auto &button : {utf8_, bom_, le_, be_, lf_, crlf_, cr_}) button->set_visible(show);
             arrange(bounds());
             update();
         });
-        bom_->on_click.connect([this]() {
-            Buffer target;
-            target.preferred = buffer_.preferred;
-            target.converted = buffer_.converted;
-            target.endings = buffer_.endings;
-            target.bom = !buffer_.bom;
-            text_->commit_metadata({buffer_.metadata(), target.metadata()});
-            status(buffer_.bom ? "BOM will be written." : "BOM will be omitted.");
-        });
+        utf8_->on_click.connect([this]() { set_encoding(Encoding::Utf8); });
+        bom_->on_click.connect([this]() { set_encoding(Encoding::Utf8Bom); });
+        le_->on_click.connect([this]() { set_encoding(Encoding::Utf16LE); });
+        be_->on_click.connect([this]() { set_encoding(Encoding::Utf16BE); });
         lf_->on_click.connect([this]() { convert(Buffer::lf); });
         crlf_->on_click.connect([this]() { convert(Buffer::crlf); });
         cr_->on_click.connect([this]() { convert(Buffer::cr); });
@@ -531,7 +527,7 @@ public:
                 target.install(std::move(item->snapshot->document), &item->snapshot->buffer, item->store);
                 if (item->view) target.text_->set_cursor(item->view->line, item->view->column);
                 tabs_.checkpoint();
-                target.status(detached ? "Recovered copy. Use Save as to choose a destination." : "Recovered unsaved document — UTF-8");
+                target.status(detached ? "Recovered copy. Use Save as to choose a destination." : "Recovered unsaved document — " + target.buffer_.format());
                 if (item->op == Operation::Open && item->start_line && !jump({item->start_line, item->start_column}))
                     status(position_error, true);
             },
@@ -693,15 +689,17 @@ public:
             y += row + gap;
         }
         if (bom_->is_visible()) {
-            int w = std::min(ui_px(130), (width() - 2 * pad - 3 * gap) / 4);
+            int columns = width() - 2 * pad >= ui_px(770) + 6 * gap ? 7 : 4;
+            int w = std::min(ui_px(130), (width() - 2 * pad - (columns - 1) * gap) / columns);
             int x = pad;
-            for (auto &button : {bom_, lf_, crlf_, cr_}) {
+            for (auto &button : {utf8_, bom_, le_, be_, lf_, crlf_, cr_}) {
+                if (columns == 4 && button == lf_) { y += row + gap; x = pad; }
                 button->set_bounds({x, y, w, row});
                 x += w + gap;
             }
             y += row + gap;
         }
-        int format_width = ui_px(196);
+        int format_width = ui_px(224);
         format_->set_bounds({pad, height() - row - pad, format_width, row});
         status_rect_ = {pad + format_width + gap, height() - row - pad,
                         width() - 2 * pad - format_width - gap, row};
@@ -766,7 +764,10 @@ private:
         ++revision_;
         reconcile_format();
         format_->set_text(buffer_.format());
-        bom_->set_text(buffer_.bom ? "Remove BOM" : "Add BOM");
+        utf8_->set_accent(buffer_.encoding == Encoding::Utf8);
+        bom_->set_accent(buffer_.encoding == Encoding::Utf8Bom);
+        le_->set_accent(buffer_.encoding == Encoding::Utf16LE);
+        be_->set_accent(buffer_.encoding == Encoding::Utf16BE);
         selection_->set_accent(text_->selection_limited());
         title();
         update();
@@ -774,11 +775,24 @@ private:
         else if (recovery_published_ && !saving_ && !closing_) retire_session();
     }
 
+    void set_encoding(Encoding encoding) {
+        if (buffer_.encoding != encoding) {
+            Buffer target;
+            target.preferred = buffer_.preferred;
+            target.converted = buffer_.converted;
+            target.endings = buffer_.endings;
+            target.encoding = encoding;
+            text_->commit_metadata({buffer_.metadata(), target.metadata()});
+        }
+        status("Save format: " + buffer_.format());
+        focus_editor();
+    }
+
     void convert(char ending) {
         if (buffer_.preferred != ending || buffer_.endings.find_first_not_of(ending) != std::string::npos) {
             Buffer target;
             target.converted = true;
-            target.bom = buffer_.bom;
+            target.encoding = buffer_.encoding;
             target.preferred = ending;
             target.endings.assign(buffer_.endings.size(), ending);
             text_->commit_metadata({buffer_.metadata(), target.metadata()});
@@ -1320,7 +1334,7 @@ private:
             if (text_->word_wrap() != job.view->wrap) toggle_wrap();
             if (text_->line_numbers() != job.view->numbers) toggle_numbers();
         }
-        status(reload ? "Reloaded — UTF-8" : "UTF-8");
+        status(reload ? "Reloaded — " + buffer_.format() : buffer_.format());
         if (!reload && job.start_line) {
             if (!jump({job.start_line, job.start_column})) status(position_error, true);
         } else if (!reload && !job.entry.path.empty()) {
@@ -1519,7 +1533,10 @@ private:
     std::shared_ptr<Button> tab_{std::make_shared<Button>()};
     Buffer buffer_;
     std::shared_ptr<Button> format_{std::make_shared<Button>(buffer_.format())};
-    std::shared_ptr<Button> bom_{std::make_shared<Button>("Add BOM")};
+    std::shared_ptr<Button> utf8_{std::make_shared<Button>("UTF-8")};
+    std::shared_ptr<Button> bom_{std::make_shared<Button>("UTF-8 BOM")};
+    std::shared_ptr<Button> le_{std::make_shared<Button>("UTF-16LE")};
+    std::shared_ptr<Button> be_{std::make_shared<Button>("UTF-16BE")};
     std::shared_ptr<Button> lf_{std::make_shared<Button>("All to LF")};
     std::shared_ptr<Button> crlf_{std::make_shared<Button>("All to CRLF")};
     std::shared_ptr<Button> cr_{std::make_shared<Button>("All to CR")};

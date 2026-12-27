@@ -3,6 +3,7 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 #include "szpontedit_document.hpp"
+#include "XdgApp.hpp"
 
 #include <SzpontUI/Core/FileSync.hpp>
 #include <SzpontUI/Core/TextLimits.hpp>
@@ -409,12 +410,15 @@ StoreResult store_file(const Directory &dir, const Destination &target, const st
 
 Destination::Destination(const std::string &name) : path(name), state(load_file(path, before, expected, version, parent)) {}
 
-Buffer Buffer::decode(const std::string &bytes) {
+namespace Utf16 = SzpontDesktop::Utf16;
+
+static Buffer normalize_lines(std::string_view bytes, Encoding encoding = Encoding::Utf8) {
     Buffer out;
-    out.bom = bytes.compare(0, 3, "\xef\xbb\xbf") == 0;
+    out.encoding = encoding;
+    constexpr char lf = Buffer::lf, cr = Buffer::cr, crlf = Buffer::crlf;
     out.text.reserve(bytes.size());
     size_t counts[128]{};
-    for (size_t i = out.bom ? 3 : 0; i < bytes.size(); ++i) {
+    for (size_t i = 0; i < bytes.size(); ++i) {
         char c = bytes[i];
         if (c != '\r' && c != '\n') {
             out.text += c;
@@ -437,17 +441,48 @@ Buffer Buffer::decode(const std::string &bytes) {
     return out;
 }
 
-// Format-only history entries use the same prefix as R3 recovery snapshots.
+bool Buffer::decode(std::string_view bytes) {
+    if (bytes.size() > SzpontUI::max_text_bytes) return false;
+    Encoding kind = Encoding::Utf8;
+    std::string decoded;
+    if (Utf16::has_bom(bytes)) {
+        kind = bytes.front() == '\xff' ? Encoding::Utf16LE : Encoding::Utf16BE;
+        decoded.reserve(bytes.size());
+        if (!Utf16::read_text(bytes, bytes.size(), [&](unsigned c) {
+            decoded += SzpontUI::Utf8::encode(c);
+            return true;
+        })) return false;
+        bytes = decoded;
+    } else {
+        if (!SzpontUI::Utf8::valid(bytes)) return false;
+        if (bytes.substr(0, 3) == "\xef\xbb\xbf") {
+            kind = Encoding::Utf8Bom;
+            bytes.remove_prefix(3);
+        }
+    }
+    // CRLF is one byte in the editor. Check the logical UTF-8 size after
+    // normalization so a valid mixed-ending save always opens again.
+    auto normalized = normalize_lines(bytes, kind);
+    if (normalized.text.size() > SzpontUI::max_text_bytes) return false;
+    *this = std::move(normalized);
+    return true;
+}
+
+// R4 extends the R3 flags: bit 2 selects UTF-16, bit 0 then selects BE.
 std::string Buffer::metadata() const {
-    std::string data{preferred, char('0' + bom + 2 * converted)};
+    int format = encoding == Encoding::Utf8 ? 0 : encoding == Encoding::Utf8Bom ? 1 :
+                 encoding == Encoding::Utf16LE ? 4 : 5;
+    std::string data{preferred, char('0' + format + 2 * converted)};
     data += endings;
     return data;
 }
 
 void Buffer::restore_metadata(std::string_view data) {
     preferred = data[0];
-    bom = (data[1] - '0') & 1;
-    converted = (data[1] - '0') & 2;
+    int flags = data[1] - '0';
+    encoding = flags & 4 ? (flags & 1 ? Encoding::Utf16BE : Encoding::Utf16LE)
+                         : (flags & 1 ? Encoding::Utf8Bom : Encoding::Utf8);
+    converted = flags & 2;
     endings.assign(data.substr(2));
 }
 
@@ -465,7 +500,7 @@ void Buffer::edit(const SzpontUI::TextArea::Change &change) {
         // Enter and plain logical breaks use the document default. Explicit
         // CR/CRLF clipboard input retains its own map, never its BOM flag.
         auto inserted = change.input.find('\r') == change.input.npos
-            ? std::string(breaks(change.input), preferred) : decode(std::string(change.input)).endings;
+            ? std::string(breaks(change.input), preferred) : normalize_lines(change.input).endings;
         if (!change.count) tags.after = std::move(inserted);
         else {
             // Replace All is one splice, but the gaps between hits are copies.
@@ -487,10 +522,20 @@ void Buffer::edit(const SzpontUI::TextArea::Change &change) {
     text.replace(change.position, change.removed.size(), change.inserted);
 }
 
-std::string Buffer::serialize() const {
-    std::string bytes;
+bool Buffer::serialize(std::string &bytes, std::string &error) const {
+    if (text.size() > SzpontUI::max_text_bytes || !SzpontUI::Utf8::valid(text) ||
+        text.find('\r') != text.npos || endings.find_first_not_of("LWC") != endings.npos ||
+        endings.size() != size_t(std::count(text.begin(), text.end(), '\n'))) {
+        error = "Invalid text or line ending map.";
+        return false;
+    }
+    bytes.clear();
     bytes.reserve(text.size() + 3);
-    if (bom) bytes += "\xef\xbb\xbf";
+    if (encoding == Encoding::Utf8Bom) bytes += "\xef\xbb\xbf";
+    if (encoding == Encoding::Utf8 && text.compare(0, 3, "\xef\xbb\xbf") == 0) {
+        error = "Leading U+FEFF requires an encoding with BOM.";
+        return false;
+    }
     size_t line = 0;
     for (char c : text) {
         if (c != '\n') { bytes += c; continue; }
@@ -500,7 +545,41 @@ std::string Buffer::serialize() const {
         if (tag != lf || (!bytes.empty() && bytes.back() == '\r')) bytes += '\r';
         if (tag != cr) bytes += '\n';
     }
-    return bytes;
+    if (encoding == Encoding::Utf16LE || encoding == Encoding::Utf16BE) {
+        std::string source = std::move(bytes);
+        bytes.clear();
+        auto unit = [&](unsigned u) {
+            bool le = encoding == Encoding::Utf16LE;
+            bytes += char(le ? u : u >> 8);
+            bytes += char(le ? u >> 8 : u);
+        };
+        unit(0xfeff);
+        // UTF-8 was validated before expanding the ASCII separators.
+        for (size_t i = 0; i < source.size();) {
+            unsigned c = static_cast<unsigned char>(source[i++]);
+            if (c >= 128) {
+                unsigned more = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+                c &= 0x3f >> more;
+                while (more--) c = (c << 6) | (source[i++] & 63);
+            }
+            if (!Utf16::text_scalar(c)) {
+                error = "Unsupported control character in UTF-16 text.";
+                return false;
+            }
+            if (c < 0x10000) unit(c);
+            else {
+                c -= 0x10000;
+                unit(0xd800 + (c >> 10));
+                unit(0xdc00 + (c & 1023));
+            }
+            if (bytes.size() > SzpontUI::max_text_bytes) break;
+        }
+    }
+    if (bytes.size() > SzpontUI::max_text_bytes) {
+        error = "File exceeds 2 MiB with this encoding and line ending format.";
+        return false;
+    }
+    return true;
 }
 
 static const char *ending_name(char tag) {
@@ -508,25 +587,23 @@ static const char *ending_name(char tag) {
 }
 
 std::string Buffer::format() const {
-    std::string label = bom ? "UTF-8 BOM" : "UTF-8";
+    std::string label = encoding == Encoding::Utf8 ? "UTF-8" : encoding == Encoding::Utf8Bom ? "UTF-8 BOM" :
+                        encoding == Encoding::Utf16LE ? "UTF-16LE" : "UTF-16BE";
     if (!endings.empty() && endings.find_first_not_of(endings.front()) != endings.npos) label += " Mixed";
     else if (!endings.empty() && endings.front() != preferred) label += std::string(" ") + ending_name(endings.front());
     return label + " / " + ending_name(preferred);
 }
 
 bool Document::dirty(const Buffer &buffer) const {
-    return recovered || sync_pending || buffer.bom != baseline.bom || buffer.preferred != baseline.preferred ||
+    return recovered || sync_pending || buffer.encoding != baseline.encoding || buffer.preferred != baseline.preferred ||
            buffer.text != baseline.text ||
            buffer.endings != baseline.endings;
 }
 
 StoreResult Document::save(const Destination &target, const Buffer &buffer, std::string &error) {
     error.clear();
-    auto text = buffer.serialize();
-    if (text.size() > SzpontUI::max_text_bytes) {
-        error = "File exceeds 2 MiB with this BOM and line ending format.";
-        return StoreResult::Rejected;
-    }
+    std::string text;
+    if (!buffer.serialize(text, error)) return StoreResult::Rejected;
     Directory dir(folder(target.path));
     if (!dir.valid() || !same_generation(dir.id, target.parent) ||
         (target.path == path && !same_generation(parent, dir.id))) {
@@ -616,9 +693,9 @@ bool private_file(int fd) {
 bool read_record(int fd, Recovery &item, unsigned long &sequence) {
     RecoveryHeader h{};
     if (!private_file(fd) || !read_exact(fd, reinterpret_cast<char *>(&h), sizeof(h)) ||
-        std::memcmp(h.magic, recovery_magic, 7) || h.magic[7] < '1' || h.magic[7] > '3' || !h.sequence ||
+        std::memcmp(h.magic, recovery_magic, 7) || h.magic[7] < '1' || h.magic[7] > '4' || !h.sequence ||
         h.path_size > 4096 || h.saved_size > SzpontUI::max_text_bytes ||
-        h.text_size > (h.magic[7] == '3' ? 2 * SzpontUI::max_text_bytes + 3 : SzpontUI::max_text_bytes) ||
+        h.text_size > (h.magic[7] >= '3' ? 2 * SzpontUI::max_text_bytes + 3 : SzpontUI::max_text_bytes) ||
         h.sync_pending > 1) return false;
     auto &doc = item.document;
     // Legacy snapshots have no trustworthy parent. Restore their text but
@@ -634,15 +711,15 @@ bool read_record(int fd, Recovery &item, unsigned long &sequence) {
         !read_exact(fd, doc.saved.data(), doc.saved.size()) ||
         !read_exact(fd, payload.data(), payload.size()) || read(fd, &extra, 1) != 0 ||
         doc.path.find('\0') != std::string::npos || (!doc.path.empty() && doc.path.front() != '/') ||
-        !SzpontUI::Utf8::valid(doc.saved) || !SzpontUI::Utf8::valid(payload)) return false;
+        (h.magic[7] < '4' && Utf16::has_bom(doc.saved)) || !SzpontUI::Utf8::valid(payload)) return false;
     if (h.magic[7] != '1' && checksum(h, doc, payload) != expected) return false;
-    doc.baseline = Buffer::decode(doc.saved);
+    if (!doc.baseline.decode(doc.saved)) return false;
     auto &buffer = item.buffer;
-    if (h.magic[7] == '3') {
+    if (h.magic[7] >= '3') {
         auto split = payload.find(':', 2);
         if (split == payload.npos || split > SzpontUI::max_text_bytes + 2 ||
             payload.size() - split - 1 > SzpontUI::max_text_bytes ||
-            payload[1] < '0' || payload[1] > '3') return false;
+            payload[1] < '0' || payload[1] > (h.magic[7] == '3' ? '3' : '7')) return false;
         buffer.restore_metadata(std::string_view(payload).substr(0, split));
         buffer.text = payload.substr(split + 1);
         if (std::string_view("LWC").find(buffer.preferred) == std::string_view::npos ||
@@ -650,7 +727,7 @@ bool read_record(int fd, Recovery &item, unsigned long &sequence) {
             buffer.text.find('\r') != std::string::npos ||
             buffer.endings.size() != size_t(std::count(buffer.text.begin(), buffer.text.end(), '\n'))) return false;
     } else {
-        buffer = Buffer::decode(payload);
+        if (!buffer.decode(payload)) return false;
         if (buffer.endings.empty()) buffer.preferred = doc.baseline.preferred;
     }
     doc.version = h.version;
@@ -1094,7 +1171,7 @@ bool RecoveryStore::publish(const Document &doc, const Buffer &buffer, std::stri
     RecoveryHeader h{{}, sequence_ + 1, doc.path.size(), doc.saved.size(), text.size(), doc.version,
                      id.st_dev, id.st_ino, id.st_mode, id.st_uid, id.st_gid, id.st_nlink, doc.sync_pending};
     std::memcpy(h.magic, recovery_magic, sizeof(h.magic));
-    h.magic[7] = '3';
+    h.magic[7] = '4';
     auto sum = checksum(h, doc, text);
     auto append = [&](const char *data, size_t size) {
         while (size) {
@@ -1224,14 +1301,19 @@ bool compare_text(FileJob &job) {
     }
     auto format_changed = [&](const Buffer &other) {
         const auto &base = *sources[0];
-        return base.bom != other.bom || base.preferred != other.preferred ||
+        return base.encoding != other.encoding || base.preferred != other.preferred ||
                (base.endings != other.endings && (base.endings.size() == other.endings.size() ||
                 base.endings.find_first_not_of(base.preferred) != std::string::npos ||
                 other.endings.find_first_not_of(other.preferred) != std::string::npos));
     };
     if (format_changed(*sources[1]) || format_changed(*sources[2])) {
         auto &fragment = job.fragments.emplace_back();
-        fragment.title = "UTF-8 and line endings";
+        fragment.title = "Encoding and line endings";
+        if (sources[1]->encoding != sources[0]->encoding && sources[2]->encoding != sources[0]->encoding &&
+            sources[1]->encoding != sources[2]->encoding) {
+            fragment.title = "Encoding conflict: choose Local or Disk";
+            fragment.resolution = Resolution::Pending;
+        }
         for (size_t side = 0; side < 3; ++side) {
             auto &source = *sources[side];
             fragment.rows.push_back(std::string(labels[side]) + " @ " + source.format());
@@ -1338,7 +1420,7 @@ bool assemble(FileJob &job) {
     Lines lines[3];
     if (!split_lines(base, lines[0]) || !split_lines(local, lines[1]) || !split_lines(disk, lines[2])) return false;
     Buffer out;
-    out.bom = local.bom == base.bom ? disk.bom : local.bom;
+    out.encoding = local.encoding == base.encoding ? disk.encoding : local.encoding;
     out.preferred = local.converted || local.preferred != base.preferred ? local.preferred : disk.preferred;
     out.converted = local.converted;
     auto append = [&](size_t side, size_t begin, size_t end, std::optional<char> override_tag = {}) {
@@ -1359,7 +1441,11 @@ bool assemble(FileJob &job) {
     };
     size_t cursor = 0;
     for (const auto &f : job.fragments) {
-        if (!f.source) continue;
+        if (!f.source) {
+            if (f.resolution == Resolution::Pending || f.resolution == Resolution::Both) return false;
+            if (f.resolution == Resolution::Disk) out.encoding = disk.encoding;
+            continue;
+        }
         append(0, cursor, f.first[0]);
         cursor = f.last[0];
         switch (f.resolution) {
@@ -1374,7 +1460,8 @@ bool assemble(FileJob &job) {
         }
     }
     append(0, cursor, lines[0].size());
-    if (out.text.size() > SzpontUI::max_text_bytes || out.serialize().size() > SzpontUI::max_text_bytes) return false;
+    std::string encoded;
+    if (!out.serialize(encoded, job.error)) return false;
     job.buffer = std::move(out);
     return true;
 }
@@ -1410,7 +1497,7 @@ void FileJob::run() {
             break;
         }
         if (!assemble(*this)) {
-            error = "Resolve all conflicts and keep the merged file within 2 MiB.";
+            if (error.empty()) error = "Resolve all conflicts and keep the merged file within 2 MiB.";
             break;
         }
         [[fallthrough]];
@@ -1423,8 +1510,6 @@ void FileJob::run() {
         if (state == FileResult::TooLarge) error = "The file exceeds the 2 MiB editor limit.";
         else if (state == FileResult::Missing) error = "The file no longer exists.";
         else if (state == FileResult::Unavailable) error = "File unavailable or access denied.";
-        else if (state == FileResult::Ok && !SzpontUI::Utf8::valid(document.saved))
-            error = "This file is not a UTF-8 text document.";
         else if (state == FileResult::Changed || document.inspect().change != DiskChange::Unchanged)
             error = "File changed while reading. Try again.";
         else if (reviewed && match_base(*reviewed, document) != 2)
@@ -1433,7 +1518,8 @@ void FileJob::run() {
             document.baseline = std::move(reviewed->baseline);
             document.sync_pending = base->sync_pending && same_version(base->version, document.version);
             if (document.inspect().change != DiskChange::Unchanged) error = "Disk changed during merge. Review again (F7).";
-        } else document.baseline = Buffer::decode(document.saved);
+        } else if (!document.baseline.decode(document.saved))
+            error = "Expected UTF-8 or BOM-marked UTF-16 text within the 2 MiB editor limit.";
         if (error.empty() && op == Operation::Compare) {
             if (!same_generation(base->parent, document.parent)) error = "Original folder changed. Save a copy.";
             else if (!compare_text(*this)) {

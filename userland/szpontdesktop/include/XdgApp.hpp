@@ -4,12 +4,50 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <sys/types.h>
 
 namespace SzpontUI { struct X11Startup; }
 
 namespace SzpontDesktop {
+
+// Shared by the bounded MIME probe and the full editor decoder. A sample
+// may include lookahead bytes; never start another scalar in the lookahead.
+namespace Utf16 {
+inline bool has_bom(std::string_view bytes) {
+    return bytes.substr(0, 2) == "\xff\xfe" || bytes.substr(0, 2) == "\xfe\xff";
+}
+
+inline bool text_scalar(unsigned c) {
+    return c == '\t' || c == '\n' || c == '\r' || c == '\f' ||
+           (c >= 32 && (c < 127 || c >= 160) && c != 0xfffe && c != 0xffff);
+}
+
+template<class Emit>
+bool read_text(std::string_view bytes, size_t limit, Emit emit) {
+    if (!has_bom(bytes)) return false;
+    const bool little = bytes[0] == '\xff';
+    size_t i = 2;
+    auto unit = [&]() -> unsigned {
+        unsigned a = static_cast<unsigned char>(bytes[i++]);
+        unsigned b = static_cast<unsigned char>(bytes[i++]);
+        return little ? a | (b << 8) : (a << 8) | b;
+    };
+    while (i < bytes.size() && i < limit) {
+        if (bytes.size() - i < 2) return false;
+        unsigned c = unit();
+        if (c >= 0xd800 && c <= 0xdfff) {
+            if (c >= 0xdc00 || bytes.size() - i < 2) return false;
+            unsigned low = unit();
+            if (low < 0xdc00 || low > 0xdfff) return false;
+            c = 0x10000 + ((c - 0xd800) << 10) + low - 0xdc00;
+        }
+        if (!text_scalar(c) || !emit(c)) return false;
+    }
+    return true;
+}
+} // namespace Utf16
 
 struct XdgAction {
     std::string id, name, icon, exec;

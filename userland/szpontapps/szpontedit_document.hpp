@@ -40,16 +40,18 @@ struct Destination {
     explicit Destination(const std::string &name);
 };
 
+enum class Encoding { Utf8, Utf8Bom, Utf16LE, Utf16BE };
+
 struct Buffer {
     // One tag per logical newline, independent of UTF-8 byte offsets.
     static constexpr char lf = 'L', crlf = 'W', cr = 'C';
     std::string text, endings;
     char preferred{lf};
-    bool bom{false};
+    Encoding encoding{Encoding::Utf8};
     bool converted{false}; // Explicit conversion since the last disk baseline.
 
-    static Buffer decode(const std::string &bytes);
-    std::string serialize() const;
+    bool decode(std::string_view bytes);
+    bool serialize(std::string &bytes, std::string &error) const;
     std::string format() const;
     std::string metadata() const;
     void restore_metadata(std::string_view data);
