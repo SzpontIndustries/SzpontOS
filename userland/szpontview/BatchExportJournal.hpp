@@ -15,6 +15,7 @@ class BatchExportJournal {
     using Profile = SzpontUI::ProfileIO::ProfileFile;
     const std::string name = "szpontview-batch-" + std::to_string(getuid());
     int lease = -1;
+    size_t record_bytes{};
     file_version_t base{}, guard{};
     std::string lock_path;
     static constexpr size_t maximum = 24u << 20;
@@ -54,12 +55,39 @@ class BatchExportJournal {
     }
 
 public:
+    enum class Failure : uint8_t { Clear, Space, Quota, Permission, Unsynced };
+    static Failure classify(int error) {
+        if (error == ENOSPC) return Failure::Space;
+#ifdef EDQUOT
+        if (error == EDQUOT) return Failure::Quota;
+#else
+        if (error == 122) return Failure::Quota; // Linux ABI, absent in older libc headers
+#endif
+        if (error == EACCES || error == EPERM || error == EROFS) return Failure::Permission;
+        return Failure::Clear;
+    }
+    static const char *describe(Failure failure) {
+        switch (failure) {
+        case Failure::Space: return "No space left";
+        case Failure::Quota: return "Disk quota exceeded";
+        case Failure::Permission: return "Permission denied or read-only";
+        case Failure::Unsynced: return "Sync unconfirmed";
+        default: return "";
+        }
+    }
+    bool sync_pending{};
+    size_t size() const { return record_bytes; }
     void release() { if (lease >= 0) close(lease); lease = -1; }
     ~BatchExportJournal() { release(); }
     int load(std::string &bytes) {
         using namespace SzpontUI;
+        release();
+        base = {};
+        record_bytes = 0;
+        sync_pending = false;
         auto root = ProfileIO::profile_directory();
-        if (root.empty() || !ProfileIO::make_directory(root)) return EACCES;
+        if (root.empty()) return EACCES;
+        if (!ProfileIO::make_directory(root)) return classify(errno) == Failure::Clear ? EACCES : errno;
         lock_path = root + "/." + name + ".lease";
         lease = open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0600);
         struct stat st{};
@@ -72,17 +100,26 @@ public:
             return !fversion(fd, &base) && base.filesystem && read_bytes(fd, bytes);
         });
         if (state == ProfileRead::Missing) return 0;
-        return state == ProfileRead::Loaded ? 0 : EIO;
+        if (state != ProfileRead::Loaded) return classify(errno) == Failure::Clear ? EIO : errno;
+        record_bytes = bytes.size();
+        return 0;
     }
     int store(const std::string &bytes, bool *unchanged) {
         using namespace SzpontUI;
+        sync_pending = false;
+        if (unchanged) *unchanged = true;
         if (bytes.size() > maximum) return EFBIG;
         Profile file(name);
-        if (!matches(file)) return EAGAIN;
+        errno = 0;
+        if (!matches(file)) return classify(errno) != Failure::Clear ? errno : EAGAIN;
         file_version_t next{};
         std::string error;
+        int cause = 0;
+        errno = 0;
         auto result = file.publish([&](FILE *out) {
-            return fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size();
+            if (fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size() && !fflush(out) && !ferror(out)) return true;
+            cause = errno;
+            return false;
         }, {}, error, [&](int fd, const std::string &) {
             std::string check;
             return !fversion(fd, &next) && read_bytes(fd, check) && check == bytes && attached();
@@ -91,9 +128,12 @@ public:
             // Failed means the old record survived. On an ambiguous commit
             // the new record may already refer to the staged image.
             if (unchanged) *unchanged = result == ProfileSave::Failed;
-            return errno == ENOSPC ? ENOSPC : EIO;
+            sync_pending = result == ProfileSave::PublishedUnsynced;
+            if (!cause) cause = errno;
+            return classify(cause) != Failure::Clear ? cause : EIO;
         }
         base = next;
+        record_bytes = bytes.size();
         return 0;
     }
     int forget() {
@@ -106,6 +146,7 @@ public:
         if (!attached() || szpont_lversion(root.c_str(), &parent) ||
             szpont_publish_sibling(path.c_str(), nullptr, &base, nullptr, &parent, epoch)) return errno ? errno : EAGAIN;
         base = {};
+        record_bytes = 0;
         return SzpontUI::sync_parent_directory(path) ? 0 : EIO;
     }
 
@@ -142,5 +183,32 @@ public:
             return scalar(stored) && stored == crc && (!reading || offset == bytes.size());
         }
     };
+
+    // A full volume can prevent even a failure checkpoint. Reserve a small
+    // in-place diagnostic in the existing lease before writing any PNGs.
+    // Never use it for publication decisions: a torn or stale note is ignored.
+    bool note(uint32_t index, Failure failure) {
+        if (!attached() || !base.filesystem) return false;
+        std::string data;
+        Codec io{data, false};
+        io.token(base);
+        io.scalar(index);
+        io.scalar(failure);
+        io.finish();
+        auto n = pwrite(lease, data.data(), data.size(), 0);
+        if (fversion(lease, &guard)) return false;
+        return n == ssize_t(data.size()) && !fsync(lease) && attached();
+    }
+    Failure last_failure(uint32_t &index) const {
+        std::string data;
+        file_version_t version{};
+        Failure failure{};
+        Codec io{data, true};
+        struct stat st{};
+        if (owned(lease, st) && st.st_size <= 128 && !lseek(lease, 0, SEEK_SET) && read_bytes(lease, data) &&
+            io.token(version) && exact(version, base) && io.scalar(index) && io.scalar(failure) &&
+            failure <= Failure::Unsynced && io.finish()) return failure;
+        return Failure::Clear;
+    }
 };
 } // namespace SzpontView

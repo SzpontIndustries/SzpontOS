@@ -3,6 +3,7 @@
 #include "DocumentHandoff.hpp"
 #include "ViewerPreferencesJournal.hpp"
 #include "SingleExportJournal.hpp"
+#include "ExportCapacity.hpp"
 #include <cstdio>
 #include <cerrno>
 #include <sys/inotify.h>
@@ -169,6 +170,10 @@ struct ImageViewerWindow::Export {
     std::shared_ptr<const Files> sheet;
     size_t active_cell{};
     PngSheet layout;
+    bool recipe{}, rebuilding{};
+    std::string space_preview;
+    int prepare_sheet(std::unique_ptr<SingleExportJournal::Profile> &lock);
+    int record_stage(SingleExportJournal::Profile &lock, const std::string &bytes);
     std::function<int(Worker &, Export &)> batch_step;
     std::function<int()> before_publish;
     bool checkpoint_unchanged{};
@@ -250,17 +255,21 @@ bool ImageViewerWindow::Export::transfer(std::string &bytes, bool reading) {
     BatchExportJournal::Codec io{bytes, reading};
     const bool is_sheet = reading ? journal.slot >= SingleExportJournal::first_sheet : bool(sheet);
     const uint32_t expected = is_sheet ? 0x31534853 : 0x31565053; // SHS1 / SPV1
-    uint32_t magic = expected;
+    constexpr uint32_t plan_magic = 0x32534853; // SHS2: pinned recipe, no staged bytes yet
+    uint32_t magic = recipe ? plan_magic : expected;
     auto previous = target.version.value_or(file_version_t{});
     auto &resize = frame.resize;
     auto &src = resize.source;
     auto &t = frame.transform;
     auto crop = frame.crop.value_or(PngRegion{});
     uint8_t flags = t.transpose | (t.flip_x << 1) | (t.flip_y << 2) | (bool(frame.crop) << 3) | (resize.nearest << 4);
-    if (!io.scalar(magic) || magic != expected || !io.path(target.path) || target.path.empty() ||
+    if (!io.scalar(magic) || (magic != expected && !(is_sheet && magic == plan_magic))) return false;
+    recipe = magic == plan_magic;
+    if (!io.path(target.path) || target.path.empty() ||
         !io.token(target.parent) || !target.parent.filesystem || !io.token(previous) ||
-        !io.path(temporary) || !io.token(staged) || !staged.filesystem || !io.scalar(proof.length) ||
-        proof.length <= 0 || proof.length > (80 << 20) || !io.scalar(proof.checksum) ||
+        !io.path(temporary) || !io.token(staged) || !io.scalar(proof.length) ||
+        (recipe ? (!temporary.empty() || staged.filesystem || proof.length) :
+                  (!staged.filesystem || proof.length <= 0 || proof.length > (80 << 20))) || !io.scalar(proof.checksum) ||
         !io.scalar(lease) || !io.token(checkpoint_version) || !io.scalar(edit_generation) ||
         !io.scalar(original.width) || !io.scalar(original.height) ||
         !io.scalar(flags) || flags > 31 || !io.scalar(resize.size.width) || !io.scalar(resize.size.height) ||
@@ -274,10 +283,61 @@ bool ImageViewerWindow::Export::transfer(std::string &bytes, bool reading) {
         if (flags & 8) frame.crop = crop;
         resize.nearest = flags & 16;
     }
+    if (recipe) return frame.valid(original);
     auto leaf = temporary.substr(temporary.rfind('/') + 1);
     return frame.valid(original) && target.path != temporary && parent_path(temporary) == folder &&
            leaf.size() == 24 && !leaf.compare(0, 12, ".szpontview-") &&
            leaf.find_first_not_of("0123456789abcdef", 12) == std::string::npos;
+}
+
+int ImageViewerWindow::Export::prepare_sheet(std::unique_ptr<SingleExportJournal::Profile> &lock) {
+    recipe = true;
+    std::string bytes;
+    if (!transfer(bytes, false)) return EINVAL;
+    if (!confirmed) {
+        ExportCapacity disk(folder);
+        disk.png(layout.dimensions(sheet->size()));
+        disk.journal(bytes.size() + folder.size() + 25, rebuilding ? bytes.size() : 0, true);
+        space_preview = disk.sheet_preview();
+        return 0;
+    }
+    if (int error = check_sources()) return error;
+    if (rebuilding) {
+        lock = std::make_unique<SingleExportJournal::Profile>(SingleExportJournal::name(journal.slot));
+        if (lock->open_locked(true) != ProfileRead::Loaded || !journal.current()) return EAGAIN;
+        return 0;
+    }
+    int error = journal.create(lock, bytes, checkpoint_unchanged, true);
+    if (error == ENOSPC && !lock) {
+        conflict = "Sheet log full; finish or forget an earlier sheet";
+        error = EBUSY;
+    }
+    if (error && checkpoint_unchanged) journal = {};
+    return error;
+}
+
+// Replace the pinned recipe in the same locked slot. A failed promotion
+// leaves the recipe resumable; an ambiguous promotion must retain the PNG.
+int ImageViewerWindow::Export::record_stage(SingleExportJournal::Profile &lock, const std::string &bytes) {
+    checkpoint_unchanged = true;
+    if (lock.snapshot([&](int, const std::string &) { return journal.current(); }) != ProfileRead::Loaded)
+        return EAGAIN;
+    file_version_t next{};
+    std::string message;
+    int cause = 0;
+    auto result = lock.publish([&](FILE *out) {
+        if (fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size() && !fflush(out) && !ferror(out)) return true;
+        cause = errno;
+        return false;
+    }, {}, message, [&](int fd, const std::string &) {
+        std::string check;
+        return journal.read_record(fd, next, check) && check == bytes;
+    });
+    checkpoint_unchanged = result == ProfileSave::Failed;
+    if (!checkpoint_unchanged && next.filesystem) journal.version = next;
+    if (result == ProfileSave::Saved) return 0;
+    if (!cause) cause = errno;
+    return BatchExportJournal::classify(cause) == BatchExportJournal::Failure::Clear ? EIO : cause;
 }
 
 bool ImageViewerWindow::Export::verified(int fd) const {
@@ -524,6 +584,7 @@ struct ImageViewerWindow::Worker {
             const std::atomic<uint64_t> &generation, uint64_t ticket);
     };
     struct Job {
+        PngSize *measure{};
         std::shared_ptr<Document> document;
         uint64_t generation{}, revision{};
         View view;
@@ -1222,8 +1283,10 @@ public:
 // The batch owns a separate decoder generation and publication lock. The main
 // window can navigate or edit without changing the frozen selection or pixels.
 struct ImageViewerWindow::BatchWindow final : Window {
+    using Failure = BatchExportJournal::Failure;
     struct Row {
         enum State : uint8_t { Unpublished, Staged, Sync, Saved } state{};
+        Failure failure{};
         std::string path, temporary, result;
         file_version_t staged{};
         PngProof proof;
@@ -1243,6 +1306,10 @@ struct ImageViewerWindow::BatchWindow final : Window {
     std::shared_ptr<Files> sources;
     std::vector<Row> rows;
     std::string folder;
+    std::string estimate, log_estimate;
+    std::shared_ptr<Label> capacity = std::make_shared<Label>();
+    std::shared_ptr<Label> log_capacity = std::make_shared<Label>();
+    std::shared_ptr<Button> recheck = std::make_shared<Button>("Recheck space");
     file_version_t parent{};
     int longest{};
     bool keep{}, nearest{}, running{}, started{}, preview{};
@@ -1281,7 +1348,16 @@ struct ImageViewerWindow::BatchWindow final : Window {
         place(limit, 278, 48, 108);
         place(pixels, 406, 48, 280);
         place(copies, 14, 84, 676);
-        place(list, 14, 122, 676, 218);
+        place(list, 14, 122, 676, 166);
+        place(capacity, 14, 290, 676, 26);
+        place(log_capacity, 14, 316, 676, 26);
+        place(recheck, 208, 472, 148);
+        recheck->on_click.connect([this] {
+            if (active) return;
+            if (blocked) return load_record();
+            preview = false;
+            prepare(false, true);
+        });
         place(open_results, 14, 350, 152);
         place(reveal, 176, 350, 168);
         place(save_paths, 354, 350, 158);
@@ -1294,7 +1370,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         place(totals, 14, 416, 676, 26);
         place(message, 14, 442, 676, 26);
         place(back, 14, 472, 190);
-        place(action, 316, 472, 242);
+        place(action, 360, 472, 198);
         place(cancel, 570, 472, 120);
         place(forget, 14, 516, 190);
         place(replace, 316, 516, 374);
@@ -1349,21 +1425,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
         select_sources(selected);
         if (worker->started) {
             Application::instance()->watch_fd(worker->fd, [this] { receive(); });
-            message->set_text("Looking for a saved PNG batch…");
-            auto job = std::make_shared<Export>();
-            job->batch_step = [this](Worker &, Export &task) {
-                std::string bytes;
-                if (int error = journal.load(bytes)) return error;
-                if (bytes.empty()) return 0;
-                if (!transfer(bytes, true)) return EINVAL;
-                for (auto &row : rows) {
-                    if (task.cancelled) return ECANCELED;
-                    if (row.state != Row::Unpublished) verify(row, task);
-                    row.ready = false;
-                }
-                return 0;
-            };
-            submit(job);
+            load_record();
         }
         else {
             message->set_text("Cannot start export worker");
@@ -1375,6 +1437,30 @@ struct ImageViewerWindow::BatchWindow final : Window {
     }
 
     ~BatchWindow() override { shutdown(); }
+    void load_record() {
+        message->set_text("Looking for a saved PNG batch…");
+        operation = Operation::Load;
+        blocked = running = preview = false;
+        journal_error = 0;
+        auto job = std::make_shared<Export>();
+        job->batch_step = [this](Worker &, Export &task) {
+            std::string bytes;
+            rows.clear();
+            if (int error = journal.load(bytes)) return error;
+            if (bytes.empty()) return 0;
+            if (!transfer(bytes, true)) return EINVAL;
+            uint32_t index{};
+            auto failure = journal.last_failure(index);
+            if (failure != Failure::Clear && index < rows.size()) rows[index].failure = failure;
+            for (auto &row : rows) {
+                if (task.cancelled) return ECANCELED;
+                if (row.state != Row::Unpublished) verify(row, task);
+                row.ready = false;
+            }
+            return 0;
+        };
+        submit(job);
+    }
     void shutdown() {
         if (!worker) return;
         if (worker->started && Application::instance()) Application::instance()->unwatch_fd(worker->fd);
@@ -1392,6 +1478,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
         if (event.keysym() == XK_Escape) close();
     }
     void controls() {
+        recheck->set_enabled(worker->started && !active && (blocked || started || preview));
+        recheck->set_text(blocked ? "Reload record" : "Recheck space");
         confirm_forget = false;
         forget->set_text("Forget record");
         forget->set_enabled(!active && recorded && !blocked);
@@ -1413,6 +1501,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
         update();
     }
     void select_sources(int selected) {
+        capacity->set_text("");
+        log_capacity->set_text("");
         preview = false;
         totals->set_text("");
         std::vector<ListEntry> items;
@@ -1452,7 +1542,11 @@ struct ImageViewerWindow::BatchWindow final : Window {
         cursor = 0;
         operation = Operation::Begin;
         auto job = std::make_shared<Export>();
-        job->batch_step = [this](Worker &, Export &) { return checkpoint(); };
+        job->batch_step = [this](Worker &, Export &task) {
+            if (int error = checkpoint(&task.checkpoint_unchanged)) return error;
+            journal.note(0, Failure::Clear);
+            return 0;
+        };
         submit(job);
     }
 
@@ -1579,9 +1673,9 @@ struct ImageViewerWindow::BatchWindow final : Window {
     } catch (const std::bad_alloc &) { message->set_text("Not enough memory for the result collection"); }
     bool transfer(std::string &bytes, bool reading) {
         BatchExportJournal::Codec io{bytes, reading};
-        uint32_t magic = 0x31425053, count = rows.size(); // SPB1
+        uint32_t magic = 0x32425053, count = rows.size(); // SPB2; still accept SPB1
         uint8_t flags = keep | (nearest << 1);
-        if (!io.scalar(magic) || magic != 0x31425053 || !io.scalar(count) || !count || count > 4096 ||
+        if (!io.scalar(magic) || (magic != 0x31425053 && magic != 0x32425053) || !io.scalar(count) || !count || count > 4096 ||
             !io.scalar(flags) || flags > 3 || !io.scalar(longest) || longest < 0 || longest > PngSize::max_side ||
             !io.path(folder) || folder.empty() || !io.token(parent) || !parent.filesystem) return false;
         if (reading) {
@@ -1600,6 +1694,7 @@ struct ImageViewerWindow::BatchWindow final : Window {
                 !io.scalar(st.st_ctime) || !io.scalar(st.st_ctim.tv_nsec) || !io.path(row.path) ||
                 !io.scalar(row.state) || row.state > Row::Saved || !io.path(row.temporary) || !io.token(row.staged) ||
                 !io.scalar(row.proof.length) || !io.scalar(row.proof.checksum)) return false;
+            if (magic == 0x32425053 && (!io.scalar(row.failure) || row.failure > Failure::Unsynced)) return false;
             if (!row.path.empty() && (parent_path(row.path) != folder || row.path.size() < 5 ||
                 row.path.compare(row.path.size() - 4, 4, ".png") || !names.insert(row.path).second ||
                 !S_ISREG(st.st_mode) || !has_choice(entry))) return false;
@@ -1619,8 +1714,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
         journal_error = transfer(bytes, false) ? journal.store(bytes, unchanged) : EINVAL;
         return journal_error;
     }
-    void prepare(bool all) {
-        if (!started) {
+    void prepare(bool all, bool reuse = false) {
+        if (!started && !reuse) {
             folder = destination->text();
             while (folder.size() > 1 && folder.back() == '/') folder.pop_back();
             if (folder.empty() || folder.find('\0') != std::string::npos || folder.size() >= 256)
@@ -1644,12 +1739,12 @@ struct ImageViewerWindow::BatchWindow final : Window {
         message->set_text("Checking sources and output names…");
         operation = Operation::Plan;
         auto job = std::make_shared<Export>();
-        job->batch_step = [this](Worker &, Export &task) { return plan(task); };
+        job->batch_step = [this](Worker &engine, Export &task) { return plan(engine, task); };
         submit(std::move(job));
     }
 
     // Worker only. The UI reads the plan after the ready_export handoff.
-    int plan(Export &task) {
+    int plan(Worker &engine, Export &task) {
         if (rows.size() > 4096) return E2BIG;
         if (!absolute(folder) || folder.size() >= 256) return ENAMETOOLONG;
         File dir(folder, O_DIRECTORY | O_NOFOLLOW);
@@ -1716,6 +1811,28 @@ struct ImageViewerWindow::BatchWindow final : Window {
             row.ready = !error;
             row.result = !error ? "Ready" : error == EEXIST ? "Skipped: name conflict" : strerror(error);
         }
+        ExportCapacity disk(folder);
+        std::string bytes;
+        if (!transfer(bytes, false)) return EINVAL;
+        size_t journal_bytes = bytes.size();
+        for (size_t i = 0; i < rows.size(); ++i) {
+            if (task.cancelled) return ECANCELED;
+            if (!rows[i].ready || rows[i].state != Row::Unpublished) continue;
+            Worker::Job input;
+            PngSize size;
+            input.measure = &size;
+            input.generation = task.generation;
+            input.document = std::make_shared<Document>();
+            input.document->collection = sources;
+            input.document->position = i;
+            input.document->path = (*sources)[i].path;
+            if (!engine.decode(input)) size = {};
+            disk.png(size.fit_inside(longest));
+            journal_bytes += folder.size() + (folder == "/" ? 0 : 1) + 24;
+        }
+        disk.journal(journal_bytes, journal.size());
+        estimate = disk.summary();
+        log_estimate = disk.log();
         return 0;
     }
     void restore(const Row &row, Export &output) {
@@ -1751,11 +1868,22 @@ struct ImageViewerWindow::BatchWindow final : Window {
     }
     int export_row(Worker &engine, Export &output) {
         auto &row = rows[cursor];
+        row.failure = Failure::Clear;
         int error = row.state == Row::Unpublished ? convert(engine, output) : resume_stage(engine, output);
-        if (journal_error) return journal_error;
+        row.failure = BatchExportJournal::classify(error);
+        if (journal_error) {
+            journal.note(cursor, journal.sync_pending ? Failure::Unsynced : row.failure);
+            return journal_error;
+        }
         if (output.outcome == Export::Published) {
             row.state = error ? Row::Sync : Row::Saved;
-            if (int failure = checkpoint()) return failure;
+            if (error && row.failure == Failure::Clear) row.failure = Failure::Unsynced;
+        }
+        if (output.outcome == Export::Published || row.failure != Failure::Clear) {
+            if (int failure = checkpoint()) {
+                journal.note(cursor, row.failure != Failure::Clear ? row.failure : BatchExportJournal::classify(failure));
+                return failure;
+            }
         }
         return error;
     }
@@ -1816,9 +1944,20 @@ struct ImageViewerWindow::BatchWindow final : Window {
         if (operation == Operation::Open || operation == Operation::Reveal || operation == Operation::List)
             return finish_results(job->error);
         if (journal_error || ((operation == Operation::Load || operation == Operation::Forget || operation == Operation::Begin) && job->error)) {
-            blocked = true;
+            bool retry_plan = operation == Operation::Begin && job->checkpoint_unchanged &&
+                              BatchExportJournal::classify(job->error) != Failure::Clear;
+            blocked = !retry_plan;
+            if (retry_plan) {
+                journal_error = 0;
+                preview = true;
+                report(false);
+            }
+            if (running) report(true);
             controls();
-            return message->set_text(std::string("Batch journal: ") + strerror(job->error) + ". Close and reopen Batch PNG.");
+            auto cause = BatchExportJournal::classify(job->error);
+            return message->set_text(std::string("Batch journal: ") + (journal.sync_pending ? "Sync unconfirmed" :
+                cause == Failure::Clear ? strerror(job->error) : BatchExportJournal::describe(cause)) +
+                (retry_plan ? ". Recheck space and retry." : ". Reload record to retry."));
         }
         if (operation == Operation::Forget || operation == Operation::Load) {
             if (operation == Operation::Forget || rows.empty()) {
@@ -1862,19 +2001,21 @@ struct ImageViewerWindow::BatchWindow final : Window {
         else if (row.state == Row::Saved) row.result = "Saved";
         else if (row.state == Row::Staged) row.result = job->conflict ? job->conflict : "Check staged PNG";
         else if (job->cancelled) row.result = "Cancelled";
-        else if (job->error == ENOSPC || job->error == EACCES) row.result = strerror(job->error);
+        else if (row.failure != Failure::Clear) row.result = "Not published";
         else if (job->conflict) row.result = job->conflict;
         else row.result = job->error == EAGAIN ? "Source or destination changed" : strerror(job->error);
         ++cursor;
-        if (job->error == ENOSPC) {
+        if (row.failure == Failure::Space || row.failure == Failure::Quota) {
             report(true);
-            return message->set_text("No space left. Free space, then verify and resume the saved batch.");
+            return message->set_text(std::string(BatchExportJournal::describe(row.failure)) + ". Free space, recheck and resume.");
         }
         if (job->cancelled) return report(true);
         advance();
     }
     void report(bool stopped) {
         running = false;
+        capacity->set_text(preview ? estimate : "");
+        log_capacity->set_text(preview ? log_estimate : "");
         size_t saved = 0, pending = 0, sync = 0, unfinished = 0;
         std::vector<ListEntry> items;
         for (size_t i = 0; i < rows.size(); ++i) {
@@ -1887,7 +2028,9 @@ struct ImageViewerWindow::BatchWindow final : Window {
             else if (row.state == Row::Sync && !row.conflict) ++sync;
             else if (!row.ready) ++unfinished;
             if (row.ready) ++pending;
-            items.push_back({row.result + "   " + row.path.substr(row.path.rfind('/') + 1), (*sources)[i].path, {}});
+            auto reason = row.failure == Failure::Clear ? std::string{} :
+                std::string(BatchExportJournal::describe(row.failure)) + " · ";
+            items.push_back({reason + row.result + "   " + row.path.substr(row.path.rfind('/') + 1), (*sources)[i].path, {}});
         }
         list->set_multiple(started);
         list->set_entries(std::move(items));
@@ -1899,8 +2042,8 @@ struct ImageViewerWindow::BatchWindow final : Window {
         message->set_text(!started ? "Review output names before exporting." : preview ?
             "Ctrl/Shift: select confirmed PNGs or retry ready rows." :
             std::string(stopped ? "Stopped · " : "") + "Ctrl/Shift: select PNGs. Verify batch to retry.");
-        action->set_enabled(!preview || pending != 0);
-        retry->set_enabled(started && preview && pending != 0);
+        action->set_enabled(!blocked && (!preview || pending != 0));
+        retry->set_enabled(!blocked && started && preview && pending != 0);
     }
 };
 
@@ -2387,7 +2530,9 @@ void ImageViewerWindow::choose_batch() try {
             files.push_back(std::move(entry));
         }
     }
-    batch_window_ = std::make_shared<BatchWindow>(*this, std::move(files), directory_, selected);
+    auto destination = directory_;
+    if (destination.empty() && size_t(selected) < files.size()) destination = parent_path(files[selected].path);
+    batch_window_ = std::make_shared<BatchWindow>(*this, std::move(files), destination, selected);
     batch_window_->show();
 } catch (const std::bad_alloc &) {
     fail(current_file_, "Not enough memory for batch export");
@@ -2471,6 +2616,12 @@ void ImageViewerWindow::review_png(unsigned first) {
             SingleExportJournal::Profile lock(SingleExportJournal::name(i));
             std::string bytes;
             if (!record.load(lock, bytes) || !job->transfer(bytes, true)) return EIO;
+            if (job->recipe) {
+                job->rebuilding = true;
+                job->conflict = job->target.conflict();
+                if (job->conflict || job->check_sources()) return EIO;
+                return 0;
+            }
             job->directory = std::make_unique<File>(job->folder, O_DIRECTORY | O_NOFOLLOW);
             job->outcome = Export::Unknown;
             int error = job->reconcile(0, true);
@@ -2492,7 +2643,7 @@ void ImageViewerWindow::review_png(unsigned first) {
             return;
         }
         auto next = [this, job] { review_png(job->journal.slot + 1); };
-        if (error && error != EAGAIN) {
+        if (job->recipe || (error && error != EAGAIN)) {
             auto forget = [this, job] {
                 confirm_->present("Forget PNG record?", "Only the record will be removed. Image files and snapshots stay on disk.",
                     "Forget", [this, job] {
@@ -2506,9 +2657,18 @@ void ImageViewerWindow::review_png(unsigned first) {
                         });
                     });
             };
-            if (job->sheet && job->journal.version.filesystem)
+            if (job->rebuilding && !error) {
+                confirm_->present("Unfinished contact sheet", job->target.path + "\nCheck space and resume from pinned images?",
+                    "Recheck", [this, job] {
+                        if (refresh_blocked() || pending_sync_ || worker_->stopping) return;
+                        job->document = current_;
+                        job->displayed = displayed_;
+                        job->generation = worker_->generation;
+                        submit_export(job);
+                    }, "Forget…", forget);
+            } else if (job->sheet && job->journal.version.filesystem)
                 confirm_->present("Unverified contact sheet", job->target.path +
-                    "\nPNG missing, changed or incomplete. Files kept.", "Next", next, "Forget…", forget);
+                    (job->recipe ? "\nSource or target changed. Files kept." : "\nPNG missing, changed or incomplete. Files kept."), "Next", next, "Forget…", forget);
             else if (job->journal.version.filesystem)
                 confirm_->present("Unverified PNG export", "Files kept. Use Resume for unsaved edits.", "Next", next, "Forget…", forget);
             else confirm_->present("Unreadable PNG record", "Files kept. Use Resume for unsaved edits.", "Next", next);
@@ -2770,6 +2930,11 @@ void ImageViewerWindow::export_failed(Export &job, const std::string &reason) {
         return resolve_sync(std::exchange(job.proceed, {}));
     }
     if (job.sheet) {
+        if (job.journal.version.filesystem) {
+            confirm_->present("Contact sheet paused", reason + "\nPlan kept in PNG log.", "Recheck",
+                [this, slot = job.journal.slot] { review_png(slot); });
+            return;
+        }
         confirm_->present("Contact sheet not saved", status_, "Sheet options", [this] { choose_sheet(); });
         return;
     }
@@ -2875,7 +3040,7 @@ int ImageViewerWindow::Worker::compose(Export &job, ImagePixels &canvas) {
     if (int error = job.layout.create(canvas, job.sheet->size(), job.cancelled)) return error;
     for (size_t i = 0; i < job.sheet->size(); ++i) {
         if (job.cancelled || job.generation != generation) return ECANCELED;
-        if (i == job.active_cell) {
+        if (i == job.active_cell && !job.rebuilding) {
             if (int error = job.layout.place(canvas, i, job.pixels(), job.frame.transform,
                                              job.frame.region(), job.cancelled)) return error;
             continue;
@@ -2890,6 +3055,20 @@ int ImageViewerWindow::Worker::compose(Export &job, ImagePixels &canvas) {
         if (!decode(input)) {
             job.conflict = input.error;
             return input.conflict ? EAGAIN : EIO;
+        }
+        if (i == job.active_cell) {
+            auto size = doc.original.oriented_size();
+            if (!(size == job.original) || !job.frame.valid(size)) return EAGAIN;
+            auto &scale = job.frame.resize;
+            if (!(scale == Frame::original(size).resize)) {
+                ImagePixels resized;
+                if (int error = resample(doc.original, scale.size, scale.nearest, resized, generation,
+                                         job.generation, scale.source)) return error;
+                doc.original = std::move(resized);
+            }
+            if (int error = job.layout.place(canvas, i, doc.original, job.frame.transform,
+                                             job.frame.region(), job.cancelled)) return error;
+            continue;
         }
         if (int error = job.layout.place(canvas, i, doc.original, {}, {0, 0, doc.original.oriented_size()},
                                          job.cancelled)) return error;
@@ -2908,7 +3087,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
         if (lock->open_locked(true) != ProfileRead::Loaded) return EIO;
         return job.resume();
     }
-    if (job.copy_fd < 0) {
+    if (job.copy_fd < 0 && !job.rebuilding) {
         job.original = job.document->original.oriented_size();
         if (!job.frame.valid(job.original) || !(job.frame.resize.size == job.pixels().oriented_size())) return EINVAL;
     }
@@ -2946,14 +3125,16 @@ int ImageViewerWindow::Worker::save(Export &job) {
         if (!S_ISREG(current.info.st_mode) || current.info.st_nlink != 1 ||
             current.same_object(job.displayed) || access(path.c_str(), W_OK)) return EACCES;
         if (job.sheet) for (const auto &entry : *job.sheet)
-            if (current.same_object(entry.pinned)) return EACCES;
+            if (current.same_object(entry.pinned) || current.matches_token(entry.version)) return EACCES;
         // Return to X11 for consent before staging. On resubmission we run
         // the same checks against the original selection, never a new one.
-        if (!job.confirmed) return 0;
+        if (!job.confirmed && !job.sheet) return 0;
     }
     if (cancelled()) return ECANCELED;
     ImagePixels canvas;
     if (job.sheet) {
+        if (int error = job.prepare_sheet(lock)) return error;
+        if (!job.confirmed) return 0;
         if (int error = compose(job, canvas)) return error;
         if (cancelled()) return ECANCELED;
     }
@@ -2993,8 +3174,10 @@ int ImageViewerWindow::Worker::save(Export &job) {
     if (journaled) {
         if (fsync(directory.fd)) return abandon(errno);
         std::string bytes;
+        job.recipe = false;
         if (!job.transfer(bytes, false)) return abandon(EINVAL);
-        int failure = job.journal.create(lock, bytes, job.checkpoint_unchanged, bool(job.sheet));
+        int failure = job.sheet ? job.record_stage(*lock, bytes) :
+            job.journal.create(lock, bytes, job.checkpoint_unchanged, false);
         if (failure && job.checkpoint_unchanged) return abandon(failure);
         if (failure) {
             job.outcome = Export::Unknown;
@@ -3364,9 +3547,13 @@ bool ImageViewerWindow::Worker::decode_pixels(Job &job, std::string &encoded) {
     if (w <= 0 || h <= 0 || w > STBI_MAX_DIMENSIONS || h > STBI_MAX_DIMENSIONS ||
         static_cast<size_t>(w) * h > (16u << 20)) return fail("Image exceeds dimension or memory limit");
     if (job.comparing && size_t(w) * h * 8 > job.budget) return fail("Comparison exceeds memory limit");
-    if (!complete_payload(bytes, size, w, h)) return fail("Incomplete or corrupt image");
     const int orientation = jpeg_orientation(bytes, size, generation, job.generation);
     if (obsolete(job)) return false;
+    if (job.measure) {
+        *job.measure = orientation >= 5 ? PngSize{h, w} : PngSize{w, h};
+        return true;
+    }
+    if (!complete_payload(bytes, size, w, h)) return fail("Incomplete or corrupt image");
     int decoded_w, decoded_h;
     std::unique_ptr<unsigned char, decltype(&stbi_image_free)> data(
         stbi_load_from_memory(bytes, size, &decoded_w, &decoded_h, &channels, 4), stbi_image_free);
@@ -3921,20 +4108,26 @@ void ImageViewerWindow::receive_render() try {
                     succeeded = true;
                 }
             } else if (output->cancelled) notice_ = "PNG export cancelled";
-            else if (!output->error && output->target.version && !output->confirmed) {
-                confirm_->present("Replace existing PNG?", filename_only(output->target.path) +
-                                  "\nThe previous contents will be replaced.", "Replace", [this, output] {
+            else if (!output->error && (output->target.version || output->sheet) && !output->confirmed) {
+                confirm_->present(output->target.version ? "Replace existing PNG?" : "Save 1 sheet PNG? Est. / free",
+                                  output->sheet ? output->space_preview : filename_only(output->target.path) +
+                                  "\nThe previous contents will be replaced.", output->target.version ? "Replace" : "Save", [this, output] {
                     if (worker_->stopping || exporting_) return;
                     if (output->generation != worker_->generation || output->document != current_ ||
-                        !(output->frame == painted_.frame()) ||
+                        (!output->rebuilding && !(output->frame == painted_.frame())) ||
                         loading_ || transforming()) {
                         fail(output->target.path, "Image changed; export cancelled");
                         return;
                     }
                     output->confirmed = true;
                     submit_export(output);
-                });
+                }, output->sheet ? "Recheck" : "", output->sheet ? std::function<void()>([this, output] {
+                    if (!refresh_blocked() && output->generation == worker_->generation && output->document == current_)
+                        submit_export(output);
+                }) : std::function<void()>{});
             } else if (output->conflict) export_failed(*output, output->conflict);
+            else if (BatchExportJournal::classify(output->error) == BatchExportJournal::Failure::Quota)
+                export_failed(*output, "Disk quota exceeded");
             else if (output->error == ENOSPC) export_failed(*output, "No space left on device");
             else if (output->error == EACCES) export_failed(*output, "Choose a separate writable PNG file");
             else if (output->error == EAGAIN || output->error == EEXIST || output->error == ENOENT)

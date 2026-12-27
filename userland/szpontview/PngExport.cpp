@@ -7,6 +7,16 @@
 #include <zlib.h>
 
 namespace SzpontView {
+static constexpr unsigned idat_size = 32768;
+
+uint64_t PngSize::png_bound() const {
+    if (!valid()) return 0;
+    // RGBA8 and one filter byte per row, default zlib window and memory
+    // settings, no intermediate flush. Allow a final empty IDAT at a boundary.
+    uint64_t stream = compressBound((4UL * width + 1) * height);
+    return 8 + 25 + 12 + stream + 12 * (1 + stream / idat_size);
+}
+
 PngSize PngSize::fit_inside(int longest) const {
     int side = std::max(width, height);
     if (longest <= 0 || side <= longest) return *this;
@@ -231,7 +241,7 @@ int write_png(Writer &writer, const ImagePixels &image, Orientation transform, P
     // One scanline and one IDAT block in addition to zlib's fixed workspace.
     std::unique_ptr<unsigned char[]> row(new (std::nothrow) unsigned char[1 + w * 4]);
     if (!row) return ENOMEM;
-    unsigned char output[32768];
+    unsigned char output[idat_size];
     z_stream stream{};
     if (deflateInit(&stream, Z_BEST_SPEED) != Z_OK) return ENOMEM;
     std::unique_ptr<z_stream, decltype(&deflateEnd)> cleanup(&stream, deflateEnd);

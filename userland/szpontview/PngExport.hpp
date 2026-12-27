@@ -37,6 +37,7 @@ struct PngSize {
     }
     static constexpr int max_side = 16384;
     PngSize fit_inside(int longest) const;
+    uint64_t png_bound() const;
     bool valid() const {
         return width > 0 && height > 0 && width <= max_side && height <= max_side &&
                int64_t(width) * height <= (16 << 20);
