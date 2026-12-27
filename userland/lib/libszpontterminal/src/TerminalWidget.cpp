@@ -233,6 +233,7 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
 
     auto &tm = ThemeManager::instance();
     if (mode_ == Mode::Interactive) {
+        add_menu_action("Browse history  Ctrl+Shift+M", [this] { toggle_history(); });
         add_menu_action("Export selection…  Ctrl+Shift+S", [this] { export_text(TerminalSession::ExportRange::Selection); });
         add_menu_action("Export history…  Ctrl+Shift+H", [this] { export_text(TerminalSession::ExportRange::History); });
         replace_dialog_ = std::make_shared<DialogPanel>();
@@ -294,7 +295,7 @@ void TerminalWidget::sync_blink() {
     const auto &session = *state_.session;
     auto *app = Application::instance();
     if (!cursor_focused() || !session.cursor_visible() || !session.cursor_blink() ||
-        session.scroll_offset() || (mode_ != Mode::Preview && !session.alive())) {
+        state_.browse || session.scroll_offset() || (mode_ != Mode::Preview && !session.alive())) {
         if (app && blink_timer_) app->cancel_timer(blink_timer_);
         blink_timer_ = 0;
         reset_blink();
@@ -568,6 +569,10 @@ bool TerminalWidget::commit_start(int code, const std::vector<std::string> &exec
             show_toast("Paste cancelled: terminal mode changed");
         }
         auto &frame = session->frame_;
+        if (state_.browse) {
+            if (session->alt_screen()) state_.browse.reset();
+            else if (!frame) reveal_history_cursor();
+        }
         if (frame || (drag_timer_ && !session->selection().origin)) stop_drag();
         bool alternate = frame ? frame->alternate : session->alt_screen();
         if (!session->mouse_tracking() || state_.alternate != alternate) {
@@ -644,6 +649,7 @@ bool TerminalWidget::commit_start(int code, const std::vector<std::string> &exec
 }
 
 void TerminalWidget::toggle_search() {
+    if (state_.browse) toggle_history();
     if (state_.review) cancel_paste();
     search_open_ = !search_open_;
     search_box_->set_visible(search_open_);
@@ -764,6 +770,12 @@ void TerminalWidget::reset_zoom() {
 }
 
 void TerminalWidget::copy_selection() {
+    if (state_.browse) {
+        if (!history_selection_valid()) return;
+        if (!state_.browse->text) return show_toast("Selection too large");
+        if (state_.browse->text->empty()) return show_toast("Empty selection");
+        publish_selection(X11Backend::Channel::Primary);
+    }
     publish_selection(X11Backend::Channel::Clipboard);
 }
 
@@ -771,7 +783,9 @@ void TerminalWidget::publish_selection(X11Backend::Channel channel) {
     if (mode_ == Mode::Preview || !window() || state_.session->frame_) return;
     const auto &sel = state_.session->selection();
     if (!sel.active) return;
-    auto text = state_.session->extract_text(sel.anchor, sel.end);
+    std::string extracted;
+    if (!state_.browse) extracted = state_.session->extract_text(sel.anchor, sel.end);
+    const auto &text = state_.browse ? *state_.browse->text : extracted;
     if (!text.empty()) {
         bool copied = X11Backend::instance().copy_text(window()->backend_handle(), text, channel);
         if (channel == X11Backend::Channel::Clipboard) show_toast(copied ? "Copied" : "Copy failed");
@@ -886,7 +900,7 @@ bool TerminalWidget::paste_paths(const std::vector<std::string> &paths) {
     // XDND can leave X focus with the source. Require the terminal itself
     // to own focus inside the target window, not a search field or dialog.
     if (paths.empty() || mode_ == Mode::Preview || !window() || !is_visible() || !is_focused() ||
-        closing() || finished() || state_.review) return false;
+        closing() || finished() || state_.review || state_.browse) return false;
     auto session = state_.session;
     cancel_paste();
     auto group = session->foreground_group();
@@ -947,6 +961,7 @@ static bool paste_control(uint32_t cp) {
 }
 
 void TerminalWidget::request_paste(X11Backend::Channel channel) {
+    if (state_.browse) return;
     if (mode_ == Mode::Preview || !window() || closing() || finished() || state_.review) return;
     auto session = state_.session;
     cancel_paste();
@@ -1170,7 +1185,26 @@ void TerminalWidget::on_paint(Painter &painter) {
 
     paint_terminal(painter, pal);
     paint_scrollbar(painter, pal);
-    if (profile_.status_bar) paint_status_bar(painter, pal);
+    if (state_.browse) {
+        const auto &sess = *state_.session;
+        const auto &sel = sess.frame_ ? sess.frame_->selection : state_.session->selection();
+        auto &theme = current_theme();
+        Rect bar = status_rect_;
+        if (!profile_.status_bar) {
+            int row = sel.end.line - state_.session->visible_first_line();
+            bar = {0, row >= state_.session->rows() / 2 ? 0 : height() - ui_px(24), width(), ui_px(24)};
+        }
+        std::string hint = "History · Space: mark · Shift: extend · Ctrl+←/→: word · Enter: copy · Esc: exit";
+        if (state_.browse->marked)
+            hint = "Anchor " + std::to_string(sel.anchor.line + 1) + ":" +
+                   std::to_string(sel.anchor.col + 1) + (state_.browse->sticky ? " · Space: clear" : " · Shift: extend") +
+                   " · Enter: copy · Esc: exit";
+        if (!toast_text_.empty() && std::chrono::steady_clock::now() < toast_until_) hint = toast_text_;
+        if (!sel.active) hint = "History anchor lost · Move to restart · Esc: exit";
+        painter.fill_rect(bar, pal.chrome_bg);
+        painter.draw_text(bar, hint, theme.caption_font(), sel.active ? pal.accent : theme.warning(),
+                          TextAlignment::Left, VerticalAlignment::Center);
+    } else if (profile_.status_bar) paint_status_bar(painter, pal);
     if (!state_.export_message.empty()) {
         const auto &theme = current_theme();
         Rect bar{0, height() - ui_px(28), width(), ui_px(28)};
@@ -1278,7 +1312,7 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
                     painter.fill_rect(cr, pal.accent.with_opacity(0.18f));
             }
 
-            if (sel.active) {
+            if (sel.active && (!state_.browse || state_.browse->marked)) {
                 TermCoord here{abs_line, c};
                 if (!(TermCoord{abs_line, c + cell.width - 1} < sel_a) && !(sel_b < here)) {
                     painter.fill_rect(cr, pal.accent.with_opacity(0.32f));
@@ -1299,11 +1333,19 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
             if (cell.attrs & AttrDim) fg = fg.with_opacity(0.55f);
 
             draw_cell(cell, cr, fg);
+            if (state_.browse && sel.active) {
+                auto covers = [&](TermCoord p) {
+                    return p.line == abs_line && c <= p.col && p.col < c + cell.width;
+                };
+                if (covers(sel.end)) painter.draw_rect(cr, pal.cursor, std::max(1, ui_px(2)));
+                if (state_.browse->marked && covers(sel.anchor))
+                    painter.fill_rect({px, py + cell_h_ - ui_px(3), cr.width, ui_px(3)}, current_theme().warning());
+            }
         }
     }
 
     // Cursor
-    if (sess.scroll_offset() == 0 && sess.cursor_visible() &&
+    if (!state_.browse && sess.scroll_offset() == 0 && sess.cursor_visible() &&
         (!sess.cursor_blink() || cursor_blink_on_ || !cursor_focused())) {
         int cx = grid_rect_.x + sess.cursor_x() * cell_w_;
         int cy = grid_rect_.y + sess.cursor_y() * cell_h_;
@@ -1471,6 +1513,7 @@ void TerminalWidget::extend_drag() {
 
 void TerminalWidget::on_mouse_down(MouseEvent &event) {
     if (mode_ == Mode::Preview || !window()) return;
+    if (state_.browse) { set_focus(); event.accept(); return; }
     if (state_.review) {
         event.accept();
         if (event.button() != MouseButton::Left) return;
@@ -1565,7 +1608,7 @@ void TerminalWidget::on_mouse_down(MouseEvent &event) {
 }
 
 void TerminalWidget::on_mouse_move(MouseEvent &event) {
-    if (state_.review) { event.accept(); return; }
+    if (state_.review || state_.browse) { event.accept(); return; }
     if (mode_ == Mode::Preview || !window()) return;
     if (menu_open_) {
         int next = -1;
@@ -1626,6 +1669,7 @@ void TerminalWidget::on_mouse_up(MouseEvent &event) {
 }
 
 void TerminalWidget::on_mouse_wheel(MouseEvent &event) {
+    if (state_.browse) { event.accept(); return; }
     if (state_.review) { page_paste(event.wheel() > 0); event.accept(); return; }
     if (mode_ == Mode::Preview || !window()) return;
     auto &sess = *state_.session;
@@ -1636,6 +1680,140 @@ void TerminalWidget::on_mouse_wheel(MouseEvent &event) {
         if (sess.selection().origin) extend_drag();
     }
     event.accept();
+}
+
+void TerminalWidget::toggle_history() {
+    auto &sess = *state_.session;
+    if (state_.browse) {
+        state_.browse.reset();
+        if (!sess.alt_screen()) {
+            sess.selection() = {};
+            if (sess.frame_) sess.frame_->selection = {};
+            sess.scroll_to(0);
+        }
+    } else {
+        if (sess.alt_screen() || sess.frame_ || state_.mouse_buttons || state_.review) return;
+        cancel_paste();
+        if (search_open_) toggle_search();
+        menu_open_ = dragging_scrollbar_ = false;
+        stop_drag();
+        toast_text_.clear();
+        auto &browse = state_.browse.emplace();
+        auto &sel = sess.selection();
+        // Keep even an unmarked cursor as a one-graphic selection. The session
+        // remaps both inclusive edges on reflow and invalidates overwritten rows.
+        if (!sel.active) {
+            int line = sess.visible_first_line() + sess.cursor_y();
+            int last = std::max(0, sess.line_at(line).extent() - 1);
+            auto unit = sess.unit_at({line, std::min(last, sess.cursor_x())}, 1);
+            sel.extend(unit, unit);
+        } else browse.marked = true;
+        browse.revision = sess.text_revision_;
+        browse.text = sess.export_snapshot(TerminalSession::ExportRange::Selection);
+        reveal_history_cursor();
+    }
+    sync_blink();
+    update();
+}
+
+void TerminalWidget::reveal_history_cursor() {
+    auto &sess = *state_.session;
+    const auto &sel = sess.selection();
+    if (!sel.active) {
+        // Stay modal until explicit movement or Escape: never send the next
+        // Enter (intended to copy) to the foreground process after eviction.
+        *state_.browse = {};
+        return;
+    }
+    int first = sess.visible_first_line();
+    int row = sel.end.line - first;
+    if (state_.browse->cols != sess.cols()) {
+        state_.browse->cols = sess.cols();
+        state_.browse->column = sess.graphic_at(sel.end).col;
+    }
+    if (row < 0) sess.scroll_by(-row);
+    else if (row >= sess.rows()) sess.scroll_by(sess.rows() - 1 - row);
+}
+
+bool TerminalWidget::history_selection_valid() {
+    auto &sess = *state_.session;
+    if (sess.frame_ || sess.alt_screen() || !sess.selection().active) return false;
+    // A combining suffix can arrive without replacing the base cell. Never
+    // silently copy or extend a different string at the remapped coordinates.
+    if (state_.browse->revision != sess.text_revision_ &&
+        state_.browse->text != sess.export_snapshot(TerminalSession::ExportRange::Selection)) {
+        sess.selection() = {};
+        *state_.browse = {};
+        update();
+        return false;
+    }
+    return true;
+}
+
+void TerminalWidget::history_key(uint32_t sym, bool ctrl, bool shift) {
+    auto &sess = *state_.session;
+    if (sym == XK_Escape) return toggle_history();
+    if (sess.frame_ || sess.alt_screen()) return;
+    if (sym == XK_Return || sym == XK_KP_Enter ||
+        (ctrl && (sym == XK_c || sym == XK_C || sym == XK_Insert))) return copy_selection();
+
+    auto &browse = *state_.browse;
+    auto &sel = sess.selection();
+    bool extend = browse.sticky || shift;
+    if (!sel.active && (extend || sym == XK_space)) return;
+    auto p = sess.graphic_at(sel.active ? sel.end : TermCoord{sess.visible_first_line(), 0});
+    auto base = sess.unit_at(sel.active ? sel.anchor : p, 1);
+    bool vertical = false;
+    switch (sym) {
+    case XK_space:
+        browse.sticky = !browse.marked;
+        extend = browse.sticky;
+        break;
+    case XK_Left: case XK_Right: {
+        int dir = sym == XK_Left ? -1 : 1;
+        if (!ctrl) {
+            p = sess.step_graphic(p, dir, true);
+            break;
+        }
+        if (dir > 0) {
+            auto last = sess.word_bounds_at(p.line, p.col).second;
+            p = sess.step_graphic(sess.graphic_at(last), 1, true);
+        } else p = sess.step_graphic(p, -1, true);
+        while (sess.line_at(p.line).cells[p.col].codepoint == ' ') {
+            auto next = sess.step_graphic(p, dir, true);
+            if (next == p) break;
+            p = next;
+        }
+        if (dir < 0) p = sess.word_bounds_at(p.line, p.col).first;
+        break;
+    }
+    case XK_Up: case XK_Down: case XK_Page_Up: case XK_Page_Down: {
+        int step = sym == XK_Up || sym == XK_Down ? 1 : sess.rows();
+        p.line += sym == XK_Up || sym == XK_Page_Up ? -step : step;
+        p.col = browse.column;
+        vertical = true;
+        break;
+    }
+    case XK_Home:
+        p = ctrl ? TermCoord{0, 0} : sess.unit_at(p, 3).first;
+        break;
+    case XK_End:
+        p.line = ctrl ? sess.total_lines() - 1 : sess.unit_at(p, 3).second.line;
+        p.col = std::max(0, sess.line_at(p.line).extent() - 1);
+        break;
+    default: return;
+    }
+    if (extend && !history_selection_valid()) return;
+    toast_text_.clear();
+    p = sess.graphic_at(p);
+    if (!vertical) browse.column = p.col;
+    auto target = sess.unit_at(p, 1);
+    sel.extend(extend ? base : target, target);
+    browse.marked = extend;
+    browse.revision = sess.text_revision_;
+    browse.text = sess.export_snapshot(TerminalSession::ExportRange::Selection);
+    reveal_history_cursor();
+    update();
 }
 
 bool TerminalWidget::extend_keyboard(uint32_t sym) {
@@ -1683,6 +1861,13 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     }
 
     auto &sess = *state_.session;
+    bool history = ctrl && shift && !alt && (sym == XK_m || sym == XK_M);
+    if (state_.browse || (history && !sess.alt_screen() && !state_.review)) {
+        event.accept();
+        if (history) toggle_history();
+        else history_key(sym, ctrl, shift);
+        return;
+    }
     bool application = sess.alive() && (sess.alt_screen() || sess.app_cursor() || sess.app_keypad());
     auto keep_alive = shared_from_this();
     shortcut(event, application);

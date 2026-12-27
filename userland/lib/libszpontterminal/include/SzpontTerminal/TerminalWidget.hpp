@@ -108,11 +108,18 @@ private:
         size_t next{};
         SzpontUI::Rect cancel, confirm;
     };
+    struct HistoryBrowse {
+        bool marked{}, sticky{};
+        int column{}, cols{};
+        uint64_t revision{};
+        std::optional<std::string> text;
+    };
     struct ViewState {
         explicit ViewState(std::shared_ptr<TerminalSession> initial = std::make_shared<TerminalSession>())
             : session(std::move(initial)) {}
         std::shared_ptr<TerminalSession> session;
         std::optional<PasteReview> review;
+        std::optional<HistoryBrowse> browse;
         bool requesting_paste{};
         uint64_t search_revision{};
         SzpontUI::TimerId search_timer{};
@@ -198,6 +205,10 @@ private:
     void stop_drag();
     void extend_drag();
     bool extend_keyboard(uint32_t sym);
+    void toggle_history();
+    void history_key(uint32_t sym, bool ctrl, bool shift);
+    void reveal_history_cursor();
+    bool history_selection_valid();
     SzpontUI::TimerId drag_timer_{};
     SzpontUI::Point drag_pos_{};
     bool dragging_scrollbar_{false};
