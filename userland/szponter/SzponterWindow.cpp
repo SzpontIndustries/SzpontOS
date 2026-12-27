@@ -944,14 +944,12 @@ SzponterWindow::SzponterWindow(int w, int h, const std::string &initial_path, co
                 !same_object(selected_.at(item.full_path), item.version)) return;
             if (!drag) return open ? open_item(item) : select_row(index);
             if (in_trash() || !current_directory()) return;
+            std::vector<FileOperations::Source> sources;
+            std::string error;
+            if (!prepare_drag_selection(sources, error)) return paste_status(error);
             std::vector<std::string> paths;
-            for (auto row : visible_) {
-                const auto &file = files_[row];
-                if (!selected_.count(file.full_path)) continue;
-                if (!S_ISREG(file.mode) || file.is_symlink || !still_present(file))
-                    return paste_status("Select available regular files to drag.");
-                paths.push_back(file.full_path);
-            }
+            paths.reserve(sources.size());
+            for (const auto &source : sources) paths.push_back(source.path);
             if (!drag_files(paths)) paste_status("Cannot start file drag.");
         };
     };
@@ -1330,6 +1328,50 @@ std::string SzponterWindow::resolve_path(const std::string &path) const {
         free(resolved);
     }
     return next;
+}
+
+bool SzponterWindow::prepare_drag_selection(std::vector<FileOperations::Source> &sources,
+                                            std::string &error) const {
+    if (selected_.empty()) {
+        error = "Select a file or folder to drag.";
+        return false;
+    }
+    std::set<std::tuple<unsigned long, unsigned long, unsigned long>> identities;
+    sources.reserve(selected_.size());
+    for (const auto &[path, selected_version] : selected_) {
+        if (protected_path(path)) {
+            error = "Cannot drag an item from Trash.";
+            return false;
+        }
+        struct stat st{};
+        if (lstat(path.c_str(), &st) || S_ISLNK(st.st_mode) ||
+            (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) {
+            error = "Select available files and folders to drag.";
+            return false;
+        }
+        file_version_t version{};
+        if (szpont_lversion(path.c_str(), &version) || !same_object(selected_version, version)) {
+            error = "Selection unavailable or replaced: " + path.substr(path.find_last_of('/') + 1);
+            return false;
+        }
+        if (!identities.emplace(version.filesystem, version.inode, version.generation).second) {
+            error = "Invalid or repeated drag source.";
+            return false;
+        }
+        sources.push_back({path, version});
+    }
+    for (size_t i = 0; i < sources.size(); ++i) {
+        for (size_t j = i + 1; j < sources.size(); ++j) {
+            const auto &a = sources[i].path;
+            const auto &b = sources[j].path;
+            if ((b.size() > a.size() && b.rfind(a + "/", 0) == 0) ||
+                (a.size() > b.size() && a.rfind(b + "/", 0) == 0)) {
+                error = "Cannot drag nested sources.";
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 void SzponterWindow::visit(int direction) {
@@ -3149,17 +3191,38 @@ bool SzponterWindow::receive_drop(const std::vector<std::string> &paths) {
         return reject(std::string("Cannot inspect destination: ") + strerror(errno));
     if (!same_object(directory_, batch.directory)) return reject("Copy cancelled: destination folder was replaced.");
 
-    // The backend has decoded and checked distinct local file URIs. Keep even
-    // one item on the batch conflict path: it never re-reads the clipboard.
+    // The backend has decoded local file URIs. Freeze every source identity
+    // before admission so the worker never silently re-snapshots a changed
+    // or inaccessible entry after the drop has been acknowledged.
     const auto prefix = current_path_ == "/" ? "/" : current_path_ + "/";
     batch.snapshot_sources = true;
     batch.sources.reserve(paths.size());
+    std::set<std::tuple<unsigned long, unsigned long, unsigned long>> identities;
     for (const auto &path : paths) {
         if (path == current_path_ || current_path_.rfind(path + "/", 0) == 0)
             return reject("Cannot copy a folder into itself.");
-        if (protected_path(prefix + path.substr(path.find_last_of('/') + 1)))
+        const auto name = path.substr(path.find_last_of('/') + 1);
+        if (protected_path(path) || protected_path(prefix + name))
             return reject("This name is reserved for Trash.");
-        batch.sources.push_back({path});
+        struct stat st{};
+        if (lstat(path.c_str(), &st) || S_ISLNK(st.st_mode) ||
+            (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)))
+            return reject("Select available files and folders to copy.");
+        file_version_t version{};
+        if (szpont_lversion(path.c_str(), &version))
+            return reject("Selection unavailable or replaced: " + name);
+        if (!identities.emplace(version.filesystem, version.inode, version.generation).second)
+            return reject("Invalid or repeated copy source.");
+        batch.sources.push_back({path, version});
+    }
+    for (size_t i = 0; i < batch.sources.size(); ++i) {
+        for (size_t j = i + 1; j < batch.sources.size(); ++j) {
+            const auto &a = batch.sources[i].path;
+            const auto &b = batch.sources[j].path;
+            if ((b.size() > a.size() && b.rfind(a + "/", 0) == 0) ||
+                (a.size() > b.size() && a.rfind(b + "/", 0) == 0))
+                return reject("Cannot copy nested sources.");
+        }
     }
     start_transfer_group(std::move(batch));
     // XdndFinished acknowledges admission only. poll_operation reports publication.

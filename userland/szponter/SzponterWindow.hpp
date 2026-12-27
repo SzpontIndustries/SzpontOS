@@ -180,6 +180,7 @@ private:
     bool protected_path(const std::string &path) const;
     void copy_selected(bool cut);
     void duplicate_selected();
+    bool prepare_drag_selection(std::vector<FileOperations::Source> &sources, std::string &error) const;
     bool receive_drop(const std::vector<std::string> &paths);
     void start_transfer_group(FileOperations::Request request);
     void finish_transfer(FileOperations::Result result, bool current);
