@@ -2449,6 +2449,9 @@ static std::string sample(std::string_view bytes, Encoding encoding) {
 
 void FileJob::run() {
     switch (op) {
+    case Operation::SearchTabs:
+        search->run();
+        break;
     case Operation::ListVersions:
     case Operation::ClearVersions:
         if (!RecoveryStore::versions(*this)) error = "Version history changed or unavailable. Check your private folder.";

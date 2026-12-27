@@ -252,7 +252,12 @@ private:
     file_version_t lease_{}, expected_{};
 };
 
-enum class Operation { LoadPreferences, SavePreferences, ResetPreferences,
+struct SearchTask {
+    virtual ~SearchTask() = default;
+    virtual void run() = 0;
+};
+
+enum class Operation { SearchTabs, LoadPreferences, SavePreferences, ResetPreferences,
                        ListVersions, ClearVersions,
                        CompareDocument, ApplyDocument,
                        LoadSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
@@ -264,6 +269,7 @@ struct FileJob {
     FileJob(Operation op, unsigned long generation, unsigned long revision)
         : op(op), generation(generation), revision(revision) {}
     Operation op;
+    std::shared_ptr<SearchTask> search;
     unsigned long generation, revision;
     unsigned long watch_serial{};
     file_version_t destination_parent{};
