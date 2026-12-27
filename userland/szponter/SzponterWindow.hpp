@@ -76,7 +76,8 @@ struct FileItem {
 class SzponterWindow : public SzpontUI::Window {
 public:
     explicit SzponterWindow(const Session::Profile &profile);
-    void start(const std::string &path, const file_version_t *expected, const Session::Location *saved);
+    void start(const std::string &path, const file_version_t *expected, const Session::Location *saved,
+               std::map<std::string, file_version_t> selection = {});
     Session::Location location() const;
     enum class CloseAction { Request, Retry, Resume };
     std::function<void(CloseAction)> session_close;

@@ -14,6 +14,7 @@ inline constexpr char containing_folder[] = "--containing-folder";
 inline constexpr char file_manager[] = "/usr/bin/szponter";
 inline constexpr char directory[] = "--szpont-open-directory";
 inline constexpr char directory_location[] = "--szpont-directory-location";
+inline constexpr char reveal_selection[] = "--szpont-reveal-selection-v1";
 inline constexpr int stale_result = 9;
 inline constexpr int partial_stale_result = 10;
 
@@ -125,31 +126,37 @@ bool decode(int argc, char **argv, int first, std::string_view executable, Selec
     return true;
 }
 
-// Both modes carry the original search hit. The containing path is derived
-// from that hit, never supplied as a second, independently selectable path.
+// Search launches carry the original hit. A selection launch carries the
+// directory itself and binds the inherited manifest descriptor and checksum
+// to that directory in the same argv envelope.
 struct DirectoryRequest {
     File hit;
     std::string parent_path;
     bool open_parent{};
+    std::string selection_fd, selection_checksum;
 
     static bool requested(int argc, char **argv) {
         // A missing or damaged envelope must not turn its path into a CLI operand.
         if (present(argc, argv)) return true;
         for (int i = 1; i < argc; ++i) {
             std::string_view arg(argv[i]);
-            if (arg == directory || arg == directory_location) return true;
+            if (arg == directory || arg == directory_location || arg == reveal_selection) return true;
         }
         return false;
     }
 
     bool parse(int argc, char **argv) {
-        if (argc != 4) return false;
+        if (argc != 4 && argc != 6) return false;
         std::string_view mode(argv[2]);
-        if (mode != directory && mode != directory_location) return false;
+        bool reveal = mode == reveal_selection;
+        if (reveal ? argc != 6 : (argc != 4 || (mode != directory && mode != directory_location))) return false;
         std::vector<File> files;
-        if (!decode(argc, argv, 3, file_manager, files)) return false;
+        if (!decode(argc, argv, argc - 1, file_manager, files)) return false;
         auto &path = files.front().path;
-        if (path.back() == '/') return false;
+        if (path.back() == '/' && !(reveal && path == "/")) return false;
+        if (reveal && (!*argv[3] || std::string_view(argv[4]).size() != 16)) return false;
+        selection_fd = reveal ? argv[3] : "";
+        selection_checksum = reveal ? argv[4] : "";
         auto slash = path.rfind('/');
         parent_path = path.substr(0, slash ? slash : 1);
         hit = std::move(files.front());

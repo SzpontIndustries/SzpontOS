@@ -817,6 +817,7 @@ struct SzponterWindow::Navigation {
     std::string target, search, input, select;
     Session::Location saved;
     std::unique_ptr<FileItem> reveal;
+    std::map<std::string, file_version_t> launch_selection;
     std::unique_ptr<FileOperations::Request> tree;
     file_version_t identity{};
     bool opened{}, rescan{}, startup{};
@@ -2261,7 +2262,7 @@ void SzponterWindow::restore_window(Session::Location saved, bool startup) {
 }
 
 void SzponterWindow::start(const std::string &initial_path, const file_version_t *expected,
-                           const Session::Location *saved) {
+                           const Session::Location *saved, std::map<std::string, file_version_t> selection) {
     load_history(false);
     if (saved) {
         detached_ = *saved;
@@ -2272,6 +2273,7 @@ void SzponterWindow::start(const std::string &initial_path, const file_version_t
     else {
         // The controller supplies a canonical path, not editable location text.
         load_directory(initial_path);
+        request_->launch_selection = std::move(selection);
         if (expected) {
             request_->identity = *expected;
             request_->opened = true;
@@ -4369,7 +4371,12 @@ void SzponterWindow::finish_navigation(Scan &scan) {
     else label = current_path_.substr(current_path_.find_last_of('/') + 1);
     set_title(label + " — Szponter");
 
-    if (restoring) {
+    if (!next->launch_selection.empty()) {
+        // Only the winning scan consumes the launch. With no preferred cursor,
+        // apply_scan reveals the first surviving match in the sorted view.
+        pending_select_.clear();
+        pending_selection_ = std::move(next->launch_selection);
+    } else if (restoring) {
         pending_selection_.clear();
         pending_select_.clear();
         for (const auto &child : history_[history_index_].selection) {

@@ -5,6 +5,7 @@
 #include "OpenDispatchJournal.hpp"
 #include "OpenPositionBatch.hpp"
 #include "../../szponter/DocumentSearch.hpp"
+#include "../../szponter/RevealSelection.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <cctype>
@@ -37,7 +38,7 @@ constexpr const char *usage =
     "       xdg-open [--review] [--print0 | --choose | --app ID] --match-report-from=FILE\n"
     "       xdg-open --show-in-folder [--] PATH|file:///PATH ...\n"
     "       xdg-open --show-in-folder --files0-from=FILE\n"
-    "  --show-in-folder       Open each distinct containing directory once in the default file manager\n"
+    "  --show-in-folder       Open each containing folder once; select matching documents in Szponter\n"
     "  --files0-from=FILE     Read NUL-terminated literal paths from FILE (- for stdin)\n"
     "  --positions0-from=FILE Read literal PATH NUL LINE NUL COLUMN NUL records (- for stdin)\n"
     "                         SzpontEdit groups up to 512 tabs; repeated files keep all positions.\n"
@@ -717,6 +718,29 @@ struct Batch {
     size_t handed_off{};
     bool rejected{};
 
+    pid_t hand_off(size_t start, size_t count, const std::vector<DocumentLaunch::File> &files,
+                   const std::string &terminal) const {
+        const auto &app = handler->app;
+        if (!documents[start].folder || app.terminal || app.id != "szponter" ||
+            app.exec != "/usr/bin/szponter %F")
+            return app.launch_documents(files, terminal, {}, XdgApp::LaunchMode::Detached);
+
+        std::vector<DocumentLaunch::File> selection;
+        selection.reserve(count);
+        for (size_t i = start; i < start + count; ++i) {
+            const auto &doc = documents[i];
+            selection.push_back({doc.path, doc.version, doc.directory});
+        }
+        std::vector<std::string> args;
+        int fd = Szponter::RevealSelection::prepare(files.front(), selection, args);
+        if (fd < 0) return -1;
+        auto pid = XdgApp::launch_command(std::move(args), app.path, XdgApp::LaunchMode::Detached);
+        int error = errno;
+        close(fd);
+        errno = error;
+        return pid;
+    }
+
     int validate(size_t start, size_t count, Mode mode, std::vector<DocumentLaunch::File> *files = nullptr,
                  size_t *rejected = nullptr) const {
         auto invalid = [&](size_t i) {
@@ -1370,7 +1394,7 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
                 break;
             }
             if (!error) {
-                if (app.launch_documents(files, terminal, {}, XdgApp::LaunchMode::Detached) >= 0) {
+                if (batch.hand_off(start, count, files, terminal) >= 0) {
                     mark(report.Delivered);
                     batch.handed_off += count;
                     ++launched;

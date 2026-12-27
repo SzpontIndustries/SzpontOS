@@ -1,5 +1,6 @@
 #include <SzpontUI/SzpontUI.hpp>
 #include "DocumentLaunch.hpp"
+#include "RevealSelection.hpp"
 #include "SzponterWindow.hpp"
 #include <cerrno>
 #include <climits>
@@ -31,7 +32,8 @@ bool current(const Launch::DirectoryRequest &request) {
 
 class WindowController {
 public:
-    explicit WindowController(Application &app) : app_(app) {}
+    WindowController(Application &app, RevealSelection::Selection selection)
+        : app_(app), initial_selection_(std::move(selection)) {}
 
     int run(int argc, char **argv, const Launch::DirectoryRequest *request) {
         // A registered, unmapped window keeps the UI loop alive during profile I/O.
@@ -186,7 +188,7 @@ public:
             }
             for (auto &[key, live] : windows_) live->reload_places();
         };
-        window->start(path, expected, saved);
+        window->start(path, expected, saved, std::move(initial_selection_));
         window->show();
         window->focus_files();
     }
@@ -393,6 +395,7 @@ private:
     }
 
     Application &app_;
+    RevealSelection::Selection initial_selection_;
     TimerId timer_{}, close_timer_{}, grace_{};
     Session::Profile profile_, base_;
     Session::Workspace previous_;
@@ -415,12 +418,14 @@ private:
 
 int main(int argc, char *argv[]) {
     Launch::DirectoryRequest request;
+    RevealSelection::Selection selection;
     bool approved = Launch::DirectoryRequest::requested(argc, argv);
-    if (approved && !request.parse(argc, argv)) {
+    if (approved && (!request.parse(argc, argv) ||
+        (!request.selection_fd.empty() && !RevealSelection::receive(request, selection)))) {
         fprintf(stderr, "szponter: invalid directory request\n");
         return Launch::stale_result;
     }
     Application app(argc, argv);
-    WindowController windows(app);
+    WindowController windows(app, std::move(selection));
     return windows.run(argc, argv, approved ? &request : nullptr);
 }
