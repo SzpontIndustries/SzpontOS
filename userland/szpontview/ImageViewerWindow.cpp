@@ -137,6 +137,11 @@ bool ImageViewerWindow::Entry::accepts(const Snapshot &named) const {
     return (!pinned.info.st_mode || pinned.matches(named)) && named.matches_choice(*this);
 }
 
+ImageViewerWindow::Entry::State ImageViewerWindow::Entry::audit(Snapshot &named) const {
+    if (!named.lookup(path)) return Missing;
+    return S_ISREG(named.info.st_mode) && accepts(named) ? Valid : Changed;
+}
+
 bool ImageViewerWindow::Snapshot::matches_token(const file_version_t &token) const {
     if (!token.filesystem) return token.inode == info.st_ino && token.generation == info.st_dev;
     return token.filesystem == version.filesystem && token.inode == version.inode &&
@@ -345,10 +350,9 @@ struct ImageViewerWindow::Audit {
                     if (search_missing) paths.insert(entry.path);
                 }
                 Snapshot named;
-                if (named.lookup(entry.path)) {
-                    if (!S_ISREG(named.info.st_mode) || !entry.accepts(named)) problems.insert(pos);
-                } else {
-                    if (search_missing && errno == ENOENT && entry.version.filesystem) {
+                auto state = entry.audit(named);
+                if (state != Entry::Valid) {
+                    if (state == Entry::Missing && search_missing && errno == ENOENT && entry.version.filesystem) {
                         auto item = missing.emplace(key(entry.version), pos);
                         if (!item.second) item.first->second = files->size();
                     }
@@ -728,6 +732,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     read_defaults();
     button("Collections", [this] { browse_collections(); });
     button("Save list", [this] { stop_slides(); save_collection(false); });
+    button("Export NUL", [this] { choose_list_export(); });
     button("Resume", [this] {
         stop_slides();
         if (failed_ && !outstanding_) { retry_recovery(); return; }
@@ -771,6 +776,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         if (batch_window_ && batch_window_->is_visible()) return false;
         if (sheet_window_ && sheet_window_->is_visible()) return false;
         if (transfer_window_ && transfer_window_->is_visible()) return false;
+        if (writing_list_) { writing_list_->cancel(); return false; }
         if (library_window_ && library_window_->is_visible()) return false;
         if (confirm_->is_visible() || (picker_ && picker_->is_visible()) ||
             (resize_options_ && resize_options_->is_visible())) return false;
@@ -1746,7 +1752,8 @@ struct ImageViewerWindow::Transfer {
 struct ImageViewerWindow::TransferWindow : Window {
     std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
     std::shared_ptr<Label> hint = std::make_shared<Label>("Checking image versions…");
-    std::shared_ptr<Button> action, png;
+    std::shared_ptr<Button> action, secondary;
+    bool reviewing{};
     TransferWindow(const char *title, const char *label, std::vector<ListEntry> items, int selected, bool multiple)
         : Window({ui_px(620), ui_px(420)}, title) {
         set_app_id("szpontview");
@@ -1765,9 +1772,9 @@ struct ImageViewerWindow::TransferWindow : Window {
         action = std::make_shared<Button>(label);
         place(action, 144, 370, 200, 34);
         if (multiple) {
-            png = std::make_shared<Button>("Export current PNG first…");
-            place(png, 356, 370, 248, 34);
-            png->set_enabled(false);
+            secondary = std::make_shared<Button>("Export current PNG first…");
+            place(secondary, 356, 370, 248, 34);
+            secondary->set_enabled(false);
             action->set_enabled(false);
         }
     }
@@ -1775,6 +1782,128 @@ struct ImageViewerWindow::TransferWindow : Window {
         if (event.keysym() == XK_Escape) close();
     }
 };
+
+int ImageViewerWindow::ListExport::inspect(const std::atomic<uint64_t> &generation) {
+    for (auto &entry : files) {
+        if (phase == Cancelled || generation != ticket) return ECANCELED;
+        Snapshot named, parent;
+        if (!absolute(entry.path) || entry.path.find('\0') != std::string::npos) return ENAMETOOLONG;
+        auto state = entry.audit(named);
+        if (state == Entry::Valid) {
+            if (!parent.lookup(parent_path(entry.path), true)) state = Entry::Missing;
+            else if (has_choice(entry) && !parent.matches_token(entry.parent)) state = Entry::Changed;
+            else {
+                entry.pinned = named;
+                entry.version = named.token();
+                entry.parent = parent.token();
+            }
+        }
+        states.push_back(state);
+    }
+    return 0;
+}
+
+void ImageViewerWindow::choose_list_export() try {
+    stop_slides();
+    if (refresh_blocked() || !worker_available()) return;
+    if (!current_ || current_->detached()) return (void)fail("Export NUL", "Open a disk image first");
+    auto job = std::make_shared<ListExport>();
+    job->ticket = worker_ticket();
+    auto active = image_cursor();
+    if (current_->collection) {
+        job->files = *current_->collection;
+        job->files[active].pinned = displayed_;
+    } else {
+        // Keep a missing displayed file visible for review even after a folder rescan.
+        for (size_t i = 0; i < image_count(); ++i) {
+            Entry entry{};
+            entry.path = image_path(i);
+            size_t tile = i - first_tile_;
+            if (tile < strip_.size() && strip_[tile].path == entry.path && strip_[tile].surface.pixman_image())
+                entry.pinned = strip_[tile].version;
+            job->files.push_back(std::move(entry));
+        }
+        if (active == job->files.size() || job->files[active].path != current_file_)
+            job->files.insert(job->files.begin() + active, Entry{});
+        job->files[active] = {{current_file_, displayed_.token(), current_->source_parent}, displayed_};
+    }
+    auto options = std::make_shared<TransferWindow>("Export NUL path list", "Export selected…",
+                                                    std::vector<ListEntry>{}, -1, true);
+    options->secondary->set_text("Export all in order…");
+    auto select = [this, job, ui = options.get()](bool all) {
+        if (!session_current(job->ticket) || loading_ || exporting_ || confirm_->is_visible() ||
+            (picker_ && picker_->is_visible())) return ui->hint->set_text("View changed or busy. Reopen export.");
+        size_t valid = 0, missing = 0, changed = 0, bytes = 0;
+        job->include.assign(job->files.size(), false);
+        for (size_t i = 0; i < job->files.size(); ++i) {
+            if (!all && !ui->list->selected_indices().count(i)) continue;
+            if (job->states[i] == Entry::Missing) ++missing;
+            else if (job->states[i] == Entry::Changed) ++changed;
+            else {
+                job->include[i] = true;
+                ++valid;
+                bytes += job->files[i].path.size() + 1;
+            }
+        }
+        auto counts = std::to_string(valid) + " valid · " + std::to_string(missing) + " missing · " +
+                      std::to_string(changed) + " changed";
+        if (!valid) return ui->hint->set_text(counts + " — select valid images.");
+        if (valid > CollectionInput::max_records || bytes > CollectionInput::max_bytes)
+            return ui->hint->set_text("Select fewer images (4096 paths / 512 KiB including NULs).");
+        picker_ = std::make_shared<FilePicker>("Export NUL path list", true, "images.files0", this,
+                                               std::vector<FilePicker::Filter>{{"NUL paths", {".files0"}}});
+        picker_->on_save().connect([this, job, counts, skip = missing || changed](const auto &target) {
+            if (!session_current(job->ticket)) return (void)fail(target.path, "View changed; export cancelled");
+            job->target = target;
+            confirm_->present(target.version ? "Replace existing list?" : "Export disk paths?",
+                counts + "\n" + target.path, skip ? "Skip & save" : target.version ? "Replace" : "Save",
+                [this, job] { write_list(job); });
+        });
+        ui->close();
+        picker_->show();
+    };
+    options->action->on_click.connect([select] { select(false); });
+    options->secondary->on_click.connect([select] { select(true); });
+    options->reviewing = true;
+    options->on_close.connect([ui = options.get(), job] { if (ui->reviewing) job->cancel(); });
+    dispatch([job, engine = worker_.get()] { return job->inspect(engine->generation); },
+        [job, options, active](int error) {
+            options->reviewing = false;
+            if (!options->is_visible()) return;
+            if (error) return options->hint->set_text(strerror(error));
+            std::vector<ListEntry> items;
+            for (size_t i = 0; i < job->files.size(); ++i) {
+                const char *tag = job->states[i] == Entry::Missing ? "[Missing] " :
+                                  job->states[i] == Entry::Changed ? "[Changed] " : "[Valid] ";
+                items.push_back({tag + job->files[i].path, {}, {}});
+            }
+            options->list->set_entries(std::move(items));
+            options->list->set_selected(active);
+            options->hint->set_text("Ctrl/Shift to select. Disk paths only; edits are not saved.");
+            options->action->set_enabled(true);
+            options->secondary->set_enabled(true);
+        });
+    transfer_window_ = options;
+    options->show();
+} catch (const std::bad_alloc &) { fail("Export NUL", "Not enough memory for image list"); }
+
+void ImageViewerWindow::write_list(const std::shared_ptr<ListExport> &job) try {
+    if (!session_current(job->ticket) || writing_list_) return (void)fail(job->target.path, "View changed or busy");
+    dispatch([job, engine = worker_.get()] { return job->save(engine->generation); }, [this, job](int error) {
+        writing_list_.reset();
+        notice_.clear();
+        if (error) return (void)fail(job->target.path, job->phase == ListExport::Published ?
+            "List published; directory sync failed" : error == EAGAIN ? "Source or target changed; review again" :
+            error == EACCES ? "Choose a separate writable list file" :
+            error == ECANCELED ? "List export cancelled" : strerror(error));
+        notice_ = "Exported NUL list: " + job->target.path;
+        update();
+    });
+    writing_list_ = job;
+    status_.clear();
+    notice_ = "Saving paths… Esc to cancel";
+    update();
+} catch (const std::bad_alloc &) { fail(job->target.path, "Not enough memory for export"); }
 
 bool ImageViewerWindow::transfer_current(const Transfer &request) const {
     return current_ && session_current(request.ticket) && request.edit == edit_generation_ &&
@@ -1824,14 +1953,14 @@ void ImageViewerWindow::choose_transfer(bool folder) try {
         } catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory for selection"); }
     };
     options->action->on_click.connect([select] { select(false); });
-    options->png->on_click.connect([select] { select(true); });
+    options->secondary->on_click.connect([select] { select(true); });
     pin_sources(files, worker_ticket(), *options, [options, detached, dirty = unsaved_](int error) {
         if (error) return options->hint->set_text("Cannot verify selection. Reopen this dialog.");
         options->hint->set_text(detached ? "Export a PNG to continue." : dirty ?
             "Unsaved edits: use disk originals or export the current image first." :
             "Ctrl/Shift to select. Only the current image can be exported here.");
         options->action->set_enabled(!detached);
-        options->png->set_enabled(true);
+        options->secondary->set_enabled(true);
     });
     transfer_window_ = options;
     options->show();
@@ -4222,7 +4351,7 @@ void ImageViewerWindow::check_collection(bool notified) {
 }
 
 bool ImageViewerWindow::refresh_blocked() const {
-    if (transfer_busy_ || (transfer_window_ && transfer_window_->is_visible())) return true;
+    if (writing_list_ || transfer_busy_ || (transfer_window_ && transfer_window_->is_visible())) return true;
     return comparison_ || closing_ || cropping_ || loading_ || exporting_ || pasting_ || confirm_->is_visible() || transforming() ||
            (sheet_window_ && sheet_window_->is_visible()) || (library_window_ && library_window_->is_visible()) ||
            (resize_options_ && resize_options_->is_visible()) || (picker_ && picker_->is_visible());
@@ -4953,6 +5082,7 @@ void ImageViewerWindow::on_mouse_move(MouseEvent &event) {
 void ImageViewerWindow::on_key_down(KeyEvent &event) {
     uint32_t sym = event.keysym();
     if (confirm_->is_visible()) return;
+    if (sym == XK_Escape && writing_list_) { writing_list_->cancel(); return; }
     if (comparison_) {
         switch (sym) {
         case XK_Escape: end_comparison(); break;

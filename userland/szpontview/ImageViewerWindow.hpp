@@ -69,8 +69,28 @@ private:
     struct Entry : SzpontUI::FilePicker::OpenFile {
         Snapshot pinned{};
         bool accepts(const Snapshot &named) const;
+        enum State { Valid, Missing, Changed };
+        State audit(Snapshot &named) const;
     };
     using Files = std::vector<Entry>;
+    struct ListExport {
+        Files files;
+        std::vector<Entry::State> states;
+        std::vector<bool> include;
+        SzpontUI::FilePicker::SaveTarget target;
+        uint64_t ticket{};
+        enum Phase { Reviewing, Cancelled, Publishing, Published };
+        std::atomic<Phase> phase{Reviewing};
+        void cancel() {
+            Phase expected = Reviewing;
+            phase.compare_exchange_strong(expected, Cancelled);
+        }
+        int inspect(const std::atomic<uint64_t> &generation);
+        int save(const std::atomic<uint64_t> &generation);
+    };
+    std::shared_ptr<ListExport> writing_list_;
+    void choose_list_export();
+    void write_list(const std::shared_ptr<ListExport> &job);
     struct Import;
     void review_import(const std::shared_ptr<Import> &input, size_t issue = 0);
     bool open_approved(const Collection &files, const std::vector<Snapshot> *pins);

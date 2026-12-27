@@ -1023,6 +1023,91 @@ template<class Byte> int transfer(int fd, Byte *data, size_t length) {
 }
 } // namespace
 
+int ImageViewerWindow::ListExport::save(const std::atomic<uint64_t> &generation) {
+    auto cancelled = [&] { return phase == Cancelled || generation != ticket; };
+    if (cancelled()) return ECANCELED;
+    if (target.conflict()) return EAGAIN;
+    const auto &path = target.path;
+    if (path.empty() || path.front() != '/' || !target.parent.filesystem) return EINVAL;
+    auto folder = folder_of(path);
+    Handle directory{open(folder.c_str(), O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC)};
+    if (directory.fd < 0) return errno;
+    file_version_t parent{};
+    if (fversion(directory.fd, &parent) || !same(parent, target.parent)) return EAGAIN;
+    if (target.version) {
+        struct stat st{};
+        if (lstat(path.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+            !target.version->filesystem || access(path.c_str(), W_OK)) return EACCES;
+    }
+    std::string bytes;
+    size_t count = 0;
+    for (size_t i = 0; i < files.size(); ++i) {
+        if (!include[i]) continue;
+        const auto &name = files[i].path;
+        if (++count > max_files || name.size() + 1 > max_bytes - bytes.size()) return E2BIG;
+        bytes.append(name).push_back('\0');
+    }
+    if (bytes.empty()) return EINVAL;
+
+    // Stage relative to the picker directory. Never unlink a replacement
+    // claiming the random name, even when the write failed part way through.
+    std::string temporary;
+    int fd = -1;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        uint64_t nonce;
+        if (getentropy(&nonce, sizeof nonce)) return errno;
+        auto leaf = ".sv-list-" + std::to_string(nonce);
+        temporary = folder + (folder == "/" ? "" : "/") + leaf;
+        if (temporary.size() >= 256 || path.size() >= 256) return ENAMETOOLONG;
+        if (temporary == path) continue;
+        fd = openat(directory.fd, leaf.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) break;
+        if (errno != EEXIST) return errno;
+    }
+    if (fd < 0) return EEXIST;
+    file_version_t staged{};
+    int error = transfer(fd, bytes.c_str(), bytes.size());
+    if (!error && fsync(fd)) error = errno;
+    if (fversion(fd, &staged) && !error) error = errno;
+    if (::close(fd) && !error) error = errno;
+    auto abandon = [&](int reason) {
+        if (staged.filesystem) szpont_publish_file(temporary.c_str(), nullptr, 0, &staged, nullptr);
+        return reason;
+    };
+    if (error) return abandon(error);
+
+    // Bind the last source sweep to publication. Protect even unselected
+    // slots and the names of missing images from becoming the new list.
+    auto epoch = szpont_tree_epoch();
+    try {
+        if (target.conflict() || fversion(directory.fd, &parent) || !same(parent, target.parent))
+            return abandon(EAGAIN);
+        auto leaf = path.substr(path.rfind('/') + 1);
+        for (size_t i = 0; i < files.size(); ++i) {
+            if (cancelled()) return abandon(ECANCELED);
+            const auto &entry = files[i];
+            Snapshot named;
+            if (entry.path == path || (target.version && (same(entry.version, *target.version) ||
+                same(entry.pinned.version, *target.version)))) return abandon(EACCES);
+            if (entry.path.compare(entry.path.rfind('/') + 1, std::string::npos, leaf) == 0) {
+                Snapshot source_dir;
+                if (same(entry.parent, parent) || (source_dir.lookup(folder_of(entry.path), true) &&
+                    source_dir.matches_token(parent))) return abandon(EACCES);
+            }
+            if (!include[i] && !target.version) continue;
+            auto state = entry.audit(named);
+            if (target.version && same(named.version, *target.version)) return abandon(EACCES);
+            if (include[i] && state != Entry::Valid) return abandon(EAGAIN);
+        }
+    } catch (const std::bad_alloc &) { return abandon(ENOMEM); }
+    Phase expected = Reviewing;
+    if (cancelled() || !phase.compare_exchange_strong(expected, Publishing)) return abandon(ECANCELED);
+    if (szpont_publish_sibling(temporary.c_str(), path.c_str(), &staged,
+                               target.version ? &*target.version : nullptr, &parent, epoch)) return abandon(errno);
+    phase = Published;
+    return fsync(directory.fd) ? errno : 0;
+}
+
 ImageViewerWindow::Recovery::~Recovery() {
     if (lock >= 0) ::close(lock);
     if (directory >= 0) ::close(directory);
