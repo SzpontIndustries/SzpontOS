@@ -125,10 +125,14 @@ Result check(const std::string &path, const file_version_t &expected, int fd = -
     return same(actual, expected) ? ok() : fail(EAGAIN, "object changed");
 }
 
+// Szpont VFS limits exclude the terminating NUL.
+constexpr size_t path_limit = 255, component_limit = 127;
+constexpr int depth_limit = 64;
+
 bool fits(const std::string &path) {
-    if (path.empty() || path.size() >= 256 || std::count(path.begin(), path.end(), '/') > 64) return false;
+    if (path.empty() || path.size() > path_limit || std::count(path.begin(), path.end(), '/') > depth_limit) return false;
     auto leaf = path.substr(path.find_last_of('/') + 1);
-    return !leaf.empty() && leaf.size() < 128 && leaf != "." && leaf != "..";
+    return !leaf.empty() && leaf.size() <= component_limit && leaf != "." && leaf != "..";
 }
 
 Result create_entry(Progress &progress, const Request &request, mode_t folder_mode = 0755) {
@@ -634,8 +638,82 @@ struct MergeCursor {
     Result verify() const;
 };
 
-Result publish_copy(Progress &progress, const std::string &src, const std::string &dst, const Transfer &expected,
+std::string duplicate_name(const std::string &name, bool folder, unsigned number, size_t limit);
+Decision ask_conflict(Progress &p, Conflict conflict);
+
+enum class Naming { Fixed, Ask, Alternate };
+
+struct Publication {
+    std::string path, prefix, original;
+    Naming naming;
+    bool folder{};
+    size_t limit = component_limit;
+    unsigned number{};
+
+    Publication(const std::string &target, Naming policy)
+        : path(target), prefix(target.substr(0, target.find_last_of('/') + 1)),
+          original(target.substr(prefix.size())), naming(policy) {}
+
+    Result check_directory(int fd, const file_version_t &expected) const {
+        if (naming == Naming::Fixed) return check(prefix, expected, fd);
+        file_version_t current{};
+        if (retry([&] { return fversion(fd, &current); })) return fail(errno, "identify destination");
+        return same_object(current, expected) ? ok() : fail(EAGAIN, "destination replaced");
+    }
+
+    Result next(Progress &p) {
+        if (naming == Naming::Ask) {
+            // The original name was free before staging. A late arrival never
+            // authorizes replacement, and needs consent before choosing a sibling.
+            Conflict conflict{};
+            conflict.existing.file.path = path;
+            auto choice = ask_conflict(p, conflict);
+            if (p.stop) return cancelled();
+            if (choice != Decision::KeepBoth) {
+                auto r = ok();
+                r.skipped = true;
+                return r;
+            }
+            naming = Naming::Alternate;
+        }
+        while (number < 9999) {
+            if (p.stop || p.cancelled()) return cancelled();
+            auto leaf = duplicate_name(original, folder, ++number, limit);
+            if (leaf.empty()) return fail(ENAMETOOLONG, "no room for alternate name and descendants");
+            path = prefix + leaf;
+            if (reserved_trash_path(path)) return fail(EACCES, "reserved Trash location");
+            struct stat st{};
+            if (retry([&] { return lstat(path.c_str(), &st); }))
+                return errno == ENOENT ? ok() : fail(errno, "inspect alternate name");
+        }
+        return fail(EEXIST, "no free copy name");
+    }
+
+    Result prepare(Progress &p, const Tree &tree) {
+        folder = S_ISDIR(tree.front().st.st_mode);
+        const auto depth = std::count(prefix.begin(), prefix.end(), '/');
+        for (const auto &e : tree) {
+            if (p.cancelled()) return cancelled();
+            const size_t used = prefix.size() + e.suffix.size();
+            if (used >= path_limit || depth + std::count(e.suffix.begin(), e.suffix.end(), '/') > depth_limit)
+                return fail(ENAMETOOLONG, "destination subtree path");
+            limit = std::min(limit, path_limit - used);
+        }
+        if (naming == Naming::Alternate) return next(p);
+        return original.size() <= limit ? ok() : fail(ENAMETOOLONG, "destination subtree path");
+    }
+
+    // Ext2 checks the epoch before looking up the new name; tmpfs checks it afterwards.
+    bool occupied(int error) const {
+        if (naming == Naming::Fixed) return false;
+        struct stat st{};
+        return error == EEXIST || (error == EAGAIN && !retry([&] { return lstat(path.c_str(), &st); }));
+    }
+};
+
+Result publish_copy(Progress &progress, const std::string &src, Publication &target, const Transfer &expected,
                     MergeCursor *merge = nullptr, const Receipt *undo = nullptr) {
+    const auto &dst = target.path;
     Tree tree;
     auto r = ok();
     Source from;
@@ -671,10 +749,11 @@ Result publish_copy(Progress &progress, const std::string &src, const std::strin
     if (!same(tree.front().source, expected.source)) return fail(EAGAIN, "source replaced");
     if (expected.replace.filesystem && !S_ISREG(tree.front().st.st_mode))
         return fail(EAGAIN, "not a regular document");
+    r = target.prepare(progress, tree);
+    if (!r.ok) return r;
     std::map<std::pair<unsigned long, unsigned long>, size_t> files;
     for (auto &entry : tree) {
         if (progress.cancelled()) return cancelled();
-        if (!fits(dst + entry.suffix)) return fail(ENAMETOOLONG, "destination path");
         if (S_ISREG(entry.st.st_mode) && entry.st.st_nlink > 1) {
             const auto &v = entry.source;
             auto first = files.emplace(std::make_pair(v.filesystem, v.inode), entry.first).first->second;
@@ -682,16 +761,22 @@ Result publish_copy(Progress &progress, const std::string &src, const std::strin
             entry.first = first;
         }
     }
-    auto prefix = dst.substr(0, dst.find_last_of('/') + 1);
+    const auto &prefix = target.prefix;
     std::string parent = prefix.empty() ? "." : prefix;
     int fd = retry([&] { return open(parent.c_str(), O_RDONLY | O_DIRECTORY); });
     if (fd < 0) return fail(errno, "open destination directory");
-    r = check(parent, expected.directory, fd);
+    r = target.check_directory(fd, expected.directory);
     if (!r.ok) { finish(fd, r); return r; }
     std::string tmp;
     for (unsigned attempt = 0; attempt < 100; ++attempt) {
-        tmp = prefix + ".szp-" + std::to_string(getpid()) + "-" + std::to_string(attempt);
-        if (tmp == dst) continue;
+        auto leaf = ".szp-" + std::to_string(getpid()) + "-" + std::to_string(attempt);
+        if (leaf.size() > target.limit) {
+            // A hidden sibling still fits when only three bytes remain.
+            leaf = "." + std::to_string(100 + attempt).substr(1);
+            if (leaf.size() > target.limit) leaf.erase(0, leaf.size() - target.limit);
+        }
+        tmp = prefix + leaf;
+        if (tmp == dst) { r = fail(EEXIST, "temporary name"); continue; }
         r = stage(progress, tree, src, tmp);
         if (r.ok || tree.front().staged.filesystem || (r.error != EEXIST && r.error != ELOOP)) break;
     }
@@ -735,7 +820,8 @@ Result publish_copy(Progress &progress, const std::string &src, const std::strin
                 break;
             }
             r = fail(errno, "publish destination");
-            if (r.error != EAGAIN) {
+            const bool collision = target.occupied(r.error);
+            if (!collision && r.error != EAGAIN) {
                 // A failed final flush may follow a successful rename. Never
                 // remove the source on this ambiguous durability path.
                 file_version_t actual{};
@@ -747,6 +833,11 @@ Result publish_copy(Progress &progress, const std::string &src, const std::strin
             progress.gate = Gate::Open;
             // A stop requested during the failed commit could not close the gate.
             if (progress.stop) { r = cancelled(); break; }
+            if (collision) {
+                r = target.next(progress);
+                if (!r.ok || r.skipped) break;
+                pass = -1; // The new candidate has its own bounded epoch retries.
+            }
             progress.phase = Phase::Verifying;
         }
     }
@@ -756,8 +847,14 @@ Result publish_copy(Progress &progress, const std::string &src, const std::strin
     }
     finish(fd, r);
     if (!published) {
+        if (r.skipped && merge) {
+            // The merge cursor accounts for skipped branches separately.
+            progress.entries -= tree.size();
+            for (const auto &e : tree) progress.bytes -= payload(e);
+        }
         auto cleanup = erase(progress, tree, tmp, true);
         if (!cleanup.ok) {
+            if (r.skipped) r = cleanup;
             r.cleanup_failed = true;
             r.detail += "; temporary data retained: " + tmp;
         }
@@ -795,6 +892,7 @@ Result publish_copy(Progress &progress, const std::string &src, const std::strin
     r.sync_failed = sync_failed;
     r.published = true;
     r.created = tree.front().staged;
+    r.published_name = dst.substr(prefix.size());
     if (expected.replace.filesystem) {
         progress.irreversible = true;
         auto &journal = progress.journal;
@@ -819,24 +917,28 @@ Result publish_copy(Progress &progress, const std::string &src, const std::strin
 // The guarded rename checks the source, destination parent and epoch under
 // the filesystem lock. Ext2 can still fail writing parent inodes after the
 // old name is gone, and a successful rename is not a device flush.
-Result publish_move(Progress &progress, const std::string &src, const std::string &dst,
+Result publish_move(Progress &progress, const std::string &src, Publication &target,
                     const Transfer &expected, const Source &from, const Tree &tree) {
+    const auto &dst = target.path;
     for (int pass = 0; pass < 8; ++pass) {
         progress.phase = Phase::Verifying;
         auto epoch = szpont_tree_epoch();
         Source current;
         auto r = pin_parent(src, current, from.version);
-        if (r.ok) r = check(parent_of(dst), expected.directory);
+        if (r.ok) r = pin_parent(dst, current, expected.directory);
+        if (r.ok && target.naming == Naming::Fixed && !same(current.version, expected.directory))
+            return fail(EAGAIN, "destination directory changed");
         if (r.ok) r = validate(progress, tree, src, false);
         if (!r.ok) return r;
         if (!progress.commit()) return cancelled();
         progress.phase = Phase::Publishing;
-        if (!szpont_publish_tree(src.c_str(), dst.c_str(), &expected.source, &expected.directory, epoch)) {
+        if (!szpont_publish_tree(src.c_str(), dst.c_str(), &expected.source, &current.version, epoch)) {
             r.published = true;
             return r;
         }
         const int error = errno;
         r = fail(error, "move source");
+        const bool collision = target.occupied(error);
         if (!r.conflict) {
             // Never replay an interrupted rename without accounting for a
             // possible commit. Check both names under the pinned parents.
@@ -849,19 +951,27 @@ Result publish_move(Progress &progress, const std::string &src, const std::strin
                 return r;
             }
             if (error != EINTR || rc || !same(actual, expected.source)) return r;
-        } else if (error != EAGAIN || epoch == szpont_tree_epoch()) return r;
+        } else if (!collision && (error != EAGAIN || epoch == szpont_tree_epoch())) return r;
         progress.gate = Gate::Open;
         if (progress.stop) return cancelled();
+        if (collision) {
+            r = target.next(progress);
+            if (!r.ok || r.skipped) return r;
+            pass = -1;
+        }
     }
     return fail(EAGAIN, "move interrupted by filesystem changes");
 }
 
-Result transfer(Progress &progress, const std::string &src, const std::string &dst, const Transfer &expected,
-                const Receipt *undo = nullptr) {
+Result transfer(Progress &progress, const std::string &src, const std::string &path, const Transfer &expected,
+                const Receipt *undo = nullptr, Naming naming = Naming::Fixed, MergeCursor *merge = nullptr) {
+    Publication target(path, naming);
+    const auto &dst = target.path;
     if (!fits(src) || !fits(dst)) return fail(ENAMETOOLONG, "invalid path");
     struct stat st{};
     if (retry([&] { return lstat(src.c_str(), &st); })) return fail(errno, "inspect source");
-    if (S_ISDIR(st.st_mode) && descendant(src, dst)) return fail(EINVAL, "destination is inside source");
+    if (S_ISDIR(st.st_mode) && !(naming == Naming::Alternate && src == dst) && descendant(src, dst))
+        return fail(EINVAL, "destination is inside source");
     if (expected.moving && !expected.replace.filesystem && expected.source.filesystem == expected.directory.filesystem) {
         Source from;
         auto r = pin_parent(src, from, undo ? undo->parent : file_version_t{});
@@ -872,17 +982,20 @@ Result transfer(Progress &progress, const std::string &src, const std::string &d
             if (!r.ok) return r;
             if (!same(snapshot_tree.front().source, expected.source)) return fail(EAGAIN, "source replaced");
         }
+        const auto &tree = undo ? undo->tree : snapshot_tree;
+        r = target.prepare(progress, tree);
+        if (!r.ok) return r;
         const auto to = parent_of(dst);
         constexpr int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
         int destination = retry([&] { return open(to.c_str(), flags); });
         if (destination < 0) return fail(errno, "open destination directory");
-        r = check(to, expected.directory, destination);
+        r = target.check_directory(destination, expected.directory);
         int source = -1;
         if (r.ok && !same_object(from.version, expected.directory)) {
             source = retry([&] { return open(from.path.c_str(), flags); });
             r = source < 0 ? fail(errno, "open source directory") : check(from.path, from.version, source);
         }
-        if (r.ok) r = publish_move(progress, src, dst, expected, from, undo ? undo->tree : snapshot_tree);
+        if (r.ok) r = publish_move(progress, src, target, expected, from, tree);
 
         // Flush both descriptors even after a late publication error or a
         // failed first fsync. Never resolve either directory again for sync.
@@ -900,11 +1013,12 @@ Result transfer(Progress &progress, const std::string &src, const std::string &d
         r.published = true;
         r.sync_failed = !r.ok;
         r.conflict = false;
+        r.published_name = dst.substr(target.prefix.size());
         if (!undo) progress.journal.push_back(std::make_shared<Receipt>(Receipt{
             dst, src, expected.directory, from.version, std::move(snapshot_tree)}));
         return r;
     }
-    return publish_copy(progress, src, dst, expected, nullptr, undo);
+    return publish_copy(progress, src, target, expected, merge, undo);
 }
 
 std::string parent_of(const std::string &path) {
@@ -1694,22 +1808,29 @@ std::string duplicate_name(const std::string &name, bool folder, unsigned number
         if (tail.empty() || (tail.size() > 1 && tail.front() == ' ' && tail.find_first_not_of("0123456789", 1) == std::string::npos))
             stem.resize(marker);
     }
-    auto suffix = (number == 1 ? " (kopia)" : " (kopia " + std::to_string(number) + ")") + extension;
-    if (suffix.size() >= limit) return {};
-    auto end = std::min(stem.size(), limit - suffix.size());
-    while (end && end < stem.size() && (stem[end] & 0xc0) == 0x80) --end;
-    return end ? stem.substr(0, end) + suffix : std::string{};
+    const auto label = number == 1 ? " (kopia)" : " (kopia " + std::to_string(number) + ")";
+    const auto compact = "~" + std::to_string(number);
+    // Prefer an intact extension, then a readable label. Never split the first
+    // character or lose the leading dot that makes a hidden entry hidden.
+    for (bool preserve : {true, false}) {
+        for (const auto *tag : {&label, &compact}) {
+            auto suffix = preserve ? *tag + extension : *tag;
+            if (suffix.size() >= limit) continue;
+            auto end = std::min(stem.size(), limit - suffix.size());
+            while (end && end < stem.size() && (stem[end] & 0xc0) == 0x80) --end;
+            if (end) return stem.substr(0, end) + suffix;
+        }
+        if (extension.empty()) break;
+    }
+    return {};
 }
 
 Result transfer_one(Progress &p, const Request &request, const Source &source, const std::string &target,
                      bool protect_target, file_version_t &merge_folder, MergeCursor *merge = nullptr) {
     const auto folder = parent_of(target);
-    const auto prefix = target.substr(0, target.find_last_of('/') + 1);
-    const auto name = target.substr(prefix.size());
-    auto destination = target;
+    const auto &destination = target;
+    if (!fits(destination)) return fail(ENAMETOOLONG, "destination path");
     const bool duplicate = request.operation == Operation::Duplicate;
-    bool folder_copy = false;
-    unsigned suffix = 0;
     bool changed = false;
     while (!p.stop) {
         p.gate = Gate::Open;
@@ -1717,7 +1838,6 @@ Result transfer_one(Progress &p, const Request &request, const Source &source, c
         p.phase = Phase::Scanning;
         if (!merge) p.entries = p.bytes = p.total_bytes = p.total_entries = 0;
         if (merge) {
-            if (!fits(destination)) return fail(ENAMETOOLONG, "destination path");
             if (reserved_trash_path(destination)) return fail(EACCES, "reserved Trash location");
             auto valid = merge->verify();
             if (!valid.ok) return valid;
@@ -1728,11 +1848,10 @@ Result transfer_one(Progress &p, const Request &request, const Source &source, c
         struct stat existing{}, incoming{};
         bool exists = !retry([&] { return lstat(destination.c_str(), &existing); });
         if (!exists && errno != ENOENT) return fail(errno, "inspect destination");
-        if (duplicate && !suffix) {
+        if (duplicate) {
             // The initial target is the source itself. Only KeepBoth is valid.
             if (!exists) return fail(EAGAIN, "source disappeared");
-            folder_copy = S_ISDIR(existing.st_mode);
-        } else if (exists && !suffix) {
+        } else if (exists) {
             Conflict conflict{};
             if (retry([&] { return lstat(source.path.c_str(), &incoming); })) return fail(errno, "inspect source");
             const bool can_merge = request.operation == Operation::Copy || (request.operation == Operation::Move &&
@@ -1791,14 +1910,6 @@ Result transfer_one(Progress &p, const Request &request, const Source &source, c
                 if (!r.ok) return r;
             }
         }
-        if (exists && !accepted.filesystem) {
-            if (++suffix > 9999) return fail(EEXIST, "no free copy name");
-            destination = prefix + (duplicate ? duplicate_name(name, folder_copy, suffix,
-                std::min<size_t>(127, 255 - prefix.size())) : "(" + std::to_string(suffix) + ") " + name);
-            if (!fits(destination)) return fail(ENAMETOOLONG, "alternate name");
-            changed = false;
-            continue;
-        }
         if (!exists && changed) {
             // Disappearance also invalidates consent. Never recreate silently.
             Conflict missing{{source}, {{destination}}, true};
@@ -1816,14 +1927,11 @@ Result transfer_one(Progress &p, const Request &request, const Source &source, c
         const auto &expected = merge ? merge->folders.back().destination.version : request.directory;
         if (!same_object(expected, parent.version)) return fail(EAGAIN, "destination replaced");
         Transfer spec{source.version, parent.version, request.operation == Operation::Move, accepted};
-        r = merge ? publish_copy(p, source.path, destination, spec, merge)
-                  : transfer(p, source.path, destination, spec);
-        if (r.published) r.published_name = destination.substr(prefix.size());
-        if (r.published || r.cleanup_failed || !r.conflict) return r;
-        if (accepted.filesystem) {
-            if (check(destination, accepted).error != EAGAIN) return r;
-            changed = true;
-        } else if (lstat(destination.c_str(), &existing)) return r;
+        const auto naming = accepted.filesystem ? Naming::Fixed : exists ? Naming::Alternate : Naming::Ask;
+        r = transfer(p, source.path, destination, spec, nullptr, naming, merge);
+        if (!accepted.filesystem || r.published || r.cleanup_failed || !r.conflict) return r;
+        if (check(destination, accepted).error != EAGAIN) return r;
+        changed = true;
     }
     return cancelled();
 }
@@ -1894,7 +2002,8 @@ Result transfer_item(Progress &p, const Request &request, const Source &source, 
             if (moving && p.journal.size() > before) branches.emplace_back(entry.parent, p.journal.back());
             result.published = true;
             ++copied;
-            result.report.push_back(child.path + " → " + parent_of(dst) + "/" + r.published_name);
+            dst = parent_of(dst) + "/" + r.published_name;
+            result.report.push_back(child.path + " → " + dst);
         }
         if (!r.ok) {
             result.error = r.error;
