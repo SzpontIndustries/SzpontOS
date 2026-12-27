@@ -1,9 +1,14 @@
 /* (C) Copyright by Szpont Industries. All rights reserved. */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <pwd.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -76,8 +81,666 @@ static int check_snapshot(int src, int dst, file_version_t srcdir, file_version_
 
 enum publication { UNKNOWN, UNPUBLISHED, PUBLISHED };
 
-#include "rename_recovery.h"
-#include "rename_batch.h"
+#define JOURNAL_DIR ".szpont-rename"
+#define ID_LEN 32
+
+/* Immutable V1 intent (native LP64). A missing target has a zero version.
+ * The commit point is the namespace change itself, not a second log write. */
+struct intent {
+    unsigned magic, version, noreplace, directory;
+    file_version_t self, srcdir, dstdir, source, target;
+    char id[ID_LEN + 1], old[PATH_MAX], new[PATH_MAX];
+    unsigned checksum;
+};
+
+struct journal {
+    int fd;
+    char path[PATH_MAX];
+    file_version_t dir, record;
+    struct intent op;
+};
+
+/* V2 appends a bounded manifest to the V1 header. Paths are packed in
+ * OLD, NEW order; step numbers refer to the deterministic V2 schedule. */
+#define BATCH_LIMIT 64
+/* V3 keeps the V2 layout and schedule. The old rollback bit becomes a
+ * phase. The inverse plan is exactly step[done-1..0] with endpoints swapped,
+ * including the original cycle-breaking names derived from the record ID. */
+enum batch_phase { FORWARD, ROLLBACK, READY, UNDOING, UNDONE, RESTORING };
+struct batch_data {
+    unsigned count, done, phase, used;
+    struct pair_version { file_version_t source, srcdir, dstdir; } pair[BATCH_LIMIT];
+    char names[65536];
+};
+
+static struct batch_data batch;
+
+static int finished(void) {
+    return batch.phase == READY || batch.phase == UNDONE;
+}
+
+static int reversing(void) {
+    return batch.phase == ROLLBACK || batch.phase == UNDOING;
+}
+
+static unsigned hash_bytes(unsigned hash, const void *data, size_t len) {
+    const unsigned char *bytes = data;
+    for (size_t i = 0; i < len; ++i)
+        hash = (hash ^ bytes[i]) * 16777619u;
+    return hash;
+}
+
+static unsigned checksum(const struct intent *op, size_t extra) {
+    unsigned hash = hash_bytes(2166136261u, op, offsetof(struct intent, checksum));
+    return hash_bytes(hash, &batch, extra);
+}
+
+static int valid_id(const char *id) {
+    return strlen(id) == ID_LEN && strspn(id, "0123456789abcdef") == ID_LEN;
+}
+
+static int absolute_name(char *out, const char *name) {
+    char cwd[PATH_MAX];
+    if (*name != '/' && !getcwd(cwd, sizeof(cwd))) return -1;
+    int n = *name == '/' ? snprintf(out, PATH_MAX, "%s", name)
+                         : snprintf(out, PATH_MAX, "%s/%s", !strcmp(cwd, "/") ? "" : cwd, name);
+    if (n >= 0 && n < PATH_MAX) return 0;
+    errno = ENAMETOOLONG;
+    return -1;
+}
+
+static int journal_open(struct journal *j, int create) {
+    /* Recovery must find the same journal even from a different session. */
+    struct passwd *pw = getpwuid(geteuid());
+    const char *home = pw ? pw->pw_dir : NULL;
+    if (!home || *home != '/') { errno = EINVAL; return -1; }
+    int n = snprintf(j->path, sizeof(j->path), "%s/" JOURNAL_DIR, home);
+    if (n < 0 || n + ID_LEN + 7 >= PATH_MAX) { errno = ENAMETOOLONG; return -1; }
+    int parent = RETRY(open(home, O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
+    if (parent < 0) return -1;
+    int fd = -1;
+    if (create) {
+        mode_t mask = umask(0077);
+        int error = mkdirat(parent, JOURNAL_DIR, 0700) < 0 ? errno : 0;
+        umask(mask);
+        if (error && error != EEXIST) { errno = error; goto out; }
+    }
+    fd = RETRY(openat(parent, JOURNAL_DIR, O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
+    if (fd < 0) goto out;
+    struct stat st;
+    if (fstat(fd, &st) < 0) goto fail;
+    if (st.st_uid != geteuid() || (st.st_mode & 0777) != 0700) { errno = EACCES; goto fail; }
+    /* Serialize abort, replay and publication, including the final unlink. */
+    if (RETRY(flock(fd, LOCK_EX)) < 0 || RETRY(fversion(fd, &j->dir)) < 0 ||
+        (create && RETRY(fsync(parent)) < 0)) goto fail;
+    j->fd = fd;
+    close(parent);
+    return 0;
+fail:
+    { int error = errno; close(fd); errno = error; }
+out:
+    { int error = errno; close(parent); errno = error; }
+    return -1;
+}
+
+static int record_io(int fd, void *data, size_t left, int writing) {
+    char *p = data;
+    while (left) {
+        ssize_t n = writing ? write(fd, p, left) : read(fd, p, left);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return -1;
+        if (!n) { errno = EIO; return -1; }
+        p += n;
+        left -= n;
+    }
+    return 0;
+}
+
+static int record_path(struct journal *j, char *path, const char *suffix) {
+    int n = snprintf(path, PATH_MAX, "%s/%s%s", j->path, j->op.id, suffix);
+    if (n >= 0 && n < PATH_MAX) return 0;
+    errno = ENAMETOOLONG;
+    return -1;
+}
+
+/* Bind path-based publication and removal to the locked journal directory. */
+static int journal_publish(struct journal *j, const char *from, const char *to,
+                           const file_version_t *expected) {
+    unsigned long epoch = szpont_tree_epoch();
+    file_version_t parent;
+    if (RETRY(fversion(j->fd, &parent)) < 0) return -1;
+    return szpont_publish_sibling(from, to, &j->record, expected, &parent, epoch);
+}
+
+static int random_id(char *id) {
+    unsigned char random[ID_LEN / 2];
+    ssize_t count = RETRY(getrandom(random, sizeof(random), 0));
+    if (count < 0) return -1;
+    if (count != sizeof(random)) { errno = EIO; return -1; }
+    static const char hex[] = "0123456789abcdef";
+    for (size_t i = 0; i < sizeof(random); ++i) {
+        id[2 * i] = hex[random[i] >> 4];
+        id[2 * i + 1] = hex[random[i] & 15];
+    }
+    id[ID_LEN] = 0;
+    return 0;
+}
+
+static int journal_write(struct journal *j, size_t extra, int replace) {
+    struct intent *op = &j->op;
+    char path[PATH_MAX], tmp[PATH_MAX], token[ID_LEN + 1];
+    if (record_path(j, path, "") || record_path(j, tmp, ".tmp")) return -1;
+    /* A crash before publication must not block the next checkpoint. */
+    if (replace) {
+        if (random_id(token)) return -1;
+        memcpy(strrchr(tmp, '/') + 1, token, ID_LEN);
+    }
+    mode_t mask = umask(0077);
+    int fd = openat(j->fd, leaf(tmp), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0600);
+    int error = errno;
+    umask(mask);
+    if (fd < 0) { errno = error; return -1; }
+    op->magic = 0x524e414d;
+    op->version = extra ? 3 : 1;
+    int rc = RETRY(fversion(fd, &op->self));
+    op->checksum = checksum(op, extra);
+    if (!rc) rc = record_io(fd, op, sizeof(*op), 1);
+    if (!rc && extra) rc = record_io(fd, &batch, extra, 1);
+    if (!rc) rc = RETRY(fsync(fd));
+    file_version_t previous = j->record;
+    j->record = (file_version_t){0};
+    if (RETRY(fversion(fd, &j->record)) < 0) rc = -1;
+    error = errno;
+    if (close(fd) < 0 && !rc) { rc = -1; error = errno; }
+    if (!rc) {
+        rc = journal_publish(j, tmp, path, replace ? &previous : NULL);
+        error = errno;
+    }
+    if (rc < 0) {
+        if (j->record.filesystem) journal_publish(j, tmp, NULL, NULL);
+        errno = error;
+        return -1;
+    }
+    return 0;
+}
+
+static int journal_save(struct journal *j) {
+    if (random_id(j->op.id)) return -1;
+    return journal_write(j, 0, 0);
+}
+
+static int batch_schedule(struct journal *j);
+static void batch_list(struct journal *j);
+
+static int journal_load(struct journal *j, const char *id) {
+    struct intent *op = &j->op;
+    int fd = RETRY(openat(j->fd, id, O_RDONLY | O_NOFOLLOW | O_NONBLOCK));
+    if (fd < 0) return -1;
+    struct stat st = {0};
+    file_version_t before;
+    int ok = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == geteuid() &&
+             !(st.st_mode & 077) && st.st_nlink == 1 && st.st_size >= (off_t)sizeof(*op) &&
+             st.st_size <= (off_t)(sizeof(*op) + sizeof(batch));
+    size_t extra = ok ? st.st_size - sizeof(*op) : 0;
+    ok = ok && !fversion(fd, &before) && !record_io(fd, op, sizeof(*op), 0) &&
+              !record_io(fd, &batch, extra, 0) && !fversion(fd, &j->record) &&
+              unchanged(before, j->record) && identical(op->self, before);
+    if (close(fd) < 0) return -1;
+    if (!ok || op->magic != 0x524e414d || checksum(op, extra) != op->checksum ||
+        memcmp(id, op->id, sizeof(op->id))) { errno = EINVAL; return -1; }
+    if ((op->version == 3 || (op->version == 2 && batch.phase <= ROLLBACK)) &&
+        extra > offsetof(struct batch_data, names) &&
+        batch.used == extra - offsetof(struct batch_data, names)) return batch_schedule(j);
+    if (extra || op->version != 1 || op->noreplace > 1 || op->directory > 1 ||
+        (op->noreplace && op->target.filesystem) || !op->source.filesystem ||
+        op->old[0] != '/' || op->new[0] != '/' || op->old[PATH_MAX-1] || op->new[PATH_MAX-1]) {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;
+}
+
+static int journal_remove(struct journal *j) {
+    char path[PATH_MAX];
+    if (record_path(j, path, "") || journal_publish(j, path, NULL, NULL) < 0)
+        return -1;
+    return RETRY(fsync(j->fd));
+}
+
+static enum publication classify(const struct intent *op, file_version_t a, file_version_t b,
+                                 unsigned long epoch) {
+    if (!identical(a, op->srcdir) || !identical(b, op->dstdir)) return UNKNOWN;
+    file_version_t from, to;
+    int x = RETRY(szpont_lversion(op->old, &from)) < 0 ? errno : 0;
+    int y = RETRY(szpont_lversion(op->new, &to)) < 0 ? errno : 0;
+    if (epoch != szpont_tree_epoch()) return UNKNOWN;
+    if (x == ENOENT && !y && identical(to, op->source)) {
+        /* Ext2 updates '..' on a cross-parent directory move; tmpfs keeps
+         * the original revision. Neither changes a moved regular file. */
+        if (unchanged(to, op->source) || (op->directory && !identical(a, b) &&
+            to.changes == op->source.changes + 1)) return PUBLISHED;
+    }
+    if (!x && unchanged(from, op->source) && unchanged(a, op->srcdir) && unchanged(b, op->dstdir) &&
+        (op->target.filesystem ? !y && unchanged(to, op->target) : y == ENOENT)) return UNPUBLISHED;
+    return UNKNOWN;
+}
+
+static enum publication observe(const struct intent *op, unsigned long epoch) {
+    file_version_t a, b;
+    int src = open_parent(op->old), dst = open_parent(op->new);
+    enum publication state = UNKNOWN;
+    if (src >= 0 && dst >= 0 && !RETRY(fversion(src, &a)) && !RETRY(fversion(dst, &b)))
+        state = classify(op, a, b, epoch);
+    if (src >= 0) close(src);
+    if (dst >= 0) close(dst);
+    return state;
+}
+
+static int journal_list(struct journal *j, int history) {
+    int fd = dup(j->fd);
+    DIR *dir = fdopendir(fd);
+    if (!dir) {
+        perror("rename: list journal");
+        if (fd >= 0) close(fd);
+        return 1;
+    }
+    int failed = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(dir);
+        if (!entry) {
+            if (errno) { perror("rename: read journal"); failed = 1; }
+            break;
+        }
+        if (!valid_id(entry->d_name)) continue;
+        if (journal_load(j, entry->d_name)) {
+            fprintf(stderr, "rename: %s: invalid or unreadable record\n", entry->d_name);
+            failed = 1;
+            continue;
+        }
+        struct intent *op = &j->op;
+        if (op->version != 1) {
+            if (history ? batch.phase >= READY : !finished()) batch_list(j);
+            continue;
+        }
+        if (history) continue;
+        enum publication state = observe(op, szpont_tree_epoch());
+        printf("%s\t%s\t%s\t%s -> %s\n", op->id, state == PUBLISHED ? "published-needs-fsync" :
+               state == UNPUBLISHED ? "unpublished" : "conflict", op->noreplace ? "no-replace" : "replace",
+               op->old, op->new);
+    }
+    return closedir(dir) < 0 || fflush(stdout) < 0 || ferror(stdout) || failed;
+}
+
+/* Slots are directory identity + basename, not just path strings. The first
+ * count slots are also the original owners (indices into batch.pair). */
+struct slot {
+    const char *path;
+    file_version_t parent;
+};
+struct move { unsigned from, to, owner; };
+static struct {
+    unsigned slots, steps, cycles, target[BATCH_LIMIT];
+    struct slot slot[2 * BATCH_LIMIT];
+    struct move step[2 * BATCH_LIMIT];
+    char temporary[BATCH_LIMIT / 2][PATH_MAX];
+} plan;
+
+static int parent_version(const char *path, file_version_t *v, int sync) {
+    int fd = open_parent(path);
+    if (fd < 0) return -1;
+    int rc = RETRY(fversion(fd, v));
+    if (!rc && sync) rc = RETRY(fsync(fd));
+    int error = errno;
+    if (close(fd) < 0 && !rc) return -1;
+    errno = error;
+    return rc;
+}
+
+static int batch_read(int fd) {
+    char buf[4096], name[PATH_MAX], path[PATH_MAX];
+    unsigned len = 0, records = 0;
+    for (;;) {
+        ssize_t n = RETRY(read(fd, buf, sizeof(buf)));
+        if (n < 0) return -1;
+        if (!n) break;
+        for (ssize_t i = 0; i < n; ++i) {
+            if (buf[i]) {
+                if (len == sizeof(name) - 1) { errno = ENAMETOOLONG; return -1; }
+                name[len++] = buf[i];
+                continue;
+            }
+            if (!len) { errno = EINVAL; return -1; }
+            name[len] = 0;
+            len = 0;
+            if (absolute_name(path, name)) return -1;
+            size_t size = strlen(path) + 1;
+            if (records >= 2 * BATCH_LIMIT || size > sizeof(batch.names) - batch.used) {
+                errno = E2BIG;
+                return -1;
+            }
+            memcpy(batch.names + batch.used, path, size);
+            batch.used += size;
+            ++records;
+        }
+    }
+    if (len || !records || records % 2) { errno = EINVAL; return -1; }
+    batch.count = records / 2;
+    return 0;
+}
+
+static int batch_sources(int dry) {
+    const char *path = batch.names;
+    for (unsigned i = 0; i < batch.count; ++i) {
+        const char *new = path + strlen(path) + 1;
+        struct pair_version *v = &batch.pair[i];
+        if (parent_version(path, &v->srcdir, 0) || parent_version(new, &v->dstdir, 0)) return -1;
+        if (v->srcdir.filesystem != v->dstdir.filesystem) { errno = EXDEV; return -1; }
+        struct stat st;
+        if (RETRY(lstat(path, &st)) < 0) return -1;
+        /* Moving a directory could invalidate later operands or the journal.
+         * Restrict batches to documents with a single, unambiguous name. */
+        if (!S_ISREG(st.st_mode) || st.st_nlink != 1) { errno = EINVAL; return -1; }
+        int fd = RETRY(open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK));
+        if (fd < 0) return -1;
+        int rc = RETRY(fstat(fd, &st));
+        if (!rc && (!S_ISREG(st.st_mode) || st.st_nlink != 1)) { errno = EINVAL; rc = -1; }
+        if (!rc) rc = RETRY(fversion(fd, &v->source));
+        if (!rc && !dry) rc = RETRY(fsync(fd));
+        int error = errno;
+        if (close(fd) < 0 && !rc) return -1;
+        if (rc) { errno = error; return -1; }
+        path = new + strlen(new) + 1;
+    }
+    return 0;
+}
+
+static unsigned find_slot(const char *path, file_version_t parent) {
+    for (unsigned i = 0; i < plan.slots; ++i)
+        if (identical(plan.slot[i].parent, parent) && !strcmp(leaf(plan.slot[i].path), leaf(path)))
+            return i;
+    return plan.slots;
+}
+
+/* Rebuild the same sequence on load without consulting a partially moved
+ * namespace. Unique destinations leave only disjoint paths and cycles. */
+static int batch_schedule(struct journal *j) {
+    unsigned n = batch.count;
+    const char *names[2 * BATCH_LIMIT], *p = batch.names, *end = p + batch.used;
+    unsigned current[BATCH_LIMIT];
+    int occupied[2 * BATCH_LIMIT] = {0};
+    plan.slots = plan.steps = plan.cycles = 0;
+    errno = EINVAL;
+    if (!n || n > BATCH_LIMIT || batch.phase > RESTORING) return -1;
+    for (unsigned i = 0; i < 2 * n; ++i) {
+        const char *zero = memchr(p, 0, end - p);
+        if (!zero || *p != '/' || zero - p >= PATH_MAX || !*leaf(p) || strlen(leaf(p)) > NAME_MAX ||
+            !strcmp(leaf(p), ".") || !strcmp(leaf(p), "..")) return -1;
+        names[i] = p;
+        p = zero + 1;
+    }
+    if (p != end) return -1;
+    for (unsigned i = 0; i < n; ++i) {
+        struct pair_version v = batch.pair[i];
+        if (!v.source.filesystem || v.source.filesystem != v.srcdir.filesystem ||
+            v.srcdir.filesystem != v.dstdir.filesystem || identical(v.srcdir, j->dir) ||
+            identical(v.dstdir, j->dir) || find_slot(names[2*i], v.srcdir) != plan.slots) return -1;
+        for (unsigned k = 0; k < i; ++k)
+            if (identical(v.source, batch.pair[k].source)) return -1;
+        plan.slot[plan.slots++] = (struct slot){names[2*i], v.srcdir};
+        current[i] = i;
+        occupied[i] = 1;
+    }
+    for (unsigned i = 0; i < n; ++i) {
+        const char *path = names[2*i+1];
+        file_version_t parent = batch.pair[i].dstdir;
+        unsigned t = find_slot(path, parent);
+        if (t == plan.slots) plan.slot[plan.slots++] = (struct slot){path, parent};
+        /* Don't silently substitute another spelling whose parent could
+         * resolve differently on replay. */
+        else if (strcmp(plan.slot[t].path, path) || t == i) return -1;
+        for (unsigned k = 0; k < i; ++k)
+            if (plan.target[k] == t) { errno = EEXIST; return -1; }
+        plan.target[i] = t;
+    }
+    for (unsigned left = n; left;) {
+        unsigned i = 0;
+        while (i < n && occupied[plan.target[i]]) ++i;
+        unsigned to;
+        if (i < n) {
+            to = plan.target[i];
+            --left;
+        } else {
+            /* Only cycles remain. Break one edge, then drain its chain. */
+            for (i = 0; i < n && current[i] == plan.target[i]; ++i) {}
+            if (i == n || plan.cycles >= BATCH_LIMIT / 2 || plan.slots >= 2 * BATCH_LIMIT) return -1;
+            struct slot src = plan.slot[i];
+            /* Stage beside the first source. Each edge has already been
+             * checked for volume equality, even across different parents. */
+            char *tmp = plan.temporary[plan.cycles++];
+            size_t prefix = leaf(src.path) - src.path;
+            memcpy(tmp, src.path, prefix);
+            int size = snprintf(tmp + prefix, PATH_MAX - prefix, ".szrename-%s-%u", j->op.id, i);
+            if (size < 0 || (size_t)size >= PATH_MAX - prefix) { errno = ENAMETOOLONG; return -1; }
+            to = find_slot(tmp, src.parent);
+            if (to != plan.slots) return -1;
+            plan.slot[plan.slots++] = (struct slot){tmp, src.parent};
+        }
+        plan.step[plan.steps++] = (struct move){current[i], to, i};
+        occupied[current[i]] = 0;
+        occupied[to] = 1;
+        current[i] = to;
+    }
+    if ((batch.phase == READY && batch.done != plan.steps) ||
+        (batch.phase == UNDONE && batch.done)) return -1;
+    return batch.done <= plan.steps ? 0 : -1;
+}
+
+/* Verify every occupied AND vacant slot at a single tree epoch, including
+ * completed moves and the journal itself. Never infer progress from ENOENT. */
+static int batch_matches(struct journal *j, unsigned done, unsigned long epoch) {
+    int owner[2 * BATCH_LIMIT];
+    for (unsigned i = 0; i < plan.slots; ++i) owner[i] = i < batch.count ? (int)i : -1;
+    for (unsigned i = 0; i < done; ++i) {
+        struct move m = plan.step[i];
+        owner[m.from] = -1;
+        owner[m.to] = m.owner;
+    }
+    file_version_t v;
+    char record[PATH_MAX];
+    if (j->record.filesystem && (record_path(j, record, "") || RETRY(szpont_lversion(record, &v)) ||
+                                 !unchanged(j->record, v))) return 0;
+    for (unsigned i = 0; i < plan.slots; ++i) {
+        struct slot s = plan.slot[i];
+        if (parent_version(s.path, &v, 0) || !identical(s.parent, v)) return 0;
+        int rc = RETRY(szpont_lversion(s.path, &v));
+        if (owner[i] < 0 ? (!rc || errno != ENOENT) : (rc || !unchanged(v, batch.pair[owner[i]].source)))
+            return 0;
+    }
+    return epoch == szpont_tree_epoch();
+}
+
+/* At most one move can separate the durable checkpoint from the namespace. */
+static int batch_position(struct journal *j, unsigned *position) {
+    unsigned long epoch = szpont_tree_epoch();
+    *position = batch.done;
+    if (batch_matches(j, *position, epoch)) return 0;
+    if (finished() || (reversing() ? !batch.done : batch.done == plan.steps)) return -1;
+    *position = reversing() ? batch.done - 1 : batch.done + 1;
+    return batch_matches(j, *position, epoch) ? 0 : -1;
+}
+
+/* Quote control bytes so a filename cannot forge another history row. */
+static void print_path(const char *path) {
+    for (const unsigned char *p = (const unsigned char *)path; *p; ++p) {
+        if (*p < 32 || *p == 127 || *p == '\\') printf("\\x%02x", (unsigned)*p);
+        else putchar(*p);
+    }
+}
+
+static void print_move(unsigned from, unsigned to) {
+    print_path(plan.slot[from].path);
+    printf(" -> ");
+    print_path(plan.slot[to].path);
+    putchar('\n');
+}
+
+static void batch_list(struct journal *j) {
+    static const char *const labels[] = {
+        "forward", "rolling-back", "ready", "undoing", "undone", "restoring"
+    };
+    unsigned pos;
+    int conflict = batch.phase != UNDONE && batch_position(j, &pos);
+    printf("%s\tbatch\t%s%s\t%u/%u steps\t%u pairs\n", j->op.id, labels[batch.phase],
+           conflict ? " (conflict)" : "", conflict || batch.phase == UNDONE ? batch.done : pos,
+           plan.steps, batch.count);
+    for (unsigned i = 0; i < batch.count; ++i) {
+        putchar('\t');
+        print_move(i, plan.target[i]);
+    }
+    for (unsigned i = 0; i < plan.cycles; ++i) {
+        printf("\ttemporary: ");
+        print_path(plan.temporary[i]);
+        putchar('\n');
+    }
+}
+
+static int batch_checkpoint(struct journal *j) {
+    if (journal_write(j, offsetof(struct batch_data, names) + batch.used, j->record.filesystem != 0))
+        return -1;
+    return RETRY(fsync(j->fd));
+}
+
+static int batch_sync(struct move m) {
+    struct slot from = plan.slot[m.from], to = plan.slot[m.to];
+    file_version_t v;
+    if (parent_version(to.path, &v, 1) || !identical(v, to.parent)) return -1;
+    if (!identical(from.parent, to.parent) &&
+        (parent_version(from.path, &v, 1) || !identical(v, from.parent))) return -1;
+    return 0;
+}
+
+enum recovery_action { RESUME, ABORT, UNDO, PREVIEW, FORGET, LIST_PENDING, LIST_UNDO };
+
+static int batch_run(struct journal *j, enum recovery_action action) {
+    unsigned pos;
+    if (action == FORGET) {
+        if (!finished()) {
+            fprintf(stderr, "rename: cannot forget an unfinished batch\n");
+            return 1;
+        }
+        if (journal_remove(j)) { perror("rename: forget history"); return 1; }
+        return 0;
+    }
+    if (action == UNDO || action == PREVIEW) {
+        if (batch.phase == UNDONE) {
+            printf("%s\talready undone\n", j->op.id);
+            return action != PREVIEW && RETRY(fsync(j->fd)) < 0;
+        }
+        if (batch.phase != READY && batch.phase != UNDOING) {
+            fprintf(stderr, "rename: unfinished batch; use --resume or --abort\n");
+            return 1;
+        }
+        if (action == PREVIEW) {
+            if (batch_position(j, &pos)) goto conflict;
+            while (pos) {
+                struct move m = plan.step[--pos];
+                print_move(m.to, m.from);
+            }
+            return fflush(stdout) < 0 || ferror(stdout);
+        }
+    } else if (finished()) {
+        if (action == ABORT) {
+            fprintf(stderr, "rename: already completed; use --forget-undo ID to remove history\n");
+            return 1;
+        }
+        /* Retrying after the terminal checkpoint must never start a move. */
+        return RETRY(fsync(j->fd)) < 0;
+    }
+    if (RETRY(fsync(j->fd)) < 0) goto failure;
+    if (batch_position(j, &pos)) goto conflict;
+    if (pos != batch.done) {
+        /* Crash after publication: finish the barriers, not the rename. */
+        if (batch_sync(plan.step[reversing() ? pos : batch.done])) goto failure;
+        batch.done = pos;
+        if (batch_checkpoint(j)) goto failure;
+    }
+    /* Persist direction before moving anything. Aborting a partial undo
+     * returns to the completed batch, keeping the same history ID. */
+    unsigned previous = batch.phase;
+    if (action == UNDO) batch.phase = UNDOING;
+    else if (action == ABORT && previous == FORWARD) batch.phase = ROLLBACK;
+    else if (action == ABORT && previous == UNDOING) batch.phase = RESTORING;
+    if (previous != batch.phase && batch_checkpoint(j)) goto failure;
+    int reverse = reversing();
+    while (reverse ? batch.done > 0 : batch.done < plan.steps) {
+        struct move m = plan.step[reverse ? batch.done - 1 : batch.done];
+        struct slot a = plan.slot[reverse ? m.to : m.from];
+        struct slot b = plan.slot[reverse ? m.from : m.to];
+        unsigned long epoch = szpont_tree_epoch();
+        file_version_t parent;
+        if (!batch_matches(j, batch.done, epoch) || parent_version(b.path, &parent, 0) ||
+            !identical(parent, b.parent)) goto conflict;
+        file_version_t *source = &batch.pair[m.owner].source;
+        int rc = identical(a.parent, b.parent)
+            ? szpont_publish_sibling(a.path, b.path, source, NULL, &parent, epoch)
+            : szpont_publish_tree(a.path, b.path, source, &parent, epoch);
+        if (rc < 0 || batch_sync(m)) goto failure;
+        batch.done = reverse ? batch.done - 1 : batch.done + 1;
+        if (batch_checkpoint(j)) goto failure;
+    }
+    if (!batch_matches(j, batch.done, szpont_tree_epoch())) goto conflict;
+    if (batch.phase == ROLLBACK) {
+        if (journal_remove(j)) goto failure;
+    } else {
+        batch.phase = reverse ? UNDONE : READY;
+        if (batch_checkpoint(j)) goto failure;
+        printf("%s\t%s\n", j->op.id, reverse ? "undone" : "ready");
+    }
+    return 0;
+conflict:
+    fprintf(stderr, "rename: batch conflict; check original, target and temporary names\n");
+    if (finished() || action == PREVIEW) return 1;
+    goto pending;
+failure:
+    perror("rename: batch publication or sync");
+pending:
+    fprintf(stderr, "rename: pending %s; use --list-pending, --resume ID or --abort ID\n", j->op.id);
+    return 1;
+}
+
+static int batch_start(const char *file, int dry) {
+    struct journal j = {.fd = -1};
+    int fd = !strcmp(file, "-") ? STDIN_FILENO : RETRY(open(file, O_RDONLY));
+    if (fd < 0) { perror("rename: open pairs"); return 1; }
+    int rc = batch_read(fd);
+    if (fd != STDIN_FILENO && close(fd) < 0) rc = -1;
+    if (rc) { perror("rename: expected OLD NUL NEW NUL pairs"); return 1; }
+    if (journal_open(&j, 0) && errno != ENOENT) {
+        perror("rename: open recovery journal");
+        return 1;
+    }
+    rc = 1;
+    unsigned long epoch = szpont_tree_epoch();
+    if (random_id(j.op.id) || batch_sources(dry) || batch_schedule(&j))
+        perror("rename: invalid batch (expected unique regular files and destinations)");
+    else if (!batch_matches(&j, 0, epoch))
+        fprintf(stderr, "rename: batch conflict or occupied destination\n");
+    else if (dry) {
+        for (unsigned i = 0; i < plan.steps; ++i) {
+            struct move m = plan.step[i];
+            print_move(m.from, m.to);
+        }
+        rc = fflush(stdout) < 0 || ferror(stdout);
+    } else if (j.fd < 0 && journal_open(&j, 1)) perror("rename: create recovery journal");
+    else if (batch_schedule(&j) || !batch_matches(&j, 0, szpont_tree_epoch()))
+        fprintf(stderr, "rename: batch conflict before logging\n");
+    else if (batch_checkpoint(&j)) perror("rename: persist batch plan");
+    else rc = batch_run(&j, RESUME);
+    if (j.fd >= 0 && close(j.fd) < 0) { perror("rename: close journal"); return 1; }
+    return rc;
+}
+
 
 static int durable_rename(struct journal *j, int resume) {
     struct intent *op = &j->op;
@@ -323,7 +986,7 @@ out:
     return failed;
 }
 
-static int recovery(const char *action, const char *id, const char *old, const char *new, int noreplace) {
+static int recovery(enum recovery_action action, const char *id, const char *old, const char *new, int noreplace) {
     struct journal j = {0};
     if (id && !valid_id(id)) {
         fprintf(stderr, "rename: invalid recovery ID\n");
@@ -342,14 +1005,15 @@ static int recovery(const char *action, const char *id, const char *old, const c
     if (old) {
         j.op.noreplace = noreplace;
         rc = durable_rename(&j, 0);
-    } else if (!id) rc = journal_list(&j);
+    } else if (!id) rc = journal_list(&j, action == LIST_UNDO);
     else if (journal_load(&j, id)) perror("rename: read recovery record");
-    else if (j.op.version == 2) rc = batch_run(&j, !strcmp(action, "--abort"));
-    else if (!strcmp(action, "--abort")) {
+    else if (j.op.version != 1) rc = batch_run(&j, action);
+    else if (action == ABORT) {
         /* Forget only this exact intent, never undo a namespace change. */
         if (journal_remove(&j)) perror("rename: abort recovery");
         else rc = 0;
-    } else rc = durable_rename(&j, 1);
+    } else if (action == RESUME) rc = durable_rename(&j, 1);
+    else fprintf(stderr, "rename: ID does not refer to a batch\n");
     if (close(j.fd) < 0) { perror("rename: close journal"); return 1; }
     return rc;
 }
@@ -358,10 +1022,20 @@ int main(int argc, char **argv) {
     int durable = 0, noreplace = 0, dry = 0, i = 1;
     const char *pairs = NULL;
     for (; i < argc; ++i) {
-        if (!strcmp(argv[i], "--list-pending") || !strcmp(argv[i], "--resume") || !strcmp(argv[i], "--abort")) {
-            int list = !strcmp(argv[i], "--list-pending");
-            if (pairs || dry || noreplace || argc - i != (list ? 1 : 2)) goto usage;
-            return recovery(argv[i], list ? NULL : argv[i + 1], NULL, NULL, 0);
+        static const struct { const char *name; enum recovery_action action; } commands[] = {
+            {"--list-pending", LIST_PENDING}, {"--resume", RESUME}, {"--abort", ABORT},
+            {"--list-undo", LIST_UNDO}, {"--undo", UNDO}, {"--forget-undo", FORGET}
+        };
+        for (size_t k = 0; k < sizeof(commands) / sizeof(commands[0]); ++k) {
+            if (strcmp(argv[i], commands[k].name)) continue;
+            enum recovery_action action = commands[k].action;
+            int list = action == LIST_PENDING || action == LIST_UNDO;
+            if (action == UNDO && argc - i == 3 && !strcmp(argv[i + 2], "--dry-run")) {
+                dry = 1;
+                --argc;
+            }
+            if (pairs || (dry && action != UNDO) || noreplace || argc - i != (list ? 1 : 2)) goto usage;
+            return recovery(dry ? PREVIEW : action, list ? NULL : argv[i + 1], NULL, NULL, 0);
         }
         if (!strcmp(argv[i], "--fsync")) durable = 1;
         else if (!strcmp(argv[i], "--dry-run")) dry = 1;
@@ -379,10 +1053,11 @@ int main(int argc, char **argv) {
 usage:
         fprintf(stderr, "usage: rename [--fsync] [-n|--no-replace] [--] OLD NEW\n"
                         "       rename [--dry-run] --pairs0-from=FILE  (OLD NUL NEW NUL, '-' for stdin)\n"
-                        "       rename --list-pending | --resume ID | --abort ID\n");
+                        "       rename --list-pending | --resume ID | --abort ID\n"
+                        "       rename --list-undo | [--dry-run] --undo ID | --forget-undo ID\n");
         return 2;
     }
-    if (durable) return recovery(NULL, NULL, argv[i], argv[i + 1], noreplace);
+    if (durable) return recovery(RESUME, NULL, argv[i], argv[i + 1], noreplace);
     if ((noreplace ? renameat2(argv[i], argv[i + 1], RENAME_NOREPLACE) : rename(argv[i], argv[i + 1])) != 0) {
         perror("rename");
         return 1;
