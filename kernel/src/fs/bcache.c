@@ -13,6 +13,7 @@ static buffer_t *g_bcache_hash[BCACHE_HASH_BUCKETS];
 static buffer_t *g_lru_head = NULL; /* Oldest (Least Recently Used) */
 static buffer_t *g_lru_tail = NULL; /* Newest (Most Recently Used) */
 static spinlock_t g_bcache_lock = SPINLOCK_INIT;
+static wait_queue_t g_pool_available;
 
 static inline uint32_t bcache_calc_hash(block_device_t *dev, uint32_t block_no) {
     uintptr_t d = (uintptr_t)dev;
@@ -84,6 +85,7 @@ static void hash_unlink(buffer_t *buf) {
 
 void bcache_init(void) {
     spinlock_init(&g_bcache_lock);
+    wait_queue_init(&g_pool_available);
     memset(g_bcache_pool, 0, sizeof(g_bcache_pool));
     memset(g_bcache_hash, 0, sizeof(g_bcache_hash));
 
@@ -103,17 +105,28 @@ void bcache_init(void) {
 
 /* Called with the cache lock held. Register before dropping the lock, then
  * recheck the key after waking because the slot may already have been reused. */
-static void wait_for_buffer(buffer_t *buf) {
+static void wait_for_buffer(wait_queue_t *queue) {
     wait_node_t waiter;
-    wait_queue_prepare(&buf->available, &waiter, NULL);
+    wait_queue_prepare(queue, &waiter, NULL);
     spinlock_release(&g_bcache_lock);
-    wait_queue_commit_timeout(&buf->available, &waiter, 0, false);
+    wait_queue_commit_timeout(queue, &waiter, 0, false);
+}
+
+/* Publish the release and drop the cache lock before waking either kind of waiter. */
+static void release_locked(buffer_t *buf) {
+    buf->busy = false;
+    spinlock_release(&g_bcache_lock);
+    wait_queue_wake_all(&buf->available);
+    wait_queue_wake_all(&g_pool_available);
 }
 
 buffer_t *bread(block_device_t *dev, uint32_t block_no, size_t block_size) {
-    if (!dev || !block_size || block_size > BCACHE_MAX_BLOCK_SIZE || block_size % dev->sector_size)
+    if (!dev || !dev->sector_size || !block_size || block_size > BCACHE_MAX_BLOCK_SIZE ||
+        block_size % dev->sector_size)
         return NULL;
 
+    /* Slot indices stay stable even when concurrent users reorder the LRU. */
+    uint64_t failed[(BCACHE_ENTRIES + 63) / 64] = {0};
 retry:
     spinlock_acquire(&g_bcache_lock);
 
@@ -123,7 +136,7 @@ retry:
     while (buf) {
         if (buf->dev == dev && buf->block_no == block_no && buf->block_size == block_size) {
             if (buf->busy) {
-                wait_for_buffer(buf);
+                wait_for_buffer(&buf->available);
                 goto retry;
             }
             buf->busy = true;
@@ -134,16 +147,27 @@ retry:
         buf = buf->hash_next;
     }
 
-    /* 2. Cache miss: find an unreferenced victim starting from least recently used (g_lru_head) */
-    buffer_t *victim = g_lru_head;
-    while (victim) {
-        if (!victim->busy)
+    /* Prefer the oldest clean slot, retaining the oldest eligible dirty fallback. */
+    buffer_t *victim = NULL;
+    bool all_busy = true;
+    for (buf = g_lru_head; buf; buf = buf->lru_next) {
+        if (buf->busy) continue;
+        all_busy = false;
+        if (!buf->dirty) {
+            victim = buf;
             break;
-        victim = victim->lru_next;
+        }
+        size_t i = buf - g_bcache_pool;
+        if (!victim && !(failed[i / 64] & (1ULL << (i % 64))))
+            victim = buf;
     }
 
+    if (all_busy) {
+        wait_for_buffer(&g_pool_available);
+        goto retry;
+    }
     if (!victim) {
-        klog_warn("bcache: Out of free buffers!");
+        /* Every idle slot failed writeback. Its data must remain cached. */
         spinlock_release(&g_bcache_lock);
         return NULL;
     }
@@ -151,15 +175,17 @@ retry:
     victim->busy = true;
     if (victim->dirty) {
         spinlock_release(&g_bcache_lock);
-        int rc = bwrite(victim);
+        if (bwrite(victim)) {
+            size_t i = victim - g_bcache_pool;
+            failed[i / 64] |= 1ULL << (i % 64);
+        }
         brelse(victim);
-        if (rc) return NULL;
         /* Another thread may have loaded the requested block during writeback. */
         goto retry;
     }
     hash_unlink(victim);
 
-    /* 4. Configure buffer for new block and register in hash table and LRU tail */
+    /* Reserve the new key before starting the read. */
     victim->dev = dev;
     victim->block_no = block_no;
     victim->block_size = block_size;
@@ -180,9 +206,7 @@ retry:
     spinlock_acquire(&g_bcache_lock);
     hash_unlink(victim);
     victim->dev = NULL;
-    victim->busy = false;
-    spinlock_release(&g_bcache_lock);
-    wait_queue_wake_all(&victim->available);
+    release_locked(victim);
     return NULL;
 }
 
@@ -202,9 +226,7 @@ void brelse(buffer_t *buf) {
     if (!buf)
         return;
     spinlock_acquire(&g_bcache_lock);
-    buf->busy = false;
-    spinlock_release(&g_bcache_lock);
-    wait_queue_wake_all(&buf->available);
+    release_locked(buf);
 }
 
 int bflush(block_device_t *dev) {
@@ -213,7 +235,7 @@ int bflush(block_device_t *dev) {
         buffer_t *buf = &g_bcache_pool[i];
         spinlock_acquire(&g_bcache_lock);
         while (buf->busy && (!dev || buf->dev == dev)) {
-            wait_for_buffer(buf);
+            wait_for_buffer(&buf->available);
             spinlock_acquire(&g_bcache_lock);
         }
         bool write = !buf->busy && buf->valid && buf->dirty && (!dev || buf->dev == dev);
