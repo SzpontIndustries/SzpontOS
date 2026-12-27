@@ -18,6 +18,7 @@
 #include "WindowManager.hpp"
 #include "XdgApp.hpp"
 #include <SzpontSession/install_session.h>
+#include <SzpontSession/desktop_ready.h>
 #include <SzpontSession/login_session.h>
 #include <SzpontSession/session_settings.h>
 #include <X11/extensions/dpms.h>
@@ -53,6 +54,7 @@ struct SessionProfile {
     int directory{-1}, fd{-1}, notify{-1};
     std::atomic<bool> done{false};
     session_settings_t settings{};
+    file_version_t parent{}, version{};
     bool rejected{}, busy{}, account{};
 
     SessionProfile(const SessionProfile &) = delete;
@@ -87,7 +89,11 @@ struct SessionProfile {
             session_update_t update;
             if (!session_begin_profile(home.c_str(), directory, &update, &settings)) {
                 account = update.base.filesystem != 0;
-                if (account) return;
+                if (account) {
+                    parent = update.parent;
+                    version = update.base;
+                    return;
+                }
                 error = ENOENT;
             } else error = errno == ENOENT ? EAGAIN : errno;
         }
@@ -382,13 +388,14 @@ struct CatalogScan {
 
 class DesktopSession {
 public:
-    DesktopSession(Application &app, X11Backend &backend, const session_settings_t &baseline)
-        : app_(app), active_(baseline), backend_(backend), clipboard_(app, backend), size_(backend.screen_size()),
+    DesktopSession(Application &app, X11Backend &backend, const session_settings_t &baseline, int ready_fd)
+        : app_(app), active_(baseline), ready_fd_(ready_fd), backend_(backend), clipboard_(app, backend), size_(backend.screen_size()),
           wm_(backend.display(), backend.screen(), backend.root_window()),
           wallpaper_(backend.display(), backend.root_window(), backend.screen()),
           panel_(wm_), launcher_(apps_), session_(clipboard_), remaining_(wm_) {}
 
     ~DesktopSession() {
+        close_ready();
         app_.cancel_timer(export_timer_);
         if (export_job_) pthread_join(export_job_->thread, nullptr);
         app_.cancel_timer(document_timer_);
@@ -698,6 +705,8 @@ public:
             poll_pins(); // Resume the account journal even without a new click.
         }
         refresh_pending_ = true;
+        // The observer never writes. Hangup cancels a timed-out handshake.
+        if (ready_fd_ >= 0) app_.watch_fd(ready_fd_, [this] { close_ready(); });
         refresh_session();
         maintenance_ = app_.set_interval(1000, [this]() {
             // Release the X window outside the close / on_paths signal stack.
@@ -731,6 +740,7 @@ public:
     }
 
     void finish() {
+        close_ready();
         stop_startup();
         if (startup_prompt_) startup_prompt_->hide();
         // The backend can also leave exec() without a logout negotiation.
@@ -1145,6 +1155,12 @@ private:
                                             input.delay_ms, session_repeat_interval(input)}) && mapped;
     }
 
+    void close_ready() {
+        if (ready_fd_ < 0) return;
+        app_.unwatch_fd(ready_fd_);
+        close(std::exchange(ready_fd_, -1));
+    }
+
     void close_session_watch() {
         if (session_fd_ < 0) return;
         app_.unwatch_fd(session_fd_);
@@ -1197,6 +1213,18 @@ private:
         if (!session_applied_ || (!job->rejected && (job->account || !account_active_))) {
             if (!session_applied_ || session_difference(&active_, &job->settings)) apply_session(*job);
             else account_active_ = job->account;
+        }
+        // Only this event-loop callback can acknowledge the initial activation.
+        // Release LOCK_SH explicitly: the worker may still own its shared_ptr
+        // when the observer tries to take LOCK_EX for the checkpoint.
+        if (ready_fd_ >= 0) {
+            if (job->directory >= 0) close(std::exchange(job->directory, -1));
+            if (logout_ == Logout::Idle && session_applied_ && account_active_ && job->account &&
+                !job->rejected && !system_only_ && !session_difference(&active_, &job->settings)) {
+                desktop_ready_t message{getpid(), geteuid(), job->parent, job->version};
+                while (send(ready_fd_, &message, sizeof(message), MSG_DONTWAIT | MSG_NOSIGNAL) < 0 && errno == EINTR) {}
+            }
+            close_ready();
         }
         job.reset();
         if (!scan_timer_ && (!menu_ready_ || retry_scan_)) start_scan();
@@ -2074,6 +2102,7 @@ private:
         settling_modes_.clear();
         if (logout_ != Logout::Idle) return show_remaining(true);
         logout_action_ = action;
+        close_ready();
         stop_startup();
         if (startup_prompt_) startup_prompt_->hide();
         if (scan_ && scan_->include_autostart) scan_->cancelled = true;
@@ -2474,6 +2503,7 @@ private:
 
     Application &app_;
     session_settings_t active_;
+    int ready_fd_;
     std::vector<pid_t> openers_;
     ScreenPower power_;
     Atom region_atom_{};
@@ -2590,7 +2620,9 @@ private:
 } // namespace
 
 int main(int argc, char **argv) {
+    int ready_fd = desktop_take_ready_fd();
     if (argc >= 2 && std::string(argv[1]) == "--launch-file") {
+        if (ready_fd >= 0) close(ready_fd);
         if (argc != 3 && argc != 4) {
             fprintf(stderr, "Usage: szpontdesktop --launch-file ENTRY.desktop [DOCUMENT]\n");
             return 2;
@@ -2634,7 +2666,7 @@ int main(int argc, char **argv) {
     SzpontUI::Application app(argc, argv);
     auto &backend = SzpontUI::X11Backend::instance();
     if (!backend.display()) return 1;
-    DesktopSession session(app, backend, baseline);
+    DesktopSession session(app, backend, baseline, ready_fd);
     if (!session.initialize()) {
         fputs("[szpontdesktop] Could not claim the X11 root window.\n", stderr);
         return 1;

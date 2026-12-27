@@ -1189,7 +1189,7 @@ int main(int argc, char *argv[]) {
         signal(SIGINT, SIG_DFL);
         signal(SIGQUIT, SIG_DFL);
         if (stopping) _exit(1);
-        profile_exec_t watch = profile_watch_exec(&activated, -1);
+        profile_exec_t watch = profile_watch_client(&activated, -1, desktop_native_client(client_bin));
         execvp(client_bin, client_args);
         profile_exec_failed(watch);
         perror("[startx] Failed to execute client");

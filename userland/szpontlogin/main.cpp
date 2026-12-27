@@ -696,9 +696,9 @@ private:
         for (auto &argument : arguments) argv.push_back(argument.data());
         argv.push_back(nullptr);
         // Only the native session implements the desktop result protocol.
-        const bool desktop = arguments.front() == "/usr/bin/szpontdesktop" || arguments.front() == "/bin/szpontdesktop";
+        const bool desktop = desktop_native_client(argv.front());
         send_reply(reply, desktop ? Reply::ExecutingDesktop : Reply::Executing);
-        auto watch = profile_watch_exec(&activated, reply);
+        auto watch = profile_watch_client(&activated, reply, desktop);
         execvp(argv.front(), argv.data());
         if (arguments.front() == "/usr/bin/szpontdesktop") {
             argv[0] = const_cast<char *>("/bin/szpontdesktop");

@@ -2,6 +2,7 @@
 #define SZPONT_PROFILE_LAST_GOOD_H
 
 #include <SzpontSession/settings_recovery.h>
+#include <SzpontSession/desktop_ready.h>
 #include <signal.h>
 #include <sys/wait.h>
 
@@ -123,13 +124,13 @@ static inline int profile_good_save(const session_update_t *source, const file_v
     return state;
 }
 
-/* The shell and desktop must keep the login PID. A short-lived orphan waits
- * for close-on-exec, without leaving a child for the new shell to reap. Keep
- * a reader in the launcher too, so cancelling never raises SIGPIPE. */
+/* Preserve the login PID and leave no child for the session to reap. For
+ * ordinary clients EOF means exec; for the desktop EOF means cancellation. */
 typedef struct { int reader, writer; } profile_exec_t;
 
-static inline profile_exec_t profile_watch_exec(const session_update_t *source, int reply) {
+static inline profile_exec_t profile_watch_client(const session_update_t *source, int reply, int desktop) {
     profile_exec_t none = {-1, -1};
+    if (desktop) unsetenv(DESKTOP_READY_FD);
     if (!source->base.filesystem || session_system_only() || getuid() != geteuid() || getgid() != getegid()) return none;
     profile_last_good_t previous;
     session_settings_t settings;
@@ -138,17 +139,22 @@ static inline profile_exec_t profile_watch_exec(const session_update_t *source, 
         (previous.version.filesystem && !session_difference(&previous.settings, &settings))) return none;
     int length = profile_good_encode(&settings, record);
     int channel[2];
-    if (!length || pipe2(channel, O_CLOEXEC)) return none;
+    if (!length || (desktop ? socketpair(AF_UNIX, SOCK_STREAM, 0, channel) : pipe2(channel, O_CLOEXEC))) return none;
     pid_t launcher = getpid(), child = fork();
     if (!child) {
         close(channel[1]);
         if (reply >= 0) close(reply);
         if (fork() != 0) _exit(0);
-        char failed;
-        ssize_t n;
-        do n = read(channel[0], &failed, 1); while (n < 0 && errno == EINTR);
+        int confirmed;
+        if (desktop) confirmed = desktop_wait_ready(channel[0], launcher, source);
+        else {
+            char failed;
+            ssize_t n;
+            do n = read(channel[0], &failed, 1); while (n < 0 && errno == EINTR);
+            confirmed = !n;
+        }
         close(channel[0]);
-        if (!n && !kill(launcher, 0) && profile_good_save(source, &previous.version, record, length) != SESSION_DURABLE)
+        if (confirmed && !kill(launcher, 0) && profile_good_save(source, &previous.version, record, length) != SESSION_DURABLE)
             fputs("Cannot confirm regional profile checkpoint.\n", stderr);
         _exit(0);
     }
@@ -158,16 +164,33 @@ static inline profile_exec_t profile_watch_exec(const session_update_t *source, 
         return none;
     }
     while (waitpid(child, NULL, 0) < 0 && errno == EINTR) {}
+    if (desktop) {
+        close(channel[0]);
+        channel[0] = -1;
+        char value[24];
+        snprintf(value, sizeof(value), "%d", channel[1]);
+        if (channel[1] <= 2 || setenv(DESKTOP_READY_FD, value, 1)) {
+            close(channel[1]);
+            return none;
+        }
+    }
     profile_exec_t watch = {channel[0], channel[1]};
     return watch;
+}
+
+static inline profile_exec_t profile_watch_exec(const session_update_t *source, int reply) {
+    return profile_watch_client(source, reply, 0);
 }
 
 static inline void profile_exec_failed(profile_exec_t watch) {
     if (watch.writer < 0) return;
     int saved = errno;
-    while (write(watch.writer, "!", 1) < 0 && errno == EINTR) {}
+    if (watch.reader >= 0) {
+        /* Keep our own reader until cancellation to avoid SIGPIPE. */
+        while (write(watch.writer, "!", 1) < 0 && errno == EINTR) {}
+        close(watch.reader);
+    } else unsetenv(DESKTOP_READY_FD);
     close(watch.writer);
-    close(watch.reader);
     errno = saved;
 }
 
