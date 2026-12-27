@@ -152,7 +152,6 @@ struct history_list {
 	char *items[SH_HIST_MAX];
 	/* Pending operations retain the policy in force at submission. */
 	unsigned char policy[SH_HIST_MAX];
-	int staged_count;
 	int count;
 	size_t bytes;
 	int libedit;
@@ -168,8 +167,7 @@ struct history_delta {
 	struct history_delta *next;
 	uid_t owner;
 	char path[256];
-	file_version_t parent, staged;
-	char tmp[256];
+	file_version_t parent;
 	int sync_dir, limit, warned;
 	struct history_list entries;
 };
@@ -187,7 +185,6 @@ history_clear(struct history_list *h)
 	while (h->count)
 		free(h->items[--h->count]);
 	h->bytes = 0;
-	h->staged_count = 0;
 }
 
 static void
@@ -198,29 +195,23 @@ history_remove(struct history_list *h, int index)
 	int tail = --h->count - index;
 	memmove(h->items + index, h->items + index + 1, tail * sizeof(*h->items));
 	memmove(h->policy + index, h->policy + index + 1, tail);
-	if (index < h->staged_count)
-		h->staged_count--;
 }
 
-/* Compact before applying the size limit. Superseded pending operations
- * no longer belong to the prefix an uncertain publication can acknowledge. */
+/* Compact before applying the size limit. */
 static void
 history_erase(struct history_list *h, const char *cmd)
 {
-	int keep = 0, staged = 0;
+	int keep = 0;
 	for (int i = 0; i < h->count; i++) {
 		if (!strcmp(h->items[i], cmd)) {
 			h->bytes -= strlen(h->items[i]) + 1;
 			free(h->items[i]);
 			continue;
 		}
-		if (i < h->staged_count)
-			staged++;
 		h->items[keep] = h->items[i];
 		h->policy[keep++] = h->policy[i];
 	}
 	h->count = keep;
-	h->staged_count = staged;
 }
 
 static int
@@ -416,65 +407,29 @@ history_directory(const char *path, file_version_t *parent)
 }
 
 static int
-history_publish(int dir, struct history_delta *d, const char *dest,
+history_publish(int dir, const file_version_t *directory, const char *from, const char *dest,
     const file_version_t *source, const file_version_t *old)
 {
 	file_version_t parent;
 	unsigned long epoch = szpont_tree_epoch();
-	if (!epoch || fversion(dir, &parent) || !history_same(&parent, &d->parent))
+	if (!epoch || fversion(dir, &parent) || !history_same(&parent, directory))
 		return -1;
-	return szpont_publish_sibling(d->tmp, dest, source, old, &parent, epoch);
+	return szpont_publish_sibling(from, dest, source, old, &parent, epoch);
 }
 
-static void
-history_published(struct history_delta *d)
-{
-	while (d->entries.staged_count > 0)
-		history_remove(&d->entries, 0);
-	d->staged = (file_version_t){0};
-	d->sync_dir = 1;
-}
-
-/* Under the side lock, only a matching destination proves publication.
- * Guarded removal of the exact stage proves it never moved. Otherwise
- * keep the uncertain prefix frozen, including across prompt refreshes. */
-static int
-history_resolve(int dir, struct history_delta *d)
-{
-	file_version_t now;
-	if (!szpont_lversion(d->path, &now) && history_same(&now, &d->staged)) {
-		history_published(d);
-		return 1;
-	}
-	/* The parent may have moved since publication, or lookup failed. */
-	int fd = openat(dir, strrchr(d->path, '/') + 1,
-	    O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-	if (fd >= 0) {
-		int found = !fversion(fd, &now) && history_same(&now, &d->staged);
-		close(fd);
-		if (found) {
-			history_published(d);
-			return 1;
-		}
-	}
-	if (history_publish(dir, d, NULL, &d->staged, NULL))
-		return 0;
-	d->staged = (file_version_t){0};
-	d->entries.staged_count = 0;
-	return 1;
-}
+#include "history_journal.h"
 
 static int
 history_replace(int dir, struct history_delta *d, const struct history_list *h,
     const file_version_t *old)
 {
 	struct stat st;
-	file_version_t staged;
-	unsigned int nonce;
-	if (getentropy(&nonce, sizeof(nonce)))
+	struct history_record rec = { .parent = d->parent, .expected = *old,
+	    .owner = d->owner, .limit = d->limit, .count = h->count };
+	char tmp[256];
+	if (!history_temp(d->path, tmp, &rec.nonce))
 		return 0;
-	snprintf(d->tmp, sizeof(d->tmp), "%s.%06x", d->path, nonce & 0xffffff);
-	int fd = openat(dir, strrchr(d->tmp, '/') + 1,
+	int fd = openat(dir, strrchr(tmp, '/') + 1,
 	    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
 	if (fd < 0)
 		return 0;
@@ -487,18 +442,27 @@ history_replace(int dir, struct history_delta *d, const struct history_list *h,
 		    fwrite(h->items[i], strlen(h->items[i]) + 1, 1, fp) == 1;
 	if (ok)
 		ok = !fflush(fp) && !ferror(fp) && !fsync(fd);
-	int versioned = !fversion(fd, &staged);
+	int versioned = !fversion(fd, &rec.staged);
 	ok = ok && private_file(fd, &st);
 	if ((fp ? fclose(fp) : close(fd)) || !ok || !versioned) {
 		if (versioned)
-			history_publish(dir, d, NULL, &staged, NULL);
+			history_publish(dir, &d->parent, tmp, NULL, &rec.staged, NULL);
 		return 0;
 	}
-	d->staged = staged;
-	d->entries.staged_count = d->entries.count;
-	if (history_publish(dir, d, d->path, &staged, old->filesystem ? old : NULL))
-		return history_resolve(dir, d) && !d->entries.count;
-	history_published(d);
+	char journal[256];
+	snprintf(journal, sizeof(journal), "%s.txn", d->path);
+	file_version_t record;
+	if (!history_prepare(dir, d->path, journal, &rec, h, &record)) {
+		history_publish(dir, &d->parent, tmp, NULL, &rec.staged, NULL);
+		return 0;
+	}
+	/* The named journal now owns this entire batch. Another shell may
+	 * finish it and replace the snapshot again before our next retry. */
+	history_clear(&d->entries);
+	d->sync_dir = 1;
+	if (!history_commit(dir, d->path, journal, tmp, &rec, &record))
+		return 0;
+	d->sync_dir = 0;
 	return 1;
 }
 
@@ -511,8 +475,8 @@ history_pending(void)
 	return p;
 }
 
-/* Never lock the replaced inode. Readers can take an atomic snapshot without
- * locking; writers merge only the uncommitted tail under a stable side lock. */
+/* Recovery and merging must share the same lock, including the first PS1
+ * of a new shell which has no local history_delta yet. */
 static void
 history_sync(struct history_delta *delta, int refresh)
 {
@@ -524,8 +488,12 @@ history_sync(struct history_delta *delta, int refresh)
 	int dir = history_directory(path, parent);
 	if (dir < 0)
 		return;
-	if (delta && delta->entries.count) {
-		char name[256];
+	/* A read-only profile needs no writable side lock for ordinary loads.
+	 * Writers always check again under the lock, even after a clean PS1. */
+	char name[256];
+	file_version_t named;
+	snprintf(name, sizeof(name), "%s.txn", path);
+	if (delta || !szpont_lversion(name, &named) || errno != ENOENT) {
 		struct stat st;
 		snprintf(name, sizeof(name), "%s.lock", path);
 		const char *leaf = strrchr(name, '/') + 1;
@@ -540,12 +508,14 @@ history_sync(struct history_delta *delta, int refresh)
 				goto out;
 			usleep(2000);
 		}
-		file_version_t held, named;
+		file_version_t held;
 		if (fversion(lock, &held) || szpont_lversion(name, &named) ||
 		    !history_same(&held, &named))
 			goto out;
-		if (delta->staged.filesystem && !history_resolve(dir, delta))
+		if (!history_recover(dir, path, parent, delta && delta->sync_dir))
 			goto out;
+		if (delta)
+			delta->sync_dir = 0;
 	}
 	if (!refresh && (!delta || !delta->entries.count))
 		goto out;
@@ -578,8 +548,6 @@ history_sync(struct history_delta *delta, int refresh)
 out:
 	if (lock >= 0)
 		close(lock);
-	if (delta && delta->sync_dir && !fsync(dir))
-		delta->sync_dir = 0;
 	close(dir);
 	history_clear(&latest);
 }
@@ -603,14 +571,12 @@ history_retry(struct history_delta **slot, int active, int refresh, int report)
 		return slot;
 	}
 	if (report) {
-		int state = (d->sync_dir ? 1 : 0) | (d->entries.count ? 2 : 0) |
-		    (d->staged.filesystem ? 4 : 0);
+		int state = (d->sync_dir ? 1 : 0) | (d->entries.count ? 2 : 0);
 		if (report > 1 || state != d->warned) {
 			if (d->sync_dir)
-				out2fmt_flush("sh: %s: history published but directory sync failed\n", d->path);
+				out2fmt_flush("sh: %s: history publication awaiting directory sync\n", d->path);
 			if (d->entries.count)
-				out2fmt_flush("sh: %s: %s\n", d->path, d->staged.filesystem ?
-				    "history publication unconfirmed" : "cannot save pending history");
+				out2fmt_flush("sh: %s: cannot save pending history\n", d->path);
 			d->warned = state;
 		}
 	}
@@ -652,8 +618,20 @@ sh_history_sync(int refresh)
 	}
 	while (s_history_count > history_limit)
 		history_remove(&history_list, 0);
-	if (privileged || getuid() != owner)
+	if (!history_path[0]) {
+		/* An explicit opt-out is a privacy boundary: never replay queued
+		 * commands after the user clears the file and enables saving again.
+		 * Named transactions already belong to their original profile. */
+		if (!history_limit || (file && (!*file || !strcmp(file, "/dev/null")))) {
+			while (pending) {
+				struct history_delta *d = pending;
+				pending = d->next;
+				history_clear(&d->entries);
+				free(d);
+			}
+		}
 		return;
+	}
 	int handled = 0;
 	for (struct history_delta **slot = &pending; *slot;) {
 		struct history_delta *d = *slot;
@@ -665,7 +643,7 @@ sh_history_sync(int refresh)
 		handled |= active;
 		slot = history_retry(slot, active, refresh, refresh ? 1 : 2);
 	}
-	if (!handled && history_path[0] && refresh)
+	if (!handled)
 		history_sync(NULL, refresh);
 }
 

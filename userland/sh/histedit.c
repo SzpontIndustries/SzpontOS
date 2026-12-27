@@ -84,29 +84,19 @@ static unsigned char sh_complete(EditLine *, int);
 
 #endif
 
-void
-histsave(void)
+/* Run after startup files have selected HISTFILE. Recovery belongs to the
+ * interactive shell even when it uses the native editor without libedit. */
+static void
+hist_update(int refresh)
 {
 	int saved = errno;
 	if (!rootshell || !iflag)
 		return;
 	INTOFF;
-	sh_history_sync(0);
-	INTON;
-	errno = saved;
-}
-
-void
-histload(void)
-{
-	int saved = errno;
-	if (!rootshell || !iflag)
-		return;
-	INTOFF;
-	sh_history_sync(1);
+	sh_history_sync(refresh);
 #ifndef NO_HISTORY
 	/* Mirror the committed snapshot for line editing, never as a delta. */
-	if (hist) {
+	if (refresh && hist) {
 		HistEvent he;
 		history(hist, &he, H_CLEAR);
 		for (int i = 0; i < sh_history_count(); i++)
@@ -115,6 +105,18 @@ histload(void)
 #endif
 	INTON;
 	errno = saved;
+}
+
+void
+histload(void)
+{
+	hist_update(1);
+}
+
+void
+histsave(void)
+{
+	hist_update(0);
 }
 
 #ifndef NO_HISTORY
