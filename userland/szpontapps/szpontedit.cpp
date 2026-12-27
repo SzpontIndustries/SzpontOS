@@ -193,6 +193,57 @@ private:
     int index_{0}, first_{0}, offset_{0}, top_{0}, page_{1};
 };
 
+class RecentPanel final : public Widget {
+public:
+    RecentPanel() : Widget("RecentPanel") {
+        add_child(list);
+        for (auto &button : {open, forget, clear, back}) add_child(button);
+        open->on_click.connect([this]() { list->activate_selection(); });
+        set_visible(false);
+    }
+
+    void present(std::vector<RecentEntry> entries) {
+        items = std::move(entries);
+        std::vector<ListEntry> rows;
+        for (const auto &item : items) {
+            auto path = item.path;
+            for (char &c : path) if (static_cast<unsigned char>(c) < 32) c = ' ';
+            rows.push_back({path.substr(path.rfind('/') + 1) + "    " + std::to_string(item.line + 1) +
+                            ":" + std::to_string(item.column + 1), path, ":file"});
+        }
+        list->set_entries(std::move(rows));
+        set_visible(true);
+        window()->set_focus_scope(this);
+        list->set_focus();
+        update();
+    }
+
+    void arrange(Rect bounds) override {
+        Widget::arrange(bounds);
+        int gap = ui_px(10), row = ThemeManager::instance().control_height();
+        int w = (width() - 5 * gap) / 4, x = gap;
+        for (auto &button : {open, forget, clear, back}) {
+            button->set_bounds({x, height() - gap - row, w, row});
+            x += w + gap;
+        }
+        list->set_bounds({gap, gap + row, width() - 2 * gap, std::max(1, height() - 3 * gap - 2 * row)});
+    }
+
+    std::vector<RecentEntry> items;
+    std::shared_ptr<ListBox> list{std::make_shared<ListBox>()};
+    std::shared_ptr<Button> open{std::make_shared<Button>("Open")};
+    std::shared_ptr<Button> forget{std::make_shared<Button>("Remove (Del)")};
+    std::shared_ptr<Button> clear{std::make_shared<Button>("Clear all")};
+    std::shared_ptr<Button> back{std::make_shared<Button>("Back (Esc)")};
+protected:
+    void on_paint(Painter &painter) override {
+        auto &theme = current_theme();
+        painter.fill_rect({0, 0, width(), height()}, theme.surface());
+        painter.draw_text({ui_px(10), 0, width() - ui_px(20), list->bounds().y},
+            "Recent documents — Enter: open    Shift+Del: clear history", theme.default_font(), theme.text_primary());
+    }
+};
+
 class Editor;
 
 class EditorWindow final : public SzpontUI::Window {
@@ -207,7 +258,7 @@ private:
 };
 
 class Editor final : public Widget {
-    enum class Transition { Idle, New, Open, Drop, Close };
+    enum class Transition { Idle, New, Open, Selected, Close };
     enum class PickerMode { Open, Save, Copy };
     struct PendingTransition {
         Transition action{Transition::Idle};
@@ -219,7 +270,7 @@ public:
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
                  new_, open_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, keep_, copy_, query_, previous_, next_,
                  case_, selection_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
-                 compare_, format_, bom_, lf_, crlf_, cr_, text_, alternate_, review_, dialog_}) add_child(item);
+                 compare_, format_, bom_, lf_, crlf_, cr_, recent_, text_, alternate_, review_, recents_, dialog_}) add_child(item);
         alternate_->set_visible(false);
         for (auto &button : {bom_, lf_, crlf_, cr_}) button->set_visible(false);
         format_->on_click.connect([this]() {
@@ -271,6 +322,31 @@ public:
         cancel_go_->on_click.connect([this]() { show_go(false); });
         new_->on_click.connect([this]() { transition(Transition::New); });
         open_->on_click.connect([this]() { transition(Transition::Open); });
+        recent_->on_click.connect([this]() { show_recent(); });
+        recents_->back->on_click.connect([this]() { hide_recent(); });
+        recents_->list->on_activated.connect([this](int i) {
+            auto item = recents_->items[i];
+            hide_recent();
+            selected_check_ = ++generation_;
+            auto job = request(Operation::Reload);
+            job->path = item.path;
+            job->entry = std::move(item);
+            status("Checking recent document…");
+            io_.submit(std::move(job));
+        });
+        recents_->forget->on_click.connect([this]() {
+            int index = recents_->list->selected();
+            if (index < 0) return;
+            auto job = request(Operation::Forget);
+            job->entry = recents_->items[index];
+            hide_recent();
+            io_.submit(std::move(job));
+        });
+        recents_->clear->on_click.connect([this]() {
+            hide_recent();
+            dialog_->present("Clear recent documents?", "This removes all saved positions. Files will be kept.",
+                "Clear history", [this]() { io_.submit(request(Operation::ClearRecent)); });
+        });
         reload_->on_click.connect([this]() { action_reload(); });
         keep_->on_click.connect([this]() {
             notice({});
@@ -325,6 +401,12 @@ public:
             area->on_changed.connect([this]() { text_changed(); });
             area->on_cursor.connect([this]() {
                 update(status_rect_);
+                if (!position_timer_ && !document_->path.empty() && !closing_) {
+                    position_timer_ = Application::instance()->set_timeout(2000, [this]() {
+                        position_timer_ = 0;
+                        remember_position();
+                    });
+                }
                 if (query_->is_visible()) update(count_rect_);
             });
         }
@@ -368,6 +450,8 @@ public:
     bool ready() const { return io_.fd() >= 0; }
 
     void shutdown() {
+        if (position_timer_) Application::instance()->cancel_timer(position_timer_);
+        if (!allow_close_) remember_position();
         window_.set_file_drop_handler({});
         X11Backend::instance().set_raw_event_filter({});
         window_.editor = nullptr;
@@ -442,7 +526,7 @@ public:
         }
         // Validate with the worker's normal text loader before asking to discard
         // edits. Reload reads without claiming the other document's recovery slot.
-        drop_check_ = ++generation_;
+        selected_check_ = ++generation_;
         auto job = request(Operation::Reload);
         job->path = paths.front();
         status("Checking dropped document…");
@@ -469,6 +553,13 @@ public:
 
     void shortcut(KeyEvent &event) {
         const auto key = event.keysym();
+        if (recents_->is_visible()) {
+            if (key == XK_Escape) hide_recent();
+            else if (key == XK_Delete) (event.modifiers().shift ? recents_->clear : recents_->forget)->on_click();
+            else return;
+            event.accept();
+            return;
+        }
         if (review_->is_visible()) return;
         if (key == XK_Escape) {
             if (dialog_->is_visible()) dialog_->dismiss();
@@ -490,7 +581,11 @@ public:
         }
         if (!event.modifiers().ctrl) return;
         if (key == XK_n || key == XK_N) { transition(Transition::New); event.accept(); }
-        else if (key == XK_o || key == XK_O) transition(Transition::Open);
+        else if (key == XK_o || key == XK_O) {
+            if (event.modifiers().shift) show_recent();
+            else transition(Transition::Open);
+            event.accept();
+        }
         else if (key == XK_r || key == XK_R) action_reload();
         else if (key == XK_s || key == XK_S) save_document(event.modifiers().shift);
         else if (key == XK_f || key == XK_F) show_search(true);
@@ -510,8 +605,8 @@ public:
         int pad = ui_px(12), gap = ThemeManager::instance().spacing();
         int row = ThemeManager::instance().control_height();
         int left = pad, top = pad;
-        for (auto &button : {new_, open_, reload_, save_, save_as_, undo_, redo_, find_, wrap_}) {
-            int w = button == save_as_ || button == wrap_ ? ui_px(90) : ui_px(62);
+        for (auto &button : {new_, open_, recent_, reload_, save_, save_as_, undo_, redo_, find_, wrap_}) {
+            int w = button == recent_ ? ui_px(142) : button == save_as_ || button == wrap_ ? ui_px(90) : ui_px(62);
             if (left + w > width() - pad && left > pad) { left = pad; top += row + gap; }
             button->set_bounds({left, top, w, row});
             left += w + gap;
@@ -579,6 +674,7 @@ public:
                         width() - 2 * pad - format_width - gap, row};
         text_->set_bounds({pad, y, width() - 2 * pad, std::max(0, status_rect_.y - y - gap)});
         review_->arrange({0, 0, width(), height()});
+        recents_->arrange({0, 0, width(), height()});
         dialog_->arrange({0, 0, width(), height()});
     }
 
@@ -654,11 +750,40 @@ private:
         focus_editor();
     }
 
-    bool modal() const { return review_->is_visible() || dialog_->is_visible() || (picker_ && picker_->is_visible()); }
+    bool modal() const {
+        return recents_->is_visible() || review_->is_visible() || dialog_->is_visible() || (picker_ && picker_->is_visible());
+    }
+
+    void show_recent() {
+        if (modal() || closing_ || saving_) return;
+        ++generation_;
+        remember_position();
+        io_.submit(request(Operation::ListRecent));
+    }
+
+    void hide_recent() {
+        window_.set_focus_scope(nullptr);
+        recents_->set_visible(false);
+        focus_editor();
+        update();
+    }
+
+    void remember_position(Operation op = Operation::UpdatePosition, const RecentEntry *submitted = nullptr) {
+        if (document_->path.empty() || document_->sync_pending || (!submitted && dirty())) return;
+        auto job = request(op);
+        job->entry.path = document_->path;
+        job->entry.line = submitted ? submitted->line : text_->line();
+        job->entry.column = submitted ? submitted->column : text_->column();
+        io_.submit(std::move(job));
+    }
 
     std::unique_ptr<FileJob> request(Operation op) const {
         auto job = std::make_unique<FileJob>(op, generation_, revision_);
         job->base = document_;
+        if (op == Operation::Save) {
+            job->entry.line = text_->line();
+            job->entry.column = text_->column();
+        }
         return job;
     }
 
@@ -668,6 +793,20 @@ private:
 
     void complete(std::unique_ptr<FileJob> job) {
         switch (job->op) {
+        case Operation::Remember:
+        case Operation::UpdateVersion:
+        case Operation::UpdatePosition:
+            if (!job->error.empty() && job->base == document_ && !error_ && !closing_ && !saving_)
+                status(job->error, true);
+            break;
+        case Operation::ListRecent:
+        case Operation::Forget:
+        case Operation::ClearRecent:
+            if (!current(*job) || modal() || closing_ || saving_) break;
+            if (!job->error.empty()) return status(job->error, true);
+            if (job->recent.empty()) return status("No recent documents.");
+            recents_->present(std::move(job->recent));
+            break;
         case Operation::Merge:
             if (job->generation != generation_ || modal() || saving_ || closing_) break;
             if (!current(*job)) return status("Buffer changed. Compare again (F7).", true);
@@ -704,13 +843,21 @@ private:
         case Operation::Open:
         case Operation::Reload:
             if (current(*job) && !modal()) {
-                if (job->op == Operation::Reload && job->generation == drop_check_) {
+                if (job->op == Operation::Reload && job->generation == selected_check_) {
                     if (!job->error.empty()) return status(job->error, true);
-                    dropped_path_ = job->path;
-                    return transition(Transition::Drop);
+                    selected_path_ = job->path;
+                    selected_changed_ = job->confirm;
+                    selected_document_ = std::make_unique<Document>(std::move(job->document));
+                    status("Buffer kept.");
+                    if (!job->confirm) return transition(Transition::Selected);
+                    return dialog_->present("Document changed or replaced", "Open the current disk version from the start?",
+                        "Open", [this, revision = revision_]() {
+                            if (revision == revision_) transition(Transition::Selected);
+                        });
                 }
                 opened(*job);
                 if (job->op == Operation::Open) {
+                    if (!job->error.empty() && (job->reviewed || dirty())) break;
                     // Installing the disk buffer may advance the revision. Bind
                     // both prompt actions to that exact buffer, even on failure.
                     job->base = document_;
@@ -795,6 +942,7 @@ private:
     }
 
     void finish_close() {
+        remember_position();
         closing_ = true;
         closing_revision_ = revision_;
         retire_session();
@@ -915,6 +1063,7 @@ private:
     }
 
     void install(Document document, Buffer *restored = nullptr, std::shared_ptr<RecoveryStore> store = {}) {
+        remember_position();
         checkpoint_.reset();
         merged_text_.clear();
         merge_undone_ = false;
@@ -938,7 +1087,7 @@ private:
             status("New document — UTF-8");
             break;
         case Transition::Open: choose_file(PickerMode::Open); break;
-        case Transition::Drop: open_file(std::exchange(dropped_path_, {})); break;
+        case Transition::Selected: open_file(selected_path_, false, std::move(selected_document_), selected_changed_); break;
         case Transition::Close: finish_close(); break;
         case Transition::Idle: break;
         }
@@ -953,7 +1102,7 @@ private:
         ++generation_;
         if (!dirty()) return perform(action);
         const char *prompt = action == Transition::New ? "Save changes before creating a document?" :
-                             action == Transition::Open || action == Transition::Drop ? "Save changes before opening a file?" :
+                             action == Transition::Open || action == Transition::Selected ? "Save changes before opening a file?" :
                                                           "Save changes before closing?";
         dialog_->present(prompt, document_->sync_pending ? "Folder sync failed. Save again to confirm your changes."
                                                         : "Discarding will lose your unsaved changes.",
@@ -1031,9 +1180,13 @@ private:
         picker_->show();
     }
 
-    void open_file(const std::string &path, bool reload = false) {
+    void open_file(const std::string &path, bool reload = false, std::unique_ptr<Document> reviewed = {},
+                   bool skip_position = false) {
+        remember_position();
         ++generation_;
         auto job = request(reload ? Operation::Reload : Operation::Open);
+        job->reviewed = std::move(reviewed);
+        job->skip_position = skip_position;
         job->path = path;
         if (!reload) {
             if (path.empty()) return status("No file selected.", true);
@@ -1060,8 +1213,12 @@ private:
         }
         install(std::move(job.document));
         status(reload ? "Reloaded — UTF-8" : "UTF-8");
-        if (!reload && job.generation == initial_generation_ && initial_position_.line && !jump(initial_position_))
-            status(position_error, true);
+        if (!reload && job.generation == initial_generation_ && initial_position_.line) {
+            if (!jump(initial_position_)) status(position_error, true);
+        } else if (!reload && !job.entry.path.empty()) {
+            text_->set_cursor(job.entry.line, job.entry.column);
+        }
+        remember_position(reload ? Operation::UpdateVersion : Operation::Remember);
         std::printf("[SzpontEdit] Document opened\n");
     }
 
@@ -1118,6 +1275,7 @@ private:
         // Advance only the disk baseline. Never install the submitted text
         // into the widget: undo history and intervening edits belong to it.
         if (job->result == StoreResult::Saved || job->result == StoreResult::SyncPending) {
+            if (job->document.path != document_->path) remember_position();
             document_ = std::make_shared<Document>(std::move(job->document));
             if (job->revision == revision_) buffer_.converted = false;
             monitor_document();
@@ -1125,8 +1283,10 @@ private:
             cancel_recovery();
             if (dirty()) publish();
             if (job->result == StoreResult::Saved) {
+                remember_position(job->base->path == document_->path ? Operation::UpdateVersion : Operation::Remember,
+                                  job->revision == revision_ ? nullptr : &job->entry);
                 if (pending.action != Transition::Idle && job->revision == revision_ && !dirty()) {
-                    if (pending.action == Transition::Open || pending.action == Transition::Drop) {
+                    if (pending.action == Transition::Open || pending.action == Transition::Selected) {
                         retire_session();
                         status("Saved");
                     }
@@ -1243,6 +1403,8 @@ private:
     std::shared_ptr<Button> cr_{std::make_shared<Button>("All to CR")};
     std::shared_ptr<Button> new_{std::make_shared<Button>("New")};
     std::shared_ptr<Button> open_{std::make_shared<Button>("Open")};
+    std::shared_ptr<Button> recent_{std::make_shared<Button>("Recent (Ctrl+Shift+O)")};
+    std::shared_ptr<RecentPanel> recents_{std::make_shared<RecentPanel>()};
     std::shared_ptr<Button> reload_{std::make_shared<Button>("Reload")};
     std::shared_ptr<Button> keep_{std::make_shared<Button>("Keep buffer")};
     std::shared_ptr<Button> compare_{std::make_shared<Button>("Review (F7)")};
@@ -1280,8 +1442,11 @@ private:
     Position initial_position_;
     std::unique_ptr<FileJob> repeat_save_;
     PendingTransition pending_;
-    unsigned long drop_check_{};
-    std::string dropped_path_;
+    unsigned long selected_check_{};
+    bool selected_changed_{};
+    std::string selected_path_;
+    std::unique_ptr<Document> selected_document_;
+    TimerId position_timer_{};
     bool saving_{false}, awaiting_replace_{false}, closing_{false};
     std::shared_ptr<RecoveryStore> recovery_{std::make_shared<RecoveryStore>()};
     Inspection observed_;

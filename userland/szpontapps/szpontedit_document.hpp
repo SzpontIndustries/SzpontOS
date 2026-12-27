@@ -103,7 +103,16 @@ struct ChangeFragment {
     std::optional<char> ending; // independent separator edit; zero means EOF
 };
 
-enum class Operation { Open, Reload, Inspect, Compare, Merge, Save, Publish, Claim, Remove };
+struct RecentEntry {
+    std::string path;
+    file_version_t version{}, parent{};
+    unsigned long fingerprint{};
+    size_t line{}, column{}; // Logical TextArea coordinates, zero-based.
+    bool matches(const Document &document) const;
+};
+
+enum class Operation { Open, Reload, Inspect, Compare, Merge, Save, Publish, Claim, Remove,
+                       ListRecent, Forget, ClearRecent, Remember, UpdateVersion, UpdatePosition };
 
 // Ownership passes GUI -> worker -> GUI. The live buffer and widgets never
 // cross the thread boundary. Only the worker operates on a session lease.
@@ -126,6 +135,9 @@ struct FileJob {
     StoreResult result{StoreResult::Rejected};
     std::unique_ptr<Recovery> snapshot;
     std::string recovery_error;
+    RecentEntry entry;
+    std::vector<RecentEntry> recent;
+    bool skip_position{false};
 
     void run();
 };
