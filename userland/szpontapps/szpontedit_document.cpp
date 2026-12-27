@@ -465,7 +465,7 @@ StoreResult store_file(const Directory &dir, const Destination &target, const st
         next.version = staged;
         next.parent = target.parent;
         next.parent_info.capture(dir.fd);
-        if (!RecoveryStore::stage_version(target, next)) {
+        if (!RecoveryStore::stage_version(target, next, doc.path == path ? doc.baseline.encoding : Encoding::Utf8)) {
             error = "Cannot preserve previous version. Check space or Versions (F9), or Save as a new file.";
             ok = false;
         }
@@ -546,11 +546,66 @@ static Buffer normalize_lines(std::string_view bytes, Encoding encoding = Encodi
     return out;
 }
 
-bool Buffer::decode(std::string_view bytes) {
+namespace {
+// Indexed by byte - 0x80. Undefined Windows bytes have no Unicode mapping.
+struct CodePage {
+    char32_t scalar[128]{};
+    unsigned char reverse[0x2123]{};
+
+    constexpr explicit CodePage(bool windows) {
+        constexpr char32_t cp[] = U"€\0‚\0„…†‡\0‰Š‹ŚŤŽŹ\0‘’“”•–—\0™š›śťžź"
+                                  U"\u00a0ˇ˘Ł¤Ą¦§¨©Ş«¬\u00ad®Ż°±˛ł´µ¶·¸ąş»Ľ˝ľż";
+        constexpr char32_t iso[] = U"\u00a0Ą˘Ł¤ĽŚ§¨ŠŞŤŹ\u00adŽŻ°ą˛ł´ľśˇ¸šşťź˝žż";
+        constexpr char32_t common[] = U"ŔÁÂĂÄĹĆÇČÉĘËĚÍÎĎĐŃŇÓÔŐÖ×ŘŮÚŰÜÝŢß"
+                                      U"ŕáâăäĺćçčéęëěíîďđńňóôőö÷řůúűüýţ˙";
+        static_assert(sizeof(cp) == 65 * sizeof(char32_t) && sizeof(common) == sizeof(cp) &&
+                      sizeof(iso) == 33 * sizeof(char32_t));
+        for (unsigned i = 0; i < 128; ++i) {
+            scalar[i] = i >= 64 ? common[i - 64] : windows ? cp[i] : i < 32 ? i + 128 : iso[i - 32];
+            if (scalar[i]) reverse[scalar[i]] = i + 128;
+        }
+    }
+};
+
+const CodePage &code_page(Encoding kind) {
+    static constexpr CodePage windows(true), iso(false);
+    return kind == Encoding::Windows1250 ? windows : iso;
+}
+}
+
+const char *encoding_name(Encoding encoding) {
+    switch (encoding) {
+    case Encoding::Utf8: return "UTF-8";
+    case Encoding::Utf8Bom: return "UTF-8 BOM";
+    case Encoding::Utf16LE: return "UTF-16LE";
+    case Encoding::Utf16BE: return "UTF-16BE";
+    case Encoding::Windows1250: return "Windows-1250";
+    case Encoding::Iso88592: return "ISO-8859-2";
+    }
+    return "Unknown";
+}
+
+bool Buffer::decode(std::string_view bytes, Encoding interpretation) {
     if (bytes.size() > SzpontUI::max_text_bytes) return false;
     Encoding kind = Encoding::Utf8;
     std::string decoded;
-    if (Utf16::has_bom(bytes)) {
+    // Unicode inputs keep the existing BOM detection. Only an explicit
+    // single-byte interpretation overrides it, even for BOM-like bytes.
+    if (single_byte(interpretation)) {
+        kind = interpretation;
+        const auto &page = code_page(kind);
+        decoded.reserve(bytes.size());
+        for (unsigned char byte : bytes) {
+            if (!byte) return false;
+            if (byte < 128) decoded += char(byte);
+            else {
+                auto c = page.scalar[byte - 128];
+                if (!c) return false;
+                decoded += SzpontUI::Utf8::encode(c);
+            }
+        }
+        bytes = decoded;
+    } else if (Utf16::has_bom(bytes)) {
         kind = bytes.front() == '\xff' ? Encoding::Utf16LE : Encoding::Utf16BE;
         decoded.reserve(bytes.size());
         if (!Utf16::read_text(bytes, bytes.size(), [&](unsigned c) {
@@ -575,8 +630,7 @@ bool Buffer::decode(std::string_view bytes) {
 
 // R4 extends the R3 flags: bit 2 selects UTF-16, bit 0 then selects BE.
 std::string Buffer::metadata() const {
-    int format = encoding == Encoding::Utf8 ? 0 : encoding == Encoding::Utf8Bom ? 1 :
-                 encoding == Encoding::Utf16LE ? 4 : 5;
+    int format = (int(encoding) / 2) * 4 + (int(encoding) & 1);
     std::string data{preferred, char('0' + format + 2 * converted)};
     data += endings;
     return data;
@@ -585,8 +639,7 @@ std::string Buffer::metadata() const {
 void Buffer::restore_metadata(std::string_view data) {
     preferred = data[0];
     int flags = data[1] - '0';
-    encoding = flags & 4 ? (flags & 1 ? Encoding::Utf16BE : Encoding::Utf16LE)
-                         : (flags & 1 ? Encoding::Utf8Bom : Encoding::Utf8);
+    encoding = Encoding((flags / 4) * 2 + (flags & 1));
     converted = flags & 2;
     endings.assign(data.substr(2));
 }
@@ -679,8 +732,7 @@ bool Buffer::reindent(const View &view, bool tabs, IndentEdit &edit, std::string
         copied = start + prefix.size();
     });
     out.append(text, copied, text.npos);
-    std::string encoded;
-    if (!target.serialize(encoded, error)) return false;
+    if (!target.valid_edit(error)) return false;
 
     // TextArea records a single splice, mapping a leading endpoint to the
     // start of its hit and a trailing endpoint to the end. Split at both
@@ -740,7 +792,19 @@ void Buffer::edit(const SzpontUI::TextArea::Change &change) {
     text.replace(change.position, change.removed.size(), change.inserted);
 }
 
-bool Buffer::serialize(std::string &bytes, std::string &error) const {
+bool Buffer::valid_edit(std::string &error) const {
+    // Like typing, a splice can introduce Unicode outside the output page.
+    // Keep it editable and recoverable until the user chooses a save format.
+    std::string encoded;
+    bool unsupported;
+    if (serialize(encoded, error, &unsupported)) return true;
+    if (!unsupported) return false;
+    error.clear();
+    return true;
+}
+
+bool Buffer::serialize(std::string &bytes, std::string &error, bool *unrepresentable) const {
+    if (unrepresentable) *unrepresentable = false;
     if (text.size() > SzpontUI::max_text_bytes || !SzpontUI::Utf8::valid(text) ||
         text.find('\r') != text.npos || endings.find_first_not_of("LWC") != endings.npos ||
         endings.size() != size_t(std::count(text.begin(), text.end(), '\n'))) {
@@ -763,7 +827,8 @@ bool Buffer::serialize(std::string &bytes, std::string &error) const {
         if (tag != lf || (!bytes.empty() && bytes.back() == '\r')) bytes += '\r';
         if (tag != cr) bytes += '\n';
     }
-    if (encoding == Encoding::Utf16LE || encoding == Encoding::Utf16BE) {
+    if (single_byte(encoding) || encoding == Encoding::Utf16LE || encoding == Encoding::Utf16BE) {
+        auto page = single_byte(encoding) ? &code_page(encoding) : nullptr;
         std::string source = std::move(bytes);
         bytes.clear();
         auto unit = [&](unsigned u) {
@@ -771,7 +836,7 @@ bool Buffer::serialize(std::string &bytes, std::string &error) const {
             bytes += char(le ? u : u >> 8);
             bytes += char(le ? u >> 8 : u);
         };
-        unit(0xfeff);
+        if (!page) unit(0xfeff);
         // UTF-8 was validated before expanding the ASCII separators.
         for (size_t i = 0; i < source.size();) {
             unsigned c = static_cast<unsigned char>(source[i++]);
@@ -779,6 +844,19 @@ bool Buffer::serialize(std::string &bytes, std::string &error) const {
                 unsigned more = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
                 c &= 0x3f >> more;
                 while (more--) c = (c << 6) | (source[i++] & 63);
+            }
+            if (page) {
+                unsigned byte = c < 128 ? c : c < sizeof(page->reverse) ? page->reverse[c] : 0;
+                if (!byte) {
+                    if (unrepresentable) *unrepresentable = true;
+                    char message[96];
+                    std::snprintf(message, sizeof(message), "%s cannot encode U+%04X.", encoding_name(encoding), c);
+                    error = message;
+                    bytes.clear();
+                    return false;
+                }
+                bytes += char(byte);
+                continue;
             }
             if (!Utf16::text_scalar(c)) {
                 error = "Unsupported control character in UTF-16 text.";
@@ -805,8 +883,7 @@ static const char *ending_name(char tag) {
 }
 
 std::string Buffer::format() const {
-    std::string label = encoding == Encoding::Utf8 ? "UTF-8" : encoding == Encoding::Utf8Bom ? "UTF-8 BOM" :
-                        encoding == Encoding::Utf16LE ? "UTF-16LE" : "UTF-16BE";
+    std::string label = encoding_name(encoding);
     if (!endings.empty() && endings.find_first_not_of(endings.front()) != endings.npos) label += " Mixed";
     else if (!endings.empty() && endings.front() != preferred) label += std::string(" ") + ending_name(endings.front());
     return label + " / " + ending_name(preferred);
@@ -821,7 +898,9 @@ bool Document::dirty(const Buffer &buffer) const {
 StoreResult Document::save(const Destination &target, const Buffer &buffer, std::string &error) {
     error.clear();
     std::string text;
-    if (!buffer.serialize(text, error)) return StoreResult::Rejected;
+    bool unsupported;
+    if (!buffer.serialize(text, error, &unsupported))
+        return unsupported ? StoreResult::Unrepresentable : StoreResult::Rejected;
     Directory dir(folder(target.path));
     if (unresolved && target.path == unresolved->target.path) {
         auto result = reconcile(dir, *unresolved, error);
@@ -941,10 +1020,10 @@ bool private_file(int fd) {
 bool read_record(int fd, Recovery &item, unsigned long &sequence) {
     RecoveryHeader h{};
     if (!private_file(fd) || !read_exact(fd, reinterpret_cast<char *>(&h), sizeof(h)) ||
-        std::memcmp(h.magic, recovery_magic, 7) || h.magic[7] < '1' || h.magic[7] > '5' || !h.sequence ||
+        std::memcmp(h.magic, recovery_magic, 7) || h.magic[7] < '1' || h.magic[7] > '6' || !h.sequence ||
         h.path_size > 4096 || h.saved_size > SzpontUI::max_text_bytes ||
-        h.text_size > (h.magic[7] >= '3' ? 2 * SzpontUI::max_text_bytes + 3 : SzpontUI::max_text_bytes) ||
-        h.sync_pending > (h.magic[7] == '5' ? 2UL : 1UL)) return false;
+        h.text_size > (h.magic[7] >= '3' ? 2 * SzpontUI::max_text_bytes + 3 + (h.magic[7] == '6') : SzpontUI::max_text_bytes) ||
+        h.sync_pending > (h.magic[7] >= '5' ? 2UL : 1UL)) return false;
     auto &doc = item.document;
     // Legacy snapshots have no trustworthy parent. Restore their text but
     // require an explicit new destination rather than adopting today's path.
@@ -961,13 +1040,19 @@ bool read_record(int fd, Recovery &item, unsigned long &sequence) {
         doc.path.find('\0') != std::string::npos || (!doc.path.empty() && doc.path.front() != '/') ||
         (h.magic[7] < '4' && Utf16::has_bom(doc.saved)) || !SzpontUI::Utf8::valid(payload)) return false;
     if (h.magic[7] != '1' && checksum(h, doc, payload) != expected) return false;
-    if (!doc.baseline.decode(doc.saved)) return false;
+    Encoding original = Encoding::Utf8;
+    if (h.magic[7] == '6') {
+        if (payload.empty() || payload.front() < '0' || payload.front() > '5') return false;
+        original = Encoding(payload.front() - '0');
+        payload.erase(0, 1);
+    }
+    if (!doc.baseline.decode(doc.saved, original)) return false;
     auto &buffer = item.buffer;
     if (h.magic[7] >= '3') {
         auto split = payload.find(':', 2);
         if (split == payload.npos || split > SzpontUI::max_text_bytes + 2 ||
             payload.size() - split - 1 > SzpontUI::max_text_bytes ||
-            payload[1] < '0' || payload[1] > (h.magic[7] == '3' ? '3' : '7')) return false;
+            payload[1] < '0' || payload[1] > (h.magic[7] == '3' ? '3' : h.magic[7] == '6' ? '0' + 11 : '7')) return false;
         buffer.restore_metadata(std::string_view(payload).substr(0, split));
         buffer.text = payload.substr(split + 1);
         if (std::string_view("LWC").find(buffer.preferred) == std::string_view::npos ||
@@ -1167,7 +1252,7 @@ bool preferences_operation(FileJob &job) {
             std::string_view fields(bytes);
             if (valid) fields.remove_prefix(magic.size());
             if (valid && fields.size() == 4 && (fields[0] == '0' || fields[0] == '1') &&
-                (fields[1] == '0' || fields[1] == '1') && fields[2] >= '0' && fields[2] <= '3' &&
+                (fields[1] == '0' || fields[1] == '1') && fields[2] >= '0' && fields[2] <= '5' &&
                 (fields[3] == Buffer::lf || fields[3] == Buffer::crlf || fields[3] == Buffer::cr)) {
                 disk = {fields[0] == '1', fields[1] == '1', Encoding(fields[2] - '0'), fields[3]};
             } else if (job.op != Operation::ResetPreferences || !expected.filesystem) {
@@ -1376,6 +1461,15 @@ namespace {
 constexpr std::string_view archive_magic = "SZEDVER1";
 constexpr size_t archive_limit = 12 * 1024 * 1024, archive_count = 96, document_count = 16;
 
+// Zero is the pre-existing Unicode/BOM interpretation in both record types.
+static size_t interpretation_id(Encoding kind) {
+    return kind == Encoding::Windows1250 ? 1 : kind == Encoding::Iso88592 ? 2 : 0;
+}
+
+static Encoding interpretation_from_id(size_t id) {
+    return id == 1 ? Encoding::Windows1250 : id == 2 ? Encoding::Iso88592 : Encoding::Utf8;
+}
+
 // Newest first. Each saved predecessor is reachable only through the exact
 // successor published over it. A failed rename leaves an unreachable edge;
 // a crash after rename needs no second commit or deduplication pass.
@@ -1401,6 +1495,7 @@ struct VersionArchive {
     struct Entry {
         VersionHeader header;
         std::string_view path, data;
+        Encoding interpretation;
     };
     std::string storage;
     std::vector<Entry> entries;
@@ -1419,12 +1514,16 @@ struct VersionArchive {
             if (entries.size() >= archive_count || rest.size() < sizeof(h)) return false;
             std::memcpy(&h, rest.data(), sizeof(h));
             rest.remove_prefix(sizeof(h));
+            // Path lengths occupy 13 bits including the 4096-byte maximum.
+            size_t id = h.length >> 13;
+            if (id > 2) return false;
+            h.length &= 8191;
             if (h.length > 4096 || h.length > rest.size() || h.size > SzpontUI::max_text_bytes ||
                 h.size > rest.size() - h.length || !h.before.version.filesystem || !h.after.version.filesystem ||
                 !same_generation(h.before.parent, h.after.parent)) return false;
             auto path = rest.substr(0, h.length), data = rest.substr(h.length, h.size);
             if (!valid_name(std::string(path)) || fingerprint(data) != h.before.hash) return false;
-            entries.push_back({h, path, data});
+            entries.push_back({h, path, data, interpretation_from_id(id)});
             rest.remove_prefix(h.length + h.size);
         }
         return true;
@@ -1436,7 +1535,9 @@ struct VersionArchive {
         for (const auto &e : entries) {
             if (++count > archive_count || bytes.size() + sizeof(e.header) + e.path.size() + e.data.size() > archive_limit)
                 break;
-            bytes.append(reinterpret_cast<const char *>(&e.header), sizeof(e.header));
+            auto header = e.header;
+            header.length |= interpretation_id(e.interpretation) << 13;
+            bytes.append(reinterpret_cast<const char *>(&header), sizeof(header));
             bytes += e.path;
             bytes += e.data;
         }
@@ -1445,7 +1546,7 @@ struct VersionArchive {
 };
 }
 
-bool RecoveryStore::stage_version(const Destination &target, const Document &successor) {
+bool RecoveryStore::stage_version(const Destination &target, const Document &successor, Encoding previous) {
     if (!valid_name(target.path) || target.before.size() > SzpontUI::max_text_bytes) return false;
     return with_profile_lock("versions", [&](const Directory &dir, const file_version_t &lease) {
         VersionArchive archive;
@@ -1463,7 +1564,7 @@ bool RecoveryStore::stage_version(const Destination &target, const Document &suc
         items.erase(std::remove_if(items.begin(), items.end(), [&](const auto &e) {
             return e.path == target.path && ++count > document_count;
         }), items.end());
-        items.insert(items.begin(), VersionArchive::Entry{h, target.path, target.before});
+        items.insert(items.begin(), VersionArchive::Entry{h, target.path, target.before, previous});
         return archive.write(dir, lease);
     });
 }
@@ -1494,7 +1595,7 @@ bool RecoveryStore::versions(FileJob &job) {
             head = e.header.before;
             if (head.hash == e.header.after.hash) continue;
             SavedVersion item;
-            if (!item.buffer.decode(e.data)) continue; // A replaced non-text Save As destination.
+            if (!item.buffer.decode(e.data, e.interpretation)) continue; // A replaced non-text Save As destination.
             item.bytes = e.data.size();
             struct tm local{};
             char date[48];
@@ -1555,10 +1656,11 @@ bool SessionStore::load(std::vector<SessionTab> &tabs) {
         auto path = rest.substr(0, r.length);
         rest.remove_prefix(r.length + (legacy ? 0 : sizeof(unsigned long)));
         if (r.length > 4096 || r.line > SzpontUI::max_text_bytes ||
-            r.column > 4 * SzpontUI::max_text_bytes || r.flags > (legacy || prior ? 7UL : 31UL) ||
+            r.column > 4 * SzpontUI::max_text_bytes || r.flags > (legacy || prior ? 7UL : 95UL) ||
             bool(base.version.filesystem) != bool(base.parent.filesystem) || !valid_name(std::string(path))) continue;
         tabs.push_back({std::string(path), r.line, r.column, !active && bool(r.flags & 1),
                         bool(r.flags & 2), bool(r.flags & 4), base});
+        tabs.back().interpretation = interpretation_from_id(r.flags >> 5);
         if (r.flags & 8) tabs.back().selection = SzpontUI::TextArea::ViewState{
             selection.anchor, selection.cursor, selection.top, selection.first_column, bool(r.flags & 16)};
         active |= tabs.back().active;
@@ -1577,6 +1679,7 @@ bool SessionStore::save(const std::vector<SessionTab> &tabs) {
         auto start = bytes.size();
         bytes += tab_magic;
         ViewRecord r{tab.path.size(), tab.line, tab.column, tab.active + 2UL * tab.wrap + 4UL * tab.numbers};
+        r.flags |= interpretation_id(tab.pending ? tab.pending->baseline.encoding : tab.interpretation) << 5;
         SelectionRecord selection{};
         if (tab.selection) {
             const auto &s = *tab.selection;
@@ -1601,6 +1704,7 @@ bool RecentEntry::matches(const Document &doc) const {
 ClosedTab::ClosedTab(const Document &doc, SzpontUI::TextArea &text, bool discarded)
     : view{doc.path, 0, 0, true, text.word_wrap(), text.line_numbers()},
       disk{doc.path, doc.version, doc.parent, fingerprint(doc.saved)}, identity(doc.identity) {
+    view.interpretation = doc.baseline.encoding;
     // Offsets in a discarded revision do not describe the saved text.
     if (!discarded) {
         view.line = text.line();
@@ -1749,7 +1853,7 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
         loaded.path = item.document.path;
         if (load_file(loaded.path, loaded.saved, loaded.identity, loaded.version, loaded.parent,
                       nullptr, &loaded.parent_info) != FileResult::Ok ||
-            !loaded.baseline.decode(loaded.saved)) {
+            !loaded.baseline.decode(loaded.saved, item.document.baseline.encoding)) {
             item.detach();
             return true;
         }
@@ -1794,6 +1898,9 @@ bool RecoveryStore::publish(const Document &doc, const Buffer &buffer, std::stri
     // R3 keeps logical text even when CRLF expansion would prevent saving.
     // Include the default even for a document with no remaining line breaks.
     auto text = buffer.metadata();
+    // R6 distinguishes the disk interpretation from the unsaved output choice.
+    bool extended = single_byte(doc.baseline.encoding) || single_byte(buffer.encoding);
+    if (extended) text.insert(text.begin(), char('0' + int(doc.baseline.encoding)));
     text += ':';
     text += buffer.text;
     RecoveryHeader h{{}, sequence_ + 1, doc.path.size(), doc.saved.size(), text.size(), doc.version,
@@ -1801,7 +1908,7 @@ bool RecoveryStore::publish(const Document &doc, const Buffer &buffer, std::stri
     std::memcpy(h.magic, recovery_magic, sizeof(h.magic));
     // R5 retains a mandatory sync-only retry even if the recovered buffer
     // already contains edits newer than the published snapshot.
-    h.magic[7] = doc.publication_barrier ? '5' : '4';
+    h.magic[7] = extended ? '6' : doc.publication_barrier ? '5' : '4';
     if (doc.publication_barrier) h.sync_pending = 2;
     auto sum = checksum(h, doc, text);
     auto append = [&](const char *data, size_t size) {
@@ -2095,8 +2202,7 @@ bool transfer(FileJob &job) {
         cursor = f.last[1];
     }
     keep_until(target.size());
-    std::string encoded;
-    if (!job.start_line || !out.serialize(encoded, job.error)) return false;
+    if (!job.start_line || !out.valid_edit(job.error)) return false;
     job.buffer = std::move(out);
     return true;
 }
@@ -2146,8 +2252,7 @@ bool assemble(FileJob &job) {
         }
     }
     append(0, cursor, lines[0].size());
-    std::string encoded;
-    if (!out.serialize(encoded, job.error)) return false;
+    if (!out.valid_edit(job.error)) return false;
     job.buffer = std::move(out);
     return true;
 }
@@ -2193,6 +2298,23 @@ Inspection Document::follow_move(const Document &source, const file_version_t &d
     publication_barrier = source.publication_barrier;
     unresolved = source.unresolved;
     return change;
+}
+
+// Show the first non-ASCII passage rather than an identical ASCII header.
+static std::string sample(std::string_view bytes, Encoding encoding) {
+    Buffer decoded;
+    if (!decoded.decode(bytes, encoding)) return {};
+    const auto &text = decoded.text;
+    auto it = std::find_if(text.begin(), text.end(), [](unsigned char c) { return c >= 128; });
+    size_t start = it == text.end() ? 0 : size_t(it - text.begin());
+    start = start > 6 ? start - 6 : 0;
+    std::string preview = start ? "…" : "";
+    for (size_t i = start, count = 0; i < text.size(); ++i) {
+        unsigned char c = text[i];
+        if ((c & 0xc0) != 0x80 && ++count > 28) { preview += "…"; break; }
+        preview += c < 32 || c == 127 ? ' ' : char(c);
+    }
+    return preview.empty() ? "(empty)" : preview;
 }
 
 void FileJob::run() {
@@ -2265,6 +2387,8 @@ void FileJob::run() {
         else if (state == FileResult::Unavailable) error = "File unavailable or access denied.";
         else if (state == FileResult::Changed || document.inspect().change != DiskChange::Unchanged)
             error = picked ? "File or folder changed. Select it again." : "File changed while reading. Try again.";
+        else if (previewed && match_base(*previewed, document) != 2)
+            error = "File changed since the encoding preview. Open it again.";
         else if (reviewed && !view && match_base(*reviewed, document) != 2)
             error = reopen ? "File or folder changed again. Open it again to review the new version."
                            : "Disk changed again. Review again (F7).";
@@ -2273,8 +2397,27 @@ void FileJob::run() {
             document.sync_pending = base->sync_pending && same_version(base->version, document.version);
             document.publication_barrier = document.sync_pending && base->publication_barrier;
             if (document.inspect().change != DiskChange::Unchanged) error = "Disk changed during merge. Review again (F7).";
-        } else if (!document.baseline.decode(document.saved))
-            error = "Expected UTF-8 or BOM-marked UTF-16 text within the 2 MiB editor limit.";
+        } else {
+            Encoding input = Encoding::Utf8;
+            if (interpretation) input = *interpretation;
+            else if (view && view->base.compare(document) == DiskChange::Unchanged) input = view->interpretation;
+            else if (reopen && reopen->matches(document)) input = reopen->view.interpretation;
+            else if (reviewed && !view) input = reviewed->baseline.encoding;
+            else if (base && (op == Operation::Compare || (op == Operation::Reload && entry.path.empty())))
+                input = base->baseline.encoding;
+            if (preview_encoding || !document.baseline.decode(document.saved, input)) {
+                if (preview_encoding || (!interpretation && (op == Operation::Open || op == Operation::CompareDocument ||
+                                                            (op == Operation::Reload && !entry.path.empty())))) {
+                    windows_preview = sample(document.saved, Encoding::Windows1250);
+                    iso_preview = sample(document.saved, Encoding::Iso88592);
+                    preview_encoding = !windows_preview.empty() || !iso_preview.empty();
+                    if (preview_encoding) break; // Claim recovery only after approval and a fresh identity check.
+                }
+                error = "Invalid text for this encoding or over the 2 MiB editor limit.";
+            }
+        }
+        if (previewed && !error.empty()) break;
+        previewed.reset();
         if (error.empty() && op == Operation::CompareDocument) {
             if (!compare_text(*this)) error = "Comparison exceeds line or complexity limits.";
             else if (document.inspect().change != DiskChange::Unchanged)

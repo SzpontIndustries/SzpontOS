@@ -218,9 +218,8 @@ bool RegexSearch::prepare(const Buffer &buffer, const Area::Match *hits, size_t 
     Buffer candidate = buffer;
     candidate.text.replace(first, last - first, edit.text);
     candidate.endings.replace(initial, line - initial, edit.metadata.after);
-    std::string serialized;
     error.clear();
-    return candidate.serialize(serialized, error);
+    return candidate.valid_edit(error);
 }
 
 struct Position {
@@ -631,7 +630,7 @@ public:
                  new_, open_, pair_, versions_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, indent_, defaults_, default_wrap_, default_numbers_,
                  default_encoding_, default_ending_, reset_defaults_, keep_, copy_, locate_, query_, previous_, next_,
                  case_, regex_, selection_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
-                 compare_, format_, utf8_, bom_, le_, be_, lf_, crlf_, cr_, recent_, text_, alternate_, review_, recents_, dialog_}) add_child(item);
+                 compare_, format_, utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, recent_, text_, alternate_, review_, recents_, dialog_}) add_child(item);
         alternate_->set_visible(false);
         const auto &prefs = tabs_.preferences();
         auto blank = std::make_shared<Document>();
@@ -660,7 +659,7 @@ public:
         });
         default_encoding_->on_click.connect([this]() {
             auto value = tabs_.preferences();
-            value.encoding = Encoding((int(value.encoding) + 1) % 4);
+            value.encoding = Encoding((int(value.encoding) + 1) % 6);
             tabs_.save_preferences(value);
         });
         default_ending_->on_click.connect([this]() {
@@ -669,10 +668,10 @@ public:
             tabs_.save_preferences(value);
         });
         reset_defaults_->on_click.connect([this]() { tabs_.save_preferences({}, true); });
-        for (auto &button : {utf8_, bom_, le_, be_, lf_, crlf_, cr_}) button->set_visible(false);
+        for (auto &button : {utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_}) button->set_visible(false);
         format_->on_click.connect([this]() {
             bool show = !bom_->is_visible();
-            for (auto &button : {utf8_, bom_, le_, be_, lf_, crlf_, cr_}) button->set_visible(show);
+            for (auto &button : {utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_}) button->set_visible(show);
             arrange(bounds());
             update();
         });
@@ -680,6 +679,10 @@ public:
         bom_->on_click.connect([this]() { set_encoding(Encoding::Utf8Bom); });
         le_->on_click.connect([this]() { set_encoding(Encoding::Utf16LE); });
         be_->on_click.connect([this]() { set_encoding(Encoding::Utf16BE); });
+        windows_->on_click.connect([this]() { set_encoding(Encoding::Windows1250); });
+        iso_->on_click.connect([this]() { set_encoding(Encoding::Iso88592); });
+        reopen_as_->on_click.connect([this]() { action_reload(true); });
+        unicode_->on_click.connect([this]() { action_reload(false, Encoding::Utf8); });
         lf_->on_click.connect([this]() { convert(Buffer::lf); });
         crlf_->on_click.connect([this]() { convert(Buffer::crlf); });
         cr_->on_click.connect([this]() { convert(Buffer::cr); });
@@ -1086,11 +1089,13 @@ public:
             y += row + gap;
         }
         if (bom_->is_visible()) {
-            int columns = width() - 2 * pad >= ui_px(770) + 6 * gap ? 7 : 4;
-            int w = std::min(ui_px(130), (width() - 2 * pad - (columns - 1) * gap) / columns);
+            int columns = std::clamp((width() - 2 * pad + gap) / (ui_px(134) + gap), 2, 6);
+            int w = std::min(ui_px(162), (width() - 2 * pad - (columns - 1) * gap) / columns);
             int x = pad;
-            for (auto &button : {utf8_, bom_, le_, be_, lf_, crlf_, cr_}) {
-                if (columns == 4 && button == lf_) { y += row + gap; x = pad; }
+            int index = 0;
+            for (auto &button : {utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_}) {
+                if (index && index % columns == 0) { y += row + gap; x = pad; }
+                ++index;
                 button->set_bounds({x, y, w, row});
                 x += w + gap;
             }
@@ -1176,8 +1181,7 @@ private:
         const auto &p = tabs_.preferences();
         default_wrap_->set_text(p.wrap ? "Wrap: On" : "Wrap: Off");
         default_numbers_->set_text(p.numbers ? "Lines: On" : "Lines: Off");
-        default_encoding_->set_text(p.encoding == Encoding::Utf8 ? "UTF-8" : p.encoding == Encoding::Utf8Bom ? "UTF-8 BOM" :
-                                    p.encoding == Encoding::Utf16LE ? "UTF-16LE BOM" : "UTF-16BE BOM");
+        default_encoding_->set_text(encoding_name(p.encoding));
         default_ending_->set_text(p.ending == Buffer::lf ? "EOL: LF" : p.ending == Buffer::crlf ? "EOL: CRLF" : "EOL: CR");
         for (auto &button : {default_wrap_, default_numbers_, default_encoding_, default_ending_, reset_defaults_})
             button->set_enabled(!busy);
@@ -1189,6 +1193,8 @@ private:
         bom_->set_accent(buffer_.encoding == Encoding::Utf8Bom);
         le_->set_accent(buffer_.encoding == Encoding::Utf16LE);
         be_->set_accent(buffer_.encoding == Encoding::Utf16BE);
+        windows_->set_accent(buffer_.encoding == Encoding::Windows1250);
+        iso_->set_accent(buffer_.encoding == Encoding::Iso88592);
     }
 
     void changed() {
@@ -1356,17 +1362,42 @@ private:
         return job.generation == generation_ && job.revision == revision_ && job.base == document_;
     }
 
+    void choose_encoding(std::shared_ptr<FileJob> job, std::function<void(std::unique_ptr<FileJob>)> submit) {
+        auto choose = [job, submit](Encoding encoding) {
+            job->interpretation = encoding;
+            job->preview_encoding = false;
+            job->previewed = std::make_unique<Document>(std::move(job->document));
+            job->document = {};
+            submit(std::make_unique<FileJob>(std::move(*job)));
+        };
+        auto sample = [](const std::string &text) { return text.empty() ? "(unavailable)" : text; };
+        auto message = "Windows-1250: " + sample(job->windows_preview) + "\nISO-8859-2: " + sample(job->iso_preview);
+        auto windows = [choose]() { choose(Encoding::Windows1250); };
+        auto iso = [choose]() { choose(Encoding::Iso88592); };
+        auto title = "Read as…  " + job->path.substr(job->path.rfind('/') + 1);
+        status("Choose how to read the file, or cancel to keep the current buffer.");
+        if (job->windows_preview.empty()) dialog_->present(title, message, "ISO-8859-2", iso);
+        else if (job->iso_preview.empty()) dialog_->present(title, message, "Windows-1250", windows);
+        else dialog_->present(title, message, "Windows-1250", windows, "ISO-8859-2", iso);
+    }
+
     void complete(std::unique_ptr<FileJob> job) {
         if ((job->op == Operation::Compare || job->op == Operation::Merge) && job->generation == recovery_review_)
             recovery_review_ = 0;
         // A background result must never install a focus scope over another tab.
         if (!is_visible() && current(*job) &&
-            (job->op == Operation::Compare || job->op == Operation::CompareDocument ||
+            (job->preview_encoding || job->op == Operation::Compare || job->op == Operation::CompareDocument ||
              job->op == Operation::ApplyDocument || job->op == Operation::ListRecent || job->op == Operation::ListVersions ||
              job->op == Operation::Forget || job->op == Operation::ClearRecent ||
              (job->op == Operation::Reload && job->generation == selected_check_))) {
             deferred_ = std::move(job);
             return;
+        }
+        if (job->preview_encoding && job->error.empty()) {
+            if (!current(*job) || modal() || saving_ || closing_) return;
+            return choose_encoding(std::move(job), [this](std::unique_ptr<FileJob> chosen) {
+                if (current(*chosen)) io_.submit(std::move(chosen));
+            });
         }
         switch (job->op) {
         case Operation::ClearVersions:
@@ -1845,17 +1876,19 @@ private:
             });
     }
 
-    void action_reload() {
+    void action_reload(bool preview = false, std::optional<Encoding> interpretation = {}) {
         if (saving_ || closing_ || modal()) return;
         if (document_->path.empty()) {
             status("Open or save a document before reloading.", true);
             return;
         }
         ++generation_;
-        auto reload = [this]() {
+        auto reload = [this, preview, interpretation]() {
             remember_position();
             auto job = request(Operation::Reload);
             job->path = document_->path;
+            job->preview_encoding = preview;
+            job->interpretation = interpretation;
             status("Reloading…");
             io_.submit(std::move(job));
         };
@@ -1976,6 +2009,17 @@ private:
             tabs_.save_result(*job);
             pending = {};
         } else if (pending.revision != revision_) pending = {};
+        if (job->result == StoreResult::Unrepresentable) {
+            status(job->error + " Choose UTF-8 to save without loss.", true);
+            if (current(*job) && is_visible() && !modal() && !closing_) {
+                dialog_->present("File not saved", job->error + "\nSwitch to UTF-8, then save again?", "Use UTF-8",
+                    [this, job]() {
+                        if (current(*job)) set_encoding(buffer_.text.compare(0, 3, "\xef\xbb\xbf") == 0 ?
+                                                        Encoding::Utf8Bom : Encoding::Utf8);
+                    });
+            }
+            return;
+        }
         if (job->confirm) {
             if (!current(*job)) return status("Document changed. Save again.", true);
             awaiting_replace_ = true;
@@ -2175,6 +2219,10 @@ private:
     std::shared_ptr<Button> bom_{std::make_shared<Button>("UTF-8 BOM")};
     std::shared_ptr<Button> le_{std::make_shared<Button>("UTF-16LE")};
     std::shared_ptr<Button> be_{std::make_shared<Button>("UTF-16BE")};
+    std::shared_ptr<Button> windows_{std::make_shared<Button>("Windows-1250")};
+    std::shared_ptr<Button> iso_{std::make_shared<Button>("ISO-8859-2")};
+    std::shared_ptr<Button> reopen_as_{std::make_shared<Button>("Reopen as…")};
+    std::shared_ptr<Button> unicode_{std::make_shared<Button>("Read Unicode")};
     std::shared_ptr<Button> lf_{std::make_shared<Button>("All to LF")};
     std::shared_ptr<Button> crlf_{std::make_shared<Button>("All to CRLF")};
     std::shared_ptr<Button> cr_{std::make_shared<Button>("All to CR")};
@@ -2927,6 +2975,16 @@ void EditorTabs::dispatch() {
         }
         auto job = std::move(arrivals_.front());
         arrivals_.pop_front();
+        if (job->preview_encoding && job->error.empty()) {
+            if (job->picked || job->reopen) reading_selection_ = false;
+            if (job->view) advance_ = true; // Cancel skips this view, retaining its session record.
+            window_.editor->choose_encoding(std::move(job), [this](std::unique_ptr<FileJob> chosen) {
+                if (chosen->picked || chosen->reopen) reading_selection_ = true;
+                if (chosen->view) advance_ = false;
+                io_.submit(std::move(chosen));
+            });
+            continue;
+        }
         if (job->reopen) {
             reading_selection_ = false;
             accept_reopen(std::move(job));

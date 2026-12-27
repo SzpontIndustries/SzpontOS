@@ -14,7 +14,7 @@
 namespace SzpontEdit {
 
 enum class FileResult { Ok, Missing, Unavailable, TooLarge, Changed };
-enum class StoreResult { Rejected, NotPublished, Conflict, InspectPending, SyncPending, SyncedEarlier, Saved };
+enum class StoreResult { Rejected, Unrepresentable, NotPublished, Conflict, InspectPending, SyncPending, SyncedEarlier, Saved };
 enum class DiskChange { Unchanged, Contents, Replaced, Deleted, Unavailable, Metadata, Folder };
 
 struct Inspection {
@@ -47,7 +47,11 @@ struct Destination {
     explicit Destination(const std::string &name);
 };
 
-enum class Encoding { Utf8, Utf8Bom, Utf16LE, Utf16BE };
+enum class Encoding { Utf8, Utf8Bom, Utf16LE, Utf16BE, Windows1250, Iso88592 };
+const char *encoding_name(Encoding encoding);
+inline bool single_byte(Encoding encoding) {
+    return encoding == Encoding::Windows1250 || encoding == Encoding::Iso88592;
+}
 
 struct Indentation {
     // TextArea's display stops are independent of the inferred nesting step.
@@ -70,8 +74,9 @@ struct Buffer {
     Encoding encoding{Encoding::Utf8};
     bool converted{false}; // Explicit conversion since the last disk baseline.
 
-    bool decode(std::string_view bytes);
-    bool serialize(std::string &bytes, std::string &error) const;
+    bool decode(std::string_view bytes, Encoding interpretation = Encoding::Utf8);
+    bool valid_edit(std::string &error) const;
+    bool serialize(std::string &bytes, std::string &error, bool *unrepresentable = nullptr) const;
     std::string format() const;
     std::string metadata() const;
     void restore_metadata(std::string_view data);
@@ -150,7 +155,7 @@ struct SavedVersion {
 struct FileJob;
 class RecoveryStore {
 public:
-    static bool stage_version(const Destination &target, const Document &successor);
+    static bool stage_version(const Destination &target, const Document &successor, Encoding previous);
     static bool versions(FileJob &job);
     RecoveryStore() = default;
     RecoveryStore(const RecoveryStore &) = delete;
@@ -197,6 +202,7 @@ struct SessionTab {
     SessionBase base{}; // Zero filesystem denotes an unverified legacy view.
     std::shared_ptr<const Document> pending{}; // Hash immutable saved bytes on the I/O thread.
     std::optional<SzpontUI::TextArea::ViewState> selection{};
+    Encoding interpretation{Encoding::Utf8};
 };
 
 struct ClosedTab {
@@ -252,6 +258,10 @@ struct FileJob {
     std::optional<SzpontUI::FilePicker::SaveTarget> selection;
     std::optional<SzpontUI::FilePicker::OpenFile> picked;
     Document document;
+    std::optional<Encoding> interpretation;
+    bool preview_encoding{};
+    std::string windows_preview, iso_preview;
+    std::unique_ptr<Document> previewed;
     std::unique_ptr<Document> reviewed;
     std::vector<ChangeFragment> fragments;
     std::string overwrite_blocked;
