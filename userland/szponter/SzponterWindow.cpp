@@ -4233,16 +4233,108 @@ void SzponterWindow::locate_link(const FileItem &item, bool enter) {
         });
 }
 
+void SzponterWindow::repair_link(const FileItem &item) {
+    if (closing_ || waiting_ || executor_.active() || editing_name() || dialog_->is_visible() || manifest_ ||
+        (manifest_picker_ && manifest_picker_->is_visible())) return;
+    if (protected_path(item.full_path) || !item.version.filesystem || !item.parent.filesystem)
+        return paste_status("Cannot safely replace this link here.");
+    cancel_open();
+    char text[256];
+    auto n = readlink(item.full_path.c_str(), text, sizeof(text));
+    if (n < 0) return paste_status(std::string("Cannot read link: ") + strerror(errno));
+    if (!n || size_t(n) == sizeof(text)) return paste_status("Invalid or oversized link target.");
+    FileOperations::Request repair{Operation::RepairLink, item.full_path, {}, item.version, item.parent};
+    repair.previous_link.assign(text, n);
+    repair.trash_root = trash_root_;
+    auto pick = [this, repair, nav = navigation_](bool folder) {
+        if (closing_ || nav != navigation_ || request_ || waiting_ || executor_.active() || manifest_ ||
+            (manifest_picker_ && manifest_picker_->is_visible())) return;
+        manifest_picker_ = std::make_shared<FilePicker>(folder ? "Choose target folder" : "Choose one document",
+                                                        false, current_path_, this);
+        if (folder) {
+            manifest_picker_->choose_directory().connect([this, repair, nav](const std::string &path, file_version_t v) mutable {
+                repair.destination = path;
+                repair.target_version = v;
+                if (!directory_version(DocumentManifest::folder(path), repair.target_parent))
+                    return paste_status(std::string("Cannot inspect target folder: ") + strerror(errno));
+                preview_link(repair, nav);
+            });
+        } else {
+            manifest_picker_->set_multiple(true); // Keep the picker's approved versions.
+            manifest_picker_->on_paths.connect([this, repair, nav](const std::vector<FilePicker::OpenFile> &files) mutable {
+                if (files.size() != 1) return paste_status("Choose exactly one document.");
+                repair.destination = files.front().path;
+                repair.target_version = files.front().version;
+                repair.target_parent = files.front().parent;
+                preview_link(repair, nav);
+            });
+        }
+        manifest_picker_->show();
+    };
+    dialog_->present("Repair broken or cyclic link?", item.name + "\nStored: " + repair.previous_link,
+                     "Document", [pick] { pick(false); }, "Folder", [pick] { pick(true); });
+}
+
+void SzponterWindow::preview_link(FileOperations::Request repair, unsigned long nav) {
+    if (closing_ || nav != navigation_ || request_ || waiting_ || executor_.active() || dialog_->is_visible()) return;
+    if (protected_path(repair.destination) || repair.source == repair.destination || !repair.target_version.filesystem)
+        return paste_status("Choose an existing document or folder outside Trash, not the link itself.");
+    auto relative = FileOperations::relative_link(repair.source, repair.destination);
+    auto confirm = [this, repair, nav](std::string text) mutable {
+        if (text.size() >= 256) return paste_status("Target is too long. Choose a shorter path.");
+        repair.link_text = std::move(text);
+        auto run = [this, repair, nav](bool open) {
+            if (!closing_ && nav == navigation_ && !request_ && !waiting_ && !executor_.active()) apply_link(repair, open);
+        };
+        dialog_->present("Replace symbolic link?", "Old: " + repair.previous_link + "\nNew: " + repair.link_text,
+                         "Repair & open", [run] { run(true); }, "Repair", [run] { run(false); });
+    };
+    auto use_relative = [confirm, relative]() mutable { confirm(relative); };
+    auto use_absolute = [confirm, path = repair.destination]() mutable { confirm(path); };
+    auto message = "Relative: " + relative + "\nAbsolute: " + repair.destination;
+    if (repair.previous_link.front() == '/')
+        dialog_->present("Choose link format", message, "Absolute", use_absolute, "Relative", use_relative);
+    else dialog_->present("Choose link format", message, "Relative", use_relative, "Absolute", use_absolute);
+}
+
+void SzponterWindow::apply_link(FileOperations::Request repair, bool open) {
+    start_operation(repair, [this, repair, open](auto result, auto, bool current) {
+        if (!current) return paste_status(result.detail);
+        auto name = repair.source.substr(repair.source.rfind('/') + 1);
+        refresh_operation(result.detail, result.published ? name : "");
+        if (!open || !result.ok || !result.published) return;
+        const auto &path = repair.destination;
+        struct stat direct{}, via{};
+        file_version_t link{}, target{};
+        auto expected = repair.target_version;
+        if (same_object(expected, repair.directory)) expected.changes += 2; // Stage and publish.
+        if (stat(repair.source.c_str(), &via) || lstat(path.c_str(), &direct) ||
+            direct.st_dev != via.st_dev || direct.st_ino != via.st_ino ||
+            szpont_lversion(repair.source.c_str(), &link) || !same_version(result.created, link) ||
+            szpont_lversion(path.c_str(), &target) || !same_version(expected, target))
+            return paste_status("Link repaired, but the link or target changed before opening.");
+        if (S_ISDIR(direct.st_mode)) {
+            load_directory(path);
+            request_->identity = target;
+            request_->opened = true;
+            return;
+        }
+        auto leaf = path.substr(path.rfind('/') + 1);
+        FileItem document{leaf, path, file_type(leaf, direct.st_mode), direct.st_mode, size_t(direct.st_size)};
+        document.version = target;
+        document.parent = repair.target_parent;
+        if (document.type == FileType::DesktopApp || document.type == FileType::Executable)
+            return paste_status("Link repaired. Open the application separately to run it.");
+        begin_open({document}, false);
+    });
+}
+
 void SzponterWindow::open_item(const FileItem &item) {
     if (request_ || executor_.creating() || pending_created_.filesystem) return;
     if (in_trash()) return prompt_trash_action(false);
     if (!current_directory() || !still_present(item)) return paste_status("The selected item was replaced.");
     error_.clear();
-    if (item.broken_symlink) {
-        error_ = "Broken symbolic link: " + item.name;
-        update();
-        return;
-    }
+    if (item.broken_symlink) return repair_link(item);
     if (item.type == FileType::Directory) {
         if (item.is_symlink) return locate_link(item, true);
         navigate_to(item.full_path);
@@ -4306,6 +4398,7 @@ void SzponterWindow::open_selection(bool choose, bool compare) {
     }
     if (compare && items.size() != 2) return paste_status("Select exactly two visible text documents.");
     if (items.empty()) return paste_status("Select text documents or supported images.");
+    if (!compare && items.size() == 1 && items.front().broken_symlink) return open_item(items.front());
     begin_open(std::move(items), choose, compare);
 }
 
@@ -4958,6 +5051,7 @@ void SzponterWindow::launch_operation(FileOperations::Request request, Completio
                        operation == Operation::ScanTemplates ? "Szablony" :
                        operation == Operation::CreateDocument ? "New document" :
                        operation == Operation::CreateLink ? "Create link" :
+                       operation == Operation::RepairLink ? "Repair link" :
                        operation == Operation::LocateLink ? "Locate target" :
                        operation == Operation::PreviewRename ? "Podgląd nazw" :
                        operation == Operation::BatchRename ? "Zmiana nazw" :

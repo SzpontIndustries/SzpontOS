@@ -250,6 +250,9 @@ private:
     void toggle_hidden();
     enum class NameEdit { Inactive, Folder, DirectoryTree, Document, Link, Rename, BatchRename, Paste };
     void locate_link(const FileItem &item, bool enter);
+    void repair_link(const FileItem &item);
+    void preview_link(FileOperations::Request request, unsigned long navigation);
+    void apply_link(FileOperations::Request request, bool open);
     void update_link_preview();
     FileOperations::Request rename_batch_{};
     void run_rename_batch(FileOperations::Request batch);

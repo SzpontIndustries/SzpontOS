@@ -187,7 +187,9 @@ using RemovePlan = std::shared_ptr<Removal>;
 
 Result inspect(Source source, Properties &out);
 
-enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, DirectoryTree, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates, FindDuplicates, ResumeTrash, StopTrash, Compare, Synchronize, Recompare, DiscardComparison, EstimateSync };
+enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, DirectoryTree, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard, ResumeRename, RollbackRename, ScanTemplates, FindDuplicates, ResumeTrash, StopTrash, Compare, Synchronize, Recompare, DiscardComparison, EstimateSync, RepairLink };
+
+std::string relative_link(const std::string &link, const std::string &target);
 std::string encode_path(const std::string &path);
 bool decode_path(const std::string &encoded, std::string &path);
 std::string trash_volume(const std::string &root);
@@ -242,7 +244,9 @@ struct Request {
     bool snapshot_sources{}; // URI-only copies: pin all versions before the first transfer.
     std::vector<std::string> rename_targets{}; // Frozen, ordered paths from PreviewRename.
     std::string trash_root{};
-    std::string link_text{}; // Exact sibling name or absolute path shown in the preview.
+    std::string link_text{}; // Exact text shown in the preview.
+    std::string previous_link{}; // RepairLink: unmodified readlink bytes.
+    file_version_t target_parent{};
     // One slot per remaining source, including unstarted items without a plan.
     std::vector<std::shared_ptr<TransferPlan>> resume{};
     std::vector<std::string> protected_sources{};

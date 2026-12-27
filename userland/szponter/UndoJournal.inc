@@ -11,7 +11,8 @@ struct UndoGroup {
         if (!trash.empty()) label = "Trash: " + trash.front().target.original;
         else {
             auto &r = *transfers.front();
-            label = r.original.empty() ? "Copy: " + r.published : "Move: " + r.original + " → " + r.published;
+            label = r.repair.version.filesystem ? "Repair link: " + r.published :
+                    r.original.empty() ? "Copy: " + r.published : "Move: " + r.original + " → " + r.published;
         }
         return {id, revision, trash.size() + transfers.size(), std::move(label)};
     }
@@ -117,7 +118,9 @@ struct Archive {
         for (size_t i = count; i-- > 0;) {
             if (reading) g.transfers[i] = std::make_shared<Receipt>();
             auto &r = *g.transfers[i];
-            size_t container = count, retained = r.retained;
+            // 0/1 are the original transfer flags. Tag 2 carries a standalone
+            // link receipt instead of a transfer tree; old readers fail closed.
+            size_t container = count, retained = r.repair.version.filesystem ? 2 : r.retained;
             auto parent = r.original_parent;
             if (r.container) {
                 if (r.container->recreated.filesystem) parent = r.container->recreated;
@@ -126,8 +129,13 @@ struct Archive {
             }
             if (!path(r.published, true) || !path(r.original, true) || (r.published.empty() && r.original.empty()) ||
                 !version(r.parent, r.published.empty()) || !version(parent, r.original.empty()) ||
-                !number(r.folder_mode) || (r.folder_mode & ~0777) || !number(retained) || retained > 1 ||
+                !number(r.folder_mode) || (r.folder_mode & ~0777) || !number(retained) || retained > 2 ||
                 !number(container) || container <= i || container > count) return false;
+            if (retained == 2) {
+                auto &link = r.repair;
+                return count == 1 && !r.published.empty() && r.original.empty() && version(link.version) &&
+                       text(link.before) && !link.before.empty() && text(link.after) && !link.after.empty();
+            }
             if (reading) {
                 r.retained = retained;
                 r.original_parent = parent;
@@ -315,6 +323,7 @@ struct UndoJournal {
 
 #include "TransferJournal.inc"
 #include "TrashJournal.inc"
+#include "LinkRepair.inc"
 
 Result dispatch_journal(Progress &, Request &);
 Result review_comparison(UndoJournal &);
@@ -326,7 +335,7 @@ Result journaled(Progress &p, Request &request) {
     if (op != Operation::History && op != Operation::Forget && op != Operation::Undo &&
         op != Operation::ResumeTrash && op != Operation::StopTrash && op != Operation::OpenTrash &&
         !transfer && !recovery && op != Operation::Rename &&
-        op != Operation::CreateLink && op != Operation::Trash && op != Operation::Restore && op != Operation::Empty)
+        op != Operation::RepairLink && op != Operation::CreateLink && op != Operation::Trash && op != Operation::Restore && op != Operation::Empty)
         return execute(p, request);
 
     UndoJournal journal;
@@ -401,6 +410,10 @@ Result journaled(Progress &p, Request &request) {
         if (!p.commit()) return cancelled();
         groups.erase(selected);
         result.detail = "Undo entry removed.";
+    } else if (undo && selected->transfers.front()->repair.version.filesystem) {
+        result = replace_link(p, journal, *selected->transfers.front(), nullptr, 0);
+        if (!result.published) { describe(); return result; }
+        groups.erase(selected);
     } else if (undo) {
         result = undo_group(p, selected->transfers);
         selected->transfers = std::move(result.receipts);
@@ -410,6 +423,15 @@ Result journaled(Progress &p, Request &request) {
         if (getentropy(&key.id, sizeof(key.id)) || !key.id ||
             std::any_of(groups.begin(), groups.end(), [&](const auto &g) { return g.id == key.id; }))
             return fail(EIO, "undo identifier");
+        if (op == Operation::RepairLink) {
+            Receipt receipt;
+            receipt.published = request.source;
+            receipt.parent = request.directory;
+            receipt.repair = {request.version, request.previous_link, request.link_text};
+            result = replace_link(p, journal, receipt, &request, key.id);
+            describe();
+            return result;
+        }
         result = execute(p, request);
         bool changed = false;
         if (result.irreversible) { groups.clear(); changed = true; }

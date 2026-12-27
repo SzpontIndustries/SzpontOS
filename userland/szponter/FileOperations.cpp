@@ -23,6 +23,20 @@
 
 namespace Szponter::FileOperations {
 
+std::string relative_link(const std::string &link, const std::string &target) {
+    // Compare whole components, including the separator after a common prefix.
+    auto folder = link.substr(0, link.rfind('/') + 1);
+    auto directory = target == "/" ? target : target + "/";
+    size_t common = 0;
+    while (common < folder.size() && common < directory.size() && folder[common] == directory[common]) ++common;
+    while (common && folder[common - 1] != '/') --common;
+    std::string result;
+    for (size_t i = common; i < folder.size(); ++i) if (folder[i] == '/') result += "../";
+    if (common < target.size()) result += target.substr(common);
+    else if (!result.empty()) result.pop_back();
+    return result.empty() ? "." : result;
+}
+
 std::string encode_path(const std::string &path) {
     constexpr char hex[] = "0123456789ABCDEF";
     std::string uri;
@@ -238,6 +252,10 @@ struct Receipt {
     std::shared_ptr<Receipt> container{};
     file_version_t recreated{};
     mode_t folder_mode{};
+    struct LinkRepair {
+        file_version_t version{};
+        std::string before, after;
+    } repair{};
 };
 
 namespace {
