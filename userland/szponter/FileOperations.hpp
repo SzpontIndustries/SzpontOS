@@ -49,7 +49,8 @@ enum class SpaceState { None, Unavailable, Estimate, Shortage };
 struct Capacity {
     SpaceState state{};
     size_t required{}, available{}, nodes{}, free_nodes{};
-    bool node_shortage{};
+    size_t blocks{}, free_blocks{}, unit{};
+    bool blocks_known{}, nodes_known{}, node_shortage{};
 };
 
 struct Result {
@@ -115,6 +116,8 @@ struct Progress {
     std::atomic<size_t> item{}, conflict_item{};
     std::atomic<SpaceState> space{};
     std::atomic<size_t> required{}, available{};
+    std::atomic<size_t> nodes{}, free_nodes{};
+    std::atomic<bool> nodes_known{}, blocks_known{};
     Capacity capacity{}; // Worker snapshot for the final report.
     size_t count{};
     std::atomic<bool> stop{};
@@ -146,6 +149,7 @@ struct Request {
     std::string trash_root{};
     std::string link_text{}; // Exact sibling name or absolute path shown in the preview.
     std::shared_ptr<TransferPlan> resume{};
+    bool can_redirect{}, redirected{};
     bool undoing() const { return operation == Operation::Restore && !items.empty() && items.front().files.filesystem; }
     bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::CreateDocument || operation == Operation::CreateLink; }
 };

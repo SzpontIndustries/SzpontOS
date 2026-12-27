@@ -654,6 +654,7 @@ struct TransferPlan {
         file_version_t folder{}, replace{};
         Naming naming{Naming::Ask};
         bool skipped{}, done{}, uncertain{};
+        size_t reclaim_sectors{}, target_links{};
         std::string published_name{};
         std::shared_ptr<Receipt> receipt{};
     };
@@ -669,6 +670,10 @@ void show_capacity(Progress &p, Capacity value) {
     p.capacity = value;
     p.required = value.required;
     p.available = value.available;
+    p.nodes = value.nodes;
+    p.free_nodes = value.free_nodes;
+    p.nodes_known = value.nodes_known;
+    p.blocks_known = value.blocks_known;
     p.space = value.state;
 }
 
@@ -691,17 +696,24 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, bool moving) {
     finish(fd, r);
     if (!r.ok) return r;
     size_t unit = stats.f_frsize ? stats.f_frsize : stats.f_bsize;
-    if (!known || !unit || !stats.f_blocks || stats.f_bavail > stats.f_blocks) {
+    Capacity c{SpaceState::Estimate};
+    c.blocks_known = known && unit && stats.f_blocks && stats.f_bavail <= stats.f_blocks;
+    c.nodes_known = known && stats.f_files && stats.f_favail <= stats.f_files;
+    if (!c.blocks_known && !c.nodes_known) {
         show_capacity(p, {SpaceState::Unavailable});
         return ok();
     }
+    if (!unit) unit = 1; // Inode-only reports never display the byte estimate.
     auto bytes = [unit](size_t blocks) { return blocks > SIZE_MAX / unit ? SIZE_MAX : blocks * unit; };
     auto add = [](size_t &total, size_t n) { total += std::min(n, SIZE_MAX - total); };
-    Capacity c{SpaceState::Estimate};
+    c.unit = unit;
+    c.free_blocks = stats.f_bavail;
     c.available = bytes(stats.f_bavail);
     c.free_nodes = stats.f_favail;
-    size_t minimum = 0, estimated = 0, nodes = 0;
-    bool may_release = false, shortage = false;
+    size_t minimum = 0, estimated = 0, live_nodes = 0;
+    size_t live_bytes = 0, reclaim = 0;
+    std::map<std::pair<unsigned long, unsigned long>, size_t> replaced_links;
+    bool shortage = false;
     for (const auto &step : plan.steps) {
         if (step.done || step.skipped || step.folder.filesystem) continue;
         // Hard links are preserved only within one staging tree. The staged
@@ -713,25 +725,45 @@ Result plan_capacity(Progress &p, const TransferPlan &plan, bool moving) {
             const auto &e = plan.tree[i];
             if (S_ISREG(e.st.st_mode) && e.st.st_nlink > 1 &&
                 !files.emplace(e.source.filesystem, e.source.inode).second) continue;
-            ++nodes;
+            ++live_nodes;
             size_t n = payload(e);
             size_t blocks = n / unit + (n % unit != 0);
-            if (S_ISREG(e.st.st_mode)) add(minimum, blocks);
+            if (S_ISREG(e.st.st_mode)) {
+                add(live_bytes, n);
+                // Ext2 stores twelve direct pointers, then single, double
+                // and triple indirect trees. Staging writes every data block.
+                if (ext2 && unit >= 1024 && blocks > 12) {
+                    const size_t fanout = unit / sizeof(uint32_t);
+                    for (size_t left = blocks - 12; left;) {
+                        size_t pointers = left / fanout + (left % fanout != 0);
+                        add(blocks, pointers);
+                        left = pointers - 1;
+                    }
+                }
+                add(minimum, blocks);
+            }
             if (ext2 && S_ISDIR(e.st.st_mode)) add(minimum, 1);
+            if (ext2 && S_ISLNK(e.st.st_mode) && n < 60) blocks = 0;
             add(estimated, S_ISDIR(e.st.st_mode) ? 1 : blocks);
         }
-        // A previous replacement can release an unknown amount of space.
-        // Only reject a proven deficit; directory growth and link fallback
-        // are estimates, not grounds for refusing the operation.
-        if (!may_release) {
-            shortage |= ext2 && minimum > stats.f_bavail;
-            c.node_shortage |= stats.f_files && nodes > stats.f_favail;
+        // Measure the peak *before* publication. A replacement can release
+        // at most one inode. Credit allocated sectors only for earlier
+        // replacements, never the current stage. An open descriptor can
+        // delay reclamation, so actual writes must still handle ENOSPC.
+        size_t budget = c.available;
+        add(budget, reclaim);
+        shortage |= c.blocks_known && (ext2 ? minimum > budget / unit : live_bytes > budget);
+        c.node_shortage |= c.nodes_known && live_nodes > c.free_nodes;
+        c.nodes = std::max(c.nodes, live_nodes);
+        c.blocks = std::max(c.blocks, estimated - std::min(estimated, reclaim / unit));
+        if (step.replace.filesystem &&
+            ++replaced_links[{step.replace.filesystem, step.replace.inode}] == step.target_links) {
+            --live_nodes;
+            add(reclaim, step.reclaim_sectors > SIZE_MAX / 512 ? SIZE_MAX : step.reclaim_sectors * 512);
         }
-        may_release |= step.replace.filesystem != 0;
     }
-    if (nodes) add(estimated, 1);
-    c.required = bytes(estimated);
-    c.nodes = nodes;
+    if (c.nodes) add(c.blocks, 1);
+    c.required = bytes(c.blocks);
     if (shortage || c.node_shortage) c.state = SpaceState::Shortage;
     show_capacity(p, c);
     return c.state == SpaceState::Shortage ? fail(ENOSPC, "before staging") : ok();
@@ -2109,6 +2141,8 @@ Result resolve_target(Progress &p, const Request &request, const Source &source,
         const auto &expected = merge ? merge->folders.back().destination.version : request.directory;
         if (!same_object(expected, parent.version)) return fail(EAGAIN, "destination replaced");
         step.replace = accepted;
+        step.reclaim_sectors = accepted.filesystem ? existing.st_blocks : 0;
+        step.target_links = accepted.filesystem ? existing.st_nlink : 0;
         step.naming = accepted.filesystem ? Naming::Fixed : exists ? Naming::Alternate : Naming::Ask;
         return ok();
     }
@@ -2124,7 +2158,7 @@ Result prepare_transfer(Progress &p, const Request &request, const Source &sourc
     result = pin_parent(target, cursor.destination_parent, request.directory);
     if (result.ok) result = pin_parent(source.path, cursor.source_parent);
     if (result.ok) result = check(source.path, source.version);
-    if (result.ok) result = snapshot(p, plan.tree, source.path);
+    if (result.ok && plan.tree.empty()) result = snapshot(p, plan.tree, source.path);
     if (result.ok && !same(plan.tree.front().source, source.version)) result = fail(EAGAIN, "source replaced");
     if (result.ok && first.folder.filesystem) result = check(target, first.folder);
     if (!result.ok) return result;
@@ -2349,11 +2383,45 @@ Result transfer_item(Progress &p, Request &request, const Source &source, const 
     if (plan) {
         Source current;
         r = pin_parent(source.path, current, plan->source_parent.version);
-        if (r.ok) r = pin_parent(target, current, plan->destination_parent.version);
+        if (r.ok && !request.redirected) r = pin_parent(target, current, plan->destination_parent.version);
         if (r.ok) r = validate(p, plan->tree, source.path, false);
         if (!r.ok) return r;
         p.total_entries = plan->tree.size();
         for (const auto &e : plan->tree) p.total_bytes += payload(e);
+        if (request.redirected) {
+            // Keep the frozen source snapshot, but discard all naming and
+            // replacement decisions tied to the old destination.
+            plan->steps.clear();
+            r = prepare_transfer(p, request, source, target, protect_target, *plan);
+            if (!r.ok || r.skipped) return r;
+        } else {
+            MergeCursor cursor;
+            cursor.source_parent = plan->source_parent;
+            cursor.destination_parent = plan->destination_parent;
+            for (auto &step : plan->steps) {
+                if (p.stop) return cancelled();
+                if (step.done || step.skipped) continue;
+                while (!cursor.folders.empty() && step.index >= cursor.folders.back().end) cursor.folders.pop_back();
+                const auto &entry = plan->tree[step.index];
+                const auto dst = target + entry.suffix;
+                if (step.folder.filesystem) {
+                    file_version_t actual{};
+                    if (retry([&] { return szpont_lversion(dst.c_str(), &actual); }))
+                        return fail(errno, "verify merge directory");
+                    if (!same_object(actual, step.folder)) return fail(EAGAIN, "merge directory replaced");
+                    cursor.folders.push_back({{source.path + entry.suffix, entry.source}, {dst, actual}, step.end});
+                } else if (step.replace.filesystem) {
+                    r = check(dst, step.replace);
+                    if (!r.ok && r.error == EAGAIN) {
+                        r = resolve_target(p, request, {source.path + entry.suffix, entry.source}, dst,
+                                           protect_target, step, step.index ? &cursor : nullptr, true);
+                        if (r.skipped && !step.index) return r;
+                        step.skipped = r.skipped;
+                    }
+                    if (!r.ok) return r;
+                }
+            }
+        }
     } else {
         plan = std::make_shared<TransferPlan>();
         r = prepare_transfer(p, request, source, target, protect_target, *plan);
@@ -2368,6 +2436,8 @@ Result transfer_item(Progress &p, Request &request, const Source &source, const 
         if (request.operation == Operation::Move && !r.published) r.source_retained = true;
         auto next = std::make_shared<Request>(Request{request.operation, request.source, request.destination,
                                                       request.version, request.directory});
+        next->can_redirect = !retry_current || std::none_of(plan->steps.begin(), plan->steps.end(),
+            [](const auto &step) { return step.done || step.skipped; });
         if (retry_current) next->resume = std::move(plan);
         if (!request.sources.empty()) {
             size_t start = p.item.load() - (retry_current ? 1 : 0);

@@ -172,10 +172,10 @@ std::string file_size(size_t bytes) {
     return text;
 }
 
-std::string space_text(FileOperations::SpaceState state, size_t required, size_t available) {
+std::string space_text(FileOperations::SpaceState state, bool known, size_t required, size_t available) {
     using FileOperations::SpaceState;
     if (state == SpaceState::None) return {};
-    if (state == SpaceState::Unavailable) return "Space statistics unavailable";
+    if (!known) return "Space statistics unavailable";
     return std::string(state == SpaceState::Shortage ? "Insufficient space · " : "") +
            "~" + file_size(required) + " needed · " + file_size(available) + " available";
 }
@@ -312,6 +312,9 @@ public:
         add_child(done);
         add_child(retry);
         add_child(discard);
+        add_child(folder);
+        add_child(redirect);
+        folder->set_placeholder("New destination folder (absolute path)");
         retry->set_style(ButtonStyle::Primary);
         set_visible(false);
     }
@@ -323,7 +326,10 @@ public:
         card = {(width() - w) / 2, (height() - h) / 2, w, h};
         int pad = ui_px(16), row = ThemeManager::instance().control_height();
         int y = card.bottom() - pad - row;
-        rows->set_bounds({card.x + pad, card.y + ui_px(52), w - 2 * pad, h - row - ui_px(84)});
+        int extra = redirect->is_visible() ? row + ui_px(8) : 0;
+        rows->set_bounds({card.x + pad, card.y + ui_px(52), w - 2 * pad, h - row - ui_px(84) - extra});
+        folder->set_bounds({card.x + pad, y - extra, w - 2 * pad - ui_px(188), row});
+        redirect->set_bounds({card.right() - pad - ui_px(180), y - extra, ui_px(180), row});
         done->set_bounds({card.x + pad, y, ui_px(120), row});
         discard->set_bounds({card.x + pad + ui_px(128), y, ui_px(160), row});
         retry->set_bounds({card.right() - pad - ui_px(180), y, ui_px(180), row});
@@ -346,6 +352,8 @@ public:
     std::shared_ptr<Button> done{std::make_shared<Button>("Close")};
     std::shared_ptr<Button> retry{std::make_shared<Button>("Retry failed")};
     std::shared_ptr<Button> discard{std::make_shared<Button>("Forget undo")};
+    std::shared_ptr<TextBox> folder{std::make_shared<TextBox>()};
+    std::shared_ptr<Button> redirect{std::make_shared<Button>("Change destination")};
 };
 
 class PropertyPanel final : public Widget {
@@ -904,6 +912,8 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
             same_object(directory_, pending.directory)) begin_name_edit(NameEdit::Rename, pending.name);
         update();
     });
+    report_->redirect->on_click.connect([this] { redirect_transfer(); });
+    report_->folder->on_return_pressed.connect([this](const std::string &) { redirect_transfer(); });
     report_->retry->on_click.connect([this] {
         auto request = std::move(report_->pending);
         report_->pending = {};
@@ -3187,8 +3197,10 @@ void SzponterWindow::poll_operation() {
         }
         auto group = p.count ? " " + std::to_string(p.item.load()) + "/" + std::to_string(p.count) : "";
         progress_text_ = operation_label_ + group + ": " + (p.stop ? "cancelling" : action);
-        auto space = space_text(p.space.load(), p.required.load(), p.available.load());
+        auto space = space_text(p.space.load(), p.blocks_known.load(), p.required.load(), p.available.load());
         if (!space.empty()) progress_text_ += " · " + space;
+        if (p.nodes_known) progress_text_ += " · inodes " + std::to_string(p.nodes.load()) + "/" +
+                                             std::to_string(p.free_nodes.load());
         if (!executor_.creating() && (!p.count || p.total_entries)) progress_text_ += " · " + entries + " items · " + bytes;
         update(status_);
         return;
@@ -3345,6 +3357,39 @@ void SzponterWindow::start_transfer_group(FileOperations::Request request) {
     start_operation(std::move(request), [this](auto result, auto, bool current) {
         finish_transfer(std::move(result), current);
     });
+}
+
+void SzponterWindow::redirect_transfer() {
+    auto &request = report_->pending;
+    if (!request.can_redirect || executor_.active() || closing_) return;
+    auto folder = report_->folder->text();
+    auto reject = [this](const std::string &message) {
+        report_->summary = message;
+        report_->folder->set_focus();
+        update();
+    };
+    if (!valid_bookmark(folder)) return reject("Enter an absolute folder path.");
+    folder = normalize_path(folder);
+    file_version_t version{};
+    if (protected_path(folder) || !directory_version(folder, version))
+        return reject("Choose an accessible folder outside Trash.");
+    if (same_object(version, request.directory)) return reject("Same folder. Use Retry remaining.");
+    const auto prefix = folder == "/" ? folder : folder + "/";
+    auto target = [&](const std::string &path) { return prefix + path.substr(path.find_last_of('/') + 1); };
+    auto valid = [&](const std::string &source, const std::string &dst) {
+        return dst.size() < 256 && !protected_path(dst) && folder != source && folder.rfind(source + "/", 0) != 0;
+    };
+    for (const auto &item : request.sources)
+        if (!valid(item.path, target(item.path))) return reject("Invalid destination for the selection.");
+    if (request.sources.empty()) {
+        auto dst = target(request.destination);
+        if (!valid(request.source, dst)) return reject("Invalid destination for this item.");
+        request.destination = std::move(dst);
+    } else request.destination = folder;
+    if (request.operation == Operation::Duplicate) request.operation = Operation::Copy;
+    request.directory = version;
+    request.redirected = true;
+    report_->retry->on_click();
 }
 
 void SzponterWindow::resume_transfer(FileOperations::Request request) {
@@ -3533,11 +3578,16 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     if (result.error == ENOSPC || result.capacity.state != FileOperations::SpaceState::None) {
         const auto &c = result.capacity;
         std::vector<std::string> lines;
-        auto space = space_text(c.state, c.required, c.available);
+        auto space = space_text(c.state, c.blocks_known, c.required, c.available);
         if (!space.empty()) lines.push_back("At planning time: " + space);
-        if (c.node_shortage) lines.push_back("File slots needed: " + std::to_string(c.nodes) +
-                                           ", available: " + std::to_string(c.free_nodes));
+        if (c.blocks_known) lines.push_back("Blocks (" + std::to_string(c.unit) + " B) estimated: " +
+            std::to_string(c.blocks) + ", available: " + std::to_string(c.free_blocks));
+        if (c.nodes_known) lines.push_back(std::string(c.node_shortage ? "Insufficient inodes. " : "") +
+            "Inodes needed: " + std::to_string(c.nodes) + ", available: " + std::to_string(c.free_nodes));
+        else if (c.blocks_known) lines.push_back("Inodes needed: " + std::to_string(c.nodes) + ", available: unknown");
         if (transfer) lines.push_back("Free space and retry unfinished items only: " + retry.destination);
+        if (transfer && retry.can_redirect) lines.push_back("Or enter another destination folder below. Conflicts will be checked again.");
+        else if (transfer) lines.push_back("Resume this partial merge in the original folder to preserve branch decisions.");
         if (result.published && result.sync_failed)
             lines.push_back("Published, but durability could not be confirmed. Check the destination before retrying.");
         if (result.source_retained) lines.push_back("Source retained.");
@@ -3558,6 +3608,9 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     report_->retry->set_text(preview ? "Zmień nazwy" : transfer || undo || report_->pending.undoing() ? "Retry remaining" : "Retry failed");
     report_->retry->set_visible(transfer || undo || !report_->pending.items.empty() || (preview && !report_->pending.rename_targets.empty()));
     report_->discard->set_visible(undo);
+    report_->folder->set_text("");
+    report_->folder->set_visible(transfer && report_->pending.can_redirect);
+    report_->redirect->set_visible(transfer && report_->pending.can_redirect);
     report_->arrange({0, 0, width(), height()});
     report_->set_visible(true);
     set_focus_scope(report_.get());
