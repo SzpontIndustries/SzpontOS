@@ -165,6 +165,7 @@ static struct {
     Encoding encoding;
     enum { BINARY_REPORT, BINARY_TEXT, BINARY_SKIP } binary;
     bool recursive, follow, color, multiple, only, context, column;
+    bool match_report, report_context;
     size_t before, after, limit;
     char syntax, prefix;
 } opt = {.limit = (size_t)-1};
@@ -183,7 +184,17 @@ static size_t npatterns, capacity;
 static void usage(void) {
     fprintf(stderr, "Usage: grep [-ivnclLZqxwHhoaI] [-rR] [-EF] [-A N] [-B N] [-C N] [-m N]\n"
                     "            [--column] [--encoding=NAME] [--files0-from=FILE] [-e pattern] [-f file]\n"
-                    "            [pattern] [file ...]\n"
+                    "            [--match-report [--report-context]] [pattern] [file ...]\n"
+                    "  --match-report  NUL-terminated fields on stdout; named regular text files only.\n"
+                    "    Auto without BOM requires UTF-8. No embedded NUL or -vclLqmI.\n"
+                    "    Header: SZGREP1. Records (one field per token):\n"
+                    "    M absolute-path line column start end encoding match line-text\n"
+                    "    C absolute-path line encoding line-text (surrounding lines, -A/-B/-C)\n"
+                    "    Line and --column are 1-based; [start,end) counts Unicode scalars from\n"
+                    "    zero within the line. Non-overlapping hits include empty hits (-o omits).\n"
+                    "    Require final COMPLETE matches contexts and EOF; INCOMPLETE or missing\n"
+                    "    trailer means discard. Exit 0/1 for hits/none, 2 on error.\n"
+                    "  --report-context  Include full UTF-8 line-text in M (otherwise empty)\n"
                     "  --files0-from=FILE  Read literal NUL-terminated paths instead of file operands\n"
                     "                      (- for stdin; cannot share stdin with -f -)\n"
                     "  --include=GLOB      Search matching files\n"
@@ -241,10 +252,15 @@ static bool stopped(void) {
 typedef struct {
     int fd;
     size_t pos, end;
+    bool tracked;
+    size_t bytes, expected;
+    unsigned long fingerprint;
     bool binary, has_nul, skip_lf;
     Encoding encoding;
     char data[32768];
 } Input;
+
+#include "grep_match_report.h"
 
 /* Keep unread bytes across repeated '-' operands, including after -m. */
 static Input standard_input = {.fd = STDIN_FILENO};
@@ -260,6 +276,14 @@ static int available(Input *in, size_t need) {
         do n = read(in->fd, in->data + in->end, sizeof(in->data) - in->end);
         while (n < 0 && errno == EINTR);
         if (n <= 0) return n;
+        if (in->tracked) {
+            if ((size_t)n > in->expected - in->bytes) {
+                errno = EIO;
+                return -1;
+            }
+            in->fingerprint = fingerprint(in->fingerprint, in->data + in->end, n);
+            in->bytes += n;
+        }
         in->end += n;
     }
     return 1;
@@ -275,7 +299,7 @@ static int start_input(Input *in) {
     static const struct { Encoding encoding; const char *bytes; } marks[] = {
         {UTF16LE, "\xff\xfe"}, {UTF16BE, "\xfe\xff"}, {UTF8, "\xef\xbb\xbf"}
     };
-    in->encoding = opt.encoding == AUTO ? RAW : opt.encoding;
+    in->encoding = opt.encoding == AUTO ? (opt.match_report ? UTF8 : RAW) : opt.encoding;
     if (opt.encoding == WINDOWS1250 || opt.encoding == ISO88592) return 0;
     for (size_t i = 0; i < sizeof(marks) / sizeof(marks[0]); ++i) {
         if (marks[i].encoding == UTF8 && opt.encoding != AUTO && opt.encoding != UTF8) continue;
@@ -388,6 +412,7 @@ static int read_line(Input *in, bool document, char **line, size_t *size, size_t
         }
     }
     /* Validate assembled lines so a block split cannot truncate a character. */
+    if (document && opt.match_report && memchr(*line, 0, *len)) return invalid_encoding();
     if (in->encoding == UTF8) {
         for (size_t i = 0; i < *len;) {
             size_t width = char_width(*line + i, *len - i);
@@ -519,7 +544,8 @@ static int find_literal(const Pattern *p, const char *line, size_t len, size_t s
         const char *hit = p->len ? memmem(line + start, len - start, p->text, p->len) : line + start;
         if (!hit) break;
         size_t pos = hit - line;
-        if ((!opt.only && !opt.word) || (boundary(line, len, pos) && boundary(line, len, pos + p->len))) {
+        if ((!opt.only && !opt.word && !opt.match_report) ||
+            (boundary(line, len, pos) && boundary(line, len, pos + p->len))) {
             *out = (regmatch_t){pos, pos + p->len};
             return 0;
         }
@@ -618,6 +644,11 @@ static int matches(const char *line, size_t len, const char *name, size_t number
          * patterns so repeated -o searches don't rescan the entire suffix. */
         if (!start || (p->next.rm_so >= 0 && (size_t)p->next.rm_so < start)) {
             int err = find_candidate(p, line, len, start, &p->next);
+            while (!err && opt.match_report && opt.only && p->next.rm_so == p->next.rm_eo) {
+                size_t at = p->next.rm_so;
+                err = at == len ? REG_NOMATCH :
+                      find_candidate(p, line, len, at + char_width(line + at, len - at), &p->next);
+            }
             if (err == REG_NOMATCH) p->next.rm_so = -1;
             else if (err) {
                 char msg[128];
@@ -632,7 +663,7 @@ static int matches(const char *line, size_t len, const char *name, size_t number
         if (!have || hit.rm_so < best->rm_so || (hit.rm_so == best->rm_so && hit.rm_eo > best->rm_eo))
             *best = hit;
         have = true;
-        if (!opt.only && (!opt.column || opt.invert || best->rm_so == 0)) break;
+        if (!opt.only && !opt.match_report && (!opt.column || opt.invert || best->rm_so == 0)) break;
     }
     return have;
 }
@@ -687,6 +718,11 @@ static bool emit(const char *prefix, size_t number, size_t column, char sep, con
     return fwrite(text, 1, len, stdout) == len && fputc('\n', stdout) != EOF && !ferror(stdout);
 }
 
+static bool emit_context(Encoding encoding, const char *prefix, size_t number, const char *line, size_t len) {
+    return opt.match_report ? report_line(encoding, number, line, len)
+                            : emit(prefix, number, 0, '-', line, len);
+}
+
 static void grep_file(Input *file, const char *name, bool nested) {
     static bool printed_group;
     const char *prefix = (opt.prefix ? opt.prefix == 'H' : nested || opt.multiple) ? name : NULL;
@@ -712,7 +748,7 @@ static void grep_file(Input *file, const char *name, bool nested) {
         if (match < 0) goto done;
         if (match == opt.invert) {
             if (trailing) {
-                if (!emit(prefix, number, 0, '-', line, len)) goto write_error;
+                if (!emit_context(file->encoding, prefix, number, line, len)) goto write_error;
                 --trailing;
                 last = number;
             } else if (!file->binary && opt.before && !remember(&history, line, len)) {
@@ -731,30 +767,37 @@ static void grep_file(Input *file, const char *name, bool nested) {
             break;
         }
         LineCursor cursor = {0};
-        if (opt.only) {
-            while (match) {
-                size_t start = hit.rm_so, end = hit.rm_eo;
-                if (end > start) {
-                    size_t column = opt.column ? match_column(&cursor, line, len, start) : 0;
-                    if (!emit(prefix, number, column, ':', line + start, end - start)) goto write_error;
-                }
-                if (end == len) break;
-                if (end == start) end += char_width(line + end, len - end);
-                if (end == len) break;
-                match = matches(line, len, name, number, end, &hit);
-                if (match < 0) goto done;
-            }
-            continue;
-        }
-        if (opt.context && printed_group && (!last || number - history.count > last + 1)) {
+        if (!opt.match_report && opt.context && printed_group && (!last || number - history.count > last + 1)) {
             if (puts("--") == EOF) goto write_error;
         }
         while (history.head) {
-            if (!emit(prefix, number - history.count, 0, '-', history.head->text, history.head->len)) goto write_error;
+            if (!emit_context(file->encoding, prefix, number - history.count,
+                              history.head->text, history.head->len)) goto write_error;
             discard_first(&history);
         }
-        size_t column = opt.column && match ? match_column(&cursor, line, len, hit.rm_so) : 0;
-        if (!emit(prefix, number, column, ':', line, len)) goto write_error;
+        if (opt.only || opt.match_report) {
+            ScalarCursor scalar = {0};
+            while (match) {
+                size_t start = hit.rm_so, end = hit.rm_eo;
+                if (opt.match_report) {
+                    size_t column = match_column(&cursor, line, len, start);
+                    if (!report_match(file->encoding, number, column, &scalar, line, len, start, end))
+                        goto write_error;
+                } else if (end > start) {
+                    size_t column = opt.column ? match_column(&cursor, line, len, start) : 0;
+                    if (!emit(prefix, number, column, ':', line + start, end - start)) goto write_error;
+                }
+                if (end == len && (start == end || !opt.match_report)) break;
+                if (end == start) end += char_width(line + end, len - end);
+                if (end == len && !opt.match_report) break;
+                match = matches(line, len, name, number, end, &hit);
+                if (match < 0) goto done;
+            }
+            if (!opt.match_report) continue;
+        } else {
+            size_t column = opt.column && match ? match_column(&cursor, line, len, hit.rm_so) : 0;
+            if (!emit(prefix, number, column, ':', line, len)) goto write_error;
+        }
         printed_group = true;
         last = number;
         trailing = opt.after;
@@ -1011,9 +1054,19 @@ static void search(int parent, const char *name, size_t depth) {
     }
     /* Skip physical links, devices and FIFOs discovered during traversal. */
     if (depth && !directory && !S_ISREG(st.st_mode)) return;
+    if (opt.match_report && !directory && !S_ISREG(st.st_mode)) {
+        fprintf(stderr, "grep: %s: report requires a regular file\n", path);
+        failed = true;
+        return;
+    }
+    if (opt.match_report && is_report_output(&st)) {
+        fprintf(stderr, "grep: %s: report output is also an input\n", path);
+        failed = true;
+        return;
+    }
     int flags = O_RDONLY | (follow ? 0 : O_NOFOLLOW);
     if (directory) flags |= O_DIRECTORY;
-    else if (depth) flags |= O_NONBLOCK;
+    else if (depth || opt.match_report) flags |= O_NONBLOCK;
     int fd;
     do fd = openat(parent, name, flags); while (fd < 0 && errno == EINTR);
     if (fd < 0) {
@@ -1027,7 +1080,8 @@ static void search(int parent, const char *name, size_t depth) {
         close(fd);
         return;
     }
-    if (actual.st_dev != st.st_dev || actual.st_ino != st.st_ino) {
+    if (actual.st_dev != st.st_dev || actual.st_ino != st.st_ino ||
+        (opt.match_report && !same_source(&st, &actual))) {
         fprintf(stderr, "grep: %s: file changed during traversal\n", path);
         failed = true;
         close(fd);
@@ -1039,7 +1093,19 @@ static void search(int parent, const char *name, size_t depth) {
         file.pos = file.end = 0;
         file.binary = file.has_nul = file.skip_lf = false;
         file.encoding = AUTO;
-        grep_file(&file, path, depth != 0);
+        if (!opt.match_report) grep_file(&file, path, depth != 0);
+        else if (!report_path(path)) report(path);
+        else {
+            file.tracked = true;
+            file.expected = actual.st_size;
+            file.bytes = 0;
+            file.fingerprint = FNV_OFFSET;
+            grep_file(&file, path, depth != 0);
+            if (!failed && !verify_source(&file, &actual)) {
+                fprintf(stderr, "grep: %s: source changed or could not be verified\n", path);
+                failed = true;
+            }
+        }
         if (close(fd) < 0) report(path);
         return;
     }
@@ -1097,6 +1163,13 @@ static void search_list(const char *source) {
         }
     }
 
+    struct stat list_stat;
+    if (opt.match_report && fstat(list.fd, &list_stat) == 0 && is_report_output(&list_stat)) {
+        fprintf(stderr, "grep: %s: report output is also the file list\n", source);
+        failed = true;
+        if (!from_stdin) close(list.fd);
+        return;
+    }
     size_t len = 0, record = 1;
     while (!stopped()) {
         int rc = available(&list, 1);
@@ -1162,6 +1235,14 @@ int main(int argc, char **argv) {
         }
         if (!strcmp(arg, "--column")) {
             opt.column = true;
+            continue;
+        }
+        if (!strcmp(arg, "--match-report")) {
+            opt.match_report = true;
+            continue;
+        }
+        if (!strcmp(arg, "--report-context")) {
+            opt.report_context = true;
             continue;
         }
         if (!strcmp(arg, "--null")) {
@@ -1280,12 +1361,21 @@ int main(int argc, char **argv) {
         fprintf(stderr, "grep: -f - and --files0-from=- cannot share standard input\n");
         return 2;
     }
-    if (stdin_filters) {
-        bool stdin_data = !files_from && !opt.recursive && i == argc;
-        for (int j = i; j < argc; ++j)
-            if (!strcmp(argv[j], "-")) stdin_data = true;
-        if (stdin_patterns || stdin_data || (files_from && !strcmp(files_from, "-"))) {
-            fprintf(stderr, "grep: --exclude-from=- cannot share standard input\n");
+    bool stdin_data = !files_from && !opt.recursive && i == argc;
+    for (int j = i; j < argc; ++j)
+        if (!strcmp(argv[j], "-")) stdin_data = true;
+    if (stdin_filters && (stdin_patterns || stdin_data || (files_from && !strcmp(files_from, "-")))) {
+        fprintf(stderr, "grep: --exclude-from=- cannot share standard input\n");
+        return 2;
+    }
+    if (opt.report_context && !opt.match_report) {
+        fprintf(stderr, "grep: --report-context requires --match-report\n");
+        return 2;
+    }
+    if (opt.match_report) {
+        if (stdin_data || opt.invert || opt.count || opt.list || opt.quiet ||
+            opt.limit != (size_t)-1 || opt.binary == BINARY_SKIP) {
+            fprintf(stderr, "grep: --match-report requires named files and excludes -vclLqmI\n");
             return 2;
         }
     }
@@ -1297,11 +1387,19 @@ int main(int argc, char **argv) {
         opt.number = true;
         if (!opt.prefix) opt.prefix = 'H';
     }
-    if (opt.only || opt.count || opt.list || opt.quiet) opt.before = opt.after = 0;
-    if ((opt.word || opt.ignore_case) && MB_CUR_MAX == 1) setlocale(LC_CTYPE, "C.UTF-8");
+    if ((opt.only && !opt.match_report) || opt.count || opt.list || opt.quiet) opt.before = opt.after = 0;
+    if ((opt.word || opt.ignore_case || opt.match_report) && MB_CUR_MAX == 1) setlocale(LC_CTYPE, "C.UTF-8");
     if (!compile_patterns()) return 2;
     if (!opt.limit) return 1;
     signal(SIGPIPE, SIG_IGN);
+    if (opt.match_report) {
+        /* Some output streams do not have a backing filesystem node. */
+        if (fstat(STDOUT_FILENO, &results.destination) < 0) results.destination.st_mode = 0;
+        if (!report_string("SZGREP1")) {
+            report("stdout");
+            return 2;
+        }
+    }
     opt.color = !opt.null_names && isatty(STDOUT_FILENO);
     opt.multiple = files_from || argc - i > 1;
     if (files_from) search_list(files_from);
@@ -1323,7 +1421,10 @@ int main(int argc, char **argv) {
     }
     free(patterns);
     for (size_t j = 0; j < rule_count; ++j) free(rules[j].glob);
-    if (!output_failed && (fflush(stdout) == EOF || ferror(stdout))) report("stdout");
+    if (opt.match_report) {
+        if (!output_failed && !finish_report()) report("stdout");
+        if (fclose(stdout) == EOF && !output_failed) report("stdout");
+    } else if (!output_failed && (fflush(stdout) == EOF || ferror(stdout))) report("stdout");
     if (opt.quiet && found) return 0;
     return failed ? 2 : !found;
 }
