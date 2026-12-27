@@ -90,9 +90,73 @@ bool resolve(const std::string &mime, Handler &handler) {
     return true;
 }
 
+bool same_object(const file_version_t &a, const file_version_t &b) {
+    return a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
+}
+
+struct Document {
+    std::string operand, path, parent, mime;
+    file_version_t version{}, directory{};
+
+    bool fail(const char *reason) const {
+        fprintf(stderr, "xdg-open: %s: %s\n", operand.c_str(), reason);
+        return false;
+    }
+
+    bool current() const {
+        // Re-resolve the decoded operand too: a symlink may now point elsewhere.
+        char absolute[PATH_MAX];
+        file_version_t dir{}, file{};
+        if (!realpath(operand.c_str(), absolute)) return fail(strerror(errno));
+        if (path != absolute) return fail("document path changed");
+        if (szpont_lversion(parent.c_str(), &dir) < 0 || szpont_lversion(path.c_str(), &file) < 0)
+            return fail(strerror(errno));
+        // Unrelated sibling changes do not invalidate the parent identity.
+        if (!same_object(directory, dir)) return fail("parent directory changed");
+        if (!same_object(version, file) || version.changes != file.changes)
+            return fail("document changed");
+        return true;
+    }
+
+    bool probe(std::string &type) const {
+        struct stat st{};
+        if (lstat(path.c_str(), &st) < 0) return fail(strerror(errno));
+        if (!current()) return false;
+        if (S_ISDIR(st.st_mode)) type = "inode/directory";
+        else if (S_ISREG(st.st_mode)) type = XdgRegistry::document_type(path.substr(path.rfind('/') + 1), path);
+        if (!current()) return false;
+        return !type.empty() || fail("unsupported or unreadable document");
+    }
+
+    bool prepare() {
+        char absolute[PATH_MAX];
+        if (!realpath(operand.c_str(), absolute)) return fail(strerror(errno));
+        path = absolute;
+        parent = path.substr(0, path.rfind('/'));
+        if (parent.empty()) parent = "/";
+        if (szpont_lversion(parent.c_str(), &directory) < 0 || szpont_lversion(path.c_str(), &version) < 0)
+            return fail(strerror(errno));
+        return probe(mime);
+    }
+};
+
 struct Batch {
     const Handler *handler;
-    std::vector<std::string> paths;
+    std::vector<Document> documents;
+
+    bool validate(std::vector<std::string> &paths) const {
+        paths.reserve(documents.size());
+        for (const auto &doc : documents) {
+            std::string type;
+            if (!doc.probe(type)) return false;
+            if (type != doc.mime) return doc.fail("document type changed");
+            paths.push_back(doc.path);
+        }
+        // Probing later operands can take time. Check earlier versions again.
+        for (const auto &doc : documents)
+            if (!doc.current()) return false;
+        return true;
+    }
 };
 } // namespace
 
@@ -113,36 +177,26 @@ int main(int argc, char **argv) {
             fprintf(stderr, "xdg-open: unknown option '%s'; use -- before paths\n", argv[i]);
             return Usage;
         }
-        std::string path;
-        if (!local_path(argv[i], path)) {
+        Document doc;
+        if (!local_path(argv[i], doc.operand)) {
             fprintf(stderr, "xdg-open: invalid or unsupported URI: %s\n", argv[i]);
             return DocumentError;
         }
-        char absolute[PATH_MAX];
-        struct stat st{};
-        if (!realpath(path.c_str(), absolute) || stat(absolute, &st) < 0) {
-            fprintf(stderr, "xdg-open: %s: %s\n", argv[i], strerror(errno));
-            return DocumentError;
-        }
-        path = absolute;
-        std::string mime;
-        if (S_ISDIR(st.st_mode)) mime = "inode/directory";
-        else if (S_ISREG(st.st_mode)) mime = XdgRegistry::document_type(path.substr(path.rfind('/') + 1), path);
-        if (mime.empty()) {
-            fprintf(stderr, "xdg-open: unsupported or unreadable document: %s\n", absolute);
-            return DocumentError;
-        }
+        if (!doc.prepare()) return DocumentError;
 
         // Resolve once per type, but collect by handler in first-seen order.
         // JPEG and PNG can share one %F even with other operands in between.
-        auto [it, inserted] = handlers.try_emplace(mime);
+        auto [it, inserted] = handlers.try_emplace(doc.mime);
         auto &handler = it->second;
-        if (inserted && !resolve(mime, handler)) return AssociationError;
+        if (inserted && !resolve(doc.mime, handler)) {
+            doc.fail("cannot resolve application");
+            return AssociationError;
+        }
         auto batch = std::find_if(batches.begin(), batches.end(), [&](const Batch &candidate) {
-            return candidate.paths.size() < handler.limit && candidate.handler->key() == handler.key();
+            return candidate.documents.size() < handler.limit && candidate.handler->key() == handler.key();
         });
-        if (batch == batches.end()) batches.push_back({&handler, {std::move(path)}});
-        else batch->paths.push_back(std::move(path));
+        if (batch == batches.end()) batch = batches.insert(batch, Batch{&handler, {}});
+        batch->documents.push_back(std::move(doc));
     }
     if (batches.empty()) {
         fputs(usage, stderr);
@@ -162,13 +216,18 @@ int main(int argc, char **argv) {
     }
     XCloseDisplay(connection);
     const auto terminal = DesktopConfig::load().terminal;
+    size_t launched = 0;
     for (const auto &batch : batches) {
         const auto &app = batch.handler->app;
-        if (app.launch_documents(batch.paths, terminal, {}, XdgApp::LaunchMode::Detached) < 0) {
-            fprintf(stderr, "xdg-open: cannot launch %s for %s: %s\n",
-                    app.id.c_str(), batch.paths.front().c_str(), strerror(errno));
-            return LaunchError;
+        std::vector<std::string> paths;
+        bool valid = batch.validate(paths);
+        if (!valid || app.launch_documents(paths, terminal, {}, XdgApp::LaunchMode::Detached) < 0) {
+            if (valid) fprintf(stderr, "xdg-open: cannot launch %s for %s: %s\n",
+                               app.id.c_str(), paths.front().c_str(), strerror(errno));
+            if (launched) fprintf(stderr, "xdg-open: already launched %zu of %zu groups\n", launched, batches.size());
+            return valid ? LaunchError : DocumentError;
         }
+        ++launched;
     }
     return 0;
 }
