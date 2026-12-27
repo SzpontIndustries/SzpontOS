@@ -29,21 +29,31 @@ public:
     ProfileRead snapshot(const std::function<bool(int, const std::string &)> &load);
     ProfileSave publish(const std::function<bool(FILE *)> &write, const BeforePublish &before,
                         std::string &error);
+    ProfileSave publish(const std::function<bool(FILE *)> &write, const BeforePublish &before,
+                        std::string &error, const std::function<bool(int, const std::string &)> &validate);
 
 private:
     bool attached() const;
-    int commit(const std::string &temp, const file_version_t &source, bool remove) const;
+    enum class Placement { Original, Installed, Conflict, Unknown };
+    Placement observe(const std::string &temp, const file_version_t &source,
+                      file_version_t &parent, unsigned long &epoch) const;
+    ProfileSave commit(const std::string &temp, const file_version_t &source, std::string &error);
     std::string dir_, name_, path_;
     int directory_{-1}, lock_{-1};
     file_version_t parent_{}, base_{};
 };
 
 template<typename Profile, typename Load>
-ProfileRead snapshot(ProfileFile &file, Profile &out, Load load) {
-    return file.snapshot([&](int fd, const std::string &path) {
+auto reader(Profile &out, Load load) {
+    return [&out, load](int fd, const std::string &path) mutable {
         if constexpr (std::is_invocable_v<Load, int, Profile &>) return load(fd, out);
         else return load(path, out); // Existing bookmark readers use a path.
-    });
+    };
+}
+
+template<typename Profile, typename Load>
+ProfileRead snapshot(ProfileFile &file, Profile &out, Load load) {
+    return file.snapshot(reader(out, load));
 }
 
 template<typename Profile, typename Load>
@@ -76,12 +86,12 @@ ProfileSave update_profile(const std::string &name, Profile &published, Load loa
     }
     auto result = prepare(current);
     if (result != ProfileSave::Saved) return result;
-    result = file.publish(write, before, error);
-    if (result == ProfileSave::PublishedUnsynced) {
-        Profile actual{};
-        state = snapshot(file, actual, load);
-        if (state == ProfileRead::Loaded || state == ProfileRead::Missing) published = std::move(actual);
-    }
+    // Decode the exact version we are about to install. A later path lookup
+    // could instead return another writer's profile or a missing-file default.
+    Profile actual{};
+    result = file.publish(write, before, error, reader(actual, load));
+    if (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced)
+        published = std::move(actual);
     return result;
 }
 

@@ -62,7 +62,8 @@ struct Appearance {
 bool operator==(const Appearance &a, const Appearance &b);
 
 enum class ProfileRead { Missing, Loaded, Unreadable, Conflict };
-enum class ProfileSave { Failed, Conflict, PublishedUnsynced, Saved };
+// Indeterminate: preserve recovery data and inspect the profile before retrying.
+enum class ProfileSave { Failed, Conflict, PublishedUnsynced, Saved, Indeterminate };
 
 using BeforePublish = std::function<bool(const std::string &, int)>;
 

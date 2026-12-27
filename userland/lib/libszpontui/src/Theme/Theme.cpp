@@ -159,25 +159,89 @@ ProfileRead ProfileFile::snapshot(const std::function<bool(int, const std::strin
     return valid ? ProfileRead::Loaded : ProfileRead::Unreadable;
 }
 
-// Refresh only the directory counter after staging. Never rebase either file
-// version on a retry: the kernel compares both under the filesystem lock.
-int ProfileFile::commit(const std::string &temp, const file_version_t &source, bool remove) const {
+static bool named_version(const std::string &path, file_version_t &version) {
+    if (!szpont_lversion(path.c_str(), &version)) return version.filesystem != 0;
+    if (errno != ENOENT) return false;
+    version = {};
+    return true;
+}
+
+static bool same_version(const file_version_t &a, const file_version_t &b) {
+    if (!a.filesystem || !b.filesystem) return !a.filesystem && !b.filesystem;
+    return same_object(a, b) && a.changes == b.changes;
+}
+
+// Both names must belong to one stable view of the locked directory. Only
+// refresh its change counter, never the expected source or destination.
+ProfileFile::Placement ProfileFile::observe(const std::string &temp, const file_version_t &source,
+                                            file_version_t &parent, unsigned long &epoch) const {
     for (int attempt = 0; attempt < 4; ++attempt) {
-        auto epoch = szpont_tree_epoch();
-        file_version_t parent{};
-        if (!attached()) return EAGAIN;
-        if (fversion(directory_, &parent)) return errno;
-        if (!same_object(parent_, parent)) return EAGAIN;
-        if (!szpont_publish_sibling(temp.c_str(), remove ? nullptr : path_.c_str(), &source,
-                !remove && base_.filesystem ? &base_ : nullptr, &parent, epoch)) return 0;
-        int reason = errno;
-        if (reason != EAGAIN || epoch == szpont_tree_epoch()) return reason;
+        epoch = szpont_tree_epoch();
+        file_version_t named{}, target{}, stage{};
+        if (fversion(directory_, &parent) || !named_version(dir_, named)) continue;
+        if (!same_object(parent_, parent) || !same_object(parent, named)) return Placement::Conflict;
+        if (!same_version(parent, named) || !named_version(path_, target) ||
+            !named_version(temp, stage) || epoch != szpont_tree_epoch()) continue;
+        if (same_version(target, source))
+            return stage.filesystem ? Placement::Unknown : Placement::Installed;
+        if (!same_version(target, base_) || (stage.filesystem && !same_version(stage, source)))
+            return Placement::Conflict;
+        return stage.filesystem ? Placement::Original : Placement::Unknown;
     }
-    return EAGAIN;
+    return Placement::Unknown;
+}
+
+ProfileSave ProfileFile::commit(const std::string &temp, const file_version_t &source, std::string &error) {
+    file_version_t parent{};
+    unsigned long epoch{};
+    auto placement = observe(temp, source, parent, epoch);
+    for (int attempt = 0; placement == Placement::Original; ++attempt) {
+        int rc = szpont_publish_sibling(temp.c_str(), path_.c_str(), &source,
+                                        base_.filesystem ? &base_ : nullptr, &parent, epoch);
+        int reason = rc ? errno : 0;
+        auto previous_epoch = epoch;
+        placement = observe(temp, source, parent, epoch);
+        if (placement != Placement::Original) break;
+        if (!rc) { placement = Placement::Unknown; break; }
+        if (reason == EAGAIN && previous_epoch != epoch && attempt < 3) continue;
+
+        // Guard cleanup with the very same observation as the failed rename.
+        if (szpont_publish_sibling(temp.c_str(), nullptr, &source, nullptr, &parent, epoch))
+            error += " Check staging file: " + temp;
+        errno = reason;
+        return ProfileSave::Failed;
+    }
+
+    // Once installed, only retry the durability barrier. A late rename error
+    // must never replay the serializer, journal callback or publication.
+    for (int attempt = 0; placement == Placement::Installed; ++attempt) {
+        bool synced = !fsync(directory_);
+        placement = observe(temp, source, parent, epoch);
+        if (placement != Placement::Installed) break;
+        if (synced) {
+            error.clear();
+            return ProfileSave::Saved;
+        }
+        if (attempt == 2) {
+            error = "Applied. Disk durability unconfirmed.";
+            return ProfileSave::PublishedUnsynced;
+        }
+    }
+    if (placement == Placement::Conflict) {
+        error = "The profile or directory changed during publication. Check staging file: " + temp;
+        return ProfileSave::Conflict;
+    }
+    error = "Could not determine whether " + path_ + " was published. Check staging file: " + temp;
+    return ProfileSave::Indeterminate;
 }
 
 ProfileSave ProfileFile::publish(const std::function<bool(FILE *)> &write, const BeforePublish &before,
                                  std::string &error) {
+    return publish(write, before, error, {});
+}
+
+ProfileSave ProfileFile::publish(const std::function<bool(FILE *)> &write, const BeforePublish &before,
+                                 std::string &error, const std::function<bool(int, const std::string &)> &validate) {
     error = "Could not save " + name_ + ".conf.";
     std::string leaf;
     int fd = -1;
@@ -195,25 +259,22 @@ ProfileSave ProfileFile::publish(const std::function<bool(FILE *)> &write, const
     FILE *file = fdopen(fd, "w");
     bool ok = file && write(file) && !fflush(file) && !ferror(file) && !fsync(fd);
     file_version_t staged{};
-    bool known = !fversion(fd, &staged);
+    bool known = !fversion(fd, &staged) && staged.filesystem;
+    if (ok && known && validate) {
+        int input = openat(directory_, leaf.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+        file_version_t opened{};
+        ok = input >= 0 && !fversion(input, &opened) && same_version(staged, opened) && validate(input, temp);
+        if (input >= 0 && close(input)) ok = false;
+    }
     if (ok && known && before) ok = before(path_, fd);
     if (file ? fclose(file) : close(fd)) ok = false;
-    if (!known) return ProfileSave::Failed;
-    int reason = ok ? commit(temp, staged, false) : EIO;
-    if (reason) {
-        commit(temp, staged, true);
-        if (reason == EAGAIN || reason == EEXIST || reason == ENOENT || !attached()) {
-            error = "The profile changed during publication. Retry saving.";
-            return ProfileSave::Conflict;
-        }
-        return ProfileSave::Failed;
-    }
-    if (fsync(directory_)) {
-        error = "Applied. Disk durability unconfirmed.";
-        return ProfileSave::PublishedUnsynced;
-    }
-    error.clear();
-    return ProfileSave::Saved;
+    if (known && ok) return commit(temp, staged, error);
+    file_version_t parent{};
+    unsigned long epoch{};
+    if (!known || observe(temp, staged, parent, epoch) != Placement::Original ||
+        szpont_publish_sibling(temp.c_str(), nullptr, &staged, nullptr, &parent, epoch))
+        error += " Check staging file: " + temp;
+    return ProfileSave::Failed;
 }
 
 } // namespace ProfileIO
@@ -620,7 +681,7 @@ ProfileSave ThemeManager::save_appearance(const Appearance &draft, const Appeara
                                           AppearanceMerge &merge, std::string &error, const BeforePublish &before) {
     Appearance published;
     auto result = publish_appearance(draft, base, merge, error, before, published);
-    if (result == ProfileSave::Failed || result == ProfileSave::Conflict) return result;
+    if (result != ProfileSave::Saved && result != ProfileSave::PublishedUnsynced) return result;
     const bool accent_changed = appearance_.accent != published.accent;
     appearance_ = std::move(published);
     if (active_id_ != appearance_.theme || scale_ != appearance_.scale || accent_changed)
