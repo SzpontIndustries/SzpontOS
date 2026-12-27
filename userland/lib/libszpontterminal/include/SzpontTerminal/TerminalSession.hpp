@@ -144,6 +144,7 @@ public:
     CursorShape cursor_shape() const { return frame_ ? frame_->shape : live_shape(); }
     bool cursor_blink() const { return frame_ ? frame_->blink : live_blink(); }
     bool alt_screen() const { return alt_screen_; }
+    bool alt_scroll() const { return alt_scroll_; }
     bool app_keypad() const { return app_keypad_; }
     bool app_cursor() const { return app_cursor_; }
     bool bracketed_paste() const { return bracketed_paste_; }
@@ -222,7 +223,7 @@ private:
     int release_pty();
     enum class ParserState { Normal, Esc, Intermediate, Csi, IgnoreCsi, String, StringEsc };
 
-    void reset_terminal();
+    void reset_terminal(bool preserve_history = false);
     void reset_attributes();
     void clear_line(int row, int start_col, int end_col, bool default_attrs);
     void clear_all(bool default_attrs);
@@ -372,6 +373,7 @@ private:
     bool insert_mode_{};
     bool tabs_[256]{};
     bool alt_screen_{false};
+    bool alt_scroll_{false};
     bool bracketed_paste_{false};
     bool focus_reporting_{};
     bool input_focused_{};
@@ -396,6 +398,9 @@ private:
     std::string pending_input_;
     size_t input_offset_{0};
     bool write_failed_{false};
+    bool accepts_input() const {
+        return alive_ && !hung_up_ && !closing() && child_pid_ > 1 && master_fd_ >= 0;
+    }
     void enqueue_input(std::string_view data, bool bracketed, bool reply = false);
     void flush_input();
     uint32_t utf8_min_{0};

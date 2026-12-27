@@ -254,20 +254,28 @@ void TerminalSession::reset_attributes() {
     screen_.cursor.underline = {};
 }
 
-void TerminalSession::reset_terminal() {
+void TerminalSession::reset_terminal(bool preserve_history) {
     ++history_epoch_;
     end_update();
+    if (preserve_history) {
+        // RIS may follow a resize on the alternate screen. Reflow the saved
+        // main buffer before detaching its last history row from the grid.
+        set_alt_screen(47, false);
+        break_before(0);
+    } else {
+        scrollback_.clear();
+    }
     ++paste_epoch_;
     for (int i = 0; i < 256; ++i) palette_[i] = color_256(i);
     overrides_.fill(0);
     cols_ = std::clamp(cols_, 16, 256);
     rows_ = std::clamp(rows_, 4, 128);
     screen_ = {};
-    scrollback_.clear();
     screen_.grid.assign(rows_, Row(cols_));
     screen_.bottom = rows_ - 1;
     inactive_ = screen_;
     alt_screen_ = false;
+    alt_scroll_ = false;
     app_keypad_ = insert_mode_ = false;
     for (int x = 0; x < 256; ++x) tabs_[x] = x % 8 == 0;
     app_cursor_ = false;
@@ -819,6 +827,7 @@ bool TerminalSession::check_exited() {
         pending_input_.clear();
         input_offset_ = 0;
         mouse_tracking_ = 0;
+        alt_scroll_ = false;
         focus_reporting_ = false;
         screen_.appearance.visible = false;
         exit_status_ = status;
@@ -893,7 +902,7 @@ void TerminalSession::paste(std::string_view text) {
 }
 
 void TerminalSession::enqueue_input(std::string_view data, bool bracketed, bool reply) {
-    if (!alive_ || child_pid_ <= 1 || closing() || master_fd_ < 0 || data.empty()) return;
+    if (!accepts_input() || data.empty()) return;
     constexpr size_t limit = 16 * 1024 * 1024;
     constexpr std::string_view begin = "\033[200~", end = "\033[201~";
     size_t framing = bracketed ? begin.size() + end.size() : 0;
@@ -1607,6 +1616,7 @@ void TerminalSession::handle_csi(char final_char) {
             case 1000: case 1002: case 1003: status = mouse_tracking_ == mode ? 1 : 2; break;
             case 1004: status = focus_reporting_ ? 1 : 2; break;
             case 1006: status = sgr_mouse_ ? 1 : 2; break;
+            case 1007: status = alt_scroll_ ? 1 : 2; break;
             case 2004: status = bracketed_paste_ ? 1 : 2; break;
             case 2026: expire_update(); status = frame_ ? 1 : 2; break;
             }
@@ -1634,6 +1644,7 @@ void TerminalSession::handle_csi(char final_char) {
                 break;
             case 1004: focus_reporting_ = enable; break;
             case 1006: set_input_mode(sgr_mouse_, enable); break;
+            case 1007: set_input_mode(alt_scroll_, enable); break;
             case 2004: set_input_mode(bracketed_paste_, enable); break;
             case 2026:
                 if (enable) begin_update();
@@ -2167,7 +2178,7 @@ void TerminalSession::put_byte(uint8_t byte) {
         case 'E': c.x = 0; index_line(); break;
         case 'H': tabs_[c.x] = true; break;
         case '=': case '>': set_input_mode(app_keypad_, byte == '='); break;
-        case 'c': reset_terminal(); break;
+        case 'c': reset_terminal(true); break;
         }
         return;
     }

@@ -162,6 +162,7 @@ private:
     Link pressed_link_, menu_link_;
     size_t menu_rows() const { return menu_items_.size() + bool(menu_link_); }
     void report_mouse(SzpontUI::MouseEvent &event, int code, bool release = false);
+    bool send_special_key(uint32_t sym, SzpontUI::KeyModifiers mods);
     void reset_blink();
     void show_toast(std::string text);
     void paint_terminal(SzpontUI::Painter &painter, const Palette &pal);

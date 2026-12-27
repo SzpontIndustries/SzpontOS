@@ -1763,14 +1763,21 @@ void TerminalWidget::on_mouse_up(MouseEvent &event) {
 }
 
 void TerminalWidget::on_mouse_wheel(MouseEvent &event) {
+    if (!event.wheel()) return;
     if (state_.browse) { event.accept(); return; }
     if (state_.review) { page_paste(event.wheel() > 0); event.accept(); return; }
     if (mode_ == Mode::Preview || !window()) return;
     auto &sess = *state_.session;
-    if (sess.mouse_tracking() && !event.modifiers().shift && grid_rect_.contains(event.pos())) {
-        report_mouse(event, event.wheel() < 0 ? 64 : 65);
+    const auto mods = event.modifiers();
+    const bool up = event.wheel() < 0;
+    const bool to_pty = !mods.shift && grid_rect_.contains(event.pos()) && sess.accepts_input();
+    if (to_pty && sess.mouse_tracking()) {
+        report_mouse(event, up ? 64 : 65);
+    } else if (to_pty && sess.alt_screen() && sess.alt_scroll()) {
+        reset_blink();
+        send_special_key(up ? XK_Up : XK_Down, mods);
     } else {
-        sess.scroll_by(event.wheel() < 0 ? 3 : -3);
+        sess.scroll_by(up ? 3 : -3);
         if (sess.selection().origin) extend_drag();
     }
     event.accept();
@@ -1939,6 +1946,17 @@ bool TerminalWidget::extend_keyboard(uint32_t sym) {
     return true;
 }
 
+bool TerminalWidget::send_special_key(uint32_t sym, KeyModifiers mods) {
+    auto &sess = *state_.session;
+    const int modifier = 1 + mods.shift + 2 * mods.alt + 4 * mods.ctrl;
+    auto seq = special_key(sym, modifier, sess);
+    if (seq.empty()) return false;
+    stop_drag();
+    sess.selection() = {};
+    sess.write_input(seq);
+    return true;
+}
+
 void TerminalWidget::on_key_down(KeyEvent &event) {
     if (mode_ == Mode::Preview || !window()) return;
     if (replace_dialog_->is_visible()) { event.accept(); return; }
@@ -2030,16 +2048,12 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
         }
     }
 
-    if (!sess.alive()) return;
-    int modifier = 1 + shift + 2 * alt + 4 * ctrl;
-    auto seq = special_key(sym, modifier, sess);
-    if (!seq.empty()) {
-        stop_drag();
-        sess.selection() = {};
-        sess.write_input(seq);
+    if (!sess.accepts_input()) return;
+    if (send_special_key(sym, event.modifiers())) {
         event.accept();
         return;
     }
+    std::string seq;
     if (sym == XK_Return || sym == XK_KP_Enter) seq = "\r";
     else if (sym == XK_BackSpace) seq = ctrl ? "\b" : "\177";
     else if (sym == XK_Tab) seq = "\t";
