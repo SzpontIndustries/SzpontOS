@@ -101,7 +101,9 @@ private:
     ClientWindow *family_target(ClientWindow *root) const;
     struct FocusPolicy { bool direct, take_focus; };
     FocusPolicy focus_policy(Window client) const;
-    bool focus_client(ClientWindow *window, uint32_t time);
+    bool focus_client(ClientWindow *window, uint32_t time, bool raise = true);
+    void set_showing_desktop(bool show, bool restore_focus = true);
+    void publish_showing_desktop();
     void cycle_switcher(bool reverse, Time time);
     void prune_switcher();
     void paint_switcher();
@@ -165,6 +167,11 @@ private:
     std::vector<std::unique_ptr<ClientWindow>> clients_;
     std::vector<ClientWindow *> stacking_; // Root children, bottom to top, including iconic frames.
     std::vector<ClientWindow *> recent_;
+    struct DesktopView {
+        bool showing{};
+        Window focus{None};
+        std::vector<Window> clients; // Visible family members in bottom-to-top order.
+    } desktop_;
     struct Switcher {
         Window overlay{None};
         std::vector<Window> roots;
@@ -191,6 +198,7 @@ private:
     bool shape_{false};
     bool super_pressed_{false};
     bool super_alone_{false};
+    Time desktop_key_release_{};
     mutable std::unordered_map<std::string, Atom> atom_cache_;
     Atom atom(const char *name) const;
 };
