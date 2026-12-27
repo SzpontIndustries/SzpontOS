@@ -11,6 +11,19 @@ namespace SzponTerm {
 
 inline constexpr size_t max_tabs = 128;
 
+// Root-to-leaf pairs: L/R (columns) or T/B (rows), then first-child percent.
+struct PaneSlot {
+    std::string path{};
+    bool focused{true};
+    bool first() const {
+        for (size_t i = 0; i < path.size(); i += 2)
+            if (path[i] == 'R' || path[i] == 'B') return false;
+        return true;
+    }
+    bool operator==(const PaneSlot &other) const { return path == other.path && focused == other.focused; }
+    bool operator!=(const PaneSlot &other) const { return !(*this == other); }
+};
+
 struct SessionDirectory {
     std::string path;
     file_version_t identity{};
@@ -18,6 +31,7 @@ struct SessionDirectory {
     std::string name{};
     bool failed{};
     std::string launch_shell{}; // Runtime only; saved sets follow the account profile.
+    PaneSlot slot{};
 };
 
 struct WindowLayout {
@@ -119,6 +133,7 @@ private:
     void retry_merge();
     void merge_next();
     Job merging_, merge_report_;
+    bool merge_new_tab_{};
     void review_directories(Job job, int selected = 0);
     void prompt_prefix(Job job, bool destination);
     void select_repair(int index);
@@ -151,7 +166,7 @@ private:
     bool session_busy() const;
     void restore_layout(WindowLayout layout, const std::string &title);
     void new_window(bool detach);
-    void adopt_tab(Tab tab, bool shell, bool background = false);
+    void adopt_tab(Tab tab, bool shell, bool background = false, std::optional<PaneSlot> detached = {});
     void retire(int status);
     bool retired_{};
     struct LaunchOptions {
@@ -172,7 +187,7 @@ private:
     void attach_tab(Tab tab, bool shell, bool background = false);
     Tab pending_;
     void request_close(Tab target, const Review &approved = {}, bool committed = false,
-                       std::optional<uint64_t> close_generation = {});
+                       std::optional<uint64_t> close_generation = {}, bool entire_tab = false);
     void remove_tab(SzpontTerminal::TerminalWidget *view);
     void switch_tab(int index);
     void move_active(int destination);
@@ -203,7 +218,25 @@ private:
 
     SzpontUI::Window &window_;
     SzpontUI::ConnectionId profile_connection_{};
-    std::vector<Tab> tabs_;
+    struct Pane { Tab view; PaneSlot slot; };
+    struct TerminalTab {
+        std::vector<Pane> panes;
+        Tab selected;
+        bool contains(const SzpontTerminal::TerminalWidget *view) const;
+        void select(Tab view);
+        void collapse(size_t preferred = 0);
+    };
+    std::vector<TerminalTab> tabs_;
+    std::vector<Tab> all_panes() const;
+    Tab current() const { return tabs_[active_tab_].selected; }
+    void sync_pane_focus();
+    void split_pane(bool columns);
+    void cycle_pane(int step);
+    void arrange_panes();
+    bool has_bell(const Tab &selected) const;
+    struct Divider { SzpontUI::Rect box, area; std::string prefix; bool columns; };
+    std::vector<Divider> dividers_;
+    std::optional<Divider> resizing_;
     std::map<const SzpontTerminal::TerminalWidget *, std::string> names_;
     std::shared_ptr<SzpontUI::TextBox> name_input_{std::make_shared<SzpontUI::TextBox>()};
     std::weak_ptr<SzpontTerminal::TerminalWidget> editing_, dragged_;

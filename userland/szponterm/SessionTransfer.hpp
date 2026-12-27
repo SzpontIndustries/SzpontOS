@@ -15,7 +15,7 @@ std::string transfer_home() {
 Publication export_set(const std::string &path, const std::string &name, const Layouts &windows) {
     auto home = transfer_home();
     if (home.empty()) return Publication::Failed;
-    std::string data = "SZP1" + name + '\0';
+    std::string data = "SZP2" + name + '\0';
     data.push_back(char(windows.size()));
     for (const auto &window : windows) {
         data.push_back(char(window.dirs.size()));
@@ -33,6 +33,7 @@ Publication export_set(const std::string &path, const std::string &name, const L
             } else data += source;
             data.push_back('\0');
             data.append(dir.name).push_back('\0');
+            write_slot(data, dir.slot);
         }
     }
     auto sum = checksum(data);
@@ -57,7 +58,7 @@ bool preview_set(const std::string &path, std::string &name, RestorePlan &plan) 
     std::string data;
     file_version_t version{};
     if (!read_snapshot(path, version, data, max_profile, false) || data.size() < 13 ||
-        data.compare(0, 4, "SZP1")) return false;
+        (data.compare(0, 4, "SZP1") && data.compare(0, 4, "SZP2"))) return false;
     uint64_t sum = 0;
     for (int i = 0; i < 8; ++i) {
         sum = (sum << 8) | static_cast<unsigned char>(data.back());
@@ -84,11 +85,13 @@ bool preview_set(const std::string &path, std::string &name, RestorePlan &plan) 
         for (size_t t = 0; t < tabs; ++t) {
             SessionDirectory dir{};
             if (!text(dir.path) || !text(dir.name) || !valid_name(dir.name)) return false;
+            if (data[3] == '2' && !read_slot(data, pos, dir.slot)) return false;
             if (dir.path != "~" && !clean_path(dir.path) &&
                 (dir.path.compare(0, 2, "~/") || dir.path == "~/" || !clean_path(dir.path.substr(1)))) return false;
             plan.windows.back().dirs.push_back(std::move(dir));
             plan.repairs.push_back({w, t, "External · assign a folder"});
         }
+        if (!valid_slots(plan.windows.back())) return false;
     }
     if (pos != data.size()) return false;
 
@@ -117,21 +120,39 @@ Layouts selected_layouts(const RestorePlan &plan, std::vector<size_t> *slots = n
     LayoutIds ids;
     Layouts result;
     size_t previous = max_tabs;
+    size_t previous_tab = max_tabs, first = 0;
+    auto finish_tab = [&] {
+        if (result.empty()) return;
+        auto &window = result.back();
+        std::vector<PaneSlot *> kept;
+        for (size_t j = first; j < window.dirs.size(); ++j) kept.push_back(&window.dirs[j].slot);
+        prune_slots(kept);
+        if (window.active >= first)
+            for (size_t j = first; j < window.dirs.size(); ++j)
+                if (window.dirs[j].slot.focused) window.active = j;
+    };
     if (slots) slots->clear();
     for (size_t i = 0; i < plan.repairs.size(); ++i) {
         const auto &row = plan.repairs[i];
         if (!row.selected || !row.error.empty()) continue;
         if (plan.joining && row.equivalent && !row.duplicate) continue;
         if (slots) slots->push_back(i);
-        if (previous != row.window) {
-            result.push_back({{}, 0, ids.allocate_id()});
+        const auto &source = plan.windows[row.window];
+        size_t tab = row.tab;
+        while (tab && !source.dirs[tab].slot.first()) --tab;
+        if (previous != row.window || previous_tab != tab) {
+            finish_tab();
+            if (previous != row.window) result.push_back({{}, 0, ids.allocate_id()});
+            first = result.back().dirs.size();
             previous = row.window;
+            previous_tab = tab;
         }
         auto &window = result.back();
-        const auto &source = plan.windows[row.window];
         // If the active tab was skipped, prefer its closest surviving predecessor.
         if (row.tab <= source.active) window.active = window.dirs.size();
         window.dirs.push_back({row.target.path, row.target.identity, plan.joining ? 0 : ids.allocate_id(), source.dirs[row.tab].name});
+        window.dirs.back().slot = source.dirs[row.tab].slot;
     }
+    finish_tab();
     return result;
 }

@@ -1,6 +1,6 @@
 #pragma once
 
-// SZT and SZP describe one shell pane per tab. Presentation preferences
+// Merge review compares individual shell slots. Presentation preferences
 // follow the account live; the shell of an existing PTY does not. Compare
 // the ordered pane identities, never paths, labels, or layout-local IDs.
 struct MergeTab {

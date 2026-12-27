@@ -92,7 +92,70 @@ std::string session_path(ProfileKind kind) {
 // SZT2 adds three little-endian u64s after each NUL-terminated SZT1 path.
 constexpr size_t identity_bytes = 3 * 8;
 constexpr size_t max_name = 255;
-constexpr size_t max_profile = 5 + max_tabs * (max_directory + identity_bytes + max_name + 20);
+constexpr size_t max_depth = 8;
+constexpr size_t max_profile = 5 + max_tabs * (max_directory + identity_bytes + max_name + 22 + 2 * max_depth);
+
+void write_slot(std::string &data, const PaneSlot &slot) {
+    data.push_back(char(slot.path.size() | (slot.focused ? 128 : 0)));
+    data += slot.path;
+}
+
+bool read_slot(const std::string &data, size_t &pos, PaneSlot &slot) {
+    if (pos >= data.size()) return false;
+    unsigned char tag = data[pos++];
+    size_t length = tag & 127;
+    if (length % 2 || length > 2 * max_depth || length > data.size() - pos) return false;
+    slot = {data.substr(pos, length), bool(tag & 128)};
+    pos += length;
+    return true;
+}
+
+// Require complete, ordered binary trees and exactly one selection per tab.
+bool valid_slots(const WindowLayout &layout) {
+    size_t i = 0, focused = 0;
+    auto visit = [&](auto &&visit, const std::string &prefix) -> bool {
+        if (i >= layout.dirs.size()) return false;
+        const auto &slot = layout.dirs[i].slot;
+        if (slot.path.compare(0, prefix.size(), prefix)) return false;
+        if (slot.path == prefix) {
+            focused += slot.focused;
+            ++i;
+            return true;
+        }
+        if (prefix.size() >= 2 * max_depth || slot.path.size() < prefix.size() + 2) return false;
+        char side = slot.path[prefix.size()], ratio = slot.path[prefix.size() + 1];
+        if ((side != 'L' && side != 'T') || ratio < 10 || ratio > 90) return false;
+        return visit(visit, prefix + side + ratio) && visit(visit, prefix + (side == 'L' ? 'R' : 'B') + ratio);
+    };
+    while (i < layout.dirs.size()) {
+        focused = 0;
+        if (!visit(visit, {}) || focused != 1) return false;
+    }
+    return layout.dirs.empty() || (layout.active < i && layout.dirs[layout.active].slot.focused);
+}
+
+// Collapse unary branches after closing or omitting leaves of one tab.
+void prune_slots(std::vector<PaneSlot *> slots, size_t preferred = 0) {
+    if (slots.empty()) return;
+    std::vector<std::string> paths;
+    for (auto *slot : slots) paths.push_back(slot->path);
+    size_t focus = std::min(preferred, slots.size() - 1);
+    for (size_t i = 0; i < slots.size(); ++i) {
+        if (slots[i]->focused) focus = i;
+        slots[i]->focused = false;
+        auto &path = slots[i]->path;
+        path.clear();
+        for (size_t d = 0; d < paths[i].size(); d += 2) {
+            for (const auto &other : paths) {
+                if (other.size() > d && !other.compare(0, d, paths[i], 0, d) && other[d] != paths[i][d]) {
+                    path.append(paths[i], d, 2);
+                    break;
+                }
+            }
+        }
+    }
+    slots[focus]->focused = true;
+}
 
 bool valid_name(const std::string &name) {
     return name.size() <= max_name && Utf8::valid(name) &&
@@ -130,7 +193,8 @@ bool read_private(const std::string &path, file_version_t &version, std::string 
 
 bool decode_layout(const std::string &data, std::vector<WindowLayout> &layouts) {
     bool legacy = !data.compare(0, 4, "SZT1");
-    bool named = !data.compare(0, 4, "SZT4");
+    bool split = !data.compare(0, 4, "SZT5");
+    bool named = split || !data.compare(0, 4, "SZT4");
     bool grouped = named || !data.compare(0, 4, "SZT3");
     if (data.size() < 5 || (!legacy && !grouped && data.compare(0, 4, "SZT2"))) return false;
     size_t pos = 4, total = 0;
@@ -173,8 +237,10 @@ bool decode_layout(const std::string &data, std::vector<WindowLayout> &layouts) 
                 if (!valid_name(dir.name)) return false;
                 pos += length;
             }
+            if (split && !read_slot(data, pos, dir.slot)) return false;
             dirs.push_back(std::move(dir));
         }
+        if (!valid_slots(layouts.back())) return false;
     }
     return pos == data.size();
 }
@@ -283,7 +349,7 @@ bool valid_set(const std::string &name) {
 }
 
 // The original session remains the automatic (empty-name) startup choice.
-// SZS1 stores a NUL-terminated startup name, then name/LE32 length/SZT4
+// SZS1 stores a NUL-terminated startup name, then name/LE32 length/SZT4 or SZT5
 // records. Keep exact payloads for per-set compare and swap across retries.
 struct Catalog {
     std::string startup;
@@ -316,7 +382,7 @@ struct Catalog {
             if (length > max_profile || length > data.size() - pos) return false;
             auto payload = data.substr(pos, length);
             Layouts check;
-            if (payload.compare(0, 4, "SZT4") || !decode_layout(payload, check) || check.empty() ||
+            if ((payload.compare(0, 4, "SZT4") && payload.compare(0, 4, "SZT5")) || !decode_layout(payload, check) || check.empty() ||
                 !sets.emplace(key, std::move(payload)).second) return false;
             pos += length;
         }
@@ -452,7 +518,7 @@ struct LayoutMerge {
             if (b && (!l || !d)) {
                 auto &branch = l ? local : disk;
                 bool edited = b->parent != surviving->parent || b->tab->name != surviving->tab->name ||
-                    !same_location(*b->tab, *surviving->tab);
+                    b->tab->slot != surviving->tab->slot || !same_location(*b->tab, *surviving->tab);
                 for (auto &entry : base.slots) {
                     int before = base.relation(b->parent, id, entry.first);
                     if (before && branch.relation(b->parent, id, entry.first) == -before) edited = true;
@@ -474,6 +540,9 @@ struct LayoutMerge {
                 if (l->parent != d->parent && l->parent != b->parent && d->parent != b->parent)
                     return reject("Tab moved to different windows", id);
                 if (l->parent == b->parent) parent = d->parent;
+                if (l->tab->slot == b->tab->slot) tab.slot = d->tab->slot;
+                else if (d->tab->slot != b->tab->slot && d->tab->slot != l->tab->slot)
+                    return reject("Conflicting pane layout", id);
                 if (!same_location(*l->tab, *d->tab) && !same_location(*d->tab, *b->tab)) {
                     if (same_location(*l->tab, *b->tab) ||
                         choose_disk(id, "Directory", l->tab->path, d->tab->path)) {
@@ -519,6 +588,7 @@ struct LayoutMerge {
                 if (id == selected) layout.active = layout.dirs.size();
                 layout.dirs.push_back(std::move(tabs.at(id)));
             }
+            if (!valid_slots(layout)) return reject("Incompatible pane layout", window);
             out.push_back(std::move(layout));
         }
         return true;
@@ -531,7 +601,9 @@ bool encode_layout(Layouts &layouts, std::string &data) {
     if (layouts.size() > max_tabs) return false;
     // SZT4 extends each SZT3 count/selection with a LE64 window ID and
     // each path/identity with a LE64 tab ID, byte length and UTF-8 name.
-    data = "SZT4";
+    // SZT5 adds a length/focus byte and a bounded split path per PTY.
+    for (const auto &layout : layouts) if (!valid_slots(layout)) return false;
+    data = "SZT5";
     std::set<uint64_t> ids;
     auto write_id = [&](uint64_t id) {
         if (!id || !ids.insert(id).second) return false;
@@ -560,6 +632,7 @@ bool encode_layout(Layouts &layouts, std::string &data) {
             if (!write_id(dir.id) || !valid_name(dir.name)) return false;
             data.push_back(static_cast<char>(dir.name.size()));
             data.append(dir.name);
+            write_slot(data, dir.slot);
         }
     }
     return data.size() <= max_profile;
@@ -699,7 +772,7 @@ struct Intent {
         if (profile.kind == ProfileKind::History) return ClosedTabHistory{}.decode(data);
         if (profile.kind == ProfileKind::Sets) return Catalog{}.decode(data);
         Layouts check;
-        return !data.compare(0, 4, "SZT4") && decode_layout(data, check);
+        return (!data.compare(0, 4, "SZT4") || !data.compare(0, 4, "SZT5")) && decode_layout(data, check);
     }
 };
 
@@ -1428,7 +1501,7 @@ TerminalTabs::TerminalTabs(Window &window, Workspace &workspace)
             }
             if (!self || self->closing_window_ || self->tabs_.empty() || self->dialog_->is_visible() ||
                 self->window_.focused_widget()) return;
-            auto tab = self->tabs_[self->active_tab_];
+            auto tab = self->current();
             if (tab->closing()) return;
             auto focus = std::dynamic_pointer_cast<Widget>(previous.lock());
             if (focus && (focus == tab || focus->parent() == tab.get())) focus->set_focus();
@@ -1448,6 +1521,119 @@ TerminalTabs::~TerminalTabs() {
     TerminalProfiles::instance().changed.disconnect(profile_connection_);
 }
 
+bool TerminalTabs::TerminalTab::contains(const TerminalWidget *view) const {
+    return std::any_of(panes.begin(), panes.end(), [view](const Pane &p) { return p.view.get() == view; });
+}
+
+void TerminalTabs::TerminalTab::select(Tab view) {
+    selected = view;
+    for (auto &pane : panes) pane.slot.focused = pane.view == view;
+}
+
+void TerminalTabs::TerminalTab::collapse(size_t preferred) {
+    std::vector<PaneSlot *> slots;
+    for (auto &p : panes) slots.push_back(&p.slot);
+    prune_slots(slots, preferred);
+    for (auto &p : panes) if (p.slot.focused) selected = p.view;
+}
+
+std::vector<TerminalTabs::Tab> TerminalTabs::all_panes() const {
+    std::vector<Tab> result;
+    for (const auto &tab : tabs_) for (const auto &pane : tab.panes) result.push_back(pane.view);
+    return result;
+}
+
+bool TerminalTabs::has_bell(const Tab &selected) const {
+    for (const auto &tab : tabs_) if (tab.selected == selected)
+        for (const auto &pane : tab.panes) if (unread_bells_.count(pane.view.get())) return true;
+    return false;
+}
+
+// Mouse focus is dispatched directly to the widget (or its search controls).
+void TerminalTabs::sync_pane_focus() {
+    if (tabs_.empty() || closing_window_ || dialog_->is_visible()) return;
+    auto &tab = tabs_[active_tab_];
+    if (tab.panes.size() < 2) return;
+    for (Object *p = window_.focused_widget(); p && p != this; p = p->parent()) {
+        for (const auto &pane : tab.panes) if (pane.view.get() == p) {
+            if (pane.view == tab.selected || pane.view->closing()) return;
+            tab.select(pane.view);
+            layout_tabs(true);
+            update_hints();
+            sync_attention();
+            sync_window_title();
+            update();
+            return;
+        }
+    }
+}
+
+void TerminalTabs::cycle_pane(int step) {
+    auto &tab = tabs_[active_tab_];
+    int n = int(tab.panes.size());
+    int index = 0;
+    while (tab.panes[index].view != tab.selected) ++index;
+    for (int i = 0; i < n; ++i) {
+        index = (index + step + n) % n;
+        if (tab.panes[index].view->closing()) continue;
+        tab.select(tab.panes[index].view);
+        return switch_tab(active_tab_);
+    }
+}
+
+void TerminalTabs::split_pane(bool columns) {
+    if (tabs_.empty() || closing_window_ || waiting_preferences_ || dialog_->is_visible() || session_busy()) return;
+    auto source = current();
+    if (source->closing()) return;
+    auto &tab = tabs_[active_tab_];
+    auto it = std::find_if(tab.panes.begin(), tab.panes.end(), [&](const Pane &p) { return p.view == source; });
+    if (it->slot.path.size() >= 2 * max_depth || all_panes().size() >= max_tabs)
+        return session_notice("Pane limit reached.");
+    if ((columns ? source->width() : source->height()) < ui_px(columns ? 240 : 120))
+        return session_notice("Enlarge the terminal before splitting this pane.");
+    SessionDirectory dir{source->working_directory()};
+    if (dir.path.empty()) dir.path = home_directory();
+    auto error = prepare_directory(dir);
+    if (!error.empty()) return launch_error(error);
+    auto view = std::make_shared<TerminalWidget>();
+    dir.failed = true;
+    dir.slot.path = it->slot.path + (columns ? 'R' : 'B') + char(50);
+    it->slot.path += columns ? 'L' : 'T';
+    it->slot.path += char(50);
+    shell_dirs_[view.get()] = std::move(dir);
+    retry_options_[view.get()] = {};
+    attach_tab(view, true);
+    launch_saved(view);
+}
+
+void TerminalTabs::arrange_panes() {
+    dividers_.clear();
+    for (auto &tab : tabs_) for (auto &[view, slot] : tab.panes) {
+        Rect box{0, tab_bar_rect_.height, width(), std::max(0, height() - tab_bar_rect_.height)};
+        for (size_t d = 0; d < slot.path.size(); d += 2) {
+            char side = slot.path[d];
+            bool columns = side == 'L' || side == 'R';
+            bool second = side == 'R' || side == 'B';
+            int &extent = columns ? box.width : box.height;
+            int &start = columns ? box.x : box.y;
+            int gap = std::min(ui_px(6), extent / 3);
+            int space = extent - gap;
+            int minimum = std::min(space / 2, ui_px(columns ? 100 : 50));
+            int cut = std::clamp(space * slot.path[d + 1] / 100, minimum, space - minimum);
+            if (&tab == &tabs_[active_tab_] && second && PaneSlot{slot.path.substr(d + 2)}.first()) {
+                Rect line = box;
+                (columns ? line.x : line.y) += cut;
+                (columns ? line.width : line.height) = gap;
+                dividers_.push_back({line, box, slot.path.substr(0, d), columns});
+            }
+            if (second) start += cut + gap;
+            extent = second ? space - cut : cut;
+        }
+        if (!slot.path.empty() && box.width > 4 && box.height > 4) box = box.shrunk_by({2});
+        view->arrange(box);
+    }
+}
+
 bool TerminalTabs::tab_bar_visible(bool adding) const {
     const auto &mode = TerminalProfiles::instance().current().tab_mode;
     return mode == "always" || (mode == "multiple" && tabs_.size() + adding > 1);
@@ -1459,7 +1645,7 @@ void TerminalTabs::arrange(Rect bounds) {
     int top = tab_bar_visible() ? ui_px(36) : 0;
     tab_bar_rect_ = {0, 0, width(), top};
     layout_tabs(true);
-    for (auto &tab : tabs_) tab->arrange({0, top, width(), std::max(0, height() - top)});
+    arrange_panes();
     dialog_->arrange({0, 0, width(), height()});
     if (repairs_) repairs_->arrange({0, 0, width(), height()});
     // Use the empty message area of the rename dialog.
@@ -1472,7 +1658,7 @@ void TerminalTabs::arrange(Rect bounds) {
 
 void TerminalTabs::update_hints() {
     if (tabs_.empty()) return;
-    auto &tab = *tabs_[active_tab_];
+    auto &tab = *current();
     auto chrome = tab.chrome_size();
     chrome.height += tab_bar_rect_.height;
     int w = tab.cell_width(), h = tab.cell_height();
@@ -1483,7 +1669,7 @@ void TerminalTabs::update_hints() {
 void TerminalTabs::sync_window_title() {
     if (tabs_.empty()) return;
     if (sessions_->is_visible()) refresh_sessions();
-    auto title = tab_title(*tabs_[active_tab_]);
+    auto title = tab_title(*current());
     window_.set_title(title.empty() ? "SzponTerm" : title + " — SzponTerm");
     update(tab_bar_rect_);
 }
@@ -1515,7 +1701,7 @@ void TerminalTabs::apply_name(Tab tab, std::string name) {
 
 bool TerminalTabs::viewing(const TerminalWidget *tab) const {
     return window_.is_focused() && window_.is_visible() && !dialog_->is_visible() &&
-           !tabs_.empty() && tabs_[active_tab_].get() == tab && tab->is_visible();
+           !tabs_.empty() && current().get() == tab && tab->is_visible();
 }
 
 void TerminalTabs::set_window_attention(bool requested) {
@@ -1547,7 +1733,7 @@ void TerminalTabs::set_window_attention(bool requested) {
 
 void TerminalTabs::sync_attention() {
     if (!window_.is_focused()) cancel_drag();
-    if (!tabs_.empty() && viewing(tabs_[active_tab_].get()) && unread_bells_.erase(tabs_[active_tab_].get())) {
+    if (!tabs_.empty() && viewing(current().get()) && unread_bells_.erase(current().get())) {
         update(tab_bar_rect_);
         if (sessions_->is_visible()) refresh_sessions();
     }
@@ -1652,7 +1838,13 @@ void TerminalTabs::review_directories(Job job, int selected) {
         const auto &row = plan.repairs[i];
         const auto &window = (importing || joining ? plan.windows : job->layouts)[row.window];
         const auto &dir = window.dirs[row.tab];
-        auto slot = "Window " + std::to_string(row.window + 1) + " · Tab " + std::to_string(row.tab + 1);
+        size_t tab = 0, pane = 0;
+        for (size_t j = 0; j <= row.tab; ++j) {
+            if (window.dirs[j].slot.first()) { ++tab; pane = 0; }
+            ++pane;
+        }
+        auto slot = "Window " + std::to_string(row.window + 1) + " · Tab " + std::to_string(tab);
+        if (!dir.slot.path.empty()) slot += " · Pane " + std::to_string(pane);
         if (importing && window.active == row.tab) slot += " · Active";
         if (!dir.name.empty()) slot += " · " + dir.name;
         bool mapped = joining || importing || !plan.base.empty();
@@ -1837,7 +2029,7 @@ void TerminalTabs::review_merge(Job job, bool initial) {
     std::vector<MergeTab> live;
     for (auto &[owner, window] : workspace_.windows) {
         if (owner->closing_window_ || owner->set_ != set_) continue;
-        for (auto &tab : owner->tabs_) {
+        for (auto &tab : owner->all_panes()) {
             auto shell = owner->shell_dirs_.find(tab.get());
             if (tab->closing() || tab->finished() || shell == owner->shell_dirs_.end() || shell->second.failed) continue;
             auto dir = shell->second;
@@ -1861,6 +2053,7 @@ void TerminalTabs::review_merge(Job job, bool initial) {
         "Review", [this, job] { review_directories(job); });
     if (session_busy() || closing_window_) return session_notice("Session busy. Reopen the merge review.");
     merging_ = job;
+    merge_new_tab_ = true;
     restore_index_ = 0;
     for (auto &layout : layouts) for (auto &dir : layout.dirs)
         restore_dirs_.push_back({std::move(dir), {}});
@@ -1872,10 +2065,14 @@ void TerminalTabs::merge_next() {
     while (restore_index_ < restore_dirs_.size()) {
         auto &row = plan.repairs[plan.launch_rows[restore_index_]];
         auto &dir = restore_dirs_[restore_index_++].directory;
+        if (dir.slot.first() && !merge_new_tab_) {
+            tabs_.back().collapse();
+            merge_new_tab_ = true;
+        }
         size_t total = 0;
         for (const auto &[owner, window] : workspace_.windows)
             if (!owner->closing_window_ && owner->set_ == set_)
-                total += owner->tabs_.size() + bool(owner->pending_);
+                total += owner->all_panes().size() + bool(owner->pending_);
         if (!set_) for (const auto &layout : workspace_.closed) total += layout.dirs.size();
         TerminalProfiles::instance().refresh();
         if (total >= max_tabs) row.failure = "Session limit: 128 tabs";
@@ -1883,7 +2080,10 @@ void TerminalTabs::merge_next() {
         else row.failure = prepare_directory(dir);
         if (row.failure.empty()) return start_tab({}, {}, std::move(dir));
     }
+    if (!merge_new_tab_) tabs_.back().collapse();
     restore_dirs_.clear();
+    arrange(bounds());
+    update();
     std::vector<DirectoryRepair> failed;
     size_t added = 0;
     for (auto slot : plan.launch_rows) if (plan.repairs[slot].failure.empty()) ++added;
@@ -1968,7 +2168,8 @@ void TerminalTabs::restore_next() {
     }
     restore_dirs_.clear();
     auto selected = restored_active_.lock();
-    auto it = std::find(tabs_.begin(), tabs_.end(), selected);
+    auto it = std::find_if(tabs_.begin(), tabs_.end(), [&](const auto &t) { return t.contains(selected.get()); });
+    if (it != tabs_.end()) it->select(selected);
     if (it != tabs_.end()) switch_tab(static_cast<int>(it - tabs_.begin()));
     if (failed_spawns_ == 1 && selected && retry_options_.count(selected.get())) retry_tab(selected);
     else if (failed_spawns_) session_notice(std::to_string(failed_spawns_) +
@@ -1993,7 +2194,7 @@ void TerminalTabs::choose_directory(Tab retry) {
     cancel_drag();
     hide_sessions();
     if (auto *focus = window_.focused_widget()) previous_focus_ = focus->weak_from_this();
-    std::string initial = retry ? shell_dirs_.at(retry.get()).path : tabs_[active_tab_]->working_directory();
+    std::string initial = retry ? shell_dirs_.at(retry.get()).path : current()->working_directory();
     name_input_->set_placeholder("Working directory");
     name_input_->set_text(initial.empty() ? home_directory() : initial);
     name_input_->set_visible(true);
@@ -2135,7 +2336,7 @@ void TerminalTabs::select_set(int index) {
     size_t count = 0;
     for (auto &layout : job->layouts) count += layout.dirs.size();
     dialog_->present(job->key, std::to_string(job->layouts.size()) + " new windows, " + std::to_string(count) +
-        " tabs.\nChoose Manage to merge selected tabs.", "Open", [this, job] {
+        " panes.\nChoose Manage to merge selected panes.", "Open", [this, job] {
             // Recovery may have completed a rename or deletion during review.
             // Recheck the reviewed bytes before creating any windows or PTYs.
             job->edit = SessionWrite::Edit::Automatic;
@@ -2350,21 +2551,30 @@ void TerminalTabs::remember_directory(const Tab &tab) {
 }
 
 WindowLayout TerminalTabs::snapshot(bool &incomplete) {
+    sync_pane_focus();
     std::vector<SessionDirectory> dirs;
     size_t active = 0;
     for (size_t i = 0; i < tabs_.size(); ++i) {
-        auto shell = shell_dirs_.find(tabs_[i].get());
-        if (tabs_[i]->closing() || shell == shell_dirs_.end()) continue;
-        if (shell->second.failed) {
-            incomplete = true;
-            continue;
+        size_t first = dirs.size();
+        for (const auto &[view, slot] : tabs_[i].panes) {
+            auto shell = shell_dirs_.find(view.get());
+            if (view->closing() || shell == shell_dirs_.end()) continue;
+            if (shell->second.failed) {
+                incomplete = true;
+                continue;
+            }
+            remember_directory(view);
+            dirs.push_back(shell->second);
+            dirs.back().slot = slot;
+            if (dirs.back().path.empty()) dirs.back().path = home_directory();
+            auto name = names_.find(view.get());
+            dirs.back().name = name == names_.end() ? std::string{} : name->second;
         }
-        remember_directory(tabs_[i]);
-        if (static_cast<int>(i) <= active_tab_) active = dirs.size();
-        dirs.push_back(shell->second);
-        if (dirs.back().path.empty()) dirs.back().path = home_directory();
-        auto name = names_.find(tabs_[i].get());
-        dirs.back().name = name == names_.end() ? std::string{} : name->second;
+        std::vector<PaneSlot *> kept;
+        for (size_t j = first; j < dirs.size(); ++j) kept.push_back(&dirs[j].slot);
+        prune_slots(kept);
+        for (size_t j = first; j < dirs.size(); ++j)
+            if (dirs[j].slot.focused && (int(i) <= active_tab_ || first == 0)) active = j;
     }
     return {std::move(dirs), active, window_id_, window_order_};
 }
@@ -2382,6 +2592,12 @@ bool TerminalTabs::begin_session_commit(Review approved, uint64_t close_generati
         dirs.erase(dirs.begin(), dirs.begin() + first);
         dirs.resize(max_tabs);
         active -= first;
+        for (size_t start = 0; start < dirs.size();) {
+            std::vector<PaneSlot *> slots;
+            do { slots.push_back(&dirs[start++].slot); }
+            while (start < dirs.size() && !dirs[start].slot.first());
+            prune_slots(slots);
+        }
     }
     // Consecutive WM_DELETE_WINDOW requests (including logout) form a single
     // layout. Only the last live window publishes, even while others drain.
@@ -2396,7 +2612,9 @@ bool TerminalTabs::begin_session_commit(Review approved, uint64_t close_generati
         auto *other = entry.first;
         if (other != this && !other->set_ && !other->closing_window_ &&
             (other->pending_ || !other->restore_dirs_.empty() || !other->reopening_.empty() ||
-             std::any_of(other->tabs_.begin(), other->tabs_.end(), [](const Tab &tab) { return !tab->closing(); }))) {
+             std::any_of(other->tabs_.begin(), other->tabs_.end(), [](const auto &tab) {
+                 return std::any_of(tab.panes.begin(), tab.panes.end(), [](const auto &p) { return !p.view->closing(); });
+             }))) {
             if (!dirs.empty()) workspace_.closed.push_back({std::move(dirs), active, window_id_, window_order_});
             return false;
         }
@@ -2425,7 +2643,7 @@ bool TerminalTabs::begin_session_commit(Review approved, uint64_t close_generati
 void TerminalTabs::add_tab(const std::vector<std::string> &command, const std::string &title) {
     if (closing_window_ || dialog_->is_visible() || pending_ || !restore_dirs_.empty() || !reopening_.empty()) return;
     std::string directory;
-    if (command.empty() && !tabs_.empty()) directory = tabs_[active_tab_]->working_directory();
+    if (command.empty() && !tabs_.empty()) directory = current()->working_directory();
     start_tab(command, title, {directory});
 }
 
@@ -2736,7 +2954,7 @@ void TerminalTabs::reopen_next() {
         size_t total = 0;
         for (const auto &[owner, window] : self->workspace_.windows)
             if (!owner->closing_window_ && owner->set_ == self->set_)
-                total += owner->tabs_.size() + bool(owner->pending_);
+                total += owner->all_panes().size() + bool(owner->pending_);
         if (!self->set_ && !self->workspace_.isolated)
             for (const auto &layout : self->workspace_.closed) total += layout.dirs.size();
         if (total >= max_tabs) return self->finish_reopen(entry, "Session limit: 128 tabs");
@@ -2832,7 +3050,8 @@ void TerminalTabs::attach_tab(Tab tab, bool shell, bool background) {
         auto *self = owner();
         if (!self || self->closing_window_ || view->closing() || self->viewing(view)) return;
         if (!self->unread_bells_.insert(view).second) return;
-        self->update(self->tab_bar_rect_);
+        if (view->is_visible()) self->update();
+        else self->update(self->tab_bar_rect_);
         if (self->sessions_->is_visible()) self->refresh_sessions();
         self->sync_attention();
     });
@@ -2853,23 +3072,33 @@ void TerminalTabs::attach_tab(Tab tab, bool shell, bool background) {
         self->sync_window_title();
         // A naturally exited shell has no further PTY events. Keep its
         // scrollback available while deciding an outstanding profile save.
-        if (self->tabs_.size() == 1 && self->shell_dirs_.count(view) && self->defer_exit_ &&
+        if (self->tabs_.size() == 1 && self->tabs_.front().panes.size() == 1 && self->shell_dirs_.count(view) && self->defer_exit_ &&
             !self->waiting_preferences_ && !self->closing_window_ && !self->pending_ &&
             !self->write_ && !self->dialog_->is_visible() && self->restore_dirs_.empty()) {
             self->waiting_preferences_ = self->defer_exit_([self, view] {
-                if (self->tabs_.size() == 1 && self->tabs_.front().get() == view) self->close_window();
+                if (self->tabs_.size() == 1 && self->tabs_.front().panes.size() == 1 && self->current().get() == view) self->close_window();
             });
         }
     });
     tab->shortcut.connect([owner](KeyEvent &event, bool application) {
-        if (auto *self = owner()) self->shortcut(event, application);
+        if (auto *self = owner()) {
+            self->sync_pane_focus();
+            self->shortcut(event, application);
+        }
     });
     auto action = [&](const char *label, auto invoke) {
         tab->add_menu_action(label, [owner, invoke] {
-            if (auto *self = owner()) invoke(*self);
+            if (auto *self = owner()) {
+                self->sync_pane_focus();
+                invoke(*self);
+            }
         });
     };
     action("New Tab", [](TerminalTabs &t) { t.add_tab(); });
+    action("Split Vertically  Ctrl+Alt+V", [](TerminalTabs &t) { t.split_pane(true); });
+    action("Split Horizontally  Ctrl+Alt+H", [](TerminalTabs &t) { t.split_pane(false); });
+    action("Next Pane  Ctrl+Alt+Right", [](TerminalTabs &t) { t.cycle_pane(1); });
+    action("Close Pane  Ctrl+Shift+W", [](TerminalTabs &t) { t.request_close(t.current()); });
     action("Reopen Closed Tab  Ctrl+Shift+T", [](TerminalTabs &t) { t.reopen_tab(); });
     action("Closed Tab History…", [](TerminalTabs &t) { t.show_history(); });
     action("New Tab in Folder…  Ctrl+Shift+Y", [](TerminalTabs &t) { t.choose_directory(); });
@@ -2895,8 +3124,10 @@ void TerminalTabs::attach_tab(Tab tab, bool shell, bool background) {
 void TerminalTabs::new_window(bool detach) {
     if (closing_window_ || waiting_preferences_ || dialog_->is_visible() || write_ || pending_ ||
         !restore_dirs_.empty() || !reopening_.empty() || tabs_.empty()) return;
-    auto tab = tabs_[active_tab_];
-    if (tab->closing() || (detach && tab->export_pending())) return;
+    auto tab = current();
+    auto group = tabs_[active_tab_];
+    for (const auto &pane : group.panes)
+        if (pane.view->closing() || (detach && pane.view->export_pending())) return;
     cancel_drag();
     hide_sessions();
     auto *dest = workspace_.create();
@@ -2904,30 +3135,36 @@ void TerminalTabs::new_window(bool detach) {
     dest->set_ = set_;
     if (!detach) return dest->start_tab({}, {}, {tab->working_directory()});
 
-    tab->cancel_paste();
-    bool shell = shell_dirs_.count(tab.get());
-    if (shell) dest->shell_dirs_.insert(shell_dirs_.extract(tab.get()));
-    dest->retry_options_.insert(retry_options_.extract(tab.get()));
-    dest->names_.insert(names_.extract(tab.get()));
-    dest->unread_bells_.insert(unread_bells_.extract(tab.get()));
-    remove_tab(tab.get());
-    if (std::all_of(tabs_.begin(), tabs_.end(), [](const Tab &t) { return t->closing(); }))
+    for (const auto &[view, slot] : group.panes) {
+        view->cancel_paste();
+        bool shell = shell_dirs_.count(view.get());
+        if (shell) dest->shell_dirs_.insert(shell_dirs_.extract(view.get()));
+        dest->retry_options_.insert(retry_options_.extract(view.get()));
+        dest->names_.insert(names_.extract(view.get()));
+        dest->unread_bells_.insert(unread_bells_.extract(view.get()));
+        remove_tab(view.get());
+        dest->adopt_tab(view, shell, true, slot);
+    }
+    dest->tabs_.front().select(tab);
+    dest->switch_tab(0);
+    auto remaining = all_panes();
+    if (std::all_of(remaining.begin(), remaining.end(), [](const Tab &t) { return t->closing(); }))
         closing_window_ = true;
-    dest->adopt_tab(std::move(tab), shell);
 }
 
-void TerminalTabs::adopt_tab(Tab tab, bool shell, bool background) {
+void TerminalTabs::adopt_tab(Tab tab, bool shell, bool background, std::optional<PaneSlot> detached) {
+    PaneSlot slot = detached.value_or(shell ? shell_dirs_[tab.get()].slot : PaneSlot{});
     if (shell) {
         auto &dir = shell_dirs_[tab.get()];
         if (!window_id_) window_id_ = ids().allocate_id();
         if (!dir.id) dir.id = ids().allocate_id();
         remember_directory(tab);
         // After child exit /proc no longer supplies a cwd. Sample only the
-        // visible shell and refresh all surviving shells at close review.
+        // visible panes and refresh all surviving shells at close review.
         if (!directory_timer_) directory_timer_ = Application::instance()->set_interval(1000, [weak = weak_from_this()] {
             auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
             if (self && !self->closing_window_ && !self->tabs_.empty())
-                self->remember_directory(self->tabs_[self->active_tab_]);
+                for (const auto &pane : self->tabs_[self->active_tab_].panes) self->remember_directory(pane.view);
             if (self && self->closed_tabs_ && self->sessions_->is_visible() && !self->workspace_.history->timer) {
                 self->read_closed(HistoryEdit::Check, [](TerminalTabs &owner, HistoryOperation &job) {
                     if (owner.closed_tabs_ && (!job.success || !same_version(job.version, owner.history_version_)))
@@ -2940,14 +3177,32 @@ void TerminalTabs::adopt_tab(Tab tab, bool shell, bool background) {
     add_child(tab);
     add_child(sessions_);
     add_child(dialog_); // Keep the modal panel above every terminal.
-    tabs_.push_back(tab);
+    int index = int(tabs_.size());
+    if (slot.first() || tabs_.empty() || (merging_ && merge_new_tab_)) {
+        tabs_.push_back({{{tab, slot}}, tab});
+        if (merging_) merge_new_tab_ = false;
+    } else if (detached || !restore_dirs_.empty()) {
+        --index;
+        auto &group = tabs_.back();
+        group.panes.push_back({tab, slot});
+        if (background && !detached && index == active_tab_) {
+            tab->set_visible(true);
+            group.select(group.selected); // Preserve focus if the user opened a merging tab.
+        } else if (slot.focused) group.select(tab);
+    } else {
+        index = active_tab_;
+        auto &group = tabs_[index];
+        auto pos = std::find_if(group.panes.begin(), group.panes.end(), [&](auto &p) { return p.view == group.selected; });
+        group.panes.insert(pos + 1, {tab, slot});
+        group.select(tab);
+    }
     if (background) {
         arrange(bounds());
         if (sessions_->is_visible() && !menu_job_ && !closed_tabs_) refresh_sessions();
         update();
         return;
     }
-    switch_tab(static_cast<int>(tabs_.size()) - 1);
+    switch_tab(index);
 }
 
 void TerminalTabs::retire(int status) {
@@ -2987,16 +3242,25 @@ void TerminalTabs::close_window() {
 
 bool TerminalTabs::paste_paths(const std::vector<std::string> &paths) {
     if (closing_window_ || tabs_.empty() || dialog_->is_visible()) return false;
-    auto tab = tabs_[active_tab_];
+    sync_pane_focus();
+    auto tab = current();
     return tab->paste_paths(paths);
 }
 
 void TerminalTabs::request_close(Tab target, const Review &approved, bool committed,
-                                 std::optional<uint64_t> close_generation) {
+                                 std::optional<uint64_t> close_generation, bool entire_tab) {
     if (closing_window_ || waiting_preferences_ || dialog_->is_visible() || write_) return;
     if (target && (target == pending_ || target->closing() || checking_history_.count(target.get()))) return;
-    bool whole_window = !target || std::all_of(tabs_.begin(), tabs_.end(), [&](const Tab &t) {
-        return t == target || t->closing();
+    if (target && !restore_dirs_.empty()) return;
+    sync_pane_focus();
+    auto panes = all_panes();
+    auto group = std::find_if(tabs_.begin(), tabs_.end(), [&](auto &t) { return t.contains(target.get()); });
+    if (target && group == tabs_.end()) return;
+    bool multiple = target && group->panes.size() > 1;
+    if (entire_tab && target && pending_ && group->contains(pending_.get())) return;
+    auto included = [&](const Tab &t) { return !target || t == target || (entire_tab && group->contains(t.get())); };
+    bool whole_window = !target || std::all_of(panes.begin(), panes.end(), [&](const Tab &t) {
+        return included(t) || t->closing();
     });
     if (whole_window && (pending_ || !restore_dirs_.empty() || !reopening_.empty())) {
         if (!target) close_after_spawn_ = true;
@@ -3008,7 +3272,8 @@ void TerminalTabs::request_close(Tab target, const Review &approved, bool commit
     // A picker, an outstanding overwrite decision or a worker still owns
     // the export. Reveal its tab instead of cancelling it during teardown.
     for (size_t i = 0; i < tabs_.size(); ++i) {
-        if ((!target || target == tabs_[i]) && tabs_[i]->export_pending()) {
+        for (auto &pane : tabs_[i].panes) if (included(pane.view) && pane.view->export_pending()) {
+            tabs_[i].select(pane.view);
             switch_tab(static_cast<int>(i));
             return;
         }
@@ -3016,8 +3281,8 @@ void TerminalTabs::request_close(Tab target, const Review &approved, bool commit
     Review current;
     std::vector<Tab> sessions;
     bool confirm = false;
-    for (auto &tab : tabs_) {
-        if ((target && tab != target) || tab->closing()) continue;
+    for (auto &tab : panes) {
+        if (!included(tab) || tab->closing()) continue;
         tab->cancel_paste();
         auto state = tab->activity();
         if (state.at_risk() && std::find(approved.begin(), approved.end(), state) == approved.end()) confirm = true;
@@ -3028,20 +3293,21 @@ void TerminalTabs::request_close(Tab target, const Review &approved, bool commit
         reviewed_tab_ = target;
         if (auto *focus = window_.focused_widget()) previous_focus_ = focus->weak_from_this();
         else previous_focus_.reset();
-        auto title = target ? "Close this tab?" : "Close all terminal tabs?";
+        bool single_pane = multiple && !entire_tab;
+        auto title = single_pane ? "Close this pane?" : target ? "Close this tab?" : "Close all terminal tabs?";
         dialog_->present(title, "Commands may still be running.\nClosing can lose unsaved work.",
-            target ? "Close Tab" : "Close All",
-            [this, single = bool(target), weak = reviewed_tab_, review = std::move(current), committed, close_generation] {
+            single_pane ? "Close Pane" : target ? "Close Tab" : "Close All",
+            [this, single = bool(target), weak = reviewed_tab_, review = std::move(current), committed, close_generation, entire_tab] {
                 auto tab = weak.lock();
                 if (single && (!tab || tab->parent() != this)) return;
-                request_close(tab, review, committed, close_generation);
+                request_close(tab, review, committed, close_generation, entire_tab);
             });
         return;
     }
     // Only an explicit tab close enters history, including the last tab.
     // Carry its generation through session publication and PTY teardown so
     // a concurrent clear or disable wins even over a delayed completion.
-    if (target && !committed && !close_generation && shell_dirs_.count(target.get())) {
+    if (target && !multiple && !committed && !close_generation && shell_dirs_.count(target.get())) {
         checking_history_.insert(target.get());
         read_closed(HistoryEdit::Capture, [target, review = std::move(current)](TerminalTabs &self, HistoryOperation &job) {
             self.checking_history_.erase(target.get());
@@ -3061,11 +3327,11 @@ void TerminalTabs::request_close(Tab target, const Review &approved, bool commit
     if (whole_window && !sessions.empty()) {
         // Gate PTY shutdown, not just destruction of the empty window. On
         // resume, recheck activity and ownership before using the review.
-        if (defer_exit_ && defer_exit_([this, target, sessions, current, committed, close_generation] {
+        if (defer_exit_ && defer_exit_([this, target, sessions, current, committed, close_generation, entire_tab] {
                 // A tab opened during the decision wasn't part of this close.
-                for (const auto &tab : tabs_)
+                for (const auto &tab : all_panes())
                     if (!tab->closing() && std::find(sessions.begin(), sessions.end(), tab) == sessions.end()) return;
-                if (!target || target->parent() == this) request_close(target, current, committed, close_generation);
+                if (!target || target->parent() == this) request_close(target, current, committed, close_generation, entire_tab);
             })) {
             waiting_preferences_ = true;
             return;
@@ -3084,8 +3350,8 @@ void TerminalTabs::request_close(Tab target, const Review &approved, bool commit
             auto found = shell_dirs_.find(sessions[i].get());
             if (found != shell_dirs_.end() && !found->second.failed) {
                 const auto &dir = found->second;
-                auto end = std::find(tabs_.begin(), tabs_.end(), sessions[i]);
-                int position = std::count_if(tabs_.begin(), end, [](const Tab &tab) { return !tab->closing(); });
+                auto end = std::find_if(tabs_.begin(), tabs_.end(), [&](auto &t) { return t.contains(sessions[i].get()); });
+                int position = std::count_if(tabs_.begin(), end, [](const auto &tab) { return !tab.selected->closing(); });
                 if (dir.identity.filesystem && dir.identity.generation && !dir.path.empty() && dir.path.front() == '/' &&
                     dir.path.size() <= max_directory && dir.path.find('\0') == std::string::npos && size_t(position) < max_tabs) {
                     // Reserve FIFO order before signalling the PTY. Children
@@ -3108,11 +3374,11 @@ void TerminalTabs::request_close(Tab target, const Review &approved, bool commit
 }
 
 void TerminalTabs::remove_tab(TerminalWidget *view) {
-    auto it = std::find_if(tabs_.begin(), tabs_.end(), [view](const auto &t) { return t.get() == view; });
+    auto it = std::find_if(tabs_.begin(), tabs_.end(), [view](const auto &t) { return t.contains(view); });
     if (it == tabs_.end()) return;
     int index = static_cast<int>(it - tabs_.begin());
     cancel_drag();
-    bool dismiss = reviewed_tab_.lock() == *it || editing_.lock() == *it;
+    bool dismiss = reviewed_tab_.lock().get() == view || editing_.lock().get() == view;
     auto shell = shell_dirs_.find(view);
     if (auto item = closing_history_.extract(view)) item.mapped()->ready = true;
     names_.erase(view);
@@ -3120,9 +3386,15 @@ void TerminalTabs::remove_tab(TerminalWidget *view) {
     if (set_ && shell != shell_dirs_.end() && shell->second.failed) set_->incomplete = true;
     shell_dirs_.erase(view);
     unread_bells_.erase(view);
-    remove_child(tabs_[index]);
-    tabs_.erase(tabs_.begin() + index);
-    if (index < first_tab_) --first_tab_;
+    auto pane = std::find_if(it->panes.begin(), it->panes.end(), [view](auto &p) { return p.view.get() == view; });
+    remove_child(pane->view);
+    size_t preferred = pane - it->panes.begin();
+    it->panes.erase(pane);
+    bool removed = it->panes.empty();
+    if (removed) {
+        tabs_.erase(it);
+        if (index < first_tab_) --first_tab_;
+    } else it->collapse(preferred);
     tab_hits_.clear();
     if (tabs_.empty()) {
         set_window_attention(false);
@@ -3131,7 +3403,7 @@ void TerminalTabs::remove_tab(TerminalWidget *view) {
         dialog_->dismiss();
         return;
     }
-    switch_tab(active_tab_ - (index < active_tab_));
+    switch_tab(active_tab_ - (removed && index < active_tab_));
     if (dismiss) dialog_->dismiss();
 }
 
@@ -3142,16 +3414,18 @@ void TerminalTabs::switch_tab(int index) {
     active_tab_ = std::clamp(index, 0, static_cast<int>(tabs_.size()) - 1);
     for (size_t i = 0; i < tabs_.size(); ++i) {
         bool active = static_cast<int>(i) == active_tab_;
-        if (!active && tabs_[i]->is_visible()) {
-            remember_directory(tabs_[i]);
-            tabs_[i]->cancel_paste();
+        for (auto &pane : tabs_[i].panes) {
+            if (!active && pane.view->is_visible()) {
+                remember_directory(pane.view);
+                pane.view->cancel_paste();
+            }
+            pane.view->set_visible(active);
         }
-        tabs_[i]->set_visible(active);
     }
     arrange(bounds());
     if (!dialog_->is_visible()) {
-        if (closing_window_ || tabs_[active_tab_]->closing()) window_.set_focused_widget(nullptr);
-        else tabs_[active_tab_]->restore_input_focus();
+        if (closing_window_ || current()->closing()) window_.set_focused_widget(nullptr);
+        else current()->restore_input_focus();
     }
     sync_attention();
     sync_window_title();
@@ -3163,22 +3437,27 @@ void TerminalTabs::shortcut(KeyEvent &event, bool application) {
     const auto sym = event.keysym();
     const auto mods = event.modifiers();
     if (sym == XK_Escape && !dragged_.expired()) cancel_drag();
-    else if (mods.ctrl && mods.shift) {
+    else if (mods.ctrl && mods.alt && !mods.shift) {
+        if (sym == XK_v || sym == XK_V) split_pane(true);
+        else if (sym == XK_h || sym == XK_H) split_pane(false);
+        else if (sym == XK_Right || sym == XK_Left) cycle_pane(sym == XK_Right ? 1 : -1);
+        else return;
+    } else if (mods.ctrl && mods.shift) {
         if (sym == XK_T || sym == XK_t) reopen_tab();
         else if (sym == XK_Y || sym == XK_y) choose_directory();
         else if (sym == XK_O || sym == XK_o) new_window(false);
         else if (sym == XK_D || sym == XK_d) new_window(true);
-        else if (sym == XK_N || sym == XK_n) rename_tab(tabs_[active_tab_]);
+        else if (sym == XK_N || sym == XK_n) rename_tab(current());
         else if (sym == XK_R || sym == XK_r) {
-            auto shell = shell_dirs_.find(tabs_[active_tab_].get());
+            auto shell = shell_dirs_.find(current().get());
             if (shell == shell_dirs_.end() || !shell->second.failed) return;
-            retry_tab(tabs_[active_tab_]);
+            retry_tab(current());
         }
         else if (sym == XK_Page_Up) move_active(active_tab_ - 1);
         else if (sym == XK_Page_Down) move_active(active_tab_ + 1);
         else if (sym == XK_L || sym == XK_l) toggle_sessions();
         else if ((sym == XK_J || sym == XK_j) && !workspace_.isolated) manage_sets();
-        else if (sym == XK_W || sym == XK_w) request_close(tabs_[active_tab_]);
+        else if (sym == XK_W || sym == XK_w) request_close(current());
         else if (sym == XK_P || sym == XK_p) open_preferences();
         else if (sym == XK_Tab || sym == XK_ISO_Left_Tab)
             switch_tab((active_tab_ + tabs_.size() - 1) % tabs_.size());
@@ -3207,8 +3486,9 @@ void TerminalTabs::refresh_sessions() {
     if (menu_job_ || closed_tabs_) return;
     std::vector<ListEntry> entries;
     for (size_t i = 0; i < tabs_.size(); ++i) {
-        std::string label = std::to_string(i + 1) + ". " + tab_title(*tabs_[i]);
-        if (unread_bells_.count(tabs_[i].get())) label.insert(0, "! ");
+        std::string label = std::to_string(i + 1) + ". " + tab_title(*tabs_[i].selected);
+        if (tabs_[i].panes.size() > 1) label += " · " + std::to_string(tabs_[i].panes.size()) + " panes";
+        if (has_bell(tabs_[i].selected)) label.insert(0, "! ");
         entries.push_back({std::move(label), {}, {}});
     }
     entries.push_back({"Reopen Closed Tab  Ctrl+Shift+T", {}, {}});
@@ -3220,7 +3500,7 @@ void TerminalTabs::hide_sessions() {
     closed_tabs_.reset();
     if (!sessions_->is_visible()) return;
     sessions_->set_visible(false);
-    if (!tabs_.empty() && !tabs_[active_tab_]->closing()) tabs_[active_tab_]->restore_input_focus();
+    if (!tabs_.empty() && !current()->closing()) current()->restore_input_focus();
     else window_.set_focused_widget(nullptr);
 }
 
@@ -3293,7 +3573,7 @@ void TerminalTabs::layout_tabs(bool reveal_active) {
             int size = ui_px(16);
             close = {box.right() - size - pad, box.y + (box.height - size) / 2, size, size};
         }
-        tab_hits_.push_back({tabs_[first_tab_ + i], box, close});
+        tab_hits_.push_back({tabs_[first_tab_ + i].selected, box, close});
     }
 }
 
@@ -3306,7 +3586,7 @@ void TerminalTabs::scroll_tabs(int delta) {
 void TerminalTabs::move_active(int destination) {
     cancel_drag();
     hide_sessions();
-    if (tabs_.empty() || tabs_[active_tab_]->closing()) return;
+    if (tabs_.empty() || current()->closing() || !restore_dirs_.empty()) return;
     destination = std::clamp(destination, 0, static_cast<int>(tabs_.size()) - 1);
     // Only change strip order. The focused widget and its PTY stay attached.
     auto from = tabs_.begin() + active_tab_;
@@ -3319,6 +3599,7 @@ void TerminalTabs::move_active(int destination) {
 }
 
 void TerminalTabs::cancel_drag() {
+    resizing_.reset();
     dragged_.reset();
     if (!drag_timer_) return;
     Application::instance()->cancel_timer(drag_timer_);
@@ -3351,6 +3632,21 @@ void TerminalTabs::drag_scroll() {
 }
 
 void TerminalTabs::on_mouse_move(MouseEvent &event) {
+    if (resizing_) {
+        const auto &bar = *resizing_;
+        int offset = bar.columns ? event.pos().x - bar.area.x : event.pos().y - bar.area.y;
+        int extent = bar.columns ? bar.area.width : bar.area.height;
+        int ratio = std::clamp(offset * 100 / std::max(1, extent), 10, 90);
+        size_t d = bar.prefix.size();
+        for (auto &pane : tabs_[active_tab_].panes) {
+            auto &path = pane.slot.path;
+            if (path.size() > d + 1 && !path.compare(0, d, bar.prefix)) path[d + 1] = char(ratio);
+        }
+        arrange_panes();
+        update();
+        event.accept();
+        return;
+    }
     if (dragged_.expired()) return;
     if (!drag_timer_) {
         if (std::abs(event.pos().x - drag_pos_.x) < ui_px(5)) return;
@@ -3364,12 +3660,17 @@ void TerminalTabs::on_mouse_move(MouseEvent &event) {
 }
 
 void TerminalTabs::on_mouse_up(MouseEvent &event) {
+    if (resizing_) {
+        resizing_.reset();
+        event.accept();
+        return;
+    }
     auto source = dragged_.lock();
     if (!source) return;
     drag_pos_ = event.pos();
     int slot = insertion_slot();
     if (event.button() != MouseButton::Left || slot < 0 || source->closing() ||
-        closing_window_ || dialog_->is_visible() || tabs_.empty() || tabs_[active_tab_] != source)
+        closing_window_ || dialog_->is_visible() || tabs_.empty() || current() != source)
         return cancel_drag();
     int boundary = first_tab_ + slot;
     move_active(boundary - (boundary > active_tab_));
@@ -3377,8 +3678,19 @@ void TerminalTabs::on_mouse_up(MouseEvent &event) {
 }
 
 void TerminalTabs::on_paint(Painter &painter) {
-    if (tabs_.empty() || !tab_bar_visible()) return;
-    auto pal = tabs_[active_tab_]->current_palette();
+    if (tabs_.empty()) return;
+    sync_pane_focus();
+    auto pal = current()->current_palette();
+    if (tabs_[active_tab_].panes.size() > 1) {
+        painter.fill_rect({0, tab_bar_rect_.height, width(), height() - tab_bar_rect_.height}, pal.chrome_border);
+        for (const auto &pane : tabs_[active_tab_].panes) {
+            auto box = pane.view->bounds();
+            if (pane.view == current() || unread_bells_.count(pane.view.get()))
+                painter.draw_rect({box.x - 2, box.y - 2, box.width + 4, box.height + 4}, pal.accent,
+                                  pane.view == current() ? 2 : 1);
+        }
+    }
+    if (!tab_bar_visible()) return;
     auto &theme = current_theme();
     painter.fill_rect(tab_bar_rect_, pal.chrome_bg);
     painter.fill_rect({0, tab_bar_rect_.bottom() - 1, width(), 1}, pal.chrome_border);
@@ -3394,14 +3706,14 @@ void TerminalTabs::on_paint(Painter &painter) {
     draw_util(next_btn_, ">", first_tab_ + tab_hits_.size() < tabs_.size());
     draw_util(sessions_btn_, "Tabs", !unread_bells_.empty());
     draw_util(new_tab_btn_, "+");
-    draw_util(find_btn_, "Find", tabs_[active_tab_]->search_open());
+    draw_util(find_btn_, "Find", current()->search_open());
     draw_util(zoom_out_btn_, "A-");
     draw_util(zoom_in_btn_, "A+");
     draw_util(clear_btn_, "Clear");
     draw_util(prefs_btn_, "Prefs", prefs_win_ && prefs_win_->is_visible());
 
     for (const auto &[tab, box, close_box] : tab_hits_) {
-        bool active = tab == tabs_[active_tab_];
+        bool active = tab == current();
         if (active) {
             painter.fill_rounded_rect({box.x, box.y, box.width, box.height + ui_px(4)}, ui_px(7), pal.bg);
             painter.fill_rect({box.x + ui_px(8), box.y + 1, std::max(4, box.width - ui_px(16)), ui_px(2)}, pal.accent);
@@ -3412,7 +3724,7 @@ void TerminalTabs::on_paint(Painter &painter) {
 
         int end = close_box.is_empty() ? box.right() : close_box.x;
         Rect label{box.x + ui_px(8), box.y, end - box.x - ui_px(10), box.height};
-        if (unread_bells_.count(tab.get())) {
+        if (has_bell(tab)) {
             int size = ui_px(8);
             painter.fill_rounded_rect({label.x, box.y + (box.height - size) / 2, size, size}, size / 2, pal.accent);
             label.x += ui_px(12);
@@ -3448,7 +3760,16 @@ void TerminalTabs::on_mouse_down(MouseEvent &event) {
             if (hit.box.contains(event.pos())) return rename_tab(hit.tab);
         return;
     }
-    auto tab = tabs_[active_tab_];
+    sync_pane_focus();
+    auto tab = current();
+    // A partial restore does not yet contain every leaf of a divider.
+    if (restore_dirs_.empty() && event.button() == MouseButton::Left) {
+        for (const auto &bar : dividers_) if (bar.box.contains(event.pos())) {
+            resizing_ = bar;
+            event.accept();
+            return;
+        }
+    }
     if (tab_bar_visible() && tab_bar_rect_.contains(event.pos()) && event.button() == MouseButton::Left) {
         if (sessions_btn_.contains(event.pos())) return toggle_sessions();
         hide_sessions();
@@ -3462,11 +3783,11 @@ void TerminalTabs::on_mouse_down(MouseEvent &event) {
         if (clear_btn_.contains(event.pos())) { tab->clear_active(); return; }
         if (prefs_btn_.contains(event.pos())) { open_preferences(); return; }
         for (const auto &hit : tab_hits_) {
-            if (hit.close_box.contains(event.pos())) return request_close(hit.tab);
+            if (hit.close_box.contains(event.pos())) return request_close(hit.tab, {}, false, {}, true);
             if (hit.box.contains(event.pos())) {
-                auto it = std::find(tabs_.begin(), tabs_.end(), hit.tab);
+                auto it = std::find_if(tabs_.begin(), tabs_.end(), [&](auto &t) { return t.selected == hit.tab; });
                 if (it == tabs_.end()) return;
-                auto source = *it; // switch_tab rebuilds tab_hits_.
+                auto source = it->selected; // switch_tab rebuilds tab_hits_.
                 switch_tab(static_cast<int>(it - tabs_.begin()));
                 if (!source->closing() && tabs_.size() > 1) {
                     dragged_ = source;
@@ -3768,8 +4089,8 @@ void TerminalTabs::open_preferences() {
         if (self->retired_) {
             self->retired_ = self->closing_window_ = false;
             self->add_tab();
-        } else if (self->tabs_.size() == 1 && self->tabs_.front()->finished() &&
-                   self->shell_dirs_.count(self->tabs_.front().get())) {
+        } else if (self->tabs_.size() == 1 && self->tabs_.front().panes.size() == 1 && self->current()->finished() &&
+                   self->shell_dirs_.count(self->current().get())) {
             // Keep the exited shell's output and give the user a live PTY.
             self->add_tab();
         }
