@@ -223,14 +223,26 @@ static inline int session_parse_profile(char *data, session_settings_t *out) {
 
 #define SESSION_RETRY(call) ({ int rc_; do { rc_ = (call); } while (rc_ < 0 && errno == EINTR); rc_; })
 
+enum session_publication {
+    SESSION_DURABLE = 0, SESSION_NOT_PUBLISHED = -1, SESSION_UNSYNCED = -2,
+    SESSION_CONFLICT = -3, SESSION_UNCERTAIN = -4
+};
+
 typedef struct {
     int dir; /* borrowed from the lock owner */
     char home[201], path[256], original[256];
-    file_version_t parent, base, published;
+    file_version_t parent, base, published, staged;
+    char temp[256];
+    mode_t original_mode;
+    int publication, undo_applied;
 } session_update_t;
 
 static inline int session_same_object(const file_version_t *a, const file_version_t *b) {
     return a->filesystem && a->filesystem == b->filesystem && a->inode == b->inode && a->generation == b->generation;
+}
+
+static inline int session_same_version(const file_version_t *a, const file_version_t *b) {
+    return (!a->filesystem && !b->filesystem) || (session_same_object(a, b) && a->changes == b->changes);
 }
 
 static inline int session_attached(const session_update_t *u) {
@@ -253,6 +265,7 @@ static inline int session_matches(const session_update_t *u, const file_version_
  * including legacy profiles without input fields. */
 static inline int session_begin_profile(const char *home, int dir, session_update_t *u, session_settings_t *out) {
     memset(u, 0, sizeof(*u));
+    u->publication = SESSION_NOT_PUBLISHED;
     u->dir = dir;
     if (session_profile_path(home, u->path, 0) || SESSION_RETRY(fversion(dir, &u->parent))) return -1;
     strcpy(u->home, home);
@@ -281,7 +294,7 @@ static inline int session_begin_profile(const char *home, int dir, session_updat
     char data[256];
     if (!error && (memchr(u->original, 0, st.st_size) || session_parse_profile(strcpy(data, u->original), out)))
         error = EINVAL;
-    if (!error) return 0;
+    if (!error) { u->original_mode = st.st_mode & 0777; return 0; }
     errno = error;
     return -1;
 }
@@ -312,30 +325,96 @@ static inline int session_lock_profile(const char *home, int operation) {
     return -1;
 }
 
-/* Only the directory change counter may advance while staging sibling files.
- * The kernel verifies both file versions, parent and epoch under its rename lock. */
+static inline int session_probe_name(const char *path, file_version_t *v) {
+    if (!SESSION_RETRY(szpont_lversion(path, v))) return 0;
+    if (errno != ENOENT) return -1;
+    memset(v, 0, sizeof(*v));
+    return 0;
+}
+
+static inline int session_directory_error(void) {
+    return errno == EAGAIN || errno == ENOENT || errno == ENOTDIR || errno == EACCES
+        ? SESSION_CONFLICT : SESSION_UNCERTAIN;
+}
+
+/* Observe both names within one directory revision. A missing source alone
+ * proves nothing about a rename. For a checked unlink it is the desired state. */
+static inline int session_reconcile(const session_update_t *u, const char *from,
+                                    const file_version_t *source, const file_version_t *target) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        file_version_t parent, end, src, dst;
+        unsigned long epoch = szpont_tree_epoch();
+        if (session_attached(u)) return session_directory_error();
+        if (SESSION_RETRY(fversion(u->dir, &parent)) || session_probe_name(from, &src) ||
+            (target && session_probe_name(u->path, &dst)) || SESSION_RETRY(fversion(u->dir, &end)))
+            return SESSION_UNCERTAIN;
+        if (!session_same_object(&parent, &u->parent)) { errno = EAGAIN; return SESSION_CONFLICT; }
+        if (!session_same_version(&parent, &end) || epoch != szpont_tree_epoch()) continue;
+        if (!target) {
+            if (!src.filesystem) return SESSION_UNSYNCED;
+            if (session_same_version(&src, source)) return SESSION_NOT_PUBLISHED;
+        } else if (!src.filesystem) {
+            if (session_same_version(&dst, source)) return SESSION_UNSYNCED;
+            if (dst.filesystem && !session_same_version(&dst, target)) { errno = EAGAIN; return SESSION_CONFLICT; }
+            errno = EIO;
+            return SESSION_UNCERTAIN;
+        } else if (session_same_version(&src, source) && session_same_version(&dst, target))
+            return SESSION_NOT_PUBLISHED;
+        errno = EAGAIN;
+        return SESSION_CONFLICT;
+    }
+    errno = EAGAIN;
+    return SESSION_UNCERTAIN;
+}
+
+/* Never retry a named operation, even on EINTR, without proving that both
+ * original names still hold. The kernel checks the parent and epoch atomically. */
 static inline int session_publish(const session_update_t *u, const char *from, const file_version_t *source,
                                   const file_version_t *target) {
     for (int attempt = 0; attempt < 4; ++attempt) {
         unsigned long epoch = szpont_tree_epoch();
         file_version_t parent;
-        if (session_attached(u) || SESSION_RETRY(fversion(u->dir, &parent))) return -1;
-        if (!session_same_object(&parent, &u->parent)) break;
-        if (!SESSION_RETRY(szpont_publish_sibling(from, target ? u->path : NULL, source,
-                target && target->filesystem ? target : NULL, &parent, epoch))) return 0;
-        if (errno != EAGAIN || epoch == szpont_tree_epoch()) return -1;
+        if (session_attached(u)) return session_directory_error();
+        if (SESSION_RETRY(fversion(u->dir, &parent))) return SESSION_NOT_PUBLISHED;
+        if (!session_same_object(&parent, &u->parent)) { errno = EAGAIN; return SESSION_CONFLICT; }
+        int rc = szpont_publish_sibling(from, target ? u->path : NULL, source,
+                target && target->filesystem ? target : NULL, &parent, epoch);
+        int error = rc ? errno : EIO;
+        int state = session_reconcile(u, from, source, target);
+        if (state == SESSION_UNCERTAIN) state = session_reconcile(u, from, source, target);
+        if (state != SESSION_NOT_PUBLISHED) return state;
+        errno = error;
+        if (!rc || (error != EINTR && (error != EAGAIN || epoch == szpont_tree_epoch()))) return state;
     }
-    errno = EAGAIN;
-    return -1;
+    return SESSION_NOT_PUBLISHED;
+}
+
+/* A retry is only a barrier on the original descriptor, never another rename. */
+static inline int session_sync_profile(const session_update_t *u, const file_version_t *expected) {
+    int error = 0;
+    for (int pass = 0; pass < 2; ++pass) {
+        file_version_t parent, now;
+        if (session_attached(u)) return session_directory_error();
+        if (SESSION_RETRY(fversion(u->dir, &parent)) || session_probe_name(u->path, &now)) return SESSION_UNCERTAIN;
+        if (!session_same_object(&parent, &u->parent) || !session_same_version(&now, expected)) {
+            errno = EAGAIN;
+            return SESSION_CONFLICT;
+        }
+        if (session_attached(u)) return session_directory_error();
+        if (!pass && SESSION_RETRY(fsync(u->dir))) error = errno;
+    }
+    if (!error) return SESSION_DURABLE;
+    errno = error;
+    return SESSION_UNSYNCED;
 }
 
 typedef int (*session_before_publish_t)(void *, const file_version_t *);
 
-static inline int session_replace_checked(const session_update_t *u, const char *data, size_t len,
+static inline int session_replace_checked(session_update_t *u, const char *data, size_t len,
                                           const file_version_t *target, file_version_t *result,
                                           session_before_publish_t before, void *context) {
-    if (session_attached(u)) return -1;
-    char temp[256];
+    if (session_attached(u)) return session_directory_error();
+    char *temp = u->temp;
     strcpy(temp, u->path);
     char *leaf = strrchr(temp, '/') + 1;
     int fd = -1;
@@ -356,23 +435,33 @@ static inline int session_replace_checked(const session_update_t *u, const char 
         if (n <= 0) { error = n ? errno : EIO; break; }
         pos += n;
     }
+    if (!error && result == &u->base && fchmod(fd, u->original_mode)) error = errno;
     if (!error && SESSION_RETRY(fsync(fd))) error = errno;
     file_version_t staged;
     int known = !SESSION_RETRY(fversion(fd, &staged));
     if (!known && !error) error = errno;
     if (close(fd) && !error) error = errno;
-    if (!error && before) error = before(context, &staged);
-    if (!error && session_publish(u, temp, &staged, target)) error = errno;
-    if (error) {
-        if (known) session_publish(u, temp, &staged, NULL);
+    int state = SESSION_NOT_PUBLISHED;
+    if (!error && before) {
+        error = before(context, &staged);
+        if (error == EAGAIN) state = SESSION_CONFLICT;
+    }
+    if (!error) {
+        u->staged = staged;
+        state = session_publish(u, temp, &staged, target);
+        error = errno;
+    }
+    if (state != SESSION_UNSYNCED) {
+        if (known && state != SESSION_UNCERTAIN) session_publish(u, temp, &staged, NULL);
         errno = error;
-        return -1;
+        return state;
     }
     *result = staged; /* Rename preserves this version. Never adopt a later writer's inode. */
-    return SESSION_RETRY(fsync(u->dir));
+    if (result == &u->base) u->undo_applied = 1;
+    return session_sync_profile(u, result);
 }
 
-static inline int session_replace(const session_update_t *u, const char *data, size_t len,
+static inline int session_replace(session_update_t *u, const char *data, size_t len,
                                   const file_version_t *target, file_version_t *result) {
     return session_replace_checked(u, data, len, target, result, NULL, NULL);
 }
@@ -389,7 +478,8 @@ static inline int session_commit_checked(session_update_t *update, const session
         errno = EINVAL;
         return -1;
     }
-    return session_replace_checked(update, data, n, &update->base, &update->published, before, context);
+    update->publication = session_replace_checked(update, data, n, &update->base, &update->published, before, context);
+    return update->publication;
 }
 
 static inline int session_commit_profile(session_update_t *update, const session_settings_t *s) {
@@ -397,11 +487,32 @@ static inline int session_commit_profile(session_update_t *update, const session
 }
 
 static inline int session_rollback_profile(session_update_t *u) {
-    if (!u->published.filesystem) return 0;
+    if (u->undo_applied) return session_sync_profile(u, &u->base);
+    if (!u->published.filesystem) {
+        if (u->publication == SESSION_NOT_PUBLISHED) return SESSION_DURABLE;
+        if (u->publication == SESSION_CONFLICT && u->staged.filesystem && session_matches(u, &u->staged)) {
+            /* The staging name may have been reused after our rename. Undo
+             * only the exact target, leaving that other sibling untouched. */
+            u->published = u->staged;
+        } else if (u->publication != SESSION_UNCERTAIN || !u->staged.filesystem) {
+            errno = EAGAIN;
+            return u->publication;
+        } else {
+            int state = session_reconcile(u, u->temp, &u->staged, &u->base);
+            if (state == SESSION_NOT_PUBLISHED) {
+                session_publish(u, u->temp, &u->staged, NULL);
+                return SESSION_DURABLE;
+            }
+            if (state != SESSION_UNSYNCED) return state;
+            u->published = u->staged;
+        }
+    }
     if (u->base.filesystem)
         return session_replace(u, u->original, strlen(u->original), &u->published, &u->base);
-    if (session_publish(u, u->path, &u->published, NULL)) return -1;
-    return SESSION_RETRY(fsync(u->dir));
+    int state = session_publish(u, u->path, &u->published, NULL);
+    if (state != SESSION_UNSYNCED) return state;
+    u->undo_applied = 1;
+    return session_sync_profile(u, &u->base);
 }
 
 #undef SESSION_RETRY

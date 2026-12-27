@@ -3160,33 +3160,51 @@ private:
         bool save_session() {
             const auto &profile = merged_region_;
             old_region_ = session_settings(1);
-            // Register before commit: directory fsync can fail after a successful rename.
+            // Keep the journal until undo (including its own directory barrier)
+            // is proven. A failed rename may already have consumed the staging name.
             undo_.push_back([this] {
                 auto &u = session_update_;
-                bool restored = !session_rollback_profile(&u);
+                int state = session_rollback_profile(&u);
+                if (state == SESSION_UNSYNCED) state = session_sync_profile(&u, &u.base);
+                bool restored = state == SESSION_DURABLE;
                 if (!restored) {
                     int error = errno;
                     save_error_ += tr(" Profile rollback: ") + tr(strerror(error)) + ".";
                 }
-                if (!session_matches(&u, &u.base)) {
-                    // A newer profile (or our own publication if undo failed) wins.
-                    auto current = old_region_;
-                    if (!session_read_profile(u.home, &current) || errno == ENOENT) {
+                // Re-read under the lock: the baseline may itself include edits
+                // merged from another session. Never activate a pending draft.
+                session_update_t disk{};
+                auto current = session_settings(0);
+                if (session_begin_profile(u.home, u.dir, &disk, &current) ||
+                    !session_same_object(&disk.parent, &u.parent)) return false;
+                if (session_same_version(&disk.base, &u.base)) {
+                    if (disk.base.filesystem && session_difference(&current, &draft.saved_region_))
                         external_region = current;
-                    } else restored = false;
+                    return restored;
                 }
-                return restored;
+                if (!disk.base.filesystem || (!session_same_version(&disk.base, &u.published) &&
+                                              !session_same_version(&disk.base, &u.staged)))
+                    external_region = current;
+                return false;
             });
             auto record = [](void *context, const file_version_t *staged) {
                 auto &tx = *static_cast<Transaction *>(context);
                 FileSnapshot file;
                 file.published = *staged;
-                return !tx.cancelled && file.capture(tx.session_update_.path) && tx.journal.record(file) ? 0 : EIO;
+                const auto &u = tx.session_update_;
+                if (tx.cancelled || !file.capture(u.path, sizeof(u.original) - 1)) return EIO;
+                if (!session_same_version(&file.base, &u.base) || file.data != u.original ||
+                    !session_matches(&u, &u.base)) return EAGAIN;
+                return tx.journal.record(file) ? 0 : EIO;
             };
-            if (session_commit_checked(&session_update_, &profile, record, this)) {
+            auto &u = session_update_;
+            if (session_commit_checked(&u, &profile, record, this) == SESSION_UNSYNCED)
+                u.publication = session_sync_profile(&u, &u.published);
+            if (u.publication != SESSION_DURABLE) {
                 int error = errno;
-                save_error_ = std::string(session_update_.published.filesystem ? tr("Profile sync: ") : tr("Profile save: ")) +
-                              tr(strerror(error));
+                if (u.publication == SESSION_CONFLICT) save_error_ = tr("Session profile changed during save.");
+                else save_error_ = std::string(u.publication == SESSION_UNSYNCED ? tr("Profile sync: ") : tr("Profile save: ")) +
+                                   tr(strerror(error));
                 return false;
             }
             return true;
@@ -3236,7 +3254,8 @@ private:
                     return false;
                 }
             }
-            if (draft.session && !session_matches(&session_update_, &session_update_.published)) {
+            if (draft.session && (session_update_.publication != SESSION_DURABLE ||
+                                  !session_matches(&session_update_, &session_update_.published))) {
                 save_error_ = tr("Session profile changed during save.");
                 return false;
             }
@@ -3557,6 +3576,7 @@ private:
             X11Backend::instance().notify_session_settings();
         } else if (!old_layout_.empty()) {
             restored = activate_session(tx.old_region_, old_layout_, old_controls_) && restored;
+            if (tx.restored) X11Backend::instance().notify_session_settings();
         }
         if (tx.terminal_merge_.conflicted() || !tx.appearance_merge_.conflict.field.empty()) {
             auto separator = tx.save_error_.find(": ");
