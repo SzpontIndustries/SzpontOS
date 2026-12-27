@@ -1002,6 +1002,7 @@ private:
     void loaded(FileJob &job);
     void advance_restore();
     void finish_repair(bool apply);
+    std::unique_ptr<FileJob> session_snapshot(unsigned long selected);
     std::shared_ptr<RelocationPanel> repair_{std::make_shared<RelocationPanel>()};
     std::deque<Relocation> approved_moves_;
     bool relocating_{}, missing_views_{};
@@ -2226,6 +2227,7 @@ private:
         case Operation::ResetPreferences:
         case Operation::LoadSession:
         case Operation::PreviewRelocation:
+        case Operation::CommitRelocation:
         case Operation::ResolveSession:
         case Operation::SaveSession:
         case Operation::ClearSession:
@@ -3730,6 +3732,17 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
     if (!ready()) return;
     repair_->back->on_click.connect([this]() { finish_repair(false); });
     repair_->apply->on_click.connect([this]() { finish_repair(true); });
+    repair_->browse->on_click.connect([this]() {
+        if (repair_->picker && repair_->picker->is_visible()) return;
+        repair_->picker = std::make_shared<FilePicker>("Choose moved project folder", false, "", &window_);
+        repair_->picker->choose_directory().connect([this](const std::string &path, file_version_t version) {
+            if (!repairing() || repair_->saving) return;
+            repair_->to->set_text(path);
+            repair_->picked = version;
+            repair_->invalidate_preview();
+        });
+        repair_->picker->show();
+    });
     repair_->check->on_click.connect([this]() {
         repair_->invalidate_preview();
         repair_->check->set_enabled(false);
@@ -3737,6 +3750,7 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
         auto job = std::make_unique<FileJob>(Operation::PreviewRelocation, repair_->serial, 0);
         job->path = repair_->from->text();
         job->new_folder = repair_->to->text();
+        job->destination_parent = repair_->picked;
         job->relocations = repair_->items;
         io_.submit(std::move(job));
     });
@@ -3816,6 +3830,31 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
             }
             if (job->op == Operation::Collection) {
                 finish_collection(*job);
+                continue;
+            }
+            if (job->op == Operation::CommitRelocation) {
+                repair_->publishing(false);
+                restoring_ = false;
+                if (!job->error.empty() && job->recovery_state == RecoveryState::Ready) {
+                    repair_->invalidate_preview();
+                    repair_->message = job->error;
+                    repair_->check->set_focus();
+                    continue;
+                }
+                if (!job->error.empty()) {
+                    // The rename succeeded but durability still needs confirmation.
+                    auto retry = std::make_unique<FileJob>(Operation::ResolveSession, 0, 0);
+                    retry->session = session_;
+                    submit_profile(std::move(retry));
+                }
+                for (auto &move : job->relocations) {
+                    for (auto &[index, view] : skipped_views_) {
+                        if (index == move.slot && view.path == move.original.path)
+                            view = move.original.relocated(move.path, *move.preview, move.moved);
+                    }
+                    approved_moves_.push_back(std::move(move));
+                }
+                finish_repair(false);
                 continue;
             }
             if (job->op == Operation::PreviewRelocation) {
@@ -4585,8 +4624,15 @@ void EditorTabs::restore_marks(Editor &editor, const RecentEntry *source, const 
 }
 
 void EditorTabs::checkpoint(unsigned long selected) {
-    if (!tracking_ || restoring_ || committing_ || clearing_) return;
+    if (!tracking_ || restoring_ || committing_ || clearing_ || repairing()) return;
     if (explicit_files_ && !marks_active_) return;
+    auto job = session_snapshot(selected);
+    // An untouched startup placeholder may mean the volume is offline.
+    if (placeholder_ && !tabs_.empty() && job->layout.empty()) return;
+    submit_profile(std::move(job));
+}
+
+std::unique_ptr<FileJob> EditorTabs::session_snapshot(unsigned long selected) {
     if (!selected && window_.editor) selected = window_.editor->id_;
     auto job = std::make_unique<FileJob>(Operation::SaveSession, 0, 0);
     job->session = session_;
@@ -4616,8 +4662,9 @@ void EditorTabs::checkpoint(unsigned long selected) {
             return item.path == view.path;
         })) continue;
         auto copy = view;
-        if (copy.active && std::any_of(job->layout.begin(), job->layout.end(),
-                                     [](const auto &item) { return item.active; })) copy.active = false;
+        // The fallback editor shown while a volume is offline isn't the
+        // session's active tab. Keep that designation on its unresolved slot.
+        if (copy.active) for (auto &item : job->layout) item.active = false;
         job->layout.insert(job->layout.begin() + std::min(index, job->layout.size()), std::move(copy));
     }
     for (const auto &saved : archived_marks_) {
@@ -4625,9 +4672,7 @@ void EditorTabs::checkpoint(unsigned long selected) {
         if (std::none_of(job->layout.begin(), job->layout.end(), [&](const auto &view) { return view.path == saved.path; }))
             job->layout.push_back(saved);
     }
-    // An untouched startup placeholder may mean the volume is offline.
-    if (placeholder_ && !tabs_.empty() && job->layout.empty()) return;
-    submit_profile(std::move(job));
+    return job;
 }
 
 void EditorTabs::restore(bool startup, bool explicit_files) {
@@ -4691,6 +4736,7 @@ void EditorTabs::repair_paths() {
     }
     if (common.size() > 1) common.pop_back();
     repair_->from->set_text(common);
+    repair_->picked = {};
     repair_->to->set_text("");
     repair_->invalidate_preview();
     add_child(repair_);
@@ -4701,10 +4747,22 @@ void EditorTabs::repair_paths() {
 }
 
 void EditorTabs::finish_repair(bool apply) {
-    if (!repairing()) return;
+    if (!repairing() || repair_->saving) return;
     if (apply) {
-        for (auto &item : repair_->items)
-            if (item.selected && item.preview) approved_moves_.push_back(std::move(item));
+        if (!tracking_ || session_queue_.active || !session_queue_.jobs.empty()) {
+            repair_->message = "Session write pending. Try again or choose Later and review with F10.";
+            repair_->update();
+            return;
+        }
+        auto job = session_snapshot(0);
+        job->op = Operation::CommitRelocation;
+        for (const auto &item : repair_->items)
+            if (item.selected && item.preview) job->relocations.push_back(item);
+        if (job->relocations.empty()) return;
+        restoring_ = true;
+        repair_->publishing(true);
+        io_.submit(std::move(job));
+        return;
     }
     repair_->items.clear();
     window_.set_focus_scope(nullptr);
@@ -4727,18 +4785,8 @@ void EditorTabs::advance_restore() {
         job->relocations.push_back(std::move(approved_moves_.front()));
         approved_moves_.pop_front();
         const auto &item = job->relocations.front();
-        job->view = item.original;
-        auto &view = *job->view;
-        if (!item.moved) {
-            // A replacement has its own recovery history. Never give an old
-            // draft write access to it, even when its bytes happen to match.
-            view.draft_origin.reset();
-            view.base = *item.preview;
-            view.interpretation = Encoding::Utf8;
-        } else if (item.path != view.path && !view.draft_origin) {
-            view.draft_origin = std::make_shared<DraftOrigin>(DraftOrigin{view.path, view.base});
-        }
-        job->path = view.path = item.path;
+        job->view = item.original.relocated(item.path, *item.preview, item.moved);
+        job->path = item.path;
         job->store = std::make_shared<RecoveryStore>();
         io_.submit(std::move(job));
         return;
@@ -5163,7 +5211,7 @@ void EditorTabs::dispatch() {
             if (!job->relocations.empty()) {
                 const auto &item = job->relocations.front();
                 auto slot = std::find_if(skipped_views_.begin(), skipped_views_.end(), [&](const auto &entry) {
-                    return entry.first == item.slot && entry.second.path == item.original.path;
+                    return entry.first == item.slot && entry.second.path == item.path;
                 });
                 if (slot == skipped_views_.end() || job->confirm || !tracking_)
                     job->error = "Session or candidate changed. Preview again.";

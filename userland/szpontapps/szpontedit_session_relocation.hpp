@@ -11,9 +11,18 @@ public:
         add_child(from);
         add_child(to);
         add_child(list);
-        for (auto button : {check, toggle, apply, back}) add_child(button);
+        for (auto button : {check, toggle, apply, back, use_folder, browse}) add_child(button);
         from->set_placeholder("Old base folder");
         to->set_placeholder("New base folder");
+        to->on_text_changed.connect([this](const std::string &) { picked = {}; });
+        use_folder->on_click.connect([this]() {
+            int i = list->selected();
+            if (i < 0 || size_t(i) >= items.size()) return;
+            const auto &path = items[i].original.path;
+            auto end = path.rfind('/');
+            from->set_text(path.substr(0, end ? end : 1));
+            to->set_focus();
+        });
         for (auto field : {from, to}) field->on_text_changed.connect([this](const std::string &) {
             invalidate_preview();
         });
@@ -24,6 +33,7 @@ public:
 
     void invalidate_preview() {
         ++serial;
+        message.clear();
         check->set_enabled(true);
         check->set_text("Preview");
         for (auto &item : items) {
@@ -33,6 +43,16 @@ public:
             item.selected = item.moved = false;
         }
         refresh();
+    }
+
+    void publishing(bool busy) {
+        saving = busy;
+        for (auto button : {check, toggle, apply, back, use_folder, browse}) button->set_enabled(!busy);
+        from->set_enabled(!busy);
+        to->set_enabled(!busy);
+        list->set_enabled(!busy);
+        if (busy) message = "Checking selected files and saving the session…";
+        update();
     }
 
     void refresh() {
@@ -57,8 +77,11 @@ public:
         Widget::arrange(bounds);
         int gap = ui_px(8), row = ThemeManager::instance().control_height(), step = row + gap;
         int label = ui_px(108), w = (width() - 5 * gap) / 4;
-        from->set_bounds({label, step, width() - label - gap, row});
-        to->set_bounds({label, 2 * step, width() - label - gap, row});
+        int action = ui_px(142), field = std::max(1, width() - label - 2 * gap - action);
+        from->set_bounds({label, step, field, row});
+        to->set_bounds({label, 2 * step, field, row});
+        use_folder->set_bounds({width() - gap - action, step, action, row});
+        browse->set_bounds({width() - gap - action, 2 * step, action, row});
         list->set_bounds({gap, 3 * step, width() - 2 * gap, std::max(1, height() - 4 * step - gap)});
         int x = gap;
         for (auto button : {check, toggle, apply, back}) {
@@ -68,10 +91,16 @@ public:
     }
 
     unsigned long serial{};
+    bool saving{};
+    std::string message;
+    file_version_t picked{};
+    std::shared_ptr<SzpontUI::FilePicker> picker;
     std::vector<Relocation> items;
     std::shared_ptr<SzpontUI::TextBox> from{std::make_shared<SzpontUI::TextBox>()}, to{std::make_shared<SzpontUI::TextBox>()};
     std::shared_ptr<SzpontUI::ListBox> list{std::make_shared<SzpontUI::ListBox>()};
     std::shared_ptr<SzpontUI::Button> check{std::make_shared<SzpontUI::Button>("Preview")},
+        use_folder{std::make_shared<SzpontUI::Button>("Use row folder")},
+        browse{std::make_shared<SzpontUI::Button>("Browse…")},
         toggle{std::make_shared<SzpontUI::Button>("Toggle approval")},
         apply{std::make_shared<SzpontUI::Button>("Open selected")}, back{std::make_shared<SzpontUI::Button>("Later (Esc)")};
 
@@ -91,7 +120,7 @@ private:
             painter.draw_text({ui_px(8), y, width() - ui_px(16), from->height()}, text,
                               theme.default_font(), theme.text_primary());
         };
-        label(0, "Repair session — only verified moves are preselected. Toggle to approve a replacement.");
+        label(0, message.empty() ? "Repair session — only verified moves are preselected. Toggle to approve a replacement." : message.c_str());
         label(from->bounds().y, "Old folder");
         label(to->bounds().y, "New folder");
     }

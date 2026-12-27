@@ -107,9 +107,15 @@ struct Directory {
     // The filesystem checks both the counter and epoch inside its rename lock.
     bool publish(const std::string &from, const char *to, const file_version_t &source,
                  const file_version_t *destination = nullptr, const std::string *session = nullptr,
-                 const file_version_t *lease = nullptr, const RecoveryStore *intent = nullptr) const {
+                 const file_version_t *lease = nullptr, const RecoveryStore *intent = nullptr,
+                 const std::vector<Relocation> *moves = nullptr) const {
         for (int attempt = 0; attempt < 4; ++attempt) {
             auto epoch = szpont_tree_epoch();
+            // Bind the entire mapping to the same namespace epoch as rename.
+            if (moves && !std::all_of(moves->begin(), moves->end(), [](const auto &m) { return m.current(); })) {
+                errno = EAGAIN;
+                return false;
+            }
             file_version_t current{}, locked{};
             if (!valid() || fversion(fd, &current) || !same_generation(current, id) || (intent && !intent->current_intent()) ||
                 (session && (!lease || !private_folder() || szpont_lversion(session->c_str(), &locked) ||
@@ -1609,7 +1615,8 @@ bool inspect_profile(const Directory &dir, const std::string &path, const file_v
     return true;
 }
 
-bool resume_profile(const Directory &dir, const std::string &name, const file_version_t &lease, ProfileWrite &p) {
+bool resume_profile(const Directory &dir, const std::string &name, const file_version_t &lease, ProfileWrite &p,
+                    const std::vector<Relocation> *moves = nullptr) {
     const auto path = dir.path + "/" + name;
     const auto lock = path + ".lock";
     if (!same_generation(p.folder, dir.id) || !same_version(p.owner, lease) ||
@@ -1649,7 +1656,9 @@ bool resume_profile(const Directory &dir, const std::string &name, const file_ve
     }
     if (!inspect_profile(dir, path, lease, p)) return false;
     if (!p.published.filesystem) {
-        if (!p.journal.filesystem && !record_intent(dir, name, p)) return false;
+        // A relocation approval cannot be replayed after a crash without its
+        // live directory tokens. Only the atomic manifest rename commits it.
+        if (!moves && !p.journal.filesystem && !record_intent(dir, name, p)) return false;
         if (p.sync_file) {
             int fd = open(p.temporary.c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
             if (fd < 0) return false;
@@ -1660,17 +1669,20 @@ bool resume_profile(const Directory &dir, const std::string &name, const file_ve
             if (!ok) { errno = cause; return false; }
             p.sync_file = false;
         }
-        int fd = openat(dir.fd, (name + ".pending").c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) return false;
-        file_version_t observed{};
-        bool ok = private_file(fd) && !fversion(fd, &observed) && same_version(observed, p.journal) && !fsync(fd);
-        int sync_error = errno;
-        if (close(fd) && ok) return false;
-        if (!ok) { errno = sync_error; return false; }
+        if (p.journal.filesystem) {
+            int fd = openat(dir.fd, (name + ".pending").c_str(), O_RDWR | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+            if (fd < 0) return false;
+            file_version_t observed{};
+            bool ok = private_file(fd) && !fversion(fd, &observed) && same_version(observed, p.journal) && !fsync(fd);
+            int sync_error = errno;
+            if (close(fd) && ok) return false;
+            if (!ok) { errno = sync_error; return false; }
+        }
         if (fsync(dir.fd)) return false;
         p.attempted = true;
         bool renamed = dir.publish(p.temporary, path.c_str(), p.staged,
-                                   p.previous.filesystem ? &p.previous : nullptr, &lock, &lease);
+                                   p.previous.filesystem ? &p.previous : nullptr, &lock, &lease, nullptr, moves);
+        if (moves && renamed) p.published = p.staged;
         int cause = renamed ? 0 : errno;
         if (!inspect_profile(dir, path, lease, p) || !p.published.filesystem) {
             if (cause) errno = cause;
@@ -1683,7 +1695,8 @@ bool resume_profile(const Directory &dir, const std::string &name, const file_ve
 }
 
 bool publish_profile(const Directory &dir, const std::string &name, std::string &bytes,
-                     const file_version_t &expected, const file_version_t &lease, ProfileWrite &p) {
+                     const file_version_t &expected, const file_version_t &lease, ProfileWrite &p,
+                     const std::vector<Relocation> *moves = nullptr) {
     p = {};
     p.folder = dir.id;
     p.owner = lease;
@@ -1691,7 +1704,7 @@ bool publish_profile(const Directory &dir, const std::string &name, std::string 
     p.bytes = std::move(bytes);
     auto sum = fingerprint(p.bytes);
     p.bytes.append(reinterpret_cast<const char *>(&sum), sizeof(sum));
-    return resume_profile(dir, name, lease, p);
+    return resume_profile(dir, name, lease, p, moves);
 }
 
 bool recover_profile(const Directory &dir, const std::string &name, const file_version_t &lease,
@@ -2130,21 +2143,56 @@ static bool original_absent(const std::string &path) {
     return szpont_lversion(path.c_str(), &old) && errno == ENOENT;
 }
 
-void Relocation::inspect(const std::string &from, const std::string &to) {
+bool SessionBase::same_object(const SessionBase &other) const {
+    return boot && boot == other.boot && version.filesystem && same_generation(version, other.version) &&
+           device == other.device && inode == other.inode;
+}
+
+SessionTab SessionTab::relocated(const std::string &destination, const SessionBase &image, bool verified) const {
+    auto view = *this;
+    view.path = destination;
+    view.base = image;
+    if (!verified) {
+        // A copy inherits the view and decoding, never a draft's write target.
+        view.draft_origin.reset();
+        if (image.hash != base.hash) view.selection.reset();
+    } else if (path != destination && !draft_origin) {
+        view.draft_origin = std::make_shared<DraftOrigin>(DraftOrigin{path, base});
+    }
+    return view;
+}
+
+bool Relocation::current() const {
+    if (!preview || !attached(root, root_id) || !attached(folder(path), preview->parent)) return false;
+    // Reject a symlink in the relative suffix, including one substituted
+    // between preview and publication that leads back to the same leaf.
+    for (size_t i = path.find('/', root.size() + (root != "/")); i != path.npos; i = path.find('/', i + 1)) {
+        struct stat st{};
+        if (lstat(path.substr(0, i).c_str(), &st) || !S_ISDIR(st.st_mode)) return false;
+    }
+    file_version_t now{};
+    return !szpont_lversion(path.c_str(), &now) && same_version(preview->version, now) &&
+           (!moved || path == original.path || original_absent(original.path));
+}
+
+void Relocation::inspect(const std::string &from, const std::string &to, const file_version_t &directory) {
     auto prefix = [](std::string path) {
         if (!path.empty() && path.back() != '/') path += '/';
         return path;
     };
-    auto root = prefix(from);
+    auto source = prefix(from);
     if (!session_path(from) || !session_path(to) || !session_path(original.path)) {
         status = "Use absolute paths without . or ..";
         return;
     }
-    if (original.path.compare(0, root.size(), root)) {
+    if (original.path.compare(0, source.size(), source)) {
         status = "Outside old folder";
         return;
     }
-    path = prefix(to) + original.path.substr(root.size());
+    root = to;
+    root_id = directory;
+    path = prefix(to) + original.path.substr(source.size());
+    if (!root_id.filesystem) { status = "New folder unavailable or replaced"; return; }
     Document doc;
     doc.path = path;
     if (!valid_name(path)) { status = "Path too long"; return; }
@@ -2155,18 +2203,27 @@ void Relocation::inspect(const std::string &from, const std::string &to) {
         return;
     }
     preview = SessionBase::capture(doc);
+    if (!current()) {
+        preview.reset();
+        status = "Folder changed or linked subfolder";
+        return;
+    }
     auto change = original.base.compare(doc);
-    moved = selected = change == DiskChange::Unchanged && (path == original.path || original_absent(original.path));
-    status = moved ? (path == original.path ? "Available" : "Moved") :
-             change == DiskChange::Replaced ? "Replaced" :
-             change == DiskChange::Contents || (original.base.version.filesystem && original.base.hash != preview->hash)
-                 ? "Content or version changed" : "Different or unverified location";
+    bool absent = path == original.path || original_absent(original.path);
+    moved = selected = change == DiskChange::Unchanged && absent && preview->links == 1;
+    if (moved) status = path == original.path ? "Original" : "Moved original";
+    else if (!original.base.version.filesystem) status = "Unverified session entry";
+    else if (preview->links > 1 || (!absent && original.base.same_object(*preview))) status = "Ambiguous alias";
+    else if (original.base.hash != preview->hash) status = original.base.same_object(*preview) ? "Edited" : "Replaced / different contents";
+    else if (result == FileResult::TooLarge) status = "Large file — identity uncertain";
+    else if (!original.base.same_object(*preview)) status = "Matching bytes — possible copy";
+    else if (change == DiskChange::Folder) status = "Different parent folder";
+    else status = "Version or permissions changed";
 }
 
 bool Relocation::matches(const Document &doc) const {
-    return preview && path == doc.path && preview->matches_snapshot(doc) &&
-           preview->compare(doc) == DiskChange::Unchanged &&
-           (!moved || path == original.path || original_absent(original.path));
+    return current() && path == doc.path && preview->matches_snapshot(doc) &&
+           preview->compare(doc) == DiskChange::Unchanged;
 }
 
 Bookmark Bookmark::capture(std::string_view text, size_t offset) {
@@ -2631,10 +2688,10 @@ bool SessionStore::load(std::vector<SessionTab> &tabs) {
     return decode_session(std::move(bytes), tabs);
 }
 
-bool SessionStore::save(const std::vector<SessionTab> &tabs) {
+bool SessionStore::save(const std::vector<SessionTab> &tabs, const std::vector<Relocation> *moves) {
     if (tabs.size() > session_limit || !acquire()) return false;
     // The queue keeps the original request at its head until it resolves.
-    if (pending_.folder.filesystem) return resolve();
+    if (pending_.folder.filesystem) return !moves && resolve();
     std::string bytes(session_magic);
     for (const auto &tab : tabs) {
         if (!valid_name(tab.path)) return false;
@@ -2681,7 +2738,15 @@ bool SessionStore::save(const std::vector<SessionTab> &tabs) {
             bytes.append(reinterpret_cast<const char *>(&check), sizeof(check));
         }
     }
-    if (!publish_profile(*directory_, name_, bytes, expected_, lease_, pending_)) return false;
+    if (!publish_profile(*directory_, name_, bytes, expected_, lease_, pending_, moves)) {
+        if (moves && !pending_.published.filesystem) {
+            int cause = errno;
+            if (pending_.staged.filesystem) directory_->publish(pending_.temporary, nullptr, pending_.staged);
+            pending_ = {};
+            errno = cause;
+        }
+        return false;
+    }
     expected_ = pending_.published;
     pending_ = {};
     return true;
@@ -4560,9 +4625,61 @@ void FileJob::run() {
         if (!preferences_operation(*this)) failed_profile("Defaults");
         else if (op != Operation::LoadPreferences) preferences = merged_preferences;
         break;
-    case Operation::PreviewRelocation:
-        for (auto &item : relocations) item.inspect(path, new_folder);
+    case Operation::PreviewRelocation: {
+        if (new_folder.size() > 1 && new_folder.back() == '/') new_folder.pop_back();
+        file_version_t root{};
+        if (session_path(new_folder)) {
+            Directory dir(new_folder);
+            if (dir.valid() && (!destination_parent.filesystem || same_generation(dir.id, destination_parent))) root = dir.id;
+        }
+        for (auto &item : relocations) item.inspect(path, new_folder, root);
+        for (auto &item : relocations) {
+            if (!item.preview) continue;
+            for (const auto &other : relocations) {
+                if (&other == &item || !other.preview || !item.preview->same_object(*other.preview)) continue;
+                item.selected = item.moved = false;
+                item.status = "Ambiguous — select only one alias";
+                break;
+            }
+        }
         break;
+    }
+    case Operation::CommitRelocation: {
+        // Preflight every selected image before staging a single layout. Do
+        // not acquire recovery leases or keep a batch of decoded files in RAM.
+        for (const auto &move : relocations) {
+            auto slot = std::find_if(layout.begin(), layout.end(), [&](const auto &tab) {
+                return !tab.pending && !tab.bookmarks_only && tab.path == move.original.path;
+            });
+            if (!move.preview || slot == layout.end() || std::any_of(layout.begin(), layout.end(), [&](const auto &tab) {
+                if (&tab == &*slot || tab.bookmarks_only) return false;
+                return tab.path == move.path || (tab.pending ? same_generation(tab.pending->version, move.preview->version)
+                                                          : tab.base.same_object(*move.preview));
+            })) {
+                error = "Destination belongs to another tab. Review the selection.";
+                break;
+            }
+            Document candidate;
+            candidate.path = move.path;
+            auto result = load_file(move.path, candidate.saved, candidate.identity, candidate.version,
+                                    candidate.parent, nullptr, &candidate.parent_info);
+            if ((result != FileResult::Ok && result != FileResult::TooLarge) || !move.matches(candidate)) {
+                error = "File or folder changed. Preview again.";
+                break;
+            }
+            if (result == FileResult::Ok && !candidate.baseline.decode(candidate.saved, slot->interpretation)) {
+                error = "Cannot decode " + move.path + " with the saved encoding.";
+                break;
+            }
+            *slot = move.original.relocated(move.path, *move.preview, move.moved);
+        }
+        if (error.empty() && !session->save(layout, &relocations)) {
+            recovery_state = session->state();
+            error = errno == EAGAIN ? "Session or directory changed. Preview again." :
+                    profile_error("Session", recovery_state, errno);
+        }
+        break;
+    }
     case Operation::LoadSession:
         if (!session->load(layout)) error = session->state() == RecoveryState::Ready ?
             "Cannot read saved session." : profile_error("Session", session->state(), errno);

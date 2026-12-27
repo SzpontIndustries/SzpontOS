@@ -199,6 +199,7 @@ struct SessionBase {
     unsigned long type{}, volume{};
 
     static SessionBase capture(const Document &document);
+    bool same_object(const SessionBase &other) const;
     DiskChange compare(const Document &document) const;
     bool matches_snapshot(const Document &document) const;
 };
@@ -347,6 +348,7 @@ struct SessionTab {
     unsigned long text_hash{};
     bool bookmarks_only{};
     std::shared_ptr<const DraftOrigin> draft_origin{};
+    SessionTab relocated(const std::string &destination, const SessionBase &image, bool verified) const;
 };
 
 struct Relocation {
@@ -354,8 +356,11 @@ struct Relocation {
     SessionTab original;
     std::string path, status;
     std::optional<SessionBase> preview;
+    std::string root;
+    file_version_t root_id{};
     bool moved{}, selected{};
-    void inspect(const std::string &from, const std::string &to);
+    void inspect(const std::string &from, const std::string &to, const file_version_t &directory);
+    bool current() const;
     bool matches(const Document &doc) const;
 };
 
@@ -374,7 +379,7 @@ public:
     SessionStore(const SessionStore &) = delete;
     ~SessionStore();
     bool load(std::vector<SessionTab> &tabs);
-    bool save(const std::vector<SessionTab> &tabs);
+    bool save(const std::vector<SessionTab> &tabs, const std::vector<Relocation> *moves = nullptr);
     RecoveryState state() const { return pending_.state; }
     bool initialized() const { return initialized_; }
     bool resolve();
@@ -414,7 +419,7 @@ enum class Operation { PrepareBatch, LoadBatch, SelectBatch, SkipBatch, EndBatch
                        Page, EditRange, Export, Collection, SearchTabs, RecoverProfile, LoadPreferences, SavePreferences, ResetPreferences,
                        ListVersions, ListArchive, ReadVersion, RestoreVersion, ClearVersions,
                        CompareDocument, ApplyDocument, InsertDocument,
-                       LoadSession, PreviewRelocation, ResolveSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
+                       LoadSession, PreviewRelocation, CommitRelocation, ResolveSession, SaveSession, ClearSession, Open, Reload, Inspect, FollowRename, Compare, Merge, Save, Publish, Claim, Remove,
                        ListRecent, RefreshRecent, SetHistory, Forget, ClearRecent, Remember, RenameRecent, UpdateVersion, UpdatePosition,
                        RememberClosed, ConsumeClosed };
 
