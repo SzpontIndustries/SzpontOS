@@ -13,13 +13,19 @@ struct input {
     int fd;
     uint64_t skip;
     size_t pos, end;
+    int read_error;
     unsigned char data[16384];
 };
 
 static bool silent, list;
 
 static int usage(void) {
-    fprintf(stderr, "Usage: cmp [-s | -l] [-n COUNT] [-i SKIP1[:SKIP2]] [--] FILE1 [FILE2 [SKIP1 [SKIP2]]]\n");
+    fprintf(stderr, "Usage: cmp [-s | -l] [-n COUNT] [-i SKIP1[:SKIP2]] [--] FILE1 [FILE2 [SKIP1 [SKIP2]]]\n"
+                    "       cmp --files0-from=FILE [--retry0] [--] SOURCE_DIR DEST_DIR\n"
+                    "  FILE contains NUL-terminated relative document paths (- reads stdin).\n"
+                    "  --retry0  write only different or missing copies as NUL paths to stdout\n"
+                    "            for cp --parents --files0-from=- from SOURCE_DIR; report on stderr.\n"
+                    "  Exit: 0 identical, 1 copies need transfer, 2 verification incomplete.\n");
     return 2;
 }
 
@@ -85,7 +91,10 @@ static bool refill(struct input *in, uint64_t limit) {
     do {
         n = read(in->fd, in->data, want);
     } while (n < 0 && errno == EINTR);
-    if (n < 0) return false;
+    if (n < 0) {
+        in->read_error = errno;
+        return false;
+    }
     in->pos = 0;
     in->end = n;
     return true;
@@ -165,14 +174,27 @@ static int compare(struct input *a, struct input *b, uint64_t limit) {
     return status;
 }
 
+#include "cmp_collection.h"
+
 int main(int argc, char **argv) {
     static struct input inputs[2] = {{.fd = -1}, {.fd = -1}};
     uint64_t limit = UINT64_MAX;
-    bool have_skip = false;
+    bool have_skip = false, have_limit = false, retry0 = false;
+    const char *manifest = NULL;
     int i = 1;
     while (i < argc && argv[i][0] == '-' && argv[i][1]) {
         const char *p = argv[i++] + 1;
         if (!strcmp(p, "-")) break;
+        if (!strcmp(p, "-retry0")) {
+            retry0 = true;
+            continue;
+        }
+        if (!strncmp(p, "-files0-from=", 13) || !strcmp(p, "-files0-from")) {
+            if (manifest || (!p[12] && i == argc)) return usage();
+            manifest = p[12] ? p + 13 : argv[i++];
+            if (!*manifest) return usage();
+            continue;
+        }
         while (*p) {
             char opt = *p++;
             if (opt == 's') silent = true;
@@ -181,6 +203,7 @@ int main(int argc, char **argv) {
                 if (!*p && i == argc) return usage();
                 const char *arg = *p ? p : argv[i++];
                 if (opt == 'n') {
+                    have_limit = true;
                     if (!number(arg, &limit, NULL)) return usage();
                 } else {
                     const char *rest;
@@ -195,6 +218,11 @@ int main(int argc, char **argv) {
         }
     }
     int count = argc - i;
+    if (manifest || retry0) {
+        if (!manifest || count != 2 || silent || list || have_skip || have_limit) return usage();
+        signal(SIGPIPE, SIG_IGN);
+        return compare_collection(manifest, argv + i, retry0, inputs);
+    }
     if ((silent && list) || count < 1 || count > (have_skip ? 2 : 4)) return usage();
     inputs[0].name = argv[i];
     inputs[1].name = count > 1 ? argv[i + 1] : "-";
