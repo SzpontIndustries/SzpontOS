@@ -6,17 +6,58 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <set>
 #include <string_view>
 #include <strings.h>
 #include <sys/stat.h>
 #include <tuple>
+#include <unistd.h>
 #include <X11/Xlib.h>
 
 using namespace SzpontDesktop;
 
 namespace {
-enum ExitCode { Usage = 1, DocumentError, AssociationError, LaunchError };
-constexpr const char *usage = "Usage: xdg-open [--] PATH|file:///PATH ...\n";
+enum ExitCode { Usage = 1, DocumentError, AssociationError, LaunchError, Cancelled,
+                Conflict, PublishedUnsynced, PartialLaunch };
+constexpr const char *usage =
+    "Usage: xdg-open [--list | --query | --reset | --choose | --app ID] [--remember] [--] PATH|file:///PATH ...\n"
+    "  --list       List compatible applications per MIME type (* = default)\n"
+    "  --query      Print MIME type and default application ID\n"
+    "  --reset      Remove account overrides without opening documents\n"
+    "  --choose     Choose once per MIME type on the controlling terminal\n"
+    "  --app ID     Open once with a compatible desktop ID\n"
+    "  --remember   Save --choose or --app selections for this account\n";
+
+enum class Mode { Open, List, Query, Reset, Choose, App };
+struct Options {
+    Mode mode{Mode::Open};
+    bool remember{};
+    std::string id;
+    std::vector<const char *> operands;
+
+    bool parse(int argc, char **argv) {
+        bool options = true;
+        for (int i = 1; i < argc; ++i) {
+            std::string_view arg(argv[i]);
+            if (!options || arg.empty() || arg.front() != '-') operands.push_back(argv[i]);
+            else if (arg == "--") options = false;
+            else if (arg == "--remember" && !remember) remember = true;
+            else if (mode != Mode::Open) return false;
+            else if (arg == "--list") mode = Mode::List;
+            else if (arg == "--query") mode = Mode::Query;
+            else if (arg == "--reset") mode = Mode::Reset;
+            else if (arg == "--choose") mode = Mode::Choose;
+            else if (arg == "--app" && ++i < argc) {
+                mode = Mode::App;
+                id = argv[i];
+                if (id.size() >= 8 && id.compare(id.size() - 8, 8, ".desktop") == 0) id.resize(id.size() - 8);
+                if (id.empty() || id.front() == '-' || id.find_first_of("/;\r\n") != id.npos) return false;
+            } else return false;
+        }
+        return !operands.empty() && (!remember || mode == Mode::Choose || mode == Mode::App);
+    }
+};
 
 int hex_digit(char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -59,35 +100,85 @@ bool local_path(std::string_view arg, std::string &path) {
 
 struct Handler {
     XdgApp app;
-    size_t limit{};
+    std::vector<XdgApp> candidates;
+    size_t count{};
 
     // Include every field that can change Exec expansion or the launch context
     // if the desktop entry is replaced between MIME lookups.
-    auto key() const {
+    static auto key(const XdgApp &app) {
         return std::tie(app.id, app.desktop_file, app.exec, app.name, app.icon,
-                        app.path, app.try_exec, app.terminal);
+                        app.path, app.try_exec, app.terminal, app.startup_class);
     }
 };
 
-bool resolve(const std::string &mime, Handler &handler) {
+// The registry returns eligible handlers in default-first order. Capture the
+// version in that same scan so a later prompt cannot silently rebase a choice.
+int resolve(const std::string &mime, std::vector<XdgApp> &apps, bool only_default,
+            XdgRegistry::Version &version) {
     int error = 0;
-    auto &app = handler.app;
-    app = XdgRegistry::default_application(mime, &error);
+    if (only_default) {
+        auto app = XdgRegistry::default_application(mime, &error);
+        if (!app.id.empty()) apps.push_back(std::move(app));
+    } else apps = XdgRegistry::scan_applications(mime, version, error);
     if (error) {
         fprintf(stderr, "xdg-open: mimeapps.list (%s): %s\n", mime.c_str(), strerror(error));
-        return false;
+        return AssociationError;
     }
     // The bundled file manager accepts one directory but has no MIME entry.
-    if (app.id.empty() && mime == "inode/directory") {
+    if (apps.empty() && mime == "inode/directory") {
+        auto &app = apps.emplace_back();
         app.id = "szponter";
+        app.name = "Szponter";
         app.exec = "/usr/bin/szponter %f";
     }
-    handler.limit = app.document_batch_size();
-    if (!handler.limit) {
+    apps.erase(std::remove_if(apps.begin(), apps.end(), [](const auto &app) {
+        return !app.document_batch_size();
+    }), apps.end());
+    if (apps.empty()) {
         fprintf(stderr, "xdg-open: no usable application for %s\n", mime.c_str());
-        return false;
+        return AssociationError;
     }
-    return true;
+    return 0;
+}
+
+std::string printable(std::string text) {
+    for (char &c : text) if (static_cast<unsigned char>(c) < 32 || c == 127) c = '?';
+    return text;
+}
+
+int choose(int tty, const std::string &mime, Handler &handler) {
+    if (dprintf(tty, "%s (%zu documents)\n", mime.c_str(), handler.count) < 0) return AssociationError;
+    const auto &apps = handler.candidates;
+    for (size_t i = 0; i < apps.size(); ++i) {
+        const auto &app = apps[i];
+        if (dprintf(tty, " %c %zu. %s [%s]%s\n", i ? ' ' : '*', i + 1, printable(app.name).c_str(),
+                    printable(app.id).c_str(), app.terminal ? " (terminal)" : "") < 0) return AssociationError;
+    }
+    for (;;) {
+        if (dprintf(tty, "Choose 1-%zu (0, q or Enter to cancel): ", apps.size()) < 0) return AssociationError;
+        char line[32];
+        size_t n = 0;
+        bool invalid = false;
+        for (;;) {
+            char c;
+            ssize_t got = read(tty, &c, 1);
+            if (!got || (got < 0 && errno == EINTR)) return Cancelled;
+            if (got < 0) { perror("xdg-open: /dev/tty"); return AssociationError; }
+            if (c == '\n' || c == '\r') break;
+            if (!c || n == sizeof(line) - 1) invalid = true;
+            else line[n++] = c;
+        }
+        if (invalid) continue;
+        line[n] = 0;
+        if (!n || !strcmp(line, "q") || !strcmp(line, "Q") || !strcmp(line, "0")) return Cancelled;
+        char *end;
+        errno = 0;
+        auto number = strtoul(line, &end, 10);
+        if (!errno && !*end && line[0] >= '0' && line[0] <= '9' && number && number <= apps.size()) {
+            handler.app = apps[number - 1];
+            return 0;
+        }
+    }
 }
 
 bool same_object(const file_version_t &a, const file_version_t &b) {
@@ -144,21 +235,76 @@ struct Batch {
     const Handler *handler;
     std::vector<Document> documents;
 
-    bool validate(size_t start, size_t count, std::vector<DocumentLaunch::File> &files) const {
-        files.reserve(count);
+    int validate(size_t start, size_t count, Mode mode, std::vector<DocumentLaunch::File> *files = nullptr) const {
+        std::set<std::string> types;
         for (size_t i = start; i < start + count; ++i) {
             const auto &doc = documents[i];
             std::string type;
-            if (!doc.probe(type)) return false;
-            if (type != doc.mime) return doc.fail("document type changed");
-            files.push_back({doc.path, doc.version, doc.directory});
+            if (!doc.probe(type)) return DocumentError;
+            if (type != doc.mime) {
+                doc.fail("document type changed");
+                return DocumentError;
+            }
+            types.insert(type);
+            if (files) files->push_back({doc.path, doc.version, doc.directory});
+        }
+        // A shared %F/%U entry must still be eligible for every type in this exec.
+        for (const auto &mime : types) {
+            if (mode == Mode::Reset) break;
+            std::vector<XdgApp> apps;
+            XdgRegistry::Version version;
+            if (int error = resolve(mime, apps, mode == Mode::Open, version)) return error;
+            if (std::none_of(apps.begin(), apps.end(), [&](const auto &app) {
+                return Handler::key(app) == Handler::key(handler->app);
+            })) {
+                fprintf(stderr, "xdg-open: application %s changed or unavailable for %s\n",
+                        handler->app.id.c_str(), mime.c_str());
+                return Conflict;
+            }
         }
         // Probing later operands can take time. Check earlier versions again.
         for (size_t i = start; i < start + count; ++i)
-            if (!documents[i].current()) return false;
-        return true;
+            if (!documents[i].current()) return DocumentError;
+        return 0;
     }
 };
+
+int validate_selection(const std::vector<Batch> &batches, Mode mode) {
+    for (const auto &batch : batches)
+        if (int error = batch.validate(0, batch.documents.size(), mode)) return error;
+    for (const auto &batch : batches)
+        for (const auto &doc : batch.documents) if (!doc.current()) return DocumentError;
+    return 0;
+}
+
+int publish(const std::vector<Batch> &batches, Mode mode, const XdgRegistry::Choices &choices,
+            const XdgRegistry::Versions &versions) {
+    if (int error = validate_selection(batches, mode)) return error;
+    // The registry may block on another writer and fsync the staged list.
+    // Check again under the registry lock, before the guarded rename.
+    int rejected = 0;
+    auto result = XdgRegistry::update_defaults(choices, versions, [&](const auto &, const auto &) {
+        rejected = validate_selection(batches, mode);
+        return rejected ? ECANCELED : 0;
+    });
+    if (rejected) return rejected;
+    using Update = XdgRegistry::UpdateStatus;
+    switch (result.status) {
+    case Update::Conflict:
+        fprintf(stderr, "xdg-open: association conflict for %s; retry with current settings\n", result.mime.c_str());
+        return Conflict;
+    case Update::PublishedUnsynced:
+        fprintf(stderr, "xdg-open: defaults published but synchronization failed: %s\n", strerror(result.error));
+        return PublishedUnsynced;
+    case Update::Failed:
+        fprintf(stderr, "xdg-open: cannot update mimeapps.list: %s\n", strerror(result.error));
+        return AssociationError;
+    case Update::Published:
+    case Update::Unchanged:
+        return 0;
+    }
+    return AssociationError;
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -166,43 +312,88 @@ int main(int argc, char **argv) {
         fputs(usage, stdout);
         return 0;
     }
+    Options options;
+    if (!options.parse(argc, argv)) {
+        fputs(usage, stderr);
+        return Usage;
+    }
+    const auto mode = options.mode;
+    const bool persist = options.remember || mode == Mode::Reset;
+    std::vector<Document> documents;
     std::map<std::string, Handler> handlers;
-    std::vector<Batch> batches;
-    bool options = true;
-    for (int i = 1; i < argc; ++i) {
-        if (options && !strcmp(argv[i], "--")) {
-            options = false;
-            continue;
-        }
-        if (options && argv[i][0] == '-') {
-            fprintf(stderr, "xdg-open: unknown option '%s'; use -- before paths\n", argv[i]);
-            return Usage;
-        }
-        Document doc;
-        if (!local_path(argv[i], doc.operand)) {
-            fprintf(stderr, "xdg-open: invalid or unsupported URI: %s\n", argv[i]);
+    std::vector<std::string> types;
+    for (auto operand : options.operands) {
+        auto &doc = documents.emplace_back();
+        if (!local_path(operand, doc.operand)) {
+            fprintf(stderr, "xdg-open: invalid or unsupported URI: %s\n", operand);
             return DocumentError;
         }
         if (!doc.prepare()) return DocumentError;
+        if (!handlers[doc.mime].count++) types.push_back(doc.mime);
+    }
 
-        // Resolve once per type, but collect by handler in first-seen order.
-        // JPEG and PNG can share one %F even with other operands in between.
-        auto [it, inserted] = handlers.try_emplace(doc.mime);
-        auto &handler = it->second;
-        if (inserted && !resolve(doc.mime, handler)) {
-            doc.fail("cannot resolve application");
+    XdgRegistry::Versions versions;
+    XdgRegistry::Choices choices;
+    // Snapshot all types before the first prompt, including later groups.
+    for (const auto &mime : types) {
+        auto &handler = handlers.at(mime);
+        auto &apps = handler.candidates;
+        const auto &supported = XdgRegistry::document_types();
+        if (persist && std::find(supported.begin(), supported.end(), mime) == supported.end()) {
+            fprintf(stderr, "xdg-open: account overrides unsupported for %s\n", mime.c_str());
             return AssociationError;
         }
+        if (mode == Mode::Reset) {
+            if (int error = XdgRegistry::read_version(mime, versions[mime])) {
+                fprintf(stderr, "xdg-open: mimeapps.list (%s): %s\n", mime.c_str(), strerror(error));
+                return AssociationError;
+            }
+            choices[mime] = {};
+            continue;
+        }
+        if (int error = resolve(mime, apps, mode == Mode::Open || mode == Mode::Query, versions[mime])) return error;
+        if (mode == Mode::App) {
+            auto found = std::find_if(apps.begin(), apps.end(), [&](const auto &app) { return app.id == options.id; });
+            if (found == apps.end()) {
+                fprintf(stderr, "xdg-open: %s is not available for %s\n", options.id.c_str(), mime.c_str());
+                return AssociationError;
+            }
+            handler.app = *found;
+        } else handler.app = apps.front();
+    }
+    if (mode == Mode::List || mode == Mode::Query) {
+        for (const auto &mime : types) {
+            const auto &handler = handlers.at(mime);
+            if (mode == Mode::Query) printf("%s\t%s\n", mime.c_str(), printable(handler.app.id).c_str());
+            else for (const auto &app : handler.candidates)
+                printf("%s\t%c\t%s\t%s%s\n", mime.c_str(), app.id == handler.app.id ? '*' : '-',
+                       printable(app.id).c_str(), printable(app.name).c_str(), app.terminal ? " (terminal)" : "");
+        }
+        return 0;
+    }
+    if (mode == Mode::Choose) {
+        int tty = open("/dev/tty", O_RDWR | O_CLOEXEC);
+        if (tty < 0) { perror("xdg-open: /dev/tty"); return AssociationError; }
+        int error = 0;
+        for (const auto &mime : types) if ((error = choose(tty, mime, handlers.at(mime)))) break;
+        close(tty);
+        if (error == Cancelled) fputs("xdg-open: cancelled\n", stderr);
+        if (error) return error;
+    }
+
+    // Preserve operand order when different MIME types share one %F/%U.
+    std::vector<Batch> batches;
+    for (auto &doc : documents) {
+        auto &handler = handlers.at(doc.mime);
+        if (options.remember) choices[doc.mime] = handler.app.id;
+        const auto limit = mode == Mode::Reset ? documents.size() : handler.app.document_batch_size();
         auto batch = std::find_if(batches.begin(), batches.end(), [&](const Batch &candidate) {
-            return candidate.documents.size() < handler.limit && candidate.handler->key() == handler.key();
+            return candidate.documents.size() < limit && Handler::key(candidate.handler->app) == Handler::key(handler.app);
         });
         if (batch == batches.end()) batch = batches.insert(batch, Batch{&handler, {}});
         batch->documents.push_back(std::move(doc));
     }
-    if (batches.empty()) {
-        fputs(usage, stderr);
-        return Usage;
-    }
+    if (mode == Mode::Reset) return publish(batches, mode, choices, versions);
     // Check the same DISPLAY and XAUTHORITY that execvp will inherit. A stale
     // DISPLAY would otherwise only fail after the exec status pipe closed.
     const char *display = getenv("DISPLAY");
@@ -217,6 +408,13 @@ int main(int argc, char **argv) {
     }
     XCloseDisplay(connection);
     const auto terminal = DesktopConfig::load().terminal;
+    if (options.remember) {
+        if (int error = publish(batches, mode, choices, versions)) return error;
+    } else if (mode == Mode::Choose && batches.size() > 1) {
+        // A change during the prompt should fail the entire selection before
+        // opening an earlier, still valid group, even for one-shot choices.
+        if (int error = validate_selection(batches, mode)) return error;
+    }
     size_t launched = 0;
     for (const auto &batch : batches) {
         const auto &app = batch.handler->app;
@@ -224,8 +422,8 @@ int main(int argc, char **argv) {
         for (size_t start = 0; start < batch.documents.size();) {
             size_t count = std::min(limit, batch.documents.size() - start);
             std::vector<DocumentLaunch::File> files;
-            bool valid = batch.validate(start, count, files);
-            if (valid) {
+            int error = batch.validate(start, count, mode, &files);
+            if (!error) {
                 if (app.launch_documents(files, terminal, {}, XdgApp::LaunchMode::Detached) >= 0) {
                     start += count;
                     ++launched;
@@ -234,9 +432,12 @@ int main(int argc, char **argv) {
                 if (errno == E2BIG && count > 1) { limit = count / 2; continue; }
                 fprintf(stderr, "xdg-open: cannot launch %s for %s: %s\n",
                         app.id.c_str(), files.front().path.c_str(), strerror(errno));
+                error = LaunchError;
             }
-            if (launched) fprintf(stderr, "xdg-open: already launched %zu groups\n", launched);
-            return valid ? LaunchError : DocumentError;
+            if (options.remember) fputs("xdg-open: account defaults already saved\n", stderr);
+            if (!launched) return error;
+            fprintf(stderr, "xdg-open: already launched %zu groups; remaining documents not opened\n", launched);
+            return PartialLaunch;
         }
     }
     return 0;
