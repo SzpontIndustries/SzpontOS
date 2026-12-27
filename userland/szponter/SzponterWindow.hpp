@@ -56,6 +56,7 @@ struct FileItem {
     dev_t target_device{};
     ino_t target_inode{};
     size_t match_line{}, match_column{};
+    size_t nano_column{}; // One-based; zero for non-UTF-8 hits.
     std::string excerpt{};
     std::string match_encoding{};
     timespec modified{};

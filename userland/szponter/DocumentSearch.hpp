@@ -5,6 +5,7 @@
 #include <SzpontUI/Core/String.hpp>
 #include <SzpontUI/Core/Utf8.hpp>
 #include <cstring>
+#include <wchar.h>
 
 namespace Szponter {
 
@@ -43,6 +44,8 @@ class DocumentDecoder {
 public:
     explicit DocumentDecoder(const SzpontDesktop::LegacyText::CodePage *page = nullptr) : page_(page) {}
     bool may_retry_legacy() const { return invalid_utf8_ && !bom_; }
+    bool utf8() const { return !page_ && !wide_; }
+    bool utf8_bom() const { return utf8() && bom_; }
     char *data() { return bytes_ + retained_; }
     static constexpr size_t block_size = 16384;
 
@@ -118,6 +121,24 @@ public:
         }
         previous_ = cp;
         return start_ + 1;
+    }
+};
+
+// nano's actual_x() walks display cells with advance_over(), not graphemes.
+// The system nanorc uses nano's default eight-cell tab stops.
+class NanoColumn {
+    size_t next_{};
+public:
+    size_t push(unsigned cp) {
+        size_t start = next_;
+        if (cp == '\t') next_ += 8 - next_ % 8;
+        else if (cp < 32 || (cp >= 127 && cp < 160)) next_ += 2;
+        else if (cp < 128) ++next_;
+        else {
+            int width = wcwidth(static_cast<wchar_t>(cp));
+            next_ += width < 0 ? 1 : width;
+        }
+        return start + 1;
     }
 };
 

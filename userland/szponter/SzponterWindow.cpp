@@ -662,7 +662,10 @@ void SzponterWindow::select_row(int row, bool all, bool toggle) {
 struct SzponterWindow::OpenJob {
     using Registry = SzpontDesktop::XdgRegistry;
     using App = SzpontDesktop::XdgApp;
+    using Format = App::PositionFormat;
     enum class Step { Resolve, Launch, Save } step{Step::Resolve};
+    enum class Fallback { Ask, Edit, Skip } fallback{Fallback::Ask};
+    size_t incompatible{};
     unsigned long id{}, navigation{};
     file_version_t directory{};
     std::string cwd;
@@ -708,6 +711,10 @@ struct SzponterWindow::OpenJob {
         types.resize(items.size());
         for (size_t i = 0; i < items.size() && !cancelled; ++i) {
             const auto &item = items[i];
+            if (item.match_line && !item.version.filesystem) {
+                fail(i, "Selection changed. Repeat the search.");
+                continue;
+            }
             if (!present(item)) { fail(i, "File changed or unavailable"); continue; }
             // Desktop entries are launchable only by explicit single activation.
             if (!choose && items.size() == 1 && item.type == FileType::DesktopApp) {
@@ -761,19 +768,50 @@ struct SzponterWindow::OpenJob {
         }
         // Preserve visible order within a handler, even across different MIME types.
         using Key = std::tuple<std::string, std::string, std::string, std::string, bool>;
-        std::map<Key, std::vector<size_t>> groups;
+        struct Group {
+            const App *app{};
+            std::vector<size_t> indices;
+        };
+        std::map<Key, Group> groups;
+        std::map<std::string, App> editors;
+        incompatible = 0;
         for (size_t i = 0; i < types.size(); ++i) {
+            if (cancelled) return;
             if (types[i].empty()) continue;
-            const auto &app = handlers.at(types[i]).app;
-            if (app.exec.empty()) { fail(i, "Application unavailable"); continue; }
-            groups[{app.desktop_file, app.exec, app.path, app.try_exec, app.terminal}].push_back(i);
+            const auto &handler = handlers.at(types[i]);
+            const App *app = &handler.app;
+            if (app->exec.empty()) { fail(i, "Application unavailable"); continue; }
+            if (items[i].match_line && !items[i].nano_column && app->position_format() == Format::Nano) {
+                if (fallback == Fallback::Ask) { ++incompatible; continue; }
+                if (fallback == Fallback::Skip) { fail(i, "Skipped: nano positions require UTF-8"); continue; }
+                auto [it, inserted] = editors.try_emplace(types[i]);
+                if (inserted) {
+                    auto editor = std::find_if(handler.apps.begin(), handler.apps.end(), [](const App &candidate) {
+                        return candidate.position_format() == Format::SzpontEdit;
+                    });
+                    if (editor != handler.apps.end()) {
+                        int error = 0;
+                        auto installed = Registry::default_application(types[i], {*editor}, &error);
+                        if (!error && installed.desktop_file == editor->desktop_file &&
+                            installed.position_format() == Format::SzpontEdit) it->second = std::move(installed);
+                    }
+                }
+                app = &it->second;
+                if (app->exec.empty()) { fail(i, "SzpontEdit unavailable for this document"); continue; }
+            }
+            auto &group = groups[{app->desktop_file, app->exec, app->path, app->try_exec, app->terminal}];
+            group.app = app;
+            group.indices.push_back(i);
         }
+        // Ask before starting any group so resuming cannot launch a document twice.
+        if (incompatible) return;
         bool started = false;
-        for (const auto &[key, indices] : groups) {
-            const auto &app = handlers.at(types[indices.front()]).app;
+        for (const auto &[key, group] : groups) {
+            const auto &indices = group.indices;
+            const auto &app = *group.app;
             const bool desktop = types[indices.front()] == "desktop";
             const auto receiver = desktop ? App::Receiver::External : app.document_receiver();
-            const bool editor = receiver == App::Receiver::Editor;
+            const auto format = desktop ? Format::Unsupported : app.position_format();
             size_t limit = desktop ? 1 : app.document_batch_size();
             if (!limit) {
                 for (auto i : indices) fail(i, "Invalid Exec for " + app.name);
@@ -791,15 +829,15 @@ struct SzponterWindow::OpenJob {
                 while (pos < indices.size() && batch.size() < limit) {
                     if (cancelled) return;
                     size_t i = indices[pos];
-                    // A positioned SzpontEdit invocation accepts exactly one file.
-                    bool positioned = editor && items[i].match_line;
+                    // XDG positions are valid only for a single document.
+                    bool positioned = format != Format::Unsupported && items[i].match_line;
                     if (positioned && !batch.empty()) break;
                     ++pos;
                     if (types[i].empty()) continue; // Already rejected before an E2BIG retry.
                     if (!present(items[i])) { fail(i, "File changed or unavailable"); continue; }
                     const auto &item = items[i];
                     Document doc{item.full_path, item.version, item.parent};
-                    if (receiver != App::Receiver::External) {
+                    if (receiver != App::Receiver::External || item.match_line) {
                         if (item.is_symlink) {
                             char path[PATH_MAX];
                             auto target = targets.find(i);
@@ -808,13 +846,17 @@ struct SzponterWindow::OpenJob {
                             doc = target->second;
                         }
                         auto slash = doc.path.rfind('/');
-                        file_version_t now{};
-                        if (!doc.parent.filesystem || !directory_matches(doc.path.substr(0, slash ? slash : 1), doc.parent) ||
+                        file_version_t parent{}, now{};
+                        if (!doc.parent.filesystem || !directory_version(doc.path.substr(0, slash ? slash : 1), parent) ||
+                            !(item.match_line ? same_version(doc.parent, parent) : same_object(doc.parent, parent)) ||
                             szpont_lversion(doc.path.c_str(), &now) || !same_version(doc.version, now)) {
                             fail(i, "File or folder changed or unavailable");
                             continue;
                         }
-                        if (positioned) { doc.line = item.match_line; doc.column = item.match_column; }
+                        if (positioned) {
+                            doc.line = item.match_line;
+                            doc.column = format == Format::Nano ? item.nano_column : item.match_column;
+                        }
                     }
                     documents.push_back(std::move(doc));
                     batch.push_back(i);
@@ -839,7 +881,8 @@ struct SzponterWindow::OpenJob {
                 for (auto i : batch) {
                     if (pid < 0) { fail(i, app.name + ": " + strerror(error)); continue; }
                     ++opened;
-                    if (handlers.at(types[i]).remember) choices[types[i]] = app.id;
+                    const auto &handler = handlers.at(types[i]);
+                    if (handler.remember && handler.app.id == app.id) choices[types[i]] = app.id;
                 }
             }
         }
@@ -1150,7 +1193,6 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         if (static_cast<size_t>(index) >= handler.apps.size()) return;
         auto job = std::move(choosing_);
         handler.app = std::move(handler.apps[index]);
-        handler.apps.clear();
         handler.remember = choice.remember->is_checked();
         job->prompts.pop_back();
         if (!job->prompts.empty()) return show_apps(std::move(job));
@@ -1758,7 +1800,7 @@ struct SzponterWindow::Search {
     }
 
     struct Match {
-        size_t line{}, column{};
+        size_t line{}, column{}, nano_column{};
         std::string excerpt;
     };
 
@@ -1768,8 +1810,9 @@ struct SzponterWindow::Search {
                          const SzpontDesktop::LegacyText::CodePage *page = nullptr) {
         DocumentDecoder decoder(page);
         EditorColumn editor;
+        NanoColumn nano;
         uint32_t recent[max_query + context];
-        size_t columns[max_query + context];
+        struct Columns { size_t editor, nano; } columns[max_query + context];
         const size_t capacity = query.size() + context;
         size_t remaining = size, line = 1, column = 0, matched = 0, shown = 0;
         bool cr = false;
@@ -1788,6 +1831,7 @@ struct SzponterWindow::Search {
                     cr = cp == '\r';
                     column = matched = 0;
                     editor = {};
+                    nano = {};
                     return true;
                 }
                 cr = false;
@@ -1796,13 +1840,16 @@ struct SzponterWindow::Search {
                     if (line == hit.line && shown < preview) append(cp);
                     return true;
                 }
-                columns[column % capacity] = editor.push(cp);
+                // nano retains the BOM that the search decoder strips.
+                if (line == 1 && !column && decoder.utf8_bom()) nano.push(0xfeff);
+                columns[column % capacity] = {editor.push(cp), decoder.utf8() ? nano.push(cp) : 0};
                 recent[column++ % capacity] = cp;
                 matched = advance(matched, cp);
                 if (matched != query.size()) return true;
                 hit.line = line;
                 size_t start = column - query.size();
-                hit.column = columns[start % capacity];
+                hit.column = columns[start % capacity].editor;
+                hit.nano_column = columns[start % capacity].nano;
                 size_t before = query.size() < preview ? std::min(context, preview - query.size()) : 0;
                 start -= std::min(start, before);
                 if (start) hit.excerpt = "…";
@@ -1842,6 +1889,7 @@ struct SzponterWindow::Search {
         if (cancelled || !hit.line) return false;
         item.match_line = hit.line;
         item.match_column = hit.column;
+        item.nano_column = hit.nano_column;
         item.excerpt = std::move(hit.excerpt);
         return true;
     }
@@ -2809,10 +2857,10 @@ void SzponterWindow::open_selection(bool choose) {
         const auto &item = files_[row];
         auto selected = selected_.find(item.full_path);
         if (selected == selected_.end()) continue;
-        if (item.match_line && !same_version(item.version, selected->second))
-            return paste_status("The selected document changed. Repeat the search.");
         items.push_back(item);
-        items.back().version = selected->second;
+        // Invalidate only this hit; the worker reports it alongside other failures.
+        items.back().version = item.match_line && !same_version(item.version, selected->second)
+            ? file_version_t{} : selected->second;
     }
     if (items.empty()) return paste_status("Select text documents or supported images.");
     begin_open(std::move(items), choose);
@@ -2893,6 +2941,15 @@ void SzponterWindow::finish_open() {
         }
         job->step = OpenJob::Step::Launch;
         return queue_open(std::move(job));
+    }
+    if (job->step == OpenJob::Step::Launch && job->incompatible) {
+        if (!valid_open(*job)) return paste_status("The selected folder was replaced.");
+        if (editing_name() || dialog_->is_visible() || documents_->is_visible() || report_->is_visible())
+            return paste_status("Nano positions require UTF-8. Retry with Open With.");
+        return dialog_->present("Nano positions require UTF-8",
+            std::to_string(job->incompatible) + " non-UTF-8 document(s).\nOpen these in SzpontEdit or skip them?",
+            "SzpontEdit", [this, job] { job->fallback = OpenJob::Fallback::Edit; queue_open(job); },
+            "Skip", [this, job] { job->fallback = OpenJob::Fallback::Skip; queue_open(job); });
     }
     if (job->step == OpenJob::Step::Launch && !job->choices.empty()) {
         job->step = OpenJob::Step::Save;
