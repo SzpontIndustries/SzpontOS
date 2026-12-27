@@ -89,6 +89,10 @@ struct EditorPreferences {
     bool wrap{}, numbers{};
     Encoding encoding{Encoding::Utf8}; // UTF-16 always carries its byte order mark.
     char ending{Buffer::lf};
+    // Stable profile indices; older four-field profiles default to Off.
+    static constexpr int delays[] = {0, 5, 15, 30, 60, 120};
+    unsigned autosave{};
+    int idle_seconds() const { return delays[autosave]; }
 };
 
 struct Publication {
@@ -115,6 +119,7 @@ struct Document {
     std::shared_ptr<const Publication> unresolved;
 
     bool dirty(const Buffer &buffer) const;
+    bool can_autosave() const;
     bool same_identity(const Document &other) const;
     Inspection inspect() const;
     Inspection follow_move(const Document &source, const file_version_t &destination_parent,
@@ -253,7 +258,7 @@ struct FileJob {
     unsigned long source_tab{}, source_revision{}; // Zero tab: independent picker snapshot.
     std::shared_ptr<const Document> source_base;
     size_t start_line{}, start_column{}; // Optional one-based command-line position.
-    bool copy{false}, confirm{false};
+    bool copy{false}, confirm{false}, automatic{false};
     std::unique_ptr<Destination> target;
     std::optional<SzpontUI::FilePicker::SaveTarget> selection;
     std::optional<SzpontUI::FilePicker::OpenFile> picked;

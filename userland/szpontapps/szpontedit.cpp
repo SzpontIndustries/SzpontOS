@@ -536,6 +536,9 @@ public:
     void invalidate_source(unsigned long id);
     const EditorPreferences &preferences() const { return preferences_; }
     void save_preferences(EditorPreferences value, bool reset = false);
+    bool autosave_ready() const {
+        return !saving_preferences_ && batch_ == Batch::Idle && !restoring_ && !blocked();
+    }
     bool shortcut(XKeyEvent key);
     void open(const std::string &path, Position position = {},
               std::unique_ptr<Document> reviewed = {}, bool skip_position = false);
@@ -553,6 +556,7 @@ public:
     void closing_tab(unsigned long owner);
     bool bind_save(const FileJob &job);
     void save_result(const FileJob &job);
+    void autosave_result(const FileJob &job, const std::shared_ptr<const Document> &successor);
     void arrange(Rect bounds) override;
     DocumentIO io_;
 private:
@@ -570,6 +574,7 @@ private:
         unsigned long owner, generation, revision;
         std::weak_ptr<const Document> base;
         unsigned long request{};
+        bool needs_review{};
     };
     enum class Batch { Idle, Ready, Running, Attention, Paused };
     void save_all();
@@ -628,7 +633,7 @@ public:
         : Widget("Editor"), window_(window), tabs_(tabs), id_(id), io_(tabs.io_) {
         for (auto &item : std::vector<std::shared_ptr<Widget>>{
                  new_, open_, pair_, versions_, reload_, save_, save_as_, undo_, redo_, find_, wrap_, numbers_, indent_, defaults_, default_wrap_, default_numbers_,
-                 default_encoding_, default_ending_, reset_defaults_, keep_, copy_, locate_, query_, previous_, next_,
+                 default_encoding_, default_ending_, autosave_, reset_defaults_, keep_, copy_, locate_, query_, previous_, next_,
                  case_, regex_, selection_, replacement_, replace_, replace_all_, destination_, go_, cancel_go_,
                  compare_, format_, utf8_, bom_, le_, be_, windows_, iso_, reopen_as_, unicode_, lf_, crlf_, cr_, recent_, text_, alternate_, review_, recents_, dialog_}) add_child(item);
         alternate_->set_visible(false);
@@ -665,6 +670,11 @@ public:
         default_ending_->on_click.connect([this]() {
             auto value = tabs_.preferences();
             value.ending = value.ending == Buffer::lf ? Buffer::crlf : value.ending == Buffer::crlf ? Buffer::cr : Buffer::lf;
+            tabs_.save_preferences(value);
+        });
+        autosave_->on_click.connect([this]() {
+            auto value = tabs_.preferences();
+            value.autosave = (value.autosave + 1) % std::size(EditorPreferences::delays);
             tabs_.save_preferences(value);
         });
         reset_defaults_->on_click.connect([this]() { tabs_.save_preferences({}, true); });
@@ -831,6 +841,7 @@ public:
         dialog_->on_dismissed.connect([this]() {
             if (awaiting_replace_) {
                 awaiting_replace_ = false;
+                schedule_autosave();
                 status("Save cancelled. Buffer kept.");
             }
             text_->set_focus();
@@ -862,6 +873,7 @@ public:
     }
 
     void shutdown() {
+        cancel_autosave();
         if (position_timer_) Application::instance()->cancel_timer(position_timer_);
         if (!allow_close_) remember_position();
         stop_monitor();
@@ -923,6 +935,11 @@ public:
         review_->observe(current);
         if (current == observed_) return;
         observed_ = current;
+        if (current.change != DiskChange::Unchanged) {
+            cancel_autosave();
+            autosave_paused_ = true;
+            update(status_rect_);
+        }
         title();
         switch (current.change) {
         case DiskChange::Unchanged: notice({}); break;
@@ -1028,8 +1045,8 @@ public:
         int y = top + row + gap;
         if (default_wrap_->is_visible()) {
             int x = pad;
-            for (auto &button : {default_wrap_, default_numbers_, default_encoding_, default_ending_, reset_defaults_}) {
-                int w = ui_px(button == default_encoding_ ? 156 : button == reset_defaults_ ? 84 : 126);
+            for (auto &button : {default_wrap_, default_numbers_, default_encoding_, default_ending_, autosave_, reset_defaults_}) {
+                int w = ui_px(button == default_encoding_ || button == autosave_ ? 156 : button == reset_defaults_ ? 84 : 126);
                 if (x + w > width() - pad && x > pad) { x = pad; y += row + gap; }
                 button->set_bounds({x, y, w, row});
                 x += w + gap;
@@ -1121,10 +1138,17 @@ protected:
                               invalid ? theme.danger() : theme.text_secondary(), TextAlignment::Right);
         }
         if (!notice_.empty()) painter.draw_text(notice_rect_, notice_, theme.caption_font(), theme.danger());
-        painter.draw_text({status_rect_.x, status_rect_.y, status_rect_.width - ui_px(110), status_rect_.height},
+        const bool automatic = tabs_.preferences().idle_seconds() != 0;
+        painter.draw_text({status_rect_.x, status_rect_.y, std::max(0, status_rect_.width - ui_px(automatic ? 230 : 110)), status_rect_.height},
                           !go_error_.empty() ? go_error_ : invalid ? expression_->error() : status_, theme.caption_font(),
                           error_ || invalid || !go_error_.empty() ? theme.danger() : theme.text_secondary());
         std::string position = "Ln " + std::to_string(text_->line() + 1) + ", Col " + std::to_string(text_->column() + 1);
+        if (automatic) {
+            const char *state = document_->unresolved ? "uncertain" : document_->sync_pending ? "sync pending" :
+                                observed_.change != DiskChange::Unchanged ? "conflict" : autosave_paused_ ? "paused" :
+                                !document_->can_autosave() ? "manual" : autosave_state_;
+            position = std::string("Auto: ") + state + "  ·  " + position;
+        }
         painter.draw_text(status_rect_, position, theme.caption_font(), theme.text_secondary(), TextAlignment::Right);
     }
 
@@ -1173,7 +1197,7 @@ private:
 
     void show_defaults(bool show) {
         defaults_->set_accent(show);
-        for (auto &button : {default_wrap_, default_numbers_, default_encoding_, default_ending_, reset_defaults_})
+        for (auto &button : {default_wrap_, default_numbers_, default_encoding_, default_ending_, autosave_, reset_defaults_})
             button->set_visible(show);
     }
 
@@ -1183,8 +1207,12 @@ private:
         default_numbers_->set_text(p.numbers ? "Lines: On" : "Lines: Off");
         default_encoding_->set_text(encoding_name(p.encoding));
         default_ending_->set_text(p.ending == Buffer::lf ? "EOL: LF" : p.ending == Buffer::crlf ? "EOL: CRLF" : "EOL: CR");
-        for (auto &button : {default_wrap_, default_numbers_, default_encoding_, default_ending_, reset_defaults_})
+        autosave_->set_text(p.idle_seconds() ? "Autosave: " + std::to_string(p.idle_seconds()) + " s" : "Autosave: Off");
+        for (auto &button : {default_wrap_, default_numbers_, default_encoding_, default_ending_, autosave_, reset_defaults_})
             button->set_enabled(!busy);
+        cancel_autosave();
+        if (!busy) schedule_autosave();
+        update(status_rect_);
     }
 
     void refresh_format() {
@@ -1205,6 +1233,7 @@ private:
         selection_->set_accent(text_->selection_limited());
         title();
         update();
+        schedule_autosave();
         if (dirty()) schedule_recovery();
         else if (recovery_published_ && !saving_ && !closing_) retire_session();
     }
@@ -1311,6 +1340,7 @@ private:
                     if (!current(*item) || saving_ || closing_ || window_.editor != this)
                         return status("Document changed. Buffer kept.", true);
                     ++generation_;
+                    autosave_paused_ = true; // Restoring history promises a separate explicit save.
                     checkpoint_ = std::make_unique<Buffer>(std::move(buffer_));
                     merge_offset_ = 0;
                     merge_undone_ = false;
@@ -1347,7 +1377,13 @@ private:
         io_.submit(std::move(job));
     }
 
-    std::unique_ptr<FileJob> request(Operation op) const {
+    std::unique_ptr<FileJob> request(Operation op) {
+        // An idle save must not supersede a pending user operation before
+        // its review, picker or confirmation has reached the UI.
+        if (op == Operation::Compare || op == Operation::Merge || op == Operation::CompareDocument ||
+            op == Operation::Reload || op == Operation::ListVersions || op == Operation::ListRecent ||
+            op == Operation::Forget || op == Operation::ClearRecent || op == Operation::FollowRename)
+            interactive_ = {generation_, op};
         auto job = std::make_unique<FileJob>(op, generation_, revision_);
         job->owner = id_;
         job->base = document_;
@@ -1382,6 +1418,8 @@ private:
     }
 
     void complete(std::unique_ptr<FileJob> job) {
+        if (interactive_ && interactive_->first == job->generation && interactive_->second == job->op)
+            interactive_.reset();
         if ((job->op == Operation::Compare || job->op == Operation::Merge) && job->generation == recovery_review_)
             recovery_review_ = 0;
         // A background result must never install a focus scope over another tab.
@@ -1396,7 +1434,10 @@ private:
         if (job->preview_encoding && job->error.empty()) {
             if (!current(*job) || modal() || saving_ || closing_) return;
             return choose_encoding(std::move(job), [this](std::unique_ptr<FileJob> chosen) {
-                if (current(*chosen)) io_.submit(std::move(chosen));
+                if (current(*chosen)) {
+                    interactive_ = {chosen->generation, chosen->op};
+                    io_.submit(std::move(chosen));
+                }
             });
         }
         switch (job->op) {
@@ -1455,6 +1496,7 @@ private:
             ++generation_;
             document_ = std::make_shared<Document>(std::move(job->document));
             monitor_document();
+            autosave_paused_ = true; // The user still has to approve the merged buffer.
             cancel_recovery();
             checkpoint_ = std::make_unique<Buffer>(std::move(buffer_));
             merge_undone_ = false;
@@ -1543,6 +1585,7 @@ private:
             tabs_.checkpoint();
             title();
             inspected(job->inspection);
+            schedule_autosave();
             if (job->inspection.change == DiskChange::Unchanged) status("Document moved to " + document_->path);
             else status("Document moved and changed. Review changes (F7).");
             auto recent = request(Operation::RenameRecent);
@@ -1582,6 +1625,7 @@ private:
                     // A stale lease must not trap a durably saved document.
                     recovery_ = std::make_shared<RecoveryStore>();
                 }
+                schedule_autosave();
                 if (job->error.empty()) status("New edits kept. Window remains open.");
             } else if (job->base != document_) break;
             if (!job->error.empty()) status(job->error, true);
@@ -1595,6 +1639,28 @@ private:
         job->store = recovery_;
         job->buffer = buffer_;
         io_.submit(std::move(job));
+    }
+
+    void cancel_autosave() {
+        if (autosave_timer_) Application::instance()->cancel_timer(autosave_timer_);
+        autosave_timer_ = 0;
+    }
+
+    bool needs_autosave() const {
+        return !closing_ && !saving_ && !autosave_paused_ && document_->can_autosave() && dirty();
+    }
+
+    void schedule_autosave() {
+        cancel_autosave();
+        const int seconds = tabs_.preferences().idle_seconds();
+        if (!seconds || !needs_autosave()) return;
+        autosave_timer_ = Application::instance()->set_timeout(seconds * 1000, [this]() {
+            autosave_timer_ = 0;
+            if (!tabs_.preferences().idle_seconds() || !needs_autosave()) return;
+            if (!tabs_.autosave_ready() || modal() || deferred_ || batch_timer_ || move_cookie_ ||
+                (interactive_ && interactive_->first == generation_)) return schedule_autosave();
+            save_to(document_->path, Transition::Idle, false, nullptr, true);
+        });
     }
 
     void schedule_recovery(int delay = 900) {
@@ -1748,6 +1814,9 @@ private:
             recovery_published_ = true;
         }
         document_ = std::make_shared<Document>(std::move(document));
+        cancel_autosave();
+        autosave_paused_ = false;
+        autosave_state_ = "idle";
         if (destination_->is_visible()) show_go(false);
         monitor_document();
         buffer_ = restored ? std::move(*restored) : document_->baseline;
@@ -1794,7 +1863,10 @@ private:
         if (file) job->picked = *file;
         else {
             auto *other = tabs_.source(id);
-            if (!other || other == this) return status("Source tab unavailable.", true);
+            if (!other || other == this) {
+                interactive_.reset();
+                return status("Source tab unavailable.", true);
+            }
             job->source_tab = id;
             job->source_revision = other->revision_;
             job->source_base = other->document_;
@@ -1813,6 +1885,7 @@ private:
         if (!current_pair(*job)) return status("Document changed or closed. Compare again (Shift+F7).", true);
         job->op = Operation::ApplyDocument;
         job->generation = ++generation_;
+        interactive_ = {generation_, job->op};
         status("Applying changes…");
         io_.submit(std::move(job));
     }
@@ -1979,7 +2052,7 @@ private:
     }
 
     void save_to(const std::string &destination, Transition after, bool copy = false,
-                 const FilePicker::SaveTarget *selection = nullptr) {
+                 const FilePicker::SaveTarget *selection = nullptr, bool automatic = false) {
         ++generation_;
         auto job = request(Operation::Save);
         if (after == Transition::Batch && !tabs_.bind_save(*job))
@@ -1988,10 +2061,13 @@ private:
         if (selection) job->selection = *selection;
         job->buffer = buffer_;
         job->copy = copy;
+        job->automatic = automatic;
+        cancel_autosave();
+        if (automatic) autosave_state_ = "saving";
         may_confirm_ = destination != document_->path;
         pending_ = {after, revision_};
         saving_ = true;
-        status("Saving…");
+        status(automatic ? "Autosaving…" : "Saving…");
         io_.submit(std::move(job));
     }
 
@@ -2003,6 +2079,13 @@ private:
         auto pending = std::exchange(pending_, PendingTransition{});
         auto again = std::move(repeat_save_);
         if (job->generation != generation_ || job->base != document_) return;
+        if (job->automatic && job->result != StoreResult::Saved) tabs_.autosave_result(*job, {});
+        if (!job->confirm) {
+            // Only a durable manual save or a fresh install can lift a failure.
+            autosave_paused_ = job->result != StoreResult::Saved;
+            autosave_state_ = autosave_paused_ ? "paused" : job->automatic ? "saved" : "idle";
+            if (autosave_paused_) cancel_autosave();
+        }
         // A batch tracks the submitted revision even if typing continued.
         // A close, in contrast, requires approval of the live revision.
         if (pending.action == Transition::Batch && !job->confirm) {
@@ -2011,7 +2094,7 @@ private:
         } else if (pending.revision != revision_) pending = {};
         if (job->result == StoreResult::Unrepresentable) {
             status(job->error + " Choose UTF-8 to save without loss.", true);
-            if (current(*job) && is_visible() && !modal() && !closing_) {
+            if (!job->automatic && current(*job) && is_visible() && !modal() && !closing_) {
                 dialog_->present("File not saved", job->error + "\nSwitch to UTF-8, then save again?", "Use UTF-8",
                     [this, job]() {
                         if (current(*job)) set_encoding(buffer_.text.compare(0, 3, "\xef\xbb\xbf") == 0 ?
@@ -2042,6 +2125,7 @@ private:
             job->result == StoreResult::SyncedEarlier) {
             if (job->document.path != document_->path) remember_position();
             document_ = std::make_shared<Document>(std::move(job->document));
+            if (job->automatic && job->result == StoreResult::Saved) tabs_.autosave_result(*job, document_);
             reconcile_format();
             monitor_document();
             title();
@@ -2067,7 +2151,8 @@ private:
                     return;
                 }
                 if (pending.action != Transition::Idle && dirty()) return transition(pending.action);
-                status(dirty() ? "Earlier revision saved. New edits are unsaved." : "Saved");
+                schedule_autosave();
+                status(dirty() ? "Earlier revision saved. New edits are unsaved." : job->automatic ? "Autosaved" : "Saved");
             } else {
                 status(job->error, job->result != StoreResult::SyncedEarlier);
                 if (pending.action == Transition::Window || pending.action == Transition::Close)
@@ -2097,7 +2182,7 @@ private:
                 schedule_recovery();
             check_disk();
         }
-        focus_editor();
+        if (!job->automatic) focus_editor();
     }
 
     static constexpr auto position_error = "Line or column outside the document.";
@@ -2252,6 +2337,7 @@ private:
     std::shared_ptr<Button> default_encoding_{std::make_shared<Button>()};
     std::shared_ptr<Button> default_ending_{std::make_shared<Button>()};
     std::shared_ptr<Button> reset_defaults_{std::make_shared<Button>("Reset")};
+    std::shared_ptr<Button> autosave_{std::make_shared<Button>("Autosave: Off")};
     std::shared_ptr<TextBox> destination_{std::make_shared<TextBox>()};
     std::shared_ptr<Button> go_{std::make_shared<Button>("Go to")};
     std::shared_ptr<Button> cancel_go_{std::make_shared<Button>("Cancel")};
@@ -2298,6 +2384,10 @@ private:
     std::string status_, go_error_;
     bool error_{false}, allow_close_{false};
     TimerId recovery_timer_{0};
+    TimerId autosave_timer_{};
+    bool autosave_paused_{};
+    const char *autosave_state_{"idle"};
+    std::optional<std::pair<unsigned long, Operation>> interactive_;
 };
 
 EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(window) {
@@ -2342,7 +2432,7 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
                 if (window_.editor) {
                     if (!job->error.empty()) window_.editor->status(job->error, true);
                     else if (window_.editor->default_wrap_->is_visible())
-                        window_.editor->status("Defaults saved for future documents.");
+                        window_.editor->status("Account defaults saved.");
                 }
                 continue;
             }
@@ -2802,6 +2892,18 @@ bool EditorTabs::bind_save(const FileJob &job) {
     return true;
 }
 
+void EditorTabs::autosave_result(const FileJob &job, const std::shared_ptr<const Document> &successor) {
+    // Save All may have captured a newer edit while this write was running.
+    // Carry only the verified baseline forward, never the queued revision.
+    for (auto &item : saves_) {
+        if (item.owner != job.owner || item.request || item.generation != job.generation ||
+            item.base.lock() != job.base) continue;
+        if (successor) item.base = successor;
+        else item.needs_review = true;
+        break;
+    }
+}
+
 void EditorTabs::save_result(const FileJob &job) {
     if (batch_ != Batch::Running) return;
     const auto &item = saves_.front();
@@ -2915,6 +3017,7 @@ void EditorTabs::advance_saves() {
         if (tab.saving_) return; // The worker completion calls dispatch().
         if (stopping_) return finish_saves();
         if (window_.editor->saving_) return retry_dispatch();
+        if (item.needs_review && tab.dirty()) batch_ = Batch::Attention;
         // Both picker.close() and DialogPanel::dismiss() precede their
         // affirmative callbacks. Observe cancellation on a later UI turn.
         if (batch_ == Batch::Running) {

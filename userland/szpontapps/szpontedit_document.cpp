@@ -889,6 +889,13 @@ std::string Buffer::format() const {
     return label + " / " + ending_name(preferred);
 }
 
+bool Document::can_autosave() const {
+    return !path.empty() && path.front() == '/' && version.filesystem && parent.filesystem &&
+           S_ISREG(identity.st_mode) && (identity.st_mode & 0222) &&
+           replacement_conflict(identity) == Conflict::None && !recovered && !sync_pending &&
+           !publication_barrier && !unresolved;
+}
+
 bool Document::dirty(const Buffer &buffer) const {
     return recovered || sync_pending || unresolved || buffer.encoding != baseline.encoding || buffer.preferred != baseline.preferred ||
            buffer.text != baseline.text ||
@@ -1247,14 +1254,17 @@ bool preferences_operation(FileJob &job) {
         int fd = openat(dir.fd, "preferences", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
         if (fd >= 0) {
             std::string bytes;
-            bool valid = read_checked(fd, expected, magic, 4, bytes);
+            bool valid = read_checked(fd, expected, magic, 5, bytes);
             close(fd);
             std::string_view fields(bytes);
             if (valid) fields.remove_prefix(magic.size());
-            if (valid && fields.size() == 4 && (fields[0] == '0' || fields[0] == '1') &&
+            if (valid && (fields.size() == 4 || (fields.size() == 5 && fields[4] >= '0' &&
+                unsigned(fields[4] - '0') < std::size(EditorPreferences::delays))) &&
+                (fields[0] == '0' || fields[0] == '1') &&
                 (fields[1] == '0' || fields[1] == '1') && fields[2] >= '0' && fields[2] <= '5' &&
                 (fields[3] == Buffer::lf || fields[3] == Buffer::crlf || fields[3] == Buffer::cr)) {
                 disk = {fields[0] == '1', fields[1] == '1', Encoding(fields[2] - '0'), fields[3]};
+                if (fields.size() == 5) disk.autosave = fields[4] - '0';
             } else if (job.op != Operation::ResetPreferences || !expected.filesystem) {
                 job.error = "Cannot read defaults. Use Reset to repair.";
                 return false;
@@ -1277,7 +1287,8 @@ bool preferences_operation(FileJob &job) {
             return true;
         };
         if (!merge(&EditorPreferences::wrap) || !merge(&EditorPreferences::numbers) ||
-            !merge(&EditorPreferences::encoding) || !merge(&EditorPreferences::ending)) {
+            !merge(&EditorPreferences::encoding) || !merge(&EditorPreferences::ending) ||
+            !merge(&EditorPreferences::autosave)) {
             job.preferences = disk;
             job.error = "Defaults changed elsewhere. Reloaded; try again.";
             return true;
@@ -1287,6 +1298,7 @@ bool preferences_operation(FileJob &job) {
         bytes += char('0' + merged.numbers);
         bytes += char('0' + int(merged.encoding));
         bytes += merged.ending;
+        bytes += char('0' + merged.autosave);
         if (!write_checked(dir, "preferences", bytes, expected, lease)) return false;
         job.preferences = merged;
         return true;
@@ -2519,6 +2531,26 @@ void FileJob::run() {
         break;
     }
     case Operation::Save:
+        if (automatic) {
+            // A writable directory alone would allow replacing a read-only file.
+            // The ordinary save path still checks bytes, metadata and versions
+            // against this same base and conditionally publishes the stage.
+            normalize_path(path);
+            if (!base->can_autosave() || path != base->path || reviewed || selection || copy || target) {
+                error = "Automatic save unavailable. Save manually.";
+                break;
+            }
+            inspection = base->inspect();
+            if (inspection.change != DiskChange::Unchanged) {
+                result = StoreResult::Conflict;
+                error = "Disk changed or unavailable. Review changes (F7).";
+                break;
+            }
+            if (access(path.c_str(), W_OK) || access(folder(path).c_str(), W_OK | X_OK)) {
+                error = "Automatic save paused. File or folder is not writable.";
+                break;
+            }
+        }
         if (selection) {
             if (const char *reason = selection->conflict()) {
                 result = StoreResult::Conflict;
