@@ -34,15 +34,25 @@ inline std::string export_text(Target &dest, const Target &sheet, const std::vec
 
 enum class BindingResult { Stale, Failed, RetrySync, Ready };
 
+inline BindingResult store_snapshot(Draft &draft, const Snapshot &next) {
+    bool installed;
+    if (draft.store(next, &installed)) return BindingResult::Ready;
+    return installed ? BindingResult::RetrySync : BindingResult::Failed;
+}
+
 // A barrier on the ordered worker: older checkpoints have completed and UI
 // edits are frozen until the new binding has been installed. A rename that
 // succeeded before fsync failed already changed the leased draft on disk.
 inline BindingResult commit_binding(Draft &draft, const Snapshot &next, const Target &approved, bool keep) {
     if (!observe(approved.path).matches(approved)) return BindingResult::Stale;
     if (!keep) return draft.discard() ? BindingResult::Ready : BindingResult::Failed;
-    bool installed;
-    if (draft.store(next, &installed)) return BindingResult::Ready;
-    return installed ? BindingResult::RetrySync : BindingResult::Failed;
+    return store_snapshot(draft, next);
+}
+
+inline BindingResult commit_import(Draft &draft, const Snapshot &next, const std::vector<Target> &sources) {
+    for (const auto &source : sources)
+        if (!current(source)) return BindingResult::Stale;
+    return store_snapshot(draft, next);
 }
 
 // Called on the ordered worker. Resolve against the immutable plan so the

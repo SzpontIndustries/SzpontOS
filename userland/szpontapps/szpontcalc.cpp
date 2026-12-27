@@ -6,6 +6,7 @@
 #include <SzpontUI/Core/Utf8.hpp>
 #include <X11/keysym.h>
 #include "szpontcalc_io.hpp"
+#include "szpontcalc_import.hpp"
 #include "szpontcalc_history.hpp"
 #include "DocumentLaunch.hpp"
 #include <cerrno>
@@ -162,9 +163,31 @@ struct Worksheet : CalcDocument::Snapshot {
         return bytes;
     }
 
+    static std::string parse_row(const std::string &text, size_t line, CalcDocument::Record &row,
+                                 std::vector<std::string> *original) {
+        auto split = text.find('=');
+        if (split == std::string::npos) return "Expected expression = result.";
+        row.expression = text.substr(0, split);
+        row.expression.erase(row.expression.find_last_not_of(" \t") + 1);
+        Expression parser(row.expression);
+        double value;
+        if (!parser.evaluate(value)) return parser.error();
+        auto saved = text.substr(split + 1);
+        saved.erase(0, saved.find_first_not_of(" \t"));
+        saved.erase(saved.find_last_not_of(" \t") + 1);
+        const char *tail = nullptr;
+        double number;
+        if (!decimal(saved.c_str(), tail, number) || *tail) return "Invalid saved result.";
+        row.result = format_result(value);
+        if (row.result != saved && row.result != format_result(number)) row.corrected_line = line;
+        if (original) original->push_back(row.expression + " = " + saved);
+        return {};
+    }
+
     // One expression = displayed result per line, oldest first. Accept text
     // editor BOM, CRLF and a missing final newline without changing row order.
-    std::string load(size_t &first_change, std::vector<std::string> *original = nullptr) {
+    std::string load(size_t &first_change, std::vector<std::string> *original = nullptr,
+                     CalcDocument::RowErrors *errors = nullptr) {
         std::string bytes;
         auto error = CalcDocument::read_sheet(target, bytes);
         if (!error.empty()) return error;
@@ -174,34 +197,28 @@ struct Worksheet : CalcDocument::Snapshot {
             auto text = bytes.substr(start, end - start);
             if (!text.empty() && text.back() == '\r') text.pop_back();
             auto where = "Line " + std::to_string(line) + ": ";
-            if (!Utf8::valid(text) || text.find('\r') != std::string::npos) return where + "Invalid UTF-8 text.";
+            if (!Utf8::valid(text) || text.find('\r') != std::string::npos || text.find('\0') != std::string::npos)
+                return where + "Invalid worksheet text.";
             if (line == 1) {
                 if (text != CalcDocument::header) return "Expected SzpontCalc 1 on line 1.";
             } else if (!text.empty()) {
-                auto split = text.find('=');
-                if (split == std::string::npos) return where + "Expected expression = result.";
-                auto expression = text.substr(0, split);
-                expression.erase(expression.find_last_not_of(" \t") + 1);
-                Expression parser(expression);
-                double value;
-                if (!parser.evaluate(value)) return where + parser.error();
-                auto saved = text.substr(split + 1);
-                saved.erase(0, saved.find_first_not_of(" \t"));
-                saved.erase(saved.find_last_not_of(" \t") + 1);
-                const char *tail = nullptr;
-                double number;
-                if (!decimal(saved.c_str(), tail, number) || *tail) return where + "Invalid saved result.";
-                auto result = format_result(value);
-                bool changed = result != saved && result != format_result(number);
-                if (original) original->push_back(expression + " = " + saved);
-                if (changed && !first_change) first_change = line;
-                if (!append(std::move(expression), std::move(result), changed ? line : 0))
+                if (records.size() + (errors ? errors->count : 0) >= CalcDocument::max_rows)
                     return where + "Worksheet limit exceeded.";
+                CalcDocument::Record row;
+                auto problem = parse_row(text, line, row, original);
+                if (!problem.empty()) {
+                    if (!errors) return where + problem;
+                    if (!errors->count++) errors->first = where + problem;
+                } else {
+                    if (row.corrected_line && !first_change) first_change = line;
+                    if (!append(std::move(row.expression), std::move(row.result), row.corrected_line))
+                        return where + "Worksheet limit exceeded.";
+                }
             }
             if (end == std::string::npos || end + 1 == bytes.size()) break;
             start = end + 1;
         }
-        base = expressions();
+        if (!errors) base = expressions();
         return {};
     }
 };
@@ -261,7 +278,7 @@ public:
             button->on_click.connect([this, symbol]() { press(symbol); });
         }
         keys_.back()->set_style(ButtonStyle::Primary);
-        for (auto label : {"New", "Open…", "Save", "Save As…", "Drafts", "Unmerge", "Import…", "Export…"}) {
+        for (auto label : {"New", "Open…", "Save", "Save As…", "Drafts", "Unmerge", "Import…", "Export…", "Sheets…"}) {
             tools_.push_back(std::make_shared<Button>(label));
             add_child(tools_.back());
         }
@@ -282,6 +299,7 @@ public:
         });
         tools_[6]->on_click.connect([this] { import_text(); });
         tools_[7]->on_click.connect([this] { select_export(); });
+        tools_[8]->on_click.connect([this] { import_sheets(); });
         review_->on_selected.connect([this](int) { if (review_->transfer) transfer_heading(); });
         for (auto label : {"Edit", "Insert", "Delete", "Up", "Down", "Undo", "Redo"}) {
             row_tools_.push_back(std::make_shared<Button>(label));
@@ -368,7 +386,7 @@ public:
             return;
         }
         tools_[5]->set_visible(previous_.has_value());
-        int count = 7 + tools_[5]->is_visible();
+        int count = static_cast<int>(tools_.size()) - !tools_[5]->is_visible();
         int tool_width = (width() - 2 * pad - (count - 1) * gap) / count;
         int column = 0;
         for (auto &tool : tools_) {
@@ -423,7 +441,7 @@ protected:
         case XK_y: case XK_Y: replay(true); break;
         case XK_n: case XK_N: replace(false); break;
         case XK_o: case XK_O: replace(true); break;
-        case XK_i: case XK_I: import_text(); break;
+        case XK_i: case XK_I: event.modifiers().shift ? import_sheets() : import_text(); break;
         case XK_e: case XK_E: select_export(); break;
         case XK_s: case XK_S: save(event.modifiers().shift); break;
         default: return;
@@ -467,7 +485,7 @@ private:
     void check_disk() {
         if (closed_ || !sheet_.target.version) return;
         watch_.tick();
-        if (checking_ || busy() || locating_ || review_->transfer || !candidates_.empty() || !watch_.take()) return;
+        if (checking_ || busy() || locating_ || review_->transfer || batch_ || !candidates_.empty() || !watch_.take()) return;
         checking_ = true;
         io_.submit([this, path = sheet_.target.path, operation = operation_](CalcDocument::Draft &) {
             auto state = CalcDocument::observe(path);
@@ -476,7 +494,7 @@ private:
                 if (closed_) return;
                 // A publication or switch may have run behind the probe. Only
                 // compare against the binding installed by its completion.
-                if (operation != operation_ || busy() || review_->transfer || !candidates_.empty())
+                if (operation != operation_ || busy() || review_->transfer || batch_ || !candidates_.empty())
                     return watch_.request();
                 if (observed_ && state.equivalent(*observed_)) return;
                 if (observed_ && state.parent.filesystem && !CalcDocument::same(state.parent, observed_->parent))
@@ -693,6 +711,7 @@ private:
     void end_review() {
         review_->set_multiple(false);
         review_->transfer.reset();
+        batch_.reset();
         locating_ = false;
         locations_.clear();
         stale_ = false;
@@ -1147,6 +1166,86 @@ private:
         transfer_heading();
     }
 
+    void import_sheets() {
+        if (busy() || review_->is_visible()) return;
+        if (sheet_.edited) return report("Finish or cancel the current input first.");
+        picker_ = std::make_shared<FilePicker>("Import worksheets", false, "", window());
+        picker_->set_multiple(true);
+        picker_->on_paths.connect([this](const auto &files) {
+            if (files.empty()) return;
+            command([this, files](CalcDocument::Draft &) -> Action {
+                auto batch = std::make_shared<CalcDocument::SheetImport>();
+                auto error = batch->load<Worksheet>(files);
+                if (!error.empty()) return [this, error] {
+                    dialog_->present("Import cancelled", error, "OK", {});
+                };
+                return [this, batch] {
+                    batch_ = batch;
+                    show_sources(0);
+                };
+            }, true);
+        });
+        picker_->show();
+    }
+
+    void show_sources(int selected) {
+        batch_->preview.reset();
+        std::vector<ListEntry> entries;
+        size_t included = 0;
+        for (const auto &source : batch_->sources) {
+            auto label = source.included ? std::to_string(++included) : "Excluded";
+            if (source.errors.count) label += " · " + std::to_string(source.errors.count) + " invalid";
+            label += " · " + std::to_string(source.rows.size()) + " valid · " +
+                     source.target.path.substr(source.target.path.rfind('/') + 1);
+            entries.push_back({std::move(label), source.target.path, {}});
+        }
+        show_review(std::move(entries), "Import order · " + std::to_string(included) + " sheets selected",
+                    "Preview…", "Include / exclude", "Move up");
+        review_->set_selected(selected);
+        actions_[0]->set_enabled(included != 0);
+        actions_[2]->set_enabled(batch_->sources.size() > 1);
+    }
+
+    void preview_sheets() {
+        command([this, batch = batch_, local = sheet_](CalcDocument::Draft &) {
+            auto preview = batch->render(local);
+            return [this, preview = std::move(preview)]() mutable {
+                auto title = std::to_string(preview.rows.size()) + " accepted · " +
+                             std::to_string(preview.skipped + preview.invalid) + " rejected";
+                if (preview.invalid) title += " · Exclude invalid sheets";
+                if (preview.overflow) title = "Worksheet limit exceeded · " + title;
+                auto entries = std::move(preview.entries);
+                batch_->preview = std::move(preview);
+                show_review(std::move(entries), title, "Append", batch_->unique ? "Keep duplicates" : "Skip duplicates",
+                            "Sheets…");
+                actions_[0]->set_enabled(batch_->preview->ready());
+            };
+        }, true);
+    }
+
+    void sheet_action(int action) {
+        if (batch_->preview) {
+            if (action == 2) return show_sources(0);
+            if (action == 1) {
+                batch_->unique = !batch_->unique;
+                return preview_sheets();
+            }
+            const auto &preview = *batch_->preview;
+            if (preview.ready()) apply_import(preview.rows, false);
+            return;
+        }
+        if (!action) return preview_sheets();
+        auto &sources = batch_->sources;
+        int row = review_->selected();
+        if (row < 0 || static_cast<size_t>(row) >= sources.size()) return;
+        if (action == 1) sources[row].included = !sources[row].included;
+        else if (row > 0) {
+            std::swap(sources[row], sources[row - 1]);
+            --row;
+        }
+        show_sources(row);
+    }
+
     void import_text() {
         if (busy() || review_->is_visible()) return;
         if (sheet_.edited) return report("Finish or cancel the current input first.");
@@ -1179,7 +1278,8 @@ private:
     void apply_import(std::vector<CalcDocument::Record> rows, bool replace) {
         // Prepare the single history entry off the live sheet. Only expose it
         // once the corresponding recovery snapshot has been published.
-        command([this, source = review_->transfer->source, next = sheet_, history = edits_,
+        auto sources = batch_ ? batch_->preview->sources : std::vector<CalcDocument::Target>{review_->transfer->source};
+        command([this, sources = std::move(sources), next = sheet_, history = edits_,
                  before = selected_row().value_or(0), rows = std::move(rows), replace]
                 (CalcDocument::Draft &draft) mutable -> Action {
             size_t count = next.records.size();
@@ -1187,12 +1287,12 @@ private:
             if (!history.replace(next, replace ? 0 : count, replace ? count : 0, std::move(rows), before, last))
                 return [this] { dialog_->present("Worksheet limit", "Select fewer calculations.", "OK", {}); };
             next.input = next.records.back().result;
-            auto status = CalcDocument::commit_binding(draft, next, source, true);
+            auto status = CalcDocument::commit_import(draft, next, sources);
             return [this, status, next = std::move(next), history = std::move(history), last]() mutable {
                 using CalcDocument::BindingResult;
                 if (status == BindingResult::Stale || status == BindingResult::Failed)
                     return dialog_->present("Import cancelled", status == BindingResult::Stale ?
-                        "Source changed. Reopen the text file." : "Cannot store the recovery draft. Retry.", "OK", {});
+                        "Source changed. Select the files again." : "Cannot store the recovery draft. Retry.", "OK", {});
                 end_review();
                 sheet_ = std::move(next);
                 edits_ = std::move(history);
@@ -1256,6 +1356,7 @@ private:
     void review_action(int index) {
         if (busy()) return;
         if (index == 3) return end_review();
+        if (batch_) return sheet_action(index);
         if (review_->transfer) return transfer_action(index);
         if (locating_) {
             if (index == 1) return choose_location();
@@ -1576,6 +1677,7 @@ private:
     std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
     std::shared_ptr<FilePicker> picker_;
     std::shared_ptr<ReviewList> review_{std::make_shared<ReviewList>()};
+    std::shared_ptr<CalcDocument::SheetImport> batch_;
     std::vector<std::shared_ptr<Button>> actions_;
     std::vector<CalcDocument::Target> candidates_;
     std::vector<CalcDocument::Target> locations_;
