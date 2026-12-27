@@ -277,7 +277,7 @@ static std::vector<std::string> arguments(const XdgApp &app, const std::string &
     auto finish = [&]() {
         if (!started) return;
         // An omitted field must never promote a later argument to argv[0].
-        if (action && result.empty()) {
+        if (result.empty()) {
             for (size_t i = 0; i < token.size(); ++i)
                 if (token[i] == '%' && (++i == token.size() || token[i] != '%')) return;
         }
@@ -327,7 +327,7 @@ static std::vector<std::string> arguments(const XdgApp &app, const std::string &
     }
     if (quoted) return {};
     finish();
-    if (result.empty() || result.front().empty() || ((!document.empty() || require_file) && !file_field)) return {};
+    if (started || result.empty() || result.front().empty() || ((!document.empty() || require_file) && !file_field)) return {};
     return result;
 }
 
@@ -336,16 +336,21 @@ static bool executable_file(const std::string &path) {
     return access(path.c_str(), X_OK) == 0 && stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 
-static bool executable(const std::string &name) {
+static bool executable(const std::string &name, const std::string &directory = {}) {
     if (name.empty()) return false;
-    if (name.find('/') != std::string::npos) return executable_file(name);
+    // Match execvp after the child's chdir, without changing the desktop's cwd.
+    auto available = [&](const std::string &candidate) {
+        if (directory.empty() || candidate.front() == '/') return executable_file(candidate);
+        return executable_file(directory + "/" + candidate);
+    };
+    if (name.find('/') != std::string::npos) return available(name);
     const char *path = getenv("PATH");
     std::string directories = path ? path : "/bin:/usr/bin";
     size_t start = 0;
     while (start <= directories.size()) {
         auto end = directories.find(':', start);
         auto dir = directories.substr(start, end - start);
-        if (!dir.empty() && executable_file(dir + "/" + name)) return true;
+        if (!dir.empty() && available(dir + "/" + name)) return true;
         if (end == std::string::npos) break;
         start = end + 1;
     }
@@ -354,11 +359,11 @@ static bool executable(const std::string &name) {
 
 enum class EntryMode { Menu, Mime, Autostart };
 
-static bool valid_command(const std::vector<std::string> &args, EntryMode mode) {
-    if (args.empty() || !executable(args.front())) return false;
+static bool valid_command(const std::vector<std::string> &args, const std::string &directory) {
+    if (args.empty() || !executable(args.front(), directory)) return false;
     const auto &bin = args.front();
     if (bin.substr(bin.find_last_of('/') + 1) == "szponterm" && args.size() > 1 && args[1] == "-e")
-        return mode != EntryMode::Menu && args.size() >= 3 && executable(args[2]);
+        return args.size() >= 3 && executable(args[2], directory);
     return true;
 }
 
@@ -506,7 +511,7 @@ static XdgApp parse_entry(const std::string &filepath, EntryMode mode, StartupFi
         else if (!desktop_visible) startup->reason = "Excluded by OnlyShowIn / NotShowIn";
         else if (app.name.empty()) startup->reason = "Missing Name";
         else if (!app.try_exec.empty() && !executable(app.try_exec)) startup->reason = "TryExec unavailable";
-        else if (!valid_command(arguments(app), mode)) startup->reason = "Invalid or unavailable Exec";
+        else if (!valid_command(arguments(app), app.path)) startup->reason = "Invalid or unavailable Exec";
         return app;
     }
     bool failed = ferror(file);
@@ -522,7 +527,7 @@ static XdgApp parse_entry(const std::string &filepath, EntryMode mode, StartupFi
             auto &action = it->second.action;
             if (trim(action.name).empty()) continue;
             auto args = arguments(app, {}, false, &action);
-            if (!valid_command(args, mode)) continue;
+            if (!valid_command(args, app.path)) continue;
             app.actions.push_back(std::move(action));
             sections.erase(it); // repeated IDs in Actions= appear only once
         }
@@ -608,7 +613,7 @@ static std::vector<XdgApp> installed_apps(const std::vector<std::string> &direct
                 auto app = parse_entry(path, mode);
                 if (app.hidden || app.name.empty() || (!app.try_exec.empty() && !executable(app.try_exec))) continue;
                 if (menu && app.no_display) continue;
-                if (!valid_command(arguments(app, {}, mode == EntryMode::Mime), mode)) continue;
+                if (!valid_command(arguments(app, {}, mode == EntryMode::Mime), app.path)) continue;
                 app.id = std::move(id);
                 app.application_dir = root;
                 apps.push_back(std::move(app));
@@ -1202,13 +1207,14 @@ static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, co
     auto args = arguments(app, document, false, action);
     if (args.empty()) { errno = EINVAL; return -1; }
     if (!app.try_exec.empty() && !executable(app.try_exec)) { errno = ENOENT; return -1; }
-    if (app.terminal) {
-        if (!executable(args.front())) { errno = ENOENT; return -1; }
-        args.insert(args.begin(), "-e");
-        args.insert(args.begin(), terminal_bin);
-    }
     // A desktop entry's Path is authoritative; callers only provide a fallback.
-    return XdgApp::launch_command(std::move(args), app.path.empty() ? directory : app.path);
+    const auto &cwd = app.path.empty() ? directory : app.path;
+    if (app.terminal) {
+        // The exec status pipe covers the emulator, not its eventual PTY child.
+        if (terminal_bin.empty() || !valid_command(args, cwd)) { errno = ENOENT; return -1; }
+        args.insert(args.begin(), {terminal_bin, "-e"});
+    }
+    return XdgApp::launch_command(std::move(args), cwd);
 }
 
 pid_t XdgApp::launch_action(const std::string &action_id, const std::string &terminal_bin) const {
@@ -1224,7 +1230,7 @@ pid_t XdgApp::launch(const std::string &terminal_bin, const std::string &documen
 
 pid_t XdgApp::launch_command(std::vector<std::string> args, const std::string &directory) {
     if (args.empty() || args.front().empty()) { errno = EINVAL; return -1; }
-    if (!executable(args.front())) { errno = ENOENT; return -1; }
+    if (!valid_command(args, directory)) { errno = ENOENT; return -1; }
     std::vector<char *> argv;
     for (auto &arg : args) argv.push_back(arg.data());
     argv.push_back(nullptr);

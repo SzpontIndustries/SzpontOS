@@ -901,14 +901,27 @@ private:
         auto pid = action.empty() ? app.launch(config_.terminal) : app.launch_action(action, config_.terminal);
         if (pid > 0) {
             children_.push_back(pid);
-            if (interactive) wm_.expect_launch(app.id, app.startup_class);
+            if (interactive) {
+                // The emulator owns the mapped window, including for Desktop Actions.
+                const auto &bin = config_.terminal;
+                wm_.expect_launch(app.id, app.terminal ? bin.substr(bin.find_last_of('/') + 1) : app.startup_class);
+            }
+            return;
         }
+        const int error = errno;
+        struct stat st{};
+        if (!app.path.empty() && (stat(app.path.c_str(), &st) || !S_ISDIR(st.st_mode) || access(app.path.c_str(), X_OK)))
+            panel_.report("Working directory unavailable: " + app.path, "Niedostępny katalog roboczy: " + app.path);
+        else if (app.terminal && (stat(config_.terminal.c_str(), &st) || !S_ISREG(st.st_mode) || access(config_.terminal.c_str(), X_OK)))
+            panel_.report("Terminal unavailable: " + config_.terminal, "Niedostępny terminal: " + config_.terminal);
+        else if (error == ENOENT || error == EACCES)
+            panel_.report("Program unavailable: " + app.name, "Niedostępny program: " + app.name);
         else panel_.report("Could not start " + app.name, "Nie udało się uruchomić: " + app.name);
     }
 
     void launch(const std::string &id, bool interactive = true) {
         if (const auto *app = XdgRegistry::find_by_id(*apps_, id)) {
-            if (id != "szponterm" || config_.terminal == "/usr/bin/szponterm") {
+            if (id != "szponterm" || config_.terminal == XdgApp::default_terminal) {
                 launch(*app, interactive);
                 return;
             }

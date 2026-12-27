@@ -33,8 +33,10 @@ struct XdgApp {
     std::vector<XdgAction> actions;
 
     const XdgAction *find_action(const std::string &action_id) const;
-    pid_t launch_action(const std::string &action_id, const std::string &terminal_bin = "/usr/bin/szponterm") const;
-    pid_t launch(const std::string &terminal_bin = "/usr/bin/szponterm",
+    static constexpr const char *default_terminal = "/usr/bin/szponterm";
+    // The terminal is one executable, not a shell command line.
+    pid_t launch_action(const std::string &action_id, const std::string &terminal_bin = default_terminal) const;
+    pid_t launch(const std::string &terminal_bin = default_terminal,
                  const std::string &document = {}, const std::string &directory = {}) const;
     static pid_t launch_command(std::vector<std::string> args, const std::string &directory = {});
 };
