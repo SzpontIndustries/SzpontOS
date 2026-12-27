@@ -1,5 +1,6 @@
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -13,6 +14,7 @@
 static Encoding encoding = RAW;
 static bool number, nonblank, squeeze, ends, tabs, visible;
 static struct stat output;
+static bool join, need_boundary, document_start, leading_cr;
 
 static void write_all(const unsigned char *data, size_t len) {
     while (len) {
@@ -91,11 +93,33 @@ static void transform(const unsigned char *data, size_t len) {
     write_all(buf, used);
 }
 
-static void emit(const unsigned char *data, size_t len) {
+static void present(const unsigned char *data, size_t len) {
     if (number || squeeze || ends || tabs || visible)
         transform(data, len);
     else
         write_all(data, len);
+}
+
+/* Decide only after BOM removal, before numbering and escaping. Empty
+ * documents leave the previous document's last byte in effect. */
+static void emit(const unsigned char *data, size_t len) {
+    if (!len) return;
+    if (join) {
+        if (document_start && need_boundary) {
+            /* A leading CRLF can straddle two reads or decoder chunks. */
+            if (!leading_cr && data[0] == '\r') {
+                leading_cr = true;
+                ++data;
+                if (!--len) return;
+            }
+            if (data[0] != '\n') present((const unsigned char *)"\n", 1);
+            if (leading_cr) present((const unsigned char *)"\r", 1);
+            leading_cr = false;
+        }
+        document_start = false;
+        need_boundary = data[len - 1] != '\n';
+    }
+    present(data, len);
 }
 
 static unsigned unit16(const unsigned char *p, Encoding enc) {
@@ -141,19 +165,27 @@ static int decode(const unsigned char *p, size_t len, Encoding enc, unsigned *sc
     return width;
 }
 
-static int copy_stream(int fd, const char *name) {
-    if (S_ISREG(output.st_mode)) {
-        struct stat input;
-        if (fstat(fd, &input) < 0) {
-            fprintf(stderr, "cat: %s: %s\n", name, strerror(errno));
-            return 1;
-        }
-        if (S_ISREG(input.st_mode) && input.st_dev == output.st_dev && input.st_ino == output.st_ino) {
-            fprintf(stderr, "cat: %s: input file is output file\n", name);
-            return 1;
-        }
+static int check_input(int fd, const char *name, bool document) {
+    if (!document && !S_ISREG(output.st_mode)) return 0;
+    struct stat input;
+    if (fstat(fd, &input) < 0) {
+        fprintf(stderr, "cat: %s: %s\n", name, strerror(errno));
+        return 1;
     }
+    if (document && !S_ISREG(input.st_mode)) {
+        fprintf(stderr, "cat: %s: expected a regular document\n", name);
+        return 1;
+    }
+    if (S_ISREG(output.st_mode) && S_ISREG(input.st_mode) &&
+        input.st_dev == output.st_dev && input.st_ino == output.st_ino) {
+        fprintf(stderr, "cat: %s: input file is output file\n", name);
+        return 1;
+    }
+    return 0;
+}
 
+static int copy_stream(int fd, const char *name) {
+    document_start = true;
     unsigned char buffer[4096], utf8[4096];
     Encoding enc = encoding;
     size_t retained = 0, offset = 0;
@@ -211,8 +243,38 @@ static int copy_stream(int fd, const char *name) {
     }
 }
 
+static int process_file(const char *name, bool literal, bool preflight) {
+    bool from_stdin = !literal && !strcmp(name, "-");
+    int fd = STDIN_FILENO;
+    if (from_stdin) name = "standard input";
+    else {
+        int flags = O_RDONLY | (literal ? O_NONBLOCK | O_NOCTTY : 0);
+        do fd = open(name, flags); while (fd < 0 && errno == EINTR);
+        if (fd < 0) {
+            fprintf(stderr, "cat: %s: %s\n", name, strerror(errno));
+            return 1;
+        }
+    }
+    int status = check_input(fd, name, literal);
+    if (!status && !preflight) {
+        status = copy_stream(fd, name);
+        if (leading_cr) {
+            present((const unsigned char *)"\n\r", 2);
+            leading_cr = false;
+        }
+    }
+    if (!from_stdin && close(fd)) {
+        fprintf(stderr, "cat: %s: %s\n", name, strerror(errno));
+        status = 1;
+    }
+    return status;
+}
+
+#include "cat_manifest.h"
+
 int main(int argc, char *argv[]) {
     int files = 0;
+    const char *manifest = NULL;
     bool options = true;
     for (int i = 1; i < argc; i++) {
         const char *arg = argv[i];
@@ -221,12 +283,24 @@ int main(int argc, char *argv[]) {
         } else if (!strcmp(arg, "--")) {
             options = false;
         } else if (!strcmp(arg, "--help")) {
-            puts("Usage: cat [-AbEenstTuv] [--encoding=NAME] [FILE ...]\n"
+            puts("Usage: cat [-AbEenstTuv] [--encoding=NAME] [--join] [--files0-from=FILE | FILE ...]\n"
                  "  Copy bytes by default. Use - or omit FILE to read standard input.\n"
+                 "  --files0-from=FILE  Read NUL-terminated regular file paths from FILE\n"
+                 "    (- for stdin; records including - are literal; max 4096 paths, 1 MiB).\n"
+                 "  --join  Insert a missing newline between nonempty documents.\n"
                  "  --encoding=NAME  Convert to UTF-8, stripping an initial BOM per file.\n"
                  "    auto (UTF BOM, otherwise UTF-8), UTF-8, UTF-16LE, UTF-16BE,\n"
                  "    Windows-1250 (cp1250), ISO-8859-2 (latin2)");
             return 0;
+        } else if (!strcmp(arg, "--join")) {
+            join = true;
+        } else if (!strncmp(arg, "--files0-from=", 14) || !strcmp(arg, "--files0-from")) {
+            const char *source = arg[13] ? arg + 14 : argv[++i];
+            if (manifest || !source || !*source) {
+                fprintf(stderr, "cat: specify one nonempty --files0-from=FILE\n");
+                return 1;
+            }
+            manifest = source;
         } else if (!strncmp(arg, "--encoding=", 11) || !strcmp(arg, "--encoding")) {
             const char *name = arg[10] ? arg + 11 : argv[++i];
             if (!name || !parse_encoding(name, &encoding)) {
@@ -254,27 +328,19 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    if (manifest && files) {
+        fprintf(stderr, "cat: cannot combine --files0-from with file operands\n");
+        return 1;
+    }
     signal(SIGPIPE, SIG_IGN);
     if (fstat(STDOUT_FILENO, &output) < 0) {
         fprintf(stderr, "cat: standard output: %s\n", strerror(errno));
         return 1;
     }
     int status = 0;
-    if (!files) status = copy_stream(STDIN_FILENO, "standard input");
-    for (int i = 1; i <= files; i++) {
-        int from_stdin = !strcmp(argv[i], "-");
-        int fd = from_stdin ? STDIN_FILENO : open(argv[i], O_RDONLY);
-        if (fd < 0) {
-            fprintf(stderr, "cat: %s: %s\n", argv[i], strerror(errno));
-            status = 1;
-            continue;
-        }
-        if (copy_stream(fd, from_stdin ? "standard input" : argv[i])) status = 1;
-        if (!from_stdin && close(fd)) {
-            fprintf(stderr, "cat: %s: %s\n", argv[i], strerror(errno));
-            status = 1;
-        }
-    }
+    if (manifest) status = copy_manifest(manifest);
+    else if (!files) status = process_file("-", false, false);
+    else for (int i = 1; i <= files; i++) status |= process_file(argv[i], false, false);
     if (pending_cr) transform(NULL, 0);
     return status;
 }
