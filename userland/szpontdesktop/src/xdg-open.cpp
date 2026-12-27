@@ -42,6 +42,12 @@ constexpr const char *usage =
     "                         Same limits; empty on success. Excludes unselected and stale documents.\n"
     "                         Retry from the same directory or specify the collection base again.\n"
     "                         Repeat --show-in-folder if needed.\n"
+    "  --report=FILE          Create a new versioned collection report (instead of --remaining0 or --state)\n"
+    "                         Open eligible records even when others fail; no --remember or positions.\n"
+    "  --review-report=FILE   Show original indices, outcomes and escaped literal operands\n"
+    "  --retry-report=FILE    Retry failures with current defaults or --app ID, updating FILE\n"
+    "  --index=N              Restrict retry to this original 1-based index (repeatable)\n"
+    "  --accept-changed       Accept changed documents or bases only for explicitly indexed retries\n"
     "  --line N [--column N]  Same as +LINE[:COLUMN] for one file in SzpontEdit or system nano (UTF-8)\n"
     "                         Lines and character columns start at 1; column defaults to 1\n"
     "  --list       List compatible applications per MIME type (* = default)\n"
@@ -61,7 +67,7 @@ constexpr const char *usage =
     "  --resume=FILE Resume pending journal groups (unknown results require --retry-unknown)\n"
     "  --review-state=FILE Show every journal record and its result\n"
     "  --discard=FILE Remove a dispatch journal without launching anything\n"
-    "  --retry-unknown With --resume, repeat unknown groups even if this may open duplicates\n";
+    "  --retry-unknown With --resume or --retry-report, repeat unknown deliveries (may open duplicates)\n";
 
 enum class Mode { Open, List, Query, Reset, Choose, App, FilterMime, FilterApp, Print0 };
 struct Position {
@@ -85,6 +91,8 @@ struct Position {
     }
 };
 
+#include "OpenCollectionReport.hpp"
+
 struct Options {
     static constexpr size_t max_paths = 4096, max_bytes = 512 * 1024;
     Mode mode{Mode::Open};
@@ -102,6 +110,7 @@ struct Options {
     bool review{};
     const char *state{}, *resume{}, *review_state{}, *discard{};
     bool retry_unknown{};
+    OpenCollectionReport failures;
 
     bool filtering() const { return mode == Mode::FilterMime || mode == Mode::FilterApp; }
 
@@ -164,16 +173,29 @@ struct Options {
             else if (arg == "--show-in-folder" && !folder) folder = true;
             else if (arg == "--review" && !review) review = true;
             else if (arg == "--retry-unknown" && !retry_unknown) retry_unknown = true;
+            else if (arg == "--accept-changed" && !failures.accept) failures.accept = true;
+            else if (arg == "--index" || arg.find("--index=") == 0) {
+                if (arg == "--index" && ++i == argc) return false;
+                size_t index{};
+                if (!Position::number(arg == "--index" ? std::string_view(argv[i]) : arg.substr(8), index) ||
+                    index > max_paths || !failures.indices.insert(index).second) return false;
+            }
             else if (auto key = arg.substr(0, arg.find('=')); key == "--state" || key == "--resume" ||
-                     key == "--review-state" || key == "--discard") {
-                if (state || resume || review_state || discard) return false;
+                     key == "--review-state" || key == "--discard" || key == "--report" ||
+                     key == "--review-report" || key == "--retry-report") {
+                if (state || resume || review_state || discard || failures.name) return false;
                 if (key == arg && ++i == argc) return false;
                 const char *path = key == arg ? argv[i] : argv[i] + key.size() + 1;
                 if (!*path || !strcmp(path, "-")) return false;
                 if (key == "--state") state = path;
                 else if (key == "--resume") resume = path;
                 else if (key == "--review-state") review_state = path;
-                else discard = path;
+                else if (key == "--discard") discard = path;
+                else {
+                    failures.name = path;
+                    failures.retry = key == "--retry-report";
+                    failures.inspect = key == "--review-report";
+                }
             }
             else if (arg == "--remember" && !remember) remember = true;
             else if (mode != Mode::Open) return false;
@@ -203,7 +225,15 @@ struct Options {
                 if (id.empty() || id.front() == '-' || id.find_first_of("/;\r\n") != id.npos) return false;
             } else return false;
         }
-        if (retry_unknown && !resume) return false;
+        if (retry_unknown && !resume && !failures.retry) return false;
+        if ((!failures.indices.empty() && !failures.retry) || (failures.accept && failures.indices.empty())) return false;
+        if (failures.name) {
+            if (remaining0 || remember || position.line || position.column ||
+                (mode != Mode::Open && mode != Mode::App && mode != Mode::Choose)) return false;
+            if (failures.retry || failures.inspect)
+                return operands.empty() && !files0_from && !base_directory && !review && !folder &&
+                       (mode == Mode::Open || (failures.retry && mode == Mode::App));
+        }
         if (resume || review_state || discard)
             return operands.empty() && !files0_from && !base_directory && !remaining0 && !review && !folder &&
                    !remember && !position.line && !position.column && mode == Mode::Open;
@@ -215,9 +245,10 @@ struct Options {
             if (folder || remember || position.line || position.column ||
                 (review && (filtering() || mode == Mode::List || mode == Mode::Query || mode == Mode::Reset))) return false;
         }
-        if (review || filtering() || remaining0 || state) {
+        if (review || filtering() || remaining0 || state || failures.name) {
             size_t remaining = max_bytes;
             for (const auto &arg : operands) {
+                if (failures.name && arg.empty()) return false;
                 if (operands.size() > max_paths || arg.size() >= remaining) {
                     fputs("xdg-open: collection exceeds 4096 paths or 512 KiB\n", stderr);
                     return false;
@@ -278,7 +309,7 @@ struct Options {
                     continue;
                 }
                 if (path.empty()) return fail("empty path");
-                if (base_directory && !root.valid_record(path)) return fail("invalid relative collection path");
+                if (base_directory && !failures.name && !root.valid_record(path)) return fail("invalid relative collection path");
                 operands.push_back(std::move(path));
                 path.clear();
             }
@@ -310,6 +341,7 @@ struct Options {
 
 struct OpenDocument : Document {
     const OpenCollectionRoot *root{};
+    bool check_access{};
     Position position;
     size_t input_index{};
     bool selected{};
@@ -319,7 +351,10 @@ struct OpenDocument : Document {
         return !root || root->current() || fail("collection base directory changed");
     }
 
-    bool current() const { return base_current() && Document::current(); }
+    bool current() const {
+        return base_current() && Document::current() &&
+               (!check_access || !access(path.c_str(), R_OK) || fail(strerror(errno)));
+    }
 
     bool recheck_type() const {
         std::string type;
@@ -345,8 +380,19 @@ struct OpenDocument : Document {
     }
 
     bool prepare_path(const std::string &arg, const Options &options) {
+        check_access = options.failures.name;
         if (options.base_directory) {
+            if (!options.root.valid_record(arg)) return fail("invalid relative collection path");
             if (!prepare_collection(options.root, arg)) return false;
+        }
+        else if (options.failures.name) {
+            // Preserve URI parsing for argv, but never interpret literal list entries as URIs.
+            const auto colon = arg.find(':');
+            bool uri = !options.failures.literal && colon != arg.npos && colon &&
+                isalpha(static_cast<unsigned char>(arg.front())) &&
+                arg.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-.") == colon;
+            if (!uri && arg.front() != '/') root = &options.root;
+            if (!prepare(root ? root->join(arg).c_str() : arg.c_str())) return false;
         }
         // Protect literal names from URI decoding without changing the input record.
         else if (options.files0_from && arg.find(':') < arg.find('/')) {
@@ -566,7 +612,20 @@ struct Batch {
 
 #include "OpenDispatchReview.hpp"
 
-int finish(const Options &options, const std::vector<Batch> &batches, size_t launched, int status) {
+int finish(Options &options, const std::vector<Batch> &batches, size_t launched, int status) {
+    auto &report = options.failures;
+    if (report.name) {
+        for (const auto &batch : batches) {
+            for (size_t i = batch.handed_off; i < batch.documents.size(); ++i) {
+                const auto &doc = batch.documents[i];
+                auto index = doc.input_index;
+                if (doc.root && !doc.root->current()) report.mark(index, report.BaseChanged);
+                else if (!doc.current()) report.mark(index, report.issue(errno, report.Changed));
+            }
+        }
+        if (!report.checkpoint(options.operands)) return launched ? PartialLaunch : DocumentError;
+        return status;
+    }
     if (!options.remaining0) return status;
     auto changed_base = [&] {
         fprintf(stderr, "xdg-open: collection base changed; retry report not saved; %zu groups already launched\n", launched);
@@ -710,7 +769,11 @@ int main(int argc, char **argv) {
         if (!options.resume) return 0;
         return launch(options, batches, review, dispatch, terminal, {}, {});
     }
-    if (options.base_directory && !options.root.prepare(options.base_directory)) {
+    auto &report = options.failures;
+    if (report.name) {
+        int result = report.start(options);
+        if (result || report.inspect) return result;
+    } else if (options.base_directory && !options.root.prepare(options.base_directory)) {
         perror("xdg-open: --base-directory");
         return DocumentError;
     }
@@ -723,13 +786,20 @@ int main(int argc, char **argv) {
     }
     if (options.files0_from) {
         if (!options.load_paths()) return DocumentError;
-        if (!options.root.current()) {
+        if (!report.name && !options.root.current()) {
             fputs("xdg-open: collection base changed while reading manifest\n", stderr);
             return DocumentError;
         }
         if (options.operands.empty() && !options.review && !options.state) return finish(options, {}, 0, 0);
     }
-    if (options.review && !review.connect()) return AssociationError;
+    if (report.name) report.items.resize(options.operands.size());
+    auto prompt_error = [&] {
+        if (!report.name) return int(AssociationError);
+        for (size_t i = 0; i < report.items.size(); ++i)
+            if (report.items[i].reason == report.Unsent) report.mark(i, report.Cancel);
+        return finish(options, {}, 0, AssociationError);
+    };
+    if (options.review && !review.connect()) return prompt_error();
     const auto mode = options.mode;
     const bool persist = options.remember || mode == Mode::Reset;
     std::vector<OpenDocument> documents;
@@ -737,10 +807,30 @@ int main(int argc, char **argv) {
     std::map<std::string, Handler> handlers;
     std::vector<std::string> types;
     for (size_t i = 0; i < options.operands.size(); ++i) {
+        if (report.name) {
+            if (!report.select(i, options.retry_unknown)) {
+                if (report.items[i].uncertain && (report.indices.empty() || report.indices.count(i + 1)))
+                    review.failure = Conflict;
+                continue;
+            }
+            if (!report.base_ok || !options.root.current()) {
+                report.mark(i, report.BaseChanged);
+                review.failure = DocumentError;
+                ++review.errors;
+                continue;
+            }
+        }
         auto &doc = documents.emplace_back(options.position);
         doc.input_index = i;
-        const bool ready = options.approved.empty() ? doc.prepare_path(options.operands[i], options) :
+        errno = 0;
+        bool ready = options.approved.empty() ? doc.prepare_path(options.operands[i], options) :
                            doc.prepare_approved(options.approved[i], options.folder);
+        if (report.name) {
+            if (DocumentLaunch::same_object(report.report_file, doc.version)) {
+                report.mark(i, report.Recognition);
+                ready = doc.fail("report cannot be opened as an input document");
+            } else ready = report.capture(i, doc, ready, errno);
+        }
         if (options.remaining0 && options.report.aliases(doc.version)) {
             doc.fail("--remaining0 would overwrite an input document; no groups launched");
             return DocumentError;
@@ -749,20 +839,21 @@ int main(int argc, char **argv) {
             doc.fail("path too long for --remaining0");
             return DocumentError;
         }
-        if (options.review && !ready) {
-            if (!options.root.current()) return DocumentError;
+        if ((options.review || report.name) && !ready) {
+            if (!report.name && !options.root.current()) return DocumentError;
             ++review.errors;
             review.failure = DocumentError;
-            if (dprintf(review.tty, "Cannot recognize: %s\n", printable(options.operands[i]).c_str()) < 0)
-                return AssociationError;
+            if (options.review && dprintf(review.tty, "Cannot recognize: %s\n", printable(options.operands[i]).c_str()) < 0)
+                return prompt_error();
             documents.pop_back();
             continue;
         }
         if (!ready) return doc.invalid();
         if (options.review && !review.paths.insert(doc.path).second) {
+            report.mark(i, report.Duplicate);
             ++review.duplicates;
             if (dprintf(review.tty, "Duplicate, skipping: %s\n", printable(doc.path).c_str()) < 0)
-                return AssociationError;
+                return prompt_error();
             documents.pop_back();
             continue;
         }
@@ -817,9 +908,11 @@ int main(int argc, char **argv) {
             else error = AssociationError;
         } else if (!error) handler.app = apps.front();
         if (error) {
-            if (!options.review) return error;
-            if (dprintf(review.tty, "No usable association: %s (%zu documents)\n", mime.c_str(), handler.count) < 0)
-                return AssociationError;
+            if (!options.review && !report.name) return error;
+            if (report.name) for (const auto &doc : documents)
+                if (doc.mime == mime) report.mark(doc.input_index, report.NoApp);
+            if (options.review && dprintf(review.tty, "No usable association: %s (%zu documents)\n", mime.c_str(), handler.count) < 0)
+                return prompt_error();
             review.missing += handler.count;
             review.failure = error;
             handler.count = 0;
@@ -827,7 +920,7 @@ int main(int argc, char **argv) {
         if (options.review && mode != Mode::Choose) apps.clear();
     }
     if (options.filtering()) return emit_paths(options, documents, handlers, versions);
-    if (mode == Mode::List || mode == Mode::Query || (mode == Mode::Choose && !options.review))
+    if (mode == Mode::List || mode == Mode::Query || (mode == Mode::Choose && !options.review && !report.name))
         for (const auto &doc : documents) if (!doc.current()) return doc.invalid();
     if (mode == Mode::List || mode == Mode::Query) {
         for (const auto &mime : types) {
@@ -841,7 +934,7 @@ int main(int argc, char **argv) {
     }
     if (mode == Mode::Choose || options.review) {
         const int tty = options.review ? review.tty : open("/dev/tty", O_RDWR | O_CLOEXEC);
-        if (tty < 0) { perror("xdg-open: /dev/tty"); return AssociationError; }
+        if (tty < 0) { perror("xdg-open: /dev/tty"); return prompt_error(); }
         int error = 0;
         if (mode == Mode::Choose) {
             for (const auto &mime : types) {
@@ -853,14 +946,23 @@ int main(int argc, char **argv) {
         close(tty);
         review.tty = -1;
         if (error == Cancelled) fputs("xdg-open: cancelled\n", stderr);
-        if (error) return error;
+        if (error) {
+            if (!report.name) return error;
+            for (const auto &doc : documents)
+                if (handlers.at(doc.mime).count) report.mark(doc.input_index, report.Cancel);
+            return finish(options, {}, 0, error);
+        }
     }
 
     // Preserve operand order when different MIME types share one %F/%U.
     std::map<std::tuple<unsigned long, unsigned long, unsigned long>, size_t> folders;
     for (auto &doc : documents) {
         auto &handler = handlers.at(doc.mime);
-        if (options.review && !handler.selected) continue;
+        if (!handler.count) continue;
+        if (options.review && !handler.selected) {
+            report.mark(doc.input_index, report.Skipped);
+            continue;
+        }
         if (doc.folder) {
             // Match DocumentLaunch::same_object, ignoring unrelated sibling changes.
             // Keep first-seen order and all aliases, even for a single-path handler.
@@ -900,7 +1002,9 @@ namespace {
 int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispatch &dispatch,
            const std::string &terminal, const XdgRegistry::Choices &choices, const XdgRegistry::Versions &versions) {
     const auto mode = options.mode;
+    auto &report = options.failures;
     if (batches.empty()) return finish(options, batches, 0, review.failure);
+    if (!report.checkpoint(options.operands)) return DocumentError;
     // Check every selected nano operand before publishing any defaults or
     // starting the first group. Keep rejected groups pending for --remaining0.
     int rejection = 0;
@@ -910,29 +1014,35 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
         if (!doc.base_current()) return finish(options, batches, 0, doc.invalid());
         if (doc.require_utf8()) continue;
         batch.rejected = true;
+        report.mark(doc.input_index, report.issue(errno, errno == ECANCELED ? report.Changed : report.Encoding));
         rejection = errno == ECANCELED ? doc.invalid() : DocumentError;
     }
     if (rejection) {
-        if (!options.review || std::all_of(batches.begin(), batches.end(), [](const Batch &b) { return b.rejected; }))
+        if ((!options.review && !report.name) || std::all_of(batches.begin(), batches.end(), [](const Batch &b) { return b.rejected; }))
             return finish(options, batches, 0, rejection);
         review.failure = rejection;
     }
     // Check the same DISPLAY and XAUTHORITY that execvp will inherit. A stale
     // DISPLAY would otherwise only fail after the exec status pipe closed.
     const char *display = getenv("DISPLAY");
+    auto display_error = [&] {
+        if (report.name) for (const auto &batch : batches) if (!batch.rejected)
+            for (const auto &doc : batch.documents) report.mark(doc.input_index, report.DisplayError);
+        return options.base_directory || report.name ? finish(options, batches, 0, LaunchError) : int(LaunchError);
+    };
     if (!display || !*display) {
         fputs("xdg-open: no graphical session (DISPLAY is not set)\n", stderr);
-        return options.base_directory ? finish(options, batches, 0, LaunchError) : LaunchError;
+        return display_error();
     }
     Display *connection = XOpenDisplay(display);
     if (!connection) {
         fprintf(stderr, "xdg-open: cannot open X display %s\n", display);
-        return options.base_directory ? finish(options, batches, 0, LaunchError) : LaunchError;
+        return display_error();
     }
     XCloseDisplay(connection);
     if (options.remember) {
         if (int error = publish(batches, mode, choices, versions)) return finish(options, batches, 0, error);
-    } else if (batches.size() > 1 && !options.folder && !options.review) {
+    } else if (batches.size() > 1 && !options.folder && !options.review && !report.name) {
         // Reject a stale selection before launching the first group.
         if (int error = validate_selection(batches, mode)) return finish(options, batches, 0, error);
     }
@@ -944,24 +1054,33 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
         while (batch.handed_off < batch.documents.size()) {
             const size_t start = batch.handed_off;
             size_t count = std::min(limit, batch.documents.size() - start);
+            auto mark = [&](OpenCollectionReport::Reason reason) {
+                if (report.name) for (size_t i = start; i < start + count; ++i)
+                    report.mark(batch.documents[i].input_index, reason);
+            };
             std::vector<DocumentLaunch::File> files;
             size_t rejected = batch.documents.size();
             int error = batch.validate(start, count, mode, &files, &rejected);
+            int validation_issue = errno;
+            auto skip_invalid = [&] {
+                // Rebuild the envelope from surviving snapshots, including after
+                // an E2BIG split or a blocking intent checkpoint.
+                const auto &doc = batch.documents[rejected];
+                fprintf(stderr, "xdg-open: skipping stale document: %s\n", printable(doc.path).c_str());
+                review.failure = error;
+                report.mark(doc.input_index, report.issue(validation_issue, report.Changed));
+                batch.documents.erase(batch.documents.begin() + rejected);
+            };
             // A replaced base invalidates the whole collection, not just one
             // review item. Check again after handler resolution and probing.
             if (!batch.documents[start].base_current()) error = DocumentError;
-            else if (options.review && rejected < batch.documents.size()) {
-                // Rebuild the launch envelope from the surviving snapshots, never
-                // by preparing the changed operand again. Also covers E2BIG retries.
-                fprintf(stderr, "xdg-open: skipping stale document: %s\n",
-                        printable(batch.documents[rejected].path).c_str());
-                review.failure = error;
-                batch.documents.erase(batch.documents.begin() + rejected);
+            else if ((options.review || report.name) && rejected < batch.documents.size()) {
+                skip_invalid();
                 continue;
             }
             // The first group's re-probe and any E2BIG retries may take time.
             // Recheck the whole approval before committing to the first exec.
-            if (!error && !launched && !options.review && (options.folder || options.files0_from || !options.approved.empty()))
+            if (!error && !launched && !options.review && !report.name && (options.folder || options.files0_from || !options.approved.empty()))
                 error = current_selection(batches);
             if (!error && !dispatch.matches(batch, terminal)) {
                 fprintf(stderr, "xdg-open: application changed: %s\n", app.id.c_str());
@@ -969,18 +1088,35 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
             }
             if (!error && !dispatch.record(batch, start, count, Dispatch::Unknown))
                 return launched ? PartialLaunch : DocumentError;
-            if (!error && (options.state || options.resume)) {
+            if (!error && report.name) {
+                mark(report.Unknown);
+                if (!report.checkpoint(options.operands)) return launched ? PartialLaunch : DocumentError;
+            }
+            if (!error && (options.state || options.resume || report.name)) {
                 // fsync may block. Recheck the exact selection after the durable
                 // intent, immediately before handing off the original envelope.
-                error = batch.validate(start, count, mode);
+                error = batch.validate(start, count, mode, nullptr, &rejected);
+                validation_issue = errno;
+                if (report.name && rejected < batch.documents.size() && batch.documents[start].base_current()) {
+                    mark(report.Unsent);
+                    skip_invalid();
+                    continue;
+                }
                 if (!error && !dispatch.matches(batch, terminal)) error = Conflict;
                 if (error && !dispatch.record(batch, start, count, Dispatch::Failed, ECANCELED))
                     return launched ? PartialLaunch : DocumentError;
             }
+            if (error && report.name) {
+                mark(error == DocumentError ? report.Changed : report.NoApp);
+                review.failure = error;
+                break;
+            }
             if (!error) {
                 if (app.launch_documents(files, terminal, {}, XdgApp::LaunchMode::Detached) >= 0) {
+                    mark(report.Delivered);
                     batch.handed_off += count;
                     ++launched;
+                    if (!report.checkpoint(options.operands)) return PartialLaunch;
                     if (!dispatch.record(batch, start, count, Dispatch::Confirmed)) return PartialLaunch;
                     continue;
                 }
@@ -988,7 +1124,14 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
                 // A broken exec status pipe cannot establish non-delivery.
                 if (issue != EIO && !dispatch.record(batch, start, count, Dispatch::Failed, issue))
                     return launched ? PartialLaunch : DocumentError;
-                if (issue == E2BIG && files.size() > 1) { limit = count / 2; continue; }
+                if (issue == E2BIG && files.size() > 1) { mark(report.Unsent); limit = count / 2; continue; }
+                if (report.name) {
+                    mark(issue == EIO ? report.Unknown : issue == ECANCELED ? report.Changed :
+                         issue == EILSEQ ? report.Encoding : issue == EACCES || issue == EPERM ? report.Denied :
+                         issue == ENOENT ? report.NoApp : report.LaunchFailed);
+                    if (issue == EIO) for (size_t i = start; i < start + count; ++i)
+                        report.items[batch.documents[i].input_index].uncertain = true;
+                }
                 if ((issue == ECANCELED || issue == EILSEQ) && app.document_receiver() == XdgApp::Receiver::Nano) {
                     // XdgApp already reported the path and the specific reason.
                     error = issue == ECANCELED ? batch.documents[start].invalid() : DocumentError;
@@ -999,6 +1142,7 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
                     error = LaunchError;
                 }
             }
+            if (report.name) { review.failure = error; break; }
             if (options.remember) fputs("xdg-open: account defaults already saved\n", stderr);
             if (!launched) return finish(options, batches, launched, error);
             if (options.folder)
