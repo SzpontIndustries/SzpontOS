@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstdint>
 #include <memory>
+#include <map>
+#include <set>
 #include <string>
 
 namespace SzpontView {
@@ -33,10 +35,19 @@ struct PngSize {
         return transform.transpose ? PngSize{height, width} : *this;
     }
     static constexpr int max_side = 16384;
+    PngSize fit_inside(int longest) const;
     bool valid() const {
         return width > 0 && height > 0 && width <= max_side && height <= max_side &&
                int64_t(width) * height <= (16 << 20);
     }
+};
+
+// One namespace per preview. Only absent names can become publication targets.
+struct PngNames {
+    std::set<std::string> reserved;
+    std::map<std::string, unsigned> next;
+    int choose(const std::string &folder, const std::string &source, bool keep_both,
+               const std::atomic<bool> &cancelled, std::string &path);
 };
 
 // Half-open rectangle in the oriented image, before viewport zoom and pan.

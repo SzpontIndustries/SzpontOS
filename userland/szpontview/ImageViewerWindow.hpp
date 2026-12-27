@@ -197,6 +197,9 @@ private:
     std::string recovery_error_;
     struct Worker;
     struct Export;
+    struct BatchWindow;
+    std::shared_ptr<SzpontUI::Window> batch_window_;
+    void choose_batch();
     std::shared_ptr<Export> exporting_;
     std::shared_ptr<Export> pending_sync_;
     uint64_t edit_generation_{};

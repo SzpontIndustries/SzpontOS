@@ -7,6 +7,36 @@
 #include <zlib.h>
 
 namespace SzpontView {
+PngSize PngSize::fit_inside(int longest) const {
+    int side = std::max(width, height);
+    if (longest <= 0 || side <= longest) return *this;
+    auto scale = [&](int n) { return std::max(1, (n * longest + side / 2) / side); };
+    return {scale(width), scale(height)};
+}
+
+int PngNames::choose(const std::string &folder, const std::string &source, bool keep_both,
+                     const std::atomic<bool> &cancelled, std::string &path) {
+    auto stem = source.substr(source.rfind('/') + 1);
+    auto dot = stem.rfind('.');
+    if (dot != std::string::npos && dot) stem.resize(dot);
+    auto &number = next[stem];
+    do {
+        if (cancelled) return ECANCELED;
+        unsigned suffix = keep_both ? ++number : 1;
+        path = folder + (folder == "/" ? "" : "/") + stem;
+        if (suffix > 1) path += " (" + std::to_string(suffix) + ")";
+        path += ".png";
+        if (path.size() >= 256) return ENAMETOOLONG;
+        if (reserved.count(path)) continue;
+        file_version_t version{};
+        if (!szpont_lversion(path.c_str(), &version)) continue;
+        if (errno != ENOENT) return errno;
+        reserved.insert(path);
+        return 0;
+    } while (keep_both && number < 100000);
+    return EEXIST;
+}
+
 namespace {
 
 void big_endian(unsigned char *out, uint32_t value) {
