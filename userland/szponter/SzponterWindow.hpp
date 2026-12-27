@@ -66,7 +66,17 @@ private:
     };
 
     void setup_xdg_places();
-    enum class Route { Open, History, Refresh, Parent, Initial, HomeFallback };
+    enum class Route { Open, Bookmark, History, Refresh, Parent, Initial, HomeFallback };
+    struct BookmarkEdit;
+    std::unique_ptr<BookmarkEdit> bookmark_edit_;
+    SzpontUI::TimerId bookmark_timer_{};
+    std::vector<std::string> bookmarks_;
+    std::string selected_bookmark() const;
+    void refresh_bookmarks();
+    void rebuild_places(const std::string &selected);
+    void open_place(int index);
+    void bookmark_state();
+    void edit_bookmark(bool remove);
     struct Navigation;
     std::unique_ptr<Navigation> request_;
     std::string resolve_path(const std::string &path) const;
@@ -165,6 +175,8 @@ private:
     size_t hidden_count_{0};
 
     std::shared_ptr<SzpontUI::ListBox> places_{std::make_shared<SzpontUI::ListBox>()};
+    std::shared_ptr<SzpontUI::Button> pin_{std::make_shared<SzpontUI::Button>("Pin  Ctrl+D")};
+    std::shared_ptr<SzpontUI::Button> unpin_{std::make_shared<SzpontUI::Button>("Unpin")};
     std::shared_ptr<FileList> list_{std::make_shared<FileList>()};
     std::shared_ptr<SzpontUI::TextBox> path_{std::make_shared<SzpontUI::TextBox>()};
     std::shared_ptr<SzpontUI::TextBox> search_{std::make_shared<SzpontUI::TextBox>()};
