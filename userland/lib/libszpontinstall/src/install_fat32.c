@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include <SzpontInstall/install_fat32.h>
 #include "install_io.h"
+#include "install_bios.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdlib.h>
@@ -8,6 +9,10 @@
 #include <unistd.h>
 
 enum { RESERVED = 32, BACKUP = 6, SERIAL = 67, CLUSTER_BYTES = 4096 };
+
+static unsigned reserved(layout_t p) {
+    return p.options.bios ? BIOS_RESERVED : RESERVED;
+}
 
 fat32_result_t install_fat32_geometry(layout_t p, fat32_geometry_t *out) {
     layout_t expected;
@@ -18,14 +23,14 @@ fat32_result_t install_fat32_geometry(layout_t p, fat32_geometry_t *out) {
         return FAT32_INVALID_PLAN;
 
     uint64_t sectors = p.root_start - p.esp_start;
-    if (sectors <= RESERVED || sectors > UINT32_MAX) return FAT32_INVALID_PLAN;
+    if (sectors <= reserved(p) || sectors > UINT32_MAX) return FAT32_INVALID_PLAN;
     /* On 4Kn even two sectors per cluster would fall below 65525 clusters.
      * Solve F * entries >= (sectors - reserved - 2F) / spc + 2, rounding
      * up to a whole FAT sector, then count only complete data clusters. */
     uint64_t spc = CLUSTER_BYTES / p.sector;
     uint64_t divisor = spc * (p.sector / 4) + 2;
-    uint64_t fat = (sectors - RESERVED + 2 * spc + divisor - 1) / divisor;
-    uint64_t data = RESERVED + 2 * fat;
+    uint64_t fat = (sectors - reserved(p) + 2 * spc + divisor - 1) / divisor;
+    uint64_t data = reserved(p) + 2 * fat;
     if (data >= sectors) return FAT32_INVALID_PLAN;
     uint64_t clusters = (sectors - data) / spc;
     if (clusters < 65525 || clusters > 0x0fffffee) return FAT32_CLUSTER_COUNT;
@@ -50,7 +55,7 @@ static void generate(uint8_t *b, layout_t p, fat32_geometry_t g, uint32_t serial
     memcpy(b, "\xeb\x58\x90SZPONTOS", 11);
     le16(b + 11, p.sector);
     b[13] = g.sectors_per_cluster;
-    le16(b + 14, RESERVED);
+    le16(b + 14, reserved(p));
     b[16] = 2;
     b[21] = 0xf8;
     le16(b + 24, 63);
@@ -77,7 +82,8 @@ static void generate(uint8_t *b, layout_t p, fat32_geometry_t g, uint32_t serial
     le16(b + 2 * p.sector + 510, 0xaa55);
     memcpy(b + BACKUP * p.sector, b, 3 * p.sector);
 
-    uint8_t *fat = b + RESERVED * p.sector;
+    if (p.options.bios) install_bios_stage2(b);
+    uint8_t *fat = b + reserved(p) * p.sector;
     le32(fat, 0x0ffffff8);
     le32(fat + 4, 0x0fffffff);
     le32(fat + 8, 0x0fffffff);
@@ -164,27 +170,50 @@ static const struct {
     {"EFI/BOOT/BOOTX64.EFI", "BOOTX64 EFI", NULL, EFI_BOOT_DIR},
     {"boot/szpontos-kernel", "SZPONT~1   ", "szpontos-kernel", BOOT_DIR},
     {"boot/initramfs.tar", "INITRA~1TAR", "initramfs.tar", BOOT_DIR},
-    {"boot/limine/limine.conf", "LIMINE~1CON", "limine.conf", LIMINE_DIR}
+    {"boot/limine/limine.conf", "LIMINE~1CON", "limine.conf", LIMINE_DIR},
+    {"boot/limine/limine-bios.sys", "LIMINE~1SYS", "limine-bios.sys", LIMINE_DIR}
 };
 enum { FILE_COUNT = sizeof(required) / sizeof(required[0]) };
+
+/* Ship the BIOS runtime with its matching bootstrap, independent of the
+ * live filesystem. It goes through the same FAT allocation and readback. */
+__asm__(".pushsection .rodata\n.balign 4\n"
+        "bios_sys_size: .long bios_sys_end - bios_sys\n"
+        "bios_sys: .incbin \"limine-bin/limine-bios.sys\"\n"
+        "bios_sys_end:\n.popsection");
+extern const uint8_t bios_sys[];
+extern const uint32_t bios_sys_size;
+
+static int read_bios(void *source, uint64_t offset, uint8_t *buf, size_t len) {
+    (void)source;
+    if (offset > bios_sys_size || len > bios_sys_size - offset) return -1;
+    memcpy(buf, bios_sys + offset, len);
+    return 0;
+}
 
 typedef struct {
     esp_file_t file;
     uint32_t first, end;
 } extent_t;
 
-static esp_result_t allocate_files(const esp_file_t *files, size_t count, uint32_t clusters,
+static esp_result_t allocate_files(const esp_file_t *files, size_t count, uint32_t clusters, bool bios,
                                    extent_t extents[FILE_COUNT]) {
-    if (!files || count != FILE_COUNT) return ESP_INVALID_FILES;
+    if (!files || count != FILE_COUNT - 1) return ESP_INVALID_FILES;
+    esp_file_t inputs[FILE_COUNT];
+    memcpy(inputs, files, count * sizeof(*files));
+    if (bios) {
+        inputs[count] = (esp_file_t){required[count].path, bios_sys_size, read_bios, NULL};
+        ++count;
+    } else extents[count] = (extent_t){0};
     uint32_t next = FIRST_FILE;
-    for (size_t i = 0; i < FILE_COUNT; ++i) {
+    for (size_t i = 0; i < count; ++i) {
         size_t j = 0;
-        while (j < count && (!files[j].path || strcmp(files[j].path, required[i].path))) ++j;
-        if (j == count || !files[j].read_at || !files[j].size || files[j].size > UINT32_MAX)
+        while (j < count && (!inputs[j].path || strcmp(inputs[j].path, required[i].path))) ++j;
+        if (j == count || !inputs[j].read_at || !inputs[j].size || inputs[j].size > UINT32_MAX)
             return ESP_INVALID_FILES;
-        uint64_t n = 1 + (files[j].size - 1) / CLUSTER_BYTES;
+        uint64_t n = 1 + (inputs[j].size - 1) / CLUSTER_BYTES;
         if (n > clusters + 2 - next) return ESP_NO_SPACE;
-        extents[i] = (extent_t){files[j], next, next + n};
+        extents[i] = (extent_t){inputs[j], next, next + n};
         next += n;
     }
     return ESP_OK;
@@ -194,7 +223,7 @@ esp_result_t install_esp_validate(const fat32_context_t *ctx, const esp_file_t *
     fat32_geometry_t g;
     extent_t extents[FILE_COUNT];
     if (!ctx || install_fat32_geometry(ctx->plan, &g) != FAT32_OK) return ESP_INVALID_TARGET;
-    return allocate_files(files, count, g.clusters, extents);
+    return allocate_files(files, count, g.clusters, ctx->plan.options.bios, extents);
 }
 
 static uint8_t *entry(uint8_t *at, const char *alias, uint32_t cluster, uint32_t size) {
@@ -226,7 +255,7 @@ static uint8_t *long_entries(uint8_t *at, const char *name, const char *alias) {
 }
 
 static void populate_metadata(uint8_t *buf, layout_t p, fat32_geometry_t g, const extent_t *extents) {
-    uint8_t *fat = buf + RESERVED * p.sector;
+    uint8_t *fat = buf + reserved(p) * p.sector;
     size_t fat_bytes = g.fat_sectors * p.sector;
     uint8_t *root = fat + 2 * fat_bytes;
     uint8_t *cursor[FIRST_FILE] = {[ROOT_DIR] = root};
@@ -241,7 +270,8 @@ static void populate_metadata(uint8_t *buf, layout_t p, fat32_geometry_t g, cons
         cursor[c] = entry(dir + 32, "..         ", parent == ROOT_DIR ? 0 : parent, 0);
         le32(fat + 4 * c, 0x0fffffff);
     }
-    for (size_t i = 0; i < FILE_COUNT; ++i) {
+    size_t count = p.options.bios ? FILE_COUNT : FILE_COUNT - 1;
+    for (size_t i = 0; i < count; ++i) {
         const extent_t *e = &extents[i];
         unsigned parent = required[i].parent;
         uint8_t *at = cursor[parent];
@@ -251,7 +281,7 @@ static void populate_metadata(uint8_t *buf, layout_t p, fat32_geometry_t g, cons
             le32(fat + 4 * c, c + 1 == e->end ? 0x0fffffff : c + 1);
     }
     memcpy(fat + fat_bytes, fat, fat_bytes);
-    uint32_t next = extents[FILE_COUNT - 1].end, remaining = g.clusters + 2 - next;
+    uint32_t next = extents[count - 1].end, remaining = g.clusters + 2 - next;
     uint8_t *info = buf + p.sector;
     le32(info + 488, remaining);
     le32(info + 492, remaining ? next : UINT32_MAX);
@@ -262,7 +292,7 @@ static esp_result_t stream_files(int fd, off_t root, const extent_t *extents, in
                                  const char **mismatch) {
     uint8_t block[CLUSTER_BYTES];
     esp_result_t result = ESP_OK;
-    for (size_t i = 0; i < FILE_COUNT; ++i) {
+    for (size_t i = 0; i < FILE_COUNT && extents[i].file.size; ++i) {
         const esp_file_t *f = &extents[i].file;
         off_t start = root + (extents[i].first - ROOT_DIR) * (uint64_t)CLUSTER_BYTES;
         for (uint64_t offset = 0; offset < f->size; offset += sizeof(block)) {
@@ -299,7 +329,7 @@ static esp_result_t plan_esp(layout_t p, const esp_file_t *files, size_t count, 
     out->base = p.esp_start * p.sector;
     out->root = out->base + len - CLUSTER_BYTES;
     out->len = len + extra;
-    return allocate_files(files, count, out->geometry.clusters, out->extents);
+    return allocate_files(files, count, out->geometry.clusters, p.options.bios, out->extents);
 }
 
 static esp_result_t prepare_metadata(esp_plan_t *out, layout_t p, const uint8_t serial[4]) {
@@ -424,7 +454,7 @@ static esp_result_t populate(int fd, const fat32_context_t *ctx, const esp_file_
     result = stream_files(fd, root, plan.extents, 0, NULL);
     if (result != ESP_OK) goto done;
     /* Publish the root last. Leave both boot sectors untouched. */
-    size_t fat = RESERVED * p.sector;
+    size_t fat = reserved(p) * p.sector;
     size_t info = (BACKUP + 1) * p.sector;
     if (install_write_exact(fd, base + ctx->len, expected + ctx->len, extra) ||
         install_write_exact(fd, base + fat, expected + fat, ctx->len - CLUSTER_BYTES - fat) ||

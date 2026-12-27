@@ -10,6 +10,12 @@ endif
 $(ENGINE_DIR)/install_deploy.o: USER_CFLAGS += -DSZPONTINSTALL_TEST_INTERRUPTION
 endif
 
+# The top-level ISO rules provide a relative download target. Recursive
+# userland builds consume the same file from a different working directory.
+INSTALL_BIOS_SYS := $(if $(filter $(ROOT_DIR),$(CURDIR)),,$(ROOT_DIR)/)limine-bin/limine-bios.sys
+$(ENGINE_DIR)/install_gpt.o $(ENGINE_DIR)/install_fat32.o: $(INSTALL_BIOS_SYS)
+$(ENGINE_DIR)/install_fat32.o: USER_CFLAGS += -Wa,-I$(ROOT_DIR)
+
 $(ENGINE_DIR)/%.o: $(FRAMEWORK_DIR)/libszpontinstall/src/%.c $(FRAMEWORK_DIR)/libszpontinstall/install.mk | $(INSTALL_HEADERS) $(ACCOUNT_HEADERS)
 	@mkdir -p $(@D)
 	@echo "  [CC]  $<"

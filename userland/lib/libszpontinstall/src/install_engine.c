@@ -234,6 +234,7 @@ static void release_full(full_prepared_t *full) {
 static install_error_t prepare_in_memory(install_result_t *r, prepared_t *prepared, bool filesystems,
                                          const install_manifest_t *manifest, const install_boot_t *boot,
                                          full_prepared_t *full) {
+    r->plan.options.bios = boot && r->plan.sector == 512;
     layout_t plan = r->plan;
     if (manifest) {
         r->cause.ext2 = install_ext2_geometry(plan, &r->geometry);
@@ -624,6 +625,13 @@ static install_error_t check_boot_files(run_t *run, const char *disk, install_bo
     begin(run, STAGE_VERIFY_ESP);
     int fd = open(disk, O_RDONLY);
     if (fd < 0) return INSTALL_OPEN;
+    uint8_t metadata[INSTALL_GPT_MAX];
+    r->detail = install_read_gpt(fd, r->plan, metadata);
+    if (r->detail) {
+        close(fd);
+        return INSTALL_METADATA;
+    }
+    r->plan.options.bios = metadata[0] != 0;
     r->esp.cause = install_esp_verify(fd, r->plan, files, INSTALL_BOOT_FILES + 1, &r->esp.mismatch);
     if (close(fd) < 0 && r->esp.cause == ESP_OK) {
         r->stage = STAGE_CLOSE;
@@ -728,6 +736,7 @@ static install_error_t existing_system(run_t *run, const device_t *d, const devi
     uint8_t metadata[INSTALL_GPT_MAX];
     r->detail = install_repair_read_gpt(reader, r->plan, metadata);
     if (r->detail) return INSTALL_UNSAFE;
+    r->plan.options.bios = metadata[0] != 0;
     if (!published_layout(list, count, d->name, r->plan, metadata)) return INSTALL_CHANGED;
     const device_t *esp = NULL;
     for (int i = 0; i < count; ++i) {

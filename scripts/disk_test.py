@@ -325,6 +325,16 @@ def validate_gpt(raw, sector, total, ranges, *, failed_primary_header=False):
     split = first_usable * sector
     require(len(raw) == 3 * sector + 32768, 'metadata size')
     pmbr = bytearray(sector)
+    if sector == 512 and raw[0]:
+        # Bootable installs include the exact Limine bootstrap. Plain GPT
+        # preparation and older UEFI-only installs still require zeroes.
+        header = Path(__file__).resolve().parents[1] / 'limine-bin/limine-bios-hdd.h'
+        hdd = bytes(int(x, 16) for x in re.findall(r'0x([0-9a-fA-F]{2})', header.read_text()))
+        pmbr[:420] = hdd[:420]
+        sectors = (len(hdd) - 512 + 511) // 512
+        first = (sectors + 1) // 2 * 512
+        start = (ranges[0][0] + 32) * 512
+        struct.pack_into('<HHQQ', pmbr, 420, first, sectors // 2 * 512, start, start + first)
     struct.pack_into('<8sII', pmbr, 446, bytes.fromhex('00000200eeffffff'), 1, min(last, 0xffffffff))
     pmbr[510:512] = b'\x55\xaa'
     headers = [(sector, 1, last, 2), (len(raw)-sector, last, 1, backup)]

@@ -11,7 +11,7 @@ extern "C" {
 
 typedef struct {
     uint64_t root_mib; /* zero selects the legacy 8192 MiB default */
-    bool use_all, separate_home;
+    bool use_all, separate_home, bios;
 } layout_options_t;
 
 /* Logical LBAs with exclusive ends. ESP ends at root_start. */

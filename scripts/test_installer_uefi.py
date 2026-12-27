@@ -2312,15 +2312,18 @@ def incomplete_inventory_rescue(build, image, folder, parts, code, template):
         print(f"PASS UEFI block inventory: {case}", flush=True)
 
 
+ESP_RESERVED = 96  # Includes Limine BIOS stage 2 on 512-byte disks.
+
+
 def esp_fault_lba():
-    # install_fat32_geometry: two FATs, 32 reserved sectors, 4-byte entries.
+    # install_fat32_geometry: two FATs, 4-byte entries.
     start, end = INSTALL_RANGES[0]
     spc = CLUSTER // 512
     divisor = spc * (512 // 4) + 2
-    fat = (end - start - 32 + 2 * spc + divisor - 1) // divisor
+    fat = (end - start - ESP_RESERVED + 2 * spc + divisor - 1) // divisor
     # Format ends after cluster 2. Directories occupy 2..6; fail the second
     # cluster of BOOTX64.EFI so the first proves streaming actually started.
-    return start + 32 + 2 * fat + (8 - 2) * spc
+    return start + ESP_RESERVED + 2 * fat + (8 - 2) * spc
 
 
 def check_blank_ranges(image, ranges, stage):
@@ -2355,7 +2358,7 @@ def check_esp_failure(image, folder):
         bpb = disk.read(512)
         sector, spc, reserved, copies = struct.unpack_from("<HBHB", bpb, 11)
         fat, = struct.unpack_from("<I", bpb, 36)
-        require((sector, spc, reserved, copies, bpb[82:90]) == (512, 8, 32, 2, b"FAT32   "), "ESP BPB")
+        require((sector, spc, reserved, copies, bpb[82:90]) == (512, 8, ESP_RESERVED, 2, b"FAT32   "), "ESP BPB")
         data = reserved + copies * fat
         require(parts[0]["start"] + data + 6 * spc == esp_fault_lba(), "ESP fault outside cluster 8")
         disk.seek(data * sector)

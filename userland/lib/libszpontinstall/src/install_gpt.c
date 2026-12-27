@@ -1,6 +1,8 @@
 /* In-memory GPT for the default SzpontOS UEFI installation profile. */
 #include <SzpontInstall/install_gpt.h>
 #include <string.h>
+#include "install_bios.h"
+#include "../../../../limine-bin/limine-bios-hdd.h"
 
 enum { HEADER_SIZE = 92, ENTRY_SIZE = 128, ENTRIES = 128, TABLE_SIZE = ENTRIES * ENTRY_SIZE };
 
@@ -27,6 +29,7 @@ bool install_parse_root(const char *value, layout_options_t *options) {
 
 const char *install_plan_layout(uint64_t sector, uint64_t total, layout_options_t options, layout_t *plan) {
     if (sector != 512 && sector != 4096) return "unsupported logical sector size";
+    if (options.bios && sector != 512) return "BIOS boot requires 512-byte sectors";
     if (!plan || total > UINT64_MAX / sector) return "invalid disk geometry";
     uint64_t mib = 1024 * 1024 / sector;
     uint64_t copy = 1 + TABLE_SIZE / sector;
@@ -55,6 +58,27 @@ static void le32(uint8_t *p, uint32_t value) {
 static void le64(uint8_t *p, uint64_t value) {
     le32(p, (uint32_t)value);
     le32(p + 4, value >> 32);
+}
+
+enum { STAGE2_BYTES = sizeof(binary_limine_hdd_bin_data) - 512,
+       STAGE2_SECTORS = (STAGE2_BYTES + 511) / 512 };
+_Static_assert(STAGE2_SECTORS > 1 && BIOS_START + STAGE2_SECTORS <= BIOS_RESERVED,
+               "Limine stage 2 must fit the FAT32 reservation");
+
+void install_bios_stage2(uint8_t *esp) {
+    memcpy(esp + BIOS_START * 512, binary_limine_hdd_bin_data + 512, STAGE2_BYTES);
+}
+
+static void bios_mbr(uint8_t *mbr, layout_t p) {
+    /* Limine bios-install ABI: two 16-bit lengths followed by absolute
+     * byte offsets. Leave the disk signature and protective entry intact. */
+    uint64_t start = (p.esp_start + BIOS_START) * 512;
+    uint32_t first = ((STAGE2_SECTORS + 1) / 2) * 512;
+    uint32_t second = (STAGE2_SECTORS / 2) * 512;
+    memcpy(mbr, binary_limine_hdd_bin_data, 0x1a4);
+    le32(mbr + 0x1a4, first | (second << 16));
+    le64(mbr + 0x1a8, start);
+    le64(mbr + 0x1b0, start + first);
 }
 
 static uint32_t crc32(const uint8_t *p, size_t length) {
@@ -119,6 +143,7 @@ static const char *encode(layout_t p, uint8_t *out, uint8_t ids[4][16]) {
     }
 
     memset(out, 0, bytes);
+    if (p.options.bios) bios_mbr(out, p);
     uint8_t *mbr = out + 446;
     mbr[2] = 2; /* CHS 0/0/2 */
     mbr[4] = 0xee;
@@ -160,6 +185,9 @@ const char *install_gpt_validate(layout_t p, const uint8_t *data, size_t capacit
     memcpy(ids[1], data + 2 * p.sector + 16, 16);
     memcpy(ids[2], data + 2 * p.sector + ENTRY_SIZE + 16, 16);
     if (p.home_end) memcpy(ids[3], data + 2 * p.sector + 2 * ENTRY_SIZE + 16, 16);
+    /* Older UEFI installations have an all-zero bootstrap. Reconstruct
+     * either variant exactly, even when probing before the ESP is read. */
+    if (p.sector == 512 && data[0]) p.options.bios = true;
     error = encode(p, expected, ids);
     if (error) return error;
     return memcmp(data, expected, 3 * p.sector + 2 * TABLE_SIZE) ? "invalid GPT metadata" : NULL;
