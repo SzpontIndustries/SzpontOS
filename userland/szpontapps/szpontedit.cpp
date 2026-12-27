@@ -264,7 +264,8 @@ public:
     bool ready() const { return io_.fd() >= 0; }
     void shutdown();
     void add();
-    void open(const std::vector<std::string> &paths, Position position = {},
+    bool shortcut(XKeyEvent key);
+    void open(const std::string &path, Position position = {},
               std::unique_ptr<Document> reviewed = {}, bool skip_position = false);
     void scan();
     Editor &destination();
@@ -286,9 +287,8 @@ private:
     std::shared_ptr<Button> previous_{std::make_shared<Button>("<")};
     std::shared_ptr<Button> next_{std::make_shared<Button>(">")};
     std::shared_ptr<Button> close_{std::make_shared<Button>("Close")};
-    size_t active_{}, opening_{};
+    size_t active_{};
     unsigned long serial_{}, negotiation_{};
-    std::string open_error_;
     TimerId retry_{};
     bool committing_{}, placeholder_{true};
 };
@@ -829,7 +829,7 @@ private:
                     if (!job->error.empty()) return status(job->error, true);
                     auto selected = std::shared_ptr<FileJob>(std::move(job));
                     auto open = [this, selected]() {
-                        tabs_.open({selected->path}, {}, std::make_unique<Document>(std::move(selected->document)), selected->confirm);
+                        tabs_.open(selected->path, {}, std::make_unique<Document>(std::move(selected->document)), selected->confirm);
                     };
                     status("Recent document checked.");
                     if (!selected->confirm) return open();
@@ -1222,7 +1222,7 @@ private:
         picker_->on_path.connect([this, save, after, copy, revision = revision_](const std::string &selected) {
             if (revision != revision_) return status("Document changed. Choose the file again.", true);
             if (save) save_to(selected, after, copy);
-            else tabs_.open({selected});
+            else tabs_.open(selected);
         });
         picker_->show();
     }
@@ -1505,26 +1505,6 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
         }
         return false;
     });
-    window_.set_file_drop_handler([this](const auto &paths) {
-        if (paths.empty() || blocked()) return false;
-        open(paths);
-        return true;
-    });
-    // Handle tab traversal before TextArea or the window focus chain consumes Tab.
-    X11Backend::instance().set_raw_event_filter([this](const void *native) {
-        const auto &event = *static_cast<const XEvent *>(native);
-        auto *editor = window_.editor;
-        if (!editor || event.type != KeyPress || !(event.xkey.state & ControlMask) || editor->modal()) return false;
-        auto key = event.xkey;
-        auto sym = XLookupKeysym(&key, 0);
-        if (sym == XK_Tab || sym == XK_ISO_Left_Tab) cycle(key.state & ShiftMask);
-        else if (sym == XK_t) add();
-        else if (sym == XK_w) editor->transition(Editor::Transition::Close);
-        else if ((sym == XK_z || sym == XK_y) && editor->checkpoint_ && window_.focused_widget() == editor->text_.get())
-            editor->history(sym == XK_y || (key.state & ShiftMask));
-        else return false;
-        return true;
-    });
     Application::instance()->watch_fd(io_.fd(), [this]() {
         for (auto &job : io_.take()) {
             if (!job->owner) {
@@ -1542,10 +1522,22 @@ EditorTabs::EditorTabs(EditorWindow &window) : Widget("EditorTabs"), window_(win
     });
 }
 
+bool EditorTabs::shortcut(XKeyEvent key) {
+    auto *editor = window_.editor;
+    if (!editor || editor->modal()) return false;
+    auto sym = XLookupKeysym(&key, 0);
+    if (sym == XK_Tab || sym == XK_ISO_Left_Tab) cycle(key.state & ShiftMask);
+    else if (sym == XK_t) add();
+    else if (sym == XK_w) editor->transition(Editor::Transition::Close);
+    else if ((sym == XK_z || sym == XK_y) && editor->checkpoint_ && window_.focused_widget() == editor->text_.get())
+        editor->history(sym == XK_y || (key.state & ShiftMask));
+    else return false;
+    return true;
+}
+
 void EditorTabs::shutdown() {
     window_.set_file_drop_handler({});
     window_.set_close_guard({});
-    X11Backend::instance().set_raw_event_filter({});
     window_.editor = nullptr;
     if (retry_) Application::instance()->cancel_timer(retry_);
     Application::instance()->unwatch_fd(io_.fd());
@@ -1617,25 +1609,22 @@ void EditorTabs::arrange(Rect bounds) {
     tabs_[active_]->arrange({0, row + gap, width(), std::max(0, height() - row - gap)});
 }
 
-void EditorTabs::open(const std::vector<std::string> &paths, Position position,
+void EditorTabs::open(const std::string &path, Position position,
                       std::unique_ptr<Document> reviewed, bool skip_position) {
-    for (const auto &path : paths) {
-        auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
-        job->path = path;
-        if (path.empty()) { window_.editor->status("No file selected.", true); continue; }
-        if (path.front() != '/') {
-            char cwd[4096];
-            if (!getcwd(cwd, sizeof(cwd))) { window_.editor->status("Current folder unavailable.", true); continue; }
-            job->path = std::string(cwd) + "/" + path;
-        }
-        job->start_line = position.line;
-        job->start_column = position.column;
-        job->reviewed = std::move(reviewed);
-        job->skip_position = skip_position;
-        job->store = std::make_shared<RecoveryStore>();
-        ++opening_;
-        io_.submit(std::move(job));
+    if (path.empty()) return window_.editor->status("No file selected.", true);
+    auto job = std::make_unique<FileJob>(Operation::Open, 0, 0);
+    job->path = path;
+    if (path.front() != '/') {
+        char cwd[4096];
+        if (!getcwd(cwd, sizeof(cwd))) return window_.editor->status("Current folder unavailable: " + path, true);
+        job->path = std::string(cwd) + "/" + path;
     }
+    job->start_line = position.line;
+    job->start_column = position.column;
+    job->reviewed = std::move(reviewed);
+    job->skip_position = skip_position;
+    job->store = std::make_shared<RecoveryStore>();
+    io_.submit(std::move(job));
 }
 
 void EditorTabs::scan() {
@@ -1654,9 +1643,7 @@ void EditorTabs::dispatch() {
         }
         auto job = std::move(arrivals_.front());
         arrivals_.pop_front();
-        bool last = job->op == Operation::Open && --opening_ == 0;
         accept(std::move(job));
-        if (last && !open_error_.empty()) window_.editor->status(std::exchange(open_error_, {}), true);
     }
 }
 
@@ -1686,9 +1673,9 @@ void EditorTabs::accept(std::unique_ptr<FileJob> job) {
         scan();
     } else {
         if (!job->error.empty()) {
-            open_error_ = job->error + " " + job->path;
-            std::fprintf(stderr, "SzpontEdit: %s\n", open_error_.c_str());
-            if (!job->snapshot || job->reviewed) return;
+            job->error += " " + job->path;
+            std::fprintf(stderr, "SzpontEdit: %s\n", job->error.c_str());
+            if (!job->snapshot || job->reviewed) return window_.editor->status(job->error, true);
         } else {
             for (size_t i = 0; i < tabs_.size(); ++i) {
                 if (tabs_[i]->document_->same_identity(job->document)) return activate(i);
@@ -1750,33 +1737,97 @@ void EditorWindow::on_key_down(KeyEvent &event) {
     if (editor) editor->shortcut(event);
 }
 
+class EditorSession {
+public:
+    explicit EditorSession(Application &app) : app_(app) {
+        // The backend has one filter for the entire display. Route shortcuts
+        // before TextArea or the window focus chain consumes Tab.
+        X11Backend::instance().set_raw_event_filter([this](const void *native) {
+            const auto &event = *static_cast<const XEvent *>(native);
+            if (event.type != KeyPress || !(event.xkey.state & ControlMask)) return false;
+            for (auto &entry : windows_) {
+                auto *data = static_cast<X11WindowData *>(entry.window->backend_handle());
+                if (data && data->x_win == event.xkey.window) return entry.tabs->shortcut(event.xkey);
+            }
+            return false;
+        });
+    }
+
+    ~EditorSession() {
+        X11Backend::instance().set_raw_event_filter({});
+        // Application exits immediately after unregistering the last window.
+        if (cleanup_) app_.cancel_timer(cleanup_);
+        for (auto &entry : windows_) entry.tabs->shutdown();
+    }
+
+    bool start(const std::vector<std::string> &paths, Position position) {
+        if (paths.empty()) return create(nullptr, {});
+        bool opened = false;
+        for (const auto &path : paths) {
+            if (create(&path, position)) opened = true;
+        }
+        return opened;
+    }
+
+private:
+    bool create(const std::string *path, Position position) {
+        auto window = std::make_shared<EditorWindow>();
+        auto tabs = std::make_shared<EditorTabs>(*window);
+        if (!window->backend_handle() || !tabs->ready()) {
+            if (tabs->ready()) tabs->shutdown();
+            std::fprintf(stderr, "SzpontEdit: cannot start editor for %s\n", path ? path->c_str() : "Untitled");
+            return false;
+        }
+        windows_.push_back({window, tabs});
+        window->set_app_id("szpontedit");
+        window->set_root_widget(tabs);
+        window->set_file_drop_handler([this](const auto &paths) {
+            return !paths.empty() && start(paths, {});
+        });
+        window->on_close.connect([this]() {
+            // close() still needs the native window, and the last tab's I/O
+            // callback may still be on the stack. Reap on the next UI turn.
+            if (cleanup_) return;
+            cleanup_ = app_.set_timeout(0, [this]() {
+                cleanup_ = 0;
+                for (auto it = windows_.begin(); it != windows_.end();) {
+                    if (it->window->editor) { ++it; continue; }
+                    it->tabs->shutdown();
+                    it = windows_.erase(it);
+                }
+            });
+        });
+        if (path) tabs->open(*path, position);
+        else tabs->scan();
+        window->show();
+        window->editor->focus_editor();
+        return true;
+    }
+
+    struct Entry {
+        std::shared_ptr<EditorWindow> window;
+        std::shared_ptr<EditorTabs> tabs;
+    };
+    Application &app_;
+    std::vector<Entry> windows_;
+    TimerId cleanup_{};
+};
+
 } // namespace
 
 int main(int argc, char **argv) {
     Position position;
     int file = 1;
-    if (argc > 1 && argv[1][0] == '+') {
-        if (argc != 3 || !*argv[2] || !parse_position(argv[1] + 1, position)) {
-            std::fprintf(stderr, "Usage: szpontedit +line[:column] file (numbers start at 1)\n");
-            return 2;
-        }
-        file = 2;
+    const bool positioned = file < argc && argv[file][0] == '+';
+    if (positioned) ++file;
+    if (file < argc && std::strcmp(argv[file], "--") == 0) ++file;
+    if (positioned && (argc - file != 1 || !*argv[file] || !parse_position(argv[1] + 1, position))) {
+        std::fprintf(stderr, "Usage: szpontedit [--] [file ...] or szpontedit +line[:column] [--] file (numbers start at 1)\n");
+        return 2;
     }
     Application app(argc, argv);
     if (!X11Backend::instance().display()) return 1;
-    auto window = std::make_shared<EditorWindow>();
-    window->set_app_id("szpontedit");
-    auto editor = std::make_shared<EditorTabs>(*window);
-    if (!editor->ready()) {
-        std::fprintf(stderr, "SzpontEdit: cannot start document I/O worker\n");
-        return 1;
-    }
-    window->set_root_widget(editor);
-    if (argc > file) editor->open(std::vector<std::string>(argv + file, argv + argc), position);
-    window->show();
-    window->editor->focus_editor();
-    if (argc <= 1) editor->scan();
-    int result = app.exec();
-    editor->shutdown();
-    return result;
+    EditorSession session(app);
+    if (!session.start(std::vector<std::string>(argv + file, argv + argc), position)) return 1;
+    return app.exec();
 }
