@@ -46,6 +46,9 @@ constexpr const char *usage =
     "                         Open eligible records even when others fail; no --remember or positions.\n"
     "  --review-report=FILE   Show original indices, outcomes and escaped literal operands\n"
     "  --retry-report=FILE    Retry failures with current defaults or --app ID, updating FILE\n"
+    "  --relocate-base=DIR    With --review-report, preview a new root without writing or launching.\n"
+    "                         With --retry-report, save and retry matching records under DIR.\n"
+    "                         Rooted reports only; no links in records. Copies require explicit approval.\n"
     "  --index=N              Restrict retry to this original 1-based index (repeatable)\n"
     "  --accept-changed       Accept changed documents or bases only for explicitly indexed retries\n"
     "  --line N [--column N]  Same as +LINE[:COLUMN] for one file in SzpontEdit or system nano (UTF-8)\n"
@@ -92,6 +95,7 @@ struct Position {
 };
 
 #include "OpenCollectionReport.hpp"
+#include "OpenReportRelocation.hpp"
 
 struct Options {
     static constexpr size_t max_paths = 4096, max_bytes = 512 * 1024;
@@ -174,6 +178,12 @@ struct Options {
             else if (arg == "--review" && !review) review = true;
             else if (arg == "--retry-unknown" && !retry_unknown) retry_unknown = true;
             else if (arg == "--accept-changed" && !failures.accept) failures.accept = true;
+            else if (arg == "--relocate-base" || arg.find("--relocate-base=") == 0) {
+                if (failures.relocate) return false;
+                if (arg == "--relocate-base" && ++i == argc) return false;
+                failures.relocate = arg == "--relocate-base" ? argv[i] : argv[i] + sizeof("--relocate-base=") - 1;
+                if (!*failures.relocate) return false;
+            }
             else if (arg == "--index" || arg.find("--index=") == 0) {
                 if (arg == "--index" && ++i == argc) return false;
                 size_t index{};
@@ -226,6 +236,7 @@ struct Options {
             } else return false;
         }
         if (retry_unknown && !resume && !failures.retry) return false;
+        if (failures.relocate && !failures.retry && !failures.inspect) return false;
         if ((!failures.indices.empty() && !failures.retry) || (failures.accept && failures.indices.empty())) return false;
         if (failures.name) {
             if (remaining0 || remember || position.line || position.column ||
@@ -341,6 +352,7 @@ struct Options {
 
 struct OpenDocument : Document {
     const OpenCollectionRoot *root{};
+    const std::string *mapped_record{};
     bool check_access{};
     Position position;
     size_t input_index{};
@@ -352,13 +364,15 @@ struct OpenDocument : Document {
     }
 
     bool current() const {
+        if (mapped_record && !root->matches(*mapped_record, path, directory, version))
+            return fail("relocated document changed");
         return base_current() && Document::current() &&
                (!check_access || !access(path.c_str(), R_OK) || fail(strerror(errno)));
     }
 
     bool recheck_type() const {
         std::string type;
-        return base_current() && probe(type) && (type == mime || fail("document type changed"));
+        return (mapped_record ? current() : base_current()) && probe(type) && (type == mime || fail("document type changed"));
     }
 
     bool prepare_collection(const OpenCollectionRoot &base, const std::string &record) {
@@ -379,11 +393,24 @@ struct OpenDocument : Document {
         return !mime.empty() || fail("unsupported or unreadable document");
     }
 
-    bool prepare_path(const std::string &arg, const Options &options) {
+    bool prepare_path(const std::string &arg, const Options &options, const OpenCollectionRoot *collection) {
         check_access = options.failures.name;
-        if (options.base_directory) {
-            if (!options.root.valid_record(arg)) return fail("invalid relative collection path");
-            if (!prepare_collection(options.root, arg)) return false;
+        if (options.failures.relocate || (options.failures.retry && !options.failures.items[input_index].mapped.empty())) {
+            root = collection;
+            mapped_record = &arg;
+            operand = root->join(arg);
+            if (!root->snapshot(arg, path, directory, version)) {
+                int error = errno;
+                fail(strerror(error));
+                errno = error;
+                return false;
+            }
+            parent = path.substr(0, std::max<size_t>(1, path.rfind('/')));
+            if (!probe(mime) || !current()) return false;
+            if (mime.empty()) return fail("unsupported or unreadable document");
+        } else if (options.base_directory) {
+            if (!collection->valid_record(arg)) return fail("invalid relative collection path");
+            if (!prepare_collection(*collection, arg)) return false;
         }
         else if (options.failures.name) {
             // Preserve URI parsing for argv, but never interpret literal list entries as URIs.
@@ -807,13 +834,16 @@ int main(int argc, char **argv) {
     std::map<std::string, Handler> handlers;
     std::vector<std::string> types;
     for (size_t i = 0; i < options.operands.size(); ++i) {
+        const OpenCollectionRoot *collection = &options.root;
         if (report.name) {
             if (!report.select(i, options.retry_unknown)) {
                 if (report.items[i].uncertain && (report.indices.empty() || report.indices.count(i + 1)))
                     review.failure = Conflict;
                 continue;
             }
-            if (!report.base_ok || !options.root.current()) {
+            if (report.retry && report.rooted) collection = report.retry_root(i);
+            else if (!report.base_ok) collection = nullptr;
+            if (!collection || !collection->current()) {
                 report.mark(i, report.BaseChanged);
                 review.failure = DocumentError;
                 ++review.errors;
@@ -823,13 +853,14 @@ int main(int argc, char **argv) {
         auto &doc = documents.emplace_back(options.position);
         doc.input_index = i;
         errno = 0;
-        bool ready = options.approved.empty() ? doc.prepare_path(options.operands[i], options) :
+        bool ready = options.approved.empty() ? doc.prepare_path(options.operands[i], options, collection) :
                            doc.prepare_approved(options.approved[i], options.folder);
         if (report.name) {
             if (DocumentLaunch::same_object(report.report_file, doc.version)) {
                 report.mark(i, report.Recognition);
                 ready = doc.fail("report cannot be opened as an input document");
-            } else ready = report.capture(i, doc, ready, errno);
+            } else if (doc.mapped_record) ready = report.capture_mapped(i, *collection, doc, ready, errno);
+            else ready = report.capture(i, doc, ready, errno);
         }
         if (options.remaining0 && options.report.aliases(doc.version)) {
             doc.fail("--remaining0 would overwrite an input document; no groups launched");
@@ -1103,6 +1134,10 @@ int launch(Options &options, std::vector<Batch> &batches, Review &review, Dispat
                     continue;
                 }
                 if (!error && !dispatch.matches(batch, terminal)) error = Conflict;
+                if (!error && report.name && !report.attached()) {
+                    fputs("xdg-open: collection report changed; dispatch stopped\n", stderr);
+                    return launched ? PartialLaunch : Conflict;
+                }
                 if (error && !dispatch.record(batch, start, count, Dispatch::Failed, ECANCELED))
                     return launched ? PartialLaunch : DocumentError;
             }
