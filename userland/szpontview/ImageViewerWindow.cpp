@@ -605,6 +605,58 @@ bool ImageViewerWindow::fail(const std::string &path, const std::string &reason)
     return false;
 }
 
+// Only IFD0 describes the full image. Keep offsets relative to the TIFF
+// header and bounded by this APP1 segment, never by the whole JPEG.
+static int exif_orientation(const unsigned char *p, size_t size) {
+    if (size < 14 || memcmp(p, "Exif\0\0", 6)) return 0;
+    p += 6;
+    size -= 6;
+    const bool little = !memcmp(p, "II", 2);
+    if (!little && memcmp(p, "MM", 2)) return 0;
+    auto word = [little](const unsigned char *b) -> uint32_t {
+        return little ? b[0] | (b[1] << 8) : (b[0] << 8) | b[1];
+    };
+    auto dword = [&](const unsigned char *b) {
+        return little ? word(b) | (word(b + 2) << 16) : (word(b) << 16) | word(b + 2);
+    };
+    if (word(p + 2) != 42) return 0;
+    const size_t offset = dword(p + 4);
+    if (offset < 8 || offset > size - 2) return 0;
+    const size_t count = word(p + offset);
+    if (count > (size - offset - 2) / 12) return 0;
+    for (size_t i = 0; i < count; ++i) {
+        const auto *entry = p + offset + 2 + i * 12;
+        // Orientation is one inline SHORT, not a pointer to another IFD.
+        if (word(entry) != 0x0112 || word(entry + 2) != 3 || dword(entry + 4) != 1) continue;
+        const int value = word(entry + 8);
+        if (value >= 1 && value <= 8) return value;
+    }
+    return 0;
+}
+
+static int jpeg_orientation(const unsigned char *p, size_t size,
+                            const std::atomic<uint64_t> &generation, uint64_t ticket) {
+    if (size < 2 || p[0] != 0xff || p[1] != 0xd8) return 1;
+    for (size_t pos = 2; pos < size && p[pos] == 0xff;) {
+        if (generation.load() != ticket) break;
+        do { ++pos; } while (pos < size && p[pos] == 0xff);
+        if (pos == size) break;
+        const unsigned marker = p[pos++];
+        // Stop before entropy-coded data; standalone markers have no length.
+        if (!marker || marker == 0xda || marker == 0xd9) break;
+        if (marker == 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+        if (size - pos < 2) break;
+        const size_t length = (p[pos] << 8) | p[pos + 1];
+        if (length < 2 || length > size - pos) break;
+        if (marker == 0xe1) {
+            int value = exif_orientation(p + pos + 2, length - 2);
+            if (value) return value;
+        }
+        pos += length;
+    }
+    return 1;
+}
+
 // stb skips PNG CRCs and tolerates missing BMP scanlines and truncated JPEGs.
 static bool complete_payload(const unsigned char *p, size_t size, int w, int h) {
     if (size < 2) return false;
@@ -747,6 +799,7 @@ bool ImageViewerWindow::Worker::decode_pixels(Job &job, std::string &encoded) {
     if (w <= 0 || h <= 0 || w > STBI_MAX_DIMENSIONS || h > STBI_MAX_DIMENSIONS ||
         static_cast<size_t>(w) * h > (16u << 20)) return fail("Image exceeds dimension or memory limit");
     if (!complete_payload(bytes, size, w, h)) return fail("Incomplete or corrupt image");
+    const int orientation = jpeg_orientation(bytes, size, generation, job.generation);
     if (obsolete(job)) return false;
     int decoded_w, decoded_h;
     std::unique_ptr<unsigned char, decltype(&stbi_image_free)> data(
@@ -754,10 +807,26 @@ bool ImageViewerWindow::Worker::decode_pixels(Job &job, std::string &encoded) {
     if (!data || decoded_w != w || decoded_h != h) return fail("Corrupt image or decoder memory limit");
     std::string().swap(encoded);
     if (obsolete(job)) return false;
-    ImagePixels original{w, h, std::unique_ptr<unsigned char[]>(new unsigned char[w * h * 4])};
-    for (int y = 0; y < h; ++y) {
+    // Normalize once during the decoder-to-document copy. View geometry and
+    // PNG export then only need to account for the user's manual rotation.
+    const bool transpose = orientation >= 5;
+    const bool flip_x = orientation == 2 || orientation == 3 || orientation == 6 || orientation == 7;
+    const bool flip_y = orientation == 3 || orientation == 4 || orientation == 7 || orientation == 8;
+    ImagePixels original{transpose ? h : w, transpose ? w : h,
+                         std::unique_ptr<unsigned char[]>(new unsigned char[w * h * 4])};
+    for (int y = 0; y < original.height; ++y) {
         if (obsolete(job)) return false;
-        memcpy(original.rgba.get() + y * w * 4, data.get() + y * w * 4, w * 4);
+        auto *row = original.rgba.get() + y * original.width * 4;
+        const int v = flip_y ? original.height - 1 - y : y;
+        if (!transpose && !flip_x) {
+            memcpy(row, data.get() + v * w * 4, w * 4);
+            continue;
+        }
+        for (int x = 0; x < original.width; ++x) {
+            const int u = flip_x ? original.width - 1 - x : x;
+            const int index = transpose ? u * w + v : v * w + u;
+            memcpy(row + x * 4, data.get() + index * 4, 4);
+        }
     }
     job.document->original = std::move(original);
     return true;
