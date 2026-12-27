@@ -16,6 +16,9 @@ public:
     void set_text(std::string text);
     bool word_wrap() const { return wrap_; }
     void set_word_wrap(bool enabled);
+    // Ctrl+[Shift+]Tab traverses focus while the editor owns Tab.
+    enum class IndentMode { Disabled, Tabs, Spaces };
+    void set_indent_mode(IndentMode mode, size_t spaces = 4, bool auto_indent = true);
     bool find_next(std::string_view query);
     void set_search(std::string_view query, bool match_case);
     bool limit_to_selection(bool enabled);
@@ -52,12 +55,23 @@ private:
         uint32_t start, end; // Half-open byte range in text_, bounded by max_bytes.
         bool operator<(size_t position) const { return start < position; }
     };
+    struct Selection {
+        size_t anchor, cursor;
+        bool upstream;
+    };
     struct Edit {
         size_t position;
         std::string before;
         std::string after;
+        Selection original, result;
+        bool line_indent;
+        uint64_t scope_revision{0};
+        size_t scope_start{0}, scope_end{0};
     };
-    void replace(size_t from, size_t to, std::string_view contents);
+    void apply(Edit &edit, bool reverse);
+    void commit_edit(size_t from, size_t to, std::string contents, bool line_indent = false);
+    void indent(bool remove);
+    void insert_newline();
     void replace_selection(std::string_view contents);
     void index_matches();
     void publish_primary();
@@ -84,6 +98,9 @@ private:
     std::vector<size_t> wrapped_;
     size_t wrap_columns_{0}, page_rows_{0}, preferred_column_{std::string::npos};
     bool wrap_{false}, upstream_{false}; // Prefer the preceding row at a soft break.
+    IndentMode indent_mode_{IndentMode::Tabs};
+    size_t indent_spaces_{4};
+    bool auto_indent_{true};
     std::vector<Edit> undo_, redo_;
     size_t cursor_{0}, anchor_{0}, first_row_{0}, first_column_{0};
     bool dragging_{false};
@@ -92,6 +109,7 @@ private:
     std::string query_;
     std::vector<Match> matches_;
     size_t scope_start_{0}, scope_end_{0};
+    uint64_t scope_revision_{1};
     bool match_case_{true}, limited_{false};
 };
 

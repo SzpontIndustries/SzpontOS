@@ -11,6 +11,14 @@ namespace SzpontUI {
 
 TextArea::TextArea() : Widget("TextArea") {
     set_focusable(true);
+    set_indent_mode(IndentMode::Tabs);
+}
+
+void TextArea::set_indent_mode(IndentMode mode, size_t spaces, bool auto_indent) {
+    indent_mode_ = mode;
+    indent_spaces_ = std::clamp<size_t>(spaces, 1, 16);
+    auto_indent_ = mode != IndentMode::Disabled && auto_indent;
+    set_wants_tab(mode != IndentMode::Disabled);
 }
 
 void TextArea::set_text(std::string contents) {
@@ -217,16 +225,52 @@ void TextArea::move(size_t position, bool extend, bool upstream) {
     on_cursor();
 }
 
-void TextArea::replace(size_t from, size_t to, std::string_view contents) {
+// Only line prefixes change. Translate a byte boundary by matching logical
+// lines, clamping positions inside a removed prefix to the new line start.
+static size_t indent_offset(size_t pos, size_t from, std::string_view before,
+                            std::string_view after, bool left_bias) {
+    if (pos < from) return pos;
+    if (pos > from + before.size()) return pos - before.size() + after.size();
+    size_t old_start = 0, new_start = 0;
+    for (;;) {
+        const size_t old_end = std::min(before.find('\n', old_start), before.size());
+        const size_t new_end = std::min(after.find('\n', new_start), after.size());
+        if (pos - from <= old_end) {
+            if (left_bias && pos == from + old_start) return from + new_start;
+            const size_t tail = old_end - (pos - from);
+            return from + new_end - std::min(tail, new_end - new_start);
+        }
+        old_start = old_end + 1;
+        new_start = new_end + 1;
+    }
+}
+
+void TextArea::apply(Edit &edit, bool reverse) {
+    const auto &before = reverse ? edit.after : edit.before;
+    const auto &contents = reverse ? edit.before : edit.after;
+    const size_t from = edit.position, to = from + before.size();
+    const Selection selection = reverse ? edit.original : edit.result;
     dragging_ = false;
     words_ = {};
     if (limited_) {
-        // Keep the original search range independent of the highlighted hit.
-        // Insertions at either boundary belong to the range, including redo.
-        if (from < scope_start_)
-            scope_start_ = to <= scope_start_ ? scope_start_ - (to - from) + contents.size() : from;
-        if (from <= scope_end_)
-            scope_end_ = std::max(scope_end_, to) - (to - from) + contents.size();
+        // Save the inverse range even when deletion collapses its endpoints.
+        // A newly chosen search scope must instead follow the current edit.
+        const size_t start = scope_start_, end = scope_end_;
+        if (edit.scope_revision == scope_revision_) {
+            scope_start_ = edit.scope_start;
+            scope_end_ = edit.scope_end;
+        } else if (edit.line_indent) {
+            scope_start_ = indent_offset(start, from, before, contents, true);
+            scope_end_ = indent_offset(end, from, before, contents, false);
+        } else {
+            if (from < start)
+                scope_start_ = to <= start ? start - (to - from) + contents.size() : from;
+            if (from <= end)
+                scope_end_ = std::max(end, to) - (to - from) + contents.size();
+        }
+        edit.scope_revision = scope_revision_;
+        edit.scope_start = start;
+        edit.scope_end = end;
     }
     ensure_layout();
     text_.replace(from, to - from, contents);
@@ -234,7 +278,8 @@ void TextArea::replace(size_t from, size_t to, std::string_view contents) {
     reflow_edit(from, to, contents.size());
     first_row_ = std::min(first_row_, rows().size() - 1);
     index_matches();
-    move(from + contents.size(), false);
+    anchor_ = selection.anchor;
+    move(selection.cursor, true, selection.upstream);
     on_changed();
 }
 
@@ -242,8 +287,23 @@ void TextArea::replace_selection(std::string_view contents) {
     auto from = std::min(anchor_, cursor_), to = std::max(anchor_, cursor_);
     if (from == to && contents.empty()) return;
     if (text_.size() - (to - from) + contents.size() > max_bytes || !Utf8::valid(contents)) return;
+    commit_edit(from, to, std::string(contents));
+}
+
+void TextArea::commit_edit(size_t from, size_t to, std::string contents, bool line_indent) {
+    const size_t end = from + contents.size();
+    // SzpontEdit tracks mixed line endings at the end of each replacement,
+    // including undo. Prefix-only edits never add or remove line breaks.
+    Selection original{to, to, false};
+    Selection result{end, end, false};
+    auto before = text_.substr(from, to - from);
+    if (line_indent) {
+        original = {anchor_, cursor_, upstream_};
+        result = {indent_offset(anchor_, from, before, contents, anchor_ < cursor_),
+                  indent_offset(cursor_, from, before, contents, cursor_ < anchor_), upstream_};
+    }
     if (undo_.size() == 120) undo_.erase(undo_.begin());
-    undo_.push_back({from, text_.substr(from, to - from), std::string(contents)});
+    undo_.push_back({from, std::move(before), std::move(contents), original, result, line_indent});
     size_t bytes = 0;
     for (auto i = undo_.rbegin(); i != undo_.rend(); ++i) {
         bytes += i->before.size() + i->after.size();
@@ -253,23 +313,23 @@ void TextArea::replace_selection(std::string_view contents) {
         }
     }
     redo_.clear();
-    replace(from, to, undo_.back().after);
+    apply(undo_.back(), false);
 }
 
 void TextArea::undo() {
     if (undo_.empty()) return;
     auto edit = std::move(undo_.back());
     undo_.pop_back();
-    replace(edit.position, edit.position + edit.after.size(), edit.before);
     redo_.push_back(std::move(edit));
+    apply(redo_.back(), true);
 }
 
 void TextArea::redo() {
     if (redo_.empty()) return;
     auto edit = std::move(redo_.back());
     redo_.pop_back();
-    replace(edit.position, edit.position + edit.before.size(), edit.after);
     undo_.push_back(std::move(edit));
+    apply(undo_.back(), false);
 }
 
 void TextArea::publish_primary() {
@@ -351,6 +411,7 @@ void TextArea::set_search(std::string_view query, bool match_case) {
 
 bool TextArea::limit_to_selection(bool enabled) {
     if (enabled && anchor_ == cursor_) return false;
+    ++scope_revision_;
     limited_ = enabled;
     scope_start_ = std::min(anchor_, cursor_);
     scope_end_ = std::max(anchor_, cursor_);
@@ -436,11 +497,7 @@ size_t TextArea::replace_matches(std::string_view replacement, bool all) {
         copied = matches_[i].end;
     }
     const bool changed = std::string_view(text_).substr(start, end - start) != result;
-    if (changed) {
-        anchor_ = start;
-        cursor_ = end;
-        replace_selection(result);
-    }
+    if (changed) commit_edit(start, end, std::move(result));
     // Don't wrap onto a hit inside the just-inserted text when it is the
     // only remaining source of matches. Explicit navigation can still find it.
     if (!all && !matches_.empty() && (!changed || matches_.back().start >= cursor_ ||
@@ -573,11 +630,67 @@ void TextArea::on_mouse_wheel(MouseEvent &event) {
     update();
 }
 
+void TextArea::indent(bool remove) {
+    const bool spaces = indent_mode_ == IndentMode::Spaces;
+    if (!remove && anchor_ == cursor_) {
+        if (spaces) replace_selection(std::string(indent_spaces_ - column() % indent_spaces_, ' '));
+        else replace_selection("\t");
+        return;
+    }
+
+    const size_t low = std::min(anchor_, cursor_), high = std::max(anchor_, cursor_);
+    const size_t first = row_at(lines_, low);
+    // A selection ending at the next line's start excludes that line.
+    const size_t last = row_at(lines_, high == low ? high : high - 1);
+    const std::string unit = spaces ? std::string(indent_spaces_, ' ') : "\t";
+    if (!remove && last - first + 1 > (max_bytes - text_.size()) / unit.size()) return;
+
+    // Stop after the last changed prefix; the remaining suffix stays in place.
+    const size_t from = lines_[first];
+    size_t copied = from;
+    std::string result;
+    for (size_t row = first; row <= last; ++row) {
+        const size_t start = lines_[row];
+        result.append(text_, copied, start - copied);
+        copied = start;
+        if (!remove) {
+            result += unit;
+        } else if (copied < text_.size() && text_[copied] == '\t') {
+            ++copied;
+        } else {
+            const size_t width = spaces ? indent_spaces_ : 4;
+            while (copied < text_.size() && copied - start < width && text_[copied] == ' ')
+                ++copied;
+        }
+    }
+    if (result.size() != copied - from) commit_edit(from, copied, std::move(result), true);
+}
+
+void TextArea::insert_newline() {
+    const size_t pos = std::min(anchor_, cursor_);
+    const size_t start = lines_[row_at(lines_, pos)];
+    size_t end = start;
+    if (auto_indent_) {
+        while (end < pos && (text_[end] == ' ' || text_[end] == '\t')) ++end;
+    }
+    std::string newline("\n");
+    newline.append(text_, start, end - start);
+    replace_selection(newline);
+}
+
 void TextArea::on_key_down(KeyEvent &event) {
     if (!is_enabled()) return;
     const auto key = event.keysym();
     const bool ctrl = event.modifiers().ctrl, shift = event.modifiers().shift;
-    if (key == XK_Left || key == XK_Right || key == XK_BackSpace || key == XK_Delete) {
+    if (key == XK_Tab || key == XK_ISO_Left_Tab || key == XK_KP_Tab) {
+        if (event.modifiers().alt || event.modifiers().meta) return;
+        const bool reverse = shift || key == XK_ISO_Left_Tab;
+        if (ctrl || indent_mode_ == IndentMode::Disabled) {
+            if (window()) window()->focus_next(reverse);
+        } else {
+            indent(reverse);
+        }
+    } else if (key == XK_Left || key == XK_Right || key == XK_BackSpace || key == XK_Delete) {
         const bool backward = key == XK_Left || key == XK_BackSpace;
         auto step = [&] {
             return ctrl ? Utf8::word_boundary(text_, cursor_, backward)
@@ -619,7 +732,7 @@ void TextArea::on_key_down(KeyEvent &event) {
             }
             case XK_Home: move(rows()[row], shift); break;
             case XK_End: move(row_end(row), shift, true); break;
-            case XK_Return: case XK_KP_Enter: replace_selection("\n"); break;
+            case XK_Return: case XK_KP_Enter: insert_newline(); break;
             default:
                 if (event.text().empty() || static_cast<unsigned char>(event.text().front()) < 32 ||
                     event.text().front() == 127 || event.modifiers().meta) return;
