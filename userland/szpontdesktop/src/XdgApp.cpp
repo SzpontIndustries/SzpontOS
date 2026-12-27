@@ -843,6 +843,7 @@ static int read_list(const std::string &path, std::string &data, StartupFile *st
 struct XdgRegistry::AutostartVersion {
     std::string directory, filename, inherited_keys;
     StartupFile local, system;
+    file_version_t parent{}; // pin the directory for undo, including a removed mask
 };
 
 static constexpr char startup_mask[] = "[Desktop Entry]\nHidden=true\nX-SzpontSettings-Mask=true\n";
@@ -1207,12 +1208,30 @@ static void replace_association(std::string &data, const std::string &mime, cons
     }
 }
 
-static int publish_list(int dir, const std::string &config, const std::string &filename,
-                        const file_version_t &original, const std::string &data,
-                        const std::function<int()> &validate, const XdgRegistry::BeforeDefaults &before) {
+using Status = XdgRegistry::UpdateStatus;
+
+struct DirectoryLock {
+    int fd;
+    ~DirectoryLock() { if (fd >= 0) close(fd); }
+};
+
+static bool same_object(const file_version_t &a, const file_version_t &b) {
+    return a.filesystem && a.filesystem == b.filesystem && a.inode == b.inode && a.generation == b.generation;
+}
+
+static bool same_version(const file_version_t &a, const file_version_t &b) {
+    return !memcmp(&a, &b, sizeof(a));
+}
+
+static int named_version(const std::string &path, file_version_t &version) {
+    if (!szpont_lversion(path.c_str(), &version)) return version.filesystem ? 0 : EIO;
+    if (errno != ENOENT) return errno;
+    version = {};
+    return 0;
+}
+
+static int stage_text(std::string &temp, const std::string &data, file_version_t &staged) {
     if (data.size() > 4 * 1024 * 1024) return EFBIG;
-    auto path = config + "/" + filename;
-    auto temp = config + "/.mimeapps-XXXXXX";
     int fd = mkstemp(temp.data());
     if (fd < 0) return errno;
     int error = 0;
@@ -1223,23 +1242,95 @@ static int publish_list(int dir, const std::string &config, const std::string &f
         done += n;
     }
     if (!error && fsync(fd)) error = errno;
-    file_version_t staged{}, parent{};
     if (fversion(fd, &staged) && !error) error = errno;
     if (close(fd) && !error) error = errno;
+    return error;
+}
+
+struct Publication {
+    Status status;
+    int error;
+    file_version_t parent{}, staged{};
+    std::string pending_temp{};
+};
+
+// Observe both names in one stable epoch. A rename changes the directory's
+// revision, but must preserve its identity and the entire staged file token.
+enum class Visibility { Original, Installed, Conflict, Unknown };
+
+static void discard_stage(int dir, const std::string &temp, const file_version_t &staged) {
+    if (!staged.filesystem) return;
+    auto epoch = szpont_tree_epoch();
+    file_version_t parent{}, named{};
+    if (!fversion(dir, &parent) && !named_version(temp, named) && same_version(named, staged))
+        szpont_publish_sibling(temp.c_str(), nullptr, &staged, nullptr, &parent, epoch);
+}
+
+static Visibility observe_publication(int dir, const std::string &directory, const file_version_t &parent,
+                                      const std::string &path, const file_version_t &original,
+                                      const std::string &temp, const file_version_t &staged) {
+    for (int i = 0; i < 3; ++i) {
+        auto epoch = szpont_tree_epoch();
+        file_version_t held{}, named{}, target{}, source{};
+        if (fversion(dir, &held) || named_version(directory, named) || named_version(path, target) ||
+            (staged.filesystem && named_version(temp, source)) || epoch != szpont_tree_epoch()) continue;
+        if (!same_object(parent, held) || !same_version(held, named)) return Visibility::Conflict;
+        if (same_version(target, staged)) {
+            if (source.filesystem) return Visibility::Unknown;
+            // Removal has no staged inode: require a directory mutation as well as absence.
+            if (!staged.filesystem && held.changes == parent.changes) return Visibility::Unknown;
+            return Visibility::Installed;
+        }
+        if (!same_version(target, original)) return Visibility::Conflict;
+        if (same_version(source, staged)) return Visibility::Original;
+        return Visibility::Unknown;
+    }
+    return Visibility::Unknown;
+}
+
+// A null replacement is a guarded unlink. Journal the staged inode only once,
+// even if an unrelated tree mutation invalidates the inherited-layer check.
+static Publication publish_list(DirectoryLock &dir, const std::string &directory, const std::string &filename,
+                                const file_version_t &original, const std::string *replacement,
+                                const std::function<int()> &validate, const XdgRegistry::BeforeDefaults &before = {},
+                                const file_version_t &expected_parent = {}) {
+    if (!replacement && !original.filesystem) return {Status::Failed, EINVAL};
+    auto path = directory + "/" + filename;
+    auto temp = directory + "/.xdg-XXXXXX";
+    file_version_t parent{}, staged{};
+    if (fversion(dir.fd, &parent)) return {Status::Failed, errno};
+    if (expected_parent.filesystem && !same_object(parent, expected_parent)) return {Status::Conflict, EAGAIN};
+    int error = replacement ? stage_text(temp, *replacement, staged) : 0;
     if (!error && before) error = before(path, staged);
-    // Recheck inherited preferences inside the publication epoch. The
-    // destination version separately guards the entire file we merged.
     for (int attempt = 0; !error && attempt < 3; ++attempt) {
         auto epoch = szpont_tree_epoch();
-        if (fversion(dir, &parent)) { error = errno; break; }
-        error = validate();
+        file_version_t named{}, target{};
+        if (fversion(dir.fd, &parent)) { error = errno; break; }
+        error = named_version(directory, named);
+        if (!error && !same_version(parent, named)) error = EAGAIN;
+        if (!error) error = named_version(path, target);
+        if (!error && !same_version(target, original)) error = EAGAIN;
+        if (!error && validate) error = validate();
         if (error) break;
-        if (!szpont_publish_sibling(temp.c_str(), path.c_str(), &staged,
-                                    original.filesystem ? &original : nullptr, &parent, epoch)) return 0;
-        if (errno != EAGAIN || attempt == 2) error = errno == EEXIST ? EAGAIN : errno;
+        const auto *old = original.filesystem ? &original : nullptr;
+        int rc = replacement ? szpont_publish_sibling(temp.c_str(), path.c_str(), &staged, old, &parent, epoch)
+                             : szpont_publish_sibling(path.c_str(), nullptr, old, nullptr, &parent, epoch);
+        int reason = rc ? errno : 0;
+        auto state = observe_publication(dir.fd, directory, parent, path, original, temp, staged);
+        if (state == Visibility::Installed) {
+            error = fsync(dir.fd) ? errno : 0;
+            if (close(dir.fd) && !error) error = errno;
+            dir.fd = -1;
+            return {error ? Status::PublishedUnsynced : Status::Published, error, parent, staged};
+        }
+        if (state == Visibility::Unknown)
+            return {Status::Indeterminate, reason && reason != EAGAIN ? reason : EIO, parent, staged, temp};
+        if (state == Visibility::Conflict || !rc) { error = EAGAIN; break; }
+        // Only an intact source and the exact old destination permit retry.
+        if (reason != EAGAIN || attempt == 2) error = reason == EEXIST ? EAGAIN : reason;
     }
-    if (staged.filesystem) szpont_publish_file(temp.c_str(), nullptr, 0, &staged, nullptr);
-    return error;
+    discard_stage(dir.fd, temp, staged);
+    return {error == EAGAIN ? Status::Conflict : Status::Failed, error};
 }
 
 static int open_config(const std::string &config, bool private_path = false) {
@@ -1282,48 +1373,28 @@ static bool startup_matches(const XdgRegistry::AutostartVersion &base, int dir, 
 }
 
 // A null replacement removes only a verified mask (or undoes a new file).
-static int publish_startup(const XdgRegistry::AutostartVersion &base, const std::string *replacement,
-                           bool restore, StartupFile &published, bool &changed) {
-    struct Directory {
-        int fd;
-        ~Directory() { if (fd >= 0) close(fd); }
-    } dir{open_config(base.directory, true)};
-    if (dir.fd < 0 || flock(dir.fd, LOCK_EX)) return errno;
-    if (!startup_matches(base, dir.fd, restore)) return EAGAIN;
-    auto path = base.directory + "/" + base.filename;
-    auto temp = base.directory + "/.startup-XXXXXX";
-    int error = 0;
-    file_version_t staged{}, parent{};
-    if (replacement) {
-        int fd = mkstemp(temp.data());
-        if (fd < 0) return errno;
-        for (size_t pos = 0; pos < replacement->size();) {
-            ssize_t n = write(fd, replacement->data() + pos, replacement->size() - pos);
-            if (n < 0 && errno == EINTR) continue;
-            if (n <= 0) { error = n ? errno : ENOSPC; break; }
-            pos += n;
+static Publication publish_startup(const XdgRegistry::AutostartVersion &base, const std::string *replacement,
+                                   const XdgRegistry::AutostartVersion *undo = nullptr,
+                                   const std::string &pending_temp = {}) {
+    bool restore = undo != nullptr;
+    DirectoryLock dir{restore ? open(base.directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+                              : open_config(base.directory, true)};
+    if (dir.fd < 0 || flock(dir.fd, LOCK_EX)) return {Status::Failed, errno};
+    // A failed observation must not turn into an unconditional undo. Reconcile
+    // again under the lock before deciding whether there is anything to undo.
+    if (undo && !pending_temp.empty()) {
+        auto state = observe_publication(dir.fd, base.directory, base.parent, base.directory + "/" + base.filename,
+                                         undo->local.version, pending_temp, base.local.version);
+        if (state == Visibility::Original) {
+            discard_stage(dir.fd, pending_temp, base.local.version);
+            return {Status::Unchanged, 0};
         }
-        if (!error && fsync(fd)) error = errno;
-        if (fversion(fd, &staged) && !error) error = errno;
-        if (close(fd) && !error) error = errno;
+        if (state == Visibility::Conflict) return {Status::Conflict, EAGAIN};
+        if (state != Visibility::Installed) return {Status::Indeterminate, EIO};
     }
-    // Bind the inherited layer check and the destination to the same tree epoch.
-    const auto *old = base.local.path.empty() ? nullptr : &base.local.version;
-    for (int attempt = 0; !error && attempt < 3; ++attempt) {
-        auto epoch = szpont_tree_epoch();
-        if (fversion(dir.fd, &parent)) { error = errno; break; }
-        if (!startup_matches(base, dir.fd, restore)) { error = EAGAIN; break; }
-        int rc = replacement ? szpont_publish_sibling(temp.c_str(), path.c_str(), &staged, old, &parent, epoch)
-                             : szpont_publish_sibling(path.c_str(), nullptr, old, nullptr, &parent, epoch);
-        if (!rc) {
-            changed = true;
-            published = replacement ? StartupFile{path, *replacement, {}, staged, true} : StartupFile{};
-            return fsync(dir.fd) ? errno : 0;
-        }
-        if (errno != EAGAIN || attempt == 2) error = errno == EEXIST ? EAGAIN : errno;
-    }
-    if (staged.filesystem) szpont_publish_file(temp.c_str(), nullptr, 0, &staged, nullptr);
-    return error;
+    auto validate = [&] { return startup_matches(base, dir.fd, restore) ? 0 : EAGAIN; };
+    if (validate()) return {Status::Conflict, EAGAIN};
+    return publish_list(dir, base.directory, base.filename, base.local.version, replacement, validate, {}, base.parent);
 }
 
 int XdgRegistry::update_autostart(const AutostartEntry &entry, bool enable, std::function<bool()> &undo) {
@@ -1336,23 +1407,24 @@ int XdgRegistry::update_autostart(const AutostartEntry &entry, bool enable, std:
     auto data = !entry.user && !enable ? startup_mask :
                 startup_hidden(entry.user ? local : base->system, !enable, base->inherited_keys);
     if (data.size() > 4 * 1024 * 1024) return EFBIG;
+    auto result = publish_startup(*base, remove ? nullptr : &data);
+    if (result.status == Status::Failed || result.status == Status::Conflict) return result.error;
     AutostartVersion after;
     after.directory = base->directory;
     after.filename = base->filename;
-    bool changed = false;
-    int error = publish_startup(*base, remove ? nullptr : &data, false, after.local, changed);
-    if (changed) undo = [base, after = std::move(after)] {
-        StartupFile restored;
-        bool changed = false;
+    after.parent = result.parent;
+    if (!remove) after.local = {after.directory + "/" + after.filename, std::move(data), {}, result.staged, true};
+    undo = [base, after = std::move(after), pending = std::move(result.pending_temp)] {
         const auto &before = base->local;
-        int error = publish_startup(after, before.path.empty() ? nullptr : &before.data, true, restored, changed);
-        if (changed) base->local.version = restored.version;
-        return !error;
+        auto restored = publish_startup(after, before.path.empty() ? nullptr : &before.data, base.get(), pending);
+        if (restored.status == Status::Published || restored.status == Status::PublishedUnsynced)
+            base->local.version = restored.staged;
+        return restored.status == Status::Published || restored.status == Status::Unchanged;
     };
-    return error;
+    return result.error;
 }
 
-XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions &base, const Versions *restore,
+XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions &base,
                                           const BeforeDefaults &on_staged) {
     Result result;
     if (choices.empty()) {
@@ -1376,21 +1448,22 @@ XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions
     }
     result.mime.clear();
     // The directory inode survives rename. Hold it through the durability barrier.
-    struct Directory {
-        int fd;
-        ~Directory() { if (fd >= 0) close(fd); }
-    } dir{open_config(config, true)};
+    DirectoryLock dir{open_config(config, true)};
     if (dir.fd < 0 || flock(dir.fd, LOCK_EX)) return fail(errno);
     const auto filename = mime_profiles().front();
     auto publication_error = [&](int error, const std::string &mime) {
         if (error == EAGAIN) {
             result.mime = mime;
-            if (!read_version(mime, result.current)) result.status = UpdateStatus::Conflict;
+            result.status = UpdateStatus::Conflict;
+            read_version(mime, result.current);
         }
         return fail(error);
     };
-    std::string original;
-    file_version_t snapshot{};
+    result.directory = config;
+    result.filename = filename;
+    auto &original = result.original;
+    auto &snapshot = result.previous;
+    Versions changed;
     int load = read_list(config + "/" + filename, original, nullptr, &snapshot);
     if (load && load != ENOENT) return publication_error(load, choices.begin()->first);
     std::string data = original;
@@ -1405,7 +1478,6 @@ XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions
             current.parent_lines != expected.parent_lines || current.handlers != expected.handlers) {
             result.mime = mime;
             result.current = std::move(current);
-            if (restore) continue; // Undo only keys still owned by this publication.
             result.status = UpdateStatus::Conflict;
             return fail(EAGAIN);
         }
@@ -1413,19 +1485,19 @@ XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions
             result.mime = mime;
             return fail(ENOENT);
         }
-        std::string lines = restore ? restore->at(mime).lines : id.empty() ? "" : mime + "=" + id + ".desktop;\n";
+        std::string lines = id.empty() ? "" : mime + "=" + id + ".desktop;\n";
         if (current.lines == lines) continue;
         replace_association(data, mime, lines);
-        result.before.emplace(mime, std::move(current));
+        changed.emplace(mime, std::move(current));
     }
     if (data == original) result.status = UpdateStatus::Unchanged;
     else {
-        std::string conflict = result.before.begin()->first;
+        std::string conflict = changed.begin()->first;
         auto validate = [&]() -> int {
-            for (const auto &[mime, before] : result.before) {
+            for (const auto &[mime, before] : changed) {
                 conflict = mime;
                 int error = 0;
-                auto &after = result.after[mime];
+                Version after;
                 auto apps = resolve(mime, &after, &error, &data);
                 if (error) return error;
                 if (after.directory != config || after.filename != filename || after.inherited != before.inherited)
@@ -1435,20 +1507,13 @@ XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions
             }
             return 0;
         };
-        if (int error = publish_list(dir.fd, config, filename, snapshot, data, validate, on_staged))
-            return publication_error(error, conflict);
-        result.status = UpdateStatus::Published;
-        if (fsync(dir.fd)) result.error = errno;
-        if (close(dir.fd) && !result.error) result.error = errno;
-        dir.fd = -1;
-        if (result.error) {
-            result.status = UpdateStatus::PublishedUnsynced;
-            return result;
-        }
-    }
-    if (!result.mime.empty()) {
-        result.status = UpdateStatus::Conflict;
-        result.error = EAGAIN;
+        auto publication = publish_list(dir, config, filename, snapshot, &data, validate, on_staged);
+        if (publication.status == Status::Conflict) return publication_error(EAGAIN, conflict);
+        result.status = publication.status;
+        result.error = publication.error;
+        result.parent = publication.parent;
+        result.staged = publication.staged;
+        result.pending_temp = std::move(publication.pending_temp);
     }
     return result;
 }
@@ -1459,18 +1524,44 @@ std::string XdgRegistry::defaults_path() {
 
 XdgRegistry::Result XdgRegistry::update_defaults(const Choices &choices, const Versions &base,
                                                  const BeforeDefaults &before) {
-    return transact(choices, base, nullptr, before);
+    return transact(choices, base, before);
 }
 
 XdgRegistry::Result XdgRegistry::rollback_defaults(const Result &published) {
-    if (published.status != UpdateStatus::Published && published.status != UpdateStatus::PublishedUnsynced) {
+    if (!published.staged.filesystem || (published.status != Status::Published &&
+        published.status != Status::PublishedUnsynced && published.status != Status::Indeterminate)) {
         Result invalid;
         invalid.error = EINVAL;
         return invalid;
     }
-    Choices keys;
-    for (const auto &entry : published.after) keys.emplace(entry.first, "");
-    return transact(keys, published.after, &published.before);
+    // Restore the exact preimage (including absence), only while the complete
+    // published revision is still ours. Equal MIME lines are not proof of ownership.
+    Result result;
+    DirectoryLock dir{open(published.directory.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+    if (dir.fd < 0 || flock(dir.fd, LOCK_EX)) {
+        result.error = errno;
+        return result;
+    }
+    if (published.status == Status::Indeterminate) {
+        auto state = observe_publication(dir.fd, published.directory, published.parent,
+                                         published.directory + "/" + published.filename, published.previous,
+                                         published.pending_temp, published.staged);
+        if (state == Visibility::Original) {
+            discard_stage(dir.fd, published.pending_temp, published.staged);
+            result.status = Status::Unchanged;
+            return result;
+        }
+        if (state != Visibility::Installed) {
+            result.status = state == Visibility::Conflict ? Status::Conflict : Status::Indeterminate;
+            result.error = state == Visibility::Conflict ? EAGAIN : EIO;
+            return result;
+        }
+    }
+    auto restored = publish_list(dir, published.directory, published.filename, published.staged,
+                                 published.previous.filesystem ? &published.original : nullptr, {}, {}, published.parent);
+    result.status = restored.status;
+    result.error = restored.error;
+    return result;
 }
 
 static bool update_default(const std::string &mime, const std::string &id) {

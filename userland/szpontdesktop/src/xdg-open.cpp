@@ -331,6 +331,9 @@ int publish(const std::vector<Batch> &batches, Mode mode, const XdgRegistry::Cho
     case Update::PublishedUnsynced:
         fprintf(stderr, "xdg-open: defaults published but synchronization failed: %s\n", strerror(result.error));
         return PublishedUnsynced;
+    case Update::Indeterminate:
+        fprintf(stderr, "xdg-open: cannot verify publication; check mimeapps.list before retrying: %s\n", strerror(result.error));
+        return AssociationError;
     case Update::Failed:
         fprintf(stderr, "xdg-open: cannot update mimeapps.list: %s\n", strerror(result.error));
         return AssociationError;

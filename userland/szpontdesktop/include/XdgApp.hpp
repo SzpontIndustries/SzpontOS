@@ -130,7 +130,7 @@ public:
     };
     using Versions = std::map<std::string, Version>;
     using Choices = std::map<std::string, std::string>; // empty ID removes the override
-    enum class UpdateStatus { Failed, Conflict, Unchanged, Published, PublishedUnsynced };
+    enum class UpdateStatus { Failed, Conflict, Unchanged, Published, PublishedUnsynced, Indeterminate };
     struct Result {
         UpdateStatus status{UpdateStatus::Failed};
         int error{};
@@ -138,7 +138,8 @@ public:
         Version current; // conflicting version, for explicit rebase
     private:
         friend class XdgRegistry;
-        Versions before, after;
+        std::string directory, filename, original, pending_temp;
+        file_version_t parent{}, previous{}, staged{};
     };
     static int read_version(const std::string &mime, Version &version);
     using BeforeDefaults = std::function<int(const std::string &, const file_version_t &)>;
@@ -167,7 +168,7 @@ public:
         std::shared_ptr<AutostartVersion> version;
     };
     static std::vector<AutostartEntry> autostart_entries();
-    // Registers a guarded undo even on a post-publication sync error.
+    // On an uncertain publication the undo first rechecks both names under lock.
     static int update_autostart(const AutostartEntry &entry, bool enable, std::function<bool()> &undo);
     static std::vector<XdgApp> scan_autostart();
     static XdgApp default_application(const std::string &mime_type, int *read_error = nullptr);
@@ -177,8 +178,7 @@ public:
     static bool reset_default(const std::string &mime_type);
     static const XdgApp *find_by_id(const std::vector<XdgApp> &apps, const std::string &id);
 private:
-    static Result transact(const Choices &choices, const Versions &base, const Versions *restore,
-                           const BeforeDefaults &before = {});
+    static Result transact(const Choices &choices, const Versions &base, const BeforeDefaults &before);
     static std::vector<XdgApp> resolve(const std::string &mime, Version *version, int *error,
                                        const std::string *user_data = nullptr);
 };
