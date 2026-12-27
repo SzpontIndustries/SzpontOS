@@ -164,14 +164,18 @@ struct Worksheet : CalcDocument::Snapshot {
     }
 
     static std::string parse_row(const std::string &text, size_t line, CalcDocument::Record &row,
-                                 std::vector<std::string> *original) {
+                                 std::vector<std::string> *original, bool allow_expression = false) {
         auto split = text.find('=');
-        if (split == std::string::npos) return "Expected expression = result.";
+        if (split == std::string::npos && !allow_expression) return "Expected expression = result.";
         row.expression = text.substr(0, split);
         row.expression.erase(row.expression.find_last_not_of(" \t") + 1);
         Expression parser(row.expression);
         double value;
         if (!parser.evaluate(value)) return parser.error();
+        if (split == std::string::npos) {
+            row.result = format_result(value);
+            return {};
+        }
         auto saved = text.substr(split + 1);
         saved.erase(0, saved.find_first_not_of(" \t"));
         saved.erase(saved.find_last_not_of(" \t") + 1);
@@ -182,6 +186,32 @@ struct Worksheet : CalcDocument::Snapshot {
         if (row.result != saved && row.result != format_result(number)) row.corrected_line = line;
         if (original) original->push_back(row.expression + " = " + saved);
         return {};
+    }
+
+    static std::string preview_clipboard(const std::string &bytes, CalcDocument::TextTransfer &data) {
+        if (bytes.size() > CalcDocument::max_bytes) return "Clipboard exceeds the 1 MiB worksheet limit.";
+        if (bytes.find('\0') != bytes.npos || !Utf8::valid(bytes)) return "Expected UTF-8 clipboard text without NUL.";
+        size_t start = bytes.compare(0, 3, "\xef\xbb\xbf") == 0 ? 3 : 0;
+        for (size_t line = 1; start < bytes.size(); ++line) {
+            auto end = bytes.find_first_of("\r\n", start);
+            auto text = bytes.substr(start, end - start);
+            start = end == bytes.npos ? bytes.size() : end + 1;
+            if (start < bytes.size() && bytes[end] == '\r' && bytes[start] == '\n') ++start;
+            if ((line == 1 && text == CalcDocument::header) || text.find_first_not_of(" \t") == text.npos) continue;
+            if (data.rows.size() >= CalcDocument::max_rows) return "Too many clipboard rows (4096 maximum).";
+
+            CalcDocument::Record row;
+            auto error = parse_row(text, line, row, nullptr, true);
+            if (!error.empty()) {
+                data.add(line, {std::move(text), {}}, std::move(error));
+            } else if (row.corrected_line) {
+                auto saved = text.find_first_not_of(" \t", text.find('=') + 1);
+                auto label = "Mismatch · calculated " + row.result + " · pasted " + text.substr(saved, 48);
+                if (text.size() - saved > 48) label += "…";
+                data.add(line, std::move(row), std::move(label));
+            } else data.add(line, std::move(row));
+        }
+        return data.rows.empty() ? "No calculations on the clipboard." : "";
     }
 
     // One expression = displayed result per line, oldest first. Accept text
@@ -230,6 +260,8 @@ protected:
     void on_key_down(KeyEvent &event) override {
         // Let the worksheet handle undo after committing an expression.
         auto key = event.keysym();
+        if (event.modifiers().ctrl && (!editing || event.modifiers().shift) &&
+            (key == XK_v || key == XK_V)) return;
         if (!editing && event.modifiers().ctrl &&
             (key == XK_z || key == XK_Z || key == XK_y || key == XK_Y)) return;
         TextBox::on_key_down(event);
@@ -239,6 +271,8 @@ protected:
 class ReviewList final : public ListBox {
 public:
     std::optional<CalcDocument::TextTransfer> transfer;
+    bool clipboard{};
+    bool importing() const { return clipboard || transfer->source.version.has_value(); }
 private:
     bool can_mark(int i) const override {
         return !transfer || (static_cast<size_t>(i) < transfer->rows.size() && !transfer->rows[i].result.empty());
@@ -252,6 +286,12 @@ public:
         add_child(input_);
         add_child(history_);
         add_child(copy_);
+        add_child(copy_rows_);
+        add_child(paste_rows_);
+        history_->set_multiple(true);
+        history_->on_selected.connect([this](int) { refresh_controls(); update(); });
+        copy_rows_->on_click.connect([this] { copy_history(); });
+        paste_rows_->on_click.connect([this] { paste_history(); });
         input_->set_placeholder("Enter an expression");
         input_->on_return_pressed.connect([this](const std::string &) { calculate(); });
         input_->on_text_changed.connect([this](const std::string &) { input_changed(); });
@@ -359,6 +399,7 @@ public:
         });
         window()->on_close.connect([this, timer, monitor] {
             closed_ = true;
+            cancel_paste();
             watch_.reset({});
             Application::instance()->cancel_timer(monitor);
             Application::instance()->cancel_timer(timer);
@@ -376,6 +417,8 @@ public:
         for (auto &key : keys_) key->set_visible(!reviewing);
         input_->set_visible(!reviewing);
         copy_->set_visible(!reviewing);
+        copy_rows_->set_visible(!reviewing && width() >= ui_px(490));
+        paste_rows_->set_visible(!reviewing);
         for (auto &button : actions_) button->set_visible(reviewing);
         if (reviewing) {
             history_->set_visible(false);
@@ -411,15 +454,21 @@ public:
         for (int i = 0; i < 20; ++i)
             keys_[i]->set_bounds({pad + (i % 4) * (cell + gap), start + i / 4 * (button_height + gap),
                                   cell, button_height});
-        keys_.back()->set_bounds({pad, start + 5 * (button_height + gap), left_width, button_height});
+        int bottom = start + 5 * (button_height + gap);
+        int half = (left_width - gap) / 2;
+        keys_.back()->set_bounds({pad, bottom, history_width ? half : left_width, button_height});
         history_->set_visible(history_width > 0);
         copy_->set_visible(true);
         if (history_width > 0) {
             int history_x = pad + left_width + gap;
             history_->set_bounds({history_x, start + row, history_width, height() - start - row * 2 - pad - gap});
-            copy_->set_bounds({history_x, height() - row - pad, history_width, row});
+            copy_->set_bounds({pad + half + gap, bottom, half, button_height});
+            int button = (history_width - gap) / 2;
+            copy_rows_->set_bounds({history_x, height() - row - pad, button, row});
+            paste_rows_->set_bounds({history_x + button + gap, height() - row - pad, button, row});
         } else {
-            copy_->set_bounds({pad, start + 6 * (button_height + gap), left_width, copy_height});
+            copy_->set_bounds({pad, bottom + button_height + gap, half, copy_height});
+            paste_rows_->set_bounds({pad + half + gap, bottom + button_height + gap, half, copy_height});
         }
     }
 
@@ -430,6 +479,11 @@ protected:
             return;
         }
         if (busy()) return;
+        if (event.keysym() == XK_Escape && pasting_) {
+            cancel_paste();
+            event.accept();
+            return;
+        }
         if (event.keysym() == XK_Escape && sheet_.edited) {
             cancel_input();
             event.accept();
@@ -437,6 +491,8 @@ protected:
         }
         if (!event.modifiers().ctrl) return;
         switch (event.keysym()) {
+        case XK_c: case XK_C: copy_history(); break;
+        case XK_v: case XK_V: paste_history(); break;
         case XK_z: case XK_Z: replay(event.modifiers().shift); break;
         case XK_y: case XK_Y: replay(true); break;
         case XK_n: case XK_N: replace(false); break;
@@ -469,7 +525,8 @@ protected:
                           error_.empty() ? theme.text_primary() : theme.danger(), TextAlignment::Right);
         if (history_->is_visible())
             painter.draw_text({history_->pos().x, history_->pos().y - ui_px(35), history_->width(), ui_px(28)},
-                              "History · " + std::to_string(sheet_.records.size()), theme.default_font(), theme.text_secondary());
+                              "History · " + std::to_string(history_->selected_indices().size()) + "/" +
+                              std::to_string(sheet_.records.size()) + " · Ctrl/Shift", theme.caption_font(), theme.text_secondary());
     }
 
 private:
@@ -523,6 +580,7 @@ private:
     void command(CalcDocument::Executor::Work work, bool switching = false) {
         if (working_) return;
         if (io_.fd() < 0) return report("Worksheet I/O unavailable.");
+        cancel_paste();
         ++operation_;
         working_ = true;
         refresh_controls();
@@ -559,6 +617,7 @@ private:
     bool unsaved() const { return dirty_ || sheet_.edited || sheet_.pending_sync || sheet_.review; }
 
     void checkpoint() {
+        cancel_paste();
         refresh_controls();
         sheet_.input = input_->text();
         ++generation_;
@@ -594,19 +653,20 @@ private:
     }
 
     void refresh_history(size_t selection = CalcDocument::max_rows) {
-        refresh_controls();
         std::vector<ListEntry> rows;
         rows.reserve(sheet_.records.size());
         for (auto it = sheet_.records.rbegin(); it != sheet_.records.rend(); ++it) {
             auto prefix = it->corrected_line ? "! L" + std::to_string(it->corrected_line) + " · " : "";
+            auto detail = it->expression.size() > 256 ? it->expression.substr(0, 256) + "…" : it->expression;
             rows.push_back({std::to_string(sheet_.records.size() - rows.size()) + " · " + prefix + it->result,
-                            it->expression, {}});
+                            std::move(detail), {}});
         }
         history_->set_entries(std::move(rows), true);
         if (sheet_.row_input) selection = sheet_.row_input->index;
         if (!sheet_.records.empty())
             history_->set_selected(static_cast<int>(sheet_.records.size() - 1 - std::min(selection, sheet_.records.size() - 1)));
         copy_->set_enabled(!result_.empty());
+        refresh_controls();
         input_->set_focus();
         refresh_title();
         update();
@@ -694,6 +754,7 @@ private:
 
     void show_review(std::vector<ListEntry> entries, std::string title, const char *first,
                      const char *second, const char *third) {
+        cancel_paste();
         heading_ = std::move(title);
         for (auto &button : actions_) button->set_enabled(true);
         actions_[0]->set_text(first);
@@ -711,6 +772,7 @@ private:
     void end_review() {
         review_->set_multiple(false);
         review_->transfer.reset();
+        review_->clipboard = false;
         batch_.reset();
         locating_ = false;
         locations_.clear();
@@ -1146,23 +1208,67 @@ private:
         }, true);
     }
 
+    void copy_history() {
+        if (busy() || review_->is_visible() || !window()) return;
+        const auto &indices = history_->selected_indices();
+        if (indices.empty()) return report("Select history rows to copy.");
+        // The history view runs newest first; clipboard text follows file order.
+        std::vector<CalcDocument::Record> rows;
+        rows.reserve(indices.size());
+        for (auto it = indices.rbegin(); it != indices.rend(); ++it)
+            rows.push_back(sheet_.records[sheet_.records.size() - 1 - *it]);
+        if (!X11Backend::instance().copy_text(window()->backend_handle(), CalcDocument::encode_text(rows, false)))
+            report("Cannot copy calculations to the clipboard.");
+    }
+
+    void cancel_paste() {
+        if (!pasting_) return;
+        pasting_ = false;
+        X11Backend::instance().cancel_pastes(this);
+        paste_rows_->set_text("Paste…");
+    }
+
+    void paste_history() {
+        if (busy() || review_->is_visible() || !window()) return;
+        if (pasting_) return cancel_paste();
+        if (sheet_.edited) return report("Finish or cancel the current input first.");
+        pasting_ = true;
+        paste_rows_->set_text("Cancel");
+        X11Backend::instance().paste_text(window()->backend_handle(),
+            [this](X11Backend::PasteResult text) {
+                if (!pasting_ || closed_) return;
+                pasting_ = false;
+                paste_rows_->set_text("Paste…");
+                if (busy() || review_->is_visible() || sheet_.edited) return;
+                if (!text) return report("Cannot read text from the clipboard.");
+                command([this, bytes = std::move(*text)](CalcDocument::Draft &) -> Action {
+                    CalcDocument::TextTransfer data;
+                    auto error = Worksheet::preview_clipboard(bytes, data);
+                    if (!error.empty()) return [this, error] { report(error); };
+                    return [this, data = std::move(data)]() mutable { show_transfer(std::move(data), true); };
+                }, true);
+            }, this);
+    }
+
     void transfer_heading() {
         auto count = review_->selected_indices().size();
-        heading_ = std::string(review_->transfer->source.version ? "Import" : "Export") + " · " +
+        heading_ = std::string(review_->clipboard ? "Clipboard" : review_->importing() ? "Import" : "Export") + " · " +
                    std::to_string(count) + " selected · Ctrl/Shift to select · Ctrl+A all valid";
         actions_[0]->set_enabled(count != 0);
         actions_[1]->set_enabled(count != 0);
         update();
     }
 
-    void show_transfer(CalcDocument::TextTransfer data) {
-        bool importing = data.source.version.has_value();
+    void show_transfer(CalcDocument::TextTransfer data, bool clipboard = false) {
         auto entries = std::move(data.entries);
         review_->transfer = std::move(data);
+        review_->clipboard = clipboard;
+        bool importing = review_->importing();
         review_->set_multiple(true);
         show_review(std::move(entries), {}, importing ? "Append" : "Export TXT…",
                     importing ? "Replace…" : "Export TSV…", "Clear selection");
         if (!importing) review_->set_selected(static_cast<int>(selected_row().value_or(0)));
+        if (clipboard) actions_[3]->set_text("Cancel");
         transfer_heading();
     }
 
@@ -1278,7 +1384,9 @@ private:
     void apply_import(std::vector<CalcDocument::Record> rows, bool replace) {
         // Prepare the single history entry off the live sheet. Only expose it
         // once the corresponding recovery snapshot has been published.
-        auto sources = batch_ ? batch_->preview->sources : std::vector<CalcDocument::Target>{review_->transfer->source};
+        std::vector<CalcDocument::Target> sources;
+        if (batch_) sources = batch_->preview->sources;
+        else if (!review_->clipboard) sources.push_back(review_->transfer->source);
         command([this, sources = std::move(sources), next = sheet_, history = edits_,
                  before = selected_row().value_or(0), rows = std::move(rows), replace]
                 (CalcDocument::Draft &draft) mutable -> Action {
@@ -1345,7 +1453,7 @@ private:
         std::vector<CalcDocument::Record> rows;
         for (int i : review_->selected_indices()) rows.push_back(review_->transfer->rows[i]);
         if (rows.empty()) return;
-        if (!review_->transfer->source.version) return export_selection(std::move(rows), index == 1);
+        if (!review_->importing()) return export_selection(std::move(rows), index == 1);
         if (!index) return apply_import(std::move(rows), false);
         auto message = "Replace all worksheet rows with " + std::to_string(rows.size()) + " selected calculations?";
         dialog_->present("Replace calculations?", message, "Replace", [this, rows = std::move(rows)]() mutable {
@@ -1563,7 +1671,10 @@ private:
         input_->editing = sheet_.edited;
         row_tools_[0]->set_text(sheet_.edited ? "Cancel" : "Edit");
         keys_.back()->set_text(!sheet_.row_input ? "=" : sheet_.row_input->insert ? "Insert row" : "Apply edit");
-        bool rows = !working_ && !sheet_.edited && !sheet_.records.empty();
+        const auto &marked = history_->selected_indices();
+        copy_rows_->set_enabled(!working_ && !marked.empty());
+        paste_rows_->set_enabled(!working_ && !sheet_.edited);
+        bool rows = !working_ && !sheet_.edited && marked.size() == 1;
         row_tools_[0]->set_enabled(rows || (!working_ && sheet_.edited));
         for (int i = 1; i <= 4; ++i) row_tools_[i]->set_enabled(rows);
         row_tools_[5]->set_enabled(!working_ && !sheet_.edited && edits_.can_undo());
@@ -1571,7 +1682,9 @@ private:
     }
 
     std::optional<size_t> selected_row() const {
-        int selected = history_->selected();
+        const auto &marked = history_->selected_indices();
+        if (marked.empty()) return {};
+        int selected = marked.size() == 1 ? *marked.begin() : history_->selected();
         if (selected < 0 || static_cast<size_t>(selected) >= sheet_.records.size()) return {};
         return sheet_.records.size() - 1 - selected;
     }
@@ -1672,6 +1785,9 @@ private:
     std::shared_ptr<ExpressionBox> input_{std::make_shared<ExpressionBox>()};
     std::shared_ptr<ListBox> history_{std::make_shared<ListBox>()};
     std::shared_ptr<Button> copy_{std::make_shared<Button>("Copy result")};
+    std::shared_ptr<Button> copy_rows_{std::make_shared<Button>("Copy rows")};
+    std::shared_ptr<Button> paste_rows_{std::make_shared<Button>("Paste…")};
+    bool pasting_{};
     std::vector<std::shared_ptr<Button>> keys_, tools_, row_tools_;
     CalcDocument::RowHistory edits_;
     std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
