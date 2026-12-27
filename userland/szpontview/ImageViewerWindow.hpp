@@ -296,6 +296,10 @@ private:
     std::string recovery_error_;
     struct Worker;
     struct Export;
+    struct SheetWindow;
+    std::shared_ptr<SzpontUI::Window> sheet_window_;
+    void choose_sheet();
+    void save_sheet(std::shared_ptr<const Files> files, size_t active, PngSheet layout, uint64_t ticket);
     struct BatchWindow;
     std::shared_ptr<SzpontUI::Window> batch_window_;
     void choose_batch();

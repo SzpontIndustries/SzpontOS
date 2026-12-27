@@ -115,13 +115,14 @@ struct Axis {
     }
 };
 
-void interpolate(unsigned char *out, const ImagePixels &image, const Axis &x, const Axis &y) {
+void interpolate(unsigned char *out, const ImagePixels &image, const Axis &x, const Axis &y,
+                 Orientation transform = {}) {
     // Accumulate premultiplied colors before dividing out alpha. Even at
     // maximum dimensions the weighted channel sums fit in 56 bits.
     uint64_t alpha = 0, rgb[3]{};
     auto add = [&](int sx, int sy, uint64_t weight) {
         if (!weight) return;
-        const auto *p = image.pixel(sx, sy);
+        const auto *p = image.pixel(sx, sy, transform);
         weight *= p[3];
         alpha += weight;
         for (int c = 0; c < 3; ++c) rgb[c] += weight * p[c];
@@ -136,6 +137,54 @@ void interpolate(unsigned char *out, const ImagePixels &image, const Axis &x, co
 }
 
 } // namespace
+
+PngSize PngSheet::dimensions(size_t count) const {
+    constexpr int limit = PngSize::max_side;
+    if (!count || columns < 1 || columns > limit || cell < 1 || cell > limit || gap < 0 || gap > limit ||
+        count > size_t(columns) * limit) return {};
+    int rows = 1 + (count - 1) / columns;
+    return {columns * (cell + gap) + gap, rows * (cell + gap) + gap};
+}
+
+int PngSheet::create(ImagePixels &canvas, size_t count, const std::atomic<bool> &cancelled) const {
+    auto size = dimensions(count);
+    if (!size.valid()) return EFBIG;
+    if (cancelled) return ECANCELED;
+    size_t bytes = size_t(size.width) * size.height * 4;
+    std::unique_ptr<unsigned char[]> pixels(new (std::nothrow) unsigned char[bytes]);
+    if (!pixels) return ENOMEM;
+    memset(pixels.get(), background == White ? 255 : 0, bytes);
+    if (background == Black)
+        for (size_t i = 3; i < bytes; i += 4) pixels[i] = 255;
+    canvas = {size.width, size.height, std::move(pixels)};
+    return 0;
+}
+
+int PngSheet::place(ImagePixels &canvas, size_t index, const ImagePixels &image, Orientation transform,
+                    PngRegion region, const std::atomic<bool> &cancelled) const {
+    if (!canvas.rgba || !image.rgba || !region.fits(image.oriented_size(transform)) ||
+        index == SIZE_MAX || !dimensions(index + 1).valid()) return EINVAL;
+    const auto [w, h] = region.size.fit_inside(cell);
+    int left = gap + int(index % columns) * (cell + gap) + (cell - w) / 2;
+    int top = gap + int(index / columns) * (cell + gap) + (cell - h) / 2;
+    if (!PngRegion{left, top, {w, h}}.fits(canvas.oriented_size())) return EINVAL;
+    constexpr auto unit = SourceWindow::unit;
+    SamplingAxis xs{region.x * unit, (region.x + region.size.width) * unit, w};
+    SamplingAxis ys{region.y * unit, (region.y + region.size.height) * unit, h};
+    for (int y = 0; y < h; ++y) {
+        if (cancelled) return ECANCELED;
+        Axis vertical(y, ys);
+        auto *out = canvas.rgba.get() + 4 * ((top + y) * canvas.width + left);
+        for (int x = 0; x < w; ++x, out += 4) {
+            interpolate(out, image, Axis(x, xs), vertical, transform);
+            if (background == Transparent) continue;
+            int a = out[3], base = background == White ? 255 : 0;
+            for (int c = 0; c < 3; ++c) out[c] = (out[c] * a + base * (255 - a) + 127) / 255;
+            out[3] = 255;
+        }
+    }
+    return 0;
+}
 
 SourceWindow SourceWindow::subset(PngRegion r, PngSize grid) const {
     if (!r.fits(grid)) return {};

@@ -30,10 +30,12 @@ thread_local size_t decoder_bytes = 0;
 // stb has no cancellation API. Refuse its next allocation on supersession
 // so the codec unwinds through its own normal out-of-memory cleanup path.
 thread_local const std::atomic<uint64_t> *decoder_generation = nullptr;
+thread_local const std::atomic<bool> *decoder_cancelled = nullptr;
 thread_local uint64_t decoder_ticket = 0;
 
 void *decoder_resize(void *ptr, size_t bytes) {
-    if (decoder_generation && decoder_generation->load() != decoder_ticket) return nullptr;
+    if ((decoder_generation && decoder_generation->load() != decoder_ticket) ||
+        (decoder_cancelled && decoder_cancelled->load())) return nullptr;
     auto *block = ptr ? static_cast<Allocation *>(ptr) - 1 : nullptr;
     size_t retained = decoder_bytes - (block ? block->bytes : 0);
     if (bytes > decoder_limit - retained) return nullptr;
@@ -145,6 +147,9 @@ bool ImageViewerWindow::Document::matches_path() const {
 }
 
 struct ImageViewerWindow::Export {
+    std::shared_ptr<const Files> sheet;
+    size_t active_cell{};
+    PngSheet layout;
     std::function<int(Worker &, Export &)> batch_step;
     std::function<int()> before_publish;
     bool checkpoint_unchanged{};
@@ -319,13 +324,16 @@ struct ImageViewerWindow::Worker {
     bool stopping{}, started{};
     int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
 
-    bool obsolete(const Job &job) const { return generation.load() != job.generation; }
+    bool obsolete(const Job &job) const {
+        return generation.load() != job.generation || (decoder_cancelled && decoder_cancelled->load());
+    }
     bool stale(const Job &job) const { return obsolete(job) || revision.load() != job.revision; }
     bool decode(Job &job);
     bool decode_pixels(Job &job, std::string &encoded);
     bool decode_collection(Job &job);
     void render(Job &job);
     int save(Export &job);
+    int compose(Export &job, ImagePixels &canvas);
     bool read_batch(Index &index);
 
     void retire(std::set<std::string> &entries) {
@@ -381,16 +389,18 @@ struct ImageViewerWindow::Worker {
             if (audit && audit->generation != audit_generation) audit.reset();
             if (output) {
                 try {
-                    if (output->batch_step) {
+                    if (output->batch_step || output->sheet) {
                         decoder_generation = &generation;
+                        decoder_cancelled = &output->cancelled;
                         decoder_ticket = output->generation;
-                        output->error = output->batch_step(*this, *output);
-                    } else output->error = save(*output);
+                    }
+                    output->error = output->batch_step ? output->batch_step(*this, *output) : save(*output);
                     if (output->error && !output->batch_step && !output->clipboard && !output->pending() && !output->cancelled && !output->conflict)
                         output->conflict = output->target.conflict();
                 }
                 catch (const std::bad_alloc &) { output->error = ENOMEM; }
                 decoder_generation = nullptr;
+                decoder_cancelled = nullptr;
                 pthread_mutex_lock(&mutex);
                 ready_export = std::move(output);
                 pthread_mutex_unlock(&mutex);
@@ -592,6 +602,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
                               "Clear", [this] { save_collection(true); });
     });
     button("Batch PNG", [this] { choose_batch(); });
+    button("Sheet PNG", [this] { choose_sheet(); });
     button("Save PNG copy", [this]() { if (exporting_) cancel_export(); else choose_export(); });
     confirm_ = std::make_shared<DialogPanel>();
     add_child(confirm_);
@@ -599,6 +610,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     set_close_guard([this] {
         stop_slides();
         if (batch_window_ && batch_window_->is_visible()) return false;
+        if (sheet_window_ && sheet_window_->is_visible()) return false;
         if (library_window_ && library_window_->is_visible()) return false;
         if (confirm_->is_visible() || (picker_ && picker_->is_visible()) ||
             (resize_options_ && resize_options_->is_visible())) return false;
@@ -1362,6 +1374,178 @@ struct ImageViewerWindow::BatchWindow final : Window {
     }
 };
 
+struct ImageViewerWindow::SheetWindow final : Window {
+    std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
+    std::shared_ptr<CheckBox> all = std::make_shared<CheckBox>("All images (off: Ctrl / Shift selection)", true);
+    std::shared_ptr<Label> preview = std::make_shared<Label>();
+    std::shared_ptr<Button> save = std::make_shared<Button>("Save as…");
+    std::array<std::shared_ptr<TextBox>, 3> fields;
+    PngSheet layout;
+    size_t total;
+    bool ready{};
+
+    void refresh() {
+        auto number = [](const std::string &text) {
+            int n = 0;
+            if (text.empty()) return -1;
+            for (char c : text) {
+                if (c < '0' || c > '9') return -1;
+                n = n * 10 + (c - '0');
+                if (n > PngSize::max_side) return -1;
+            }
+            return n;
+        };
+        layout.columns = number(fields[0]->text());
+        layout.cell = number(fields[1]->text());
+        layout.gap = number(fields[2]->text());
+        size_t count = all->is_checked() ? total : list->selected_indices().size();
+        auto size = layout.dimensions(count);
+        save->set_enabled(ready && size.valid());
+        preview->set_text(!ready ? "Checking source versions…" : !count ? "Select at least one image" :
+            !size.valid() ? "Invalid layout: max 16384 px per side and 16,777,216 pixels" :
+            std::to_string(count) + " images · PNG " + std::to_string(size.width) + " × " +
+            std::to_string(size.height) + " px");
+    }
+
+    void on_key_down(KeyEvent &event) override {
+        if (event.keysym() == XK_Escape) close();
+    }
+
+    SheetWindow(ImageViewerWindow &owner, std::shared_ptr<Files> files, size_t active, uint64_t ticket)
+        : Window({ui_px(600), ui_px(470)}, "PNG contact sheet"), total(files->size()) {
+        set_app_id("szpontview");
+        auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int w, int h = 32) {
+            add_child(widget);
+            widget->set_bounds({ui_px(x), ui_px(y), ui_px(w), ui_px(h)});
+        };
+        const char *labels[] = {"Columns", "Cell (px)", "Gap (px)"};
+        for (int i = 0; i < 3; ++i) {
+            place(std::make_shared<Label>(labels[i]), 16 + i * 112, 8, 104);
+            fields[i] = std::make_shared<TextBox>();
+            fields[i]->set_text(i == 0 ? std::to_string(std::min<size_t>(4, total)) : i == 1 ? "192" : "8");
+            place(fields[i], 16 + i * 112, 42, 100);
+            fields[i]->on_text_changed.connect([this](const auto &) { refresh(); });
+        }
+        auto background = std::make_shared<Button>("Transparent");
+        place(std::make_shared<Label>("Background"), 356, 8, 220);
+        place(background, 356, 42, 228);
+        background->on_click.connect([this, button = background.get()] {
+            layout.background = layout.background == PngSheet::Transparent ? PngSheet::White :
+                                layout.background == PngSheet::White ? PngSheet::Black : PngSheet::Transparent;
+            button->set_text(layout.background == PngSheet::White ? "White" :
+                             layout.background == PngSheet::Black ? "Black" : "Transparent");
+        });
+        place(all, 16, 84, 568);
+        place(list, 16, 120, 568, 206);
+        std::vector<ListEntry> items;
+        for (size_t i = 0; i < total; ++i)
+            items.push_back({(i == active ? "[Current] " : "") + (*files)[i].path, {}, {}});
+        list->set_multiple(true);
+        list->set_entries(std::move(items));
+        list->set_selected(active < total ? int(active) : 0);
+        list->on_selected.connect([this](int) { refresh(); });
+        all->on_toggled.connect([this](bool) { refresh(); });
+        place(std::make_shared<Label>("Includes current edits. Other images use disk originals."), 16, 330, 568);
+        place(preview, 16, 366, 568);
+        auto cancel = std::make_shared<Button>("Cancel");
+        place(cancel, 306, 418, 124);
+        place(save, 444, 418, 140);
+        cancel->on_click.connect([this] { close(); });
+        save->on_click.connect([this, &owner, files, active, ticket] {
+            if (!ready) return;
+            try {
+                auto sources = std::make_shared<Files>();
+                size_t current = SIZE_MAX;
+                for (size_t i = 0; i < total; ++i) {
+                    if (!all->is_checked() && !list->selected_indices().count(i)) continue;
+                    if (!(*files)[i].pinned.info.st_mode) {
+                        preview->set_text("Changed or unreadable: " + owner.filename_only((*files)[i].path));
+                        return;
+                    }
+                    if (i == active) current = sources->size();
+                    sources->push_back((*files)[i]);
+                }
+                if (!layout.dimensions(sources->size()).valid()) return refresh();
+                close();
+                owner.save_sheet(sources, current, layout, ticket);
+            } catch (const std::bad_alloc &) { preview->set_text("Not enough memory for selection"); }
+        });
+        refresh();
+    }
+};
+
+void ImageViewerWindow::choose_sheet() try {
+    stop_slides();
+    if (refresh_blocked() || !worker_available()) return;
+    if (pending_sync_) return resolve_sync({});
+    if (!image_count()) return (void)fail(current_file_, "Open a collection or image folder first");
+    auto files = std::make_shared<Files>();
+    const auto active = image_cursor();
+    for (size_t i = 0; i < image_count(); ++i) {
+        Entry entry{};
+        if (current_->collection) entry = (*current_->collection)[i];
+        else entry.path = image_path(i);
+        auto slot = i - first_tile_;
+        if (i == active && entry.path == current_file_) entry.pinned = displayed_;
+        else if (slot < strip_.size() && strip_[slot].path == entry.path && strip_[slot].surface.pixman_image())
+            entry.pinned = strip_[slot].version;
+        files->push_back(std::move(entry));
+    }
+    auto ticket = worker_->generation.load();
+    auto options = std::make_shared<SheetWindow>(*this, files,
+        active < files->size() && (*files)[active].path == current_file_ ? active : SIZE_MAX, ticket);
+    // Pin even unvisited folder entries before opening the destination picker.
+    auto cancelled = std::make_shared<std::atomic<bool>>(false);
+    options->on_close.connect([cancelled] { *cancelled = true; });
+    dispatch([engine = worker_.get(), files, ticket, cancelled] {
+        for (auto &entry : *files) {
+            if (*cancelled || engine->generation != ticket) return ECANCELED;
+            Snapshot named, parent;
+            if (!parent.lookup(parent_path(entry.path), true) || !named.lookup(entry.path) ||
+                !S_ISREG(named.info.st_mode) || !entry.accepts(named)) {
+                entry.pinned = {};
+                continue;
+            }
+            entry.pinned = named;
+            entry.parent = parent.token();
+            entry.version = named.token();
+        }
+        return 0;
+    }, [options, cancelled](int error) {
+        if (*cancelled) return;
+        if (error) options->preview->set_text("Cannot capture collection; reopen sheet options");
+        else { options->ready = true; options->refresh(); }
+    });
+    sheet_window_ = options;
+    options->show();
+} catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory for contact sheet"); }
+
+void ImageViewerWindow::save_sheet(std::shared_ptr<const Files> files, size_t active, PngSheet layout,
+                                   uint64_t ticket) try {
+    if (refresh_blocked() || pending_sync_ || ticket != worker_->generation)
+        return (void)fail(current_file_, "Collection changed; reopen sheet options");
+    picker_ = std::make_shared<FilePicker>("Save contact sheet", true, "contact-sheet.png", this,
+                                           std::vector<FilePicker::Filter>{{"PNG", {".png"}}});
+    picker_->set_save_extension(".png");
+    picker_->on_save().connect([this, files, active, layout, ticket, frame = painted_.frame()](const auto &target) {
+        if (worker_->stopping || exporting_ || loading_ || pending_sync_ || transforming() ||
+            ticket != worker_->generation || !(frame == painted_.frame()))
+            return (void)fail(target.path, "Collection changed; sheet cancelled");
+        auto job = std::make_shared<Export>();
+        job->sheet = files;
+        job->active_cell = active;
+        job->layout = layout;
+        job->target = target;
+        job->generation = ticket;
+        job->document = current_;
+        job->displayed = displayed_;
+        job->frame = frame;
+        job->resized = current_->resized;
+        submit_export(job);
+    });
+    picker_->show();
+} catch (const std::bad_alloc &) { fail(current_file_, "Not enough memory for contact sheet"); }
+
 void ImageViewerWindow::choose_batch() try {
     stop_slides();
     if (refresh_blocked() || worker_->stopping || (batch_window_ && batch_window_->is_visible())) return;
@@ -1610,6 +1794,10 @@ void ImageViewerWindow::export_failed(Export &job, const std::string &reason) {
         update_title();
         return resolve_sync(std::exchange(job.proceed, {}));
     }
+    if (job.sheet) {
+        confirm_->present("Contact sheet not saved", status_, "Sheet options", [this] { choose_sheet(); });
+        return;
+    }
     confirm_->present(job.clipboard ? "Cannot copy PNG" : "PNG not saved",
                       status_, job.clipboard ? "Retry" : "Save as…",
                       [this, copy = job.clipboard, proceed = job.proceed]() mutable {
@@ -1677,6 +1865,32 @@ int ImageViewerWindow::Export::reconcile(int cause, bool inspect_only) {
     return EAGAIN;
 }
 
+int ImageViewerWindow::Worker::compose(Export &job, ImagePixels &canvas) {
+    if (int error = job.layout.create(canvas, job.sheet->size(), job.cancelled)) return error;
+    for (size_t i = 0; i < job.sheet->size(); ++i) {
+        if (job.cancelled || job.generation != generation) return ECANCELED;
+        if (i == job.active_cell) {
+            if (int error = job.layout.place(canvas, i, job.pixels(), job.frame.transform,
+                                             job.frame.region(), job.cancelled)) return error;
+            continue;
+        }
+        Job input;
+        input.generation = job.generation;
+        input.document = std::make_shared<Document>();
+        auto &doc = *input.document;
+        doc.collection = job.sheet;
+        doc.position = i;
+        doc.path = (*job.sheet)[i].path;
+        if (!decode(input)) {
+            job.conflict = input.error;
+            return input.conflict ? EAGAIN : EIO;
+        }
+        if (int error = job.layout.place(canvas, i, doc.original, {}, {0, 0, doc.original.oriented_size()},
+                                         job.cancelled)) return error;
+    }
+    return 0;
+}
+
 int ImageViewerWindow::Worker::save(Export &job) {
     auto cancelled = [&] { return job.cancelled.load() || job.generation != generation.load(); };
     if (cancelled()) return ECANCELED;
@@ -1686,7 +1900,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
     const auto region = job.frame.region();
     if (job.clipboard)
         return encode_png(job.png, X11Backend::clipboard_limit, job.pixels(), job.frame.transform, region, job.cancelled);
-    if (job.frame.cropped(job.document->original.oriented_size()) && !job.document->detached() &&
+    if (!job.sheet && job.frame.cropped(job.document->original.oriented_size()) && !job.document->detached() &&
         !job.document->matches_path()) return EAGAIN;
     const auto &path = job.target.path;
     job.folder = parent_path(path);
@@ -1706,11 +1920,18 @@ int ImageViewerWindow::Worker::save(Export &job) {
             current.version.changes != selected.version.changes) return EAGAIN;
         if (!S_ISREG(current.info.st_mode) || current.info.st_nlink != 1 ||
             current.same_object(job.displayed) || access(path.c_str(), W_OK)) return EACCES;
+        if (job.sheet) for (const auto &entry : *job.sheet)
+            if (current.same_object(entry.pinned)) return EACCES;
         // Return to X11 for consent before staging. On resubmission we run
         // the same checks against the original selection, never a new one.
         if (!job.confirmed) return 0;
     }
     if (cancelled()) return ECANCELED;
+    ImagePixels canvas;
+    if (job.sheet) {
+        if (int error = compose(job, canvas)) return error;
+        if (cancelled()) return ECANCELED;
+    }
     auto &temporary = job.temporary;
     int out = -1;
     for (int attempt = 0; attempt < 16; ++attempt) {
@@ -1726,7 +1947,8 @@ int ImageViewerWindow::Worker::save(Export &job) {
     }
     if (out < 0) return errno;
     auto &staged = job.staged;
-    int error = encode_png(out, job.pixels(), job.frame.transform, region, job.cancelled, staged, &job.proof);
+    int error = job.sheet ? encode_png(out, canvas, {}, {0, 0, canvas.oriented_size()}, job.cancelled, staged, &job.proof)
+                          : encode_png(out, job.pixels(), job.frame.transform, region, job.cancelled, staged, &job.proof);
     if (error) fversion(out, &staged);
     if (::close(out) && !error) error = errno;
 
@@ -1752,10 +1974,21 @@ int ImageViewerWindow::Worker::save(Export &job) {
     auto epoch = szpont_tree_epoch();
     try {
         if (!parent.capture(directory.fd) || !parent.same_object(selected_parent) ||
-            (!job.document->detached() && !job.detached && !job.document->matches_path())) return stop(EAGAIN);
+            (!job.sheet && !job.document->detached() && !job.detached && !job.document->matches_path())) return stop(EAGAIN);
+        if (job.sheet) {
+            for (const auto &entry : *job.sheet) {
+                if (cancelled()) return stop(ECANCELED);
+                Snapshot named;
+                if (!named.lookup(entry.path) || !entry.accepts(named)) {
+                    job.conflict = "Sheet source changed or unavailable";
+                    return stop(EAGAIN);
+                }
+            }
+            if (job.target.version && access(path.c_str(), W_OK)) return stop(EACCES);
+        }
         // A late collision is still a clean failure while we own the stage.
         // Never generate a different name behind the user's preview.
-        if (job.batch_step && (job.conflict = job.target.conflict())) return stop(EAGAIN);
+        if ((job.batch_step || job.sheet) && (job.conflict = job.target.conflict())) return stop(EAGAIN);
     } catch (const std::bad_alloc &) { return stop(ENOMEM); }
     const auto *target = job.target.version ? &*job.target.version : nullptr;
     pthread_mutex_lock(&mutex);
@@ -2448,7 +2681,7 @@ void ImageViewerWindow::receive_render() try {
         }
         controls_.back()->set_text(pending_sync_ && pending_sync_ != output ? pending_sync_->retry_label() : "Save PNG copy");
         if (output->generation == worker.generation && current_ == output->document &&
-            (output->outcome != Export::Preparing || output->frame == painted_.frame())) {
+            (output->sheet || output->outcome != Export::Preparing || output->frame == painted_.frame())) {
             bool succeeded = false;
             if (output->clipboard) {
                 if (output->cancelled) notice_ = "Copy cancelled";
@@ -2473,6 +2706,11 @@ void ImageViewerWindow::receive_render() try {
                     pending_sync_ = output;
                     export_failed(*output, output->conflict ? output->conflict : output->outcome == Export::Unknown ?
                                   "PNG publication uncertain" : "PNG published but folder sync failed");
+                } else if (output->sheet) {
+                    pending_sync_.reset();
+                    update_title();
+                    notice_ = "Saved contact sheet: " + filename_only(output->target.path);
+                    succeeded = true;
                 } else {
                     pending_sync_.reset();
                     current_->recovered_unsaved = false;
@@ -3044,7 +3282,7 @@ void ImageViewerWindow::check_collection(bool notified) {
 
 bool ImageViewerWindow::refresh_blocked() const {
     return closing_ || cropping_ || loading_ || exporting_ || pasting_ || confirm_->is_visible() || transforming() ||
-           (library_window_ && library_window_->is_visible()) ||
+           (sheet_window_ && sheet_window_->is_visible()) || (library_window_ && library_window_->is_visible()) ||
            (resize_options_ && resize_options_->is_visible()) || (picker_ && picker_->is_visible());
 }
 
@@ -3576,6 +3814,7 @@ void ImageViewerWindow::on_paint(Painter &painter) {
     } else if (transforming()) caption = "Transforming image… (Esc to cancel)";
     if (caption.empty() && exporting_) caption = exporting_->cancelled ? "Cancelling…" :
         exporting_->retry ? "Checking PNG and synchronizing folder…" :
+        exporting_->sheet ? "Saving contact sheet… (Esc to cancel)" :
         exporting_->clipboard ? "Copying PNG… (Esc to cancel)" : "Saving PNG copy… (Esc to cancel)";
     if (caption.empty()) caption = recovery_error_;
     if (caption.empty() && profile_busy_) caption = "Processing saved collection…";

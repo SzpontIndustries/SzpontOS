@@ -85,6 +85,15 @@ struct ImagePixels {
     }
 };
 
+struct PngSheet {
+    int columns{}, cell{}, gap{};
+    enum Background { Transparent, White, Black } background{};
+    PngSize dimensions(size_t count) const;
+    int create(ImagePixels &canvas, size_t count, const std::atomic<bool> &cancelled) const;
+    int place(ImagePixels &canvas, size_t index, const ImagePixels &image, Orientation transform,
+              PngRegion region, const std::atomic<bool> &cancelled) const;
+};
+
 // Half-open edges in EXIF-normalized source pixels (32 fractional bits).
 // Even a full-width edge times twice the maximum output width fits int64_t.
 struct SourceWindow {
