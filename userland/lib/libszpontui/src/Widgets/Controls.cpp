@@ -621,6 +621,18 @@ struct RecentDocument {
     std::string path;
     file_version_t file{}, parent{}, link{}, parent_link{};
 
+    static RecentDocument capture(const std::string &path, const PickerIdentity &id, const PickerIdentity &folder) {
+        return {path, id.object, folder.object, id.link, folder.link};
+    }
+
+    bool recordable() const {
+        return valid_bookmark(path) && path.back() != '/' && file.filesystem && parent.filesystem &&
+               (!link.inode || link.filesystem) && (!parent_link.inode || parent_link.filesystem);
+    }
+
+    bool same_file(const RecentDocument &other) const { return PickerIdentity::same(file, other.file); }
+    bool revalidate() const;
+
     bool operator==(const RecentDocument &other) const {
         return path == other.path && picker_revision(file, other.file) && picker_revision(parent, other.parent) &&
                picker_revision(link, other.link) && picker_revision(parent_link, other.parent_link);
@@ -721,6 +733,10 @@ struct RecentEdit {
     uint64_t epoch{};
     bool handed_off{};
     bool started{};
+    // A repair publishes an ordinary Add snapshot, but only in place of
+    // the exact entry observed before the location picker was opened.
+    std::shared_ptr<const RecentDocument> original{};
+    bool confirmed{};
 
     bool barrier() const { return kind == Clear || kind == Disable; }
 
@@ -745,6 +761,18 @@ struct RecentEdit {
             if (current.enabled) return {ProfileSave::Saved};
             current.enabled = true;
             ++current.epoch;
+        } else if (original) {
+            auto &entries = current.entries;
+            auto slot = std::find(entries.begin(), entries.end(), *original);
+            if (slot == entries.end() || items.size() != 1) return {ProfileSave::Saved};
+            const auto &next = items.front();
+            if ((!confirmed && !original->same_file(next)) || !next.revalidate()) return {ProfileSave::Saved};
+            *slot = next;
+            // Remove an existing destination without promoting the repaired entry.
+            auto duplicate = std::find_if(entries.begin(), entries.end(), [&](const RecentDocument &item) {
+                return &item != &*slot && item.path == next.path;
+            });
+            if (duplicate != entries.end()) entries.erase(duplicate);
         } else {
             auto &entries = current.entries;
             auto end = std::remove_if(entries.begin(), entries.end(), [&](const RecentDocument &old) {
@@ -1083,6 +1111,7 @@ struct PickerIO {
         bool remember{};
         std::optional<uint64_t> recent_epoch;
         uint64_t displayed_epoch{};
+        std::optional<RecentDocument> repaired;
         bool review_only{};
         bool open_after_collect{};
         bool replacing{};
@@ -2006,6 +2035,11 @@ struct PickerIO {
         RecentProfile data;
         if (!read_recent(data)) return EIO;
         job.remember = data.enabled;
+        if (job.repaired && (job.displayed_epoch != data.epoch || !data.enabled ||
+            std::find(data.entries.begin(), data.entries.end(), *job.repaired) == data.entries.end())) {
+            job.failure = "History or document changed. Locate again.";
+            job.repaired.reset();
+        }
         job.displayed_epoch = data.epoch;
         for (const auto &item : data.entries) {
             if (generation != job.generation) return ECANCELED;
@@ -2016,6 +2050,7 @@ struct PickerIO {
             auto row = std::make_shared<PickerSnapshot::Row>();
             row->recent = std::make_shared<RecentDocument>(item);
             bool valid = preview_recent(item, *row);
+            if (job.repaired && item == *job.repaired) job.selected = int(job.snapshot.results.size());
             row->entry = {std::move(name), (!valid ? "Unavailable or replaced · " : row->changed ? "Changed · " : "") +
                           parent_dir(item.path), ":file"};
             job.snapshot.results.push_back(std::move(row));
@@ -2151,6 +2186,11 @@ struct PickerIO {
     }
 };
 
+bool RecentDocument::revalidate() const {
+    DocumentVersion now;
+    return recordable() && !PickerIO::read_document(path, now) && *this == capture(path, now.file, now.parent);
+}
+
 } // namespace
 
 const char *FilePicker::SaveTarget::conflict() const {
@@ -2254,6 +2294,10 @@ struct FilePicker::Content : Widget {
     std::shared_ptr<Button> forget{std::make_shared<Button>("Remove entry")};
     std::shared_ptr<Button> clear_recent{std::make_shared<Button>("Clear history")};
     std::shared_ptr<Button> review{std::make_shared<Button>("Use current version")};
+    std::shared_ptr<FilePicker> locator;
+    std::weak_ptr<Content> repair_owner;
+    std::shared_ptr<const RecentDocument> repair_source;
+    uint64_t repair_epoch{};
     std::shared_ptr<Switch> remember{std::make_shared<Switch>("Remember opens")};
     bool showing_recent{};
     uint64_t displayed_epoch{};
@@ -2346,7 +2390,10 @@ struct FilePicker::Content : Widget {
     void cancel_replacement() {
         if (!replacement) return;
         replacement.reset();
-        apply->set_text("Save");
+        if (repair_source) {
+            recent->set_enabled(false);
+            apply->set_enabled(true);
+        } else apply->set_text("Save");
         status.clear();
         clear_preview();
     }
@@ -2431,7 +2478,11 @@ struct FilePicker::Content : Widget {
             add_child(review);
             add_child(remember);
             recent->set_enabled(false);
-            recent->on_click.connect([this] { show_recent(!showing_recent); });
+            recent->on_click.connect([this] {
+                if (!repair_source) return show_recent(!showing_recent);
+                if (replacement && !busy && (!preview_toggle->is_checked() || !preview.format.empty()))
+                    finish_repair(*replacement, true);
+            });
             forget->on_click.connect([this] {
                 auto row = files->choice(files->selected());
                 if (row && row->recent) edit_recent({RecentEdit::Remove, {*row->recent}});
@@ -2443,7 +2494,9 @@ struct FilePicker::Content : Widget {
             review->on_click.connect([this] {
                 int i = files->selected();
                 auto row = files->choice(i);
-                if (!showing_recent || !row || !row->changed || focus != row) return;
+                if (!showing_recent || busy || !row || !row->recent || focus != row) return;
+                if (!row->location) return locate_document(row->recent);
+                if (!row->changed) return;
                 auto confirmed = std::make_shared<PickerSnapshot::Row>(*row);
                 confirmed->changed = false;
                 confirmed->entry.detail = "Reviewed · " + parent_dir(row->location->path);
@@ -2621,14 +2674,15 @@ struct FilePicker::Content : Widget {
             if (showing_recent) {
                 auto row = files->choice(index);
                 forget->set_enabled(true);
-                review->set_enabled(row->changed);
+                review->set_text(row->location ? "Use current version" : "Locate document…");
+                review->set_enabled(row->changed || !row->location);
                 if (!files->can_mark(index)) {
                     clear_choices();
                     selection.reset();
                     files->marks_.clear();
                     focus = row;
                     path->set_text(row->recent->path);
-                    status = row->changed ? "Changed · " + row->preview : "Unavailable or replaced. Browse to choose a new file.";
+                    status = row->changed ? "Changed · " + row->preview : "Unavailable or replaced. Locate the document.";
                     sync_preview();
                     return;
                 }
@@ -2698,6 +2752,51 @@ struct FilePicker::Content : Widget {
         project_current();
     }
 
+    void locate_document(const std::shared_ptr<const RecentDocument> &source) {
+        if (locator && locator->is_visible()) return;
+        locator = std::make_shared<FilePicker>("Locate document · " + source->path, false, directory, &picker, filters);
+        auto &child = *locator->content_;
+        child.repair_owner = std::static_pointer_cast<Content>(shared_from_this());
+        child.repair_source = source;
+        child.repair_epoch = displayed_epoch;
+        child.apply->set_text("Locate");
+        child.recent->set_text("Replace history entry");
+        locator->show();
+    }
+
+    void finish_repair(const CollectedDocument &doc, bool confirmed) {
+        auto candidate = RecentDocument::capture(doc.path, doc.approved.file, doc.approved.parent);
+        if (!candidate.recordable()) {
+            status = "Choose a versioned file and folder.";
+            update();
+            return;
+        }
+        if (!confirmed && !repair_source->same_file(candidate)) {
+            replacement = doc;
+            selection.reset();
+            files->set_selected(-1);
+            path->set_text(doc.path);
+            apply->set_enabled(false);
+            recent->set_enabled(true);
+            status = "Different file. Use Replace history entry to confirm.";
+            sync_preview();
+            update();
+            return;
+        }
+        auto owner = repair_owner.lock();
+        if (owner && owner->io && owner->showing_recent && !owner->busy && owner->focus &&
+            owner->focus->recent == repair_source && owner->displayed_epoch == repair_epoch) {
+            RecentEdit edit{RecentEdit::Add, {candidate}, repair_epoch};
+            edit.original = repair_source;
+            edit.confirmed = confirmed;
+            owner->io->edit_recent(std::move(edit));
+            owner->search->set_text({});
+            owner->query.clear();
+            owner->project_current(false, std::move(candidate));
+        }
+        picker.close();
+    }
+
     void edit_recent(RecentEdit edit) {
         if (!io || !showing_recent || busy) return;
         edit.epoch = displayed_epoch;
@@ -2762,14 +2861,14 @@ struct FilePicker::Content : Widget {
         bool idle = !checking_collection(), selected = idle && index >= 0;
         basket->set_text(collected->is_visible() ? "Browse" : "List (" + std::to_string(collection.size()) + ")");
         basket->set_enabled(!collection.empty());
-        if (!save) apply->set_text(collection.empty() ? "Open" : "Open list");
+        if (!save && !repair_source) apply->set_text(collection.empty() ? "Open" : "Open list");
         collect->set_enabled(io && idle);
         earlier->set_enabled(selected && index > 0);
         later->set_enabled(selected && index + 1 < int(collection.size()));
         discard->set_enabled(selected);
         use_current->set_enabled(selected && collection[index].issue.observed.has_value());
         recheck->set_enabled(io && idle && !collection.empty());
-        apply->set_enabled(!files->multiple_ || (io && idle && !unresolved()));
+        apply->set_enabled(repair_source ? !replacement : !files->multiple_ || (io && idle && !unresolved()));
     }
 
     void refresh_collection(int index) {
@@ -3121,7 +3220,7 @@ struct FilePicker::Content : Widget {
         project_current();
     }
 
-    void project_current(bool background = false) {
+    void project_current(bool background = false, std::optional<RecentDocument> repaired = {}) {
         if (!io || !files->snapshot.rows) return;
         cancel_rename();
         clear_preview();
@@ -3129,6 +3228,8 @@ struct FilePicker::Content : Widget {
             reset_recent();
             auto job = std::make_unique<PickerIO::Job>();
             job->action = active = Action::Recent;
+            job->repaired = std::move(repaired);
+            job->displayed_epoch = displayed_epoch;
             busy = true;
             projection(*job, false);
             search_info = "Loading recent documents…";
@@ -3378,6 +3479,7 @@ struct FilePicker::Content : Widget {
 
     void stop() {
         if (!io) return;
+        if (locator && locator->is_visible()) locator->close();
         remember_position();
         drop_watch();
         if (auto *app = Application::instance()) {
@@ -3520,6 +3622,7 @@ struct FilePicker::Content : Widget {
     }
 
     void submit() {
+        if (repair_source && replacement) return;
         if (renaming || (busy && active == Action::Rename)) return;
         if (busy && active == Action::Save) return;
         if (replacement && preview_toggle->is_checked() && preview.format.empty()) return;
@@ -3549,13 +3652,17 @@ struct FilePicker::Content : Widget {
     }
 
     void accept(const PickerIO::Job &job) {
+        if (repair_source) {
+            finish_repair({job.target, {*job.checked, job.parent}}, false);
+            return;
+        }
         bool multiple = job.action == Action::VerifyCollection;
         if ((multiple || job.action == Action::Open) && job.recent_epoch) {
             RecentEdit batch{RecentEdit::Add, {}, *job.recent_epoch};
             auto append = [&](const std::string &name, const DocumentVersion &version) {
                 const auto &[id, parent] = version;
-                if (valid_bookmark(name) && id.object.filesystem && parent.object.filesystem)
-                    batch.items.push_back({name, id.object, parent.object, id.link, parent.link});
+                auto item = RecentDocument::capture(name, id, parent);
+                if (item.recordable()) batch.items.push_back(std::move(item));
             };
             if (multiple) {
                 for (const auto &doc : job.documents) {
@@ -3774,6 +3881,10 @@ struct FilePicker::Content : Widget {
             if (!job->error) files->snapshot.results.swap(job->snapshot.results);
             search_info = !job->remember ? "History is off." : files->item_count() ?
                 "Select a document to preview it." : "No matching recent documents.";
+            if (!job->error && job->repaired) {
+                if (job->selected >= 0) files->set_selected(job->selected, true);
+                else search_info = "History updated. Document hidden by filters.";
+            }
             files->update();
             io->retire(std::move(job));
             update();
@@ -3944,7 +4055,7 @@ struct FilePicker::Content : Widget {
             files->snapshot.rows.swap(job->snapshot.rows);
             if (!refreshing && job->action != Action::Initial && !io->profile.location_key.empty())
                 io->remember_position(active_filter, {directory, files->snapshot.folder, {}, {}});
-            recent->set_enabled(true);
+            recent->set_enabled(!repair_source || replacement.has_value());
             if (refreshing && tree_search() && !filter_pending) project_current(true);
             else if (refreshing && !job->recursive && job->revision == revision) publish_filter(*job);
             else project_current();
