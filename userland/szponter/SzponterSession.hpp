@@ -3,6 +3,7 @@
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <algorithm>
 #include <atomic>
+#include <fcntl.h>
 #include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -12,19 +13,30 @@ namespace Szponter::Session {
 
 constexpr size_t max_windows = 12, max_history = 32, max_views = 128;
 enum class SortBy { Name, Size, Modified, Type };
+enum Field : unsigned { Sort = 1, Direction = 2, Grid = 4, Hidden = 8, All = 15 };
 struct View {
     SortBy by{SortBy::Name};
     bool descending{}, grid{true}, hidden{};
+    unsigned fields{All}; // Transient dirty mask; disk entries are complete snapshots.
+};
+struct Directory {
+    std::string path;
+    file_version_t identity{};
+
+    bool matches(const file_version_t &other) const {
+        return identity.filesystem == other.filesystem && identity.inode == other.inode &&
+               identity.generation == other.generation;
+    }
 };
 struct Location {
-    std::vector<std::string> history;
+    std::vector<Directory> history;
     size_t index{};
 };
 struct Workspace {
     std::vector<Location> windows;
     size_t active{};
 };
-using Views = std::vector<std::pair<std::string, View>>;
+using Views = std::vector<std::pair<Directory, View>>;
 struct Profile {
     bool restore{true};
     Workspace workspace;
@@ -36,18 +48,85 @@ inline bool valid(const std::string &path) {
            path.find('\0') == std::string::npos && (path == "/" || path.back() != '/');
 }
 
-inline void remember(Views &views, const std::string &path, View view) {
-    auto it = std::find_if(views.begin(), views.end(), [&](const auto &v) { return v.first == path; });
-    if (it != views.end()) views.erase(it);
+inline bool usable(const file_version_t &id) {
+    return id.inode && (!id.filesystem || id.generation);
+}
+
+// Keep the same fallback representation as Scan on unversioned filesystems.
+inline int identify(int fd, file_version_t &id) {
+    if (!fversion(fd, &id)) return 0;
+    if (errno != ENOTSUP && errno != ENOSYS) return errno;
+    struct stat st{};
+    if (fstat(fd, &st)) return errno;
+    if (!S_ISDIR(st.st_mode)) return ENOTDIR;
+    id = {0, st.st_ino, st.st_dev, 0};
+    return 0;
+}
+
+inline bool inspect(const std::string &name, file_version_t &now, bool legacy = false) {
+    const char *path = name.c_str();
+    if (access(path, R_OK | X_OK)) return false;
+    if (legacy) {
+        char *canonical = realpath(path, nullptr);
+        if (!canonical) return false;
+        bool exact = name == canonical;
+        free(canonical);
+        if (!exact) return false;
+    }
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false;
+    int error = identify(fd, now);
+    return !close(fd) && !error && usable(now);
+}
+
+inline bool confirm(const Directory &entry) {
+    file_version_t now{};
+    return inspect(entry.path, now) && entry.matches(now);
+}
+
+inline void filter(Workspace &space, bool legacy) {
+    Workspace kept;
+    for (size_t i = 0; i < space.windows.size(); ++i) {
+        auto &window = space.windows[i];
+        Location result;
+        for (size_t j = 0; j < window.history.size(); ++j) {
+            auto &entry = window.history[j];
+            // SZP1 can supply a starting point, never a back/forward chain.
+            if (legacy) {
+                if (j != window.index || !inspect(entry.path, entry.identity, true)) continue;
+            } else if (!confirm(entry)) continue;
+            if (j <= window.index) result.index = result.history.size();
+            result.history.push_back(std::move(entry));
+        }
+        if (result.history.empty()) continue;
+        if (i <= space.active) kept.active = kept.windows.size();
+        kept.windows.push_back(std::move(result));
+    }
+    space = std::move(kept);
+}
+
+inline void remember(Views &views, const Directory &key, View view) {
+    auto it = std::find_if(views.begin(), views.end(), [&](const auto &v) { return v.first.path == key.path; });
+    if (it != views.end()) {
+        if (it->first.matches(key.identity)) {
+            const auto &old = it->second;
+            if (!(view.fields & Sort)) view.by = old.by;
+            if (!(view.fields & Direction)) view.descending = old.descending;
+            if (!(view.fields & Grid)) view.grid = old.grid;
+            if (!(view.fields & Hidden)) view.hidden = old.hidden;
+            view.fields |= old.fields;
+        }
+        views.erase(it);
+    }
     if (views.size() == max_views) views.erase(views.begin());
-    views.emplace_back(path, view);
+    views.emplace_back(key, view);
 }
 
 // All counts, indices and path lengths are single bytes. Length-prefixed
 // paths preserve whitespace, newlines and non-UTF8 filenames verbatim.
 inline bool load(int fd, Profile &out) {
     struct stat st{};
-    constexpr size_t limit = 16 + max_windows * (2 + max_history * 256) + max_views * 257;
+    constexpr size_t limit = 8 + max_windows * (2 + max_history * 280) + max_views * 281;
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
         st.st_size < 8 || static_cast<size_t>(st.st_size) > limit) return false;
     std::string bytes(st.st_size, '\0');
@@ -57,15 +136,25 @@ inline bool load(int fd, Profile &out) {
         if (n <= 0) return false;
         pos += n;
     }
-    if (bytes.compare(0, 4, "SZP1")) return false;
+    bool legacy = !bytes.compare(0, 4, "SZP1");
+    if (!legacy && bytes.compare(0, 4, "SZP2")) return false;
     size_t pos = 4;
     auto byte = [&]() -> unsigned { return pos < bytes.size() ? (unsigned char)bytes[pos++] : 256; };
-    auto path = [&](std::string &value) {
+    auto path = [&](Directory &entry) {
         unsigned length = byte();
         if (length > bytes.size() - pos) return false;
-        value.assign(bytes, pos, length);
+        entry.path.assign(bytes, pos, length);
         pos += length;
-        return valid(value);
+        if (!valid(entry.path)) return false;
+        if (legacy) return true;
+        if (bytes.size() - pos < 24) return false;
+        auto &id = entry.identity;
+        for (auto field : {&id.filesystem, &id.inode, &id.generation}) {
+            *field = 0;
+            for (unsigned shift = 0; shift < 64; shift += 8)
+                *field |= static_cast<unsigned long>(byte()) << shift;
+        }
+        return usable(id);
     };
     auto restore = byte(), count = byte(), active = byte(), views = byte();
     if (restore > 1 || count > max_windows || active >= (count ? count : 1) || views > max_views ||
@@ -82,19 +171,31 @@ inline bool load(int fd, Profile &out) {
     }
     for (unsigned i = 0; i < views; ++i) {
         auto flags = byte();
-        std::string key;
+        Directory key;
         if (flags > 31 || !path(key)) return false;
         remember(out.views, key, {SortBy(flags & 3), bool(flags & 4), bool(flags & 8), bool(flags & 16)});
         if (out.views.size() != i + 1) return false;
     }
-    return pos == bytes.size();
+    if (pos != bytes.size()) return false;
+    if (legacy) {
+        out.views.clear();
+        filter(out.workspace, true);
+    }
+    return true;
 }
 
 inline bool write_profile(FILE *file, const Profile &profile) {
     auto &space = profile.workspace;
-    std::string bytes = "SZP1";
+    std::string bytes = "SZP2";
     auto byte = [&](size_t n) { bytes.push_back(static_cast<char>(n)); };
-    auto path = [&](const std::string &value) { byte(value.size()); bytes += value; };
+    auto path = [&](const Directory &entry) {
+        byte(entry.path.size());
+        bytes += entry.path;
+        // Little-endian object identity only. Child edits advance changes.
+        const auto &id = entry.identity;
+        for (auto field : {id.filesystem, id.inode, id.generation})
+            for (unsigned shift = 0; shift < 64; shift += 8) byte(field >> shift);
+    };
     byte(profile.restore);
     byte(space.windows.size());
     byte(space.active);
@@ -125,7 +226,8 @@ struct Changes {
         std::string error;
         auto result = ProfileIO::update_profile(name(), draft, load, [&](Profile &current) {
             // Only explicit edits are rebased onto the locked disk snapshot.
-            for (auto &[key, view] : views) remember(current.views, key, view);
+            for (auto &[key, view] : views)
+                if (confirm(key)) remember(current.views, key, view);
             if (toggle) current.restore = restore;
             if (!current.restore) current.workspace = {};
             else if (!workspace.windows.empty()) current.workspace = workspace;
@@ -141,15 +243,16 @@ struct Changes {
 struct Job {
     pthread_t thread{};
     std::atomic<bool> done{};
-    bool started{}, saved{};
+    bool started{}, saved{}, restoring{};
     Changes changes;
     Profile loaded;
 
     static void *run(void *arg) {
         auto &job = *static_cast<Job *>(arg);
-        if (job.changes.empty())
+        if (job.changes.empty()) {
             job.loaded = SzpontUI::ProfileIO::read_profile(name(), Profile{}, load);
-        else job.saved = job.changes.save();
+            if (job.restoring) filter(job.loaded.workspace, false);
+        } else job.saved = job.changes.save();
         job.done = true;
         return nullptr;
     }

@@ -66,7 +66,7 @@ public:
     void start(const std::string &path, const file_version_t *expected, const Session::Location *saved);
     Session::Location location() const;
     std::function<void()> navigated, activated, toggle_restore;
-    std::function<void(const std::string &, Session::View)> view_changed;
+    std::function<void(const Session::Directory &, Session::View)> view_changed;
     ~SzponterWindow() override;
     std::function<int(const std::string &, const file_version_t *)> open_window;
     void navigate_to(const std::string &path);
@@ -105,6 +105,7 @@ private:
     void load_directory(const std::string &path, Route route = Route::Open, int index = -1,
                         const std::string &select = {});
     void begin_navigation(int delay);
+    void restore_window(Session::Location saved);
     void cancel_scan();
     void restore_location();
     void update_filter(const std::string &select_name = {}, bool preserve_view = false,
@@ -112,8 +113,8 @@ private:
     struct Scan;
     const Session::Profile &profile_;
     using SortBy = Session::SortBy;
-    Session::View view_for(const std::string &path) const;
-    void remember_view();
+    Session::View view_for(const Scan &scan) const;
+    void remember_view(Session::Field field);
     void sync_view_controls();
     bool hidden_preference_{};
     struct SortOrder {
@@ -229,7 +230,7 @@ private:
     std::vector<std::string> volume_trashes_;
     std::string current_path_;
     std::string error_;
-    std::vector<std::string> history_;
+    std::vector<Session::Directory> history_;
     int history_index_{-1};
     std::vector<PlaceItem> shortcuts_;
     std::vector<FileItem> files_;

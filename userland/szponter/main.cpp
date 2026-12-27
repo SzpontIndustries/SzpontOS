@@ -37,6 +37,7 @@ public:
         // A registered, unmapped window keeps the UI loop alive during profile I/O.
         first_ = std::make_shared<SzponterWindow>(profile_);
         job_ = std::make_unique<Session::Job>();
+        job_->restoring = argc < 2 && !request;
         job_->start();
         timer_ = app_.set_interval(20, [this, argc, argv, request] {
             if (!job_->done) return;
@@ -90,13 +91,7 @@ public:
         int fd = ::open(target.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
         if (fd < 0) return errno;
         file_version_t identity{};
-        int error = fversion(fd, &identity) ? errno : 0;
-        if (error == ENOTSUP || error == ENOSYS) {
-            identity = {};
-            identity.inode = st.st_ino;
-            identity.generation = st.st_dev;
-            error = 0;
-        }
+        int error = Session::identify(fd, identity);
         if (close(fd) && !error) error = errno;
         if (error) return error;
         if (expected && expected->filesystem && !Launch::same_object(identity, *expected)) return EAGAIN;
@@ -122,9 +117,9 @@ public:
             locations_[id] = windows_.at(id)->location();
             changed_ = true;
         };
-        window->view_changed = [this](const std::string &path, Session::View view) {
-            Session::remember(profile_.views, path, view);
-            Session::remember(pending_.views, path, view);
+        window->view_changed = [this](const Session::Directory &key, Session::View view) {
+            Session::remember(profile_.views, key, view);
+            Session::remember(pending_.views, key, view);
         };
         window->toggle_restore = [this] {
             pending_.toggle = true;

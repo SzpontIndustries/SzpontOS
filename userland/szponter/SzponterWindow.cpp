@@ -1047,7 +1047,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     mode_->on_click.connect([this]() {
         grid_ = !grid_;
         sync_view_controls();
-        remember_view();
+        remember_view(Session::Grid);
     });
     rename_btn_->on_click.connect([this]() { begin_name_edit(NameEdit::Rename); });
     copy_btn_->on_click.connect([this]() { copy_selected(false); });
@@ -1121,27 +1121,33 @@ void SzponterWindow::on_focus_in(Event &event) {
 }
 
 Session::Location SzponterWindow::location() const {
-    if (history_index_ < 0 || !Session::valid(current_path_)) return {};
+    if (history_index_ < 0 || !Session::valid(current_path_) || !Session::usable(directory_)) return {};
     size_t cursor = history_index_;
     size_t first = cursor > Session::max_history / 2 ? cursor - Session::max_history / 2 : 0;
     size_t end = std::min(history_.size(), first + Session::max_history);
     if (end > Session::max_history) first = end - Session::max_history;
     Session::Location result;
     for (size_t i = first; i < end; ++i) {
-        if (!Session::valid(history_[i])) continue;
+        if (!Session::valid(history_[i].path) || !Session::usable(history_[i].identity)) continue;
         if (i == cursor) result.index = result.history.size();
         result.history.push_back(history_[i]);
     }
     return result;
 }
 
+void SzponterWindow::restore_window(Session::Location saved) {
+    const auto &entry = saved.history[saved.index];
+    load_directory(entry.path, Route::Restore);
+    request_->identity = entry.identity;
+    request_->opened = true;
+    request_->saved = std::move(saved);
+}
+
 void SzponterWindow::start(const std::string &initial_path, const file_version_t *expected,
                            const Session::Location *saved) {
     load_history(false);
-    if (saved) {
-        load_directory(saved->history[saved->index], Route::Restore);
-        request_->saved = *saved;
-    } else if (initial_path.empty()) load_directory(resolve_path(home_dir_), Route::Initial);
+    if (saved) restore_window(*saved);
+    else if (initial_path.empty()) load_directory(resolve_path(home_dir_), Route::Initial);
     else {
         // The controller supplies a canonical path, not editable location text.
         load_directory(initial_path);
@@ -1395,7 +1401,9 @@ bool SzponterWindow::prepare_drag_selection(std::vector<FileOperations::Source> 
 void SzponterWindow::visit(int direction) {
     int index = (request_ && request_->route == Route::History ? request_->index : history_index_) + direction;
     if (index < 0 || index >= static_cast<int>(history_.size())) return;
-    load_directory(history_[index], Route::History, index);
+    load_directory(history_[index].path, Route::History, index);
+    request_->identity = history_[index].identity;
+    request_->opened = true;
 }
 
 void SzponterWindow::go_up() {
@@ -1546,14 +1554,7 @@ struct SzponterWindow::Scan {
             do { dir = opendir(target.c_str()); } while (!dir && errno == EINTR);
         }
         if (!dir) error = errno;
-        else if (fversion(dirfd(dir), &version)) {
-            if (errno != ENOTSUP && errno != ENOSYS) { error = errno; return; }
-            struct stat st{};
-            if (fstat(dirfd(dir), &st)) { error = errno; return; }
-            if (!S_ISDIR(st.st_mode)) { error = ENOTDIR; return; }
-            version.inode = st.st_ino;
-            version.generation = st.st_dev;
-        }
+        else error = Session::identify(dirfd(dir), version);
         if (!error && !trash.empty()) error = FileOperations::validate_trash(trash, version).error;
     }
     ~Scan() { if (dir) closedir(dir); }
@@ -1788,14 +1789,15 @@ struct SzponterWindow::Search {
     }
 };
 
-Session::View SzponterWindow::view_for(const std::string &path) const {
-    for (auto &[key, view] : profile_.views) if (key == path) return view;
+Session::View SzponterWindow::view_for(const Scan &scan) const {
+    for (auto &[key, view] : profile_.views)
+        if (key.path == scan.target && key.matches(scan.version)) return view;
     return {};
 }
 
-void SzponterWindow::remember_view() {
-    if (!unavailable_ && Session::valid(current_path_))
-        view_changed(current_path_, {order_.by, order_.descending, grid_, hidden_preference_});
+void SzponterWindow::remember_view(Session::Field field) {
+    if (!unavailable_ && Session::valid(current_path_) && Session::usable(directory_))
+        view_changed({current_path_, directory_}, {order_.by, order_.descending, grid_, hidden_preference_, field});
 }
 
 void SzponterWindow::sync_view_controls() {
@@ -1815,7 +1817,7 @@ void SzponterWindow::change_order(bool reverse) {
     if (reverse) order_.descending = !order_.descending;
     else order_.by = static_cast<SortBy>((static_cast<size_t>(order_.by) + 1) % 4);
     sync_view_controls();
-    remember_view();
+    remember_view(reverse ? Session::Direction : Session::Sort);
     ++order_.generation;
     if (scan_ && scan_->sorting) scan_->sorting->cancelled = true;
     if (recursive_) {
@@ -1835,8 +1837,8 @@ bool SzponterWindow::sort_ready(Scan &scan) {
     if (scan.error) return true;
     // Sort the candidate without changing the visible directory on failure.
     auto desired = order_;
-    if (request_ && request_->target != current_path_) {
-        auto view = view_for(request_->target);
+    if (request_ && (request_->target != current_path_ || !same_object(directory_, scan.version))) {
+        auto view = view_for(scan);
         desired.by = view.by;
         desired.descending = view.descending;
     }
@@ -2180,6 +2182,10 @@ void SzponterWindow::scan_slice() {
             return;
         }
         if (completed->target != current_path_) return;
+        if (unavailable_ && !completed->error && !same_object(directory_, completed->version)) {
+            // A replacement must go through normal navigation to reset view and history.
+            return load_directory(current_path_, Route::Refresh);
+        }
         if (!unavailable_ && ((completed->error && completed->error != EAGAIN && !completed->trash.empty()) ||
             (completed->error ? !current_directory() : !same_object(directory_, completed->version)))) {
             unavailable();
@@ -2362,7 +2368,9 @@ void SzponterWindow::begin_navigation(int delay) {
         batch_timer_ = 0;
         auto &next = *request_;
         next.candidate = watch_directory(next.target);
-        scan_ = std::make_unique<Scan>(next.target, trash_for(next.target));
+        bool replay = next.route == Route::Restore || next.route == Route::History;
+        scan_ = std::make_unique<Scan>(next.target, trash_for(next.target), replay);
+        if (replay && !scan_->error && access(next.target.c_str(), R_OK | X_OK)) scan_->error = errno;
         scan_->generation = generation;
         scan_->navigation = navigation;
         if (!scan_->error) {
@@ -2393,19 +2401,20 @@ void SzponterWindow::finish_navigation(Scan &scan) {
             saved.history.erase(saved.history.begin() + saved.index);
             if (!saved.history.empty()) {
                 if (saved.index) --saved.index;
-                load_directory(saved.history[saved.index], Route::Restore);
-                request_->saved = std::move(saved);
-                return;
+                return restore_window(std::move(saved));
             }
             return load_directory(resolve_path(home_dir_), Route::Initial);
         }
-        if (next->route == Route::History && (scan.error == ENOENT || scan.error == ENOTDIR || scan.error == EACCES)) {
+        if (next->route == Route::History && next->index != history_index_ &&
+            (scan.error == ENOENT || scan.error == ENOTDIR ||
+            scan.error == EACCES || scan.error == EPERM || scan.error == ELOOP)) {
             int direction = next->index < history_index_ ? -1 : 1;
             history_.erase(history_.begin() + next->index);
             if (direction < 0) --history_index_;
             navigated();
-            int adjacent = history_index_ + direction;
-            if (adjacent >= 0 && adjacent < static_cast<int>(history_.size())) return visit(direction);
+            int adjacent = next->index + (direction < 0 ? -1 : 0);
+            if (adjacent >= 0 && adjacent < static_cast<int>(history_.size())) return visit(adjacent - history_index_);
+            if (unavailable_) return load_directory(resolve_path(home_dir_), Route::Initial);
         }
         if (next->route == Route::Initial && target != "/")
             return load_directory("/");
@@ -2429,10 +2438,13 @@ void SzponterWindow::finish_navigation(Scan &scan) {
         history_ = std::move(next->saved.history);
         history_index_ = static_cast<int>(next->saved.index);
     } else if (next->route == Route::History) history_index_ = next->index;
-    else if (history_index_ < 0 || history_[history_index_] != target) {
+    else if (history_index_ < 0 || history_[history_index_].path != target) {
         history_.erase(history_.begin() + history_index_ + 1, history_.end());
-        history_.push_back(target);
+        history_.push_back({target, scan.version});
         history_index_ = static_cast<int>(history_.size()) - 1;
+    } else if (!history_[history_index_].matches(scan.version)) {
+        history_ = {{target, scan.version}};
+        history_index_ = 0;
     }
     bool replay = next->rescan || (same_dir && dirty_ && next->candidate < 0);
     stop_monitor();
@@ -2445,8 +2457,8 @@ void SzponterWindow::finish_navigation(Scan &scan) {
         if (!conflict_dialog_ && dialog_->is_visible()) dialog_->dismiss();
         if (chooser_->is_visible()) chooser_->cancel->on_click();
     }
-    if (!same_dir) {
-        auto view = view_for(target);
+    if (!same_dir || !same_object(directory_, scan.version)) {
+        auto view = view_for(scan);
         order_ = scan.order;
         grid_ = view.grid;
         hidden_preference_ = show_hidden_ = view.hidden;
@@ -2474,7 +2486,7 @@ void SzponterWindow::finish_navigation(Scan &scan) {
     set_title(label + " — Szponter");
 
     apply_scan(scan, preserve);
-    if (!same_dir || next->route == Route::History) navigated();
+    if (!preserve || next->route == Route::History) navigated();
     if (replay) schedule_scan();
 }
 
@@ -2828,7 +2840,7 @@ void SzponterWindow::open_terminal() {
 void SzponterWindow::toggle_hidden() {
     show_hidden_ = !show_hidden_;
     hidden_preference_ = show_hidden_;
-    remember_view();
+    remember_view(Session::Hidden);
     hidden_btn_->set_style(show_hidden_ ? ButtonStyle::Primary : ButtonStyle::Default);
     if (recursive_) return restart_search();
     update_filter();
