@@ -35,18 +35,136 @@ static bool is_known_text_name(const std::string &name) {
     return false;
 }
 
-static bool looks_like_text(const std::string &path) {
-    int fd = open(path.c_str(), O_RDONLY);
-    if (fd < 0) return false;
-    unsigned char buf[512];
-    ssize_t n = read(fd, buf, sizeof(buf));
-    close(fd);
-    if (n < 0) return false;
-    if (n == 0) return true;
-    for (ssize_t i = 0; i < n; ++i) {
-        if (buf[i] == 0) return false;
+static unsigned be16(const unsigned char *p) {
+    return (p[0] << 8) | p[1];
+}
+
+static unsigned le16(const unsigned char *p) {
+    return p[0] | (p[1] << 8);
+}
+
+static unsigned le32(const unsigned char *p) {
+    return le16(p) | (le16(p + 2) << 16);
+}
+
+static bool png_header(const unsigned char *p, size_t n) {
+    if (n < 33 || memcmp(p, "\x89PNG\r\n\x1a\n\0\0\0\rIHDR", 16) != 0) return false;
+    for (size_t i : {16u, 20u}) {
+        if (p[i] >= 128 || !(be16(p + i) || be16(p + i + 2))) return false;
+    }
+    if (p[26] || p[27] || p[28] > 1) return false;
+    unsigned depth = p[24];
+    switch (p[25]) {
+        case 0: case 3:
+            return depth == 1 || depth == 2 || depth == 4 || depth == 8 || (p[25] == 0 && depth == 16);
+        case 2: case 4: case 6: return depth == 8 || depth == 16;
+        default: return false;
+    }
+}
+
+static bool jpeg_header(const unsigned char *p, size_t n, size_t file_size) {
+    if (n < 4 || be16(p) != 0xffd8) return false;
+    size_t pos = 2;
+    bool identified = false;
+    while (pos < n) {
+        if (p[pos] != 0xff) return false;
+        while (pos < n && p[pos] == 0xff) ++pos;
+        if (n - pos < 3) break;
+        unsigned marker = p[pos++];
+        unsigned length = be16(p + pos);
+        if (length < 2 || length > file_size - pos) return false;
+        if (marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc) {
+            if (length < 11) return false;
+            if (n - pos < 8) break;
+            unsigned precision = p[pos + 2];
+            return precision >= 2 && precision <= 16 && be16(p + pos + 3) && be16(p + pos + 5) &&
+                   length == 8u + 3u * p[pos + 7];
+        }
+        if (marker == 0xe0 && length >= 16 && n - pos >= 7 && !memcmp(p + pos + 2, "JFIF\0", 5))
+            identified = true;
+        else if (marker == 0xe1 && length >= 16 && n - pos >= 8 && !memcmp(p + pos + 2, "Exif\0\0", 6))
+            identified = true;
+        else if (!(marker >= 0xe0 && marker <= 0xef) && marker != 0xfe && marker != 0xdb &&
+                 marker != 0xc4 && marker != 0xdd && marker != 0xcc) return false;
+        pos += length;
+    }
+    // Large metadata segments can place the frame header outside the sample.
+    return identified && n < file_size && pos < file_size;
+}
+
+static bool bmp_header(const unsigned char *p, size_t n, size_t file_size) {
+    if (n < 26 || p[0] != 'B' || p[1] != 'M') return false;
+    unsigned size = le32(p + 2), pixels = le32(p + 10), dib = le32(p + 14);
+    if (size > file_size || pixels >= size || pixels < 14 || dib > pixels - 14) return false;
+    if (dib == 12) {
+        unsigned bits = le16(p + 24);
+        return le16(p + 18) && le16(p + 20) && le16(p + 22) == 1 &&
+               (bits == 1 || bits == 4 || bits == 8 || bits == 24);
+    }
+    if (n < 30 || (dib != 40 && dib != 52 && dib != 56 && dib != 64 && dib != 108 && dib != 124)) return false;
+    unsigned width = le32(p + 18), height = le32(p + 22), bits = le16(p + 28);
+    return width && width <= 0x7fffffff && height && height != 0x80000000 && le16(p + 26) == 1 &&
+           (bits == 1 || bits == 4 || bits == 8 || bits == 16 || bits == 24 || bits == 32);
+}
+
+static constexpr size_t probe_limit = 4096;
+
+static bool utf8_text(const unsigned char *p, size_t n) {
+    size_t i = n >= 3 && !memcmp(p, "\xef\xbb\xbf", 3) ? 3 : 0;
+    // Use up to three lookahead bytes only to finish the last sampled character.
+    while (i < n && i < probe_limit) {
+        unsigned c = p[i++];
+        if (c < 0x80) {
+            if (c == 0x7f || (c < 0x20 && c != '\t' && c != '\n' && c != '\r' && c != '\f')) return false;
+            continue;
+        }
+        if (c < 0xc2 || c > 0xf4) return false;
+        unsigned extra = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+        if (n - i < extra) return false;
+        unsigned code = c & (0x3f >> extra);
+        for (unsigned j = 0; j < extra; ++j) {
+            if ((p[i] & 0xc0) != 0x80) return false;
+            code = (code << 6) | (p[i++] & 0x3f);
+        }
+        if (code < 0xa0 || (extra == 2 && code < 0x800) || (extra == 3 && code < 0x10000) ||
+            (code >= 0xd800 && code <= 0xdfff) || code > 0x10ffff) return false;
     }
     return true;
+}
+
+static std::string probe_document(const std::string &path) {
+    struct stat before{}, opened{};
+    int rc;
+    do rc = stat(path.c_str(), &before); while (rc < 0 && errno == EINTR);
+    if (rc < 0 || !S_ISREG(before.st_mode)) return {};
+    int fd;
+    do fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOCTTY); while (fd < 0 && errno == EINTR);
+    if (fd < 0) return {};
+    do rc = fstat(fd, &opened); while (rc < 0 && errno == EINTR);
+    if (rc < 0 || !S_ISREG(opened.st_mode) || opened.st_size < 0 ||
+        opened.st_dev != before.st_dev || opened.st_ino != before.st_ino) {
+        close(fd);
+        return {};
+    }
+    unsigned char buf[probe_limit + 3];
+    size_t n = 0, size = static_cast<size_t>(opened.st_size);
+    while (n < sizeof(buf)) {
+        ssize_t count = read(fd, buf + n, sizeof(buf) - n);
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0 || (count == 0 && n < size)) {
+            close(fd);
+            return {};
+        }
+        if (!count) break;
+        n += count;
+    }
+    close(fd);
+    size = std::max(size, n);
+    if (png_header(buf, n)) return "image/png";
+    if (jpeg_header(buf, n, size)) return "image/jpeg";
+    if (bmp_header(buf, n, size)) return "image/bmp";
+    if (utf8_text(buf, n)) return "text/plain";
+    return {};
 }
 
 const std::vector<std::string> &XdgRegistry::document_types() {
@@ -59,6 +177,7 @@ std::string XdgRegistry::document_type(const std::string &name, const std::strin
     auto ext = dot == std::string::npos ? std::string{} : name.substr(dot);
     for (char &c : ext) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
     if (ext == ".desktop") return {};
+    if (!probe_path.empty()) return probe_document(probe_path);
     if (ext == ".png") return "image/png";
     if (ext == ".jpg" || ext == ".jpeg") return "image/jpeg";
     if (ext == ".bmp") return "image/bmp";
@@ -72,7 +191,6 @@ std::string XdgRegistry::document_type(const std::string &name, const std::strin
         is_known_text_name(name)) {
         return "text/plain";
     }
-    if (!probe_path.empty() && looks_like_text(probe_path)) return "text/plain";
     return {};
 }
 
