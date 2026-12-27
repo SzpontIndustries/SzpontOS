@@ -26,7 +26,8 @@ all: $(TARGET_BIN) $(SYMLINK_BIN) $(OPEN_BIN)
 
 $(TARGET_BIN): $(OBJS) $(ROOTFS_DIR)/usr/lib/libX11.so
 $(TARGET_BIN): private GUI_LIBS := -lharfbuzz -lfreetype -lz -lpixman-1 -lX11 -lXext -lxcb -lXau -lXdmcp
-$(OPEN_BIN): $(OPEN_OBJS)
+$(OPEN_BIN): $(OPEN_OBJS) $(ROOTFS_DIR)/usr/lib/libX11.so
+$(OPEN_BIN): private GUI_LIBS := -lX11
 
 $(BUILD_OBJ_DIR):
 	@mkdir -p $@

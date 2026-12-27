@@ -969,8 +969,8 @@ std::vector<XdgApp> XdgRegistry::scan_applications(const std::string &mime, Vers
     return resolve(mime, &version, &error);
 }
 
-XdgApp XdgRegistry::default_application(const std::string &mime_type) {
-    auto apps = resolve(mime_type, nullptr, nullptr);
+XdgApp XdgRegistry::default_application(const std::string &mime_type, int *read_error) {
+    auto apps = resolve(mime_type, nullptr, read_error);
     return apps.empty() ? XdgApp{} : std::move(apps.front());
 }
 
@@ -1256,7 +1256,8 @@ const XdgAction *XdgApp::find_action(const std::string &action_id) const {
 }
 
 static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, const std::vector<std::string> &documents,
-                          const std::string &directory, const XdgAction *action) {
+                          const std::string &directory, const XdgAction *action,
+                          XdgApp::LaunchMode mode = XdgApp::LaunchMode::Inherit) {
     auto args = arguments(app, documents, false, action);
     if (args.empty()) { errno = EINVAL; return -1; }
     if (!app.try_exec.empty() && !executable(app.try_exec)) { errno = ENOENT; return -1; }
@@ -1267,7 +1268,7 @@ static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, co
         if (terminal_bin.empty() || !valid_command(args, cwd)) { errno = ENOENT; return -1; }
         args.insert(args.begin(), {terminal_bin, "-e"});
     }
-    return XdgApp::launch_command(std::move(args), cwd);
+    return XdgApp::launch_command(std::move(args), cwd, mode);
 }
 
 pid_t XdgApp::launch_action(const std::string &action_id, const std::string &terminal_bin) const {
@@ -1292,12 +1293,23 @@ size_t XdgApp::document_batch_size() const {
 }
 
 pid_t XdgApp::launch_documents(const std::vector<std::string> &documents, const std::string &terminal_bin,
-                               const std::string &directory) const {
+                               const std::string &directory, LaunchMode mode) const {
     if (documents.empty()) { errno = EINVAL; return -1; }
-    return launch_entry(*this, terminal_bin, documents, directory, nullptr);
+    return launch_entry(*this, terminal_bin, documents, directory, nullptr, mode);
 }
 
-pid_t XdgApp::launch_command(std::vector<std::string> args, const std::string &directory) {
+static int detach_terminal() {
+    if (setsid() < 0) return errno;
+    int fd = open("/dev/null", O_RDWR);
+    if (fd < 0) return errno;
+    for (int target = STDIN_FILENO; target <= STDERR_FILENO; ++target) {
+        if (fd != target && dup2(fd, target) < 0) return errno;
+    }
+    if (fd > STDERR_FILENO) close(fd);
+    return 0;
+}
+
+pid_t XdgApp::launch_command(std::vector<std::string> args, const std::string &directory, LaunchMode mode) {
     if (args.empty() || args.front().empty()) { errno = EINVAL; return -1; }
     if (!valid_command(args, directory)) { errno = ENOENT; return -1; }
     std::vector<char *> argv;
@@ -1307,21 +1319,32 @@ pid_t XdgApp::launch_command(std::vector<std::string> args, const std::string &d
     // EOF confirms exec closed the writer; a failed child sends its errno instead.
     int report[2];
     if (pipe2(report, O_CLOEXEC) < 0) return -1;
+    // A caller may have closed standard streams. Keep the status writer out
+    // of the range replaced by dup2, even in that case.
+    if (mode == LaunchMode::Detached && report[1] <= STDERR_FILENO) {
+        int writer = fcntl(report[1], F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+        int error = errno;
+        close(report[1]);
+        if (writer < 0) { close(report[0]); errno = error; return -1; }
+        report[1] = writer;
+    }
     errno = 0;
     pid_t pid = fork();
     if (pid == 0) {
         close(report[0]);
-        setpgid(0, 0);
+        int error = 0;
+        if (mode == LaunchMode::Detached) error = detach_terminal();
+        else setpgid(0, 0);
         signal(SIGINT, SIG_DFL);
         signal(SIGQUIT, SIG_DFL);
         signal(SIGTSTP, SIG_DFL);
         signal(SIGCHLD, SIG_DFL);
-        int error;
-        if (directory.empty() || chdir(directory.c_str()) == 0) {
+        if (!error && !directory.empty() && chdir(directory.c_str()) < 0) error = errno;
+        if (!error) {
             errno = 0;
             int rc = execvp(argv.front(), argv.data());
             error = errno ? errno : -rc;
-        } else error = errno;
+        }
         while (write(report[1], &error, sizeof(error)) < 0 && errno == EINTR) {}
         _exit(127);
     }
@@ -1333,7 +1356,8 @@ pid_t XdgApp::launch_command(std::vector<std::string> args, const std::string &d
         errno = error;
         return -1;
     }
-    setpgid(pid, pid);
+    // Making the child a group leader would race with its setsid().
+    if (mode != LaunchMode::Detached) setpgid(pid, pid);
     ssize_t count;
     do { count = read(report[0], &error, sizeof(error)); } while (count < 0 && errno == EINTR);
     if (count < 0) error = errno;

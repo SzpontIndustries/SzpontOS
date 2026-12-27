@@ -42,10 +42,12 @@ struct XdgApp {
     // One exec per call. Split selections at this limit (1 for %f/%u) so
     // callers can revalidate files and cancel between launches.
     size_t document_batch_size() const;
+    enum class LaunchMode { Inherit, Detached };
     pid_t launch_documents(const std::vector<std::string> &documents,
                            const std::string &terminal_bin = default_terminal,
-                           const std::string &directory = {}) const;
-    static pid_t launch_command(std::vector<std::string> args, const std::string &directory = {});
+                           const std::string &directory = {}, LaunchMode mode = LaunchMode::Inherit) const;
+    static pid_t launch_command(std::vector<std::string> args, const std::string &directory = {},
+                                LaunchMode mode = LaunchMode::Inherit);
 };
 
 class XdgRegistry {
@@ -95,7 +97,7 @@ public:
     // Registers a guarded undo even on a post-publication sync error.
     static int update_autostart(const AutostartEntry &entry, bool enable, std::function<bool()> &undo);
     static std::vector<XdgApp> scan_autostart();
-    static XdgApp default_application(const std::string &mime_type);
+    static XdgApp default_application(const std::string &mime_type, int *read_error = nullptr);
     static XdgApp default_application(const std::string &mime_type, const std::vector<XdgApp> &candidates,
                                       int *read_error = nullptr, Version *version = nullptr);
     static bool set_default(const std::string &mime_type, const std::string &id);

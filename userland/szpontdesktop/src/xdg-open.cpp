@@ -1,5 +1,6 @@
 #include "Config.hpp"
 #include "XdgApp.hpp"
+#include <algorithm>
 #include <cerrno>
 #include <climits>
 #include <cstdio>
@@ -8,11 +9,13 @@
 #include <string_view>
 #include <strings.h>
 #include <sys/stat.h>
+#include <tuple>
+#include <X11/Xlib.h>
 
 using namespace SzpontDesktop;
 
 namespace {
-enum Status { Usage = 1, DocumentError, AssociationError, LaunchError };
+enum ExitCode { Usage = 1, DocumentError, AssociationError, LaunchError };
 constexpr const char *usage = "Usage: xdg-open [--] PATH|file:///PATH ...\n";
 
 int hex_digit(char c) {
@@ -57,13 +60,19 @@ bool local_path(std::string_view arg, std::string &path) {
 struct Handler {
     XdgApp app;
     size_t limit{};
+
+    // Include every field that can change Exec expansion or the launch context
+    // if the desktop entry is replaced between MIME lookups.
+    auto key() const {
+        return std::tie(app.id, app.desktop_file, app.exec, app.name, app.icon,
+                        app.path, app.try_exec, app.terminal);
+    }
 };
 
 bool resolve(const std::string &mime, Handler &handler) {
     int error = 0;
-    auto candidates = XdgRegistry::scan_applications(mime);
     auto &app = handler.app;
-    app = XdgRegistry::default_application(mime, candidates, &error);
+    app = XdgRegistry::default_application(mime, &error);
     if (error) {
         fprintf(stderr, "xdg-open: mimeapps.list (%s): %s\n", mime.c_str(), strerror(error));
         return false;
@@ -124,22 +133,38 @@ int main(int argc, char **argv) {
             return DocumentError;
         }
 
-        // Preflight all operands, preserving their order and each Exec field's limit.
+        // Resolve once per type, but collect by handler in first-seen order.
+        // JPEG and PNG can share one %F even with other operands in between.
         auto [it, inserted] = handlers.try_emplace(mime);
         auto &handler = it->second;
         if (inserted && !resolve(mime, handler)) return AssociationError;
-        if (batches.empty() || batches.back().handler != &handler || batches.back().paths.size() == handler.limit)
-            batches.push_back({&handler, {}});
-        batches.back().paths.push_back(std::move(path));
+        auto batch = std::find_if(batches.begin(), batches.end(), [&](const Batch &candidate) {
+            return candidate.paths.size() < handler.limit && candidate.handler->key() == handler.key();
+        });
+        if (batch == batches.end()) batches.push_back({&handler, {std::move(path)}});
+        else batch->paths.push_back(std::move(path));
     }
     if (batches.empty()) {
         fputs(usage, stderr);
         return Usage;
     }
+    // Check the same DISPLAY and XAUTHORITY that execvp will inherit. A stale
+    // DISPLAY would otherwise only fail after the exec status pipe closed.
+    const char *display = getenv("DISPLAY");
+    if (!display || !*display) {
+        fputs("xdg-open: no graphical session (DISPLAY is not set)\n", stderr);
+        return LaunchError;
+    }
+    Display *connection = XOpenDisplay(display);
+    if (!connection) {
+        fprintf(stderr, "xdg-open: cannot open X display %s\n", display);
+        return LaunchError;
+    }
+    XCloseDisplay(connection);
     const auto terminal = DesktopConfig::load().terminal;
     for (const auto &batch : batches) {
         const auto &app = batch.handler->app;
-        if (app.launch_documents(batch.paths, terminal) < 0) {
+        if (app.launch_documents(batch.paths, terminal, {}, XdgApp::LaunchMode::Detached) < 0) {
             fprintf(stderr, "xdg-open: cannot launch %s for %s: %s\n",
                     app.id.c_str(), batch.paths.front().c_str(), strerror(errno));
             return LaunchError;
