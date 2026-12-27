@@ -570,7 +570,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         if (failed_ && !outstanding_) { retry_recovery(); return; }
         if (profile_busy_ || closing_ || refresh_blocked()) return;
         if (pending_profile_) { resolve_profile(false); return; }
-        if (!review_recovery([this] { resume_collection(); })) resume_collection();
+        review_recovery(false);
     });
     button("Clear list", [this] {
         if (!closing_ && !profile_busy_ && !refresh_blocked())
@@ -600,9 +600,16 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
             };
             return false;
         }
+        // A list conflict can cancel closing or lead to another open. Keep
+        // the image dirty and its recovery lease intact until that is settled.
+        if (outstanding_) {
+            closing_ = true;
+            cancel_paste();
+            cancel_open();
+            return false;
+        }
+        if (pending_profile_) { resolve_profile(true); return false; }
         if (!needs_resolution()) {
-            if (outstanding_) { closing_ = true; return false; }
-            if (pending_profile_) { resolve_profile(true); return false; }
             if (failed_ && !abandon_) {
                 confirm_->present("Recovery storage not confirmed", recovery_error_, "Retry",
                     [this] { closing_ = true; retry_recovery(); }, "Close anyway", [this] { abandon_ = true; close(); });
@@ -626,7 +633,6 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
         if (thumbnails_->started)
             Application::instance()->watch_fd(thumbnails_->fd, [this] { receive_tile(); });
         Application::instance()->watch_fd(worker_->fd, [this] { receive_render(); });
-        read_profile();
         set_file_drop_handler([this](const std::vector<std::string> &paths) {
             if (worker_->stopping || confirm_->is_visible() ||
                 (picker_ && picker_->is_visible())) return false;
@@ -655,7 +661,7 @@ void ImageViewerWindow::stop_worker() {
 }
 
 void ImageViewerWindow::choose_file() {
-    if (confirm_->is_visible() || exporting_ || worker_->stopping || transforming() ||
+    if (closing_ || confirm_->is_visible() || exporting_ || worker_->stopping || transforming() ||
         (resize_options_ && resize_options_->is_visible())) return;
     cancel_paste();
     cancel_open();
@@ -2016,6 +2022,7 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
                                    size_t position, OpenMode mode, size_t remaining,
                                    unsigned long owner, std::string png, const Snapshot *required, bool approved,
                                    std::shared_ptr<Session> session, std::shared_ptr<Recovery> recovery) try {
+    if (closing_) return false;
     if (!worker_ || !worker_->started || worker_->stopping) return fail(input, "Image worker unavailable");
     if (!owner && mode != OpenMode::Paths && (input.empty() || input.find('\0') != std::string::npos))
         return fail(input, "Invalid path");
@@ -2032,6 +2039,7 @@ bool ImageViewerWindow::start_open(const std::string &input, std::shared_ptr<con
         return true;
     }
     cancel_paste();
+    recovery_only_ = false;
     notice_.clear();
     ++worker_->generation;
     ++worker_->index_generation;
@@ -2122,7 +2130,9 @@ void ImageViewerWindow::receive_render() try {
         recovery = std::move(task->next);
         --outstanding_;
         if (task->finish) {
-            task->finish(task->error);
+            try { task->finish(task->error); }
+            catch (const std::bad_alloc &) { fail("storage", "Not enough memory to handle result"); }
+            if (worker.stopping) return;
             continue;
         }
         auto *old = &failed_;
@@ -2638,7 +2648,7 @@ void ImageViewerWindow::check_collection(bool notified) {
 }
 
 bool ImageViewerWindow::refresh_blocked() const {
-    return cropping_ || loading_ || exporting_ || pasting_ || confirm_->is_visible() || transforming() ||
+    return closing_ || cropping_ || loading_ || exporting_ || pasting_ || confirm_->is_visible() || transforming() ||
            (resize_options_ && resize_options_->is_visible()) || (picker_ && picker_->is_visible());
 }
 

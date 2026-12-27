@@ -23,8 +23,10 @@ public:
     bool open_files(const std::vector<std::string> &paths);
     using Collection = std::vector<SzpontUI::FilePicker::OpenFile>;
     bool open_approved(const Collection &files);
-    void resume_collection(bool startup = false);
-    bool review_recovery(std::function<void()> fallback, unsigned first = 0);
+    // Explicit launches keep their document; create a recovery window only
+    // when the worker actually finds an abandoned image.
+    using RecoveryWindow = std::function<ImageViewerWindow *()>;
+    void start_session(RecoveryWindow separate = {});
     void next_image();
     void prev_image();
     void zoom_in();
@@ -126,7 +128,9 @@ private:
     void submit_profile(const std::shared_ptr<ProfileTask> &task);
     void finish_profile(const std::shared_ptr<ProfileTask> &task, int error);
     void resolve_profile(bool closing);
-    void read_profile(bool resume = false, bool startup = false);
+    void read_profile(bool resume, bool startup = false);
+    void resume_collection(bool startup = false);
+    void review_recovery(bool startup, unsigned first = 0, RecoveryWindow separate = {});
     bool worker_available() const;
     uint64_t worker_ticket() const;
     uint64_t worker_revision() const;
@@ -232,6 +236,13 @@ private:
         int remove();
         bool read(Document &doc, bool pixels);
     };
+    struct RecoverySearch {
+        unsigned slot{};
+        std::shared_ptr<Recovery> record;
+        int run();
+    };
+    bool recovery_only_{};
+    void inspect_recovery(const std::shared_ptr<RecoverySearch> &search, bool startup);
     struct Checkpoint {
         std::unique_ptr<Checkpoint> next;
         std::shared_ptr<Recovery> record;

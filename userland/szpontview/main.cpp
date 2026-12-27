@@ -23,18 +23,16 @@ int main(int argc, char *argv[]) {
     }
     // Explicit launches keep their verified selection even if the user
     // decides to recover a different document in the first window.
-    std::shared_ptr<ImageViewerWindow> requested;
+    std::shared_ptr<ImageViewerWindow> recovery;
     if (!selection.empty() || !documents.empty()) {
-        auto viewer = window.get();
-        if (window->review_recovery([viewer] { viewer->close(); })) {
-            requested = std::make_shared<ImageViewerWindow>();
-            requested->show();
-            viewer = requested.get();
-        }
-        if (!selection.empty()) viewer->open_approved(selection);
-        else viewer->open_files(documents);
-    } else if (!window->review_recovery([viewer = window.get()] { viewer->resume_collection(true); }))
-        window->resume_collection(true);
+        if (!selection.empty()) window->open_approved(selection);
+        else window->open_files(documents);
+        window->start_session([&recovery] {
+            recovery = std::make_shared<ImageViewerWindow>();
+            recovery->show();
+            return recovery.get();
+        });
+    } else window->start_session();
 
     return app.exec();
 }
