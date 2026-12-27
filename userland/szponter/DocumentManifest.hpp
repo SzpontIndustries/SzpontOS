@@ -2,20 +2,30 @@
 
 #include <SzpontUI/Widgets/Controls.hpp>
 #include <cerrno>
+#include <charconv>
 #include <climits>
 #include <cstdlib>
 #include <fcntl.h>
-#include <set>
 #include <string_view>
 #include <sys/stat.h>
 #include <unistd.h>
 
 namespace Szponter::DocumentManifest {
 
-// Keep the wire format within xdg-open --files0-from's limits.
+// Both xdg-open collection formats count documents, not individual fields.
 constexpr size_t max_bytes = 512 * 1024, max_paths = 4096;
 using File = SzpontUI::FilePicker::OpenFile;
 using Target = SzpontUI::FilePicker::SaveTarget;
+
+struct Record {
+    File file;
+    size_t line{}, column{}, ordinal{};
+};
+
+inline bool positioned(const std::string &path) {
+    constexpr std::string_view suffix = ".positions0";
+    return path.size() >= suffix.size() && path.compare(path.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
 
 inline bool valid(const std::string &path) {
     if (path.empty() || path.front() != '/' || path.size() >= PATH_MAX || path.back() == '/') return false;
@@ -45,7 +55,7 @@ inline bool current(const File &file) {
            !szpont_lversion(file.path.c_str(), &now) && matches(now, file.version);
 }
 
-inline int load(const File &source, std::vector<File> &files) {
+inline int load(const File &source, std::vector<Record> &files, std::string &issue) {
     if (!current(source)) return EAGAIN;
     int fd = open(source.path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY);
     if (fd < 0) return errno;
@@ -65,29 +75,63 @@ inline int load(const File &source, std::vector<File> &files) {
     if (close(fd) && !error) error = errno;
     if (error) return error;
 
-    std::set<std::string> seen;
-    size_t records = 0;
-    for (size_t pos = 0; pos < bytes.size();) {
+    const bool positions = positioned(source.path);
+    size_t pos = 0;
+    auto field = [&](std::string_view &value) {
         auto end = bytes.find('\0', pos);
-        if (end == std::string::npos) return EINVAL;
-        if (++records > max_paths) return EFBIG;
-        auto path = bytes.substr(pos, end - pos);
-        if (!valid(path)) return EINVAL;
-        if (seen.insert(path).second) files.push_back({std::move(path), {}, {}});
+        if (end == bytes.npos) return false;
+        value = std::string_view(bytes).substr(pos, end - pos);
         pos = end + 1;
+        return true;
+    };
+    auto number = [](std::string_view text, size_t &value) {
+        auto end = text.data() + text.size();
+        auto result = std::from_chars(text.data(), end, value);
+        return result.ec == std::errc{} && result.ptr == end && value && value <= LONG_MAX;
+    };
+    while (pos < bytes.size()) {
+        if (files.size() == max_paths) return EFBIG;
+        Record record{};
+        record.ordinal = files.size() + 1;
+        auto invalid = [&](const char *reason) {
+            issue = "Record " + std::to_string(record.ordinal) + ": " + reason;
+            return EINVAL;
+        };
+        std::string_view path, line, column;
+        if (!field(path)) return invalid("Missing final NUL.");
+        if (path.empty() || path.size() >= PATH_MAX) return invalid("Invalid path.");
+        record.file.path = path;
+        if (!positions || path.front() == '/') {
+            if (!valid(record.file.path)) return invalid("Expected a canonical absolute path.");
+        }
+        if (positions) {
+            if (!files.empty() && (files.front().file.path.front() == '/') != (path.front() == '/'))
+                return invalid("Cannot mix absolute and base-relative paths.");
+            if (!field(line) || !field(column)) return invalid("Incomplete position record.");
+            if (!number(line, record.line)) return invalid("Invalid or out-of-range line.");
+            if (!number(column, record.column)) return invalid("Invalid or out-of-range column.");
+        }
+        files.push_back(std::move(record));
     }
     return 0;
 }
 
 // Publication and durability are separate outcomes: never retry a successful
 // rename just because the directory barrier failed.
-inline int save(const Target &target, const std::vector<File> &files, bool &published) {
+inline int save(const Target &target, const std::vector<Record> &files, bool &published) {
     if (files.empty() || files.size() > max_paths || !valid(target.path)) return EINVAL;
     std::string bytes;
-    for (const auto &file : files) {
+    const bool positions = positioned(target.path);
+    for (const auto &record : files) {
+        const auto &file = record.file;
         if (!valid(file.path) || file.path == target.path ||
             (target.version && matches(file.version, *target.version, false))) return EINVAL;
         bytes.append(file.path).push_back('\0');
+        if (positions) {
+            if (!record.line || !record.column || record.line > LONG_MAX || record.column > LONG_MAX) return EINVAL;
+            bytes.append(std::to_string(record.line)).push_back('\0');
+            bytes.append(std::to_string(record.column)).push_back('\0');
+        }
         if (bytes.size() > max_bytes) return EFBIG;
     }
     if (target.conflict()) return EAGAIN;
@@ -113,7 +157,8 @@ inline int save(const Target &target, const std::vector<File> &files, bool &publ
         if (close(fd) && !error) error = errno;
     }
     if (!error && fsync(parent)) error = errno;
-    if (!error) for (const auto &file : files) {
+    if (!error) for (const auto &record : files) {
+        const auto &file = record.file;
         if (!current(file) || access(file.path.c_str(), R_OK)) { error = EAGAIN; break; }
     }
     auto change = [&](bool publish) {

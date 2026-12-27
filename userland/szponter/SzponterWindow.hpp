@@ -68,6 +68,9 @@ struct FileItem {
     timespec modified{};
     file_version_t parent{};
     std::shared_ptr<const OccurrencePage> occurrences{};
+    // Imported positions can repeat even the exact same path and coordinates.
+    size_t record{};
+    std::string row_key() const { return record ? std::to_string(record) : full_path; }
 };
 
 class SzponterWindow : public SzpontUI::Window {
@@ -190,11 +193,14 @@ private:
     std::shared_ptr<SzpontUI::FilePicker> manifest_picker_;
     SzpontUI::TimerId manifest_timer_{};
     bool collection_{};
-    SzpontUI::Button import_list_{"Import document list (NUL)…"};
+    std::optional<SzpontUI::FilePicker::OpenFile> position_source_;
+    SzpontUI::Button import_list_{"Import .files0 or .positions0…"};
     SzpontUI::Button collect_files_{"Collect documents from folders…"};
     SzpontUI::Button export_selection_{"Export selection (NUL)…"};
     SzpontUI::Button export_results_{"Export all results (NUL)…"};
-    void pick_manifest(bool save, bool all);
+    SzpontUI::Button export_positions_{"Export selected matches (.positions0)…"};
+    SzpontUI::Button export_all_positions_{"Export all matches (.positions0)…"};
+    void pick_manifest(bool save, bool all, bool positions = false);
     void start_manifest(std::shared_ptr<Search> job);
     void finish_manifest();
     void accept_collection(std::shared_ptr<Search> job);
