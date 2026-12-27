@@ -2,16 +2,17 @@
 ROOT_DIR ?= $(abspath ..)
 include $(ROOT_DIR)/config.mk
 
-.PHONY: all userland skeleton lib init sh bin test szpontinstall szpontlogin szpontdesktop szponter szpontview szpontmon szponterm szpontapps xserver
+APPS := szpontinstall szpontlogin szpontdesktop szponter szpontview szpontmon szponterm szpontapps
+TOOLS := lib init sh bin $(APPS) xserver
+.PHONY: all userland skeleton tools test $(TOOLS)
 
 all: userland
 
 # NOTE (single-shot fix): USERLAND_STAMP owner is ONLY top-level Makefile.
 # This sub-makefile builds components but never touches the stamp, avoiding
 # double-touch races where top and sub-make both update the same file.
-.PHONY: tools
 userland: tools test
-tools: skeleton lib init sh bin szpontinstall szpontlogin szpontdesktop szponter szpontview szpontmon szponterm szpontapps xserver
+tools: skeleton $(TOOLS)
 
 skeleton:
 	@mkdir -p $(ROOTFS_DIR)/bin $(ROOTFS_DIR)/sbin $(ROOTFS_DIR)/lib \
@@ -31,44 +32,10 @@ skeleton:
 		cp -f $(ROOTFS_SKELETON_DIR)/etc/X11/app-defaults/XTerm $(ROOTFS_DIR)/usr/lib/X11/app-defaults/XTerm; \
 	fi
 
-lib: | skeleton
-	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland/lib
+lib sh xserver: | skeleton
+init bin test $(APPS): | lib
 
-init: | lib
-	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland/init
-
-sh: | skeleton
-	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland/sh
-
-bin: | skeleton lib
-	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland/bin
-
-test: | lib
-	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland/test
-
-szpontinstall: | lib
-	@$(MAKE) -C $(ROOT_DIR)/userland/szpontinstall
-
-szpontlogin: | skeleton lib
-	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland/szpontlogin
-
-szpontdesktop: | skeleton lib
-	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland/szpontdesktop
-
-szponter: | skeleton lib
-	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland/szponter
-
-szpontview: | skeleton lib
-	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland/szpontview
-
-szpontmon: | skeleton lib
-	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland/szpontmon
-
-szponterm: | skeleton lib
-	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland/szponterm
-
-szpontapps: | skeleton lib
-	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland/szpontapps
-
-xserver: | skeleton
-	@$(MAKE) -j$(JOBS) -C $(ROOT_DIR)/userland/xserver
+# The caller sets -j once for userland. Forcing it again in each child
+# disables GNU make's jobserver and gives every directory its own job pool.
+$(TOOLS) test:
+	@$(MAKE) -C $(ROOT_DIR)/userland/$@
