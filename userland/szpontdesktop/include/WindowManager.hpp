@@ -3,6 +3,7 @@
 #include <SzpontUI/Core/Geometry.hpp>
 #include <SzpontUI/Platform/X11Backend.hpp>
 #include <chrono>
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -47,7 +48,10 @@ struct NormalHints {
     bool fixed() const { return minimum == maximum; }
 };
 
+using Strut = std::array<uint32_t, 12>;
+
 struct ClientWindow {
+    Strut strut{};
     Window client{None};
     Window frame{None};
     SzpontUI::Rect geometry; // Frame origin, client dimensions.
@@ -130,6 +134,12 @@ public:
 private:
     uint32_t server_time();
     bool read_value(Window id, Atom property, Atom type, uint32_t &value) const;
+    Strut read_strut(Window id) const;
+    void watch_panel(Window id, const XWindowAttributes &attributes);
+    void update_panel(Window id);
+    void sync_panels();
+    void refresh_workareas(bool layout = false);
+    SzpontUI::Rect area_for(const ClientWindow &window) const;
     void publish_workspace(const ClientWindow &window);
     void assign_workspace(ClientWindow &window, std::optional<unsigned> destination);
     void forget_window(ClientWindow &window, std::optional<unsigned> keep = std::nullopt);
@@ -213,7 +223,15 @@ private:
     Window check_window_{None};
     GC gc_{nullptr};
     SzpontUI::Size size_;
-    SzpontUI::Rect workarea_;
+    SzpontUI::Rect base_workarea_, workarea_;
+    std::array<SzpontUI::Rect, workspace_count> areas_;
+    struct Panel {
+        Strut strut{};
+        uint32_t desktop{UINT32_MAX};
+        bool unmanaged{}, hidden{};
+        std::vector<unsigned long> pending_unmaps;
+    };
+    std::unordered_map<Window, Panel> panels_;
     DesktopConfig config_;
     std::vector<std::unique_ptr<ClientWindow>> clients_;
     std::vector<ClientWindow *> stacking_; // Root children, bottom to top, including iconic frames.
