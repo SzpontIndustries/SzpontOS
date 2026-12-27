@@ -11,6 +11,7 @@
 #include <SzpontSession/session_settings.h>
 #include "szpontsettings_locale.hpp"
 #include "settings_catalog.hpp"
+#include "settings_effective_session.hpp"
 #include "settings_backup_journal.hpp"
 #include "settings_history_export.hpp"
 #include "settings_draft_recovery.hpp"
@@ -1575,6 +1576,8 @@ public:
              "dokumenty pobrane pulpit obrazy zdjęcia muzyka filmy katalogi foldery move migration przenieś migracja"},
             {Symbol::File, "Session presets", "Save drafts and compare selected sections before applying",
              "presets profile restore history compare session historia punkty zestawy sesja profil przywróć porównaj backup export import kopia eksport"},
+            {Symbol::Info, "Active session", "Compare saved settings, current values and pending edits",
+             "effective active session reapply lang tz keyboard repeat display terminal mime aktywna sesja ponów szkic"},
             {Symbol::Info, "Review changes", "Apply and Revert affect only checked sections here.",
              "changes review unsaved draft apply revert zmiany przegląd szkic zastosuj cofnij"}
         };
@@ -1592,6 +1595,7 @@ public:
 
         defaults_btn_->on_click.connect([this]() { reset_defaults(); });
         revert_btn_->on_click.connect([this]() {
+            if (active_tab_ == effective_tab_) return select_tab(review_tab_);
             if (wallpaper_only_) return window_.close();
             if (recovering()) return discard_interrupted();
             revert_changes();
@@ -1599,6 +1603,7 @@ public:
         });
         apply_btn_->set_style(ButtonStyle::Primary);
         apply_btn_->on_click.connect([this]() {
+            if (active_tab_ == effective_tab_) return reapply_effective();
             if (wallpaper_only_) {
                 if (wallpaper_edited_ && wall_preview_->source().embedded) apply_sections(Look, true);
             } else recovering() ? restore_interrupted() : apply_all();
@@ -1618,6 +1623,7 @@ public:
         build_startup_tab();
         build_dirs_tab();
         build_presets_tab();
+        build_effective_tab();
         review_tab_ = int(pages_.size());
         pages_.push_back(std::make_shared<TabPage>("ReviewPage"));
         mode_wait_->set_visible(false);
@@ -1673,6 +1679,10 @@ public:
         if (recovery) set_status(tr(recovery), true);
         // The desktop requests logout via the same WM_DELETE_WINDOW as close.
         window_.set_close_guard([this] {
+            if (keyboard_trial_) {
+                finish_keyboard(false);
+                return false;
+            }
             if (pending_mode_ && decision_ == Decision::Pending) {
                 cancel_preview();
             } else if (!pending_mode_ && transaction_ && (transaction_->importing() || !transaction_->draft.mode.empty()) &&
@@ -1704,6 +1714,7 @@ public:
     }
 
     ~SettingsCenter() override {
+        if (keyboard_trial_ && Application::instance()) Application::instance()->cancel_timer(keyboard_timer_);
         if (draft_worker_.fd() >= 0 && Application::instance()) Application::instance()->unwatch_fd(draft_worker_.fd());
         if (draft_timer_ && Application::instance()) Application::instance()->cancel_timer(draft_timer_);
         shutdown_catalog();
@@ -1716,6 +1727,12 @@ public:
 
     void refresh_live_stats() {
         if (!window_.is_visible() || saving_ || pending_mode_ || mode_dialog_->is_visible()) return;
+        if (active_tab_ == effective_tab_ && checking_terminal_) {
+            checking_terminal_ = false;
+            bool ok = TerminalProfiles::instance().current() == observed_terminal_;
+            select_tab(effective_tab_);
+            return set_status(tr(ok ? "Settings applied." : "Not applied"), !ok);
+        }
         if (active_tab_ == apps_tab_ || active_tab_ == startup_tab_) {
             if (!catalog_pending_) refresh_catalog();
             return;
@@ -1941,6 +1958,8 @@ private:
         clear_catalog_error();
         if (active_tab_ == apps_tab_ || idx == apps_tab_) set_status({});
         active_tab_ = idx;
+        checking_terminal_ = false;
+        if (idx == effective_tab_) read_effective();
         if (idx == apps_tab_) load_mime_history();
         update_actions(idx);
         refresh_catalog(false, false, idx == apps_tab_);
@@ -1963,6 +1982,13 @@ private:
     }
 
     void update_actions(int idx) {
+        if (idx == effective_tab_) {
+            defaults_btn_->set_text(tr("Refresh"));
+            revert_btn_->set_text(tr("Review"));
+            apply_btn_->set_text(tr("Reapply"));
+            return;
+        }
+        apply_btn_->set_enabled(true);
         apply_btn_->set_text(tr(recovering() ? "Restore" : "Apply"));
         defaults_btn_->set_text(idx == review_tab_ ? tr("Select all") : idx == presets_tab_ ? tr("Refresh") :
                                 idx == apps_tab_ || idx == startup_tab_ ? tr("Reset") : tr("Defaults"));
@@ -2369,9 +2395,10 @@ private:
         if (std::none_of(modes_.begin(), modes_.end(), [this](const auto &mode) {
                 return mode.current && same_mode(mode, previous_mode_);
             })) return;
-        int i = mode_list_->selected();
-        if (i < 0 || size_t(i) >= modes_.size() || modes_[i].key != mode_key_ ||
-            !same_mode(modes_[i], selected_mode_)) {
+        auto target = std::find_if(modes_.begin(), modes_.end(), [this](const auto &mode) {
+            return same_mode(mode, selected_mode_);
+        });
+        if (target == modes_.end()) {
             set_status(tr("Selected display mode unavailable. Select another or revert."), true);
             return;
         }
@@ -2387,7 +2414,7 @@ private:
         mode_apply_->set_enabled(false);
         // The mode list is replaced on RandR events. Bind the decision to the
         // original selection, even if the server reassigns mode IDs on resize.
-        requested_ = modes_[i];
+        requested_ = *target;
         if (!serial_ && getentropy(&serial_, sizeof(serial_))) serial_ = 0;
         if (!++serial_) ++serial_;
         transaction_serial_ = serial_;
@@ -2971,6 +2998,7 @@ private:
     using CatalogView = SettingsCatalog::View;
     struct CatalogRequest : SettingsCatalog::Request {
         std::vector<std::string> compare_defaults;
+        bool session_view{};
         struct Result : SettingsCatalog::Request::Result {
             XdgRegistry::Choices effective;
         };
@@ -2982,7 +3010,8 @@ private:
                 if (result.error) break;
                 auto it = result.data.versions.find(mime);
                 std::string stored;
-                if (it == result.data.versions.end() || !it->second.stored_default(stored) || !stored.empty()) continue;
+                if (it == result.data.versions.end() ||
+                    (!session_view && (!it->second.stored_default(stored) || !stored.empty()))) continue;
                 XdgRegistry::Version current;
                 auto app = XdgRegistry::read_only_default(mime, current, result.error);
                 if (!result.error && !current.same_association(it->second)) result.error = EAGAIN;
@@ -3023,6 +3052,7 @@ private:
     }
 
     void catalog_failed(int error) {
+        if (active_tab_ == effective_tab_) show_effective(nullptr, true);
         catalog_error_ = tr("Read failed: ") + tr(strerror(error)) + tr(". Try again.");
         if (catalog_view_ == CatalogView::Apps && displayed_mime_.empty())
             current_app_->set_text(catalog_error_);
@@ -3041,6 +3071,7 @@ private:
             else return;
             overview = true;
         } else if (defaults) view = CatalogView::Defaults;
+        else if (active_tab_ == effective_tab_) { view = CatalogView::Apps; overview = true; }
         else if (active_tab_ == apps_tab_) view = CatalogView::Apps;
         else if (active_tab_ == startup_tab_) view = CatalogView::Startup;
         else if (active_tab_ == desktop_tab_) view = CatalogView::Menu;
@@ -3049,7 +3080,7 @@ private:
             return set_status(tr("Select at least one type."), true);
         auto account = SettingsCatalog::environment();
         auto mime = view == CatalogView::Apps ? selected_mime() : std::string{};
-        if (account != catalog_environment_) {
+        if (active_tab_ != effective_tab_ && account != catalog_environment_) {
             invalidate_catalog();
             catalog_environment_ = account;
             app_versions_.clear();
@@ -3060,7 +3091,7 @@ private:
             startup_order_->set_enabled(false);
             startup_delay_->set_enabled(false);
         }
-        if (view == CatalogView::Apps && displayed_mime_ != mime) {
+        if (view == CatalogView::Apps && active_tab_ != effective_tab_ && displayed_mime_ != mime) {
             invalidate_catalog();
             displayed_mime_.clear();
             handlers_.clear();
@@ -3082,6 +3113,10 @@ private:
         catalog_discard_ = discard;
         CatalogRequest request{{++catalog_generation_, generation_, view, mime, account, discard, false, {}, desktop_path_}, {}};
         if (view == CatalogView::Apps) {
+            if (active_tab_ == effective_tab_) {
+                request.session_view = true;
+                request.compare_defaults = XdgRegistry::document_types();
+            }
             if (recovering()) for (const auto &type : XdgRegistry::document_types()) {
                 auto it = interrupted_.find("mime:" + type);
                 if (it != interrupted_.end()) request.compare_defaults.push_back(type);
@@ -3125,6 +3160,7 @@ private:
         if (result.account != SettingsCatalog::environment()) return refresh_catalog();
         if (result.error) return catalog_failed(result.error);
         clear_catalog_error();
+        if (active_tab_ == effective_tab_) return show_effective(&result);
         if (result.view == CatalogView::Apps) {
             if (active_tab_ != apps_tab_ || result.mime != selected_mime()) return;
             emulator_ready_ = result.data.emulator_readable;
@@ -4102,6 +4138,257 @@ private:
     };
     std::optional<ScreenImport> imported_screen_;
     std::optional<ScreenImport> interrupted_screen_;
+
+    enum class LiveAction { None, Layout, Repeat, Display, Terminal };
+    struct EffectiveRow {
+        std::string name, saved, live, draft, status;
+        LiveAction action{LiveAction::None};
+        std::optional<ScreenImport> screen{};
+    };
+    int effective_tab_{-1};
+    std::shared_ptr<ListBox> effective_list_{std::make_shared<ListBox>()};
+    std::shared_ptr<SectionCard> effective_card_;
+    std::vector<EffectiveRow> effective_rows_;
+    size_t effective_core_{};
+    std::string effective_selection_;
+    const session_settings_t inherited_region_{session_settings(1)};
+    std::string effective_account_;
+    EffectiveSession::Keyboard observed_keyboard_;
+    file_version_t observed_region_{};
+    session_settings_t observed_settings_{};
+
+    void build_effective_tab() {
+        effective_tab_ = int(pages_.size());
+        auto page = std::make_shared<TabPage>("EffectivePage");
+        effective_card_ = std::make_shared<SectionCard>("Active session", "Reapply uses the saved value only. Review opens the draft.");
+        effective_list_->on_selected.connect([this](int i) { select_effective(i); });
+        effective_card_->add_full_widget(effective_list_, 246);
+        page->add_card(effective_card_);
+        pages_.push_back(page);
+    }
+
+    void select_effective(int i) {
+        if (active_tab_ != effective_tab_ || i < 0 || size_t(i) >= effective_rows_.size()) return;
+        const auto &row = effective_rows_[i];
+        if (i < int(effective_core_) || effective_rows_.size() > effective_core_ + 1) effective_selection_ = row.name;
+        apply_btn_->set_enabled(row.action != LiveAction::None);
+        effective_card_->replace_storage({{row.name, row.status}, {"Saved", row.saved},
+            {"Current", row.live}, {"Draft", row.draft.empty() ? tr("No pending edit") : row.draft}});
+        scroll_->set_content_height(pages_[effective_tab_]->layout_cards(scroll_->viewport_width()));
+    }
+
+    void show_effective(const CatalogRequest::Result *catalog, bool failed = false) {
+        effective_rows_.resize(effective_core_);
+        auto inherited = tr("Inherited"), unavailable = tr("Unavailable");
+        auto &rows = effective_rows_;
+        if (!catalog) {
+            rows.push_back({tr("Default Apps"), "—", "—", {}, failed ? unavailable : tr("Loading applications…")});
+        } else {
+            const auto &data = catalog->data;
+            auto chosen = data.emulator.records.empty() ? std::string{} : data.emulator.records.back();
+            auto resolved = data.inherited;
+            for (auto &path : data.emulator.records) if (TerminalChoice::available(path)) resolved = path;
+            bool valid = data.emulator_readable && TerminalChoice::available(resolved);
+            rows.push_back({tr("Default terminal"), !data.emulator_readable ? unavailable : chosen.empty() ? inherited : chosen,
+                valid ? resolved : unavailable, !emulator_draft_ ? "" : emulator_draft_->empty() ? inherited : *emulator_draft_,
+                !valid || (!chosen.empty() && chosen != resolved) ? tr("Not applied") : tr("Next launch")});
+            for (auto &mime : XdgRegistry::document_types()) {
+                std::string saved;
+                auto v = data.versions.find(mime);
+                bool ok = v != data.versions.end() && v->second.stored_default(saved);
+                auto live = catalog->effective.find(mime);
+                auto id = live == catalog->effective.end() || live->second.empty() ? std::string{} : live->second + ".desktop";
+                auto draft = app_drafts_.find(mime);
+                auto issue = std::find_if(data.issues.begin(), data.issues.end(), [&](const auto &item) { return item.mime == mime; });
+                rows.push_back({mime, issue != data.issues.end() ? stored_label(*issue) : saved.empty() ? inherited : saved,
+                    id.empty() ? unavailable : id, draft == app_drafts_.end() ? "" : draft->second.empty() ? inherited : draft->second + ".desktop",
+                    issue != data.issues.end() ? issue_reason(issue->issue) : !ok || id.empty() || (!saved.empty() && saved != id)
+                        ? tr("Not applied") : tr("Next launch")});
+            }
+        }
+        std::vector<ListEntry> entries;
+        for (auto &row : rows) entries.push_back({row.name + (row.draft.empty() ? "" : " • " + tr("Draft")), row.status, {}});
+        auto found = std::find_if(rows.begin(), rows.end(), [this](const auto &row) { return row.name == effective_selection_; });
+        int selected = found == rows.end() ? (effective_selection_.empty() ? 0 : int(rows.size()) - 1) : int(found - rows.begin());
+        effective_list_->set_entries(std::move(entries), true);
+        effective_list_->set_selected(selected, false);
+        select_effective(selected);
+    }
+
+    static std::string repeat_text(const EffectiveSession::Controls &c) {
+        return tr(c.repeat ? "On" : "Off") + " · " + std::to_string(c.delay_ms) + " ms / " +
+               std::to_string(c.interval_ms) + " ms";
+    }
+
+    void read_effective() {
+        if (saving_ || pending_mode_) return;
+        effective_account_ = SettingsCatalog::environment();
+        auto &rows = effective_rows_;
+        rows.clear();
+        auto unavailable = tr("Unavailable"), active = tr("Active"), mismatch = tr("Not applied");
+        bool readable, saved;
+        {
+            EffectiveSession::Profile profile;
+            readable = profile.read(ProfileIO::profile_directory(), XdgRegistry::defaults_path(), false);
+            observed_region_ = profile.file.base;
+            observed_settings_ = profile.values;
+            saved = readable && observed_region_.filesystem;
+        }
+        auto account = [&](std::string value) {
+            return !readable ? unavailable : saved ? value : tr("System default") + ": " + value;
+        };
+        auto edit = [](std::string base, std::string local) { return base == local ? std::string{} : local; };
+        auto environment = [&](const char *name, const char *disk, const char *base, const char *local, const char *initial) {
+            auto current = getenv(name);
+            std::string live = current ? current : unavailable;
+            rows.push_back({name, account(disk), tr("This process") + ": " + live, edit(base, local), !readable ? unavailable :
+                live != disk ? tr("Sign in again") : strcmp(initial, disk) ? tr("Active here; sign in again for open apps") : active});
+        };
+        const auto &disk = observed_settings_;
+        environment("LANG", disk.lang + 5, saved_region_.lang + 5, pending_region_.lang + 5, inherited_region_.lang + 5);
+        environment("TZ", disk.zone + 3, saved_region_.zone + 3, pending_region_.zone + 3, inherited_region_.zone + 3);
+        bool keyboard = observed_keyboard_.read();
+        auto key = [&](const char *label, std::string value, std::string live, std::string draft, LiveAction action) {
+            bool allow = keyboard && saved && value != live && draft.empty();
+            rows.push_back({tr(label), account(value), keyboard ? live : unavailable, draft,
+                !keyboard || !readable ? unavailable : value == live ? active : !draft.empty() ? tr("Apply or discard the pending edit first.") : mismatch,
+                allow ? action : LiveAction::None});
+        };
+        key("Keyboard layout", session_layout(&disk), observed_keyboard_.layout,
+            edit(session_layout(&saved_region_), session_layout(&pending_region_)), LiveAction::Layout);
+        key("Key repeat", repeat_text(profile_controls(disk.input)), repeat_text(observed_keyboard_.controls),
+            edit(repeat_text(profile_controls(saved_region_.input)), repeat_text(profile_controls(pending_region_.input))), LiveAction::Repeat);
+
+        refresh_modes();
+        const auto &modes = modes_;
+        SzpontDesktop::DisplayProfile profile;
+        bool captured = profile.capture() == DisplayReply::Kept;
+        auto first = rows.size();
+        bool draft_shown = false;
+        for (auto &mode : modes) {
+            if (!mode.current) continue;
+            auto preferred = captured ? profile.preferred(modes, mode) : nullptr;
+            auto proposal = preferred && !preferred->current ? screen_selection(*preferred) : std::optional<ScreenImport>{};
+            bool staged = imported_screen_ && imported_screen_->target.monitor_id == mode.monitor_id;
+            draft_shown |= staged;
+            bool valid = captured && profile.unchanged();
+            bool allow = valid && proposal && mode_key_.empty();
+            rows.push_back({tr("Resolution") + " · " + mode.name, !valid ? unavailable : preferred ? mode_label(*preferred) : tr("No matching display profile"),
+                mode_label(mode), staged ? mode_label(imported_screen_->target) : "", !valid ? unavailable : !preferred ? tr("No matching display profile") :
+                preferred->current ? active : !mode_key_.empty() ? tr("Display draft already pending") : mismatch,
+                allow ? LiveAction::Display : LiveAction::None, std::move(proposal)});
+        }
+        if (rows.size() == first || (!draft_shown && imported_screen_))
+            rows.push_back({tr("Resolution"), unavailable, unavailable, imported_screen_ ? mode_label(imported_screen_->target) : "", unavailable});
+
+        auto &profiles = TerminalProfiles::instance();
+        ProfileRead state;
+        auto term = profiles.read(&state);
+        observed_terminal_ = term;
+        auto fields = [&](const TerminalProfile &p) { return SettingsPresets::Draft{saved_region_, displayed_app_, p}.fields(); };
+        auto stored = fields(term), live = fields(profiles.current()), base = fields(saved_terminal_), local = fields(terminal_.draft());
+        for (size_t i = 0; i < stored.size(); ++i) {
+            if (stored[i].section != SettingsPresets::Terminal) continue;
+            bool shell = !strcmp(stored[i].label, "Shell (new tabs)");
+            bool ok = state == ProfileRead::Loaded || state == ProfileRead::Missing;
+            bool differs = stored[i].value != live[i].value;
+            bool missing = shell && !shell_available(term.shell);
+            rows.push_back({"Szponterm · " + tr(stored[i].label), ok ? stored[i].value : unavailable, live[i].value,
+                edit(base[i].value, local[i].value), !ok ? unavailable : missing || differs ? mismatch : shell ? tr("New tabs only") : active,
+                ok && differs && !missing && !terminal_dirty() ? LiveAction::Terminal : LiveAction::None});
+        }
+        effective_core_ = rows.size();
+        show_effective(nullptr);
+    }
+
+    TerminalProfile observed_terminal_;
+    bool checking_terminal_{};
+    std::optional<EffectiveSession::Keyboard> keyboard_trial_;
+    TimerId keyboard_timer_{};
+    std::chrono::steady_clock::time_point keyboard_deadline_;
+
+    void reapply_effective() {
+        int index = effective_list_->selected();
+        if (saving_ || pending_mode_ || keyboard_trial_ || mode_dialog_->is_visible() || index < 0 || size_t(index) >= effective_rows_.size()) return;
+        const auto &row = effective_rows_[index];
+        if (effective_account_ != SettingsCatalog::environment()) return set_status(tr(profile_changed), true);
+        if (row.action == LiveAction::Display && row.screen) {
+            // A mode-only transaction must not include a pending DPMS edit.
+            applying_ = 0;
+            return continue_apply(false, &*row.screen);
+        }
+        if (row.action == LiveAction::Terminal) {
+            auto &profiles = TerminalProfiles::instance();
+            ProfileRead state;
+            if (terminal_dirty() || !(profiles.read(&state) == observed_terminal_) ||
+                (state != ProfileRead::Loaded && state != ProfileRead::Missing))
+                return set_status(tr(profile_changed), true);
+            checking_terminal_ = true;
+            profiles.refresh();
+            return set_status(tr("Checking terminal profile…"));
+        }
+        if (row.action != LiveAction::Layout && row.action != LiveAction::Repeat) return;
+        checking_terminal_ = false;
+        if (auto error = apply_keyboard(row.action)) {
+            select_tab(effective_tab_);
+            return set_status(tr(error), true);
+        }
+        keyboard_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        keyboard_timer_ = Application::instance()->set_interval(150, [this] {
+            if (!mode_dialog_->is_visible() || std::chrono::steady_clock::now() >= keyboard_deadline_) finish_keyboard(false);
+        });
+        mode_dialog_->present(tr("Keep these keyboard settings?"), row.name + ": " + row.live + " → " + row.saved +
+            tr("\nReverts automatically after 15 seconds."), tr("Keep changes"), [this] { finish_keyboard(true); });
+    }
+
+    void finish_keyboard(bool keep) {
+        if (!keyboard_trial_) return;
+        Application::instance()->cancel_timer(keyboard_timer_);
+        mode_dialog_->dismiss();
+        keep = keep && std::chrono::steady_clock::now() < keyboard_deadline_;
+        bool ok = false;
+        {
+            EffectiveSession::Profile profile;
+            if (effective_account_ == SettingsCatalog::environment() &&
+                profile.read(ProfileIO::profile_directory(), XdgRegistry::defaults_path(), true) &&
+                session_same_version(&profile.file.base, &observed_region_) && keyboard_trial_->matches())
+                ok = keep || observed_keyboard_.install();
+        }
+        keyboard_trial_.reset();
+        select_tab(effective_tab_);
+        set_status(tr(!ok ? "Keyboard or profile changed. Check current values." :
+            keep ? "Settings applied." : "Keyboard restored."), !ok);
+    }
+
+    const char *apply_keyboard(LiveAction action) {
+        EffectiveSession::Profile profile;
+        if (active_tab_ != effective_tab_ || saving_ || pending_mode_ || effective_account_ != SettingsCatalog::environment() ||
+            !profile.read(ProfileIO::profile_directory(), XdgRegistry::defaults_path(), true) ||
+            !profile.file.base.filesystem || !session_same_version(&profile.file.base, &observed_region_) ||
+            session_difference(&profile.values, &observed_settings_) || !observed_keyboard_.matches())
+            return "Settings changed. Refresh and try again.";
+        auto target = observed_keyboard_;
+        unsigned edits = session_difference(&saved_region_, &pending_region_);
+        if (action == LiveAction::Layout) {
+            if (edits & SESSION_LAYOUT) return "Apply or discard the pending edit first.";
+            target.layout = session_layout(&profile.values);
+        } else {
+            if (edits & (SESSION_REPEAT | SESSION_DELAY | SESSION_RATE)) return "Apply or discard the pending edit first.";
+            auto repeat = profile_controls(profile.values.input);
+            target.controls.repeat = repeat.repeat;
+            target.controls.delay_ms = repeat.delay_ms;
+            target.controls.interval_ms = repeat.interval_ms;
+        }
+        if (target.install() && session_matches(&profile.file, &profile.file.base)) {
+            keyboard_trial_ = target;
+            return nullptr;
+        }
+        if (observed_keyboard_.matches()) return "Cannot activate session settings.";
+        if (!session_matches(&profile.file, &profile.file.base)) return "Keyboard or profile changed. Check current values.";
+        // Never undo a newer X11 client's choice following a failed readback.
+        if (!target.matches() || !observed_keyboard_.install()) return "Cannot verify keyboard rollback.";
+        return "Cannot activate session settings.";
+    }
 
     std::optional<ScreenImport> screen_selection(const DisplayMode &target) const {
         const char *home = getenv("HOME");
@@ -5848,6 +6135,7 @@ private:
 
     void reset_defaults() {
         if (pending_mode_ || saving_) return;
+        if (active_tab_ == effective_tab_) return select_tab(effective_tab_);
         if (active_tab_ == review_tab_) {
             for (auto &[section, toggle] : review_switches_) toggle->set_checked(true, false);
             for (auto &[key, row] : candidates_) row.include->set_checked(true, false);
@@ -6802,6 +7090,7 @@ private:
             std::optional<BookmarkImport> bookmarks{};
             std::optional<RuleEdit> rules{};
             bool imports_mime{};
+            bool reapply_display{};
         };
         const Draft draft;
         explicit Transaction(Draft d) : draft(std::move(d)) {}
@@ -8097,7 +8386,7 @@ private:
             set_status(tr("Restoring settings…"));
         }
         if (phase == Phase::Preview && !tx.cancelled && !pending_mode_) {
-            if (mode_key_ == tx.draft.mode) start_preview();
+            if (tx.draft.reapply_display || mode_key_ == tx.draft.mode) start_preview();
             if (!pending_mode_) {
                 save_error_ = tr("Selected display mode unavailable.");
                 tx.resume(Phase::Undoing);
@@ -8129,6 +8418,11 @@ private:
             if (tx.bookmarks_unsynced) set_status(tr("Bookmarks saved. Synchronization not confirmed."), true);
             if (tx.editor_unsynced) set_status(tr("SzpontEdit defaults published. Synchronization not confirmed."), true);
             if (active_tab_ == system_tab_) refresh_live_stats();
+            if (active_tab_ == effective_tab_) {
+                read_effective();
+                if (tx.committed && tx.draft.reapply_display && !preview_matches())
+                    set_status(tr("Display verification failed."), true);
+            }
             if (!mode_dialog_->is_visible()) refresh_catalog();
         }
     }
@@ -8253,8 +8547,10 @@ private:
         }
         if (tx.mode_kept) {
             if (screen_profile_.path == tx.display_before.path) screen_profile_.base = tx.display_before.published;
-            imported_screen_.reset();
-            mode_key_.clear();
+            if (!tx.draft.reapply_display) {
+                imported_screen_.reset();
+                mode_key_.clear();
+            }
             refresh_modes();
         }
         bool regional = ((mask & Region) && region_dirty_) || !tx.draft.dirs_path.empty();
@@ -8368,7 +8664,7 @@ private:
         continue_apply(close_after);
     }
 
-    void continue_apply(bool close_after) {
+    void continue_apply(bool close_after, const ScreenImport *replay = nullptr) {
         if (saving_ || pending_mode_) return;
         if (migration_busy_) return set_status(tr("Checking folder move…"));
         if ((applying_ & Folders) && dirs_dirty() && !migration_.state.empty() &&
@@ -8385,19 +8681,24 @@ private:
         }
         if (browse_index_ >= 0) select_tab(active_tab_);
         std::string display_record;
-        if ((applying_ & Screen) && !mode_key_.empty()) {
+        if (replay || ((applying_ & Screen) && !mode_key_.empty())) {
             refresh_modes();
             int i = mode_list_->selected();
-            if (i < 0 || size_t(i) >= modes_.size() || modes_[i].key != mode_key_) {
+            if (replay) {
+                if (!mode_key_.empty() || !replay->field.profile.matches(replay->field.profile.base))
+                    return set_status(tr("Conflict: display profile changed elsewhere."), true);
+                selected_mode_ = replay->target;
+            } else if (i < 0 || size_t(i) >= modes_.size() || modes_[i].key != mode_key_) {
                 set_status(tr("Selected display mode unavailable. Select another or revert."), true);
                 return;
-            }
-            selected_mode_ = modes_[i];
+            } else selected_mode_ = modes_[i];
             auto current = std::find_if(modes_.begin(), modes_.end(), [this](const auto &m) {
                 return m.current && m.output == selected_mode_.output;
             });
             if (current == modes_.end()) return set_status(tr("Selected display mode unavailable."), true);
             previous_mode_ = *current;
+            if (replay && !same_mode(previous_mode_, replay->current))
+                return set_status(tr("Selected display mode unavailable."), true);
             if (imported_screen_ && (!same_mode(selected_mode_, imported_screen_->target) ||
                                      !same_mode(previous_mode_, imported_screen_->current)))
                 return set_status(tr("Selected display mode unavailable. Select another or revert."), true);
@@ -8432,7 +8733,11 @@ private:
             draft.folders.push_back(item);
             draft.imports.push_back(item.field);
         }
-        if (!draft.mode.empty() && imported_screen_) {
+        if (replay) {
+            draft.reapply_display = true;
+            draft.mode = replay->target.key;
+            draft.display_base = replay->field.profile.base;
+        } else if (!draft.mode.empty() && imported_screen_) {
             draft.display_base = imported_screen_->field.profile.base;
             if (!imported_screen_->field.source.empty()) draft.imports.push_back(imported_screen_->field);
         }
