@@ -42,6 +42,30 @@ static int login_environment(const char *home) {
     return 0;
 }
 
+static int login_profile(const char *home, bool interactive) {
+    for (;;) {
+        const char *reason;
+        switch (settings_login(home, SETTINGS_CONSOLE)) {
+        case SETTINGS_OK: return 0;
+        case SETTINGS_BUSY: reason = "Settings save in progress"; break;
+        case SETTINGS_CONFLICT: reason = "Conflicting account profile changes"; break;
+        case SETTINGS_INVALID: reason = "Damaged settings journal"; break;
+        case SETTINGS_BAD_PROFILE: reason = "Invalid or unsafe session.conf"; break;
+        case SETTINGS_OWNER: reason = "Unsafe profile ownership or permissions"; break;
+        case SETTINGS_IO: reason = "Account profile I/O error"; break;
+        default:
+            perror("su: cannot activate account settings");
+            return -1;
+        }
+        fprintf(stderr, "su: %s.\n", reason);
+        /* Unlike login, su has no private runtime for a temporary profile. */
+        if (!interactive || !isatty(STDIN_FILENO) || !isatty(STDERR_FILENO)) return -1;
+        char choice[2];
+        if (!terminal_line("[r]etry or [c]ancel (default): ", choice, sizeof(choice), false) ||
+            (choice[0] != 'r' && choice[0] != 'R')) return -1;
+    }
+}
+
 int main(int argc, char *argv[]) {
     uid_t real_uid = getuid();
     uid_t eff_uid = geteuid();
@@ -121,11 +145,18 @@ int main(int argc, char *argv[]) {
     if (login_shell && login_environment(pw->pw_dir)) return 1;
     const char *home = (pw->pw_dir && *pw->pw_dir) ? pw->pw_dir : "/";
     const char *shell = (pw->pw_shell && *pw->pw_shell) ? pw->pw_shell : "/bin/sh";
-    if (setenv("HOME", home, 1) || unsetenv("XDG_CONFIG_HOME") ||
-        settings_login(pw->pw_dir, 0) || setenv("USER", pw->pw_name, 1) ||
+    if (setenv("HOME", home, 1) || setenv("USER", pw->pw_name, 1) ||
         setenv("LOGNAME", pw->pw_name, 1) || setenv("SHELL", shell, 1) ||
         setenv("PATH", "/bin:/usr/bin:/usr/tbin:/usr/local/bin:/sbin:/usr/sbin", 1)) {
         perror("su: shell environment");
+        return 1;
+    }
+    /* settings_login clears inherited XDG_CONFIG_HOME and SZPONT_SYSTEM_ONLY.
+     * Arguments after the account may include the shell's own -c or a script. */
+    if (login_shell) {
+        if (login_profile(home, !command && idx == argc)) return 1;
+    } else if (settings_login(pw->pw_dir, SETTINGS_BEST_EFFORT)) {
+        perror("su: cannot activate account settings");
         return 1;
     }
 
