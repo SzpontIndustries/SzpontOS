@@ -1173,7 +1173,7 @@ std::vector<XdgApp> XdgRegistry::resolve(const std::string &mime, Version *versi
         std::string contents;
         const bool staged = primary && user_data;
         if (!staged) {
-            int err = read_list(path, contents);
+            int err = read_list(path, contents, nullptr, primary && version ? &version->profile : nullptr);
             if (err && err != ENOENT) {
                 failure = err;
                 return;
@@ -1333,6 +1333,22 @@ static bool same_object(const file_version_t &a, const file_version_t &b) {
 
 static bool same_version(const file_version_t &a, const file_version_t &b) {
     return !memcmp(&a, &b, sizeof(a));
+}
+
+bool XdgRegistry::Version::require_profile(const Version &base) {
+    if (!valid() || directory != base.directory || filename != base.filename ||
+        !same_version(profile, base.profile)) return false;
+    guard_profile = true;
+    return true;
+}
+
+bool XdgRegistry::Version::stored_default(std::string &desktop) const {
+    desktop.clear();
+    if (lines.empty()) return true;
+    auto defaults = lookup("[Default Applications]\n" + lines, mime).defaults;
+    if (defaults.lines.size() != 1 || defaults.ids.size() != 1) return false;
+    desktop = std::move(defaults.ids.front());
+    return true;
 }
 
 static int named_version(const std::string &path, file_version_t &version) {
@@ -1573,7 +1589,8 @@ XdgRegistry::Result XdgRegistry::transact(const Choices &choices, const Versions
         auto apps = resolve(mime, &current, &error, &original);
         if (error) return fail(error);
         const auto &expected = base.at(mime);
-        if (current.directory != config || current.filename != filename || current.filename != expected.filename ||
+        if ((expected.guard_profile && !same_version(snapshot, expected.profile)) ||
+            current.directory != config || current.filename != filename || current.filename != expected.filename ||
             current.inherited != expected.inherited || current.lines != expected.lines ||
             current.parent_lines != expected.parent_lines || current.handlers != expected.handlers) {
             result.mime = mime;

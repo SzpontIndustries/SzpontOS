@@ -126,9 +126,15 @@ public:
         std::vector<Layer> inherited;
         std::vector<std::string> handlers; // ranked choices, then discovered paths in byte order
         bool local_default{};
+        file_version_t profile{};
+        bool guard_profile{};
     public:
         bool valid() const { return !directory.empty(); }
         bool has_local_default() const { return local_default; }
+        // Unlike has_local_default(), include stale IDs. Refuse lossy list conversion.
+        bool stored_default(std::string &desktop) const;
+        // Batch restores require one profile generation, even across unrelated keys.
+        bool require_profile(const Version &base);
     };
     using Versions = std::map<std::string, Version>;
     using Choices = std::map<std::string, std::string>; // empty ID removes the override
