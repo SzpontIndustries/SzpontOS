@@ -22,6 +22,7 @@
 #include <fcntl.h>
 #include <stdbool.h>
 #include <SzpontAccounts/terminal_auth.h>
+#include <SzpontSession/settings_recovery.h>
 
 #define SUDO_TIMEOUT_SECS 300 /* 5 minutes credential cache */
 #define SUDO_RUN_DIR "/var/run"
@@ -136,6 +137,46 @@ static bool is_user_authorized(const char *username, uid_t uid) {
     return false;
 }
 
+static int run_login_shell(const char *home, const char *shell, int argc, char **argv) {
+    if (!home || home[0] != '/') {
+        fprintf(stderr, "sudo: missing or invalid home directory\n");
+        return 1;
+    }
+    if (chdir(home) || access(home, X_OK)) {
+        fprintf(stderr, "sudo: cannot enter home directory '%s': %s\n", home, strerror(errno));
+        return 1;
+    }
+    if (setenv("TERM", "xterm-256color", 1) || setenv("COLORTERM", "truecolor", 1) ||
+        setenv("ENV", "/etc/shrc", 1) || setenv("XDG_SESSION_TYPE", "tty", 1) ||
+        settings_login(home, SETTINGS_CONSOLE)) {
+        perror("sudo: cannot activate login environment");
+        return 1;
+    }
+
+    const char *base = strrchr(shell, '/');
+    base = base ? base + 1 : shell;
+    char *name = malloc(strlen(base) + 2);
+    char **args = calloc((size_t)argc + 5, sizeof(*args));
+    if (!name || !args) {
+        perror("sudo: login shell arguments");
+        return 1;
+    }
+    name[0] = '-';
+    strcpy(name + 1, base);
+    args[0] = name;
+    if (argc) {
+        /* Pass command arguments literally, without parsing them as shell source. */
+        args[1] = "-c";
+        args[2] = "\"$@\"";
+        args[3] = name;
+        memcpy(args + 4, argv, (size_t)argc * sizeof(*args));
+    }
+    execve(shell, args, environ);
+    int error = errno;
+    fprintf(stderr, "sudo: cannot execute shell '%s': %s\n", shell, strerror(error));
+    return error == ENOENT ? 127 : 126;
+}
+
 int main(int argc, char *argv[]) {
     uid_t real_uid = getuid();
     gid_t real_gid = getgid();
@@ -205,7 +246,8 @@ int main(int argc, char *argv[]) {
             arg_idx++;
             continue;
         }
-        if (strcmp(argv[arg_idx], "-u") == 0) {
+        if (!strcmp(argv[arg_idx], "-u") || !strcmp(argv[arg_idx], "-iu")) {
+            if (argv[arg_idx][1] == 'i') login_shell_flag = true;
             arg_idx++;
             if (arg_idx >= argc) {
                 fprintf(stderr, "sudo: option requires an argument -- u\n");
@@ -304,40 +346,11 @@ int main(int argc, char *argv[]) {
         target_gid_val = grp->gr_gid;
     }
 
-    /* Setup target command */
-    char *cmd_path = NULL;
-    char **cmd_argv = NULL;
-
     const char *target_shell = (target_pw->pw_shell && *target_pw->pw_shell) ? target_pw->pw_shell : "/bin/sh";
-
-    if (login_shell_flag) {
-        cmd_path = (char *)target_shell;
-        cmd_argv = (char **)malloc(3 * sizeof(char *));
-        cmd_argv[0] = (char *)target_shell;
-        cmd_argv[1] = (char *)"-l";
-        cmd_argv[2] = NULL;
-    } else if (shell_flag || arg_idx >= argc) {
-        cmd_path = (char *)target_shell;
-        if (arg_idx < argc) {
-            /* Execute args under shell */
-            cmd_argv = (char **)malloc((argc - arg_idx + 3) * sizeof(char *));
-            cmd_argv[0] = (char *)target_shell;
-            cmd_argv[1] = (char *)"-c";
-            cmd_argv[2] = argv[arg_idx];
-            cmd_argv[3] = NULL;
-        } else {
-            /* Interactive shell */
-            cmd_argv = (char **)malloc(2 * sizeof(char *));
-            cmd_argv[0] = (char *)target_shell;
-            cmd_argv[1] = NULL;
-        }
-    } else {
-        cmd_path = argv[arg_idx];
-        cmd_argv = &argv[arg_idx];
-    }
 
     /* Transition credentials */
     if (initgroups(target_pw->pw_name, target_gid_val) != 0) {
+        perror("sudo: initgroups");
         return 1;
     }
     close(lock);
@@ -350,33 +363,33 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    /* Configure environment */
-    if (clearenv()) return 1;
-    setenv("USER", target_pw->pw_name, 1);
-    setenv("LOGNAME", target_pw->pw_name, 1);
-    setenv("HOME", target_pw->pw_dir ? target_pw->pw_dir : "/", 1);
-    setenv("SHELL", target_shell, 1);
+    if (getuid() != target_pw->pw_uid || geteuid() != target_pw->pw_uid ||
+        getgid() != target_gid_val || getegid() != target_gid_val) {
+        fprintf(stderr, "sudo: failed to switch credentials\n");
+        return 1;
+    }
 
     char uid_str[32], gid_str[32];
     snprintf(uid_str, sizeof(uid_str), "%d", real_uid);
     snprintf(gid_str, sizeof(gid_str), "%d", real_gid);
-    setenv("SUDO_USER", caller_name, 1);
-    setenv("SUDO_UID", uid_str, 1);
-    setenv("SUDO_GID", gid_str, 1);
-
-    /* Secure default PATH */
-    setenv("PATH", "/bin:/usr/bin:/usr/tbin:/sbin:/usr/sbin", 1);
-
-    if (login_shell_flag) {
-        if (target_pw->pw_dir && *target_pw->pw_dir) {
-            chdir(target_pw->pw_dir);
-        }
+    if (clearenv() || setenv("USER", target_pw->pw_name, 1) ||
+        setenv("LOGNAME", target_pw->pw_name, 1) ||
+        setenv("HOME", target_pw->pw_dir ? target_pw->pw_dir : "/", 1) ||
+        setenv("SHELL", target_shell, 1) || setenv("SUDO_USER", caller_name, 1) ||
+        setenv("SUDO_UID", uid_str, 1) || setenv("SUDO_GID", gid_str, 1) ||
+        setenv("PATH", "/bin:/usr/bin:/usr/tbin:/sbin:/usr/sbin", 1)) {
+        perror("sudo: command environment");
+        return 1;
     }
 
-    /* Execute target command */
-    execvp(cmd_path, cmd_argv);
+    if (login_shell_flag)
+        return run_login_shell(target_pw->pw_dir, target_shell, argc - arg_idx, argv + arg_idx);
+
+    char *shell_args[] = { (char *)target_shell, arg_idx < argc ? "-c" : NULL, argv[arg_idx], NULL };
+    char **cmd_argv = shell_flag || arg_idx == argc ? shell_args : argv + arg_idx;
+    execvp(cmd_argv[0], cmd_argv);
 
     /* If execvp returned, execution failed */
-    fprintf(stderr, "sudo: %s: command not found\n", cmd_path);
+    fprintf(stderr, "sudo: %s: command not found\n", cmd_argv[0]);
     return 127;
 }
