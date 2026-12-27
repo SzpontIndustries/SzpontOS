@@ -1,5 +1,6 @@
 #pragma once
 
+#include <SzpontUI/Widgets/TextArea.hpp>
 #include <string>
 #include <memory>
 #include <optional>
@@ -50,7 +51,9 @@ struct Buffer {
     static Buffer decode(const std::string &bytes);
     std::string serialize() const;
     std::string format() const;
-    void edit(const std::string &contents, size_t cursor_line);
+    std::string metadata() const;
+    void restore_metadata(std::string_view data);
+    void edit(const SzpontUI::TextArea::Change &change);
 };
 
 struct Document {

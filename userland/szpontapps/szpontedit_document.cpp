@@ -433,14 +433,54 @@ Buffer Buffer::decode(const std::string &bytes) {
     return out;
 }
 
-void Buffer::edit(const std::string &contents, size_t cursor_line) {
-    // TextArea leaves the caret immediately after a replacement, including
-    // undo/redo. Anchor at that boundary even for repeated identical lines.
-    size_t count = std::count(contents.begin(), contents.end(), '\n');
-    size_t suffix = std::min(endings.size(), count - std::min(count, cursor_line));
-    if (count > endings.size()) endings.insert(endings.size() - suffix, count - endings.size(), preferred);
-    else if (count < endings.size()) endings.erase(count - suffix, endings.size() - count);
-    text = contents;
+// Format-only history entries use the same prefix as R3 recovery snapshots.
+std::string Buffer::metadata() const {
+    std::string data{preferred, char('0' + bom + 2 * converted)};
+    data += endings;
+    return data;
+}
+
+void Buffer::restore_metadata(std::string_view data) {
+    preferred = data[0];
+    bom = (data[1] - '0') & 1;
+    converted = (data[1] - '0') & 2;
+    endings.assign(data.substr(2));
+}
+
+void Buffer::edit(const SzpontUI::TextArea::Change &change) {
+    using Direction = SzpontUI::TextArea::Direction;
+    auto &tags = change.metadata;
+    const bool undo = change.direction == Direction::Undo;
+    if (change.metadata_only) {
+        restore_metadata(undo ? tags.before : tags.after);
+        return;
+    }
+    if (change.direction == Direction::Commit && !change.line_indent) {
+        auto breaks = [](std::string_view s) -> size_t { return std::count(s.begin(), s.end(), '\n'); };
+        tags.before = endings.substr(change.line, breaks(change.removed));
+        // Enter and plain logical breaks use the document default. Explicit
+        // CR/CRLF clipboard input retains its own map, never its BOM flag.
+        auto inserted = change.input.find('\r') == change.input.npos
+            ? std::string(breaks(change.input), preferred) : decode(std::string(change.input)).endings;
+        if (!change.count) tags.after = std::move(inserted);
+        else {
+            // Replace All is one splice, but the gaps between hits are copies.
+            size_t offset = 0, line = 0;
+            for (size_t i = 0; i < change.count; ++i) {
+                const auto &hit = change.matches[i];
+                size_t start = hit.start - change.position;
+                size_t gap = breaks(change.removed.substr(offset, start - offset));
+                tags.after.append(tags.before, line, gap);
+                tags.after += inserted;
+                line += gap + breaks(change.removed.substr(start, hit.end - hit.start));
+                offset = hit.end - change.position;
+            }
+        }
+    }
+    // Indentation only changes prefixes, so its separator slice stays in place.
+    if (!change.line_indent)
+        endings.replace(change.line, (undo ? tags.after : tags.before).size(), undo ? tags.before : tags.after);
+    text.replace(change.position, change.removed.size(), change.inserted);
 }
 
 std::string Buffer::serialize() const {
@@ -599,10 +639,7 @@ bool read_record(int fd, Recovery &item, unsigned long &sequence) {
         if (split == payload.npos || split > SzpontUI::max_text_bytes + 2 ||
             payload.size() - split - 1 > SzpontUI::max_text_bytes ||
             payload[1] < '0' || payload[1] > '3') return false;
-        buffer.preferred = payload[0];
-        buffer.bom = (payload[1] - '0') & 1;
-        buffer.converted = (payload[1] - '0') & 2;
-        buffer.endings = payload.substr(2, split - 2);
+        buffer.restore_metadata(std::string_view(payload).substr(0, split));
         buffer.text = payload.substr(split + 1);
         if (std::string_view("LWC").find(buffer.preferred) == std::string_view::npos ||
             buffer.endings.find_first_not_of("LWC") != std::string::npos ||
@@ -954,8 +991,7 @@ bool RecoveryStore::publish(const Document &doc, const Buffer &buffer, std::stri
     const auto &id = doc.identity;
     // R3 keeps logical text even when CRLF expansion would prevent saving.
     // Include the default even for a document with no remaining line breaks.
-    std::string text{buffer.preferred, char('0' + buffer.bom + 2 * buffer.converted)};
-    text += buffer.endings;
+    auto text = buffer.metadata();
     text += ':';
     text += buffer.text;
     RecoveryHeader h{{}, sequence_ + 1, doc.path.size(), doc.saved.size(), text.size(), doc.version,

@@ -40,6 +40,25 @@ public:
     // Zero-based, like line()/column(). Inside a tab, stop before it.
     // Positions beyond the line or document leave the selection intact.
     bool set_cursor(size_t row, size_t column = 0);
+    struct Match {
+        uint32_t start, end; // Half-open byte range in text_, bounded by max_bytes.
+        bool operator<(size_t position) const { return start < position; }
+    };
+    enum class Direction { Commit, Undo, Redo };
+    struct Metadata { std::string before, after; };
+    struct Change {
+        Direction direction;
+        size_t position, line;
+        std::string_view removed, inserted;
+        Metadata &metadata; // Filled on commit; retained with the bounded history entry.
+        bool metadata_only, line_indent;
+        // Original input and disjoint source ranges are valid during commit only.
+        std::string_view input;
+        const Match *matches;
+        size_t count;
+    };
+    void commit_metadata(Metadata metadata);
+    Signal<const Change &> on_edit;
     Signal<> on_changed;
     Signal<> on_cursor;
 
@@ -53,10 +72,6 @@ protected:
     void on_focus_out(Event &) override;
 
 private:
-    struct Match {
-        uint32_t start, end; // Half-open byte range in text_, bounded by max_bytes.
-        bool operator<(size_t position) const { return start < position; }
-    };
     struct Selection {
         size_t anchor, cursor;
         bool upstream;
@@ -67,11 +82,16 @@ private:
         std::string after;
         Selection original, result;
         bool line_indent;
+        Metadata metadata{};
+        bool metadata_only{false};
         uint64_t scope_revision{0};
         size_t scope_start{0}, scope_end{0};
     };
-    void apply(Edit &edit, bool reverse);
-    void commit_edit(size_t from, size_t to, std::string contents, bool line_indent = false);
+    void record(Edit edit, std::string_view input = {}, const Match *matches = nullptr, size_t count = 0);
+    void apply(Edit &edit, Direction direction, std::string_view input = {},
+               const Match *matches = nullptr, size_t count = 0);
+    void commit_edit(size_t from, size_t to, std::string contents, bool line_indent = false,
+                     std::string_view input = {}, const Match *matches = nullptr, size_t count = 0);
     void indent(bool remove);
     void insert_newline();
     void replace_selection(std::string_view contents);

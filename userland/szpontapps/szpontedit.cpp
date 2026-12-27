@@ -281,8 +281,12 @@ public:
             update();
         });
         bom_->on_click.connect([this]() {
-            buffer_.bom = !buffer_.bom;
-            changed();
+            Buffer target;
+            target.preferred = buffer_.preferred;
+            target.converted = buffer_.converted;
+            target.endings = buffer_.endings;
+            target.bom = !buffer_.bom;
+            text_->commit_metadata({buffer_.metadata(), target.metadata()});
             status(buffer_.bom ? "BOM will be written." : "BOM will be omitted.");
         });
         lf_->on_click.connect([this]() { convert(Buffer::lf); });
@@ -399,7 +403,17 @@ public:
             return true;
         });
         for (auto &area : {text_, alternate_}) {
-            area->on_changed.connect([this]() { text_changed(); });
+            area->on_edit.connect([this](const TextArea::Change &change) {
+                buffer_.edit(change);
+                if (!checkpoint_) return;
+                if (merge_undone_ && change.direction == TextArea::Direction::Commit) {
+                    checkpoint_.reset();
+                    merge_undone_ = false;
+                } else {
+                    merge_offset_ += change.direction == TextArea::Direction::Undo ? -1 : 1;
+                }
+            });
+            area->on_changed.connect([this]() { changed(); });
             area->on_cursor.connect([this]() {
                 update(status_rect_);
                 if (!position_timer_ && !document_->path.empty() && !closing_) {
@@ -422,30 +436,6 @@ public:
                 complete(std::move(job));
             }
         });
-    }
-
-    void text_changed() {
-        const auto &contents = text_->text();
-        if (contents.find('\r') != std::string::npos) {
-            // Clipboard input can include Windows or classic Mac breaks.
-            auto normalized = Buffer::decode(contents);
-            if (normalized.bom) normalized.text.insert(0, "\xef\xbb\xbf");
-            size_t row = text_->line() + std::count(normalized.endings.begin(), normalized.endings.end(), Buffer::cr);
-            auto column = text_->column();
-            buffer_.edit(normalized.text, row);
-            text_->set_text(std::move(normalized.text));
-            if (!text_->set_cursor(row, column)) text_->set_cursor(row);
-            return;
-        }
-        if (contents != buffer_.text) {
-            buffer_.edit(contents, text_->line());
-            // Undoing a join can reinsert a non-default separator. When
-            // back at the disk text, recover its exact map unless the
-            // user explicitly requested a document-wide conversion.
-            if (!buffer_.converted && contents == document_->baseline.text)
-                buffer_.endings = document_->baseline.endings;
-        }
-        changed();
     }
 
     bool ready() const { return io_.fd() >= 0; }
@@ -712,27 +702,26 @@ private:
 
     void history(bool redo) {
         if (modal() || closing_) return;
-        if (redo && !merge_undone_) return text_->redo();
-        if (!redo) {
-            auto before = revision_;
-            text_->undo();
-            // Native history is bounded. Never jump across evicted edits.
-            if (revision_ != before || !checkpoint_ || merge_undone_ || buffer_.text != merged_text_) return;
-        }
+        // Only cross at the exact history boundary, even for format-only
+        // changes, repeated text or edits evicted from the bounded stack.
+        if (!checkpoint_ || merge_offset_ != 0 || redo != merge_undone_)
+            return redo ? text_->redo() : text_->undo();
         std::swap(buffer_, *checkpoint_);
         merge_undone_ = !redo;
         swap_area();
-        changed(true);
+        changed();
         status(redo ? "Merge restored." : "Merge undone. Local buffer restored.");
     }
 
-    void changed(bool crossing_merge = false) {
-        if (!crossing_merge && merge_undone_) {
-            checkpoint_.reset();
-            merged_text_.clear();
-            merge_undone_ = false;
-        }
+    void reconcile_format() {
+        // Redo can restore a conversion that has since been saved.
+        if (buffer_.converted && buffer_.preferred == document_->baseline.preferred &&
+            buffer_.endings == document_->baseline.endings) buffer_.converted = false;
+    }
+
+    void changed() {
         ++revision_;
+        reconcile_format();
         format_->set_text(buffer_.format());
         bom_->set_text(buffer_.bom ? "Remove BOM" : "Add BOM");
         selection_->set_accent(text_->selection_limited());
@@ -743,10 +732,14 @@ private:
     }
 
     void convert(char ending) {
-        buffer_.converted = true;
-        buffer_.preferred = ending;
-        buffer_.endings.assign(buffer_.endings.size(), ending);
-        changed();
+        if (buffer_.preferred != ending || buffer_.endings.find_first_not_of(ending) != std::string::npos) {
+            Buffer target;
+            target.converted = true;
+            target.bom = buffer_.bom;
+            target.preferred = ending;
+            target.endings.assign(buffer_.endings.size(), ending);
+            text_->commit_metadata({buffer_.metadata(), target.metadata()});
+        }
         status("All lines: " + buffer_.format());
         focus_editor();
     }
@@ -823,7 +816,7 @@ private:
             checkpoint_ = std::make_unique<Buffer>(std::move(buffer_));
             merge_undone_ = false;
             buffer_ = std::move(job->buffer);
-            merged_text_ = buffer_.text;
+            merge_offset_ = 0;
             swap_area();
             text_->set_text(buffer_.text);
             if (dirty()) {
@@ -1139,7 +1132,7 @@ private:
     void install(Document document, Buffer *restored = nullptr, std::shared_ptr<RecoveryStore> store = {}) {
         remember_position();
         checkpoint_.reset();
-        merged_text_.clear();
+        merge_offset_ = 0;
         merge_undone_ = false;
         retire_session();
         if (restored) {
@@ -1351,7 +1344,7 @@ private:
         if (job->result == StoreResult::Saved || job->result == StoreResult::SyncPending) {
             if (job->document.path != document_->path) remember_position();
             document_ = std::make_shared<Document>(std::move(job->document));
-            if (job->revision == revision_) buffer_.converted = false;
+            reconcile_format();
             monitor_document();
             title();
             cancel_recovery();
@@ -1504,7 +1497,7 @@ private:
     std::shared_ptr<TextArea> text_{std::make_shared<TextArea>()};
     std::shared_ptr<TextArea> alternate_{std::make_shared<TextArea>()};
     std::unique_ptr<Buffer> checkpoint_;
-    std::string merged_text_;
+    int64_t merge_offset_{0};
     bool merge_undone_{false};
     std::shared_ptr<DialogPanel> dialog_{std::make_shared<DialogPanel>()};
     std::shared_ptr<FilePicker> picker_;

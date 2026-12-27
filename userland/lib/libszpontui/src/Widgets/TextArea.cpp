@@ -258,12 +258,21 @@ static size_t indent_offset(size_t pos, size_t from, std::string_view before,
     }
 }
 
-void TextArea::apply(Edit &edit, bool reverse) {
+void TextArea::apply(Edit &edit, Direction direction, std::string_view input,
+                     const Match *matches, size_t count) {
+    const bool reverse = direction == Direction::Undo;
     const auto &before = reverse ? edit.after : edit.before;
     const auto &contents = reverse ? edit.before : edit.after;
     const size_t from = edit.position, to = from + before.size();
     const Selection selection = reverse ? edit.original : edit.result;
     cancel_drag();
+    on_edit({direction, from, row_at(lines_, from), before, contents, edit.metadata,
+             edit.metadata_only, edit.line_indent, input, matches, count});
+    ++edit_revision_;
+    if (edit.metadata_only) {
+        on_changed();
+        return;
+    }
     if (limited_) {
         // Save the inverse range even when deletion collapses its endpoints.
         // A newly chosen search scope must instead follow the current edit.
@@ -286,7 +295,6 @@ void TextArea::apply(Edit &edit, bool reverse) {
     }
     ensure_layout();
     text_.replace(from, to - from, contents);
-    ++edit_revision_;
     reflow_edit(from, to, contents.size());
     first_row_ = std::min(first_row_, rows().size() - 1);
     index_matches();
@@ -297,17 +305,32 @@ void TextArea::apply(Edit &edit, bool reverse) {
     on_changed();
 }
 
+static std::string normalize_breaks(std::string_view input) {
+    if (input.find('\r') == input.npos) return std::string(input);
+    std::string result;
+    result.reserve(input.size());
+    for (size_t i = 0; i < input.size(); ++i) {
+        if (input[i] != '\r') result += input[i];
+        else {
+            result += '\n';
+            if (i + 1 < input.size() && input[i + 1] == '\n') ++i;
+        }
+    }
+    return result;
+}
+
 void TextArea::replace_selection(std::string_view contents) {
     auto from = std::min(anchor_, cursor_), to = std::max(anchor_, cursor_);
     if (from == to && contents.empty()) return;
-    if (text_.size() - (to - from) + contents.size() > max_bytes || !Utf8::valid(contents)) return;
-    commit_edit(from, to, std::string(contents));
+    if (contents.size() > max_bytes * 2) return;
+    auto normalized = normalize_breaks(contents);
+    if (normalized.size() > max_bytes - (text_.size() - (to - from)) || !Utf8::valid(normalized)) return;
+    commit_edit(from, to, std::move(normalized), false, contents);
 }
 
-void TextArea::commit_edit(size_t from, size_t to, std::string contents, bool line_indent) {
+void TextArea::commit_edit(size_t from, size_t to, std::string contents, bool line_indent,
+                           std::string_view input, const Match *matches, size_t count) {
     const size_t end = from + contents.size();
-    // SzpontEdit tracks mixed line endings at the end of each replacement,
-    // including undo. Prefix-only edits never add or remove line breaks.
     Selection original{to, to, false};
     Selection result{end, end, false};
     auto before = text_.substr(from, to - from);
@@ -316,18 +339,27 @@ void TextArea::commit_edit(size_t from, size_t to, std::string contents, bool li
         result = {indent_offset(anchor_, from, before, contents, anchor_ < cursor_),
                   indent_offset(cursor_, from, before, contents, cursor_ < anchor_), upstream_};
     }
+    record({from, std::move(before), std::move(contents), original, result, line_indent}, input, matches, count);
+}
+
+void TextArea::commit_metadata(Metadata metadata) {
+    Selection selection{anchor_, cursor_, upstream_};
+    record({0, {}, {}, selection, selection, false, std::move(metadata), true});
+}
+
+void TextArea::record(Edit edit, std::string_view input, const Match *matches, size_t count) {
     if (undo_.size() == 120) undo_.erase(undo_.begin());
-    undo_.push_back({from, std::move(before), std::move(contents), original, result, line_indent});
+    undo_.push_back(std::move(edit));
+    redo_.clear();
+    apply(undo_.back(), Direction::Commit, input, matches, count);
     size_t bytes = 0;
     for (auto i = undo_.rbegin(); i != undo_.rend(); ++i) {
-        bytes += i->before.size() + i->after.size();
+        bytes += i->before.size() + i->after.size() + i->metadata.before.size() + i->metadata.after.size();
         if (bytes > max_bytes * 3 && i != undo_.rbegin()) {
             undo_.erase(undo_.begin(), i.base());
             break;
         }
     }
-    redo_.clear();
-    apply(undo_.back(), false);
 }
 
 void TextArea::undo() {
@@ -335,7 +367,7 @@ void TextArea::undo() {
     auto edit = std::move(undo_.back());
     undo_.pop_back();
     redo_.push_back(std::move(edit));
-    apply(redo_.back(), true);
+    apply(redo_.back(), Direction::Undo);
 }
 
 void TextArea::redo() {
@@ -343,7 +375,7 @@ void TextArea::redo() {
     auto edit = std::move(redo_.back());
     redo_.pop_back();
     undo_.push_back(std::move(edit));
-    apply(undo_.back(), false);
+    apply(undo_.back(), Direction::Redo);
 }
 
 void TextArea::publish_primary() {
@@ -495,6 +527,10 @@ size_t TextArea::replace_matches(std::string_view replacement, bool all) {
     if (matches_.empty()) return 0;
     const auto current = current_match();
     if (!all && !current) return 0;
+    if (replacement.size() > max_bytes * 2) return std::string::npos;
+    const auto input = replacement;
+    auto normalized = normalize_breaks(input);
+    replacement = normalized;
     const size_t first = all ? 0 : current - 1;
     const size_t count = all ? matches_.size() : 1;
     size_t removed = 0;
@@ -515,7 +551,7 @@ size_t TextArea::replace_matches(std::string_view replacement, bool all) {
         copied = matches_[i].end;
     }
     const bool changed = std::string_view(text_).substr(start, end - start) != result;
-    if (changed) commit_edit(start, end, std::move(result));
+    if (changed) commit_edit(start, end, std::move(result), false, input, matches_.data() + first, count);
     // Don't wrap onto a hit inside the just-inserted text when it is the
     // only remaining source of matches. Explicit navigation can still find it.
     if (!all && !matches_.empty() && (!changed || matches_.back().start >= cursor_ ||
