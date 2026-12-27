@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <climits>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -690,6 +691,24 @@ ProfileSave ThemeManager::save_appearance(const Appearance &draft, const Appeara
     return result;
 }
 
+static bool write_appearance(FILE *file, const Appearance &appearance) {
+    const char *align = appearance.taskbar_align == "left" ? "left" : "center";
+    bool ok = fprintf(file, "theme=%s\nscale=%d\nwallpaper=%s\ntaskbar_align=%s\n",
+                      appearance.theme.c_str(), appearance.scale,
+                      appearance.wallpaper.c_str(), align) >= 0;
+    if (ok && appearance.has_pinned_apps)
+        ok = fprintf(file, "pinned_apps=%s\n", appearance.pinned_apps.c_str()) >= 0;
+    if (ok && !appearance.accent.empty() && appearance.accent != "auto")
+        ok = fprintf(file, "accent=%s\n", appearance.accent.c_str()) >= 0;
+    if (ok && appearance.panel_height >= 28 && appearance.panel_height <= 64)
+        ok = fprintf(file, "panel_height=%d\n", appearance.panel_height) >= 0;
+    if (ok && appearance.window_radius >= 0 && appearance.window_radius <= 24)
+        ok = fprintf(file, "window_radius=%d\n", appearance.window_radius) >= 0;
+    if (ok && appearance.border_width >= 0 && appearance.border_width <= 4)
+        ok = fprintf(file, "border_width=%d\n", appearance.border_width) >= 0;
+    return ok;
+}
+
 ProfileSave ThemeManager::publish_appearance(const Appearance &draft, const Appearance &base,
                                              AppearanceMerge &merge, std::string &error,
                                              const BeforePublish &before, Appearance &published) {
@@ -702,25 +721,206 @@ ProfileSave ThemeManager::publish_appearance(const Appearance &draft, const Appe
             }
             if (!published.has_pinned_apps) published.pinned_apps.clear();
             return validate_appearance(published, error);
-        },
-        [&](FILE *file) {
-            const auto &appearance = published;
-            const char *align = appearance.taskbar_align == "left" ? "left" : "center";
-            bool ok = fprintf(file, "theme=%s\nscale=%d\nwallpaper=%s\ntaskbar_align=%s\n",
-                         appearance.theme.c_str(), appearance.scale,
-                         appearance.wallpaper.c_str(), align) >= 0;
-            if (ok && appearance.has_pinned_apps)
-                ok = fprintf(file, "pinned_apps=%s\n", appearance.pinned_apps.c_str()) >= 0;
-            if (ok && !appearance.accent.empty() && appearance.accent != "auto")
-                ok = fprintf(file, "accent=%s\n", appearance.accent.c_str()) >= 0;
-            if (ok && appearance.panel_height >= 28 && appearance.panel_height <= 64)
-                ok = fprintf(file, "panel_height=%d\n", appearance.panel_height) >= 0;
-            if (ok && appearance.window_radius >= 0 && appearance.window_radius <= 24)
-                ok = fprintf(file, "window_radius=%d\n", appearance.window_radius) >= 0;
-            if (ok && appearance.border_width >= 0 && appearance.border_width <= 4)
-                ok = fprintf(file, "border_width=%d\n", appearance.border_width) >= 0;
-            return ok;
-        }, error, before);
+        }, [&](FILE *file) { return write_appearance(file, published); }, error, before);
+}
+
+bool PinIntent::valid_id(const std::string &id) {
+    return !id.empty() && id.size() <= NAME_MAX && id != "." && id != ".." &&
+           id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-") == std::string::npos;
+}
+
+namespace {
+// One account-wide queue. Only the prefix covered by the prepared version
+// may already have been installed; later requests must survive its recovery.
+struct PinJournal {
+    struct Header {
+        unsigned long magic{0x535a50494e530001UL}, prepared{};
+        file_version_t base{}, staged{};
+    } header;
+    std::vector<PinIntent> queue;
+    ProfileFile file{"taskbar-pins"};
+    static constexpr size_t limit = 65536;
+
+    static bool read_bytes(int fd, std::string &data) {
+        struct stat st{};
+        if (fstat(fd, &st) || st.st_uid != geteuid() || st.st_nlink != 1 || (st.st_mode & 0077) ||
+            st.st_size < off_t(sizeof(Header)) || st.st_size > off_t(limit)) return false;
+        data.resize(st.st_size);
+        for (size_t pos = 0; pos < data.size();) {
+            auto n = read(fd, data.data() + pos, data.size() - pos);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            pos += n;
+        }
+        return true;
+    }
+
+    bool load() {
+        if (file.open_locked(true) != ProfileRead::Loaded) return false;
+        std::string data;
+        auto state = snapshot(file, data, read_bytes);
+        if (state == ProfileRead::Missing) return true;
+        if (state != ProfileRead::Loaded) return false;
+        memcpy(&header, data.data(), sizeof(header));
+        if (header.magic != Header{}.magic || bool(header.prepared) != bool(header.staged.filesystem)) return false;
+        for (size_t pos = sizeof(header); pos < data.size();) {
+            auto end = data.find('\n', pos);
+            if (end == std::string::npos || (data[pos] != '+' && data[pos] != '-')) return false;
+            auto id = data.substr(pos + 1, end - pos - 1);
+            if (!PinIntent::valid_id(id)) return false;
+            queue.push_back({std::move(id), data[pos] == '+'});
+            pos = end + 1;
+        }
+        return header.prepared <= queue.size();
+    }
+
+    ProfileSave store(std::string &error, std::vector<PinIntent> *incoming = nullptr) {
+        std::string bytes(reinterpret_cast<const char *>(&header), sizeof(header));
+        for (const auto &edit : queue) {
+            bytes += edit.pin ? '+' : '-';
+            bytes += edit.id + "\n";
+        }
+        if (bytes.size() > limit) return ProfileSave::Failed;
+        auto result = file.publish([&](FILE *out) {
+            return fwrite(bytes.data(), 1, bytes.size(), out) == bytes.size();
+        }, {}, error);
+        // Refresh ProfileFile's expected version for the next conditional rename,
+        // including when a late error obscured the result of this one.
+        if (incoming && (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced))
+            incoming->clear();
+        std::string actual;
+        if (snapshot(file, actual, read_bytes) != ProfileRead::Loaded || actual != bytes)
+            return ProfileSave::Indeterminate;
+        if (incoming) incoming->clear();
+        if (result != ProfileSave::Saved && !sync_parent_directory(profile_directory() + "/taskbar-pins.conf"))
+            return ProfileSave::PublishedUnsynced;
+        return ProfileSave::Saved;
+    }
+};
+} // namespace
+
+ProfileSave ThemeManager::publish_pins(std::vector<PinIntent> &edits,
+                                        const std::vector<std::string> &defaults, std::string &error) {
+    error = "Cannot save the taskbar queue.";
+    PinJournal journal;
+    if (!journal.load()) return ProfileSave::Failed;
+    auto &queue = journal.queue;
+    auto &proof = journal.header;
+    const auto path = profile_directory() + "/appearance.conf";
+    if (!edits.empty()) {
+        for (const auto &edit : edits) if (!PinIntent::valid_id(edit.id)) {
+            error = "Invalid application identifier.";
+            return ProfileSave::Conflict;
+        }
+        queue.insert(queue.end(), edits.begin(), edits.end());
+        auto result = journal.store(error, &edits);
+        if (result != ProfileSave::Saved) return result;
+    } else if (!sync_parent_directory(path)) return ProfileSave::PublishedUnsynced;
+    if (queue.empty()) return ProfileSave::Saved;
+
+    // Always take the queue lock first. A busy appearance writer cannot stop
+    // logout from recording an intent for the next session.
+    ProfileFile file("appearance");
+    error = "Cannot lock or read appearance.conf.";
+    if (file.open_locked(true) != ProfileRead::Loaded) return ProfileSave::Failed;
+    Appearance current;
+    file_version_t version{};
+    auto state = file.snapshot([&](int fd, const std::string &) {
+        return !fversion(fd, &version) && load_appearance(fd, current);
+    });
+    if (state != ProfileRead::Loaded && state != ProfileRead::Missing) return ProfileSave::Indeterminate;
+
+    auto ids = defaults;
+    if (current.has_pinned_apps) {
+        ids.clear();
+        const auto &list = current.pinned_apps;
+        for (size_t pos = 0; !list.empty();) {
+            auto end = list.find(',', pos);
+            auto id = trim(list.substr(pos, end - pos));
+            if (!PinIntent::valid_id(id)) return ProfileSave::Failed;
+            if (std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(std::move(id));
+            if (end == std::string::npos) break;
+            pos = end + 1;
+        }
+    }
+    auto confirm = [&] {
+        file_version_t after{};
+        if (!sync_parent_directory(path)) return ProfileSave::PublishedUnsynced;
+        if (!named_version(path, after) || !same_version(version, after)) return ProfileSave::Indeterminate;
+        return ProfileSave::Saved;
+    };
+    bool rejected = false;
+    if (proof.prepared && !same_version(version, proof.base)) {
+        // Installed, or superseded by a newer profile. A later wallpaper
+        // change is harmless; a later opposite pin must win over replay.
+        auto result = confirm();
+        if (result != ProfileSave::Saved) return result;
+        if (!same_version(version, proof.staged)) {
+            std::map<std::string, bool> wanted;
+            for (size_t i = 0; i < proof.prepared; ++i) wanted[queue[i].id] = queue[i].pin;
+            for (const auto &[id, pin] : wanted)
+                if ((std::find(ids.begin(), ids.end(), id) != ids.end()) != pin) rejected = true;
+        }
+        queue.erase(queue.begin(), queue.begin() + proof.prepared);
+        proof = {};
+    }
+    size_t length = ids.empty() ? 0 : ids.size() - 1;
+    for (const auto &id : ids) length += id.size();
+    for (const auto &edit : queue) {
+        auto it = std::find(ids.begin(), ids.end(), edit.id);
+        if (edit.pin && it == ids.end()) {
+            auto extra = edit.id.size() + !ids.empty();
+            if (length + extra > 1024) { rejected = true; continue; }
+            length += extra;
+            ids.push_back(edit.id);
+        } else if (!edit.pin && it != ids.end()) {
+            length -= it->size() + (ids.size() > 1);
+            ids.erase(it);
+        }
+    }
+    Appearance next = current;
+    next.has_pinned_apps = true;
+    next.pinned_apps.clear();
+    for (const auto &id : ids) {
+        if (!next.pinned_apps.empty()) next.pinned_apps += ',';
+        next.pinned_apps += id;
+    }
+    if (!queue.empty() && !(next == current)) {
+        if (validate_appearance(next, error) != ProfileSave::Saved) return ProfileSave::Failed;
+        BeforePublish prepare = [&](const std::string &target, int fd) {
+            if (target != path || fversion(fd, &proof.staged) || !proof.staged.filesystem) return false;
+            proof.base = version;
+            proof.prepared = queue.size();
+            std::string journal_error;
+            return journal.store(journal_error) == ProfileSave::Saved;
+        };
+        auto result = file.publish([&](FILE *out) { return write_appearance(out, next); }, prepare, error,
+            [&](int fd, const std::string &) {
+                Appearance decoded;
+                return load_appearance(fd, decoded) && decoded == next;
+            });
+        if (result != ProfileSave::Saved) {
+            if (result == ProfileSave::Failed) {
+                // A definite pre-rename failure must not look like a later
+                // override if another writer changes the wallpaper first.
+                proof = {};
+                std::string journal_error;
+                journal.store(journal_error);
+            }
+            return result == ProfileSave::Conflict ? ProfileSave::Indeterminate : result;
+        }
+    } else if (!queue.empty()) {
+        auto result = confirm();
+        if (result != ProfileSave::Saved) return result;
+    }
+    queue.clear();
+    proof = {};
+    auto result = journal.store(error);
+    if (result == ProfileSave::Saved && rejected) {
+        error = "Some taskbar changes were superseded or exceeded the profile limit.";
+        return ProfileSave::Conflict;
+    }
+    return result;
 }
 
 } // namespace SzpontUI

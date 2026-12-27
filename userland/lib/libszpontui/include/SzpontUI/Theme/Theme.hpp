@@ -67,6 +67,12 @@ enum class ProfileSave { Failed, Conflict, PublishedUnsynced, Saved, Indetermina
 
 using BeforePublish = std::function<bool(const std::string &, int)>;
 
+struct PinIntent {
+    std::string id;
+    bool pin;
+    static bool valid_id(const std::string &id);
+};
+
 class AppearanceMerge {
 public:
     struct Conflict {
@@ -115,6 +121,10 @@ public:
     Appearance read_appearance(ProfileRead *status) const;
     // Disk-only operations for background transactions; no signals or theme selection.
     static Appearance snapshot_appearance(ProfileRead &status);
+    // Worker only. Consumes edits when transferred to the account journal.
+    // An empty batch resumes interrupted publication or directory sync.
+    static ProfileSave publish_pins(std::vector<PinIntent> &edits,
+                                    const std::vector<std::string> &defaults, std::string &error);
     static ProfileSave publish_appearance(const Appearance &draft, const Appearance &base, AppearanceMerge &merge,
                                           std::string &error, const BeforePublish &before, Appearance &published);
     bool save_appearance(const Appearance &appearance, std::string &error);

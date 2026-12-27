@@ -160,6 +160,30 @@ bool start_worker(const std::shared_ptr<Job> &job) {
     return !error;
 }
 
+struct PinJob {
+    int fd{eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)};
+    std::atomic<bool> done{false};
+    std::vector<PinIntent> edits;
+    std::vector<std::string> defaults;
+    ProfileSave result{ProfileSave::Failed};
+    std::string error;
+
+    ~PinJob() { if (fd >= 0) close(fd); }
+
+    static void *run(void *arg) {
+        std::unique_ptr<std::shared_ptr<PinJob>> owner(static_cast<std::shared_ptr<PinJob> *>(arg));
+        auto &job = **owner;
+        try {
+            job.result = ThemeManager::publish_pins(job.edits, job.defaults, job.error);
+        } catch (const std::bad_alloc &) {
+            job.result = ProfileSave::Indeterminate;
+        }
+        job.done = true;
+        while (eventfd_write(job.fd, 1) < 0 && errno == EINTR) {}
+        return nullptr;
+    }
+};
+
 struct ConfigScan {
     explicit ConfigScan(const ConfigSources &paths) : sources(paths) {}
     ConfigSources sources;
@@ -284,6 +308,7 @@ public:
     ~DesktopSession() {
         app_.cancel_timer(document_timer_);
         if (history_.fd >= 0) app_.unwatch_fd(history_.fd);
+        if (pin_job_) app_.unwatch_fd(pin_job_->fd);
         clipboard_.on_history_changed = {};
         app_.cancel_timer(maintenance_);
         app_.cancel_timer(scan_timer_);
@@ -506,12 +531,17 @@ public:
         apply_appearance();
         panel_.show();
         refresh_panel();
+        if (!session_system_only()) {
+            pins_pending_ = true;
+            poll_pins(); // Resume the account journal even without a new click.
+        }
         refresh_session();
         if (!scan_timer_) start_scan();
         maintenance_ = app_.set_interval(1000, [this]() {
             // Release the X window outside the close / on_paths signal stack.
             if (picker_ && !picker_->is_visible()) picker_.reset();
             history_.poll();
+            poll_pins();
             if (config_scan_ && config_scan_->done) complete_config();
             if (!config_scan_ && !config_timer_ && ++config_ticks_ >= 5) start_config();
             // A withdrawn frame or a missed RandR notification must also abort the trial.
@@ -547,6 +577,14 @@ public:
             }
         }
         stop_documents();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        pin_retry_ = {};
+        while (pins_pending_ && std::chrono::steady_clock::now() < deadline) {
+            poll_pins(true);
+            if (!pins_pending_) break;
+            usleep(10000);
+        }
+        if (pins_pending_) fputs("[szpontdesktop] Taskbar changes unconfirmed at logout.\n", stderr);
         history_.finish();
         clipboard_.shutdown();
         end_trial(false);
@@ -1075,8 +1113,11 @@ private:
     }
 
     void apply_appearance() {
+        // Inotify can observe rename before the worker confirms durability.
+        auto confirmed = std::move(config_.pinned_apps);
         config_ = base_;
         config_.apply(ThemeManager::instance().appearance(), explicit_alignment_);
+        if (pins_pending_) config_.pinned_apps = std::move(confirmed);
         int panel_height = std::min(ui_px(std::max(34, config_.panel_height)),
                                     std::max(ui_px(34), size_.height / 5));
         int bottom_reserved = panel_height + ui_px(10) + ui_px(6);
@@ -1332,26 +1373,70 @@ private:
     }
 
     void pin_app(const std::string &id, bool pin) {
-        auto &theme = ThemeManager::instance();
-        std::string error;
-        auto result = theme.update_appearance([&](Appearance &settings) {
-            auto current = base_;
-            current.apply(settings);
-            auto &ids = current.pinned_apps;
-            if (pin && std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
-            if (!pin) ids.erase(std::remove(ids.begin(), ids.end(), id), ids.end());
-            settings.has_pinned_apps = true;
-            settings.pinned_apps.clear();
-            for (const auto &entry : ids) {
-                if (!settings.pinned_apps.empty()) settings.pinned_apps += ",";
-                settings.pinned_apps += entry;
+        if (logout_ != Logout::Idle) return;
+        if (session_system_only()) {
+            panel_.report("Profile protected", "Profil jest chroniony");
+            return;
+        }
+        if (!PinIntent::valid_id(id)) {
+            panel_.report("Invalid application identifier", "Nieprawidłowy identyfikator aplikacji");
+            return;
+        }
+        pin_edits_.push_back({id, pin});
+        last_pin_ = pin_edits_.back();
+        pins_pending_ = true;
+        pin_retry_ = {};
+        poll_pins();
+    }
+
+    void poll_pins(bool finishing = false) {
+        using Clock = std::chrono::steady_clock;
+        if (!pins_pending_) return;
+        if (pin_job_) {
+            if (!pin_job_->done) return;
+            auto job = std::move(pin_job_);
+            app_.unwatch_fd(job->fd);
+            const bool rejected = job->result == ProfileSave::Conflict;
+            if (!rejected) pin_edits_.insert(pin_edits_.begin(), job->edits.begin(), job->edits.end());
+            if (job->result == ProfileSave::Saved || rejected) {
+                pin_delay_ = 1;
+                pin_retry_ = {};
+                pins_pending_ = !pin_edits_.empty();
+                if (!pins_pending_ && !finishing) {
+                    ThemeManager::instance().refresh_profile(true);
+                    apply_appearance();
+                    if (last_pin_) {
+                        const auto &ids = config_.pinned_apps;
+                        bool present = std::find(ids.begin(), ids.end(), last_pin_->id) != ids.end();
+                        if (rejected || present != last_pin_->pin)
+                            panel_.report("Taskbar change not confirmed", "Nie potwierdzono zmiany paska zadań");
+                        else panel_.report(present ? "Pinned to taskbar" : "Unpinned from taskbar",
+                                           present ? "Przypięto do paska zadań" : "Odpięto od paska zadań");
+                        last_pin_.reset();
+                    }
+                }
+            } else {
+                if (pin_delay_ == 1 && !finishing) {
+                    fprintf(stderr, "[szpontdesktop] Taskbar update pending: %s\n", job->error.c_str());
+                    panel_.report("Taskbar save unconfirmed; retrying…", "Ponawiam niepotwierdzony zapis paska…");
+                }
+                if (pin_edits_.empty() || !job->edits.empty())
+                    pin_retry_ = Clock::now() + std::chrono::milliseconds(finishing ? 250 : 1000 * pin_delay_);
+                pin_delay_ = std::min(16, pin_delay_ * 2);
             }
-            return true;
-        }, error);
-        if (result == ProfileSave::PublishedUnsynced) panel_.report(error, "Zastosowano, ale zapis na dysku nie został potwierdzony");
-        else if (result != ProfileSave::Saved) panel_.report(error, "Nie udało się zapisać ustawień paska zadań");
-        else panel_.report(pin ? "Pinned to taskbar" : "Unpinned from taskbar",
-                           pin ? "Przypięto do paska zadań" : "Odpięto od paska zadań");
+        }
+        if (!pins_pending_ || Clock::now() < pin_retry_) return;
+        auto job = std::make_shared<PinJob>();
+        job->defaults = base_.pinned_apps;
+        job->edits.swap(pin_edits_);
+        if (!start_worker(job)) {
+            pin_edits_.swap(job->edits);
+            if (!finishing) panel_.report("Taskbar save delayed", "Zapis paska zadań opóźniony");
+            pin_retry_ = Clock::now() + std::chrono::seconds(1);
+            return;
+        }
+        pin_job_ = std::move(job);
+        app_.watch_fd(pin_job_->fd, [this] { poll_pins(); });
     }
 
     enum class Logout { Idle, Waiting, Decision };
@@ -1542,6 +1627,12 @@ private:
     size_t document_count_{};
     TimerId document_timer_{};
     LaunchHistory history_;
+    std::shared_ptr<PinJob> pin_job_;
+    std::vector<PinIntent> pin_edits_;
+    std::optional<PinIntent> last_pin_;
+    bool pins_pending_{};
+    int pin_delay_{1};
+    std::chrono::steady_clock::time_point pin_retry_{};
     std::vector<std::string> recent_launches_, early_shortcuts_;
     SessionMenu session_;
     LogoutWindow remaining_;
