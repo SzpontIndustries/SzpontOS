@@ -26,7 +26,7 @@ static struct {
     enum { LIST_NONE, LIST_MATCH, LIST_WITHOUT } list;
     Encoding encoding;
     enum { BINARY_REPORT, BINARY_TEXT, BINARY_SKIP } binary;
-    bool recursive, follow, color, multiple, only, context;
+    bool recursive, follow, color, multiple, only, context, column;
     size_t before, after, limit;
     char syntax, prefix;
 } opt = {.limit = (size_t)-1};
@@ -44,13 +44,17 @@ static size_t npatterns, capacity;
 
 static void usage(void) {
     fprintf(stderr, "Usage: grep [-ivnclLZqxwHhoaI] [-rR] [-EF] [-A N] [-B N] [-C N] [-m N]\n"
-                    "            [--encoding=NAME] [--files0-from=FILE] [-e pattern] [-f file]\n"
+                    "            [--column] [--encoding=NAME] [--files0-from=FILE] [-e pattern] [-f file]\n"
                     "            [pattern] [file ...]\n"
                     "  --files0-from=FILE  Read literal NUL-terminated paths instead of file operands\n"
                     "                      (- for stdin; cannot share stdin with -f -)\n"
                     "  --encoding=NAME  Input: auto (default; detect UTF BOM), UTF-8, UTF-16LE,\n"
                     "                   UTF-16BE, Windows-1250 (cp1250), ISO-8859-2 (latin2)\n"
                     "                   Patterns and decoded output use UTF-8\n"
+                    "  --column  Print file:line:column:text (omit file with -h); one-based\n"
+                    "            SzpontEdit graphemes, tab stops every 4 columns. Use the first\n"
+                    "            match (including empty), or each non-empty match with -o.\n"
+                    "            No column for context or -v; ignored with -c, -l, -L, -q.\n"
                     "  -A  Print N lines after each selected line\n"
                     "  -B  Print N lines before each selected line\n"
                     "  -C  Print N lines on both sides\n"
@@ -387,13 +391,41 @@ static size_t previous_char(const char *line, size_t pos) {
     return pos - 1;
 }
 
-static bool word_char(const char *line, size_t len, size_t pos) {
-    if (pos == len) return false;
-    const unsigned char *s = (const unsigned char *)line + pos;
-    size_t width = char_width(line + pos, len - pos);
-    if (width == 1) return *s == '_' || (*s < 128 && iswalnum(*s));
+static unsigned scalar_at(const char *text, size_t width) {
+    const unsigned char *s = (const unsigned char *)text;
+    if (width == 1) return *s;
     unsigned c = *s & (0x7f >> width);
     for (size_t i = 1; i < width; ++i) c = (c << 6) | (s[i] & 63);
+    return c;
+}
+
+typedef struct {
+    size_t offset, column, next;
+    unsigned previous;
+} LineCursor;
+
+/* Hits arrive in byte order. Walk each scalar once, mapping hits inside a
+ * grapheme to its leading cursor position and an end anchor to the next one. */
+static size_t match_column(LineCursor *cursor, const char *line, size_t len, size_t start) {
+    while (cursor->offset <= start && cursor->offset < len) {
+        const char *p = line + cursor->offset;
+        size_t width = char_width(p, len - cursor->offset);
+        unsigned c = scalar_at(p, width);
+        if (editor_boundary(cursor->previous, c)) {
+            cursor->column = cursor->next;
+            cursor->next += c == '\t' ? 4 - cursor->column % 4 : 1;
+        }
+        cursor->previous = c;
+        cursor->offset += width;
+    }
+    return 1 + (start == len ? cursor->next : cursor->column);
+}
+
+static bool word_char(const char *line, size_t len, size_t pos) {
+    if (pos == len) return false;
+    size_t width = char_width(line + pos, len - pos);
+    unsigned c = scalar_at(line + pos, width);
+    if (width == 1) return c == '_' || (c < 128 && iswalnum(c));
     return iswalnum(c) || (c >= 0x0300 && c <= 0x036f) ||
            (c >= 0x1ab0 && c <= 0x1aff) || (c >= 0x1dc0 && c <= 0x1dff) ||
            (c >= 0x20d0 && c <= 0x20ff) || (c >= 0xfe20 && c <= 0xfe2f);
@@ -455,7 +487,7 @@ static int matches(const char *line, size_t len, const char *name, size_t number
         if (!have || hit.rm_so < best->rm_so || (hit.rm_so == best->rm_so && hit.rm_eo > best->rm_eo))
             *best = hit;
         have = true;
-        if (!opt.only) break;
+        if (!opt.only && (!opt.column || opt.invert || best->rm_so == 0)) break;
     }
     return have;
 }
@@ -500,11 +532,13 @@ static bool emit_name(const char *name, char sep) {
            fputc(opt.null_names ? '\0' : sep, stdout) != EOF && !ferror(stdout);
 }
 
-static bool emit(const char *prefix, size_t number, char sep, const char *text, size_t len) {
+static bool emit(const char *prefix, size_t number, size_t column, char sep, const char *text, size_t len) {
     if (prefix && opt.color) {
         if (printf("\033[35m%s\033[0m%c", prefix, sep) < 0) return false;
     } else if (prefix && !emit_name(prefix, sep)) return false;
     if (opt.number && printf(opt.color ? "\033[32m%zu\033[0m%c" : "%zu%c", number, sep) < 0) return false;
+    /* TerminalSession needs a space after the diagnostic token on a TTY. */
+    if (column && printf(opt.color ? "\033[32m%zu\033[0m: " : "%zu:", column) < 0) return false;
     return fwrite(text, 1, len, stdout) == len && fputc('\n', stdout) != EOF && !ferror(stdout);
 }
 
@@ -533,7 +567,7 @@ static void grep_file(Input *file, const char *name, bool nested) {
         if (match < 0) goto done;
         if (match == opt.invert) {
             if (trailing) {
-                if (!emit(prefix, number, '-', line, len)) goto write_error;
+                if (!emit(prefix, number, 0, '-', line, len)) goto write_error;
                 --trailing;
                 last = number;
             } else if (!file->binary && opt.before && !remember(&history, line, len)) {
@@ -551,10 +585,14 @@ static void grep_file(Input *file, const char *name, bool nested) {
             fprintf(stderr, "grep: %s: binary file matches\n", name);
             break;
         }
+        LineCursor cursor = {0};
         if (opt.only) {
             while (match) {
                 size_t start = hit.rm_so, end = hit.rm_eo;
-                if (end > start && !emit(prefix, number, ':', line + start, end - start)) goto write_error;
+                if (end > start) {
+                    size_t column = opt.column ? match_column(&cursor, line, len, start) : 0;
+                    if (!emit(prefix, number, column, ':', line + start, end - start)) goto write_error;
+                }
                 if (end == len) break;
                 if (end == start) end += char_width(line + end, len - end);
                 if (end == len) break;
@@ -567,10 +605,11 @@ static void grep_file(Input *file, const char *name, bool nested) {
             if (puts("--") == EOF) goto write_error;
         }
         while (history.head) {
-            if (!emit(prefix, number - history.count, '-', history.head->text, history.head->len)) goto write_error;
+            if (!emit(prefix, number - history.count, 0, '-', history.head->text, history.head->len)) goto write_error;
             discard_first(&history);
         }
-        if (!emit(prefix, number, ':', line, len)) goto write_error;
+        size_t column = opt.column && match ? match_column(&cursor, line, len, hit.rm_so) : 0;
+        if (!emit(prefix, number, column, ':', line, len)) goto write_error;
         printed_group = true;
         last = number;
         trailing = opt.after;
@@ -762,6 +801,10 @@ int main(int argc, char **argv) {
             usage();
             return 0;
         }
+        if (!strcmp(arg, "--column")) {
+            opt.column = true;
+            continue;
+        }
         if (!strcmp(arg, "--null")) {
             opt.null_names = true;
             continue;
@@ -880,7 +923,11 @@ int main(int argc, char **argv) {
     }
     if (stdin_patterns && !load_patterns("-")) return 2;
     if (opt.quiet) opt.list = LIST_NONE;
-    if (opt.count || opt.list || opt.quiet) opt.only = false;
+    if (opt.count || opt.list || opt.quiet) opt.only = opt.column = false;
+    if (opt.column) {
+        opt.number = true;
+        if (!opt.prefix) opt.prefix = 'H';
+    }
     if (opt.only || opt.count || opt.list || opt.quiet) opt.before = opt.after = 0;
     if ((opt.word || opt.ignore_case) && MB_CUR_MAX == 1) setlocale(LC_CTYPE, "C.UTF-8");
     if (!compile_patterns()) return 2;
