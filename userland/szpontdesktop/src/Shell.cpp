@@ -1,4 +1,5 @@
 #include "Shell.hpp"
+#include "SearchCollectionExport.hpp"
 #include <SzpontUI/Core/String.hpp>
 #include <SzpontSession/session_clock.hpp>
 #include <SzpontUI/Font/TextShaper.hpp>
@@ -977,6 +978,9 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     });
     add_child(pick_);
     add_child(mark_);
+    export_button_ = std::make_shared<Button>();
+    add_child(export_button_);
+    export_button_->on_click.connect([this] { export_collection(); });
     mark_->on_click.connect([this] { toggle_document(list_->selected()); });
     pick_->on_click.connect([this] {
         if (!marked_.empty()) launch(list_->selected());
@@ -1024,6 +1028,9 @@ std::u32string search_key(std::string_view text) {
 
 LauncherWindow::~LauncherWindow() {
     if (saved_timer_ && Application::instance()) Application::instance()->cancel_timer(saved_timer_);
+    if (export_timer_ && Application::instance()) Application::instance()->cancel_timer(export_timer_);
+    export_picker_.reset();
+    if (export_job_) pthread_join(export_job_->thread, nullptr);
     cancel_search();
 }
 
@@ -1151,6 +1158,7 @@ void LauncherWindow::remove_recent(bool all) {
 
 void LauncherWindow::cancel_search() {
     if (choosing_location_) clear_location_choice();
+    export_status_ = nullptr;
     marked_.clear();
     ++search_generation_;
     auto *app = Application::instance();
@@ -1272,6 +1280,7 @@ struct LauncherWindow::SavedJob {
 };
 
 const char *LauncherWindow::search_status() const {
+    if (export_job_) return shell_text("Saving document list…", "Zapisywanie listy dokumentów…");
     if (saved_job_) return shell_text("Checking searches…", "Sprawdzanie wyszukiwań…");
     if (saved_result_ == Save::Conflict) return shell_text("Profile changed. Retry or discard edit", "Profil zmieniony. Ponów lub odrzuć zmianę");
     if (saved_result_ == Save::PublishedUnsynced) return shell_text("Disk sync pending", "Nie potwierdzono zapisu na dysk");
@@ -1533,6 +1542,7 @@ void LauncherWindow::find_documents(std::u32string query) {
 void LauncherWindow::change_page(bool backward) {
     if (!files_ || choosing_location_ || pending_search_ || !documents_ ||
         !(backward ? documents_->has_previous : documents_->has_next)) return;
+    export_status_ = nullptr;
     ++search_generation_;
     search_->set_focus();
     watch_search(documents_->adjacent(backward));
@@ -1592,11 +1602,105 @@ static auto marked_file(std::vector<DocumentLaunch::File> &files, const Document
     });
 }
 
+bool LauncherWindow::can_export() const {
+    if (!files_ || choosing_location_ || browsing_saved_ || debounce_ || pending_search_ ||
+        export_job_ || export_picker_ || !documents_ || !documents_->done || documents_->cancelled) return false;
+    if (!marked_.empty()) return true;
+    return !search_failed_ && !documents_->failed && !documents_->partial && !documents_->has_previous &&
+           !documents_->has_next && std::any_of(documents_->results.begin(), documents_->results.end(),
+               [](const auto &match) { return match.kind != DocumentKind::Directory; });
+}
+
+void LauncherWindow::export_collection() {
+    if (!is_visible() || !can_export()) return;
+    if (marked_.size() > SearchCollectionExport::max_files) {
+        export_status_ = shell_text("Select at most 512 files", "Zaznacz najwyżej 512 plików");
+        return update();
+    }
+    auto job = std::make_shared<SearchCollectionExport>();
+    job->generation = search_generation_;
+    job->files = marked_; // Includes off-page approvals in marking order.
+    if (job->files.empty()) {
+        for (const auto &match : documents_->results)
+            if (match.kind != DocumentKind::Directory && marked_file(job->files, match) == job->files.end())
+                job->files.push_back(match.file());
+    }
+    auto title = marked_.empty() ? shell_text("Export all matching files", "Eksportuj wszystkie pasujące pliki") :
+                                  shell_text("Export selected files", "Eksportuj zaznaczone pliki");
+    export_picker_ = std::make_shared<FilePicker>(title, true, "documents.files0");
+    export_picker_->set_save_extension(".files0");
+    export_picker_->set_override_redirect(true);
+    export_picker_->on_save().connect([this, job](const FilePicker::SaveTarget &target) {
+        if (job->generation != search_generation_ || export_job_) return;
+        job->target = target;
+        if (pthread_create(&job->thread, nullptr, SearchCollectionExport::run, job.get()))
+            export_status_ = shell_text("Cannot start export", "Nie można rozpocząć eksportu");
+        else export_job_ = job;
+    });
+    export_status_ = nullptr;
+    // The shell normally dismisses this popup on FocusOut. Suspend just that
+    // notification for our own unmap so the picker can take focus without
+    // destroying the search, including on Cancel or a failed write.
+    auto &backend = X11Backend::instance();
+    auto *handle = static_cast<X11WindowData *>(backend_handle());
+    XWindowAttributes attrs{};
+    if (!handle || !XGetWindowAttributes(backend.display(), handle->x_win, &attrs)) {
+        export_picker_.reset();
+        export_status_ = shell_text("Cannot show save dialog", "Nie można otworzyć okna zapisu");
+        return update();
+    }
+    XSelectInput(backend.display(), handle->x_win, attrs.your_event_mask & ~FocusChangeMask);
+    hide();
+    XSelectInput(backend.display(), handle->x_win, attrs.your_event_mask);
+    auto screen = backend.screen_size();
+    Size size{std::min(screen.width, ui_px(720)), std::min(screen.height, ui_px(552))};
+    export_picker_->resize(size);
+    export_picker_->set_position({(screen.width - size.width) / 2, (screen.height - size.height) / 2});
+    export_picker_->show();
+    focus_popup(*export_picker_);
+    export_timer_ = Application::instance()->set_interval(30, [this] { poll_export(); });
+}
+
+void LauncherWindow::poll_export() {
+    // FilePicker delivers SaveTarget after close; release it off the signal stack.
+    if (export_picker_) {
+        if (export_picker_->is_visible()) return;
+        export_picker_.reset();
+        update_button();
+        show();
+        list_->set_focus();
+        focus_popup(*this);
+        update();
+    }
+    if (export_job_ && !export_job_->done) return;
+    Application::instance()->cancel_timer(export_timer_);
+    export_timer_ = 0;
+    if (!export_job_) return;
+    auto job = std::move(export_job_);
+    pthread_join(job->thread, nullptr);
+    using Result = SearchCollectionExport::Result;
+    if (job->generation == search_generation_) {
+        switch (job->result) {
+        case Result::Saved: export_status_ = shell_text("List saved", "Zapisano listę"); break;
+        case Result::Unsynced: export_status_ = shell_text("Published; sync unconfirmed", "Zapisano bez potwierdzenia synchronizacji"); break;
+        case Result::Conflict: export_status_ = shell_text("Check destination and retry", "Sprawdź cel i ponów"); break;
+        case Result::Stale: export_status_ = shell_text("File changed; search again", "Plik zmieniony, wyszukaj ponownie"); break;
+        case Result::Failed: export_status_ = shell_text("Save failed; retry", "Błąd zapisu, ponów"); break;
+        }
+    }
+    if (browsing_saved_) show_saved(searches_pending() ? search_status() : nullptr);
+    else if (files_) { update_button(); update(); }
+    if (on_search_status) on_search_status();
+}
+
 void LauncherWindow::toggle_document(int index) {
     if (!is_visible() || !files_ || choosing_location_ || !documents_ || pending_search_ ||
         index < 0 || size_t(index) >= documents_->results.size()) return;
     const auto &match = documents_->results[index];
     if (match.kind == DocumentKind::Directory) return;
+    // A completion for the previous selection must not label this one as saved.
+    ++search_generation_;
+    export_status_ = nullptr;
     auto existing = marked_file(marked_, match);
     if (existing != marked_.end()) marked_.erase(existing);
     else marked_.push_back(match.file());
@@ -1836,6 +1940,13 @@ void LauncherWindow::update_button() {
     previous_page_->set_visible(filters && !choosing_location_);
     next_page_->set_visible(filters && !choosing_location_);
     mark_->set_visible(filters && !choosing_location_);
+    export_button_->set_visible(filters && !choosing_location_);
+    export_button_->set_enabled(can_export());
+    export_button_->set_text(export_job_ ? shell_text("Saving…", "Zapisywanie…") :
+        debounce_ || pending_search_ ? shell_text("Searching…", "Szukam…") :
+        !marked_.empty() ? shell_text("Export marked…", "Eksportuj wybór…") :
+        documents_ && (documents_->partial || documents_->has_next || documents_->has_previous || search_failed_) ?
+            shell_text("Mark files first", "Zaznacz pliki") : shell_text("Export all files…", "Eksportuj wszystkie…"));
     pick_->set_enabled(marked_.empty() || !pending_search_);
     if (!marked_.empty())
         pick_->set_text(shell_text("Open selected: ", "Otwórz zaznaczone: ") + std::to_string(marked_.size()) + " (Enter)");
@@ -2004,6 +2115,10 @@ void LauncherWindow::launch(int index) {
 }
 
 void LauncherWindow::open(Rect area, int anchor_center_x) {
+    if (export_picker_) {
+        if (export_picker_->is_visible()) focus_popup(*export_picker_);
+        return;
+    }
     if (index_collation_ != shell_collation) set_apps(apps_);
     const char *placeholder = shell_text("Search applications", "Szukaj aplikacji");
     set_title(recent_ ? shell_text("Recent applications", "Ostatnie aplikacje") :
@@ -2033,6 +2148,13 @@ void LauncherWindow::open(Rect area, int anchor_center_x) {
 }
 
 void LauncherWindow::dismiss() {
+    if (export_picker_) {
+        export_picker_.reset();
+        if (!export_job_) {
+            Application::instance()->cancel_timer(export_timer_);
+            export_timer_ = 0;
+        }
+    }
     ++saved_view_;
     cancel_search();
     clear_location_choice();
@@ -2114,9 +2236,12 @@ void LauncherWindow::layout_controls() {
     update_button_->set_bounds(pick_->bounds());
     int bottom = pick_->bounds().y - gap;
     if (files_) {
-        previous_page_->set_bounds({pad, bottom - row, tab, row});
-        next_page_->set_bounds({width() - pad - tab, bottom - row, tab, row});
+        int nav = std::min(tab, ui_px(118));
+        previous_page_->set_bounds({pad, bottom - row, nav, row});
+        next_page_->set_bounds({width() - pad - nav, bottom - row, nav, row});
+        export_button_->set_bounds({pad + nav + gap, bottom - row, width() - 2 * (pad + nav + gap), row});
         bottom -= row + gap;
+        bottom -= ui_px(20);
     }
     list_->set_bounds({pad, y, width() - 2 * pad, std::max(0, bottom - y)});
 }
@@ -2160,9 +2285,9 @@ void LauncherWindow::on_paint(Painter &painter) {
         std::string status = shell_text("Page ", "Strona ") + std::to_string(documents_->page);
         if (pending_search_) status = shell_text("Searching…", "Szukam…");
         else if (documents_->has_next) status += shell_text(" · more", " · więcej");
-        auto left = previous_page_->bounds().right();
-        painter.draw_text({left, previous_page_->bounds().y, next_page_->bounds().x - left, previous_page_->height()},
-                          status, theme.default_font(), theme.text_secondary(), TextAlignment::Center);
+        if (export_status_) status += std::string(" · ") + export_status_;
+        painter.draw_text({ui_px(14), list_->bounds().bottom(), width() - ui_px(28), ui_px(20)},
+                          status, theme.caption_font(), theme.text_secondary(), TextAlignment::Center);
     }
     bool empty = files_ ? list_->selected() < 0 : visible_apps_.empty() && action_ids_.empty();
     list_->set_visible(!empty);
@@ -2187,7 +2312,8 @@ void LauncherWindow::on_paint(Painter &painter) {
 }
 
 void LauncherWindow::on_key_down(KeyEvent &event) {
-    if (event.keysym() == XK_F6) toggle_files();
+    if (files_ && event.modifiers().ctrl && event.keysym() == XK_e) export_collection();
+    else if (event.keysym() == XK_F6) toggle_files();
     else if (event.keysym() == XK_F7) toggle_recent();
     else if (files_ && event.keysym() == XK_F11) toggle_saved();
     else if (files_ && !browsing_saved_ && event.modifiers().ctrl && event.keysym() == XK_s && !retry_revision_)

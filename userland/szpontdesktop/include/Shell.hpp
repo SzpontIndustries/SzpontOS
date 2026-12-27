@@ -12,6 +12,7 @@ namespace SzpontDesktop {
 
 class WindowManager;
 class ClipboardManager;
+struct SearchCollectionExport;
 struct ClientWindow;
 enum class RecoveryAction;
 struct DesktopConfig;
@@ -166,8 +167,8 @@ public:
     enum class HistoryStatus { Loading, Ready, Saving, Retrying, Unavailable };
     void set_recent(const std::vector<std::string> &ids, bool enabled, HistoryStatus status);
     void recover_searches(bool discard = false);
-    bool searches_pending() const { return saved_job_ || saved_->pending() || deferred_save_; }
-    bool searches_busy() const { return bool(saved_job_); }
+    bool searches_pending() const { return searches_busy() || saved_->pending() || deferred_save_; }
+    bool searches_busy() const { return saved_job_ || export_job_; }
     const char *search_status() const;
     std::function<void()> on_search_status;
     void set_apps(AppCatalog apps);
@@ -243,6 +244,14 @@ private:
     void show_results(bool preserve_view);
     void toggle_document(int index);
     std::vector<DocumentLaunch::File> marked_;
+    bool can_export() const;
+    void export_collection();
+    void poll_export();
+    std::shared_ptr<SzpontUI::Button> export_button_;
+    std::shared_ptr<SzpontUI::FilePicker> export_picker_;
+    std::shared_ptr<SearchCollectionExport> export_job_;
+    SzpontUI::TimerId export_timer_{};
+    const char *export_status_{};
     void open_document(int index, bool open_parent);
     bool files_{}, search_failed_{};
     SzpontUI::TimerId debounce_{};
