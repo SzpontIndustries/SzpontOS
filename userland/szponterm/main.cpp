@@ -69,6 +69,7 @@ int main(int argc, char *argv[]) {
 
     std::string disp_name;
     std::string custom_title;
+    std::string session_set;
     std::vector<std::string> exec_cmd;
     bool missing_command = false;
     const char *setting = getenv("SZPONTERM_RESTORE");
@@ -80,7 +81,15 @@ int main(int argc, char *argv[]) {
             disp_name = argv[++i];
         } else if (strcmp(argv[i], "-title") == 0 && i + 1 < argc) {
             custom_title = argv[++i];
+        } else if (strcmp(argv[i], "--session") == 0) {
+            if (++i >= argc || !*argv[i]) {
+                std::fprintf(stderr, "szponterm: --session requires a set name\n");
+                return 1;
+            }
+            session_set = argv[i];
+            explicit_restore = restore = true;
         } else if (strcmp(argv[i], "--no-restore") == 0 || strcmp(argv[i], "--restore") == 0) {
+            session_set.clear();
             explicit_restore = true;
             restore = strcmp(argv[i], "--restore") == 0;
         } else if (strcmp(argv[i], "-e") == 0 || strcmp(argv[i], "--") == 0) {
@@ -116,7 +125,7 @@ int main(int argc, char *argv[]) {
     if (missing_command) terminal->launch_error("A program name is required");
     else if (command_mode || !restore || (!custom_title.empty() && !explicit_restore))
         terminal->add_tab(exec_cmd, custom_title);
-    else terminal->restore_session(custom_title);
+    else terminal->restore_session(custom_title, session_set, true);
 
     int status = app.exec();
     for (auto &entry : workspace.windows) entry.first->finish_session_write();

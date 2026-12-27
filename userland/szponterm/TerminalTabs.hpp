@@ -22,6 +22,19 @@ struct WindowLayout {
 };
 
 class TerminalTabs;
+struct LayoutIds {
+    uint64_t next_id{};
+    std::set<uint64_t> used_ids;
+    uint64_t allocate_id(uint64_t requested = 0);
+};
+
+// Each open copy has its own ID namespace, including detached windows.
+struct SessionSet : LayoutIds {
+    std::string name, saved;
+    std::vector<WindowLayout> baseline;
+    bool incomplete{}, merged{};
+};
+
 struct Workspace {
     SzpontUI::Size size;
     bool command_mode{};
@@ -31,9 +44,8 @@ struct Workspace {
     // not have live PTYs when the user stays open after a merged save.
     std::vector<WindowLayout> baseline, closed;
     bool needs_merge{}, unreadable{};
-    uint64_t next_id{}, next_order{};
-    std::set<uint64_t> used_ids;
-    uint64_t allocate_id(uint64_t requested = 0);
+    uint64_t next_order{};
+    LayoutIds ids;
     std::map<TerminalTabs *, std::shared_ptr<SzpontUI::Window>> windows;
     TerminalTabs *create(const std::string &title = {});
     void retire(TerminalTabs *tabs, int status);
@@ -44,7 +56,7 @@ public:
     TerminalTabs(SzpontUI::Window &window, Workspace &workspace);
     ~TerminalTabs() override;
     void add_tab(const std::vector<std::string> &command = {}, const std::string &title = {});
-    void restore_session(const std::string &title = {});
+    void restore_session(const std::string &title = {}, const std::string &set = {}, bool startup = false);
     void finish_session_write();
     void launch_error(const std::string &message);
     void close_window();
@@ -67,6 +79,18 @@ private:
     void run_session_job(Job job);
     void session_result(Job job);
     void apply_restore(Job job);
+    void manage_sets();
+    void show_sets(Job job);
+    void select_set(int index);
+    void prompt_set(Job job, bool rename);
+    void save_set(Job job);
+    void set_result(Job job);
+    WindowLayout snapshot(bool &incomplete);
+    std::shared_ptr<SessionSet> set_;
+    LayoutIds &ids() { return set_ ? static_cast<LayoutIds &>(*set_) : workspace_.ids; }
+    bool partial_restore() const { return set_ ? set_->incomplete : workspace_.partial_restore; }
+    Job menu_job_;
+    std::function<void(std::string)> submit_set_;
     Job write_;
     bool stay_open_{}, close_after_spawn_{};
     SzpontUI::TimerId write_timer_{}, directory_timer_{};
