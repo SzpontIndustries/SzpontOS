@@ -13,12 +13,27 @@
 typedef char Path[256];
 typedef file_version_t Version;
 typedef struct Entry Entry;
+typedef struct Binding Binding;
+struct Binding {
+    Version *version;
+    const char *path;
+    const Entry *source_tree;
+    Binding *next;
+};
 struct Entry {
     Path src, dst, tmp;
     struct stat st;
-    Version original, copy;
+    Version original, copy, folder, dest;
+    mode_t dest_mode;
+    bool skip, started, published, removed, completed, uncertain;
+    Binding input, output;
     Entry *parent, *child, *next, *previous, *owner;
 };
+
+typedef struct {
+    Entry root;
+    Path source, target; /* Resolved parents, without following leaf links. */
+} Operation;
 
 static struct {
     const char *name;
@@ -32,6 +47,12 @@ static struct {
 /* Helpers return zero or a saved errno, including across cleanup and close. */
 static int finish(int fd, int error) {
     return close(fd) && !error ? errno : error;
+}
+
+static int directory_version(const char *path, Version *v) {
+    int fd = RETRY(open(path, O_RDONLY | O_DIRECTORY));
+    if (fd < 0) return errno;
+    return finish(fd, RETRY(fversion(fd, v)) ? errno : 0);
 }
 
 static bool identical(Version a, Version b) {
@@ -287,8 +308,13 @@ static int validate(Entry *last, bool published) {
     return 0;
 }
 
-static int erase(Entry *last, bool source) {
+static int erase(Entry *last, Entry *source) {
     int result = 0;
+    Path folder;
+    if (source) {
+        strcpy(folder, source->dst);
+        parent_path(folder);
+    }
     for (Entry *e = last; e; e = e->previous) {
         Version *v = source ? &e->original : &e->owner->copy;
         Version *parent = !e->previous ? NULL : source ? &e->parent->original : &e->parent->copy;
@@ -296,10 +322,15 @@ static int erase(Entry *last, bool source) {
         for (int i = 0; i < 8; ++i) {
             unsigned long epoch = source ? szpont_tree_epoch() : 0;
             if (source) {
+                Version bound;
+                error = directory_version(folder, &bound);
+                if (error) break;
+                if (!identical(bound, source->folder)) return EAGAIN;
                 error = e == last ? validate(last, true) : verify(e->dst, -1, e->owner->copy);
                 if (error) break;
             }
             if (!RETRY(szpont_publish_tree(source ? e->src : e->tmp, NULL, v, parent, epoch))) {
+                if (source) e->removed = true;
                 error = 0;
                 break;
             }
@@ -356,32 +387,47 @@ static int check_ancestors(const Entry *root) {
     }
 }
 
-static int publish(Entry *root, Entry *last, int fd, Version parent, Version dest) {
+static int publish(Entry *root, Entry *last, int fd) {
     const char *from = last ? root->tmp : root->src;
     Version *source = last ? &root->copy : &root->original;
+    Path folder;
+    strcpy(folder, root->dst);
+    parent_path(folder);
     for (int pass = 0; pass < 8; ++pass) {
         unsigned long epoch = szpont_tree_epoch();
-        Version now;
+        Version now, bound;
         if (RETRY(fversion(fd, &now))) return errno;
-        if (!identical(parent, now)) return EAGAIN;
-        int error = validate(last, false);
+        int error = directory_version(folder, &bound);
+        if (error) return error;
+        if (!identical(root->folder, now) || !identical(bound, now)) return EAGAIN;
+        error = validate(last, false);
         if (!last && S_ISDIR(root->st.st_mode)) error = check_ancestors(root);
         if (error) return error;
         int rc;
-        if (!dest.filesystem)
+        if (!root->dest.filesystem)
             rc = RETRY(szpont_publish_tree(from, root->dst, source, &now, epoch));
         else if (last)
-            rc = RETRY(szpont_publish_sibling(from, root->dst, source, &dest, &now, epoch));
+            rc = RETRY(szpont_publish_sibling(from, root->dst, source, &root->dest, &now, epoch));
         else
-            rc = RETRY(szpont_publish_file(from, root->dst, 0, source, &dest));
-        if (!rc) return 0;
+            rc = RETRY(szpont_publish_file(from, root->dst, 0, source, &root->dest));
+        if (!rc) {
+            root->published = true;
+            root->removed = !last;
+            return 0;
+        }
         error = errno;
+        if (error != EXDEV && !RETRY(szpont_lversion(root->dst, &bound)) && identical(bound, *source)) {
+            root->published = true;
+            root->removed = !last && RETRY(szpont_lversion(from, &bound)) && errno == ENOENT;
+            return error;
+        }
+        if (error == EIO) root->uncertain = true;
         if (error != EAGAIN || epoch == szpont_tree_epoch()) return error;
     }
     return EAGAIN;
 }
 
-static int copy_tree(Entry *root, int fd, Version parent, Version dest, Entry **last) {
+static int copy_tree(Entry *root, int fd, Entry **last) {
     int error = EEXIST;
     for (unsigned attempt = 0; attempt < 100; ++attempt) {
         char name[64];
@@ -394,11 +440,11 @@ static int copy_tree(Entry *root, int fd, Version parent, Version dest, Entry **
         if (*last || (error != EEXIST && error != ELOOP)) break;
     }
     if (!error && RETRY(fsync(fd))) error = errno;
-    if (!error) error = publish(root, *last, fd, parent, dest);
+    if (!error) error = publish(root, *last, fd);
     if (error) {
         /* A late I/O error may already have moved the staging name. Only
          * remove matching temporary entries, never the published path. */
-        if (*last && erase(*last, false))
+        if (*last && !root->published && erase(*last, NULL))
             fprintf(stderr, "%s: check temporary path '%s'\n", opt.name, root->tmp);
         return error;
     }
@@ -414,100 +460,241 @@ static int sync_parent(const char *path) {
     return finish(fd, RETRY(fsync(fd)) ? errno : 0);
 }
 
-static int transfer(Entry *e, Version expected_parent);
+static int transfer(Entry *e);
 
 static int merge(Entry *e, Version dest) {
     int fd = RETRY(open(e->dst, O_RDONLY | O_DIRECTORY | O_NOFOLLOW));
     if (fd < 0) return errno;
     int error = verify(NULL, fd, dest);
     for (Entry *child = e->child; !error && child; child = child->next)
-        error = transfer(child, dest);
+        error = transfer(child);
     if (!error) error = verify(e->src, -1, e->original);
     if (!error && opt.preserve) {
         if (RETRY(fversion(fd, &e->copy))) error = errno;
-        else error = finalize(e, fd);
+        else if (!identical(e->copy, dest)) error = EAGAIN;
+        else error = verify(e->dst, -1, e->copy);
+        if (!error) error = finalize(e, fd);
     } else if (!error && RETRY(fsync(fd))) error = errno;
     return finish(fd, error);
 }
 
-static int transfer(Entry *e, Version expected_parent) {
+static int recheck(Entry *e) {
+    int error = verify(e->src, -1, e->original);
+    if (error || !e->folder.filesystem) return error;
+    Path folder;
+    strcpy(folder, e->dst);
+    parent_path(folder);
+    Version now;
+    error = directory_version(folder, &now);
+    if (error) return error;
+    /* Earlier siblings may legitimately have changed the directory counter. */
+    if (!identical(e->folder, now)) return EAGAIN;
+    if (e->dest.filesystem) return verify(e->dst, -1, e->dest);
+    if (!RETRY(szpont_lversion(e->dst, &now))) return EAGAIN;
+    return errno == ENOENT ? 0 : errno;
+}
+
+static int execute_entry(Entry *e) {
+    int error = recheck(e);
+    if (error) return error;
     Path folder;
     strcpy(folder, e->dst);
     parent_path(folder);
     int fd = RETRY(open(folder, O_RDONLY | O_DIRECTORY));
     if (fd < 0) return errno;
-    Version parent, dest = {0};
+    Version parent;
     if (RETRY(fversion(fd, &parent))) return finish(fd, errno);
-    if (expected_parent.filesystem && !identical(parent, expected_parent)) return finish(fd, EAGAIN);
-    bool directory = S_ISDIR(e->st.st_mode);
-    if (directory && identical(parent, e->original)) return finish(fd, EINVAL);
-    if (RETRY(szpont_lversion(e->dst, &dest))) {
-        if (errno != ENOENT) return finish(fd, errno);
-    } else {
-        if (identical(dest, e->original)) return finish(fd, EINVAL);
-        struct stat st;
-        if (RETRY(lstat(e->dst, &st))) return finish(fd, errno);
-        int error = verify(e->dst, -1, dest);
-        if (error) return finish(fd, error);
-        if (directory != S_ISDIR(st.st_mode)) return finish(fd, directory ? ENOTDIR : EISDIR);
-        if (!directory || opt.move) {
-            bool accept;
-            error = confirm(e->dst, &accept);
-            if (error || !accept) return finish(fd, error);
-            /* The guarded overwrite ABI supports regular files only. */
-            if (directory) return finish(fd, EEXIST);
-            if (!S_ISREG(st.st_mode) || !S_ISREG(e->st.st_mode)) return finish(fd, ENOTSUP);
-        }
-    }
-    int error = 0;
+    if (!identical(parent, e->folder)) return finish(fd, EAGAIN);
     if (opt.move && parent.filesystem == e->original.filesystem) {
-        error = publish(e, NULL, fd, parent, dest);
+        error = publish(e, NULL, fd);
         if (error != EXDEV) {
             if (!error && RETRY(fsync(fd))) error = errno;
             error = finish(fd, error);
             return error ? error : sync_parent(e->src);
         }
+        /* A driver may still decline a same-volume rename. */
+        error = snapshot(e, e->dest, parent);
     }
-    if (opt.move) {
-        Path from;
-        strcpy(from, e->src);
-        parent_path(from);
-        if (RETRY(access(from, W_OK | X_OK))) return finish(fd, errno);
-    }
-    if (!e->parent) error = snapshot(e, dest, parent);
-    if (!error && directory && dest.filesystem) return finish(fd, merge(e, dest));
+    if (!error && S_ISDIR(e->st.st_mode) && e->dest.filesystem) return finish(fd, merge(e, e->dest));
     Entry *last = NULL;
-    if (!error) error = copy_tree(e, fd, parent, dest, &last);
+    if (!error) error = copy_tree(e, fd, &last);
     error = finish(fd, error);
     if (!error && opt.move) {
-        error = erase(last, true);
+        error = erase(last, e);
         if (!error) error = sync_parent(e->src);
     }
     return error;
 }
 
-static int operand(const char *arg, const char *target, bool into) {
-    Entry root = {0};
-    int error = absolute(root.src, arg);
+static int transfer(Entry *e) {
+    if (e->skip) return 0;
+    e->started = true;
+    int error = execute_entry(e);
+    e->completed = !error;
+    return error;
+}
+
+/* Resolve aliases in ancestors only: the final component may itself be a
+ * dangling symlink, or a name which does not exist yet. */
+static int resolve_parent(Path result, const char *path) {
+    if (!strcmp(path, "/")) { strcpy(result, path); return 0; }
+    Path folder;
+    strcpy(folder, path);
+    parent_path(folder);
+    char *resolved = realpath(folder, NULL);
+    if (!resolved) return errno;
+    int error = absolute(result, resolved);
+    free(resolved);
+    return error ? error : append(result, leaf(path));
+}
+
+static int operand(Operation *op, const char *arg, const char *target, bool into, Version base) {
+    Entry *root = &op->root;
+    int error = absolute(root->src, arg);
     if (error) return error;
-    if (!strcmp(root.src, "/")) return EINVAL;
-    error = inspect(&root);
+    if (!strcmp(root->src, "/")) return EINVAL;
+    error = inspect(root);
     if (error) return error;
-    if (arg[strlen(arg) - 1] == '/' && !S_ISDIR(root.st.st_mode)) return ENOTDIR;
-    if (S_ISDIR(root.st.st_mode) && !opt.recursive) return EISDIR;
-    strcpy(root.dst, target);
+    if (arg[strlen(arg) - 1] == '/' && !S_ISDIR(root->st.st_mode)) return ENOTDIR;
+    if (S_ISDIR(root->st.st_mode) && !opt.recursive) return EISDIR;
+    strcpy(root->dst, target);
     size_t len = strlen(arg);
     while (len && arg[len - 1] == '/') --len;
     size_t start = len;
     while (start && arg[start - 1] != '/') --start;
     bool dot = (len - start == 1 && arg[start] == '.') || (len - start == 2 && !strncmp(arg + start, "..", 2));
     if (dot && opt.move) return EINVAL;
-    if (into && !dot) error = append(root.dst, leaf(root.src));
+    if (into && !dot) error = append(root->dst, leaf(root->src));
+    if (!error) error = resolve_parent(op->source, root->src);
+    if (!error) error = resolve_parent(op->target, root->dst);
     if (error) return error;
-    size_t n = strlen(root.src);
-    if (S_ISDIR(root.st.st_mode) && !strncmp(root.src, root.dst, n) && root.dst[n] == '/') return EINVAL;
-    error = transfer(&root, (Version){0});
-    release(root.child);
+    if (into && !dot) root->folder = base;
+    else {
+        Path folder;
+        strcpy(folder, root->dst);
+        parent_path(folder);
+        error = directory_version(folder, &root->folder);
+    }
+    return error;
+}
+
+static bool contains(const char *a, const char *b) {
+    size_t n = strlen(a);
+    return !strncmp(a, b, n) && (n == 1 || !b[n] || b[n] == '/');
+}
+
+static bool overlaps(const char *a, const char *b) {
+    return contains(a, b) || contains(b, a);
+}
+
+static int conflict(const char *a, const char *b) {
+    fprintf(stderr, "%s: conflicting paths '%s' and '%s'\n", opt.name, a, b);
+    return EINVAL;
+}
+
+static int check_paths(Operation *plan, int i) {
+    Operation *a = &plan[i];
+    for (int j = 0; j <= i; ++j) {
+        Operation *b = &plan[j];
+        if (i != j) {
+            if (overlaps(a->target, b->target) || overlaps(a->root.dst, b->root.dst))
+                return conflict(a->root.dst, b->root.dst);
+            if (identical(a->root.original, b->root.original) || overlaps(a->source, b->source) ||
+                overlaps(a->root.src, b->root.src)) return conflict(a->root.src, b->root.src);
+        }
+        if (overlaps(a->source, b->target) || overlaps(a->root.src, b->root.dst))
+            return conflict(a->root.src, b->root.dst);
+        if (overlaps(b->source, a->target) || overlaps(b->root.src, a->root.dst))
+            return conflict(b->root.src, a->root.dst);
+    }
+    return 0;
+}
+
+/* Paths alone cannot detect a hard link in a directory being merged.
+ * Multiple links within one input tree are intentional and staged together. */
+enum { BUCKETS = 1024 };
+static int bind_name(Binding **index, Binding *item, Version *v, const char *path, const Entry *tree) {
+    Binding **head = &index[(v->filesystem ^ v->inode) % BUCKETS];
+    for (Binding *b = *head; b; b = b->next) {
+        if (!identical(*b->version, *v)) continue;
+        if (tree && tree == b->source_tree) return 0;
+        return conflict(path, b->path);
+    }
+    *item = (Binding){v, path, tree, *head};
+    *head = item;
+    return 0;
+}
+
+/* Only children of an existing merge directory have separate publication
+ * points. A new subtree is covered by its root's no-replace guard. */
+static int prepare(Entry *e, Entry *tree, Binding **index) {
+    int error = bind_name(index, &e->input, &e->original, e->src, tree);
+    if (error) return error;
+    bool directory = S_ISDIR(e->st.st_mode);
+    if (e->folder.filesystem) {
+        if (RETRY(szpont_lversion(e->dst, &e->dest))) {
+            if (errno != ENOENT) return errno;
+            e->dest = (Version){0};
+        } else {
+            struct stat st;
+            if (RETRY(lstat(e->dst, &st))) return errno;
+            e->dest_mode = st.st_mode;
+            if (directory != S_ISDIR(st.st_mode)) return directory ? ENOTDIR : EISDIR;
+            error = bind_name(index, &e->output, &e->dest, e->dst, NULL);
+            if (error) return error;
+        }
+        error = recheck(e);
+        if (error) return error;
+    }
+    if (!e->parent && directory) {
+        if (opt.move && e->folder.filesystem == e->original.filesystem)
+            return e->dest.filesystem ? 0 : check_ancestors(e);
+        if (opt.move && e->dest.filesystem) return 0;
+        error = snapshot(e, e->dest, e->folder);
+        if (error) return error;
+    }
+    for (Entry *c = e->child; c; c = c->next) {
+        c->folder = e->dest;
+        error = prepare(c, tree, index);
+        if (error) return error;
+    }
+    return 0;
+}
+
+static int approve(Entry *e) {
+    bool merge_dir = e->dest.filesystem && S_ISDIR(e->st.st_mode) && !opt.move;
+    if (e->dest.filesystem && !merge_dir) {
+        bool accept;
+        int error = confirm(e->dst, &accept);
+        if (error) return error;
+        if (!accept) { e->skip = true; return 0; }
+        if (S_ISDIR(e->st.st_mode)) return EEXIST;
+        if (!S_ISREG(e->dest_mode) || !S_ISREG(e->st.st_mode)) return ENOTSUP;
+    }
+    Path folder;
+    if (opt.move) {
+        strcpy(folder, e->src);
+        parent_path(folder);
+        if (RETRY(access(folder, W_OK | X_OK))) return errno;
+    }
+    if (!merge_dir) {
+        strcpy(folder, e->dst);
+        parent_path(folder);
+        return RETRY(access(folder, W_OK | X_OK)) ? errno : 0;
+    }
+    for (Entry *c = e->child; c; c = c->next) {
+        int error = approve(c);
+        if (error) return error;
+    }
+    return 0;
+}
+
+static int validate_plan(Entry *e) {
+    if (e->skip) return 0;
+    int error = recheck(e);
+    if (!error && S_ISREG(e->st.st_mode) && (!opt.move || e->folder.filesystem != e->original.filesystem)
+        && RETRY(access(e->src, R_OK))) return errno;
+    for (Entry *c = e->child; !error && c; c = c->next) error = validate_plan(c);
     return error;
 }
 
@@ -518,11 +705,36 @@ static const char *reason(int error) {
     case ENAMETOOLONG: return "path or name too long";
     case ENOTSUP: return "unsupported file type or replacement";
     case EINVAL: return "same file, descendant or invalid path";
+    case ENOSPC: return "no space left on device";
+    case EACCES: return "permission denied";
     default: return strerror(error);
     }
 }
 
+static bool removed_child(const Entry *e) {
+    for (const Entry *c = e->child; c; c = c->next)
+        if (c->removed || removed_child(c)) return true;
+    return false;
+}
+
+static void report(const Entry *e) {
+    const char *state;
+    if (e->skip) state = "skipped";
+    else if (!e->started) state = "not started";
+    else if (e->uncertain) state = "publication uncertain; check both paths";
+    else if (e->removed) state = e->completed ? "moved" : "moved; durability not confirmed";
+    else if (e->published && opt.move)
+        state = removed_child(e) ? "published; source partly removed" : "published; source removal not completed";
+    else if (e->published) state = e->completed ? "copied" : "published; durability not confirmed";
+    else if (!opt.move && e->dest.filesystem && S_ISDIR(e->st.st_mode)) {
+        for (const Entry *c = e->child; c; c = c->next) report(c);
+        state = e->completed ? "merge completed" : "merge incomplete";
+    } else state = "not published";
+    fprintf(stderr, "%s: '%s' -> '%s': %s\n", opt.name, e->src, e->dst, state);
+}
+
 int file_transfer(int argc, char **argv, bool move) {
+    opt.policy = 0;
     opt.name = move ? "mv" : "cp";
     opt.move = opt.recursive = opt.preserve = move;
     int first = 1;
@@ -550,18 +762,52 @@ int file_transfer(int argc, char **argv, bool move) {
         else if (errno != ENOENT) error = errno;
         if (!error && !into && (argc - first > 2 || target[strlen(target) - 1] == '/')) error = ENOTDIR;
     }
-    if (error) {
-        fprintf(stderr, "%s: '%s': %s\n", opt.name, target, reason(error));
+    Version base = {0};
+    if (!error && into) error = directory_version(dst, &base);
+    int count = argc - first - 1;
+    Operation *plan = error ? NULL : calloc(count, sizeof(*plan));
+    if (!plan) {
+        fprintf(stderr, "%s: planning '%s': %s; nothing changed\n", opt.name, target, reason(error ? error : ENOMEM));
         return 1;
     }
-    int status = 0;
-    for (int i = first; i < argc - 1; ++i) {
-        error = operand(argv[i], dst, into);
-        if (!error) continue;
-        fprintf(stderr, "%s: '%s' -> '%s': %s\n", opt.name, argv[i], target, reason(error));
-        status = 1;
+    Binding *index[BUCKETS] = {0};
+    int i;
+    for (i = 0; i < count; ++i) {
+        error = operand(&plan[i], argv[first + i], dst, into, base);
+        if (!error) error = check_paths(plan, i);
+        if (error) goto rejected;
     }
-    return status;
+    for (i = 0; i < count; ++i) {
+        Entry *e = &plan[i].root;
+        error = prepare(e, e, index);
+        if (error) goto rejected;
+    }
+    for (i = 0; i < count; ++i) {
+        error = approve(&plan[i].root);
+        if (error) goto rejected;
+    }
+    /* Prompts may have blocked indefinitely. Check the entire batch again
+     * before starting, then bind each publication to its planned versions. */
+    for (i = 0; i < count; ++i) {
+        error = validate_plan(&plan[i].root);
+        if (error) goto rejected;
+    }
+    for (i = 0; i < count; ++i) {
+        Entry *e = &plan[i].root;
+        error = transfer(e);
+        if (!error) continue;
+        fprintf(stderr, "%s: transfer stopped at '%s' -> '%s': %s\n", opt.name, e->src, e->dst, reason(error));
+        for (int j = 0; j < count; ++j) report(&plan[j].root);
+        break;
+    }
+    goto done;
+rejected:
+    fprintf(stderr, "%s: planning '%s' -> '%s': %s; nothing changed\n", opt.name, argv[first + i],
+            plan[i].root.dst[0] ? plan[i].root.dst : target, reason(error));
+done:
+    for (int j = 0; j < count; ++j) release(plan[j].root.child);
+    free(plan);
+    return error ? 1 : 0;
 usage:
     fprintf(stderr, "usage: %s [-Rrp] [-i|-f|-n] [--] source ... destination\n", opt.name);
     return 2;
