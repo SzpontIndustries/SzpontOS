@@ -45,6 +45,17 @@ using Receipts = std::vector<std::shared_ptr<Receipt>>;
 struct Request;
 struct TransferPlan;
 
+enum class TransferState { Unprocessed, FailedBeforePublication, Skipped, Published, PartialMerge };
+struct TransferOutcome {
+    Source source;
+    std::string destination;
+    TransferState state{TransferState::Unprocessed};
+    int error{};
+    // Independent: a move can both retain its source and fail to sync.
+    bool source_retained{}, sync_failed{}, cleanup_failed{};
+    std::shared_ptr<TransferPlan> pending{};
+};
+
 enum class SpaceState { None, Unavailable, Estimate, Shortage };
 struct Capacity {
     SpaceState state{};
@@ -78,6 +89,7 @@ struct Result {
     std::vector<std::string> rename_targets{};
     Capacity capacity{};
     std::shared_ptr<Request> remaining{};
+    std::vector<TransferOutcome> transfers{};
 };
 
 struct Transfer {
@@ -148,7 +160,9 @@ struct Request {
     std::vector<std::string> rename_targets{}; // Frozen, ordered paths from PreviewRename.
     std::string trash_root{};
     std::string link_text{}; // Exact sibling name or absolute path shown in the preview.
-    std::shared_ptr<TransferPlan> resume{};
+    // One slot per remaining source, including unstarted items without a plan.
+    std::vector<std::shared_ptr<TransferPlan>> resume{};
+    std::vector<std::string> protected_sources{};
     bool can_redirect{}, redirected{};
     bool undoing() const { return operation == Operation::Restore && !items.empty() && items.front().files.filesystem; }
     bool creating() const { return operation == Operation::CreateDirectory || operation == Operation::CreateDocument || operation == Operation::CreateLink; }

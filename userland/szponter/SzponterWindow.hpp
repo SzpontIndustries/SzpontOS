@@ -297,6 +297,8 @@ private:
     void poll_operation();
     void release_cut(const FileOperations::Result &result);
     SzpontUI::X11Backend::FileOffer cut_offer_;
+    SzpontUI::X11Backend::FileOffer retry_cut_;
+    unsigned long retry_owner_{};
     bool conflict_dialog_{};
     void show_conflict(const Paste &offer, const std::string &name);
     FileOperations::Executor executor_;

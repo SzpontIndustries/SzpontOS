@@ -901,6 +901,8 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         if (recursive_) restart_search(true);
     });
     report_->done->on_click.connect([this] {
+        retry_cut_ = {};
+        retry_owner_ = 0;
         auto pending = std::move(report_->pending);
         report_->set_visible(false);
         report_->pending = {};
@@ -915,16 +917,17 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     report_->redirect->on_click.connect([this] { redirect_transfer(); });
     report_->folder->on_return_pressed.connect([this](const std::string &) { redirect_transfer(); });
     report_->retry->on_click.connect([this] {
+        if (executor_.active() || waiting_ || closing_ || !report_->is_visible()) return;
         auto request = std::move(report_->pending);
         report_->pending = {};
+        if (!request.resume.empty()) return resume_transfer(std::move(request));
         report_->done->on_click();
         if (request.operation == Operation::PreviewRename) {
             if (request_ || recursive_ || unavailable_ || executor_.active() || current_path_ != request.destination ||
                 !same_version(directory_, request.directory)) return refresh_operation("Katalog uległ zmianie. Ponów podgląd.");
             request.operation = Operation::BatchRename;
             run_rename_batch(std::move(request));
-        } else if (request.resume || !request.sources.empty()) resume_transfer(std::move(request));
-        else if (request.operation == Operation::Undo) undo_last();
+        } else if (request.operation == Operation::Undo) undo_last();
         else if (!request.items.empty()) run_trash_action(std::move(request));
     });
     report_->discard->on_click.connect([this] {
@@ -3101,18 +3104,25 @@ void SzponterWindow::paste_status(const std::string &message) {
 void SzponterWindow::release_cut(const FileOperations::Result &result) {
     if (!cut_owner_) return;
     X11Backend::FileFormats remaining;
-    // A published copy may still have its source after a failed sync.
-    const bool update_cut = cut_offer_.files.empty() ? result.published && !result.source_retained
-                                                     : !result.published_paths.empty();
-    if (!result.published_paths.empty()) {
-        std::set<std::string> consumed(result.published_paths.begin(), result.published_paths.end());
+    std::set<std::string> consumed;
+    for (const auto &item : result.transfers)
+        if (!item.source_retained && (item.state == FileOperations::TransferState::Published ||
+            item.state == FileOperations::TransferState::PartialMerge)) consumed.insert(item.source.path);
+    if (!consumed.empty()) {
         auto &files = cut_offer_.files;
         files.erase(std::remove_if(files.begin(), files.end(), [&](const auto &file) {
             return consumed.count(file.path);
         }), files.end());
+        if (!cut_offer_.transaction) cut_offer_.transaction = cut_owner_;
         if (!files.empty()) remaining = X11Backend::encode_files(cut_offer_);
     }
-    X11Backend::instance().end_cut(backend_handle(), cut_owner_, update_cut, remaining);
+    X11Backend::instance().end_cut(backend_handle(), cut_owner_, !consumed.empty(), remaining);
+    if (result.remaining) {
+        // Republish creates a fresh X11 owner. Match its transaction and exact
+        // remaining offer on retry, including skipped and retained sources.
+        retry_owner_ = consumed.empty() ? cut_owner_ : 0;
+        retry_cut_ = std::move(cut_offer_);
+    }
     cut_offer_ = {};
     cut_owner_ = 0;
 }
@@ -3354,9 +3364,17 @@ bool SzponterWindow::receive_drop(const std::vector<std::string> &paths) {
 }
 
 void SzponterWindow::start_transfer_group(FileOperations::Request request) {
-    start_operation(std::move(request), [this](auto result, auto, bool current) {
-        finish_transfer(std::move(result), current);
+    const auto directory = request.directory;
+    const bool extend = !request.receipts.empty();
+    if (extend && (undo_history_.empty() || undo_history_.back().transfers != request.receipts)) {
+        release_cut({});
+        return paste_status("Cannot resume: undo history changed.");
+    }
+    start_operation(std::move(request), [this, directory](auto result, auto, bool current) {
+        if (result.ok && result.detail.empty()) result.detail = result.skipped ? "Skipped" : "Transfer complete: " + result.published_name;
+        finish_transfer(std::move(result), current && same_object(directory_, directory));
     });
+    if (extend && executor_.active()) undo_history_.pop_back();
 }
 
 void SzponterWindow::redirect_transfer() {
@@ -3374,6 +3392,9 @@ void SzponterWindow::redirect_transfer() {
     if (protected_path(folder) || !directory_version(folder, version))
         return reject("Choose an accessible folder outside Trash.");
     if (same_object(version, request.directory)) return reject("Same folder. Use Retry remaining.");
+    auto original = request.sources.empty() ? request.destination.substr(0, std::max<size_t>(1, request.destination.find_last_of('/')))
+                                            : request.destination;
+    if (folder == original) return reject("Conflict: the destination folder was replaced.");
     const auto prefix = folder == "/" ? folder : folder + "/";
     auto target = [&](const std::string &path) { return prefix + path.substr(path.find_last_of('/') + 1); };
     auto valid = [&](const std::string &source, const std::string &dst) {
@@ -3393,19 +3414,36 @@ void SzponterWindow::redirect_transfer() {
 }
 
 void SzponterWindow::resume_transfer(FileOperations::Request request) {
-    // Retry the frozen destination even if the user navigated during the job.
-    // The worker returns the extended journal as one undo group on completion.
-    const bool extend = !request.receipts.empty() && !undo_history_.empty() &&
-                        undo_history_.back().transfers == request.receipts;
-    auto directory = request.directory;
-    start_operation(std::move(request), [this, directory](auto result, auto, bool current) {
-        if (result.ok && result.detail.empty()) result.detail = "Transfer complete: " + result.published_name;
-        finish_transfer(std::move(result), current && same_object(directory_, directory));
-    });
-    if (extend && executor_.active()) undo_history_.pop_back();
+    auto expected = std::move(retry_cut_);
+    auto owner = retry_owner_;
+    report_->done->on_click();
+    if (request.operation != Operation::Move) return start_transfer_group(std::move(request));
+    if (!expected.cut || expected.files.empty()) return paste_status("Cannot resume: missing cut transaction.");
+    waiting_ = true;
+    paste_btn_->set_enabled(false);
+    paste_status("Checking cut transaction…");
+    X11Backend::instance().paste_data(backend_handle(), {private_files, gnome_files},
+        [this, request = std::move(request), expected = std::move(expected), owner]
+        (std::optional<X11Backend::SelectionData> data) mutable {
+            if (!waiting_) return;
+            waiting_ = false;
+            paste_btn_->set_enabled(!unavailable_);
+            X11Backend::FileOffer actual;
+            if (!data || (owner && data->owner != owner) || closing_ || executor_.active() ||
+                !X11Backend::decode_files(data->format, data->bytes, actual) || !actual.cut ||
+                actual.transaction != expected.transaction || actual.files.size() != expected.files.size() ||
+                !std::equal(actual.files.begin(), actual.files.end(), expected.files.begin(), [&](const auto &a, const auto &b) {
+                    return a.path == b.path && (!actual.transaction || same_version(a.version, b.version));
+                }) || !X11Backend::instance().begin_cut(backend_handle(), data->owner))
+                return paste_status("Cannot resume: clipboard changed or another move is in progress.");
+            cut_owner_ = data->owner;
+            cut_offer_ = std::move(expected);
+            start_transfer_group(std::move(request));
+        }, this);
 }
 
 void SzponterWindow::finish_transfer(FileOperations::Result result, bool current) {
+    if (result.conflict && !result.transfers.empty()) result.detail = "Conflict: " + result.detail;
     if (current) {
         refresh_operation(result.detail, result.selection.empty() ? result.published_name : std::string{});
         for (auto &entry : result.selection) pending_selection_.emplace(std::move(entry.path), entry.version);
@@ -3413,7 +3451,8 @@ void SzponterWindow::finish_transfer(FileOperations::Result result, bool current
         if (request_ && result.published) request_->rescan = true;
         paste_status(result.detail);
     }
-    if (!result.ok && (result.error == ENOSPC || !result.report.empty())) show_report(std::move(result));
+    if (!result.ok && (result.remaining || result.error == ENOSPC || !result.report.empty() ||
+        (!result.transfers.empty() && result.published))) show_report(std::move(result));
 }
 
 void SzponterWindow::paste_clipboard(const std::string &requested_name) {
@@ -3467,8 +3506,6 @@ void SzponterWindow::receive_paste(Paste request, const std::string &requested_n
             return paste_status("Clipboard changed or another move is in progress.");
         if (group.cut) {
             cut_owner_ = data.owner;
-            // Pin external GNOME cuts to their observed versions on retry.
-            if (!group.transaction) group.transaction = data.owner;
             cut_offer_ = std::move(group);
         }
         return start_transfer_group(std::move(batch));
@@ -3487,10 +3524,13 @@ void SzponterWindow::receive_paste(Paste request, const std::string &requested_n
     if (offer.cut ? !backend.begin_cut(backend_handle(), offer.owner) : !backend.selection_current(offer.owner)) {
         return paste_status("Clipboard changed or another move is in progress.");
     }
-    if (offer.cut) cut_owner_ = offer.owner;
+    if (offer.cut) {
+        cut_owner_ = offer.owner;
+        cut_offer_ = std::move(group);
+    }
     start_operation({offer.cut ? Operation::Move : Operation::Copy, offer.path, destination, offer.source, offer.directory},
         [this, offer, name, destination](auto result, auto, bool current) {
-            if (result.merged || result.error == ENOSPC) return finish_transfer(std::move(result), current);
+            if (result.merged || result.remaining || result.error == ENOSPC) return finish_transfer(std::move(result), current);
             struct stat existing{};
             if (current && !result.published && !result.cleanup_failed && result.error == EEXIST && !chooser_->is_visible() &&
                 !lstat(destination.c_str(), &existing)) return show_conflict(offer, name);
@@ -3575,7 +3615,7 @@ void SzponterWindow::prompt_trash_action(bool empty) {
 void SzponterWindow::show_report(FileOperations::Result result, FileOperations::Request retry) {
     bool transfer = bool(result.remaining);
     if (transfer) retry = std::move(*result.remaining);
-    if (result.error == ENOSPC || result.capacity.state != FileOperations::SpaceState::None) {
+    if (transfer || result.error == ENOSPC || result.capacity.state != FileOperations::SpaceState::None) {
         const auto &c = result.capacity;
         std::vector<std::string> lines;
         auto space = space_text(c.state, c.blocks_known, c.required, c.available);
@@ -3585,17 +3625,27 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
         if (c.nodes_known) lines.push_back(std::string(c.node_shortage ? "Insufficient inodes. " : "") +
             "Inodes needed: " + std::to_string(c.nodes) + ", available: " + std::to_string(c.free_nodes));
         else if (c.blocks_known) lines.push_back("Inodes needed: " + std::to_string(c.nodes) + ", available: unknown");
-        if (transfer) lines.push_back("Free space and retry unfinished items only: " + retry.destination);
+        if (transfer) lines.push_back(std::string(result.error == ENOSPC ? "Free space, then retry " : "Retry ") +
+            std::to_string(retry.resume.size()) + " unfinished item(s) only: " + retry.destination);
         if (transfer && retry.can_redirect) lines.push_back("Or enter another destination folder below. Conflicts will be checked again.");
         else if (transfer) lines.push_back("Resume this partial merge in the original folder to preserve branch decisions.");
         if (result.published && result.sync_failed)
             lines.push_back("Published, but durability could not be confirmed. Check the destination before retrying.");
-        if (result.source_retained) lines.push_back("Source retained.");
+        if (result.source_retained && result.transfers.empty()) lines.push_back("Source retained.");
         if (result.error == ENOSPC) {
             lines.push_back(result.detail);
             result.detail = c.state == FileOperations::SpaceState::Shortage ? "Insufficient space before copying" : "Out of space";
         }
         result.report.insert(result.report.begin(), lines.begin(), lines.end());
+    }
+    for (const auto &item : result.transfers) {
+        using FileOperations::TransferState;
+        if (item.state == TransferState::Unprocessed) result.report.push_back("Not processed: " + item.source.path);
+        if (item.state == TransferState::PartialMerge && item.pending)
+            result.report.push_back("Only unfinished branches will be retried: " + item.destination);
+        if (item.state != TransferState::Published && item.state != TransferState::PartialMerge) continue;
+        if (item.source_retained) result.report.push_back("Source retained; no automatic removal: " + item.source.path);
+        if (item.sync_failed) result.report.push_back("Sync unconfirmed; publication will not be repeated: " + item.destination);
     }
     if (chooser_->is_visible()) chooser_->cancel->on_click();
     report_->summary = std::move(result.detail);
