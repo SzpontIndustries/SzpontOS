@@ -39,6 +39,7 @@ typedef struct {
 static struct {
     const char *name;
     bool move, recursive, preserve, backup, numbered;
+    enum { SPARSE_AUTO, SPARSE_ALWAYS, SPARSE_NEVER } sparse;
     const Entry *failed;
     char policy;
     mode_t mask;
@@ -217,6 +218,94 @@ static int compare_bytes(int in, int out, off_t size) {
     return 0;
 }
 
+static int write_data(Entry *e, int out, const char *data, size_t count) {
+    while (count) {
+        ssize_t n = RETRY(write(out, data, count));
+        if (n <= 0) return n ? errno : EIO;
+        ++e->copy.changes;
+        data += n;
+        count -= n;
+    }
+    return 0;
+}
+
+static const char zeros[4096];
+
+/* Only skip bytes in the fresh, exclusive staging inode. Defer positioning
+ * until data follows, so a trailing gap needs just one size change. */
+static int fill_gap(Entry *e, int out, off_t start, off_t end, bool *sparse) {
+    if (end == e->st.st_size) {
+        if (!RETRY(ftruncate(out, end))) {
+            ++e->copy.changes;
+            return 0;
+        }
+    } else {
+        off_t pos = RETRY(lseek(out, end, SEEK_SET));
+        if (pos >= 0) return pos == end ? 0 : EIO;
+    }
+    int error = errno;
+    if (error != ESPIPE && error != EINVAL && error != ENOTSUP && error != ENOSYS) return error;
+    /* Neither a failed seek nor ftruncate advances the file offset. */
+    *sparse = false;
+    while (start < end) {
+        size_t n = end - start < (off_t)sizeof(zeros) ? (size_t)(end - start) : sizeof(zeros);
+        error = write_data(e, out, zeros, n);
+        if (error) return error;
+        start += n;
+    }
+    return 0;
+}
+
+static int copy_stream(Entry *e, int in, int out, bool *skipped) {
+    char buffer[32768];
+    off_t size = e->st.st_size, written = 0;
+    if (size < 0) return EIO;
+    /* Probe at the smallest Ext2 block size for known sparse files and
+     * --sparse=always. Even dense sources may contain whole zero pages. */
+    bool fine = opt.sparse == SPARSE_ALWAYS || e->st.st_blocks < (uint64_t)size / 512;
+    size_t block = fine ? 1024 : sizeof(zeros);
+    bool sparse = opt.sparse != SPARSE_NEVER && (fine || size >= (off_t)block);
+    for (off_t pos = 0; pos < size;) {
+        size_t count = size - pos < (off_t)sizeof(buffer) ? (size_t)(size - pos) : sizeof(buffer);
+        /* Keep probes aligned even when the source returns short reads. */
+        for (size_t used = 0; used < count;) {
+            ssize_t n = RETRY(read(in, buffer + used, count - used));
+            if (n <= 0) return n ? errno : EAGAIN;
+            used += n;
+        }
+        /* Batch adjacent data blocks. A gap stays pending across buffers
+         * as the difference between the next data offset and written. */
+        for (size_t i = 0; i < count;) {
+            size_t data = i;
+            if (!sparse) i = count;
+            while (i < count) {
+                size_t n = count - i < block ? count - i : block;
+                if (!memcmp(buffer + i, zeros, n)) break;
+                i += n;
+            }
+            if (data == i) {
+                i += block;
+                continue;
+            }
+            off_t start = pos + (off_t)data;
+            if (written < start) {
+                int error = fill_gap(e, out, written, start, &sparse);
+                if (error) return error;
+                if (sparse) *skipped = true;
+            }
+            int error = write_data(e, out, buffer + data, i - data);
+            if (error) return error;
+            written = pos + (off_t)i;
+        }
+        pos += count;
+    }
+    ssize_t extra = RETRY(read(in, buffer, 1));
+    if (extra) return extra < 0 ? errno : EAGAIN;
+    if (written == size) return 0;
+    *skipped = true;
+    return fill_gap(e, out, written, size, &sparse);
+}
+
 static int copy_bytes(Entry *e) {
     int in = RETRY(open(e->src, O_RDONLY | O_NOFOLLOW));
     if (in < 0) return errno;
@@ -230,22 +319,9 @@ static int copy_bytes(Entry *e) {
         e->copy = (Version){0};
         error = EAGAIN;
     }
-    char buffer[32768];
-    off_t remaining = e->st.st_size;
-    while (!error) {
-        ssize_t n = RETRY(read(in, buffer, sizeof(buffer)));
-        if (n < 0) { error = errno; break; }
-        if (n > remaining || (!n && remaining)) { error = EAGAIN; break; }
-        if (!n) break;
-        remaining -= n;
-        for (ssize_t done = 0; done < n;) {
-            ssize_t written = RETRY(write(out, buffer + done, n - done));
-            if (written <= 0) { error = written ? errno : EIO; break; }
-            done += written;
-            ++e->copy.changes;
-        }
-    }
-    if (!error && (opt.move || e->is_backup)) error = compare_bytes(in, out, e->st.st_size);
+    bool skipped = false;
+    if (!error) error = copy_stream(e, in, out, &skipped);
+    if (!error && (skipped || opt.move || e->is_backup)) error = compare_bytes(in, out, e->st.st_size);
     if (!error) error = verify(NULL, in, e->original);
     error = finish(in, error);
     if (!error) error = finalize(e, out);
@@ -831,6 +907,7 @@ static void report(const Entry *e) {
 
 int file_transfer(int argc, char **argv, bool move) {
     opt.policy = 0;
+    opt.sparse = SPARSE_AUTO;
     opt.backup = opt.numbered = false;
     opt.failed = NULL;
     opt.name = move ? "mv" : "cp";
@@ -838,6 +915,14 @@ int file_transfer(int argc, char **argv, bool move) {
     int first = 1;
     for (; first < argc && argv[first][0] == '-' && argv[first][1]; ++first) {
         if (!strcmp(argv[first], "--")) { ++first; break; }
+        if (!move && !strncmp(argv[first], "--sparse=", 9)) {
+            const char *mode = argv[first] + 9;
+            if (!strcmp(mode, "auto")) opt.sparse = SPARSE_AUTO;
+            else if (!strcmp(mode, "always")) opt.sparse = SPARSE_ALWAYS;
+            else if (!strcmp(mode, "never")) opt.sparse = SPARSE_NEVER;
+            else goto usage;
+            continue;
+        }
         if (!strcmp(argv[first], "--backup=numbered")) {
             opt.backup = opt.numbered = true;
             continue;
@@ -917,8 +1002,9 @@ done:
     free(plan);
     return error ? 1 : 0;
 usage:
-    fprintf(stderr, "usage: %s [-Rrp] [-i|-f|-n] [-b|--backup=numbered] [--] source ... destination\n"
+    fprintf(stderr, "usage: %s [-Rrp] [-i|-f|-n] [-b|--backup=numbered]%s [--] source ... destination\n"
                     "  -b saves replaced files as name~ or the first free name.~N~;\n"
-                    "  --backup=numbered always uses name.~N~. Skipped files have no backup.\n", opt.name);
+                    "  --backup=numbered always uses name.~N~. Skipped files have no backup.\n",
+            opt.name, move ? "" : " [--sparse=auto|always|never]");
     return 2;
 }
