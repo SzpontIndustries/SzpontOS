@@ -636,6 +636,10 @@ scalar_width(wchar_t c)
 static int
 cell_width(const char *s, int n, int *bytes)
 {
+	if (n <= 0) {
+		*bytes = 0;
+		return 0;
+	}
 	wchar_t base = (unsigned char)*s;
 	int used = base < 128 ? 1 : mbtowc(&base, s, n);
 	if (used <= 0) {
@@ -643,21 +647,22 @@ cell_width(const char *s, int n, int *bytes)
 		return -1;
 	}
 	int width = base < 128 ? (base >= ' ' && base != 127 ? 1 : -1) : scalar_width(base);
-	int pair = regional(base), emoji = pictograph(base), join = 0;
+	int suffix = 0, emoji = pictograph(base), join = 0;
 	int key = base == '#' || base == '*' || (base >= '0' && base <= '9');
 	while (width >= 0 && used < n && (unsigned char)s[used] >= 128) {
 		wchar_t c;
 		int size = mbtowc(&c, s + used, n - used);
 		if (size <= 0)
 			break;
-		int wide = (pair && regional(c)) || (join && pictograph(c)) ||
-		    (emoji && modifier(c)) || (key && c == 0x20e3) ||
-		    ((key || emoji) && c == 0xfe0f);
-		if (wide)
-			width = 2;
-		else if (scalar_width(c) != 0)
+		int attached = (!suffix && regional(base) && regional(c)) ||
+		    (join && pictograph(c)) || (emoji && modifier(c));
+		if (!attached && scalar_width(c) != 0)
 			break;
-		pair = 0;
+		/* TerminalSession stops storing suffixes at Cell::max_suffix.
+		 * Later joins still belong to this edit but cannot widen it. */
+		if (++suffix <= 16 && width == 1 && (attached ||
+		    (key && c == 0x20e3) || ((key || emoji) && c == 0xfe0f)))
+			width = 2;
 		join = emoji && c == 0x200d;
 		used += size;
 	}
@@ -666,42 +671,44 @@ cell_width(const char *s, int n, int *bytes)
 }
 
 static int
-prev_scalar(const char *line, int pos)
+next_cluster(const char *s, int pos, int len)
 {
-	do { pos--; } while (pos > 0 && (line[pos] & 0xc0) == 0x80);
-	return pos;
-}
-
-static int
-next_char(const char *s, int pos, int len)
-{
+	if (pos >= len)
+		return len;
 	int bytes;
 	cell_width(s + pos, len - pos, &bytes);
 	return pos + bytes;
 }
 
 static int
-prev_char(const char *s, int pos)
+prev_cluster(const char *s, int pos)
 {
 	/* Find an unambiguous start, then resolve joiners and flag parity
 	 * forwards. pos may be a splice point inside the new graphic. */
 	int start = pos;
-	do {
-		start = prev_scalar(s, start);
+	while (start > 0) {
+		int end = start--;
+		while (start && end - start < 4 && (s[start] & 0xc0) == 0x80)
+			start--;
 		wchar_t c;
-		if (!start || (unsigned char)s[start] < 128 ||
-		    mbtowc(&c, s + start, pos - start) <= 0)
+		/* Invalid bytes are single replacement cells in both directions. */
+		if (mbtowc(&c, s + start, end - start) != end - start) {
+			start = end - 1;
+			break;
+		}
+		if (!start || c < 128)
 			break;
 		if (scalar_width(c) && !modifier(c) && !regional(c) &&
 		    !(pictograph(c) && start >= 3 && !memcmp(s + start - 3, "\xe2\x80\x8d", 3)))
 			break;
-	} while (start);
-	for (;;) {
-		int end = next_char(s, start, pos);
+	}
+	while (start < pos) {
+		int end = next_cluster(s, start, pos);
 		if (end >= pos)
-			return start;
+			break;
 		start = end;
 	}
+	return start;
 }
 
 /* Inserting a base or deleting a newline may join two old units. */
@@ -709,7 +716,7 @@ static void
 align_cursor(struct editbuf *b)
 {
 	if (b->pos && b->pos < b->len && (unsigned char)b->data[b->pos] >= 128)
-		b->pos = next_char(b->data, prev_char(b->data, b->pos), b->len);
+		b->pos = next_cluster(b->data, prev_cluster(b->data, b->pos), b->len);
 }
 
 /* Record only inserted or removed bytes. Cursor positions can differ from
@@ -836,7 +843,7 @@ word_boundary(const struct editbuf *b, int forward, int whitespace_only)
 		if (forward && !word && in_word)
 			break;
 		in_word = word;
-		pos = next_char(b->data, pos, limit);
+		pos = next_cluster(b->data, pos, limit);
 	}
 	return forward ? pos : start;
 }
@@ -870,6 +877,35 @@ struct history_search {
 	int step, match; /* step == 0 outside search; match == -1 on failure */
 };
 
+/* A byte match may start on the second indicator of a flag or end just
+ * before a combining mark. Walk both boundaries monotonically, including
+ * when successive matches overlap. */
+static int
+history_contains(const char *line, const struct editbuf *query)
+{
+	if (!query->len)
+		return 1;
+	const char *hit = strstr(line, query->data);
+	if (!hit)
+		return 0;
+	int len = strlen(line), start = 0, end = 0;
+	do {
+		int pos = hit - line;
+		while (start < pos)
+			start = next_cluster(line, start, len);
+		if (start == pos) {
+			if (end < start)
+				end = start;
+			while (end < pos + query->len)
+				end = next_cluster(line, end, len);
+			if (end == pos + query->len)
+				return 1;
+			start = next_cluster(line, start, len);
+		}
+	} while ((hit = strstr(line + start, query->data)) != NULL);
+	return 0;
+}
+
 static void
 search_history(struct history_search *s, int repeat)
 {
@@ -877,7 +913,7 @@ search_history(struct history_search *s, int repeat)
 	if (repeat && s->match >= 0)
 		i = s->match + s->step;
 	for (; i >= 0 && i < s_history_count; i += s->step) {
-		if (!s->query.len || strstr(s_history[i], s->query.data)) {
+		if (history_contains(s_history[i], &s->query)) {
 			s->match = i;
 			return;
 		}
@@ -933,7 +969,7 @@ layout_text(struct layout *l, const char *s, int len, int prompt)
 {
 	for (int i = 0; i < len && (!l->bottom || l->row < l->bottom);) {
 		unsigned char c = s[i];
-		if (prompt && c == '\033' && s[i + 1] == '[') {
+		if (prompt && c == '\033' && i + 1 < len && s[i + 1] == '[') {
 			int start = i;
 			i += 2;
 			while (i < len && (unsigned char)s[i++] < 0x40) {}
@@ -1313,11 +1349,16 @@ insert_completion(struct editbuf *b, const char *name, size_t len, char q, int u
 	/* A suffix of the completion may already be present to the right of
 	 * the cursor (e.g. "rap|.txt" or "dir|/file"). Leave it in place. */
 	const char *tail = b->data + b->pos;
-	int overlap = n < b->len - b->pos ? n : b->len - b->pos;
-	if ((!q && strchr(" \t\n;|&()<>\"'", *tail)) || (q && *tail == q))
-		overlap = 0;
-	while (overlap && memcmp(text + n - overlap, tail, overlap))
-		overlap = prev_scalar(tail, overlap);
+	int overlap = 0, remaining = b->len - b->pos;
+	if (!(q ? *tail == q : strchr(" \t\n;|&()<>\"'", *tail) != NULL)) {
+		/* Only consume whole existing cells. Matching just 'a' in 'ą'
+		 * would otherwise move the cursor past an unrelated suffix. */
+		for (int pos = 0; pos < remaining && pos < n;) {
+			pos = next_cluster(tail, pos, remaining);
+			if (pos <= n && !memcmp(text + n - pos, tail, pos))
+				overlap = pos;
+		}
+	}
 	if (unique && b->pos == b->len) {
 		if (q)
 			text[n++] = q;
@@ -1360,7 +1401,7 @@ sh_tab_complete(struct editbuf *b, struct display *d, int repeat)
 		for (size_t i = 0; i < c.count && end > len; i++) {
 			int pos = 0, size = strlen(c.names[i]);
 			while ((size_t)pos < end) {
-				int next = next_char(c.names[i], pos, size);
+				int next = next_cluster(c.names[i], pos, size);
 				if ((size_t)next > end) {
 					end = (size_t)pos > len ? (size_t)pos : len;
 					break;
@@ -1757,15 +1798,15 @@ interactive_readline(int fd)
 			}
 			/* FALLTHROUGH */
 		case KEY_DELETE:
-			if (end < b->len) end = next_char(b->data, end, b->len);
+			end = next_cluster(b->data, end, b->len);
 			break;
 		case 1: b->pos = 0; break;
 		case 5: b->pos = b->len; break;
 		case 2:
-			if (b->pos) b->pos = prev_char(b->data, b->pos);
+			b->pos = prev_cluster(b->data, b->pos);
 			break;
 		case 6:
-			if (b->pos < b->len) b->pos = next_char(b->data, b->pos, b->len);
+			b->pos = next_cluster(b->data, b->pos, b->len);
 			break;
 		case KEY_WORD_BACK: case KEY_WORD_FORWARD:
 			b->pos = word_boundary(b, key == KEY_WORD_FORWARD, 0);
@@ -1794,7 +1835,7 @@ interactive_readline(int fd)
 				input_full(&d);
 			break;
 		case '\b': case 127:
-			if (start) start = prev_char(b->data, start);
+			start = prev_cluster(b->data, start);
 			break;
 		case '\t':
 			repeat_tab = sh_tab_complete(&line, &d, repeat_tab);
@@ -1816,7 +1857,7 @@ interactive_readline(int fd)
 			int size;
 			if (!search->step && start == oldlen && d.cursor_col + 1 < d.cols &&
 			    cell_width(pending, len, &size) == 1 &&
-			    (len == 1 || prev_char(line.data, line.len) == start)) {
+			    (len == 1 || prev_cluster(line.data, line.len) == start)) {
 				/* Only a new, independent cell can bypass layout. */
 				term_write(pending, len);
 				d.cursor_col++;
