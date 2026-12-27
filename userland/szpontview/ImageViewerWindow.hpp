@@ -190,6 +190,10 @@ private:
     void save_collection(bool clear) { save_collection(clear, Library::Legacy, NamedList{}); }
     void save_collection(bool clear, Library operation, NamedList named);
     void review_collection(const std::shared_ptr<Session> &session);
+    struct Relocation;
+    void choose_tree(std::shared_ptr<Session> saved = {});
+    void run_tree(const std::shared_ptr<Relocation> &job, bool publish);
+    bool relocating_{};
     void choose_repair(const std::shared_ptr<Session> &session, bool group);
     void open_reviewed(const std::shared_ptr<Session> &session);
     bool session_current(uint64_t ticket) const;

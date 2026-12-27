@@ -379,6 +379,118 @@ struct ImageViewerWindow::Audit {
     }
 };
 
+struct ImageViewerWindow::Relocation {
+    std::shared_ptr<ProfileTask> task = std::make_shared<ProfileTask>();
+    std::shared_ptr<const Files> original;
+    std::shared_ptr<Session> saved;
+    std::string from, to;
+    Snapshot root;
+    size_t missing{}, changed{}, ambiguous{};
+
+    static bool clean(const std::string &path) {
+        if (path.empty() || path.front() != '/' || path.size() >= 4096 || path.find('\0') != std::string::npos)
+            return false;
+        if (path == "/") return true;
+        for (size_t i = 1; i <= path.size();) {
+            auto end = path.find('/', i);
+            auto part = path.substr(i, end - i);
+            if (part.empty() || part == "." || part == "..") return false;
+            if (end == std::string::npos) break;
+            i = end + 1;
+        }
+        return true;
+    }
+
+    // Reject links at every level, including a link substituting a subfolder.
+    static bool directory(const std::string &path, Snapshot &result) {
+        struct stat st{};
+        for (size_t i = 1;;) {
+            auto end = path.find('/', i);
+            if (lstat(path.substr(0, end).c_str(), &st)) return false;
+            if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; return false; }
+            if (end == std::string::npos) break;
+            i = end + 1;
+        }
+        return result.lookup(path, true) && result.token().inode &&
+               result.info.st_ino == st.st_ino && result.info.st_dev == st.st_dev;
+    }
+
+    enum Result { Match, Missing, Changed, Ambiguous };
+    static Result probe(const Entry &old, Entry &candidate) {
+        struct stat st{};
+        if (!lstat(old.path.c_str(), &st) || errno != ENOENT) return Changed;
+        Snapshot parent, image;
+        if (!directory(parent_path(candidate.path), parent) || lstat(candidate.path.c_str(), &st))
+            return errno == ENOENT ? Missing : Ambiguous;
+        if (!S_ISREG(st.st_mode) || st.st_nlink != 1 || !old.version.filesystem || !has_choice(old))
+            return Ambiguous;
+        File file(candidate.path, O_NOFOLLOW);
+        if (!image.capture(file.fd) || image.info.st_ino != st.st_ino || image.info.st_dev != st.st_dev ||
+            image.info.st_nlink != 1 || !S_ISREG(image.info.st_mode)) return Changed;
+        candidate.parent = parent.token();
+        if (!candidate.accepts(image)) return Changed;
+        candidate.pinned = image;
+        return Match;
+    }
+
+    int preview() {
+        if (!directory(to, root)) return ENOTDIR;
+        auto &session = *task->session;
+        session.files = *original;
+        std::map<Audit::Identity, size_t> occurrences;
+        std::set<std::string> paths;
+        for (const auto &entry : session.files) {
+            ++occurrences[Audit::key(entry.version)];
+            paths.insert(entry.path);
+        }
+        const auto prefix = from == "/" ? from : from + '/';
+        const auto destination = to == "/" ? to : to + '/';
+        for (size_t i = 0; i < original->size(); ++i) {
+            const auto &old = (*original)[i];
+            session.skipped.insert(i);
+            if (old.path.compare(0, prefix.size(), prefix)) continue;
+            Snapshot actual;
+            auto state = old.audit(actual);
+            if (state == Entry::Valid) continue;
+            if (state == Entry::Changed) { ++changed; continue; }
+            Entry candidate = old;
+            candidate.path = destination + old.path.substr(prefix.size());
+            if (!clean(candidate.path) || paths.count(candidate.path) || occurrences[Audit::key(old.version)] != 1) {
+                ++ambiguous;
+                continue;
+            }
+            switch (probe(old, candidate)) {
+            case Missing: ++missing; break;
+            case Changed: ++changed; break;
+            case Ambiguous: ++ambiguous; break;
+            case Match:
+                session.files[i] = std::move(candidate);
+                session.skipped.erase(i);
+                ++session.repaired;
+                break;
+            }
+        }
+        return 0;
+    }
+
+    int publish() {
+        auto &session = *task->session;
+        Snapshot now;
+        if (!directory(to, now) || !root.same_object(now)) return EBUSY;
+        for (size_t i = 0; i < original->size(); ++i) {
+            if (session.skipped.count(i)) continue;
+            auto check = session.files[i];
+            if (probe((*original)[i], check) != Match || !check.pinned.matches_choice(session.files[i]))
+                return EBUSY;
+        }
+        // The profile writer repeats the accepted-slot checks under its lock.
+        task->repair = true;
+        int error = task->run();
+        if (error == EAGAIN) error = task->run(); // settle the journal, never republish blindly
+        return error;
+    }
+};
+
 struct ImageViewerWindow::Import {
     CollectionInput input;
     Collection approved;
@@ -731,6 +843,7 @@ ImageViewerWindow::ImageViewerWindow(int width, int height)
     defaults_button_ = controls_.back();
     read_defaults();
     button("Collections", [this] { browse_collections(); });
+    button("Repair tree…", [this] { choose_tree(); });
     button("Save list", [this] { stop_slides(); save_collection(false); });
     button("Export NUL", [this] { choose_list_export(); });
     button("Resume", [this] {
@@ -2952,7 +3065,9 @@ std::shared_ptr<const ImageViewerWindow::Files> ImageViewerWindow::Worker::Index
         const auto &input_path = entry.path;
         if (generation.load() != ticket) return {};
         if (input_path.empty() || input_path.find('\0') != std::string::npos) continue;
-        auto path = input_path.find('/') == std::string::npos ? "./" + input_path : input_path;
+        auto path = input_path;
+        if (path.compare(0, 2, "./") == 0 && path[2] != '/') path.erase(0, 2);
+        if (!absolute(path)) continue;
         if (!paths.insert(path).second) continue;
         struct stat st{};
         if (stat(path.c_str(), &st) || !S_ISREG(st.st_mode)) continue;
@@ -3767,7 +3882,13 @@ void ImageViewerWindow::receive_render() try {
         navigation_pending_ = false;
         update();
         if (doc.importing) review_import(doc.importing);
-        else review_collection(doc.inspection);
+        else if (!doc.inspection->missing.empty()) {
+            auto session = doc.inspection;
+            confirm_->present("Missing images: " + std::to_string(session->missing.size()),
+                session->files[*session->missing.begin()].path + "\nMoved a folder with subfolders? Match relative paths.",
+                "Repair tree", [this, session] { choose_tree(session); },
+                "Review files", [this, session] { review_collection(session); });
+        } else review_collection(doc.inspection);
         return;
     }
     // A queued result may have outlived a rename or an atomic replacement.
@@ -4318,6 +4439,159 @@ void ImageViewerWindow::drain_events() try {
     drop_watch(); // polling will rebuild the instance
 }
 
+void ImageViewerWindow::choose_tree(std::shared_ptr<Session> saved) try {
+    stop_slides();
+    if (refresh_blocked() || profile_busy_ || !worker_available()) return;
+    if (pending_profile_) return resolve_profile(false);
+    if (saved && (!session_current(saved->ticket) || saved->profile_generation != profile_generation_ ||
+                  saved->edit_generation != edit_generation_)) return;
+    if (!saved && (!current_ || !current_->collection)) {
+        fail("collection", "Open a collection or use Resume to repair a saved list");
+        return;
+    }
+    auto job = std::make_shared<Relocation>();
+    job->saved = saved;
+    job->original = saved ? std::shared_ptr<const Files>(saved, &saved->files) : current_->collection;
+    auto &task = *job->task;
+    task.action = ProfileTask::Action::Save;
+    task.ticket = worker_ticket();
+    task.generation = profile_generation_;
+    task.base = profile_base_;
+    task.session->named = saved ? saved->named : opened_list_;
+    task.session->edit_generation = edit_generation_;
+    if (task.session->named.slot >= 0) task.operation = Library::Update;
+    else if (!task.base) { fail("collection", "Cannot verify saved list; retry Resume"); return; }
+    const auto &issues = saved ? saved->missing : problems_;
+    const auto &files = *job->original;
+    auto common = parent_path(files[issues.empty() ? 0 : *issues.begin()].path);
+    auto include = [&](const std::string &path) {
+        while (common != "/" && common != "." && path.compare(0, common.size() + 1, common + '/'))
+            common = parent_path(common);
+    };
+    if (issues.empty()) {
+        for (const auto &file : files) include(file.path);
+    } else {
+        for (size_t i : issues) include(files[i].path);
+    }
+
+    auto window = std::make_shared<Window>(Size{ui_px(584), ui_px(202)}, "Repair collection tree");
+    window->set_app_id("szpontview");
+    auto place = [&](std::shared_ptr<Widget> widget, int x, int y, int width) {
+        window->add_child(widget);
+        widget->set_bounds({ui_px(x), ui_px(y), ui_px(width), ui_px(32)});
+    };
+    auto source = std::make_shared<TextBox>(common);
+    auto target = std::make_shared<TextBox>();
+    auto hint = std::make_shared<Label>("Enter absolute folders. Subfolder names and image order are preserved.");
+    auto preview = std::make_shared<Button>("Check paths");
+    auto cancel = std::make_shared<Button>("Cancel");
+    place(std::make_shared<Label>("Old folder"), 12, 12, 110);
+    place(source, 124, 12, 448);
+    place(std::make_shared<Label>("New folder"), 12, 54, 110);
+    place(target, 124, 54, 448);
+    place(hint, 12, 96, 560);
+    place(cancel, 330, 150, 110);
+    place(preview, 450, 150, 122);
+    cancel->on_click.connect([dialog = window.get()] { dialog->close(); });
+    preview->on_click.connect([this, job, source, target, hint, dialog = window.get()] {
+        job->from = source->text();
+        job->to = target->text();
+        for (auto path : {&job->from, &job->to}) {
+            while (path->size() > 1 && path->back() == '/') path->pop_back();
+            if (!Relocation::clean(*path) || job->from == job->to)
+                return hint->set_text("Use two different absolute paths without //, . or .. components.");
+        }
+        dialog->close();
+        run_tree(job, false);
+    });
+    window->set_focused_widget(target.get());
+    library_window_ = window;
+    window->show();
+} catch (const std::bad_alloc &) { fail("collection", "Not enough memory to repair paths"); }
+
+void ImageViewerWindow::run_tree(const std::shared_ptr<Relocation> &job, bool publish) try {
+    auto task = job->task;
+    if (refresh_blocked() || profile_busy_ || pending_profile_ || !session_current(task->ticket) ||
+        task->generation != profile_generation_ || task->session->edit_generation != edit_generation_ ||
+        (!job->saved && (!current_ || current_->collection != job->original))) {
+        fail("collection", "View changed; review paths again");
+        return;
+    }
+    task->revision = worker_revision();
+    task->session->active = job->saved ? job->saved->active : current_->position;
+    task->session->view = job->saved ? job->saved->view : static_cast<const Presentation &>(painted_);
+    dispatch([job, publish] { return publish ? job->publish() : job->preview(); },
+        [this, job, task, publish](int error) {
+            relocating_ = profile_busy_ = false;
+            update();
+            const bool current = session_current(task->ticket) && task->generation == profile_generation_ &&
+                !refresh_blocked() && task->session->edit_generation == edit_generation_ &&
+                (job->saved || (current_ && current_->collection == job->original));
+            auto &session = *task->session;
+            if (error) {
+                fail("collection", !publish ? "Cannot verify new folder; use a real directory without links" :
+                    error == EEXIST ? "Collection changed elsewhere; reopen it before repairing" :
+                    error == EBUSY || error == ENOENT ? "Paths changed; review tree again" :
+                    "Save not confirmed; reopen the saved collection to verify");
+                return;
+            }
+            if (!publish) {
+                if (!current) return;
+                auto summary = std::to_string(session.repaired) + " matched · " + std::to_string(job->missing) +
+                    " missing · " + std::to_string(job->changed) + " changed · " +
+                    std::to_string(job->ambiguous) + " ambiguous\n" + job->from + " → " + job->to;
+                if (!session.repaired) {
+                    confirm_->present("No safe matches", summary, "Try again", [this, job] { choose_tree(job->saved); });
+                    return;
+                }
+                const auto target = session.named.slot < 0 ? std::string("Resume list") : session.named.name;
+                confirm_->present("Replace " + target + "?", summary + "\nSave " + std::to_string(session.files.size()) +
+                    (job->saved ? " entries. Unmatched paths stay unchanged." : " open entries and view, without edits."),
+                    "Save matches", [this, job] { run_tree(job, true); },
+                    "Change folders", [this, job] { choose_tree(job->saved); });
+                return;
+            }
+            // Update profile baselines without opening a new document over the canvas.
+            task->repair = false;
+            finish_profile(task, 0);
+            if (!current) return;
+            notice_ = "Saved repaired paths: " + std::to_string(session.repaired);
+            if (job->saved) {
+                if (!current_) {
+                    if (session.named.slot < 0) resume_collection();
+                    else save_collection(false, Library::Open, session.named);
+                } else notice_ += " · Reopen the collection to view";
+                return;
+            }
+            auto files = std::make_shared<Files>(std::move(session.files));
+            auto &active = (*files)[current_->position];
+            const bool moved = !session.skipped.count(current_->position);
+            if (moved) {
+                current_file_ = current_->path = active.path;
+                directory_ = parent_path(active.path);
+                current_->source_parent = active.parent;
+            }
+            current_->collection = files;
+            if (moved && unsaved_) {
+                // Recovery ignores writes at the previous generation, even if
+                // the source path changed while the pixel history stayed put.
+                ++edit_generation_;
+                checkpoint();
+            }
+            drop_watch();
+            for (auto it = problems_.begin(); it != problems_.end();) {
+                if (!session.skipped.count(*it)) it = problems_.erase(it);
+                else ++it;
+            }
+            update_title();
+            layout_strip(false);
+            check_collection(false);
+        });
+    if (publish) task->generation = ++profile_generation_;
+    relocating_ = profile_busy_ = true;
+    update();
+} catch (const std::bad_alloc &) { fail("collection", "Not enough memory to check paths"); }
+
 void ImageViewerWindow::check_collection(bool notified) {
     full_audit_ |= !notified;
     if (completed_) apply_audit();
@@ -4351,6 +4625,7 @@ void ImageViewerWindow::check_collection(bool notified) {
 }
 
 bool ImageViewerWindow::refresh_blocked() const {
+    if (relocating_) return true;
     if (writing_list_ || transfer_busy_ || (transfer_window_ && transfer_window_->is_visible())) return true;
     return comparison_ || closing_ || cropping_ || loading_ || exporting_ || pasting_ || confirm_->is_visible() || transforming() ||
            (sheet_window_ && sheet_window_->is_visible()) || (library_window_ && library_window_->is_visible()) ||
@@ -4941,8 +5216,8 @@ void ImageViewerWindow::on_paint(Painter &painter) {
     if (caption.empty()) caption = defaults_error_;
     if (caption.empty()) caption = notice_;
     if (caption.empty() && !problems_.empty()) {
-        caption = problems_.count(current_->position) ? "Source changed or unavailable; F5 to review" :
-                  std::to_string(problems_.size()) + " changed or unavailable: " + filename_only(image_path(*problems_.begin()));
+        caption = std::to_string(problems_.size()) + " changed or unavailable · F5 to review · " +
+                  filename_only(image_path(*problems_.begin()));
     }
     if (caption.empty() && current_) {
         const auto size = painted_.frame().region().size;
@@ -5122,6 +5397,15 @@ void ImageViewerWindow::on_key_down(KeyEvent &event) {
     if (event.modifiers().ctrl && (sym == XK_s || sym == XK_S)) { if (!exporting_) choose_export(); return; }
     if (event.modifiers().ctrl && sym == XK_o) { choose_file(); return; }
     if (sym == XK_F5 && current_ && !current_->detached() && !loading_ && !pasting_ && !exporting_) {
+        if (current_->collection && !problems_.empty()) {
+            stop_slides();
+            confirm_->present("Collection problems: " + std::to_string(problems_.size()),
+                image_path(*problems_.begin()) + "\nRepair moved paths or reload the displayed image.",
+                "Repair tree", [this] { choose_tree(); }, "Reload image", [this] {
+                    if (current_) start_open(current_file_, current_->collection, current_->position);
+                });
+            return;
+        }
         start_open(current_file_, current_->collection ? current_->collection : current_->single_choice,
                    current_->position);
         return;
