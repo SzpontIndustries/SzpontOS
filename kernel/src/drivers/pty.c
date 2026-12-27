@@ -38,9 +38,10 @@ static inline bool pty_get_user(void *dst, const void *src, size_t len) {
 }
 
 #define PTY_BUFFER_SIZE 4096
-/* A single visual kill can backspace over eight columns per input tab.
+/* A visual kill or reprint can use eight bytes per input tab. Include
+ * the reprint key (itself configurable as a tab) and a CR/LF prefix.
  * Ordinary output still has a 4 KiB high-water mark. */
-#define PTY_OUTPUT_SIZE (8 * PTY_BUFFER_SIZE)
+#define PTY_OUTPUT_SIZE (8 * PTY_BUFFER_SIZE + 8 + 2)
 #define PTY_NONBLOCK 0x0800U
 #define PTY_READ_EVENTS (POLLIN | POLLRDNORM)
 #define PTY_WRITE_EVENTS (POLLOUT | POLLWRNORM)
@@ -59,6 +60,11 @@ typedef struct {
     uint32_t value, minimum;
     uint8_t remaining;
 } pty_utf8_t;
+
+typedef struct {
+    size_t column;
+    pty_utf8_t utf8;
+} pty_cursor_t;
 
 typedef struct pty_pair {
     int index;
@@ -80,8 +86,7 @@ typedef struct pty_pair {
 
     /* Slave -> Master buffer */
     char *s2m_buf;
-    size_t column;
-    pty_utf8_t output_utf8;
+    pty_cursor_t cursor;
     uint8_t *pending_width; /* Lead byte of an editable echo, or NULL for slave output. */
     size_t s2m_head;
     size_t s2m_tail;
@@ -157,10 +162,37 @@ static bool pty_output_ready(pty_pair_t *pty) {
     return pty->flow_count || (!pty->stopped && pty->s2m_count);
 }
 
+static unsigned pty_post_flags(const pty_pair_t *pty) {
+    return (pty->term.c_oflag & TTY_OFLAG_OPOST) ? pty->term.c_oflag : 0;
+}
+
+static size_t pty_tab_width(size_t column) {
+    return 8 - column % 8;
+}
+
+/* poll cannot inspect the next byte. Allow room for either a tab at the
+ * current stop or a newline, including caret notation on the echo side. */
+static size_t pty_output_reserve(const pty_pair_t *pty, bool echo) {
+    unsigned flags = pty_post_flags(pty);
+    bool caret = echo && (pty->term.c_lflag & TTY_LFLAG_ECHOCTL);
+    size_t n = (flags & TTY_OFLAG_ONLCR) || caret ? 2 : 1;
+    if ((flags & TTY_OFLAG_TABDLY) == TTY_OFLAG_TAB3) {
+        size_t tab = pty_tab_width(pty->cursor.column);
+        if (tab > n) n = tab;
+    }
+    return n;
+}
+
+static bool pty_slave_writable(const pty_pair_t *pty) {
+    return pty->allocated && !pty->stopped &&
+           pty->s2m_count + pty_output_reserve(pty, false) <= PTY_BUFFER_SIZE;
+}
+
 static void pty_output_changed(pty_pair_t *pty) {
     if (pty_output_ready(pty)) vfs_poll_notify(pty->master_node, PTY_READ_EVENTS);
-    if (!pty->stopped && pty->s2m_count < PTY_BUFFER_SIZE)
+    if (pty_slave_writable(pty))
         pty_notify_slaves_locked(pty, PTY_WRITE_EVENTS);
+    wait_queue_wake_all(&pty->m2s_wq);
     wait_queue_wake_all(&pty->s2m_wq);
 }
 
@@ -172,7 +204,7 @@ static void pty_flush_locked(pty_pair_t *pty, unsigned selector) {
         pty->m2s_head = pty->m2s_tail = pty->m2s_count = pty->m2s_ready = 0;
     }
     if (selector != TCIFLUSH) {
-        pty->output_utf8.remaining = 0;
+        pty->cursor.utf8.remaining = 0;
         pty->s2m_head = pty->s2m_tail = pty->s2m_count = 0;
         pty->flow_count = 0;
         pty_output_changed(pty);
@@ -223,7 +255,7 @@ static ssize_t pty_read_output(vfs_node_t *node, size_t size, void *buffer, bool
         pty->s2m_tail = (pty->s2m_tail + n) % PTY_OUTPUT_SIZE;
         pty->s2m_count -= n;
     }
-    if (!pty->stopped && pty->s2m_count < PTY_BUFFER_SIZE)
+    if (pty_slave_writable(pty))
         pty_notify_slaves_locked(pty, PTY_WRITE_EVENTS);
     spinlock_release(&pty->lock);
     wait_queue_wake_all(&pty->s2m_wq);
@@ -253,13 +285,12 @@ static void pty_apply_locked(pty_pair_t *pty, termios_t settings, bool flush) {
         ++pty->read_epoch;
     if (memcmp(&pty->term, &settings, sizeof(settings))) pty->literal_next = false;
     if (was_canon != canon || ((pty->term.c_iflag ^ settings.c_iflag) & TTY_IFLAG_IUTF8)) {
-        pty->output_utf8.remaining = 0;
+        pty->cursor.utf8.remaining = 0;
         pty->pending_width = NULL;
     }
     pty->term = settings;
     if (!(settings.c_iflag & TTY_IFLAG_IXON) && !pty->manual_stop && pty->stopped) {
         pty->stopped = false;
-        pty_output_changed(pty);
     }
     if (flush) {
         pty_flush_locked(pty, TCIFLUSH);
@@ -281,8 +312,7 @@ static void pty_apply_locked(pty_pair_t *pty, termios_t settings, bool flush) {
     }
     pty_notify_slaves_locked(pty, PTY_READ_EVENTS);
     vfs_poll_notify(pty->master_node, PTY_WRITE_EVENTS);
-    wait_queue_wake_all(&pty->m2s_wq);
-    wait_queue_wake_all(&pty->s2m_wq);
+    pty_output_changed(pty);
 }
 
 static bool pty_cc(const pty_pair_t *pty, unsigned index, uint8_t c) {
@@ -294,6 +324,26 @@ static bool pty_cc(const pty_pair_t *pty, unsigned index, uint8_t c) {
 static bool pty_echo_fits(const pty_pair_t *pty, size_t n) {
     return !n || pty->s2m_count + n <= PTY_BUFFER_SIZE ||
            (!pty->s2m_count && n <= PTY_OUTPUT_SIZE);
+}
+
+static bool pty_master_writable(const pty_pair_t *pty) {
+    if (pty->slave_hung_up || pty->m2s_count == PTY_BUFFER_SIZE) return false;
+    unsigned flags = pty->term.c_lflag;
+    if (flags & TTY_LFLAG_ECHO) return pty_echo_fits(pty, pty_output_reserve(pty, true));
+    if ((flags & TTY_LFLAG_ICANON) && (flags & TTY_LFLAG_ECHONL))
+        return pty_echo_fits(pty, (pty_post_flags(pty) & TTY_OFLAG_ONLCR) ? 2 : 1);
+    return true;
+}
+
+/* A backspace can shorten the next tab even as the queue grows. Recheck
+ * writers on both sides when a cursor change can free a reservation. */
+static void pty_recheck_writers(pty_pair_t *pty) {
+    unsigned flags = pty_post_flags(pty);
+    if ((flags & TTY_OFLAG_TABDLY) != TTY_OFLAG_TAB3 && !(flags & TTY_OFLAG_ONOCR)) return;
+    wait_queue_wake_all(&pty->m2s_wq);
+    if (pty->s2m_count + 8 <= PTY_BUFFER_SIZE) return;
+    if (pty_master_writable(pty)) vfs_poll_notify(pty->master_node, PTY_WRITE_EVENTS);
+    if (pty_slave_writable(pty)) pty_notify_slaves_locked(pty, PTY_WRITE_EVENTS);
 }
 
 /* Match the cell widths used by TerminalSession via libc wcwidth(). */
@@ -323,60 +373,86 @@ static bool pty_utf8_append(pty_utf8_t *u, uint8_t c) {
            (u->value < 0xd800 || u->value > 0xdfff);
 }
 
+/* Translate once, before touching the ring or decoder. OCRNL's result is
+ * not another input newline, nor is ONLCR's inserted CR subject to ONOCR. */
+static size_t pty_transform(const pty_pair_t *pty, size_t column, uint8_t c,
+                            bool caret, uint8_t bytes[8]) {
+    if (caret && ((c < ' ' && c != '\t') || c == 127)) {
+        bytes[0] = '^';
+        bytes[1] = c ^ 0x40;
+        return 2;
+    }
+    unsigned flags = pty_post_flags(pty);
+    if (c == '\r') {
+        if (!column && (flags & TTY_OFLAG_ONOCR)) return 0;
+        if (flags & TTY_OFLAG_OCRNL) c = '\n';
+    } else if (c == '\n' && (flags & TTY_OFLAG_ONLCR)) {
+        bytes[0] = '\r';
+        bytes[1] = '\n';
+        return 2;
+    } else if (c == '\t' && (flags & TTY_OFLAG_TABDLY) == TTY_OFLAG_TAB3) {
+        size_t n = pty_tab_width(column);
+        memset(bytes, ' ', n);
+        return n;
+    } else if ((flags & TTY_OFLAG_OLCUC) && c >= 'a' && c <= 'z') {
+        c -= 'a' - 'A';
+    }
+    bytes[0] = c;
+    return 1;
+}
+
+static void pty_track_byte(pty_pair_t *pty, pty_cursor_t *cursor, uint8_t c) {
+    /* Provisionally count a lead as one replacement cell. An interrupted
+     * sequence keeps that cell; only a valid completion corrects it. */
+    pty_utf8_t *u = &cursor->utf8;
+    if (u->remaining && (c & 0xc0) == 0x80) {
+        if (pty_utf8_append(u, c)) {
+            unsigned width = pty_cell_width(u->value);
+            cursor->column = cursor->column - 1 + width;
+            if (cursor == &pty->cursor && pty->pending_width) *pty->pending_width = width;
+        }
+        if (!u->remaining && cursor == &pty->cursor) pty->pending_width = NULL;
+        return;
+    }
+    if (cursor == &pty->cursor) pty->pending_width = NULL;
+    u->remaining = 0;
+    if (c >= 128 && (pty->term.c_iflag & TTY_IFLAG_IUTF8))
+        *u = pty_utf8_start(c);
+    if (c == '\r' || (c == '\n' && (pty_post_flags(pty) & TTY_OFLAG_ONLRET))) cursor->column = 0;
+    else if (c == '\t') cursor->column += pty_tab_width(cursor->column);
+    else if (c == '\b' && cursor->column) --cursor->column;
+    else if (c >= ' ' && c != 127) ++cursor->column;
+}
+
 static void pty_output_byte(pty_pair_t *pty, uint8_t c) {
     pty->s2m_buf[pty->s2m_head] = c;
     pty->s2m_head = (pty->s2m_head + 1) % PTY_OUTPUT_SIZE;
     ++pty->s2m_count;
-    /* Provisionally count a lead as one replacement cell. An interrupted
-     * sequence keeps that cell; only a valid completion corrects it. */
-    pty_utf8_t *u = &pty->output_utf8;
-    if (u->remaining && (c & 0xc0) == 0x80) {
-        if (pty_utf8_append(u, c)) {
-            unsigned width = pty_cell_width(u->value);
-            pty->column = pty->column - 1 + width;
-            if (pty->pending_width) *pty->pending_width = width;
-        }
-        if (!u->remaining) pty->pending_width = NULL;
-        return;
-    }
-    pty->pending_width = NULL;
-    u->remaining = 0;
-    if (c >= 128 && (pty->term.c_iflag & TTY_IFLAG_IUTF8))
-        *u = pty_utf8_start(c);
-    if (c == '\r') pty->column = 0;
-    else if (c == '\t') pty->column += 8 - pty->column % 8;
-    else if (c == '\b' && pty->column) --pty->column;
-    else if (c >= ' ' && c != 127) ++pty->column;
+    pty_track_byte(pty, &pty->cursor, c);
 }
 
 /* Use the same translation for sizing and emitting. A quoted newline is
  * data (^J with ECHOCTL), unlike the newline terminating a record. */
-static size_t pty_echo(pty_pair_t *pty, uint8_t c, bool newline, bool emit) {
-    unsigned out = pty->term.c_oflag;
-    uint8_t prefix = 0;
-    if (!newline && (pty->term.c_lflag & TTY_LFLAG_ECHOCTL) &&
-        ((c < ' ' && c != '\t') || c == 127)) {
-        prefix = '^';
-        c ^= 0x40;
-    } else if (out & TTY_OFLAG_OPOST) {
-        if (c == '\n' && (out & TTY_OFLAG_ONLCR)) prefix = '\r';
-        else if (c == '\r' && (out & TTY_OFLAG_OCRNL)) c = '\n';
+static size_t pty_echo(pty_pair_t *pty, uint8_t c, bool newline, pty_cursor_t *preview) {
+    uint8_t bytes[8];
+    bool caret = !newline && (pty->term.c_lflag & TTY_LFLAG_ECHOCTL);
+    size_t column = preview ? preview->column : pty->cursor.column;
+    size_t n = pty_transform(pty, column, c, caret, bytes);
+    for (size_t i = 0; i < n; ++i) {
+        if (preview) pty_track_byte(pty, preview, bytes[i]);
+        else pty_output_byte(pty, bytes[i]);
     }
-    if (emit) {
-        if (prefix) pty_output_byte(pty, prefix);
-        pty_output_byte(pty, c);
-    }
-    return prefix ? 2 : 1;
+    return n;
 }
 
 static void pty_echo_data(pty_pair_t *pty, size_t slot) {
     uint8_t c = pty->m2s_buf[slot];
-    size_t before = pty->column;
-    bool continuation = pty->output_utf8.remaining && (c & 0xc0) == 0x80;
-    pty_echo(pty, c, false, true);
+    size_t before = pty->cursor.column;
+    bool continuation = pty->cursor.utf8.remaining && (c & 0xc0) == 0x80;
+    size_t emitted = pty_echo(pty, c, false, NULL);
     /* Continuations are charged to the lead, never to both slots. */
-    pty->echo_width[slot] = !continuation && pty->column > before ? pty->column - before : 0;
-    if (!continuation && pty->output_utf8.remaining)
+    pty->echo_width[slot] = !continuation && pty->cursor.column > before ? pty->cursor.column - before : 0;
+    if (emitted && !continuation && pty->cursor.utf8.remaining)
         pty->pending_width = &pty->echo_width[slot];
 }
 
@@ -461,11 +537,12 @@ static bool pty_erase(pty_pair_t *pty, uint8_t c, bool word, bool kill) {
         }
     } else if (echo) {
         bool newline = kill && (flags & TTY_LFLAG_ECHOK);
-        length = pty_echo(pty, c, false, false);
-        if (newline) length += pty_echo(pty, '\n', true, false);
+        pty_cursor_t preview = pty->cursor;
+        length = pty_echo(pty, c, false, &preview);
+        if (newline) length += pty_echo(pty, '\n', true, &preview);
         if (!pty_echo_fits(pty, length)) return false;
-        pty_echo(pty, c, false, true);
-        if (newline) pty_echo(pty, '\n', true, true);
+        pty_echo(pty, c, false, NULL);
+        if (newline) pty_echo(pty, '\n', true, NULL);
     }
     if (pty->pending_width) {
         size_t lead = pty->pending_width - pty->echo_width;
@@ -479,12 +556,14 @@ static bool pty_erase(pty_pair_t *pty, uint8_t c, bool word, bool kill) {
 static bool pty_reprint(pty_pair_t *pty, uint8_t c) {
     if (!(pty->term.c_lflag & TTY_LFLAG_ECHO)) return true;
     size_t n = pty->m2s_count - pty->m2s_ready;
-    size_t length = pty_echo(pty, c, false, false) + pty_echo(pty, '\n', true, false);
+    pty_cursor_t preview = pty->cursor;
+    size_t length = pty_echo(pty, c, false, &preview);
+    length += pty_echo(pty, '\n', true, &preview);
     for (size_t i = n; i; --i)
-        length += pty_echo(pty, pty->m2s_buf[pty_back(pty->m2s_head, i)], false, false);
+        length += pty_echo(pty, pty->m2s_buf[pty_back(pty->m2s_head, i)], false, &preview);
     if (!pty_echo_fits(pty, length)) return false;
-    pty_echo(pty, c, false, true);
-    pty_echo(pty, '\n', true, true);
+    pty_echo(pty, c, false, NULL);
+    pty_echo(pty, '\n', true, NULL);
     for (size_t i = n; i; --i) pty_echo_data(pty, pty_back(pty->m2s_head, i));
     return true;
 }
@@ -503,7 +582,7 @@ static bool pty_input(pty_pair_t *pty, uint8_t c) {
     if (ext && pty_cc(pty, TTY_VLNEXT, c)) {
         /* With XOFF active the next byte cannot resume output, even if it
          * is VSTART. Leave room for its longest possible echo. */
-        size_t reserve = echo && pty->stopped ? 2 : 0;
+        size_t reserve = echo && pty->stopped ? pty_output_reserve(pty, true) : 0;
         if (echo && (flags & TTY_LFLAG_ECHOCTL)) reserve += 2;
         if (!pty_echo_fits(pty, reserve)) return false;
         if (echo && (flags & TTY_LFLAG_ECHOCTL)) {
@@ -523,10 +602,12 @@ static bool pty_input(pty_pair_t *pty, uint8_t c) {
         if (pty->m2s_count == PTY_BUFFER_SIZE) return false;
         size_t slot = pty->m2s_head;
         bool show = !eof && (echo || (newline && (flags & TTY_LFLAG_ECHONL)));
-        if (show && !pty_echo_fits(pty, pty_echo(pty, c, newline, false))) return false;
+        bool echo_nl = newline || (!canon && c == '\n');
+        pty_cursor_t preview = pty->cursor;
+        if (show && !pty_echo_fits(pty, pty_echo(pty, c, echo_nl, &preview))) return false;
         pty->m2s_buf[slot] = c;
         if (show) {
-            if (newline) pty_echo(pty, c, true, true);
+            if (echo_nl) pty_echo(pty, c, true, NULL);
             else pty_echo_data(pty, slot);
         } else pty->echo_width[slot] = 0;
         pty->m2s_kind[slot] = eof ? PTY_EOF : eol ? PTY_EOL : PTY_DATA;
@@ -606,8 +687,9 @@ static ssize_t pty_master_write(vfs_node_t *node, off_t offset, size_t size, con
                 pid_t foreground = pty->fg_pgrp;
                 if (!(pty->term.c_lflag & TTY_LFLAG_NOFLSH)) pty_flush_locked(pty, TCIOFLUSH);
                 if (pty->term.c_lflag & TTY_LFLAG_ECHO) {
-                    if (!pty_echo_fits(pty, pty_echo(pty, c, false, false))) goto blocked;
-                    pty_echo(pty, c, false, true);
+                    pty_cursor_t preview = pty->cursor;
+                    if (!pty_echo_fits(pty, pty_echo(pty, c, false, &preview))) goto blocked;
+                    pty_echo(pty, c, false, NULL);
                 }
                 spinlock_release(&pty->lock);
                 if (foreground > 1) process_signal_pgrp(foreground, sig);
@@ -648,6 +730,7 @@ blocked:
         if (pty_output_ready(pty)) {
             wait_queue_wake_all(&pty->s2m_wq);
             vfs_poll_notify(node, PTY_READ_EVENTS);
+            pty_recheck_writers(pty);
         }
         spinlock_release(&pty->lock);
         vfs_poll_notify(node, PTY_WRITE_EVENTS);
@@ -948,23 +1031,18 @@ static ssize_t pty_slave_write(vfs_node_t *node, off_t offset, size_t size, cons
             if (bg < 0) return written ? (ssize_t)written : bg;
             continue;
         }
-        bool post = (pty->term.c_oflag & TTY_OFLAG_OPOST) != 0;
-        bool onlcr = post && ((pty->term.c_oflag & TTY_OFLAG_ONLCR) != 0);
-        bool ocrnl = post && ((pty->term.c_oflag & TTY_OFLAG_OCRNL) != 0);
-
-        size_t before = written;
-        while (!pty->stopped && written < end && pty->s2m_count < PTY_BUFFER_SIZE) {
-            char c = data[written % sizeof(data)];
-            if (c == '\n' && onlcr) {
-                if (pty->s2m_count + 2 > PTY_BUFFER_SIZE) break;
-                pty_output_byte(pty, '\r');
-            } else if (c == '\r' && ocrnl) c = '\n';
-            pty_output_byte(pty, c);
+        size_t before = pty->s2m_count;
+        while (!pty->stopped && written < end) {
+            uint8_t bytes[8];
+            size_t n = pty_transform(pty, pty->cursor.column, data[written % sizeof(data)], false, bytes);
+            if (n && pty->s2m_count + n > PTY_BUFFER_SIZE) break;
+            for (size_t i = 0; i < n; ++i) pty_output_byte(pty, bytes[i]);
             ++written;
         }
-        if (written != before) {
+        if (pty->s2m_count != before) {
             vfs_poll_notify(pty->master_node, PTY_READ_EVENTS);
             wait_queue_wake_all(&pty->s2m_wq);
+            pty_recheck_writers(pty);
         }
         int rc = written < end ? pty_wait_locked(pty, &pty->s2m_wq, nonblock) : 0;
         spinlock_release(&pty->lock);
@@ -1270,9 +1348,7 @@ static short pty_ready(vfs_node_t *node) {
     if (node == pty->master_node) {
         if (pty->slave_hung_up) ready |= POLLHUP | PTY_READ_EVENTS;
         if (pty_output_ready(pty)) ready |= PTY_READ_EVENTS;
-        if (!pty->slave_hung_up && pty->m2s_count < PTY_BUFFER_SIZE &&
-            (!(pty->term.c_lflag & TTY_LFLAG_ECHO) || pty->s2m_count < PTY_BUFFER_SIZE))
-            ready |= PTY_WRITE_EVENTS;
+        if (pty_master_writable(pty)) ready |= PTY_WRITE_EVENTS;
     } else {
         /* poll has no request length. Only an untimed minimum requires
          * more than one byte; an empty immediate read is not input. */
@@ -1281,7 +1357,7 @@ static short pty_ready(vfs_node_t *node) {
             pty->term.c_cc[TTY_VMIN]) threshold = pty->term.c_cc[TTY_VMIN];
         if (!pty->allocated) ready |= POLLHUP | PTY_READ_EVENTS;
         if (pty->m2s_ready >= threshold) ready |= PTY_READ_EVENTS;
-        if (pty->allocated && !pty->stopped && pty->s2m_count < PTY_BUFFER_SIZE) ready |= PTY_WRITE_EVENTS;
+        if (pty_slave_writable(pty)) ready |= PTY_WRITE_EVENTS;
     }
     spinlock_release(&pty->lock);
     return ready;
