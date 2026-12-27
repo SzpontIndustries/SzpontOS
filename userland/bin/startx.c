@@ -1071,7 +1071,15 @@ int main(int argc, char *argv[]) {
         }
         close(lock);
     }
-    if (argc == 1 ? load_system_session_settings() : load_account_session_settings(getenv("HOME"))) return 1;
+    /* Never trust a caller's HOME or XDG overrides across account changes. */
+    struct passwd *account = getpwuid(geteuid());
+    if (!account || !account->pw_dir || *account->pw_dir != '/' ||
+        setenv("HOME", account->pw_dir, 1) || unsetenv("XDG_CONFIG_HOME") ||
+        setenv("XDG_CURRENT_DESKTOP", "SzpontOS", 1) ||
+        (argc == 1 ? load_system_session_settings() : settings_login(account->pw_dir, 1))) {
+        perror("[startx] Cannot prepare account settings");
+        return 1;
+    }
     print_banner();
 
     const char *display = ":0";
@@ -1124,10 +1132,8 @@ int main(int argc, char *argv[]) {
     setenv("COLORTERM", "truecolor", 0);
     setenv("PATH", "/bin:/usr/bin:/usr/tbin:/usr/local/bin:/sbin:/usr/sbin", 0);
     setenv("XDG_SESSION_TYPE", "x11", 0);
-    setenv("XDG_CURRENT_DESKTOP", "SzpontOS", 0);
     if (argc == 1) unsetenv("XDG_RUNTIME_DIR");
     setenv("USER", "root", 0);
-    setenv("HOME", "/root", 0);
     setenv("SHELL", "/bin/sh", 0);
     setenv("WINDOWPATH", "1", 0);
 

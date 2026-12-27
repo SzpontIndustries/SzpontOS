@@ -3,7 +3,8 @@
  * (C) Copyright by Szpont Industries. All rights reserved.
  */
 #include <SzpontUI/SzpontUI.hpp>
-#include <SzpontUI/Core/FileSync.hpp>
+#include <SzpontSession/SettingsJournal.hpp>
+
 #include <SzpontUI/Theme/ProfileIO.hpp>
 #include <SzpontTerminal/TerminalControls.hpp>
 #include <SzpontTerminal/TerminalWidget.hpp>
@@ -43,6 +44,9 @@
 using namespace SzpontUI;
 using namespace SzpontTerminal;
 using SzpontDesktop::XdgRegistry;
+using SzpontSession::FileSnapshot;
+using SzpontSession::SettingsJournal;
+using SzpontSession::replace_text;
 
 namespace {
 
@@ -103,73 +107,6 @@ bool read_file_lines(const std::string &path, std::vector<std::string> &lines) {
     bool ok = !ferror(f);
     return fclose(f) == 0 && ok;
 }
-
-bool replace_text(const std::string &path, const std::string &content, mode_t mode,
-                  const file_version_t &expected, file_version_t &published) {
-    std::string temp = path.substr(0, path.rfind('/') + 1) + ".settings-XXXXXX";
-    int fd = mkstemp(temp.data());
-    if (fd < 0) return false;
-    size_t done = 0;
-    while (done < content.size()) {
-        ssize_t n = write(fd, content.data() + done, content.size() - done);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) break;
-        done += n;
-    }
-    bool ok = done == content.size() && !fchmod(fd, mode) && !fsync(fd);
-    file_version_t staged{};
-    bool known = !fversion(fd, &staged);
-    if (close(fd) || !known || !ok ||
-        szpont_publish_file(temp.c_str(), path.c_str(), expected.filesystem ? 0 : RENAME_NOREPLACE,
-                            &staged, expected.filesystem ? &expected : nullptr)) {
-        if (known) szpont_publish_file(temp.c_str(), nullptr, 0, &staged, nullptr);
-        return false;
-    }
-    published = staged;
-    return true;
-}
-
-// All participating writers publish by rename. Never undo a newer replacement
-// from another settings window while waiting for the display confirmation.
-struct FileSnapshot {
-    std::string path, data;
-    struct stat original{};
-    file_version_t base{}, published{};
-
-    bool matches(const file_version_t &expected) const {
-        file_version_t now{};
-        if (szpont_lversion(path.c_str(), &now)) return !expected.filesystem && errno == ENOENT;
-        return session_same_object(&expected, &now) && expected.changes == now.changes;
-    }
-
-    bool capture(const std::string &name, off_t limit = 4 * 1024 * 1024) {
-        path = name;
-        int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-        if (fd < 0) return errno == ENOENT && matches(base);
-        bool ok = !fversion(fd, &base) && !fstat(fd, &original) && S_ISREG(original.st_mode) && original.st_size >= 0 &&
-                  original.st_size <= limit;
-        if (ok) {
-            data.resize(original.st_size);
-            size_t done = 0;
-            while (done < data.size()) {
-                ssize_t n = read(fd, data.data() + done, data.size() - done);
-                if (n < 0 && errno == EINTR) continue;
-                if (n <= 0) { ok = false; break; }
-                done += n;
-            }
-        }
-        return !close(fd) && ok && matches(base);
-    }
-
-    bool restore() const {
-        file_version_t restored{};
-        return (base.filesystem ? replace_text(path, data, original.st_mode & 0777, published, restored)
-                                : !szpont_publish_file(path.c_str(), nullptr, 0, &published, nullptr)) &&
-               sync_parent_directory(path);
-    }
-};
-
-#include "szpontsettings_recovery.hpp"
 
 std::string unquote(std::string s) {
     s = trim(s);
@@ -2772,7 +2709,8 @@ private:
         }
 
         void run() {
-            if (journal.begin(false) && prepare() && (draft.mode.empty() || handoff(Phase::Preview))) {
+            if (journal.begin(false, ProfileIO::profile_directory(), XdgRegistry::defaults_path()) &&
+                prepare() && (draft.mode.empty() || handoff(Phase::Preview))) {
                 phase = Phase::Writing;
                 committed = publish() && handoff(Phase::Published) && verify() && !cancelled && journal.commit();
             }
@@ -3304,7 +3242,7 @@ private:
 
 int main(int argc, char **argv) {
     SettingsJournal startup;
-    bool ready = startup.begin(true);
+    bool ready = startup.begin(true, ProfileIO::profile_directory(), XdgRegistry::defaults_path());
     Application app(argc, argv);
     if (!X11Backend::instance().display()) return 1;
     if (!ready) {

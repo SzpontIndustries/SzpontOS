@@ -17,8 +17,8 @@ all: $(BINARIES)
 
 # Standalone builds must refresh the SDK just like the top-level build.
 # Depfiles track which exported headers actually require recompilation.
-include $(ROOT_DIR)/userland/lib/headers.mk
-include $(ROOT_DIR)/userland/lib/libszpontui/ui.mk
+include $(ROOT_DIR)/userland/lib/frameworks.mk
+$(OBJECT_DIR)/szpontsettings.o: | $(SESSION_HEADERS) $(TERMINAL_HEADERS)
 
 vpath XdgApp.cpp $(ROOT_DIR)/userland/szpontdesktop/src
 vpath Config.cpp $(ROOT_DIR)/userland/szpontdesktop/src

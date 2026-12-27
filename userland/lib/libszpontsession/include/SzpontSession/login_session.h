@@ -1,7 +1,7 @@
 #ifndef SZPONT_LOGIN_SESSION_H
 #define SZPONT_LOGIN_SESSION_H
 
-#include <SzpontSession/session_settings.h>
+#include <SzpontSession/settings_recovery.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -322,11 +322,11 @@ static inline int prepare_login_session(const struct passwd *pw, const session_p
         if (value && strlen(value) >= sizeof(values[i])) { errno = E2BIG; return -1; }
         strcpy(values[i], value ? value : "");
     }
-    if (clearenv() || load_account_session_settings(pw->pw_dir)) return -1;
+    if (clearenv() || setenv("HOME", pw->pw_dir, 1) || settings_login(pw->pw_dir, desktop)) return -1;
     for (size_t i = 0; i < count; ++i)
         if (*values[i] && setenv(keys[i], values[i], 1)) return -1;
     if (setenv("USER", pw->pw_name, 1) || setenv("LOGNAME", pw->pw_name, 1) ||
-        setenv("HOME", pw->pw_dir, 1) || setenv("SHELL", pw->pw_shell, 1) ||
+        setenv("SHELL", pw->pw_shell, 1) ||
         setenv("PATH", "/bin:/usr/bin:/usr/tbin:/usr/local/bin:/sbin:/usr/sbin", 1) ||
         setenv("ENV", "/etc/shrc", 1) || setenv("TERM", "xterm-256color", 0) ||
         setenv("COLORTERM", "truecolor", 1) || setenv("XDG_SESSION_TYPE", desktop ? "x11" : "tty", 1)) return -1;

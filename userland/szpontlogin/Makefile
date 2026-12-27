@@ -16,12 +16,14 @@ CXXFLAGS_LOGIN := $(filter-out -MMD,$(USER_CXXFLAGS)) \
 
 all: $(TARGET_BIN) $(SYMLINK_BIN)
 
+include $(ROOT_DIR)/userland/lib/headers.mk
+
 $(BUILD_DIR)/userland/szpontlogin:
 	@mkdir -p $@
 
 $(TARGET_BIN): $(ROOTFS_DIR)/usr/lib/libszpontui.so $(ROOTFS_DIR)/usr/lib/libX11.so
 
-$(BUILD_OBJ): main.cpp Makefile | $(SYSROOT_STAMP) $(BUILD_DIR)/userland/szpontlogin
+$(BUILD_OBJ): main.cpp Makefile | $(SDK_HEADERS) $(SYSROOT_STAMP) $(BUILD_DIR)/userland/szpontlogin
 	@mkdir -p $(BUILD_DIR)/userland/szpontlogin
 	@echo "  [CXX-SZPONTLOGIN] $<"
 	@$(CXX) $(CXXFLAGS_LOGIN) -MD -MP -MF $(BUILD_DIR)/userland/szpontlogin/main.d -c $< -o $@

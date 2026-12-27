@@ -13,7 +13,7 @@
 #include <stdbool.h>
 
 #include <SzpontAccounts/terminal_auth.h>
-#include <SzpontSession/session_settings.h>
+#include <SzpontSession/settings_recovery.h>
 
 static int login_environment(const char *home) {
     if (!home || home[0] != '/') {
@@ -121,8 +121,8 @@ int main(int argc, char *argv[]) {
     if (login_shell && login_environment(pw->pw_dir)) return 1;
     const char *home = (pw->pw_dir && *pw->pw_dir) ? pw->pw_dir : "/";
     const char *shell = (pw->pw_shell && *pw->pw_shell) ? pw->pw_shell : "/bin/sh";
-    if (load_account_session_settings(pw->pw_dir) ||
-        setenv("HOME", home, 1) || setenv("USER", pw->pw_name, 1) ||
+    if (setenv("HOME", home, 1) || unsetenv("XDG_CONFIG_HOME") ||
+        settings_login(pw->pw_dir, 0) || setenv("USER", pw->pw_name, 1) ||
         setenv("LOGNAME", pw->pw_name, 1) || setenv("SHELL", shell, 1) ||
         setenv("PATH", "/bin:/usr/bin:/usr/tbin:/usr/local/bin:/sbin:/usr/sbin", 1)) {
         perror("su: shell environment");
