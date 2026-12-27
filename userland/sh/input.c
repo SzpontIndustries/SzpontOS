@@ -138,6 +138,7 @@ pgetc(void)
 struct editbuf {
 	char *data;
 	int len, pos, capacity;
+	struct edit_log *log;
 };
 
 struct history_list {
@@ -661,14 +662,111 @@ align_cursor(struct editbuf *b)
 		b->pos = next_char(b->data, prev_char(b->data, b->pos));
 }
 
+/* Record only inserted or removed bytes. Cursor positions can differ from
+ * the splice endpoints after completion or joining combining marks. */
+#define EDIT_STEPS 128
+#define EDIT_BYTES (2 * SH_INPUT_LIMIT)
+enum edit_kind { EDIT_INSERT, EDIT_TYPE, EDIT_ERASE };
+struct edit_step {
+	struct editbuf text;
+	int start, before, after, removal;
+};
+
+struct edit_log {
+	struct edit_step steps[EDIT_STEPS + 1]; /* append before eviction */
+	int count, applied, bytes, typing;
+};
+
+static struct editbuf killed;
+
 static void
-delete_char(struct editbuf *b)
+forget_edits(struct editbuf *b)
 {
-	if (b->pos == b->len)
+	struct edit_log *log = b->log;
+	if (!log)
 		return;
-	int end = next_char(b->data, b->pos);
-	memmove(b->data + b->pos, b->data + end, b->len - end + 1);
-	b->len -= end - b->pos;
+	while (log->count)
+		free(log->steps[--log->count].text.data);
+	free(log);
+	b->log = NULL;
+}
+
+static void
+record_edit(struct editbuf *b, int start, int n, enum edit_kind kind)
+{
+	if (!n)
+		return;
+	if (!b->log && !(b->log = calloc(1, sizeof(*b->log))))
+		return;
+	struct edit_log *log = b->log;
+	while (log->count > log->applied) {
+		struct edit_step *s = &log->steps[--log->count];
+		log->bytes -= s->text.capacity;
+		free(s->text.data);
+	}
+	struct edit_step *s = log->count ? &log->steps[log->count - 1] : NULL;
+	if (kind == EDIT_TYPE && log->typing && s && s->start + s->text.len == start) {
+		log->bytes -= s->text.capacity;
+	} else {
+		s = &log->steps[log->count++];
+		*s = (struct edit_step){ .start = start, .removal = kind == EDIT_ERASE };
+		s->before = s->removal ? b->pos : start;
+	}
+	if (!insert_text(&s->text, b->data + start, n)) {
+		/* Older offsets are unsafe across an unrecorded edit. */
+		forget_edits(b);
+		return;
+	}
+	s->after = s->removal ? start : b->pos;
+	log->typing = kind == EDIT_TYPE;
+	log->bytes += s->text.capacity;
+	while (log->count > EDIT_STEPS || log->bytes > EDIT_BYTES) {
+		log->bytes -= log->steps[0].text.capacity;
+		free(log->steps[0].text.data);
+		memmove(log->steps, log->steps + 1, --log->count * sizeof(*s));
+	}
+	log->applied = log->count;
+}
+
+static void
+erase_range(struct editbuf *b, int start, int end)
+{
+	memmove(b->data + start, b->data + end, b->len - end + 1);
+	b->len -= end - start;
+	b->pos = start;
+}
+
+static void
+replay_edit(struct editbuf *b, int redo)
+{
+	struct edit_log *log = b->log;
+	if (!log || (redo ? log->applied == log->count : !log->applied))
+		return;
+	struct edit_step *s = &log->steps[log->applied - !redo];
+	if (redo == s->removal)
+		erase_range(b, s->start, s->start + s->text.len);
+	else {
+		/* The buffer never shrinks, so the previous state always fits. */
+		b->pos = s->start;
+		insert_text(b, s->text.data, s->text.len);
+	}
+	b->pos = redo ? s->after : s->before;
+	log->applied += redo ? 1 : -1;
+}
+
+static int
+word_start(const struct editbuf *b)
+{
+	int pos = b->pos, in_word = 0;
+	while (pos) {
+		int prev = prev_char(b->data, pos);
+		if (!strchr(" \t\r\n\v\f", b->data[prev]))
+			in_word = 1;
+		else if (in_word)
+			break;
+		pos = prev;
+	}
+	return pos;
 }
 
 /* A preview borrows history text. Neither the current line nor its history
@@ -1212,6 +1310,7 @@ recall(struct editbuf *b, struct editbuf *draft, int *index, int step,
 	if (target < 0 || target > s_history_count)
 		return;
 	if (target == s_history_count) {
+		forget_edits(b);
 		free(b->data);
 		*b = *draft;
 		*draft = (struct editbuf){0};
@@ -1224,8 +1323,10 @@ recall(struct editbuf *b, struct editbuf *draft, int *index, int step,
 		}
 		if (*index == s_history_count)
 			*draft = *b;
-		else
+		else {
+			forget_edits(b);
 			free(b->data);
+		}
 		*b = copy;
 	}
 	*index = target;
@@ -1249,6 +1350,7 @@ search_key(int key, struct display *d, struct editbuf *line,
 				input_full(d);
 				break;
 			}
+			forget_edits(&s->query);
 			s->query.len = s->query.pos = 0;
 			s->query.data[0] = '\0';
 		}
@@ -1347,8 +1449,11 @@ receive_paste(struct editbuf *b, struct editbuf *paste, struct display *d,
 				}
 				paste->data[n++] = byte;
 			}
+			int start = b->pos;
 			if (!insert_text(b, paste->data, n))
 				input_full(d);
+			else
+				record_edit(b, start, n, EDIT_INSERT);
 		}
 	}
 	paste->len = paste->pos = *failed = 0;
@@ -1367,6 +1472,7 @@ edit_key(unsigned char c)
 		return c;
 	if (decoder.used == 1 && c != '[' && c != 'O') {
 		decoder.used = 0;
+		if (c == '_' || c == 31) return 30; /* Meta-_ / Meta-Ctrl-_ */
 		return c;
 	}
 	if (decoder.used < (int)sizeof(decoder.seq) - 1)
@@ -1472,19 +1578,24 @@ interactive_readline(int fd)
 		}
 		if ((c & 0xc0) != 0x80)
 			used = 0;
-		if (search->step && decoder.used == 1 && c != '[' && c != 'O') {
+		if (search->step && decoder.used == 1 && c != '[' && c != 'O' &&
+		    c != '_' && c != 31) {
 			decoder.used = 0;
 			search->step = 0;
 			redraw(&d, &line);
 			b = &line;
+			oldlen = b->len;
 			if (c == '\033')
 				continue;
 		}
 		int key = edit_key(c);
+		if (b->log && (key < 32 || key >= 256 || key == 127))
+			b->log->typing = 0;
 		if (search_key(key, &d, &line, &draft, &hist)) {
 			redraw(&d, &line);
 			continue;
 		}
+		int start = b->pos, end = b->pos;
 		switch (key) {
 		case 0: continue;
 		case '\r': case '\n':
@@ -1509,7 +1620,9 @@ interactive_readline(int fd)
 				goto restore;
 			}
 			/* FALLTHROUGH */
-		case 256: delete_char(b); break;
+		case 256:
+			if (end < b->len) end = next_char(b->data, end);
+			break;
 		case 1: b->pos = 0; break;
 		case 5: b->pos = b->len; break;
 		case 2:
@@ -1525,15 +1638,34 @@ interactive_readline(int fd)
 			term_literal("\033[2J\033[H");
 			d.cursor_row = 0;
 			break;
-		case 21: b->pos = 0; /* FALLTHROUGH */
-		case 11: b->data[b->len = b->pos] = '\0'; break;
-		case '\b': case 127:
-			if (b->pos) {
-				b->pos = prev_char(b->data, b->pos);
-				delete_char(b);
-			}
+		case 31: case 30: /* Ctrl-_ undo, Ctrl-^ redo */
+			replay_edit(b, key == 30);
 			break;
-		case '\t': repeat_tab = sh_tab_complete(&line, &d, repeat_tab); break;
+		case 21: case 11: case 23: /* Ctrl-U, Ctrl-K, Ctrl-W */
+			if (key == 11) end = b->len;
+			else start = key == 21 ? 0 : word_start(b);
+			if (start == end)
+				break;
+			if (!reserve(&killed, end - start)) {
+				input_full(&d);
+				continue;
+			}
+			killed.len = end - start;
+			memcpy(killed.data, b->data + start, killed.len);
+			killed.data[killed.len] = '\0';
+			break;
+		case 25: /* Ctrl-Y */
+			if (killed.len && !insert_text(b, killed.data, killed.len))
+				input_full(&d);
+			record_edit(b, start, b->len - oldlen, EDIT_INSERT);
+			break;
+		case '\b': case 127:
+			if (start) start = prev_char(b->data, start);
+			break;
+		case '\t':
+			repeat_tab = sh_tab_complete(&line, &d, repeat_tab);
+			record_edit(b, start, b->len - oldlen, EDIT_INSERT);
+			break;
 		default:
 			if (key < 32 || (!used && !utf8_size(c)))
 				continue;
@@ -1546,13 +1678,20 @@ interactive_readline(int fd)
 				continue;
 			if (!insert_text(b, pending, len)) {
 				input_full(&d);
-			} else if (!search->step && line.pos == line.len &&
+				break;
+			}
+			record_edit(b, start, len, EDIT_TYPE);
+			if (!search->step && line.pos == line.len &&
 			    cell_width(pending, len) == 1 && d.cursor_col + 1 < d.cols - 1) {
 				/* Ordinary typing should not repaint a large paste. */
 				term_write(pending, len);
 				d.cursor_col++;
 				continue;
 			}
+		}
+		if (start < end) {
+			record_edit(b, start, end - start, EDIT_ERASE);
+			erase_range(b, start, end);
 		}
 		align_cursor(b);
 		if (search->step && oldlen != b->len)
@@ -1583,6 +1722,9 @@ restore:
 	errno = saved_errno;
 done:
 	saved_errno = errno;
+	forget_edits(&line);
+	forget_edits(&draft);
+	forget_edits(&search->query);
 	free(line.data);
 	free(draft.data);
 	free(paste.data);
