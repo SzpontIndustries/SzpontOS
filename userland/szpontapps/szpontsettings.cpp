@@ -1577,7 +1577,10 @@ public:
             {Symbol::File, "Session presets", "Save drafts and compare selected sections before applying",
              "presets profile restore history compare session historia punkty zestawy sesja profil przywróć porównaj backup export import kopia eksport"},
             {Symbol::Info, "Active session", "Compare saved settings, current values and pending edits",
-             "effective active session reapply lang tz keyboard repeat display terminal mime aktywna sesja ponów szkic"},
+             "effective active session reapply inherited drift repair login restart language lang timezone tz keyboard repeat"
+             " pointer acceleration threshold display topology randr x11 terminal mime default apps aktywna sesja ponów szkic"
+             " dziedziczone rozbieżności napraw logowanie uruchom ponownie język strefa czasowa układ klawiatury powtarzanie"
+             " mysz wskaźnik przyspieszenie próg ekran rozdzielczość topologia monitor profil konta domyślne aplikacje"},
             {Symbol::Info, "Review changes", "Apply and Revert affect only checked sections here.",
              "changes review unsaved draft apply revert zmiany przegląd szkic zastosuj cofnij"}
         };
@@ -1714,7 +1717,7 @@ public:
     }
 
     ~SettingsCenter() override {
-        if (keyboard_trial_ && Application::instance()) Application::instance()->cancel_timer(keyboard_timer_);
+        if (keyboard_trial_) restore_input();
         if (draft_worker_.fd() >= 0 && Application::instance()) Application::instance()->unwatch_fd(draft_worker_.fd());
         if (draft_timer_ && Application::instance()) Application::instance()->cancel_timer(draft_timer_);
         shutdown_catalog();
@@ -1726,12 +1729,17 @@ public:
     }
 
     void refresh_live_stats() {
-        if (!window_.is_visible() || saving_ || pending_mode_ || mode_dialog_->is_visible()) return;
+        if (!window_.is_visible() || saving_ || pending_mode_ || keyboard_trial_ || mode_dialog_->is_visible()) return;
         if (active_tab_ == effective_tab_ && checking_terminal_) {
             checking_terminal_ = false;
             bool ok = TerminalProfiles::instance().current() == observed_terminal_;
             select_tab(effective_tab_);
             return set_status(tr(ok ? "Settings applied." : "Not applied"), !ok);
+        }
+        if (active_tab_ == effective_tab_) {
+            read_effective(true);
+            if (!catalog_pending_) refresh_catalog();
+            return;
         }
         if (active_tab_ == apps_tab_ || active_tab_ == startup_tab_) {
             if (!catalog_pending_) refresh_catalog();
@@ -4139,11 +4147,12 @@ private:
     std::optional<ScreenImport> imported_screen_;
     std::optional<ScreenImport> interrupted_screen_;
 
-    enum class LiveAction { None, Layout, Repeat, Display, Terminal };
+    enum class LiveAction { None, Layout, Repeat, Speed, Threshold, Display, Terminal };
     struct EffectiveRow {
         std::string name, saved, live, draft, status;
         LiveAction action{LiveAction::None};
         std::optional<ScreenImport> screen{};
+        std::string inherited{}, previous{};
     };
     int effective_tab_{-1};
     std::shared_ptr<ListBox> effective_list_{std::make_shared<ListBox>()};
@@ -4172,8 +4181,12 @@ private:
         const auto &row = effective_rows_[i];
         if (i < int(effective_core_) || effective_rows_.size() > effective_core_ + 1) effective_selection_ = row.name;
         apply_btn_->set_enabled(row.action != LiveAction::None);
-        effective_card_->replace_storage({{row.name, row.status}, {"Saved", row.saved},
-            {"Current", row.live}, {"Draft", row.draft.empty() ? tr("No pending edit") : row.draft}});
+        std::vector<StorageRow> details{{row.name, row.status}, {"Saved", row.saved}};
+        if (!row.inherited.empty()) details.push_back({"Inherited", row.inherited});
+        details.push_back({"Current", row.live});
+        if (!row.previous.empty()) details.push_back({"Changed elsewhere · previous value", row.previous});
+        details.push_back({"Draft", row.draft.empty() ? tr("No pending edit") : row.draft});
+        effective_card_->replace_storage(details);
         scroll_->set_content_height(pages_[effective_tab_]->layout_cards(scroll_->viewport_width()));
     }
 
@@ -4192,6 +4205,7 @@ private:
             rows.push_back({tr("Default terminal"), !data.emulator_readable ? unavailable : chosen.empty() ? inherited : chosen,
                 valid ? resolved : unavailable, !emulator_draft_ ? "" : emulator_draft_->empty() ? inherited : *emulator_draft_,
                 !valid || (!chosen.empty() && chosen != resolved) ? tr("Not applied") : tr("Next launch")});
+            rows.back().inherited = data.inherited;
             for (auto &mime : XdgRegistry::document_types()) {
                 std::string saved;
                 auto v = data.versions.find(mime);
@@ -4206,12 +4220,22 @@ private:
                         ? tr("Not applied") : tr("Next launch")});
             }
         }
+        render_effective();
+    }
+
+    void render_effective() {
+        const auto &rows = effective_rows_;
         std::vector<ListEntry> entries;
-        for (auto &row : rows) entries.push_back({row.name + (row.draft.empty() ? "" : " • " + tr("Draft")), row.status, {}});
+        for (auto &row : rows) {
+            auto name = row.name;
+            if (!row.previous.empty()) name += " • " + tr("Changed elsewhere");
+            if (!row.draft.empty()) name += " • " + tr("Draft");
+            entries.push_back({name, row.status, {}});
+        }
         auto found = std::find_if(rows.begin(), rows.end(), [this](const auto &row) { return row.name == effective_selection_; });
         int selected = found == rows.end() ? (effective_selection_.empty() ? 0 : int(rows.size()) - 1) : int(found - rows.begin());
         effective_list_->set_entries(std::move(entries), true);
-        effective_list_->set_selected(selected, false);
+        effective_list_->restore_selection(selected);
         select_effective(selected);
     }
 
@@ -4220,10 +4244,16 @@ private:
                std::to_string(c.interval_ms) + " ms";
     }
 
-    void read_effective() {
-        if (saving_ || pending_mode_) return;
-        effective_account_ = SettingsCatalog::environment();
+    void read_effective(bool polling = false) {
+        if (saving_ || pending_mode_ || keyboard_trial_) return;
+        auto identity = SettingsCatalog::environment();
+        // Keep the last complete catalog visible while its worker refreshes.
+        // Never carry associations across an account or XDG context switch.
+        std::vector<EffectiveRow> apps;
         auto &rows = effective_rows_;
+        if (polling && identity == effective_account_ && rows.size() > effective_core_)
+            apps.assign(rows.begin() + effective_core_, rows.end());
+        effective_account_ = identity;
         rows.clear();
         auto unavailable = tr("Unavailable"), active = tr("Active"), mismatch = tr("Not applied");
         bool readable, saved;
@@ -4234,8 +4264,8 @@ private:
             observed_settings_ = profile.values;
             saved = readable && observed_region_.filesystem;
         }
-        auto account = [&](std::string value) {
-            return !readable ? unavailable : saved ? value : tr("System default") + ": " + value;
+        auto account = [&](const std::string &value) {
+            return !readable ? unavailable : saved ? value : tr("Inherited") + ": " + value;
         };
         auto edit = [](std::string base, std::string local) { return base == local ? std::string{} : local; };
         auto environment = [&](const char *name, const char *disk, const char *base, const char *local, const char *initial) {
@@ -4243,21 +4273,37 @@ private:
             std::string live = current ? current : unavailable;
             rows.push_back({name, account(disk), tr("This process") + ": " + live, edit(base, local), !readable ? unavailable :
                 live != disk ? tr("Sign in again") : strcmp(initial, disk) ? tr("Active here; sign in again for open apps") : active});
+            rows.back().inherited = initial;
+            if (readable && strcmp(base, disk)) rows.back().previous = base;
         };
         const auto &disk = observed_settings_;
         environment("LANG", disk.lang + 5, saved_region_.lang + 5, pending_region_.lang + 5, inherited_region_.lang + 5);
         environment("TZ", disk.zone + 3, saved_region_.zone + 3, pending_region_.zone + 3, inherited_region_.zone + 3);
-        bool keyboard = observed_keyboard_.read();
-        auto key = [&](const char *label, std::string value, std::string live, std::string draft, LiveAction action) {
+        auto &backend = X11Backend::instance();
+        observed_keyboard_.layout = backend.keyboard_layout();
+        bool controls = backend.input_controls(observed_keyboard_.controls);
+        bool keyboard = controls && !observed_keyboard_.layout.empty();
+        auto key = [&](const char *label, LiveAction action, auto format, std::string live) {
+            auto value = format(disk), base = format(saved_region_), draft = edit(base, format(pending_region_));
+            bool known = action == LiveAction::Layout ? !live.empty() : controls;
             bool allow = keyboard && saved && value != live && draft.empty();
-            rows.push_back({tr(label), account(value), keyboard ? live : unavailable, draft,
-                !keyboard || !readable ? unavailable : value == live ? active : !draft.empty() ? tr("Apply or discard the pending edit first.") : mismatch,
-                allow ? action : LiveAction::None});
+            rows.push_back({tr(label), account(value), known ? live : unavailable, draft,
+                !known || !readable ? unavailable : value == live ? active : !draft.empty() ? tr("Apply or discard the pending edit first.") :
+                allow ? mismatch : tr("Sign in again"), allow ? action : LiveAction::None});
+            rows.back().inherited = format(inherited_region_);
+            if (readable && base != value) rows.back().previous = base;
         };
-        key("Keyboard layout", session_layout(&disk), observed_keyboard_.layout,
-            edit(session_layout(&saved_region_), session_layout(&pending_region_)), LiveAction::Layout);
-        key("Key repeat", repeat_text(profile_controls(disk.input)), repeat_text(observed_keyboard_.controls),
-            edit(repeat_text(profile_controls(saved_region_.input)), repeat_text(profile_controls(pending_region_.input))), LiveAction::Repeat);
+        const auto &input = observed_keyboard_.controls;
+        key("Keyboard layout", LiveAction::Layout, [](const auto &s) { return std::string(session_layout(&s)); }, observed_keyboard_.layout);
+        key("Key repeat", LiveAction::Repeat, [](const auto &s) { return repeat_text(profile_controls(s.input)); }, repeat_text(input));
+        auto speed = [](int n, int d) {
+            if (d > 0 && n % d == 0) return std::to_string(n / d) + "×";
+            return std::to_string(n) + "/" + std::to_string(d) + "×";
+        };
+        key("Pointer Speed", LiveAction::Speed, [&](const auto &s) { return speed(s.input.acceleration, 1); },
+            speed(input.numerator, input.denominator));
+        key("Acceleration Threshold", LiveAction::Threshold, [](const auto &s) { return std::to_string(s.input.threshold) + " px"; },
+            std::to_string(input.threshold) + " px");
 
         refresh_modes();
         const auto &modes = modes_;
@@ -4273,8 +4319,10 @@ private:
             draft_shown |= staged;
             bool valid = captured && profile.unchanged();
             bool allow = valid && proposal && mode_key_.empty();
+            auto placement = std::to_string(mode.origin.x) + "," + std::to_string(mode.origin.y);
+            auto topology = tr("Topology") + " " + mode.topology_id;
             rows.push_back({tr("Resolution") + " · " + mode.name, !valid ? unavailable : preferred ? mode_label(*preferred) : tr("No matching display profile"),
-                mode_label(mode), staged ? mode_label(imported_screen_->target) : "", !valid ? unavailable : !preferred ? tr("No matching display profile") :
+                mode_label(mode) + " @ " + placement + " · " + topology, staged ? mode_label(imported_screen_->target) : "", !valid ? unavailable : !preferred ? tr("No matching display profile") :
                 preferred->current ? active : !mode_key_.empty() ? tr("Display draft already pending") : mismatch,
                 allow ? LiveAction::Display : LiveAction::None, std::move(proposal)});
         }
@@ -4287,24 +4335,32 @@ private:
         observed_terminal_ = term;
         auto fields = [&](const TerminalProfile &p) { return SettingsPresets::Draft{saved_region_, displayed_app_, p}.fields(); };
         auto stored = fields(term), live = fields(profiles.current()), base = fields(saved_terminal_), local = fields(terminal_.draft());
+        auto defaults = fields(TerminalProfile{});
         for (size_t i = 0; i < stored.size(); ++i) {
             if (stored[i].section != SettingsPresets::Terminal) continue;
             bool shell = !strcmp(stored[i].label, "Shell (new tabs)");
             bool ok = state == ProfileRead::Loaded || state == ProfileRead::Missing;
             bool differs = stored[i].value != live[i].value;
             bool missing = shell && !shell_available(term.shell);
-            rows.push_back({"Szponterm · " + tr(stored[i].label), ok ? stored[i].value : unavailable, live[i].value,
-                edit(base[i].value, local[i].value), !ok ? unavailable : missing || differs ? mismatch : shell ? tr("New tabs only") : active,
+            rows.push_back({"Szponterm · " + tr(stored[i].label), !ok ? unavailable : state == ProfileRead::Missing ? tr("Inherited") : stored[i].value, live[i].value,
+                edit(base[i].value, local[i].value), !ok ? unavailable : missing ? tr("Shell unavailable") : differs ? tr("Restart the application") : shell ? tr("New tabs only") : active,
                 ok && differs && !missing && !terminal_dirty() ? LiveAction::Terminal : LiveAction::None});
+            rows.back().inherited = defaults[i].value;
+            if (ok && stored[i].value != base[i].value) rows.back().previous = base[i].value;
         }
         effective_core_ = rows.size();
-        show_effective(nullptr);
+        if (apps.empty()) show_effective(nullptr);
+        else {
+            rows.insert(rows.end(), apps.begin(), apps.end());
+            render_effective();
+        }
     }
 
     TerminalProfile observed_terminal_;
     bool checking_terminal_{};
     std::optional<EffectiveSession::Keyboard> keyboard_trial_;
-    TimerId keyboard_timer_{};
+    LiveAction trial_action_{LiveAction::None};
+    bool input_keep_{};
     std::chrono::steady_clock::time_point keyboard_deadline_;
 
     void reapply_effective() {
@@ -4327,42 +4383,64 @@ private:
             profiles.refresh();
             return set_status(tr("Checking terminal profile…"));
         }
-        if (row.action != LiveAction::Layout && row.action != LiveAction::Repeat) return;
+        if (row.action == LiveAction::None || row.action == LiveAction::Display) return;
         checking_terminal_ = false;
-        if (auto error = apply_keyboard(row.action)) {
-            select_tab(effective_tab_);
-            return set_status(tr(error), true);
+        invalidate_catalog();
+        Transaction::Draft draft{};
+        draft.generation = ++generation_;
+        draft.form_region = pending_region_;
+        draft.saved_region_ = observed_settings_;
+        draft.input_version = observed_region_;
+        draft.input_action = row.action;
+        draft.input_prompt = row.name + ": " + row.live + " → " + row.saved;
+        input_keep_ = false;
+        start_transaction(std::move(draft), false);
+    }
+
+    // Undo only the field we still own. Another X client may have adjusted
+    // unrelated controls during the prompt, even if session.conf is unchanged.
+    bool restore_input() {
+        EffectiveSession::Keyboard now;
+        if (!now.read()) return false;
+        auto &c = now.controls;
+        const auto &before = observed_keyboard_.controls, &trial = keyboard_trial_->controls;
+        switch (trial_action_) {
+        case LiveAction::Layout:
+            if (now.layout != keyboard_trial_->layout) return false;
+            now.layout = observed_keyboard_.layout;
+            break;
+        case LiveAction::Repeat:
+            if (!EffectiveSession::same_repeat(c, trial)) return false;
+            c.repeat = before.repeat;
+            c.delay_ms = before.delay_ms;
+            c.interval_ms = before.interval_ms;
+            break;
+        case LiveAction::Speed:
+            if (c.numerator != trial.numerator || c.denominator != trial.denominator) return false;
+            c.numerator = before.numerator;
+            c.denominator = before.denominator;
+            break;
+        case LiveAction::Threshold:
+            if (c.threshold != trial.threshold) return false;
+            c.threshold = before.threshold;
+            break;
+        default: return false;
         }
-        keyboard_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(15);
-        keyboard_timer_ = Application::instance()->set_interval(150, [this] {
-            if (!mode_dialog_->is_visible() || std::chrono::steady_clock::now() >= keyboard_deadline_) finish_keyboard(false);
-        });
-        mode_dialog_->present(tr("Keep these keyboard settings?"), row.name + ": " + row.live + " → " + row.saved +
-            tr("\nReverts automatically after 15 seconds."), tr("Keep changes"), [this] { finish_keyboard(true); });
+        return now.install();
     }
 
     void finish_keyboard(bool keep) {
-        if (!keyboard_trial_) return;
-        Application::instance()->cancel_timer(keyboard_timer_);
+        if (!keyboard_trial_ || !transaction_) return;
         mode_dialog_->dismiss();
-        keep = keep && std::chrono::steady_clock::now() < keyboard_deadline_;
-        bool ok = false;
-        {
-            EffectiveSession::Profile profile;
-            if (effective_account_ == SettingsCatalog::environment() &&
-                profile.read(ProfileIO::profile_directory(), XdgRegistry::defaults_path(), true) &&
-                session_same_version(&profile.file.base, &observed_region_) && keyboard_trial_->matches())
-                ok = keep || observed_keyboard_.install();
-        }
-        keyboard_trial_.reset();
-        select_tab(effective_tab_);
-        set_status(tr(!ok ? "Keyboard or profile changed. Check current values." :
-            keep ? "Settings applied." : "Keyboard restored."), !ok);
+        window_.set_focus_scope(mode_wait_.get());
+        input_keep_ = keep && std::chrono::steady_clock::now() < keyboard_deadline_ &&
+                      effective_account_ == SettingsCatalog::environment() && keyboard_trial_->matches();
+        transaction_->resume(input_keep_ ? Phase::Writing : Phase::Undoing);
     }
 
     const char *apply_keyboard(LiveAction action) {
         EffectiveSession::Profile profile;
-        if (active_tab_ != effective_tab_ || saving_ || pending_mode_ || effective_account_ != SettingsCatalog::environment() ||
+        if (active_tab_ != effective_tab_ || pending_mode_ || effective_account_ != SettingsCatalog::environment() ||
             !profile.read(ProfileIO::profile_directory(), XdgRegistry::defaults_path(), true) ||
             !profile.file.base.filesystem || !session_same_version(&profile.file.base, &observed_region_) ||
             session_difference(&profile.values, &observed_settings_) || !observed_keyboard_.matches())
@@ -4372,6 +4450,13 @@ private:
         if (action == LiveAction::Layout) {
             if (edits & SESSION_LAYOUT) return "Apply or discard the pending edit first.";
             target.layout = session_layout(&profile.values);
+        } else if (action == LiveAction::Speed) {
+            if (edits & SESSION_ACCEL) return "Apply or discard the pending edit first.";
+            target.controls.numerator = profile.values.input.acceleration;
+            target.controls.denominator = 1;
+        } else if (action == LiveAction::Threshold) {
+            if (edits & SESSION_THRESHOLD) return "Apply or discard the pending edit first.";
+            target.controls.threshold = profile.values.input.threshold;
         } else {
             if (edits & (SESSION_REPEAT | SESSION_DELAY | SESSION_RATE)) return "Apply or discard the pending edit first.";
             auto repeat = profile_controls(profile.values.input);
@@ -4379,15 +4464,12 @@ private:
             target.controls.delay_ms = repeat.delay_ms;
             target.controls.interval_ms = repeat.interval_ms;
         }
-        if (target.install() && session_matches(&profile.file, &profile.file.base)) {
-            keyboard_trial_ = target;
-            return nullptr;
-        }
-        if (observed_keyboard_.matches()) return "Cannot activate session settings.";
-        if (!session_matches(&profile.file, &profile.file.base)) return "Keyboard or profile changed. Check current values.";
-        // Never undo a newer X11 client's choice following a failed readback.
-        if (!target.matches() || !observed_keyboard_.install()) return "Cannot verify keyboard rollback.";
-        return "Cannot activate session settings.";
+        trial_action_ = action;
+        keyboard_trial_ = target;
+        if (target.install() && session_matches(&profile.file, &profile.file.base)) return nullptr;
+        bool restored = observed_keyboard_.matches() || restore_input();
+        keyboard_trial_.reset();
+        return restored ? "Cannot activate session settings." : "Input changed. Check current values.";
     }
 
     std::optional<ScreenImport> screen_selection(const DisplayMode &target) const {
@@ -7091,6 +7173,9 @@ private:
             std::optional<RuleEdit> rules{};
             bool imports_mime{};
             bool reapply_display{};
+            LiveAction input_action{LiveAction::None};
+            file_version_t input_version{};
+            std::string input_prompt{};
         };
         const Draft draft;
         explicit Transaction(Draft d) : draft(std::move(d)) {}
@@ -8145,6 +8230,19 @@ private:
         }
 
         void run() {
+            // A live input trial never publishes files or creates a restore point.
+            // The X11 thread checks the locked profile at installation; release
+            // it before the prompt and verify the same revision again on Keep.
+            if (draft.input_action != LiveAction::None) {
+                if (handoff(Phase::Preview)) {
+                    EffectiveSession::Profile profile;
+                    committed = profile.read(ProfileIO::profile_directory(), XdgRegistry::defaults_path(), true) &&
+                        session_same_version(&profile.file.base, &draft.input_version) &&
+                        !session_difference(&profile.values, &draft.saved_region_) && !cancelled;
+                }
+                phase = Phase::Done;
+                return;
+            }
             if (read_terminal() && journal.begin(false, ProfileIO::profile_directory(), XdgRegistry::defaults_path()) &&
                 prepare() && stage_history() && (draft.mode.empty() || handoff(Phase::Preview))) {
                 phase = Phase::Writing;
@@ -8367,6 +8465,36 @@ private:
         } else tx.resume(Phase::Committing);
     }
 
+    void advance_input(Transaction &tx, Phase phase) {
+        if (phase == Phase::Preview && !tx.cancelled) {
+            if (!keyboard_trial_) {
+                if (auto error = apply_keyboard(tx.draft.input_action)) {
+                    save_error_ = tr(error);
+                    return tx.resume(Phase::Undoing);
+                }
+                keyboard_deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+                mode_dialog_->present(tr("Keep these input settings?"), tx.draft.input_prompt +
+                    tr("\nReverts automatically after 15 seconds."), tr("Keep changes"), [this] { finish_keyboard(true); });
+            } else if (!mode_dialog_->is_visible() || std::chrono::steady_clock::now() >= keyboard_deadline_) {
+                finish_keyboard(false);
+            }
+        }
+        if (phase != Phase::Done) return;
+        Application::instance()->cancel_timer(save_timer_);
+        bool accepted = tx.committed && input_keep_ && keyboard_trial_ && keyboard_trial_->matches();
+        bool restored = !accepted && keyboard_trial_ && restore_input();
+        keyboard_trial_.reset();
+        transaction_.reset();
+        saving_ = false;
+        mode_dialog_->dismiss();
+        mode_wait_->set_visible(false);
+        window_.set_focus_scope(nullptr);
+        select_tab(effective_tab_);
+        if (!save_error_.empty()) return set_status(save_error_, true);
+        set_status(tr(accepted ? "Settings applied." : !restored ? "Input changed. Check current values." :
+            input_keep_ ? "Profile changed. Input restored." : "Input restored."), !accepted && (input_keep_ || !restored));
+    }
+
     // A transaction owns the form until both the WM and worker have finished.
     // The release/acquire phase handoff exposes results only while parked or done.
     void advance_save(uint64_t generation) {
@@ -8374,6 +8502,10 @@ private:
         auto &tx = *transaction_;
         auto phase = tx.phase.load();
         const bool stale = generation != generation_ || session_difference(&pending_region_, &tx.draft.form_region);
+        if (tx.draft.input_action != LiveAction::None) {
+            if (stale && phase != Phase::Done) tx.resume(Phase::Undoing);
+            return advance_input(tx, phase);
+        }
         if (stale && !tx.cancelled && phase != Phase::Done && phase != Phase::Committing &&
             !(pending_mode_ && decision_ == Decision::Keep)) {
             if (pending_mode_) cancel_preview();
@@ -8799,6 +8931,10 @@ private:
         }
         if (draft.mode.empty()) draft.displays = X11Backend::instance().display_modes();
         else draft.displays.push_back(previous_mode_);
+        start_transaction(std::move(draft), close_after);
+    }
+
+    void start_transaction(Transaction::Draft draft, bool close_after) {
         transaction_ = std::make_unique<Transaction>(std::move(draft));
         transaction_->session_choices_ = session_choices_;
         transaction_->terminal_merge_ = terminal_merge_;
