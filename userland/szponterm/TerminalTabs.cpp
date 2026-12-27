@@ -815,7 +815,7 @@ bool read_history(Profile &profile, ClosedTabHistory &history, file_version_t &v
 
 } // namespace
 
-enum class HistoryEdit { Capture, Inspect, Reopen, Check, Add, Claim, Failed, Remove, Clear, Disable, Enable };
+enum class HistoryEdit { Capture, Inspect, PlanRepair, Repair, Reopen, Check, Add, Claim, Failed, Remove, Clear, Disable, Enable };
 
 static std::string closed_problem(const ClosedTab &entry, size_t *selected = nullptr) {
     if (entry.owner) return "Unconfirmed restore";
@@ -834,6 +834,9 @@ struct HistoryOperation {
     uint64_t generation;
     ClosedTab entry;
     ClosedTabHistory snapshot;
+    RestorePlan plan;
+    SessionDirectory root;
+    bool skipped{};
     std::map<uint64_t, ClosedTab> choices;
     std::map<uint64_t, std::string> availability;
     file_version_t version{}, directory{}, base{}, staged{};
@@ -847,6 +850,53 @@ struct HistoryOperation {
 
     explicit HistoryOperation(HistoryEdit type, uint64_t epoch = 0) : edit(type), generation(epoch) {}
     bool execute();
+
+    void inspect_repairs() {
+        Layouts layouts(snapshot.entries.size());
+        for (size_t i = 0; i < snapshot.entries.size(); ++i) {
+            const auto &tab = snapshot.entries[i];
+            if (tab.owner) continue; // An unconfirmed launch requires individual review.
+            for (const auto &pane : tab.panes) {
+                SessionDirectory dir{pane.path, pane.identity};
+                dir.name = pane.name;
+                dir.slot = pane.slot;
+                layouts[i].dirs.push_back(std::move(dir));
+            }
+        }
+        plan.inspect(layouts);
+    }
+
+    bool apply_repairs(ClosedTabHistory &history) {
+        choices.clear();
+        skipped = false;
+        if (history.generation != generation || check_directory(root) != Location::Ready) return false;
+        std::map<size_t, std::vector<const DirectoryRepair *>> accepted;
+        for (auto &row : plan.repairs) {
+            if (!row.selected) continue;
+            auto &original = plan.windows[row.window].dirs[row.tab];
+            auto &target = row.target;
+            char resolved[PATH_MAX];
+            if (check_directory(original) == Location::Ready || !under_prefix(target.path, root.path) ||
+                !realpath(target.path.c_str(), resolved) || target.path != resolved ||
+                check_directory(target) != Location::Ready) {
+                skipped = true;
+                continue;
+            }
+            accepted[row.window].push_back(&row);
+        }
+        for (const auto &[index, rows] : accepted) {
+            auto updated = snapshot.entries[index];
+            std::vector<size_t> panes;
+            for (auto *row : rows) {
+                panes.push_back(row->tab);
+                updated.panes[row->tab].path = row->target.path;
+                updated.panes[row->tab].identity = row->target.identity;
+            }
+            if (auto *saved = history.repair(updated, panes)) choices[saved->id] = *saved;
+            else skipped = true;
+        }
+        return !choices.empty();
+    }
 };
 
 struct ClosedTabQueue {
@@ -876,8 +926,9 @@ struct ClosedTabQueue {
 bool HistoryOperation::execute() {
     Profile profile(ProfileKind::History);
     if (edit == HistoryEdit::Check) return !profile.path.empty() && version_at(profile.path, version);
-    if (complete && edit != HistoryEdit::Claim) {
+    if (complete && edit != HistoryEdit::Claim && edit != HistoryEdit::Repair) {
         if (!read_history(profile, snapshot, version)) return false;
+        if (edit == HistoryEdit::PlanRepair) inspect_repairs();
         if (edit == HistoryEdit::Inspect) {
             for (const auto &item : snapshot.entries) {
                 auto choice = choices.find(item.id);
@@ -902,7 +953,9 @@ bool HistoryOperation::execute() {
                 return sync_parent_directory(profile.path);
         }
         auto &entries = history.entries;
-        if (edit == HistoryEdit::Add) {
+        if (edit == HistoryEdit::Repair) {
+            if (!apply_repairs(history)) return false;
+        } else if (edit == HistoryEdit::Add) {
             if (!history.enabled || history.generation != generation) return true;
             if (history.last_id == UINT64_MAX) return false;
             if (entries.size() == ClosedTabHistory::capacity) {
@@ -951,6 +1004,17 @@ bool HistoryOperation::execute() {
         if (same_version(version, intent.staged) && latest.encode() != intent.data) return false;
         // A later publication must descend from our guarded journal.
         if (latest.generation < history.generation || latest.last_id < history.last_id) return false;
+        if (edit == HistoryEdit::Repair) {
+            for (auto it = choices.begin(); it != choices.end();) {
+                auto current = std::find_if(latest.entries.begin(), latest.entries.end(), [&](const auto &e) {
+                    return e.matches(it->second);
+                });
+                if (current == latest.entries.end() || !closed_problem(*current).empty()) {
+                    skipped = true;
+                    it = choices.erase(it);
+                } else ++it;
+            }
+        }
         if (edit == HistoryEdit::Claim) {
             for (const auto &current : latest.entries) {
                 if (current.id != entry.id || current.revision != published_id ||
@@ -987,6 +1051,7 @@ struct TerminalTabs::SessionWrite {
     Intent intent;
     Layouts baseline, layouts, candidate;
     RestorePlan restore;
+    std::shared_ptr<HistoryOperation> closed_repair;
     Review approved;
     uint64_t close_generation{};
     std::string title;
@@ -1878,7 +1943,8 @@ void TerminalTabs::review_directories(Job job, int selected) {
     if (!dialog_->is_visible()) {
         add_child(dialog_);
         dialog_->arrange({0, 0, width(), height()});
-        dialog_->present(joining ? "Merge into this window" : importing ? "Import session set" : "Unavailable directories", "", "Cancel", {});
+        dialog_->present(job->closed_repair ? "Repair closed tabs" : joining ? "Merge into this window" :
+                         importing ? "Import session set" : "Unavailable directories", "", "Cancel", {});
     }
     repair_job_ = job;
     const auto &plan = job->restore;
@@ -1891,7 +1957,13 @@ void TerminalTabs::review_directories(Job job, int selected) {
         {"Cancel restore", plan.base.empty() ? "" : "Enter on a tab toggles its mapping", {}}
     };
     repair_rows_.clear();
-    if (joining) {
+    if (job->closed_repair) {
+        entries = {
+            {"Map folder prefix…", std::to_string(plan.repairs.size()) + " unavailable panes", {}},
+            {"Save mappings and select ready tabs", std::to_string(count) + " mapped", {}},
+            {"Back to history", "Enter toggles a pane · Esc cancels", {}}
+        };
+    } else if (joining) {
         entries = {
             {"Add selected to this window", std::to_string(count) + " selected · " + job->key, {}},
             {"Skip open tabs", "Enter on an open tab adds a copy", {}},
@@ -1923,7 +1995,7 @@ void TerminalTabs::review_directories(Job job, int selected) {
     };
     for (size_t i = 0; i < plan.repairs.size(); ++i) {
         const auto &row = plan.repairs[i];
-        const auto &window = (importing || joining ? plan.windows : job->layouts)[row.window];
+        const auto &window = (importing || joining || job->closed_repair ? plan.windows : job->layouts)[row.window];
         const auto &dir = window.dirs[row.tab];
         size_t tab = 0, pane = 0;
         for (size_t j = 0; j <= row.tab; ++j) {
@@ -1931,12 +2003,22 @@ void TerminalTabs::review_directories(Job job, int selected) {
             ++pane;
         }
         auto slot = "Window " + std::to_string(row.window + 1) + " · Tab " + std::to_string(tab);
+        if (job->closed_repair) {
+            const auto &entry = job->closed_repair->snapshot.entries[row.window];
+            slot = "Closed #" + std::to_string(entry.id) + " · Tab " + std::to_string(entry.position + 1);
+        }
         if (!dir.slot.path.empty()) slot += " · Pane " + std::to_string(pane);
         if (importing && window.active == row.tab) slot += " · Active";
         if (!dir.name.empty()) slot += " · " + dir.name;
         bool mapped = joining || importing || !plan.base.empty();
         if (mapped) slot.insert(0, row.selected ? "[x] " : importing || row.error.empty() ? "[ ] " : "Retry · ");
         auto status = mapped && !row.error.empty() ? row.error : row.reason;
+        if (job->closed_repair && mapped && row.error.empty()) {
+            const auto &old = dir.identity;
+            const auto &now = row.target.identity;
+            status = old.filesystem == now.filesystem && old.inode == now.inode && old.generation == now.generation
+                ? "Ready · same directory" : "Ready · new identity";
+        }
         if (joining && row.error.empty()) status = row.equivalent ? (row.duplicate ? "Add copy" : "Already open") : "Missing";
         entries.push_back({slot, status, {}});
         if (joining && !row.failure.empty()) entries.push_back({"Failed: " + row.failure, {}, {}});
@@ -1996,8 +2078,28 @@ void TerminalTabs::select_repair(int index) {
         plan.repairs[slot].selected = !plan.repairs[slot].selected;
         return review_directories(job, index);
     }
+    if (job->closed_repair && index == 1 && std::none_of(plan.repairs.begin(), plan.repairs.end(),
+            [](const auto &row) { return row.selected; })) return;
     dialog_->dismiss();
     if (index == 0) return prompt_prefix(job, false);
+    if (job->closed_repair) {
+        if (index == 2) return show_history();
+        auto save = job->closed_repair;
+        save->plan = std::move(plan);
+        save->complete = [weak = weak_from_this()](HistoryOperation &result) {
+            auto self = std::dynamic_pointer_cast<TerminalTabs>(weak.lock());
+            if (!self || self->closing_window_ || self->dialog_->is_visible() || self->session_busy()) return;
+            if (result.success) self->marked_ = std::move(result.choices);
+            if (result.success && !result.skipped) return self->show_history();
+            self->dialog_->present("Closed tab repair", result.success ?
+                "Saved verified folders. Changed or incomplete tabs were not selected." :
+                "Could not confirm the mappings. Review the folders and history again.",
+                "Review", [weak] {
+                    if (auto owner = std::dynamic_pointer_cast<TerminalTabs>(weak.lock())) owner->show_history();
+                });
+        };
+        return queue_history(std::move(save));
+    }
     if (index == 1) {
         plan.approve();
         run_session_job(job);
@@ -2021,7 +2123,7 @@ void TerminalTabs::prompt_prefix(Job job, bool destination) {
         if (!destination) {
             if (std::none_of(plan.repairs.begin(), plan.repairs.end(), [&](const auto &row) {
                 if (plan.joining && row.error.empty()) return false;
-                const auto &source = job->layouts[row.window].dirs[row.tab].path;
+                const auto &source = (job->closed_repair ? plan.windows : job->layouts)[row.window].dirs[row.tab].path;
                 return clean_path(source) && under_prefix(source, path);
             })) return invalid("No unavailable tabs match this folder prefix.");
             plan.prefix = path;
@@ -2033,6 +2135,7 @@ void TerminalTabs::prompt_prefix(Job job, bool destination) {
         auto error = prepare_directory(root);
         if (!error.empty()) return invalid(error);
         if (!clean_path(root.path)) return invalid("Invalid resolved folder name.");
+        if (job->closed_repair) job->closed_repair->root = root;
         plan.preview(root);
         if (plan.joining) return review_merge(job, false);
         review_directories(job);
@@ -2785,9 +2888,10 @@ void TerminalTabs::pump_history(Workspace &workspace) {
     if (queue.failed) {
         // Keep the privacy controls accessible even with a failed add.
         next = std::find_if(next, queue.pending.end(), [](const auto &job) {
-            return job->edit == HistoryEdit::Inspect || job->edit == HistoryEdit::Check || job->edit == HistoryEdit::Claim;
+            return job->edit == HistoryEdit::Inspect || job->edit == HistoryEdit::Check || job->edit == HistoryEdit::Claim ||
+                   job->edit == HistoryEdit::PlanRepair || job->edit == HistoryEdit::Repair;
         });
-        if (next != queue.pending.end() && (*next)->edit == HistoryEdit::Claim) {
+        if (next != queue.pending.end() && ((*next)->edit == HistoryEdit::Claim || (*next)->edit == HistoryEdit::Repair)) {
             auto cancelled = *next;
             queue.pending.erase(next);
             cancelled->complete(*cancelled);
@@ -2871,6 +2975,7 @@ void TerminalTabs::display_history(ClosedTabHistory history, int selected) {
     if (!history.entries.empty()) {
         rows.push_back({"Restore selected / retry", std::to_string(marked_.size()), {}});
         rows.push_back({reviewing_history_ ? "Back to selection" : "Change folder or forget a tab…", {}, {}});
+        rows.push_back({"Repair moved folders…", "Map a directory tree", {}});
     }
     for (auto it = history.entries.rbegin(); it != history.entries.rend(); ++it) {
         auto mark = marked_.find(it->id);
@@ -2948,6 +3053,19 @@ void TerminalTabs::select_history(int index) {
     if (session_busy() || index < 0) return;
     auto history = std::move(*closed_tabs_);
     int count = int(history.entries.size());
+    if (count && index == 2) {
+        hide_sessions();
+        return read_closed(HistoryEdit::PlanRepair, [](TerminalTabs &self, HistoryOperation &result) {
+            if (self.dialog_->is_visible() || self.session_busy() || self.tabs_.empty()) return;
+            if (!result.success) return self.session_notice("Cannot read private tab history.");
+            if (result.plan.repairs.empty()) return self.session_notice("No unavailable closed tab folders to map.");
+            auto job = std::make_shared<SessionWrite>();
+            job->closed_repair = std::make_shared<HistoryOperation>(HistoryEdit::Repair, result.snapshot.generation);
+            job->closed_repair->snapshot = std::move(result.snapshot);
+            job->restore = std::move(result.plan);
+            self.review_directories(job);
+        });
+    }
     if (count && index == 1) {
         reviewing_history_ = !reviewing_history_;
         return display_history(std::move(history), index);
@@ -2964,8 +3082,8 @@ void TerminalTabs::select_history(int index) {
         reviewing_history_ = reopen_failed_ = false;
         return reopen_next();
     }
-    if (count && index < count + 2) {
-        auto entry = std::make_shared<ClosedTab>(history.entries[count + 1 - index]);
+    if (count && index < count + 3) {
+        auto entry = std::make_shared<ClosedTab>(history.entries[count + 2 - index]);
         auto mark = marked_.find(entry->id);
         if (mark != marked_.end()) *entry = mark->second;
         size_t pane = 0;
@@ -2977,12 +3095,12 @@ void TerminalTabs::select_history(int index) {
         if (mark == marked_.end()) marked_[entry->id] = *entry;
         else {
             marked_.erase(mark);
-            availability_[entry->id] = closed_problem(history.entries[count + 1 - index]);
+            availability_[entry->id] = closed_problem(history.entries[count + 2 - index]);
         }
         return display_history(std::move(history), index);
     }
     hide_sessions();
-    if (count) index -= 2;
+    if (count) index -= 3;
     if (index > count + int(history.enabled)) return;
     bool enable = !history.enabled, disable = index > count;
     auto edit = enable ? HistoryEdit::Enable : disable ? HistoryEdit::Disable : HistoryEdit::Clear;
@@ -3053,6 +3171,13 @@ void TerminalTabs::reopen_next() {
         if (total + entry->panes.size() > max_tabs) return self->finish_reopen(entry, "Session limit: 128 panes");
         if (self->close_after_spawn_ || self->pending_ || self->write_ || self->dialog_->is_visible())
             return self->finish_reopen(entry, "Window busy");
+        // Check the entire split before starting its first shell. Each launch
+        // still verifies its own directory against the approved identity.
+        for (const auto &pane : entry->panes) {
+            SessionDirectory dir{pane.path, pane.identity};
+            auto error = prepare_directory(dir);
+            if (!error.empty()) return self->finish_reopen(entry, error);
+        }
         self->reopen_pane(entry);
     };
     queue_history(std::move(job));
@@ -3090,6 +3215,11 @@ void TerminalTabs::finish_reopen(HistoryEntry entry, std::string failure) {
     marked_.erase(entry->id);
     if (!failure.empty()) {
         job->entry.failure = valid_name(failure) ? failure : "Shell launch failed";
+        // Only the persisted failure (same revision, released claim) can
+        // survive display_history's snapshot check and be retried as a batch.
+        auto &retry = marked_[entry->id];
+        retry = job->entry;
+        retry.owner = 0;
         reopen_failed_ = true;
     }
     // Persistence retries retain only this result. Do not advance the batch
@@ -3655,7 +3785,7 @@ void TerminalTabs::layout_tabs(bool reveal_active) {
     const int row = ThemeManager::instance().control_height() + ui_px(4);
     const int top = tab_bar_rect_.bottom();
     const int items = transcript_ ? transcript_->rows() :
-                      closed_tabs_ ? int(closed_tabs_->entries.size()) + (closed_tabs_->entries.empty() ? 1 : 3) + int(closed_tabs_->enabled) :
+                      closed_tabs_ ? int(closed_tabs_->entries.size()) + (closed_tabs_->entries.empty() ? 1 : 4) + int(closed_tabs_->enabled) :
                       !menu_job_ ? count + 2 :
                       menu_job_->key.empty() ? int(menu_job_->catalog.sets.size()) + 3 : 4;
     const int rows = std::min({items, 12, std::max(1, (height() - top) / row)});

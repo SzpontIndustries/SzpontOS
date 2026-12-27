@@ -93,6 +93,28 @@ struct ClosedTabHistory {
     bool enabled{true};
     std::vector<ClosedTab> entries; // oldest first
 
+    // Apply only reviewed pane locations. A fresh revision invalidates stale
+    // selections in other windows before they can claim the old paths.
+    ClosedTab *repair(const ClosedTab &source, const std::vector<size_t> &indices) {
+        if (!enabled || source.owner || generation != source.generation ||
+            indices.empty() || last_id == UINT64_MAX) return nullptr;
+        auto it = std::find_if(entries.begin(), entries.end(), [&](const auto &e) { return e.matches(source); });
+        if (it == entries.end() || it->panes.size() != source.panes.size()) return nullptr;
+        for (auto i : indices) {
+            if (i >= source.panes.size()) return nullptr;
+            const auto &pane = source.panes[i];
+            if (!pane.identity.filesystem || !pane.identity.generation || pane.path.empty() ||
+                pane.path.front() != '/' || !valid_name(pane.path)) return nullptr;
+        }
+        for (auto i : indices) {
+            it->panes[i].path = source.panes[i].path;
+            it->panes[i].identity = source.panes[i].identity;
+        }
+        it->revision = ++last_id;
+        it->failure.clear();
+        return &*it;
+    }
+
     // SZH1: enabled, generation and high-water mark (LE64), count, then
     // ID, directory identity, strip position and absolute NUL-terminated path.
     std::string encode() const {
