@@ -147,9 +147,13 @@ private:
     bool session_active_{false};
 };
 
+class DocumentSearch;
 class LauncherWindow final : public SzpontUI::Window {
 public:
     explicit LauncherWindow(AppCatalog apps);
+    ~LauncherWindow() override;
+    std::function<void(const std::string &, bool)> on_document;
+    std::function<void()> on_stale_document;
     void set_apps(AppCatalog apps);
     void open(SzpontUI::Rect area, int anchor_center_x = -1);
     void dismiss();
@@ -167,6 +171,15 @@ private:
     using SearchFields = std::array<std::u32string, 5>;
     std::vector<SearchFields> search_index_;
     void rebuild_index();
+    void toggle_files();
+    void cancel_search();
+    void find_documents(std::u32string query);
+    void finish_search();
+    void open_document(int index, bool folder);
+    bool files_{}, search_failed_{};
+    SzpontUI::TimerId debounce_{};
+    std::shared_ptr<DocumentSearch> documents_;
+    std::shared_ptr<SzpontUI::Button> mode_;
     void filter(const std::string *restore_id = nullptr);
     void toggle_actions();
     void show_actions(const XdgApp &app, const std::string *restore_id = nullptr);

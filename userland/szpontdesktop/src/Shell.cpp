@@ -1,4 +1,5 @@
 #include "Shell.hpp"
+#include "DocumentSearch.hpp"
 #include <SzpontUI/Core/String.hpp>
 #include <SzpontSession/session_clock.hpp>
 #include <SzpontUI/Font/TextShaper.hpp>
@@ -835,13 +836,16 @@ void PanelWindow::GroupMenu::on_paint(Painter &painter) {
 }
 
 LauncherWindow::LauncherWindow(AppCatalog apps)
-    : Window({480, 520}, shell_text("Applications", "Aplikacje")), apps_(std::move(apps)),
+    : Window({480, 520}, shell_text("Applications", "Aplikacje")), mode_(std::make_shared<Button>()), apps_(std::move(apps)),
       actions_(std::make_shared<Button>()),
       search_(std::make_shared<TextBox>()), list_(std::make_shared<ListBox>()) {
     rebuild_index();
     set_override_redirect(true);
     set_visible(false);
     add_child(search_);
+    add_child(mode_);
+    set_close_guard([this] { dismiss(); return false; });
+    mode_->on_click.connect([this] { toggle_files(); });
     add_child(actions_);
     add_child(list_);
     actions_->on_click.connect([this] { toggle_actions(); });
@@ -851,7 +855,7 @@ LauncherWindow::LauncherWindow(AppCatalog apps)
     list_->on_activated.connect([this](int index) { launch(index); });
 }
 
-static std::u32string search_key(std::string_view text) {
+std::u32string search_key(std::string_view text) {
     std::u32string key;
     auto *unicode = hb_unicode_funcs_get_default();
     for (size_t i = 0; i < text.size();) {
@@ -868,6 +872,70 @@ static std::u32string search_key(std::string_view text) {
     }
     if (!key.empty() && key.back() == U' ') key.pop_back();
     return key;
+}
+
+LauncherWindow::~LauncherWindow() { cancel_search(); }
+
+void LauncherWindow::toggle_files() {
+    if (!action_app_.empty()) return;
+    files_ = !files_;
+    set_title(files_ ? shell_text("Files", "Pliki") : shell_text("Applications", "Aplikacje"));
+    search_->set_focus();
+    filter();
+}
+
+void LauncherWindow::cancel_search() {
+    auto *app = Application::instance();
+    if (debounce_ && app) app->cancel_timer(debounce_);
+    debounce_ = 0;
+    if (documents_) {
+        documents_->cancelled = true;
+        if (app) app->unwatch_fd(documents_->fd);
+        documents_.reset();
+    }
+    search_failed_ = false;
+}
+
+void LauncherWindow::find_documents(std::u32string query) {
+    visible_apps_.clear();
+    list_->set_entries({});
+    if (!query.empty()) {
+        debounce_ = Application::instance()->set_timeout(140, [this, query = std::move(query)] {
+            debounce_ = 0;
+            documents_ = DocumentSearch::start(query);
+            if (documents_) Application::instance()->watch_fd(documents_->fd, [this] { finish_search(); });
+            else { search_failed_ = true; update(); }
+        });
+    }
+    update_button();
+    update();
+}
+
+void LauncherWindow::finish_search() {
+    if (!documents_ || !documents_->done) return;
+    Application::instance()->unwatch_fd(documents_->fd);
+    search_failed_ = documents_->failed;
+    std::vector<ListEntry> entries;
+    if (!search_failed_) {
+        for (const auto &match : documents_->results)
+            entries.push_back({match.name, match.directory, ":file"});
+    }
+    list_->set_entries(std::move(entries));
+    update_button();
+    update();
+}
+
+void LauncherWindow::open_document(int index, bool folder) {
+    if (!is_visible() || !documents_ || !documents_->done || search_failed_ ||
+        index < 0 || size_t(index) >= documents_->results.size()) return;
+    auto job = documents_;
+    const auto &match = job->results[index];
+    dismiss();
+    if (!match.current()) {
+        if (on_stale_document) on_stale_document();
+        return;
+    }
+    if (on_document) on_document(folder ? match.directory : match.path(), folder);
 }
 
 void LauncherWindow::rebuild_index() {
@@ -893,6 +961,7 @@ void LauncherWindow::set_apps(AppCatalog apps) {
     }
     apps_ = std::move(apps);
     rebuild_index();
+    if (files_) return;
     if (!action_app_.empty()) {
         if (auto *app = catalog_entry(apps_, action_app_); app && !app->actions.empty())
             return show_actions(*app, &id);
@@ -905,7 +974,9 @@ void LauncherWindow::set_apps(AppCatalog apps) {
 }
 
 void LauncherWindow::filter(const std::string *restore_id) {
+    cancel_search();
     const auto query = search_key(search_->text());
+    if (files_) return find_documents(query);
     std::vector<std::u32string_view> terms;
     for (size_t start = 0; start < query.size();) {
         auto end = query.find(U' ', start);
@@ -962,6 +1033,14 @@ void LauncherWindow::filter(const std::string *restore_id) {
 void LauncherWindow::update_button() {
     int index = list_->selected();
     bool showing = !action_app_.empty();
+    mode_->set_enabled(!showing);
+    mode_->set_text(files_ ? shell_text("Applications (F6)", "Aplikacje (F6)") : shell_text("Files (F6)", "Pliki (F6)"));
+    search_->set_placeholder(files_ ? shell_text("Search files", "Szukaj plików") : shell_text("Search applications", "Szukaj aplikacji"));
+    if (files_) {
+        actions_->set_text(shell_text("Folder (F10)", "Folder (F10)"));
+        actions_->set_enabled(index >= 0);
+        return;
+    }
     actions_->set_text(showing ? shell_text("Back", "Wstecz") : shell_text("Actions (F10)", "Akcje (F10)"));
     actions_->set_enabled(showing || (index >= 0 && size_t(index) < visible_apps_.size() &&
                           !(*apps_)[visible_apps_[index]].actions.empty()));
@@ -993,6 +1072,7 @@ bool LauncherWindow::back() {
 }
 
 void LauncherWindow::toggle_actions() {
+    if (files_) return open_document(list_->selected(), true);
     if (back()) return;
     int index = list_->selected();
     if (index < 0 || size_t(index) >= visible_apps_.size()) return;
@@ -1002,6 +1082,7 @@ void LauncherWindow::toggle_actions() {
 
 void LauncherWindow::launch(int index) {
     if (!is_visible()) return;
+    if (files_) return open_document(index, false);
     if (!action_app_.empty()) {
         if (index < 0 || size_t(index) >= action_ids_.size()) return;
         auto app = action_app_, action = action_ids_[index];
@@ -1017,9 +1098,8 @@ void LauncherWindow::launch(int index) {
 
 void LauncherWindow::open(Rect area, int anchor_center_x) {
     const char *placeholder = shell_text("Search applications", "Szukaj aplikacji");
-    set_title(shell_text("Applications", "Aplikacje"));
+    set_title(files_ ? shell_text("Files", "Pliki") : shell_text("Applications", "Aplikacje"));
     update_button();
-    search_->set_placeholder(placeholder);
     int w = std::min(area.width - ui_px(24), std::max(ui_px(466),
                      text_width(placeholder, current_theme().default_font()) + ui_px(64)));
     int h = std::min(area.height - ui_px(16), ui_px(475));
@@ -1043,6 +1123,9 @@ void LauncherWindow::open(Rect area, int anchor_center_x) {
 }
 
 void LauncherWindow::dismiss() {
+    cancel_search();
+    if (files_) list_->set_entries({});
+    files_ = false;
     if (is_visible()) hide();
     action_app_.clear();
     action_ids_.clear();
@@ -1053,10 +1136,11 @@ void LauncherWindow::on_resize(ResizeEvent &event) {
     Window::on_resize(event);
     int pad = ui_px(14), row = ThemeManager::instance().control_height();
     int button = std::min(width() / 2, std::max(ui_px(134), actions_->measure({}).width));
-    search_->set_bounds({pad, pad + ui_px(29), width() - 3 * pad - button, row});
-    actions_->set_bounds({width() - pad - button, pad + ui_px(29), button, row});
-    list_->set_bounds({pad, pad * 2 + ui_px(29) + row,
-                       width() - 2 * pad, height() - pad * 3 - ui_px(29) - row});
+    mode_->set_bounds({width() - pad - ui_px(166), pad, ui_px(166), row});
+    int y = pad * 2 + row;
+    search_->set_bounds({pad, y, width() - 3 * pad - button, row});
+    actions_->set_bounds({width() - pad - button, y, button, row});
+    list_->set_bounds({pad, y + row + pad, width() - 2 * pad, height() - 2 * pad - y - row});
 }
 
 void LauncherWindow::on_paint(Painter &painter) {
@@ -1066,18 +1150,29 @@ void LauncherWindow::on_paint(Painter &painter) {
     painter.fill_rect(area, theme.control_border());
     painter.fill_rounded_rect(area, r, theme.surface());
     painter.draw_rounded_rect(area, r, theme.control_border(), 1);
-    painter.draw_text({ui_px(14), ui_px(10), width() - ui_px(28), ui_px(25)}, shell_text("Applications", "Aplikacje"),
+    const bool ready = documents_ && documents_->done;
+    const char *heading = files_ ? shell_text("Files", "Pliki") : shell_text("Applications", "Aplikacje");
+    if (ready && documents_->partial) heading = shell_text("Files (partial results)", "Pliki (część wyników)");
+    painter.draw_text({ui_px(14), ui_px(14), width() - ui_px(208), mode_->height()}, heading,
                       theme.title_font(), theme.text_primary());
-    bool empty = visible_apps_.empty() && action_ids_.empty();
+    bool empty = files_ ? list_->selected() < 0 : visible_apps_.empty() && action_ids_.empty();
     list_->set_visible(!empty);
     if (empty) {
-        painter.draw_text(list_->bounds(), shell_text("No applications match your search", "Nie znaleziono pasujących aplikacji"), theme.default_font(),
+        const char *message = shell_text("No applications match your search", "Nie znaleziono pasujących aplikacji");
+        if (files_) {
+            if (search_failed_) message = shell_text("Search failed", "Wyszukiwanie nie powiodło się");
+            else if (ready) message = shell_text("No matching files", "Nie znaleziono plików");
+            else if (debounce_ || documents_) message = shell_text("Searching…", "Wyszukiwanie…");
+            else message = shell_text("Type part of a file name", "Wpisz fragment nazwy pliku");
+        }
+        painter.draw_text(list_->bounds(), message, theme.default_font(),
                           theme.text_secondary(), TextAlignment::Center);
     }
 }
 
 void LauncherWindow::on_key_down(KeyEvent &event) {
-    if (event.keysym() == XK_F10 || event.keysym() == XK_Menu) toggle_actions();
+    if (event.keysym() == XK_F6) toggle_files();
+    else if (event.keysym() == XK_F10 || event.keysym() == XK_Menu) toggle_actions();
     else if (event.keysym() == XK_Escape) { if (!back()) dismiss(); }
     else if (event.keysym() == XK_Left) back();
     else if (event.keysym() == XK_Down) list_->move_selection(1);

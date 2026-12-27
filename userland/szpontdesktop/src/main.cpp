@@ -367,6 +367,24 @@ public:
             }
         };
         launcher_.on_launch = [this](const XdgApp &app) { launch(app); };
+        launcher_.on_stale_document = [this] {
+            panel_.set_launcher_active(false);
+            panel_.report("File changed or unavailable. Search again.", "Plik zmieniony lub niedostępny. Wyszukaj ponownie.");
+        };
+        launcher_.on_document = [this](const std::string &path, bool folder) {
+            panel_.set_launcher_active(false);
+            if (logout_ != Logout::Idle) return;
+            // xdg-open announces the actual MIME handler with its own PID and
+            // startup token. Only Szponter is a direct interactive client here.
+            auto startup = wm_.startup_context(folder);
+            std::vector<std::string> args = folder ? std::vector<std::string>{"/usr/bin/szponter", path}
+                                                   : std::vector<std::string>{"/usr/bin/xdg-open", "--", path};
+            auto pid = XdgApp::launch_command(std::move(args), {}, XdgApp::LaunchMode::Inherit, &startup);
+            if (pid <= 0) return panel_.report("Cannot open file location or document", "Nie można otworzyć folderu lub dokumentu");
+            children_.push_back(pid);
+            if (folder) wm_.expect_launch(startup, pid, "szponter");
+            else openers_.push_back(pid);
+        };
         panel_.on_launch = [this](const XdgApp &app) { launch(app); };
         launcher_.on_action = panel_.on_action = [this](std::string id, std::string action) {
             launch_action(id, action);
@@ -1056,6 +1074,13 @@ private:
             if (pid <= 0) break;
             wm_.expire_launches(pid);
             children_.erase(std::remove(children_.begin(), children_.end(), pid), children_.end());
+            auto opener = std::find(openers_.begin(), openers_.end(), pid);
+            if (opener != openers_.end()) {
+                openers_.erase(opener);
+                if (!WIFEXITED(status) || WEXITSTATUS(status))
+                    panel_.report("Could not open document", "Nie można otworzyć dokumentu");
+                continue;
+            }
             if (WIFEXITED(status) && WEXITSTATUS(status) == 127)
                 panel_.report("The application could not be started",
                               "Nie udało się uruchomić aplikacji");
@@ -1063,6 +1088,7 @@ private:
     }
 
     Application &app_;
+    std::vector<pid_t> openers_;
     ScreenPower power_;
     Atom region_atom_{};
     bool refresh_pending_{};
