@@ -31,6 +31,7 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <sys/sysinfo.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 #include <algorithm>
@@ -904,21 +905,76 @@ protected:
 
 // Keep the selection's identity across resizes, including while another image
 // is being decoded. A replacement must be explicitly selected again.
+std::string wallpaper_directory() {
+    const char *home = getenv("HOME");
+    if (!home || *home != '/') return {};
+    return std::string(!strcmp(home, "/") ? "" : home) + "/.local/share/szpontos/wallpapers";
+}
+
 struct WallpaperSource {
     std::string path;
     struct stat selected{};
+    file_version_t version{};
+    std::string destination;
+    // Filesystems without version tokens need an exact byte comparison.
+    std::shared_ptr<const std::string> unversioned;
 
-    bool matches() const {
-        struct stat now{};
-        if (!S_ISREG(selected.st_mode)) return false;
+    bool read_bytes(int fd, std::string &bytes, const std::atomic<bool> *cancel = nullptr) const {
+        if (selected.st_size <= 0 || selected.st_size > (32 << 20)) return false;
+        bytes.resize(selected.st_size);
+        for (size_t pos = 0; pos < bytes.size();) {
+            if (cancel && *cancel) return false;
+            ssize_t n = read(fd, bytes.data() + pos, std::min<size_t>(65536, bytes.size() - pos));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return false;
+            pos += n;
+        }
+        return !unversioned || bytes == *unversioned;
+    }
+
+    bool inspect() {
         int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
         if (fd < 0) return false;
-        bool ok = !fstat(fd, &now);
+        bool ok = !fstat(fd, &selected) && S_ISREG(selected.st_mode) && selected.st_size > 0 &&
+                  selected.st_size <= (32 << 20);
+        unsigned char signature{};
+        if (ok) ok = pread(fd, &signature, 1, 0) == 1;
+        if (ok && fversion(fd, &version)) {
+            bool unsupported = errno == EOPNOTSUPP || errno == ENOSYS;
+            auto bytes = std::make_shared<std::string>();
+            ok = unsupported && read_bytes(fd, *bytes);
+            unversioned = std::move(bytes);
+        }
         close(fd);
-        return ok && S_ISREG(now.st_mode) && now.st_dev == selected.st_dev && now.st_ino == selected.st_ino &&
+        // Keep this name stable across resizes and exact-pair merge retries.
+        unsigned long nonce[2];
+        if (ok && getrandom(nonce, sizeof(nonce), 0) == sizeof(nonce)) {
+            char name[64];
+            snprintf(name, sizeof(name), "/import-%016lx%016lx", nonce[0], nonce[1]);
+            auto dir = wallpaper_directory();
+            if (!dir.empty()) destination = dir + name + (signature == 0x89 ? ".png" : ".jpg");
+        }
+        return ok;
+    }
+
+    bool matches(int fd) const {
+        struct stat now{};
+        file_version_t token{};
+        return (unversioned || (!fversion(fd, &token) && session_same_version(&version, &token))) &&
+               !fstat(fd, &now) && S_ISREG(now.st_mode) && now.st_dev == selected.st_dev && now.st_ino == selected.st_ino &&
                now.st_size == selected.st_size && now.st_mtime == selected.st_mtime &&
                now.st_mtim.tv_nsec == selected.st_mtim.tv_nsec && now.st_ctime == selected.st_ctime &&
                now.st_ctim.tv_nsec == selected.st_ctim.tv_nsec;
+    }
+
+    bool matches(std::string *copy = nullptr, const std::atomic<bool> *cancel = nullptr) const {
+        int fd = open(path.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) return false;
+        std::string check;
+        bool ok = matches(fd);
+        if (ok && (copy || unversioned)) ok = read_bytes(fd, copy ? *copy : check, cancel) && matches(fd);
+        close(fd);
+        return ok;
     }
 };
 
@@ -929,13 +985,15 @@ struct WallpaperRequest {
     struct Result {
         uint64_t id{};
         std::unique_ptr<BitmapSurface> image;
+        WallpaperSource source;
     };
 
-    Result run() const {
-        Result result{id, nullptr};
-        if (source.matches()) {
+    Result run() {
+        Result result{id, nullptr, {}};
+        if (S_ISREG(source.selected.st_mode) ? source.matches() : source.inspect()) {
             result.image = load_artwork(source.path, size, true);
             if (!source.matches()) result.image.reset();
+            else result.source = std::move(source);
         }
         return result;
     }
@@ -1057,7 +1115,8 @@ public:
             auto result = decoder_.take();
             if (!result.id || result.id != generation_) return;
             pending_ = false;
-            image_ = source_.matches() ? std::move(result.image) : nullptr;
+            image_ = std::move(result.image);
+            if (image_) source_ = std::move(result.source);
             update();
         });
     }
@@ -1087,7 +1146,6 @@ public:
                 theme == "light" ? "/usr/share/artwork/szpont-light.png" : "/usr/share/artwork/szpont-dark.png";
         }
         image_.reset();
-        if (stat(source_.path.c_str(), &source_.selected)) source_.selected = {};
         request(false);
     }
 
@@ -1140,7 +1198,7 @@ private:
         auto *app = Application::instance();
         app->cancel_timer(resize_timer_);
         resize_timer_ = 0;
-        pending_ = decoder_.fd() >= 0 && S_ISREG(source_.selected.st_mode);
+        pending_ = decoder_.fd() >= 0 && !source_.path.empty();
         if (pending_) {
             auto submit = [this] {
                 resize_timer_ = 0;
@@ -1400,6 +1458,8 @@ public:
         window_.set_close_guard([this] {
             if (pending_mode_ && decision_ == Decision::Pending) {
                 cancel_preview();
+            } else if (!pending_mode_ && transaction_ && transaction_->importing() && transaction_->phase < Phase::Committing) {
+                transaction_->resume(Phase::Undoing);
             }
             if (saving_ || pending_mode_ || mode_dialog_->is_visible()) return false;
             if (discard_ || !has_changes()) {
@@ -1747,11 +1807,16 @@ private:
                 tr("Choose wallpaper"), false,
                 pending_app_.wallpaper == "auto" ? "/usr/share/artwork" : pending_app_.wallpaper, &window_);
             picker_->on_path.connect([this](const std::string &path) {
-                select_wallpaper(path);
+                select_wallpaper(path, true);
             });
             picker_->show();
         });
         wall_card->add_row("Custom Image", "Browse for any PNG or JPEG file on disk", browse_wall_btn_);
+        wall_copy_->on_toggled.connect([this](bool) {
+            wallpaper_edited_ = true;
+            mark_dirty();
+        });
+        wall_card->add_row("Copy to account", "Keep the wallpaper when the source drive is removed", wall_copy_);
         page->add_card(wall_card);
 
         pages_.push_back(page);
@@ -2750,8 +2815,16 @@ private:
         sys_dirty_ = false;
     }
 
-    void select_wallpaper(const std::string &path) {
+    void wallpaper_copy_option(bool custom) {
+        auto dir = wallpaper_directory();
+        bool available = custom && !dir.empty() && pending_app_.wallpaper.substr(0, pending_app_.wallpaper.rfind('/')) != dir;
+        wall_copy_->set_checked(false, false);
+        wall_copy_->set_enabled(available);
+    }
+
+    void select_wallpaper(const std::string &path, bool custom = false) {
         pending_app_.wallpaper = path;
+        wallpaper_copy_option(custom);
         wallpaper_edited_ = true;
         wall_preview_->set_path(path, pending_app_.theme);
         set_status({});
@@ -2785,6 +2858,7 @@ private:
         else if (pending_app_.wallpaper == "/usr/share/artwork/szpont-light.png") wp_idx = 2;
         else if (pending_app_.wallpaper == "/usr/share/artwork/wallpaper.jpg") wp_idx = 3;
         if (wp_idx >= 0) wall_preset_seg_->set_selected(wp_idx, false);
+        wallpaper_copy_option(wp_idx < 0);
         wallpaper_edited_ = false;
         wall_preview_->set_path(pending_app_.wallpaper, pending_app_.theme);
 
@@ -3376,12 +3450,125 @@ private:
             return true;
         }
 
+        file_version_t imported{}, previous_profile{};
+        bool importing() const { return draft.wallpaper && !draft.wallpaper->destination.empty(); }
+
+        static bool private_folder(const std::string &dir, settings_root_mode mode) {
+            struct stat st{};
+            return !dir.empty() && settings_config_root(getenv("HOME"), dir.c_str(), mode) &&
+                   !lstat(dir.c_str(), &st) && !(st.st_mode & 0077);
+        }
+
+        bool prepare_wallpaper() {
+            const auto &source = *draft.wallpaper;
+            const auto &path = source.destination;
+            auto dir = wallpaper_directory();
+            save_error_ = tr("Cannot prepare private wallpaper copy.");
+            if (path.substr(0, path.rfind('/')) != dir || path.size() + 6 >= 256 ||
+                !private_folder(dir, SETTINGS_CREATE)) return false;
+            struct statfs space{};
+            if (statfs(dir.c_str(), &space) || (space.f_flags & ST_RDONLY)) return false;
+            uint64_t unit = space.f_frsize ? space.f_frsize : space.f_bsize;
+            // The live system's unbounded ramfs reports no block pool.
+            if (!space.f_blocks && space.f_type == 0x858458f6UL) {
+                struct sysinfo memory{};
+                if (sysinfo(&memory)) return false;
+                unit = memory.mem_unit;
+                space.f_blocks = memory.totalram;
+                space.f_bavail = space.f_bfree = memory.freeram;
+            }
+            if (!unit || unit == UINT64_MAX || !space.f_blocks || space.f_blocks == UINT64_MAX ||
+                space.f_bavail > space.f_bfree || space.f_bfree > space.f_blocks) {
+                save_error_ = tr("Space counters unavailable");
+                return false;
+            }
+            if (space.f_bavail < 1 + (uint64_t(source.selected.st_size) - 1) / unit) {
+                save_error_ = tr("Not enough space for the wallpaper.");
+                return false;
+            }
+            std::string bytes;
+            if (!source.matches(&bytes, &cancelled)) {
+                save_error_ = tr("Wallpaper changed. Select it again.");
+                return false;
+            }
+            // settings_replace uses a private sibling, fsync and a guarded
+            // no-replace rename when the expected version is absent.
+            if (cancelled || !replace_text(path, bytes, 0600, {}, imported) || !settings_sync(path.c_str())) return false;
+            std::string().swap(bytes);
+            if (cancelled || !settings_matches(path.c_str(), &imported) || !load_artwork(path, {1, 1}, true) ||
+                !settings_matches(path.c_str(), &imported)) return false;
+            profiles.emplace_back(path, imported);
+            save_error_.clear();
+            return true;
+        }
+
+        // A path prefix alone is never evidence of ownership. Bind each
+        // committed import to this profile and the exact, unmodified inode.
+        static std::string receipt(const std::string &path, const file_version_t &v) {
+            return ProfileIO::profile_directory() + "\n" + path + "\n" + std::to_string(v.filesystem) + ":" +
+                   std::to_string(v.inode) + ":" + std::to_string(v.generation) + ":" + std::to_string(v.changes);
+        }
+
+        void finish_wallpaper() {
+            if (journal.error || !restored || !draft.appearance) return;
+            const auto &old = draft.saved_app_.wallpaper;
+            auto dir = wallpaper_directory();
+            const auto prefix = dir + "/import-";
+            bool retire = committed && previous_profile.filesystem && old != published_app.wallpaper &&
+                          old.find(prefix) == 0 && old.size() == prefix.size() + 32 + 4 &&
+                          old.find_first_not_of("0123456789abcdef", prefix.size()) == prefix.size() + 32 &&
+                          (old.substr(old.size() - 4) == ".jpg" || old.substr(old.size() - 4) == ".png");
+            if (!imported.filesystem && !retire) return;
+            if (!private_folder(dir, SETTINGS_EXISTING)) return;
+            ProfileIO::ProfileFile profile("appearance");
+            if (profile.open_locked(true) != ProfileRead::Loaded) return;
+            ProfileIO::Entries entries;
+            auto state = profile.snapshot([&](int fd, const std::string &) { return ProfileIO::read_ini(fd, entries); });
+            if (state != ProfileRead::Loaded && state != ProfileRead::Missing) return;
+            const auto &current = entries["wallpaper"];
+            if (committed && current != published_app.wallpaper) return;
+            auto remove_unused = [&](const std::string &path, const file_version_t &v) {
+                struct stat st{};
+                if (current == path || lstat(path.c_str(), &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+                    st.st_nlink != 1 || (st.st_mode & 0077)) return false;
+                // A selected file or the live profile may name the same image through a link.
+                struct stat other{};
+                for (const auto *ref : {&current, draft.wallpaper ? &draft.wallpaper->path : &current}) {
+                    if (ref->empty() || *ref == "auto") continue;
+                    if (!stat(ref->c_str(), &other) && other.st_dev == st.st_dev && other.st_ino == st.st_ino) return false;
+                }
+                return !szpont_publish_file(path.c_str(), nullptr, 0, &v, nullptr);
+            };
+            if (imported.filesystem) {
+                const auto &path = draft.wallpaper->destination;
+                if (current != path) {
+                    if (remove_unused(path, imported)) settings_sync(path.c_str());
+                } else if (committed && settings_matches(path.c_str(), &imported)) {
+                    file_version_t token{};
+                    if (replace_text(path + ".owner", receipt(path, imported), 0600, {}, token)) settings_sync(path.c_str());
+                }
+            }
+            if (!retire) return;
+            FileSnapshot proof;
+            file_version_t version{};
+            if (szpont_lversion(old.c_str(), &version) || !proof.capture(old + ".owner", 1024) ||
+                proof.original.st_uid != geteuid() || (proof.original.st_mode & 0077) ||
+                proof.data != receipt(old, version) || !remove_unused(old, version)) return;
+            szpont_publish_file(proof.path.c_str(), nullptr, 0, &proof.base, nullptr);
+            settings_sync(old.c_str());
+        }
+
         bool save_ui_profile(bool terminal) {
             FileSnapshot before;
             auto capture = [&](const std::string &path, int staged) {
-                return before.capture(path) && !fversion(staged, &before.published) &&
-                       !cancelled && (terminal || !draft.wallpaper || draft.wallpaper->matches()) &&
-                       journal.record(before);
+                if (cancelled || !before.capture(path) || fversion(staged, &before.published)) return false;
+                if (!terminal && draft.wallpaper) {
+                    if (!draft.wallpaper->matches(nullptr, &cancelled)) return false;
+                    if (importing() && published_app.wallpaper == draft.wallpaper->destination &&
+                        (!imported.filesystem || !settings_matches(published_app.wallpaper.c_str(), &imported))) return false;
+                }
+                if (!terminal && !session_same_version(&previous_profile, &before.base)) previous_profile = {};
+                return !cancelled && journal.record(before);
             };
             auto result = terminal
                 ? TerminalProfiles::publish(draft.terminal_draft, draft.saved_terminal_, save_error_, terminal_merge_,
@@ -3439,7 +3626,11 @@ private:
             }
             if (draft.appearance) {
                 ProfileRead state;
+                auto profile = ProfileIO::profile_directory() + "/appearance.conf";
+                if (szpont_lversion(profile.c_str(), &previous_profile)) previous_profile = {};
                 auto disk = ThemeManager::snapshot_appearance(state);
+                if (disk.wallpaper != draft.saved_app_.wallpaper || !settings_matches(profile.c_str(), &previous_profile))
+                    previous_profile = {};
                 if (state == ProfileRead::Conflict || state == ProfileRead::Unreadable) {
                     save_error_ = tr("Cannot read appearance.conf.");
                     return false;
@@ -3449,6 +3640,7 @@ private:
                     save_error_ = tr("Appearance changed elsewhere.");
                     return false;
                 }
+                if (importing() && preview.wallpaper == draft.wallpaper->destination && !prepare_wallpaper()) return false;
             }
             if (draft.terminal && !TerminalProfiles::prepare_disk(draft.terminal_draft, draft.saved_terminal_,
                                                                   terminal_merge_, save_error_)) return false;
@@ -3505,6 +3697,7 @@ private:
                 committed = publish() && handoff(Phase::Published) && verify() && !cancelled && journal.commit();
             }
             if (!committed) {
+                if (cancelled && importing()) save_error_ = tr("Wallpaper import cancelled.");
                 phase = Phase::Undoing;
                 for (auto it = undo_.rbegin(); it != undo_.rend(); ++it)
                     if (!(*it)()) restored = false;
@@ -3514,6 +3707,7 @@ private:
                     save_error_ += tr(journal.error);
                 }
             }
+            finish_wallpaper();
             undo_.clear();
             system_lock_.release();
             session_lock_.release();
@@ -3892,7 +4086,16 @@ private:
             dirs_dirty() ? dirs_path_ : std::string{}, selector_base_};
         for (int key = DocumentsDir; key < FieldCount; ++key)
             draft.fields[DirsFile][key] = dir_boxes_[key - DocumentsDir]->text();
-        if (wallpaper_edited_) draft.wallpaper = wall_preview_->source();
+        if (wallpaper_edited_) {
+            draft.wallpaper = wall_preview_->source();
+            if (wall_copy_->is_checked()) {
+                if (draft.wallpaper->destination.empty()) {
+                    set_status(tr("Cannot prepare private wallpaper copy."), true);
+                    return;
+                }
+                draft.appearance_draft.wallpaper = draft.wallpaper->destination;
+            } else draft.wallpaper->destination.clear();
+        }
         draft.fields[HostFile] = {{Host, hostname_box_->text()}};
         draft.fields[ResolverFile] = {{Primary, dns1_box_->text()}, {Secondary, dns2_box_->text()}};
         draft.fields[ServicesFile] = {{Network, svc_net_switch_->is_checked() ? "true" : "false"},
@@ -4022,6 +4225,7 @@ private:
     std::shared_ptr<SegmentedControl> accent_seg_{std::make_shared<SegmentedControl>()};
     std::shared_ptr<SegmentedControl> scale_seg_{std::make_shared<SegmentedControl>()};
     std::shared_ptr<WallpaperPreviewWidget> wall_preview_;
+    std::shared_ptr<Switch> wall_copy_{std::make_shared<Switch>("", false)};
     bool wallpaper_edited_{};
     std::shared_ptr<SegmentedControl> wall_preset_seg_{std::make_shared<SegmentedControl>()};
     std::shared_ptr<Button> browse_wall_btn_{button("Browse…")};
