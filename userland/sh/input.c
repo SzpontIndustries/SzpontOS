@@ -676,12 +676,14 @@ modifier(wchar_t c)
 	return c >= 0x1f3fb && c <= 0x1f3ff;
 }
 
+/* libc's Unicode tables include all mark categories. Keep presentation
+ * selectors and join controls explicit: they never begin a new cell. */
 static int
-scalar_width(wchar_t c)
+extends_cell(wchar_t c)
 {
-	if (c == 0x200d || (c >= 0xe0020 && c <= 0xe007f))
-		return 0;
-	return wcwidth(c);
+	return c == 0x200d || (c >= 0xfe00 && c <= 0xfe0f) ||
+	    (c >= 0xe0100 && c <= 0xe01ef) || (c >= 0xe0020 && c <= 0xe007f) ||
+	    wcwidth(c) == 0;
 }
 
 /* Match Szponterm's graphic: one base, optional suffixes and at most two
@@ -700,7 +702,7 @@ cell_width(const char *s, int n, int *bytes)
 		*bytes = 1;
 		return -1;
 	}
-	int width = base < 128 ? (base >= ' ' && base != 127 ? 1 : -1) : scalar_width(base);
+	int width = base < 128 ? (base >= ' ' && base != 127 ? 1 : -1) : wcwidth(base);
 	int suffix = 0, emoji = pictograph(base), join = 0;
 	int key = base == '#' || base == '*' || (base >= '0' && base <= '9');
 	while (width >= 0 && used < n && (unsigned char)s[used] >= 128) {
@@ -710,7 +712,7 @@ cell_width(const char *s, int n, int *bytes)
 			break;
 		int attached = (!suffix && regional(base) && regional(c)) ||
 		    (join && pictograph(c)) || (emoji && modifier(c));
-		if (!attached && scalar_width(c) != 0)
+		if (!attached && !extends_cell(c))
 			break;
 		/* TerminalSession stops storing suffixes at Cell::max_suffix.
 		 * Later joins still belong to this edit but cannot widen it. */
@@ -752,7 +754,7 @@ prev_cluster(const char *s, int pos)
 		}
 		if (!start || c < 128)
 			break;
-		if (scalar_width(c) && !modifier(c) && !regional(c) &&
+		if (!extends_cell(c) && !modifier(c) && !regional(c) &&
 		    !(pictograph(c) && start >= 3 && !memcmp(s + start - 3, "\xe2\x80\x8d", 3)))
 			break;
 	}
@@ -776,11 +778,11 @@ align_cursor(struct editbuf *b)
 /* Record only inserted or removed bytes. Cursor positions can differ from
  * the splice endpoints after completion or joining combining marks. */
 #define EDIT_STEPS 128
-#define EDIT_BYTES (2 * SH_INPUT_LIMIT)
-enum edit_kind { EDIT_INSERT, EDIT_TYPE, EDIT_ERASE };
+#define EDIT_BYTES (2 * (SH_INPUT_LIMIT + 2))
+enum edit_kind { EDIT_SPLICE, EDIT_TYPE };
 struct edit_step {
-	struct editbuf text;
-	int start, before, after, removal;
+	struct editbuf text, removed;
+	int start, before, after;
 };
 
 struct edit_log {
@@ -789,67 +791,59 @@ struct edit_log {
 };
 
 static void
+discard_step(struct edit_log *log, struct edit_step *s)
+{
+	log->bytes -= s->text.capacity + s->removed.capacity;
+	free(s->text.data);
+	free(s->removed.data);
+}
+
+static void
 forget_edits(struct editbuf *b)
 {
 	struct edit_log *log = b->log;
 	if (!log)
 		return;
 	while (log->count)
-		free(log->steps[--log->count].text.data);
+		discard_step(log, &log->steps[--log->count]);
 	free(log);
 	b->log = NULL;
 }
 
 /* Secure the inverse before changing the line or dropping the redo tail. */
 static int
-record_edit(struct editbuf *b, int start, const char *text, int n,
+record_edit(struct editbuf *b, int start, int removed, const char *text, int n,
     enum edit_kind kind, int after)
 {
 	if (!b->log && !(b->log = calloc(1, sizeof(*b->log))))
 		return 0;
 	struct edit_log *log = b->log;
-	struct edit_step next = { .start = start, .before = b->pos,
-	    .removal = kind == EDIT_ERASE };
+	struct edit_step next = { .start = start, .before = b->pos };
 	struct edit_step *s = &next;
-	if (kind == EDIT_TYPE && log->typing && log->applied) {
+	if (!removed && kind == EDIT_TYPE && log->typing && log->applied) {
 		struct edit_step *last = &log->steps[log->applied - 1];
 		if (last->start + last->text.len == start)
 			s = last;
 	}
 	int capacity = s->text.capacity;
-	if (n && !insert_text(&s->text, text, n))
+	if (removed && !insert_text(&s->removed, b->data + start, removed))
 		return 0;
-	s->after = after;
-	log->bytes += s->text.capacity - capacity;
-	while (log->count > log->applied) {
-		struct edit_step *discard = &log->steps[--log->count];
-		log->bytes -= discard->text.capacity;
-		free(discard->text.data);
+	if (n && !insert_text(&s->text, text, n)) {
+		free(next.removed.data);
+		return 0;
 	}
+	s->after = after;
+	log->bytes += s->text.capacity - capacity + next.removed.capacity;
+	while (log->count > log->applied)
+		discard_step(log, &log->steps[--log->count]);
 	if (s == &next)
 		log->steps[log->count++] = next;
 	log->typing = kind == EDIT_TYPE;
 	while (log->count > EDIT_STEPS || log->bytes > EDIT_BYTES) {
-		log->bytes -= log->steps[0].text.capacity;
-		free(log->steps[0].text.data);
+		discard_step(log, &log->steps[0]);
 		memmove(log->steps, log->steps + 1, --log->count * sizeof(*s));
 	}
 	log->applied = log->count;
-	return 1;
-}
-
-static int
-edit_insert(struct editbuf *b, const char *text, int n, int overlap,
-    enum edit_kind kind)
-{
-	/* Even a fully overlapping completion advances the cursor. */
-	if ((n || overlap) && (!reserve(b, b->len + n) ||
-	    !record_edit(b, b->pos, text, n, kind, b->pos + n + overlap)))
-		return 0;
-	if (n)
-		insert_text(b, text, n); /* already reserved */
-	b->pos += overlap;
-	align_cursor(b);
 	return 1;
 }
 
@@ -861,6 +855,20 @@ erase_range(struct editbuf *b, int start, int end)
 	b->pos = start;
 }
 
+static int
+edit_replace(struct editbuf *b, int start, int removed, const char *text, int n,
+    enum edit_kind kind)
+{
+	if (!reserve(b, b->len - removed + n) ||
+	    !record_edit(b, start, removed, text, n, kind, start + n))
+		return 0;
+	if (removed)
+		erase_range(b, start, start + removed);
+	insert_text(b, text, n); /* already reserved */
+	align_cursor(b);
+	return 1;
+}
+
 static void
 replay_edit(struct editbuf *b, int redo)
 {
@@ -868,13 +876,12 @@ replay_edit(struct editbuf *b, int redo)
 	if (!log || (redo ? log->applied == log->count : !log->applied))
 		return;
 	struct edit_step *s = &log->steps[log->applied - !redo];
-	if (redo == s->removal)
-		erase_range(b, s->start, s->start + s->text.len);
-	else if (s->text.len) {
-		/* The buffer never shrinks, so the previous state always fits. */
-		b->pos = s->start;
-		insert_text(b, s->text.data, s->text.len);
-	}
+	const struct editbuf *from = redo ? &s->removed : &s->text;
+	const struct editbuf *to = redo ? &s->text : &s->removed;
+	/* The buffer never shrinks, so the previous state always fits. */
+	erase_range(b, s->start, s->start + from->len);
+	if (to->len)
+		insert_text(b, to->data, to->len);
 	b->pos = redo ? s->after : s->before;
 	align_cursor(b);
 	log->applied += redo ? 1 : -1;
@@ -902,32 +909,79 @@ word_boundary(const struct editbuf *b, int forward, int whitespace_only)
 	return forward ? pos : start;
 }
 
+#define KILL_SLOTS 8
+struct kill_ring {
+	struct editbuf slots[KILL_SLOTS];
+	int head, count;
+};
+
+static struct kill_ring line_kills; /* shared across prompts, never with search */
+
+static void
+clear_kills(struct kill_ring *ring)
+{
+	for (int i = 0; i < KILL_SLOTS; i++)
+		free(ring->slots[i].data);
+	*ring = (struct kill_ring){0};
+}
+
 /* Consecutive kills form one yank in source order, but each remains a
  * separate undo step. Reserve both buffers before changing either one. */
 static int
-delete_range(struct editbuf *b, int start, int end, struct editbuf *cut,
+delete_range(struct editbuf *b, int start, int end, struct kill_ring *ring,
     int consecutive)
 {
 	int n = end - start;
+	int slot = 0;
+	struct editbuf *cut = NULL;
+	if (ring) {
+		slot = consecutive ? ring->head : (ring->head + KILL_SLOTS - 1) % KILL_SLOTS;
+		cut = &ring->slots[slot];
+	}
 	int keep = cut && consecutive ? cut->len : 0;
 	if ((cut && !reserve(cut, keep + n)) ||
-	    !record_edit(b, start, b->data + start, n, EDIT_ERASE, start))
+	    !record_edit(b, start, n, NULL, 0, EDIT_SPLICE, start))
 		return 0;
 	if (cut) {
 		cut->len = keep;
 		cut->data[keep] = '\0';
 		cut->pos = start < b->pos ? 0 : keep;
 		insert_text(cut, b->data + start, n);
+		ring->head = slot;
+		if (!consecutive && ring->count < KILL_SLOTS)
+			ring->count++;
 	}
 	erase_range(b, start, end);
 	align_cursor(b);
 	return 1;
 }
 
+/* The displayed cursor can advance past a newly joined suffix. Only the
+ * original byte span belongs to the yank, even inside a re-paired flag. */
+struct yank_span {
+	int start, len, offset;
+};
+
+static int
+yank(struct editbuf *b, const struct kill_ring *ring, struct yank_span *span,
+    int rotate)
+{
+	if (!ring->count || (rotate && (!span->len || ring->count == 1)))
+		return 1;
+	int offset = rotate ? (span->offset + 1) % ring->count : 0;
+	int start = rotate ? span->start : b->pos;
+	const struct editbuf *entry = &ring->slots[(ring->head + offset) % KILL_SLOTS];
+	if (!edit_replace(b, start, rotate ? span->len : 0, entry->data, entry->len, EDIT_SPLICE))
+		return 0;
+	*span = (struct yank_span){start, entry->len, offset};
+	return 1;
+}
+
 /* A preview borrows history text. Neither the current line nor its history
  * draft changes until the user explicitly accepts a match. */
 struct history_search {
-	struct editbuf query, killed;
+	struct editbuf query;
+	struct kill_ring kills;
 	int step, match; /* step == 0 outside search; match == -1 on failure */
 };
 
@@ -1403,19 +1457,26 @@ sort_candidates(struct completion *c)
 static int
 insert_completion(struct editbuf *b, struct completion *c)
 {
-	const char *name = c->names[c->selected] + c->prefix;
+	const char *candidate = c->names[c->selected];
+	const char *name = candidate + c->prefix;
 	size_t len = strlen(name);
 	char q = c->quote;
-	/* A suffix may overlap only at an encoding boundary. Splitting a
-	 * doubled backslash could unquote a metacharacter in the old tail. */
+	/* Map whole candidate clusters to quoted offsets. Start at the full
+	 * name: the prefix may end inside a flag or a joined emoji. Never
+	 * split a quoted escape or reuse only part of the candidate cell. */
 	size_t capacity = 4 * len + 3;
 	char *text = calloc(capacity, 2);
 	if (!text)
 		return 0;
 	char *boundary = text + capacity;
-	int n = 0;
+	int n = 0, next = 0, total = c->prefix + len;
+	while (next < (int)c->prefix)
+		next = next_cluster(candidate, next, total);
 	for (size_t i = 0; i < len; i++) {
-		boundary[n] = 1;
+		if (i + c->prefix == (size_t)next) {
+			boundary[n] = 1;
+			next = next_cluster(candidate, next, total);
+		}
 		char ch = name[i];
 		if (q == '\'' && ch == '\'') {
 			memcpy(text + n, "'\\''", 4);
@@ -1471,8 +1532,8 @@ finish_completion(struct editbuf *b, struct display *d, int accept)
 	int after = b->pos, failed = 0;
 	b->pos = c->start;
 	if (accept && (c->inserted || after != c->start))
-		failed = !record_edit(b, c->start, b->data + c->start,
-		    c->inserted, EDIT_INSERT, after);
+		failed = !record_edit(b, c->start, 0, b->data + c->start,
+		    c->inserted, EDIT_SPLICE, after);
 	if (!accept || failed)
 		remove_preview(b, c);
 	else
@@ -1610,7 +1671,7 @@ search_key(int key, struct display *d, struct editbuf *line,
 				break;
 			}
 			forget_edits(&s->query);
-			s->killed.len = 0;
+			clear_kills(&s->kills);
 			s->query.len = s->query.pos = 0;
 			s->query.data[0] = '\0';
 		}
@@ -1709,7 +1770,7 @@ receive_paste(struct editbuf *b, struct editbuf *paste, struct display *d,
 				}
 				paste->data[n++] = byte;
 			}
-			if (!edit_insert(b, paste->data, n, 0, EDIT_INSERT))
+			if (!edit_replace(b, b->pos, 0, paste->data, n, EDIT_SPLICE))
 				input_full(d);
 		}
 	}
@@ -1717,7 +1778,8 @@ receive_paste(struct editbuf *b, struct editbuf *paste, struct display *d,
 	return 1;
 }
 
-enum { KEY_DELETE = 256, KEY_WORD_BACK, KEY_WORD_FORWARD, KEY_KILL_WORD, KEY_BACKTAB };
+enum { KEY_DELETE = 256, KEY_WORD_BACK, KEY_WORD_FORWARD, KEY_KILL_WORD,
+    KEY_BACKTAB, KEY_YANK_POP };
 
 static int
 meta_key(unsigned char c)
@@ -1726,6 +1788,7 @@ meta_key(unsigned char c)
 	case 'b': case 'B': return KEY_WORD_BACK;
 	case 'd': case 'D': return KEY_KILL_WORD;
 	case 'f': case 'F': return KEY_WORD_FORWARD;
+	case 'y': case 'Y': return KEY_YANK_POP;
 	case '_': case 31: return 30; /* Meta-_ / Meta-Ctrl-_ */
 	default: return 0;
 	}
@@ -1774,7 +1837,7 @@ interactive_readline(int fd)
 {
 	struct termios orig, raw;
 	struct editbuf line = {0}, draft = {0}, paste = {0};
-	struct editbuf killed = {0};
+	struct yank_span span = {0};
 	struct display d = { .cols = 80, .rows = 24, .prompt = getprompt(NULL) };
 	struct history_search *search = &d.search;
 	int bracketed = paste_terminal();
@@ -1824,6 +1887,7 @@ interactive_readline(int fd)
 					finish_completion(&line, &d, 0);
 				search->step = 0;
 				last_kill = 0;
+				span.len = 0;
 			}
 			if (update_size(fd, &d) || (!ready && escape))
 				redraw(&d, &line);
@@ -1869,6 +1933,7 @@ interactive_readline(int fd)
 				finish_completion(&line, &d, 0);
 			search->step = 0;
 			last_kill = 0;
+			span.len = 0;
 			redraw(&d, &line);
 			b = &line;
 			oldlen = b->len;
@@ -1876,6 +1941,13 @@ interactive_readline(int fd)
 				continue;
 		}
 		int key = edit_key(c);
+		/* A partial escape sequence may still become Meta-Y. */
+		if (!decoder.used && key != KEY_YANK_POP)
+			span.len = 0;
+		if (key == KEY_YANK_POP && !span.len) {
+			last_kill = 0;
+			continue; /* Don't accept a completion or restart a search. */
+		}
 		if (search->step && key == KEY_BACKTAB)
 			key = '\t';
 		/* Wait for the complete sequence: both BackTab and paste start
@@ -1898,8 +1970,8 @@ interactive_readline(int fd)
 			redraw(&d, &line);
 			continue;
 		}
-		struct editbuf *clipboard = search->step ? &search->killed : &killed;
-		struct editbuf *cut = NULL;
+		struct kill_ring *clipboard = search->step ? &search->kills : &line_kills;
+		struct kill_ring *cut = NULL;
 		int start = b->pos, end = b->pos;
 		switch (key) {
 		case '\r': case '\n':
@@ -1958,9 +2030,8 @@ interactive_readline(int fd)
 			cut = clipboard;
 			start = key == 21 ? 0 : word_boundary(b, 0, 1);
 			break;
-		case 25: /* Ctrl-Y */
-			if (clipboard->len && !edit_insert(b, clipboard->data,
-			    clipboard->len, 0, EDIT_INSERT))
+		case 25: case KEY_YANK_POP: /* Ctrl-Y / Meta-Y */
+			if (!yank(b, clipboard, &span, key == KEY_YANK_POP))
 				input_full(&d);
 			break;
 		case '\b': case 127:
@@ -1979,7 +2050,7 @@ interactive_readline(int fd)
 			used = 0;
 			if (!valid_text(pending, len))
 				continue;
-			if (!edit_insert(b, pending, len, 0, EDIT_TYPE)) {
+			if (!edit_replace(b, b->pos, 0, pending, len, EDIT_TYPE)) {
 				input_full(&d);
 				break;
 			}
@@ -2000,7 +2071,9 @@ interactive_readline(int fd)
 			}
 			last_kill = cut != NULL;
 		}
-		if (search->step && oldlen != b->len)
+		/* Rotation and its undo can change the query without resizing it. */
+		if (search->step && (oldlen != b->len || key == KEY_YANK_POP ||
+		    key == 31 || key == 30))
 			search_history(search, 0);
 		redraw(&d, &line);
 	}
@@ -2039,8 +2112,7 @@ done:
 	free(line.data);
 	free(draft.data);
 	free(paste.data);
-	free(killed.data);
-	free(search->killed.data);
+	clear_kills(&search->kills);
 	free(search->query.data);
 	INTON;
 	errno = saved_errno;
