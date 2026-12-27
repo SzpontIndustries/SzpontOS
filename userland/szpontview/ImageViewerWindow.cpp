@@ -116,6 +116,16 @@ static std::string parent_path(const std::string &path) {
     return slash == std::string::npos ? "." : path.substr(0, slash ? slash : 1);
 }
 
+static bool absolute(std::string &path) {
+    if (path.empty()) return false;
+    if (path.front() != '/') {
+        char cwd[4096];
+        if (!getcwd(cwd, sizeof cwd)) return false;
+        path = std::string(cwd) + (strcmp(cwd, "/") ? "/" : "") + path;
+    }
+    return path.size() < 4096;
+}
+
 file_version_t ImageViewerWindow::Snapshot::token() const {
     return version.filesystem ? version : file_version_t{0, info.st_ino, info.st_dev, 0};
 }
@@ -186,21 +196,59 @@ struct ImageViewerWindow::Export {
     file_version_t checkpoint_version{};
     int copy_fd{-1};
     bool transfer(std::string &bytes, bool reading);
+    bool transfer_sheet(BatchExportJournal::Codec &io);
+    int check_sources();
     int resume();
     bool verified(int fd) const;
     int reconcile(int cause = EIO, bool inspect_only = false);
 };
 
+bool ImageViewerWindow::Export::transfer_sheet(BatchExportJournal::Codec &io) {
+    uint32_t count = sheet ? sheet->size() : 0;
+    uint8_t background = layout.background;
+    if (!io.scalar(count) || !count || count > 4096 || !io.scalar(active_cell) ||
+        (active_cell != SIZE_MAX && active_cell >= count) || !io.scalar(layout.columns) ||
+        !io.scalar(layout.cell) || !io.scalar(layout.gap) || !io.scalar(background) ||
+        background > PngSheet::Black || !layout.dimensions(count).valid()) return false;
+    layout.background = static_cast<PngSheet::Background>(background);
+    auto entries = io.reading ? std::make_shared<Files>(count) : nullptr;
+    for (size_t i = 0; i < count; ++i) {
+        Entry entry{};
+        if (!io.reading) entry = (*sheet)[i];
+        if (!io.path(entry.path, 4095) || entry.path.empty() || entry.path == target.path ||
+            entry.path == temporary || !io.token(entry.parent) || !entry.parent.filesystem ||
+            !io.token(entry.version) || !entry.version.filesystem) return false;
+        if (io.reading) (*entries)[i] = std::move(entry);
+    }
+    if (io.reading) sheet = std::move(entries);
+    return true;
+}
+
+int ImageViewerWindow::Export::check_sources() {
+    if (!sheet) return 0;
+    for (const auto &entry : *sheet) {
+        if (cancelled) return ECANCELED;
+        Snapshot named;
+        if (!named.lookup(entry.path) || !S_ISREG(named.info.st_mode) || !entry.accepts(named)) {
+            conflict = "Sheet source changed or unavailable";
+            return EAGAIN;
+        }
+    }
+    return 0;
+}
+
 bool ImageViewerWindow::Export::transfer(std::string &bytes, bool reading) {
     BatchExportJournal::Codec io{bytes, reading};
-    uint32_t magic = 0x31565053; // SPV1
+    const bool is_sheet = reading ? journal.slot >= SingleExportJournal::first_sheet : bool(sheet);
+    const uint32_t expected = is_sheet ? 0x31534853 : 0x31565053; // SHS1 / SPV1
+    uint32_t magic = expected;
     auto previous = target.version.value_or(file_version_t{});
     auto &resize = frame.resize;
     auto &src = resize.source;
     auto &t = frame.transform;
     auto crop = frame.crop.value_or(PngRegion{});
     uint8_t flags = t.transpose | (t.flip_x << 1) | (t.flip_y << 2) | (bool(frame.crop) << 3) | (resize.nearest << 4);
-    if (!io.scalar(magic) || magic != 0x31565053 || !io.path(target.path) || target.path.empty() ||
+    if (!io.scalar(magic) || magic != expected || !io.path(target.path) || target.path.empty() ||
         !io.token(target.parent) || !target.parent.filesystem || !io.token(previous) ||
         !io.path(temporary) || !io.token(staged) || !staged.filesystem || !io.scalar(proof.length) ||
         proof.length <= 0 || proof.length > (80 << 20) || !io.scalar(proof.checksum) ||
@@ -209,7 +257,7 @@ bool ImageViewerWindow::Export::transfer(std::string &bytes, bool reading) {
         !io.scalar(flags) || flags > 31 || !io.scalar(resize.size.width) || !io.scalar(resize.size.height) ||
         !io.scalar(src.left) || !io.scalar(src.top) || !io.scalar(src.right) || !io.scalar(src.bottom) ||
         !io.scalar(crop.x) || !io.scalar(crop.y) || !io.scalar(crop.size.width) || !io.scalar(crop.size.height) ||
-        !io.finish()) return false;
+        (is_sheet && !transfer_sheet(io)) || !io.finish()) return false;
     if (reading) {
         if (previous.filesystem) target.version = previous;
         folder = parent_path(target.path);
@@ -904,7 +952,7 @@ void ImageViewerWindow::cancel_export() {
     exporting_->proceed = {};
     // Serialize cancellation with just the atomic publication, never encoding or sync.
     pthread_mutex_lock(&worker_->mutex);
-    if (exporting_->outcome == Export::Preparing) exporting_->cancelled = true;
+    if (!exporting_->retry && exporting_->outcome == Export::Preparing) exporting_->cancelled = true;
     pthread_mutex_unlock(&worker_->mutex);
     update();
 }
@@ -1253,15 +1301,6 @@ struct ImageViewerWindow::BatchWindow final : Window {
         journal_error = transfer(bytes, false) ? journal.store(bytes, unchanged) : EINVAL;
         return journal_error;
     }
-    static bool absolute(std::string &path) {
-        if (path.empty()) return false;
-        if (path.front() != '/') {
-            char cwd[4096];
-            if (!getcwd(cwd, sizeof cwd)) return false;
-            path = std::string(cwd) + (strcmp(cwd, "/") ? "/" : "") + path;
-        }
-        return path.size() < 4096;
-    }
     void prepare(bool all) {
         if (!started) {
             folder = destination->text();
@@ -1591,8 +1630,9 @@ struct ImageViewerWindow::SheetWindow final : Window {
         layout.gap = number(fields[2]->text());
         size_t count = all->is_checked() ? total : list->selected_indices().size();
         auto size = layout.dimensions(count);
-        save->set_enabled(ready && size.valid());
+        save->set_enabled(ready && count <= 4096 && size.valid());
         preview->set_text(!ready ? "Checking source versions…" : !count ? "Select at least one image" :
+            count > 4096 ? "Select at most 4096 images" :
             !size.valid() ? "Invalid layout: max 16384 px per side and 16,777,216 pixels" :
             std::to_string(count) + " images · PNG " + std::to_string(size.width) + " × " +
             std::to_string(size.height) + " px");
@@ -1692,8 +1732,8 @@ void ImageViewerWindow::choose_sheet() try {
         for (auto &entry : *files) {
             if (*cancelled || engine->generation != ticket) return ECANCELED;
             Snapshot named, parent;
-            if (!parent.lookup(parent_path(entry.path), true) || !named.lookup(entry.path) ||
-                !S_ISREG(named.info.st_mode) || !entry.accepts(named)) {
+            if (!absolute(entry.path) || !parent.lookup(parent_path(entry.path), true) || !named.lookup(entry.path) ||
+                !parent.version.filesystem || !named.version.filesystem || !S_ISREG(named.info.st_mode) || !entry.accepts(named)) {
                 entry.pinned = {};
                 continue;
             }
@@ -1849,6 +1889,7 @@ void ImageViewerWindow::review_png(unsigned first) {
             if (!installed) job->outcome = Export::Unknown;
             File png(installed ? job->target.path : job->temporary, O_NOFOLLOW);
             if (!job->verified(png.fd)) return EIO;
+            if (!error && !installed) return job->check_sources();
             return error;
         }
         return ENOENT;
@@ -1876,13 +1917,18 @@ void ImageViewerWindow::review_png(unsigned first) {
                         });
                     });
             };
-            if (job->journal.version.filesystem)
+            if (job->sheet && job->journal.version.filesystem)
+                confirm_->present("Unverified contact sheet", job->target.path +
+                    "\nPNG missing, changed or incomplete. Files kept.", "Next", next, "Forget…", forget);
+            else if (job->journal.version.filesystem)
                 confirm_->present("Unverified PNG export", "Files kept. Use Resume for unsaved edits.", "Next", next, "Forget…", forget);
             else confirm_->present("Unreadable PNG record", "Files kept. Use Resume for unsaved edits.", "Next", next);
             return;
         }
         auto options = [this, job, next] {
-            confirm_->present("Recover PNG copy", "Choose an unused name or keep this record for later.",
+            confirm_->present(job->sheet && job->conflict ? "Contact sheet conflict" : "Recover PNG copy",
+                (job->conflict ? job->target.path + "\n" + job->conflict + "\n" : "") +
+                "Choose an unused name or keep this record for later.",
                 "Save as…", [this, job] {
                     picker_ = std::make_shared<FilePicker>("Recover PNG", true, "Recovered-copy.png", this,
                         std::vector<FilePicker::Filter>{{"PNG", {".png"}}});
@@ -1897,8 +1943,12 @@ void ImageViewerWindow::review_png(unsigned first) {
         };
         if (error) return options();
         bool installed = job->outcome == Export::Published;
-        confirm_->present(installed ? "Published PNG · verify and sync" : "Interrupted PNG export",
-            job->target.path + (installed ? "\nNo re-encoding needed." : job->target.version ?
+        std::string description = job->target.path;
+        if (job->sheet) description += "\n" + std::to_string(job->sheet->size()) + " images · " +
+            std::to_string(job->layout.columns) + " columns";
+        confirm_->present(job->sheet ? (installed ? "Published sheet · sync pending" : "Prepared contact sheet") :
+            (installed ? "Published PNG · verify and sync" : "Interrupted PNG export"),
+            description + (installed ? "\nNo re-encoding needed." : job->target.version ?
                 "\nReplace the previously approved version?" : "\nPublish the verified image?"),
             installed ? "Sync" : "Finish", [this, job] { recover_png(job); }, "More…", options);
     });
@@ -1907,7 +1957,7 @@ void ImageViewerWindow::review_png(unsigned first) {
 }
 
 void ImageViewerWindow::recover_png(std::shared_ptr<Export> job, std::optional<FilePicker::SaveTarget> copy) {
-    job->snapshot = current_ ? current_->recovery : nullptr;
+    job->snapshot = current_ && !job->sheet ? current_->recovery : nullptr;
     dispatch([this, job, copy] {
         // Only an exact checkpoint may become the saved baseline. A newer
         // generation, even in the same slot, remains independently recoverable.
@@ -1929,8 +1979,10 @@ void ImageViewerWindow::recover_png(std::shared_ptr<Export> job, std::optional<F
         output.target = *copy;
         output.generation = worker_->generation.load();
         output.copy_fd = input.fd;
-        output.original = job->original;
-        output.frame = job->frame;
+        // An explicitly rescued copy is a standalone PNG, independent of
+        // the collection that may have caused the original conflict.
+        output.original = job->sheet ? job->layout.dimensions(job->sheet->size()) : job->original;
+        output.frame = job->sheet ? Frame::original(output.original) : job->frame;
         output.edit_generation = job->edit_generation;
         output.lease = job->lease;
         output.checkpoint_version = job->checkpoint_version;
@@ -2108,10 +2160,9 @@ void ImageViewerWindow::resolve_sync(std::function<void()> proceed) {
     confirm_->present(unknown ? "PNG export unresolved" : job.conflict ? "PNG sync conflict" : "PNG published; sync pending",
                       filename_only(job.target.path) + "\n" + (job.conflict ? job.conflict : message),
                       job.retry_label(), [this, proceed] { retry_sync(proceed); },
-                      job.sheet ? "Skip sync" : "Keep for later", [this, proceed] {
-                          bool recorded = !pending_sync_->sheet;
+                      "Keep for later", [this, proceed] {
                           pending_sync_.reset();
-                          if (recorded) scan_png();
+                          scan_png();
                           controls_.back()->set_text("Save PNG copy");
                           update_title();
                           if (!proceed) return;
@@ -2214,6 +2265,7 @@ int ImageViewerWindow::Export::resume() {
         if (!sync_parent_directory(SingleExportJournal::path(journal.slot))) return EIO;
         auto epoch = szpont_tree_epoch();
         Snapshot parent;
+        if (int error = check_sources()) return error;
         conflict = "PNG destination or folder changed";
         if (!directory || !parent.capture(directory->fd) || !parent.matches_token(target.parent) ||
             !journal.current() || (target.version && access(target.path.c_str(), W_OK))) return EAGAIN;
@@ -2257,10 +2309,10 @@ int ImageViewerWindow::Worker::compose(Export &job, ImagePixels &canvas) {
 int ImageViewerWindow::Worker::save(Export &job) {
     auto cancelled = [&] { return job.cancelled.load() || job.generation != generation.load(); };
     if (cancelled()) return ECANCELED;
-    const bool single = !job.batch_step && !job.sheet && !job.clipboard;
+    const bool journaled = !job.batch_step && !job.clipboard;
     std::unique_ptr<SingleExportJournal::Profile> lock;
     if (job.retry) {
-        if (!single) return job.reconcile();
+        if (!journaled) return job.reconcile();
         lock = std::make_unique<SingleExportJournal::Profile>(SingleExportJournal::name(job.journal.slot));
         if (lock->open_locked(true) != ProfileRead::Loaded) return EIO;
         return job.resume();
@@ -2274,7 +2326,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
         return encode_png(job.png, X11Backend::clipboard_limit, job.pixels(), job.frame.transform, region, job.cancelled);
     if (job.copy_fd < 0 && !job.sheet && job.frame.cropped(job.original) && !job.document->detached() &&
         !job.document->matches_path()) return EAGAIN;
-    if (single && job.snapshot) {
+    if (journaled && !job.sheet && job.snapshot) {
         auto &record = *job.snapshot;
         if (record.newest == Recovery::none || record.files[record.newest].generation != job.edit_generation ||
             record.dirty || !record.attached()) {
@@ -2347,35 +2399,37 @@ int ImageViewerWindow::Worker::save(Export &job) {
     };
     if (error) return abandon(error);
     if (cancelled()) return abandon(ECANCELED);
-    if (single) {
+    if (journaled) {
         if (fsync(directory.fd)) return abandon(errno);
         std::string bytes;
         if (!job.transfer(bytes, false)) return abandon(EINVAL);
-        int failure = job.journal.create(lock, bytes, job.checkpoint_unchanged);
+        int failure = job.journal.create(lock, bytes, job.checkpoint_unchanged, bool(job.sheet));
         if (failure && job.checkpoint_unchanged) return abandon(failure);
-        job.outcome = Export::Unknown;
-        if (failure) return failure;
+        if (failure) {
+            job.outcome = Export::Unknown;
+            return failure;
+        }
     } else if (job.before_publish) {
         // Persist the stage name before recording its version. The journal
         // commit itself changes the tree epoch, so sample it only afterwards.
         if (fsync(directory.fd)) return abandon(errno);
         if (int failure = job.before_publish()) return job.checkpoint_unchanged ? abandon(failure) : failure;
     }
-    auto stop = [&](int reason) { return single || job.before_publish ? reason : abandon(reason); };
+    auto stop = [&](int reason) {
+        if (!journaled) return job.before_publish ? reason : abandon(reason);
+        // Keep cancellation available through the last source check. Never
+        // unlink a stage while a durable intent may still refer to it.
+        if (reason == ECANCELED && !job.journal.retire()) return abandon(reason);
+        job.outcome = Export::Unknown;
+        return reason;
+    };
     auto epoch = szpont_tree_epoch();
     try {
         if (!parent.capture(directory.fd) || !parent.same_object(selected_parent) ||
-            (single && !job.journal.current()) ||
+            (journaled && !job.journal.current()) ||
             (job.document && !job.sheet && !job.document->detached() && !job.detached && !job.document->matches_path())) return stop(EAGAIN);
         if (job.sheet) {
-            for (const auto &entry : *job.sheet) {
-                if (cancelled()) return stop(ECANCELED);
-                Snapshot named;
-                if (!named.lookup(entry.path) || !entry.accepts(named)) {
-                    job.conflict = "Sheet source changed or unavailable";
-                    return stop(EAGAIN);
-                }
-            }
+            if (int failure = job.check_sources()) return stop(failure);
             if (job.target.version && access(path.c_str(), W_OK)) return stop(EACCES);
         }
         // A late collision is still a clean failure while we own the stage.
@@ -2392,7 +2446,7 @@ int ImageViewerWindow::Worker::save(Export &job) {
     int cause = rc ? errno : 0;
     job.outcome = rc ? Export::Unknown : Export::Published;
     pthread_mutex_unlock(&mutex);
-    if (!single) return job.reconcile(cause);
+    if (!journaled) return job.reconcile(cause);
     if (rc) return cause;
     if (int failure = job.reconcile()) return failure;
     job.journal.retire();
