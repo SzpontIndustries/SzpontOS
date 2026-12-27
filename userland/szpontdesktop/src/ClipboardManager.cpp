@@ -1,5 +1,7 @@
 #include "ClipboardManager.hpp"
+#include <SzpontUI/Core/Utf8.hpp>
 #include <X11/Xatom.h>
+#include <algorithm>
 #include <set>
 
 namespace SzpontDesktop {
@@ -18,7 +20,82 @@ void ClipboardManager::initialize() {
     }
     XUngrabServer(display_);
     if (window_ && XGetSelectionOwner(display_, manager_) != window_) shutdown();
+    if (window_) {
+        for (auto name : {"UTF8_STRING", "text/plain;charset=utf-8", "text/plain", "COMPOUND_TEXT", "TEXT"})
+            text_targets_.push_back(XInternAtom(display_, name, False));
+        text_targets_.push_back(XA_STRING);
+        monitor_ = app_.set_interval(250, [this] { poll_owner(); });
+    }
     XFlush(display_);
+}
+
+void ClipboardManager::cancel_history() {
+    if (!reading_) return;
+    reading_ = None;
+    backend_.cancel_pastes(&reading_);
+}
+
+void ClipboardManager::poll_owner() {
+    if (!window_ || !collecting_) return;
+    Window owner = XGetSelectionOwner(display_, clipboard_);
+    if (owner == observed_) return;
+    cancel_history();
+    observed_ = owner;
+    if (!owner || owner == window_) return;
+
+    // Snapshot negotiation checks the complete TARGETS for cut/file offers,
+    // pins the source and bounds INCR by the backend's five-second deadline.
+    reading_ = owner;
+    backend_.request_snapshot(window_, owner, text_targets_, [this, owner](auto formats) {
+        if (reading_ != owner) return;
+        reading_ = None;
+        auto text = formats.find(text_targets_.front());
+        if (collecting_ && text != formats.end() && backend_.selection_current(owner))
+            remember(*text->second);
+    }, &reading_);
+}
+
+void ClipboardManager::remember(const std::string &text) {
+    constexpr size_t max_entries = 20, max_bytes = 1024 * 1024, max_item = 256 * 1024;
+    if (text.empty() || text.size() > max_item || text.find('\0') != text.npos || !SzpontUI::Utf8::valid(text)) return;
+    if (!history_.empty() && history_.front() == text) return;
+    auto duplicate = std::find(history_.begin(), history_.end(), text);
+    if (duplicate != history_.end()) history_.erase(duplicate);
+    size_t bytes = text.size();
+    for (const auto &entry : history_) bytes += entry.size();
+    while (history_.size() >= max_entries || bytes > max_bytes) {
+        bytes -= history_.back().size();
+        history_.pop_back();
+    }
+    // Copy only the normalized bytes, never the transfer's spare capacity or aliases.
+    history_.insert(history_.begin(), std::string(text.data(), text.size()));
+    if (on_history_changed) on_history_changed();
+}
+
+void ClipboardManager::set_collecting(bool enabled) {
+    cancel_history();
+    // Do not import the clipboard left behind while collection was paused.
+    observed_ = XGetSelectionOwner(display_, clipboard_);
+    collecting_ = enabled;
+}
+
+void ClipboardManager::clear_history() {
+    cancel_history();
+    observed_ = XGetSelectionOwner(display_, clipboard_);
+    history_.clear();
+}
+
+void ClipboardManager::remove(size_t index) {
+    if (index < history_.size()) history_.erase(history_.begin() + index);
+}
+
+bool ClipboardManager::publish(size_t index, void *panel_handle) {
+    if (!window_ || index >= history_.size() || !backend_.copy_text(panel_handle, history_[index])) return false;
+    publisher_ = static_cast<SzpontUI::X11WindowData *>(panel_handle)->x_win;
+    cancel_history();
+    // copy_text uses a fresh offer window, distinct from the panel itself.
+    observed_ = XGetSelectionOwner(display_, clipboard_);
+    return true;
 }
 
 void ClipboardManager::cancel() {
@@ -29,11 +106,16 @@ void ClipboardManager::cancel() {
 
 void ClipboardManager::shutdown() {
     if (!window_) return;
+    app_.cancel_timer(monitor_);
+    cancel_history();
+    history_.clear();
     cancel();
+    backend_.discard_snapshot(publisher_);
     backend_.discard_snapshot(window_);
     // Destroying the owner releases only selections we still own.
     XDestroyWindow(display_, window_);
     window_ = None;
+    if (on_history_changed) on_history_changed();
     XFlush(display_);
 }
 
@@ -52,6 +134,10 @@ bool ClipboardManager::handle_event(const XEvent &event) {
     if (event.type == DestroyNotify && source_ &&
         (event.xdestroywindow.window == source_ || event.xdestroywindow.window == pending_.requestor))
         cancel();
+    if (event.type == DestroyNotify && event.xdestroywindow.window == observed_) {
+        cancel_history();
+        observed_ = None;
+    }
     return false; // The window manager also needs DestroyNotify.
 }
 
@@ -108,6 +194,11 @@ void ClipboardManager::request(const XSelectionRequestEvent &r) {
         bool saved = !formats.empty() && backend_.selection_current(source_) &&
                      backend_.adopt_snapshot(window_, source_, pending_.requestor,
                                                                 pending_.time, std::move(formats));
+        // Do not re-import an already handled (or explicitly cleared) offer
+        // under the new identity created by SAVE_TARGETS. An unseen offer
+        // remains eligible for the independent history reader after exit.
+        if (saved && observed_ == source_ && !reading_)
+            observed_ = XGetSelectionOwner(display_, clipboard_);
         reply(pending_, saved ? property : None);
         source_ = None;
         pending_ = {};

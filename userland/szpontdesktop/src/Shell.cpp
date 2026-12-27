@@ -5,6 +5,7 @@
 #include <SzpontUI/Font/TextShaper.hpp>
 #include "RoundedShape.hpp"
 #include "WindowManager.hpp"
+#include "ClipboardManager.hpp"
 #include <X11/keysym.h>
 #include <algorithm>
 #include <hb.h>
@@ -1270,12 +1271,18 @@ void LogoutWindow::on_key_down(KeyEvent &event) {
     if (event.keysym() == XK_Escape) on_cancel();
 }
 
-SessionMenu::SessionMenu() : Window({200, 125}, shell_text("Session", "Sesja")),
+SessionMenu::SessionMenu(ClipboardManager &clipboard) : Window({200, 125}, shell_text("Session", "Sesja")),
+    clipboard_(clipboard),
     choices_(std::make_shared<ListBox>()) {
     set_override_redirect(true);
     set_visible(false);
     add_child(choices_);
     choices_->on_activated.connect([this](int index) {
+        if (browsing_) return activate_history(index);
+        if (index == 4) {
+            browsing_ = true;
+            return refresh_history();
+        }
         dismiss();
         if (index == 0 && on_settings) on_settings();
         if (index == 1 && on_logout) on_logout(Action::Logout);
@@ -1284,19 +1291,87 @@ SessionMenu::SessionMenu() : Window({200, 125}, shell_text("Session", "Sesja")),
     });
 }
 
+bool SessionMenu::back() {
+    if (!browsing_) return false;
+    if (removing_) removing_ = false;
+    else browsing_ = false;
+    open(area_, right_x_);
+    choices_->set_selected(browsing_ ? 0 : 4);
+    return true;
+}
+
+void SessionMenu::refresh_history() {
+    if (!is_visible() || !browsing_) return;
+    if (!clipboard_.available()) return dismiss();
+    if (clipboard_.history().empty()) removing_ = false;
+    open(area_, right_x_);
+    // An asynchronous insertion must not activate a different item under Enter.
+    choices_->set_selected(0);
+}
+
+void SessionMenu::activate_history(int index) {
+    if (index == 0) { back(); return; }
+    if (index == 1) clipboard_.set_collecting(!clipboard_.collecting());
+    else if (index == 2) clipboard_.clear_history();
+    else if (index == 3 && !clipboard_.history().empty()) removing_ = !removing_;
+    else if (index >= 4) {
+        if (removing_) clipboard_.remove(index - 4);
+        else {
+            dismiss();
+            if (on_copy) on_copy(index - 4);
+            return;
+        }
+    }
+    refresh_history();
+}
+
+static std::string clipboard_preview(const std::string &text) {
+    std::string preview;
+    size_t pos = 0;
+    while (pos < text.size() && preview.size() < 120) {
+        size_t start = pos;
+        auto cp = StringUtils::decode_utf8(text, pos);
+        if (cp < 32 || (cp >= 127 && cp <= 159) || cp == 0x2028 || cp == 0x2029) preview += ' ';
+        else preview.append(text, start, pos - start);
+    }
+    if (pos < text.size()) preview += "…";
+    return preview;
+}
+
 void SessionMenu::open(Rect area, int right_x) {
+    area_ = area;
+    right_x_ = right_x;
     set_title(shell_text("Session", "Sesja"));
     const char *settings = shell_text("Settings", "Ustawienia");
     const char *logout = shell_text("Log out", "Wyloguj się");
     const char *restart = shell_text("Restart…", "Uruchom ponownie…");
     const char *off = shell_text("Power off…", "Wyłącz…");
-    choices_->set_entries({{settings, {}, "szpontsettings"}, {logout, {}, {}},
-                           {restart, {}, {}}, {off, {}, {}}}, is_visible());
+    const char *history = shell_text("Clipboard history", "Historia schowka");
+    std::vector<ListEntry> rows;
+    if (browsing_) {
+        rows.push_back({shell_text("‹ Back", "‹ Wstecz"), {}, {}});
+        rows.push_back({clipboard_.collecting() ? shell_text("Pause collection", "Wstrzymaj zbieranie")
+                                                : shell_text("Resume collection", "Wznów zbieranie"), {}, {}});
+        rows.push_back({shell_text("Clear history", "Wyczyść historię"), {}, {}});
+        const auto &entries = clipboard_.history();
+        if (entries.empty()) rows.push_back({shell_text("History is empty", "Historia jest pusta"), {}, {}});
+        else rows.push_back({removing_ ? shell_text("Done removing", "Zakończ usuwanie")
+                                      : shell_text("Remove an entry…", "Usuń wpis…"), {}, {}});
+        for (const auto &text : entries) {
+            std::string action = removing_ ? shell_text("Remove: ", "Usuń: ") : shell_text("Copy: ", "Kopiuj: ");
+            rows.push_back({action + clipboard_preview(text), {}, {}});
+        }
+    } else {
+        rows = {{settings, {}, "szpontsettings"}, {logout, {}, {}}, {restart, {}, {}}, {off, {}, {}}};
+        if (clipboard_.available()) rows.push_back({history, {}, {}});
+    }
+    int count = std::min(12, static_cast<int>(rows.size()));
+    choices_->set_entries(std::move(rows), is_visible());
     auto font = current_theme().default_font();
     int labels = std::max({text_width(settings, font), text_width(logout, font),
-                           text_width(restart, font), text_width(off, font)});
-    int w = std::min(std::max(ui_px(213), labels + ui_px(88)), area.width - ui_px(24));
-    int h = std::min(area.height, 4 * (ThemeManager::instance().control_height() + ui_px(4)) + ui_px(16));
+                           text_width(restart, font), text_width(off, font), text_width(history, font)});
+    int w = std::min(std::max(ui_px(browsing_ ? 440 : 213), labels + ui_px(88)), area.width - ui_px(24));
+    int h = std::min(area.height - ui_px(10), count * (ThemeManager::instance().control_height() + ui_px(4)) + ui_px(16));
     if (w <= 0 || h <= 0) return;
     resize({w, h});
     int rx = right_x >= 0 ? right_x : (area.right() - ui_px(12));
@@ -1314,7 +1389,11 @@ void SessionMenu::open(Rect area, int right_x) {
     focus_popup(*this);
 }
 
-void SessionMenu::dismiss() { if (is_visible()) hide(); }
+void SessionMenu::dismiss() {
+    if (is_visible()) hide();
+    if (browsing_) choices_->set_entries({});
+    browsing_ = removing_ = false;
+}
 
 void SessionMenu::on_resize(ResizeEvent &event) {
     Window::on_resize(event);
@@ -1331,6 +1410,11 @@ void SessionMenu::on_paint(Painter &painter) {
 }
 
 void SessionMenu::on_key_down(KeyEvent &event) {
+    if (event.keysym() == XK_Delete && browsing_ && choices_->selected() >= 4) {
+        clipboard_.remove(choices_->selected() - 4);
+        refresh_history();
+        event.accept();
+    }
     if (event.keysym() == XK_Escape) dismiss();
 }
 

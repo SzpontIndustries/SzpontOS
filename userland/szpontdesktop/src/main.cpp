@@ -402,9 +402,10 @@ public:
         : app_(app), backend_(backend), clipboard_(app, backend), size_(backend.screen_size()), defaults_(DesktopConfig::load()),
           wm_(backend.display(), backend.screen(), backend.root_window()),
           wallpaper_(backend.display(), backend.root_window(), backend.screen()),
-          panel_(wm_), launcher_(apps_), remaining_(wm_) {}
+          panel_(wm_), launcher_(apps_), session_(clipboard_), remaining_(wm_) {}
 
     ~DesktopSession() {
+        clipboard_.on_history_changed = {};
         app_.cancel_timer(maintenance_);
         app_.cancel_timer(scan_timer_);
         close_catalog_watch();
@@ -485,6 +486,13 @@ public:
         };
         panel_.on_pin = [this](const std::string &id, bool pin) { pin_app(id, pin); };
         session_.on_settings = [this]() { launch("szpontsettings"); };
+        clipboard_.on_history_changed = [this] { session_.refresh_history(); };
+        session_.on_copy = [this](size_t index) {
+            panel_.set_session_active(false);
+            if (!clipboard_.publish(index, panel_.backend_handle()))
+                panel_.report("Could not copy clipboard entry.", "Nie udało się skopiować wpisu schowka.");
+            restore_focus();
+        };
         session_.on_logout = [this](SessionMenu::Action action) { logout(action); };
         wm_.on_toggle_app_menu = [this]() { toggle_launcher(); };
         wm_.on_session_exit_requested = [this]() { logout(); };
@@ -530,6 +538,7 @@ public:
             if (event.type == KeyPress && XLookupKeysym(const_cast<XKeyEvent *>(&event.xkey), 0) == 0xff1b &&
                 (launcher_.is_visible() || session_.is_visible())) {
                 if (launcher_.is_visible() && launcher_.back()) return true;
+                if (session_.is_visible() && session_.back()) return true;
                 launcher_.dismiss();
                 session_.dismiss();
                 panel_.set_launcher_active(false);

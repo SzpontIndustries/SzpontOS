@@ -9,6 +9,7 @@
 namespace SzpontDesktop {
 
 class WindowManager;
+class ClipboardManager;
 struct ClientWindow;
 enum class RecoveryAction;
 struct DesktopConfig;
@@ -216,7 +217,10 @@ private:
 class SessionMenu final : public SzpontUI::Window {
 public:
     enum class Action { Logout, Restart, PowerOff };
-    SessionMenu();
+    explicit SessionMenu(ClipboardManager &clipboard);
+    bool back();
+    void refresh_history();
+    std::function<void(size_t)> on_copy;
     void open(SzpontUI::Rect area, int right_x = -1);
     void dismiss();
     std::function<void()> on_settings;
@@ -228,6 +232,11 @@ protected:
     void on_key_down(SzpontUI::KeyEvent &event) override;
 
 private:
+    ClipboardManager &clipboard_;
+    SzpontUI::Rect area_{};
+    int right_x_{};
+    bool browsing_{}, removing_{};
+    void activate_history(int index);
     std::shared_ptr<SzpontUI::ListBox> choices_;
 };
 

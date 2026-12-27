@@ -14,11 +14,22 @@ public:
     void initialize();
     bool handle_event(const XEvent &event);
     void shutdown();
+    bool available() const { return window_ != None; }
+    bool collecting() const { return collecting_; }
+    void set_collecting(bool enabled);
+    const std::vector<std::string> &history() const { return history_; }
+    void clear_history();
+    void remove(size_t index);
+    bool publish(size_t index, void *panel_handle);
+    std::function<void()> on_history_changed;
 
 private:
     void request(const XSelectionRequestEvent &event);
     void reply(const XSelectionRequestEvent &event, Atom property);
     void cancel();
+    void poll_owner();
+    void cancel_history();
+    void remember(const std::string &text);
 
     SzpontUI::Application &app_;
     SzpontUI::X11Backend &backend_;
@@ -27,6 +38,11 @@ private:
     Atom manager_{}, clipboard_{}, save_{}, targets_{}, owner_property_{};
     XSelectionRequestEvent pending_{};
     SzpontUI::TimerId timeout_{};
+    SzpontUI::TimerId monitor_{};
+    Window observed_{}, reading_{}, publisher_{};
+    bool collecting_{true};
+    std::vector<Atom> text_targets_;
+    std::vector<std::string> history_;
 };
 
 } // namespace SzpontDesktop
