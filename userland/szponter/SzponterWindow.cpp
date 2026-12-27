@@ -3,6 +3,7 @@
 #include "Toolbar.hpp"
 #include "FileProperties.hpp"
 #include "DocumentSearch.hpp"
+#include "DocumentManifest.hpp"
 #include "DuplicateSearch.hpp"
 #include "Config.hpp"
 #include "XdgApp.hpp"
@@ -1015,6 +1016,8 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     session_panel_->leave->on_click.connect([this] { session_close(CloseAction::Leave); });
     set_close_guard([this] {
         if (approved_) return true;
+        if (manifest_picker_ && manifest_picker_->is_visible()) return false;
+        if (manifest_) { paste_status("Wait for the document list operation to finish."); return false; }
         if (closing_ || !session_close) return false;
         closing_ = true;
         cancel_open();
@@ -1108,6 +1111,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         if (!closing_ && !executor_.active()) run_properties(true);
     });
     report_->done->on_click.connect([this] {
+        review_.reset();
         auto pending = std::move(report_->pending);
         report_->set_visible(false);
         report_->pending = {};
@@ -1132,6 +1136,11 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     report_->folder->on_return_pressed.connect([this](const std::string &) { redirect_transfer(); });
     report_->retry->on_click.connect([this] {
         if (executor_.active() || waiting_ || closing_ || !report_->is_visible()) return;
+        if (review_) {
+            auto job = std::move(review_);
+            report_->done->on_click();
+            return accept_collection(std::move(job));
+        }
         if (!report_->groups.empty()) return report_->choose_keeper();
         if (report_->pending.operation == Operation::ResumeTrash || report_->pending.operation == Operation::Resume || report_->pending.operation == Operation::ResumeRename) {
             if (!report_->recheck) return recover_operation(report_->pending.operation);
@@ -1206,7 +1215,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
                 files_[visible_[index]].full_path != item.full_path || !selected_.count(item.full_path) ||
                 !same_object(selected_.at(item.full_path), item.version)) return;
             if (!drag) return open ? open_item(item) : select_row(index);
-            if (in_trash() || !current_directory()) return;
+            if (collection_ || in_trash() || !current_directory()) return;
             std::vector<FileOperations::Source> sources;
             std::string error;
             if (!prepare_drag_selection(sources, error)) return paste_status(error);
@@ -1223,7 +1232,7 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     path_->on_return_pressed.connect([this](const std::string &folder) { navigate_to(folder); });
     search_->set_placeholder("Filter files");
     search_->on_text_changed.connect([this](const std::string &) {
-        if (recursive_) restart_search();
+        if (recursive_ && !collection_) restart_search();
         else update_filter();
     });
     recursive_btn_->on_click.connect([this] { toggle_search(); });
@@ -1282,6 +1291,10 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
     duplicate_btn_->on_click.connect([this] { duplicate_selected(); });
     find_copies_.on_click.connect([this] { find_duplicates(false); });
     find_selected_.on_click.connect([this] { find_duplicates(true); });
+    import_list_.on_click.connect([this] { pick_manifest(false, false); });
+    collect_files_.on_click.connect([this] { pick_manifest(false, true); });
+    export_selection_.on_click.connect([this] { pick_manifest(true, false); });
+    export_results_.on_click.connect([this] { pick_manifest(true, true); });
     create_link_.on_click.connect([this] { begin_name_edit(NameEdit::Link); });
     link_mode_->on_click.connect([this] {
         absolute_link_ = !absolute_link_;
@@ -1888,6 +1901,70 @@ struct SzponterWindow::Search {
     std::vector<size_t> prefix;
     file_version_t identity{};
     bool hidden{}, incomplete{}, started{}, contents{}, exact{};
+    std::optional<FilePicker::OpenFile> source;
+    std::optional<FilePicker::SaveTarget> destination;
+    std::vector<FilePicker::OpenFile> paths;
+    std::vector<FileItem> documents;
+    std::vector<std::string> failures;
+    std::string message;
+    bool recheck{}, sync_failed{};
+
+    void process_manifest() {
+        namespace M = DocumentManifest;
+        if (source) {
+            if (int rc = M::load(*source, paths)) {
+                message = rc == EINVAL ? "Invalid list: expected absolute paths terminated by NUL." :
+                          std::string("Cannot read document list: ") + strerror(rc);
+                return;
+            }
+        }
+        std::set<std::string> seen;
+        for (auto &file : paths) {
+            if (cancelled) return;
+            auto &path = file.path;
+            if (!seen.insert(path).second) continue;
+            auto reject = [&](const std::string &reason) {
+                bool escape = !Utf8::valid(path) || path.find_first_of("\r\n\t") != std::string::npos;
+                failures.push_back(reason + ": " + (escape ? FileOperations::encode_path(path) : path));
+            };
+            if (!M::valid(path) || path.rfind(trash + "/", 0) == 0 || FileOperations::reserved_trash_path(path)) {
+                reject("Invalid or protected path");
+                continue;
+            }
+            struct stat st{};
+            if (source && (szpont_lversion(path.c_str(), &file.version) ||
+                           !directory_version(M::folder(path), file.parent))) {
+                reject(strerror(errno));
+                continue;
+            }
+            if (lstat(path.c_str(), &st) || access(path.c_str(), R_OK)) {
+                reject(strerror(errno));
+                continue;
+            }
+            auto name = path.substr(path.rfind('/') + 1);
+            FileItem item{name, path, file_type(name, st.st_mode), st.st_mode, size_t(st.st_size)};
+            item.modified = st.st_mtim;
+            item.parent = file.parent;
+            item.version = file.version;
+            char resolved[PATH_MAX];
+            if (!S_ISREG(st.st_mode) || !realpath(path.c_str(), resolved) || path != resolved ||
+                !M::current(file) || document_mime(item).empty() || !M::current(file)) {
+                reject("Changed, linked or unsupported document");
+                continue;
+            }
+            if (!destination) documents.push_back(std::move(item));
+        }
+        if (source && !M::current(*source)) message = "Document list changed during import.";
+        if (!destination || !failures.empty() || !message.empty() || cancelled) return;
+        bool published = false;
+        int rc = M::save(*destination, paths, published);
+        sync_failed = published && rc;
+        if (sync_failed) message = "List published, but directory sync failed: ";
+        else if (rc == EAGAIN || rc == EEXIST) message = "Document or destination changed. Choose again: ";
+        else if (rc) message = "Cannot save document list: ";
+        else message = "Saved " + std::to_string(paths.size()) + " documents to " + destination->path;
+        if (rc) message += strerror(rc);
+    }
 
     ~Search() {
         cancelled = true;
@@ -2065,7 +2142,8 @@ struct SzponterWindow::Search {
 
     static void *run(void *data) {
         auto &job = *static_cast<Search *>(data);
-        job.walk(job.root, job.identity, 0);
+        if (job.source || job.destination || !job.paths.empty()) job.process_manifest();
+        else job.walk(job.root, job.identity, 0);
         job.done = true;
         return nullptr;
     }
@@ -2162,6 +2240,119 @@ bool SzponterWindow::sort_ready(Scan &scan) {
     return false;
 }
 
+void SzponterWindow::pick_manifest(bool save, bool all) {
+    if (closing_ || manifest_ || request_ || waiting_ || executor_.active() || opening_ || unavailable_ ||
+        protected_path(current_path_) || editing_name() || (manifest_picker_ && manifest_picker_->is_visible())) return;
+    auto job = std::make_shared<Search>();
+    job->root = current_path_;
+    job->identity = directory_;
+    job->generation = navigation_;
+    job->trash = trash_root_;
+    if (save) {
+        if (all && (!recursive_ || search_pending_ || job_ || scan_)) return paste_status("Wait for search to finish.");
+        std::set<std::string> seen;
+        for (auto index : visible_) {
+            const auto &item = files_[index];
+            auto it = selected_.find(item.full_path);
+            if (!all && it == selected_.end()) continue;
+            if (!seen.insert(item.full_path).second) continue;
+            job->paths.push_back({item.full_path, all ? item.version : it->second, item.parent});
+        }
+        if (job->paths.empty() || (!all && job->paths.size() != selected_.size()))
+            return paste_status("Select documents to export.");
+        if (job->paths.size() > DocumentManifest::max_paths) return paste_status("Select at most 4096 documents.");
+    }
+    auto title = save ? "Save document list" : all ? "Collect documents" : "Import one NUL document list";
+    manifest_picker_ = std::make_shared<FilePicker>(title, save, save ? "documents.files0" : "", this);
+    if (save) {
+        manifest_picker_->set_save_extension(".files0");
+        manifest_picker_->on_save().connect([this, job](const FilePicker::SaveTarget &target) {
+            if (closing_ || protected_path(target.path)) return paste_status("Cannot save here.");
+            job->destination = target;
+            if (!target.version) return start_manifest(job);
+            dialog_->present("Replace existing file?", target.path + "\nThe previous contents will be replaced.",
+                             "Replace", [this, job] { start_manifest(job); });
+        });
+    } else {
+        manifest_picker_->set_multiple(true); // Receive the approved file and parent identities.
+        manifest_picker_->on_paths.connect([this, job, all](const std::vector<FilePicker::OpenFile> &files) {
+            if (files.empty() || closing_) return;
+            if (all) job->paths = files;
+            else if (files.size() == 1) job->source = files.front();
+            else return paste_status("Choose exactly one document list.");
+            start_manifest(job);
+        });
+    }
+    manifest_picker_->show();
+}
+
+void SzponterWindow::start_manifest(std::shared_ptr<Search> job) {
+    if (manifest_ || closing_ || request_ || executor_.active() || job->generation != navigation_)
+        return paste_status("Folder or operation changed. Choose again.");
+    if (int rc = job->start()) return paste_status(std::string("Cannot process document list: ") + strerror(rc));
+    manifest_ = std::move(job);
+    paste_status("Checking document list…");
+    manifest_timer_ = Application::instance()->set_interval(60, [this] { finish_manifest(); });
+}
+
+void SzponterWindow::finish_manifest() {
+    if (!manifest_ || !manifest_->done || report_->is_visible() || dialog_->is_visible() ||
+        documents_->is_visible() || properties_->is_visible() || chooser_->is_visible() || menu_->is_visible()) return;
+    Application::instance()->cancel_timer(manifest_timer_);
+    manifest_timer_ = 0;
+    auto job = std::move(manifest_);
+    if (manifest_picker_ && !manifest_picker_->is_visible()) manifest_picker_.reset();
+    if (job->cancelled) return paste_status("Import cancelled.");
+    if (job->sync_failed) {
+        FileOperations::Result report;
+        report.detail = "Document list synchronization unconfirmed";
+        report.report = {job->destination->path, job->message, "Check the published list before saving again."};
+        return show_report(std::move(report), {});
+    }
+    if (!job->message.empty()) return paste_status(job->message);
+    if (job->recheck && !collection_) return paste_status("Collection closed.");
+    if (job->failures.empty()) return accept_collection(std::move(job));
+    paste_status("Some documents are unavailable.");
+    FileOperations::Result report;
+    report.detail = job->destination ? "List not saved — check selection" :
+        std::to_string(job->failures.size()) + " unavailable · " + std::to_string(job->documents.size()) + " ready";
+    report.report = std::move(job->failures);
+    show_report(std::move(report), {});
+    if (!job->destination && !job->documents.empty()) {
+        review_ = std::move(job);
+        report_->done->set_text("Cancel");
+        report_->retry->set_text("Skip unavailable");
+        report_->retry->set_visible(true);
+    }
+}
+
+void SzponterWindow::accept_collection(std::shared_ptr<Search> job) {
+    if (closing_ || request_ || waiting_ || executor_.active() || editing_name() || pending_created_.filesystem ||
+        !pending_selection_.empty() || job->generation != navigation_ || !same_object(directory_, job->identity) ||
+        !current_directory() || job->documents.empty()) return paste_status("View changed. Import the list again.");
+    cancel_open();
+    if (!recursive_) {
+        if (scan_ || batch_timer_) dirty_ = true;
+        local_files_.swap(files_);
+        recursive_ = true;
+    }
+    stop_search();
+    collection_ = true;
+    refresh_results_ = false;
+    error_.clear();
+    auto top = replace_entries(job->documents, job->recheck);
+    search_status_ = "Collection · select documents to open · Esc to exit";
+    if (!job->recheck) search_->set_text({});
+    search_->set_placeholder("Filter collection");
+    recursive_btn_->set_text("Close collection  Esc");
+    recursive_btn_->set_style(ButtonStyle::Primary);
+    list_->set_grid(false);
+    update_filter({}, job->recheck, top);
+    layout_controls();
+    list_->set_focus();
+    if (job_) search_timer_ = Application::instance()->set_interval(60, [this] { poll_search(); });
+}
+
 bool SzponterWindow::drained() const {
     return !executor_.active() && !opening_ && !bookmark_edit_ &&
            (!job_ || job_->done) && (!retired_sort_ || retired_sort_->done);
@@ -2187,6 +2378,7 @@ void SzponterWindow::toggle_search() {
         restart_search();
         search_->set_focus();
     } else {
+        collection_ = false;
         recursive_ = false;
         restart_search();
         local_files_.swap(files_);
@@ -2202,6 +2394,7 @@ void SzponterWindow::toggle_search() {
 }
 
 void SzponterWindow::restart_search(bool preserve) {
+    if (collection_) return;
     if (queued_open_ || (opening_ && opening_->step != OpenJob::Step::Save)) cancel_open();
     stop_search();
     error_.clear();
@@ -2366,7 +2559,7 @@ void SzponterWindow::start_monitor(int fd) {
         if (scan_ || batch_timer_) return;
         // A partial paste transfers clipboard ownership to the destination
         // window. Later retries in subfolders do not notify the root watch.
-        if (recursive_ && !job_ && !search_pending_ && !request_ && !files_.empty()) {
+        if (recursive_ && !collection_ && !job_ && !search_pending_ && !request_ && !files_.empty()) {
             auto count = std::min<size_t>(32, files_.size());
             while (count--) {
                 search_check_ %= files_.size();
@@ -2648,6 +2841,16 @@ void SzponterWindow::load_directory(const std::string &path, Route route, int in
     cancel_open();
     if (executor_.creating()) executor_.cancel();
     if (editing_name()) end_name_edit();
+    if (collection_ && route == Route::Refresh) {
+        if (manifest_) return;
+        auto check = std::make_shared<Search>();
+        check->identity = directory_;
+        check->generation = navigation_;
+        check->trash = trash_root_;
+        check->recheck = true;
+        for (const auto &item : files_) check->paths.push_back({item.full_path, item.version, item.parent});
+        return start_manifest(std::move(check));
+    }
     if (recursive_ && route == Route::Refresh) return restart_search(true);
     if (recursive_) toggle_search();
     auto next = std::make_unique<Navigation>();
@@ -2824,7 +3027,7 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
     std::vector<ListEntry> rows;
     visible_.clear();
     hidden_count_ = 0;
-    auto query = recursive_ ? std::string{} : lower(trim(search_->text()));
+    auto query = recursive_ && !collection_ ? std::string{} : lower(trim(search_->text()));
     bool trash = in_trash();
     int target_sel = -1, first = -1;
     std::map<std::string, file_version_t> kept;
@@ -2862,11 +3065,14 @@ void SzponterWindow::update_filter(const std::string &select_name, bool preserve
             target_sel = static_cast<int>(rows.size());
         }
         if (trash) detail = entry.restore.original.empty() ? "Original location unavailable" : entry.restore.original;
-        if (recursive_) detail = entry.full_path.substr(current_path_ == "/" ? 1 : current_path_.size() + 1);
+        if (collection_) detail = entry.full_path;
+        else if (recursive_) detail = entry.full_path.substr(current_path_ == "/" ? 1 : current_path_.size() + 1);
         if (entry.match_line) detail = "Line " + std::to_string(entry.match_line) + ":" +
             std::to_string(entry.match_column) + ": " + entry.excerpt + "  —  " + detail;
         if (!entry.match_encoding.empty()) detail = "Import as " + entry.match_encoding + " · " + detail;
-        rows.push_back({entry.name, detail, icon});
+        if (collection_ && (!Utf8::valid(detail) || detail.find_first_of("\r\n\t") != std::string::npos))
+            rows.push_back({FileOperations::encode_path(entry.name), FileOperations::encode_path(detail), icon});
+        else rows.push_back({entry.name, detail, icon});
         visible_.push_back(i);
     }
 
@@ -3162,6 +3368,7 @@ void SzponterWindow::open_terminal() {
 }
 
 void SzponterWindow::toggle_hidden() {
+    if (collection_) return;
     show_hidden_ = !show_hidden_;
     hidden_preference_ = show_hidden_;
     remember_view(Session::Hidden);
@@ -3535,6 +3742,7 @@ void SzponterWindow::run_directory_tree(FileOperations::Request request) {
 }
 
 SzponterWindow::~SzponterWindow() {
+    if (manifest_timer_) Application::instance()->cancel_timer(manifest_timer_);
     if (user_dirs_->fd() >= 0) Application::instance()->unwatch_fd(user_dirs_->fd());
     user_dirs_.reset();
     if (bookmark_timer_) Application::instance()->cancel_timer(bookmark_timer_);
@@ -3785,6 +3993,7 @@ void SzponterWindow::duplicate_selected() {
 }
 
 void SzponterWindow::copy_selected(bool cut) {
+    if (collection_ && cut) return;
     if (cut && (request_ || unavailable_ || waiting_ || executor_.active() || editing_name() ||
                 protected_path(current_path_) || !current_directory())) return;
     if (cut_owner_) return;
@@ -4113,6 +4322,7 @@ void SzponterWindow::confirm_duplicates() {
 }
 
 void SzponterWindow::confirm_trash_selection(bool restore) {
+    if (recursive_) return;
     if (selected_.empty()) return paste_status("Select files or folders first.");
     if (editing_name()) end_name_edit();
     FileOperations::Request batch{restore ? Operation::Restore : Operation::Trash, {},
@@ -4357,7 +4567,7 @@ void SzponterWindow::selection_state() {
     for (auto &button : {new_folder_btn_, new_document_btn_}) button->set_enabled(ready && idle);
     empty_btn_->set_enabled(ready && idle && !files_.empty());
     copy_btn_->set_enabled(selected);
-    bool can_cut = selected && idle && !waiting_ && !request_ && !protected_path(current_path_);
+    bool can_cut = selected && !collection_ && idle && !waiting_ && !request_ && !protected_path(current_path_);
     if (can_cut) for (const auto &[path, version] : selected_) {
         if (!version.filesystem || protected_path(path)) { can_cut = false; break; }
     }
@@ -4395,7 +4605,7 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
         } else if (context) add(restore_btn_.get());
         if (context) {
             add(copy_btn_.get());
-            if (writable_view || recursive_) add(cut_btn_.get());
+            if (writable_view || (recursive_ && !collection_)) add(cut_btn_.get());
             if (writable_view) {
                 add(rename_btn_.get());
                 add(trash_btn_.get());
@@ -4418,7 +4628,16 @@ void SzponterWindow::show_actions(Point at, bool context, bool item) {
         add(&find_copies_);
         if (item && !selected_.empty()) add(&find_selected_);
     }
-    if (!trash) add(hidden_btn_.get());
+    if (!protected_path(current_path_) && !manifest_) {
+        add(&import_list_);
+        add(&collect_files_);
+        if (!selected_.empty()) add(&export_selection_);
+        if (recursive_ && !visible_.empty()) {
+            export_results_.set_text(collection_ ? "Export visible collection (NUL)…" : "Export all results (NUL)…");
+            add(&export_results_);
+        }
+    }
+    if (!trash && !collection_) add(hidden_btn_.get());
     add(terminal_btn_.get());
     if (!context) {
         history_action_.set_enabled(!executor_.active() && !waiting_);
@@ -4489,10 +4708,11 @@ void SzponterWindow::layout_controls() {
     };
     group(normal, {new_folder_btn_, new_document_btn_});
     group(trash, {restore_btn_, empty_btn_});
-    group(recursive_, {contents_btn_, case_btn_, reveal_btn_});
-    if (normal) group(true, {copy_btn_, cut_btn_, paste_btn_, rename_btn_, trash_btn_});
-    else if (recursive_) group(true, {copy_btn_, cut_btn_});
-    else group(true, {copy_btn_});
+    group(recursive_ && !collection_, {contents_btn_, case_btn_});
+    group(recursive_, {reveal_btn_});
+    group(true, {copy_btn_});
+    group(normal || (recursive_ && !collection_), {cut_btn_});
+    group(normal, {paste_btn_, rename_btn_, trash_btn_});
     group(true, {undo_btn_});
     bool linking = name_edit_ == NameEdit::Link;
     bool folder = name_edit_ == NameEdit::Folder || name_edit_ == NameEdit::DirectoryTree;
@@ -4666,6 +4886,11 @@ void SzponterWindow::on_key_down(KeyEvent &event) {
         return;
     }
     if (key == XK_Escape) {
+        if (manifest_ && !manifest_->destination) {
+            manifest_->cancelled = true;
+            event.accept();
+            return;
+        }
         if (queued_open_ || (opening_ && !opening_->cancelled && opening_->step != OpenJob::Step::Save) ||
             (pending_created_.filesystem && created_open_id_ && created_open_id_ == open_id_)) {
             cancel_open();

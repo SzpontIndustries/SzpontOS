@@ -145,6 +145,18 @@ private:
     std::string replace_entries(std::vector<FileItem> &entries, bool preserve);
     struct Search;
     std::unique_ptr<Search> job_;
+    std::shared_ptr<Search> manifest_, review_;
+    std::shared_ptr<SzpontUI::FilePicker> manifest_picker_;
+    SzpontUI::TimerId manifest_timer_{};
+    bool collection_{};
+    SzpontUI::Button import_list_{"Import document list (NUL)…"};
+    SzpontUI::Button collect_files_{"Collect documents from folders…"};
+    SzpontUI::Button export_selection_{"Export selection (NUL)…"};
+    SzpontUI::Button export_results_{"Export all results (NUL)…"};
+    void pick_manifest(bool save, bool all);
+    void start_manifest(std::shared_ptr<Search> job);
+    void finish_manifest();
+    void accept_collection(std::shared_ptr<Search> job);
     std::vector<FileItem> local_files_;
     SzpontUI::TimerId search_timer_{};
     unsigned long query_generation_{};
