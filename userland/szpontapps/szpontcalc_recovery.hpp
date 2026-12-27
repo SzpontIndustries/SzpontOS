@@ -3,7 +3,7 @@
  */
 #pragma once
 
-#include "szpontcalc_document.hpp"
+#include "szpontcalc_history_codec.hpp"
 #include <SzpontUI/Core/Utf8.hpp>
 #include <cstdlib>
 #include <cstring>
@@ -11,11 +11,8 @@
 
 namespace CalcDocument {
 
-struct Record {
-    std::string expression, result;
-    size_t corrected_line{};
-    size_t bytes() const { return expression.size() + result.size() + 4; }
-};
+// Current rows, base, review and input plus the independently bounded history.
+constexpr size_t max_snapshot_bytes = 9 * max_bytes;
 
 struct RowInput {
     size_t index;
@@ -31,6 +28,13 @@ struct Snapshot {
     std::string input;
     std::optional<RowInput> row_input;
     bool edited{}, pending_sync{};
+    RowHistory history;
+    size_t selection = max_rows; // default to the newest row on a fresh open
+    std::vector<size_t> marks; // additional multiple selection in newest-first view order
+    bool history_lost{};
+
+    bool unsaved() const { return history.dirty() || edited || pending_sync || review; }
+    bool needs_draft() const { return unsaved() || !history.empty(); }
 
     Expressions expressions() const {
         Expressions rows;
@@ -51,12 +55,12 @@ struct Snapshot {
     // paths or partially typed text. Never serialize optional or object padding.
     std::string encode() const {
         if (input.size() > max_bytes || target.path.size() > 4096) return {};
-        std::string bytes = "SZCALC04";
+        std::string bytes = "SZCALC05";
         auto put = [&](unsigned long n) { bytes.append(reinterpret_cast<const char *>(&n), sizeof(n)); };
         auto text = [&](const std::string &s) { put(s.size()); bytes += s; };
         auto version = [&](file_version_t v) { put(v.filesystem); put(v.inode); put(v.generation); put(v.changes); };
         put(edited | (pending_sync << 1) | (base.has_value() << 2) | (review.has_value() << 3) |
-            (row_input.has_value() << 4));
+            (row_input.has_value() << 4) | (history.dirty() << 5));
         text(target.path);
         version(target.parent);
         version(target.version.value_or(file_version_t{}));
@@ -67,11 +71,12 @@ struct Snapshot {
             put(row_input->index);
             put(row_input->insert);
         }
-        for (const auto &row : records) {
+        auto write_row = [&](const Record &row) {
             text(row.expression);
             text(row.result);
             put(row.corrected_line);
-        }
+        };
+        for (const auto &row : records) write_row(row);
         if (base) {
             put(base->size());
             for (const auto &expression : *base) text(expression);
@@ -83,11 +88,18 @@ struct Snapshot {
             for (const auto &expression : review->disk) text(expression);
             text(review->decisions);
         }
-        return bytes;
+        auto start = bytes.size();
+        put(records.empty() ? 0 : std::min(selection, records.size() - 1));
+        HistoryCodec::encode(history, marks, put, write_row);
+        put(HistoryCodec::checksum(std::string_view(bytes).substr(start)));
+        return bytes.size() <= max_snapshot_bytes ? std::move(bytes) : std::string{};
     }
 
     bool decode(const std::string &bytes) {
-        size_t allowed = bytes.compare(0, 8, "SZCALC01") == 0 ? 3 :
+        if (bytes.size() > max_snapshot_bytes || bytes.size() < 8) return false;
+        *this = Snapshot{};
+        bool modern = bytes.compare(0, 8, "SZCALC05") == 0;
+        size_t allowed = modern ? 63 : bytes.compare(0, 8, "SZCALC01") == 0 ? 3 :
                          bytes.compare(0, 8, "SZCALC02") == 0 ? 7 :
                          bytes.compare(0, 8, "SZCALC03") == 0 ? 15 : 31;
         if (allowed == 31 && bytes.compare(0, 8, "SZCALC04")) return false;
@@ -125,12 +137,14 @@ struct Snapshot {
             if (target.path.front() != '/' || !source.filesystem || !target.parent.filesystem) return false;
             target.version = source;
         } else if (pending_sync || source.filesystem) return false;
+        auto read_row = [&](Record &r) {
+            return text(r.expression) && text(r.result) && get(r.corrected_line) &&
+                   !r.expression.empty() && r.expression.find_first_of("\r\n=") == std::string::npos &&
+                   !r.result.empty() && r.result.find_first_not_of("0123456789.eE+-") == std::string::npos;
+        };
         for (size_t i = 0; i < count; ++i) {
             Record r;
-            if (!text(r.expression) || !text(r.result) || !get(r.corrected_line) ||
-                r.expression.empty() || r.expression.find_first_of("\r\n=") != std::string::npos ||
-                r.result.empty() || r.result.find_first_not_of("0123456789.eE+-") != std::string::npos ||
-                !append(std::move(r.expression), std::move(r.result), r.corrected_line)) return false;
+            if (!read_row(r) || !append(std::move(r.expression), std::move(r.result), r.corrected_line)) return false;
         }
         auto rows = [&](Expressions &out) {
             if (!target.version || !get(count) || count > max_rows) return false;
@@ -152,7 +166,28 @@ struct Snapshot {
                 !text(state.decisions) || state.decisions.size() > 2 * max_rows ||
                 state.decisions.find_first_not_of("LDB") != std::string::npos) return false;
         }
-        return pos == bytes.size();
+        if (!modern) {
+            history.reset(true); // legacy drafts did not distinguish row dirtiness
+            return pos == bytes.size();
+        }
+        if (bytes.size() - pos >= sizeof(size_t)) {
+            auto end = bytes.size() - sizeof(size_t);
+            size_t checksum;
+            std::memcpy(&checksum, bytes.data() + end, sizeof(checksum));
+            if (checksum == HistoryCodec::checksum(std::string_view(bytes).substr(pos, end - pos)) &&
+                HistoryCodec::decode(*this, get, read_row) && pos == end && history.dirty() == bool(flags & 32))
+                return true;
+        }
+        drop_history(bool(flags & 32));
+        selection = max_rows;
+        marks.clear();
+        return true;
+    }
+
+    void drop_history(bool was_dirty) {
+        history.reset(was_dirty || (base ? expressions() != *base : !records.empty()) ||
+                      std::any_of(records.begin(), records.end(), [](const auto &r) { return r.corrected_line != 0; }));
+        history_lost = true;
     }
 };
 
@@ -211,7 +246,7 @@ public:
         if (lock.fd < 0 || fstat(lock.fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
             st.st_uid != geteuid() || (st.st_mode & 07777) != 0600 || flock(lock.fd, LOCK_EX | LOCK_NB) ||
             fversion(lock.fd, &id) || !same(id, *file.version) || id.changes != file.version->changes ||
-            !read_sheet(checked, bytes, 5 * max_bytes).empty() || !snapshot.decode(bytes)) return false;
+            !read_sheet(checked, bytes, max_snapshot_bytes).empty() || !snapshot.decode(bytes)) return false;
         file_ = file;
         std::swap(lock.fd, lease_.fd);
         return true;

@@ -43,9 +43,9 @@ inline BindingResult store_snapshot(Draft &draft, const Snapshot &next) {
 // A barrier on the ordered worker: older checkpoints have completed and UI
 // edits are frozen until the new binding has been installed. A rename that
 // succeeded before fsync failed already changed the leased draft on disk.
-inline BindingResult commit_binding(Draft &draft, const Snapshot &next, const Target &approved, bool keep) {
+inline BindingResult commit_binding(Draft &draft, const Snapshot &next, const Target &approved) {
     if (!observe(approved.path).matches(approved)) return BindingResult::Stale;
-    if (!keep) return draft.discard() ? BindingResult::Ready : BindingResult::Failed;
+    if (!next.needs_draft()) return draft.discard() ? BindingResult::Ready : BindingResult::Failed;
     return store_snapshot(draft, next);
 }
 
@@ -110,10 +110,10 @@ public:
     int fd() const { return fd_; }
     void submit(Work work) { enqueue({std::move(work), false}); }
 
-    void checkpoint(uint64_t generation, Snapshot snapshot, bool keep,
+    void checkpoint(uint64_t generation, Snapshot snapshot,
                     std::function<void(uint64_t, bool)> done) {
-        enqueue({[generation, snapshot = std::move(snapshot), keep, done = std::move(done)](Draft &draft) {
-            bool ok = keep ? draft.store(snapshot) : draft.discard();
+        enqueue({[generation, snapshot = std::move(snapshot), done = std::move(done)](Draft &draft) {
+            bool ok = snapshot.needs_draft() ? draft.store(snapshot) : draft.discard();
             return [generation, ok, done] { done(generation, ok); };
         }, true});
     }
