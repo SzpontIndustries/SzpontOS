@@ -1,6 +1,6 @@
 #pragma once
 
-#include <SzpontUI/Theme/ProfileIO.hpp>
+#include "SessionJournal.hpp"
 #include <algorithm>
 #include <atomic>
 #include <fcntl.h>
@@ -11,7 +11,6 @@
 
 namespace Szponter::Session {
 
-constexpr size_t max_windows = 12, max_history = 32, max_views = 128;
 enum class SortBy { Name, Size, Modified, Type };
 enum Field : unsigned { Sort = 1, Direction = 2, Grid = 4, Hidden = 8, All = 15 };
 struct View {
@@ -124,18 +123,8 @@ inline void remember(Views &views, const Directory &key, View view) {
 
 // All counts, indices and path lengths are single bytes. Length-prefixed
 // paths preserve whitespace, newlines and non-UTF8 filenames verbatim.
-inline bool load(int fd, Profile &out) {
-    struct stat st{};
-    constexpr size_t limit = 8 + max_windows * (2 + max_history * 280) + max_views * 281;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
-        st.st_size < 8 || static_cast<size_t>(st.st_size) > limit) return false;
-    std::string bytes(st.st_size, '\0');
-    for (size_t pos = 0; pos < bytes.size();) {
-        auto n = read(fd, bytes.data() + pos, bytes.size() - pos);
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return false;
-        pos += n;
-    }
+inline bool decode(const std::string &bytes, Profile &out) {
+    if (bytes.size() < 8 || bytes.size() > profile_limit) return false;
     bool legacy = !bytes.compare(0, 4, "SZP1");
     if (!legacy && bytes.compare(0, 4, "SZP2")) return false;
     size_t pos = 4;
@@ -184,7 +173,21 @@ inline bool load(int fd, Profile &out) {
     return true;
 }
 
-inline bool write_profile(FILE *file, const Profile &profile) {
+inline bool load(int fd, Profile &out) {
+    struct stat st{};
+    if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+        st.st_size < 8 || static_cast<size_t>(st.st_size) > profile_limit) return false;
+    std::string bytes(st.st_size, '\0');
+    for (size_t pos = 0; pos < bytes.size();) {
+        auto n = read(fd, bytes.data() + pos, bytes.size() - pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) return false;
+        pos += n;
+    }
+    return decode(bytes, out);
+}
+
+inline std::string encode(const Profile &profile) {
     auto &space = profile.workspace;
     std::string bytes = "SZP2";
     auto byte = [&](size_t n) { bytes.push_back(static_cast<char>(n)); };
@@ -209,14 +212,10 @@ inline bool write_profile(FILE *file, const Profile &profile) {
         byte(unsigned(v.by) | (v.descending << 2) | (v.grid << 3) | (v.hidden << 4));
         path(key);
     }
-    return fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
+    return bytes;
 }
 
 inline std::string name() { return "szponter-" + std::to_string(geteuid()); }
-
-using SzpontUI::ProfileRead;
-using SzpontUI::ProfileSave;
-struct Publication;
 
 struct Changes {
     Views views;
@@ -237,104 +236,57 @@ struct Changes {
     ProfileSave save(Publication &pending, Profile &published);
 };
 
-// Capture the staged inode, not a lookup after rename which might already
-// describe another instance's profile. Directory changes alone are harmless.
-struct Publication {
-    Directory parent;
-    file_version_t version{}, base{};
-    Changes frozen;
-    bool uncertain{};
-
-    bool active() const { return version.filesystem != 0; }
-    bool attached() const {
-        file_version_t now{};
-        return parent.path == SzpontUI::ProfileIO::profile_directory() &&
-               !szpont_lversion(parent.path.c_str(), &now) && parent.matches(now);
-    }
-    static bool same(const file_version_t &a, const file_version_t &b) {
-        return a.filesystem == b.filesystem && a.inode == b.inode &&
-               a.generation == b.generation && a.changes == b.changes;
-    }
-    bool capture(int fd, const std::string &path) {
-        parent.path = SzpontUI::ProfileIO::profile_directory();
-        return path == parent.path + "/" + name() + ".conf" &&
-               !szpont_lversion(parent.path.c_str(), &parent.identity) &&
-               !fversion(fd, &version) && active();
-    }
-    ProfileSave sync() const {
-        const auto path = parent.path + "/" + name() + ".conf";
-        auto installed = [&] {
-            file_version_t now{};
-            return attached() && !szpont_lversion(path.c_str(), &now) && same(version, now);
-        };
-        int fd = open(parent.path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (fd < 0) return ProfileSave::PublishedUnsynced;
-        file_version_t dir{};
-        bool valid = !fversion(fd, &dir) && parent.matches(dir) && installed();
-        bool synced = valid && !fsync(fd);
-        if (close(fd)) synced = false;
-        if (!valid || !installed()) return ProfileSave::Conflict;
-        return synced ? ProfileSave::Saved : ProfileSave::PublishedUnsynced;
-    }
-};
-
-inline ProfileSave Changes::save(Publication &pending, Profile &published) {
-    using namespace SzpontUI;
-    if (pending.active() && !pending.attached()) return ProfileSave::Conflict;
-    ProfileIO::ProfileFile file(name());
+inline ProfileSave Changes::save(Publication &cursor, Profile &published) {
+    SessionJournal journal(cursor, name());
+    if (journal.detached()) return ProfileSave::Conflict;
+    SzpontUI::ProfileIO::ProfileFile file(name());
     auto state = file.open_locked(true);
-    Profile draft;
-    Publication next;
-    if (state == ProfileRead::Loaded) state = file.snapshot([&](int fd, const std::string &) {
-        return !fversion(fd, &next.base) && load(fd, draft);
-    });
-    if (state == ProfileRead::Conflict) return ProfileSave::Conflict;
-    if (state == ProfileRead::Unreadable) return ProfileSave::Failed;
+    if (state != ProfileRead::Loaded)
+        return state == ProfileRead::Conflict ? ProfileSave::Conflict : ProfileSave::Failed;
+    if (!journal.pin()) return ProfileSave::Conflict;
 
-    if (pending.active()) {
-        if (!pending.attached()) return ProfileSave::Conflict;
-        if (Publication::same(next.base, pending.version)) {
-            pending.uncertain = false;
-            if (empty()) {
-                auto result = pending.sync();
-                if (result == ProfileSave::Saved) {
-                    published = std::move(draft);
-                    pending = {};
-                }
-                return result;
-            }
-            // A newer publication also flushes the older rename. Its edits
-            // are already in draft, so never apply the frozen batch twice.
-        } else if (pending.uncertain && Publication::same(next.base, pending.base)) {
-            pending.frozen.merge(std::move(*this));
-            *this = std::move(pending.frozen);
-            pending = {};
-        } else {
-            // Another writer superseded the publication. Never replay an old
-            // restore switch or acknowledge a barrier for a different inode.
-            pending = {};
-            return ProfileSave::Conflict;
-        }
+    // Startup, timer retries and shutdown all resolve the on-disk intent
+    // before merging any newer edits into the winning snapshot.
+    auto validate = [](const std::string &bytes) {
+        Profile check;
+        return !bytes.compare(0, 4, "SZP2") && decode(bytes, check);
+    };
+    file_version_t current{};
+    auto recover_and_read = [&](Profile &out) {
+        auto result = journal.recover(validate);
+        if (result != ProfileSave::Saved && result != ProfileSave::PublishedUnsynced) return result;
+        current = {};
+        Profile snapshot;
+        state = file.snapshot([&](int fd, const std::string &) {
+            return !fversion(fd, &current) && load(fd, snapshot);
+        });
+        if (state == ProfileRead::Conflict) return ProfileSave::Conflict;
+        if (state == ProfileRead::Unreadable) return ProfileSave::Failed;
+        out = std::move(snapshot);
+        return result;
+    };
+    auto result = recover_and_read(published);
+    if (!empty() && result == ProfileSave::Saved) {
+        auto draft = std::move(published);
+        for (auto &[key, view] : views)
+            if (confirm(key)) remember(draft.views, key, view);
+        // An enable request based on an older snapshot cannot undo another
+        // process's durable opt-out. Disabling always clears the layout.
+        if (toggle && (!restore || draft.restore || (cursor.observed && same(cursor.seen, current))))
+            draft.restore = restore;
+        if (!draft.restore) draft.workspace = {};
+        else if (!workspace.windows.empty()) draft.workspace = workspace;
+        auto data = encode(draft);
+        if (!validate(data)) return ProfileSave::Failed;
+        result = journal.prepare(current, data);
+        if (result != ProfileSave::Saved) return result;
+        // From here on the journal owns this batch, even on a late I/O error.
+        *this = {};
+        result = recover_and_read(published);
     }
-
-    for (auto &[key, view] : views)
-        if (confirm(key)) remember(draft.views, key, view);
-    if (toggle) draft.restore = restore;
-    if (!draft.restore) draft.workspace = {};
-    else if (!workspace.windows.empty()) draft.workspace = workspace;
-    std::string error;
-    auto result = file.publish([&](FILE *out) { return write_profile(out, draft); },
-        [&](const std::string &path, int fd) { return next.capture(fd, path); },
-        error, ProfileIO::reader(published, load));
-    if (result != ProfileSave::Saved) fprintf(stderr, "szponter: %s\n", error.c_str());
-    if (result == ProfileSave::Saved) {
-        pending = {};
-        *this = {};
-    } else if (result == ProfileSave::PublishedUnsynced || result == ProfileSave::Indeterminate) {
-        next.uncertain = result == ProfileSave::Indeterminate;
-        next.frozen = std::move(*this);
-        *this = {};
-        pending = std::move(next);
+    if (empty() && (result == ProfileSave::Saved || result == ProfileSave::PublishedUnsynced)) {
+        cursor.seen = current;
+        cursor.observed = true;
     }
     return result;
 }
@@ -349,35 +301,13 @@ struct Job {
     Publication publication;
     Profile loaded;
 
-    ProfileSave read() {
-        // A previous process may have exited after rename but before fsync.
-        // Confirm the exact file we restore while its shared lock is held.
-        SzpontUI::ProfileIO::ProfileFile file(name());
-        auto state = file.open_locked(false);
-        Publication observed;
-        Profile current;
-        if (state == ProfileRead::Loaded) state = file.snapshot([&](int fd, const std::string &path) {
-            return observed.capture(fd, path) && load(fd, current);
-        });
-        if (state == ProfileRead::Missing) return ProfileSave::Saved;
-        if (state != ProfileRead::Loaded)
-            return state == ProfileRead::Conflict ? ProfileSave::Conflict : ProfileSave::Failed;
-        auto status = observed.sync();
-        if (status == ProfileSave::Conflict) return status;
-        loaded = std::move(current);
-        if (status == ProfileSave::PublishedUnsynced) publication = std::move(observed);
-        return status;
-    }
-
     static void *run(void *arg) {
         auto &job = *static_cast<Job *>(arg);
-        if (job.reading) {
-            for (int attempt = 0; attempt < 3; ++attempt) {
-                job.result = job.read();
-                if (job.result != ProfileSave::Conflict) break;
-            }
-            if (job.restoring) filter(job.loaded.workspace, false);
-        } else job.result = job.changes.save(job.publication, job.loaded);
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            job.result = job.changes.save(job.publication, job.loaded);
+            if (!job.reading || job.result == ProfileSave::Saved || job.result == ProfileSave::Failed) break;
+        }
+        if (job.restoring) filter(job.loaded.workspace, false);
         job.done = true;
         return nullptr;
     }

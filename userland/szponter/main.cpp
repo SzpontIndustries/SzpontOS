@@ -45,8 +45,10 @@ public:
             app_.cancel_timer(timer_);
             job_->join();
             publication_ = std::move(job_->publication);
-            bool readable = job_->result == ProfileSave::Saved || publication_.active();
-            if (!readable) fprintf(stderr, "szponter: could not read session; preserving saved workspace\n");
+            last_ = job_->result;
+            bool readable = last_ == ProfileSave::Saved || last_ == ProfileSave::PublishedUnsynced;
+            if (last_ == ProfileSave::Conflict) report_conflict();
+            else if (!readable) fprintf(stderr, "szponter: could not recover session; preserving saved workspace\n");
             profile_ = std::move(job_->loaded);
             job_.reset();
             auto &space = profile_.workspace;
@@ -72,7 +74,6 @@ public:
                     if (i != space.active) show({}, nullptr, &space.windows[i]);
                 show({}, nullptr, &space.windows[space.active]);
             } else show();
-            if (publication_.active()) space = {};
             timer_ = app_.set_interval(300, [this] { flush(false); });
         });
         int result = app_.exec();
@@ -170,6 +171,18 @@ public:
     }
 
 private:
+    void report_conflict() {
+        fprintf(stderr, "szponter: session recovery conflict: invalid journal, changed profile or replaced directory; automatic saves stopped\n");
+    }
+
+    void committed(Session::Profile &disk) {
+        profile_.workspace = std::move(disk.workspace);
+        if (!pending_.toggle) {
+            profile_.restore = disk.restore;
+            if (!disk.restore) pending_.workspace = {};
+        }
+    }
+
     void capture(bool exiting) {
         if (exiting && close_timer_) active_ = before_close_;
         if (!changed_ || (close_timer_ && !exiting)) return;
@@ -189,6 +202,7 @@ private:
     }
 
     ProfileSave flush(bool exiting) {
+        if (last_ == ProfileSave::Conflict) return last_;
         capture(exiting);
         if (job_) {
             if (!job_->done && !exiting) return ProfileSave::Indeterminate;
@@ -196,15 +210,17 @@ private:
             last_ = job_->result;
             publication_ = std::move(job_->publication);
             if (last_ == ProfileSave::Saved) {
-                // Only advance the committed layout. Live views and restore
-                // may already contain edits made while the worker was busy.
-                profile_.workspace = std::move(job_->loaded.workspace);
+                committed(job_->loaded);
             } else {
                 if (pending_.empty()) retry_ = 16;
                 job_->changes.merge(std::move(pending_));
                 pending_ = std::move(job_->changes);
             }
             job_.reset();
+            if (last_ == ProfileSave::Conflict) {
+                report_conflict();
+                return last_;
+            }
         }
         if (pending_.empty() && !publication_.active()) return last_;
         if (exiting) {
@@ -214,7 +230,11 @@ private:
                 Session::Profile published;
                 last_ = pending_.save(publication_, published);
                 if (last_ == ProfileSave::Saved) {
-                    profile_.workspace = std::move(published.workspace);
+                    committed(published);
+                    break;
+                }
+                if (last_ == ProfileSave::Conflict) {
+                    report_conflict();
                     break;
                 }
                 if (pending_.empty() && !publication_.active()) break;
