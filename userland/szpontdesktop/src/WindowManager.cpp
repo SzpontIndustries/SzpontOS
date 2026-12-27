@@ -101,10 +101,32 @@ Placement directional_placement(Placement current, KeySym key) {
 }
 
 Placement drop_placement(Point pointer, Rect area) {
-    const int side = pointer.x <= area.left() + ui_px(8) ? -1 : pointer.x >= area.right() - ui_px(9) ? 1 : 0;
-    const int row = pointer.y <= area.top() + ui_px(5) ? -1 : pointer.y >= area.bottom() - ui_px(6) ? 1 : 0;
-    if (side) return side_tile(side, row);
-    return row < 0 ? Placement::Maximized : Placement::Floating;
+    // Require contact with an edge, but allow approaching either end of it
+    // along the panel or the side of the screen. Struts lie beyond the edge.
+    const int left = pointer.x - area.left(), right = area.right() - 1 - pointer.x;
+    const int top = pointer.y - area.top(), bottom = area.bottom() - 1 - pointer.y;
+    const int dx = std::min(left, right), dy = std::min(top, bottom);
+    const bool side = dx <= ui_px(8), horizontal_edge = dy <= ui_px(5);
+    if (!side && !horizontal_edge) return Placement::Floating;
+    const int column = left <= right ? -1 : 1;
+    if (dx < std::min(ui_px(48), area.width / 4) && dy < std::min(ui_px(48), area.height / 4))
+        return side_tile(column, top <= bottom ? -1 : 1);
+    if (side) return side_tile(column, 0);
+    return top <= bottom ? Placement::Maximized : Placement::Floating;
+}
+
+bool shows_restore(Placement placement) {
+    return placement == Placement::Maximized || tile_edges(placement).x != 0;
+}
+
+WindowAction placement_action(Placement placement) {
+    switch (placement) {
+        case Placement::Floating: return CanMove;
+        case Placement::Horizontal: return CanMaxX;
+        case Placement::Vertical: return CanMaxY;
+        case Placement::Maximized: return CanMaximize;
+        default: return CanTile;
+    }
 }
 
 bool horizontal(Placement placement) {
@@ -797,6 +819,9 @@ unsigned WindowManager::capabilities(const ClientWindow &window) const {
     mask |= CanChangeDesktop | CanLayer;
     if (window.on_taskbar() || window.in_switcher()) mask |= CanMinimize;
     if (window.kind == WindowKind::Normal) {
+        // A temporary strut or smaller RandR mode can leave only one legal
+        // grid point. Keep the tile anchored until the workarea grows again.
+        if (!h.fixed()) mask |= CanTile;
         if (small.width != large.width) mask |= CanMaxX;
         if (small.height != large.height) mask |= CanMaxY;
         if (window.fullscreen || ((mask & CanMaximize) == CanMaximize && size_.width <= h.maximum.width &&
@@ -1272,11 +1297,12 @@ void WindowManager::paint_frame(ClientWindow &window) {
         int cell = ui_px(34), icon = ui_px(17), offset = (cell - icon) / 2;
         const Symbol controls[] = {
             Symbol::Close,
-            window.placement == Placement::Maximized ? Symbol::Restore : Symbol::Maximize,
+            shows_restore(window.placement) ? Symbol::Restore : Symbol::Maximize,
             Symbol::Minimize
         };
+        const auto middle = shows_restore(window.placement) ? CanMove : CanMaximize;
         for (int i = 0; i < 3; ++i) {
-            if (!window.allows(i == 0 ? CanClose : i == 1 ? CanMaximize : CanMinimize)) continue;
+            if (!window.allows(i == 0 ? CanClose : i == 1 ? middle : CanMinimize)) continue;
             int left = border + width - (i + 1) * cell;
             SzpontUI::draw_symbol(painter, controls[i], {left + offset, border + (bar - icon) / 2, icon, icon},
                                  i == 0 && active ? theme.danger() : theme.text_secondary());
@@ -1473,10 +1499,14 @@ void WindowManager::apply_state(ClientWindow &window, long action, const std::ve
 }
 
 void WindowManager::request_placement(ClientWindow &window, Placement placement) {
-    if (placement == Placement::Floating) {
-        if (!window.allows(window.fullscreen ? CanFullscreen : CanMove)) return;
-    } else if (!window.allows(CanMaximize)) return;
-    place(window, placement);
+    if (window.fullscreen) {
+        // Exit the overlay first, retaining the underlying tile and its
+        // floating restore rectangle, just like _NET_WM_STATE_FULLSCREEN.
+        if (placement == Placement::Floating && window.allows(CanFullscreen))
+            place(window, window.placement);
+        return;
+    }
+    if (window.allows(placement_action(placement))) place(window, placement);
 }
 
 void WindowManager::place(ClientWindow &window, Placement placement, bool fullscreen) {
@@ -1484,9 +1514,8 @@ void WindowManager::place(ClientWindow &window, Placement placement, bool fullsc
     fullscreen = fullscreen && (mask & CanFullscreen);
     const bool leaving_fullscreen = window.fullscreen && !fullscreen;
     if (drag_.window == &window) finish_drag(true);
-    if (placement != Placement::Floating && (mask & CanMaximize) != CanMaximize &&
-        !(placement == Placement::Horizontal && (mask & CanMaxX)) &&
-        !(placement == Placement::Vertical && (mask & CanMaxY))) placement = Placement::Floating;
+    const auto required = placement_action(placement);
+    if ((mask & required) != required) placement = Placement::Floating;
     window.placement = placement;
     window.fullscreen = fullscreen;
     refresh_actions(window);
@@ -2571,19 +2600,26 @@ void WindowManager::begin_drag(ClientWindow &window, Point start, Point edges, u
             return;
         }
     }
-    if (window.placement != Placement::Floating) {
-        window.placement = Placement::Floating;
-        auto bounds = restored_geometry(window);
-        if (!keyboard && edges == Point{}) {
-            int offset = std::clamp(start.x - window.geometry.x, 8, std::max(8, bounds.width - 30));
-            bounds.x = start.x - offset;
-            bounds.y = start.y - ui_px(15);
-        }
-        drag_.origin = constrain(window, bounds);
-        configure(window, drag_.origin);
-        save_floating(window);
-        publish_state(window);
+    if (keyboard || edges != Point{}) detach_for_drag();
+}
+
+void WindowManager::detach_for_drag() {
+    auto &window = *drag_.window;
+    if (window.placement == Placement::Floating) return;
+    window.placement = Placement::Floating;
+    auto bounds = restored_geometry(window);
+    if (!drag_.keyboard && drag_.edges == Point{}) {
+        // Keep the same fractional grab point when a narrow tile expands.
+        const int width = window.geometry.width + window.extents.horizontal();
+        const int offset = std::clamp(drag_.start.x - window.geometry.x, 0, width);
+        const int restored = bounds.width + window.extents.horizontal();
+        bounds.x = drag_.start.x - int(1LL * offset * restored / width);
+        bounds.y = drag_.start.y - std::clamp(drag_.start.y - window.geometry.y, 0, window.extents.top);
     }
+    drag_.origin = constrain(window, bounds);
+    configure(window, drag_.origin);
+    save_floating(window);
+    publish_state(window);
 }
 
 void WindowManager::finish_drag(bool cancel) {
@@ -2609,6 +2645,10 @@ void WindowManager::finish_drag(bool cancel) {
 
 void WindowManager::update_drag(Point delta) {
     auto &window = *drag_.window;
+    if (window.placement != Placement::Floating) {
+        if (delta == Point{}) return;
+        detach_for_drag();
+    }
     auto bounds = drag_.origin;
     const Point edges = drag_.edges;
     if (edges == Point{}) {
@@ -3109,7 +3149,7 @@ bool WindowManager::handle_event(const XEvent &event) {
             if (rel_y >= 0 && rel_y < bar && from_right > 0 && from_right <= ui_px(102)) {
                 if (from_right <= ui_px(34)) close_window(window, event.xbutton.time);
                 else if (from_right <= ui_px(68))
-                    request_placement(*window, window->placement == Placement::Maximized ? Placement::Floating : Placement::Maximized);
+                    request_placement(*window, shows_restore(window->placement) ? Placement::Floating : Placement::Maximized);
                 else minimize_window(window);
             } else if (rel_y < 0 || rel_y >= bar || event.xbutton.x < border ||
                        event.xbutton.x >= border + window->geometry.width ||
@@ -3138,7 +3178,7 @@ bool WindowManager::handle_event(const XEvent &event) {
                     return true;
                 }
                 const auto target = drop_placement(pointer, area_for(window));
-                if (target != Placement::Floating && window.allows(CanMaximize)) {
+                if (target != Placement::Floating && window.allows(placement_action(target))) {
                     // Motion updated the live floating position. Restore the
                     // pre-grab snapshot without displaying an intermediate frame.
                     window.saved = drag_.saved;

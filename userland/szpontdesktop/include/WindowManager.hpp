@@ -24,7 +24,8 @@ enum class WindowKind { Normal, Dialog, Utility, Passive, Desktop, Dock };
 enum WindowAction : unsigned {
     CanMove = 1, CanResize = 2, CanMinimize = 4, CanMaxX = 8, CanMaxY = 16,
     CanFullscreen = 32, CanChangeDesktop = 64, CanClose = 128, CanLayer = 256,
-    CanMaximize = CanMaxX | CanMaxY
+    CanMaximize = CanMaxX | CanMaxY,
+    CanTile = 512 // Internal: a tile can accommodate a fixed axis.
 };
 enum class CloseRequest { Pending, Requested, Unsupported, Forced };
 enum class RecoveryAction { Wait, Cancel, Force };
@@ -230,6 +231,7 @@ private:
     void start_drag(ClientWindow &window, const XButtonEvent &event, bool resize);
     void begin_drag(ClientWindow &window, SzpontUI::Point start, SzpontUI::Point edges,
                     unsigned button, bool keyboard);
+    void detach_for_drag();
     void update_drag(SzpontUI::Point delta);
     void drag_key(KeySym key, unsigned state);
     void finish_drag(bool cancel);
