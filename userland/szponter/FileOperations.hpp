@@ -59,6 +59,7 @@ struct Receipt;
 using Receipts = std::vector<std::shared_ptr<Receipt>>;
 struct Request;
 struct TransferPlan;
+struct TransferLog;
 
 enum class TransferState { Unprocessed, FailedBeforePublication, Skipped, Published, PartialMerge };
 struct TransferOutcome {
@@ -113,6 +114,7 @@ struct Result {
     std::vector<TransferOutcome> transfers{};
     bool history_loaded{};
     std::vector<HistoryEntry> history{};
+    HistoryEntry recovery{};
     std::vector<PropertyEntry> properties{};
 };
 
@@ -126,7 +128,7 @@ using RemovePlan = std::shared_ptr<Removal>;
 
 Result inspect(Source source, Properties &out);
 
-enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions };
+enum class Operation { Copy, Duplicate, Move, Rename, PreviewRename, BatchRename, Undo, CreateDirectory, CreateDocument, CreateLink, LocateLink, OpenTrash, Trash, Restore, PrepareEmpty, Empty, Measure, History, Forget, Inspect, Permissions, Resume, Rollback, Discard };
 std::string encode_path(const std::string &path);
 bool decode_path(const std::string &encoded, std::string &path);
 std::string trash_volume(const std::string &root);
@@ -159,6 +161,7 @@ struct Progress {
     Conflict conflict{};
     // Worker-only journal, independent of per-item result aggregation.
     Receipts journal{};
+    TransferLog *log{}; // Worker only, owned by the locked journal.
     bool irreversible{};
 
     bool cancelled() const { return gate == Gate::Cancelled; }
@@ -177,7 +180,6 @@ struct Request {
     std::vector<TrashItem> items{};
     std::string name{}; // Single component relative to destination for creation.
     bool snapshot_sources{}; // URI-only copies: pin all versions before the first transfer.
-    Receipts receipts{};
     std::vector<std::string> rename_targets{}; // Frozen, ordered paths from PreviewRename.
     std::string trash_root{};
     std::string link_text{}; // Exact sibling name or absolute path shown in the preview.

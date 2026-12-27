@@ -352,6 +352,7 @@ public:
     std::string summary;
     std::vector<std::string> lines;
     FileOperations::Request pending{};
+    bool recheck{};
     std::shared_ptr<ListBox> rows{std::make_shared<ListBox>()};
     std::shared_ptr<Button> done{std::make_shared<Button>("Close")};
     std::shared_ptr<Button> retry{std::make_shared<Button>("Retry failed")};
@@ -920,8 +921,6 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
         if (!closing_ && !executor_.active()) run_properties(true);
     });
     report_->done->on_click.connect([this] {
-        retry_cut_ = {};
-        retry_owner_ = 0;
         auto pending = std::move(report_->pending);
         report_->set_visible(false);
         report_->pending = {};
@@ -933,10 +932,18 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
             same_object(directory_, pending.directory)) begin_name_edit(NameEdit::Rename, pending.name);
         update();
     });
-    report_->redirect->on_click.connect([this] { redirect_transfer(); });
+    report_->redirect->on_click.connect([this] {
+        if (report_->pending.operation == Operation::Resume) return recover_transfer(Operation::Rollback);
+        redirect_transfer();
+    });
     report_->folder->on_return_pressed.connect([this](const std::string &) { redirect_transfer(); });
     report_->retry->on_click.connect([this] {
         if (executor_.active() || waiting_ || closing_ || !report_->is_visible()) return;
+        if (report_->pending.operation == Operation::Resume) {
+            if (!report_->recheck) return recover_transfer(Operation::Resume);
+            report_->done->on_click();
+            return load_history(true);
+        }
         if (report_->pending.operation == Operation::History || report_->pending.operation == Operation::Undo)
             return history_action(false);
         auto request = std::move(report_->pending);
@@ -950,7 +957,10 @@ SzponterWindow::SzponterWindow(const Session::Profile &profile)
             run_rename_batch(std::move(request));
         } else if (!request.items.empty()) run_trash_action(std::move(request));
     });
-    report_->discard->on_click.connect([this] { history_action(true); });
+    report_->discard->on_click.connect([this] {
+        if (report_->pending.operation == Operation::Resume) return recover_transfer(Operation::Discard);
+        history_action(true);
+    });
     history_action_.on_click.connect([this] { load_history(true); });
     cancel_operation_->set_visible(false);
     cancel_operation_->on_click.connect([this] { executor_.cancel(); });
@@ -2782,6 +2792,9 @@ void SzponterWindow::finish_open() {
         case Status::PublishedUnsynced:
             summary += std::string(". Defaults changed but sync failed: ") + strerror(result.error);
             break;
+        case Status::Indeterminate:
+            summary += ". Could not verify the saved defaults. Reopen settings to check.";
+            break;
         case Status::Published:
         case Status::Unchanged:
             summary += ". Defaults saved";
@@ -3181,12 +3194,6 @@ void SzponterWindow::release_cut(const FileOperations::Result &result) {
         if (!files.empty()) remaining = X11Backend::encode_files(cut_offer_);
     }
     X11Backend::instance().end_cut(backend_handle(), cut_owner_, !consumed.empty(), remaining);
-    if (result.remaining) {
-        // Republish creates a fresh X11 owner. Match its transaction and exact
-        // remaining offer on retry, including skipped and retained sources.
-        retry_owner_ = consumed.empty() ? cut_owner_ : 0;
-        retry_cut_ = std::move(cut_offer_);
-    }
     cut_offer_ = {};
     cut_owner_ = 0;
 }
@@ -3202,6 +3209,8 @@ void SzponterWindow::start_operation(FileOperations::Request request, Completion
     operation_request_ = request_serial_;
     completion_ = std::move(completion);
     operation_label_ = operation == Operation::Copy ? "Copy" : operation == Operation::Move ? "Move" :
+                       operation == Operation::Resume ? "Resume transfer" : operation == Operation::Rollback ? "Undo transfer" :
+                       operation == Operation::Discard ? "Discard recovery record" :
                        operation == Operation::History || operation == Operation::Forget ? "Undo history" :
                        operation == Operation::Measure ? "Pomiar" :
                        operation == Operation::Inspect ? "Odczyt właściwości" :
@@ -3312,7 +3321,8 @@ void SzponterWindow::poll_operation() {
     if (!current && result.ok && result.report.empty() && !result.emptied.filesystem &&
         active_operation_ != Operation::Restore && active_operation_ != Operation::Trash &&
         active_operation_ != Operation::Undo && active_operation_ != Operation::History &&
-        active_operation_ != Operation::Forget) return;
+        active_operation_ != Operation::Resume && active_operation_ != Operation::Rollback &&
+        active_operation_ != Operation::Discard && active_operation_ != Operation::Forget) return;
     completion(std::move(result), std::move(plan), current);
 }
 
@@ -3475,32 +3485,10 @@ void SzponterWindow::redirect_transfer() {
 }
 
 void SzponterWindow::resume_transfer(FileOperations::Request request) {
-    auto expected = std::move(retry_cut_);
-    auto owner = retry_owner_;
     report_->done->on_click();
-    if (request.operation != Operation::Move) return start_transfer_group(std::move(request));
-    if (!expected.cut || expected.files.empty()) return paste_status("Cannot resume: missing cut transaction.");
-    waiting_ = true;
-    paste_btn_->set_enabled(false);
-    paste_status("Checking cut transaction…");
-    X11Backend::instance().paste_data(backend_handle(), {private_files, gnome_files},
-        [this, request = std::move(request), expected = std::move(expected), owner]
-        (std::optional<X11Backend::SelectionData> data) mutable {
-            if (!waiting_) return;
-            waiting_ = false;
-            paste_btn_->set_enabled(!unavailable_);
-            X11Backend::FileOffer actual;
-            if (!data || (owner && data->owner != owner) || closing_ || executor_.active() ||
-                !X11Backend::decode_files(data->format, data->bytes, actual) || !actual.cut ||
-                actual.transaction != expected.transaction || actual.files.size() != expected.files.size() ||
-                !std::equal(actual.files.begin(), actual.files.end(), expected.files.begin(), [&](const auto &a, const auto &b) {
-                    return a.path == b.path && (!actual.transaction || same_version(a.version, b.version));
-                }) || !X11Backend::instance().begin_cut(backend_handle(), data->owner))
-                return paste_status("Cannot resume: clipboard changed or another move is in progress.");
-            cut_owner_ = data->owner;
-            cut_offer_ = std::move(expected);
-            start_transfer_group(std::move(request));
-        }, this);
+    // The locked account journal authenticates the transaction and revision.
+    // A newer clipboard selection belongs to a different operation.
+    start_transfer_group(std::move(request));
 }
 
 void SzponterWindow::finish_transfer(FileOperations::Result result, bool current) {
@@ -3591,7 +3579,8 @@ void SzponterWindow::receive_paste(Paste request, const std::string &requested_n
     }
     start_operation({offer.cut ? Operation::Move : Operation::Copy, offer.path, destination, offer.source, offer.directory},
         [this, offer, name, destination](auto result, auto, bool current) {
-            if (result.merged || result.remaining || result.error == ENOSPC) return finish_transfer(std::move(result), current);
+            if (result.merged || result.remaining || result.error == ENOSPC || !result.report.empty())
+                return finish_transfer(std::move(result), current);
             struct stat existing{};
             if (current && !result.published && !result.cleanup_failed && result.error == EEXIST && !chooser_->is_visible() &&
                 !lstat(destination.c_str(), &existing)) return show_conflict(offer, name);
@@ -3674,6 +3663,12 @@ void SzponterWindow::prompt_trash_action(bool empty) {
 }
 
 void SzponterWindow::show_report(FileOperations::Result result, FileOperations::Request retry) {
+    bool recovery = result.recovery.id != 0;
+    report_->recheck = recovery && !result.ok;
+    if (recovery) {
+        retry.operation = Operation::Resume;
+        retry.history_entry = result.recovery;
+    }
     bool transfer = bool(result.remaining);
     if (transfer) retry = std::move(*result.remaining);
     if (transfer || result.error == ENOSPC || result.capacity.state != FileOperations::SpaceState::None) {
@@ -3717,12 +3712,14 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
     bool history = report_->pending.operation == Operation::History;
     bool preview = report_->pending.operation == Operation::PreviewRename;
     report_->done->set_text(preview ? "Edytuj" : "Close");
-    report_->retry->set_text(history ? "Undo selected" : preview ? "Zmień nazwy" : transfer || undo ? "Retry remaining" : "Retry failed");
-    report_->retry->set_visible(history || transfer || undo || !report_->pending.items.empty() || (preview && !report_->pending.rename_targets.empty()));
-    report_->discard->set_visible(undo || history);
+    report_->retry->set_text(recovery ? (result.ok ? "Resume" : "Recheck") : history ? "Undo selected" : preview ? "Zmień nazwy" : transfer || undo ? "Retry remaining" : "Retry failed");
+    report_->retry->set_visible(recovery || history || transfer || undo || !report_->pending.items.empty() || (preview && !report_->pending.rename_targets.empty()));
+    report_->discard->set_text(recovery ? "Discard record" : "Forget undo");
+    report_->discard->set_visible(recovery || undo || history);
     report_->folder->set_text("");
     report_->folder->set_visible(transfer && report_->pending.can_redirect);
-    report_->redirect->set_visible(transfer && report_->pending.can_redirect);
+    report_->redirect->set_text(recovery ? "Undo confirmed" : "Change destination");
+    report_->redirect->set_visible((recovery && result.ok && result.recovery.count) || (transfer && report_->pending.can_redirect));
     report_->arrange({0, 0, width(), height()});
     if (history) report_->rows->set_selected(0);
     report_->set_visible(true);
@@ -3734,6 +3731,7 @@ void SzponterWindow::show_report(FileOperations::Result result, FileOperations::
 void SzponterWindow::load_history(bool present) {
     if (executor_.active() || waiting_ || closing_ || report_->is_visible()) return;
     start_operation({Operation::History, {}, {}}, [this, present](auto result, auto, bool) {
+        if (result.recovery.id) return show_report(std::move(result));
         if (!result.ok) return paste_status(result.detail);
         if (!present) return;
         if (undo_history_.empty()) return paste_status("Nothing to undo.");
@@ -3742,6 +3740,29 @@ void SzponterWindow::load_history(bool present) {
             result.report.push_back(std::to_string(it->count) + " remaining · " + it->label);
         show_report(std::move(result), {Operation::History, {}, {}});
     });
+}
+
+void SzponterWindow::recover_transfer(Operation action) {
+    if (executor_.active() || waiting_ || closing_ || !report_->is_visible()) return;
+    FileOperations::Request request{action, {}, {}};
+    request.history_entry = report_->pending.history_entry;
+    report_->done->on_click();
+    auto run = [this, request]() mutable {
+        if (executor_.active() || waiting_ || closing_) return;
+        start_operation(std::move(request), [this](auto result, auto, bool current) {
+            if (result.recovery.id) return show_report(std::move(result));
+            if (recursive_ && result.published) restart_search();
+            if (result.remaining) result.remaining.reset(); // Reopen the durable record, independent of X11.
+            finish_transfer(std::move(result), current);
+        });
+    };
+    if (action == Operation::Discard)
+        return dialog_->present("Discard interrupted transfer?", "Keep all files but forget transfer progress and undo steps.",
+                                "Discard record", run);
+    if (action == Operation::Rollback)
+        return dialog_->present("Undo confirmed steps?", "Stop this transfer and undo verified publications. Replacements cannot be undone.",
+                                "Undo", run);
+    run();
 }
 
 void SzponterWindow::history_action(bool forget) {

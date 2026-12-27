@@ -31,6 +31,7 @@ struct Archive {
     std::string &bytes;
     bool reading;
     size_t pos{4};
+    size_t limit{journal_limit};
 
     template<class T> bool number(T &value) {
         if (reading) {
@@ -38,7 +39,7 @@ struct Archive {
             memcpy(&value, bytes.data() + pos, sizeof(T));
             pos += sizeof(T);
         } else {
-            if (bytes.size() + sizeof(T) > journal_limit) return false;
+            if (bytes.size() + sizeof(T) > limit) return false;
             bytes.append(reinterpret_cast<const char *>(&value), sizeof(T));
         }
         return true;
@@ -76,7 +77,7 @@ struct Archive {
         return target.ancestor.path == parent_of(target.original);
     }
 
-    bool tree(Receipt &r) {
+    bool tree(Receipt &r, bool plan = false) {
         size_t n = r.tree.size();
         if (!number(n) || n > 65536 || (!n != r.published.empty())) return false;
         for (size_t i = 0; i < n; ++i) {
@@ -92,6 +93,7 @@ struct Archive {
                 !version(e.source) || !version(e.staged, !r.retained || e.staged_owner != i) || !path(e.merged_suffix, true) ||
                 (!S_ISDIR(st.st_mode) && !S_ISREG(st.st_mode) && !S_ISLNK(st.st_mode)) ||
                 !fits(r.published + e.suffix)) return false;
+            if (plan && !number(st.st_blocks)) return false;
             if (i && (e.parent >= i || !S_ISDIR(r.tree[e.parent].st.st_mode) ||
                 e.suffix.substr(0, e.suffix.find_last_of('/')) != r.tree[e.parent].suffix)) return false;
         }
@@ -138,7 +140,10 @@ struct Archive {
     }
 };
 
+bool archive_transfer(Archive &, TransferLog &);
+
 struct UndoJournal {
+    TransferLog active{};
     std::string dir, path;
     int fd{-1};
     file_version_t base{}, directory{};
@@ -147,7 +152,8 @@ struct UndoJournal {
 
     bool decode(std::string &data) {
         unsigned long sum;
-        if (data.size() < 20 || data.compare(0, 4, "SZU1")) return false;
+        const bool pending = !data.compare(0, 4, "SZU2");
+        if (data.size() < 20 || (!pending && data.compare(0, 4, "SZU1"))) return false;
         memcpy(&sum, data.data() + data.size() - sizeof(sum), sizeof(sum));
         data.resize(data.size() - sizeof(sum));
         if (sum != checksum(data)) return false;
@@ -157,10 +163,13 @@ struct UndoJournal {
         std::set<unsigned long> ids;
         groups.resize(n);
         for (auto &g : groups) if (!in.group(g) || !ids.insert(g.id).second) return false;
+        active.owner = this;
+        if (pending && (!archive_transfer(in, active) || ids.count(active.id))) return false;
         return in.pos == data.size();
     }
 
-    Result load(bool writing) {
+    Result load() {
+        active.owner = this;
         const char *state = getenv("XDG_STATE_HOME"), *home = getenv("HOME");
         if (state && *state == '/') dir = state;
         else if (home && *home == '/') {
@@ -179,7 +188,7 @@ struct UndoJournal {
         if (fd < 0) return fail(errno, "open state directory");
         // The directory survives atomic file replacement. Never wait behind a
         // second window that may itself be waiting for a conflict decision.
-        if (writing && flock(fd, LOCK_EX | LOCK_NB)) return fail(errno, "undo history busy; retry");
+        if (flock(fd, LOCK_EX | LOCK_NB)) return fail(errno, "undo history busy; retry");
         r = check(dir, directory, fd);
         if (!r.ok) return r;
         int input = openat(fd, "undo", O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
@@ -187,7 +196,7 @@ struct UndoJournal {
         struct stat st{};
         if (fstat(input, &st) || fversion(input, &base)) r = fail(errno, "inspect undo history");
         else if (!S_ISREG(st.st_mode) || st.st_uid != geteuid() || st.st_nlink != 1 || (st.st_mode & 0077) ||
-                 st.st_size < 0 || size_t(st.st_size) > journal_limit) r = fail(EINVAL, "unsafe or oversized undo history");
+                 st.st_size < 0 || size_t(st.st_size) > 2 * journal_limit) r = fail(EINVAL, "unsafe or oversized undo history");
         std::string bytes;
         if (r.ok) bytes.resize(st.st_size);
         for (size_t pos = 0; pos < bytes.size();) {
@@ -218,12 +227,16 @@ struct UndoJournal {
             records.push_back(std::move(record));
         }
         groups.erase(groups.begin(), groups.end() - records.size());
-        std::string bytes = "SZU1";
+        std::string bytes = active.id ? "SZU2" : "SZU1";
         bytes.reserve(size);
         Archive out{bytes, false};
         size_t count = groups.size();
         out.number(count);
         for (auto it = records.rbegin(); it != records.rend(); ++it) bytes += *it;
+        if (active.id) {
+            out.limit = bytes.size() + journal_limit;
+            if (!archive_transfer(out, active)) return fail(EFBIG, "cannot encode active transfer");
+        }
         auto sum = checksum(bytes);
         if (!out.number(sum)) return fail(EFBIG, "undo history too large");
         unsigned long nonce;
@@ -256,20 +269,25 @@ struct UndoJournal {
             if (staged.filesystem) szpont_publish_file(temp.c_str(), nullptr, 0, &staged, nullptr);
             return r;
         }
+        base = staged;
         flush(fd, r);
         return r;
     }
 };
 
+#include "TransferJournal.inc"
+
 Result journaled(Progress &p, Request &request) {
     const auto op = request.operation;
+    const bool transfer = op == Operation::Copy || op == Operation::Move || op == Operation::Duplicate;
+    const bool recovery = op == Operation::Resume || op == Operation::Discard || op == Operation::Rollback;
     if (op != Operation::History && op != Operation::Forget && op != Operation::Undo &&
-        op != Operation::Copy && op != Operation::Move && op != Operation::Duplicate && op != Operation::Rename &&
+        !transfer && !recovery && op != Operation::Rename &&
         op != Operation::CreateLink && op != Operation::Trash && op != Operation::Restore && op != Operation::Empty)
         return execute(p, request);
 
     UndoJournal journal;
-    auto result = journal.load(op != Operation::History);
+    auto result = journal.load();
     if (!result.ok) {
         result.detail = "Undo history: " + result.detail;
         return result;
@@ -280,6 +298,12 @@ Result journaled(Progress &p, Request &request) {
         result.history.clear();
         for (auto &g : groups) result.history.push_back(g.describe());
     };
+    if (journal.active.id || transfer || recovery) {
+        result = transfer_journal(p, request, journal);
+        p.log = nullptr;
+        if (!journal.active.error) describe();
+        return result;
+    }
     if (op == Operation::History) {
         describe();
         return result;
@@ -289,8 +313,7 @@ Result journaled(Progress &p, Request &request) {
         return key.id == g.id && key.revision == g.revision;
     });
     bool undo = op == Operation::Undo, forget = op == Operation::Forget;
-    bool extend = !request.receipts.empty();
-    if ((undo || forget || extend) && selected == groups.end()) {
+    if ((undo || forget) && selected == groups.end()) {
         result = fail(EAGAIN, "Undo history changed; reopen history");
         describe();
         return result;
@@ -310,14 +333,11 @@ Result journaled(Progress &p, Request &request) {
         if (selected->transfers.empty() && selected->trash.empty()) groups.erase(selected);
         else ++selected->revision;
     } else {
-        // Resume plans share branch receipts with the original worker. Keep
-        // those aliases only after proving the persisted revision still exists.
-        if (!extend && (getentropy(&key.id, sizeof(key.id)) || !key.id ||
-            std::any_of(groups.begin(), groups.end(), [&](const auto &g) { return g.id == key.id; })))
+        if (getentropy(&key.id, sizeof(key.id)) || !key.id ||
+            std::any_of(groups.begin(), groups.end(), [&](const auto &g) { return g.id == key.id; }))
             return fail(EIO, "undo identifier");
         result = execute(p, request);
         bool changed = false;
-        if (extend) { groups.erase(selected); changed = true; }
         if (result.irreversible) { groups.clear(); changed = true; }
         if (op == Operation::Restore || op == Operation::Empty) {
             std::set<std::string> restored(result.published_paths.begin(), result.published_paths.end());
@@ -340,7 +360,6 @@ Result journaled(Progress &p, Request &request) {
         if (!result.receipts.empty() || !result.undo_items.empty()) {
             if (groups.size() == group_limit) groups.erase(groups.begin());
             groups.push_back({key.id, key.revision + 1, std::move(result.undo_items), std::move(result.receipts)});
-            if (result.remaining) result.remaining->history_entry = groups.back().describe();
             changed = true;
         }
         if (!changed) { describe(); return result; }
@@ -352,7 +371,6 @@ Result journaled(Progress &p, Request &request) {
         result.error = saved.error;
         result.detail = "Undo history not confirmed: " + saved.detail + ". " + result.detail;
         result.report.push_back(result.detail);
-        if (result.remaining && !result.remaining->receipts.empty()) result.remaining.reset();
     } else describe();
     return result;
 }
