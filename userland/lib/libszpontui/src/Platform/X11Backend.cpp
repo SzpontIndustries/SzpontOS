@@ -897,6 +897,9 @@ std::string mode_key(const std::string &output, const XRRModeInfo &m) {
 struct RandRState {
     Resources resources{nullptr, XRRFreeScreenResources};
     std::vector<DisplayMode> modes;
+    std::vector<DisplayMode> candidates;
+    std::vector<XID> connected, orphaned;
+    bool active{};
     Size pixels{}, mm{};
     int min_w{}, min_h{}, max_w{}, max_h{};
 
@@ -909,29 +912,50 @@ struct RandRState {
         pixels = {attr.width, attr.height};
         mm = {WidthMMOfScreen(attr.screen), HeightMMOfScreen(attr.screen)};
         auto &r = *resources;
-        modes.clear();
+        // Read connectors independently: a newly plugged monitor need not be
+        // routed, and a disconnected clone may still be listed on a CRTC.
+        std::vector<Output> outputs;
+        for (int i = 0; i < r.noutput; ++i) {
+            Output o(XRRGetOutputInfo(d, &r, r.outputs[i]), XRRFreeOutputInfo);
+            if (!o) return false;
+            if (o->connection == RR_Connected) connected.push_back(r.outputs[i]);
+            outputs.push_back(std::move(o));
+        }
+        std::vector<Crtc> crtcs;
         for (int i = 0; i < r.ncrtc; ++i) {
-            Crtc c(XRRGetCrtcInfo(d, &r, r.crtcs[i]), XRRFreeCrtcInfo);
+            crtcs.emplace_back(XRRGetCrtcInfo(d, &r, r.crtcs[i]), XRRFreeCrtcInfo);
+            auto &c = crtcs.back();
             if (!c) return false;
-            if (!c->mode || !c->noutput) continue;
-            std::vector<Output> peers;
+            if (!c->mode) continue;
+            std::vector<XRROutputInfo *> peers;
+            std::vector<XID> route;
             for (int j = 0; j < c->noutput; ++j) {
-                Output o(XRRGetOutputInfo(d, &r, c->outputs[j]), XRRFreeOutputInfo);
-                if (!o || o->crtc != r.crtcs[i] || o->connection == RR_Disconnected || !o->nmode) return false;
-                peers.push_back(std::move(o));
+                auto id = std::find(r.outputs, r.outputs + r.noutput, c->outputs[j]);
+                if (id == r.outputs + r.noutput) return false;
+                auto &o = outputs[id - r.outputs];
+                if (o->connection == RR_Disconnected) continue;
+                if (o->crtc != r.crtcs[i]) return false;
+                peers.push_back(o.get());
+                route.push_back(*id);
             }
+            if (peers.empty()) {
+                orphaned.push_back(r.crtcs[i]);
+                continue;
+            }
+            active = true;
+            const size_t start = modes.size();
             bool found = false;
             for (size_t index = 0; index < peers.size(); ++index) {
                 auto &o = peers[index];
                 for (int j = 0; j < o->nmode; ++j) {
                     auto id = o->modes[j];
                     if (!std::all_of(peers.begin(), peers.end(), [id](auto &p) {
-                        return std::find(p->modes, p->modes + p->nmode, id) != p->modes + p->nmode;
+                        return p->nmode && std::find(p->modes, p->modes + p->nmode, id) != p->modes + p->nmode;
                     })) continue;
                     auto *m = std::find_if(r.modes, r.modes + r.nmode, [id](auto &v) { return v.id == id; });
                     if (m == r.modes + r.nmode || !m->width || !m->height) return false;
                     DisplayMode item;
-                    item.output = c->outputs[index];
+                    item.output = route[index];
                     item.crtc = r.crtcs[i];
                     item.mode = id;
                     item.config_time = r.configTimestamp;
@@ -949,19 +973,52 @@ struct RandRState {
                     found |= item.current;
                     item.origin = {c->x, c->y};
                     item.rotation = c->rotation;
-                    item.outputs.assign(c->outputs, c->outputs + c->noutput);
+                    item.outputs = route;
                     modes.push_back(std::move(item));
                 }
             }
-            if (!found) return false;
+            // An unadvertised running mode still occupies framebuffer space.
+            if (!found) modes.resize(start);
+        }
+        if (!active) {
+            // Keep rescue routes out of the settings/rollback mode list.
+            for (bool preferred : {true, false}) for (int i = 0; i < r.noutput; ++i) {
+                auto &o = outputs[i];
+                if (o->connection != RR_Connected) continue;
+                for (int j = 0; j < o->nmode; ++j) {
+                    if ((j < o->npreferred) != preferred) continue;
+                    auto *m = std::find_if(r.modes, r.modes + r.nmode, [&](auto &v) { return v.id == o->modes[j]; });
+                    if (m == r.modes + r.nmode || !m->width || !m->height ||
+                        m->width > unsigned(max_w) || m->height > unsigned(max_h)) continue;
+                    for (int k = 0; k < o->ncrtc; ++k) {
+                        auto id = std::find(r.crtcs, r.crtcs + r.ncrtc, o->crtcs[k]);
+                        if (id == r.crtcs + r.ncrtc || (o->crtc && o->crtc != *id)) continue;
+                        auto &c = crtcs[id - r.crtcs];
+                        if (!(c->rotations & RR_Rotate_0) || !c->npossible ||
+                            std::find(c->possible, c->possible + c->npossible, r.outputs[i]) == c->possible + c->npossible) continue;
+                        DisplayMode item;
+                        item.output = r.outputs[i];
+                        item.outputs = {item.output};
+                        item.crtc = *id;
+                        item.rotation = RR_Rotate_0;
+                        item.mode = m->id;
+                        item.name.assign(o->name, o->nameLen);
+                        item.key = mode_key(item.name, *m);
+                        item.framebuffer = {std::max(min_w, int(m->width)), std::max(min_h, int(m->height))};
+                        candidates.push_back(std::move(item));
+                    }
+                }
+            }
         }
         for (auto &m : modes) {
-            Size extent{min_w, min_h};
-            for (auto &active : modes) if (active.current) {
-                auto &v = active.crtc == m.crtc ? m : active;
-                bool sideways = v.rotation & (RR_Rotate_90 | RR_Rotate_270);
-                extent.width = std::max(extent.width, v.origin.x + (sideways ? v.height : v.width));
-                extent.height = std::max(extent.height, v.origin.y + (sideways ? v.width : v.height));
+            bool sideways = m.rotation & (RR_Rotate_90 | RR_Rotate_270);
+            Size extent{std::max(min_w, m.origin.x + (sideways ? m.height : m.width)),
+                        std::max(min_h, m.origin.y + (sideways ? m.width : m.height))};
+            for (int i = 0; i < r.ncrtc; ++i) {
+                auto &c = crtcs[i];
+                if (!c->mode || r.crtcs[i] == m.crtc) continue;
+                extent.width = std::max(extent.width, c->x + int(c->width));
+                extent.height = std::max(extent.height, c->y + int(c->height));
             }
             m.framebuffer = m.current ? pixels : extent;
             m.millimeters = mm;
@@ -972,12 +1029,13 @@ struct RandRState {
         return trap.ok();
     }
 
-    bool apply(Display *d, PeerRequests &trap, DisplayMode target, bool restoring) {
+    bool apply(Display *d, PeerRequests &trap, DisplayMode target, bool restoring, bool rescue = false) {
         auto match = [&](const DisplayMode &m) {
             return m.key == target.key && m.crtc == target.crtc && m.outputs == target.outputs;
         };
-        auto it = std::find_if(modes.begin(), modes.end(), match);
-        if (it == modes.end()) return false;
+        auto &choices = rescue ? candidates : modes;
+        auto it = std::find_if(choices.begin(), choices.end(), match);
+        if (it == choices.end()) return false;
         auto desired = target.framebuffer;
         auto resize = [&](Size size, bool exact) {
             if (pixels == size) return true;
@@ -1006,8 +1064,9 @@ struct RandRState {
             // requested timings again against the new output/CRTC assignment.
             RandRState fresh;
             if (!fresh.read(d, trap) || fresh.pixels != envelope) return false;
-            auto next = std::find_if(fresh.modes.begin(), fresh.modes.end(), match);
-            if (next == fresh.modes.end() || XRRSetCrtcConfig(d, fresh.resources.get(), target.crtc, CurrentTime,
+            auto &routes = rescue ? fresh.candidates : fresh.modes;
+            auto next = std::find_if(routes.begin(), routes.end(), match);
+            if (next == routes.end() || XRRSetCrtcConfig(d, fresh.resources.get(), target.crtc, CurrentTime,
                     target.origin.x, target.origin.y, next->mode, target.rotation, target.outputs.data(),
                     target.outputs.size()) != RRSetConfigSuccess || !trap.ok()) return false;
         }
@@ -1036,6 +1095,45 @@ std::vector<DisplayMode> X11Backend::display_modes() const {
     RandRState state;
     if (!state.read(dpy_, trap)) return {};
     return std::move(state.modes);
+}
+
+bool X11Backend::recover_display(DisplayRecovery &recovery) {
+    if (!dpy_ || randr_event_ < 0) return false;
+    PeerRequests trap(dpy_);
+    RandRState state;
+    if (!state.read(dpy_, trap)) return false;
+    if (state.active) {
+        recovery = {};
+        return false;
+    }
+    // Our own resize and CRTC notifications can change configTimestamp.
+    // Only a real connector change or a working screen renews the budget.
+    std::sort(state.connected.begin(), state.connected.end());
+    if (state.connected != recovery.connected) {
+        recovery = {};
+        recovery.connected = state.connected;
+    }
+    recovery.pending = !state.candidates.empty() && recovery.attempts < 3;
+    auto now = std::chrono::steady_clock::now();
+    if (!recovery.pending || now < recovery.retry_at) return false;
+    recovery.retry_at = now + std::chrono::seconds(1);
+    unsigned attempt = recovery.attempts++;
+    ServerLock lock(dpy_);
+    // A disconnected CRTC can still constrain the final root size. Recheck
+    // before each write; never disable a route that regained a live peer.
+    for (auto crtc : state.orphaned) {
+        RandRState current;
+        if (!current.read(dpy_, trap) || current.active || current.candidates.empty()) return false;
+        if (std::find(current.orphaned.begin(), current.orphaned.end(), crtc) == current.orphaned.end()) continue;
+        if (XRRSetCrtcConfig(dpy_, current.resources.get(), crtc, CurrentTime, 0, 0, None,
+                             RR_Rotate_0, nullptr, 0) != RRSetConfigSuccess || !trap.ok()) return false;
+    }
+    RandRState fresh;
+    if (!fresh.read(dpy_, trap) || fresh.active || fresh.candidates.empty()) return false;
+    auto &target = fresh.candidates[attempt % fresh.candidates.size()];
+    if (!fresh.apply(dpy_, trap, target, false, true)) return false;
+    recovery = {};
+    return true;
 }
 
 bool X11Backend::change_mode(const DisplayMode &target, DisplayMode &previous) {

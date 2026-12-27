@@ -48,6 +48,13 @@ struct DisplayMode {
     std::vector<XID> outputs;
 };
 
+struct DisplayRecovery {
+    std::vector<XID> connected;
+    unsigned attempts{};
+    bool pending{};
+    std::chrono::steady_clock::time_point retry_at{};
+};
+
 // ClientMessage wire values: append new outcomes without renumbering existing ones.
 enum class DisplayReply { Rejected, Preview, Kept, Reverted, SaveFailed, RestoreFailed,
                           ProfileConflict, SyncUncertain, RollbackFailed };
@@ -143,6 +150,7 @@ public:
     void set_override_redirect(void *handle, bool val) override;
     Size screen_size() const override;
     std::vector<DisplayMode> display_modes() const;
+    bool recover_display(DisplayRecovery &recovery);
     bool change_mode(const DisplayMode &target, DisplayMode &previous);
     bool restore_mode(const DisplayMode &previous);
     static constexpr const char *display_atom = "_SZPONT_DISPLAY_TRIAL";

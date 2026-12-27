@@ -437,7 +437,7 @@ public:
         if (!scan_timer_) start_scan();
         maintenance_ = app_.set_interval(1000, [this]() {
             // A withdrawn frame or a missed RandR notification must also abort the trial.
-            if (trial_owner_ && !trial_valid()) end_trial(false);
+            if (trial_owner_ || recovery_.pending || ++display_ticks_ >= 5) display_changed();
             if (scan_ && scan_->done) complete_scan();
             if (!scan_ && !scan_timer_) {
                 for (const auto &path : missing_roots_) {
@@ -667,9 +667,9 @@ private:
         return selected && count == size_t(std::count_if(after.begin(), after.end(), [](const auto &m) { return m.current; }));
     }
 
-    bool restore_display(const DisplayMode &previous) {
+    bool restore_display(const DisplayMode &previous, const std::vector<DisplayMode> &before) {
         auto modes = backend_.display_modes();
-        if (modes.empty() || std::any_of(modes.begin(), modes.end(), [&](const auto &m) {
+        if (std::any_of(modes.begin(), modes.end(), [&](const auto &m) {
                 return m.key == previous.key && same_route(m, previous);
             })) {
             if (backend_.restore_mode(previous)) return true;
@@ -684,6 +684,22 @@ private:
             DisplayMode ignored;
             return backend_.change_mode(m, ignored);
         }
+        // The selected connector may be gone while its clone still scans
+        // out the preview. Use that peer's original timings, but never take
+        // over a different CRTC or a newly attached clone.
+        if (previous.outputs.size() > 1) {
+            for (const auto &old : before) {
+                if (!old.current || old.crtc != previous.crtc || old.output == previous.output) continue;
+                for (const auto &m : modes) {
+                    if (m.key != old.key || m.output != old.output || m.crtc != old.crtc ||
+                        !std::all_of(m.outputs.begin(), m.outputs.end(), [&](auto id) {
+                            return std::find(old.outputs.begin(), old.outputs.end(), id) != old.outputs.end();
+                        })) continue;
+                    DisplayMode ignored;
+                    return m.current || backend_.change_mode(m, ignored);
+                }
+            }
+        }
         return false;
     }
 
@@ -697,21 +713,25 @@ private:
             if (!backend_.change_mode(mode, previous)) {
                 fputs("[szpontdesktop] Saved display mode rejected\n", stderr);
             } else if (!applied(modes, mode, backend_.display_modes()) || !profile.unchanged()) {
-                if (!restore_display(previous)) fputs("[szpontdesktop] Failed to restore startup mode\n", stderr);
+                if (!restore_display(previous, modes)) fputs("[szpontdesktop] Failed to restore startup mode\n", stderr);
             }
             break;
         }
     }
 
     void display_changed() {
-        if (trial_owner_ && !trial_valid()) return end_trial(false);
-        refresh_geometry();
+        display_ticks_ = 0;
+        if (trial_owner_ && !trial_valid()) end_trial(false);
+        // Finish any preview (including its rollback) before selecting a
+        // temporary route. Recovery never participates in profile commits.
+        bool recovered = !trial_owner_ && logout_ == Logout::Idle && backend_.recover_display(recovery_);
+        refresh_geometry(recovered);
     }
 
-    void refresh_geometry() {
+    void refresh_geometry(bool force = false) {
         // A single transaction can queue multiple intermediate root sizes.
         Size actual = root_size();
-        if (actual.width <= 0 || actual.height <= 0 || actual == size_) return;
+        if (actual.width <= 0 || actual.height <= 0 || (!force && actual == size_)) return;
         size_ = actual;
         apply_appearance();
     }
@@ -757,6 +777,8 @@ private:
             auto profile = std::make_unique<DisplayProfile>();
             if (!profile->capture()) return reply(owner, serial, DisplayReply::SaveFailed);
             if (!backend_.change_mode(m, previous_)) break;
+            previous_modes_.clear();
+            for (const auto &old : modes) if (old.current) previous_modes_.push_back(old);
             trial_profile_ = std::move(profile);
             trial_owner_ = owner;
             trial_serial_ = serial;
@@ -797,7 +819,7 @@ private:
         DisplayReply result = DisplayReply::Reverted;
         if (keep) result = trial_valid() ? trial_profile_->commit(trial_key_, [this] { return trial_valid(); })
                                          : DisplayReply::Rejected;
-        if (result != DisplayReply::Kept && !restore_display(previous_)) {
+        if (result != DisplayReply::Kept && !restore_display(previous_, previous_modes_)) {
             if (result == DisplayReply::Reverted || result == DisplayReply::Rejected || result == DisplayReply::SaveFailed)
                 result = DisplayReply::RestoreFailed;
             panel_.report("Previous display mode unavailable",
@@ -807,6 +829,7 @@ private:
         reply(trial_owner_, trial_serial_, result);
         trial_owner_ = None;
         trial_profile_.reset();
+        previous_modes_.clear();
         trial_modes_.clear();
     }
 
@@ -1044,6 +1067,9 @@ private:
     Atom region_atom_{};
     bool refresh_pending_{};
     Atom display_atom_{};
+    DisplayRecovery recovery_{};
+    std::vector<DisplayMode> previous_modes_;
+    unsigned display_ticks_{};
     Window_X11 trial_owner_{};
     unsigned trial_serial_{};
     TimerId trial_timer_{};
