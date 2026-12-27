@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 #include <deque>
+#include <map>
+#include <tuple>
 #include <sys/types.h>
 #include <atomic>
 #include <pthread.h>
@@ -13,6 +15,8 @@ namespace SzpontMon {
 struct ProcessInfo {
     pid_t pid{0};
     pid_t ppid{-1};
+    pid_t sid{-1}, pgid{-1}, tpgid{-1};
+    uint32_t tty{}; // stat field 7; zero means no controlling terminal.
     std::string uid, credentials, start_ticks;
     uint64_t cpu_ticks{}, sampled_ms{};
     double cpu_percent{-1.0}; // 100% per core; negative until two valid samples.
@@ -62,6 +66,8 @@ private:
         std::vector<ProcessInfo> processes;
         std::vector<Family> families; // Same indices as processes, stable after scan.
         std::vector<size_t> roots, parent_first;
+        using Job = std::tuple<pid_t, uint32_t, pid_t>; // session, terminal, process group
+        std::map<Job, std::vector<size_t>> jobs;
         void build_tree();
         pid_t inspected{};
         uint64_t generation{};

@@ -6,7 +6,6 @@
 #include <unistd.h>
 #include <signal.h>
 #include <algorithm>
-#include <map>
 #include <cctype>
 #include <cerrno>
 #include <fcntl.h>
@@ -31,7 +30,7 @@ SystemMonitorWindow::SystemMonitorWindow(int width, int height)
     for (auto &item : std::vector<std::shared_ptr<Widget>>{search_, view_, sort_, refresh_, processes_, parent_, branch_, stop_, resume_,
                                                          terminate_, force_, dialog_})
         add_child(item);
-    view_->set_options({"List", "Tree"});
+    view_->set_options({"List", "Tree", "Sessions"});
     view_->on_selected.connect([this](int) { update_filter(); });
     processes_->on_activated.connect([this](int) { navigate_tree(0); });
     parent_->on_click.connect([this] { select_parent(); });
@@ -41,7 +40,7 @@ SystemMonitorWindow::SystemMonitorWindow(int width, int height)
     });
     sort_->set_options({"PID", "Name", "Memory", "Threads", "CPU"});
     sort_->on_selected.connect([this](int) { update_filter(); });
-    search_->set_placeholder("Find by name or PID");
+    search_->set_placeholder("Name, PID, SID, PGID");
     search_->on_text_changed.connect([this](const std::string &) { update_filter(); });
     refresh_->on_click.connect([this]() { refresh_data(); });
     stop_->on_click.connect([this] { request_action(SIGSTOP); });
@@ -68,7 +67,7 @@ SystemMonitorWindow::SystemMonitorWindow(int width, int height)
         if (operation_.signal) finish_action("Selection changed. Operation tracking canceled.");
         else status_.clear();
         update_selection();
-        refresh_data();
+        if (!selected_start_.empty()) refresh_data();
     });
     cpu_history_.assign(30, 0.0f);
     refresh_style();
@@ -237,24 +236,20 @@ void SystemMonitorWindow::publish_snapshot() {
         return;
     }
     if (selected_pid_ && result->inspected != selected_pid_) return;
-    // Merge the two PID-ordered snapshots. Without a start time, retain UI
-    // state only for a matching named entry; restriction() still blocks signals.
-    bool keep_selection = false;
+    // Never transfer UI state across an unverified process lifetime.
     size_t old = 0;
     for (size_t i = 0; i < result->processes.size(); ++i) {
         const auto &p = result->processes[i];
         while (old < snapshot_.processes.size() && snapshot_.processes[old].pid < p.pid) ++old;
         if (old == snapshot_.processes.size()) break;
         const auto &prior = snapshot_.processes[old];
-        if (prior.pid == p.pid && prior.start_ticks == p.start_ticks &&
-            (!p.start_ticks.empty() || (!p.name.empty() && prior.name == p.name && prior.uid == p.uid))) {
+        if (prior.pid == p.pid && !p.start_ticks.empty() && prior.start_ticks == p.start_ticks) {
             result->families[i].collapsed = snapshot_.families[old].collapsed;
-            if (p.pid == selected_pid_) keep_selection = true;
         }
     }
-    if (!keep_selection && selected_pid_ && selected_start_.empty()) {
+    if (selected_pid_ && selected_start_.empty()) {
         selected_pid_ = 0;
-        status_ = "The selected process disappeared or changed identity.";
+        status_ = "Start time unavailable. Selection cleared.";
     }
     snapshot_ = std::move(*result);
     cpu_history_.push_back(snapshot_.stats.cpu_usage_pct);
@@ -399,18 +394,31 @@ static bool read_status(pid_t pid, ProcessInfo &p) {
                 p.mem_kb = strtoul(value, nullptr, 10);
         }
     }
-    return p.pid == pid && p.state != "Z" && p.state != "X";
+    return p.pid == pid;
 }
 
 static void read_stat(pid_t pid, ProcessInfo &p) {
     // Field 22 follows the parenthesized comm, which may itself contain ')' or spaces.
     auto stat = proc_text(pid, "stat");
     auto end = stat.rfind(')');
-    if (end == std::string::npos || stat.find(std::to_string(pid) + " (") != 0) return;
+    auto prefix = std::to_string(pid) + " (";
+    if (end == std::string::npos || end < prefix.size() || stat.find(prefix) != 0 || stat[end + 1] != ' ') return;
     char *save = nullptr;
     char *field = strtok_r(stat.data() + end + 1, " ", &save);
     uint64_t ticks = 0;
+    // Commit the entire sample only once the start time has been validated.
+    char state = '?';
+    long ids[5]{}; // PPID, PGID, SID, tty_nr, TPGID
     for (int i = 3; field && i <= 22; ++i, field = strtok_r(nullptr, " ", &save)) {
+        if (i == 3) {
+            if (field[1]) return;
+            state = field[0];
+        } else if (i <= 8) {
+            char *tail;
+            long id = strtol(field, &tail, 10);
+            if (*tail || id < (i == 7 ? INT32_MIN : -1) || id > (i == 7 ? long(UINT32_MAX) : INT32_MAX)) return;
+            ids[i - 4] = id;
+        }
         if (i != 14 && i != 15 && i != 22) continue;
         uint64_t value = 0;
         for (const char *digit = field; *digit; ++digit) {
@@ -419,6 +427,14 @@ static void read_stat(pid_t pid, ProcessInfo &p) {
             value = value * 10 + d;
         }
         if (i == 22) {
+            p.pid = pid;
+            if (p.name.empty()) p.name = stat.substr(prefix.size(), end - prefix.size());
+            p.state.assign(1, state);
+            p.ppid = ids[0];
+            p.pgid = ids[1];
+            p.sid = ids[2];
+            p.tty = static_cast<uint32_t>(ids[3]);
+            p.tpgid = ids[4];
             p.start_ticks = field;
             p.cpu_ticks = ticks;
             p.sampled_ms = monotonic_ms();
@@ -427,6 +443,19 @@ static void read_stat(pid_t pid, ProcessInfo &p) {
         if (value > UINT64_MAX - ticks) return;
         ticks += value;
     }
+}
+
+static bool is_pts(uint32_t tty) {
+    return (tty >> 8) == 136;
+}
+
+static pid_t pts_foreground(uint32_t tty) {
+    auto path = "/dev/pts/" + std::to_string(tty & 255);
+    int fd = open(path.c_str(), O_RDONLY | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return -1;
+    pid_t group = tcgetpgrp(fd);
+    ::close(fd);
+    return group;
 }
 
 void SystemMonitorWindow::scan_processes(Snapshot &result) {
@@ -455,6 +484,7 @@ void SystemMonitorWindow::scan_processes(Snapshot &result) {
     if (result.inspected) ids.push_back(result.inspected);
     std::sort(ids.begin(), ids.end());
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    std::map<uint32_t, pid_t> foreground;
     for (auto pid : ids) {
         if (stopping_) return;
         ProcessInfo p;
@@ -462,7 +492,7 @@ void SystemMonitorWindow::scan_processes(Snapshot &result) {
         if (pid == result.inspected) read_stat(pid, before);
         if (!read_status(pid, p)) {
             // Retain inaccessible entries without trusting them for signals.
-            if (p.pid || p.state == "Z" || p.state == "X") continue;
+            if (p.pid) continue;
             char path[48];
             snprintf(path, sizeof(path), "/proc/%d", pid);
             struct stat info{};
@@ -482,15 +512,24 @@ void SystemMonitorWindow::scan_processes(Snapshot &result) {
         }
         read_stat(pid, p);
         if (pid == result.inspected) {
-            if (p.start_ticks.empty() && kill(pid, 0) < 0 && errno == ESRCH) continue;
-            // Never combine paths from one incarnation with another PID owner.
+            // A zombie can still have a procfs entry even when kill(pid, 0) fails.
+            if (p.start_ticks.empty() && p.state != "Z" && p.state != "X" &&
+                kill(pid, 0) < 0 && errno == ESRCH) continue;
+            // Never combine credentials or paths from different PID owners.
             if (before.start_ticks != p.start_ticks) {
-                p.command.clear();
-                p.executable.clear();
-                p.cwd.clear();
-                p.command_denied = p.executable_denied = p.cwd_denied = false;
+                p = ProcessInfo{};
+                read_stat(pid, p);
+                if (!p.pid) continue;
             }
         }
+        // Native procfs reports -1 for PTYs. Sample each slave once per scan
+        // so all pipeline members see the same foreground group after fg/bg.
+        if (p.tpgid == -1 && is_pts(p.tty)) {
+            auto [it, inserted] = foreground.try_emplace(p.tty, -1);
+            if (inserted) it->second = pts_foreground(p.tty);
+            p.tpgid = it->second;
+        }
+        result.jobs[{p.sid, p.tty, p.pgid}].push_back(result.processes.size());
         if (p.state == "R") ++result.stats.running_tasks;
         result.processes.push_back(std::move(p));
     }
@@ -505,11 +544,14 @@ const ProcessInfo *SystemMonitorWindow::selection() const {
 }
 
 static const char *restriction(const ProcessInfo &p) {
+    if (p.state == "Z") return "Zombie: exited, waiting for the parent to collect its status.";
+    if (p.state == "X") return "Process has exited.";
+    if (p.start_ticks.empty()) return "Start time unavailable. Cannot verify process identity.";
     if (p.pid <= 1 || p.pid == getpid()) return "Protected process.";
     if (!p.uid.empty() && geteuid() != 0 && p.uid != std::to_string(geteuid()))
         return "Permission denied: process belongs to another user.";
     if (!p.details_loaded) return "Loading process details…";
-    if (p.ppid < 0 || p.name.empty() || p.uid.empty() || p.start_ticks.empty() || p.executable.empty() ||
+    if (p.ppid < 0 || p.name.empty() || p.uid.empty() || p.executable.empty() ||
         (p.state != "R" && p.state != "S" && p.state != "D" && p.state != "T"))
         return "Cannot verify process identity or state.";
     return nullptr;
@@ -556,7 +598,7 @@ void SystemMonitorWindow::update_selection() {
 }
 
 void SystemMonitorWindow::select_parent() {
-    if (!view_->selected() || dialog_->is_visible() || !selection()) return;
+    if (view_->selected() != 1 || dialog_->is_visible() || !selection()) return;
     size_t id = filtered_processes_[processes_->selected()];
     size_t parent = snapshot_.families[id].parent;
     if (parent == SIZE_MAX) return;
@@ -567,7 +609,7 @@ void SystemMonitorWindow::select_parent() {
 }
 
 void SystemMonitorWindow::navigate_tree(int direction) {
-    if (!view_->selected() || dialog_->is_visible() || !selection()) return;
+    if (view_->selected() != 1 || dialog_->is_visible() || !selection()) return;
     size_t row = processes_->selected();
     auto &node = snapshot_.families[filtered_processes_[row]];
     bool filtering = !search_->text().empty();
@@ -590,9 +632,29 @@ static std::string format_cpu(double value) {
     return cpu;
 }
 
+static std::string state_label(const ProcessInfo &p) {
+    if (p.state == "T") return "Stopped (T)";
+    if (p.state == "Z") return "Zombie (Z)";
+    if (p.state == "X") return "Dead (X)";
+    return p.state;
+}
+
+static std::string job_label(const ProcessInfo &p) {
+    if (p.start_ticks.empty()) return "Session unavailable";
+    std::string tty = !p.tty ? "No TTY" : is_pts(p.tty) ? "pts/" + std::to_string(p.tty & 255)
+                                                       : "TTY " + std::to_string(p.tty);
+    auto label = "SID " + std::to_string(p.sid) + "  ·  " + tty + "  ·  PGID " + std::to_string(p.pgid);
+    if (p.tty) {
+        if (p.tpgid <= 0 || p.pgid <= 0) label += "  ·  FG unknown";
+        else label += p.tpgid == p.pgid ? "  ·  Foreground" : "  ·  Background";
+    }
+    return label;
+}
+
 void SystemMonitorWindow::update_filter() {
     filtered_processes_.clear();
     const bool tree = view_->selected() == 1;
+    const bool sessions = view_->selected() == 2;
     const auto &items = snapshot_.processes;
     auto &families = snapshot_.families;
     enum Visibility { Hidden, Ancestor, Match };
@@ -612,13 +674,12 @@ void SystemMonitorWindow::update_filter() {
             }
         }
         if (!query.empty()) {
-            auto name = p.name;
-            std::transform(name.begin(), name.end(), name.begin(), lower);
-            if (name.find(query) == std::string::npos && std::to_string(p.pid).find(query) == std::string::npos)
-                continue;
+            auto fields = p.name + "  PID " + std::to_string(p.pid) + "  " + state_label(p) + "  " + job_label(p);
+            std::transform(fields.begin(), fields.end(), fields.begin(), lower);
+            if (fields.find(query) == std::string::npos) continue;
         }
         visible[i] = Match;
-        if (!tree) filtered_processes_.push_back(i);
+        if (!tree && !sessions) filtered_processes_.push_back(i);
     }
     if (!found && selected_pid_) {
         selected_pid_ = 0;
@@ -638,7 +699,15 @@ void SystemMonitorWindow::update_filter() {
         else if (key == 4 && a->cpu_percent != b->cpu_percent) return a->cpu_percent > b->cpu_percent;
         return a->pid < b->pid;
     };
-    if (!tree) {
+    if (sessions) {
+        // Sort within a job, never interleave unrelated pipelines. No leader
+        // needs to survive for its session or process group to remain visible.
+        for (const auto &job : snapshot_.jobs) {
+            size_t start = filtered_processes_.size();
+            for (auto id : job.second) if (visible[id]) filtered_processes_.push_back(id);
+            if (key) std::sort(filtered_processes_.begin() + start, filtered_processes_.end(), before);
+        }
+    } else if (!tree) {
         if (key) std::sort(filtered_processes_.begin(), filtered_processes_.end(), before);
     } else {
         if (!query.empty()) {
@@ -671,7 +740,9 @@ void SystemMonitorWindow::update_filter() {
         auto memory = p->mem_kb == SIZE_MAX ? "—" : format_kb(p->mem_kb);
         auto threads = p->threads < 0 ? "—" : std::to_string(p->threads);
         std::string title = p->name.empty() ? "Unavailable" : p->name;
-        if (tree) {
+        if (sessions) {
+            title = job_label(*p) + "   |   " + title;
+        } else if (tree) {
             const auto &node = families[id];
             std::string prefix(std::min<size_t>(node.depth, 12) * 4, ' ');
             if (node.depth > 12) prefix += "[" + std::to_string(node.depth) + "] ";
@@ -684,7 +755,7 @@ void SystemMonitorWindow::update_filter() {
             if (node.parent == SIZE_MAX && p->ppid > 0) title += "   ·   Parent unavailable";
         }
         rows.push_back({title,
-                        "PID " + std::to_string(p->pid) + "   ·   " + (p->state == "T" ? "Stopped" : p->state) + "   ·   " +
+                        "PID " + std::to_string(p->pid) + "   ·   " + state_label(*p) + "   ·   " +
                         "CPU " + format_cpu(p->cpu_percent) + "   ·   " + memory + "   ·   " + threads + " threads", {}});
     }
     processes_->set_entries(std::move(rows), true);
@@ -734,7 +805,7 @@ void SystemMonitorWindow::send_action(const ProcessInfo &target, int signal) {
         status_ = reason;
     } else if (!same_process(target, live) || !allowed(live, signal)) {
         status_ = "Process identity or state changed. No signal sent.";
-    } else if (kill(target.pid, signal) != 0) {
+    } else if (kill(target.pid, 0) != 0 || kill(target.pid, signal) != 0) {
         if (errno == EPERM || errno == EACCES) status_ = "Permission denied sending signal.";
         else if (errno == ESRCH) status_ = "Process disappeared. No signal sent.";
         else status_ = std::string("Signal failed: ") + strerror(errno);
@@ -762,6 +833,8 @@ void SystemMonitorWindow::observe_action() {
         if (selected_pid_) finish_action("Selection hidden. Operation tracking canceled.");
         else if (sent && (signal == SIGTERM || signal == SIGKILL)) finish_action(label + " exited.");
         else finish_action(label + " disappeared. Operation canceled.");
+    } else if (sent && (signal == SIGTERM || signal == SIGKILL) && (p->state == "Z" || p->state == "X")) {
+        finish_action(label + " exited (" + state_label(*p) + ").");
     } else if (auto reason = restriction(*p)) {
         finish_action(reason);
     } else if (!same_process(operation_.target, *p)) {
@@ -784,15 +857,18 @@ void SystemMonitorWindow::on_resize(ResizeEvent &event) {
     dashboard_ = {pad, pad, width() - 2 * pad, std::min(ui_px(116), height() / 3)};
     int y = dashboard_.bottom() + gap, button = ui_px(89);
     int available = width() - 2 * pad;
-    bool stacked = available < ui_px(810);
-    int view_width = ui_px(120);
-    int sort_width = stacked ? available : ui_px(410);
+    bool stacked = available < ui_px(820);
+    bool narrow = available < ui_px(460);
+    int view_width = narrow ? available : ui_px(216);
+    int sort_width = stacked ? available : ui_px(342);
     int search_width = available - button - view_width - 2 * gap - (stacked ? 0 : sort_width + gap);
+    if (narrow) search_width = available - button - gap;
     search_->set_bounds({pad, y, std::max(1, search_width), row});
-    view_->set_bounds({pad + search_width + gap, y, view_width, row});
+    view_->set_bounds({narrow ? pad : pad + search_width + gap, narrow ? y + row + gap : y, view_width, row});
+    refresh_->set_bounds({width() - pad - button, y, button, row});
+    if (narrow) y += row + gap;
     sort_->set_bounds({stacked ? pad : pad + search_width + view_width + 2 * gap,
                        stacked ? y + row + gap : y, sort_width, row});
-    refresh_->set_bounds({width() - pad - button, y, button, row});
     y += (row + gap) * (stacked ? 2 : 1);
     status_rect_ = {pad, height() - ui_px(28), width() - 2 * pad, ui_px(24)};
     bool wrap = available < ui_px(440);
@@ -814,7 +890,7 @@ void SystemMonitorWindow::on_resize(ResizeEvent &event) {
             control->set_bounds({pad + (control == parent_ ? 0 : w + gap), action_y, w, row});
         }
     }
-    int panel = std::clamp(action_y - y - row - 3 * gap, 0, ui_px(128));
+    int panel = std::clamp(action_y - y - row - 3 * gap, 0, ui_px(150));
     details_ = {pad, action_y - gap - panel, available, panel};
     processes_->set_bounds({pad, y, available, std::max(1, details_.y - y - gap)});
     dialog_->arrange({0, 0, width(), height()});
@@ -889,6 +965,12 @@ void SystemMonitorWindow::on_paint(Painter &painter) {
                 "   ·   Parent " + parent +
                 "   ·   UID " + (p->uid.empty() ? "—" : p->uid) + "   ·   State " + p->state;
             painter.draw_text(line, summary, text, theme.text_primary());
+            line.y += line.height;
+            auto job = job_label(*p);
+            if (!p->start_ticks.empty()) {
+                job += "  ·  TPGID " + std::to_string(p->tpgid) + "  ·  Start " + p->start_ticks + " ticks";
+            }
+            painter.draw_text(line, job, caption, theme.text_primary());
             auto usage = [&](double cpu, size_t kb) {
                 return "CPU " + format_cpu(cpu) + "  ·  " + (kb == SIZE_MAX ? "—" : format_kb(kb));
             };
@@ -901,7 +983,8 @@ void SystemMonitorWindow::on_paint(Painter &painter) {
                 line.y += line.height;
                 painter.draw_text(line, label, caption, theme.text_secondary());
                 Rect content{line.x + ui_px(112), line.y, line.width - ui_px(112), line.height};
-                painter.draw_text(content, !p->details_loaded ? "Loading…" : denied ? "Permission denied" :
+                painter.draw_text(content, p->start_ticks.empty() ? "Unavailable" :
+                                  !p->details_loaded ? "Loading…" : denied ? "Permission denied" :
                                   value.empty() ? "Unavailable" : value,
                                   caption, theme.text_primary());
             };
@@ -921,13 +1004,14 @@ void SystemMonitorWindow::on_paint(Painter &painter) {
     }
     if (message.empty()) message = snapshot_.complete ?
         std::to_string(filtered_processes_.size()) + " processes shown  ·  CPU: 100% per core" +
-        (view_->selected() ? (search_->text().empty() ? "  ·  Enter: toggle branch  ·  Left / Right: navigate" :
+        (view_->selected() == 2 ? "  ·  Grouped by session, terminal and process group" :
+         view_->selected() == 1 ? (search_->text().empty() ? "  ·  Enter: toggle branch  ·  Left / Right: navigate" :
                                                       "  ·  Matches and ancestors") : "") : "Reading processes…";
     painter.draw_text(status_rect_, message, caption, theme.text_secondary());
 }
 
 void SystemMonitorWindow::on_key_down(KeyEvent &event) {
-    if (processes_->is_focused() && view_->selected() && (event.keysym() == XK_Left || event.keysym() == XK_Right)) {
+    if (processes_->is_focused() && view_->selected() == 1 && (event.keysym() == XK_Left || event.keysym() == XK_Right)) {
         navigate_tree(event.keysym() == XK_Left ? -1 : 1);
         event.accept();
     } else if (event.keysym() == XK_F5) refresh_data();
