@@ -3,6 +3,7 @@
 #include "OpenRemainder.hpp"
 #include "XdgApp.hpp"
 #include "OpenDispatchJournal.hpp"
+#include "../../szponter/DocumentSearch.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <cctype>
@@ -32,6 +33,7 @@ constexpr const char *usage =
     "       xdg-open (--filter-mime TYPE | --filter-app ID) ([--] PATH... | --files0-from=FILE | --positions0-from=FILE)\n"
     "       xdg-open [--choose | --app ID] [--remember] +LINE[:COLUMN] [--] PATH|file:///PATH\n"
     "       xdg-open [--choose | --app ID] [--state=FILE | --report=FILE | --remaining0=FILE] --positions0-from=FILE\n"
+    "       xdg-open [--review] [--print0 | --choose | --app ID] --match-report-from=FILE\n"
     "       xdg-open --show-in-folder [--] PATH|file:///PATH ...\n"
     "       xdg-open --show-in-folder --files0-from=FILE\n"
     "  --show-in-folder       Open each distinct containing directory once in the default file manager\n"
@@ -67,6 +69,10 @@ constexpr const char *usage =
     "               Both filters write NUL-terminated records in input order without opening them.\n"
     "  --reset      Remove account overrides without opening documents\n"
     "  --choose     Choose once per MIME type on the controlling terminal\n"
+    "  --match-report-from=FILE Review grep --match-report results (- for stdin; 4096 M+C, 512 KiB).\n"
+    "               Use l TEXT or i TEXT to search paths, matches and context. Stale hits are skipped.\n"
+    "               --print0 exports positions; --filter-mime or --filter-app filters without prompts.\n"
+    "               grep --match-report --report-context -C2 pattern file | xdg-open --match-report-from=-\n"
     "  --review     Review up to 4096 records (512 KiB) on /dev/tty; each position is independent\n"
     "               y selects a group, n skips it, l lists records, i selects individually, q cancels all\n"
     "               Append a space and text to l or i to match part of a path or +LINE:COLUMN.\n"
@@ -115,6 +121,8 @@ struct Position {
 
 #include "OpenCollectionReport.hpp"
 #include "OpenReportRelocation.hpp"
+#include "GrepMatchReport.hpp"
+#include "GrepMatchReview.hpp"
 
 struct Options {
     static constexpr size_t max_paths = 4096, max_bytes = 512 * 1024;
@@ -124,6 +132,7 @@ struct Options {
     std::string id;
     const char *files0_from{};
     bool positioned_list{};
+    std::unique_ptr<GrepMatchReview> grep;
     std::vector<Position> positions;
     // Preserve decimal spelling (including leading zeroes) for NUL output.
     std::vector<std::string> position_records;
@@ -186,9 +195,11 @@ struct Options {
                 } else remaining0 = argv[i] + remaining_prefix.size();
                 if (!*remaining0 || !strcmp(remaining0, "-")) return false;
             }
-            else if (auto key = arg.substr(0, arg.find('=')); key == "--files0-from" || key == "--positions0-from") {
+            else if (auto key = arg.substr(0, arg.find('=')); key == "--files0-from" || key == "--positions0-from" ||
+                     key == "--match-report-from") {
                 if (files0_from || (key == arg && ++i == argc)) return false;
-                positioned_list = key == "--positions0-from";
+                if (key == "--match-report-from") grep = std::make_unique<GrepMatchReview>();
+                positioned_list = key != "--files0-from";
                 files0_from = key == arg ? argv[i] : argv[i] + key.size() + 1;
                 if (!*files0_from) return false;
             }
@@ -263,6 +274,10 @@ struct Options {
                 if (id.empty() || id.front() == '-' || id.find_first_of("/;\r\n") != id.npos) return false;
             } else return false;
         }
+        if (grep) {
+            if (base_directory || failures.name || state || remaining0 || remember) return false;
+            if (!filtering()) review = true;
+        }
         if (positioned_list && (position.line || position.column || folder ||
                                 mode == Mode::List || mode == Mode::Query || mode == Mode::Reset)) return false;
         if (retry_unknown && !resume && !failures.retry) return false;
@@ -320,6 +335,21 @@ struct Options {
     }
 
     bool read_paths(int fd) {
+        if (grep) {
+            if (!grep->read_report(fd, max_bytes, max_paths)) {
+                fputs("xdg-open: invalid, incomplete or oversized SZGREP1 report; no documents opened\n", stderr);
+                return false;
+            }
+            grep->index();
+            for (size_t i : grep->hits) {
+                const auto &r = grep->records[i];
+                operands.emplace_back(r.path);
+                positions.push_back(r.position);
+                position_records.push_back(operands.back() + '\0' + std::to_string(r.position.line) + '\0' +
+                                           std::to_string(r.position.column));
+            }
+            return true;
+        }
         if (remaining0) {
             struct stat st{};
             file_version_t input{};
@@ -405,6 +435,7 @@ struct Options {
 };
 
 struct OpenDocument : Document {
+    GrepMatchReview *grep{};
     std::string source_mime;
     const OpenCollectionRoot *root{};
     const std::string *mapped_record{};
@@ -435,6 +466,7 @@ struct OpenDocument : Document {
     }
 
     bool recheck_type() const {
+        if (grep && !grep->verify(input_index, *this)) return fail("stale grep match");
         std::string type;
         return (mapped_record ? current() : base_current()) && probe(type) && (type == mime || fail("document type changed"));
     }
@@ -595,7 +627,8 @@ struct Review {
             if (doc.position.line)
                 label = "#" + std::to_string(doc.input_index + 1) + " +" + std::to_string(doc.position.line) +
                         ":" + std::to_string(doc.position.column) + "  " + label;
-            if (label.find(filter) == std::string::npos) continue;
+            if (doc.grep ? !doc.grep->inspect(doc.input_index, filter, label) : label.find(filter) == std::string::npos)
+                continue;
             matched = true;
             if (!individual) {
                 if (dprintf(tty, "  %s\n", label.c_str()) < 0) return AssociationError;
@@ -891,6 +924,7 @@ int main(int argc, char **argv) {
     }
     if (options.files0_from) {
         if (!options.load_paths()) return DocumentError;
+        if (options.grep && options.operands.empty()) return 0;
         if (!report.name && !options.root.current()) {
             fputs("xdg-open: collection base changed while reading manifest\n", stderr);
             return DocumentError;
@@ -938,6 +972,20 @@ int main(int argc, char **argv) {
         const auto &record = repaired ? report.items[i].replacement : options.operands[i];
         bool ready = options.approved.empty() ? doc.prepare_path(record, options, collection) :
                            doc.prepare_approved(options.approved[i], options.folder);
+        if (options.grep) {
+            doc.grep = options.grep.get();
+            if (!ready || !doc.valid_position_type() || !doc.grep->verify(i, doc)) {
+                std::string label = printable(record);
+                if (options.review) doc.grep->inspect(i, {}, label);
+                if (dprintf(options.review ? review.tty : STDERR_FILENO,
+                            "xdg-open: stale or unreadable grep match #%zu +%zu:%zu: %s\n",
+                            i + 1, location.line, location.column, label.c_str()) < 0) return DocumentError;
+                ++review.errors;
+                review.failure = DocumentError;
+                documents.pop_back();
+                continue;
+            }
+        }
         if (report.name) {
             if (DocumentLaunch::same_object(report.report_file, doc.version)) {
                 report.mark(i, report.Recognition);
@@ -986,6 +1034,10 @@ int main(int argc, char **argv) {
         }
         if (!handlers[doc.mime].count++) types.push_back(doc.mime);
     }
+
+    // Re-read each selected source after the prompts. Subsequent matches
+    // share the result only while the exact file version remains current.
+    if (options.grep) for (auto &[key, source] : options.grep->sources) source.checked = false;
 
     // Export never consults or updates application associations.
     if (mode == Mode::Print0) {
@@ -1051,7 +1103,10 @@ int main(int argc, char **argv) {
         }
         if (options.review && mode != Mode::Choose) apps.clear();
     }
-    if (options.filtering()) return emit_paths(options, documents, handlers, versions);
+    if (options.filtering()) {
+        if (int error = emit_paths(options, documents, handlers, versions)) return error;
+        return review.failure;
+    }
     if (mode == Mode::List || mode == Mode::Query || (mode == Mode::Choose && !options.review && !report.name))
         for (const auto &doc : documents) if (!doc.current()) return doc.invalid();
     if (mode == Mode::List || mode == Mode::Query) {
@@ -1106,6 +1161,12 @@ int main(int argc, char **argv) {
         }
         if (options.remember) choices[doc.mime] = handler.app.id;
         if (doc.position.line) {
+            if (doc.grep && !doc.grep->verify(doc.input_index, doc)) {
+                fprintf(stderr, "xdg-open: skipping stale grep match #%zu: %s\n", doc.input_index + 1,
+                        printable(doc.path).c_str());
+                review.failure = DocumentError;
+                continue;
+            }
             if (!doc.current()) {
                 if (!report.name) return doc.invalid();
                 report.mark(doc.input_index, report.Changed);
