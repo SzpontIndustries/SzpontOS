@@ -1,6 +1,7 @@
 #pragma once
 
 #include <SzpontTerminal/TerminalWidget.hpp>
+#include <cstdio>
 #include <set>
 
 namespace SzponTerm {
@@ -10,6 +11,7 @@ public:
     explicit TerminalTabs(SzpontUI::Window &window);
     ~TerminalTabs() override;
     void add_tab(const std::vector<std::string> &command = {}, const std::string &title = {});
+    void restore_session(const std::string &title = {});
     void launch_error(const std::string &message);
     void close_window();
     void sync_attention();
@@ -18,6 +20,18 @@ public:
 
 private:
     using Tab = std::shared_ptr<SzpontTerminal::TerminalWidget>;
+    void start_tab(const std::vector<std::string> &command, const std::string &title,
+                   const std::string &directory);
+    void restore_next();
+    void clear_session();
+    void save_session();
+    void session_notice(const std::string &message);
+    file_version_t session_version_{};
+    bool save_on_close_{};
+    std::vector<std::string> restore_dirs_;
+    size_t restore_index_{}, restore_active_{};
+    std::weak_ptr<SzpontTerminal::TerminalWidget> restored_active_;
+    std::string restore_title_;
     void attach_tab(Tab tab);
     Tab pending_;
     using Review = std::vector<SzpontTerminal::TerminalSession::Activity>;
