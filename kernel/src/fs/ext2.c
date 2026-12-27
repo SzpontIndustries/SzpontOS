@@ -232,6 +232,7 @@ static int ext2_abort_edit(ext2_edit_t *edit, int cause) {
     if (!rc && edit->undo) rc = block_flush(fs->dev);
     ext2_finish_edit(edit);
     if (!rc) return cause;
+    klog_error("ext2: %s rollback failed (%d) after operation error %d", fs->dev->name, rc, cause);
     ext2_metadata_fault(fs, rc);
     return ENOTRECOVERABLE_ERR;
 }
@@ -856,7 +857,7 @@ static vfs_dirent_t *ext2_readdir(vfs_node_t *node, uint32_t index) {
     return ext2_readdir_checked(node, index, &entry) ? NULL : entry;
 }
 
-static vfs_node_t *ext2_get_node(ext2_fs_t *fs, uint32_t ino) {
+static vfs_node_t *ext2_get_node_from(ext2_fs_t *fs, uint32_t ino, const ext2_inode_t *known) {
     ext2_node_info_t **slot = &fs->nodes[ino % EXT2_INODE_BUCKETS];
     while (*slot) {
         ext2_node_info_t *p = *slot;
@@ -869,7 +870,8 @@ static vfs_node_t *ext2_get_node(ext2_fs_t *fs, uint32_t ino) {
         } else slot = &p->next;
     }
     ext2_inode_t inode;
-    if (ext2_read_inode(fs, ino, &inode)) return NULL;
+    if (known) inode = *known;
+    else if (ext2_read_inode(fs, ino, &inode)) return NULL;
     if (!inode.i_links_count) return NULL;
     ext2_node_info_t *info = kzalloc(sizeof(*info));
     if (!info) return NULL;
@@ -892,16 +894,52 @@ static vfs_node_t *ext2_get_node(ext2_fs_t *fs, uint32_t ino) {
     return node;
 }
 
+static vfs_node_t *ext2_get_node(ext2_fs_t *fs, uint32_t ino) {
+    return ext2_get_node_from(fs, ino, NULL);
+}
+
 static uint16_t ext2_dir_need(size_t len) {
     return (uint16_t)((8 + len + 3) & ~3U);
 }
 
-static int ext2_add_dir_entry(ext2_fs_t *fs, ext2_inode_t *dir, uint32_t ino,
-                              uint8_t type, const char *name, ext2_edit_t *edit) {
+/* Prepare directory records off-cache. In particular, two names in the same
+ * block must share an image, even when insertion splits the record directly
+ * preceding the source. Only the final write enters the undo chain. */
+typedef struct {
+    uint32_t block;
+    uint8_t *data;
+} ext2_dir_image_t;
+
+static int ext2_copy_dir_block(ext2_fs_t *fs, buffer_t *buf, ext2_dir_image_t *image) {
+    image->data = kmalloc(fs->block_size);
+    if (!image->data) return -12;
+    image->block = buf->block_no;
+    memcpy(image->data, buf->data, fs->block_size);
+    return 0;
+}
+
+static int ext2_write_dir_block(ext2_edit_t *edit, const ext2_dir_image_t *image) {
+    ext2_fs_t *fs = edit->fs;
+    buffer_t *buf = bread(fs->dev, image->block, fs->block_size);
+    if (!buf) return EIO_ERR;
+    int rc = ext2_save_block(edit, buf, 0, 0, NULL, 0);
+    if (!rc) {
+        memcpy(buf->data, image->data, fs->block_size);
+        buf->dirty = true;
+        rc = bwrite(buf);
+    }
+    brelse(buf);
+    return rc;
+}
+
+static int ext2_prepare_add(ext2_fs_t *fs, ext2_inode_t *dir, uint32_t ino,
+                            uint8_t type, const char *name, ext2_edit_t *edit,
+                            ext2_dir_image_t *image) {
     size_t len = strlen(name);
     if (!len || len > EXT2_NAME_LEN) return EINVAL_ERR;
     uint16_t need = ext2_dir_need(len);
-    uint32_t blocks = DIV_ROUND_UP(dir->i_size, fs->block_size);
+    if (dir->i_size % fs->block_size) return EIO_ERR;
+    uint32_t blocks = dir->i_size / fs->block_size;
     for (uint32_t index = 0; index < blocks; ++index) {
         uint32_t disk = 0;
         if (ext2_lookup_block(fs, dir, index, &disk) || !disk) return EIO_ERR;
@@ -915,70 +953,77 @@ static int ext2_add_dir_entry(ext2_fs_t *fs, ext2_inode_t *dir, uint32_t ino,
             uint16_t ideal = ext2_dir_need(entry->name_len);
             if ((!entry->inode && entry->rec_len >= need) ||
                 (entry->inode && entry->rec_len >= ideal + need)) {
-                int rc = ext2_save_block(edit, buf, 0, 0, NULL, 0);
-                if (rc) { brelse(buf); return rc; }
+                int rc = ext2_copy_dir_block(fs, buf, image);
+                brelse(buf);
+                if (rc) return rc;
+                entry = (ext2_dir_entry_t *)(image->data + off);
                 uint16_t available = entry->rec_len;
                 if (entry->inode) {
                     entry->rec_len = ideal;
                     ext2_dir_entry_t *next = (ext2_dir_entry_t *)((uint8_t *)entry + ideal);
-                    memset(next, 0, available - ideal);
                     next->rec_len = available - ideal;
                     entry = next;
                 }
                 uint16_t slot_len = entry->rec_len;
                 memset(entry, 0, slot_len);
                 entry->inode = ino;
-                entry->rec_len = slot_len < need ? need : slot_len;
+                entry->rec_len = slot_len;
                 entry->name_len = (uint8_t)len;
                 entry->file_type = type;
                 memcpy(entry->name, name, len);
-                buf->dirty = true;
-                rc = bwrite(buf);
-                brelse(buf);
-                if (!rc) dir->i_mtime = dir->i_ctime = rtc_get_current_epoch();
-                return rc;
+                dir->i_mtime = dir->i_ctime = rtc_get_current_epoch();
+                return 0;
             }
             off += entry->rec_len;
             if (off == fs->block_size) break;
         }
         brelse(buf);
+        if (off != fs->block_size) return EIO_ERR;
     }
     uint32_t index = blocks;
     if ((index + 1ULL) * fs->block_size > UINT32_MAX) return EFBIG_ERR;
     uint32_t disk = 0;
     int rc = ext2_alloc_inode_block(fs, dir, index, &disk, edit);
     if (rc) return rc;
-    buffer_t *buf = bread(fs->dev, disk, fs->block_size);
-    if (!buf) return EIO_ERR;
-    rc = ext2_save_block(edit, buf, 0, 0, NULL, 0);
-    if (rc) { brelse(buf); return rc; }
-    memset(buf->data, 0, fs->block_size);
-    ext2_dir_entry_t *entry = (ext2_dir_entry_t *)buf->data;
+    image->block = disk;
+    image->data = kzalloc(fs->block_size);
+    if (!image->data) return -12;
+    ext2_dir_entry_t *entry = (ext2_dir_entry_t *)image->data;
     entry->inode = ino;
     entry->rec_len = fs->block_size;
     entry->name_len = (uint8_t)len;
     entry->file_type = type;
     memcpy(entry->name, name, len);
-    buf->dirty = true;
-    rc = bwrite(buf);
-    brelse(buf);
-    if (rc) return rc;
-    if (dir->i_size < (index + 1) * fs->block_size) dir->i_size = (index + 1) * fs->block_size;
+    dir->i_size += fs->block_size;
     dir->i_mtime = dir->i_ctime = rtc_get_current_epoch();
     return 0;
 }
 
+static int ext2_add_dir_entry(ext2_fs_t *fs, ext2_inode_t *dir, uint32_t ino,
+                              uint8_t type, const char *name, ext2_edit_t *edit) {
+    ext2_dir_image_t image = {0};
+    int rc = ext2_prepare_add(fs, dir, ino, type, name, edit, &image);
+    if (!rc) rc = ext2_write_dir_block(edit, &image);
+    kfree(image.data);
+    return rc;
+}
+
+typedef struct {
+    uint32_t block, offset;
+    uint16_t length;
+} ext2_slot_t;
+
 static int ext2_find_entry(ext2_fs_t *fs, const ext2_inode_t *dir, const char *name,
-                           uint32_t *out_ino, uint8_t *out_type, uint32_t *out_block,
-                           uint32_t *out_offset, uint32_t *out_previous) {
+                           uint32_t *out_ino, uint8_t *out_type, ext2_slot_t *slot) {
     size_t want = strlen(name);
-    uint32_t blocks = DIV_ROUND_UP(dir->i_size, fs->block_size);
+    if (!dir->i_size || dir->i_size % fs->block_size) return EIO_ERR;
+    uint32_t blocks = dir->i_size / fs->block_size;
     for (uint32_t index = 0; index < blocks; ++index) {
         uint32_t disk = 0;
         if (ext2_lookup_block(fs, dir, index, &disk) || !disk) return EIO_ERR;
         buffer_t *buf = bread(fs->dev, disk, fs->block_size);
         if (!buf) return EIO_ERR;
-        uint32_t off = 0, previous = UINT32_MAX;
+        uint32_t off = 0;
         while (off + 8 <= fs->block_size) {
             ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(buf->data + off);
             if (entry->rec_len < 8 || (entry->rec_len & 3) || entry->rec_len > fs->block_size - off ||
@@ -986,13 +1031,10 @@ static int ext2_find_entry(ext2_fs_t *fs, const ext2_inode_t *dir, const char *n
             if (entry->inode && entry->name_len == want && !strncmp(entry->name, name, want)) {
                 if (out_ino) *out_ino = entry->inode;
                 if (out_type) *out_type = entry->file_type;
-                if (out_block) *out_block = disk;
-                if (out_offset) *out_offset = off;
-                if (out_previous) *out_previous = previous;
+                if (slot) *slot = (ext2_slot_t){disk, off, entry->rec_len};
                 brelse(buf);
                 return 0;
             }
-            previous = off;
             off += entry->rec_len;
             if (off == fs->block_size) break;
         }
@@ -1007,7 +1049,7 @@ static vfs_node_t *ext2_finddir_checked(vfs_node_t *node, const char *name, int 
     if (!info || !name) { *error = EINVAL_ERR; return NULL; }
     EXT2_GUARD(info->fs);
     uint32_t child;
-    int rc = ext2_find_entry(info->fs, &info->inode, name, &child, NULL, NULL, NULL, NULL);
+    int rc = ext2_find_entry(info->fs, &info->inode, name, &child, NULL, NULL);
     if (rc) { *error = rc; return NULL; }
     vfs_node_t *found = ext2_get_node(info->fs, child);
     if (!found || vfs_pin_lookup(found)) { *error = EIO_ERR; return NULL; }
@@ -1019,28 +1061,30 @@ static vfs_node_t *ext2_finddir(vfs_node_t *node, const char *name) {
     return ext2_finddir_checked(node, name, &error);
 }
 
-static int ext2_remove_dir_entry(ext2_fs_t *fs, const ext2_inode_t *dir, const char *name,
-                                  ext2_edit_t *edit) {
-    uint32_t disk = 0, off = 0, previous = UINT32_MAX;
-    int rc = ext2_find_entry(fs, dir, name, NULL, NULL, &disk, &off, &previous);
-    if (rc) return rc;
-    buffer_t *buf = bread(fs->dev, disk, fs->block_size);
+static int ext2_load_dir_block(ext2_fs_t *fs, ext2_slot_t slot, ext2_dir_image_t *image) {
+    buffer_t *buf = bread(fs->dev, slot.block, fs->block_size);
     if (!buf) return EIO_ERR;
-    rc = ext2_save_block(edit, buf, 0, 0, NULL, 0);
-    if (rc) { brelse(buf); return rc; }
-    ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(buf->data + off);
-    if (previous != UINT32_MAX) {
-        ext2_dir_entry_t *prev = (ext2_dir_entry_t *)(buf->data + previous);
+    int rc = ext2_copy_dir_block(fs, buf, image);
+    brelse(buf);
+    return rc;
+}
+
+static int ext2_detach_entry(ext2_dir_image_t *image, ext2_slot_t slot, uint32_t ino) {
+    ext2_dir_entry_t *prev = NULL;
+    for (uint32_t off = 0; off < slot.offset; off += prev->rec_len) {
+        prev = (ext2_dir_entry_t *)(image->data + off);
+        if (prev->rec_len < 8 || prev->rec_len > slot.offset - off) return EIO_ERR;
+    }
+    ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(image->data + slot.offset);
+    if (entry->inode != ino || entry->rec_len != slot.length) return EIO_ERR;
+    if (prev) {
         prev->rec_len += entry->rec_len;
     } else {
         entry->inode = 0;
         entry->name_len = 0;
         entry->file_type = EXT2_FT_UNKNOWN;
     }
-    buf->dirty = true;
-    rc = bwrite(buf);
-    brelse(buf);
-    return rc;
+    return 0;
 }
 
 static int ext2_free_inode_data(ext2_fs_t *fs, ext2_inode_t *inode) {
@@ -1124,7 +1168,7 @@ static void ext2_commit_unlink(ext2_fs_t *fs, uint32_t ino) {
 static int ext2_can_add(ext2_node_info_t *parent, const char *name) {
     if (parent->fs->readonly) return EROFS_ERR;
     if (!parent->inode.i_links_count) return ENOENT_ERR;
-    int rc = ext2_find_entry(parent->fs, &parent->inode, name, NULL, NULL, NULL, NULL, NULL);
+    int rc = ext2_find_entry(parent->fs, &parent->inode, name, NULL, NULL, NULL);
     if (!rc) return EEXIST_ERR;
     if (rc != ENOENT_ERR) return rc;
     return ext2_reap(parent->fs);
@@ -1221,58 +1265,75 @@ static int ext2_mkdir_version(vfs_node_t *parent, const char *name, mode_t mode,
     return ext2_create_entry(p, name, EXT2_S_IFDIR | (mode & 07777), NULL, out, NULL);
 }
 
-static bool ext2_dir_empty(ext2_fs_t *fs, const ext2_inode_t *inode) {
-    uint32_t blocks = DIV_ROUND_UP(inode->i_size, fs->block_size);
+static int ext2_check_empty(ext2_fs_t *fs, const ext2_inode_t *inode, uint32_t ino, uint32_t parent) {
+    if (!inode->i_size || inode->i_size % fs->block_size) return EIO_ERR;
+    uint32_t blocks = inode->i_size / fs->block_size;
+    bool dot = false, dotdot = false;
     for (uint32_t i = 0; i < blocks; ++i) {
         uint32_t disk = 0;
-        if (ext2_lookup_block(fs, inode, i, &disk) || !disk) return false;
+        int rc = ext2_lookup_block(fs, inode, i, &disk);
+        if (rc || !disk) return rc ? rc : EIO_ERR;
         buffer_t *buf = bread(fs->dev, disk, fs->block_size);
-        if (!buf) return false;
+        if (!buf) return EIO_ERR;
         uint32_t off = 0;
         while (off + 8 <= fs->block_size) {
             ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(buf->data + off);
             if (entry->rec_len < 8 || (entry->rec_len & 3) || entry->rec_len > fs->block_size - off ||
-                entry->name_len > entry->rec_len - 8) { brelse(buf); return false; }
-            if (entry->inode && !(entry->name_len == 1 && entry->name[0] == '.') &&
-                !(entry->name_len == 2 && entry->name[0] == '.' && entry->name[1] == '.')) {
-                brelse(buf); return false;
+                entry->name_len > entry->rec_len - 8) { brelse(buf); return EIO_ERR; }
+            if (entry->inode) {
+                if (entry->name_len == 1 && entry->name[0] == '.') {
+                    if (dot || entry->inode != ino) rc = EIO_ERR;
+                    dot = true;
+                } else if (entry->name_len == 2 && !memcmp(entry->name, "..", 2)) {
+                    if (dotdot || entry->inode != parent) rc = EIO_ERR;
+                    dotdot = true;
+                } else rc = entry->name_len ? ENOTEMPTY_ERR : EIO_ERR;
+                if (rc) { brelse(buf); return rc; }
             }
             off += entry->rec_len;
             if (off == fs->block_size) break;
         }
         brelse(buf);
-        if (off != fs->block_size) return false;
+        if (off != fs->block_size) return EIO_ERR;
     }
-    return true;
+    return dot && dotdot ? 0 : EIO_ERR;
 }
 
-static int ext2_prepare_unlink(ext2_fs_t *fs, uint32_t ino, ext2_inode_t *inode, bool directory) {
+static int ext2_prepare_unlink(ext2_node_info_t *parent, uint32_t ino, ext2_inode_t *inode, bool directory) {
+    if (directory) {
+        int rc = ext2_check_empty(parent->fs, inode, ino, parent->ino);
+        if (rc) return rc;
+        if (parent->inode.i_links_count <= 2) return EIO_ERR;
+    }
     if (!inode->i_links_count || (directory && inode->i_links_count != 2)) return EIO_ERR;
-    if (directory) inode->i_links_count = 0;
-    else inode->i_links_count--;
     /* Reserve the orphan holder before touching the namespace. It is also
      * the shared node for descriptors already open on the victim. */
-    if (!inode->i_links_count && !ext2_get_node(fs, ino)) return -12;
+    if ((directory || inode->i_links_count == 1) && !ext2_get_node_from(parent->fs, ino, inode)) return -12;
+    inode->i_links_count = directory ? 0 : inode->i_links_count - 1;
+    inode->i_ctime = rtc_get_current_epoch();
     return 0;
 }
 
-static int ext2_unlink_locked(ext2_node_info_t *p, const char *name, uint32_t ino,
+static int ext2_unlink_locked(ext2_node_info_t *p, ext2_slot_t slot, uint32_t ino,
                               ext2_inode_t inode, bool directory) {
     ext2_fs_t *fs = p->fs;
-    if (directory && !ext2_dir_empty(fs, &inode)) return ENOTEMPTY_ERR;
-    if (directory && p->inode.i_links_count <= 2) return EIO_ERR;
-    int rc = ext2_prepare_unlink(fs, ino, &inode, directory);
+    int rc = ext2_prepare_unlink(p, ino, &inode, directory);
     if (rc) return rc;
+    ext2_dir_image_t image = {0};
+    rc = ext2_load_dir_block(fs, slot, &image);
+    if (rc) return rc;
+    rc = ext2_detach_entry(&image, slot, ino);
     ext2_edit_t edit = {.fs = fs};
     ext2_inode_t parent = p->inode;
     parent.i_mtime = parent.i_ctime = rtc_get_current_epoch();
-    if (directory) {
+    if (!rc && directory) {
         parent.i_links_count--;
         rc = ext2_adjust_dir_count(fs, ino, -1, &edit);
     }
     if (!rc) rc = ext2_edit_inode(fs, p->ino, &parent, &edit);
     if (!rc) rc = ext2_edit_inode(fs, ino, &inode, &edit);
-    if (!rc) rc = ext2_remove_dir_entry(fs, &parent, name, &edit);
+    if (!rc) rc = ext2_write_dir_block(&edit, &image);
+    kfree(image.data);
     if (rc) return ext2_abort_edit(&edit, rc);
     ext2_finish_edit(&edit);
     ext2_changed(fs, p->ino);
@@ -1286,13 +1347,14 @@ static int ext2_dir_remove(vfs_node_t *parent, const char *name, bool directory)
     EXT2_GUARD(p->fs);
     if (p->fs->readonly) return EROFS_ERR;
     uint32_t ino;
-    int rc = ext2_find_entry(p->fs, &p->inode, name, &ino, NULL, NULL, NULL, NULL);
+    ext2_slot_t slot;
+    int rc = ext2_find_entry(p->fs, &p->inode, name, &ino, NULL, &slot);
     if (rc) return rc;
     ext2_inode_t inode;
     if ((rc = ext2_read_inode(p->fs, ino, &inode))) return rc;
     if (((inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR) != directory)
         return directory ? ENOTDIR_ERR : EISDIR_ERR;
-    return ext2_unlink_locked(p, name, ino, inode, directory);
+    return ext2_unlink_locked(p, slot, ino, inode, directory);
 }
 
 static int ext2_dir_unlink(vfs_node_t *parent, const char *name) {
@@ -1345,23 +1407,15 @@ static int ext2_stage(vfs_node_t *parent, const char *name, const char *target, 
     return target ? ext2_symlink_version(parent, name, target, out) : ext2_mkdir_version(parent, name, 0700, out);
 }
 
-/* Retarget an existing record in place, even on a full volume. */
-static int ext2_replace_entry(ext2_fs_t *fs, const ext2_inode_t *dir, const char *name,
-                               uint32_t ino, uint8_t type, ext2_edit_t *edit) {
-    uint32_t block, offset;
-    int rc = ext2_find_entry(fs, dir, name, NULL, NULL, &block, &offset, NULL);
+static int ext2_prepare_replace(ext2_fs_t *fs, ext2_slot_t slot, uint32_t expected,
+                                uint32_t ino, uint8_t type, ext2_dir_image_t *image) {
+    int rc = ext2_load_dir_block(fs, slot, image);
     if (rc) return rc;
-    buffer_t *buf = bread(fs->dev, block, fs->block_size);
-    if (!buf) return EIO_ERR;
-    rc = ext2_save_block(edit, buf, 0, 0, NULL, 0);
-    if (rc) { brelse(buf); return rc; }
-    ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(buf->data + offset);
+    ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(image->data + slot.offset);
+    if (entry->inode != expected || entry->rec_len != slot.length) return EIO_ERR;
     entry->inode = ino;
     entry->file_type = type;
-    buf->dirty = true;
-    rc = bwrite(buf);
-    brelse(buf);
-    return rc;
+    return 0;
 }
 
 static int ext2_check_move(ext2_fs_t *fs, uint32_t ino, uint32_t dest) {
@@ -1370,7 +1424,7 @@ static int ext2_check_move(ext2_fs_t *fs, uint32_t ino, uint32_t dest) {
         if (dest == EXT2_ROOT_INO) return 0;
         ext2_inode_t parent;
         int rc = ext2_read_inode(fs, dest, &parent);
-        if (!rc) rc = ext2_find_entry(fs, &parent, "..", &dest, NULL, NULL, NULL, NULL);
+        if (!rc) rc = ext2_find_entry(fs, &parent, "..", &dest, NULL, NULL);
         if (rc) return rc;
     }
     return EIO_ERR;
@@ -1380,20 +1434,18 @@ static int ext2_check_move(ext2_fs_t *fs, uint32_t ino, uint32_t dest) {
  * Drain all allocation updates and mark the volume clean BEFORE publishing
  * the name. No allocation or second directory entry is needed, and the
  * view is frozen so a reset after publication needs only read-only checks. */
-static int ext2_publish(ext2_node_info_t *parent, const char *from, const char *to) {
+static int ext2_publish(ext2_node_info_t *parent, ext2_slot_t slot, const char *to) {
     ext2_fs_t *fs = parent->fs;
-    uint32_t block, offset;
-    int rc = ext2_find_entry(fs, &parent->inode, from, NULL, NULL, &block, &offset, NULL);
-    if (rc) return rc;
+    int rc;
     if ((rc = ext2_reap(fs)) || fs->orphans) return rc ? rc : -16;
     if ((rc = bflush(fs->dev))) return rc;
     fs->sb.s_state = EXT2_VALID_FS;
     memset(fs->sb.s_last_mounted, 0, sizeof(fs->sb.s_last_mounted));
     fs->readonly = true;
     if ((rc = ext2_sync_super(fs)) || (rc = block_flush(fs->dev))) goto fault;
-    buffer_t *buf = bread(fs->dev, block, fs->block_size);
+    buffer_t *buf = bread(fs->dev, slot.block, fs->block_size);
     if (!buf) { rc = EIO_ERR; goto fault; }
-    ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(buf->data + offset);
+    ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(buf->data + slot.offset);
     entry->name_len = strlen(to);
     buf->dirty = true;
     rc = bwrite(buf);
@@ -1419,7 +1471,8 @@ static int ext2_dir_publish(vfs_node_t *old_parent, const char *old_name,
     if (fs->readonly) return EROFS_ERR;
     if (!oldp->inode.i_links_count || !newp->inode.i_links_count) return ENOENT_ERR;
     uint32_t ino = 0; uint8_t type = 0;
-    int rc = ext2_find_entry(fs, &oldp->inode, old_name, &ino, &type, NULL, NULL, NULL);
+    ext2_slot_t from, to = {0}, up = {0};
+    int rc = ext2_find_entry(fs, &oldp->inode, old_name, &ino, &type, &from);
     if (guard && (rc == ENOENT_ERR || (!rc && !ext2_matches(fs, ino, &guard->source)))) return -11;
     if (rc) return rc;
     ext2_inode_t source, target_inode;
@@ -1431,11 +1484,13 @@ static int ext2_dir_publish(vfs_node_t *old_parent, const char *old_name,
     }
     if (guard && !guard->tree && ((source.i_mode & EXT2_S_IFMT) != EXT2_S_IFREG || source.i_links_count != 1)) return -11;
     bool directory = (source.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR;
-    if (guard && !new_name) return ext2_unlink_locked(oldp, old_name, ino, source, directory);
+    if (guard && !new_name) return ext2_unlink_locked(oldp, from, ino, source, directory);
+    size_t len = new_name ? strlen(new_name) : 0;
+    if (!len || len > EXT2_NAME_LEN) return EINVAL_ERR;
     bool moving = directory && newp != oldp;
     if (moving && (rc = ext2_check_move(fs, ino, newp->ino))) return rc;
     uint32_t target = 0;
-    rc = ext2_find_entry(fs, &newp->inode, new_name, &target, NULL, NULL, NULL, NULL);
+    rc = ext2_find_entry(fs, &newp->inode, new_name, &target, NULL, &to);
     if (guard) {
         if (rc == ENOENT_ERR && !(flags & RENAME_NOREPLACE)) return -11;
         if (!rc && !(flags & RENAME_NOREPLACE) &&
@@ -1448,15 +1503,14 @@ static int ext2_dir_publish(vfs_node_t *old_parent, const char *old_name,
         if ((rc = ext2_read_inode(fs, target, &target_inode))) return rc;
         bool target_dir = (target_inode.i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR;
         if (directory != target_dir) return directory ? ENOTDIR_ERR : EISDIR_ERR;
-        if (directory && !ext2_dir_empty(fs, &target_inode)) return ENOTEMPTY_ERR;
-        rc = ext2_prepare_unlink(fs, target, &target_inode, directory);
+        rc = ext2_prepare_unlink(newp, target, &target_inode, directory);
         if (rc) return rc;
     } else {
         uint8_t operation[16];
-        if (newp == oldp && type == EXT2_FT_REG_FILE && strlen(new_name) < strlen(old_name) &&
-            !strncmp(old_name, new_name, strlen(new_name)) &&
+        if (newp == oldp && type == EXT2_FT_REG_FILE && len < strlen(old_name) &&
+            !strncmp(old_name, new_name, len) &&
             block_fresh_mount(fs->dev, operation) == SZPONT_BLK_FRESH_COMMIT)
-            return ext2_publish(oldp, old_name, new_name);
+            return ext2_publish(oldp, from, new_name);
     }
 
     ext2_inode_t old_dir = oldp->inode, new_dir = newp->inode;
@@ -1464,31 +1518,63 @@ static int ext2_dir_publish(vfs_node_t *old_parent, const char *old_name,
     uint32_t now = rtc_get_current_epoch();
     old_dir.i_mtime = old_dir.i_ctime = now;
     dest_dir->i_mtime = dest_dir->i_ctime = now;
-    if (target && directory) {
-        if (dest_dir->i_links_count <= 2) return EIO_ERR;
-        dest_dir->i_links_count--;
-    }
+    if (target && directory) dest_dir->i_links_count--;
     if (moving) {
         uint32_t dotdot;
-        rc = ext2_find_entry(fs, &source, "..", &dotdot, NULL, NULL, NULL, NULL);
-        if (rc || dotdot != oldp->ino || old_dir.i_links_count <= 2) return rc ? rc : EIO_ERR;
+        rc = ext2_find_entry(fs, &source, "..", &dotdot, NULL, &up);
+        if (rc) return rc == ENOENT_ERR ? EIO_ERR : rc;
+        if (dotdot != oldp->ino || old_dir.i_links_count <= 2 || source.i_links_count < 2) return EIO_ERR;
         if (dest_dir->i_links_count == UINT16_MAX) return -31;
         old_dir.i_links_count--;
         dest_dir->i_links_count++;
     }
 
+    /* Prepare all record changes before publishing any of them. Growth may
+     * reserve blocks and indirect pointers, covered by the same undo chain. */
     ext2_edit_t edit = {.fs = fs};
-    if (target) rc = ext2_replace_entry(fs, dest_dir, new_name, ino, type, &edit);
-    else rc = ext2_add_dir_entry(fs, dest_dir, ino, type, new_name, &edit);
+    ext2_dir_image_t src = {0}, dst = {0}, dotdot = {0};
+    rc = ext2_load_dir_block(fs, from, &src);
+    if (rc) goto done;
+    if (moving) {
+        rc = ext2_prepare_replace(fs, up, oldp->ino, newp->ino, EXT2_FT_DIR, &dotdot);
+        if (rc) goto done;
+    }
+    if (!target && oldp == newp && ext2_dir_need(len) <= from.length) {
+        ext2_dir_entry_t *entry = (ext2_dir_entry_t *)(src.data + from.offset);
+        entry->name_len = len;
+        memcpy(entry->name, new_name, len);
+    } else {
+        if (target) rc = ext2_prepare_replace(fs, to, target, ino, type, &dst);
+        else rc = ext2_prepare_add(fs, dest_dir, ino, type, new_name, &edit, &dst);
+        if (rc) goto done;
+        if (dst.block == src.block) {
+            if (oldp != newp || dest_dir->i_size != newp->inode.i_size) { rc = EIO_ERR; goto done; }
+            kfree(src.data);
+            src = dst;
+            dst = (ext2_dir_image_t){0};
+        }
+        rc = ext2_detach_entry(&src, from, ino);
+        if (rc) goto done;
+    }
+
+    /* Initialize an appended directory block before exposing its new size.
+     * Write existing names last, restoring the source first on failure. */
+    bool grew = dest_dir->i_size != newp->inode.i_size;
+    if (grew) rc = ext2_write_dir_block(&edit, &dst);
     if (!rc) rc = ext2_edit_inode(fs, newp->ino, dest_dir, &edit);
     if (!rc && newp != oldp) rc = ext2_edit_inode(fs, oldp->ino, &old_dir, &edit);
-    if (!rc && moving) rc = ext2_replace_entry(fs, &source, "..", newp->ino, EXT2_FT_DIR, &edit);
+    if (!rc && moving) rc = ext2_write_dir_block(&edit, &dotdot);
     if (!rc && target) rc = ext2_edit_inode(fs, target, &target_inode, &edit);
     if (!rc && target && directory) rc = ext2_adjust_dir_count(fs, target, -1, &edit);
-    /* Detach the source last: a failed write can then be rolled back before
-     * the destination or its storage is touched again. */
-    if (!rc) rc = ext2_remove_dir_entry(fs, &old_dir, old_name, &edit);
+    if (!rc && dst.data && !grew) rc = ext2_write_dir_block(&edit, &dst);
+    if (!rc) rc = ext2_write_dir_block(&edit, &src);
+done:
+    kfree(dotdot.data);
+    kfree(dst.data);
+    kfree(src.data);
     if (rc) return ext2_abort_edit(&edit, rc);
+    /* Published: only infallible bookkeeping remains. Last-close storage
+     * reclamation belongs to ext2_reap, never to the rename result. */
     ext2_finish_edit(&edit);
 
     ext2_changed(fs, oldp->ino);
