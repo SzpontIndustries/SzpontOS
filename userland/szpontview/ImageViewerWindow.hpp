@@ -5,6 +5,7 @@
 #include <array>
 #include <string>
 #include <set>
+#include <map>
 #include <vector>
 #include <memory>
 #include <cstdio>
@@ -52,7 +53,23 @@ private:
         bool matches_identity(const SzpontUI::FilePicker::OpenFile &file) const;
         bool matches_choice(const SzpontUI::FilePicker::OpenFile &file) const;
         bool matches(const Snapshot &other) const;
+        file_version_t token() const;
     } displayed_, observed_, folder_;
+    struct Entry : SzpontUI::FilePicker::OpenFile {
+        Snapshot pinned{};
+        bool accepts(const Snapshot &named) const;
+    };
+    using Files = std::vector<Entry>;
+    struct Audit;
+    std::unique_ptr<Audit> completed_;
+    std::map<int, std::string> watches_;
+    std::map<uint32_t, std::string> departures_;
+    std::map<std::string, std::string> moves_;
+    std::set<size_t> problems_;
+    bool auditing_{}, audit_again_{};
+    unsigned recovery_tick_{};
+    void check_collection(bool notified);
+    void apply_audit();
     int watch_fd_{-1};
     SzpontUI::TimerId poll_timer_{}, refresh_timer_{};
     bool missing_{false};
@@ -67,9 +84,9 @@ private:
         std::string path;
         unsigned long clipboard_owner{};
         std::string png;
-        std::shared_ptr<const Collection> collection;
+        std::shared_ptr<const Files> collection;
         // A single picker choice still uses ordinary folder navigation.
-        std::shared_ptr<const Collection> single_choice;
+        std::shared_ptr<const Files> single_choice;
         size_t position{};
         OpenMode mode{OpenMode::Exact};
         size_t remaining{};
@@ -171,11 +188,11 @@ private:
     void paste_image();
     void cancel_paste();
     void confirm_discard(std::function<void()> proceed);
-    bool open_selection(std::shared_ptr<const Collection> files, OpenMode mode);
+    bool open_selection(std::shared_ptr<const Files> files, OpenMode mode);
     void cancel_open();
     void choose_file();
     bool open_image(const std::string &path);
-    bool start_open(const std::string &path, std::shared_ptr<const Collection> collection,
+    bool start_open(const std::string &path, std::shared_ptr<const Files> collection,
                     size_t position, OpenMode mode = OpenMode::Exact, size_t remaining = 0,
                     unsigned long owner = 0, std::string png = {}, const Snapshot *required = nullptr,
                     bool approved = false);
