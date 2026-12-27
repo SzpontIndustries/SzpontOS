@@ -81,6 +81,14 @@ struct Document {
     StoreResult save(const Destination &target, const Buffer &buffer, std::string &error);
 };
 
+struct SessionBase {
+    file_version_t version{}, parent{};
+    unsigned long device{}, inode{}, mode{}, uid{}, gid{}, links{}, hash{};
+
+    static SessionBase capture(const Document &document);
+    DiskChange compare(const Document &document) const;
+};
+
 struct Recovery {
     Document document;
     Buffer buffer;
@@ -101,7 +109,7 @@ public:
     bool publish(const Document &document, const Buffer &buffer, std::string &error);
     bool remove(std::string &error);
     bool claim(Recovery &recovery, std::string &error, const Document *requested = nullptr,
-               bool require_identity = false);
+               bool require_identity = false, const SessionBase *session = nullptr);
 private:
     bool prepare(std::string &error);
     std::shared_ptr<Directory> directory_;
@@ -136,6 +144,8 @@ struct SessionTab {
     std::string path;
     size_t line{}, column{};
     bool active{}, wrap{}, numbers{};
+    SessionBase base{}; // Zero filesystem denotes an unverified legacy view.
+    std::shared_ptr<const Document> pending{}; // Hash immutable saved bytes on the I/O thread.
 };
 
 struct ClosedTab {

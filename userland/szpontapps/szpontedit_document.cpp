@@ -814,19 +814,26 @@ bool valid_name(const std::string &name) {
            name.find('\0') == name.npos && SzpontUI::Utf8::valid(name);
 }
 
-bool read_checked(int fd, file_version_t &expected, std::string_view magic, size_t limit, std::string &bytes) {
+bool read_manifest(int fd, file_version_t &expected, size_t minimum, size_t limit, std::string &bytes) {
     struct stat st{};
     if (!private_file(fd) || fversion(fd, &expected) || fstat(fd, &st) ||
-        st.st_size < off_t(magic.size() + sizeof(unsigned long)) ||
-        st.st_size > off_t(magic.size() + sizeof(unsigned long) + limit))
+        st.st_size < off_t(minimum) || st.st_size > off_t(minimum + limit))
         return false;
     bytes.resize(st.st_size);
     file_version_t after{};
-    if (!read_exact(fd, bytes.data(), bytes.size()) || fversion(fd, &after) || !same_version(expected, after)) return false;
+    return read_exact(fd, bytes.data(), bytes.size()) && !fversion(fd, &after) && same_version(expected, after);
+}
+
+bool verify_manifest(std::string &bytes, std::string_view magic) {
     unsigned long sum;
     std::memcpy(&sum, bytes.data() + bytes.size() - sizeof(sum), sizeof(sum));
     bytes.resize(bytes.size() - sizeof(sum));
     return fingerprint(bytes) == sum && !std::memcmp(bytes.data(), magic.data(), magic.size());
+}
+
+bool read_checked(int fd, file_version_t &expected, std::string_view magic, size_t limit, std::string &bytes) {
+    return read_manifest(fd, expected, magic.size() + sizeof(unsigned long), limit, bytes) &&
+           verify_manifest(bytes, magic);
 }
 
 bool read_recent(int fd, std::vector<RecentEntry> &items, file_version_t &expected) {
@@ -1059,9 +1066,28 @@ bool SessionStore::acquire() {
 }
 
 namespace {
-constexpr std::string_view session_magic = "SZEDTAB1";
+constexpr std::string_view legacy_magic = "SZEDTAB1", session_magic = "SZEDTAB2", tab_magic = "SZEDVIEW";
 constexpr size_t session_limit = 512;
 struct ViewRecord { size_t length, line, column, flags; };
+constexpr size_t tab_header = tab_magic.size() + sizeof(ViewRecord) + sizeof(SessionBase);
+}
+
+SessionBase SessionBase::capture(const Document &doc) {
+    const auto &id = doc.identity;
+    return {doc.version, doc.parent, id.st_dev, id.st_ino, id.st_mode, id.st_uid, id.st_gid,
+            id.st_nlink, fingerprint(doc.saved)};
+}
+
+DiskChange SessionBase::compare(const Document &doc) const {
+    if (!version.filesystem || !parent.filesystem) return DiskChange::Unavailable;
+    if (!same_generation(parent, doc.parent)) return DiskChange::Folder;
+    const auto &id = doc.identity;
+    if (!same_generation(version, doc.version) || device != id.st_dev || inode != id.st_ino)
+        return DiskChange::Replaced;
+    if (hash != fingerprint(doc.saved)) return DiskChange::Contents;
+    if (mode != id.st_mode || uid != id.st_uid || gid != id.st_gid || links != id.st_nlink)
+        return DiskChange::Metadata;
+    return same_version(version, doc.version) ? DiskChange::Unchanged : DiskChange::Contents;
 }
 
 bool SessionStore::load(std::vector<SessionTab> &tabs) {
@@ -1069,26 +1095,51 @@ bool SessionStore::load(std::vector<SessionTab> &tabs) {
     int fd = openat(directory_->fd, name_.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (fd < 0) return errno == ENOENT && !expected_.filesystem;
     std::string bytes;
-    bool ok = read_checked(fd, expected_, session_magic, session_limit * (sizeof(ViewRecord) + 4096), bytes);
+    bool ok = read_manifest(fd, expected_, session_magic.size() + sizeof(unsigned long),
+                            session_limit * (tab_header + 4096 + sizeof(unsigned long)), bytes);
     close(fd);
     if (!ok) return false;
+    const bool legacy = bytes.compare(0, legacy_magic.size(), legacy_magic) == 0;
+    if (!legacy && bytes.compare(0, session_magic.size(), session_magic)) return false;
+    const bool intact = verify_manifest(bytes, legacy ? legacy_magic : session_magic);
+    if (legacy && !intact) return false;
     std::string_view rest(bytes);
     rest.remove_prefix(session_magic.size());
     bool active = false;
-    while (!rest.empty()) {
-        ViewRecord r;
-        if (rest.size() < sizeof(r) || tabs.size() >= session_limit) return false;
-        std::memcpy(&r, rest.data(), sizeof(r));
-        rest.remove_prefix(sizeof(r));
-        if (r.length > rest.size() || r.length > 4096 || r.line > SzpontUI::max_text_bytes ||
-            r.column > 4 * SzpontUI::max_text_bytes || r.flags > 7 || (active && (r.flags & 1))) return false;
-        std::string path(rest.substr(0, r.length));
-        if (!valid_name(path)) return false;
-        tabs.push_back({std::move(path), r.line, r.column, bool(r.flags & 1), bool(r.flags & 2), bool(r.flags & 4)});
+    const bool empty = rest.empty();
+    while (!rest.empty() && tabs.size() < session_limit) {
+        ViewRecord r{};
+        SessionBase base{};
+        if (legacy) {
+            if (rest.size() < sizeof(r)) break;
+            std::memcpy(&r, rest.data(), sizeof(r));
+            rest.remove_prefix(sizeof(r));
+            if (r.length > rest.size()) break;
+        } else {
+            // A broken length must not hide subsequent independently checked views.
+            auto pos = rest.find(tab_magic);
+            if (pos == rest.npos) break;
+            auto record = rest.substr(pos);
+            if (record.size() < tab_header + sizeof(unsigned long)) break;
+            rest = record.substr(tab_magic.size());
+            std::memcpy(&r, rest.data(), sizeof(r));
+            if (r.length > 4096 || r.length > record.size() - tab_header - sizeof(unsigned long)) continue;
+            unsigned long sum;
+            std::memcpy(&sum, record.data() + tab_header + r.length, sizeof(sum));
+            if (sum != fingerprint(record.substr(0, tab_header + r.length))) continue;
+            std::memcpy(&base, rest.data() + sizeof(r), sizeof(base));
+            rest = record.substr(tab_header);
+        }
+        auto path = rest.substr(0, r.length);
+        rest.remove_prefix(r.length + (legacy ? 0 : sizeof(unsigned long)));
+        if (r.length > 4096 || r.line > SzpontUI::max_text_bytes ||
+            r.column > 4 * SzpontUI::max_text_bytes || r.flags > 7 ||
+            bool(base.version.filesystem) != bool(base.parent.filesystem) || !valid_name(std::string(path))) continue;
+        tabs.push_back({std::string(path), r.line, r.column, !active && bool(r.flags & 1),
+                        bool(r.flags & 2), bool(r.flags & 4), base});
         active |= tabs.back().active;
-        rest.remove_prefix(r.length);
     }
-    return true;
+    return (empty && intact) || !tabs.empty();
 }
 
 bool SessionStore::save(const std::vector<SessionTab> &tabs) {
@@ -1096,9 +1147,17 @@ bool SessionStore::save(const std::vector<SessionTab> &tabs) {
     std::string bytes(session_magic);
     for (const auto &tab : tabs) {
         if (!valid_name(tab.path)) return false;
+        auto base = tab.pending ? SessionBase::capture(*tab.pending) : tab.base;
+        if (tab.pending && (!base.version.filesystem || !base.parent.filesystem || tab.pending->path != tab.path))
+            return false;
+        auto start = bytes.size();
+        bytes += tab_magic;
         ViewRecord r{tab.path.size(), tab.line, tab.column, tab.active + 2UL * tab.wrap + 4UL * tab.numbers};
         bytes.append(reinterpret_cast<const char *>(&r), sizeof(r));
+        bytes.append(reinterpret_cast<const char *>(&base), sizeof(base));
         bytes += tab.path;
+        auto sum = fingerprint(std::string_view(bytes).substr(start));
+        bytes.append(reinterpret_cast<const char *>(&sum), sizeof(sum));
     }
     return write_checked(*directory_, name_, bytes, expected_, lease_);
 }
@@ -1138,7 +1197,8 @@ void Recovery::detach() {
     document.recovered = true;
 }
 
-bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *requested, bool require_identity) {
+bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *requested, bool require_identity,
+                          const SessionBase *session) {
     if (fd_ >= 0 || !prepare(error)) return false;
     int scan = dup(directory_->fd);
     if (scan < 0) return recovery_error(error, "scan");
@@ -1199,6 +1259,9 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
             continue;
         }
         int match = requested ? match_base(latest.document, *requested) : 0;
+        // Prefer the workspace's original base over a newer snapshot of a
+        // replacement that now happens to occupy the same path.
+        if (session && session->compare(latest.document) == DiskChange::Unchanged) match += 3;
         if (require_identity && !match) {
             close(lease);
             continue;
@@ -1233,6 +1296,10 @@ bool RecoveryStore::claim(Recovery &item, std::string &error, const Document *re
         return recovery_error(error, "session check", EAGAIN);
     }
     if (item.document.path.empty()) return true;
+    if (session && session->compare(item.document) != DiskChange::Unchanged) {
+        item.detach();
+        return true;
+    }
 
     // Open already decoded the requested file. A session scan has only
     // the saved path, so obtain an independent, stable disk image here.
@@ -1756,10 +1823,17 @@ void FileJob::run() {
                     confirm = true;
                     break;
                 }
-            } else if (error.empty() && view) {
-                entry.path = path;
-                entry.line = view->line;
-                entry.column = view->column;
+            } else if (view) {
+                if (reviewed) break; // Re-read the approved image; keep the original recovery lease.
+                if (error.empty()) {
+                    inspection.change = view->base.compare(document);
+                    confirm = inspection.change != DiskChange::Unchanged;
+                    if (!confirm) {
+                        entry.path = path;
+                        entry.line = view->line;
+                        entry.column = view->column;
+                    }
+                }
             } else if (error.empty() && !skip_position) {
                 FileJob lookup(Operation::ListRecent, generation, revision);
                 if (recent_operation(lookup)) {
@@ -1774,7 +1848,8 @@ void FileJob::run() {
             }
             if (!error.empty()) document.version = {};
             snapshot = std::make_unique<Recovery>();
-            if (!store->claim(*snapshot, recovery_error, &document, picked || reopen)) snapshot.reset();
+            if (!store->claim(*snapshot, recovery_error, &document, picked || reopen,
+                              view ? &view->base : nullptr)) snapshot.reset();
             if (error.empty() && document.inspect().change != DiskChange::Unchanged) {
                 error = "File changed while opening. Try again.";
                 if (picked) snapshot.reset();
