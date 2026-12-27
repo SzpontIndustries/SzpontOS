@@ -2,6 +2,7 @@
 #include "XdgApp.hpp"
 #include <algorithm>
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +20,9 @@ using namespace SzpontDesktop::XdgCli;
 namespace {
 constexpr const char *usage =
     "Usage: xdg-open [--list | --query | --reset | --choose | --app ID] [--remember] [--] PATH|file:///PATH ...\n"
+    "       xdg-open [--choose | --app ID] [--remember] +LINE[:COLUMN] [--] PATH|file:///PATH\n"
+    "  --line N [--column N]  Same as +LINE[:COLUMN] for one text file in SzpontEdit\n"
+    "                         Lines and character columns start at 1; column defaults to 1\n"
     "  --list       List compatible applications per MIME type (* = default)\n"
     "  --query      Print MIME type and default application ID\n"
     "  --reset      Remove account overrides without opening documents\n"
@@ -27,8 +31,30 @@ constexpr const char *usage =
     "  --remember   Save --choose or --app selections for this account\n";
 
 enum class Mode { Open, List, Query, Reset, Choose, App };
+struct Position {
+    size_t line{}, column{};
+
+    static bool number(std::string_view text, size_t &value) {
+        if (value || text.empty()) return false;
+        const auto end = text.data() + text.size();
+        const auto result = std::from_chars(text.data(), end, value);
+        return result.ec == std::errc{} && result.ptr == end && value != 0;
+    }
+
+    bool parse(std::string_view arg) {
+        if (line || column || arg.empty() || arg.front() != '+') return false;
+        arg.remove_prefix(1);
+        const auto colon = arg.find(':');
+        if (!number(arg.substr(0, colon), line)) return false;
+        if (colon == arg.npos) column = 1;
+        else if (!number(arg.substr(colon + 1), column)) return false;
+        return true;
+    }
+};
+
 struct Options {
     Mode mode{Mode::Open};
+    Position position;
     bool remember{};
     std::string id;
     std::vector<const char *> operands;
@@ -39,18 +65,26 @@ struct Options {
         if (DocumentLaunch::present(argc, argv)) {
             // The launcher checksums the action and one absolute document path
             // together. Never retry a damaged request as ordinary CLI input.
-            if (argc != 4) return false;
-            folder = !strcmp(argv[2], DocumentLaunch::containing_folder);
-            if ((!folder && strcmp(argv[2], "--")) ||
-                !DocumentLaunch::decode(argc, argv, 3, DocumentLaunch::opener, approved)) return false;
-            operands.push_back(argv[3]);
+            if (argc != 4 && argc != 5) return false;
+            const int file = argc - 1;
+            folder = !strcmp(argv[file - 1], DocumentLaunch::containing_folder);
+            if ((!folder && strcmp(argv[file - 1], "--")) ||
+                (argc == 5 && (folder || !position.parse(argv[2]))) ||
+                !DocumentLaunch::decode(argc, argv, file, DocumentLaunch::opener, approved)) return false;
+            operands.push_back(argv[file]);
             return true;
         }
         bool options = true;
         for (int i = 1; i < argc; ++i) {
             std::string_view arg(argv[i]);
-            if (!options || arg.empty() || arg.front() != '-') operands.push_back(argv[i]);
+            if (options && !arg.empty() && arg.front() == '+') {
+                if (!position.parse(arg)) return invalid_position();
+            } else if (!options || arg.empty() || arg.front() != '-') operands.push_back(argv[i]);
             else if (arg == "--") options = false;
+            else if (arg == "--line" || arg == "--column") {
+                auto &value = arg == "--line" ? position.line : position.column;
+                if (++i == argc || !Position::number(argv[i], value)) return invalid_position();
+            }
             else if (arg == "--remember" && !remember) remember = true;
             else if (mode != Mode::Open) return false;
             else if (arg == "--list") mode = Mode::List;
@@ -64,8 +98,26 @@ struct Options {
                 if (id.empty() || id.front() == '-' || id.find_first_of("/;\r\n") != id.npos) return false;
             } else return false;
         }
+        if (position.line || position.column) {
+            if (!position.line) return invalid_position();
+            if (!position.column) position.column = 1;
+            if (operands.size() != 1 || mode == Mode::List || mode == Mode::Query || mode == Mode::Reset) {
+                fputs("xdg-open: a position requires opening exactly one document\n", stderr);
+                return false;
+            }
+        }
         return !operands.empty() && (!remember || mode == Mode::Choose || mode == Mode::App);
     }
+
+    static bool invalid_position() {
+        fputs("xdg-open: expected one positive decimal line and an optional positive decimal column\n", stderr);
+        return false;
+    }
+};
+
+struct OpenDocument : Document {
+    Position position;
+    explicit OpenDocument(Position location) : Document("xdg-open"), position(location) {}
 };
 
 struct Handler {
@@ -123,7 +175,7 @@ int choose(int tty, const std::string &mime, Handler &handler) {
 
 struct Batch {
     const Handler *handler;
-    std::vector<Document> documents;
+    std::vector<OpenDocument> documents;
 
     int validate(size_t start, size_t count, Mode mode, std::vector<DocumentLaunch::File> *files = nullptr) const {
         std::set<std::string> types;
@@ -144,7 +196,9 @@ struct Batch {
                 if (szpont_lversion(grandparent.empty() ? "/" : grandparent.c_str(), &outer))
                     return doc.invalid();
                 files->push_back({doc.parent, doc.directory, outer});
-            } else if (files) files->push_back({doc.path, doc.version, doc.directory});
+            } else if (files) {
+                files->push_back({doc.path, doc.version, doc.directory, doc.position.line, doc.position.column});
+            }
         }
         // A shared %F/%U entry must still be eligible for every type in this exec.
         for (const auto &mime : types) {
@@ -206,13 +260,17 @@ int main(int argc, char **argv) {
     }
     const auto mode = options.mode;
     const bool persist = options.remember || mode == Mode::Reset;
-    std::vector<Document> documents;
+    std::vector<OpenDocument> documents;
     std::map<std::string, Handler> handlers;
     std::vector<std::string> types;
     for (auto operand : options.operands) {
-        auto &doc = documents.emplace_back("xdg-open");
+        auto &doc = documents.emplace_back(options.position);
         const auto *approval = options.approved.empty() ? nullptr : &options.approved.front();
         if (!doc.prepare(operand, approval, options.folder)) return doc.invalid();
+        if (doc.position.line && doc.mime != "text/plain" && XdgRegistry::document_parent(doc.mime) != "text/plain") {
+            doc.fail("a position requires a text document");
+            return doc.invalid();
+        }
         if (!handlers[doc.mime].count++) types.push_back(doc.mime);
     }
 
@@ -265,6 +323,14 @@ int main(int argc, char **argv) {
     std::vector<Batch> batches;
     for (auto &doc : documents) {
         auto &handler = handlers.at(doc.mime);
+        if (doc.position.line) {
+            if (!doc.current()) return doc.invalid();
+            if (handler.app.document_receiver() != XdgApp::Receiver::Editor) {
+                fprintf(stderr, "xdg-open: %s cannot open a text position; use --app szpontedit\n",
+                        printable(handler.app.id).c_str());
+                return AssociationError;
+            }
+        }
         if (options.remember) choices[doc.mime] = handler.app.id;
         const auto limit = mode == Mode::Reset ? documents.size() : handler.app.document_batch_size();
         auto batch = std::find_if(batches.begin(), batches.end(), [&](const Batch &candidate) {
