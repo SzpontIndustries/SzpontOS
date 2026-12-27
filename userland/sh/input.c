@@ -35,6 +35,7 @@
 #include <stdio.h>	/* defines BUFSIZ */
 #include <fcntl.h>
 #include <errno.h>
+#include <ctype.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <termios.h>
@@ -706,7 +707,7 @@ record_edit(struct editbuf *b, int start, const char *text, int n,
 			s = last;
 	}
 	int capacity = s->text.capacity;
-	if (!insert_text(&s->text, text, n))
+	if (n && !insert_text(&s->text, text, n))
 		return 0;
 	s->after = after;
 	log->bytes += s->text.capacity - capacity;
@@ -731,7 +732,8 @@ static int
 edit_insert(struct editbuf *b, const char *text, int n, int overlap,
     enum edit_kind kind)
 {
-	if (n && (!reserve(b, b->len + n) ||
+	/* Even a fully overlapping completion advances the cursor. */
+	if ((n || overlap) && (!reserve(b, b->len + n) ||
 	    !record_edit(b, b->pos, text, n, kind, b->pos + n + overlap)))
 		return 0;
 	if (n)
@@ -757,7 +759,7 @@ replay_edit(struct editbuf *b, int redo)
 	struct edit_step *s = &log->steps[log->applied - !redo];
 	if (redo == s->removal)
 		erase_range(b, s->start, s->start + s->text.len);
-	else {
+	else if (s->text.len) {
 		/* The buffer never shrinks, so the previous state always fits. */
 		b->pos = s->start;
 		insert_text(b, s->text.data, s->text.len);
@@ -766,13 +768,16 @@ replay_edit(struct editbuf *b, int redo)
 	log->applied += redo ? 1 : -1;
 }
 
+/* Ctrl-W treats a path as one whitespace-delimited argument. Meta word
+ * commands can instead stop at punctuation inside a path or option. */
 static int
-word_boundary(const struct editbuf *b, int forward)
+word_boundary(const struct editbuf *b, int forward, int whitespace_only)
 {
 	int pos = b->pos, in_word = 0;
 	while (forward ? pos < b->len : pos > 0) {
 		int at = forward ? pos : prev_char(b->data, pos);
-		if (!strchr(" \t\r\n\v\f", b->data[at]))
+		unsigned char c = b->data[at];
+		if (whitespace_only ? !isspace(c) : (c >= 128 || isalnum(c)))
 			in_word = 1;
 		else if (in_word)
 			break;
@@ -781,10 +786,31 @@ word_boundary(const struct editbuf *b, int forward)
 	return pos;
 }
 
+/* Consecutive kills form one yank in source order, but each remains a
+ * separate undo step. Reserve both buffers before changing either one. */
+static int
+delete_range(struct editbuf *b, int start, int end, struct editbuf *cut,
+    int consecutive)
+{
+	int n = end - start;
+	int keep = cut && consecutive ? cut->len : 0;
+	if ((cut && !reserve(cut, keep + n)) ||
+	    !record_edit(b, start, b->data + start, n, EDIT_ERASE, start))
+		return 0;
+	if (cut) {
+		cut->len = keep;
+		cut->data[keep] = '\0';
+		cut->pos = start < b->pos ? 0 : keep;
+		insert_text(cut, b->data + start, n);
+	}
+	erase_range(b, start, end);
+	return 1;
+}
+
 /* A preview borrows history text. Neither the current line nor its history
  * draft changes until the user explicitly accepts a match. */
 struct history_search {
-	struct editbuf query;
+	struct editbuf query, killed;
 	int step, match; /* step == 0 outside search; match == -1 on failure */
 };
 
@@ -1361,6 +1387,7 @@ search_key(int key, struct display *d, struct editbuf *line,
 				break;
 			}
 			forget_edits(&s->query);
+			s->killed.len = 0;
 			s->query.len = s->query.pos = 0;
 			s->query.data[0] = '\0';
 		}
@@ -1467,13 +1494,14 @@ receive_paste(struct editbuf *b, struct editbuf *paste, struct display *d,
 	return 1;
 }
 
-enum { KEY_DELETE = 256, KEY_WORD_BACK, KEY_WORD_FORWARD };
+enum { KEY_DELETE = 256, KEY_WORD_BACK, KEY_WORD_FORWARD, KEY_KILL_WORD };
 
 static int
 meta_key(unsigned char c)
 {
 	switch (c) {
 	case 'b': case 'B': return KEY_WORD_BACK;
+	case 'd': case 'D': return KEY_KILL_WORD;
 	case 'f': case 'F': return KEY_WORD_FORWARD;
 	case '_': case 31: return 30; /* Meta-_ / Meta-Ctrl-_ */
 	default: return 0;
@@ -1528,6 +1556,7 @@ interactive_readline(int fd)
 	int bracketed = paste_terminal();
 	int hist, failed = decoder.pasting ? 2 : 0;
 	int result = -1, used = 0, saved_errno, repeat_tab = 0;
+	int last_kill = 0;
 	char pending[4];
 
 	if (tcgetattr(fd, &orig) < 0)
@@ -1561,6 +1590,7 @@ interactive_readline(int fd)
 			if (!ready && escape) {
 				decoder.used = 0;
 				search->step = 0;
+				last_kill = 0;
 			}
 			if (update_size(fd, &d) || (!ready && escape))
 				redraw(&d, &line);
@@ -1580,6 +1610,7 @@ interactive_readline(int fd)
 		struct editbuf *b = search->step ? &search->query : &line;
 		int oldlen = b->len;
 		if (decoder.pasting) {
+			last_kill = 0;
 			for (int i = 0; i < n; i++) {
 				if (receive_paste(b, &paste, &d, &failed, bytes[i])) {
 					align_cursor(b);
@@ -1605,6 +1636,7 @@ interactive_readline(int fd)
 		    !meta_key(c)) {
 			decoder.used = 0;
 			search->step = 0;
+			last_kill = 0;
 			redraw(&d, &line);
 			b = &line;
 			oldlen = b->len;
@@ -1614,13 +1646,18 @@ interactive_readline(int fd)
 		int key = edit_key(c);
 		if (b->log && (key < 32 || key >= 256 || key == 127))
 			b->log->typing = 0;
+		if (!key) /* Wait for the full Meta/CSI key before ending a kill. */
+			continue;
+		int consecutive = last_kill;
+		last_kill = 0;
 		if (search_key(key, &d, &line, &draft, &hist)) {
 			redraw(&d, &line);
 			continue;
 		}
+		struct editbuf *clipboard = search->step ? &search->killed : &killed;
+		struct editbuf *cut = NULL;
 		int start = b->pos, end = b->pos;
 		switch (key) {
-		case 0: continue;
 		case '\r': case '\n':
 			if (line.pos != line.len) {
 				line.pos = line.len;
@@ -1655,7 +1692,7 @@ interactive_readline(int fd)
 			if (b->pos < b->len) b->pos = next_char(b->data, b->pos);
 			break;
 		case KEY_WORD_BACK: case KEY_WORD_FORWARD:
-			b->pos = word_boundary(b, key == KEY_WORD_FORWARD);
+			b->pos = word_boundary(b, key == KEY_WORD_FORWARD, 0);
 			break;
 		case 16: case 14:
 			recall(&line, &draft, &hist, key == 16 ? -1 : 1, &d);
@@ -1667,12 +1704,17 @@ interactive_readline(int fd)
 		case 31: case 30: /* Ctrl-_ undo, Ctrl-^ redo */
 			replay_edit(b, key == 30);
 			break;
-		case 21: case 11: case 23: /* Ctrl-U, Ctrl-K, Ctrl-W */
-			if (key == 11) end = b->len;
-			else start = key == 21 ? 0 : word_boundary(b, 0);
+		case KEY_KILL_WORD: case 11: /* Alt-D, Ctrl-K */
+			cut = clipboard;
+			end = key == 11 ? b->len : word_boundary(b, 1, 0);
+			break;
+		case 21: case 23: /* Ctrl-U, Ctrl-W */
+			cut = clipboard;
+			start = key == 21 ? 0 : word_boundary(b, 0, 1);
 			break;
 		case 25: /* Ctrl-Y */
-			if (killed.len && !edit_insert(b, killed.data, killed.len, 0, EDIT_INSERT))
+			if (clipboard->len && !edit_insert(b, clipboard->data,
+			    clipboard->len, 0, EDIT_INSERT))
 				input_full(&d);
 			break;
 		case '\b': case 127:
@@ -1704,18 +1746,11 @@ interactive_readline(int fd)
 			}
 		}
 		if (start < end) {
-			int cut = key == 21 || key == 11 || key == 23;
-			if ((cut && !reserve(&killed, end - start)) ||
-			    !record_edit(b, start, b->data + start, end - start, EDIT_ERASE, start)) {
+			if (!delete_range(b, start, end, cut, consecutive)) {
 				input_full(&d);
 				continue;
 			}
-			if (cut) {
-				killed.len = end - start;
-				memcpy(killed.data, b->data + start, killed.len);
-				killed.data[killed.len] = '\0';
-			}
-			erase_range(b, start, end);
+			last_kill = cut != NULL;
 		}
 		align_cursor(b);
 		if (search->step && oldlen != b->len)
@@ -1753,6 +1788,7 @@ done:
 	free(draft.data);
 	free(paste.data);
 	free(killed.data);
+	free(search->killed.data);
 	free(search->query.data);
 	INTON;
 	errno = saved_errno;
