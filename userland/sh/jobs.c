@@ -42,6 +42,7 @@
 #include <paths.h>
 #include <signal.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -1184,8 +1185,8 @@ vforkexecshell(struct job *jp, char **argv, char **envp, const char *path, int i
  * confuse this approach.
  */
 
-int
-waitforjob(struct job *jp, int *signaled)
+static int
+waitjob(struct job *jp, int *signaled, int editing)
 {
 #if JOBS
 	int propagate_int = jp->jobctl && jp->foreground;
@@ -1197,7 +1198,7 @@ waitforjob(struct job *jp, int *signaled)
 	INTOFF;
 	TRACE(("waitforjob(%%%td) called\n", jp - jobtab + 1));
 	while (jp->state == 0)
-		if (dowait(DOWAIT_BLOCK | (Tflag ? DOWAIT_SIG |
+		if (dowait(DOWAIT_BLOCK | (Tflag && !editing ? DOWAIT_SIG |
 		    DOWAIT_SIG_TRAP : 0), jp) == -1) {
 			if (jp->state == 0 && errno != EINTR) {
 				int err = errno;
@@ -1207,6 +1208,8 @@ waitforjob(struct job *jp, int *signaled)
 #endif
 				error("wait: %s", strerror(err));
 			}
+			if (editing)
+				continue; /* Never run traps inside the line editor. */
 			jobindex = jp - jobtab;
 			dotrap();
 			jp = jobtab + jobindex;
@@ -1241,16 +1244,66 @@ waitforjob(struct job *jp, int *signaled)
 	if (! JOBS || jp->state == JOBDONE)
 		freejob(jp);
 	if (int_pending()) {
-		if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGINT)
+		if (editing || !WIFSIGNALED(status) || WTERMSIG(status) != SIGINT)
 			CLEAR_PENDING_INT;
+		if (editing)
+			st = 128 + SIGINT;
 	}
 #if JOBS
-	else if (rootshell && propagate_int &&
+	else if (!editing && rootshell && propagate_int &&
 			WIFSIGNALED(status) && WTERMSIG(status) == SIGINT)
 		kill(getpid(), SIGINT);
 #endif
 	INTON;
 	return st;
+}
+
+int
+waitforjob(struct job *jp, int *signaled)
+{
+	return waitjob(jp, signaled, 0);
+}
+
+/* Called with interrupts deferred by readline. A failed fork or interrupted
+ * editor must return to that same read, not unwind the parser or change $?. */
+int
+runeditorjob(const char *editor, const char *file)
+{
+	struct jmploc loc, *previous = handler;
+	int level = is_int_on(), saved = exitstatus;
+
+	if (!rootshell || !jobctl || !mflag || ttyfd < 0 || tty_job >= 0)
+		return -1;
+	if (setjmp(loc.loc)) {
+		handler = previous;
+		reclaimtty();
+		exitstatus = saved;
+		SETINTON(level);
+		return -1;
+	}
+	handler = &loc;
+	struct job *jp = makejob(NULL, 1);
+	if (forkshell(jp, NULL, FORK_FG) == 0) {
+		if (getpgrp() != getpid() || tcgetpgrp(ttyfd) != getpid())
+			_exit(126);
+		if (!strpbrk(editor, " \t\n")) {
+			char *argv[] = { NULL, (char *)editor, (char *)file, NULL };
+			shellexec(argv + 1, environment(), pathval(), 0);
+		}
+		/* Permit editor options as in fc, but keep the filename a single
+		 * argument and the command buffer entirely out of the script. */
+		char *cmd = stalloc(strlen(editor) + sizeof("exec  \"$1\""));
+		sprintf(cmd, "exec %s \"$1\"", editor);
+		char *args[] = { "sh", "-c", cmd, "sh", (char *)file, NULL };
+		execve(_PATH_BSHELL, args, environment());
+		_exit(127);
+	}
+	int status = waitjob(jp, NULL, 1);
+	if (jp->used && jp->state == JOBSTOPPED)
+		jp->ps[0].cmd = savestr(editor);
+	handler = previous;
+	exitstatus = saved;
+	return tcgetpgrp(ttyfd) == getpgrp() ? status : -1;
 }
 
 

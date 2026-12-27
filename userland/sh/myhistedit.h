@@ -44,6 +44,7 @@ void setterm(const char *);
 #endif
 
 #define SH_INPUT_LIMIT (1024 * 1024)
+int sh_edit_command(const char *, char [SH_INPUT_LIMIT + 2]);
 int sh_bind(int, char **);
 int sh_history_count(void);
 const char *sh_history_entry(int);

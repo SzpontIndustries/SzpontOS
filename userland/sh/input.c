@@ -1035,7 +1035,7 @@ search_history(struct history_search *s, int repeat)
 
 enum completion_kind { ARGUMENT, DIRECTORY, PROGRAM, PATH_PROGRAM, VARIABLE };
 enum { KEY_DELETE = 256, KEY_WORD_BACK, KEY_WORD_FORWARD, KEY_KILL_WORD,
-    KEY_BACKTAB, KEY_YANK_POP, KEY_PAGE_UP, KEY_PAGE_DOWN };
+    KEY_BACKTAB, KEY_YANK_POP, KEY_PAGE_UP, KEY_PAGE_DOWN, KEY_EDIT_COMMAND };
 
 struct completion {
 	char *word;
@@ -1984,7 +1984,8 @@ static const char *const actions[] = {
 	[KEY_DELETE] = "delete-char", [KEY_WORD_BACK] = "backward-word",
 	[KEY_WORD_FORWARD] = "forward-word", [KEY_KILL_WORD] = "kill-word",
 	[KEY_BACKTAB] = "complete-backward", [KEY_YANK_POP] = "yank-pop",
-	[KEY_PAGE_UP] = "completion-page-up", [KEY_PAGE_DOWN] = "completion-page-down"
+	[KEY_PAGE_UP] = "completion-page-up", [KEY_PAGE_DOWN] = "completion-page-down",
+	[KEY_EDIT_COMMAND] = "edit-command-line"
 };
 
 #define KEY_LIMIT 24
@@ -1997,6 +1998,7 @@ static const struct binding defaults[] = {
 	{"\007", 7}, {"\b", 8}, {"\177", 8}, {"\t", 9}, {"\n", 13}, {"\r", 13},
 	{"\013", 11}, {"\014", 12}, {"\016", 14}, {"\020", 16}, {"\022", 18},
 	{"\023", 19}, {"\025", 21}, {"\027", 23}, {"\031", 25}, {"\036", 30},
+	{"\030\005", KEY_EDIT_COMMAND},
 	{"\037", 31}, {"\033", 7}, {"\033_", 30}, {"\033\037", 30},
 	{"\033b", KEY_WORD_BACK}, {"\033B", KEY_WORD_BACK},
 	{"\033f", KEY_WORD_FORWARD}, {"\033F", KEY_WORD_FORWARD},
@@ -2218,6 +2220,48 @@ next_key(struct key_input *in, int expired)
 }
 
 static int
+set_modes(int fd, int action, const struct termios *modes)
+{
+	int rc;
+	do {
+		rc = tcsetattr(fd, action, modes);
+	} while (rc < 0 && errno == EINTR);
+	return rc;
+}
+
+static int
+external_edit(int fd, struct display *d, struct editbuf *line,
+    const struct termios *orig, const struct termios *raw)
+{
+	char *text = malloc(SH_INPUT_LIMIT + 2);
+	if (!text || set_modes(fd, TCSANOW, orig) < 0) {
+		free(text);
+		term_literal("\a");
+		return 0;
+	}
+	if (d->save_origin)
+		term_literal("\033[?2004l");
+	move_cursor(d->cursor_row, 'A');
+	term_literal("\r\033[J");
+	int len = sh_edit_command(line->data, text);
+	/* Discard editor typeahead, especially an Enter from a save dialog. */
+	if (set_modes(fd, TCSAFLUSH, raw) < 0) {
+		free(text);
+		return -1;
+	}
+	if (d->save_origin)
+		term_literal("\033[?2004h");
+	update_size(fd, d);
+	d->resized = d->cursor_row = 0; /* The editor owns the old saved cursor. */
+	if (len < 0 || !valid_text(text, len) ||
+	    (len && strcmp(line->data, text) &&
+	    !edit_replace(line, 0, line->len, text, len, EDIT_SPLICE)))
+		term_literal("\a");
+	free(text);
+	return 0;
+}
+
+static int
 interactive_readline(int fd)
 {
 	struct termios orig, raw;
@@ -2245,7 +2289,7 @@ interactive_readline(int fd)
 	/* Defer the shell's nonlocal interrupt until after terminal cleanup. */
 	INTOFF;
 	hist = s_history_count;
-	if (!reserve(&line, 0) || tcsetattr(fd, TCSANOW, &raw) < 0)
+	if (!reserve(&line, 0) || set_modes(fd, TCSANOW, &raw) < 0)
 		goto done;
 	/* The terminal always speaks UTF-8, even when the parser uses C. */
 	if (c_locale)
@@ -2370,6 +2414,10 @@ interactive_readline(int fd)
 		struct kill_ring *cut = NULL;
 		int start = b->pos, end = b->pos;
 		switch (key) {
+		case KEY_EDIT_COMMAND:
+			if (!search->step && external_edit(fd, &d, &line, &orig, &raw) < 0)
+				goto restore;
+			break;
 		case '\r': case '\n':
 			if (line.pos != line.len) {
 				line.pos = line.len;
@@ -2488,12 +2536,9 @@ restore:
 		term_literal("\033[?2004l");
 	if (c_locale)
 		setlocale(LC_CTYPE, "C");
-	while (tcsetattr(fd, TCSANOW, &orig) < 0) {
-		if (errno != EINTR) {
-			saved_errno = errno;
-			result = -1;
-			break;
-		}
+	if (set_modes(fd, TCSANOW, &orig) < 0) {
+		saved_errno = errno;
+		result = -1;
 	}
 	errno = saved_errno;
 done:

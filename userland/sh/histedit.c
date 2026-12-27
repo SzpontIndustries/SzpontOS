@@ -57,6 +57,7 @@
 #include "mystring.h"
 #include "builtins.h"
 #include "myhistedit.h"
+#include "jobs.h"
 #include "error.h"
 #include "eval.h"
 #include "memalloc.h"
@@ -226,6 +227,79 @@ setterm(const char *term)
 }
 #endif
 
+#define EDIT_TEMPLATE _PATH_TMP "_shXXXXXX"
+
+static FILE *
+editor_file(char *path)
+{
+	int fd = mkstemp(path);
+	if (fd < 0)
+		return NULL;
+	FILE *fp = fdopen(fd, "w");
+	if (!fp) {
+		close(fd);
+		unlink(path);
+	}
+	return fp;
+}
+
+/* Editors can replace the inode on save. Reopen only a regular file and
+ * require a complete read, allowing one final newline supplied by the editor. */
+static int
+editor_read(const char *path, char *text)
+{
+	struct stat st;
+	int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+	if (fd < 0)
+		return -1;
+	int len = 0;
+	if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_uid != geteuid() ||
+	    st.st_size < 0 || st.st_size > SH_INPUT_LIMIT + 1)
+		goto fail;
+	for (;;) {
+		ssize_t n = read(fd, text + len, SH_INPUT_LIMIT + 2 - len);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0 || n > st.st_size - len)
+			goto fail;
+		if (!n)
+			break;
+		len += n;
+	}
+	if (close(fd) < 0 || len != st.st_size || memchr(text, 0, len))
+		return -1;
+	if (len && text[len - 1] == '\n')
+		len--;
+	text[len] = 0;
+	return len <= SH_INPUT_LIMIT ? len : -1;
+fail:
+	close(fd);
+	return -1;
+}
+
+int
+sh_edit_command(const char *line, char text[SH_INPUT_LIMIT + 2])
+{
+	char path[] = EDIT_TEMPLATE;
+	const char *editor = lookupvar("VISUAL");
+	if (!editor || !*editor)
+		editor = lookupvar("EDITOR");
+	if (!editor || !*editor)
+		editor = lookupvar("FCEDIT");
+	if (!editor || !*editor || !strcmp(editor, "-"))
+		editor = "/usr/bin/nano";
+	FILE *fp = editor_file(path);
+	if (!fp)
+		return -1;
+	int failed = fputs(line, fp) == EOF || fputc('\n', fp) == EOF;
+	int len = -1;
+	if (!fclose(fp) && !failed && !int_pending() && runeditorjob(editor, path) == 0)
+		len = editor_read(path, text);
+	if (unlink(path) < 0)
+		return -1;
+	return len;
+}
+
 int
 histcmd(int argc __unused, char **argv __unused)
 {
@@ -356,16 +430,11 @@ operands:
 	 * If editing, grab a temp file.
 	 */
 	if (editor) {
-		int fd;
 		INTOFF;		/* easier */
-		editfile = stsavestr(_PATH_TMP "_shXXXXXX");
-		if ((fd = mkstemp(editfile)) < 0)
+		editfile = stsavestr(EDIT_TEMPLATE);
+		if ((efp = editor_file(editfile)) == NULL)
 			error("can't create temporary file %s", editfile);
 		*cleanup = editfile;
-		if ((efp = fdopen(fd, "w")) == NULL) {
-			close(fd);
-			error("Out of space");
-		}
 	}
 
 	for (i = 0; i < count; i++) {
@@ -399,16 +468,8 @@ operands:
 			error("editor failed");
 		char *text = stalloc(SH_INPUT_LIMIT + 2);
 		INTOFF;
-		efp = fopen(editfile, "r");
-		if (!efp)
-			error("cannot open editor file");
-		size_t len = fread(text, 1, SH_INPUT_LIMIT + 1, efp);
-		int failed = ferror(efp);
-		if (fclose(efp) || failed || len > SH_INPUT_LIMIT || memchr(text, 0, len))
+		if (editor_read(editfile, text) < 0)
 			error("invalid editor file");
-		if (len && text[len - 1] == '\n')
-			len--;
-		text[len] = 0;
 		unlink(editfile);
 		*cleanup = NULL;
 		INTON;

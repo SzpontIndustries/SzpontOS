@@ -57,6 +57,7 @@ struct job *makejob(union node *, int);
 pid_t forkshell(struct job *, union node *, int);
 pid_t vforkexecshell(struct job *, char **, char **, const char *, int, int [2]);
 int waitforjob(struct job *, int *);
+int runeditorjob(const char *, const char *);
 int stoppedjobs(void);
 int backgndpidset(void);
 pid_t backgndpidval(void);
