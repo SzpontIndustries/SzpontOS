@@ -174,7 +174,8 @@ public:
     // Capture on the PTY dispatch thread. Never return a truncated document.
     std::optional<std::string> export_snapshot(ExportRange range) const;
     std::pair<TermCoord, TermCoord> word_bounds_at(int abs_line, int col) const;
-    std::vector<SearchMatch> search(std::string_view query) const;
+    std::vector<SearchMatch> search(std::string_view query, bool case_sensitive = false,
+                                    bool whole_words = false) const;
 
     std::function<void()> on_dirty;
     std::function<void(const std::string &)> on_title_changed;
@@ -188,17 +189,18 @@ public:
 private:
     friend class TerminalWidget;
     struct SearchIndex {
+        bool case_sensitive, whole_words;
         std::u32string pattern;
         std::vector<size_t> failure;
         struct Cursor {
             std::vector<TermCoord> starts;
             size_t next{}, matched{};
         } history;
-        std::vector<SearchMatch> matches;
-        size_t begin{}, history_matches{};
+        std::deque<SearchMatch> matches, head_candidates;
+        size_t history_matches{};
         int scanned{}, origin{};
         uint64_t epoch{}, dropped{};
-        explicit SearchIndex(std::string_view query);
+        SearchIndex(std::string_view query, bool case_sensitive, bool whole_words);
     };
     bool scan(SearchIndex &index, int budget) const;
     uint64_t text_revision_{}, history_epoch_{}, dropped_rows_{};

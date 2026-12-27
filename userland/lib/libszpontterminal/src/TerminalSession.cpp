@@ -229,7 +229,10 @@ bool is_word_char(uint32_t cp) {
     if (cp >= '0' && cp <= '9') return true;
     if (cp >= 'A' && cp <= 'Z') return true;
     if (cp >= 'a' && cp <= 'z') return true;
-    return cp == '_' || cp == '-' || cp == '.' || cp == '/' || cp == ':' || cp == '~' || cp >= 0x80;
+    if (cp < 128) return cp == '_';
+    using namespace SzpontUI::Utf8;
+    auto kind = unicode_class(encode(cp), 0);
+    return kind == WordClass::Word || kind == WordClass::Mark;
 }
 
 bool regional(uint32_t cp) { return cp >= 0x1f1e6 && cp <= 0x1f1ff; }
@@ -2545,29 +2548,35 @@ std::pair<int, int> SearchMatch::columns(int line, int extent) const {
 // Compare Polish letters in decomposed form on both sides. The boundaries
 // passed to emit still belong to the original terminal graphic.
 template<class Emit>
-static void search_units(uint32_t cp, Emit emit) {
+static void search_units(uint32_t cp, bool exact, Emit emit) {
     if (cp < 128) {
-        emit(cp >= 'A' && cp <= 'Z' ? cp + 32 : cp, true, true);
+        emit(!exact && cp >= 'A' && cp <= 'Z' ? cp + 32 : cp, true, true);
         return;
     }
+    auto decompose = [&](uint32_t upper, char base, char32_t mark) {
+        emit(exact && cp == upper ? base - ('a' - 'A') : base, true, false);
+        emit(mark, false, true);
+    };
     switch (cp) {
-    case U'Ą': case U'ą': emit('a', true, false); emit(0x328, false, true); break;
-    case U'Ć': case U'ć': emit('c', true, false); emit(0x301, false, true); break;
-    case U'Ę': case U'ę': emit('e', true, false); emit(0x328, false, true); break;
-    case U'Ł': case U'ł': emit(U'ł', true, true); break;
-    case U'Ń': case U'ń': emit('n', true, false); emit(0x301, false, true); break;
-    case U'Ó': case U'ó': emit('o', true, false); emit(0x301, false, true); break;
-    case U'Ś': case U'ś': emit('s', true, false); emit(0x301, false, true); break;
-    case U'Ź': case U'ź': emit('z', true, false); emit(0x301, false, true); break;
-    case U'Ż': case U'ż': emit('z', true, false); emit(0x307, false, true); break;
-    default: emit(cp == 0x341 ? 0x301 : towlower(cp), true, true); break;
+    case U'Ą': case U'ą': decompose(U'Ą', 'a', 0x328); break;
+    case U'Ć': case U'ć': decompose(U'Ć', 'c', 0x301); break;
+    case U'Ę': case U'ę': decompose(U'Ę', 'e', 0x328); break;
+    case U'Ł': case U'ł': emit(exact ? cp : U'ł', true, true); break;
+    case U'Ń': case U'ń': decompose(U'Ń', 'n', 0x301); break;
+    case U'Ó': case U'ó': decompose(U'Ó', 'o', 0x301); break;
+    case U'Ś': case U'ś': decompose(U'Ś', 's', 0x301); break;
+    case U'Ź': case U'ź': decompose(U'Ź', 'z', 0x301); break;
+    case U'Ż': case U'ż': decompose(U'Ż', 'z', 0x307); break;
+    case 0x341: emit(0x301, true, true); break;
+    default: emit(exact ? cp : towlower(cp), true, true); break;
     }
 }
 
-TerminalSession::SearchIndex::SearchIndex(std::string_view query) {
+TerminalSession::SearchIndex::SearchIndex(std::string_view query, bool exact, bool words)
+    : case_sensitive(exact), whole_words(words) {
     if (query.empty() || !SzpontUI::Utf8::valid(query)) return;
     for (size_t i = 0; i < query.size();)
-        search_units(SzpontUI::StringUtils::decode_utf8(query, i),
+        search_units(SzpontUI::StringUtils::decode_utf8(query, i), case_sensitive,
                      [&](char32_t cp, bool, bool) { pattern += cp; });
     history.starts.resize(pattern.size());
     failure.resize(pattern.size());
@@ -2581,43 +2590,62 @@ TerminalSession::SearchIndex::SearchIndex(std::string_view query) {
 bool TerminalSession::scan(SearchIndex &idx, int budget) const {
     const auto &pattern = idx.pattern;
     if (pattern.empty()) return true;
-    // Keep coordinates relative to the original history head. Dropping rows
-    // normally only advances the first visible result, without rewriting hits.
+    // Keep coordinates relative to the original history head so eviction
+    // removes a deque prefix without rewriting the surviving hits.
     const int stable = std::max(0, scrollback_count() - 1); // break_before can edit the last row
     const auto removed = dropped_rows_ - idx.dropped;
     idx.matches.resize(idx.history_matches);
+    bool realign = false;
     if (removed <= uint64_t(idx.scanned) && int(removed) != idx.origin) {
         idx.origin = int(removed);
-        idx.begin = std::lower_bound(idx.matches.begin(), idx.matches.end(), idx.origin,
-            [](const SearchMatch &m, int line) { return m.first.line < line; }) - idx.matches.begin();
+        while (!idx.matches.empty() && idx.matches.front().first.line < idx.origin) {
+            // Cutting a self-overlapping hit can move subsequent hits.
+            realign = idx.matches.front().last.line >= idx.origin && idx.failure.back();
+            idx.matches.pop_front();
+        }
+        // Eviction can turn column zero of a continuation into a word start.
+        while (!idx.head_candidates.empty() && idx.head_candidates.front().first.line <= idx.origin) {
+            const auto &hit = idx.head_candidates.front();
+            if (hit.first.line == idx.origin) {
+                if (idx.failure.back()) realign = true;
+                else idx.matches.push_front(hit);
+            }
+            idx.head_candidates.pop_front();
+        }
         // Discard only the part of the pending prefix that was evicted.
         auto &cursor = idx.history;
         while (cursor.matched && cursor.starts[(cursor.next + pattern.size() - cursor.matched) %
                                                pattern.size()].line < idx.origin)
             cursor.matched = idx.failure[cursor.matched - 1];
     }
-    // A cut through a completed, self-overlapping hit can move subsequent hits.
-    const bool realign = idx.begin && idx.matches[idx.begin - 1].last.line >= idx.origin && idx.failure.back();
     if (idx.epoch != history_epoch_ || removed > uint64_t(idx.scanned) || realign) {
         idx.epoch = history_epoch_;
         idx.dropped = dropped_rows_;
         idx.scanned = idx.origin = 0;
         idx.history.matched = idx.history.next = 0;
-        idx.begin = idx.history_matches = 0;
+        idx.history_matches = 0;
         idx.matches.clear();
+        idx.head_candidates.clear();
     } else if (idx.origin > scrollback_limit_) {
         // Rebase surviving hits and the pending prefix together. A full turn
         // of the scrollback buffer need not restart a batched history scan.
-        idx.matches.erase(idx.matches.begin(), idx.matches.begin() + idx.begin);
-        for (auto &hit : idx.matches) {
-            hit.first.line -= idx.origin;
-            hit.last.line -= idx.origin;
+        for (auto *hits : {&idx.matches, &idx.head_candidates}) {
+            for (auto &hit : *hits) {
+                hit.first.line -= idx.origin;
+                hit.last.line -= idx.origin;
+            }
         }
         for (auto &start : idx.history.starts) start.line -= idx.origin;
         idx.scanned -= idx.origin;
         idx.dropped = dropped_rows_;
-        idx.origin = idx.begin = 0;
+        idx.origin = 0;
     }
+
+    auto adjacent_word = [&](TermCoord p, int direction) {
+        p.line -= idx.origin;
+        auto next = step_graphic(p, direction, false);
+        return next != p && is_word_char(line_at(next.line).cells[next.col].codepoint);
+    };
 
     // Streaming KMP: carry only the query-sized ring across soft wraps. A
     // suffix unit cannot start a match, nor may a hit end inside a cluster.
@@ -2631,7 +2659,7 @@ bool TerminalSession::scan(SearchIndex &idx, int budget) const {
             if (!cell.width) continue;
             const size_t count = cell.suffix ? cell.suffix->size() : 0;
             for (size_t i = 0; i <= count; ++i) {
-                search_units(i ? (*cell.suffix)[i - 1] : cell.codepoint,
+                search_units(i ? (*cell.suffix)[i - 1] : cell.codepoint, idx.case_sensitive,
                              [&](char32_t cp, bool first, bool last) {
                     cursor.starts[cursor.next] = {line, !i && first ? x : -1};
                     if (++cursor.next == pattern.size()) cursor.next = 0;
@@ -2640,10 +2668,18 @@ bool TerminalSession::scan(SearchIndex &idx, int budget) const {
                     if (cp == pattern[n]) ++n;
                     if (n != pattern.size()) return;
                     const auto start = cursor.starts[cursor.next];
-                    if (start.col >= 0 && last && i == count) {
-                        idx.matches.push_back({start, {line, x + cell.width - 1}});
-                        n = 0;
-                    } else n = idx.failure[n - 1];
+                    n = idx.failure[n - 1];
+                    if (start.col < 0 || !last || i != count) return;
+                    const SearchMatch hit{start, {line, x + cell.width - 1}};
+                    if (idx.whole_words) {
+                        if (adjacent_word({line, x}, 1)) return;
+                        if (adjacent_word(start, -1)) {
+                            if (!start.col && &cursor == &idx.history) idx.head_candidates.push_back(hit);
+                            return;
+                        }
+                    }
+                    idx.matches.push_back(hit);
+                    n = 0;
                 });
             }
         }
@@ -2660,10 +2696,11 @@ bool TerminalSession::scan(SearchIndex &idx, int budget) const {
     return true;
 }
 
-std::vector<SearchMatch> TerminalSession::search(std::string_view query) const {
-    SearchIndex index(query);
+std::vector<SearchMatch> TerminalSession::search(std::string_view query, bool case_sensitive,
+                                                bool whole_words) const {
+    SearchIndex index(query, case_sensitive, whole_words);
     scan(index, total_lines());
-    return std::move(index.matches);
+    return {index.matches.begin(), index.matches.end()};
 }
 
 } // namespace SzpontTerminal

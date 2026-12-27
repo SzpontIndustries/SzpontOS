@@ -384,17 +384,27 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
 
     search_box_->set_placeholder("Find in terminal…");
     search_box_->set_visible(false);
+    search_case_->set_visible(false);
+    search_words_->set_visible(false);
     search_prev_->set_visible(false);
     search_next_->set_visible(false);
     search_close_->set_visible(false);
 
-    search_box_->on_text_changed.connect([this](const std::string &) { run_search(false, 1); });
-    search_box_->on_return_pressed.connect([this](const std::string &) { run_search(true, 1); });
-    search_prev_->on_click.connect([this]() { run_search(true, -1); });
-    search_next_->on_click.connect([this]() { run_search(true, 1); });
+    search_box_->on_text_changed.connect([this](const std::string &) { run_search(); });
+    search_box_->on_return_pressed.connect([this](const std::string &) { run_search(1); });
+    auto change_mode = [this](bool) {
+        run_search(0, true);
+        search_box_->set_focus();
+    };
+    search_case_->on_toggled.connect(change_mode);
+    search_words_->on_toggled.connect(change_mode);
+    search_prev_->on_click.connect([this]() { run_search(-1); });
+    search_next_->on_click.connect([this]() { run_search(1); });
     search_close_->on_click.connect([this]() { toggle_search(); });
 
     add_child(search_box_);
+    add_child(search_case_);
+    add_child(search_words_);
     add_child(search_prev_);
     add_child(search_next_);
     add_child(search_close_);
@@ -609,12 +619,18 @@ void TerminalWidget::update_layout_metrics() {
     }
 
     if (search_open_) {
-        int sw = std::min(width() - ui_px(24), ui_px(330));
-        int sh = ui_px(38);
+        int sw = std::min(width() - ui_px(24), ui_px(420));
+        bool stacked = sw < ui_px(370);
+        int sh = ui_px(stacked ? 94 : 66);
         search_bar_rect_ = {width() - sw - ui_px(16), canvas_rect_.y + ui_px(8), sw, sh};
         int btn = ui_px(26);
         int inner_h = ui_px(28);
-        int by = search_bar_rect_.y + (sh - inner_h) / 2;
+        int by = search_bar_rect_.y + ui_px(5);
+        int left = search_bar_rect_.x + ui_px(8);
+        int available = sw - ui_px(16);
+        int split = stacked ? 0 : available * 47 / 100;
+        search_case_->arrange({left, by + inner_h, stacked ? available : split, inner_h});
+        search_words_->arrange({left + split, by + (stacked ? 2 : 1) * inner_h, available - split, inner_h});
         search_close_->arrange({search_bar_rect_.right() - btn - ui_px(6), by, btn, inner_h});
         search_next_->arrange({search_close_->pos().x - btn - ui_px(4), by, btn, inner_h});
         search_prev_->arrange({search_next_->pos().x - btn - ui_px(4), by, btn, inner_h});
@@ -836,13 +852,15 @@ void TerminalWidget::toggle_search() {
     if (state_.review) cancel_paste();
     search_open_ = !search_open_;
     search_box_->set_visible(search_open_);
+    search_case_->set_visible(search_open_);
+    search_words_->set_visible(search_open_);
     search_prev_->set_visible(search_open_);
     search_next_->set_visible(search_open_);
     search_close_->set_visible(search_open_);
     update_layout_metrics();
     if (search_open_) {
         search_box_->set_focus();
-        run_search(false, 1);
+        run_search();
     } else {
         state_.search.reset();
         state_.search_pending = false;
@@ -853,19 +871,19 @@ void TerminalWidget::toggle_search() {
     update();
 }
 
-void TerminalWidget::run_search(bool advance, int dir) {
+void TerminalWidget::run_search(int steps, bool preserve_anchor) {
     if (!search_open_) return;
     const auto &q = search_box_->text();
-    if (!advance || !state_.search) {
+    if (!steps || !state_.search) {
         state_.search.reset();
-        state_.session->screen_.search_anchor = {-1, 0};
+        if (!preserve_anchor) state_.session->screen_.search_anchor = {-1, 0};
         state_.active_match = -1;
         state_.search_steps = 0;
         state_.select_latest = true;
         state_.search_pending = !q.empty();
-        if (!q.empty()) state_.search.emplace(q);
+        if (!q.empty()) state_.search.emplace(q, search_case_->is_checked(), search_words_->is_checked());
     } else {
-        state_.search_steps += dir;
+        state_.search_steps += steps;
     }
     state_.reveal_match = true;
     refresh_search();
@@ -901,15 +919,15 @@ void TerminalWidget::refresh_search() {
     }
     auto &anchor = sess.screen_.search_anchor;
     const auto &hits = index.matches;
-    const int count = int(hits.size() - index.begin);
+    const int count = int(hits.size());
     const int steps = std::exchange(state_.search_steps, 0);
     const bool reveal = std::exchange(state_.reveal_match, false);
     if (!count) {
-        anchor = {-1, 0};
+        if (!state_.select_latest) anchor = {-1, 0};
         state_.active_match = -1;
         return;
     }
-    auto begin = hits.begin() + index.begin;
+    auto begin = hits.begin();
     auto it = anchor.line < 0 ? hits.end() : std::lower_bound(begin, hits.end(),
         TermCoord{anchor.line + index.origin, anchor.col},
         [](const SearchMatch &hit, TermCoord pos) { return hit.first < pos; });
@@ -921,9 +939,11 @@ void TerminalWidget::refresh_search() {
         state_.active_match = -1;
         return;
     }
-    int current = found ? int(it - begin) : (state_.select_latest ? count - 1 : (steps > 0 ? -1 : 0));
+    // On a mode change retain the occurrence, or its nearest successor if filtered out.
+    int current = state_.select_latest ? std::min(int(it - begin), count - 1) :
+                  found ? int(it - begin) : (steps > 0 ? -1 : 0);
     state_.select_latest = false;
-    state_.active_match = int(index.begin) + ((current + steps) % count + count) % count;
+    state_.active_match = ((current + steps) % count + count) % count;
     const auto &hit = hits[state_.active_match];
     anchor = {hit.first.line - index.origin, hit.first.col};
     if (!reveal) return; // Background output must not pull the viewport back.
@@ -1485,7 +1505,7 @@ void TerminalWidget::paint_terminal(Painter &painter, const Palette &pal) {
     size_t mi = 0;
     if (index) {
         const auto &hits = index->matches;
-        mi = std::lower_bound(hits.begin() + index->begin, hits.end(), first_abs + index->origin,
+        mi = std::lower_bound(hits.begin(), hits.end(), first_abs + index->origin,
             [](const SearchMatch &hit, int line) { return hit.last.line < line; }) - hits.begin();
     }
 
@@ -1669,8 +1689,7 @@ void TerminalWidget::paint_status_bar(Painter &painter, const Palette &pal) {
         const auto &index = *state_.search;
         if (state_.search_pending) left_msg += "  ·  Searching…";
         else left_msg += "  ·  Match " + std::to_string(state_.active_match < 0 ? 0 :
-                         state_.active_match + 1 - int(index.begin)) + "/" +
-                         std::to_string(index.matches.size() - index.begin);
+                         state_.active_match + 1) + "/" + std::to_string(index.matches.size());
     }
     painter.draw_text({ui_px(24), status_rect_.y, std::max(40, width() / 2), status_rect_.height},
                       left_msg, theme.caption_font(), theme.text_secondary(),
@@ -2295,6 +2314,13 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
     const bool shift = event.modifiers().shift;
     const bool alt = event.modifiers().alt;
 
+    if (search_open_ && ctrl && !shift && !alt &&
+        (sym == XK_i || sym == XK_I || sym == XK_w || sym == XK_W)) {
+        auto &option = sym == XK_i || sym == XK_I ? search_case_ : search_words_;
+        option->set_checked(!option->is_checked());
+        event.accept();
+        return;
+    }
     if (search_open_ && sym == XK_Escape) {
         toggle_search();
         event.accept();

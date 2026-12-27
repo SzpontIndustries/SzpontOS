@@ -162,7 +162,7 @@ private:
     void apply_profile(const TerminalProfile &profile);
     void update_font_metrics();
     void update_layout_metrics();
-    void run_search(bool advance = false, int dir = 1);
+    void run_search(int steps = 0, bool preserve_anchor = false);
     void refresh_search();
     std::shared_ptr<SzpontUI::GlyphBitmap> resolve_glyph(uint32_t codepoint);
     bool draw_special_glyph(SzpontUI::Painter &painter, uint32_t cp, SzpontUI::Rect cell,
@@ -211,6 +211,8 @@ private:
     // Search overlay widgets
     bool search_open_{false};
     std::shared_ptr<SzpontUI::TextBox> search_box_{std::make_shared<SzpontUI::TextBox>()};
+    std::shared_ptr<SzpontUI::CheckBox> search_case_{std::make_shared<SzpontUI::CheckBox>("Match case (Ctrl+I)")};
+    std::shared_ptr<SzpontUI::CheckBox> search_words_{std::make_shared<SzpontUI::CheckBox>("Whole words (Ctrl+W)")};
     std::shared_ptr<SzpontUI::Button> search_prev_{std::make_shared<SzpontUI::Button>("<")};
     std::shared_ptr<SzpontUI::Button> search_next_{std::make_shared<SzpontUI::Button>(">")};
     std::shared_ptr<SzpontUI::Button> search_close_{std::make_shared<SzpontUI::Button>("x")};
