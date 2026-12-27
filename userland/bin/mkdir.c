@@ -2,6 +2,7 @@
 #include <fcntl.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -18,6 +19,8 @@ static const char *reason(int error) {
     case ENAMETOOLONG: return "File name too long";
     case ELOOP: return "Too many levels of symbolic links";
     case EMFILE: return "Too many open files";
+    case EAGAIN: return "Directory identity changed; retry";
+    case E2BIG: return "Too many distinct manifest components";
     default: return strerror(error);
     }
 }
@@ -184,7 +187,11 @@ static int make_path(const char *operand) {
     return status;
 }
 
+#include "mkdir_collection.h"
+
 int main(int argc, char **argv) {
+    const char *manifest = NULL, *base = NULL;
+    bool preview = false, documents = false;
     mode_t mask = umask(0);
     final_mode = 0777 & ~mask;
     parent_mode = final_mode | 0300;
@@ -196,7 +203,17 @@ int main(int argc, char **argv) {
         if (!strcmp(arg, "--parents")) parents = true;
         else if (!strcmp(arg, "--verbose")) verbose = true;
         else if (!strcmp(arg, "--fsync")) sync_parents = true;
-        else if (!strncmp(arg, "--mode=", 7)) mode = arg + 7;
+        else if (!strcmp(arg, "--dry-run")) preview = true;
+        else if (!strcmp(arg, "--parents-only")) documents = true;
+        else if (!strcmp(arg, "--files0-from") || !strncmp(arg, "--files0-from=", 14)) {
+            if (manifest || (!arg[13] && ++i == argc)) goto usage;
+            manifest = arg[13] ? arg + 14 : argv[i];
+            if (!*manifest) goto usage;
+        } else if (!strcmp(arg, "--base") || !strncmp(arg, "--base=", 7)) {
+            if (base || (!arg[6] && ++i == argc)) goto usage;
+            base = arg[6] ? arg + 7 : argv[i];
+            if (!*base) goto usage;
+        } else if (!strncmp(arg, "--mode=", 7)) mode = arg + 7;
         else {
             const char *s = arg + 1;
             if (!strcmp(arg, "--mode")) s = "m";
@@ -216,11 +233,20 @@ int main(int argc, char **argv) {
             return FAILED;
         }
     }
-    if (i == argc) goto usage;
+    if (manifest) {
+        if (!base && i + 1 == argc) base = argv[i++];
+        if (i != argc) goto usage;
+        return make_collection(manifest, base ? base : ".", documents, preview);
+    }
+    if (base || preview || documents || i == argc) goto usage;
     int status = 0;
     for (; i < argc; ++i) status |= make_path(argv[i]);
     return status;
 usage:
-    fprintf(stderr, "usage: mkdir [-pv] [-m mode] [--fsync] [--] directory...\n");
+    fprintf(stderr, "usage: mkdir [-pv] [-m mode] [--fsync] [--] directory...\n"
+                    "       mkdir [-pv] [-m mode] [--fsync] [--dry-run] [--parents-only]\n"
+                    "             --files0-from=FILE [--base=DIR | DIR]\n"
+                    "  Read NUL-terminated relative paths (- for stdin) under DIR (default .).\n"
+                    "  Create missing directories recursively; --parents-only skips document names.\n");
     return FAILED;
 }
