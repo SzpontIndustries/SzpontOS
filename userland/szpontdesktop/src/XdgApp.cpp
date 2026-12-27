@@ -1,6 +1,7 @@
 #include "XdgApp.hpp"
 #include "AssociationJournal.hpp"
 #include "LegacyText.hpp"
+#include <SzpontSession/session_settings.h>
 #include <SzpontUI/Platform/X11Backend.hpp>
 #include <algorithm>
 #include <cctype>
@@ -17,6 +18,7 @@
 #include <pthread.h>
 #include <set>
 #include <signal.h>
+#include <string_view>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -2110,6 +2112,62 @@ pid_t XdgApp::launch_command(std::vector<std::string> args, const std::string &d
     return launch_checked(std::move(args), directory, mode, startup, nullptr);
 }
 
+static int read_launch_profile(const char *home, int dir, session_settings_t &settings) {
+    // A crashed writer releases its lock but may still have published a
+    // reversible session.conf. Cover the journal probe and read with one revision.
+    file_version_t before{}, after{};
+    struct stat journal{};
+    if (fversion(dir, &before)) return errno;
+    if (!fstatat(dir, ".settings.journal", &journal, AT_SYMLINK_NOFOLLOW)) return EBUSY;
+    if (errno != ENOENT) return errno;
+
+    session_update_t profile;
+    if (session_begin_profile(home, dir, &profile, &settings) ||
+        session_check_profile(&profile, &profile.base) || fversion(dir, &after))
+        return errno == ENOENT ? EAGAIN : errno;
+    if (!session_same_version(&before, &profile.parent) || !session_same_version(&before, &after))
+        return EAGAIN;
+    if (!profile.base.filesystem) settings = session_system_settings();
+    return 0;
+}
+
+static int launch_settings(session_settings_t &settings) {
+    if (session_system_only()) {
+        settings = session_system_settings();
+        return 0;
+    }
+    if (getuid() != geteuid() || getgid() != getegid()) return EACCES;
+    const char *path = getenv("HOME");
+    const std::string home = path ? path : "";
+    // Bound the wait on interactive launchers and never sleep holding the lock.
+    for (int attempt = 0; ; ++attempt) {
+        int dir = session_lock_profile(home.c_str(), LOCK_SH);
+        int error = errno;
+        if (dir >= 0) {
+            error = read_launch_profile(home.c_str(), dir, settings);
+            if (close(dir)) return errno;
+        } else if (error == ENOENT) {
+            settings = session_system_settings();
+            return 0;
+        }
+        if (error != EAGAIN && error != EBUSY && error != EINTR) return error;
+        if (attempt == 4) return EBUSY;
+        if (usleep(25000) && errno != EINTR) return errno;
+    }
+}
+
+static bool replaced_launch_variable(std::string_view entry) {
+    // Mirror export_session_settings without mutating the launcher's locale.
+    static constexpr std::string_view names[] = {
+        "DESKTOP_STARTUP_ID", "LANG", "TZ", "XKB_DEFAULT_LAYOUT", "LANGUAGE",
+        "LC_ALL", "LC_CTYPE", "LC_NUMERIC", "LC_TIME", "LC_COLLATE", "LC_MONETARY", "LC_MESSAGES",
+        "LC_PAPER", "LC_NAME", "LC_ADDRESS", "LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION"
+    };
+    auto name = entry.substr(0, entry.find('='));
+    for (auto key : names) if (name == key) return true;
+    return false;
+}
+
 static pid_t launch_checked(std::vector<std::string> args, const std::string &directory, XdgApp::LaunchMode mode,
                             SzpontUI::X11Startup *startup, const DocumentLaunch::File *guard) {
     using LaunchMode = XdgApp::LaunchMode;
@@ -2133,14 +2191,19 @@ static pid_t launch_checked(std::vector<std::string> args, const std::string &di
     if (!startup) startup = &local;
     startup->id.clear();
     if (startup->wm_class.empty()) startup->wm_class = args.front().substr(args.front().find_last_of('/') + 1);
-    // Prepare a private environment before fork, including space for the PID-dependent ID.
+    session_settings_t settings{};
+    if (int error = launch_settings(settings)) { errno = error; return -1; }
+    // Finish owning all strings before taking pointers, including short strings
+    // stored inline. Only the PID-dependent startup ID is filled after fork.
+    std::vector<std::string> inherited;
+    for (auto p = environ; p && *p; ++p)
+        if (!replaced_launch_variable(*p)) inherited.emplace_back(*p);
     constexpr char key[] = "DESKTOP_STARTUP_ID=";
     char variable[128] = "DESKTOP_STARTUP_ID=";
     std::vector<char *> env;
-    for (auto p = environ; p && *p; ++p)
-        if (strncmp(*p, key, sizeof(key) - 1)) env.push_back(*p);
-    env.push_back(nullptr);
-    env.push_back(nullptr);
+    env.reserve(inherited.size() + 5);
+    for (auto &entry : inherited) env.push_back(entry.data());
+    env.insert(env.end(), {settings.lang, settings.zone, settings.layout, nullptr, nullptr});
 
     // EOF confirms exec closed the writer; a failed child sends its errno instead.
     int report[2];
