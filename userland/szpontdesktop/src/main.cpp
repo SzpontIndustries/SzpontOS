@@ -539,12 +539,13 @@ public:
             wm_.expect_launch(startup, pid, "szponter");
         };
         launcher_.on_pick_documents = [this] { pick_documents(); };
-        launcher_.on_documents = [this](std::vector<DocumentLaunch::File> files, bool open_parent) {
+        launcher_.on_documents = [this](DocumentSearch::Selection selection, bool open_parent,
+                                        std::optional<LauncherWindow::SearchCriteria> search) {
             panel_.set_launcher_active(false);
-            if (logout_ != Logout::Idle || files.empty()) return;
+            if (logout_ != Logout::Idle || selection.files.empty()) return;
             // Keep one request across opener batches so partial stale results
             // are reported once, including conflicts on earlier pages.
-            documents_.push_back({std::move(files), open_parent});
+            documents_.push_back({std::move(selection), open_parent, std::move(search)});
             open_next_document();
         };
         panel_.on_launch = [this](const XdgApp &app) { launch(app); };
@@ -1598,9 +1599,9 @@ private:
         picker_->on_paths.connect([this](const std::vector<FilePicker::OpenFile> &files) {
             if (logout_ != Logout::Idle || files.empty()) return;
             DocumentRequest request;
-            request.files.reserve(files.size());
+            request.selection.files.reserve(files.size());
             for (const auto &file : files)
-                request.files.push_back({file.path, file.version, file.parent});
+                request.selection.files.push_back({file.path, file.version, file.parent});
             documents_.push_back(std::move(request));
             open_next_document();
         });
@@ -1621,14 +1622,26 @@ private:
 
     void complete_document_batch(size_t count, int result) {
         auto &request = documents_.front();
+        auto &selection = request.selection;
+        bool stale = result == DocumentLaunch::stale_result || result == DocumentLaunch::partial_stale_result;
+        if (request.search) {
+            using State = DocumentSearch::HitState;
+            std::fill_n(selection.states.begin() + request.next, count,
+                        stale ? State::Stale : result ? State::Unopened : State::Opened);
+        }
         request.next += count;
         request.launched |= !result || result == XdgCli::PartialLaunch || result == DocumentLaunch::partial_stale_result;
         request.failed |= result != 0;
-        request.stale |= result == DocumentLaunch::stale_result || result == DocumentLaunch::partial_stale_result;
-        if (request.next != request.files.size()) return;
+        request.stale |= stale;
+        if (request.next != selection.files.size()) return;
 
         if (request.failed) {
-            if (request.files.size() == 1) panel_.report_document_error(request.files.front().path, request.stale);
+            if (request.search) {
+                launcher_.report_hits(std::move(selection), std::move(*request.search));
+                if (request.launched)
+                    panel_.report("Some hits did not open. Launcher → Unopened", "Otwarto część trafień. Menu → Nieotwarte");
+                else panel_.report("No hits opened. Launcher → Unopened", "Nie otwarto trafień. Menu → Nieotwarte");
+            } else if (selection.files.size() == 1) panel_.report_document_error(selection.files.front().path, request.stale);
             else if (request.stale && request.launched)
                 panel_.report("File conflict: only part of the selection opened.",
                               "Konflikt wersji: otwarto tylko część zaznaczenia.");
@@ -1645,17 +1658,33 @@ private:
 
     void open_next_document() {
         // Wait for dispatch, rather than for the receiving applications to close.
-        if (document_pid_ || logout_ != Logout::Idle) return;
-        while (!documents_.empty()) {
+        if (document_pid_) return;
+        if (!documents_.empty()) {
+            if (logout_ != Logout::Idle) return;
+            // Advance at most once per tick, even on synchronous exec errors or
+            // when a very short-lived opener is reaped in the same waitpid loop.
+            if (!document_timer_) document_timer_ = app_.set_interval(50, [this] {
+                reap();
+                open_next_document();
+            });
             const auto &request = documents_.front();
-            auto count = std::min(DocumentLaunch::limit, request.files.size() - request.next);
-            const auto first = request.files.begin() + request.next;
+            const auto &selection = request.selection;
+            const auto first = selection.files.begin() + request.next;
+            auto count = std::min(DocumentLaunch::limit, selection.files.size() - request.next);
+            if (request.search && selection.states[request.next] == DocumentSearch::HitState::Stale) {
+                auto begin = selection.states.begin() + request.next;
+                auto end = std::find(begin, selection.states.end(), DocumentSearch::HitState::Ready);
+                return complete_document_batch(end - begin, DocumentLaunch::stale_result);
+            }
+            // The +line:column operand is defined only for a single file.
+            if (first->line || request.parent) count = 1;
+            else count = std::find_if(first, first + count, [](const auto &file) { return file.line; }) - first;
             for (;;) {
                 const std::vector<DocumentLaunch::File> files(first, first + count);
                 std::vector<std::string> args;
                 if (!DocumentLaunch::opener_arguments(files, request.parent, args)) {
                     complete_document_batch(count, DocumentLaunch::stale_result);
-                    break;
+                    return;
                 }
                 auto startup = wm_.startup_context(false);
                 auto pid = XdgApp::launch_command(std::move(args), {}, XdgApp::LaunchMode::Inherit, &startup);
@@ -1663,14 +1692,13 @@ private:
                     children_.push_back(pid);
                     document_pid_ = pid;
                     document_count_ = count;
-                    if (!document_timer_) document_timer_ = app_.set_interval(50, [this] { reap(); });
                     return;
                 }
                 // The inherited environment also counts toward exec's budget.
                 // A failed exec has not dispatched anything, so retry a prefix.
                 if (errno == E2BIG && count > 1) { count /= 2; continue; }
                 complete_document_batch(count, XdgCli::LaunchError);
-                break;
+                return;
             }
         }
         app_.cancel_timer(document_timer_);
@@ -2261,11 +2289,6 @@ private:
                 if (auto count = std::exchange(document_count_, 0)) {
                     complete_document_batch(count, WIFEXITED(status) ? WEXITSTATUS(status) : XdgCli::LaunchError);
                 }
-                if (logout_ == Logout::Idle) open_next_document();
-                else {
-                    app_.cancel_timer(document_timer_);
-                    document_timer_ = 0;
-                }
                 continue;
             }
             auto opener = std::find(openers_.begin(), openers_.end(), pid);
@@ -2346,8 +2369,9 @@ private:
     bool super_down_{};
     std::shared_ptr<FilePicker> picker_;
     struct DocumentRequest {
-        std::vector<DocumentLaunch::File> files;
+        DocumentSearch::Selection selection;
         bool parent{};
+        std::optional<LauncherWindow::SearchCriteria> search;
         size_t next{};
         bool launched{}, failed{}, stale{};
     };

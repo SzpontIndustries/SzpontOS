@@ -158,7 +158,9 @@ public:
     explicit LauncherWindow(AppCatalog apps);
     ~LauncherWindow() override;
     std::function<void()> on_pick_documents;
-    std::function<void(std::vector<DocumentLaunch::File>, bool)> on_documents;
+    using SearchCriteria = SavedDocumentSearches::Entry;
+    std::function<void(DocumentSearch::Selection, bool, std::optional<SearchCriteria>)> on_documents;
+    void report_hits(DocumentSearch::Selection selection, SearchCriteria search);
     std::function<void(const DocumentLaunch::File &, bool)> on_directory;
     std::function<void()> on_stale_document;
     std::function<void()> on_recent;
@@ -208,6 +210,17 @@ private:
     void run_saved(std::function<Save(SavedDocumentSearches &)> work, std::function<void(Save)> finish = {});
     void poll_saved();
     void apply_saved(const SavedDocumentSearches::Entry &entry);
+    void load_criteria(const SearchCriteria &entry);
+    struct HitFailure {
+        DocumentLaunch::File file;
+        bool stale;
+        std::shared_ptr<const SearchCriteria> search;
+    };
+    std::vector<HitFailure> failures_;
+    std::shared_ptr<SzpontUI::Button> review_button_;
+    bool reviewing_{};
+    void toggle_review();
+    void retry_search(int index);
     std::shared_ptr<SavedDocumentSearches> saved_{std::make_shared<SavedDocumentSearches>()};
     std::shared_ptr<SavedJob> saved_job_;
     std::function<void(Save)> saved_finish_;

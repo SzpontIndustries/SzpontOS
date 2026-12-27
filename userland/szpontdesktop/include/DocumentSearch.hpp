@@ -102,8 +102,13 @@ public:
     size_t page{1};
     std::vector<Match> results;
     std::vector<std::string> locations;
-    std::optional<DocumentLaunch::File> opening;
-    bool stale{};
+    enum class HitState { Ready, Stale, Unopened, Opened };
+    struct Selection {
+        std::vector<DocumentLaunch::File> files;
+        // Indexed in approval order, including off-page and rejected hits.
+        std::vector<HitState> states;
+    };
+    Selection opening;
 
     DocumentSearch(std::u32string query, DocumentFilters filters)
         : filters_(std::move(filters)), query_(std::move(query)) {}
@@ -114,9 +119,10 @@ public:
         return submit(std::make_shared<DocumentSearch>(std::move(query), std::move(filters)));
     }
 
-    std::shared_ptr<DocumentSearch> verify(DocumentLaunch::File file) const {
+    std::shared_ptr<DocumentSearch> verify(std::vector<DocumentLaunch::File> files) const {
+        if (files.empty()) return {};
         auto job = std::make_shared<DocumentSearch>(query_, filters_);
-        job->opening = std::move(file);
+        job->opening.files = std::move(files);
         return submit(std::move(job));
     }
 
@@ -155,10 +161,20 @@ private:
         std::unique_ptr<std::shared_ptr<DocumentSearch>> owner(static_cast<std::shared_ptr<DocumentSearch> *>(arg));
         auto &job = **owner;
         try {
-            if (!job.location_current()) job.failed = true;
-            else if (job.opening) job.stale = !job.position_current();
-            else job.scan();
-            if (!job.cancelled && !job.location_current()) job.failed = true;
+            if (!job.opening.files.empty()) {
+                auto &selection = job.opening;
+                selection.states.assign(selection.files.size(), HitState::Stale);
+                if (job.location_current()) {
+                    for (size_t i = 0; i < selection.files.size() && !job.cancelled; ++i)
+                        if (position_current(selection.files[i])) selection.states[i] = HitState::Ready;
+                    if (!job.cancelled && !job.location_current())
+                        std::fill(selection.states.begin(), selection.states.end(), HitState::Stale);
+                }
+            } else {
+                if (!job.location_current()) job.failed = true;
+                else job.scan();
+                if (!job.cancelled && !job.location_current()) job.failed = true;
+            }
             if (job.backward_) {
                 std::reverse(job.results.begin(), job.results.end());
                 // Insertions or removals before the cursor can shift the first page.
@@ -182,8 +198,8 @@ private:
                DocumentLaunch::same_object(now, filters_.location_version));
     }
 
-    bool position_current() const {
-        const auto &file = *opening;
+    static bool position_current(const DocumentLaunch::File &file) {
+        if (!file.line || !file.column) return false;
         auto slash = file.path.rfind('/');
         auto directory = file.path.substr(0, slash ? slash : 1);
         file_version_t now{}, parent{};
