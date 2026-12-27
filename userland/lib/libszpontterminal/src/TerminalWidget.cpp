@@ -642,6 +642,8 @@ struct TerminalWidget::DocumentJob {
         std::string folder;
     };
     DocumentPaste kind;
+    std::optional<X11Backend::SelectionData> clipboard;
+    std::weak_ptr<TerminalSession> target;
     std::vector<Selection> selected;
     std::string text, alternate_text;
     const char *encoding{}, *alternate_encoding{}, *error{};
@@ -679,7 +681,17 @@ struct TerminalWidget::DocumentJob {
     static constexpr auto too_large = "Document exceeds the 1 MiB paste limit";
 
     const char *load() {
+        if (clipboard) {
+            X11Backend::FileOffer offer;
+            if (!X11Backend::decode_files(clipboard->format, clipboard->bytes, offer))
+                return "Invalid clipboard file list";
+            // Copy and cut both describe names only. Never acquire or complete a cut.
+            selected.reserve(offer.files.size());
+            for (auto &source : offer.files)
+                selected.push_back({{std::move(source.path), source.version, {}}, {}});
+        }
         for (auto &[file, folder] : selected) {
+            if (cancelled) return nullptr;
             const auto &path = file.path;
             auto slash = path.rfind('/');
             if (path.empty() || path.front() != '/' || slash + 1 == path.size() || path.find('\0') != path.npos)
@@ -692,6 +704,12 @@ struct TerminalWidget::DocumentJob {
                 if (!append_path_argument(text, path)) return "Paths exceed the 1 MiB paste limit";
             }
             folder = path.substr(0, slash ? slash : 1);
+            if (clipboard) {
+                // Standard URI offers lack revision tokens. Preserve native tokens
+                // so current() rejects replacements since the original copy.
+                if (szpont_lversion(folder.c_str(), &file.parent) ||
+                    (!file.version.filesystem && szpont_lversion(path.c_str(), &file.version))) return changed;
+            }
         }
         if (kind == DocumentPaste::Paths) return current() ? nullptr : changed;
 
@@ -853,6 +871,7 @@ TerminalWidget::TerminalWidget(Mode mode) : Widget("TerminalWidget"), mode_(mode
         add_menu_action("Show in folder  Ctrl+Shift+G", [this] { open_selection(true); });
         add_menu_action("Paste document…  Ctrl+Shift+I", [this] { pick_document(DocumentPaste::Contents); });
         add_menu_action("Insert paths…  Ctrl+Shift+B", [this] { pick_document(DocumentPaste::Paths); });
+        add_menu_action("Insert clipboard paths  Ctrl+Alt+B", [this] { paste_clipboard_paths(); });
         add_menu_action("Browse history  Ctrl+Shift+M", [this] { toggle_history(); });
         add_menu_action("Document links  Ctrl+Shift+L", [this] { review_documents(); });
         add_menu_action("Export selection…  Ctrl+Shift+S", [this] { export_text(TerminalSession::ExportRange::Selection); });
@@ -2577,6 +2596,57 @@ void TerminalWidget::paste_clipboard() {
     request_paste(X11Backend::Channel::Clipboard);
 }
 
+void TerminalWidget::paste_clipboard_paths() try {
+    if (mode_ != Mode::Interactive || !window() || !window()->is_focused() || !is_visible() || !is_focused() ||
+        closing() || finished() || starting_ || state_.review || bookmarks_ || links_ || search_review_ ||
+        state_.browse || document_picker_) return;
+    cancel_paste();
+    menu_open_ = false;
+    auto job = std::make_shared<DocumentJob>();
+    job->kind = DocumentPaste::Paths;
+    job->target = state_.session;
+    job->epoch = state_.session->paste_epoch_;
+    job->foreground = state_.session->foreground_group();
+    if (job->foreground <= 1) return show_toast("Paste cancelled: no foreground process");
+    document_ = job;
+    request_clipboard_paths(job, false);
+} catch (const std::bad_alloc &) {
+    cancel_paste();
+    show_toast("Not enough memory to insert paths");
+}
+
+void TerminalWidget::request_clipboard_paths(std::shared_ptr<DocumentJob> job, bool confirming) try {
+    state_.requesting_paste = true;
+    X11Backend::instance().paste_data(window()->backend_handle(),
+        {"application/x-szponter-file-v1", "x-special/gnome-copied-files", "text/uri-list"},
+        [weak = weak_from_this(), job, confirming](std::optional<X11Backend::SelectionData> data) {
+            auto self = std::static_pointer_cast<TerminalWidget>(weak.lock());
+            if (!self || !self->state_.requesting_paste || self->state_.session != job->target.lock()) return;
+            const auto &review = self->state_.review;
+            if (confirming ? (!review || review->document != job) : self->document_ != job) return;
+            self->state_.requesting_paste = false;
+            if (!self->window() || !self->window()->is_focused() || !self->is_visible() || !self->is_focused() ||
+                self->closing() || self->finished()) return self->cancel_paste();
+            // A publisher can reuse its X window for a different selection.
+            if (!data || !X11Backend::instance().selection_current(data->owner) ||
+                (confirming && (job->clipboard->owner != data->owner || job->clipboard->format != data->format ||
+                                job->clipboard->bytes != data->bytes))) {
+                self->cancel_paste();
+                return self->show_toast(confirming ? "Paste cancelled: clipboard changed" : "No clipboard files available");
+            }
+            if (confirming) return self->commit_paste();
+            job->clipboard = std::move(data);
+            try { self->read_document(job); }
+            catch (const std::bad_alloc &) {
+                self->cancel_paste();
+                self->show_toast("Not enough memory to insert paths");
+            }
+        }, state_.session.get());
+} catch (const std::bad_alloc &) {
+    cancel_paste();
+    show_toast("Not enough memory to read clipboard");
+}
+
 void TerminalWidget::pick_document(DocumentPaste kind) try {
     if (!window() || !is_visible() || mode_ != Mode::Interactive || closing() || finished() || starting_ ||
         state_.review || bookmarks_ || search_review_ || state_.browse || document_picker_) return;
@@ -2638,8 +2708,15 @@ void TerminalWidget::read_document(std::shared_ptr<DocumentJob> job) {
         self->document_.reset();
         if (!self->is_visible() || self->closing() || self->finished()) return;
         if (job->error) return self->show_toast(job->error);
-        self->focus_input();
-        self->prepare_paste(std::move(job->text), job->epoch, job->foreground, job);
+        if (job->clipboard) {
+            if (self->state_.session != job->target.lock() || !self->is_focused() || !self->window() ||
+                !self->window()->is_focused()) return;
+            if (!X11Backend::instance().selection_current(job->clipboard->owner))
+                return self->show_toast("Paste cancelled: clipboard changed");
+        } else self->focus_input();
+        if (job->kind == DocumentPaste::Paths)
+            self->finish_path_paste(std::move(job->text), job->epoch, job->foreground, job);
+        else self->prepare_paste(std::move(job->text), job->epoch, job->foreground, job);
     });
     if (pthread_create(&job->thread, nullptr, [](void *data) -> void * {
         auto &job = *static_cast<DocumentJob *>(data);
@@ -2680,10 +2757,16 @@ bool TerminalWidget::paste_paths(const std::vector<std::string> &paths) {
             return false;
         }
     }
+    return finish_path_paste(std::move(text), epoch, group);
+}
+
+bool TerminalWidget::finish_path_paste(std::string text, uint64_t epoch, pid_t group,
+                                       std::shared_ptr<DocumentJob> document) {
+    auto session = state_.session;
     // A mode change or hangup may already be waiting behind the X event.
     session->read_pty();
     if (session->check_exited() || state_.session != session || !is_visible() || !is_focused()) return false;
-    return prepare_paste(std::move(text), epoch, group);
+    return prepare_paste(std::move(text), epoch, group, std::move(document));
 }
 
 void TerminalWidget::cancel_paste() {
@@ -2786,7 +2869,20 @@ void TerminalWidget::switch_paste_encoding() {
 
 void TerminalWidget::confirm_paste() {
     // Do not accept queued input before the preview has actually been painted.
-    if (state_.review->next <= state_.review->pages.back()) return;
+    if (state_.requesting_paste || state_.review->next <= state_.review->pages.back()) return;
+    auto job = state_.review->document;
+    if (job && job->clipboard) {
+        if (!window() || state_.session != job->target.lock() ||
+            !X11Backend::instance().selection_current(job->clipboard->owner)) {
+            cancel_paste();
+            return show_toast("Paste cancelled: clipboard or terminal changed");
+        }
+        return request_clipboard_paths(job, true);
+    }
+    commit_paste();
+}
+
+void TerminalWidget::commit_paste() {
     auto session = state_.session;
     // X11 may dispatch the click before an already readable DECSET or hangup.
     auto keep_alive = shared_from_this();
@@ -2796,6 +2892,9 @@ void TerminalWidget::confirm_paste() {
     state_.review.reset();
     update();
     if (review.document && !review.document->current()) return show_toast(DocumentJob::changed);
+    if (review.document && review.document->clipboard &&
+        !X11Backend::instance().selection_current(review.document->clipboard->owner))
+        return show_toast("Paste cancelled: clipboard changed");
     if (!is_visible() || !is_focused() || !window() || !window()->is_focused() ||
         review.epoch != session->paste_epoch_ || review.foreground != session->foreground_group())
         return show_toast("Paste cancelled: terminal changed");
@@ -4566,6 +4665,10 @@ void TerminalWidget::on_key_down(KeyEvent &event) {
         return;
     }
     // Terminal UI shortcuts
+    if (ctrl && alt && !shift && (sym == XK_B || sym == XK_b)) {
+        event.accept();
+        return paste_clipboard_paths();
+    }
     if (ctrl && shift) {
         if (!alt && (sym == XK_I || sym == XK_i)) { event.accept(); pick_document(DocumentPaste::Contents); return; }
         if (!alt && (sym == XK_B || sym == XK_b)) { event.accept(); pick_document(DocumentPaste::Paths); return; }

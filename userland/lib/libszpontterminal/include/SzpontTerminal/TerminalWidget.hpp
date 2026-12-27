@@ -62,6 +62,7 @@ public:
                (export_picker_ && export_picker_->is_visible());
     }
     void paste_clipboard();
+    void paste_clipboard_paths();
     bool paste_paths(const std::vector<std::string> &paths);
     void cancel_paste();
     void clear_active();
@@ -141,9 +142,13 @@ private:
     enum class DocumentPaste { Contents, Paths };
     void pick_document(DocumentPaste kind);
     void read_document(std::shared_ptr<DocumentJob> job);
+    void request_clipboard_paths(std::shared_ptr<DocumentJob> job, bool confirming);
+    bool finish_path_paste(std::string text, uint64_t epoch, pid_t group,
+                           std::shared_ptr<DocumentJob> document = {});
     bool prepare_paste(std::string text, uint64_t epoch, pid_t group,
                        std::shared_ptr<DocumentJob> document = {});
     void confirm_paste();
+    void commit_paste();
     void switch_paste_encoding();
     void paint_paste(SzpontUI::Painter &painter);
     void page_paste(bool forward);
