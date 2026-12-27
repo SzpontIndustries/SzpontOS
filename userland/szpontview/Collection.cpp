@@ -20,6 +20,7 @@ std::string profile_name() {
 }
 
 constexpr int library_slots = 32;
+constexpr int temporary_selection = -2; // -1 is the persistent resume list.
 constexpr size_t name_limit = 80;
 
 std::string slot_name(int slot) {
@@ -617,6 +618,154 @@ void ImageViewerWindow::read_profile(bool resume, bool startup) try {
 } catch (const std::bad_alloc &) { fail("collection", "Not enough memory to read profile"); }
 
 struct ImageViewerWindow::LibraryWindow : Window {
+    // Row identity is the saved index, not the path (duplicates are legal).
+    // Only the permutation is edited. Probing a copy keeps the approved file
+    // and parent versions intact, even for a save after a replacement.
+    struct Draft {
+        ProfileTask read;
+        std::vector<size_t> order;
+        std::vector<const char *> states;
+        size_t start{};
+
+        int load() {
+            if (int error = read.run()) return error;
+            const auto &source = *read.session;
+            start = source.active;
+            Session check;
+            for (size_t i = 0; i < source.files.size(); ++i) {
+                order.push_back(i);
+                check.files.assign(1, source.files[i]);
+                check.changes.clear();
+                if (!check.probe(0, source.files[i].path)) states.push_back("Missing or unavailable");
+                else if (check.changes.empty()) states.push_back("Ready");
+                else states.push_back(check.changes.front().replaced ? "Replaced" : "Changed");
+            }
+            return 0;
+        }
+
+        std::shared_ptr<Session> snapshot(const std::set<int> *selected) const {
+            auto result = std::make_shared<Session>();
+            const auto &source = *read.session;
+            result->named = source.named;
+            for (size_t i = 0; i < order.size(); ++i) {
+                if (selected && !selected->count(int(i))) continue;
+                if (order[i] == start) {
+                    result->active = result->files.size();
+                    if (start == source.active) result->view = source.view;
+                }
+                result->files.push_back(source.files[order[i]]);
+            }
+            result->named.count = result->files.size();
+            result->named.position = result->active;
+            // Never publish subset repairs to either the slot or the resume list.
+            if (selected) result->named.slot = temporary_selection;
+            return result;
+        }
+    };
+
+    struct Organizer : Window {
+        ImageViewerWindow &viewer;
+        std::shared_ptr<Draft> draft;
+        std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
+        std::shared_ptr<Label> hint = std::make_shared<Label>("");
+
+        Organizer(ImageViewerWindow &owner, std::shared_ptr<Draft> data)
+            : Window({ui_px(620), ui_px(460)}, "Organize · " + data->read.session->named.name),
+              viewer(owner), draft(std::move(data)) {
+            set_app_id("szpontview");
+            auto place = [this](std::shared_ptr<Widget> widget, int x, int y, int width, int height = 32) {
+                add_child(widget);
+                widget->set_bounds({ui_px(x), ui_px(y), ui_px(width), ui_px(height)});
+            };
+            auto button = [&](const char *title, int x, int y, int width, auto action) {
+                auto control = std::make_shared<Button>(title);
+                control->on_click.connect(action);
+                place(control, x, y, width);
+            };
+            place(std::make_shared<Label>("Ctrl/Shift: select images · Open selected does not save changes."), 12, 4, 596);
+            place(list, 12, 40, 596, 284);
+            place(hint, 12, 326, 596);
+            list->set_multiple(true);
+            list->on_selected.connect([this](int) { summary(); });
+            list->on_activated.connect([this](int) { finish(false); });
+            button("Move up", 12, 364, 128, [this] { move_row(-1); });
+            button("Move down", 148, 364, 132, [this] { move_row(1); });
+            button("Set start", 288, 364, 128, [this] { move_row(0); });
+            button("Remove from list", 424, 364, 184, [this] { remove_rows(); });
+            button("Open selected", 12, 408, 180, [this] { finish(false); });
+            button("Save entire list", 200, 408, 180, [this] { finish(true); });
+            button("Cancel", 488, 408, 120, [this] { close(); });
+            refresh(draft->start);
+            set_focused_widget(list.get());
+        }
+
+        void on_key_down(KeyEvent &event) override {
+            if (event.keysym() == XK_Escape) close();
+        }
+
+        void summary() {
+            hint->set_text(std::to_string(list->selected_indices().size()) + " selected · " +
+                std::to_string(draft->order.size()) + " in draft · Removing entries keeps files on disk.");
+        }
+
+        void refresh(size_t focus) {
+            std::vector<ListEntry> entries;
+            for (auto id : draft->order) {
+                const auto &path = draft->read.session->files[id].path;
+                auto title = std::to_string(entries.size() + 1) + (id == draft->start ? " · Start · " : " · ");
+                entries.push_back({title + draft->states[id] + " · " + viewer.filename_only(path), path, {}});
+            }
+            list->set_entries(std::move(entries));
+            list->set_selected(int(focus));
+            summary();
+        }
+
+        void move_row(int delta) {
+            const auto &marks = list->selected_indices();
+            if (marks.size() != 1) { hint->set_text("Select one image to move or set as start."); return; }
+            int i = *marks.begin(), target = i + delta;
+            if (target < 0 || size_t(target) >= draft->order.size()) return;
+            if (!delta) draft->start = draft->order[i];
+            else std::swap(draft->order[i], draft->order[target]);
+            refresh(target);
+        }
+
+        void remove_rows() {
+            const auto &marks = list->selected_indices();
+            auto &order = draft->order;
+            if (marks.empty() || marks.size() == order.size()) {
+                hint->set_text("Select entries to remove and keep at least one image.");
+                return;
+            }
+            size_t focus = *marks.begin();
+            for (auto it = marks.rbegin(); it != marks.rend(); ++it) order.erase(order.begin() + *it);
+            if (std::find(order.begin(), order.end(), draft->start) == order.end()) draft->start = order.front();
+            refresh(std::min(focus, order.size() - 1));
+        }
+
+        void finish(bool save) try {
+            const auto &marks = list->selected_indices();
+            if (!save && marks.empty()) { hint->set_text("Select images to open."); return; }
+            auto session = draft->snapshot(save ? nullptr : &marks);
+            close();
+            viewer.stop_slides();
+            if (viewer.refresh_blocked() || viewer.profile_busy_ || !viewer.worker_available()) return;
+            if (viewer.pending_profile_) { viewer.resolve_profile(false); return; }
+            if (!save) {
+                viewer.start_open(session->files[session->active].path, {}, 0, OpenMode::Inspect,
+                                  0, 0, {}, nullptr, false, session);
+                return;
+            }
+            auto task = std::make_shared<ProfileTask>();
+            task->operation = Library::Update;
+            task->action = ProfileTask::Action::Save;
+            task->session = std::move(session);
+            task->ticket = viewer.worker_ticket();
+            task->revision = viewer.worker_revision();
+            viewer.submit_profile(task);
+        } catch (const std::bad_alloc &) { viewer.fail("Collections", "Not enough memory for collection"); }
+    };
+
     ImageViewerWindow &viewer;
     std::vector<NamedList> rows;
     std::shared_ptr<ListBox> list = std::make_shared<ListBox>();
@@ -657,6 +806,9 @@ struct ImageViewerWindow::LibraryWindow : Window {
         button("Rename", 216, 310, 94, Library::Rename);
         button("Delete", 318, 310, 94, Library::Remove);
         button("Save new", 420, 310, 108, Library::Create);
+        auto organize = std::make_shared<Button>("Organize…");
+        organize->on_click.connect([this] { choose(Library::Open, true); });
+        place(organize, 12, 354, 132);
         auto cancel = std::make_shared<Button>("Close");
         cancel->on_click.connect([this] { close(); });
         place(cancel, 420, 354, 108);
@@ -671,7 +823,33 @@ struct ImageViewerWindow::LibraryWindow : Window {
         if (event.keysym() == XK_Escape) close();
     }
 
-    void choose(Library op) {
+    void organize_list(const NamedList &row) try {
+        if (!viewer.worker_available()) return;
+        if (viewer.pending_profile_) { viewer.resolve_profile(false); return; }
+        auto draft = std::make_shared<Draft>();
+        draft->read.operation = Library::Open;
+        draft->read.session->named = row;
+        draft->read.ticket = viewer.worker_ticket();
+        draft->read.revision = viewer.worker_revision();
+        viewer.dispatch([draft] { return draft->load(); }, [owner = &viewer, draft](int error) {
+            owner->profile_busy_ = false;
+            owner->update();
+            if (!owner->session_current(draft->read.ticket) || draft->read.revision != owner->worker_revision() ||
+                owner->refresh_blocked()) return;
+            if (error) {
+                owner->fail("Collections", error == EEXIST ? "Collection changed; reopen Collections" :
+                            "Cannot preview collection; reopen Collections");
+                return;
+            }
+            owner->library_window_ = std::make_shared<Organizer>(*owner, draft);
+            owner->library_window_->show();
+        });
+        ++viewer.profile_generation_;
+        viewer.profile_busy_ = true;
+        viewer.update();
+    } catch (const std::bad_alloc &) { viewer.fail("Collections", "Not enough memory to preview collection"); }
+
+    void choose(Library op, bool organize = false) {
         NamedList row;
         if (op != Library::Create) {
             int i = list->selected();
@@ -698,6 +876,7 @@ struct ImageViewerWindow::LibraryWindow : Window {
         close();
         viewer.stop_slides();
         if (viewer.refresh_blocked() || viewer.profile_busy_) return;
+        if (organize) return organize_list(row);
         auto apply = [owner = &viewer, row, op] { owner->save_collection(op == Library::Remove, op, row); };
         if (op == Library::Remove)
             viewer.confirm_->present("Delete collection?", label(row) + "\nImages stay on disk.", "Delete", apply);
@@ -779,7 +958,8 @@ std::string ImageViewerWindow::Session::report() const {
     std::string result = named.name;
     if (repaired) {
         if (!result.empty()) result += " · ";
-        result += "Repaired and saved: " + std::to_string(repaired);
+        result += (named.slot == temporary_selection ? "Located for this open: " : "Repaired and saved: ") +
+                  std::to_string(repaired);
     }
     if (!skipped.empty()) {
         if (!result.empty()) result += " · ";
@@ -927,7 +1107,7 @@ void ImageViewerWindow::review_collection(const std::shared_ptr<Session> &sessio
             });
         return;
     }
-    if (!session->repaired) return open_reviewed(session);
+    if (!session->repaired || session->named.slot == temporary_selection) return open_reviewed(session);
     confirm_->present("Save repaired collection?", std::to_string(session->repaired) + " repaired · " +
         std::to_string(session->skipped.size()) + " skipped\nSkipped paths stay in the saved list.", "Save & open",
         [this, session] {
