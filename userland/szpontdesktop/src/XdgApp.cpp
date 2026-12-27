@@ -2254,6 +2254,13 @@ static pid_t launch_entry(const XdgApp &app, const std::string &terminal_bin, co
         if (!doc.require_utf8()) return -1;
     }
     if (approved) {
+        // %f consumes exactly one worksheet. Never attach a collection to
+        // an argv that expanded only its first path.
+        if (receiver == XdgApp::Receiver::Calculator &&
+            (approved->size() != 1 || args.size() != 2 || args.back() != approved->front().path)) {
+            errno = EINVAL;
+            return -1;
+        }
         for (const auto &file : *approved) {
             if (!file.line && !file.column) continue;
             if (approved->size() != 1 || !file.line || !file.column || file.line > LONG_MAX || file.column > LONG_MAX) {
@@ -2306,6 +2313,7 @@ pid_t XdgApp::launch(const std::string &terminal_bin, const std::string &documen
 XdgApp::Receiver XdgApp::document_receiver() const {
     if (!terminal && id == "szpontedit" && exec == "/usr/bin/szpontedit -- %F") return Receiver::Editor;
     if (!terminal && id == "szpontview" && exec == "/usr/bin/szpontview %F") return Receiver::Viewer;
+    if (!terminal && id == "szpontcalc" && exec == "/usr/bin/szpontcalc %f") return Receiver::Calculator;
     if (nano_entry(*this)) {
         char resolved[PATH_MAX];
         if (realpath(desktop_file.c_str(), resolved) && desktop_file == resolved) return Receiver::Nano;
@@ -2322,7 +2330,7 @@ XdgApp::PositionFormat XdgApp::position_format() const {
 
 size_t XdgApp::document_batch_size() const {
     const auto receiver = document_receiver();
-    if (receiver == Receiver::Nano) return 1;
+    if (receiver == Receiver::Nano || receiver == Receiver::Calculator) return 1;
     if (receiver != Receiver::External) return DocumentLaunch::limit;
     bool multiple = false;
     auto args = arguments(*this, {}, true, nullptr, &multiple);

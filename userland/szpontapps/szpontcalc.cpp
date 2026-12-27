@@ -6,6 +6,7 @@
 #include <SzpontUI/Core/Utf8.hpp>
 #include <X11/keysym.h>
 #include "szpontcalc_io.hpp"
+#include "DocumentLaunch.hpp"
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -255,7 +256,7 @@ public:
         dialog_->on_dismissed.connect([this] { if (review_->is_visible()) review_->set_focus(); else input_->set_focus(); });
     }
 
-    void start(const char *path) {
+    void start(CalcDocument::Target target) {
         input_->set_focus();
         window()->set_close_guard([this] {
             if (closed_) return true;
@@ -273,9 +274,7 @@ public:
         });
         if (io_.fd() < 0) return report("Cannot start worksheet I/O. Save and recovery unavailable.");
         Application::instance()->watch_fd(io_.fd(), [this] { io_.dispatch(); });
-        if (path) {
-            open_sheet({path, {}, std::nullopt});
-        }
+        if (!target.path.empty()) open_sheet(std::move(target));
         refresh_title();
         startup_drafts_ = busy();
         if (!startup_drafts_) drafts(true);
@@ -499,10 +498,17 @@ private:
         refresh_history();
     }
 
+    Action open_conflict(std::string path) {
+        return [this, path = std::move(path)] {
+            dialog_->present("Worksheet or folder changed", "Inspect the current file before opening it?\n" + path,
+                             "Inspect", [this, path] { open_sheet({path, {}, std::nullopt}, true); });
+        };
+    }
+
     void install(Worksheet next, bool corrected) {
         command([this, next = std::move(next), corrected](CalcDocument::Draft &draft) mutable -> Action {
             if (next.target.version && !CalcDocument::current(next.target))
-                return [this] { report("File changed. Open again."); };
+                return open_conflict(std::move(next.target.path));
             if (!draft.discard()) return [this] { removal_failed(); };
             return [this, next = std::move(next), corrected]() mutable {
                 display_sheet(std::move(next), corrected);
@@ -511,8 +517,8 @@ private:
         }, true);
     }
 
-    void open_sheet(CalcDocument::Target target) {
-        command([this, target = std::move(target), generation = generation_](CalcDocument::Draft &) mutable -> Action {
+    void open_sheet(CalcDocument::Target target, bool inspect = false) {
+        command([this, target = std::move(target), generation = generation_, inspect](CalcDocument::Draft &) mutable -> Action {
             if (target.path.empty() || target.path.front() != '/') {
                 char cwd[4096];
                 if (!getcwd(cwd, sizeof(cwd))) return [this] { report("Cannot locate working folder."); };
@@ -522,13 +528,23 @@ private:
             next.target = std::move(target);
             size_t line = 0;
             auto error = next.load(line);
-            return [this, generation, error, line, next = std::move(next)]() mutable {
+            Action conflict;
+            if (next.target.version && !CalcDocument::current(next.target))
+                conflict = open_conflict(next.target.path);
+            return [this, generation, error, line, inspect, conflict, next = std::move(next)]() mutable {
                 if (generation != generation_) return report("Local edits kept. Open again.");
+                if (conflict) return conflict();
                 if (!error.empty()) return report(error);
-                if (!line) return install(std::move(next), false);
-                dialog_->present("Saved results differ", "First difference on line " + std::to_string(line) +
-                                 ".\nOpen with recalculated results marked !?", "Recalculate",
-                                 [this, next = std::move(next)]() mutable { install(std::move(next), true); });
+                if (!line && !inspect) return install(std::move(next), false);
+                auto message = line ? "First difference on line " + std::to_string(line) +
+                                      ".\nOpen with recalculated results marked !?"
+                                    : "Open this version (" + std::to_string(next.records.size()) + " rows)?";
+                if (inspect) message += "\n" + next.target.path;
+                dialog_->present(line ? "Saved results differ" : "Current worksheet", message,
+                                 line ? "Recalculate" : "Open", [this, line, generation, next = std::move(next)]() mutable {
+                    if (generation != generation_) return report("Local edits kept. Open again.");
+                    install(std::move(next), line != 0);
+                });
             };
         });
     }
@@ -869,6 +885,19 @@ private:
 } // namespace
 
 int main(int argc, char **argv) {
+    namespace Launch = SzpontDesktop::DocumentLaunch;
+    CalcDocument::Target target{};
+    if (Launch::present(argc, argv) || argc > 2) {
+        std::vector<Launch::File> files;
+        if (argc != 3 || !Launch::decode(argc, argv, 2, "/usr/bin/szpontcalc", files)) {
+            fprintf(stderr, "szpontcalc: invalid worksheet launch request\n");
+            return Launch::stale_result;
+        }
+        auto &file = files.front();
+        target = {std::move(file.path), file.parent, file.version};
+    } else if (argc == 2) {
+        target.path = argv[1];
+    }
     Application app(argc, argv);
     if (!X11Backend::instance().display()) return 1;
     auto window = std::make_shared<Window>(Size{ui_px(580), ui_px(420)}, "Calculator");
@@ -876,6 +905,6 @@ int main(int argc, char **argv) {
     auto calculator = std::make_shared<Calculator>();
     window->set_root_widget(calculator);
     window->show();
-    calculator->start(argc > 1 ? argv[1] : nullptr);
+    calculator->start(std::move(target));
     return app.exec();
 }

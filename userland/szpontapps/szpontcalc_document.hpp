@@ -54,7 +54,7 @@ inline std::string failure(int code) {
     }
 }
 
-// Picker targets already carry the approved versions. Capture them here for argv.
+// Only plain paths and explicit reinspection lack an approved version.
 inline std::string read_sheet(Target &target, std::string &bytes, size_t limit = max_bytes) {
     if (!target.version) {
         file_version_t version{};
@@ -62,13 +62,15 @@ inline std::string read_sheet(Target &target, std::string &bytes, size_t limit =
             szpont_lversion(target.path.c_str(), &version)) return failure(errno);
         target.version = version;
     }
+    if (!current(target)) return failure(EAGAIN);
     struct stat st{};
     if (lstat(target.path.c_str(), &st)) return failure(errno);
     if (!S_ISREG(st.st_mode)) return "Choose a regular worksheet file.";
     Descriptor file(open(target.path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
     file_version_t opened{};
     if (file.fd < 0 || fversion(file.fd, &opened) || fstat(file.fd, &st)) return failure(errno);
-    if (!S_ISREG(st.st_mode) || !same(opened, *target.version) || opened.changes != target.version->changes)
+    if (!S_ISREG(st.st_mode) || !same(opened, *target.version) || opened.changes != target.version->changes ||
+        !current(target))
         return failure(EAGAIN);
     if (st.st_size < 0 || st.st_size > static_cast<off_t>(limit)) return "Worksheet exceeds size limit.";
     bytes.resize(st.st_size);
@@ -78,7 +80,10 @@ inline std::string read_sheet(Target &target, std::string &bytes, size_t limit =
         if (n <= 0) return failure(n ? errno : EIO);
         pos += n;
     }
-    return current(target) ? std::string{} : failure(EAGAIN);
+    if (fversion(file.fd, &opened)) return failure(errno);
+    if (!same(opened, *target.version) || opened.changes != target.version->changes || !current(target))
+        return failure(EAGAIN);
+    return {};
 }
 
 inline int stage(int fd, const std::string &bytes, const struct stat *original, file_version_t &version) {
